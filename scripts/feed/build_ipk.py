@@ -24,8 +24,7 @@ Executable (0755): CONTROL maintainer scripts, files starting with "#!",
 ELF binaries, *.sh, and everything under bin/, sbin/, usr/bin/, usr/sbin/
 and etc/init.d/. Everything else is 0644; directories are 0755.
 
-Python 3.8+ standard library only. This file is kept byte-identical in
-QManager (scripts-dev/ipk/) and the feed repo (.github/scripts/).
+Python 3.8+ standard library only.
 """
 
 import argparse
@@ -64,11 +63,6 @@ def parse_control(data):
 def is_executable(rel, data, control):
     if control:
         return rel in MAINTAINER_SCRIPTS
-    norm = rel.lstrip("./")
-    if norm.startswith("www/cgi-bin/services/") and (
-        norm.endswith("_lib.sh") or norm == "www/cgi-bin/services/quecmanager_logger.sh"
-    ):
-        return False
     return (
         data.startswith(b"#!")
         or data.startswith(b"\x7fELF")

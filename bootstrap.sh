@@ -963,9 +963,28 @@ elif [ -n "$MBN_NAME" ] || [ -n "$LAN_GW_IP" ]; then
 fi
 
 # 14. Final health verification
+# The package's postinst always exits 0, so a daemon that did not come up is
+# only visible here. Poll for up to about a minute, then fail loudly.
 echo "==> Verifying CellCore daemon..."
-sleep 2
-run_remote "cellctl verify --expect-wan 0 && cellctl overlay status"
+if ! run_remote "
+  n=0
+  until cellctl verify --expect-wan 0 --timeout 4; do
+    n=\$((n + 1))
+    [ \"\$n\" -ge 15 ] && exit 1
+    sleep 3
+  done
+  cellctl overlay status
+"; then
+  cat >&2 <<'VERIFYEOF'
+ERROR: CellCore is installed but the daemon did not report healthy.
+  On the modem:
+    logread -e cellcored | tail -n 50        # why it did not start
+    /etc/init.d/cellcored restart && cellctl verify
+  To undo the whole bootstrap from this computer:
+    ./bootstrap.sh <--adb | --ssh root@HOST> --revert
+VERIFYEOF
+  exit 1
+fi
 
 # 15. Optional final lockdown (runs strictly at the very end; never drops ADB mid-run)
 if [ "$LOCKDOWN" -eq 1 ]; then
