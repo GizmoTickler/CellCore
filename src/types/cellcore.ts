@@ -9,7 +9,6 @@ export interface AuthStateResponse {
   status?: string;
   authenticated?: boolean;
   state?: "valid" | "invalid" | "success" | "failed";
-  token?: string;
   csrfToken?: string;
   version?: string;
   message?: string;
@@ -133,12 +132,18 @@ export interface ModemSnapshot {
   rawCommands?: Record<string, string>;
 }
 
+/** What the sign-in page may show before login: no version, PCI or ARFCN. */
+export interface PublicPreviewCarrier {
+  role: "PCC" | "SCC";
+  band: string;
+  bandwidthMhz: number | null;
+}
+
 export interface PublicPreviewResponse {
-  version: string;
   model: string;
   operator: string;
   rat: string;
-  carriers: CarrierComponent[];
+  carriers: PublicPreviewCarrier[];
   carrierCount: number;
   totalBandwidthMhz: number;
   mimo: MimoSignalData;
