@@ -29,7 +29,7 @@ impl Default for FailoverConfig {
         Self {
             throughput_detect: true,
             baseline_bps: 2_000_000,
-            sustain_secs: 60,
+            sustain_secs: 20,
             release_secs: 300,
             hint_ttl_secs: 180,
         }
