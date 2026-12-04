@@ -15,7 +15,7 @@ use super::{
     usage_cycle::{self, Civil},
 };
 use crate::{
-    smd::LATENCY_BUCKETS_MS,
+    smd::LATENCY_BUCKETS_US,
     state::{
         AppState, DataUsageState, LinkWatchRuntime, MemoryTelemetry, ModemSnapshot, PingPoint,
         SpeedtestRun, SystemInternals, TrafficInterfaceStats, UptimeTelemetry,
@@ -38,8 +38,8 @@ pub struct AtStatsView {
     pub broken: u64,
     pub buckets: Vec<u64>,
     pub latency_count: u64,
-    pub latency_sum_ms: u64,
-    pub last_latency_ms: u64,
+    pub latency_sum_us: u64,
+    pub last_latency_us: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -128,10 +128,22 @@ pub fn usage_view(u: &DataUsageState, today: Civil, secs: u32) -> UsageView {
     }
 }
 
+/// `mono_ms()` of the most recent metrics scrape (HTTP or IPC); 0 = never.
+static LAST_SCRAPE_MONO_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// True when Prometheus (or Route10 over IPC) scraped within `window_ms`.
+/// Background pollers that only feed dashboards keep their normal cadence
+/// while this holds and slow down when nothing reads their output.
+pub fn scraped_within(window_ms: u64) -> bool {
+    let last = LAST_SCRAPE_MONO_MS.load(Ordering::Relaxed);
+    last != 0 && crate::state::mono_ms().saturating_sub(last) <= window_ms
+}
+
 /// Snapshot everything a scrape needs (read locks only).
 pub async fn gather(state: &AppState) -> MetricsInput {
     let now = crate::auth::now_secs();
     let mono_now_ms = crate::state::mono_ms();
+    LAST_SCRAPE_MONO_MS.store(mono_now_ms, Ordering::Relaxed);
     let modem = state.modem.read().await.clone();
     let (rx_bps, tx_bps, interfaces) = {
         let tr = state.traffic.read().await;
@@ -177,8 +189,8 @@ pub async fn gather(state: &AppState) -> MetricsInput {
         broken: s.broken.load(Ordering::Relaxed),
         buckets: s.latency_buckets.iter().map(|b| b.load(Ordering::Relaxed)).collect(),
         latency_count: s.latency_count.load(Ordering::Relaxed),
-        latency_sum_ms: s.latency_sum_ms.load(Ordering::Relaxed),
-        last_latency_ms: s.last_latency_ms.load(Ordering::Relaxed),
+        latency_sum_us: s.latency_sum_us.load(Ordering::Relaxed),
+        last_latency_us: s.last_latency_us.load(Ordering::Relaxed),
     };
 
     let o = obs();
@@ -578,14 +590,14 @@ pub fn render(m: &MetricsInput) -> String {
     }
     p.head("at_latency_seconds", "AT command round-trip latency.", "histogram");
     let mut cum = 0u64;
-    for (i, le) in LATENCY_BUCKETS_MS.iter().enumerate() {
+    for (i, le) in LATENCY_BUCKETS_US.iter().enumerate() {
         cum += at.buckets.get(i).copied().unwrap_or(0);
-        p.sample("at_latency_seconds_bucket", &[("le", &fmt_value(*le as f64 / 1000.0))], cum as f64);
+        p.sample("at_latency_seconds_bucket", &[("le", &fmt_value(*le as f64 / 1_000_000.0))], cum as f64);
     }
     p.sample("at_latency_seconds_bucket", &[("le", "+Inf")], at.latency_count as f64);
-    p.sample("at_latency_seconds_sum", &[], at.latency_sum_ms as f64 / 1000.0);
+    p.sample("at_latency_seconds_sum", &[], at.latency_sum_us as f64 / 1_000_000.0);
     p.sample("at_latency_seconds_count", &[], at.latency_count as f64);
-    p.gauge("at_last_latency_seconds", "Latency of the most recent AT command.", at.last_latency_ms as f64 / 1000.0);
+    p.gauge("at_last_latency_seconds", "Latency of the most recent AT command.", at.last_latency_us as f64 / 1_000_000.0);
 
     // --- traffic / usage ---------------------------------------------------
     p.head("wan_throughput_bps", "Current rmnet throughput (bit/s).", "gauge");
@@ -948,7 +960,7 @@ mod tests {
             CarrierComponent { role: "SCC".into(), band: "n25".into(), bandwidth_mhz: Some(20.0), ..Default::default() },
         ];
         m.modem.thermals = vec![TempSensor { sensor: "modem-lte-sub6-pa1".into(), celsius: 41.5, domain: String::new() }];
-        m.at = AtStatsView { healthy: true, queued: 2, commands: 10, buckets: vec![1, 2, 3, 0, 0, 0, 0, 1], latency_count: 8, latency_sum_ms: 9000, ..Default::default() };
+        m.at = AtStatsView { healthy: true, queued: 2, commands: 10, buckets: vec![1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], latency_count: 8, latency_sum_us: 9_000_000, ..Default::default() };
         m.events.insert(EventKind::Handover, 3);
         m.failover = FailoverView { active: true, source: Some(Source::Hint), episodes_total: 1, ..Default::default() };
         m.ping = vec![
@@ -995,9 +1007,16 @@ mod tests {
             .filter(|l| l.starts_with("cellcore_at_latency_seconds_bucket"))
             .map(|l| l.rsplit(' ').next().unwrap().parse().unwrap())
             .collect();
-        assert_eq!(buckets, vec![1.0, 3.0, 6.0, 6.0, 6.0, 6.0, 6.0, 7.0, 8.0]);
+        assert_eq!(
+            buckets,
+            vec![1.0, 3.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 7.0, 8.0]
+        );
         assert!(buckets.windows(2).all(|w| w[0] <= w[1]));
-        assert!(t.contains("cellcore_at_latency_seconds_bucket{le=\"0.025\"} 1\n"));
+        // Sub-millisecond resolution: the scale starts at 250 µs, not 25 ms.
+        assert!(t.contains("cellcore_at_latency_seconds_bucket{le=\"0.00025\"} 1\n"));
+        assert!(t.contains("cellcore_at_latency_seconds_bucket{le=\"0.001\"} 6\n"));
+        assert!(t.contains("cellcore_at_latency_seconds_bucket{le=\"0.025\"} 6\n"));
+        assert!(t.contains("cellcore_at_latency_seconds_bucket{le=\"5\"} 7\n"));
         assert!(t.contains("cellcore_at_latency_seconds_bucket{le=\"+Inf\"} 8\n"));
         assert_eq!(line_value(&t, "cellcore_at_latency_seconds_sum").as_deref(), Some("9"));
         assert_eq!(line_value(&t, "cellcore_at_queue_depth").as_deref(), Some("2"));
