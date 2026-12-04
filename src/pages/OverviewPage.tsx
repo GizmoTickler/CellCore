@@ -23,11 +23,15 @@ import {
 import { apiFetch } from "../lib/api";
 import { disruptiveFetch, isCancelled } from "../lib/disruptive";
 import { formatDistanceValue, getBandMetadata } from "../lib/parsers";
-import { cn, formatBitrate, formatBytes, signalPercent } from "../lib/utils";
+import { bitrateParts } from "../lib/format.ts";
+import { ratLabel, type VerdictTone } from "../lib/link-verdict.ts";
+import { metricTone } from "../lib/signal.ts";
+import { useLinkVerdict } from "../lib/use-link-verdict";
+import { cn, formatBytes, formatMbps, formatTemp, NO_DATA, signalPercent } from "../lib/utils";
 import { hrefFor } from "../stores/route-store";
 import { useToastStore } from "../stores/toast-store";
 import { useLiveness, useWsStore } from "../stores/ws-store";
-import { Badge, Button, CopyButton, LiveDot, Meter, SignalDial, Skeleton, Sparkline, signalQuality } from "../components/ui";
+import { Badge, Button, CopyButton, LiveDot, Meter, SignalDial, Skeleton, Sparkline, Term, signalQuality } from "../components/ui";
 import { HudOscilloscope } from "../components/HudOscilloscope";
 import { InteractiveAreaChart, type ChartMarker } from "../components/Charts";
 import { EventRow, FailoverBadge, eventLabel } from "../components/obs";
@@ -36,17 +40,19 @@ import { useObsStore } from "../stores/obs-store";
 import type { OverviewPulse } from "../types/cellcore";
 import { heatInk, heatVerdict } from "./system/parts";
 
-function splitRate(bps: number): { value: string; num: number | null; decimals: number; unit: string } {
-  const [v, u] = formatBitrate(bps).split(" ");
-  const num = Number(v);
-  const dot = v.indexOf(".");
-  return {
-    value: v,
-    num: Number.isFinite(num) ? num : null,
-    decimals: dot >= 0 ? v.length - dot - 1 : 0,
-    unit: u ?? "",
-  };
-}
+const TONE_INK: Record<VerdictTone, string> = {
+  jade: "text-ink",
+  saffron: "text-saffron-ink",
+  crimson: "text-crimson-ink",
+  muted: "text-ink-2",
+};
+
+const TONE_VAR: Record<VerdictTone, string> = {
+  jade: "var(--qm-jade)",
+  saffron: "var(--qm-saffron)",
+  crimson: "var(--qm-crimson)",
+  muted: "var(--qm-line-strong)",
+};
 
 function Panel({ className, children }: { className?: string; children: React.ReactNode }) {
   return <section className={cn("qm-card qm-hud-card p-[var(--qm-pad)] min-w-0", className)}>{children}</section>;
@@ -92,46 +98,19 @@ const EMPTY_MIMO = {
   rsrp: [null, null, null, null] as (number | null)[],
   rsrq: [null, null, null, null] as (number | null)[],
   sinr: [null, null, null, null] as (number | null)[],
-  rat: "NR5G",
+  rat: "",
 };
 
 /* ───────────────────────── Isolated Hero Sub-components ───────────────────────── */
 
+/** A soft wash behind the hero, tinted by the link verdict. A static gradient: no blur filter. */
 const HeroBloomOrb = React.memo(function HeroBloomOrb() {
-  const rsrp = useWsStore((s) => s.modem?.serving?.rsrp ?? null);
-  const sinr = useWsStore((s) => s.modem?.serving?.sinr ?? null);
-  const failoverActive = useObsStore((s) => Boolean(s.failover?.active));
-  const liveness = useLiveness();
-
-  const quality = signalQuality(rsrp, sinr);
-  let bloomStyle: React.CSSProperties | undefined;
-  let orbClass = "qm-sun opacity-[0.13]";
-
-  if (!liveness.live || quality.tone === "crimson") {
-    orbClass = "opacity-[0.2]";
-    bloomStyle = {
-      background: "radial-gradient(circle, var(--qm-crimson) 0%, transparent 72%)",
-    };
-  } else if (failoverActive || quality.tone === "saffron") {
-    orbClass = "opacity-[0.18]";
-    bloomStyle = {
-      background: "radial-gradient(circle, var(--qm-saffron) 0%, transparent 72%)",
-    };
-  } else if (quality.tone === "jade") {
-    orbClass = "opacity-[0.17]";
-    bloomStyle = {
-      background: "radial-gradient(circle, var(--qm-jade) 0%, var(--qm-ember) 46%, transparent 74%)",
-    };
-  }
-
+  const tone = useLinkVerdict().tone;
   return (
     <div
       aria-hidden
-      className={cn(
-        "pointer-events-none absolute -top-40 -right-24 h-[420px] w-[420px] rounded-full blur-3xl transition-all duration-700",
-        orbClass
-      )}
-      style={bloomStyle}
+      className="pointer-events-none absolute -top-40 -right-24 h-[460px] w-[460px] rounded-full opacity-[0.16]"
+      style={{ background: `radial-gradient(closest-side, ${TONE_VAR[tone]} 0%, transparent 100%)` }}
     />
   );
 });
@@ -140,8 +119,8 @@ const HeroSignalDial = React.memo(function HeroSignalDial() {
   const serving = useWsStore((s) => s.modem?.serving ?? null);
   const activeMeters = useWsStore((s) => s.modem?.timeAdvance?.activeMeters ?? null);
   const distUnit: "mi" | "km" = useWsStore((s) => (s.settings?.measurementUnit === "km" ? "km" : "mi"));
-  const liveness = useLiveness();
-
+  const verdict = useLinkVerdict();
+  const liveness = { live: verdict.live };
   const quality = signalQuality(serving?.rsrp ?? null, serving?.sinr ?? null);
   const towerDist = formatDistanceValue(activeMeters, distUnit);
 
@@ -166,12 +145,12 @@ const HeroSignalDial = React.memo(function HeroSignalDial() {
       />
       <div className="grid w-full max-w-[300px] grid-cols-3 gap-2 text-center qm-tabular">
         {[
-          { k: "SINR", num: serving?.sinr ?? null, text: undefined as string | null | undefined, u: "dB", pct: signalPercent("sinr", serving?.sinr ?? null) },
-          { k: "RSRQ", num: serving?.rsrq ?? null, text: undefined as string | null | undefined, u: "dB", pct: signalPercent("rsrq", serving?.rsrq ?? null) },
-          { k: "Tower", num: undefined as number | null | undefined, text: towerDist, u: "", pct: null },
+          { k: "SINR", num: serving?.sinr ?? null, text: undefined as string | null | undefined, u: "dB", pct: signalPercent("sinr", serving?.sinr ?? null), tone: metricTone("sinr", serving?.sinr) },
+          { k: "RSRQ", num: serving?.rsrq ?? null, text: undefined as string | null | undefined, u: "dB", pct: signalPercent("rsrq", serving?.rsrq ?? null), tone: metricTone("rsrq", serving?.rsrq) },
+          { k: "Tower", num: undefined as number | null | undefined, text: towerDist, u: "", pct: null, tone: "muted" as const },
         ].map((m) => (
           <div key={m.k} className="qm-hud-card rounded-2xl border border-line/60 bg-sunk px-2 py-2.5">
-            <div className="qm-eyebrow">{m.k}</div>
+            <div className="qm-eyebrow">{m.k === "SINR" ? <Term k="sinr">SINR</Term> : m.k === "RSRQ" ? <Term k="rsrq">RSRQ</Term> : m.k}</div>
             <div className="mt-1 text-[15px] font-bold text-ink">
               {m.num !== undefined ? (
                 <RollingNumber
@@ -179,11 +158,11 @@ const HeroSignalDial = React.memo(function HeroSignalDial() {
                   decimals={m.num != null && !Number.isInteger(m.num) ? 1 : 0}
                 />
               ) : (
-                m.text ?? "—"
+                m.text ?? NO_DATA
               )}
               {m.u && m.num != null && <span className="ml-0.5 text-[11px] font-semibold text-muted">{m.u}</span>}
             </div>
-            {m.pct != null && <Meter pct={m.pct} thin className="mt-1.5" tone="sun" />}
+            {m.pct != null && <Meter pct={m.pct} thin className="mt-1.5" tone={m.tone} />}
           </div>
         ))}
       </div>
@@ -199,8 +178,9 @@ const HeroThroughput = React.memo(function HeroThroughput() {
 
   const rxSeries = useMemo(() => history.map((p) => p.rxBps), [history]);
   const txSeries = useMemo(() => history.map((p) => p.txBps), [history]);
-  const rx = splitRate(rxBps);
-  const tx = splitRate(txBps);
+  // No traffic sample yet means "unknown", not zero.
+  const rx = bitrateParts(history.length > 0 ? rxBps : null);
+  const tx = bitrateParts(history.length > 0 ? txBps : null);
 
   return (
     <div className={cn("grid grid-cols-2 gap-3 transition-opacity", !liveness.live && "opacity-60")}>
@@ -251,34 +231,20 @@ const HeroVerdictAndActions = React.memo(function HeroVerdictAndActions() {
 
   const serving = useWsStore((s) => s.modem?.serving ?? null);
   const carriers = useWsStore((s) => s.modem?.carriers);
-  const operator = useWsStore((s) => s.modem?.operator || "Searching");
-  const bearerStatus = useWsStore((s) => s.modem?.bearers?.[0]?.status ?? null);
-  const cfun = useWsStore((s) => s.modem?.identity?.cfun ?? null);
-  const primaryIface = useWsStore((s) => s.traffic.primaryIface);
   const speedtest = useWsStore((s) => s.speedtest);
-  const wsStatus = useWsStore((s) => s.status);
   const hydrateBootstrap = useWsStore((s) => s.hydrateBootstrap);
   const resetSpeedtest = useWsStore((s) => s.resetSpeedtest);
-  const liveness = useLiveness();
+  const verdict = useLinkVerdict();
 
   const carrierList = useMemo(() => carriers ?? [], [carriers]);
-  const isConnected = bearerStatus === "CONNECTED" || (cfun === 1 && carrierList.length > 0);
   const totalBw = useMemo(() => carrierList.reduce((sum, c) => sum + (c.bandwidthMhz ?? 0), 0), [carrierList]);
-  const quality = signalQuality(serving?.rsrp ?? null, serving?.sinr ?? null);
-  const pcc = carrierList.find((c) => c.role === "PCC") ?? null;
-  const ratLabel = serving?.rat?.includes("NR") ? "5G" : serving?.rat?.includes("LTE") ? "LTE" : serving?.rat || "Cellular";
-  const ratMode = serving?.rat ?? "";
   const running = speedtest.running;
-
-  const verdict = !liveness.live
-    ? wsStatus === "connected"
-      ? "Telemetry stale"
-      : wsStatus === "connecting"
-        ? "Reconnecting to gateway…"
-        : "Gateway disconnected"
-    : !serving
-      ? "Looking for a cell…"
-      : `${quality.label} ${ratLabel} on ${operator}`;
+  const chips = [
+    { label: "Internet", ...verdict.internet },
+    { label: "Signal", ...verdict.signal },
+    { label: "Data session", ...verdict.session },
+    { label: "Path", ...verdict.path },
+  ];
 
   async function refresh() {
     setRefreshing(true);
@@ -314,33 +280,39 @@ const HeroVerdictAndActions = React.memo(function HeroVerdictAndActions() {
   }
 
   return (
-    <div className="lg:col-span-7 flex flex-col gap-6 px-6 pb-7 pt-4 lg:p-10">
+    <div className="order-first lg:order-none lg:col-span-7 flex flex-col gap-6 px-6 pb-7 pt-6 lg:p-10">
       <div>
         <div className="qm-eyebrow flex flex-wrap items-center gap-2">
-          <LiveDot tone={!liveness.live ? liveness.tone : isConnected ? "jade" : "saffron"} />
-          <span role={liveness.live ? undefined : "status"}>{liveness.label}</span> · {primaryIface}
+          <LiveDot tone={verdict.tone} />
+          <span>{verdict.live ? "Live" : "Not live"}</span>
           <FailoverBadge />
         </div>
-        <h1 className={cn("qm-display mt-2 text-[2.1rem] sm:text-[2.75rem] leading-[1.02]", !liveness.live ? "text-saffron-ink" : "text-ink")}>
-          {verdict}
+        {/* The headline answers "is the internet working?" first; signal quality only qualifies it. */}
+        <h1
+          data-route-heading
+          tabIndex={-1}
+          role="status"
+          aria-live="polite"
+          className={cn("qm-display mt-2 text-[2.1rem] sm:text-[2.75rem] leading-[1.02]", TONE_INK[verdict.tone])}
+        >
+          {verdict.headline}
         </h1>
-        <p className={cn("mt-2.5 text-[14px] text-ink-2 leading-relaxed max-w-xl", !liveness.live && "opacity-70")}>
-          {serving ? (
-            <>
-              {ratMode} anchored on <strong className="text-ink">{pcc?.band ?? serving.band}</strong>
-              {carrierList.length > 1 && (
-                <>
-                  {" "}
-                  with <strong className="text-ink">{carrierList.length} carriers</strong> aggregating{" "}
-                  <strong className="qm-sun-text">{totalBw} MHz</strong>
-                </>
-              )}
-              . Cell {serving.cellId} · PCI {serving.pci ?? "—"} · {serving.mcc}-{serving.mnc}
-            </>
-          ) : (
-            "Radio telemetry will appear as soon as the modem reports a serving cell."
-          )}
-        </p>
+        <p className="mt-2.5 text-[14px] text-ink-2 leading-relaxed max-w-xl">{verdict.detail}</p>
+        <dl className="mt-5 grid grid-cols-2 gap-2 2xl:grid-cols-4">
+          {chips.map((c) => (
+            <div key={c.label} className="rounded-xl border border-line bg-sunk px-3 py-2 min-w-0">
+              <dt className="text-[10.5px] font-bold uppercase tracking-[0.1em] text-muted">{c.label}</dt>
+              <dd className={cn("mt-0.5 text-[14px] font-bold leading-snug qm-tabular [overflow-wrap:anywhere]", TONE_INK[c.tone])}>{c.value}</dd>
+              {c.sub.toLowerCase() !== c.label.toLowerCase() && <dd className="truncate text-[11.5px] text-muted qm-tabular" title={c.sub}>{c.sub}</dd>}
+            </div>
+          ))}
+        </dl>
+        {serving && verdict.live && (
+          <p className="mt-3 text-[12.5px] text-muted qm-tabular">
+            {carrierList.length > 1 && `${carrierList.length} carriers · ${totalBw} MHz · `}
+            Cell {serving.cellId || NO_DATA} · PCI {serving.pci ?? NO_DATA} · {serving.mcc}-{serving.mnc}
+          </p>
+        )}
       </div>
 
       <HeroThroughput />
@@ -356,11 +328,11 @@ const HeroVerdictAndActions = React.memo(function HeroVerdictAndActions() {
           </div>
           <Meter pct={speedtest.progress} tone="sun" shimmer={running} />
           <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-[13px] qm-tabular">
-            <span className="text-jade-ink font-bold">↓ {speedtest.downloadMbps ?? "—"} Mbps</span>
-            <span className="text-berry-ink font-bold">↑ {speedtest.uploadMbps ?? "—"} Mbps</span>
+            <span className="text-jade-ink font-bold">↓ {formatMbps(speedtest.downloadMbps)} Mbps</span>
+            <span className="text-berry-ink font-bold">↑ {formatMbps(speedtest.uploadMbps)} Mbps</span>
             {speedtest.bufferbloatGrade && (
               <Badge variant={speedtest.bufferbloatGrade.startsWith("A") ? "success" : "warning"}>
-                Bloat {speedtest.bufferbloatGrade}
+                Latency under load: {speedtest.bufferbloatGrade}
               </Badge>
             )}
             {running ? (
@@ -462,7 +434,7 @@ const HealthPulseStrip = React.memo(function HealthPulseStrip() {
     return list.reduce((max, cur) => (cur.celsius > max.celsius ? cur : max), list[0]);
   }, [thermals]);
   const useF = settings?.temperatureUnit === "fahrenheit";
-  const fmtTemp = (c: number) => (useF ? `${Math.round(((c * 9) / 5 + 32) * 10) / 10}°F` : `${c}°C`);
+  const fmtTemp = (c: number) => formatTemp(c, useF ? "fahrenheit" : "celsius");
   const heat = heatVerdict(hottest?.celsius ?? null);
   const tmdThrottle = Boolean(pulse?.dsp.tmdThrottling);
   const sarState = pulse?.dsp.sarState ?? 0;
@@ -480,9 +452,17 @@ const HealthPulseStrip = React.memo(function HealthPulseStrip() {
 
   return (
     <section
-      aria-label="System health and self-healing pulse"
+      aria-label="Gateway health"
       className={cn("qm-stagger grid gap-3 sm:grid-cols-2 lg:grid-cols-5 transition-opacity", !liveness.live && "opacity-60")}
     >
+      {pulseQ.isError && !pulse && (
+        <div role="alert" className="sm:col-span-2 lg:col-span-5 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-saffron/45 bg-saffron-soft px-3.5 py-2 text-[12.5px] text-saffron-ink">
+          <span className="font-semibold">Status unavailable. The tiles below show saved settings, not the gateway&apos;s current state.</span>
+          <Button variant="secondary" size="sm" onClick={() => void pulseQ.refetch()}>
+            Retry
+          </Button>
+        </div>
+      )}
       <a
         href={hrefFor("/diagnostics", "health")}
         className={cn(
@@ -565,9 +545,9 @@ const HealthPulseStrip = React.memo(function HealthPulseStrip() {
             <Thermometer className="h-3.5 w-3.5" /> Thermal
           </span>
           {tmdThrottle ? (
-            <Badge variant="danger" dot>TMD Throttle</Badge>
+            <Badge variant="danger" dot>Throttling (heat)</Badge>
           ) : sarState > 0 ? (
-            <Badge variant="warning" dot>SAR L{sarState}</Badge>
+            <Badge variant="warning" dot>TX power reduced</Badge>
           ) : (
             <Badge variant={heat.tone === "jade" ? "success" : heat.tone === "saffron" ? "warning" : heat.tone === "crimson" ? "danger" : "neutral"}>
               {heat.label.replace("Running ", "")}
@@ -653,9 +633,9 @@ const SpectrumPanel = React.memo(function SpectrumPanel() {
                   <th className="px-1 pb-2">Carrier</th>
                   <th className="px-1 pb-2">State</th>
                   <th className="px-1 pb-2">Spectrum</th>
-                  <th className="px-1 pb-2 text-right">ARFCN</th>
-                  <th className="px-1 pb-2 text-right">PCI</th>
-                  <th className="px-1 pb-2 text-right">MIMO</th>
+                  <th className="px-1 pb-2 text-right"><Term k="arfcn">ARFCN</Term></th>
+                  <th className="px-1 pb-2 text-right"><Term k="pci">PCI</Term></th>
+                  <th className="px-1 pb-2 text-right"><Term k="mimo">MIMO</Term></th>
                   <th className="px-1 pb-2 text-right">RSRP / SINR</th>
                   <th className="px-1 pb-2 text-right">Width</th>
                 </tr>
@@ -663,7 +643,7 @@ const SpectrumPanel = React.memo(function SpectrumPanel() {
               <tbody className="divide-y divide-line">
                 {carriers.map((c, i) => {
                   const meta = getBandMetadata(c.band);
-                  const stateBadge = c.role === "PCC" ? "PCC" : c.pcellState === 2 ? "Active" : c.pcellState === 1 ? "Config" : c.pcellState === 0 ? "Deact" : "SCC";
+                  const stateBadge = c.role === "PCC" ? "PCC" : c.pcellState === 2 ? "Active" : c.pcellState === 1 ? "Standby" : c.pcellState === 0 ? "Inactive" : "SCC";
                   return (
                     <tr key={`${c.arfcn}-row-${i}`}>
                       <td className="px-1 py-2.5">
@@ -873,7 +853,7 @@ const AntennasPanel = React.memo(function AntennasPanel() {
     <Panel className={cn("lg:col-span-4 transition-opacity", !liveness.live && "opacity-60")}>
       <PanelTitle
         title="Antennas"
-        hint={`4×4 MIMO · ${mimo.rat || "NR5G"}`}
+        hint={mimo.rat ? `Four receive paths · ${ratLabel(mimo.rat)}` : "Four receive paths"}
         action={
           <a href={hrefFor("/cellular", "align")} className="inline-flex items-center gap-1 text-[12.5px] font-bold text-ember-ink hover:underline">
             Aim <ChevronRight className="h-3.5 w-3.5" />
@@ -886,7 +866,7 @@ const AntennasPanel = React.memo(function AntennasPanel() {
           const role = (["PRX · TX0", "DRX", "MIMO · TX1", "MIMO"] as const)[i];
           const jackLabel = antennaLabels?.[i]?.trim() || "";
           const rsrp = mimo.rsrp[i];
-          const q = signalQuality(rsrp, mimo.sinr[i]);
+          const tone = metricTone("rsrp", rsrp);
           const active = rsrp != null;
           return (
             <div key={i}>
@@ -901,16 +881,16 @@ const AntennasPanel = React.memo(function AntennasPanel() {
                       {jackLabel}
                     </span>
                   )}
-                  <span className="ml-0.5 text-[12px] font-medium text-muted">{active ? `SINR ${mimo.sinr[i] ?? "—"} dB` : "idle"}</span>
+                  <span className="ml-0.5 text-[12px] font-medium text-muted">{active ? (mimo.sinr[i] != null ? `SINR ${mimo.sinr[i]} dB` : "") : "no signal"}</span>
                 </span>
                 <span className={cn("text-[14px] font-bold qm-tabular shrink-0", active ? "text-ink" : "text-muted")}>
-                  {active ? `${rsrp} dBm` : "—"}
+                  {active ? `${rsrp} dBm` : NO_DATA}
                 </span>
               </div>
               <Meter
                 className="mt-1.5"
                 pct={active ? signalPercent("rsrp", rsrp) : 0}
-                tone={!active ? "muted" : q.tone === "jade" ? "jade" : q.tone === "saffron" ? "saffron" : "crimson"}
+                tone={tone}
               />
             </div>
           );
@@ -925,19 +905,32 @@ const AntennasPanel = React.memo(function AntennasPanel() {
 const LatencyTile = React.memo(function LatencyTile() {
   const ping = useWsStore((s) => s.ping);
   const pingHistory = useWsStore((s) => s.pingHistory);
-  const pingSeries = useMemo(() => pingHistory.slice(-60).map((p) => p.latency), [pingHistory]);
+  const verdict = useLinkVerdict();
+  // A failed probe has no latency: the series carries a gap there, not a zero.
+  const pingSeries = useMemo(() => pingHistory.slice(-60).map((p) => (p.ok && p.latency > 0 ? p.latency : null)), [pingHistory]);
+  const failed = ping != null && !ping.ok;
+  const loss = verdict.lossPct;
 
   return (
     <Panel className="flex flex-col">
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between gap-2">
         <span className="qm-eyebrow flex items-center gap-1.5">
           <Timer className="h-3.5 w-3.5" /> Latency
         </span>
-        <span className="text-[11.5px] text-muted">{ping?.host ?? "8.8.8.8"}</span>
+        {ping?.host && <span className="truncate text-[11.5px] text-muted">{ping.host}</span>}
       </div>
       <div className="mt-2 flex items-baseline gap-1 qm-tabular">
-        <span className="qm-display text-[2rem] leading-none text-ink">{ping?.latency ?? "—"}</span>
-        <span className="text-[12px] font-semibold text-muted">ms</span>
+        {failed ? (
+          <span className="qm-display text-[1.6rem] leading-none text-crimson-ink">No reply</span>
+        ) : (
+          <>
+            <span className="qm-display text-[2rem] leading-none text-ink">{ping && ping.latency > 0 ? Math.round(ping.latency) : NO_DATA}</span>
+            {ping && ping.latency > 0 && <span className="text-[12px] font-semibold text-muted">ms</span>}
+          </>
+        )}
+      </div>
+      <div className={cn("mt-1 text-[11.5px] qm-tabular", loss != null && loss > 0 ? "font-semibold text-saffron-ink" : "text-muted")}>
+        {loss == null ? "No recent probes" : `${loss}% loss, last 10 probes`}
       </div>
       <Sparkline values={pingSeries} color="var(--qm-ember)" height={38} className="mt-auto pt-3" />
     </Panel>
@@ -1182,11 +1175,9 @@ const SignalHistoryPanel = React.memo(function SignalHistoryPanel() {
 const AddressingPanel = React.memo(function AddressingPanel() {
   const bearer = useWsStore((s) => s.modem?.bearers?.[0] ?? null);
   const publicIp = useWsStore((s) => s.modem?.publicIp ?? null);
-  const cfun = useWsStore((s) => s.modem?.identity?.cfun ?? null);
-  const carrierCount = useWsStore((s) => s.modem?.carriers?.length ?? 0);
 
   const isClat = Boolean(bearer?.ipv4?.startsWith("192.0.0."));
-  const isConnected = bearer?.status === "CONNECTED" || (cfun === 1 && carrierCount > 0);
+  const session = useLinkVerdict().session;
   const dnsList = Array.from(
     new Set([bearer?.ipv4Dns1, bearer?.ipv4Dns2, bearer?.ipv6Dns1, bearer?.ipv6Dns2].filter((x): x is string => Boolean(x)))
   );
@@ -1197,8 +1188,8 @@ const AddressingPanel = React.memo(function AddressingPanel() {
         title="Addressing"
         hint={bearer ? `${bearer.apn || "APN"} · ${bearer.ipType}${isClat ? " · 464XLAT" : ""}` : "No data bearer yet"}
         action={
-          <Badge variant={isConnected ? "success" : "warning"} dot>
-            {isConnected ? "Connected" : "Idle"}
+          <Badge variant={session.tone === "jade" ? "success" : session.tone === "crimson" ? "danger" : "neutral"} dot>
+            {session.value}
           </Badge>
         }
       />
@@ -1213,7 +1204,7 @@ const AddressingPanel = React.memo(function AddressingPanel() {
 });
 
 const AppliancePanel = React.memo(function AppliancePanel() {
-  const model = useWsStore((s) => s.modem?.identity?.model || "RM551E-GL");
+  const model = useWsStore((s) => s.modem?.identity?.model || "");
   const thermals = useWsStore((s) => s.modem?.thermals);
   const lanIface = useWsStore((s) => s.traffic.lanIface);
   const ethSpeed = useWsStore((s) => s.internals?.ethSpeed ?? "");
@@ -1226,13 +1217,13 @@ const AppliancePanel = React.memo(function AppliancePanel() {
     if (list.length === 0) return null;
     return list.reduce((max, cur) => (cur.celsius > max.celsius ? cur : max), list[0]);
   }, [thermals]);
-  const fmtTemp = (c: number) => (useF ? `${Math.round(((c * 9) / 5 + 32) * 10) / 10} °F` : `${c} °C`);
+  const fmtTemp = (c: number) => formatTemp(c, useF ? "fahrenheit" : "celsius");
 
   return (
     <Panel className="lg:col-span-5">
       <PanelTitle
         title="Appliance"
-        hint={`${model} · ${lanIface} ${ethSpeed}`}
+        hint={[model, `${lanIface} ${ethSpeed}`.trim()].filter(Boolean).join(" · ")}
         action={
           <a href={hrefFor("/system", "hardware")} className="inline-flex items-center gap-1 text-[12.5px] font-bold text-ember-ink hover:underline">
             System <ChevronRight className="h-3.5 w-3.5" />
@@ -1292,7 +1283,7 @@ export function OverviewPage() {
   return (
     <div className="space-y-6 qm-stagger">
       {/* ── Hero: verdict + dial + live flow ─────────────────────────── */}
-      <section className="qm-card qm-hud-card qm-reticle qm-grain relative overflow-hidden p-0">
+      <section className="qm-card relative overflow-hidden p-0">
         <HeroBloomOrb />
         <div className="relative grid lg:grid-cols-12">
           <HeroSignalDial />

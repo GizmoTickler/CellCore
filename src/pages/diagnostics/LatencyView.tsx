@@ -8,7 +8,7 @@ import { useWsStore } from "../../stores/ws-store";
 import { useObsStore } from "../../stores/obs-store";
 import { useToastStore } from "../../stores/toast-store";
 import type { PingPoint } from "../../types/cellcore";
-import { Badge, Button, Card, CardHeader, Input, LiveDot, SegmentedTabs, Switch } from "../../components/ui";
+import { Badge, Button, Card, CardHeader, Input, LiveDot, QueryErrors, SegmentedTabs, Switch } from "../../components/ui";
 import { SmoothAreaChart, type ChartMarker } from "../../components/Charts";
 import { eventLabel } from "../../components/obs";
 import { TONE_FILL, TONE_INK, errMsg, type HeaderFn, type Tone } from "./shared";
@@ -146,17 +146,19 @@ export function LatencyView({ header }: { header: HeaderFn }) {
     <>
       {header(
         <Badge variant={probeOn ? "success" : "neutral"} dot>
-          {probeOn ? `Probing ${cfg?.host ?? "8.8.8.8"}` : "Probe paused"}
+          {probeOn ? (cfg?.host ? `Probing ${cfg.host}` : "Probe on") : "Probe paused"}
         </Badge>
       )}
 
+      {latWindow !== "realtime" && <QueryErrors queries={[["latency history", latencyQuery]]} />}
+
       {/* ── Right now ── */}
-      <Card className="qm-grain overflow-hidden p-0 sm:p-0">
+      <Card className="overflow-hidden p-0 sm:p-0">
         <div className="relative z-[1] grid lg:grid-cols-12">
           <div className="lg:col-span-5 p-5 sm:p-7 space-y-3 min-w-0">
             <div className="flex items-center gap-2 text-[12.5px] font-semibold text-ink-2">
               {last ? <LiveDot tone={now.tone === "muted" ? "muted" : now.tone === "jade" ? "jade" : now.tone === "saffron" ? "saffron" : "crimson"} /> : <span className="h-2 w-2 rounded-full bg-line-strong" />}
-              Right now · {last?.host ?? cfg?.host ?? "8.8.8.8"}
+              Right now{(last?.host ?? cfg?.host) ? ` · ${last?.host ?? cfg?.host}` : ""}
             </div>
             <div className="flex items-baseline gap-2">
               <span className={cn("qm-display qm-tabular font-semibold leading-[0.9] text-[4.2rem] sm:text-[5.2rem]", now.tone === "crimson" ? "text-crimson-ink" : "text-ink")}>
@@ -263,7 +265,7 @@ export function LatencyView({ header }: { header: HeaderFn }) {
         <Card className="min-w-0 space-y-4">
           <Switch
             label="Ping probe"
-            description={`Measures round-trip time to ${cfg?.host ?? "8.8.8.8"} every ${cfg?.interval ?? 5}s`}
+            description={cfg?.host ? `Measures round-trip time to ${cfg.host}${cfg.interval ? ` every ${cfg.interval} s` : ""}` : "Measures round-trip time to a host you choose"}
             checked={probeOn}
             onChange={(v) => updateLatencyCfg({ enabled: v })}
             disabled={busy}

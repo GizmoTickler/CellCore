@@ -205,7 +205,7 @@ export function BandsView({
   return (
     <div className="space-y-5 pb-6">
       {/* Answer first: what the modem is allowed to use right now */}
-      <Card className="qm-grain overflow-hidden">
+      <Card className="overflow-hidden">
         <div className="relative z-[1] grid gap-5 lg:grid-cols-12 lg:items-center">
           <div className="lg:col-span-5 min-w-0">
             <div className="qm-eyebrow">Allowed right now</div>

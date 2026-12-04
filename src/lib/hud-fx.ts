@@ -213,17 +213,13 @@ export function playHudAlert(): void {
 }
 
 /**
- * Subtle tactile haptic pulse via `navigator.vibrate`, safely guarded for platforms
- * without vibration support (e.g. iOS Safari). Active when `hudSfx` is enabled or on touch devices.
+ * Short vibration for a confirmed action. Off unless the owner turned haptics on in Appearance;
+ * a no-op where the platform has no vibration API (iOS Safari).
  */
-export function triggerHaptic(ms = 8): void {
+export function triggerHaptic(ms: number | number[] = 8): void {
   try {
+    if (!useThemeStore.getState().haptics) return;
     if (typeof navigator === "undefined" || typeof navigator.vibrate !== "function") return;
-    const isTouch =
-      typeof window !== "undefined" &&
-      ((typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches) ||
-        navigator.maxTouchPoints > 0);
-    if (!useThemeStore.getState().hudSfx && !isTouch) return;
     navigator.vibrate(ms);
   } catch {
     // Ignore unsupported or blocked vibration APIs

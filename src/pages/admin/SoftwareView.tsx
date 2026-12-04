@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Download, Info, Package, RefreshCw, Search, Trash2 } from "lucide-react";
-import { cn, formatBytes } from "../../lib/utils";
+import { cn, formatBinaryBytes } from "../../lib/utils";
 import { Badge, Button, Card, CardHeader, Input, Meter, Modal, SegmentedTabs, Skeleton } from "../../components/ui";
 import { useToastStore } from "../../stores/toast-store";
 import { ApiError, apiFetch } from "../../lib/api";
@@ -318,7 +318,7 @@ export function SoftwareView() {
       body: (
         <>
           <p>
-            opkg downloads <b className="font-mono">{p.name}</b> {p.version} and its dependencies onto the overlay ({space ? formatBytes(space.freeKb * 1024, 0) : "?"} free).
+            opkg downloads <b className="font-mono">{p.name}</b> {p.version} and its dependencies onto the overlay ({space ? formatBinaryBytes(space.freeKb * 1024, 0) : "?"} free).
           </p>
           <p className="text-muted text-[12.5px]">New packages can add services or change config files. Packages from the OpenWrt feeds are not built for this QSDK kernel, so kernel modules (kmod-*) may not load.</p>
         </>
@@ -400,10 +400,10 @@ export function SoftwareView() {
             </div>
           </div>
           <div className="qm-subcard p-3">
-            <div className="text-[11px] font-semibold text-muted">Overlay check (min {formatBytes(minBytes, 0)})</div>
+            <div className="text-[11px] font-semibold text-muted">Overlay check (min {formatBinaryBytes(minBytes, 0)})</div>
             <div className="mt-1 flex items-center gap-2">
               <span className={cn("font-mono text-[13px] font-semibold", spaceEnough ? "text-jade-ink" : "text-crimson-ink")}>
-                {freeBytes != null ? `${formatBytes(freeBytes, 1)} free` : "—"}
+                {freeBytes != null ? `${formatBinaryBytes(freeBytes, 1)} free` : "—"}
               </span>
               {!spaceEnough && <Badge variant="danger">Too low</Badge>}
             </div>
@@ -442,8 +442,8 @@ export function SoftwareView() {
           {space ? (
             <div className="space-y-2">
               <div className="flex items-baseline justify-between">
-                <span className="qm-display text-[1.75rem] font-semibold text-ink">{formatBytes(space.freeKb * 1024, 1)}</span>
-                <span className="text-[12px] text-muted">free of {formatBytes(space.totalKb * 1024, 0)}</span>
+                <span className="qm-display text-[1.75rem] font-semibold text-ink">{formatBinaryBytes(space.freeKb * 1024, 1)}</span>
+                <span className="text-[12px] text-muted">free of {formatBinaryBytes(space.totalKb * 1024, 0)}</span>
               </div>
               <Meter pct={usedPct} tone={usedPct > 85 ? "crimson" : usedPct > 70 ? "saffron" : "jade"} />
             </div>

@@ -553,9 +553,11 @@ export interface WsStoreState {
   antennaAlign: AntennaAlignState | null;
   alerts: Array<{ type: string; message: string; timestamp: string }>;
   hydrated: boolean;
+  /** The socket was closed on purpose because the tab is hidden; it resumes when visible. */
+  paused: boolean;
   connect: () => void;
   disconnect: () => void;
-  hydrateBootstrap: () => Promise<void>;
+  hydrateBootstrap: (opts?: { speculative?: boolean }) => Promise<void>;
   refreshSpeedtestHistory: () => Promise<void>;
   sendWsCommand: (payload: Record<string, unknown>) => void;
   setAntennaAlign: (align: AntennaAlignState) => void;

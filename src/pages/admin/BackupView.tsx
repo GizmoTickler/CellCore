@@ -1,3 +1,4 @@
+import { useReconnectStore } from "../../stores/reconnect-store";
 import { useRef, useState } from "react";
 import { Archive, Download, ExternalLink, Power, Upload } from "lucide-react";
 import { ApiError } from "../../lib/api";
@@ -135,7 +136,10 @@ export function BackupView() {
     setRebooting(true);
     try {
       await disruptiveFetch("reboot", "/api/v1/system/reboot", { method: "POST" }, { confirmed: true });
-      toast("Rebooting", "info", "The gateway will be back in about a minute.");
+      useReconnectStore.getState().begin({
+        title: "Restarting the gateway",
+        detail: "The restored configuration takes effect after this restart, which takes about a minute.",
+      });
       setRebootAsk(false);
     } catch (e) {
       if (!isCancelled(e)) toast("Reboot failed", "error", errText(e));

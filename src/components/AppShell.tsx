@@ -1,21 +1,32 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, Check, CheckCircle2, Copy, FileDown, Gauge, Loader2, Lock, LogOut, Moon, MoreVertical, Palette, Power, RefreshCw, Search, ShieldAlert, Sparkles, Sun, Terminal, Volume2, VolumeX, X } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Compass, Copy, FileDown, Gauge, Loader2, Lock, LogOut, Menu, Moon, Palette, Power, RefreshCw, Search, ShieldAlert, Sparkles, Sun, Terminal, X } from "lucide-react";
 import { apiFetch, confirmFirmwareAbSlot, getFirmwareAbStatus } from "../lib/api";
 import { disruptiveFetch, isCancelled } from "../lib/disruptive";
-import { playHudLock, playHudNav, triggerHaptic } from "../lib/hud-fx";
+import { playHudNav } from "../lib/hud-fx";
+import { importWithReload, isVersionSkew } from "../lib/chunk-reload.ts";
+import { ratLabel } from "../lib/link-verdict.ts";
+import { useLinkVerdict } from "../lib/use-link-verdict";
+import { useUiStore } from "../stores/ui-store";
+import { setupDismissed, setupDone } from "../lib/setup-state.ts";
+import { useReconnectStore } from "../stores/reconnect-store";
 import { useSpringPill } from "../lib/motion";
-import { NAV, sectionFor } from "../lib/nav";
+import { NAV, sectionFor, subFor } from "../lib/nav";
 import { cn, copyToClipboard, formatBitrate, formatBytes, formatDuration } from "../lib/utils";
 import { useAuthStore } from "../stores/auth-store";
 import { hrefFor, useRouteStore, type Section } from "../stores/route-store";
 import { LAYOUTS, resolveLayout, SKINS, skinMeta, useThemeStore, type MotionQuality } from "../stores/theme-store";
 import { useToastStore } from "../stores/toast-store";
-import { useLiveness, useWsStore } from "../stores/ws-store";
+import { useWsStore } from "../stores/ws-store";
 import type { AppRoute, FirmwareAbStatus, OverviewPulse } from "../types/cellcore";
-import { CommandPalette, type PaletteAction } from "./CommandPalette";
+import type { PaletteAction } from "./CommandPalette";
 import { NavIcon } from "./NavIcon";
-import { BrandLogo, BrandMark, Button, Kbd, LiveDot, Modal, Switch, signalQuality } from "./ui";
+import { APP_VERSION, BrandLogo, BrandMark, Button, Kbd, LiveDot, Modal, SignalBars } from "./ui";
+
+const CommandPalette = lazy(importWithReload(() => import("./CommandPalette").then((m) => ({ default: m.CommandPalette }))));
+const AppearanceDialog = lazy(importWithReload(() => import("./AppearanceDialog")));
+const SetupWizard = lazy(importWithReload(() => import("./SetupWizard")));
+const SetupPrompt = lazy(importWithReload(() => import("./SetupWizard").then((m) => ({ default: m.SetupPrompt }))));
 import { FailoverBadge, FailoverConfirmHost, FailoverWarning, useFailoverActive } from "./obs";
 import { useObsStore } from "../stores/obs-store";
 
@@ -23,62 +34,48 @@ export type NavRoute = AppRoute;
 
 /* ───────────────────────── Live link bits ───────────────────────── */
 
-function SignalBars({ rsrp, className }: { rsrp: number | null | undefined; className?: string }) {
-  const level = rsrp == null ? 0 : rsrp >= -85 ? 4 : rsrp >= -95 ? 3 : rsrp >= -105 ? 2 : 1;
-  return (
-    <span className={cn("inline-flex items-end gap-[2px] h-3.5", className)} aria-label={`Signal ${level} of 4`}>
-      {[1, 2, 3, 4].map((b) => (
-        <span key={b} className={cn("w-[3px] rounded-full", b <= level ? "qm-sun" : "bg-line-strong")} style={{ height: `${25 + b * 18.75}%` }} />
-      ))}
-    </span>
-  );
-}
-
+/** Everything the chrome shows about the link, from the one shared verdict. */
 function useLink() {
-  const modem = useWsStore((s) => s.modem);
-  const traffic = useWsStore((s) => s.traffic);
-  const liveness = useLiveness();
-  // Stale or disconnected: say so instead of showing old numbers as live.
-  const wsStatus = liveness.label;
-  const serving = modem?.serving ?? null;
-  const carriers = modem?.carriers ?? [];
-  const q = signalQuality(serving?.rsrp ?? null, serving?.sinr ?? null);
-  const live = liveness.live;
-  const dot: "jade" | "saffron" | "crimson" | "muted" = !live ? liveness.tone : q.tone === "muted" ? "muted" : q.tone === "ember" ? "jade" : q.tone;
-  return { modem, traffic, wsStatus, serving, carriers, q, live, dot };
+  const verdict = useLinkVerdict();
+  const operator = useWsStore((s) => s.modem?.operator || null);
+  const serving = useWsStore((s) => s.modem?.serving ?? null);
+  const carrierCount = useWsStore((s) => s.modem?.carriers?.length ?? 0);
+  // No traffic sample yet means "unknown", not zero.
+  const measured = useWsStore((s) => s.traffic.history.length > 0);
+  const rxBps = useWsStore((s) => (measured ? s.traffic.rxBps : null));
+  const txBps = useWsStore((s) => (measured ? s.traffic.txBps : null));
+  const attached = verdict.path.value !== "No cell";
+  // "5G SA · n41 · 3 carriers"; nothing is filled in for a field the modem did not report.
+  const path = attached
+    ? [ratLabel(serving?.rat), serving?.band, carrierCount > 1 ? `${carrierCount} carriers` : null].filter(Boolean).join(" · ")
+    : null;
+  return { verdict, operator, serving, rxBps, txBps, path };
 }
 
 /** Full capsule for the sidebar. */
 function LinkCapsule() {
-  const { modem, traffic, wsStatus, serving, carriers, live, dot } = useLink();
-  const attached = Boolean(serving && serving.rat && serving.rat !== "UNKNOWN" && serving.band && serving.band !== "-");
+  const { verdict, operator, serving, rxBps, txBps, path } = useLink();
   return (
     <div className="rounded-2xl border border-line bg-surface p-3.5 qm-tabular">
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
-          <LiveDot tone={dot} />
-          <span className="text-[13px] font-bold text-ink truncate">{modem?.operator || "Searching…"}</span>
+          <LiveDot tone={verdict.tone} />
+          <span className="text-[13px] font-bold text-ink truncate" role="status">
+            {verdict.headline}
+          </span>
         </div>
-        <SignalBars rsrp={serving?.rsrp} />
+        <SignalBars rsrp={serving?.rsrp} sinr={serving?.sinr} />
       </div>
-      <div className="mt-1 text-[11.5px] text-muted truncate">
-        {!live ? (
-          <span role="status" className="font-semibold text-saffron-ink">{wsStatus}</span>
-        ) : attached ? (
-          `${serving!.rat ?? "NR5G"} · ${serving!.band} · ${carriers.length || 1}CA`
-        ) : (
-          "Searching for signal…"
-        )}
-      </div>
+      <div className="mt-1 text-[11.5px] text-muted truncate">{[operator, path].filter(Boolean).join(" · ") || verdict.session.value}</div>
       <FailoverBadge compact className="mt-2" />
       <div className="mt-3 grid grid-cols-2 gap-2">
         <div className="rounded-xl bg-jade-soft px-2.5 py-1.5">
           <div className="text-[10px] font-bold uppercase tracking-wider text-jade-ink">Down</div>
-          <div className="text-[13px] font-bold text-jade-ink">{formatBitrate(traffic.rxBps)}</div>
+          <div className="text-[13px] font-bold text-jade-ink">{formatBitrate(rxBps)}</div>
         </div>
         <div className="rounded-xl bg-berry-soft px-2.5 py-1.5">
           <div className="text-[10px] font-bold uppercase tracking-wider text-berry-ink">Up</div>
-          <div className="text-[13px] font-bold text-berry-ink">{formatBitrate(traffic.txBps)}</div>
+          <div className="text-[13px] font-bold text-berry-ink">{formatBitrate(txBps)}</div>
         </div>
       </div>
     </div>
@@ -87,46 +84,57 @@ function LinkCapsule() {
 
 /** Pill for top bars and phones. */
 function LinkPill({ className }: { className?: string }) {
-  const { traffic, serving, dot, live, wsStatus } = useLink();
+  const { verdict, serving, rxBps, txBps } = useLink();
   const failover = useFailoverActive();
+  const problem = verdict.state !== "online";
   return (
     <a
       href="#/"
-      title={failover ? "Carrying failover traffic" : undefined}
-      className={cn("flex items-center gap-2 whitespace-nowrap rounded-full border border-line bg-surface px-3 py-1.5 text-[12px] font-semibold text-ink qm-tabular", failover && "border-saffron/60", className)}
+      title={failover ? "Carrying failover traffic" : verdict.headline}
+      aria-label={`Link status: ${verdict.headline}. Open Status.`}
+      className={cn("qm-touch flex items-center gap-2 whitespace-nowrap rounded-full border border-line bg-surface px-3 py-1.5 text-[12px] font-semibold text-ink qm-tabular", failover && "border-saffron/60", className)}
     >
-      {failover && <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-saffron-ink" aria-label="Carrying failover traffic" />}
-      <LiveDot tone={dot} className="hidden sm:inline-block" />
+      {failover && <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-saffron-ink" aria-hidden />}
+      <LiveDot tone={verdict.tone} className="hidden sm:inline-block" />
       {/* Phones: the failover shield takes the signal bars' place to keep the header on one line. */}
-      <SignalBars rsrp={serving?.rsrp} className={failover ? "hidden sm:inline-flex" : undefined} />
-      {!live && <span className="text-saffron-ink" title={wsStatus}>{wsStatus.split(" ·")[0]}</span>}
-      <span className="hidden min-[400px]:inline">{serving?.band ?? "--"}</span>
-      <span className="text-jade-ink">↓{formatBitrate(traffic.rxBps)}</span>
-      <span className="hidden xl:inline text-berry-ink">↑{formatBitrate(traffic.txBps)}</span>
+      <SignalBars rsrp={serving?.rsrp} sinr={serving?.sinr} className={failover ? "hidden sm:inline-flex" : undefined} />
+      {problem ? (
+        <span className={verdict.tone === "crimson" ? "text-crimson-ink" : "text-saffron-ink"}>{verdict.headline}</span>
+      ) : (
+        <>
+          {serving?.band && <span className="hidden min-[400px]:inline">{serving.band}</span>}
+          <span className="text-jade-ink">↓{formatBitrate(rxBps)}</span>
+          <span className="hidden xl:inline text-berry-ink">↑{formatBitrate(txBps)}</span>
+        </>
+      )}
     </a>
   );
 }
 
-/** Status line for the dock layout: a terminal-style readout across the top. */
-function StatusLine({ onSearch }: { onSearch: () => void }) {
-  const { modem, traffic, wsStatus, serving, carriers, dot, live } = useLink();
-  const failover = useFailoverActive();
+/** The clock ticks once a second; as its own leaf it re-renders nothing else. */
+function Clock() {
   const [now, setNow] = useState(() => new Date());
   useEffect(() => {
     const t = window.setInterval(() => setNow(new Date()), 1000);
     return () => window.clearInterval(t);
   }, []);
-  const attached = Boolean(serving && serving.rat && serving.rat !== "UNKNOWN" && serving.band && serving.band !== "-");
+  return <span className="text-muted">{now.toLocaleTimeString([], { hour12: false })}</span>;
+}
+
+/** Status line for the dock layout: a terminal-style readout across the top. */
+function StatusLine({ onSearch }: { onSearch: () => void }) {
+  const { verdict, operator, serving, rxBps, txBps, path } = useLink();
+  const failover = useFailoverActive();
   const cells = [
-    modem?.operator || "searching",
-    !live ? wsStatus.toUpperCase() : attached ? `${serving!.rat ?? "NR5G"} ${serving!.band}` : "searching",
-    attached ? `${carriers.length || 1}CA` : null,
+    verdict.headline,
+    operator,
+    path,
     serving?.rsrp != null ? `RSRP ${serving.rsrp}` : null,
     serving?.sinr != null ? `SINR ${serving.sinr}` : null,
   ].filter(Boolean);
   return (
-    <div className="sticky top-0 z-20 hidden lg:flex items-center gap-4 border-b border-line bg-paper/85 backdrop-blur-md px-8 h-10 text-[12px] font-mono qm-tabular">
-      <LiveDot tone={dot} />
+    <div className="qm-chrome sticky top-0 z-20 hidden lg:flex items-center gap-4 border-b border-line px-8 h-10 text-[12px] font-mono qm-tabular">
+      <LiveDot tone={verdict.tone} />
       <div className="flex items-center gap-3 text-ink-2 min-w-0 truncate">
         {cells.map((c, i) => (
           <React.Fragment key={i}>
@@ -137,12 +145,12 @@ function StatusLine({ onSearch }: { onSearch: () => void }) {
       </div>
       <div className="ml-auto flex items-center gap-4">
         {failover && <span className="font-bold text-saffron-ink">FAILOVER</span>}
-        <span className="text-jade-ink">↓ {formatBitrate(traffic.rxBps)}</span>
-        <span className="text-berry-ink">↑ {formatBitrate(traffic.txBps)}</span>
-        <button type="button" onClick={onSearch} className="flex items-center gap-1.5 text-muted hover:text-ink cursor-pointer">
+        <span className="text-jade-ink">↓ {formatBitrate(rxBps)}</span>
+        <span className="text-berry-ink">↑ {formatBitrate(txBps)}</span>
+        <button type="button" onClick={onSearch} className="flex items-center gap-1.5 text-muted hover:text-ink cursor-pointer" aria-label="Search and commands">
           <Search className="h-3.5 w-3.5" /> <Kbd>⌘K</Kbd>
         </button>
-        <span className="text-muted">{now.toLocaleTimeString([], { hour12: false })}</span>
+        <Clock />
       </div>
     </div>
   );
@@ -180,186 +188,11 @@ function AppearanceButton({ onClick, compact = false }: { onClick: () => void; c
   );
 }
 
-function AppearanceDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
-  if (!open) return null;
-  return <AppearanceDialogInner onClose={onClose} />;
-}
-
-const MOTION_OPTIONS: ReadonlyArray<{ id: MotionQuality; label: string; hint: string }> = [
-  { id: "full", label: "Full", hint: "60/120fps springs & shimmer" },
-  { id: "balanced", label: "Balanced", hint: "Springs, no ambient loops" },
-  { id: "reduced", label: "Reduced", hint: "Instant, max battery" },
-];
-
-function AppearanceDialogInner({ onClose }: { onClose: () => void }) {
-  const { skin, setSkin, theme, setTheme, layoutPref, setLayoutPref, motionQuality, setMotionQuality, hudSfx, setHudSfx } = useThemeStore();
-  const meta = skinMeta(skin);
-  const activeMotion = MOTION_OPTIONS.find((m) => m.id === motionQuality) ?? MOTION_OPTIONS[0];
-
-  function handleTestSfx() {
-    if (hudSfx) {
-      playHudLock();
-      triggerHaptic(8);
-      return;
-    }
-    useThemeStore.setState({ hudSfx: true });
-    try {
-      playHudLock();
-      triggerHaptic(8);
-    } finally {
-      useThemeStore.setState({ hudSfx: false });
-    }
-  }
-
-  return (
-    <Modal open onClose={onClose} title="Appearance">
-      <div className="space-y-5">
-        <div>
-          <div className="qm-eyebrow mb-2">Theme ({SKINS.length})</div>
-          <div className="grid max-h-[44vh] grid-cols-2 gap-2 overflow-y-auto pr-1">
-            {SKINS.map((sk) => {
-              const on = sk.id === skin;
-              return (
-                <button
-                  key={sk.id}
-                  type="button"
-                  onClick={() => setSkin(sk.id)}
-                  aria-pressed={on}
-                  className={cn(
-                    "flex items-center gap-2.5 rounded-xl border p-2 text-left transition cursor-pointer",
-                    on ? "border-ember bg-ember-soft" : "border-line hover:border-line-strong"
-                  )}
-                >
-                  <Swatch bg={sk.swatch} className="h-9 w-9 shrink-0" />
-                  <span className="min-w-0">
-                    <span className={cn("block text-[13px] font-bold truncate", on ? "text-ember-ink" : "text-ink")}>{sk.label}</span>
-                    <span className="block text-[11px] text-muted truncate">{sk.hint}</span>
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-        <div className="grid gap-4 sm:grid-cols-2">
-          <div>
-            <div className="qm-eyebrow mb-2">Mode</div>
-            <div className="grid grid-cols-2 gap-1.5">
-              {(["light", "dark"] as const).map((m) => (
-                <button
-                  key={m}
-                  type="button"
-                  disabled={meta.darkOnly}
-                  onClick={() => setTheme(m)}
-                  className={cn(
-                    "flex items-center justify-center gap-1.5 rounded-xl border py-2 text-[12.5px] font-bold capitalize transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed",
-                    theme === m && !meta.darkOnly ? "border-ember bg-ember-soft text-ember-ink" : "border-line text-ink-2"
-                  )}
-                >
-                  {m === "light" ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
-                  {m}
-                </button>
-              ))}
-            </div>
-            {meta.darkOnly && <p className="mt-1.5 text-[11.5px] text-muted">{meta.label} has one look.</p>}
-          </div>
-          <div>
-            <div className="qm-eyebrow mb-2">Layout</div>
-            <div className="space-y-1">
-              {LAYOUTS.map((l) => {
-                const on = l.id === layoutPref;
-                return (
-                  <button
-                    key={l.id}
-                    type="button"
-                    onClick={() => setLayoutPref(l.id)}
-                    className={cn(
-                      "flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-[12.5px] font-semibold transition cursor-pointer",
-                      on ? "bg-ember-soft text-ember-ink" : "text-ink-2 hover:bg-sunk"
-                    )}
-                  >
-                    <span>
-                      {l.label}
-                      {l.id === "auto" && <span className="ml-1 font-normal text-muted">({LAYOUTS.find((x) => x.id === meta.layout)?.label})</span>}
-                    </span>
-                    {on && <Check className="h-3.5 w-3.5" />}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        </div>
-        <div className="border-t border-line pt-4 space-y-4">
-          <div className="qm-eyebrow">Motion &amp; Feedback</div>
-          <div>
-            <div className="flex items-baseline justify-between gap-2 mb-1.5">
-              <span className="text-[12.5px] font-semibold text-ink">Motion Quality</span>
-              <span className="text-[11px] text-muted">{activeMotion.hint}</span>
-            </div>
-            <div className="grid grid-cols-3 gap-1.5" role="group" aria-label="Motion Quality">
-              {MOTION_OPTIONS.map((opt) => {
-                const on = opt.id === motionQuality;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    aria-pressed={on}
-                    title={opt.hint}
-                    onClick={() => {
-                      setMotionQuality(opt.id);
-                      playHudNav();
-                    }}
-                    className={cn(
-                      "qm-spring-press rounded-full border py-1.5 px-2.5 text-[12px] font-bold transition cursor-pointer",
-                      on
-                        ? "border-ember bg-ember-soft text-ember-ink"
-                        : "border-line bg-surface/60 text-ink-2 hover:border-line-strong hover:text-ink"
-                    )}
-                  >
-                    {opt.label}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-          <div className="rounded-xl border border-line bg-sunk/60 px-3 py-2.5 space-y-2">
-            <div className="flex items-center justify-between gap-3">
-              <div className="min-w-0">
-                <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-ink">
-                  {hudSfx ? <Volume2 className="h-3.5 w-3.5 text-ember-ink" /> : <VolumeX className="h-3.5 w-3.5 text-muted" />}
-                  HUD Sound Effects
-                </div>
-                <div className="text-[11px] text-muted mt-0.5">
-                  {hudSfx ? "Synthesized Web Audio clicks & chimes active" : "Off by default · synthesized Web Audio clicks"}
-                </div>
-              </div>
-              <div className="flex items-center gap-2 shrink-0">
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  className="h-7 px-2.5 text-[11.5px]"
-                  onClick={handleTestSfx}
-                >
-                  Test
-                </Button>
-                <Switch
-                  checked={hudSfx}
-                  ariaLabel="HUD Sound Effects"
-                  onChange={(next) => {
-                    setHudSfx(next);
-                    if (next) {
-                      playHudLock();
-                      triggerHaptic(8);
-                    }
-                  }}
-                />
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-    </Modal>
-  );
-}
+const MOTION_HINT: Record<MotionQuality, string> = {
+  full: "All animation, including ambient loops",
+  balanced: "Transitions only, no ambient loops",
+  reduced: "No animation",
+};
 
 /* ───────────────────────── Global Actionable Status Banners ───────────────────────── */
 
@@ -372,6 +205,8 @@ const GlobalStatusBanners = React.memo(function GlobalStatusBanners() {
   const modemBypassed = useWsStore((s) =>
     Boolean((s.modem as (typeof s.modem & { cellLockBypassed?: boolean }) | null)?.cellLockBypassed)
   );
+  const daemonVersion = useWsStore((s) => s.version);
+  const versionSkew = isVersionSkew(APP_VERSION, daemonVersion);
   const [confirmingSlot, setConfirmingSlot] = useState(false);
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
 
@@ -420,7 +255,7 @@ const GlobalStatusBanners = React.memo(function GlobalStatusBanners() {
     }
   }
 
-  if (!trialBootActive && !failoverActive && !cellLockBypassed) {
+  if (!trialBootActive && !failoverActive && !cellLockBypassed && !versionSkew) {
     return null;
   }
 
@@ -435,9 +270,19 @@ const GlobalStatusBanners = React.memo(function GlobalStatusBanners() {
     <div
       role="region"
       aria-label="Critical gateway status"
-      className="border-b border-line bg-paper/90 backdrop-blur-sm"
+      className="border-b border-line bg-paper"
     >
       <div className="divide-y divide-line/60">
+        {versionSkew && (
+          <div role="status" className="flex flex-wrap items-center justify-between gap-2.5 bg-ember-soft px-4 py-2 text-[12.5px] text-ember-ink sm:px-6 lg:px-10">
+            <span className="font-semibold">
+              The gateway is running CellCore {daemonVersion}; this tab still has {APP_VERSION}. Reload to use the matching console.
+            </span>
+            <Button variant="secondary" size="sm" onClick={() => window.location.reload()}>
+              <RefreshCw className="h-3.5 w-3.5" /> Reload
+            </Button>
+          </div>
+        )}
         {trialBootActive && (
           <div
             role="status"
@@ -446,7 +291,7 @@ const GlobalStatusBanners = React.memo(function GlobalStatusBanners() {
             <div className="flex items-center gap-2 min-w-0">
               <AlertTriangle className="h-4 w-4 shrink-0" />
               <span className="font-semibold">
-                Trial boot active on Slot {activeSlotLabel} — confirm once stable
+                Trial boot on firmware slot {activeSlotLabel}. Confirm it once the link is stable, or the modem returns to the previous slot at the next restart.
               </span>
             </div>
             <div className="flex flex-wrap items-center gap-1.5 shrink-0">
@@ -462,13 +307,13 @@ const GlobalStatusBanners = React.memo(function GlobalStatusBanners() {
                 ) : (
                   <CheckCircle2 className="h-3.5 w-3.5" />
                 )}
-                {confirmingSlot ? "Confirming…" : "Confirm Slot"}
+                {confirmingSlot ? "Confirming…" : "Keep this slot"}
               </Button>
               <a
                 href={hrefFor("/system", "ota")}
                 className="inline-flex h-7 items-center rounded-full border border-saffron/40 bg-surface/80 px-2.5 text-[11.5px] font-semibold text-saffron-ink hover:bg-surface transition"
               >
-                Open A/B Updates
+                Open Updates
               </a>
             </div>
           </div>
@@ -481,7 +326,7 @@ const GlobalStatusBanners = React.memo(function GlobalStatusBanners() {
           >
             <div className="flex items-center gap-2 min-w-0">
               <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
-              <span className="font-bold tracking-wide">FAILOVER ACTIVE</span>
+              <span className="font-bold">Carrying failover traffic</span>
               <span>· {formatBitrate(liveBps)}</span>
               {epBytes != null && (
                 <span>
@@ -508,15 +353,15 @@ const GlobalStatusBanners = React.memo(function GlobalStatusBanners() {
             <div className="flex items-center gap-2 min-w-0">
               <Lock className="h-3.5 w-3.5 shrink-0" />
               <span className="font-semibold">
-                Cell-lock dead-man switch bypassed
-                {bypassReason ? ` · ${bypassReason}` : " — modem temporarily roaming freely"}
+                Cell lock released automatically
+                {bypassReason ? `: ${bypassReason}` : " because the locked cell stopped working. The modem is choosing cells on its own."}
               </span>
             </div>
             <a
               href={hrefFor("/cellular", "lock")}
               className="inline-flex h-7 shrink-0 items-center rounded-full border border-crimson/40 bg-surface/80 px-2.5 text-[11.5px] font-semibold text-crimson-ink hover:bg-surface transition"
             >
-              Inspect Cell Lock
+              Open Cell Lock
             </a>
           </div>
         )}
@@ -568,7 +413,7 @@ function AlertsStrip() {
                 <button
                   type="button"
                   onClick={clearAlerts}
-                  className="rounded-full px-2 py-0.5 text-[11px] font-semibold hover:bg-black/10 dark:hover:bg-white/10 cursor-pointer"
+                  className="qm-touch inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-semibold hover:bg-ink/10 cursor-pointer"
                 >
                   Clear all ({alerts.length})
                 </button>
@@ -577,7 +422,7 @@ function AlertsStrip() {
                 type="button"
                 onClick={() => dismissAlert(idx)}
                 aria-label="Dismiss alert"
-                className="rounded-full p-1 hover:bg-black/10 dark:hover:bg-white/10 cursor-pointer"
+                className="qm-touch inline-flex items-center justify-center rounded-full p-1 hover:bg-ink/10 cursor-pointer"
               >
                 <X className="h-3.5 w-3.5" />
               </button>
@@ -589,15 +434,32 @@ function AlertsStrip() {
   );
 }
 
+/** Loads the setup reminder (and with it the guide's chunk) only for a browser that still needs it. */
+function SetupPromptGate() {
+  // Only once the gateway has answered: a guide offered over a console that cannot reach the
+  // gateway is noise.
+  const hydrated = useWsStore((s) => s.hydrated && s.status === "connected");
+  const required = useWsStore((s) => Boolean((s.settings as { setupRequired?: boolean } | null)?.setupRequired));
+  const [pending] = useState(() => !setupDone() && !setupDismissed());
+  if (!hydrated) return null;
+  return pending || (required && !setupDone()) ? <SetupPrompt /> : null;
+}
+
 /* ───────────────────────── Shell ───────────────────────── */
 
 export function AppShell({ route, children }: { route: NavRoute; onNavigate?: (r: NavRoute) => void; children: React.ReactNode }) {
   const [rebootModal, setRebootModal] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const [appearanceOpen, setAppearanceOpen] = useState(false);
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const appearanceOpen = useUiStore((s) => s.appearanceOpen);
+  const openAppearance = useUiStore((s) => s.openAppearance);
+  const closeAppearance = useUiStore((s) => s.closeAppearance);
+  const setupOpen = useUiStore((s) => s.setupOpen);
+  const openSetup = useUiStore((s) => s.openSetup);
+  const closeSetup = useUiStore((s) => s.closeSetup);
+  const setAppearanceOpen = (open: boolean) => (open ? openAppearance() : closeAppearance());
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [paletteLoaded, setPaletteLoaded] = useState(false);
   const [rebooting, setRebooting] = useState(false);
-  const mobileMenuRef = useRef<HTMLDivElement>(null);
   const topNavRef = useRef<HTMLElement>(null);
   const mobileNavRef = useRef<HTMLDivElement>(null);
 
@@ -609,8 +471,6 @@ export function AppShell({ route, children }: { route: NavRoute; onNavigate?: (r
   const setLayoutPref = useThemeStore((s) => s.setLayoutPref);
   const motionQuality = useThemeStore((s) => s.motionQuality);
   const setMotionQuality = useThemeStore((s) => s.setMotionQuality);
-  const hudSfx = useThemeStore((s) => s.hudSfx);
-  const setHudSfx = useThemeStore((s) => s.setHudSfx);
   const layout = resolveLayout(skin, layoutPref);
   const darkOnly = Boolean(skinMeta(skin).darkOnly);
   const topPill = useSpringPill(topNavRef, '[aria-current="page"]', [route, layout, skin]);
@@ -620,31 +480,30 @@ export function AppShell({ route, children }: { route: NavRoute; onNavigate?: (r
   const toast = useToastStore((s) => s.push);
 
   const publicIp = useWsStore((s) => s.modem?.publicIp ?? null);
-  const modelName = useWsStore((s) => s.modem?.identity?.model || "RM551E-GL");
+  const modelName = useWsStore((s) => s.modem?.identity?.model || undefined);
   const hydrateBootstrap = useWsStore((s) => s.hydrateBootstrap);
 
-  // Failover state + recent events (the WebSocket keeps them fresh after this).
   useEffect(() => {
-    void useObsStore.getState().load();
-  }, []);
+    if (paletteOpen) setPaletteLoaded(true);
+  }, [paletteOpen]);
 
+  // Each view has its own document title, and keyboard / screen-reader focus moves to the new
+  // view's heading after a navigation (not on first load, where it would steal focus).
+  const firstRoute = useRef(true);
   useEffect(() => {
-    if (!mobileMenuOpen) return;
-    const onPointerDown = (e: PointerEvent) => {
-      if (mobileMenuRef.current && !mobileMenuRef.current.contains(e.target as Node)) {
-        setMobileMenuOpen(false);
-      }
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setMobileMenuOpen(false);
-    };
-    document.addEventListener("pointerdown", onPointerDown);
-    window.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown);
-      window.removeEventListener("keydown", onKey);
-    };
-  }, [mobileMenuOpen]);
+    const sec = sectionFor(route as Section);
+    const view = sec.subs.length ? subFor(route as Section, sub) : null;
+    document.title = `${view ? `${view.label} · ` : ""}${sec.label} · CellCore`;
+    setMoreOpen(false);
+    if (firstRoute.current) {
+      firstRoute.current = false;
+      return;
+    }
+    const id = window.requestAnimationFrame(() => {
+      document.querySelector<HTMLElement>("[data-route-heading]")?.focus({ preventScroll: true });
+    });
+    return () => window.cancelAnimationFrame(id);
+  }, [route, sub]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -676,7 +535,10 @@ export function AppShell({ route, children }: { route: NavRoute; onNavigate?: (r
     setRebooting(true);
     try {
       await disruptiveFetch("reboot", "/api/v1/system/reboot", { method: "POST", body: JSON.stringify({ confirm: true }) }, { confirmed: true });
-      toast("Rebooting gateway", "info", "The console will reconnect in about a minute.");
+      useReconnectStore.getState().begin({
+        title: "Restarting the gateway",
+        detail: "The cellular link and this console go down for about a minute while the gateway restarts.",
+      });
     } catch (err) {
       if (!isCancelled(err)) toast("Reboot failed", "error", err instanceof Error ? err.message : undefined);
     } finally {
@@ -807,28 +669,20 @@ export function AppShell({ route, children }: { route: NavRoute; onNavigate?: (r
           const order: MotionQuality[] = ["full", "balanced", "reduced"];
           const next = order[(order.indexOf(motionQuality) + 1) % order.length];
           setMotionQuality(next);
-          toast(`Motion quality: ${next}`, "info", MOTION_OPTIONS.find((m) => m.id === next)?.hint);
+          toast(`Motion: ${next}`, "info", MOTION_HINT[next]);
         },
       },
       {
-        id: "hud-sfx",
-        label: hudSfx ? "Disable HUD sound effects" : "Enable HUD sound effects",
-        hint: hudSfx ? "Currently on · Web Audio clicks & chimes" : "Currently off · synthesized Web Audio clicks",
-        keywords: "sound audio sfx hud click chime mute",
-        icon: hudSfx ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />,
-        run: () => {
-          const next = !hudSfx;
-          setHudSfx(next);
-          if (next) {
-            playHudLock();
-            triggerHaptic(8);
-          }
-          toast(next ? "HUD sound effects enabled" : "HUD sound effects disabled", "info");
-        },
+        id: "setup",
+        label: "Setup guide…",
+        hint: "Password, SIM and APN, antenna aiming",
+        keywords: "setup onboarding wizard first run guide apn password",
+        icon: <Compass className="h-4 w-4" />,
+        run: openSetup,
       },
       {
         id: "reboot",
-        label: "Reboot gateway…",
+        label: "Restart the gateway…",
         hint: "Asks for confirmation",
         keywords: "restart power",
         icon: <Power className="h-4 w-4" />,
@@ -837,20 +691,20 @@ export function AppShell({ route, children }: { route: NavRoute; onNavigate?: (r
       },
       { id: "logout", label: "Sign out", keywords: "logout", icon: <LogOut className="h-4 w-4" />, run: () => void onLogout() },
     ],
-    [darkOnly, hudSfx, hydrateBootstrap, layoutPref, motionQuality, onLogout, publicIp, setHudSfx, setLayoutPref, setMotionQuality, setSkin, skin, theme, toast, toggleTheme]
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [darkOnly, hydrateBootstrap, layoutPref, motionQuality, onLogout, openSetup, publicIp, setLayoutPref, setMotionQuality, setSkin, skin, theme, toast, toggleTheme]
   );
 
   const activeSection = sectionFor(route as Section);
-  /** Section sharing this phone tab (System ⇄ Admin), linked from the phone header. */
-  const mobileSibling =
-    NAV.find((s) => s.mobileTab === activeSection.route) ??
-    (activeSection.mobileTab ? sectionFor(activeSection.mobileTab) : undefined);
+  const mobileTabs = NAV.filter((sec) => !sec.mobileMore);
+  const moreSections = NAV.filter((sec) => sec.mobileMore);
+  const moreActive = Boolean(activeSection.mobileMore);
   const subActive = (secRoute: Section, id: string, idx: number) => {
     const sec = sectionFor(secRoute);
     return sub === id || (!sec.subs.some((x) => x.id === sub) && idx === 0);
   };
   const modeButton = !darkOnly && (
-    <Button variant="ghost" size="sm" className="px-2.5" onClick={toggleTheme} aria-label="Toggle light or dark mode" title="Light / dark">
+    <Button variant="ghost" size="sm" className="px-2.5" onClick={toggleTheme} aria-label={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"} title="Light / dark">
       {theme === "dark" ? <Sun className="h-4 w-4 text-saffron" /> : <Moon className="h-4 w-4" />}
     </Button>
   );
@@ -919,7 +773,7 @@ export function AppShell({ route, children }: { route: NavRoute; onNavigate?: (r
       <AppearanceButton onClick={() => setAppearanceOpen(true)} />
       <div className="flex items-center gap-1 border-t border-line/70 pt-3">
         {modeButton}
-        <Button variant="ghost" size="sm" className="px-2.5 text-crimson-ink" onClick={() => setRebootModal(true)} aria-label="Reboot gateway" title="Reboot gateway">
+        <Button variant="ghost" size="sm" className="px-2.5 text-crimson-ink" onClick={() => setRebootModal(true)} aria-label="Restart the gateway" title="Restart the gateway">
           <Power className="h-4 w-4" />
         </Button>
         <Button variant="ghost" size="sm" className="ml-auto" onClick={onLogout}>
@@ -932,7 +786,7 @@ export function AppShell({ route, children }: { route: NavRoute; onNavigate?: (r
 
   /* ── Top-bar layout ── */
   const topbar = (
-    <header className="hidden lg:block sticky top-0 z-30 border-b border-line bg-paper/90 backdrop-blur-md">
+    <header className="qm-chrome qm-chrome-blur hidden lg:block sticky top-0 z-30 border-b border-line">
       {/* Budgeted so the row never overflows at >= 1024 px (lg) with every section (Admin included) and a
           long link readout: below xl the brand collapses to its mark; only the active section shows its
           label (every item keeps aria-label/title); the link pill and the nav may shrink, never the buttons. */}
@@ -991,7 +845,7 @@ export function AppShell({ route, children }: { route: NavRoute; onNavigate?: (r
           </button>
           <AppearanceButton compact onClick={() => setAppearanceOpen(true)} />
           {modeButton}
-          <Button variant="ghost" size="sm" className="px-2.5 text-crimson-ink" onClick={() => setRebootModal(true)} aria-label="Reboot gateway" title="Reboot gateway">
+          <Button variant="ghost" size="sm" className="px-2.5 text-crimson-ink" onClick={() => setRebootModal(true)} aria-label="Restart the gateway" title="Restart the gateway">
             <Power className="h-4 w-4" />
           </Button>
           <Button variant="ghost" size="sm" className="px-2.5" onClick={onLogout} aria-label="Sign out" title="Sign out">
@@ -1061,7 +915,7 @@ export function AppShell({ route, children }: { route: NavRoute; onNavigate?: (r
         </Button>
         <AppearanceButton compact onClick={() => setAppearanceOpen(true)} />
         {modeButton}
-        <Button variant="ghost" size="sm" className="px-2.5 text-crimson-ink" onClick={() => setRebootModal(true)} aria-label="Reboot gateway" title="Reboot gateway">
+        <Button variant="ghost" size="sm" className="px-2.5 text-crimson-ink" onClick={() => setRebootModal(true)} aria-label="Restart the gateway" title="Restart the gateway">
           <Power className="h-4 w-4" />
         </Button>
         <Button variant="ghost" size="sm" className="px-2.5" onClick={onLogout} aria-label="Sign out" title="Sign out">
@@ -1078,97 +932,16 @@ export function AppShell({ route, children }: { route: NavRoute; onNavigate?: (r
       {layout === "top" && topbar}
 
       {/* Phones: compact top bar (all layouts) */}
-      <header className="lg:hidden sticky top-0 z-30 flex items-center justify-between gap-2 border-b border-line/70 bg-paper/85 px-4 pt-[calc(0.625rem+env(safe-area-inset-top))] pb-2.5 backdrop-blur-md">
-        <div className="flex min-w-0 items-center gap-2">
-          <a href="#/" className="flex items-center gap-2">
-            <BrandMark className="h-8 w-8" />
-            <span className="qm-display text-[1.05rem]">{activeSection.label}</span>
-          </a>
-          {mobileSibling && (
-            <a
-              href={hrefFor(mobileSibling.route)}
-              className="shrink-0 whitespace-nowrap rounded-full border border-line bg-surface px-2.5 py-1 text-[11.5px] font-semibold text-ink-2 hover:text-ink"
-            >
-              {mobileSibling.label} ›
-            </a>
-          )}
-        </div>
+      <header className="qm-chrome lg:hidden sticky top-0 z-30 flex items-center justify-between gap-2 border-b border-line/70 px-4 pt-[calc(0.5rem+env(safe-area-inset-top))] pb-2">
+        <a href="#/" className="flex min-w-0 items-center gap-2" aria-label="CellCore, go to Status">
+          <BrandMark className="h-8 w-8" />
+          <span className="qm-display truncate text-[1.05rem]">{activeSection.label}</span>
+        </a>
         <div className="flex items-center gap-1">
           <LinkPill />
-          <Button variant="ghost" size="sm" className="px-2" onClick={() => setPaletteOpen(true)} aria-label="Search">
+          <Button variant="ghost" size="sm" className="px-2" onClick={() => setPaletteOpen(true)} aria-label="Search and commands">
             <Search className="h-4 w-4" />
           </Button>
-          <div ref={mobileMenuRef} className="relative">
-            <Button
-              variant="ghost"
-              size="sm"
-              className="px-2"
-              onClick={() => setMobileMenuOpen((v) => !v)}
-              aria-label="Quick actions"
-              aria-expanded={mobileMenuOpen}
-              aria-haspopup="menu"
-            >
-              <MoreVertical className="h-4 w-4" />
-            </Button>
-            {mobileMenuOpen && (
-              <div
-                role="menu"
-                className="qm-card qm-dialog qm-rise absolute right-0 top-full mt-2 w-52 p-1.5 shadow-[var(--qm-shadow-pop)] z-50"
-              >
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setMobileMenuOpen(false);
-                    setAppearanceOpen(true);
-                  }}
-                  className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-[13px] font-semibold text-ink hover:bg-sunk cursor-pointer"
-                >
-                  <Palette className="h-4 w-4 text-muted" />
-                  Appearance…
-                </button>
-                {!darkOnly && (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      setMobileMenuOpen(false);
-                      toggleTheme();
-                    }}
-                    className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-[13px] font-semibold text-ink hover:bg-sunk cursor-pointer"
-                  >
-                    {theme === "dark" ? <Sun className="h-4 w-4 text-saffron" /> : <Moon className="h-4 w-4 text-muted" />}
-                    {theme === "dark" ? "Light mode" : "Dark mode"}
-                  </button>
-                )}
-                <div className="my-1 border-t border-line" />
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setMobileMenuOpen(false);
-                    setRebootModal(true);
-                  }}
-                  className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-[13px] font-semibold text-crimson-ink hover:bg-crimson-soft cursor-pointer"
-                >
-                  <Power className="h-4 w-4" />
-                  Reboot gateway…
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setMobileMenuOpen(false);
-                    void onLogout();
-                  }}
-                  className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-[13px] font-semibold text-ink-2 hover:bg-sunk hover:text-ink cursor-pointer"
-                >
-                  <LogOut className="h-4 w-4" />
-                  Sign out
-                </button>
-              </div>
-            )}
-          </div>
         </div>
       </header>
 
@@ -1186,7 +959,7 @@ export function AppShell({ route, children }: { route: NavRoute; onNavigate?: (r
       </main>
 
       {/* Phones: bottom tab bar (all layouts) */}
-      <nav className="lg:hidden fixed bottom-0 inset-x-0 z-30 border-t border-line bg-surface/92 backdrop-blur-md pb-[env(safe-area-inset-bottom)]" aria-label="Primary">
+      <nav className="lg:hidden fixed bottom-0 inset-x-0 z-30 border-t border-line bg-surface pb-[env(safe-area-inset-bottom)]" aria-label="Primary">
         <div ref={mobileNavRef} className="relative grid grid-cols-5">
           <span
             ref={mobilePill.pillRef}
@@ -1194,8 +967,8 @@ export function AppShell({ route, children }: { route: NavRoute; onNavigate?: (r
             className="qm-glass-pill pointer-events-none absolute left-0 top-0 rounded-full"
             style={mobilePill.style}
           />
-          {NAV.filter((sec) => !sec.mobileTab).map((sec) => {
-            const active = sec.route === route || activeSection.mobileTab === sec.route;
+          {mobileTabs.map((sec) => {
+            const active = sec.route === route;
             return (
               <a
                 key={sec.route}
@@ -1204,7 +977,7 @@ export function AppShell({ route, children }: { route: NavRoute; onNavigate?: (r
                 onClick={() => {
                   if (!active) playHudNav();
                 }}
-                className={cn("relative z-[1] flex flex-col items-center gap-0.5 py-2 text-[10.5px] font-bold transition-colors", active ? "text-ember-ink" : "text-muted")}
+                className={cn("relative z-[1] flex min-h-[52px] flex-col items-center justify-center gap-0.5 py-1.5 text-[11px] font-bold transition-colors", active ? "text-ember-ink" : "text-ink-2")}
               >
                 <span
                   data-mobile-pill={active ? "true" : undefined}
@@ -1220,13 +993,109 @@ export function AppShell({ route, children }: { route: NavRoute; onNavigate?: (r
               </a>
             );
           })}
+          <button
+            type="button"
+            onClick={() => setMoreOpen(true)}
+            aria-haspopup="dialog"
+            aria-expanded={moreOpen}
+            aria-current={moreActive ? "page" : undefined}
+            className={cn("relative z-[1] flex min-h-[52px] flex-col items-center justify-center gap-0.5 py-1.5 text-[11px] font-bold transition-colors cursor-pointer", moreActive ? "text-ember-ink" : "text-ink-2")}
+          >
+            <span
+              data-mobile-pill={moreActive ? "true" : undefined}
+              className={cn(
+                "flex h-7 w-11 items-center justify-center rounded-full transition-colors",
+                moreActive && !mobilePill.ready && "qm-sun text-on-ember",
+                moreActive && mobilePill.ready && "text-ember-ink"
+              )}
+            >
+              <Menu className="h-4 w-4" />
+            </span>
+            More
+          </button>
         </div>
       </nav>
 
-      <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} actions={actions} />
-      <AppearanceDialog open={appearanceOpen} onClose={() => setAppearanceOpen(false)} />
+      {/* Phones: everything that has no bottom tab. System and Admin with all their views, then the
+          console-wide actions, so every feature is two taps away. */}
+      <Modal open={moreOpen} onClose={() => setMoreOpen(false)} title="More">
+        <div className="space-y-5">
+          {moreSections.map((sec) => (
+            <section key={sec.route} aria-labelledby={`qm-more-${sec.icon}`}>
+              <h5 id={`qm-more-${sec.icon}`} className="qm-eyebrow flex items-center gap-2">
+                <NavIcon name={sec.icon} className="h-3.5 w-3.5" />
+                {sec.label}
+              </h5>
+              <ul className="mt-2 grid grid-cols-2 gap-1.5">
+                {sec.subs.map((v, i) => {
+                  const on = sec.route === route && subActive(sec.route, v.id, i);
+                  return (
+                    <li key={v.id}>
+                      <a
+                        href={hrefFor(sec.route, v.id)}
+                        aria-current={on ? "page" : undefined}
+                        onClick={() => setMoreOpen(false)}
+                        className={cn(
+                          "flex min-h-[44px] items-center rounded-xl border px-3 text-[13px] font-semibold",
+                          on ? "border-ember bg-ember-soft text-ember-ink" : "border-line bg-raised text-ink"
+                        )}
+                      >
+                        {v.label}
+                      </a>
+                    </li>
+                  );
+                })}
+              </ul>
+            </section>
+          ))}
+          <section aria-label="Console">
+            <h5 className="qm-eyebrow">Console</h5>
+            <div className="mt-2 grid grid-cols-2 gap-1.5">
+              {[
+                { label: "Appearance", icon: <Palette className="h-4 w-4 text-muted" />, run: openAppearance },
+                { label: "Setup guide", icon: <Compass className="h-4 w-4 text-muted" />, run: openSetup },
+                ...(!darkOnly
+                  ? [{ label: theme === "dark" ? "Light mode" : "Dark mode", icon: theme === "dark" ? <Sun className="h-4 w-4 text-muted" /> : <Moon className="h-4 w-4 text-muted" />, run: toggleTheme }]
+                  : []),
+                { label: "Sign out", icon: <LogOut className="h-4 w-4 text-muted" />, run: () => void onLogout() },
+              ].map((a) => (
+                <button
+                  key={a.label}
+                  type="button"
+                  onClick={() => {
+                    setMoreOpen(false);
+                    a.run();
+                  }}
+                  className="flex min-h-[44px] items-center gap-2.5 rounded-xl border border-line bg-raised px-3 text-left text-[13px] font-semibold text-ink cursor-pointer"
+                >
+                  {a.icon}
+                  {a.label}
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={() => {
+                  setMoreOpen(false);
+                  setRebootModal(true);
+                }}
+                className="col-span-2 flex min-h-[44px] items-center gap-2.5 rounded-xl border border-crimson/35 bg-crimson-soft px-3 text-left text-[13px] font-semibold text-crimson-ink cursor-pointer"
+              >
+                <Power className="h-4 w-4" />
+                Restart the gateway…
+              </button>
+            </div>
+          </section>
+        </div>
+      </Modal>
 
-      <Modal open={rebootModal} onClose={() => setRebootModal(false)} title="Reboot the gateway?">
+      <Suspense fallback={null}>
+        {paletteLoaded && <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} actions={actions} />}
+        {appearanceOpen && <AppearanceDialog onClose={closeAppearance} />}
+        {setupOpen && <SetupWizard onClose={closeSetup} />}
+        <SetupPromptGate />
+      </Suspense>
+
+      <Modal open={rebootModal} onClose={() => setRebootModal(false)} title="Restart the gateway?">
         <FailoverWarning action="Rebooting" />
         <p className="mt-3">
           OpenWrt and the cellular modem restart together. The cellular session drops for about a minute, and the backup WAN is unavailable until the modem
@@ -1238,7 +1107,7 @@ export function AppShell({ route, children }: { route: NavRoute; onNavigate?: (r
           </Button>
           <Button variant="danger" onClick={handleReboot} disabled={rebooting}>
             <Power className="h-4 w-4" />
-            {rebooting ? "Rebooting…" : "Reboot now"}
+            {rebooting ? "Restarting…" : "Restart now"}
           </Button>
         </div>
       </Modal>

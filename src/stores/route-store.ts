@@ -14,6 +14,11 @@ interface ParsedRoute {
   sub: string | null;
 }
 
+/** Views that moved in v3; old links and bookmarks keep working. */
+const MOVED: Record<string, ParsedRoute> = {
+  "/admin/backup": { section: "/system", sub: "backup" },
+};
+
 const SECTIONS: Section[] = ["/", "/cellular", "/network", "/diagnostics", "/system", "/admin"];
 
 export function parseHash(hash = window.location.hash): ParsedRoute {
@@ -23,7 +28,8 @@ export function parseHash(hash = window.location.hash): ParsedRoute {
   const head = `/${parts[0] ?? ""}` as Section;
   const section = SECTIONS.includes(head) ? head : "/";
   const sub = section === "/" ? null : (parts[1] ?? null);
-  return { section, sub };
+  const moved = MOVED[`${section}/${sub ?? ""}`];
+  return moved ?? { section, sub };
 }
 
 export function hrefFor(section: Section, sub?: string | null): string {

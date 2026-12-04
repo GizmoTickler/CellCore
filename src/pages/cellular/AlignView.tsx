@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowDownRight,
@@ -24,6 +24,8 @@ import {
 } from "lucide-react";
 import { Badge, Button, Card, Input, LiveDot, Skeleton } from "../../components/ui";
 import { playHudLock, triggerHaptic } from "../../lib/hud-fx";
+import { useThemeStore } from "../../stores/theme-store";
+import { holdTelemetry } from "../../stores/ws-store";
 import { RollingNumber } from "../../lib/motion";
 import { cn, copyToClipboard } from "../../lib/utils";
 import type { AntennaAlignState } from "../../types/cellcore";
@@ -114,7 +116,8 @@ function labelSortRank(label: string, fallbackIdx: number): number {
 }
 
 /** Half-ring "aim score" gauge with a best-seen tick. */
-function AimGauge({ score, best }: { score: number; best: number }) {
+/** Memoised: re-renders only when the score or the session best changes, not on every sample. */
+const AimGauge = memo(function AimGauge({ score, best }: { score: number; best: number }) {
   const gid = useId().replace(/:/g, "");
   const r = 80;
   const cx = 100;
@@ -156,13 +159,10 @@ function AimGauge({ score, best }: { score: number; best: number }) {
           <stop offset="50%" style={{ stopColor: "var(--qm-ember)" }} />
           <stop offset="100%" style={{ stopColor: "var(--qm-saffron)" }} />
         </linearGradient>
-        <filter id={`aimglow-${gid}`} x="-50%" y="-50%" width="200%" height="200%">
-          <feGaussianBlur stdDeviation="4" />
-        </filter>
       </defs>
       <path d={arc(0, 1)} fill="none" strokeWidth="14" strokeLinecap="round" className="stroke-line" />
       {ticks}
-      <path d={arc(0, f)} fill="none" stroke={`url(#aim-${gid})`} strokeWidth="14" strokeLinecap="round" opacity=".5" filter={`url(#aimglow-${gid})`} />
+      <path d={arc(0, f)} fill="none" stroke={`url(#aim-${gid})`} strokeWidth="22" strokeLinecap="round" opacity=".16" />
       <path d={arc(0, f)} fill="none" stroke={`url(#aim-${gid})`} strokeWidth="14" strokeLinecap="round" />
       {best > 0 && (
         <line x1={b1x} y1={b1y} x2={b2x} y2={b2y} strokeWidth="2.5" strokeLinecap="round" style={{ stroke: "var(--qm-ink)" }}>
@@ -172,10 +172,10 @@ function AimGauge({ score, best }: { score: number; best: number }) {
       <circle cx={kx} cy={ky} r="8" style={{ fill: "var(--qm-raised)", stroke: "var(--qm-ember)" }} strokeWidth="3" />
     </svg>
   );
-}
+});
 
 /** Rolling trace of RSRP (selected chain or 4-chain mean) with peak-hold line. */
-function Trace({ points, peak }: { points: number[]; peak: number | null }) {
+const Trace = memo(function Trace({ points, peak }: { points: number[]; peak: number | null }) {
   const gid = useId().replace(/:/g, "");
   const W = 600;
   const H = 156;
@@ -232,10 +232,10 @@ function Trace({ points, peak }: { points: number[]; peak: number | null }) {
       )}
     </div>
   );
-}
+});
 
 /** Clickable vertical level meter for one receive chain (click to solo/focus!). */
-function ChainMeter({
+const ChainMeter = memo(function ChainMeter({
   id,
   name,
   jackLabel,
@@ -247,6 +247,7 @@ function ChainMeter({
   rsrq,
   focused,
   dimmed,
+  idx,
   onSelect,
 }: {
   id: string;
@@ -260,7 +261,9 @@ function ChainMeter({
   rsrq: number | null;
   focused: boolean;
   dimmed: boolean;
-  onSelect: () => void;
+  idx: number;
+  /** Stable callback (receives the chain index) so the memo holds between samples. */
+  onSelect: (idx: number) => void;
 }) {
   const tone = rsrpTone(rsrp);
   const gap = rsrp != null && peak != null ? Math.round((rsrp - peak) * 10) / 10 : null;
@@ -268,7 +271,7 @@ function ChainMeter({
   return (
     <button
       type="button"
-      onClick={onSelect}
+      onClick={() => onSelect(idx)}
       aria-pressed={focused}
       className={cn(
         "qm-subcard qm-hud-card qm-spring-press flex flex-col p-3.5 sm:p-4 min-w-0 text-left transition-all cursor-pointer",
@@ -331,7 +334,7 @@ function ChainMeter({
       </div>
     </button>
   );
-}
+});
 
 function skewTone(db: number | null | undefined): "success" | "warning" | "danger" | "neutral" {
   if (db == null) return "neutral";
@@ -405,7 +408,8 @@ export function AlignView({
     typeof navigator !== "undefined" &&
     "wakeLock" in navigator &&
     (typeof window === "undefined" || window.isSecureContext);
-  const [haptics, setHaptics] = useState(true);
+  // Vibration follows the console-wide preference (off unless the owner turned it on).
+  const [haptics, setHaptics] = useState(() => useThemeStore.getState().haptics);
   const [showOutdoorTools, setShowOutdoorTools] = useState(false);
 
   // Port identification & label editor state
@@ -760,6 +764,13 @@ export function AlignView({
     };
   }, [wakeEnabled]);
 
+  // Spoken or tone guidance is used with the phone in a pocket or the screen off: keep the
+  // telemetry stream open in the background while it is on. With audio off a hidden tab pauses.
+  useEffect(() => {
+    if (audioMode === "off") return;
+    return holdTelemetry();
+  }, [audioMode]);
+
   // Reset all traces & peaks when Reset All Peaks clicked
   useEffect(() => {
     if (resetSeq === 0) return;
@@ -1015,6 +1026,15 @@ export function AlignView({
     }
   };
 
+  // Tapping the focused antenna returns to all four. Reads the focus from a ref so the callback
+  // identity does not change with every selection (the meters are memoised on it).
+  const focusRef = useRef<FocusTarget>(focus);
+  focusRef.current = focus;
+  const toggleChain = useCallback(
+    (idx: number) => selectFocus(focusRef.current === idx ? "all" : (idx as FocusTarget)),
+    [selectFocus]
+  );
+
   const stepFocus = useCallback(
     (dir: 1 | -1) => {
       const seq: FocusTarget[] = ["all", ...orderedChains.map((c) => c.idx)];
@@ -1163,7 +1183,7 @@ export function AlignView({
   const heroDecimals = focus === "all" ? 1 : 0;
 
   return (
-    <div className="space-y-4 sm:space-y-5">
+    <div className="flex flex-col gap-4 sm:gap-5">
       {/* 1. Target Antenna Selector + Hands-Free Audio Controls */}
       <Card className="p-3.5 sm:p-4 space-y-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1518,9 +1538,10 @@ export function AlignView({
         </div>
       )}
 
-      {/* 2. Across-the-Room Live Hero Readout + Gauge + 36s Trace */}
-      <Card className="qm-hud-card qm-reticle overflow-hidden p-0 sm:p-0">
-        <div className="qm-grain relative z-[1] grid lg:grid-cols-12">
+      {/* 2. Live readout, gauge and trace. On phones this comes first: someone on a ladder needs the
+          number, not the controls. On desktop it keeps its place under the selector. */}
+      <Card className="order-first lg:order-none overflow-hidden p-0 sm:p-0">
+        <div className="relative z-[1] grid lg:grid-cols-12">
           <div className="lg:col-span-5 flex flex-col justify-between border-b lg:border-b-0 lg:border-r border-line px-5 py-5 sm:p-6">
             <div className="flex items-center justify-between gap-2">
               <span className="flex items-center gap-2 text-[12px] font-semibold text-ink-2">
@@ -1528,7 +1549,7 @@ export function AlignView({
                 {active ? "Live · 400 ms" : "Starting fast sampling…"}
               </span>
               <div className="flex items-center gap-1.5">
-                <Button size="sm" variant="ghost" onClick={() => stepFocus(-1)} title="Previous antenna">
+                <Button size="sm" variant="ghost" onClick={() => stepFocus(-1)} title="Previous antenna" aria-label="Previous antenna">
                   <ArrowLeft className="h-3.5 w-3.5" />
                 </Button>
                 <Button size="sm" variant="secondary" onClick={() => stepFocus(1)} title="Next antenna (Shortcut: N)">
@@ -1545,9 +1566,8 @@ export function AlignView({
 
               <div
                 className={cn(
-                  "relative mt-3 flex items-center justify-center rounded-2xl px-8 py-4 sm:px-10 sm:py-5 transition-all duration-300",
-                  isPeakLocked &&
-                    "bg-jade-soft/20 shadow-[0_0_32px_-12px_var(--qm-jade)]"
+                  "relative mt-3 flex items-center justify-center rounded-2xl px-8 py-4 sm:px-10 sm:py-5 transition-colors duration-300",
+                  isPeakLocked && "bg-jade-soft/30"
                 )}
               >
                 {/* Target-Lock SVG corner brackets + inner crosshair ring */}
@@ -1828,7 +1848,8 @@ export function AlignView({
               rsrq={rsrq[c.idx] ?? null}
               focused={focus === c.idx}
               dimmed={focus !== "all" && focus !== c.idx}
-              onSelect={() => selectFocus(focus === c.idx ? "all" : c.idx)}
+              idx={c.idx}
+              onSelect={toggleChain}
             />
           ))}
         </div>

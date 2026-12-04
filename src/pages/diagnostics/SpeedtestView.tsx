@@ -92,7 +92,7 @@ const SpeedtestReactorGauge = React.memo(function SpeedtestReactorGauge({
     currentNormRef.current = clamped;
     const offset = (REACTOR_ARC_LEN * (1 - clamped)).toFixed(2);
     const activeOpacity = clamped <= 0.003 ? "0" : "1";
-    const glowOpacity = clamped <= 0.003 ? "0" : isSettled ? "0.34" : "0.62";
+    const glowOpacity = clamped <= 0.003 ? "0" : isSettled ? "0.14" : "0.24";
 
     if (arcRef.current) {
       arcRef.current.setAttribute("stroke-dashoffset", offset);
@@ -123,7 +123,7 @@ const SpeedtestReactorGauge = React.memo(function SpeedtestReactorGauge({
     if (tipHaloRef.current) {
       tipHaloRef.current.setAttribute("cx", tx.toFixed(2));
       tipHaloRef.current.setAttribute("cy", ty.toFixed(2));
-      tipHaloRef.current.setAttribute("opacity", clamped <= 0.003 ? "0" : isSettled ? "0.28" : "0.55");
+      tipHaloRef.current.setAttribute("opacity", clamped <= 0.003 ? "0" : isSettled ? "0.16" : "0.28");
     }
   };
 
@@ -200,9 +200,6 @@ const SpeedtestReactorGauge = React.memo(function SpeedtestReactorGauge({
             <stop offset="0%" style={{ stopColor: "var(--qm-raised)", stopOpacity: 0.9 }} />
             <stop offset="100%" style={{ stopColor: "var(--qm-sunk)", stopOpacity: 0.55 }} />
           </radialGradient>
-          <filter id={`reactor-glow-${gid}`} x="-40%" y="-40%" width="180%" height="180%">
-            <feGaussianBlur stdDeviation="5" />
-          </filter>
         </defs>
 
         {/* Glass core housing */}
@@ -305,18 +302,18 @@ const SpeedtestReactorGauge = React.memo(function SpeedtestReactorGauge({
           );
         })}
 
-        {/* Plasma glow arc (mutated at 60/120fps via useSpringRef) */}
+        {/* Soft halo behind the arc: a wider translucent stroke, no SVG filter (a blur filter on an
+            element that changes every frame is re-rasterised every frame). */}
         <path
           ref={arcGlowRef}
           d={REACTOR_TRACK_PATH}
           fill="none"
           stroke={`url(#${gradId})`}
-          strokeWidth="12"
+          strokeWidth="17"
           strokeLinecap="round"
           strokeDasharray={REACTOR_ARC_LEN}
           strokeDashoffset={initOffset}
-          opacity={initVis ? (isSettled ? 0.34 : 0.62) : 0}
-          filter={`url(#reactor-glow-${gid})`}
+          opacity={initVis ? (isSettled ? 0.14 : 0.24) : 0}
         />
         <path
           ref={arcRef}
@@ -346,10 +343,9 @@ const SpeedtestReactorGauge = React.memo(function SpeedtestReactorGauge({
           ref={tipHaloRef}
           cx={initTx}
           cy={initTy}
-          r="9"
+          r="11"
           fill={accentColor}
-          opacity={initVis ? (isSettled ? 0.28 : 0.55) : 0}
-          filter={`url(#reactor-glow-${gid})`}
+          opacity={initVis ? (isSettled ? 0.16 : 0.28) : 0}
         />
         <circle
           ref={tipRef}
@@ -712,7 +708,7 @@ export function SpeedtestView({ header }: { header: HeaderFn }) {
 
       {/* ── Hero: run + warp-core reactor + headline numbers + bufferbloat verdict ── */}
       <Card className="qm-hud-card qm-reticle overflow-hidden p-0 sm:p-0">
-        <div className="qm-grain relative z-[1] grid lg:grid-cols-12">
+        <div className="relative z-[1] grid lg:grid-cols-12">
           <div className="lg:col-span-8 p-5 sm:p-7 space-y-6 min-w-0">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-[12.5px] font-semibold text-ink-2">

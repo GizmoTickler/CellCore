@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Award, CheckCircle2, Globe, KeyRound, Loader2, RefreshCw, ShieldCheck, TriangleAlert } from "lucide-react";
 import { apiFetch } from "../../lib/api";
 import { useToastStore } from "../../stores/toast-store";
-import { Badge, Button, Card, CardHeader, Input, SegmentedTabs, Select, Switch } from "../../components/ui";
+import { Badge, Button, Card, CardHeader, Input, QueryErrors, SegmentedTabs, Select, Switch } from "../../components/ui";
 import { Field } from "./parts";
 
 type AcmeIssuer =
@@ -289,6 +289,8 @@ export function AcmeCertCard() {
           </div>
         }
       />
+
+      <QueryErrors className="mb-5" queries={[["certificate settings", acmeQuery]]} />
 
       {/* Active certificate banner */}
       {cert && (

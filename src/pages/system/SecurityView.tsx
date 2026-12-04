@@ -1,7 +1,7 @@
 import React, { useState } from "react";
-import { Check, Circle, Eye, EyeOff, Lock, Ruler, ShieldCheck, Thermometer } from "lucide-react";
+import { Check, Circle, Eye, EyeOff, Lock, ShieldCheck } from "lucide-react";
 import { cn } from "../../lib/utils";
-import { Button, Card, CardHeader, Input, SegmentedTabs, Switch } from "../../components/ui";
+import { Button, Card, CardHeader, Input, Switch } from "../../components/ui";
 import { Notice } from "../admin/shared";
 import type { SystemController } from "./useSystemController";
 import { Field } from "./parts";
@@ -47,8 +47,6 @@ function Rule({ ok, children }: { ok: boolean; children: React.ReactNode }) {
 export function SecurityView({ ctl }: { ctl: SystemController }) {
   const [show, setShow] = useState(false);
   const s = ctl.settings;
-  const useF = ctl.useFahrenheit;
-  const km = s?.measurementUnit === "km";
   const longEnough = ctl.newPassword.length >= 8;
   const matches = ctl.newPassword.length > 0 && ctl.newPassword === ctl.confirmPassword;
 
@@ -116,45 +114,6 @@ export function SecurityView({ ctl }: { ctl: SystemController }) {
             />
           </Card>
 
-          <Card>
-            <CardHeader title="Units" subtitle="How temperatures and tower distances are shown" icon={<Ruler className="h-4 w-4" />} />
-            <div className="divide-y divide-line">
-              <div className="flex flex-wrap items-center justify-between gap-3 pb-4">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <Thermometer className="h-4 w-4 text-muted shrink-0" />
-                  <div>
-                    <div className="text-[13px] font-semibold text-ink">Temperature</div>
-                    <div className="text-[12px] text-muted qm-tabular">e.g. {ctl.fmtTemp(45)}</div>
-                  </div>
-                </div>
-                <SegmentedTabs
-                  value={useF ? "fahrenheit" : "celsius"}
-                  onChange={(u) => ctl.updateSettings({ temperatureUnit: u })}
-                  options={[
-                    { id: "celsius", label: "°C" },
-                    { id: "fahrenheit", label: "°F" },
-                  ]}
-                />
-              </div>
-              <div className="flex flex-wrap items-center justify-between gap-3 pt-4">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <Ruler className="h-4 w-4 text-muted shrink-0" />
-                  <div>
-                    <div className="text-[13px] font-semibold text-ink">Tower distance</div>
-                    <div className="text-[12px] text-muted qm-tabular">e.g. {km ? "2.4 km" : "1.5 mi"}</div>
-                  </div>
-                </div>
-                <SegmentedTabs
-                  value={km ? "km" : "mi"}
-                  onChange={(u) => ctl.updateSettings({ measurementUnit: u })}
-                  options={[
-                    { id: "mi", label: "Miles" },
-                    { id: "km", label: "km" },
-                  ]}
-                />
-              </div>
-            </div>
-          </Card>
         </div>
       </div>
       <SecurityPostureCard />

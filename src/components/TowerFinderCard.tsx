@@ -1,3 +1,4 @@
+import { tierOf } from "../lib/signal.ts";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   CheckCircle2,
@@ -102,11 +103,10 @@ function chooseZoom(radiusMeters: number, lat: number, fitRadiusPx: number): num
   return Math.max(9, Math.min(16, z));
 }
 
+/** Heat-map colour for an RSRP sample, from the shared signal tiers. */
 function binColor(rsrp: number): string {
-  if (rsrp >= -85) return "var(--qm-jade)";
-  if (rsrp >= -95) return "var(--qm-saffron)";
-  if (rsrp >= -105) return "var(--qm-ember)";
-  return "var(--qm-crimson)";
+  const tier = tierOf("rsrp", rsrp);
+  return tier === "excellent" ? "var(--qm-jade)" : tier === "strong" ? "var(--qm-ember)" : tier === "fair" ? "var(--qm-saffron)" : "var(--qm-crimson)";
 }
 
 function fmtDist(meters: number, unit: "mi" | "km"): string {
@@ -544,19 +544,19 @@ function SightlineMap({
       {/* Corner overlay badges */}
       <div className="pointer-events-none absolute top-2 left-2 z-[2] flex flex-wrap gap-1.5">
         {target && (
-          <span className="rounded-full bg-black/75 px-2.5 py-0.5 text-[11px] font-bold text-emerald-300 backdrop-blur qm-tabular">
+          <span className="rounded-full bg-black/75 px-2.5 py-0.5 text-[11px] font-bold text-emerald-300 qm-tabular">
             {target.bearingDeg}° {target.cardinal} · {fmtDist(target.distanceMeters, unit)}
           </span>
         )}
         {taMeters != null && taMeters > 0 && (
-          <span className="rounded-full bg-black/75 px-2.5 py-0.5 text-[10.5px] font-semibold text-amber-300 backdrop-blur qm-tabular">
+          <span className="rounded-full bg-black/75 px-2.5 py-0.5 text-[10.5px] font-semibold text-amber-300 qm-tabular">
             TA ring ~{fmtDist(taMeters, unit)}
           </span>
         )}
       </div>
 
       {/* Street / Satellite toggle */}
-      <div className="absolute top-2 right-2 z-[2] inline-flex overflow-hidden rounded-full bg-black/70 p-0.5 text-[10px] font-semibold backdrop-blur">
+      <div className="absolute top-2 right-2 z-[2] inline-flex overflow-hidden rounded-full bg-black/70 p-0.5 text-[10px] font-semibold">
         <button
           type="button"
           onClick={() => setMapStyle("street")}

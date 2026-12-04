@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { AlertTriangle, CheckCircle2, Crosshair, ExternalLink, Radar, RefreshCw, Trash2 } from "lucide-react";
-import { Badge, Button, Card, CardHeader, Skeleton } from "../../components/ui";
+import { Badge, Button, Card, CardHeader, Skeleton, Term } from "../../components/ui";
 import { buildCellMapperUrl, describeChannel, getCarrierMeta, normalizePlmn } from "../../lib/rf";
 import { cn } from "../../lib/utils";
 import type { NeighborCellInfo, ServingCellInfo } from "../../types/cellcore";
@@ -94,7 +94,7 @@ export function ScanView({
   return (
     <div className="space-y-5">
       {/* Answer first: is there a better cell than the one we're on? */}
-      <Card className="qm-grain overflow-hidden">
+      <Card className="overflow-hidden">
         <div className="relative z-[1] flex flex-wrap items-center gap-5">
           <div
             className={cn(
@@ -330,11 +330,11 @@ export function ScanView({
                       <thead className="bg-sunk text-left text-[11px] font-semibold text-muted">
                         <tr>
                           <th className="px-3 py-2 font-semibold">Band / Freq</th>
-                          <th className="px-3 py-2 font-semibold">Cell <span className="font-mono">PCI</span></th>
+                          <th className="px-3 py-2 font-semibold">Cell <Term k="pci"><span className="font-mono">PCI</span></Term></th>
                           <th className="px-3 py-2 font-semibold">Channel <span className="font-mono">ARFCN</span></th>
-                          <th className="px-3 py-2 font-semibold w-[30%]">Signal <span className="font-mono">RSRP</span></th>
+                          <th className="px-3 py-2 font-semibold w-[30%]">Signal <Term k="rsrp"><span className="font-mono">RSRP</span></Term></th>
                           <th className="px-3 py-2 text-right font-semibold">
-                            Quality <span className="font-mono">RSRQ</span>
+                            Quality <Term k="rsrq"><span className="font-mono">RSRQ</span></Term>
                           </th>
                           <th className="px-3 py-2" />
                         </tr>

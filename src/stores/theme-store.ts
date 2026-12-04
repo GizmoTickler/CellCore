@@ -1,44 +1,60 @@
 import { create } from "zustand";
 
+import skinsHref from "../styles/skins.css?url";
+
 type Theme = "dark" | "light";
+/** "auto" follows the operating system's colour scheme. */
+export type ThemeMode = "auto" | Theme;
 export type Layout = "rail" | "top" | "dock";
 export type LayoutPref = "auto" | Layout;
 export type Density = "cozy" | "compact";
 export type MotionQuality = "full" | "balanced" | "reduced";
-export type Skin =
-  | "prism"
-  | "ember"
-  | "midnight"
-  | "swiss"
-  | "aurora"
-  | "phosphor"
-  | "blueprint"
-  | "brutal"
-  | "synthwave"
-  | "obsidian"
-  | "tokyo"
-  | "nord"
-  | "catppuccin"
-  | "forest"
-  | "radar";
+export type Skin = "prism" | "midnight" | "swiss" | "ember" | "obsidian" | "phosphor";
 
-export const SKINS: Array<{ id: Skin; label: string; short: string; hint: string; swatch: string; layout: Layout; density: Density; darkOnly?: boolean }> = [
-  { id: "prism", label: "Prism Glass", short: "Prism", hint: "Futuristic deep glass, specular bloom & fluid motion", swatch: "linear-gradient(135deg,#070d19 15%,#22d3ee 55%,#34d399 82%,#a78bfa)", darkOnly: true, layout: "rail", density: "cozy" },
-  { id: "midnight", label: "Midnight Signal", short: "Midnight", hint: "Instrument-panel navy, cyan→violet", swatch: "linear-gradient(118deg,#22d3ee,#3b82f6 48%,#8b5cf6)", layout: "rail", density: "cozy" },
-  { id: "obsidian", label: "Obsidian OLED", short: "Obsidian", hint: "True pitch-black OLED, emerald→cyan", swatch: "linear-gradient(135deg,#000000 45%,#10b981 75%,#06b6d4)", darkOnly: true, layout: "rail", density: "compact" },
-  { id: "tokyo", label: "Tokyo Night", short: "Tokyo", hint: "Deep indigo-slate, sky blue & violet", swatch: "linear-gradient(118deg,#1a1b26 15%,#7aa2f7 60%,#bb9af7)", layout: "rail", density: "cozy" },
-  { id: "catppuccin", label: "Catppuccin", short: "Mocha", hint: "Velvety Mocha & Latte pastels", swatch: "linear-gradient(118deg,#cba6f7,#74c7ec 52%,#fab387)", layout: "rail", density: "cozy" },
-  { id: "nord", label: "Nordic Frost", short: "Nord", hint: "Arctic polar slate & glacier cyan", swatch: "linear-gradient(118deg,#2e3440 20%,#88c0d0 65%,#a3be8c)", layout: "rail", density: "cozy" },
-  { id: "forest", label: "Pine & Copper", short: "Forest", hint: "Botanical deep pine & warm copper", swatch: "linear-gradient(118deg,#0d261c 15%,#22c55e 55%,#e07a3f)", layout: "rail", density: "cozy" },
-  { id: "radar", label: "Tactical Amber", short: "Radar", hint: "Avionics HUD, carbon & amber gold", swatch: "repeating-linear-gradient(0deg,#ffb000 0 2px,#140f05 2px 5px)", darkOnly: true, layout: "dock", density: "compact" },
-  { id: "swiss", label: "Swiss Mono", short: "Swiss", hint: "Black and white, one signal accent", swatch: "linear-gradient(135deg,#0a0a0a 50%,#ff3b1f 50%)", layout: "top", density: "compact" },
-  { id: "aurora", label: "Aurora Glass", short: "Aurora", hint: "Frosted glass on teal→indigo→pink", swatch: "linear-gradient(118deg,#14b8a6,#6366f1 52%,#ec4899)", layout: "rail", density: "cozy" },
-  { id: "ember", label: "Ember", short: "Ember", hint: "Golden-hour warm", swatch: "linear-gradient(118deg,#ffb627,#ff6a2c 46%,#e0336f)", layout: "rail", density: "cozy" },
-  { id: "phosphor", label: "Phosphor", short: "Phosphor", hint: "Green-screen CRT terminal", swatch: "repeating-linear-gradient(0deg,#39ff6a 0 2px,#062a0e 2px 4px)", darkOnly: true, layout: "dock", density: "compact" },
-  { id: "blueprint", label: "Blueprint", short: "Blueprint", hint: "Drafting sheet, white linework", swatch: "repeating-linear-gradient(90deg,rgba(255,255,255,.35) 0 1px,transparent 1px 6px),repeating-linear-gradient(0deg,rgba(255,255,255,.35) 0 1px,transparent 1px 6px),#0d3874", darkOnly: true, layout: "top", density: "compact" },
-  { id: "brutal", label: "Neo-Brutal", short: "Brutal", hint: "Thick outlines, hard shadows, candy colors", swatch: "linear-gradient(135deg,#ffd400 33%,#ff4fa3 33% 66%,#3d5afe 66%)", layout: "top", density: "cozy" },
-  { id: "synthwave", label: "Synthwave", short: "Synth", hint: "Neon grid horizon", swatch: "linear-gradient(180deg,#7b2bff,#ff2bd6 60%,#ffd166)", darkOnly: true, layout: "dock", density: "cozy" },
+export interface SkinMeta {
+  id: Skin;
+  label: string;
+  short: string;
+  hint: string;
+  swatch: string;
+  layout: Layout;
+  density: Density;
+  /** The skin has a single dark look and ignores the light/dark mode. */
+  darkOnly?: boolean;
+}
+
+/**
+ * Prism is the product's theme: a light and a dark mode that follow the OS. The other five are
+ * alternates that share its tokens, type and components and change colour only (Ember also brings
+ * its own display face). Their stylesheet is loaded only when one of them is selected.
+ */
+export const SKINS: SkinMeta[] = [
+  { id: "prism", label: "Prism", short: "Prism", hint: "The default. Light and dark, follows your device", swatch: "linear-gradient(135deg,#0f9f78,#0e9bb3 52%,#6d3fd0)", layout: "rail", density: "cozy" },
+  { id: "midnight", label: "Midnight", short: "Midnight", hint: "Instrument-panel navy with a cyan accent", swatch: "linear-gradient(118deg,#22d3ee,#3b82f6 48%,#8b5cf6)", layout: "rail", density: "cozy" },
+  { id: "ember", label: "Ember", short: "Ember", hint: "Warm paper and a serif display face", swatch: "linear-gradient(118deg,#ffb627,#ff6a2c 46%,#e0336f)", layout: "rail", density: "cozy" },
+  { id: "swiss", label: "Swiss Mono", short: "Swiss", hint: "Black and white with one signal accent", swatch: "linear-gradient(135deg,#0a0a0a 50%,#ff3b1f 50%)", layout: "top", density: "compact" },
+  { id: "obsidian", label: "Obsidian", short: "Obsidian", hint: "True black for OLED screens", swatch: "linear-gradient(135deg,#000000 45%,#10b981 75%,#06b6d4)", darkOnly: true, layout: "rail", density: "compact" },
+  { id: "phosphor", label: "Phosphor", short: "Phosphor", hint: "Green-screen terminal", swatch: "repeating-linear-gradient(0deg,#39ff6a 0 2px,#062a0e 2px 4px)", darkOnly: true, layout: "dock", density: "compact" },
 ];
+
+/** Skins removed in v3 and the closest one that remains, so a saved preference keeps a similar look. */
+const RETIRED_SKINS: Record<string, Skin> = {
+  aurora: "prism",
+  synthwave: "midnight",
+  blueprint: "midnight",
+  tokyo: "midnight",
+  nord: "midnight",
+  catppuccin: "midnight",
+  forest: "ember",
+  brutal: "swiss",
+  radar: "phosphor",
+};
+
+export function normalizeSkin(value: string | null | undefined): Skin {
+  if (!value) return "prism";
+  if (SKINS.some((s) => s.id === value)) return value as Skin;
+  return RETIRED_SKINS[value] ?? "prism";
+}
 
 export const LAYOUTS: Array<{ id: LayoutPref; label: string; hint: string }> = [
   { id: "auto", label: "Theme default", hint: "Use the layout the theme was designed with" },
@@ -56,24 +72,32 @@ export function resolveLayout(skin: Skin, pref: LayoutPref): Layout {
 }
 
 interface ThemeState {
+  /** The mode in effect (resolved from `themeMode` and the OS). */
   theme: Theme;
+  themeMode: ThemeMode;
   skin: Skin;
   layoutPref: LayoutPref;
   motionQuality: MotionQuality;
   hudSfx: boolean;
+  haptics: boolean;
   setLayoutPref: (pref: LayoutPref) => void;
+  setThemeMode: (mode: ThemeMode) => void;
   setTheme: (theme: Theme) => void;
   toggleTheme: () => void;
   setSkin: (skin: Skin) => void;
   setMotionQuality: (q: MotionQuality) => void;
   setHudSfx: (on: boolean) => void;
+  setHaptics: (on: boolean) => void;
 }
 
-const THEME_STORAGE_KEY = "qm-theme-v32";
+/** Keep these keys in step with public/theme-init.js, which applies them before first paint. */
+const THEME_MODE_STORAGE_KEY = "qm-theme-mode";
 const SKIN_STORAGE_KEY = "qm-skin";
 const LAYOUT_STORAGE_KEY = "qm-layout";
 const MOTION_STORAGE_KEY = "qm-motion";
 const HUD_SFX_STORAGE_KEY = "qm-hud-sfx";
+const HAPTICS_STORAGE_KEY = "qm-haptics";
+const SKINS_LINK_ID = "qm-skins";
 const MOTION_QUALITIES: ReadonlyArray<MotionQuality> = ["full", "balanced", "reduced"];
 
 function store(key: string, value: string) {
@@ -82,6 +106,33 @@ function store(key: string, value: string) {
   } catch {
     // ignore storage quota / private mode
   }
+}
+
+function read(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function media(query: string): MediaQueryList | null {
+  return typeof window !== "undefined" && typeof window.matchMedia === "function" ? window.matchMedia(query) : null;
+}
+
+function osTheme(): Theme {
+  return media("(prefers-color-scheme: dark)")?.matches ? "dark" : "light";
+}
+
+function resolveTheme(mode: ThemeMode): Theme {
+  return mode === "auto" ? osTheme() : mode;
+}
+
+/** Without a saved choice: no animation if the OS asks for that, no ambient loops on touch devices. */
+function defaultMotion(): MotionQuality {
+  if (media("(prefers-reduced-motion: reduce)")?.matches) return "reduced";
+  if (media("(pointer: coarse)")?.matches) return "balanced";
+  return "full";
 }
 
 function syncThemeColorMeta() {
@@ -101,114 +152,86 @@ function syncThemeColorMeta() {
   window.requestAnimationFrame(apply);
 }
 
-function syncDarkClass(theme: Theme, skin: Skin) {
-  if (typeof document === "undefined") return;
-  const isDark = theme === "dark" || Boolean(skinMeta(skin).darkOnly);
-  document.documentElement.classList.toggle("dark", isDark);
+/** The alternate skins live in their own stylesheet; add it the first time one is selected. */
+function ensureSkinStylesheet(skin: Skin) {
+  if (skin === "prism" || typeof document === "undefined") return;
+  if (document.getElementById(SKINS_LINK_ID)) return;
+  const link = document.createElement("link");
+  link.id = SKINS_LINK_ID;
+  link.rel = "stylesheet";
+  link.href = skinsHref;
+  link.addEventListener("load", syncThemeColorMeta, { once: true });
+  document.head.appendChild(link);
 }
 
-function applyDomTheme(theme: Theme, skin: Skin) {
+function applyDom(theme: Theme, skin: Skin, pref: LayoutPref) {
   if (typeof document === "undefined") return;
-  syncDarkClass(theme, skin);
-  store(THEME_STORAGE_KEY, theme);
-  syncThemeColorMeta();
-}
-
-function applyDomSkin(skin: Skin, pref: LayoutPref, theme: Theme) {
-  if (typeof document === "undefined") return;
+  ensureSkinStylesheet(skin);
   const root = document.documentElement;
   root.dataset.skin = skin;
   root.dataset.layout = resolveLayout(skin, pref);
   root.dataset.density = skinMeta(skin).density;
-  syncDarkClass(theme, skin);
-  store(SKIN_STORAGE_KEY, skin);
-  store(LAYOUT_STORAGE_KEY, pref);
+  root.classList.toggle("dark", theme === "dark" || Boolean(skinMeta(skin).darkOnly));
   syncThemeColorMeta();
 }
 
 function applyDomMotion(q: MotionQuality) {
   if (typeof document === "undefined") return;
   document.documentElement.dataset.motion = q;
-  store(MOTION_STORAGE_KEY, q);
 }
 
-const initialSkin: Skin = (() => {
-  try {
-    const v = localStorage.getItem(SKIN_STORAGE_KEY);
-    return SKINS.some((s) => s.id === v) ? (v as Skin) : "prism";
-  } catch {
-    return "prism";
-  }
-})();
+const initialSkin: Skin = normalizeSkin(read(SKIN_STORAGE_KEY));
 
-const initialTheme: Theme = (() => {
-  try {
-    const v = localStorage.getItem(THEME_STORAGE_KEY);
-    if (v === "dark" || v === "light") return v;
-    return skinMeta(initialSkin).darkOnly ? "dark" : "light";
-  } catch {
-    return skinMeta(initialSkin).darkOnly ? "dark" : "light";
-  }
+const initialThemeMode: ThemeMode = (() => {
+  const v = read(THEME_MODE_STORAGE_KEY);
+  return v === "dark" || v === "light" ? v : "auto";
 })();
 
 const initialLayoutPref: LayoutPref = (() => {
-  try {
-    const v = localStorage.getItem(LAYOUT_STORAGE_KEY);
-    return LAYOUTS.some((l) => l.id === v) ? (v as LayoutPref) : "auto";
-  } catch {
-    return "auto";
-  }
+  const v = read(LAYOUT_STORAGE_KEY);
+  return LAYOUTS.some((l) => l.id === v) ? (v as LayoutPref) : "auto";
 })();
 
-const initialMotionQuality: MotionQuality = (() => {
-  try {
-    const v = localStorage.getItem(MOTION_STORAGE_KEY);
-    return MOTION_QUALITIES.includes(v as MotionQuality) ? (v as MotionQuality) : "full";
-  } catch {
-    return "full";
-  }
-})();
+const storedMotion = read(MOTION_STORAGE_KEY);
+const motionChosen = MOTION_QUALITIES.includes(storedMotion as MotionQuality);
+const initialMotionQuality: MotionQuality = motionChosen ? (storedMotion as MotionQuality) : defaultMotion();
 
-const initialHudSfx: boolean = (() => {
-  try {
-    const v = localStorage.getItem(HUD_SFX_STORAGE_KEY);
-    return v === "true" || v === "1";
-  } catch {
-    return false;
-  }
-})();
+const flag = (key: string) => {
+  const v = read(key);
+  return v === "true" || v === "1";
+};
 
-applyDomTheme(initialTheme, initialSkin);
-applyDomSkin(initialSkin, initialLayoutPref, initialTheme);
+applyDom(resolveTheme(initialThemeMode), initialSkin, initialLayoutPref);
 applyDomMotion(initialMotionQuality);
-if (typeof window !== "undefined") {
-  window.addEventListener("load", syncThemeColorMeta, { once: true });
-}
 
 export const useThemeStore = create<ThemeState>((set, get) => ({
-  theme: initialTheme,
+  theme: resolveTheme(initialThemeMode),
+  themeMode: initialThemeMode,
   skin: initialSkin,
   layoutPref: initialLayoutPref,
   motionQuality: initialMotionQuality,
-  hudSfx: initialHudSfx,
+  hudSfx: flag(HUD_SFX_STORAGE_KEY),
+  haptics: flag(HAPTICS_STORAGE_KEY),
   setLayoutPref: (layoutPref) => {
-    applyDomSkin(get().skin, layoutPref, get().theme);
+    store(LAYOUT_STORAGE_KEY, layoutPref);
+    applyDom(get().theme, get().skin, layoutPref);
     set({ layoutPref });
   },
-  setTheme: (theme) => {
-    applyDomTheme(theme, get().skin);
-    set({ theme });
+  setThemeMode: (themeMode) => {
+    const theme = resolveTheme(themeMode);
+    store(THEME_MODE_STORAGE_KEY, themeMode);
+    applyDom(theme, get().skin, get().layoutPref);
+    set({ themeMode, theme });
   },
-  toggleTheme: () => {
-    const next: Theme = get().theme === "dark" ? "light" : "dark";
-    applyDomTheme(next, get().skin);
-    set({ theme: next });
-  },
+  setTheme: (theme) => get().setThemeMode(theme),
+  toggleTheme: () => get().setThemeMode(get().theme === "dark" ? "light" : "dark"),
   setSkin: (skin) => {
-    applyDomSkin(skin, get().layoutPref, get().theme);
+    store(SKIN_STORAGE_KEY, skin);
+    applyDom(get().theme, skin, get().layoutPref);
     set({ skin });
   },
   setMotionQuality: (motionQuality) => {
+    store(MOTION_STORAGE_KEY, motionQuality);
     applyDomMotion(motionQuality);
     set({ motionQuality });
   },
@@ -216,4 +239,26 @@ export const useThemeStore = create<ThemeState>((set, get) => ({
     store(HUD_SFX_STORAGE_KEY, hudSfx ? "true" : "false");
     set({ hudSfx });
   },
+  setHaptics: (haptics) => {
+    store(HAPTICS_STORAGE_KEY, haptics ? "true" : "false");
+    set({ haptics });
+  },
 }));
+
+if (typeof window !== "undefined") {
+  window.addEventListener("load", syncThemeColorMeta, { once: true });
+  // Follow the OS while the mode is "auto", and the OS motion preference until a quality is chosen.
+  media("(prefers-color-scheme: dark)")?.addEventListener("change", () => {
+    const st = useThemeStore.getState();
+    if (st.themeMode !== "auto") return;
+    const theme = osTheme();
+    applyDom(theme, st.skin, st.layoutPref);
+    useThemeStore.setState({ theme });
+  });
+  media("(prefers-reduced-motion: reduce)")?.addEventListener("change", () => {
+    if (read(MOTION_STORAGE_KEY)) return;
+    const motionQuality = defaultMotion();
+    applyDomMotion(motionQuality);
+    useThemeStore.setState({ motionQuality });
+  });
+}

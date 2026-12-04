@@ -1,6 +1,6 @@
 import React from "react";
 import { CheckCircle2, Gauge, HardDrive, Radio, RefreshCw, TriangleAlert, Usb, Wrench } from "lucide-react";
-import { cn, formatBytes } from "../../lib/utils";
+import { cn, formatBinaryBytes } from "../../lib/utils";
 import { Badge, Button, Card, CardHeader, Meter, Skeleton, Switch } from "../../components/ui";
 import type { SystemController } from "./useSystemController";
 
@@ -72,13 +72,13 @@ export function InternalsView({ ctl }: { ctl: SystemController }) {
                   <>
                     <div className="mt-2 flex items-baseline gap-1.5">
                       <span className="qm-display text-[1.9rem] font-semibold leading-none text-ink qm-tabular">
-                        {formatBytes(flashUsed)}
+                        {formatBinaryBytes(flashUsed)}
                       </span>
-                      <span className="text-[12.5px] text-muted qm-tabular">/ {formatBytes(flashTotal)}</span>
+                      <span className="text-[12.5px] text-muted qm-tabular">/ {formatBinaryBytes(flashTotal)}</span>
                     </div>
                     <Meter pct={flashPct} tone={loadTone(flashPct)} className="mt-3" />
                     <div className="mt-2 text-[11.5px] text-muted qm-tabular">
-                      {flashPct.toFixed(0)}% used · {formatBytes(it?.usrdataAvailBytes ?? flashTotal - flashUsed)} free
+                      {flashPct.toFixed(0)}% used · {formatBinaryBytes(it?.usrdataAvailBytes ?? flashTotal - flashUsed)} free
                     </div>
                   </>
                 ) : (

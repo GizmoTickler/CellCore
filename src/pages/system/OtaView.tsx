@@ -23,7 +23,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { cn } from "../../lib/utils";
-import { Badge, Button, Card, CardHeader, Input, Meter, Modal, Select, Skeleton, Switch } from "../../components/ui";
+import { Badge, Button, Card, CardHeader, Input, Meter, Modal, Select, Skeleton, Switch, TypedConfirm } from "../../components/ui";
 import { FailoverWarning } from "../../components/obs";
 import type { FirmwareAbScope, FirmwareAbSlot } from "../../types/cellcore";
 import type { SystemController } from "./useSystemController";
@@ -102,7 +102,7 @@ export function OtaView({ ctl }: { ctl: SystemController }) {
   return (
     <div className="grid gap-5 lg:grid-cols-12">
       {/* Verdict */}
-      <Card className={cn("lg:col-span-8 min-w-0 relative overflow-hidden", canInstall && "qm-grain")}>
+      <Card className={cn("lg:col-span-8 min-w-0 relative overflow-hidden", canInstall && "")}>
         {canInstall && <div className="pointer-events-none absolute inset-0 opacity-100" style={{ background: "var(--qm-sun-soft)" }} />}
         <div className="relative z-[1]">
           {q.isLoading ? (
@@ -308,6 +308,8 @@ function FirmwareAbSection({ ctl }: { ctl: SystemController }) {
   const running = Boolean(job?.running);
   const [switchTarget, setSwitchTarget] = useState<FirmwareAbSlot | null>(null);
   const [flashModalOpen, setFlashModalOpen] = useState(false);
+  const [switchTyped, setSwitchTyped] = useState(false);
+  const [flashTyped, setFlashTyped] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [rebootNow, setRebootNow] = useState(() => Date.now());
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -1015,12 +1017,14 @@ function FirmwareAbSection({ ctl }: { ctl: SystemController }) {
           reboots the modem. Slot <span className="font-mono text-ink">{activeSlot}</span> remains untouched for instant rollback if
           SBL trial boot fails.
         </p>
+        {switchTarget != null && <TypedConfirm className="mt-4" word="switch" onMatch={setSwitchTyped} />}
         <div className="mt-5 flex justify-end gap-2">
           <Button variant="secondary" onClick={() => setSwitchTarget(null)}>
             Cancel
           </Button>
           <Button
             variant="danger"
+            disabled={!switchTyped}
             onClick={() => {
               const target = switchTarget;
               setSwitchTarget(null);
@@ -1056,12 +1060,14 @@ function FirmwareAbSection({ ctl }: { ctl: SystemController }) {
               : "The active slot will stay running with zero downtime. You can switch slots afterwards when ready."}
           </p>
         </div>
+        {flashModalOpen && <TypedConfirm className="mt-4" word="flash" onMatch={setFlashTyped} />}
         <div className="mt-5 flex justify-end gap-2">
           <Button variant="secondary" onClick={() => setFlashModalOpen(false)}>
             Cancel
           </Button>
           <Button
             variant="primary"
+            disabled={!flashTyped}
             onClick={() => {
               setFlashModalOpen(false);
               void ctl.startAbFlash(false);

@@ -2,6 +2,8 @@ import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from "rea
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiFetch } from "../lib/api";
 import { disruptiveFetch, isCancelled } from "../lib/disruptive";
+import { revertTarget, sameBandSettings, type BandSettings } from "../lib/keep-or-revert.ts";
+import { KeepOrRevert } from "../components/KeepOrRevert";
 import { describeChannel } from "../lib/rf";
 import { cn } from "../lib/utils";
 import { useWsStore } from "../stores/ws-store";
@@ -15,7 +17,7 @@ import type {
   NeighborCellInfo,
   QuecProfileItem,
 } from "../types/cellcore";
-import { Button, Input, LiveDot, Modal, PageHeader, Select, Skeleton, signalQuality } from "../components/ui";
+import { Button, Input, LiveDot, Modal, PageHeader, QueryErrors, Select, Skeleton, signalQuality } from "../components/ui";
 import { ConfirmModal, Field, TONE_TEXT, rsrpTone } from "./cellular/shared";
 import { FailoverWarning } from "../components/obs";
 import { useDraft } from "../lib/draft";
@@ -301,6 +303,11 @@ const AlignTab = React.memo(function AlignTab({
   );
 });
 
+/** A failed first load: there is nothing true to show, so the view is replaced by the error. */
+function failedWithoutData(q: { isError: boolean; data: unknown }): boolean {
+  return q.isError && q.data === undefined;
+}
+
 export function CellularPage() {
   const qc = useQueryClient();
   const [tab, setTab] = useSubRoute<CellTab>("/cellular", CELL_TABS, "profiles");
@@ -315,6 +322,7 @@ export function CellularPage() {
   const { nrPci, nrArfcn, nrScs, nrBand, ltePci, lteEarfcn } = lockForm;
   const setLockForm = lockForm.set;
   const [confirmLink, setConfirmLink] = useState<null | "bands" | "nr" | "lte">(null);
+  const [bandRevert, setBandRevert] = useState<{ startedAt: number; previous: BandSettings } | null>(null);
 
   const hydrateBootstrap = useWsStore((s) => s.hydrateBootstrap);
 
@@ -615,6 +623,10 @@ export function CellularPage() {
       notify("err", `Select at least one band for ${empty.join(", ")}: an empty list would leave the modem without a usable band`);
       return;
     }
+    // What to go back to if the new settings cut the link: the values the gateway reported
+    // before this change. Unknown previous state means no automatic revert is offered.
+    const previous = revertTarget(bandsQuery.data, modeQuery.data);
+    const next: BandSettings = { lteBands: selLte, nsaNr5gBands: selNsa, nr5gBands: selSa, modePref, nr5gDisableMode: Number(nrDisable) };
     setBusy("apply-bands");
     try {
       // One request: the daemon validates bands and mode together, writes them
@@ -640,11 +652,33 @@ export function CellularPage() {
       await qc.invalidateQueries({ queryKey: ["cellular-mode"] });
       resetBandDrafts();
       void hydrateBootstrap();
-      notify("ok", "Network mode and bands applied");
+      if (previous && !sameBandSettings(previous, next)) {
+        setBandRevert({ startedAt: Date.now(), previous });
+      } else {
+        notify("ok", "Network mode and bands applied");
+      }
     } catch (e) {
       if (!isCancelled(e)) notify("err", e instanceof Error ? e.message : "Failed applying band locks");
     } finally {
       setBusy(null);
+    }
+  }
+
+  async function revertBands(automatic: boolean) {
+    const target = bandRevert?.previous;
+    if (!target) return;
+    try {
+      // Restoring the previous settings is the safe direction: no second confirmation.
+      await disruptiveFetch("restore previous bands", "/api/v1/cellular/bands", { method: "POST", body: JSON.stringify(target) }, { confirmed: true });
+      await qc.invalidateQueries({ queryKey: ["cellular-bands"] });
+      await qc.invalidateQueries({ queryKey: ["cellular-mode"] });
+      resetBandDrafts();
+      void hydrateBootstrap();
+      pushToast(automatic ? "Previous bands restored" : "Reverted", "info", automatic ? "The change was not confirmed in time." : "The previous band and mode settings are active again.");
+    } catch (e) {
+      notify("err", e instanceof Error ? `Could not restore the previous settings: ${e.message}` : "Could not restore the previous settings");
+    } finally {
+      setBandRevert(null);
     }
   }
 
@@ -933,7 +967,32 @@ export function CellularPage() {
     <div className="space-y-6">
       <PageHeader section="/cellular" sub={tab} onSubChange={(id) => setTab(id as CellTab)} actions={<ServingChip />} />
 
-      {tab === "profiles" && (
+      <QueryErrors
+        queries={
+          tab === "profiles"
+            ? [["SIM profiles", profilesQuery]]
+            : tab === "bands"
+              ? [["band settings", bandsQuery], ["network mode", modeQuery]]
+              : tab === "lock"
+                ? [["cell lock state", cellLockQuery]]
+                : tab === "scan"
+                  ? [["scan results", scanQuery]]
+                  : tab === "tuning"
+                    ? [["network mode", modeQuery]]
+                    : []
+        }
+      />
+      <KeepOrRevert
+        startedAt={bandRevert?.startedAt ?? null}
+        what="band and network mode settings"
+        onKeep={() => {
+          setBandRevert(null);
+          notify("ok", "Network mode and bands kept");
+        }}
+        onRevert={revertBands}
+      />
+
+      {tab === "profiles" && !failedWithoutData(profilesQuery) && (
         <ProfilesView
           loading={profilesQuery.isLoading}
           profiles={profilesQuery.data?.profiles ?? []}
@@ -960,7 +1019,7 @@ export function CellularPage() {
         />
       )}
 
-      {tab === "bands" && (
+      {tab === "bands" && !failedWithoutData(bandsQuery) && !failedWithoutData(modeQuery) && (
         <BandsTab
           loading={bandsQuery.isLoading}
           groups={bandGroups}
@@ -984,7 +1043,7 @@ export function CellularPage() {
         </Suspense>
       )}
 
-      {tab === "lock" && (
+      {tab === "lock" && !failedWithoutData(cellLockQuery) && (
         <LockTab
           loading={cellLockQuery.isLoading}
           status={activeLocks}
