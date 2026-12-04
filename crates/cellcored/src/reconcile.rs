@@ -158,6 +158,9 @@ pub fn run_boot_reconcile(enforce_uhttpd_loopback: bool) -> ReconcileReport {
         "nf_conntrack_udp_timeout_stream",
         &mut actions,
     );
+    // tcp_be_liberal stays 1 on purpose: with IPA hardware offload most segments of an
+    // offloaded flow never pass conntrack, so strict TCP window tracking would see the
+    // few that do as out-of-window, mark the flow invalid and drop it.
     for (p, v, lbl) in [
         (
             "/proc/sys/net/netfilter/nf_conntrack_tcp_be_liberal",
@@ -192,6 +195,12 @@ pub fn run_boot_reconcile(enforce_uhttpd_loopback: bool) -> ReconcileReport {
         ("/proc/sys/net/ipv6/conf/all/accept_redirects", "0", "ipv6.accept_redirects"),
     ] {
         set_sysctl_if_different(p, v, lbl, &mut actions);
+    }
+    // Hardened sysctls the owner opted into (Security > apply sysctls): sysctls do not
+    // survive a reboot, so they are put back here.
+    let pinned = crate::hardening::reapply_pinned_hardened_sysctls();
+    if !pinned.is_empty() {
+        actions.push(format!("Re-applied hardened sysctls: {}", pinned.join(", ")));
     }
     let conntrack_max = fs::read_to_string(crate::paths::p("/proc/sys/net/netfilter/nf_conntrack_max"))
         .ok()

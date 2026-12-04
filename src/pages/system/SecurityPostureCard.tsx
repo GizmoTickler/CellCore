@@ -33,6 +33,10 @@ function actionLabel(action: string): string {
   switch (action) {
     case "dropbear_lan_only":
       return "Bind SSH to LAN";
+    case "wan_default_deny":
+      return "Enable WAN Default Deny";
+    case "dropbear_key_only":
+      return "Disable SSH Passwords";
     case "apply_sysctls":
       return "Apply Sysctls";
     case "fix_perms":
