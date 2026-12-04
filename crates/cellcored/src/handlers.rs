@@ -15,8 +15,8 @@ use serde::Deserialize;
 
 use crate::{
     auth::{
-        MAX_PASSWORD_LEN, SESSION_MAX_AGE_SECS, VerifyError, now_secs, update_shadow_password,
-        verify_shadow_password,
+        MAX_PASSWORD_LEN, PasswordCheck, SESSION_MAX_AGE_SECS, ThrottleScope, VerifyError,
+        check_shadow_password, now_secs, update_shadow_password,
     },
     http::{HttpCtx, extract_session_token},
     parsers::{
@@ -81,21 +81,31 @@ pub async fn post_login(
     Json(body): Json<LoginReq>,
 ) -> Response {
     let ip: IpAddr = peer.ip();
-    match check_root_password(&ctx, ip, &body.password).await {
+    match check_root_password(&ctx, ip, &body.password, "/api/v1/auth/login").await {
         Ok(()) => {}
         Err(resp) => return resp,
     }
 
-    ctx.app.auth.clear_failures(ip).await;
     match ctx.app.auth.create_session().await {
         Ok(sess) => {
+            ctx.app.audit.record(crate::audit::NewEntry {
+                kind: "session",
+                method: "POST",
+                route: "/api/v1/auth/login",
+                status: 200,
+                peer: &ip.to_string(),
+                auth: "session",
+                token_name: None,
+                summary: "login".into(),
+            });
+            // The cookie is the only browser credential: HttpOnly keeps the
+            // session token away from scripts, so it is not echoed in the body.
             let cookie = format!(
                 "qm_session={}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}; Secure",
                 sess.token, SESSION_MAX_AGE_SECS
             );
             let mut resp = Json(serde_json::json!({
                 "status": "success",
-                "token": sess.token,
                 "csrfToken": sess.csrf_token,
                 "version": ctx.app.version,
             }))
@@ -109,28 +119,68 @@ pub async fn post_login(
     }
 }
 
+fn throttled_resp(retry_after_secs: u64) -> Response {
+    let mut resp = err_resp(
+        StatusCode::TOO_MANY_REQUESTS,
+        format!("Too many attempts. Retry in {retry_after_secs}s."),
+    );
+    resp.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(retry_after_secs));
+    resp
+}
+
 /// Throttled, length-capped, concurrency-bounded root password check shared
 /// by login, IMEI edit and password change. The attempt is counted *before*
-/// hashing; success clears the per-IP counter.
+/// hashing; failures are recorded per peer in the audit log (aggregated, so
+/// guessing cannot flush real entries) and a lockout raises one event.
 #[allow(clippy::result_large_err)]
-async fn check_root_password(ctx: &HttpCtx, ip: IpAddr, password: &str) -> Result<(), Response> {
-    if !ctx.app.auth.begin_attempt(ip).await {
-        return Err(err_resp(
-            StatusCode::TOO_MANY_REQUESTS,
-            "Too many failed attempts. Retry in 60s.",
-        ));
+async fn check_root_password(ctx: &HttpCtx, ip: IpAddr, password: &str, route: &str) -> Result<(), Response> {
+    let peer = ip.to_string();
+    if let Err(t) = ctx.app.auth.begin_attempt(ip) {
+        ctx.app.audit.auth_failure(&peer, route);
+        if t.first {
+            let (title, scope) = match t.scope {
+                ThrottleScope::Peer => (format!("Password attempts from {peer} locked out for {}s", t.retry_after_secs), "peer"),
+                ThrottleScope::Global => ("Password attempts are being throttled for all new addresses".to_string(), "global"),
+            };
+            ctx.app.push_daemon_log(format!("{title} ({route})"));
+            crate::obs::emit(
+                crate::obs::EventKind::LoginThrottled,
+                crate::obs::Severity::Warning,
+                title,
+                serde_json::json!({ "peer": peer, "route": route, "scope": scope, "retryAfterSecs": t.retry_after_secs }),
+            );
+        }
+        return Err(throttled_resp(t.retry_after_secs));
     }
     match ctx
         .app
         .auth
-        .verify_password_bounded(password, |pw| verify_shadow_password(&pw, "root"))
+        .verify_password_bounded(password, |pw| check_shadow_password(&pw, "root"))
         .await
     {
-        Ok(true) => {
-            ctx.app.auth.clear_failures(ip).await;
+        Ok(check) if check.is_ok() => {
+            ctx.app.auth.attempt_succeeded(ip);
+            if let PasswordCheck::OkUpgraded(old) = check {
+                ctx.app.push_daemon_log(format!("root password hash upgraded from {} to sha512-crypt", old.as_str()));
+                ctx.app.audit.event("system", "shadow-hash-upgrade", format!("from={}", old.as_str()));
+            }
             Ok(())
         }
-        Ok(false) | Err(VerifyError::TooLong) => {
+        Ok(check) => {
+            ctx.app.audit.auth_failure(&peer, route);
+            if check == PasswordCheck::Unsupported
+                && !UNSUPPORTED_HASH_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                ctx.app.push_daemon_log(
+                    "root password in /etc/shadow uses a hash scheme this daemon cannot verify (only $1$, $5$, $6$); \
+                     set it again with `passwd` or `openssl passwd -6`"
+                        .to_string(),
+                );
+            }
+            Err(err_resp(StatusCode::UNAUTHORIZED, "Invalid administrator password"))
+        }
+        Err(VerifyError::TooLong) => {
+            ctx.app.audit.auth_failure(&peer, route);
             Err(err_resp(StatusCode::UNAUTHORIZED, "Invalid administrator password"))
         }
         Err(VerifyError::Busy) => Err(err_resp(
@@ -140,7 +190,10 @@ async fn check_root_password(ctx: &HttpCtx, ip: IpAddr, password: &str) -> Resul
     }
 }
 
+static UNSUPPORTED_HASH_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub async fn post_logout(State(ctx): State<HttpCtx>, headers: HeaderMap) -> Response {
+    // Recorded by the audit layer like every other mutating request.
     if let Some(tok) = extract_session_token(&headers) {
         ctx.app.auth.revoke_session(&tok).await;
     }
@@ -152,19 +205,54 @@ pub async fn post_logout(State(ctx): State<HttpCtx>, headers: HeaderMap) -> Resp
     resp
 }
 
+/// What the login screen may show before authentication: enough for its
+/// signal visual, and nothing that identifies the build or the serving cell
+/// (no version, PCI or ARFCN). A dedicated shape, so new snapshot fields never
+/// become public by default.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PublicPreview<'a> {
+    model: &'a str,
+    operator: &'a str,
+    rat: &'a str,
+    carriers: Vec<PublicCarrier<'a>>,
+    carrier_count: usize,
+    total_bandwidth_mhz: f64,
+    mimo: PublicMimo<'a>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PublicCarrier<'a> {
+    role: &'a str,
+    band: &'a str,
+    bandwidth_mhz: Option<f64>,
+}
+
+#[derive(serde::Serialize)]
+struct PublicMimo<'a> {
+    rat: &'a str,
+    rsrp: &'a [Option<f64>],
+    rsrq: &'a [Option<f64>],
+    sinr: &'a [Option<f64>],
+}
+
 pub async fn get_public_preview(State(ctx): State<HttpCtx>) -> Response {
     let m = ctx.app.modem.read().await;
     let total_mhz: f64 = m.carriers.iter().filter_map(|c| c.bandwidth_mhz).sum();
-    Json(serde_json::json!({
-        "version": ctx.app.version,
-        "model": if m.identity.model.is_empty() { "RM551E-GL" } else { &m.identity.model },
-        "operator": if m.operator.is_empty() { "Cellular WAN" } else { &m.operator },
-        "rat": m.mimo.rat,
-        "carriers": m.carriers,
-        "carrierCount": m.carriers.len(),
-        "totalBandwidthMhz": total_mhz,
-        "mimo": m.mimo,
-    }))
+    Json(PublicPreview {
+        model: if m.identity.model.is_empty() { "RM551E-GL" } else { &m.identity.model },
+        operator: if m.operator.is_empty() { "Cellular WAN" } else { &m.operator },
+        rat: &m.mimo.rat,
+        carriers: m
+            .carriers
+            .iter()
+            .map(|c| PublicCarrier { role: &c.role, band: &c.band, bandwidth_mhz: c.bandwidth_mhz })
+            .collect(),
+        carrier_count: m.carriers.len(),
+        total_bandwidth_mhz: total_mhz,
+        mimo: PublicMimo { rat: &m.mimo.rat, rsrp: &m.mimo.rsrp, rsrq: &m.mimo.rsrq, sinr: &m.mimo.sinr },
+    })
     .into_response()
 }
 
@@ -248,8 +336,22 @@ pub async fn get_overview_pulse(State(ctx): State<HttpCtx>) -> Response {
     .into_response()
 }
 
-pub async fn get_bootstrap(State(ctx): State<HttpCtx>) -> Response {
-    let modem = ctx.app.modem.read().await.clone();
+/// True when the caller is a `read` API token: monitoring credentials get
+/// status, never subscriber or household identifiers.
+fn is_read_token(who: &Option<axum::Extension<crate::http::AuthCtx>>) -> bool {
+    who.as_ref()
+        .and_then(|w| w.0.token.as_ref())
+        .is_some_and(|t| t.kind == crate::tokens::TokenKind::Read)
+}
+
+pub async fn get_bootstrap(
+    State(ctx): State<HttpCtx>,
+    who: Option<axum::Extension<crate::http::AuthCtx>>,
+) -> Response {
+    let mut modem = ctx.app.modem.read().await.clone();
+    if is_read_token(&who) && !modem.identity.phone_number.is_empty() {
+        modem.identity.phone_number = crate::parsers::mask_secret_id(&modem.identity.phone_number);
+    }
     let rsrp_hist: Vec<_> = ctx.app.rsrp_hist.read().await.iter().cloned().collect();
     let sinr_hist: Vec<_> = ctx.app.sinr_hist.read().await.iter().cloned().collect();
     let rsrq_hist: Vec<_> = ctx.app.rsrq_hist.read().await.iter().cloned().collect();
@@ -338,8 +440,19 @@ pub async fn post_modem_at(
     }
     let is_scan = crate::atguard::is_long_blocking_scan(&verdict);
     if verdict.class == crate::atguard::AtClass::Dangerous || is_scan {
-        // Any authenticated caller that reached this POST (sessions and rw
-        // tokens; read tokens never get here) may confirm.
+        // Dangerous lines include everything the guard does not recognise
+        // (fail closed), which on this modem family covers vendor commands
+        // that run shell code. Those stay with an interactive session; an
+        // rw token may confirm a long scan but not a dangerous command.
+        let is_token = who.as_ref().is_some_and(|w| w.0.token.is_some());
+        if verdict.class == crate::atguard::AtClass::Dangerous && is_token {
+            let mut resp = err_resp(
+                StatusCode::FORBIDDEN,
+                format!("Dangerous AT command: {}. API tokens cannot run it; use an interactive login session.", verdict.reason),
+            );
+            resp.extensions_mut().insert(note);
+            return resp;
+        }
         let may_operate = who.is_some();
         if !body.confirm || !may_operate {
             let label = if verdict.class == crate::atguard::AtClass::Dangerous {
@@ -448,7 +561,7 @@ pub async fn post_modem_imei(
             "IMEI must be 15 digits passing Luhn checksum validation",
         );
     }
-    match check_root_password(&ctx, peer.ip(), &body.password).await {
+    match check_root_password(&ctx, peer.ip(), &body.password, "/api/v1/modem/imei").await {
         Ok(()) => {}
         Err(resp) if resp.status() == StatusCode::UNAUTHORIZED => {
             return err_resp(StatusCode::FORBIDDEN, "Administrator password verification failed");
@@ -1959,7 +2072,10 @@ pub async fn post_antenna_align(State(ctx): State<HttpCtx>, Json(body): Json<Ali
     Json(serde_json::json!({ "status": "ok", "align": snap })).into_response()
 }
 
-pub async fn get_network_lan(State(ctx): State<HttpCtx>) -> Response {
+pub async fn get_network_lan(
+    State(ctx): State<HttpCtx>,
+    who: Option<axum::Extension<crate::http::AuthCtx>>,
+) -> Response {
     let native_mode = crate::dataplane::is_native_mode();
     let cmds = if native_mode {
         vec![("AT+QCFG=\"usbnet\"".into(), Duration::from_secs(4))]
@@ -1993,7 +2109,8 @@ pub async fn get_network_lan(State(ctx): State<HttpCtx>) -> Response {
         }
         (lan_ip, mpdn_rules, get_b(2), get_b(3))
     };
-    let arp_clients = read_arp_macs();
+    // LAN client MACs are household inventory: not for monitoring tokens.
+    let arp_clients = if is_read_token(&who) { Vec::new() } else { read_arp_macs() };
     let settings = ctx.app.settings.read().await.clone();
 
     let live_ttl = read_live_mangle_val("iptables", "--ttl-set");
@@ -4222,7 +4339,7 @@ pub async fn post_change_password(
             format!("New password must be at most {MAX_PASSWORD_LEN} characters"),
         );
     }
-    if let Err(resp) = check_root_password(&ctx, peer.ip(), &body.current_password).await {
+    if let Err(resp) = check_root_password(&ctx, peer.ip(), &body.current_password, "/api/v1/system/password").await {
         if resp.status() == StatusCode::UNAUTHORIZED {
             return err_resp(StatusCode::BAD_REQUEST, "Current password is incorrect");
         }
@@ -4660,7 +4777,7 @@ Settings for eth0:
                 // get_network_lan uses settings.mtu_value when /etc/firewall.user.mtu exists without active rmnet_data0
                 env.write("/etc/firewall.user.mtu", "ip link set rmnet_data0 mtu 1420\n");
                 ctx.app.settings.write().await.mtu_value = Some(1420);
-                let r_lan = get_network_lan(State(ctx.clone())).await;
+                let r_lan = get_network_lan(State(ctx.clone()), None).await;
                 assert_eq!(r_lan.status(), StatusCode::OK);
                 let lan_body = axum::body::to_bytes(r_lan.into_body(), 8192).await.unwrap();
                 let lan_v: serde_json::Value = serde_json::from_slice(&lan_body).unwrap();
@@ -4668,7 +4785,7 @@ Settings for eth0:
                 assert_eq!(lan_v["mtu"]["value"], 1420);
 
                 // get_bootstrap emits disconnected sessionUptime while keeping deviceUptime unchanged
-                let r_boot = get_bootstrap(State(ctx)).await;
+                let r_boot = get_bootstrap(State(ctx), None).await;
                 assert_eq!(r_boot.status(), StatusCode::OK);
                 let boot_body = axum::body::to_bytes(r_boot.into_body(), 16384).await.unwrap();
                 let boot_v: serde_json::Value = serde_json::from_slice(&boot_body).unwrap();
@@ -5428,8 +5545,8 @@ qcmap_lan.@profile[3].ippt_mac_addr='02:00:5e:10:00:01'\n";
         let peer = SocketAddr::from(([192, 168, 224, 50], 40000));
         let mut headers = HeaderMap::new();
         headers.insert(
-            header::AUTHORIZATION,
-            HeaderValue::from_str(&format!("Bearer {}", sess_keep.token)).unwrap(),
+            header::COOKIE,
+            HeaderValue::from_str(&format!("qm_session={}", sess_keep.token)).unwrap(),
         );
 
         crate::paths::TEST_ENV

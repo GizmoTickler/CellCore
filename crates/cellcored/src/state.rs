@@ -107,6 +107,8 @@ pub struct ModemSnapshot {
     pub thermals: Vec<TempSensor>,
     pub identity: ModemIdentity,
     pub public_ip: Option<String>,
+    /// Internal AT response cache; never part of any API or WebSocket payload.
+    #[serde(skip)]
     pub raw_commands: BTreeMap<String, String>,
 }
 

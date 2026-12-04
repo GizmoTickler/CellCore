@@ -178,7 +178,7 @@ fn resolve_listen_addrs(
 }
 
 fn main() {
-    let _ = rustls_rustcrypto::provider().install_default();
+    let _ = rustls::crypto::ring::default_provider().install_default();
 
     let args: Vec<String> = env::args().collect();
     let bin_name = args
@@ -231,6 +231,9 @@ fn main() {
         }
         _ => {}
     }
+
+    // Daemon path only, before any thread exists (the flag is per-thread).
+    let _ = auth::set_no_new_privs();
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
