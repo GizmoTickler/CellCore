@@ -189,7 +189,7 @@ async fn a_new_build_replaces_the_cached_one() {
     let old_etag = before.index().unwrap().identity.etag.clone();
 
     // nothing changed: the same set stays in place
-    cache.recheck().await;
+    cache.recheck(Duration::ZERO).await;
     assert!(Arc::ptr_eq(&before, &cache.current()));
 
     // an upgrade swaps the hashed chunk and the shell
@@ -197,7 +197,7 @@ async fn a_new_build_replaces_the_cached_one() {
     fs::remove_file(dir.join("assets/index-AAAA1111.js.br")).unwrap();
     fs::write(dir.join("assets/index-BBBB2222.js"), "export const answer = 43;\n").unwrap();
     fs::write(dir.join("index.html"), SHELL.replace("AAAA1111", "BBBB2222")).unwrap();
-    cache.recheck().await;
+    cache.recheck(Duration::ZERO).await;
     let after = cache.current();
     assert!(after.files.contains_key("assets/index-BBBB2222.js"));
     assert!(!after.files.contains_key("assets/index-AAAA1111.js"));
@@ -208,8 +208,150 @@ async fn a_new_build_replaces_the_cached_one() {
     // the packaged layout names the shell login.html
     fs::write(dir.join("login.html"), SHELL).unwrap();
     fs::remove_file(dir.join("index.html")).unwrap();
-    cache.recheck().await;
+    cache.recheck(Duration::ZERO).await;
     assert!(cache.current().index().is_some());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The web root is shared with the rest of the system. A large file that
+/// turns up there is never read into memory, and a link out of the root (or
+/// into the CGI tree) is not served at all.
+#[tokio::test]
+async fn large_files_are_streamed_and_links_out_of_the_root_are_ignored() {
+    let dir = web_root("bigfile");
+    let outside = fresh_dir("bigfile-outside");
+    fs::write(outside.join("shadow"), "root:$6$secret\n").unwrap();
+    std::os::unix::fs::symlink(outside.join("shadow"), dir.join("leak.txt")).unwrap();
+    std::os::unix::fs::symlink(&outside, dir.join("assets/outside")).unwrap();
+    std::os::unix::fs::symlink(dir.join("cgi-bin/secret.sh"), dir.join("cgi.txt")).unwrap();
+    std::os::unix::fs::symlink("/dev/zero", dir.join("zero.bin")).unwrap();
+    // a link that stays inside the root is an ordinary file
+    std::os::unix::fs::symlink(dir.join("favicon.svg"), dir.join("icon.svg")).unwrap();
+    // sparse: 1 GiB apparent size, no blocks. Reading it whole would be obvious.
+    let big_len: u64 = 1 << 30;
+    fs::File::create(dir.join("speedtest.bin")).unwrap().set_len(big_len).unwrap();
+    // above the per-file cap but small enough to fetch in a test
+    let mid_len = STATIC_FILE_MAX_IN_RAM + 12345;
+    let mid: Vec<u8> = (0..mid_len).map(|i| (i % 251) as u8).collect();
+    fs::write(dir.join("assets/blob-CCCC3333.bin"), &mid).unwrap();
+
+    let cache = Arc::new(StaticCache::new(dir.clone()));
+    let set = cache.current();
+    for gone in ["leak.txt", "assets/outside/shadow", "cgi.txt", "zero.bin"] {
+        assert!(!set.files.contains_key(gone), "{gone} must not be listed");
+    }
+    assert!(set.files.get("icon.svg").is_some_and(|f| f.identity.body.is_some()));
+    let big = &set.files["speedtest.bin"].identity;
+    assert!(big.body.is_none(), "never held in memory");
+    assert_eq!(big.len, big_len);
+    assert!(big.etag.to_str().unwrap().starts_with("\"m"), "validator from metadata, not from the bytes");
+    let held: u64 = set
+        .files
+        .values()
+        .flat_map(|f| [Some(&f.identity), f.br.as_ref(), f.gzip.as_ref()])
+        .flatten()
+        .filter_map(|v| v.body.as_ref().map(|b| b.len() as u64))
+        .sum();
+    assert!(held <= STATIC_CACHE_MAX_BYTES as u64);
+
+    let get = |uri: &'static str, method: Method| {
+        let cache = Arc::clone(&cache);
+        async move {
+            let req = axum::http::Request::builder().method(method).uri(uri).body(Body::empty()).unwrap();
+            static_handler(cache, req).await
+        }
+    };
+    assert_eq!(get("/leak.txt", Method::GET).await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(get("/assets/outside/shadow", Method::GET).await.status(), StatusCode::NOT_FOUND);
+
+    // HEAD and a conditional GET of the huge file touch no data at all
+    let r = get("/speedtest.bin", Method::HEAD).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(hdr(&r, "content-length"), big_len.to_string());
+    let etag = hdr(&r, "etag").to_string();
+    let req = axum::http::Request::builder()
+        .uri("/speedtest.bin")
+        .header(header::IF_NONE_MATCH, &etag)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(static_handler(Arc::clone(&cache), req).await.status(), StatusCode::NOT_MODIFIED);
+    // a GET hands back a stream: the first frame is one bounded chunk
+    let r = get("/speedtest.bin", Method::GET).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let mut body = r.into_body().into_data_stream();
+    let first = futures_util::StreamExt::next(&mut body).await.unwrap().unwrap();
+    assert!(!first.is_empty() && first.len() as u64 <= STATIC_STREAM_CHUNK);
+    drop(body);
+
+    // the streamed file arrives complete and unchanged
+    let r = get("/assets/blob-CCCC3333.bin", Method::GET).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(hdr(&r, "content-length"), mid_len.to_string());
+    let got = axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap();
+    assert!(got[..] == mid[..]);
+
+    // replaced since the scan: not sent under the old validator and length
+    fs::write(dir.join("assets/blob-CCCC3333.bin"), &mid[..mid.len() - 1]).unwrap();
+    assert_eq!(get("/assets/blob-CCCC3333.bin", Method::GET).await.status(), StatusCode::NOT_FOUND);
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&outside);
+}
+
+/// A page load right after an in-place upgrade gets the new shell, so the
+/// chunks it names exist; and a burst of requests costs one directory walk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_shell_follows_an_upgrade_and_bursts_share_one_check() {
+    use std::sync::atomic::Ordering;
+    let dir = web_root("shell-upgrade");
+    let cache = Arc::new(StaticCache::new(dir.clone()));
+    let get = |uri: &'static str| {
+        let cache = Arc::clone(&cache);
+        async move {
+            let req = axum::http::Request::builder().uri(uri).body(Body::empty()).unwrap();
+            static_handler(cache, req).await
+        }
+    };
+    assert!(text(get("/").await).await.contains("AAAA1111"));
+
+    fs::remove_file(dir.join("assets/index-AAAA1111.js")).unwrap();
+    fs::remove_file(dir.join("assets/index-AAAA1111.js.br")).unwrap();
+    fs::write(dir.join("assets/index-BBBB2222.js"), "export const answer = 43;\n").unwrap();
+    fs::write(dir.join("index.html"), SHELL.replace("AAAA1111", "BBBB2222")).unwrap();
+    cache.forget_last_check();
+    let shell = text(get("/").await).await;
+    assert!(shell.contains("BBBB2222") && !shell.contains("AAAA1111"), "first load after the upgrade is the new shell");
+    assert_eq!(get("/assets/index-BBBB2222.js").await.status(), StatusCode::OK);
+    assert_eq!(get("/assets/index-AAAA1111.js").await.status(), StatusCode::NOT_FOUND);
+
+    // 64 concurrent misses on a stale cache: one listing between them
+    cache.forget_last_check();
+    let before = cache.listings.load(Ordering::Relaxed);
+    let mut burst = tokio::task::JoinSet::new();
+    for _ in 0..64 {
+        let cache = Arc::clone(&cache);
+        burst.spawn(async move {
+            let req = axum::http::Request::builder().uri("/assets/nope-DDDD4444.js").body(Body::empty()).unwrap();
+            static_handler(cache, req).await.status()
+        });
+    }
+    while let Some(status) = burst.join_next().await {
+        assert_eq!(status.unwrap(), StatusCode::NOT_FOUND);
+    }
+    assert_eq!(cache.listings.load(Ordering::Relaxed) - before, 1);
+
+    // the same for a burst of asset hits, which only schedule a background check
+    cache.forget_last_check();
+    let before = cache.listings.load(Ordering::Relaxed);
+    for _ in 0..32 {
+        assert_eq!(get("/assets/index-BBBB2222.js").await.status(), StatusCode::OK);
+    }
+    for _ in 0..200 {
+        if !cache.bg_check.load(Ordering::Acquire) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(cache.listings.load(Ordering::Relaxed) - before, 1);
     let _ = fs::remove_dir_all(&dir);
 }
 

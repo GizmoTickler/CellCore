@@ -1371,6 +1371,12 @@ struct StaticHit;
 /// variants plus fonts; anything beyond the budget is read from disk per request.
 const STATIC_CACHE_MAX_BYTES: usize = 6 * 1024 * 1024;
 const STATIC_CACHE_MAX_FILES: usize = 2048;
+/// Largest single file read into memory (to cache and hash it). The web root
+/// is shared with the rest of the system, so anything larger that turns up
+/// there is never read whole: it gets a validator from its size and mtime and
+/// is streamed from disk in `STATIC_STREAM_CHUNK` pieces.
+const STATIC_FILE_MAX_IN_RAM: u64 = 4 * 1024 * 1024;
+const STATIC_STREAM_CHUNK: u64 = 64 * 1024;
 const STATIC_MAX_DEPTH: usize = 6;
 /// An uncompressed body this small is kept in RAM even when a precompressed
 /// variant exists (clients that send no Accept-Encoding are rare).
@@ -1381,6 +1387,9 @@ const STATIC_GZIP_AT_LOAD_MIN: u64 = 256;
 const STATIC_GZIP_AT_LOAD_MAX: u64 = 512 * 1024;
 /// How often the directory is re-checked for a UI upgrade (metadata only).
 const STATIC_RECHECK: Duration = Duration::from_secs(5);
+/// A request for the app shell waits for a re-check when the last one is older
+/// than this, so the shell and the hashed chunks it names come from one build.
+const STATIC_SHELL_RECHECK: Duration = Duration::from_secs(1);
 /// A miss under /assets/ re-checks at once (a new build's chunk requested
 /// right after an upgrade), but not more often than this.
 const STATIC_MISS_RECHECK_MIN: Duration = Duration::from_secs(2);
@@ -1392,9 +1401,11 @@ const SPA_ROUTES: &[&str] = &["login", "overview", "cellular", "network", "diagn
 struct StaticVariant {
     etag: HeaderValue,
     len: u64,
-    /// `None`: over the RAM budget (or a large uncompressed twin); read from `path`.
+    /// `None`: over the RAM budget (or a large uncompressed twin); streamed from `path`.
     body: Option<axum::body::Bytes>,
     path: PathBuf,
+    /// mtime (s, ns) at the scan; a streamed file must still match it.
+    stamp: (i64, i64),
 }
 
 struct StaticFile {
@@ -1419,9 +1430,13 @@ impl StaticSet {
 pub(crate) struct StaticCache {
     www: PathBuf,
     set: std::sync::RwLock<Arc<StaticSet>>,
-    /// mono_ms of the last directory check.
+    /// mono_ms at which the last completed directory check started.
     checked_ms: std::sync::atomic::AtomicU64,
+    /// A background check is queued or running.
+    bg_check: std::sync::atomic::AtomicBool,
     reload: tokio::sync::Mutex<()>,
+    #[cfg(test)]
+    listings: std::sync::atomic::AtomicU64,
 }
 
 fn static_content_type(name: &str) -> &'static str {
@@ -1454,22 +1469,49 @@ fn static_is_text(content_type: &str) -> bool {
 }
 
 /// (relative path, absolute path, size, mtime s, mtime ns), sorted by path.
-type StaticListing = Vec<(String, PathBuf, u64, i64, i64)>;
+type StaticEntry = (String, PathBuf, u64, i64, i64);
+type StaticListing = Vec<StaticEntry>;
 
+/// Top-level names under the web root that are never served from here: the
+/// raw CGI sources and LuCI's own tree (served by the proxy).
+fn static_excluded_top(name: &str) -> bool {
+    name.eq_ignore_ascii_case("cgi-bin") || name == "luci-static"
+}
+
+/// Metadata only; no file is opened. Symbolic links are followed only to a
+/// regular file that is itself servable from inside the web root: a link out
+/// of the root (into /tmp, /data, a device node) is not listed, and linked
+/// directories are not walked.
 fn list_static_files(www: &Path) -> StaticListing {
     use std::os::unix::fs::MetadataExt;
     let mut out = Vec::new();
-    let mut stack = vec![(www.to_path_buf(), String::new(), 0usize)];
+    let Ok(root) = fs::canonicalize(www) else { return out };
+    let mut stack = vec![(root.clone(), String::new(), 0usize)];
     while let Some((dir, rel, depth)) = stack.pop() {
         let Ok(rd) = fs::read_dir(&dir) else { continue };
         for ent in rd.flatten() {
             let Ok(name) = ent.file_name().into_string() else { continue };
-            // Never the raw CGI sources or LuCI's own tree (served by the proxy).
-            if name.starts_with('.') || (depth == 0 && (name.eq_ignore_ascii_case("cgi-bin") || name == "luci-static")) {
+            if name.starts_with('.') || (depth == 0 && static_excluded_top(&name)) {
                 continue;
             }
-            let path = ent.path();
-            let Ok(meta) = fs::metadata(&path) else { continue };
+            let mut path = ent.path();
+            let Ok(mut meta) = fs::symlink_metadata(&path) else { continue };
+            if meta.file_type().is_symlink() {
+                let Ok(target) = fs::canonicalize(&path) else { continue };
+                let Ok(inside) = target.strip_prefix(&root) else { continue };
+                let mut parts = inside.components().map(|c| c.as_os_str().to_string_lossy());
+                let servable = match parts.next() {
+                    Some(first) => !static_excluded_top(&first) && !first.starts_with('.') && parts.all(|p| !p.starts_with('.')),
+                    None => false,
+                };
+                match fs::symlink_metadata(&target) {
+                    Ok(m) if servable && m.is_file() => {
+                        meta = m;
+                        path = target;
+                    }
+                    _ => continue,
+                }
+            }
             let rel_path = if rel.is_empty() { name } else { format!("{rel}/{name}") };
             if meta.is_dir() {
                 if depth + 1 < STATIC_MAX_DEPTH {
@@ -1504,24 +1546,55 @@ fn static_etag(bytes: &[u8]) -> HeaderValue {
     HeaderValue::from_str(&format!("\"{}\"", hex::encode(&d[..12]))).unwrap_or_else(|_| HeaderValue::from_static("\"0\""))
 }
 
+/// Validator for a file that is not read at load: its size and mtime.
+fn static_meta_etag(size: u64, mtime_s: i64, mtime_ns: i64) -> HeaderValue {
+    HeaderValue::from_str(&format!("\"m{size:x}-{mtime_s:x}-{mtime_ns:x}\""))
+        .unwrap_or_else(|_| HeaderValue::from_static("\"0\""))
+}
+
+/// The file's bytes, only if it still has the size the scan saw. Never reads
+/// more than `size + 1` bytes, whatever the file has grown to since.
+fn read_static_exact(path: &Path, size: u64) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let mut bytes = Vec::with_capacity(size as usize);
+    fs::File::open(path)?.take(size + 1).read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 == size).then_some(bytes))
+}
+
 fn load_static_set(listing: StaticListing, fingerprint: [u8; 32]) -> StaticSet {
     use std::io::Write;
-    let by_rel: std::collections::HashMap<&str, &PathBuf> = listing.iter().map(|(r, p, ..)| (r.as_str(), p)).collect();
-    let mut budget = STATIC_CACHE_MAX_BYTES;
-    let mut load = |path: &PathBuf, keep: bool| -> Option<StaticVariant> {
-        let bytes = fs::read(path).ok()?;
-        let etag = static_etag(&bytes);
-        let len = bytes.len() as u64;
-        let body = if keep && bytes.len() <= budget {
-            budget -= bytes.len();
-            Some(axum::body::Bytes::from(bytes))
-        } else {
-            None
-        };
-        Some(StaticVariant { etag, len, body, path: path.clone() })
+    let by_rel: std::collections::HashMap<&str, &StaticEntry> = listing.iter().map(|e| (e.0.as_str(), e)).collect();
+    let mut budget = STATIC_CACHE_MAX_BYTES as u64;
+    // Only a file that will be kept in RAM is read (and hashed for its
+    // validator); every other one is described by its metadata alone.
+    let mut load = |entry: &StaticEntry, keep: bool| -> Option<StaticVariant> {
+        let (_, path, size, mtime_s, mtime_ns) = entry;
+        let stamp = (*mtime_s, *mtime_ns);
+        if keep
+            && *size <= STATIC_FILE_MAX_IN_RAM
+            && *size <= budget
+            && let Some(bytes) = read_static_exact(path, *size).ok()?
+        {
+            budget -= *size;
+            return Some(StaticVariant {
+                etag: static_etag(&bytes),
+                len: *size,
+                body: Some(axum::body::Bytes::from(bytes)),
+                path: path.clone(),
+                stamp,
+            });
+        }
+        Some(StaticVariant {
+            etag: static_meta_etag(*size, *mtime_s, *mtime_ns),
+            len: *size,
+            body: None,
+            path: path.clone(),
+            stamp,
+        })
     };
     let mut files = std::collections::HashMap::new();
-    for (rel, path, size, ..) in &listing {
+    for entry in &listing {
+        let (rel, _, size, ..) = entry;
         // A precompressed sibling is a variant of its base file, not a file.
         if let Some(base) = rel.strip_suffix(".br").or_else(|| rel.strip_suffix(".gz"))
             && by_rel.contains_key(base)
@@ -1532,7 +1605,7 @@ fn load_static_set(listing: StaticListing, fingerprint: [u8; 32]) -> StaticSet {
         let br = by_rel.get(format!("{rel}.br").as_str()).and_then(|p| load(p, true));
         let mut gzip = by_rel.get(format!("{rel}.gz").as_str()).and_then(|p| load(p, true));
         let has_encoded = br.is_some() || gzip.is_some();
-        let Some(identity) = load(path, !has_encoded || *size <= STATIC_INLINE_IDENTITY_MAX) else {
+        let Some(identity) = load(entry, !has_encoded || *size <= STATIC_INLINE_IDENTITY_MAX) else {
             continue;
         };
         if !has_encoded
@@ -1550,6 +1623,7 @@ fn load_static_set(listing: StaticListing, fingerprint: [u8; 32]) -> StaticSet {
                     len: gz.len() as u64,
                     body: Some(axum::body::Bytes::from(gz)),
                     path: PathBuf::new(),
+                    stamp: (0, 0),
                 });
             }
         }
@@ -1560,13 +1634,17 @@ fn load_static_set(listing: StaticListing, fingerprint: [u8; 32]) -> StaticSet {
 
 impl StaticCache {
     pub(crate) fn new(www: PathBuf) -> Self {
+        let started = crate::state::mono_ms();
         let listing = list_static_files(&www);
         let fp = static_fingerprint(&listing);
         Self {
             www,
             set: std::sync::RwLock::new(Arc::new(load_static_set(listing, fp))),
-            checked_ms: std::sync::atomic::AtomicU64::new(crate::state::mono_ms()),
+            checked_ms: std::sync::atomic::AtomicU64::new(started),
+            bg_check: std::sync::atomic::AtomicBool::new(false),
             reload: tokio::sync::Mutex::new(()),
+            #[cfg(test)]
+            listings: std::sync::atomic::AtomicU64::new(1),
         }
     }
 
@@ -1575,18 +1653,33 @@ impl StaticCache {
     }
 
     fn check_age(&self) -> Duration {
-        Duration::from_millis(
-            crate::state::mono_ms().saturating_sub(self.checked_ms.load(std::sync::atomic::Ordering::Acquire)),
-        )
+        match self.checked_ms.load(std::sync::atomic::Ordering::Acquire) {
+            // mono_ms() is never 0: no completed check on record.
+            0 => Duration::MAX,
+            at => Duration::from_millis(crate::state::mono_ms().saturating_sub(at)),
+        }
+    }
+
+    /// Test seam: make the last check look arbitrarily old.
+    #[cfg(test)]
+    fn forget_last_check(&self) {
+        self.checked_ms.store(0, std::sync::atomic::Ordering::Release);
     }
 
     /// Re-list the directory and, if anything changed, swap in a freshly
     /// loaded set. One at a time; the old set keeps serving meanwhile, so a
-    /// tab sees one consistent build.
-    async fn recheck(self: &Arc<Self>) {
+    /// tab sees one consistent build. A caller that waited behind another
+    /// check does not repeat it: the listing runs only when the last
+    /// completed one started at least `min_age` ago, so a burst of requests
+    /// costs one walk of the directory.
+    async fn recheck(&self, min_age: Duration) {
         let _one = self.reload.lock().await;
-        self.checked_ms
-            .store(crate::state::mono_ms(), std::sync::atomic::Ordering::Release);
+        if self.check_age() < min_age {
+            return;
+        }
+        let started = crate::state::mono_ms();
+        #[cfg(test)]
+        self.listings.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let www = self.www.clone();
         let have = self.current().fingerprint;
         let fresh = crate::paths::spawn_blocking(move || {
@@ -1598,7 +1691,49 @@ impl StaticCache {
         if let Ok(Some(set)) = fresh {
             *self.set.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(set);
         }
+        // Stamped with the start time and only once the result is in place:
+        // whoever waited on the lock sees a fresh check and the new set.
+        self.checked_ms.store(started, std::sync::atomic::Ordering::Release);
     }
+
+    /// Start one background check unless one is already queued or running.
+    fn recheck_in_background(self: &Arc<Self>) {
+        use std::sync::atomic::Ordering;
+        if self.bg_check.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return;
+        }
+        let bg = Arc::clone(self);
+        tokio::spawn(async move {
+            bg.recheck(STATIC_RECHECK).await;
+            bg.bg_check.store(false, Ordering::Release);
+        });
+    }
+}
+
+/// Body for a variant that is not held in memory: the file is streamed in
+/// bounded chunks. `None` when it is no longer the file the scan described
+/// (it must not go out under the old validator and length).
+async fn static_disk_body(variant: &StaticVariant) -> Option<Body> {
+    use std::os::unix::fs::MetadataExt;
+    use tokio::io::AsyncReadExt;
+    let file = tokio::fs::File::open(&variant.path).await.ok()?;
+    let meta = file.metadata().await.ok()?;
+    if !meta.is_file() || meta.len() != variant.len || (meta.mtime(), meta.mtime_nsec()) != variant.stamp {
+        return None;
+    }
+    let stream = futures_util::stream::try_unfold((file, variant.len), |(mut file, left)| async move {
+        if left == 0 {
+            return Ok(None);
+        }
+        let mut buf = vec![0u8; left.min(STATIC_STREAM_CHUNK) as usize];
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "static file shrank while being sent"));
+        }
+        buf.truncate(n);
+        Ok::<_, std::io::Error>(Some((axum::body::Bytes::from(buf), (file, left - n as u64))))
+    });
+    Some(Body::from_stream(stream))
 }
 
 /// True when `Accept-Encoding` lists `enc` (or `*`) with a non-zero weight.
@@ -1646,10 +1781,9 @@ async fn serve_static_file(file: &StaticFile, immutable: bool, method: &Method, 
         } else {
             match &variant.body {
                 Some(b) => Response::new(Body::from(b.clone())),
-                None => match tokio::fs::read(&variant.path).await {
-                    // A file replaced since the scan must not be sent under the old validator.
-                    Ok(bytes) if bytes.len() as u64 == variant.len => Response::new(Body::from(bytes)),
-                    _ => return static_not_found_plain(),
+                None => match static_disk_body(variant).await {
+                    Some(body) => Response::new(body),
+                    None => return static_not_found_plain(),
                 },
             }
         };
@@ -1703,24 +1837,24 @@ async fn static_handler(cache: Arc<StaticCache>, req: Request) -> Response {
     let rel = segs.iter().filter(|s| !s.is_empty()).map(String::as_str).collect::<Vec<_>>().join("/");
     let in_assets = segs.first().is_some_and(|s| s == "assets");
 
-    if cache.check_age() >= STATIC_RECHECK {
-        // Stamp first so a burst of requests starts one check, not many.
-        cache
-            .checked_ms
-            .store(crate::state::mono_ms(), std::sync::atomic::Ordering::Release);
-        let bg = Arc::clone(&cache);
-        tokio::spawn(async move { bg.recheck().await });
+    let shell = rel.is_empty() || (segs.len() == 1 && SPA_ROUTES.contains(&rel.as_str()));
+    let known = !rel.is_empty() && cache.current().files.contains_key(&rel);
+    let age = cache.check_age();
+    if shell && !known && age >= STATIC_SHELL_RECHECK {
+        // The shell names hashed chunks: answer from the build that is on
+        // disk now, not from one an upgrade has just replaced.
+        cache.recheck(STATIC_SHELL_RECHECK).await;
+    } else if in_assets && !known && age >= STATIC_MISS_RECHECK_MIN {
+        // A new build's chunk requested right after an upgrade.
+        cache.recheck(STATIC_MISS_RECHECK_MIN).await;
+    } else if age >= STATIC_RECHECK {
+        cache.recheck_in_background();
     }
-    let mut set = cache.current();
-    if !rel.is_empty() && in_assets && !set.files.contains_key(&rel) && cache.check_age() >= STATIC_MISS_RECHECK_MIN {
-        cache.recheck().await;
-        set = cache.current();
-    }
+    let set = cache.current();
 
     if let Some(file) = (!rel.is_empty()).then(|| set.files.get(&rel)).flatten() {
         return serve_static_file(file, in_assets, req.method(), req.headers()).await;
     }
-    let shell = rel.is_empty() || (segs.len() == 1 && SPA_ROUTES.contains(&rel.as_str()));
     match set.index() {
         Some(index) if shell => serve_static_file(index, false, req.method(), req.headers()).await,
         _ => static_not_found_plain(),
