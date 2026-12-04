@@ -165,6 +165,10 @@ pub fn detect_firewall_bin() -> &'static str {
 
 async fn fw_reload(fw: &str) -> Result<(), String> {
     let out = run(fw, &["reload"], super::exec::ExecOpts::new(60, 64 * KIB)).await?;
+    // A reload rebuilds fw4's chains. The native forward-accept rule normally comes back
+    // through its fw4 include; ask the dataplane to verify right away instead of waiting
+    // for its periodic check (a failed reload can leave a partial ruleset too).
+    crate::dataplane::request_native_firewall_heal();
     if out.ok() { Ok(()) } else { Err(out.err_summary(&format!("{fw} reload"))) }
 }
 
@@ -257,6 +261,7 @@ pub fn restore_pending_rollback_blocking(actions: &mut Vec<String>, warnings: &m
     if let Err(e) = crate::uci::run_cmd_blocking(fw, &["reload"]) {
         warnings.push(format!("firewall startup rollback {fw} reload: {e}"));
     }
+    crate::dataplane::request_native_firewall_heal();
     let _ = std::fs::remove_file(path);
     actions.push(format!(
         "Auto-restored unconfirmed firewall rollback via {fw}: {}",

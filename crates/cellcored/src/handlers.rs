@@ -2997,6 +2997,7 @@ async fn repair_qcmap_wwan_uci_inner(profiles: &std::collections::BTreeSet<u32>)
     if changed_net || changed_fw || changed_dhcp {
         let _ = run_cmd("ubus", &["call", "network", "reload"], Duration::from_secs(5)).await;
         let _ = run_cmd("/etc/init.d/firewall", &["reload"], Duration::from_secs(10)).await;
+        crate::dataplane::request_native_firewall_heal();
         let _ = run_cmd("/etc/init.d/dnsmasq", &["reload"], Duration::from_secs(5)).await;
     }
 

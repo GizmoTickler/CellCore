@@ -642,13 +642,15 @@ async fn reload_network() -> Result<(), String> {
 }
 
 async fn reload_firewall() -> Result<(), String> {
-    match run_ok("fw4", &["reload"], 60, 64 * KIB).await {
+    let res = match run_ok("fw4", &["reload"], 60, 64 * KIB).await {
         Ok(_) => Ok(()),
         Err(e) if e.starts_with("spawn fw4:") => {
             run_ok("fw3", &["reload"], 60, 64 * KIB).await.map(|_| ())
         }
         Err(e) => Err(e),
-    }
+    };
+    crate::dataplane::request_native_firewall_heal();
+    res
 }
 
 pub async fn post_install(
