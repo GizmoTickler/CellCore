@@ -103,14 +103,21 @@ pub fn in_window(now: u16, start: u16, end: u16) -> bool {
     }
 }
 
+/// Dedupe map and rolling-hour send window for one class of events.
 #[derive(Debug, Default)]
-pub struct Gate {
+struct Bucket {
     last_sent: HashMap<String, u64>,
     window: VecDeque<u64>,
-    /// Dedicated dedupe & rolling-hour rate-limit bucket for `EventKind::SmsReceived`
-    /// so an external SMS flood can never starve critical WAN/failover alerts.
-    sms_last_sent: HashMap<String, u64>,
-    sms_window: VecDeque<u64>,
+}
+
+#[derive(Debug, Default)]
+pub struct Gate {
+    /// Everything the device itself raises (WAN, failover, modem, system).
+    device: Bucket,
+    /// `EventKind::SmsReceived`: anyone who knows the number can send SMS.
+    sms: Bucket,
+    /// `EventKind::LoginThrottled`: anyone on the LAN can fail a login.
+    login: Bucket,
 }
 
 impl Gate {
@@ -129,10 +136,13 @@ impl Gate {
         {
             return Err(Suppress::Quiet);
         }
-        let (last_sent, window) = if kind == EventKind::SmsReceived {
-            (&mut self.sms_last_sent, &mut self.sms_window)
-        } else {
-            (&mut self.last_sent, &mut self.window)
+        // Events an outside party can cause at will are deduped and
+        // rate-limited apart from the device's own, so a flood of them can
+        // never use up the budget WAN/failover/modem alerts are sent from.
+        let Bucket { last_sent, window } = match kind {
+            EventKind::SmsReceived => &mut self.sms,
+            EventKind::LoginThrottled => &mut self.login,
+            _ => &mut self.device,
         };
         let key = format!("{}|{title}", kind.as_str());
         if cfg.dedupe_secs > 0
@@ -775,7 +785,7 @@ mod tests {
         for i in 0..(DEDUPE_MAP_CAP as u64 * 3) {
             let _ = g.decide(&c, EventKind::FailoverStart, Severity::Warning, &format!("t{i}"), i, 0);
         }
-        assert!(g.last_sent.len() <= DEDUPE_MAP_CAP);
+        assert!(g.device.last_sent.len() <= DEDUPE_MAP_CAP);
     }
 
     fn notice() -> Notice {
@@ -898,6 +908,44 @@ mod tests {
             g.decide(&c, EventKind::FailoverEnd, Severity::Info, "failover end", 33, 600),
             Ok(())
         );
+    }
+
+    /// Lockouts cost an unauthenticated LAN client six requests each. However
+    /// many addresses it uses, they collapse into one notification per dedupe
+    /// window and never touch the budget the device's own alerts use.
+    #[test]
+    fn login_lockouts_cannot_starve_device_alerts() {
+        let mut g = Gate::default();
+        let c = cfg(); // rate_per_hour = 3, dedupe 900 s
+        let title = crate::handlers::LOGIN_THROTTLED_PEER_TITLE;
+        let mut sent = 0;
+        for i in 0..20u64 {
+            // 20 lockouts from 20 addresses inside ten minutes
+            if g.decide(&c, EventKind::LoginThrottled, Severity::Warning, title, i * 30, 600).is_ok() {
+                sent += 1;
+            }
+        }
+        assert_eq!(sent, 1, "one notification for the whole burst");
+        for (kind, sev, what) in [
+            (EventKind::FailoverStart, Severity::Warning, "failover"),
+            (EventKind::RegistrationLost, Severity::Critical, "reg lost"),
+            (EventKind::ModemSsr, Severity::Critical, "ssr"),
+        ] {
+            assert_eq!(g.decide(&c, kind, sev, what, 601, 600), Ok(()), "{what}");
+        }
+
+        // Even with dedupe off and a different title each time, the lockouts
+        // only ever spend their own hourly budget.
+        let mut g = Gate::default();
+        let mut c = cfg();
+        c.dedupe_secs = 0;
+        let sent = (0..20u64)
+            .filter(|i| g.decide(&c, EventKind::LoginThrottled, Severity::Warning, &format!("lockout {i}"), i * 30, 600).is_ok())
+            .count();
+        assert_eq!(sent, c.rate_per_hour as usize);
+        for i in 0..c.rate_per_hour as u64 {
+            assert_eq!(g.decide(&c, EventKind::FailoverStart, Severity::Warning, &format!("failover {i}"), 700 + i, 600), Ok(()));
+        }
     }
 
     #[test]

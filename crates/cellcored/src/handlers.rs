@@ -81,7 +81,7 @@ pub async fn post_login(
     Json(body): Json<LoginReq>,
 ) -> Response {
     let ip: IpAddr = peer.ip();
-    match check_root_password(&ctx, ip, &body.password, "/api/v1/auth/login").await {
+    match check_root_password(&ctx, ip, &body.password, "/api/v1/auth/login", false).await {
         Ok(()) => {}
         Err(resp) => return resp,
     }
@@ -128,25 +128,35 @@ fn throttled_resp(retry_after_secs: u64) -> Response {
     resp
 }
 
+pub(crate) const LOGIN_THROTTLED_PEER_TITLE: &str = "Password attempts locked out";
+pub(crate) const LOGIN_THROTTLED_GLOBAL_TITLE: &str = "Password attempts are being throttled for all new addresses";
+
 /// Throttled, length-capped, concurrency-bounded root password check shared
 /// by login, IMEI edit and password change. The attempt is counted *before*
 /// hashing; failures are recorded per peer in the audit log (aggregated, so
 /// guessing cannot flush real entries) and a lockout raises one event.
+///
+/// `authenticated`: the route is behind the session/token check, so the
+/// caller already holds a credential and the budget shared by unknown
+/// addresses does not apply (the per-address limit still does).
 #[allow(clippy::result_large_err)]
-async fn check_root_password(ctx: &HttpCtx, ip: IpAddr, password: &str, route: &str) -> Result<(), Response> {
+async fn check_root_password(ctx: &HttpCtx, ip: IpAddr, password: &str, route: &str, authenticated: bool) -> Result<(), Response> {
     let peer = ip.to_string();
-    if let Err(t) = ctx.app.auth.begin_attempt(ip) {
+    if let Err(t) = ctx.app.auth.begin_attempt(ip, authenticated) {
         ctx.app.audit.auth_failure(&peer, route);
         if t.first {
+            // The title is fixed per scope: notifications are deduplicated on
+            // it, so the address and the wait go in the detail (and the log).
             let (title, scope) = match t.scope {
-                ThrottleScope::Peer => (format!("Password attempts from {peer} locked out for {}s", t.retry_after_secs), "peer"),
-                ThrottleScope::Global => ("Password attempts are being throttled for all new addresses".to_string(), "global"),
+                ThrottleScope::Peer => (LOGIN_THROTTLED_PEER_TITLE, "peer"),
+                ThrottleScope::Global => (LOGIN_THROTTLED_GLOBAL_TITLE, "global"),
             };
-            ctx.app.push_daemon_log(format!("{title} ({route})"));
+            ctx.app
+                .push_daemon_log(format!("{title}: {peer} for {}s ({route})", t.retry_after_secs));
             crate::obs::emit(
                 crate::obs::EventKind::LoginThrottled,
                 crate::obs::Severity::Warning,
-                title,
+                title.to_string(),
                 serde_json::json!({ "peer": peer, "route": route, "scope": scope, "retryAfterSecs": t.retry_after_secs }),
             );
         }
@@ -159,7 +169,7 @@ async fn check_root_password(ctx: &HttpCtx, ip: IpAddr, password: &str, route: &
         .await
     {
         Ok(check) if check.is_ok() => {
-            ctx.app.auth.attempt_succeeded(ip);
+            ctx.app.auth.attempt_succeeded(ip, authenticated);
             if let PasswordCheck::OkUpgraded(old) = check {
                 ctx.app.push_daemon_log(format!("root password hash upgraded from {} to sha512-crypt", old.as_str()));
                 ctx.app.audit.event("system", "shadow-hash-upgrade", format!("from={}", old.as_str()));
@@ -561,7 +571,7 @@ pub async fn post_modem_imei(
             "IMEI must be 15 digits passing Luhn checksum validation",
         );
     }
-    match check_root_password(&ctx, peer.ip(), &body.password, "/api/v1/modem/imei").await {
+    match check_root_password(&ctx, peer.ip(), &body.password, "/api/v1/modem/imei", true).await {
         Ok(()) => {}
         Err(resp) if resp.status() == StatusCode::UNAUTHORIZED => {
             return err_resp(StatusCode::FORBIDDEN, "Administrator password verification failed");
@@ -4339,7 +4349,7 @@ pub async fn post_change_password(
             format!("New password must be at most {MAX_PASSWORD_LEN} characters"),
         );
     }
-    if let Err(resp) = check_root_password(&ctx, peer.ip(), &body.current_password, "/api/v1/system/password").await {
+    if let Err(resp) = check_root_password(&ctx, peer.ip(), &body.current_password, "/api/v1/system/password", true).await {
         if resp.status() == StatusCode::UNAUTHORIZED {
             return err_resp(StatusCode::BAD_REQUEST, "Current password is incorrect");
         }

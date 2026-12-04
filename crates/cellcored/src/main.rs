@@ -233,7 +233,10 @@ fn main() {
     }
 
     // Daemon path only, before any thread exists (the flag is per-thread).
-    let _ = auth::set_no_new_privs();
+    // The outcome goes to the daemon log once it exists; a refusal also to stderr.
+    if let auth::NoNewPrivs::Refused(errno) = auth::apply_no_new_privs() {
+        eprintln!("cellcored: PR_SET_NO_NEW_PRIVS refused (errno {errno})");
+    }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -292,7 +295,7 @@ async fn async_main() {
         eprintln!("cellcored: device lock unavailable ({e}); CLI falls back to process detection");
     }
     let smd = SmdClient::spawn(smd_dev);
-    let auth = AuthStore::new(paths::p(SESSION_DIR));
+    let auth = AuthStore::new(paths::p(SESSION_DIR)).with_known_peers(paths::p(auth::KNOWN_PEERS_FILE));
     auth.ensure_dir();
 
     let (ws_tx, _) = broadcast::channel(64);
@@ -380,6 +383,9 @@ async fn async_main() {
     state.audit.spawn_flusher();
 
     state.push_daemon_log(format!("cellcored v{} started", state.version));
+    if let Some(outcome) = auth::no_new_privs_outcome() {
+        state.push_daemon_log(outcome.log_line());
+    }
     obs::start(&state);
     vpn::start(&state);
     dataplane::start(&state);
