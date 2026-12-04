@@ -8,6 +8,8 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build && node scripts/precompress-dist.mjs",
     "preview": "vite preview",
+    "test": "node --test src/lib/__tests__/",
+    "icons": "node scripts/gen-icons.mjs",
     "build-package-linux": "rm -rf dist root && npm run build && mkdir -p root/www root/etc/init.d root/usr/sbin root/usr/bin && cp -a dist/. root/www/ && mv root/www/index.html root/www/login.html && cp -f target/aarch64-unknown-linux-musl/release/cellcored root/usr/sbin/cellcored && chmod 0755 root/usr/sbin/cellcored && cp -f scripts/etc/init.d/cellcored root/etc/init.d/cellcored && chmod 0755 root/etc/init.d/cellcored && ln -sf cellcored root/usr/sbin/r10-modem-ctl && ln -sf ../sbin/cellcored root/usr/bin/cellctl && ln -sf ../sbin/cellcored root/usr/bin/menu"
   },
   "dependencies": {
