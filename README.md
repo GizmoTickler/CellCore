@@ -22,7 +22,7 @@
 - **Prometheus Observability (`/api/v1/metrics`):**
   - Zero-AT-overhead scrape exposing `cellcore_*` metrics (per-chain RSRP/SINR/RSRQ, serving cell, per-CC bandwidth & DL/UL MIMO layers, Timing Advance, filtered sysfs thermals, dataplane/IPA offload clock, AT latency histogram, data usage, failover state).
 - **Multi-Call CLI Symlinks:**
-  - `/usr/bin/cellctl` (`status`, `verify`, `upgrade`, `at`, `menu`), `/usr/bin/menu`, `/usr/sbin/r10-modem-ctl`, `/usr/sbin/modem-ctl` (plus `/usr/bin/quecctl` compatibility alias).
+  - `/usr/bin/cellctl` (`status`, `verify`, `upgrade`, `at`, `reconcile`, `acme`, `security`, `overlay`, `firmware-flash`, `lan`, `version`), `/usr/bin/menu` (prints the status summary), `/usr/sbin/r10-modem-ctl`, `/usr/sbin/modem-ctl` (plus `/usr/bin/quecctl` compatibility alias).
 
 ---
 
@@ -42,40 +42,85 @@
 See **[`docs/BOOTSTRAP.md`](docs/BOOTSTRAP.md)** for complete out-of-the-box instructions, offline `--ipk` installs, and rollback details.
 
 ### Modem With Existing Writable Overlay
-```sh
-curl -fsSL https://raw.githubusercontent.com/GizmoTickler/CellCore/main/install.sh | sh
-```
 
-Or add the signed feed manually in `/etc/opkg/customfeeds.conf`:
-
-```text
-src/gz CellCore-repo https://raw.githubusercontent.com/GizmoTickler/CellCore/main/feed
-```
-
-Then run:
+Download the installer, check it, then run it. Do not pipe it into a shell.
 
 ```sh
-opkg update && opkg install sdxpinn-cellcore
+curl -fsSLo /tmp/install.sh https://raw.githubusercontent.com/GizmoTickler/CellCore/main/install.sh
+echo "7f597d3379416e61824f811d082749095c499c78c5e29ff08ad04dba39d44338  install.sh" | (cd /tmp && sha256sum -c -) && sh /tmp/install.sh
+```
+
+The SHA-256 above is that of `install.sh` in this commit (CI fails when they differ); each release's
+notes carry the same value. To install a specific release, replace `main` in the URL with its tag
+and use the hash from that release's notes.
+
+`install.sh` trusts nothing it downloads. It writes the CellCore feed key that is embedded in the
+script, turns on opkg signature checking (`option check_signature`), verifies the feed index with
+`usign` against that key (and stops if `usign` is missing), then installs exactly the `.ipk` whose
+SHA-256 the verified index records, and finally waits for the daemon to report the installed
+version.
+
+- **Feed key id (fingerprint):** `14647e6bee9674ba`
+- **Public key:** `RWQUZH5r7pZ0ulLC3JfaotxtUoYnUmTrN5IzN8RmZXI1xGURn1z+EKfl`
+
+The same key is compiled into `cellcored`: updates, and the optional Tailscale/WARP packages from
+this feed, are accepted only when the index they come from is signed by it.
+
+To add the feed by hand instead, make sure signature checking is on and the key is in place first:
+
+```sh
+grep -q '^option check_signature$' /etc/opkg.conf || echo 'option check_signature' >> /etc/opkg.conf
+printf 'untrusted comment: CellCore SDXPINN opkg feed\nRWQUZH5r7pZ0ulLC3JfaotxtUoYnUmTrN5IzN8RmZXI1xGURn1z+EKfl\n' > /etc/opkg/keys/14647e6bee9674ba
+echo 'src/gz CellCore-repo https://raw.githubusercontent.com/GizmoTickler/CellCore/main/feed' >> /etc/opkg/customfeeds.conf
+opkg update && opkg install sdxpinn-cellcore && cellctl verify
 ```
 
 Existing `sdxpinn-quecmanager-beta` installations migrate automatically on install: `/etc/quecmanager/*` → `/etc/cellcore/`, `/etc/config/quecmanager` → `/etc/config/cellcore`, and `/etc/config/quecprofiles` → `/etc/config/cellprofiles` (preserving API tokens, Tower Finder home/key/pins, dataplane mode, SIM profiles, and usage history).
 
 ---
 
-## Development & Single-Command Release
+## Development & Release
 
 ```bash
-# Rust unit tests & lint
-cargo test
-cargo clippy --all-targets -- -D warnings
+# Rust unit tests & lint (versions come from the committed Cargo.lock)
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+
+# Static aarch64-musl daemon
+cargo build --release --target aarch64-unknown-linux-musl --locked -p cellcored
 
 # Frontend typecheck + precompressed production build
 npm ci && npm run build
 
-# Build, test, cross-compile (aarch64-musl), package .ipk, update & sign feed/
-./scripts/release.sh 1.0.0-1
-# Optional: also roll out staged upgrade (mgateway0 -> mgateway1)
-./scripts/release.sh 1.0.0-1 --deploy
+# Script tests (offline; no modem, no network)
+scripts/ci/check-shell.sh && scripts/ci/check-versions.sh && scripts/ci/check-stale-names.sh
+python3 scripts/tests/test_feed_tools.py
+bash scripts/tests/test-release.sh && bash scripts/tests/test-install.sh && bash scripts/tests/test-flash-and-bootstrap.sh
+```
+
+A release is built and signed once, published to the **staging** feed, run on the QA modem, and
+only then published to the **production** feed (`main/feed`, the URL installed devices use):
+
+```bash
+scripts/release.sh build   2.1.2-1          # tests, audits, cross build, package, sign, local commit
+scripts/release.sh publish staging 2.1.2-1  # push to the staging branch, wait for the feed URL
+scripts/release.sh deploy  staging 2.1.2-1  # upgrade the QA modem, wait for the new version
+scripts/release.sh publish production 2.1.2-1
+scripts/release.sh deploy  production 2.1.2-1
+```
+
+See **[`docs/RELEASING.md`](docs/RELEASING.md)** for what each step checks, and
+**[`feed/PROVENANCE.md`](feed/PROVENANCE.md)** for the signing key, the signing tool and the
+third-party packages in the feed.
+
+### Useful `cellctl` commands on the modem
+
+```sh
+cellctl status                                   # one-screen summary
+cellctl verify --expect-version 2.1.2-1          # daemon answers and runs this version
+cellctl upgrade --check                          # verify the signed feed, show what is offered
+cellctl upgrade --yes                            # install it (health-gated, rolls back on failure)
+cellctl upgrade --yes --allow-downgrade          # only way to install an older version
 ```
 
 ---
