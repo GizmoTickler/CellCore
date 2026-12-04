@@ -109,6 +109,8 @@ impl From<QmiError> for String {
 pub struct QmiIndication {
     pub service: u32,
     pub tag: &'static str,
+    /// QRTR port (QMI client id) of the client socket that received it.
+    pub client_port: u32,
     pub msg_id: u16,
     pub tlvs: Vec<(u8, Vec<u8>)>,
 }
