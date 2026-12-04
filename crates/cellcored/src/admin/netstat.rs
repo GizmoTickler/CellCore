@@ -188,9 +188,12 @@ pub fn parse_routes(text: &str) -> Vec<Route> {
 }
 
 pub async fn get_routes() -> Response {
-    let v4 = run_ok("ip", &["-4", "route", "show", "table", "all"], 10, 2 * MIB).await;
-    let v6 = run_ok("ip", &["-6", "route", "show", "table", "all"], 10, 2 * MIB).await;
-    let rules = run_ok("ip", &["rule", "show"], 10, MIB).await.unwrap_or_default();
+    let (v4, v6, rules) = tokio::join!(
+        run_ok("ip", &["-4", "route", "show", "table", "all"], 10, 2 * MIB),
+        run_ok("ip", &["-6", "route", "show", "table", "all"], 10, 2 * MIB),
+        run_ok("ip", &["rule", "show"], 10, MIB),
+    );
+    let rules = rules.unwrap_or_default();
     match (v4, v6) {
         (Ok(a), Ok(b)) => ok(serde_json::json!({
             "ipv4": parse_routes(&a),
@@ -359,52 +362,137 @@ pub struct Talker {
     pub bytes: u64,
 }
 
-pub fn top_talkers(conns: &[Conn], n: usize) -> Vec<Talker> {
-    let mut m: HashMap<&str, (usize, u64)> = HashMap::new();
-    for c in conns {
-        let e = m.entry(c.src.as_str()).or_default();
-        e.0 += 1;
-        e.1 += c.bytes;
-    }
-    let mut v: Vec<Talker> = m.into_iter().map(|(a, (f, b))| Talker { address: a.to_string(), flows: f, bytes: b }).collect();
+fn rank_talkers(m: HashMap<String, (usize, u64)>, n: usize) -> Vec<Talker> {
+    let mut v: Vec<Talker> = m.into_iter().map(|(address, (flows, bytes))| Talker { address, flows, bytes }).collect();
     v.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(b.flows.cmp(&a.flows)).then(a.address.cmp(&b.address)));
     v.truncate(n);
     v
 }
 
-pub async fn get_connections() -> Response {
-    let text = match std::fs::File::open("/proc/net/nf_conntrack") {
-        Ok(f) => {
-            use std::io::Read;
-            let mut buf = Vec::new();
-            let _ = f.take(MAX_CONNTRACK_BYTES as u64).read_to_end(&mut buf);
-            String::from_utf8_lossy(&buf).into_owned()
+#[cfg(test)]
+pub fn top_talkers(conns: &[Conn], n: usize) -> Vec<Talker> {
+    let mut m: HashMap<String, (usize, u64)> = HashMap::new();
+    for c in conns {
+        let e = m.entry(c.src.clone()).or_default();
+        e.0 += 1;
+        e.1 += c.bytes;
+    }
+    rank_talkers(m, n)
+}
+
+/// One pass over a conntrack table.
+#[derive(Debug, Default)]
+pub struct ConntrackSummary {
+    /// Entries parsed (all of them count towards `by_proto` and `talkers`).
+    pub parsed: usize,
+    pub by_proto: HashMap<String, usize>,
+    pub talkers: Vec<Talker>,
+    /// The `max_rows` largest entries by bytes.
+    pub top: Vec<Conn>,
+    pub accounting: bool,
+    /// The table was larger than the read cap: totals cover only the part that was read.
+    pub truncated: bool,
+}
+
+/// Stream a conntrack table line by line, keeping running aggregates and only the
+/// largest `max_rows` entries, so memory stays bounded however large the table is.
+/// Reading stops after `max_bytes`; a line cut off by the cap is discarded.
+pub fn summarize_conntrack<R: std::io::BufRead>(
+    reader: R,
+    max_bytes: usize,
+    max_rows: usize,
+    n_talkers: usize,
+) -> ConntrackSummary {
+    use std::io::BufRead;
+    let mut out = ConntrackSummary::default();
+    let mut talkers: HashMap<String, (usize, u64)> = HashMap::new();
+    let mut limited = reader.take(max_bytes as u64);
+    let mut line = Vec::with_capacity(512);
+    let mut consumed = 0usize;
+    let prune = |rows: &mut Vec<Conn>| {
+        rows.sort_by_key(|c| std::cmp::Reverse(c.bytes));
+        rows.truncate(max_rows);
+    };
+    loop {
+        line.clear();
+        let n = match limited.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        consumed += n;
+        if line.last() != Some(&b'\n') && consumed >= max_bytes {
+            out.truncated = true;
+            break;
         }
-        Err(_) => match run("conntrack", &["-L"], ExecOpts::new(15, MAX_CONNTRACK_BYTES)).await {
-            Ok(o) => o.stdout_str(),
+        let Some(conn) = parse_conntrack_line(String::from_utf8_lossy(&line).trim_end()) else {
+            continue;
+        };
+        out.parsed += 1;
+        *out.by_proto.entry(conn.proto.clone()).or_default() += 1;
+        let t = talkers.entry(conn.src.clone()).or_default();
+        t.0 += 1;
+        t.1 += conn.bytes;
+        out.accounting |= conn.bytes > 0;
+        out.top.push(conn);
+        if out.top.len() >= max_rows.saturating_mul(2).max(64) {
+            prune(&mut out.top);
+        }
+    }
+    if consumed >= max_bytes {
+        out.truncated = true;
+    }
+    prune(&mut out.top);
+    out.talkers = rank_talkers(talkers, n_talkers);
+    out
+}
+
+fn read_proc_u64(path: &str) -> Option<u64> {
+    std::fs::read_to_string(crate::paths::p(path)).ok().and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+pub async fn get_connections() -> Response {
+    // /proc/net/nf_conntrack can be megabytes and the kernel formats it under a lock:
+    // read it on the blocking pool, never on an async worker.
+    let from_proc = crate::paths::spawn_blocking(|| {
+        let f = std::fs::File::open(crate::paths::p("/proc/net/nf_conntrack")).ok()?;
+        let summary = summarize_conntrack(
+            std::io::BufReader::with_capacity(64 * 1024, f),
+            MAX_CONNTRACK_BYTES,
+            MAX_CONN_ROWS,
+            10,
+        );
+        Some((
+            summary,
+            read_proc_u64("/proc/sys/net/netfilter/nf_conntrack_count"),
+            read_proc_u64("/proc/sys/net/netfilter/nf_conntrack_max"),
+        ))
+    })
+    .await
+    .ok()
+    .flatten();
+    let (summary, count, max) = match from_proc {
+        Some(v) => v,
+        None => match run("conntrack", &["-L"], ExecOpts::new(15, MAX_CONNTRACK_BYTES)).await {
+            Ok(o) => {
+                let text = o.stdout_str();
+                (
+                    summarize_conntrack(text.as_bytes(), MAX_CONNTRACK_BYTES, MAX_CONN_ROWS, 10),
+                    read_proc_u64("/proc/sys/net/netfilter/nf_conntrack_count"),
+                    read_proc_u64("/proc/sys/net/netfilter/nf_conntrack_max"),
+                )
+            }
             Err(e) => return server(e),
         },
     };
-    let mut conns: Vec<Conn> = text.lines().filter_map(parse_conntrack_line).collect();
-    let count = std::fs::read_to_string("/proc/sys/net/netfilter/nf_conntrack_count")
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(conns.len() as u64);
-    let max = std::fs::read_to_string("/proc/sys/net/netfilter/nf_conntrack_max").ok().and_then(|s| s.trim().parse::<u64>().ok());
-    let mut by_proto: HashMap<String, usize> = HashMap::new();
-    for c in &conns {
-        *by_proto.entry(c.proto.clone()).or_default() += 1;
-    }
-    let talkers = top_talkers(&conns, 10);
-    conns.sort_by_key(|c| std::cmp::Reverse(c.bytes));
-    conns.truncate(MAX_CONN_ROWS);
     ok(serde_json::json!({
-        "count": count,
+        "count": count.unwrap_or(summary.parsed as u64),
         "max": max,
-        "byProto": by_proto,
-        "topTalkers": talkers,
-        "connections": conns,
-        "accounting": conns.iter().any(|c| c.bytes > 0),
+        "parsed": summary.parsed,
+        "truncated": summary.truncated,
+        "byProto": summary.by_proto,
+        "topTalkers": summary.talkers,
+        "connections": summary.top,
+        "accounting": summary.accounting,
     }))
 }
 
@@ -858,4 +946,48 @@ mod tests {
         assert_eq!(interface_action_gate("wan", "down"), Ok(true));
         assert_eq!(interface_action_gate("wan", "renew"), Ok(false));
     }
+    #[test]
+    fn conntrack_summary_streams_with_bounded_rows_and_flags_truncation() {
+        let fixture = include_str!("fixtures/nf_conntrack.txt");
+        let all: Vec<Conn> = fixture.lines().filter_map(parse_conntrack_line).collect();
+
+        // Whole table: aggregates cover every entry even though only 5 rows are kept.
+        let full = summarize_conntrack(fixture.as_bytes(), 4 * MIB, 5, 3);
+        assert!(!full.truncated);
+        assert_eq!(full.parsed, all.len());
+        assert_eq!(full.by_proto.values().sum::<usize>(), all.len());
+        assert_eq!(full.talkers, top_talkers(&all, 3));
+        assert_eq!(full.top.len(), 5);
+        let mut by_bytes = all.clone();
+        by_bytes.sort_by_key(|c| std::cmp::Reverse(c.bytes));
+        assert_eq!(full.top, by_bytes[..5].to_vec());
+        assert_eq!(full.accounting, all.iter().any(|c| c.bytes > 0));
+
+        // Cap in the middle of a line: that line is dropped and the result says so.
+        let first_two: usize = fixture.split_inclusive('\n').take(2).map(str::len).sum();
+        let cut = summarize_conntrack(fixture.as_bytes(), first_two + 20, 300, 10);
+        assert!(cut.truncated, "a capped read must be reported");
+        assert_eq!(cut.parsed, 2);
+        assert_eq!(cut.top.len(), 2);
+
+        // Many more entries than rows kept: memory stays bounded, the largest win.
+        let mut big = String::new();
+        for i in 0..5000u32 {
+            big.push_str(&format!(
+                "ipv4     2 udp      17 30 src=10.0.{}.{} dst=1.1.1.1 sport=5000 dport=53 packets=1 bytes={} src=1.1.1.1 dst=192.0.0.2 sport=53 dport=5000 packets=0 bytes=0 mark=0 use=1\n",
+                i / 250,
+                i % 250,
+                i + 1
+            ));
+        }
+        let s = summarize_conntrack(big.as_bytes(), 4 * MIB, 300, 10);
+        assert!(!s.truncated);
+        assert_eq!(s.parsed, 5000);
+        assert_eq!(s.by_proto.get("udp"), Some(&5000));
+        assert_eq!(s.top.len(), 300);
+        assert_eq!(s.top[0].bytes, 5000);
+        assert_eq!(s.top[299].bytes, 4701);
+        assert_eq!(s.talkers.len(), 10);
+    }
+
 }
