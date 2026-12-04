@@ -230,6 +230,28 @@ pub struct IpcResponse {
     pub error: Option<String>,
 }
 
+/// Bind the control socket. A socket file left by a dead daemon is replaced;
+/// one a live daemon still answers on is left alone, so a second `cellcored`
+/// started by accident cannot steal the running daemon's control channel
+/// (the first would keep the modem but `cellctl` would talk to the second).
+async fn claim_socket(sock: &Path) -> Result<UnixListener, String> {
+    if sock.exists() {
+        match tokio::time::timeout(Duration::from_secs(2), UnixStream::connect(sock)).await {
+            Ok(Err(_)) => {
+                // nobody listening: a stale file
+                let _ = fs::remove_file(sock);
+            }
+            // connected, or a listener too busy to accept within the timeout
+            Ok(Ok(_)) | Err(_) => {
+                return Err(format!("{} is in use by a running cellcored; control socket not started", sock.display()));
+            }
+        }
+    }
+    let listener = UnixListener::bind(sock).map_err(|e| format!("Failed to bind {}: {e}", sock.display()))?;
+    let _ = fs::set_permissions(sock, fs::Permissions::from_mode(0o600));
+    Ok(listener)
+}
+
 pub fn spawn_ipc_server(state: AppState, enforce_uhttpd_loopback: bool) {
     tokio::spawn(async move {
         let sock_path = ipc_socket_path();
@@ -237,14 +259,13 @@ pub fn spawn_ipc_server(state: AppState, enforce_uhttpd_loopback: bool) {
         if let Some(parent) = sock.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        if sock.exists() {
-            let _ = fs::remove_file(sock);
-        }
-        let Ok(listener) = UnixListener::bind(sock) else {
-            state.push_daemon_log(format!("Failed to bind {sock_path}"));
-            return;
+        let listener = match claim_socket(sock).await {
+            Ok(l) => l,
+            Err(e) => {
+                state.push_daemon_log(e);
+                return;
+            }
         };
-        let _ = fs::set_permissions(sock, fs::Permissions::from_mode(0o600));
 
         loop {
             let stream = match listener.accept().await {
@@ -868,6 +889,26 @@ nr_rsrq_db={nr_rsrq}\n"
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_live_control_socket_is_never_stolen() {
+        let dir = std::env::temp_dir().join(format!("qm-ipc-claim-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("cellcored.sock");
+        let first = claim_socket(&sock).await.expect("first daemon binds");
+        assert_eq!(fs::metadata(&sock).unwrap().permissions().mode() & 0o777, 0o600);
+        // a second daemon must leave it alone
+        let err = claim_socket(&sock).await.unwrap_err();
+        assert!(err.contains("in use by a running cellcored"), "{err}");
+        assert!(UnixStream::connect(&sock).await.is_ok(), "the first daemon still owns the path");
+        // once the owner is gone the stale file is replaced
+        drop(first);
+        assert!(sock.exists(), "the file outlives its listener");
+        let again = claim_socket(&sock).await.expect("stale socket is reclaimed");
+        drop(again);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn formats_r10_status_from_live_sdx75_outputs() {
