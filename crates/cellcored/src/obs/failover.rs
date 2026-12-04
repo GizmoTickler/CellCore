@@ -255,9 +255,15 @@ pub struct FailoverRuntime {
     pub hint: Option<(Role, Instant)>,
     pub episode: Option<Episode>,
     pub(crate) episode_started_mono: Option<Instant>,
+    /// Seconds the current episode had already run before this daemon start
+    /// (a resumed episode); 0 for one that began in this run.
+    pub(crate) episode_prior_secs: u64,
     pub last_episode: Option<EpisodeSummary>,
     /// Monotonic timestamp (`mono_ms()`) when a scheduled reboot was deferred.
     pub deferred_reboot_mono_ms: Option<u64>,
+    /// Age (s) a deferral carried over from a previous daemon run already had
+    /// at this start, so its 6 h expiry does not restart with the daemon.
+    pub deferred_reboot_prior_age_secs: u64,
     /// Work already reported as deferred in this episode (one event each).
     pub deferred_noted: Vec<&'static str>,
 }
@@ -266,7 +272,7 @@ impl FailoverRuntime {
     /// Monotonic elapsed seconds of the current episode (falling back to wall clock only on resumed episodes).
     pub fn episode_elapsed_secs(&self, now_wall: u64) -> u64 {
         if let Some(mono) = self.episode_started_mono {
-            mono.elapsed().as_secs()
+            self.episode_prior_secs.saturating_add(mono.elapsed().as_secs())
         } else {
             self.episode
                 .as_ref()
@@ -279,14 +285,22 @@ impl FailoverRuntime {
     /// throughput side starts "on", so the episode ends only after
     /// `release_secs` of low traffic (or a standby hint), not on the first tick.
     pub fn resume(&mut self, ep: Episode) {
+        self.resume_at(ep, crate::auth::now_secs());
+        ACTIVE.store(true, Ordering::Relaxed);
+    }
+
+    fn resume_at(&mut self, ep: Episode, now_wall: u64) {
         self.active = true;
         self.throughput.active = true;
         self.source = Some(ep.source);
         self.since = ep.started_at;
         self.since_mono_ms = crate::state::mono_ms();
+        // Monotonic from here on. The time before the restart is known only
+        // when both wall timestamps are real: an episode that began before
+        // time sync would otherwise report a duration of decades.
+        self.episode_prior_secs = wall_age_secs(ep.started_at, now_wall).unwrap_or(0);
+        self.episode_started_mono = Some(Instant::now());
         self.episode = Some(ep);
-        self.episode_started_mono = None;
-        ACTIVE.store(true, Ordering::Relaxed);
     }
 
     /// One second of input. Pure apart from the struct itself.
@@ -351,6 +365,7 @@ impl FailoverRuntime {
             self.source = source;
             self.episode = Some(ep.clone());
             self.episode_started_mono = Some(mono_now);
+            self.episode_prior_secs = 0;
             Some(Transition::Started(ep))
         } else {
             self.source = None;
@@ -362,7 +377,10 @@ impl FailoverRuntime {
             let duration_secs = self
                 .episode_started_mono
                 .take()
-                .map(|t| mono_now.saturating_duration_since(t).as_secs())
+                .map(|t| {
+                    std::mem::take(&mut self.episode_prior_secs)
+                        .saturating_add(mono_now.saturating_duration_since(t).as_secs())
+                })
                 .unwrap_or_else(|| now.saturating_sub(ep.started_at));
             let sum = EpisodeSummary {
                 started_at: ep.started_at,
@@ -533,8 +551,66 @@ pub fn defer_scheduled_reboot(now: u64) {
         first
     };
     if first {
-        lock(&obs().failover).deferred_reboot_mono_ms = Some(crate::state::mono_ms());
+        {
+            let mut f = lock(&obs().failover);
+            f.deferred_reboot_mono_ms = Some(crate::state::mono_ms());
+            f.deferred_reboot_prior_age_secs = 0;
+        }
         work_deferred("scheduled reboot", "runs after 10 min back in standby, or is dropped after 6 h");
+    }
+}
+
+/// `now - then` when both are real wall-clock times (after time sync) and in
+/// order; `None` when either is a pre-sync boot clock.
+pub fn wall_age_secs(then: u64, now: u64) -> Option<u64> {
+    (then >= crate::state::MIN_VALID_WALL_CLOCK_SECS
+        && now >= crate::state::MIN_VALID_WALL_CLOCK_SECS
+        && now >= then)
+        .then(|| now - then)
+}
+
+/// A persisted deferral found at daemon start: `None` drops it, `Some(age)`
+/// keeps it with the age it already has.
+///
+/// It is dropped when the device has booted since it was recorded (the
+/// reboot it stood for has happened): uptime shorter than the deferral's
+/// age, or, with no usable wall clock, a device that came up minutes ago.
+/// Without this a power cycle during a deferral was followed by a second
+/// reboot ten minutes after start.
+pub fn deferral_at_start(deferred_at: u64, now_wall: u64, uptime_secs: u64) -> Option<u64> {
+    match wall_age_secs(deferred_at, now_wall) {
+        Some(age) if uptime_secs < age => None,
+        Some(age) => Some(age),
+        None if uptime_secs < DEFERRAL_FRESH_BOOT_SECS => None,
+        None => Some(0),
+    }
+}
+
+/// With no usable wall clock, a device up for less than this is taken to
+/// have rebooted since the deferral was recorded.
+pub const DEFERRAL_FRESH_BOOT_SECS: u64 = 300;
+
+/// Apply [`deferral_at_start`] to the persisted state (called once from
+/// `obs::start`, before the background tasks run).
+pub fn reconcile_deferral_at_start(
+    persisted: &mut super::PersistedObs,
+    runtime: &mut FailoverRuntime,
+    now_wall: u64,
+    uptime_secs: u64,
+) {
+    let Some(at) = persisted.deferred_reboot_at else {
+        return;
+    };
+    match deferral_at_start(at, now_wall, uptime_secs) {
+        None => {
+            persisted.deferred_reboot_at = None;
+            runtime.deferred_reboot_mono_ms = None;
+            runtime.deferred_reboot_prior_age_secs = 0;
+        }
+        Some(age) => {
+            runtime.deferred_reboot_mono_ms = Some(crate::state::mono_ms());
+            runtime.deferred_reboot_prior_age_secs = age;
+        }
     }
 }
 
@@ -560,8 +636,9 @@ pub async fn check_deferred_reboot(state: &AppState, now: u64) {
         return;
     };
     let mono_now_s = crate::state::mono_ms() / 1000;
-    let (active, since_mono_s, deferred_mono_s) = {
+    let (active, since_mono_s, deferred_mono_s, prior_age_s) = {
         let mut f = lock(&obs().failover);
+        let prior_age_s = f.deferred_reboot_prior_age_secs;
         let def_ms = *f.deferred_reboot_mono_ms.get_or_insert_with(crate::state::mono_ms);
         let s_ms = if f.since_mono_ms == 0 {
             f.since_mono_ms = crate::state::mono_ms();
@@ -569,14 +646,26 @@ pub async fn check_deferred_reboot(state: &AppState, now: u64) {
         } else {
             f.since_mono_ms
         };
-        (f.active, s_ms / 1000, def_ms / 1000)
+        (f.active, s_ms / 1000, def_ms / 1000, prior_age_s)
     };
     let _ = now;
-    match deferred_reboot_action(deferred_mono_s, mono_now_s, active, since_mono_s) {
+    // The age includes what the deferral had accumulated before this daemon
+    // start, so restarts cannot extend the 6 h limit.
+    let total_age_s = prior_age_s.saturating_add(mono_now_s.saturating_sub(deferred_mono_s));
+    let action = if total_age_s > DEFERRED_REBOOT_MAX_AGE_SECS {
+        DeferredReboot::Drop
+    } else {
+        deferred_reboot_action(deferred_mono_s, mono_now_s, active, since_mono_s)
+    };
+    match action {
         DeferredReboot::Wait => {}
         DeferredReboot::Drop => {
             lock(&obs().persisted).deferred_reboot_at = None;
-            lock(&obs().failover).deferred_reboot_mono_ms = None;
+            {
+                let mut f = lock(&obs().failover);
+                f.deferred_reboot_mono_ms = None;
+                f.deferred_reboot_prior_age_secs = 0;
+            }
             obs().mark_state_dirty();
             emit(
                 EventKind::ScheduledReboot,
@@ -607,7 +696,11 @@ pub async fn check_deferred_reboot(state: &AppState, now: u64) {
                 return;
             }
             lock(&obs().persisted).deferred_reboot_at = None;
-            lock(&obs().failover).deferred_reboot_mono_ms = None;
+            {
+                let mut f = lock(&obs().failover);
+                f.deferred_reboot_mono_ms = None;
+                f.deferred_reboot_prior_age_secs = 0;
+            }
             obs().mark_state_dirty();
             emit(
                 EventKind::ScheduledReboot,
@@ -871,6 +964,66 @@ mod tests {
         assert_eq!(sum.bytes, 60 * 1000 + 500);
         assert!(!f.active);
         assert_eq!(f.last_episode.as_ref(), Some(&sum));
+    }
+
+    #[test]
+    fn deferral_is_dropped_after_a_reboot_and_keeps_its_age_across_restarts() {
+        let t0 = crate::state::MIN_VALID_WALL_CLOCK_SECS + 1_000_000;
+        // Daemon restart, device up the whole time: kept, age carried over.
+        assert_eq!(deferral_at_start(t0, t0 + 3600, 86_400), Some(3600));
+        // Device booted 2 min ago, deferral recorded an hour ago: the reboot happened.
+        assert_eq!(deferral_at_start(t0, t0 + 3600, 120), None);
+        // Uptime exactly covers the age: not a reboot since.
+        assert_eq!(deferral_at_start(t0, t0 + 3600, 3600), Some(3600));
+        // No usable wall clock (pre-sync boot clock on either side).
+        assert_eq!(deferral_at_start(t0, 5_000, 120), None, "fresh boot");
+        assert_eq!(deferral_at_start(t0, 5_000, 4000), Some(0), "long uptime: keep, age unknown");
+        assert_eq!(deferral_at_start(900, t0, 100), None);
+        // Clock stepped back behind the deferral.
+        assert_eq!(deferral_at_start(t0, t0 - 50, 10_000), Some(0));
+
+        let mut p = super::super::PersistedObs { deferred_reboot_at: Some(t0), ..Default::default() };
+        let mut f = FailoverRuntime::default();
+        reconcile_deferral_at_start(&mut p, &mut f, t0 + 5 * 3600, 7 * 86_400);
+        assert_eq!(p.deferred_reboot_at, Some(t0));
+        assert_eq!(f.deferred_reboot_prior_age_secs, 5 * 3600, "6 h limit keeps counting");
+        assert!(f.deferred_reboot_mono_ms.is_some());
+
+        let mut f = FailoverRuntime::default();
+        reconcile_deferral_at_start(&mut p, &mut f, t0 + 5 * 3600, 200);
+        assert_eq!(p.deferred_reboot_at, None, "no second reboot after a power cycle");
+        assert_eq!(f.deferred_reboot_mono_ms, None);
+    }
+
+    #[test]
+    fn resumed_episode_duration_ignores_pre_sync_timestamps() {
+        let c = FailoverConfig::default();
+        let t0 = crate::state::MIN_VALID_WALL_CLOCK_SECS + 500;
+        assert_eq!(wall_age_secs(t0, t0 + 90), Some(90));
+        assert_eq!(wall_age_secs(1_000, t0), None);
+        assert_eq!(wall_age_secs(t0, t0 - 1), None);
+
+        // Began before time sync (started_at is a 1970-based boot clock),
+        // then the daemon restarted: the duration must not be decades.
+        let mut f = FailoverRuntime::default();
+        f.resume_at(Episode { started_at: 4_000, bytes: 10, source: Source::Hint }, t0);
+        assert_eq!(f.episode_prior_secs, 0);
+        assert!(f.episode_elapsed_secs(t0) < 60);
+        let now_mono = Instant::now();
+        f.hint = Some((Role::Standby, now_mono));
+        let Some(Transition::Ended(sum)) = f.apply_decision(false, t0 + 5, now_mono, 0, &c) else {
+            panic!("episode should end")
+        };
+        assert!(sum.duration_secs < 60, "got {}", sum.duration_secs);
+
+        // Both timestamps real: the time before the restart still counts.
+        let mut f = FailoverRuntime::default();
+        f.resume_at(Episode { started_at: t0, bytes: 0, source: Source::Hint }, t0 + 900);
+        f.hint = Some((Role::Standby, now_mono));
+        let Some(Transition::Ended(sum)) = f.apply_decision(false, t0 + 905, now_mono, 0, &c) else {
+            panic!("episode should end")
+        };
+        assert!((900..960).contains(&sum.duration_secs), "got {}", sum.duration_secs);
     }
 
     #[test]

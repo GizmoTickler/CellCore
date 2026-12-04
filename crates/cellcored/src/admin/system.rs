@@ -155,9 +155,12 @@ pub async fn post_system(State(ctx): State<HttpCtx>, Json(req): Json<SystemReq>)
     ) {
         notes.push(format!("write /tmp/TZ: {e}"));
     }
+    crate::tz::invalidate_cache();
     if let Err(e) = run_ok("/etc/init.d/system", &["reload"], 20, 16 * KIB).await {
         notes.push(format!("system reload: {e}"));
     }
+    // The reload rewrites /etc/TZ: resolve again from the new files.
+    crate::tz::invalidate_cache();
     if ntp_changed
         && let Err(e) = run_ok("/etc/init.d/sysntpd", &["restart"], 20, 16 * KIB).await
     {
