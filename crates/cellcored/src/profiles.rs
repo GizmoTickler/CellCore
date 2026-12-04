@@ -862,7 +862,7 @@ pub async fn tick_cell_lock_scheduler(
 
 /// QuecProfiles drift check every 5 min (monotonic clock, read-first,
 /// non-disruptive). Runs AT commands, so it lives apart from
-/// [`tick_schedules`]: a slow modem must not delay a scheduled reboot.
+/// [`tick_scheduled_reboot`]: a slow modem must not delay a scheduled reboot.
 pub async fn tick_profile_drift(state: &AppState) {
     let mono_now = mono_secs();
     let last_drift = LAST_DRIFT_SECS.load(std::sync::atomic::Ordering::Relaxed);
@@ -909,15 +909,23 @@ pub fn scheduled_reboot_slot_due(
     })
 }
 
-/// Scheduled Reboot & Scheduled Cell Lock in local wall-clock time. Called
-/// every 20 s from its own task (never behind PHY polling, the public-IP
-/// lookup or the profile drift check).
-pub async fn tick_schedules(state: &AppState) {
-    let now = now_secs();
+/// Scheduled Cell Lock in local wall-clock time. Called every 60 s from its
+/// own task: it waits for the radio lock and for AT replies, which the
+/// scheduled reboot must never wait behind.
+pub async fn tick_cell_lock_schedule(state: &AppState) {
     let now_min = {
-        let dt = crate::tz::local_at(now as i64);
+        let dt = crate::tz::local_at(now_secs() as i64);
         u16::from(dt.hour) * 60 + u16::from(dt.minute)
     };
+    let cfg = state.settings.read().await.clone();
+    tick_cell_lock_scheduler(state, &cfg, now_min).await;
+}
+
+/// Scheduled Reboot in local wall-clock time. Called every 20 s from its own
+/// task (never behind PHY polling, the public-IP lookup, the profile drift
+/// check or the cell-lock scheduler). Nothing here waits on the modem.
+pub async fn tick_scheduled_reboot(state: &AppState) {
+    let now = now_secs();
 
     let cfg = state.settings.read().await.clone();
     if !cfg.scheduled_reboot_enabled {
@@ -982,8 +990,6 @@ pub async fn tick_schedules(state: &AppState) {
             }
         }
     }
-
-    tick_cell_lock_scheduler(state, &cfg, now_min).await;
 }
 
 /// Minutes-of-day window; `start > end` wraps past midnight.
@@ -1014,7 +1020,7 @@ mod tests {
     }
 
     /// Run the schedule check at each tick (epoch seconds) the way
-    /// `tick_schedules` does: carry the last-evaluated minute, and act on a
+    /// `tick_scheduled_reboot` does: carry the last-evaluated minute, and act on a
     /// slot once (`LAST_REBOOT_MIN`). Returns the slots acted on.
     fn run_ticks(ticks: impl Iterator<Item = u64>, days: &[String]) -> Vec<u64> {
         let mut last_eval = None;

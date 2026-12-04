@@ -131,6 +131,11 @@ pub fn usage_view(u: &DataUsageState, today: Civil, secs: u32) -> UsageView {
 /// `mono_ms()` of the most recent metrics scrape (HTTP or IPC); 0 = never.
 static LAST_SCRAPE_MONO_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// PHY and DSP telemetry older than this is reported as absent. The pollers
+/// that produce it (`telemetry::dashboard_poll_period`) must run more often
+/// than this even when nothing is watching.
+pub const PHY_DSP_STALE_MS: u64 = 90_000;
+
 /// True when Prometheus (or Route10 over IPC) scraped within `window_ms`.
 /// Background pollers that only feed dashboards keep their normal cadence
 /// while this holds and slow down when nothing reads their output.
@@ -228,7 +233,7 @@ pub async fn gather(state: &AppState) -> MetricsInput {
     let phy_ts = state.phy_diag_updated_ms.load(Ordering::Acquire);
     let phy_stale = modem.identity.cfun != 1
         || !crate::telemetry::is_modem_registered(modem.serving.as_ref())
-        || (phy_ts > 0 && mono_now_ms.saturating_sub(phy_ts) > 90_000);
+        || (phy_ts > 0 && mono_now_ms.saturating_sub(phy_ts) > PHY_DSP_STALE_MS);
     let phy = if phy_stale {
         crate::radio_tuning::PhyDiagnostics::default()
     } else {
@@ -236,7 +241,7 @@ pub async fn gather(state: &AppState) -> MetricsInput {
     };
     let dsp_ts = state.dsp_telemetry_updated_ms.load(Ordering::Acquire);
     let dsp_stale = modem.identity.cfun != 1
-        || (dsp_ts > 0 && mono_now_ms.saturating_sub(dsp_ts) > 90_000);
+        || (dsp_ts > 0 && mono_now_ms.saturating_sub(dsp_ts) > PHY_DSP_STALE_MS);
     let dsp = if dsp_stale {
         crate::qmi::dsp::DspTelemetrySnapshot::default()
     } else {
