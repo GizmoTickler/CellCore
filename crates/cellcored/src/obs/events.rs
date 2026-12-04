@@ -357,19 +357,34 @@ impl RadioView {
     }
 }
 
-/// A value that must be seen on `need` consecutive samples before it is
-/// accepted (one failed AT reply must not look like a dropped carrier).
+/// The snapshot period the detectors' sample counts were chosen for. The RF
+/// loop now delivers snapshots as often as once a second (and interactive
+/// refreshes add more), so a sample count alone no longer says how long a
+/// condition has lasted.
+const DEBOUNCE_SAMPLE_SECS: u64 = 3;
+
+/// Shortest time `need` consecutive samples must span: what they spanned
+/// when snapshots arrived every [`DEBOUNCE_SAMPLE_SECS`].
+fn debounce_span_secs(need: u32) -> u64 {
+    u64::from(need.saturating_sub(1)) * DEBOUNCE_SAMPLE_SECS
+}
+
+/// A value that must be seen on `need` consecutive samples, spanning at
+/// least [`debounce_span_secs`], before it is accepted (one failed AT reply
+/// or a short blip must not look like a dropped carrier).
 #[derive(Debug, Clone, Default)]
 pub struct Confirm<T: PartialEq + Clone> {
     pub confirmed: Option<T>,
     pending: Option<T>,
     seen: u32,
+    /// When the pending value was first seen (seconds).
+    since: u64,
 }
 
 impl<T: PartialEq + Clone> Confirm<T> {
     /// Returns (old, new) when a different value becomes confirmed. The very
     /// first confirmed value is a baseline and returns None.
-    pub fn observe(&mut self, v: T, need: u32) -> Option<(T, T)> {
+    pub fn observe(&mut self, v: T, need: u32, now: u64) -> Option<(T, T)> {
         if self.confirmed.as_ref() == Some(&v) {
             self.pending = None;
             self.seen = 0;
@@ -380,8 +395,9 @@ impl<T: PartialEq + Clone> Confirm<T> {
         } else {
             self.pending = Some(v.clone());
             self.seen = 1;
+            self.since = now;
         }
-        if self.seen >= need {
+        if self.seen >= need && now.saturating_sub(self.since) >= debounce_span_secs(need) {
             self.pending = None;
             self.seen = 0;
             let old = self.confirmed.replace(v.clone());
@@ -422,6 +438,9 @@ pub struct SnapshotDetector {
     saw_multi_chain: bool,
     antenna_degraded_streak: u32,
     antenna_healthy_streak: u32,
+    /// When the current degraded / healthy streak started (seconds).
+    antenna_degraded_since: u64,
+    antenna_healthy_since: u64,
     antenna_degraded_active: bool,
     throttling_active: bool,
     last_sar_backoff: u32,
@@ -447,9 +466,9 @@ impl SnapshotDetector {
     pub fn observe(&mut self, v: &RadioView, now: u64) -> Vec<Detected> {
         let mut out = Vec::new();
 
-        // Registration (needs two consecutive samples to change).
+        // Registration (needs two consecutive samples, 3 s apart or more, to change).
         if let Some(reg) = v.registered()
-            && let Some((_, new)) = self.registered.observe(reg, 2)
+            && let Some((_, new)) = self.registered.observe(reg, 2, now)
         {
             if new {
                 let down = self.lost_at.take().map(|t| now.saturating_sub(t));
@@ -485,7 +504,7 @@ impl SnapshotDetector {
                 pci: cur.pci,
                 arfcn: cur.arfcn,
             };
-            if let Some((prev, next)) = self.cell.observe(cid, 2) {
+            if let Some((prev, next)) = self.cell.observe(cid, 2, now) {
                 let cell_moved = prev.pci != next.pci || prev.arfcn != next.arfcn;
                 let detail = serde_json::json!({
                     "from": { "rat": prev.rat, "band": prev.band, "pci": prev.pci, "arfcn": prev.arfcn },
@@ -516,7 +535,9 @@ impl SnapshotDetector {
             }
         }
 
-        // Antenna chain health (3 consecutive RRC-connected/active snapshots).
+        // Antenna chain health (3 consecutive RRC-connected/active snapshots
+        // spanning 6 s or more).
+        const ANTENNA_NEED: u32 = 3;
         if let Some(cur) = v.serving.as_ref().filter(|_| v.registered() == Some(true)) {
             let present: Vec<f64> = v
                 .chain_rsrp
@@ -540,9 +561,15 @@ impl SnapshotDetector {
                 let spread_bad = spread_db.is_some_and(|sp| sp > 13.0);
                 let single_chain_drop = active_chains == 1 && is_nr_or_lte && self.saw_multi_chain;
                 if spread_bad || single_chain_drop {
+                    if self.antenna_degraded_streak == 0 {
+                        self.antenna_degraded_since = now;
+                    }
                     self.antenna_degraded_streak += 1;
                     self.antenna_healthy_streak = 0;
-                    if !self.antenna_degraded_active && self.antenna_degraded_streak >= 3 {
+                    if !self.antenna_degraded_active
+                        && self.antenna_degraded_streak >= ANTENNA_NEED
+                        && now.saturating_sub(self.antenna_degraded_since) >= debounce_span_secs(ANTENNA_NEED)
+                    {
                         self.antenna_degraded_active = true;
                         let title = if let Some(sp) = spread_db.filter(|&s| s > 13.0) {
                             format!("Antenna RSRP imbalance ({sp:.1} dB spread across {active_chains} chains)")
@@ -563,9 +590,15 @@ impl SnapshotDetector {
                         ));
                     }
                 } else {
+                    if self.antenna_healthy_streak == 0 {
+                        self.antenna_healthy_since = now;
+                    }
                     self.antenna_degraded_streak = 0;
                     self.antenna_healthy_streak += 1;
-                    if self.antenna_degraded_active && self.antenna_healthy_streak >= 3 {
+                    if self.antenna_degraded_active
+                        && self.antenna_healthy_streak >= ANTENNA_NEED
+                        && now.saturating_sub(self.antenna_healthy_since) >= debounce_span_secs(ANTENNA_NEED)
+                    {
                         self.antenna_degraded_active = false;
                         out.push(det(
                             EventKind::AntennaDegraded,
@@ -587,7 +620,7 @@ impl SnapshotDetector {
 
         // Carrier aggregation set (confirmed over two samples).
         if registered
-            && let Some((old, new)) = self.scc.observe(v.scc.clone(), 2)
+            && let Some((old, new)) = self.scc.observe(v.scc.clone(), 2, now)
         {
             let added: BTreeSet<_> = new.difference(&old).cloned().collect();
             let dropped: BTreeSet<_> = old.difference(&new).cloned().collect();
@@ -609,7 +642,7 @@ impl SnapshotDetector {
         }
 
         // Bearer addresses (confirmed over two samples).
-        if let Some((old, new)) = self.bearers.observe(v.bearer_ips.clone(), 2) {
+        if let Some((old, new)) = self.bearers.observe(v.bearer_ips.clone(), 2, now) {
             let title = if new.is_empty() {
                 "Data bearer down (no IP)".to_string()
             } else if old.is_empty() {
@@ -725,7 +758,9 @@ impl SnapshotDetector {
 /// Telemetry write point hook: called with each fresh snapshot.
 pub fn on_snapshot(m: &ModemSnapshot) {
     let view = RadioView::from_snapshot(m);
-    let found = lock(&obs().detector).observe(&view, now_secs());
+    // Monotonic seconds: the debounce spans must not stall or collapse when
+    // the wall clock is stepped (NTP sync after boot).
+    let found = lock(&obs().detector).observe(&view, crate::state::mono_ms() / 1000);
     for d in found {
         emit(d.kind, d.severity, d.title, d.detail);
     }
@@ -864,8 +899,8 @@ mod tests {
     /// (which start counting once registered) have a baseline.
     fn settle(d: &mut SnapshotDetector, v: &RadioView, t: u64) -> Vec<Detected> {
         let mut a = d.observe(v, t);
-        a.extend(d.observe(v, t + 1));
-        a.extend(d.observe(v, t + 2));
+        a.extend(d.observe(v, t + 3));
+        a.extend(d.observe(v, t + 6));
         a
     }
 
@@ -875,30 +910,30 @@ mod tests {
         assert!(settle(&mut d, &view(serving("NOCONN", "NR5G-SA", "n41", 258, 521310)), 0).is_empty(), "baseline");
         // Single-sample blip is debounced by Confirm(2)
         assert!(d.observe(&view(serving("CONNECT", "NR5G-SA", "n41", 589, 521310)), 10).is_empty());
-        let h = d.observe(&view(serving("CONNECT", "NR5G-SA", "n41", 589, 521310)), 11);
+        let h = d.observe(&view(serving("CONNECT", "NR5G-SA", "n41", 589, 521310)), 13);
         assert_eq!(kinds(&h), vec![EventKind::Handover]);
         assert!(h[0].title.contains("PCI 589"));
         assert!(d.observe(&view(serving("CONNECT", "NR5G-SA", "n71", 100, 126270)), 20).is_empty());
-        let b = d.observe(&view(serving("CONNECT", "NR5G-SA", "n71", 100, 126270)), 21);
+        let b = d.observe(&view(serving("CONNECT", "NR5G-SA", "n71", 100, 126270)), 23);
         assert_eq!(kinds(&b), vec![EventKind::BandChange], "inter-band move is one event");
         assert!(d.observe(&view(serving("CONNECT", "LTE", "B2", 1, 875)), 30).is_empty());
-        let r = d.observe(&view(serving("CONNECT", "LTE", "B2", 1, 875)), 31);
+        let r = d.observe(&view(serving("CONNECT", "LTE", "B2", 1, 875)), 33);
         assert_eq!(kinds(&r), vec![EventKind::RatChange]);
-        assert!(d.observe(&view(serving("CONNECT", "LTE", "B2", 1, 875)), 32).is_empty(), "no change, no event");
+        assert!(d.observe(&view(serving("CONNECT", "LTE", "B2", 1, 875)), 36).is_empty(), "no change, no event");
         // ARFCN-only change is a handover too (confirmed over 2 samples)
-        assert!(d.observe(&view(serving("CONNECT", "LTE", "B2", 1, 900)), 33).is_empty());
-        assert_eq!(kinds(&d.observe(&view(serving("CONNECT", "LTE", "B2", 1, 900)), 34)), vec![EventKind::Handover]);
+        assert!(d.observe(&view(serving("CONNECT", "LTE", "B2", 1, 900)), 40).is_empty());
+        assert_eq!(kinds(&d.observe(&view(serving("CONNECT", "LTE", "B2", 1, 900)), 43)), vec![EventKind::Handover]);
     }
 
     #[test]
     fn failed_qeng_is_unknown_not_lost() {
         let mut d = SnapshotDetector::default();
         settle(&mut d, &view(serving("NOCONN", "NR5G-SA", "n41", 258, 521310)), 0);
-        for t in 1..5 {
+        for t in 7..19 {
             assert!(d.observe(&view(None), t).is_empty());
         }
         // and the cell is not reported as a handover when it comes back
-        assert!(d.observe(&view(serving("NOCONN", "NR5G-SA", "n41", 258, 521310)), 9).is_empty());
+        assert!(d.observe(&view(serving("NOCONN", "NR5G-SA", "n41", 258, 521310)), 19).is_empty());
     }
 
     #[test]
@@ -931,17 +966,17 @@ mod tests {
         assert!(settle(&mut d, &v, 0).is_empty());
         let mut glitch = v.clone();
         glitch.scc.clear(); // QCAINFO failed once
-        assert!(d.observe(&glitch, 5).is_empty());
-        assert!(d.observe(&v, 6).is_empty());
+        assert!(d.observe(&glitch, 8).is_empty());
+        assert!(d.observe(&v, 9).is_empty());
         let mut more = v.clone();
         more.scc.insert(("n25".into(), 396970));
         assert!(d.observe(&more, 10).is_empty());
-        let added = d.observe(&more, 11);
+        let added = d.observe(&more, 13);
         assert_eq!(kinds(&added), vec![EventKind::CaChange]);
         assert_eq!(added[0].detail["added"][0], "n25@396970");
         assert_eq!(added[0].detail["components"], 3);
         d.observe(&glitch, 20);
-        let dropped = d.observe(&glitch, 21);
+        let dropped = d.observe(&glitch, 23);
         assert_eq!(dropped[0].detail["dropped"].as_array().map(|a| a.len()), Some(2));
         assert!(dropped[0].title.starts_with("CA dropped"));
     }
@@ -956,16 +991,16 @@ mod tests {
         let mut v2 = v.clone();
         v2.bearer_ips = ["10.9.9.9".to_string()].into_iter().collect();
         v2.public_ip = Some("172.58.2.2".into());
-        let first = d.observe(&v2, 5);
+        let first = d.observe(&v2, 10);
         assert_eq!(kinds(&first), vec![EventKind::PublicIpChange], "public IP is immediate");
-        let second = d.observe(&v2, 6);
+        let second = d.observe(&v2, 13);
         assert_eq!(kinds(&second), vec![EventKind::BearerChange]);
         assert_eq!(second[0].title, "Bearer IP changed");
         let mut down = v2.clone();
         down.bearer_ips.clear();
         down.public_ip = None; // unknown public IP is not a change
-        d.observe(&down, 7);
-        let gone = d.observe(&down, 8);
+        d.observe(&down, 20);
+        let gone = d.observe(&down, 23);
         assert_eq!(gone[0].title, "Data bearer down (no IP)");
         assert_eq!(gone[0].severity, Severity::Warning);
     }
@@ -1030,26 +1065,95 @@ mod tests {
 
         // 3 consecutive RRC-connected snapshots with >13 dB spread triggers AntennaDegraded once.
         assert!(d.observe(&spread_bad, 30).is_empty());
-        assert!(d.observe(&spread_bad, 31).is_empty());
-        let ev1 = d.observe(&spread_bad, 32);
+        assert!(d.observe(&spread_bad, 33).is_empty());
+        let ev1 = d.observe(&spread_bad, 36);
         assert_eq!(kinds(&ev1), vec![EventKind::AntennaDegraded]);
         assert_eq!(ev1[0].detail["rsrpSpreadDb"], 17.0);
-        assert!(d.observe(&spread_bad, 33).is_empty(), "no duplicate spam while still degraded");
+        assert!(d.observe(&spread_bad, 39).is_empty(), "no duplicate spam while still degraded");
 
         // Recover across 3 healthy connected snapshots (emits AntennaDegraded Info recovery on 3rd), then drop to 1 chain -> triggers again!
         assert!(d.observe(&healthy, 40).is_empty());
-        assert!(d.observe(&healthy, 41).is_empty());
-        let rec = d.observe(&healthy, 42);
+        assert!(d.observe(&healthy, 43).is_empty());
+        let rec = d.observe(&healthy, 46);
         assert_eq!(kinds(&rec), vec![EventKind::AntennaDegraded]);
         assert_eq!(rec[0].severity, Severity::Info);
         assert_eq!(rec[0].detail["recovered"], true);
         let mut single_chain = healthy.clone();
         single_chain.chain_rsrp = vec![Some(-88.0), None, None, None];
         assert!(d.observe(&single_chain, 50).is_empty());
-        assert!(d.observe(&single_chain, 51).is_empty());
-        let ev2 = d.observe(&single_chain, 52);
+        assert!(d.observe(&single_chain, 53).is_empty());
+        let ev2 = d.observe(&single_chain, 56);
         assert_eq!(kinds(&ev2), vec![EventKind::AntennaDegraded]);
         assert_eq!(ev2[0].detail["activeChains"], 1);
+    }
+
+    /// With a dashboard open the RF loop delivers a snapshot every second.
+    /// The debounce windows must stay what they were at the 3 s cadence the
+    /// sample counts were written for.
+    #[test]
+    fn one_second_snapshots_keep_the_debounce_windows() {
+        let reg = view(serving("NOCONN", "NR5G-SA", "n41", 258, 521310));
+        let lost = view(serving("SEARCH", "NR5G-SA", "n41", 258, 521310));
+
+        // A 2 s deregistration during a handover: two consecutive 1 s
+        // samples, then registered again. No event.
+        let mut d = SnapshotDetector::default();
+        settle(&mut d, &reg, 0);
+        assert!(d.observe(&reg, 10).is_empty());
+        assert!(d.observe(&lost, 11).is_empty());
+        assert!(d.observe(&lost, 12).is_empty());
+        for t in 13..20 {
+            assert!(d.observe(&reg, t).is_empty(), "blip must not report at {t}");
+        }
+        // A loss that lasts is reported once it has been seen for 3 s.
+        assert!(d.observe(&lost, 20).is_empty());
+        assert!(d.observe(&lost, 21).is_empty());
+        assert!(d.observe(&lost, 22).is_empty());
+        assert_eq!(kinds(&d.observe(&lost, 23)), vec![EventKind::RegistrationLost]);
+        assert!(d.observe(&lost, 24).is_empty());
+
+        // A serving cell seen for 2 s only (ping-pong) is not a handover.
+        let mut d = SnapshotDetector::default();
+        let home = view(serving("CONNECT", "NR5G-SA", "n41", 258, 521310));
+        let other = view(serving("CONNECT", "NR5G-SA", "n41", 589, 521310));
+        settle(&mut d, &home, 0);
+        assert!(d.observe(&other, 10).is_empty());
+        assert!(d.observe(&other, 11).is_empty());
+        assert!(d.observe(&home, 12).is_empty());
+        assert!(d.observe(&other, 13).is_empty());
+        assert!(d.observe(&other, 14).is_empty());
+        assert!(d.observe(&other, 15).is_empty());
+        assert_eq!(kinds(&d.observe(&other, 16)), vec![EventKind::Handover]);
+
+        // Antenna imbalance: five 1 s samples (the old three-sample count
+        // reached in 2 s) do not report; six seconds of it do.
+        let mut d = SnapshotDetector::default();
+        let mut healthy = view(serving("CONNECT", "NR5G-SA", "n41", 258, 521310));
+        healthy.chain_rsrp = vec![Some(-88.0), Some(-90.0), Some(-89.0), Some(-91.0)];
+        let mut bad = healthy.clone();
+        bad.chain_rsrp = vec![Some(-84.0), Some(-86.0), Some(-85.0), Some(-101.0)];
+        settle(&mut d, &healthy, 0);
+        for t in 10..15 {
+            assert!(d.observe(&bad, t).is_empty(), "short imbalance at {t}");
+        }
+        assert!(d.observe(&healthy, 15).is_empty());
+        for t in 20..26 {
+            assert!(d.observe(&bad, t).is_empty(), "imbalance not yet 6 s old at {t}");
+        }
+        assert_eq!(kinds(&d.observe(&bad, 26)), vec![EventKind::AntennaDegraded]);
+        // Recovery is debounced the same way.
+        for t in 27..33 {
+            assert!(d.observe(&healthy, t).is_empty(), "recovery not yet 6 s old at {t}");
+        }
+        let rec = d.observe(&healthy, 33);
+        assert_eq!(kinds(&rec), vec![EventKind::AntennaDegraded]);
+        assert_eq!(rec[0].detail["recovered"], true);
+
+        // The idle cadence (15 s) still needs two samples.
+        let mut d = SnapshotDetector::default();
+        settle(&mut d, &reg, 0);
+        assert!(d.observe(&lost, 30).is_empty());
+        assert_eq!(kinds(&d.observe(&lost, 45)), vec![EventKind::RegistrationLost]);
     }
 
     #[test]
