@@ -25,6 +25,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 md-5 = "0.10"
+# Ed25519 verification of the usign-signed feed index against the key pinned
+# in ota.rs. Verification only: no key generation, no RNG.
+ed25519-dalek = { version = "3", default-features = false }
 getrandom = "0.2"
 hex = "0.4"
 libc = "0.2"

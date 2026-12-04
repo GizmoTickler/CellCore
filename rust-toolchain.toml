@@ -1,0 +1,7 @@
+# Pinned so `clippy -D warnings` and the release binary do not change under
+# us when a new stable ships. Bump deliberately, together with Cargo.lock.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["clippy"]
+targets = ["aarch64-unknown-linux-musl"]
