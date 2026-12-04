@@ -111,6 +111,9 @@ pub struct Paths {
     pub proc_sys: PathBuf,
     /// Where programs are looked up for "is it installed" checks.
     pub bin_dirs: Vec<PathBuf>,
+    /// opkg configuration, read before any package install.
+    pub opkg_conf: PathBuf,
+    pub custom_feeds: PathBuf,
 }
 
 impl Default for Paths {
@@ -122,6 +125,8 @@ impl Default for Paths {
             sys_module: PathBuf::from("/sys/module"),
             proc_sys: PathBuf::from("/proc/sys"),
             bin_dirs: ["/usr/bin", "/usr/sbin", "/bin", "/sbin"].iter().map(PathBuf::from).collect(),
+            opkg_conf: PathBuf::from(crate::ota::OPKG_CONF),
+            custom_feeds: PathBuf::from(crate::ota::CUSTOM_FEEDS),
         }
     }
 }

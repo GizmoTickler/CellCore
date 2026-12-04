@@ -92,6 +92,27 @@ fn other_daemon_process_alive() -> bool {
     })
 }
 
+/// How long a refused non-blocking lock attempt is retried before the lock
+/// counts as held. `flock` belongs to the open file description, so a child
+/// forked by the previous holder (or by any thread of it) carries a duplicate
+/// of the lock fd from `fork` until its `exec` closes it (the fd is
+/// `O_CLOEXEC`). During that window the lock outlives its owner by a few
+/// hundred microseconds; a real holder keeps it far longer than this.
+const LOCK_HANDOVER_GRACE: Duration = Duration::from_millis(300);
+const LOCK_HANDOVER_STEP: Duration = Duration::from_millis(10);
+
+/// Non-blocking lock that tolerates the fork-to-exec handover window.
+fn try_lock_with_handover_grace(lock_path: &str) -> Option<DeviceLock> {
+    let deadline = Instant::now() + LOCK_HANDOVER_GRACE;
+    loop {
+        match flock_file(lock_path, false) {
+            Ok(Some(lock)) => return Some(lock),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(LOCK_HANDOVER_STEP),
+            Ok(None) | Err(_) => return None,
+        }
+    }
+}
+
 /// Direct /dev/smd access is allowed only when no daemon is alive: we must
 /// get the lock *and* see no cellcored process. Holding the returned lock
 /// also serialises concurrent CLI fallbacks.
@@ -99,7 +120,7 @@ pub fn try_direct_access(lock_path: &str, check_procs: bool) -> Option<DeviceLoc
     if check_procs && other_daemon_process_alive() {
         return None;
     }
-    let lock = flock_file(lock_path, false).ok().flatten()?;
+    let lock = try_lock_with_handover_grace(lock_path)?;
     if check_procs && other_daemon_process_alive() {
         return None;
     }
@@ -119,9 +140,34 @@ pub fn call_daemon_sync(req: &IpcRequest) -> Result<IpcResponse, String> {
 }
 
 pub fn call_daemon_sync_timeout(req: &IpcRequest, read_timeout: Duration) -> Result<IpcResponse, String> {
+    call_daemon_with_peer_pid(req, read_timeout).map(|(resp, _)| resp)
+}
+
+/// Pid of the process on the other end of a connected Unix socket, from the
+/// kernel (`SO_PEERCRED`), not from anything the peer says.
+fn peer_pid(stream: &UnixStream) -> Option<u32> {
+    let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `cred` and `len` are valid for the duration of the call and
+    // `len` holds the size of `cred`.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast(),
+            &raw mut len,
+        )
+    };
+    (rc == 0 && cred.pid > 0).then_some(cred.pid as u32)
+}
+
+/// Like [`call_daemon_sync_timeout`], also returning the daemon's pid.
+fn call_daemon_with_peer_pid(req: &IpcRequest, read_timeout: Duration) -> Result<(IpcResponse, Option<u32>), String> {
     let sock_path = ipc_socket_path();
     let mut stream = UnixStream::connect(&sock_path)
         .map_err(|e| format!("connect {sock_path}: {e}"))?;
+    let pid = peer_pid(&stream);
     let _ = stream.set_read_timeout(Some(read_timeout));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
@@ -136,7 +182,8 @@ pub fn call_daemon_sync_timeout(req: &IpcRequest, read_timeout: Duration) -> Res
     reader
         .read_line(&mut line)
         .map_err(|e| format!("read ipc: {e}"))?;
-    serde_json::from_str::<IpcResponse>(line.trim()).map_err(|e| format!("parse ipc: {e}"))
+    let resp = serde_json::from_str::<IpcResponse>(line.trim()).map_err(|e| format!("parse ipc: {e}"))?;
+    Ok((resp, pid))
 }
 
 fn resolve_r10_command(ssh_orig: Option<&str>, args: &[String]) -> Option<String> {
@@ -419,11 +466,25 @@ fn direct_exec(cmd: &str, timeout: Duration) -> Option<Result<crate::smd::AtResp
     Some(DirectSession::open(&smd_device()).and_then(|mut s| s.exec(cmd, timeout)))
 }
 
+/// One contiguous, self-delimiting string in the binary that names the
+/// version it was built from. `scripts/lib/release-lib.sh` reads it out of
+/// the cross-compiled file (which cannot be executed on the build host) and
+/// refuses to package a binary whose version is not the one being released.
+pub const VERSION_MARKER: &str = concat!("CELLCORE_PKG_VERSION=", env!("CARGO_PKG_VERSION"), ";");
+
+/// The version, read back out of [`VERSION_MARKER`] so the marker is live
+/// data that the linker keeps.
+fn marker_version() -> &'static str {
+    std::hint::black_box(VERSION_MARKER)
+        .trim_start_matches("CELLCORE_PKG_VERSION=")
+        .trim_end_matches(';')
+}
+
 pub fn run_cellctl(args: &[String]) -> i32 {
     let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
     match sub {
         "version" | "--version" | "-V" => {
-            println!("cellcored {} (RM551E-GL SDX75)", env!("CARGO_PKG_VERSION"));
+            println!("cellcored {} (RM551E-GL SDX75)", marker_version());
             0
         }
         "overlay" => crate::overlay::run_cli(&args[1..]),
@@ -516,65 +577,122 @@ pub fn run_cellctl(args: &[String]) -> i32 {
         "security" => crate::hardening::run_cli(&args[1..]),
         "dataplane-restore" => crate::dataplane::run_dataplane_restore_cli(),
         _ => {
-            eprintln!("Usage: cellctl <status|at <CMD>|reconcile|dataplane-restore|verify [--expect-wan 0|1]|upgrade [--check|--yes]|acme <status|config|issue|reset>|security <audit|harden>|overlay <status|pivot|remount-rw|revert>|firmware-flash <status|inspect|flash|switch|rollback|confirm>|speedtest|lan>");
+            eprintln!("Usage: cellctl <status|at <CMD>|reconcile|dataplane-restore|verify [--expect-wan 0|1] [--expect-version V] [--timeout SECS]|upgrade [--check | --yes [--allow-downgrade]]|acme <status|config|issue|reset>|security <audit|harden>|overlay <status|pivot|remount-rw|revert>|firmware-flash <status|inspect|flash|switch|rollback|confirm>|speedtest|lan>");
             2
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Default IPC timeout for `verify` when `--timeout` is not given.
+const VERIFY_DEFAULT_TIMEOUT_SECS: u64 = 6;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct VerifyArgs {
     expect_wan: bool,
+    /// Version the running daemon must report (a package version such as
+    /// `2.1.1-1` or a bare daemon version such as `2.1.1`).
+    expect_version: Option<String>,
+    timeout_secs: u64,
+}
+
+fn parse_bool_flag(flag: &str, val: &str) -> Result<bool, String> {
+    match val {
+        "1" | "true" => Ok(true),
+        "0" | "false" => Ok(false),
+        _ => Err(format!("invalid {flag} value {val:?} (expected 0 or 1)")),
+    }
 }
 
 fn parse_verify_args(args: &[String]) -> Result<VerifyArgs, String> {
-    let mut expect_wan = false;
+    let mut out = VerifyArgs {
+        expect_wan: false,
+        expect_version: None,
+        timeout_secs: VERIFY_DEFAULT_TIMEOUT_SECS,
+    };
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
-        if let Some(val) = a.strip_prefix("--expect-wan=") {
-            expect_wan = match val {
-                "1" | "true" => true,
-                "0" | "false" => false,
-                _ => return Err(format!("invalid --expect-wan value {val:?} (expected 0 or 1)")),
-            };
-        } else if a == "--expect-wan" {
-            let Some(val) = args.get(i + 1) else {
-                return Err("--expect-wan requires 0 or 1".into());
-            };
-            expect_wan = match val.as_str() {
-                "1" | "true" => true,
-                "0" | "false" => false,
-                _ => return Err(format!("invalid --expect-wan value {val:?} (expected 0 or 1)")),
-            };
-            i += 1;
-        } else {
+        // `--flag value` and `--flag=value` are both accepted.
+        let (flag, inline) = match a.split_once('=') {
+            Some((f, v)) => (f, Some(v.to_string())),
+            None => (a, None),
+        };
+        if !matches!(flag, "--expect-wan" | "--expect-version" | "--timeout") {
             return Err(format!("unknown verify flag: {a}"));
+        }
+        let val = match inline {
+            Some(v) => v,
+            None => {
+                i += 1;
+                args.get(i).cloned().ok_or_else(|| format!("{flag} requires a value"))?
+            }
+        };
+        match flag {
+            "--expect-wan" => out.expect_wan = parse_bool_flag(flag, &val)?,
+            "--expect-version" => {
+                let v = val.trim();
+                if v.is_empty() || v.len() > 64 || !v.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+' | b'~' | b':')) {
+                    return Err(format!("invalid --expect-version value {val:?}"));
+                }
+                out.expect_version = Some(v.to_string());
+            }
+            _ => {
+                out.timeout_secs = val
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|t| (1..=20).contains(t))
+                    .ok_or_else(|| format!("invalid --timeout value {val:?} (expected 1..20 seconds)"))?;
+            }
         }
         i += 1;
     }
-    Ok(VerifyArgs { expect_wan })
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct UpgradeArgs {
     check: bool,
     yes: bool,
+    allow_downgrade: bool,
 }
 
 fn parse_upgrade_args(args: &[String]) -> Result<UpgradeArgs, String> {
-    let mut check = false;
-    let mut yes = false;
+    let mut out = UpgradeArgs { check: false, yes: false, allow_downgrade: false };
     for a in args {
         match a.as_str() {
-            "--check" => check = true,
-            "--yes" | "-y" => yes = true,
+            "--check" => out.check = true,
+            "--yes" | "-y" => out.yes = true,
+            "--allow-downgrade" => out.allow_downgrade = true,
             other => return Err(format!("unknown upgrade flag: {other}")),
         }
     }
-    Ok(UpgradeArgs { check, yes })
+    if out.check && out.allow_downgrade {
+        return Err("--allow-downgrade only applies to an install (--yes)".into());
+    }
+    Ok(out)
 }
 
+/// Judge one status answer. `Err` carries the `error=...` line to print.
+fn verify_verdict(status_json: &str, args: &VerifyArgs) -> Result<String, String> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(status_json) else {
+        return Err("error=invalid_status_json".into());
+    };
+    let version = v.get("version").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+    if version.is_empty() {
+        return Err("error=missing_version".into());
+    }
+    if let Some(want) = args.expect_version.as_deref()
+        && !crate::ota::run_version_matches(want, &version)
+    {
+        return Err(format!("error=version_mismatch version={version} expected={want}"));
+    }
+    Ok(version)
+}
+
+/// `cellctl verify`: the daemon answers IPC and (optionally) runs the
+/// expected version and has WAN. Prints `pid=`, taken from the socket peer
+/// credentials, so a caller polling repeatedly can tell a restart apart from
+/// a daemon that stayed up. Exit 2 = bad arguments, 1 = not healthy.
 fn run_verify(args: &[String]) -> i32 {
     let parsed = match parse_verify_args(args) {
         Ok(p) => p,
@@ -583,9 +701,10 @@ fn run_verify(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let status_resp = match call_daemon_sync_timeout(&IpcRequest::QuectelStatus, Duration::from_secs(6)) {
-        Ok(r) if r.ok => r,
-        Ok(r) => {
+    let timeout = Duration::from_secs(parsed.timeout_secs);
+    let (status_resp, pid) = match call_daemon_with_peer_pid(&IpcRequest::QuectelStatus, timeout) {
+        Ok((r, pid)) if r.ok => (r, pid),
+        Ok((r, _)) => {
             eprintln!("error=ipc_failed detail={}", r.error.unwrap_or_default());
             return 1;
         }
@@ -594,15 +713,13 @@ fn run_verify(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&status_resp.output) else {
-        eprintln!("error=invalid_status_json");
-        return 1;
+    let version = match verify_verdict(&status_resp.output, &parsed) {
+        Ok(v) => v,
+        Err(line) => {
+            eprintln!("{line}");
+            return 1;
+        }
     };
-    let version = v.get("version").and_then(|x| x.as_str()).unwrap_or("").trim();
-    if version.is_empty() {
-        eprintln!("error=missing_version");
-        return 1;
-    }
     let active_rmnet = crate::netlink::detect_active_rmnet_wan_live();
     let wan_up = if active_rmnet.is_some() { 1 } else { 0 };
     if parsed.expect_wan && wan_up == 0 {
@@ -610,7 +727,8 @@ fn run_verify(args: &[String]) -> i32 {
         return 1;
     }
     println!(
-        "ok=1 version={version} wan_up={wan_up} iface={}",
+        "ok=1 version={version} pid={} wan_up={wan_up} iface={}",
+        pid.map(|p| p.to_string()).unwrap_or_else(|| "unknown".into()),
         active_rmnet.as_deref().unwrap_or("none")
     );
     0
@@ -624,7 +742,7 @@ fn run_upgrade(args: &[String]) -> i32 {
             return 2;
         }
     };
-    crate::ota::run_verified_cli_upgrade(parsed.check, parsed.yes)
+    crate::ota::run_verified_cli_upgrade(parsed.check, parsed.yes, parsed.allow_downgrade)
 }
 
 #[cfg(test)]
@@ -645,6 +763,63 @@ mod tests {
         // a second concurrent CLI fallback is refused too
         assert!(try_direct_access(&path, false).is_none());
         drop(cli);
+        let _ = fs::remove_file(&path);
+    }
+
+    /// The lock fd is close-on-exec, so no executed child keeps it.
+    #[test]
+    fn version_marker_carries_the_crate_version() {
+        assert_eq!(VERSION_MARKER, format!("CELLCORE_PKG_VERSION={};", env!("CARGO_PKG_VERSION")));
+        assert_eq!(marker_version(), env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
+    fn lock_fd_is_close_on_exec() {
+        let path = std::env::temp_dir().join(format!("qm-lock-cloexec-{}", process::id()));
+        let path = path.to_str().unwrap().to_string();
+        let lock = acquire_daemon_lock(&path).expect("lock");
+        let flags = unsafe { libc::fcntl(lock._file.as_raw_fd(), libc::F_GETFD) };
+        assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0, "lock fd must be O_CLOEXEC");
+        drop(lock);
+        let _ = fs::remove_file(&path);
+    }
+
+    /// A forked child holds a duplicate of the lock fd until it execs (that is
+    /// what makes a just-released lock look held for a moment). The handover
+    /// grace must ride that out, and must still refuse a lock that stays held.
+    #[test]
+    fn lock_survives_the_fork_to_exec_window_of_other_threads() {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        let path = std::env::temp_dir().join(format!("qm-lock-fork-{}", process::id()));
+        let path = path.to_str().unwrap().to_string();
+        let stop = Arc::new(AtomicBool::new(false));
+        let spawners: Vec<_> = (0..8)
+            .map(|_| {
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let _ = process::Command::new("/bin/true").status();
+                    }
+                })
+            })
+            .collect();
+        for round in 0..300 {
+            let daemon = acquire_daemon_lock(&path).expect("daemon lock");
+            drop(daemon);
+            let cli = try_direct_access(&path, false);
+            assert!(cli.is_some(), "round {round}: a released lock must be obtainable despite forking threads");
+        }
+        stop.store(true, Ordering::Relaxed);
+        for t in spawners {
+            let _ = t.join();
+        }
+        // Still refused when genuinely held, after the full grace period.
+        let held = acquire_daemon_lock(&path).expect("lock");
+        let t0 = Instant::now();
+        assert!(try_direct_access(&path, false).is_none());
+        assert!(t0.elapsed() >= LOCK_HANDOVER_GRACE);
+        assert!(t0.elapsed() < Duration::from_secs(3));
+        drop(held);
         let _ = fs::remove_file(&path);
     }
 
@@ -761,26 +936,64 @@ mod tests {
 
     #[test]
     fn parses_verify_and_upgrade_cli_args() {
-        assert_eq!(parse_verify_args(&[]).unwrap(), VerifyArgs { expect_wan: false });
+        let base = VerifyArgs { expect_wan: false, expect_version: None, timeout_secs: VERIFY_DEFAULT_TIMEOUT_SECS };
+        let sv = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_verify_args(&[]).unwrap(), base);
         assert_eq!(
-            parse_verify_args(&["--expect-wan".into(), "1".into()]).unwrap(),
-            VerifyArgs { expect_wan: true }
+            parse_verify_args(&sv(&["--expect-wan", "1"])).unwrap(),
+            VerifyArgs { expect_wan: true, ..base.clone() }
+        );
+        assert_eq!(parse_verify_args(&sv(&["--expect-wan=0"])).unwrap(), base);
+        assert!(parse_verify_args(&sv(&["--expect-wan", "maybe"])).is_err());
+        assert!(parse_verify_args(&sv(&["--expect-wan"])).is_err());
+        assert!(parse_verify_args(&sv(&["--bogus"])).is_err());
+        assert_eq!(
+            parse_verify_args(&sv(&["--expect-wan", "0", "--timeout", "3", "--expect-version", "2.1.1-1"])).unwrap(),
+            VerifyArgs { expect_wan: false, expect_version: Some("2.1.1-1".into()), timeout_secs: 3 }
         );
         assert_eq!(
-            parse_verify_args(&["--expect-wan=0".into()]).unwrap(),
-            VerifyArgs { expect_wan: false }
+            parse_verify_args(&sv(&["--expect-version=2.1.1", "--timeout=20"])).unwrap(),
+            VerifyArgs { expect_wan: false, expect_version: Some("2.1.1".into()), timeout_secs: 20 }
         );
-        assert!(parse_verify_args(&["--expect-wan".into(), "maybe".into()]).is_err());
-        assert!(parse_verify_args(&["--bogus".into()]).is_err());
+        for bad in [&["--timeout", "0"][..], &["--timeout", "21"], &["--timeout", "x"], &["--expect-version", ""], &["--expect-version", "2.1;rm"], &["--expect-version"]] {
+            assert!(parse_verify_args(&sv(bad)).is_err(), "{bad:?}");
+        }
 
         assert_eq!(
-            parse_upgrade_args(&["--check".into()]).unwrap(),
-            UpgradeArgs { check: true, yes: false }
+            parse_upgrade_args(&sv(&["--check"])).unwrap(),
+            UpgradeArgs { check: true, yes: false, allow_downgrade: false }
         );
         assert_eq!(
-            parse_upgrade_args(&["--yes".into()]).unwrap(),
-            UpgradeArgs { check: false, yes: true }
+            parse_upgrade_args(&sv(&["--yes"])).unwrap(),
+            UpgradeArgs { check: false, yes: true, allow_downgrade: false }
         );
-        assert!(parse_upgrade_args(&["--unknown".into()]).is_err());
+        assert_eq!(
+            parse_upgrade_args(&sv(&["--yes", "--allow-downgrade"])).unwrap(),
+            UpgradeArgs { check: false, yes: true, allow_downgrade: true }
+        );
+        assert!(parse_upgrade_args(&sv(&["--check", "--allow-downgrade"])).is_err());
+        assert!(parse_upgrade_args(&sv(&["--unknown"])).is_err());
+    }
+
+    #[test]
+    fn verify_requires_the_expected_running_version() {
+        let args = |v: Option<&str>| VerifyArgs { expect_wan: false, expect_version: v.map(str::to_string), timeout_secs: 3 };
+        let status = r#"{"version":"3.1.0","operator":"x"}"#;
+        assert_eq!(verify_verdict(status, &args(None)).unwrap(), "3.1.0");
+        // The upgrade target is a package version; the daemon reports it
+        // without the package revision.
+        assert_eq!(verify_verdict(status, &args(Some("3.1.0-1"))).unwrap(), "3.1.0");
+        assert_eq!(verify_verdict(status, &args(Some("3.1.0"))).unwrap(), "3.1.0");
+        // The old daemon still answering after an "upgrade" is not a pass.
+        let err = verify_verdict(status, &args(Some("3.2.0-1"))).unwrap_err();
+        assert!(err.starts_with("error=version_mismatch") && err.contains("expected=3.2.0-1"), "{err}");
+        assert_eq!(verify_verdict(r#"{"version":""}"#, &args(None)).unwrap_err(), "error=missing_version");
+        assert_eq!(verify_verdict("not json", &args(None)).unwrap_err(), "error=invalid_status_json");
+    }
+
+    #[test]
+    fn peer_pid_comes_from_the_socket_credentials() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        assert_eq!(peer_pid(&a), Some(process::id()));
     }
 }

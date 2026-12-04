@@ -269,10 +269,9 @@ pub(crate) fn read_self_upgrade_state() -> SelfUpgradeState {
         let running = crate::ota::upgrade_running();
         let eff = crate::ota::effective_upgrade_status(Some(ota), |_| running, installed.as_deref());
         let active = eff.state == "running";
-        let rolled_back = eff
-            .message
-            .as_deref()
-            .is_some_and(|m| m.to_ascii_lowercase().contains("rolled back"));
+        // The installer reports the restore outcome explicitly; only a
+        // restore that was verified healthy counts as rolled back.
+        let rolled_back = eff.rollback.as_deref() == Some("ok");
         return SelfUpgradeState {
             active,
             phase: eff.state,
@@ -743,55 +742,94 @@ pub async fn get_self_upgrade_status() -> Response {
     }))
 }
 
+/// A self-upgrade request, whichever endpoint it arrived on.
 #[derive(Deserialize, Default)]
-pub struct UpgradeReq {
-    #[serde(default)]
-    confirm: Option<String>,
+#[serde(rename_all = "camelCase", default)]
+pub struct SelfUpgradeRequest {
+    pub confirm: Option<String>,
+    /// Version the caller saw offered; the upgrade is refused if the freshly
+    /// verified feed now offers a different one.
+    pub version: Option<String>,
+    /// Permit installing a version older than the installed one.
+    pub allow_downgrade: bool,
 }
 
-pub async fn post_self_upgrade(State(ctx): State<HttpCtx>, Json(req): Json<UpgradeReq>) -> Response {
-    let why = "Upgrades CellCore from the signed CellCore feed (verifying signature and pinned SHA-256), restarts cellcored briefly, and auto-rolls back if verification fails. Type UPGRADE to continue.";
-    if let Err(resp) = require_confirm(req.confirm.as_deref(), "UPGRADE", why) {
-        return resp;
+pub const UPGRADE_CONFIRM: &str = "UPGRADE";
+pub const DOWNGRADE_CONFIRM: &str = "DOWNGRADE";
+
+/// The single gate for starting a CellCore self-upgrade over HTTP. Both
+/// `POST /api/v1/admin/software/self-upgrade` and `POST /api/v1/system/ota`
+/// (`action: "upgrade"`) call it: typed confirmation, overlay space check,
+/// fresh signature verification against the pinned key, and an admin audit
+/// entry. Returns the package name and the started status, or the error
+/// response to send.
+#[allow(clippy::result_large_err)] // early-return Response, idiomatic for handlers
+pub async fn start_self_upgrade(ctx: &HttpCtx, req: SelfUpgradeRequest) -> Result<(String, crate::ota::UpgradeStatus), Response> {
+    if req.allow_downgrade {
+        let why = "Installs an OLDER CellCore version from the signed CellCore feed. Settings written by the newer version may not be understood by the older one. Type DOWNGRADE to continue.";
+        require_confirm(req.confirm.as_deref(), DOWNGRADE_CONFIRM, why)?;
+    } else {
+        let why = "Upgrades CellCore from the signed CellCore feed (signature verified against the key built into the daemon, package pinned by SHA-256), restarts cellcored briefly, and rolls back automatically if the new version does not stay healthy. Type UPGRADE to continue.";
+        require_confirm(req.confirm.as_deref(), UPGRADE_CONFIRM, why)?;
+    }
+    if let Some(v) = req.version.as_deref()
+        && (v.is_empty() || v.len() > 64 || !v.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+' | b'~' | b':')))
+    {
+        return Err(bad("Invalid version"));
     }
     if let Some(free) = overlay_free_bytes()
         && free < MIN_SELF_UPGRADE_BYTES
     {
-        return bad(format!(
-            "Insufficient overlay space: {} MiB free, at least 15 MiB required",
-            free / (1024 * 1024)
-        ));
+        return Err(bad(format!(
+            "Insufficient overlay space: {} MiB free, at least {} MiB required",
+            free / (1024 * 1024),
+            MIN_SELF_UPGRADE_BYTES / (1024 * 1024)
+        )));
     }
     if crate::ota::upgrade_running() {
-        return conflict("A CellCore self-upgrade is already in progress");
+        return Err(conflict("A CellCore self-upgrade is already in progress"));
     }
 
     let (pkg, _) = find_qm_package_status();
-    match crate::ota::trigger_verified_self_upgrade(&pkg, None, true).await {
+    match crate::ota::trigger_verified_self_upgrade(&pkg, req.version.as_deref(), req.allow_downgrade).await {
         Ok(st) => {
             audit(
-                &ctx,
+                ctx,
                 format!(
-                    "started verified signed self-upgrade for {pkg} ({} -> {})",
-                    st.from, st.target
+                    "started verified signed self-{} for {pkg} ({} -> {}, feed index sha256 {})",
+                    if req.allow_downgrade { "downgrade" } else { "upgrade" },
+                    st.from,
+                    st.target,
+                    st.index_sha256.as_deref().map(crate::ota::audit_hash).unwrap_or_else(|| "unknown".into())
                 ),
             );
-            (
-                axum::http::StatusCode::ACCEPTED,
-                Json(serde_json::json!({
-                    "status": "accepted",
-                    "phase": "running",
-                    "package": pkg,
-                    "fromVersion": st.from,
-                    "targetVersion": st.target,
-                    "logPath": crate::ota::UPGRADE_LOG_PATH,
-                    "signatureVerified": true,
-                })),
-            )
-                .into_response()
+            Ok((pkg, st))
         }
-        Err(e) if e.contains("already running") => conflict(e),
-        Err(e) => bad(e),
+        Err(e) if e.contains("already running") => Err(conflict(e)),
+        Err(e) => {
+            audit(ctx, format!("self-upgrade for {pkg} refused: {e}"));
+            Err(bad(e))
+        }
+    }
+}
+
+pub async fn post_self_upgrade(State(ctx): State<HttpCtx>, Json(req): Json<SelfUpgradeRequest>) -> Response {
+    match start_self_upgrade(&ctx, req).await {
+        Ok((pkg, st)) => (
+            axum::http::StatusCode::ACCEPTED,
+            Json(serde_json::json!({
+                "status": "accepted",
+                "phase": "running",
+                "package": pkg,
+                "fromVersion": st.from,
+                "targetVersion": st.target,
+                "logPath": crate::ota::UPGRADE_LOG_PATH,
+                "signatureVerified": true,
+                "indexSha256": st.index_sha256,
+            })),
+        )
+            .into_response(),
+        Err(resp) => resp,
     }
 }
 

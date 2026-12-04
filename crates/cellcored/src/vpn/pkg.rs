@@ -1,7 +1,13 @@
-//! Install / upgrade the VPN packages from the configured opkg feeds, detached
-//! from the daemon exactly like the OTA installer (own session, own log,
-//! result written by the script itself), so a slow cellular download never
-//! blocks a request and survives a daemon restart.
+//! Install / upgrade the VPN packages, detached from the daemon exactly like
+//! the OTA installer (own session, own log, result written by the script
+//! itself), so a slow cellular download never blocks a request and survives a
+//! daemon restart.
+//!
+//! Nothing is installed unless opkg signature checking is on and `opkg
+//! update` succeeds. Packages that come from the CellCore feed are installed
+//! only as the exact `.ipk` named (file name and SHA-256) by the feed index
+//! verified against the key pinned in the daemon, so a package of the same
+//! name in another feed can never be picked instead.
 
 use std::path::{Path, PathBuf};
 
@@ -15,9 +21,21 @@ use crate::{
     http::HttpCtx,
 };
 
-/// Packages this page may install. `wireguard-tools` comes from the OpenWrt
-/// feeds; the rest from the owner's signed SDXPINN feed.
+/// Packages this page may install.
 pub const ALLOWED: &[&str] = &["tailscale-tiny", "wgcf", "wireguard-tools", "kmod-wireguard"];
+
+/// The subset that ships in the CellCore feed. These are pinned to the
+/// verified index; the others come from the distribution feeds.
+pub const FROM_CELLCORE_FEED: &[&str] = &["tailscale-tiny", "wgcf"];
+
+/// Where a package job gets its package from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    /// The distribution feeds, by name, through opkg.
+    SystemFeeds,
+    /// One exact file from the CellCore feed.
+    Pinned { url: String, sha256: String, filename: String },
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
@@ -72,41 +90,114 @@ pub fn job_running() -> bool {
     read_job().is_some_and(|j| j.state == "running")
 }
 
+/// `$6` = `system` | `pinned`; for `pinned`, `$7`-`$9` are the URL, the
+/// expected SHA-256 and the file name. `$10` is an extra PATH entry (empty in
+/// production; tests point it at their fake tools).
 const SCRIPT: &str = r#"
-status="$1"; opkg="$2"; action="$3"; pkg="$4"; started="$5"
+status="$1"; opkg="$2"; action="$3"; pkg="$4"; started="$5"; mode="$6"; url="$7"; sha="$8"; name="$9"
+[ -n "${10}" ] && PATH="${10}:$PATH"
+msg=""
+rc=1
 echo "[$(date)] opkg update"
-"$opkg" update
-if [ "$action" = "upgrade" ]; then
+if ! "$opkg" update; then
+  msg="opkg update failed; nothing was installed"
+  echo "[$(date)] ERROR: $msg"
+elif [ "$mode" = "pinned" ]; then
+  dl="${status%/*}/vpn-dl.$$"
+  rm -rf "$dl"; mkdir -p "$dl"
+  echo "[$(date)] downloading $name from the verified CellCore feed ($url)"
+  dl_ok=0
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --connect-timeout 20 --max-time 300 -o "$dl/$name" "$url" && dl_ok=1
+  elif command -v uclient-fetch >/dev/null 2>&1; then
+    uclient-fetch -T 60 -q -O "$dl/$name" "$url" && dl_ok=1
+  elif command -v wget >/dev/null 2>&1; then
+    wget -T 60 -q -O "$dl/$name" "$url" && dl_ok=1
+  fi
+  if [ "$dl_ok" -ne 1 ] || [ ! -f "$dl/$name" ]; then
+    msg="failed to download $name; nothing was installed"
+    echo "[$(date)] ERROR: $msg"
+  else
+    got=$(sha256sum "$dl/$name" 2>/dev/null | awk '{print $1}' | tr 'A-Z' 'a-z')
+    if [ -n "$got" ] && [ "$got" = "$sha" ]; then
+      echo "[$(date)] verified SHA-256 ($got); opkg install $name"
+      "$opkg" install "$dl/$name"
+      rc=$?
+    else
+      msg="SHA-256 mismatch for $name; nothing was installed"
+      echo "[$(date)] ERROR: SHA-256 mismatch for $name (expected $sha, got ${got:-missing})"
+    fi
+  fi
+  rm -rf "$dl"
+elif [ "$action" = "upgrade" ]; then
   echo "[$(date)] opkg upgrade $pkg"; "$opkg" upgrade "$pkg"
+  rc=$?
 else
   echo "[$(date)] opkg install $pkg"; "$opkg" install "$pkg"
+  rc=$?
 fi
-rc=$?
 ver=$("$opkg" list-installed "$pkg" | sed -n "s/^$pkg - \([^ ]*\).*/\1/p" | head -n 1)
 st=failed; if [ "$rc" -eq 0 ] && [ -n "$ver" ]; then st=succeeded; fi
 echo "[$(date)] opkg exited $rc; installed: ${ver:-none} -> $st"
-printf '{"state":"%s","package":"%s","action":"%s","startedAt":%s,"finishedAt":%s,"exitCode":%s,"installedAfter":"%s"}\n' \
-  "$st" "$pkg" "$action" "$started" "$(date +%s)" "$rc" "$ver" > "$status.tmp" && mv "$status.tmp" "$status"
+if [ -n "$msg" ]; then msg_json="\"$msg\""; else msg_json="null"; fi
+printf '{"state":"%s","package":"%s","action":"%s","startedAt":%s,"finishedAt":%s,"exitCode":%s,"installedAfter":"%s","message":%s}\n' \
+  "$st" "$pkg" "$action" "$started" "$(date +%s)" "$rc" "$ver" "$msg_json" > "$status.tmp" && mv "$status.tmp" "$status"
 "#;
 
-/// Resolve the opkg binary the detached script runs (mockable in tests).
-fn opkg_path() -> String {
+/// The opkg binary and extra PATH entry the detached script uses (fake tools
+/// in tests, nothing extra in production).
+fn script_tools() -> (String, String) {
     #[cfg(test)]
     if let Some(d) = crate::admin::exec::BIN_OVERRIDE.read().ok().and_then(|g| g.clone()) {
         let p = d.join("opkg");
         if p.is_file() {
-            return p.display().to_string();
+            return (p.display().to_string(), d.display().to_string());
         }
     }
-    "opkg".into()
+    ("opkg".into(), String::new())
 }
 
-pub fn start_job(package: &str, action: &str) -> Result<Job, String> {
+/// Refuse to install anything while opkg would accept unsigned feeds.
+fn require_signature_checking() -> Result<String, String> {
+    let conf = std::fs::read_to_string(paths().opkg_conf).map_err(|e| format!("read opkg.conf: {e}"))?;
+    if !crate::ota::opkg_enforces_signatures(&conf) {
+        return Err("opkg signature checking is off (no `option check_signature` in /etc/opkg.conf); refusing to install packages. `cellctl reconcile` turns it back on.".into());
+    }
+    Ok(conf)
+}
+
+/// Decide where `package` comes from. For CellCore-feed packages this
+/// downloads and verifies the feed index and pins the exact file.
+pub async fn resolve_source(package: &str) -> Result<Source, String> {
+    if !ALLOWED.contains(&package) {
+        return Err(format!("{package} is not a VPN package"));
+    }
+    let conf = require_signature_checking()?;
+    if !FROM_CELLCORE_FEED.contains(&package) {
+        return Ok(Source::SystemFeeds);
+    }
+    let custom = std::fs::read_to_string(paths().custom_feeds).unwrap_or_default();
+    let feed_url = crate::ota::feed_url_from_conf(&conf, &custom)?;
+    let idx = crate::ota::fetch_verified_index_at(&feed_url).await?;
+    let version = crate::ota::newest(&crate::ota::index_versions(&idx.text, package))
+        .ok_or_else(|| format!("The signed CellCore feed does not offer {package}"))?;
+    let meta = crate::ota::parse_pkg_metadata(&idx.text, package, &version)?;
+    Ok(Source::Pinned {
+        url: format!("{}/{}", idx.feed_url.trim_end_matches('/'), meta.filename),
+        sha256: meta.sha256,
+        filename: meta.filename,
+    })
+}
+
+pub fn start_job(package: &str, action: &str, source: &Source) -> Result<Job, String> {
     if !ALLOWED.contains(&package) {
         return Err(format!("{package} is not a VPN package"));
     }
     if !matches!(action, "install" | "upgrade") {
         return Err("action must be install or upgrade".into());
+    }
+    if FROM_CELLCORE_FEED.contains(&package) != matches!(source, Source::Pinned { .. }) {
+        return Err(format!("{package} has the wrong package source"));
     }
     if job_running() {
         return Err("Another package job is still running".into());
@@ -120,7 +211,17 @@ pub fn start_job(package: &str, action: &str) -> Result<Job, String> {
     let _ = std::fs::write(log_file(), b"");
     crate::state::atomic_write_tmpfs(&job_file(), &serde_json::to_vec(&job).unwrap_or_default(), 0o644)?;
     let jf = job_file().display().to_string();
-    let pid = crate::ota::spawn_detached(SCRIPT, &[&jf, &opkg_path(), action, package, &started.to_string()], Path::new(&log_file()))?;
+    let (opkg, extra_path) = script_tools();
+    let started_s = started.to_string();
+    let (mode, url, sha, name) = match source {
+        Source::SystemFeeds => ("system", "", "", ""),
+        Source::Pinned { url, sha256, filename } => ("pinned", url.as_str(), sha256.as_str(), filename.as_str()),
+    };
+    let pid = crate::ota::spawn_detached(
+        SCRIPT,
+        &[&jf, &opkg, action, package, &started_s, mode, url, sha, name, &extra_path],
+        Path::new(&log_file()),
+    )?;
     job.pid = Some(pid);
     if read_job().is_some_and(|j| j.state == "running") {
         let _ = crate::state::atomic_write_tmpfs(&job_file(), &serde_json::to_vec(&job).unwrap_or_default(), 0o644);
@@ -154,10 +255,27 @@ pub async fn post_package(State(ctx): State<HttpCtx>, Json(req): Json<PkgReq>) -
     if !ALLOWED.contains(&req.package.as_str()) {
         return bad(format!("Only {} can be installed here", ALLOWED.join(", ")));
     }
+    if !matches!(req.action.as_str(), "install" | "upgrade") {
+        return bad("action must be install or upgrade");
+    }
     let _g = mutate_lock().await;
-    match start_job(&req.package, &req.action) {
+    if job_running() {
+        return conflict("Another package job is still running");
+    }
+    let source = match resolve_source(&req.package).await {
+        Ok(s) => s,
+        Err(e) => {
+            audit(&ctx, format!("vpn: opkg {} {} refused: {e}", req.action, req.package));
+            return conflict(e);
+        }
+    };
+    match start_job(&req.package, &req.action, &source) {
         Ok(j) => {
-            audit(&ctx, format!("vpn: opkg {} {} started", req.action, req.package));
+            let from = match &source {
+                Source::SystemFeeds => "distribution feeds".to_string(),
+                Source::Pinned { filename, sha256, .. } => format!("{filename} sha256 {} from the verified CellCore feed", crate::ota::audit_hash(sha256)),
+            };
+            audit(&ctx, format!("vpn: opkg {} {} started ({from})", req.action, req.package));
             ok(serde_json::json!({ "status": "started", "job": j }))
         }
         Err(e) if e.contains("running") => conflict(e),

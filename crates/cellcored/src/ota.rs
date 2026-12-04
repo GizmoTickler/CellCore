@@ -1,19 +1,24 @@
 //! OTA update check / install for the CellCore package.
 //!
-//! * Check refreshes **only** the signed CellCore feed (a temporary opkg
-//!   config with the base settings plus that one `src` line), with a
-//!   generous timeout and the child killed on timeout.
+//! * Check downloads the CellCore feed index and its detached usign
+//!   signature and verifies them in the daemon against a key pinned in this
+//!   binary. Nothing else in `/etc/opkg/keys` is trusted for OTA.
+//! * An upgrade always re-downloads and re-verifies, and takes the package
+//!   file name and SHA-256 from those exact verified bytes. No stored
+//!   verdict and no opkg list file is involved.
 //! * Versions are ordered exactly like opkg (epoch, upstream, revision with
 //!   dpkg-style `~`/digit/alpha rules).
-//! * Install runs `opkg upgrade` detached from the daemon (new session, own
-//!   log) because the package's postinst restarts cellcored. Progress is
-//!   kept in files under /tmp so it is still readable after the restart.
-//!   Downgrades are refused.
+//! * Install runs detached from the daemon (new session, own log) because
+//!   the package's postinst restarts cellcored. Progress is kept in files
+//!   under /tmp so it is still readable after the restart. Downgrades are
+//!   refused unless explicitly forced. The new version must pass a health
+//!   gate before the rescue package is replaced; otherwise the previous
+//!   version is restored and health-checked in turn.
 
 use std::{
     cmp::Ordering,
     fs,
-    path::{Path, PathBuf},
+    path::Path,
     process::Stdio,
     time::Duration,
 };
@@ -35,10 +40,15 @@ pub const FEED_CONF_TMP: &str = "/tmp/cellcore/opkg-feed.conf";
 pub const CHECK_STATE_PATH: &str = "/tmp/cellcore/ota-check.json";
 pub const UPGRADE_STATUS_PATH: &str = "/tmp/cellcore/ota-upgrade.json";
 pub const UPGRADE_LOG_PATH: &str = "/tmp/cellcore/ota-upgrade.log";
-#[allow(dead_code)]
+#[cfg(test)]
 pub const RESCUE_IPK_PATH: &str = "/etc/cellcore-rescue/cellcore.ipk";
-const DEFAULT_LISTS_DIR: &str = "/var/opkg-lists";
-const FEED_UPDATE_TIMEOUT: Duration = Duration::from_secs(90);
+/// Lists directory of the feed-only opkg config. Private to the daemon: the
+/// system `opkg update` writes to its own directory and cannot touch it.
+pub const OTA_LISTS_DIR: &str = "/tmp/cellcore/opkg-lists";
+const FEED_FETCH_TIMEOUT: Duration = Duration::from_secs(70);
+/// The index lists a handful of packages; anything near this is not ours.
+const MAX_INDEX_BYTES: usize = 1024 * KIB;
+const MAX_SIG_BYTES: usize = 4 * KIB;
 const LOG_TAIL_LINES: usize = 40;
 
 // ---------------------------------------------------------------------------
@@ -113,6 +123,94 @@ pub fn compare_versions(a: &str, b: &str) -> Ordering {
     let (ea, ua, ra) = split_version(a);
     let (eb, ub, rb) = split_version(b);
     ea.cmp(&eb).then_with(|| verrevcmp(ua, ub)).then_with(|| verrevcmp(ra, rb))
+}
+
+/// The version the daemon reports for a package version: epoch and package
+/// revision removed (`2.1.1-1` -> `2.1.1`).
+pub fn upstream_version(v: &str) -> &str {
+    split_version(v).1
+}
+
+/// Does a running daemon reporting `running` satisfy `expected`? `expected`
+/// may be a package version (`2.1.1-1`) or a bare daemon version (`2.1.1`).
+pub fn run_version_matches(expected: &str, running: &str) -> bool {
+    let (expected, running) = (expected.trim(), running.trim());
+    !expected.is_empty()
+        && !running.is_empty()
+        && (compare_versions(expected, running) == Ordering::Equal
+            || compare_versions(upstream_version(expected), running) == Ordering::Equal)
+}
+
+// ---------------------------------------------------------------------------
+// Pinned feed signing key (usign / Ed25519)
+// ---------------------------------------------------------------------------
+
+/// usign key id of the CellCore feed key (`feed/usign.pub`).
+pub const FEED_KEY_ID: &str = "14647e6bee9674ba";
+/// The CellCore feed public key in usign form: base64 of `"Ed"`, the 8-byte
+/// key id and the 32-byte Ed25519 key. The OTA path trusts this key only,
+/// whatever else is in `/etc/opkg/keys`.
+pub const FEED_PUBKEY_B64: &str = "RWQUZH5r7pZ0ulLC3JfaotxtUoYnUmTrN5IzN8RmZXI1xGURn1z+EKfl";
+
+const USIGN_PUBKEY_LEN: usize = 2 + 8 + 32;
+const USIGN_SIG_LEN: usize = 2 + 8 + 64;
+
+const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Strict standard-alphabet base64 (padding optional, no whitespace).
+fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim_end_matches('=');
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in s.bytes() {
+        let v = B64_ALPHABET.iter().position(|&x| x == c)? as u32;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    // Leftover bits must be zero padding, and one leftover char is never valid.
+    (bits < 6 && acc == 0).then_some(out)
+}
+
+/// Decode a usign key or signature file: optional `untrusted comment:` line,
+/// then one base64 line starting with the algorithm tag `Ed`.
+fn decode_usign_blob(text: &str, want_len: usize, what: &str) -> Result<Vec<u8>, String> {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with("untrusted comment:"))
+        .ok_or_else(|| format!("{what} is empty"))?;
+    let raw = b64_decode(line).ok_or_else(|| format!("{what} is not valid base64"))?;
+    if raw.len() != want_len || &raw[..2] != b"Ed" {
+        return Err(format!("{what} is not a usign Ed25519 blob"));
+    }
+    Ok(raw)
+}
+
+/// Verify a detached usign signature over `message` with `pubkey_b64`.
+/// Checks the key id in the signature against the key, then the Ed25519
+/// signature over the exact message bytes. Returns the key id (hex).
+pub fn verify_usign(message: &[u8], sig_text: &str, pubkey_b64: &str) -> Result<String, String> {
+    use ed25519_dalek::{Signature, VerifyingKey};
+    let key = decode_usign_blob(pubkey_b64, USIGN_PUBKEY_LEN, "feed public key")?;
+    let sig = decode_usign_blob(sig_text, USIGN_SIG_LEN, "feed signature")?;
+    let key_id = hex::encode(&key[2..10]);
+    let sig_id = hex::encode(&sig[2..10]);
+    if key_id != sig_id {
+        return Err(format!(
+            "Feed index is signed by key {sig_id}, not by the pinned CellCore key {key_id}"
+        ));
+    }
+    let key_bytes: [u8; 32] = key[10..].try_into().map_err(|_| "feed public key has the wrong length".to_string())?;
+    let sig_bytes: [u8; 64] = sig[10..].try_into().map_err(|_| "feed signature has the wrong length".to_string())?;
+    let vk = VerifyingKey::from_bytes(&key_bytes).map_err(|_| "feed public key is not a valid Ed25519 key".to_string())?;
+    vk.verify_strict(message, &Signature::from_bytes(&sig_bytes))
+        .map_err(|_| "Feed index signature does not verify against the pinned CellCore key".to_string())?;
+    Ok(key_id)
 }
 
 // ---------------------------------------------------------------------------
@@ -190,13 +288,14 @@ pub fn validate_feed_url(url: &str) -> Result<(), String> {
     Err(format!("Feed URL must use https:// (or http:// for loopback/RFC1918 local mirror; got {url})"))
 }
 
-/// Base settings (`dest`, `lists_dir`, `option`, `arch`) from opkg.conf plus
-/// only the CellCore feed's `src` line (read from customfeeds.conf, or
-/// opkg.conf as a fallback) — never a hard-coded URL. Always enforces
-/// `option check_signature` so feed verification fails closed.
+/// Base settings (`dest`, `option`, `arch`) from opkg.conf plus only the
+/// CellCore feed's `src` line (read from customfeeds.conf, or opkg.conf as a
+/// fallback) — never a hard-coded URL. Always enforces `option
+/// check_signature`, and always uses the daemon's private lists directory so
+/// a system `opkg update` can never change what the OTA path reads.
 pub fn build_feed_conf(opkg_conf: &str, custom_feeds: &str, feed: &str) -> Result<FeedConf, String> {
     let mut out = Vec::new();
-    let mut lists_dir = crate::paths::p(DEFAULT_LISTS_DIR);
+    let lists_dir = crate::paths::p(OTA_LISTS_DIR);
     let mut has_check_signature = false;
     for line in opkg_conf.lines().map(str::trim) {
         let mut it = line.split_whitespace();
@@ -213,12 +312,7 @@ pub fn build_feed_conf(opkg_conf: &str, custom_feeds: &str, feed: &str) -> Resul
                 }
                 out.push(line.to_string());
             }
-            Some("lists_dir") => {
-                if let Some(dir) = it.nth(1) {
-                    lists_dir = dir.to_string();
-                }
-                out.push(line.to_string());
-            }
+            // The system lists directory is deliberately not inherited.
             _ => {}
         }
     }
@@ -235,9 +329,7 @@ pub fn build_feed_conf(opkg_conf: &str, custom_feeds: &str, feed: &str) -> Resul
     if !has_check_signature {
         out.push("option check_signature".to_string());
     }
-    if !out.iter().any(|l| l.starts_with("lists_dir")) {
-        out.push(format!("lists_dir ext {lists_dir}"));
-    }
+    out.push(format!("lists_dir ext {lists_dir}"));
     out.push(feed_line.clone());
     Ok(FeedConf {
         conf: format!("{}\n", out.join("\n")),
@@ -252,40 +344,161 @@ fn load_feed_conf() -> Result<FeedConf, String> {
     let base = fs::read_to_string(crate::paths::p(OPKG_CONF)).map_err(|e| format!("read {OPKG_CONF}: {e}"))?;
     let custom = fs::read_to_string(crate::paths::p(CUSTOM_FEEDS)).unwrap_or_default();
     let fc = build_feed_conf(&base, &custom, FEED_NAME)?;
+    let _ = fs::create_dir_all(&fc.lists_dir);
     atomic_write_tmpfs(Path::new(&crate::paths::p(FEED_CONF_TMP)), fc.conf.as_bytes(), 0o600)?;
     Ok(fc)
 }
 
-/// Fail-closed signature verdict for `opkg update` output. Only returns
-/// `Ok(true)` when signature checking is active AND `opkg` explicitly confirms
-/// `"Signature check passed"`. Never treats missing confirmation as OK.
-pub fn evaluate_feed_update_signature(check_signature_enabled: bool, output: &str) -> Result<bool, String> {
-    if !check_signature_enabled {
-        return Err("Feed signature checking (option check_signature) is not enabled".into());
+// ---------------------------------------------------------------------------
+// Verified feed index
+// ---------------------------------------------------------------------------
+
+/// The CellCore feed index after its signature was verified against the
+/// pinned key. Everything an upgrade installs is derived from `text`, the
+/// exact bytes the signature covers; nothing is re-read from disk or opkg.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedIndex {
+    pub text: String,
+    pub sha256: String,
+    pub key_id: String,
+    pub feed_url: String,
+}
+
+/// Verify `index` against `sig_text` with the pinned key.
+pub fn verify_index(index: &[u8], sig_text: &str, feed_url: &str) -> Result<VerifiedIndex, String> {
+    let key_id = verify_usign(index, sig_text, FEED_PUBKEY_B64)?;
+    let text = std::str::from_utf8(index)
+        .map_err(|_| "Feed index is not valid UTF-8".to_string())?
+        .to_string();
+    Ok(VerifiedIndex {
+        text,
+        sha256: hex::encode(Sha256::digest(index)),
+        key_id,
+        feed_url: feed_url.to_string(),
+    })
+}
+
+/// Download `url` into memory, at most `max` bytes. curl first, then
+/// uclient-fetch and wget (the same order the installer uses); a later tool
+/// is tried only when the earlier one is not installed.
+async fn fetch_bytes(url: &str, max: usize) -> Result<Vec<u8>, String> {
+    let max_s = max.to_string();
+    let attempts: [(&str, Vec<&str>); 3] = [
+        (
+            "curl",
+            vec![
+                "-fsSL",
+                "--proto",
+                "=https,http",
+                "--proto-redir",
+                "=https",
+                "--connect-timeout",
+                "20",
+                "--max-time",
+                "60",
+                "--max-filesize",
+                &max_s,
+                url,
+            ],
+        ),
+        ("uclient-fetch", vec!["-T", "30", "-q", "-O", "-", url]),
+        ("wget", vec!["-T", "30", "-q", "-O", "-", url]),
+    ];
+    let mut missing = Vec::new();
+    for (prog, args) in attempts {
+        // One byte over the cap is captured so an oversized body is detected.
+        let out = match exec_run(prog, &args, ExecOpts::new(FEED_FETCH_TIMEOUT.as_secs(), max + 1)).await {
+            Ok(out) => out,
+            Err(_) => {
+                missing.push(prog);
+                continue;
+            }
+        };
+        if !out.ok() {
+            return Err(out.err_summary(prog));
+        }
+        if out.truncated || out.stdout.len() > max {
+            return Err(format!("response is larger than {max} bytes"));
+        }
+        if out.stdout.is_empty() {
+            return Err("response is empty".into());
+        }
+        return Ok(out.stdout);
     }
-    let lower = output.to_ascii_lowercase();
-    if lower.contains("signature check failed")
-        || lower.contains("signature verification failed")
-        || lower.contains("no signature")
-    {
-        return Err("Feed signature check failed".into());
+    Err(format!("no HTTP downloader available (tried {})", missing.join(", ")))
+}
+
+/// Does this opkg config make opkg verify feed signatures? The last
+/// `option check_signature` line wins, as in opkg.
+pub fn opkg_enforces_signatures(conf: &str) -> bool {
+    let mut enabled = false;
+    for line in conf.lines().map(str::trim) {
+        let mut it = line.split_whitespace();
+        if it.next() == Some("option") && it.next() == Some("check_signature") {
+            enabled = !matches!(it.next(), Some("0") | Some("false") | Some("no"));
+        }
     }
-    if !lower.contains("signature check passed") {
-        return Err("Feed signature verification was not confirmed by opkg".into());
+    enabled
+}
+
+/// `conf` with signature checking switched on: every `option check_signature`
+/// line is dropped and a single enabling one is appended. Other lines are
+/// kept as they are.
+pub fn with_signature_checking(conf: &str) -> String {
+    let mut out: Vec<&str> = conf
+        .lines()
+        .filter(|line| {
+            let mut it = line.split_whitespace();
+            !(it.next() == Some("option") && it.next() == Some("check_signature"))
+        })
+        .collect();
+    out.push("option check_signature");
+    let mut text = out.join("\n");
+    text.push('\n');
+    text
+}
+
+/// Boot repair: make `/etc/opkg.conf` verify feed signatures when it does
+/// not. Devices installed before `install.sh` enforced the option would
+/// otherwise run every `opkg update` unverified. Returns whether the file was
+/// changed; a system without an opkg.conf is left alone.
+pub fn ensure_opkg_signature_checking() -> Result<bool, String> {
+    let path = crate::paths::p(OPKG_CONF);
+    let conf = match fs::read_to_string(&path) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("read {OPKG_CONF}: {e}")),
+    };
+    if opkg_enforces_signatures(&conf) {
+        return Ok(false);
     }
+    crate::state::atomic_write(Path::new(&path), with_signature_checking(&conf).as_bytes(), 0o644)
+        .map_err(|e| format!("write {OPKG_CONF}: {e}"))?;
     Ok(true)
 }
 
-/// Gate an upgrade on a verified feed check: fail closed unless
-/// `check.ok && check.signature_verified == Some(true)`.
-pub fn require_verified_check(check: Option<&CheckRecord>) -> Result<(), String> {
-    match check {
-        Some(c) if c.ok && c.signature_verified == Some(true) => Ok(()),
-        Some(c) if c.signature_verified == Some(false) => {
-            Err("Refusing upgrade: last feed signature check failed".into())
-        }
-        _ => Err("Refusing upgrade: feed signature has not been verified (run a signed check first)".into()),
-    }
+/// URL of the CellCore feed as configured in opkg (validated).
+pub fn feed_url_from_conf(opkg_conf: &str, custom_feeds: &str) -> Result<String, String> {
+    build_feed_conf(opkg_conf, custom_feeds, FEED_NAME).map(|fc| fc.feed_url)
+}
+
+/// Download the CellCore index and its detached signature and verify them
+/// against the pinned key. Fails closed on any error.
+pub async fn fetch_verified_index() -> Result<VerifiedIndex, String> {
+    let fc = load_feed_conf()?;
+    fetch_verified_index_at(&fc.feed_url).await
+}
+
+/// [`fetch_verified_index`] for an already validated feed URL.
+pub async fn fetch_verified_index_at(feed_url: &str) -> Result<VerifiedIndex, String> {
+    let base = feed_url.trim_end_matches('/');
+    let index = fetch_bytes(&format!("{base}/Packages"), MAX_INDEX_BYTES)
+        .await
+        .map_err(|e| format!("Feed index download failed: {e}"))?;
+    let sig = fetch_bytes(&format!("{base}/Packages.sig"), MAX_SIG_BYTES)
+        .await
+        .map_err(|e| format!("Feed signature download failed: {e}"))?;
+    verify_index(&index, &String::from_utf8_lossy(&sig), base)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -309,9 +522,30 @@ fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Parse `opkg info <pkg>` (or `Packages` index) output from the signed
-/// CellCore feed and extract the exact `.ipk` `Filename` and `SHA256sum` for
-/// `(pkg, target_version)`. Fails closed if missing or malformed.
+/// Every version of `pkg` listed in a `Packages` index.
+pub fn index_versions(stanzas: &str, pkg: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur_pkg = "";
+    for raw in stanzas.lines() {
+        let line = raw.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            cur_pkg = "";
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            match k.trim() {
+                "Package" => cur_pkg = v.trim(),
+                "Version" if cur_pkg == pkg && !v.trim().is_empty() => out.push(v.trim().to_string()),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Parse a `Packages` index (the verified CellCore feed) and extract the exact
+/// `.ipk` `Filename` and `SHA256sum` for `(pkg, target_version)`. Fails closed
+/// if missing or malformed.
 pub fn parse_pkg_metadata(stanzas: &str, pkg: &str, target_version: &str) -> Result<VerifiedPkgMeta, String> {
     let mut cur_pkg = String::new();
     let mut cur_ver = String::new();
@@ -371,24 +605,17 @@ pub fn parse_pkg_metadata(stanzas: &str, pkg: &str, target_version: &str) -> Res
     ))
 }
 
-/// Verify raw bytes against an expected lowercase/uppercase hex SHA-256 digest.
-pub fn verify_sha256_bytes(bytes: &[u8], expected_hex: &str) -> Result<(), String> {
-    let expected = expected_hex.trim().to_ascii_lowercase();
-    if !is_valid_sha256_hex(&expected) {
-        return Err("Invalid expected SHA-256 digest".into());
-    }
-    let actual = hex::encode(Sha256::digest(bytes));
-    if !crate::auth::constant_time_eq(&actual, &expected) {
-        return Err(format!("SHA-256 mismatch (expected {expected}, got {actual})"));
-    }
-    Ok(())
-}
-
-/// Verify an on-disk `.ipk` file against an expected SHA-256 digest.
-#[allow(dead_code)]
-pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<(), String> {
-    let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    verify_sha256_bytes(&bytes, expected_hex)
+/// A hex digest written for the audit log: the full value in groups of
+/// eight separated by `:`. The audit scrubber replaces any unbroken run of 24
+/// or more token characters, which would turn a bare digest into
+/// `<redacted>`.
+pub fn audit_hash(hex_digest: &str) -> String {
+    hex_digest
+        .as_bytes()
+        .chunks(8)
+        .map(|c| String::from_utf8_lossy(c).into_owned())
+        .collect::<Vec<_>>()
+        .join(":")
 }
 
 // ---------------------------------------------------------------------------
@@ -430,19 +657,30 @@ pub fn newest(versions: &[String]) -> Option<String> {
     versions.iter().max_by(|a, b| compare_versions(a, b)).cloned()
 }
 
-/// Refuse anything that is not strictly newer than what is installed.
-pub fn decide_upgrade(installed: Option<&str>, available: Option<&str>, requested: Option<&str>) -> Result<String, String> {
+/// Pick the version to install. Anything that is not strictly newer than the
+/// installed version is refused; an older version is accepted only with
+/// `allow_downgrade`, and the installed version itself never is.
+pub fn decide_upgrade(
+    installed: Option<&str>,
+    available: Option<&str>,
+    requested: Option<&str>,
+    allow_downgrade: bool,
+) -> Result<String, String> {
     let installed = installed.ok_or("Installed version is unknown; refusing to upgrade")?;
-    let available = available.ok_or("The feed does not offer this package; run a check first")?;
+    let available = available.ok_or("The signed feed does not offer this package")?;
     if let Some(req) = requested
         && compare_versions(req, available) != Ordering::Equal
     {
         return Err(format!("Requested {req} but the signed feed offers {available}; check again"));
     }
-    if compare_versions(available, installed) != Ordering::Greater {
-        return Err(format!("Refusing to install {available}: it is not newer than the installed {installed}"));
+    match compare_versions(available, installed) {
+        Ordering::Greater => Ok(available.to_string()),
+        Ordering::Equal => Err(format!("Refusing to install {available}: it is already installed")),
+        Ordering::Less if allow_downgrade => Ok(available.to_string()),
+        Ordering::Less => Err(format!(
+            "Refusing to install {available}: it is not newer than the installed {installed} (a downgrade must be requested explicitly)"
+        )),
     }
-    Ok(available.to_string())
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -452,6 +690,14 @@ pub struct CheckRecord {
     pub ok: bool,
     pub signature_verified: Option<bool>,
     pub error: Option<String>,
+    /// Package the check was made for.
+    pub package: Option<String>,
+    /// Newest version of that package in the verified index.
+    pub available_version: Option<String>,
+    /// SHA-256 of the index bytes the signature was verified over.
+    pub index_sha256: Option<String>,
+    /// usign key id that signed the index (always the pinned key when `ok`).
+    pub signer_key_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -467,6 +713,12 @@ pub struct UpgradeStatus {
     pub pid: Option<u32>,
     pub installed_after: Option<String>,
     pub message: Option<String>,
+    /// After a failed upgrade: `none` (nothing was changed), `ok` (the
+    /// previous version was restored and is healthy) or `failed` (the restore
+    /// did not produce a healthy daemon).
+    pub rollback: Option<String>,
+    /// SHA-256 of the verified index this upgrade was planned from.
+    pub index_sha256: Option<String>,
 }
 
 fn pid_alive(pid: u32) -> bool {
@@ -501,18 +753,20 @@ pub fn read_upgrade_status() -> Option<UpgradeStatus> {
     serde_json::from_slice(&fs::read(crate::paths::p(UPGRADE_STATUS_PATH)).ok()?).ok()
 }
 
+fn read_check_record() -> Option<CheckRecord> {
+    serde_json::from_slice(&fs::read(crate::paths::p(CHECK_STATE_PATH)).ok()?).ok()
+}
+
+fn write_check_record(rec: &CheckRecord) {
+    if let Ok(json) = serde_json::to_vec(rec) {
+        let _ = atomic_write_tmpfs(Path::new(&crate::paths::p(CHECK_STATE_PATH)), &json, 0o644);
+    }
+}
+
 fn log_tail(path: &str, n: usize) -> Vec<String> {
     let text = fs::read_to_string(path).unwrap_or_default();
     let lines: Vec<&str> = text.lines().collect();
     lines[lines.len().saturating_sub(n)..].iter().map(|s| s.to_string()).collect()
-}
-
-fn list_mtime(dir: &str) -> Option<u64> {
-    fs::metadata(PathBuf::from(crate::paths::p(dir)).join(FEED_NAME))
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
 }
 
 pub async fn installed_version(pkg: &str) -> Result<Option<String>, String> {
@@ -520,35 +774,20 @@ pub async fn installed_version(pkg: &str) -> Result<Option<String>, String> {
     Ok(newest(&parse_opkg_versions(&out, pkg)))
 }
 
-async fn feed_version(pkg: &str) -> Result<Option<String>, String> {
-    let out = run_cmd("opkg", &["-f", &crate::paths::p(FEED_CONF_TMP), "list", pkg], Duration::from_secs(10)).await?;
-    Ok(newest(&parse_opkg_versions(&out, pkg)))
-}
-
-/// Everything the OTA view needs. Existing fields are kept; the rest are
-/// additive.
+/// Everything the OTA view needs. The available version comes from the last
+/// verified check (no opkg call, no list file); existing fields are kept.
 pub async fn ota_info(pkg: &str, daemon_version: &str) -> serde_json::Value {
     let mut errors: Vec<String> = Vec::new();
     let installed = installed_version(pkg).await.unwrap_or_else(|e| {
         errors.push(format!("installed version: {e}"));
         None
     });
-    let feed = load_feed_conf();
-    let (available, lists_dir) = match &feed {
-        Ok(fc) => (
-            feed_version(pkg).await.unwrap_or_else(|e| {
-                errors.push(format!("feed version: {e}"));
-                None
-            }),
-            fc.lists_dir.clone(),
-        ),
-        Err(e) => {
-            errors.push(e.clone());
-            (None, crate::paths::p(DEFAULT_LISTS_DIR))
-        }
-    };
+    let check = read_check_record();
+    let verified = check
+        .as_ref()
+        .filter(|c| c.ok && c.signature_verified == Some(true) && c.package.as_deref() == Some(pkg));
+    let available = verified.and_then(|c| c.available_version.clone());
     let state = classify(installed.as_deref(), available.as_deref());
-    let check: Option<CheckRecord> = fs::read(crate::paths::p(CHECK_STATE_PATH)).ok().and_then(|b| serde_json::from_slice(&b).ok());
     let upgrade = effective_upgrade_status(read_upgrade_status(), pid_alive, installed.as_deref());
     serde_json::json!({
         "package": pkg,
@@ -556,8 +795,9 @@ pub async fn ota_info(pkg: &str, daemon_version: &str) -> serde_json::Value {
         "availableVersion": available,
         "updateAvailable": state == OtaState::UpdateAvailable,
         "state": state,
-        "lastChecked": list_mtime(&lists_dir),
+        "lastChecked": verified.map(|c| c.checked_at),
         "signatureVerified": check.as_ref().and_then(|c| c.signature_verified),
+        "signerKeyId": FEED_KEY_ID,
         "lastCheck": check,
         "daemonVersion": daemon_version,
         "errors": errors,
@@ -570,91 +810,149 @@ pub fn upgrade_running() -> bool {
     read_upgrade_status().is_some_and(|s| s.state == "running" && s.pid.is_some_and(pid_alive))
 }
 
-/// Refresh only the signed CellCore feed. Fails closed unless `opkg update`
-/// succeeds with `option check_signature` enabled AND explicitly confirms
-/// `"Signature check passed"`.
-pub async fn check_feed() -> CheckRecord {
+fn record_for(pkg: &str, result: &Result<VerifiedIndex, String>) -> CheckRecord {
     let mut rec = CheckRecord {
         checked_at: now_secs(),
         signature_verified: Some(false),
+        package: Some(pkg.to_string()),
         ..Default::default()
     };
-    match load_feed_conf() {
-        Err(e) => rec.error = Some(e),
-        Ok(fc) => match exec_run(
-            "opkg",
-            &["-f", &crate::paths::p(FEED_CONF_TMP), "update"],
-            ExecOpts::new(FEED_UPDATE_TIMEOUT.as_secs(), 512 * KIB),
-        )
-        .await
-        {
-            Ok(out) => {
-                let combined = format!("{}\n{}", out.stdout_str(), out.stderr);
-                if !out.ok() {
-                    rec.ok = false;
-                    rec.signature_verified = Some(false);
-                    rec.error = Some(out.err_summary("opkg update"));
-                } else {
-                    match evaluate_feed_update_signature(fc.check_signature, &combined) {
-                        Ok(true) => {
-                            rec.ok = true;
-                            rec.signature_verified = Some(true);
-                        }
-                        Ok(false) => {
-                            rec.ok = false;
-                            rec.signature_verified = Some(false);
-                            rec.error = Some("Feed signature check failed".into());
-                        }
-                        Err(e) => {
-                            rec.ok = false;
-                            rec.signature_verified = Some(false);
-                            rec.error = Some(e);
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                rec.ok = false;
-                rec.signature_verified = Some(false);
-                rec.error = Some(e);
-            }
-        },
-    }
-    if let Ok(json) = serde_json::to_vec(&rec) {
-        let _ = atomic_write_tmpfs(Path::new(&crate::paths::p(CHECK_STATE_PATH)), &json, 0o644);
+    match result {
+        Ok(idx) => {
+            rec.ok = true;
+            rec.signature_verified = Some(true);
+            rec.available_version = newest(&index_versions(&idx.text, pkg));
+            rec.index_sha256 = Some(idx.sha256.clone());
+            rec.signer_key_id = Some(idx.key_id.clone());
+        }
+        Err(e) => rec.error = Some(e.clone()),
     }
     rec
 }
 
-/// Installer run in its own session. Downloads the exact pinned `.ipk` from the
-/// verified CellCore feed URL, verifies its SHA-256 against the signed index,
-/// snapshots the current install, installs that exact `.ipk` with `opkg install`,
-/// verifies health for up to 30 s, rolls back on verification failure, and
-/// stages the verified `.ipk` as the rescue package only after health passes.
+/// Download and verify the CellCore index for `pkg` and record the verdict.
+async fn check_feed_for(pkg: &str) -> (CheckRecord, Result<VerifiedIndex, String>) {
+    let result = fetch_verified_index().await;
+    let rec = record_for(pkg, &result);
+    write_check_record(&rec);
+    (rec, result)
+}
+
+/// Refresh the signed CellCore feed. `ok` only when the index verifies
+/// against the key pinned in this binary.
+pub async fn check_feed() -> CheckRecord {
+    let (pkg, _) = crate::admin::opkg::find_qm_package_status();
+    check_feed_for(&pkg).await.0
+}
+
+/// Installer run in its own session. Downloads the exact pinned `.ipk` from
+/// the verified CellCore feed URL, verifies its SHA-256 against the signed
+/// index, snapshots the current install and installs that exact `.ipk`.
+///
+/// The health gate then requires several consecutive answers from one and the
+/// same daemon process, each reporting the target version, within a
+/// wall-clock deadline. Only after it passes is the rescue package replaced.
+/// On failure the previous version is restored, the same gate is run against
+/// it, and the outcome is written as `rollback` = `ok` | `failed` | `none`.
+///
+/// `$13` is a root prefix (empty in production) so the script can be executed
+/// against fake tools in tests.
 const INSTALL_SCRIPT: &str = r#"
 status="$1"; pkg="$2"; target="$3"; from="$4"; started="$5"; feed_conf="$6"; ipk_url="$7"; expected_sha="$8"; ipk_name="$9"
-dl="/tmp/cellcore-ota-dl.$$"
-rb="/tmp/cellcore-ota-rb.$$"
+target_run="${10}"; from_run="${11}"; allow_downgrade="${12}"; root="${13}"
+dl="$root/tmp/cellcore-ota-dl.$$"
+rb="$root/tmp/cellcore-ota-rb.$$"
 ipk_path="$dl/$ipk_name"
-rescue_ipk="/etc/cellcore-rescue/cellcore.ipk"
+rescue_dir="$root/etc/cellcore-rescue"
+rescue_ipk="$rescue_dir/cellcore.ipk"
+daemon="$root/usr/sbin/cellcored"
+initd="$root/etc/init.d/cellcored"
+opkg_info="$root/usr/lib/opkg/info"
+opkg_status="$root/usr/lib/opkg/status"
+HEALTH_NEED=5
+HEALTH_INTERVAL=4
+HEALTH_DEADLINE=120
 mkdir -p "$dl"
 
 json_esc() {
   printf '%s' "$1" | tr -d '"\\\000-\037'
 }
 
+installed_now() {
+  opkg list-installed "$pkg" | sed -n "s/^$pkg - \([^ ]*\).*/\1/p" | head -n 1
+}
+
+# One health probe. $1 = version the running daemon must report ("" = any).
+# Prints the daemon pid on success. A daemon too old to know --expect-version
+# (exit 2) is asked again without it and its version is compared here.
+probe_daemon() {
+  want="$1"
+  if [ -n "$want" ]; then
+    out=$("$daemon" verify --expect-wan 0 --timeout 3 --expect-version "$want" 2>/dev/null)
+    prc=$?
+    if [ "$prc" -eq 2 ]; then
+      out=$("$daemon" verify --expect-wan 0 2>/dev/null)
+      prc=$?
+      got=$(printf '%s\n' "$out" | sed -n 's/.*version=\([^ ]*\).*/\1/p' | head -n 1)
+      [ "$got" = "$want" ] || prc=1
+      [ "$prc" -eq 0 ] && { echo "legacy"; return 0; }
+      return 1
+    fi
+  else
+    out=$("$daemon" verify --expect-wan 0 --timeout 3 2>/dev/null)
+    prc=$?
+  fi
+  [ "$prc" -eq 0 ] || return 1
+  pid=$(printf '%s\n' "$out" | sed -n 's/.* pid=\([0-9][0-9]*\).*/\1/p' | head -n 1)
+  [ -n "$pid" ] || return 1
+  echo "$pid"
+}
+
+# Passes only after HEALTH_NEED consecutive good answers from the same daemon
+# process (a restart in between starts the count again), all inside
+# HEALTH_DEADLINE seconds of wall-clock time.
+health_gate() {
+  want="$1"
+  streak=0
+  last_pid=""
+  deadline=$(( $(date +%s) + HEALTH_DEADLINE ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    if pid=$(probe_daemon "$want"); then
+      if [ "$pid" = "$last_pid" ]; then
+        streak=$((streak + 1))
+      else
+        [ -n "$last_pid" ] && echo "[$(date)] daemon restarted during the health window (pid $last_pid -> $pid)"
+        streak=1
+      fi
+      last_pid="$pid"
+      if [ "$streak" -ge "$HEALTH_NEED" ]; then
+        echo "[$(date)] health gate passed: $HEALTH_NEED consecutive answers from pid $pid${want:+ at version $want}"
+        return 0
+      fi
+    else
+      streak=0
+      last_pid=""
+    fi
+    sleep "$HEALTH_INTERVAL"
+  done
+  echo "[$(date)] health gate failed: no $HEALTH_NEED consecutive healthy answers within ${HEALTH_DEADLINE}s"
+  return 1
+}
+
 snapshot_current() {
   rm -rf "$rb"
   mkdir -p "$rb/etc" "$rb/opkg-info"
-  [ -x /usr/sbin/cellcored ] && cp -a /usr/sbin/cellcored "$rb/cellcored"
-  [ -d /www ] && cp -a /www "$rb/www"
-  [ -f /etc/init.d/cellcored ] && cp -a /etc/init.d/cellcored "$rb/init.d-cellcored"
-  [ -f /etc/init.d/dropbear-lan-watchdog ] && cp -a /etc/init.d/dropbear-lan-watchdog "$rb/init.d-dropbear-lan-watchdog"
-  [ -d /etc/cellcore ] && cp -a /etc/cellcore "$rb/etc/cellcore"
-  [ -f /usr/lib/opkg/status ] && cp -a /usr/lib/opkg/status "$rb/opkg-status"
-  cp -a /usr/lib/opkg/info/sdxpinn-cellcore.* "$rb/opkg-info/" 2>/dev/null || true
+  [ -x "$daemon" ] && cp -a "$daemon" "$rb/cellcored"
+  [ -d "$root/www" ] && cp -a "$root/www" "$rb/www"
+  [ -f "$initd" ] && cp -a "$initd" "$rb/init.d-cellcored"
+  [ -f "$root/etc/init.d/dropbear-lan-watchdog" ] && cp -a "$root/etc/init.d/dropbear-lan-watchdog" "$rb/init.d-dropbear-lan-watchdog"
+  [ -d "$root/etc/cellcore" ] && cp -a "$root/etc/cellcore" "$rb/etc/cellcore"
+  [ -f "$opkg_status" ] && cp -a "$opkg_status" "$rb/opkg-status"
+  cp -a "$opkg_info"/sdxpinn-cellcore.* "$rb/opkg-info/" 2>/dev/null || true
 }
 
+# Restores the previous version, then runs the health gate against it.
+# Sets rollback=ok|failed.
 do_rollback() {
   reason="$1"
   echo "[$(date)] ERROR: $reason -- running rollback"
@@ -667,25 +965,32 @@ do_rollback() {
   fi
   if [ "$rb_done" -ne 1 ] && [ -d "$rb" ]; then
     echo "[$(date)] Restoring pre-upgrade snapshot from $rb"
-    [ -x "$rb/cellcored" ] && cp -af "$rb/cellcored" /usr/sbin/cellcored
+    [ -x "$rb/cellcored" ] && cp -af "$rb/cellcored" "$daemon"
     if [ -d "$rb/www" ]; then
-      rm -rf /www
-      cp -a "$rb/www" /www
+      rm -rf "$root/www"
+      cp -a "$rb/www" "$root/www"
     fi
-    [ -f "$rb/init.d-cellcored" ] && cp -af "$rb/init.d-cellcored" /etc/init.d/cellcored
-    [ -f "$rb/init.d-dropbear-lan-watchdog" ] && cp -af "$rb/init.d-dropbear-lan-watchdog" /etc/init.d/dropbear-lan-watchdog
+    [ -f "$rb/init.d-cellcored" ] && cp -af "$rb/init.d-cellcored" "$initd"
+    [ -f "$rb/init.d-dropbear-lan-watchdog" ] && cp -af "$rb/init.d-dropbear-lan-watchdog" "$root/etc/init.d/dropbear-lan-watchdog"
     if [ -d "$rb/etc/cellcore" ]; then
-      mkdir -p /etc/cellcore
-      cp -af "$rb/etc/cellcore/." /etc/cellcore/
+      mkdir -p "$root/etc/cellcore"
+      cp -af "$rb/etc/cellcore/." "$root/etc/cellcore/"
     fi
-    [ -f "$rb/opkg-status" ] && cp -af "$rb/opkg-status" /usr/lib/opkg/status
+    [ -f "$rb/opkg-status" ] && cp -af "$rb/opkg-status" "$opkg_status"
     if [ -d "$rb/opkg-info" ]; then
-      rm -f /usr/lib/opkg/info/sdxpinn-cellcore.* 2>/dev/null || true
-      cp -af "$rb/opkg-info/." /usr/lib/opkg/info/ 2>/dev/null || true
+      rm -f "$opkg_info"/sdxpinn-cellcore.* 2>/dev/null || true
+      cp -af "$rb/opkg-info/." "$opkg_info/" 2>/dev/null || true
     fi
   fi
-  /etc/init.d/cellcored restart >/dev/null 2>&1 || /etc/init.d/cellcored start >/dev/null 2>&1 || true
-  sleep 2
+  sync
+  "$initd" restart >/dev/null 2>&1 || "$initd" start >/dev/null 2>&1 || true
+  if health_gate "$from_run"; then
+    rollback=ok
+    echo "[$(date)] rollback verified: previous version ${from:-unknown} is running and healthy"
+  else
+    rollback=failed
+    echo "[$(date)] ERROR: ROLLBACK FAILED: the restored daemon is not healthy"
+  fi
 }
 
 echo "[$(date)] pinned OTA download $pkg $target from verified feed ($ipk_url)"
@@ -701,67 +1006,69 @@ else
 fi
 rc=1
 install_attempted=0
+rollback=none
 msg=""
+force=""
+[ "$allow_downgrade" = "1" ] && force="--force-downgrade"
 if [ "$dl_ok" -eq 1 ] && [ -f "$ipk_path" ]; then
   actual_sha=$(sha256sum "$ipk_path" 2>/dev/null | awk '{print $1}' | tr 'A-Z' 'a-z')
   if [ -n "$actual_sha" ] && [ "$actual_sha" = "$expected_sha" ]; then
     echo "[$(date)] verified SHA-256 ($actual_sha); snapshotting current install and running opkg install $ipk_path"
     snapshot_current
     install_attempted=1
-    opkg -f "$feed_conf" install "$ipk_path"
+    opkg -f "$feed_conf" install $force "$ipk_path"
     rc=$?
     if [ "$rc" -ne 0 ]; then
       echo "[$(date)] feed-only opkg install exited $rc; retrying verified local ipk with system dependency resolution"
-      opkg install "$ipk_path"
+      opkg install $force "$ipk_path"
       rc=$?
     fi
   else
-    msg="SHA-256 mismatch for $ipk_name"
+    msg="SHA-256 mismatch for $ipk_name; nothing was installed"
     echo "[$(date)] ERROR: SHA-256 mismatch for $ipk_name (expected $expected_sha, got ${actual_sha:-missing})"
     rc=1
   fi
 else
-  msg="failed to download $ipk_name"
+  msg="failed to download $ipk_name; nothing was installed"
   echo "[$(date)] ERROR: failed to download $ipk_url"
   rc=1
 fi
-inst=$(opkg list-installed "$pkg" | sed -n "s/^$pkg - \([^ ]*\).*/\1/p" | head -n 1)
+inst=$(installed_now)
 st=failed
 if [ "$rc" -eq 0 ] && [ "$inst" = "$target" ]; then
-  vi=0
-  vok=0
-  while [ "$vi" -lt 30 ]; do
-    if /usr/sbin/cellcored verify --expect-wan 0 >/dev/null 2>&1; then
-      vok=1
-      break
-    fi
-    sleep 1
-    vi=$((vi + 1))
-  done
-  if [ "$vok" -eq 1 ]; then
+  if health_gate "$target_run"; then
     st=succeeded
-    if [ -f "$ipk_path" ]; then
-      mkdir -p /etc/cellcore-rescue
-      cp -f "$ipk_path" /etc/cellcore-rescue/cellcore.ipk.tmp && mv -f /etc/cellcore-rescue/cellcore.ipk.tmp "$rescue_ipk"
+    # The new version is proven healthy: only now replace the rescue package.
+    mkdir -p "$rescue_dir"
+    if cp -f "$ipk_path" "$rescue_ipk.tmp" && mv -f "$rescue_ipk.tmp" "$rescue_ipk"; then
+      sync
       echo "[$(date)] staged verified rescue package -> $rescue_ipk"
+    else
+      rm -f "$rescue_ipk.tmp"
+      echo "[$(date)] WARNING: could not stage the rescue package; the previous one is kept"
     fi
   else
-    st=failed
     rc=1
-    msg="cellcored verify failed after 30s; rolled back"
-    do_rollback "$msg"
-    inst=$(opkg list-installed "$pkg" | sed -n "s/^$pkg - \([^ ]*\).*/\1/p" | head -n 1)
+    do_rollback "cellcored $target_run did not stay healthy after the upgrade"
+    inst=$(installed_now)
+    if [ "$rollback" = "ok" ]; then
+      msg="$target did not pass the health gate; rolled back to ${from:-the previous version}, which is healthy"
+    else
+      msg="$target did not pass the health gate and the ROLLBACK FAILED: the daemon is not healthy (recover with: opkg install --force-reinstall $rescue_ipk)"
+    fi
   fi
-else
-  st=failed
-  if [ "$install_attempted" -eq 1 ]; then
-    msg="opkg install exited $rc; rolled back"
-    do_rollback "$msg"
-    inst=$(opkg list-installed "$pkg" | sed -n "s/^$pkg - \([^ ]*\).*/\1/p" | head -n 1)
+elif [ "$install_attempted" -eq 1 ]; then
+  [ "$rc" -ne 0 ] || rc=1
+  do_rollback "opkg install did not produce $target (installed: ${inst:-none})"
+  inst=$(installed_now)
+  if [ "$rollback" = "ok" ]; then
+    msg="opkg install failed; rolled back to ${from:-the previous version}, which is healthy"
+  else
+    msg="opkg install failed and the ROLLBACK FAILED: the daemon is not healthy (recover with: opkg install --force-reinstall $rescue_ipk)"
   fi
 fi
 rm -rf "$dl" "$rb"
-echo "[$(date)] opkg exited $rc; installed now: ${inst:-unknown} -> $st"
+echo "[$(date)] upgrade finished: exit $rc; installed now: ${inst:-unknown}; rollback: $rollback -> $st"
 st_e=$(json_esc "$st")
 target_e=$(json_esc "$target")
 from_e=$(json_esc "$from")
@@ -772,8 +1079,8 @@ if [ -n "$msg_e" ]; then
 else
   msg_json="null"
 fi
-printf '{"state":"%s","target":"%s","from":"%s","startedAt":%s,"finishedAt":%s,"exitCode":%s,"installedAfter":"%s","message":%s}\n' \
-  "$st_e" "$target_e" "$from_e" "$started" "$(date +%s)" "$rc" "$inst_e" "$msg_json" > "$status.tmp" && mv "$status.tmp" "$status"
+printf '{"state":"%s","target":"%s","from":"%s","startedAt":%s,"finishedAt":%s,"exitCode":%s,"installedAfter":"%s","message":%s,"rollback":"%s"}\n' \
+  "$st_e" "$target_e" "$from_e" "$started" "$(date +%s)" "$rc" "$inst_e" "$msg_json" "$rollback" > "$status.tmp" && mv "$status.tmp" "$status"
 "#;
 
 /// Spawn `/bin/sh -c script _ args...` detached: new session, stdin closed,
@@ -809,61 +1116,119 @@ pub fn spawn_detached(script: &str, args: &[&str], log: &Path) -> Result<u32, St
     Ok(pid)
 }
 
-pub async fn start_upgrade(pkg: &str, requested: Option<&str>) -> Result<UpgradeStatus, String> {
+/// Everything the installer needs, all derived from one verified index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpgradePlan {
+    pub pkg: String,
+    pub target: String,
+    pub from: String,
+    pub meta: VerifiedPkgMeta,
+    pub ipk_url: String,
+    pub index_sha256: String,
+    pub allow_downgrade: bool,
+}
+
+impl UpgradePlan {
+    /// Positional arguments for [`INSTALL_SCRIPT`].
+    fn installer_args(&self, status_path: &str, started: u64, root: &str) -> Vec<String> {
+        vec![
+            status_path.to_string(),
+            self.pkg.clone(),
+            self.target.clone(),
+            self.from.clone(),
+            started.to_string(),
+            crate::paths::p(FEED_CONF_TMP),
+            self.ipk_url.clone(),
+            self.meta.sha256.clone(),
+            self.meta.filename.clone(),
+            upstream_version(&self.target).to_string(),
+            upstream_version(&self.from).to_string(),
+            if self.allow_downgrade { "1" } else { "0" }.to_string(),
+            root.to_string(),
+        ]
+    }
+}
+
+/// Decide what to install from a verified index. Pure: no I/O.
+pub fn plan_from_index(
+    idx: &VerifiedIndex,
+    pkg: &str,
+    installed: Option<&str>,
+    requested: Option<&str>,
+    allow_downgrade: bool,
+) -> Result<UpgradePlan, String> {
+    let available = newest(&index_versions(&idx.text, pkg));
+    let target = decide_upgrade(installed, available.as_deref(), requested, allow_downgrade)?;
+    let meta = parse_pkg_metadata(&idx.text, pkg, &target)?;
+    Ok(UpgradePlan {
+        pkg: pkg.to_string(),
+        ipk_url: format!("{}/{}", idx.feed_url.trim_end_matches('/'), meta.filename),
+        target,
+        from: installed.unwrap_or_default().to_string(),
+        meta,
+        index_sha256: idx.sha256.clone(),
+        allow_downgrade,
+    })
+}
+
+fn overlay_space_check() -> Result<(), String> {
+    if let Some(free) = crate::admin::opkg::overlay_free_bytes()
+        && free < crate::admin::opkg::MIN_SELF_UPGRADE_BYTES
+    {
+        return Err(format!(
+            "Insufficient overlay space: {} MiB free, at least {} MiB required",
+            free / (1024 * 1024),
+            crate::admin::opkg::MIN_SELF_UPGRADE_BYTES / (1024 * 1024)
+        ));
+    }
+    Ok(())
+}
+
+/// Refresh and verify the signed index, then plan the upgrade from those
+/// exact bytes. Every entry point (both HTTP endpoints and the CLI) goes
+/// through here, so there is no stored verdict that could go stale.
+pub async fn plan_verified_upgrade(pkg: &str, requested: Option<&str>, allow_downgrade: bool) -> Result<UpgradePlan, String> {
     if upgrade_running() {
         return Err("An upgrade is already running".into());
     }
-    let check: Option<CheckRecord> = fs::read(crate::paths::p(CHECK_STATE_PATH))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok());
-    require_verified_check(check.as_ref())?;
+    overlay_space_check()?;
+    let (_, verified) = check_feed_for(pkg).await;
+    let idx = verified?;
     let installed = installed_version(pkg).await?;
-    let fc = load_feed_conf()?;
-    let available = feed_version(pkg).await?;
-    let target = decide_upgrade(installed.as_deref(), available.as_deref(), requested)?;
-    let info_out = run_cmd(
-        "opkg",
-        &["-f", &crate::paths::p(FEED_CONF_TMP), "info", pkg],
-        Duration::from_secs(15),
-    )
-    .await?;
-    let meta = parse_pkg_metadata(&info_out, pkg, &target)?;
-    let ipk_url = format!("{}/{}", fc.feed_url.trim_end_matches('/'), meta.filename);
-    let from = installed.unwrap_or_default();
+    plan_from_index(&idx, pkg, installed.as_deref(), requested, allow_downgrade)
+}
+
+/// The one self-upgrade entry point for the HTTP API: space check, fresh
+/// signature verification against the pinned key, target pinned to the
+/// verified index bytes, then the detached installer with its health gate
+/// and rollback.
+pub async fn trigger_verified_self_upgrade(
+    pkg: &str,
+    requested: Option<&str>,
+    allow_downgrade: bool,
+) -> Result<UpgradeStatus, String> {
+    let plan = plan_verified_upgrade(pkg, requested, allow_downgrade).await?;
     let started = now_secs();
     let _ = fs::write(crate::paths::p(UPGRADE_LOG_PATH), b"");
     let mut st = UpgradeStatus {
         state: "running".into(),
-        target: target.clone(),
-        from: from.clone(),
+        target: plan.target.clone(),
+        from: plan.from.clone(),
         started_at: started,
+        index_sha256: Some(plan.index_sha256.clone()),
         ..Default::default()
     };
     let status_path = crate::paths::p(UPGRADE_STATUS_PATH);
-    let feed_conf_path = crate::paths::p(FEED_CONF_TMP);
     // Record "running" before launching so a fast installer's final write wins.
     let _ = atomic_write_tmpfs(Path::new(&status_path), &serde_json::to_vec(&st).unwrap_or_default(), 0o644);
-    let started_s = started.to_string();
-    let pid = spawn_detached(
-        INSTALL_SCRIPT,
-        &[
-            &status_path,
-            pkg,
-            &target,
-            &from,
-            &started_s,
-            &feed_conf_path,
-            &ipk_url,
-            &meta.sha256,
-            &meta.filename,
-        ],
-        Path::new(&crate::paths::p(UPGRADE_LOG_PATH)),
-    )
-    .inspect_err(|e| {
+    let args = plan.installer_args(&status_path, started, "");
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let pid = spawn_detached(INSTALL_SCRIPT, &arg_refs, Path::new(&crate::paths::p(UPGRADE_LOG_PATH))).inspect_err(|e| {
         let failed = UpgradeStatus {
             state: "failed".into(),
             message: Some(e.clone()),
             finished_at: Some(now_secs()),
+            rollback: Some("none".into()),
             ..st.clone()
         };
         let _ = atomic_write_tmpfs(Path::new(&status_path), &serde_json::to_vec(&failed).unwrap_or_default(), 0o644);
@@ -877,43 +1242,9 @@ pub async fn start_upgrade(pkg: &str, requested: Option<&str>) -> Result<Upgrade
     Ok(st)
 }
 
-/// Shared verified self-upgrade trigger for HTTP admin endpoints: enforces
-/// overlay space, refreshes and cryptographically verifies the signed CellCore
-/// feed (`option check_signature` + `"Signature check passed"`), pins the
-/// target `.ipk` filename and SHA-256 from the signed feed index, and launches
-/// the detached installer with rollback protection.
-pub async fn trigger_verified_self_upgrade(
-    pkg: &str,
-    requested: Option<&str>,
-    refresh_feed: bool,
-) -> Result<UpgradeStatus, String> {
-    if upgrade_running() {
-        return Err("An upgrade is already running".into());
-    }
-    if let Some(free) = crate::admin::opkg::overlay_free_bytes()
-        && free < crate::admin::opkg::MIN_SELF_UPGRADE_BYTES
-    {
-        return Err(format!(
-            "Insufficient overlay space: {} MiB free, at least {} MiB required",
-            free / (1024 * 1024),
-            crate::admin::opkg::MIN_SELF_UPGRADE_BYTES / (1024 * 1024)
-        ));
-    }
-    if refresh_feed {
-        let rec = check_feed().await;
-        if !rec.ok || rec.signature_verified != Some(true) {
-            return Err(rec
-                .error
-                .unwrap_or_else(|| "Signed CellCore feed verification failed".into()));
-        }
-    }
-    start_upgrade(pkg, requested).await
-}
-
-/// Shared verified CLI upgrade entrypoint (`cellctl upgrade [--check|--yes]`):
-/// always refreshes and verifies the signed `CellCore-repo` feed signature and
-/// pins the target `.ipk` SHA-256 before installing.
-pub fn run_verified_cli_upgrade(check_only: bool, yes: bool) -> i32 {
+/// `cellctl upgrade [--check] | --yes [--allow-downgrade]`: the same verified
+/// path as the HTTP API, run in the foreground.
+pub fn run_verified_cli_upgrade(check_only: bool, yes: bool, allow_downgrade: bool) -> i32 {
     let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
         Ok(r) => r,
         Err(e) => {
@@ -922,100 +1253,51 @@ pub fn run_verified_cli_upgrade(check_only: bool, yes: bool) -> i32 {
         }
     };
     let (pkg, status_installed) = crate::admin::opkg::find_qm_package_status();
-    let installed = status_installed.or_else(|| rt.block_on(installed_version(&pkg)).ok().flatten());
-
-    let rec = rt.block_on(check_feed());
-    if !rec.ok || rec.signature_verified != Some(true) {
-        eprintln!(
-            "error=feed_signature_check_failed detail={}",
-            rec.error.unwrap_or_else(|| "feed signature verification failed".into())
-        );
-        return 1;
-    }
-
-    let available = match rt.block_on(feed_version(&pkg)) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("error=feed_list_failed detail={e}");
-            return 1;
-        }
-    };
 
     if check_only {
+        let (rec, _) = rt.block_on(check_feed_for(&pkg));
+        if !rec.ok || rec.signature_verified != Some(true) {
+            eprintln!(
+                "error=feed_signature_check_failed detail={}",
+                rec.error.unwrap_or_else(|| "feed signature verification failed".into())
+            );
+            return 1;
+        }
+        let installed = status_installed.or_else(|| rt.block_on(installed_version(&pkg)).ok().flatten());
+        let available = rec.available_version;
         let update_available = classify(installed.as_deref(), available.as_deref()) == OtaState::UpdateAvailable;
         println!(
-            "package={pkg} installed={} available={} update_available={} signature_verified=1",
+            "package={pkg} installed={} available={} update_available={} signature_verified=1 signer={FEED_KEY_ID} index_sha256={}",
             installed.as_deref().unwrap_or("none"),
             available.as_deref().unwrap_or("none"),
-            if update_available { 1 } else { 0 }
+            if update_available { 1 } else { 0 },
+            rec.index_sha256.as_deref().unwrap_or("none"),
         );
         return 0;
     }
 
     if !yes {
-        eprintln!("Usage: cellctl upgrade [--check] | cellctl upgrade --yes");
+        eprintln!("Usage: cellctl upgrade [--check] | cellctl upgrade --yes [--allow-downgrade]");
         return 2;
     }
 
-    if upgrade_running() {
-        eprintln!("error=upgrade_running detail=another upgrade is already in progress");
-        return 1;
-    }
-
-    if let Some(free) = crate::admin::opkg::overlay_free_bytes()
-        && free < crate::admin::opkg::MIN_SELF_UPGRADE_BYTES
-    {
-        eprintln!(
-            "error=insufficient_overlay_space free_bytes={free} required_bytes={}",
-            crate::admin::opkg::MIN_SELF_UPGRADE_BYTES
-        );
-        return 1;
-    }
-
-    let target = match decide_upgrade(installed.as_deref(), available.as_deref(), None) {
-        Ok(t) => t,
+    let plan = match rt.block_on(plan_verified_upgrade(&pkg, None, allow_downgrade)) {
+        Ok(p) => p,
         Err(e) => {
             eprintln!("error=upgrade_refused detail={e}");
             return 1;
         }
     };
-    let fc = match load_feed_conf() {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("error=feed_conf detail={e}");
-            return 1;
-        }
-    };
-    let feed_conf_path = crate::paths::p(FEED_CONF_TMP);
-    let info_out = match rt.block_on(run_cmd(
-        "opkg",
-        &["-f", &feed_conf_path, "info", &pkg],
-        Duration::from_secs(15),
-    )) {
-        Ok(o) => o,
-        Err(e) => {
-            eprintln!("error=opkg_info detail={e}");
-            return 1;
-        }
-    };
-    let meta = match parse_pkg_metadata(&info_out, &pkg, &target) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("error=pkg_metadata detail={e}");
-            return 1;
-        }
-    };
 
-    let ipk_url = format!("{}/{}", fc.feed_url.trim_end_matches('/'), meta.filename);
-    let from = installed.unwrap_or_else(|| "unknown".into());
     let started = now_secs();
     let status_path = crate::paths::p(UPGRADE_STATUS_PATH);
     let init_st = UpgradeStatus {
         state: "running".into(),
-        target: target.clone(),
-        from: from.clone(),
+        target: plan.target.clone(),
+        from: plan.from.clone(),
         started_at: started,
         pid: Some(std::process::id()),
+        index_sha256: Some(plan.index_sha256.clone()),
         ..Default::default()
     };
     let _ = atomic_write_tmpfs(
@@ -1027,34 +1309,31 @@ pub fn run_verified_cli_upgrade(check_only: bool, yes: bool) -> i32 {
     unsafe {
         libc::signal(libc::SIGHUP, libc::SIG_IGN);
     }
-    let started_s = started.to_string();
     let status = std::process::Command::new(crate::paths::p("/bin/sh"))
         .arg("-c")
         .arg(INSTALL_SCRIPT)
         .arg("qm-ota-cli")
-        .args([
-            status_path.as_str(),
-            pkg.as_str(),
-            target.as_str(),
-            from.as_str(),
-            started_s.as_str(),
-            feed_conf_path.as_str(),
-            ipk_url.as_str(),
-            meta.sha256.as_str(),
-            meta.filename.as_str(),
-        ])
+        .args(plan.installer_args(&status_path, started, ""))
         .status();
 
+    let final_st = read_upgrade_status();
     match status {
-        Ok(s) if s.success() && read_upgrade_status().is_some_and(|st| st.state == "succeeded") => {
-            println!("ok=1 package={pkg} upgraded_from={from} target={target} sha256={}", meta.sha256);
+        Ok(s) if s.success() && final_st.as_ref().is_some_and(|st| st.state == "succeeded") => {
+            println!(
+                "ok=1 package={pkg} upgraded_from={} target={} sha256={} index_sha256={}",
+                plan.from, plan.target, plan.meta.sha256, plan.index_sha256
+            );
             0
         }
         Ok(s) => {
-            let detail = read_upgrade_status()
+            let rollback = final_st
+                .as_ref()
+                .and_then(|st| st.rollback.clone())
+                .unwrap_or_else(|| "unknown".into());
+            let detail = final_st
                 .and_then(|st| st.message)
                 .unwrap_or_else(|| format!("exit={:?}", s.code()));
-            eprintln!("error=upgrade_failed detail={detail}");
+            eprintln!("error=upgrade_failed rollback={rollback} detail={detail}");
             1
         }
         Err(e) => {
@@ -1067,6 +1346,32 @@ pub fn run_verified_cli_upgrade(check_only: bool, yes: bool) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const REPO_PUBKEY: &str = include_str!("../../../feed/usign.pub");
+    const REPO_INDEX: &[u8] = include_bytes!("../../../feed/Packages");
+    const REPO_INDEX_SIG: &str = include_str!("../../../feed/Packages.sig");
+    const PKG: &str = "sdxpinn-cellcore";
+
+    fn b64_encode(data: &[u8]) -> String {
+        let mut out = String::new();
+        for chunk in data.chunks(3) {
+            let n = chunk.iter().enumerate().fold(0u32, |n, (i, b)| n | (u32::from(*b) << (16 - 8 * i)));
+            for i in 0..=chunk.len() {
+                out.push(B64_ALPHABET[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn base64_is_strict() {
+        assert_eq!(b64_decode("aGVsbG8=").unwrap(), b"hello");
+        assert_eq!(b64_decode("aGVsbG8").unwrap(), b"hello");
+        assert_eq!(b64_decode(&b64_encode(b"hello!")).unwrap(), b"hello!");
+        for bad in ["aGVs bG8=", "aGVsbG8*", "a", "aGVsbG9="] {
+            assert!(b64_decode(bad).is_none(), "{bad}");
+        }
+    }
 
     #[test]
     fn opkg_version_ordering() {
@@ -1098,15 +1403,30 @@ mod tests {
     }
 
     #[test]
+    fn running_version_is_compared_without_the_package_revision() {
+        assert_eq!(upstream_version("2.1.1-1"), "2.1.1");
+        assert_eq!(upstream_version("1:2.1.1-3"), "2.1.1");
+        assert_eq!(upstream_version("2.1.1"), "2.1.1");
+        assert!(run_version_matches("2.1.1-1", "2.1.1"));
+        assert!(run_version_matches("2.1.1", "2.1.1"));
+        assert!(!run_version_matches("2.1.2-1", "2.1.1"));
+        assert!(!run_version_matches("2.1.1-1", ""));
+        assert!(!run_version_matches("", "2.1.1"));
+    }
+
+    #[test]
     fn feed_conf_keeps_base_settings_enforces_check_signature_and_only_our_feed() {
         let base = "dest root /\ndest ram /tmp\nlists_dir ext /var/opkg-lists\noption overlay_root /overlay\noption check_signature\narch all 1\narch aarch64_cortex-a53 10\nsrc/gz openwrt_core https://downloads.openwrt.org/x\n";
         let custom = "# comment\n# src/gz CellCore-repo https://old.example/disabled\nsrc/gz other https://other.example\nsrc/gz CellCore-repo https://feed.example/sdxpinn\n";
         let fc = build_feed_conf(base, custom, FEED_NAME).unwrap();
         assert_eq!(
             fc.conf,
-            "dest root /\ndest ram /tmp\nlists_dir ext /var/opkg-lists\noption overlay_root /overlay\noption check_signature\narch all 1\narch aarch64_cortex-a53 10\nsrc/gz CellCore-repo https://feed.example/sdxpinn\n"
+            "dest root /\ndest ram /tmp\noption overlay_root /overlay\noption check_signature\narch all 1\narch aarch64_cortex-a53 10\nlists_dir ext /tmp/cellcore/opkg-lists\nsrc/gz CellCore-repo https://feed.example/sdxpinn\n"
         );
-        assert_eq!(fc.lists_dir, "/var/opkg-lists");
+        // The system lists directory is never used: a system `opkg update`
+        // cannot change what the OTA installer sees.
+        assert_eq!(fc.lists_dir, OTA_LISTS_DIR);
+        assert!(!fc.conf.contains("/var/opkg-lists"));
         assert_eq!(fc.feed_url, "https://feed.example/sdxpinn");
         assert!(fc.check_signature);
         assert!(!fc.conf.contains("openwrt_core") && !fc.conf.contains("other"));
@@ -1115,62 +1435,74 @@ mod tests {
         // Base config lacking `option check_signature` or explicitly disabling it
         // must still produce a feed config with `option check_signature` enabled.
         let fc2 = build_feed_conf("dest root /\noption check_signature 0\n", custom, FEED_NAME).unwrap();
-        assert!(fc2.conf.contains("lists_dir ext /var/opkg-lists\n"));
         assert!(fc2.conf.contains("option check_signature\n"));
         assert!(!fc2.conf.contains("check_signature 0"));
         assert!(fc2.check_signature);
     }
 
     #[test]
-    fn signature_verification_fails_closed() {
-        // opkg output evaluation
-        assert_eq!(
-            evaluate_feed_update_signature(true, "Downloading ...\nSignature check passed.\n"),
-            Ok(true)
-        );
-        assert!(evaluate_feed_update_signature(false, "Signature check passed.\n").is_err());
-        assert!(evaluate_feed_update_signature(true, "Updated list of available packages\n").is_err());
-        assert!(evaluate_feed_update_signature(true, "Signature check failed.\n").is_err());
-        assert!(evaluate_feed_update_signature(true, "Signature check passed.\nSignature check failed.\n").is_err());
+    fn pinned_key_is_the_repository_feed_key_and_verifies_the_published_index() {
+        // The key compiled into the daemon is the one shipped in feed/usign.pub
+        // and written by install.sh / bootstrap.sh.
+        let repo_key = REPO_PUBKEY.lines().nth(1).unwrap().trim();
+        assert_eq!(repo_key, FEED_PUBKEY_B64);
+        let raw = b64_decode(FEED_PUBKEY_B64).unwrap();
+        assert_eq!(hex::encode(&raw[2..10]), FEED_KEY_ID);
 
-        // CheckRecord gating: None / Some(false) / ok=false MUST fail closed
-        assert!(require_verified_check(None).is_err());
-        assert!(
-            require_verified_check(Some(&CheckRecord {
-                checked_at: 100,
-                ok: true,
-                signature_verified: None,
-                error: None,
-            }))
-            .is_err()
-        );
-        assert!(
-            require_verified_check(Some(&CheckRecord {
-                checked_at: 100,
-                ok: true,
-                signature_verified: Some(false),
-                error: None,
-            }))
-            .is_err()
-        );
-        assert!(
-            require_verified_check(Some(&CheckRecord {
-                checked_at: 100,
-                ok: false,
-                signature_verified: Some(true),
-                error: Some("err".into()),
-            }))
-            .is_err()
-        );
-        assert!(
-            require_verified_check(Some(&CheckRecord {
-                checked_at: 100,
-                ok: true,
-                signature_verified: Some(true),
-                error: None,
-            }))
-            .is_ok()
-        );
+        // The index published in this repository verifies against it.
+        let idx = verify_index(REPO_INDEX, REPO_INDEX_SIG, "https://feed.example/f").unwrap();
+        assert_eq!(idx.key_id, FEED_KEY_ID);
+        assert_eq!(idx.sha256, hex::encode(Sha256::digest(REPO_INDEX)));
+        assert!(newest(&index_versions(&idx.text, PKG)).is_some());
+    }
+
+    #[test]
+    fn signature_verification_fails_closed() {
+        // One changed byte anywhere in the index.
+        let mut tampered = REPO_INDEX.to_vec();
+        let last = tampered.len() - 2;
+        tampered[last] ^= 0x01;
+        let err = verify_index(&tampered, REPO_INDEX_SIG, "https://f").unwrap_err();
+        assert!(err.contains("does not verify"), "{err}");
+
+        // Appended stanza (the classic "add a newer version" attack).
+        let mut appended = REPO_INDEX.to_vec();
+        appended.extend_from_slice(b"\nPackage: sdxpinn-cellcore\nVersion: 99.0.0-1\nFilename: evil.ipk\n");
+        assert!(verify_index(&appended, REPO_INDEX_SIG, "https://f").is_err());
+
+        // A signature made by another key: refused by key id before any math,
+        // even though that key may be trusted in /etc/opkg/keys.
+        let sig_line = REPO_INDEX_SIG.lines().nth(1).unwrap().trim();
+        let mut blob = b64_decode(sig_line).unwrap();
+        blob[2] ^= 0xff;
+        let other = format!("untrusted comment: other\n{}\n", b64_encode(&blob));
+        let err = verify_index(REPO_INDEX, &other, "https://f").unwrap_err();
+        assert!(err.contains("not by the pinned CellCore key"), "{err}");
+
+        // Same key id, corrupted signature bytes.
+        let mut blob = b64_decode(sig_line).unwrap();
+        blob[40] ^= 0x01;
+        let bad = b64_encode(&blob);
+        assert!(verify_index(REPO_INDEX, &bad, "https://f").is_err());
+
+        // Malformed or missing signatures.
+        for sig in ["", "untrusted comment: x\n", "not base64 !!", "QUJD", "untrusted comment: x\nRWQ=\n"] {
+            assert!(verify_index(REPO_INDEX, sig, "https://f").is_err(), "{sig:?}");
+        }
+        // An empty index never verifies.
+        assert!(verify_index(b"", REPO_INDEX_SIG, "https://f").is_err());
+    }
+
+    #[test]
+    fn opkg_signature_enforcement_is_read_like_opkg_does() {
+        assert!(opkg_enforces_signatures("dest root /\noption check_signature\n"));
+        assert!(opkg_enforces_signatures("option check_signature 1\n"));
+        assert!(opkg_enforces_signatures("  option   check_signature  \n"));
+        assert!(!opkg_enforces_signatures("dest root /\n"));
+        assert!(!opkg_enforces_signatures("option check_signature 0\n"));
+        assert!(!opkg_enforces_signatures("# option check_signature\n"));
+        assert!(!opkg_enforces_signatures("option check_signature\noption check_signature 0\n"));
+        assert!(!opkg_enforces_signatures("option check_signatures\n"));
     }
 
     #[test]
@@ -1184,11 +1516,16 @@ mod tests {
              Package: sdxpinn-cellcore\n\
              Version: 1.8.0-1\n\
              Filename: sdxpinn-cellcore_1.8.0-1_sdxpinn.ipk\n\
-             SHA256sum: {sha}\n"
+             SHA256sum: {sha}\n\
+             \n\
+             Package: other\n\
+             Version: 9.9.9\n"
         );
         let meta = parse_pkg_metadata(&stanzas, "sdxpinn-cellcore", "1.8.0-1").unwrap();
         assert_eq!(meta.filename, "sdxpinn-cellcore_1.8.0-1_sdxpinn.ipk");
         assert_eq!(meta.sha256, sha);
+        assert_eq!(index_versions(&stanzas, "sdxpinn-cellcore"), vec!["1.7.0-1".to_string(), "1.8.0-1".to_string()]);
+        assert!(index_versions(&stanzas, "sdxpinn").is_empty());
 
         // Missing version / unsafe filename / bad sha256 must fail closed
         assert!(parse_pkg_metadata(&stanzas, "sdxpinn-cellcore", "1.9.0-1").is_err());
@@ -1199,19 +1536,11 @@ mod tests {
         let bad_sha = "Package: sdxpinn-cellcore\nVersion: 1.8.0-1\nFilename: ok.ipk\nSHA256sum: nothex\n";
         assert!(parse_pkg_metadata(bad_sha, "sdxpinn-cellcore", "1.8.0-1").is_err());
 
-        // Byte & file SHA-256 verification
-        let payload = b"verified-ipk-payload";
-        let expected = hex::encode(Sha256::digest(payload));
-        assert!(verify_sha256_bytes(payload, &expected).is_ok());
-        assert!(verify_sha256_bytes(payload, &expected.to_ascii_uppercase()).is_ok());
-        assert!(verify_sha256_bytes(b"tampered", &expected).is_err());
-        assert!(verify_sha256_bytes(payload, "short").is_err());
-
-        let tmp = std::env::temp_dir().join(format!("qm-ota-sha-{}.ipk", std::process::id()));
-        fs::write(&tmp, payload).unwrap();
-        assert!(verify_file_sha256(&tmp, &expected).is_ok());
-        assert!(verify_file_sha256(&tmp, &"0".repeat(64)).is_err());
-        let _ = fs::remove_file(&tmp);
+        // Digests stay readable in the audit log.
+        let grouped = audit_hash(sha);
+        assert_eq!(grouped, "d9ea545c:92bcef89:618148e8:fbb3d49c:5a942ba4:fc040585:9f1fbf31:28a4931e");
+        assert_eq!(crate::audit::scrub_value(&grouped), grouped);
+        assert_eq!(crate::audit::scrub_value(sha), "<redacted>");
     }
 
     #[test]
@@ -1222,12 +1551,53 @@ mod tests {
         assert_eq!(classify(None, Some("3.2.0-1")), OtaState::Unknown);
         assert_eq!(classify(Some("4.1.0-1"), None), OtaState::Unknown);
 
-        assert_eq!(decide_upgrade(Some("4.1.0-1"), Some("4.1.1-1"), None), Ok("4.1.1-1".into()));
-        assert!(decide_upgrade(Some("4.1.0-1"), Some("3.2.0-1"), None).unwrap_err().contains("not newer"));
-        assert!(decide_upgrade(Some("4.1.0-1"), Some("4.1.0-1"), None).is_err());
-        assert!(decide_upgrade(None, Some("4.1.1-1"), None).is_err());
-        assert!(decide_upgrade(Some("4.1.0-1"), Some("4.1.1-1"), Some("4.1.2-1")).is_err());
-        assert!(decide_upgrade(Some("4.1.0-1"), Some("4.1.1-1"), Some("4.1.1-1")).is_ok());
+        assert_eq!(decide_upgrade(Some("4.1.0-1"), Some("4.1.1-1"), None, false), Ok("4.1.1-1".into()));
+        assert!(decide_upgrade(Some("4.1.0-1"), Some("3.2.0-1"), None, false).unwrap_err().contains("not newer"));
+        assert!(decide_upgrade(Some("4.1.0-1"), Some("4.1.0-1"), None, false).is_err());
+        assert!(decide_upgrade(None, Some("4.1.1-1"), None, false).is_err());
+        assert!(decide_upgrade(Some("4.1.0-1"), Some("4.1.1-1"), Some("4.1.2-1"), false).is_err());
+        assert!(decide_upgrade(Some("4.1.0-1"), Some("4.1.1-1"), Some("4.1.1-1"), false).is_ok());
+
+        // A downgrade needs the explicit flag; reinstalling the same version
+        // is refused either way, and the flag never bypasses the other checks.
+        assert_eq!(decide_upgrade(Some("4.1.0-1"), Some("3.2.0-1"), None, true), Ok("3.2.0-1".into()));
+        assert!(decide_upgrade(Some("4.1.0-1"), Some("4.1.0-1"), None, true).unwrap_err().contains("already installed"));
+        assert!(decide_upgrade(None, Some("3.2.0-1"), None, true).is_err());
+        assert!(decide_upgrade(Some("4.1.0-1"), Some("3.2.0-1"), Some("3.1.0-1"), true).is_err());
+        assert_eq!(decide_upgrade(Some("4.1.0-1"), Some("4.1.1-1"), None, true), Ok("4.1.1-1".into()));
+    }
+
+    #[test]
+    fn plan_is_derived_only_from_the_verified_index() {
+        let idx = verify_index(REPO_INDEX, REPO_INDEX_SIG, "https://feed.example/f/").unwrap();
+        let available = newest(&index_versions(&idx.text, PKG)).unwrap();
+        let plan = plan_from_index(&idx, PKG, Some("0.0.1-1"), None, false).unwrap();
+        assert_eq!(plan.target, available);
+        assert_eq!(plan.from, "0.0.1-1");
+        assert_eq!(plan.index_sha256, idx.sha256);
+        assert_eq!(plan.ipk_url, format!("https://feed.example/f/{}", plan.meta.filename));
+        let expected = parse_pkg_metadata(&idx.text, PKG, &available).unwrap();
+        assert_eq!(plan.meta, expected);
+
+        // Installer arguments: the hash and file name come from the index,
+        // the running versions are the package versions without revision.
+        let args = plan.installer_args("/s", 7, "");
+        assert_eq!(args.len(), 13);
+        assert_eq!(args[7], expected.sha256);
+        assert_eq!(args[8], expected.filename);
+        assert_eq!(args[9], upstream_version(&available));
+        assert_eq!(args[10], "0.0.1");
+        assert_eq!(args[11], "0");
+        assert_eq!(args[12], "");
+
+        // Not newer: refused unless forced.
+        assert!(plan_from_index(&idx, PKG, Some("999.0.0-1"), None, false).is_err());
+        let down = plan_from_index(&idx, PKG, Some("999.0.0-1"), None, true).unwrap();
+        assert_eq!(down.installer_args("/s", 7, "")[11], "1");
+        // A version the index does not offer.
+        assert!(plan_from_index(&idx, PKG, Some("0.0.1-1"), Some("0.0.2-1"), false).is_err());
+        // A package the index does not offer.
+        assert!(plan_from_index(&idx, "sdxpinn-other", Some("0.0.1-1"), None, false).is_err());
     }
 
     #[test]
@@ -1288,30 +1658,42 @@ mod tests {
     }
 
     #[test]
-    fn install_script_uses_pinned_download_sha256_and_stages_rescue_ipk_after_verify() {
-        assert!(!INSTALL_SCRIPT.contains("opkg upgrade"), "must never run blanket opkg upgrade");
-        assert!(INSTALL_SCRIPT.contains("sha256sum"));
-        assert!(INSTALL_SCRIPT.contains("opkg -f \"$feed_conf\" install \"$ipk_path\""));
-        assert!(INSTALL_SCRIPT.contains("/usr/sbin/cellcored verify --expect-wan 0"));
-        assert!(INSTALL_SCRIPT.contains(RESCUE_IPK_PATH));
-        assert!(INSTALL_SCRIPT.contains("uclient-fetch -T 60"));
-        assert!(INSTALL_SCRIPT.contains("wget -T 60"));
-        assert!(INSTALL_SCRIPT.contains("do_rollback"));
-        assert!(INSTALL_SCRIPT.contains("json_esc"));
-        // Verify st=succeeded is ONLY set after the 30s verify loop succeeds, never before
-        let verify_idx = INSTALL_SCRIPT
-            .find("/usr/sbin/cellcored verify --expect-wan 0")
-            .unwrap();
-        let succ_idx = INSTALL_SCRIPT.find("st=succeeded").unwrap();
-        assert!(
-            succ_idx > verify_idx,
-            "st=succeeded must only be set after verify loop succeeds"
-        );
+    fn boot_repair_turns_opkg_signature_checking_on_once() {
+        let sbx = crate::paths::TestSandbox::new("ota-sigrepair");
+        // No opkg.conf: nothing to repair, nothing created.
+        assert_eq!(ensure_opkg_signature_checking(), Ok(false));
+        assert!(!sbx.root.join("etc/opkg.conf").exists());
+
+        for (before, changed) in [
+            ("dest root /\narch all 1\n", true),
+            ("dest root /\noption check_signature 0\noption overlay_root /overlay\n", true),
+            ("option check_signature\noption check_signature 0\n", true),
+            ("dest root /\noption check_signature\n", false),
+            ("option check_signature 1\ndest root /\n", false),
+        ] {
+            let path = sbx.write("/etc/opkg.conf", before);
+            assert_eq!(ensure_opkg_signature_checking(), Ok(changed), "{before:?}");
+            let after = fs::read_to_string(&path).unwrap();
+            assert!(opkg_enforces_signatures(&after), "{after:?}");
+            if changed {
+                assert_eq!(after.matches("check_signature").count(), 1, "{after:?}");
+                for kept in before.lines().filter(|l| !l.contains("check_signature")) {
+                    assert!(after.lines().any(|l| l == kept), "lost {kept:?} from {after:?}");
+                }
+            } else {
+                assert_eq!(after, before, "an already correct file is not rewritten");
+            }
+            // A second run is a no-op.
+            assert_eq!(ensure_opkg_signature_checking(), Ok(false));
+        }
+        let left: Vec<_> = fs::read_dir(sbx.root.join("etc")).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left.len(), 1, "no temp file left behind: {left:?}");
     }
 
     #[test]
     fn validate_feed_url_requires_https_or_private_local_http() {
         assert!(validate_feed_url("https://raw.githubusercontent.com/org/repo/main/feed").is_ok());
+        assert!(validate_feed_url("https://raw.githubusercontent.com/org/repo/staging/feed").is_ok());
         assert!(validate_feed_url("http://127.0.0.1:8000/feed").is_ok());
         assert!(validate_feed_url("http://localhost:8080/feed").is_ok());
         assert!(validate_feed_url("http://[::1]:8080/feed").is_ok());
@@ -1329,19 +1711,428 @@ mod tests {
         assert!(validate_feed_url("https://example.com/a'b").is_err());
     }
 
+    // -- Feed download + verification against fake tools ---------------------
+
+    /// A sandbox whose `curl` serves `Packages` / `Packages.sig` from files and
+    /// whose `opkg list-installed` reports `installed`.
+    fn feed_sandbox(tag: &str, index: &[u8], sig: &str, installed: &str) -> crate::paths::TestSandbox {
+        let env = crate::paths::TestSandbox::new(tag);
+        env.write("/etc/opkg.conf", "dest root /\noption check_signature\narch all 1\n");
+        env.write("/etc/opkg/customfeeds.conf", "src/gz CellCore-repo https://feed.example/cc\n");
+        let idx = env.write("/srv/Packages", index);
+        let sg = env.write("/srv/Packages.sig", sig);
+        env.write_exec(
+            "/bin/curl",
+            &format!(
+                "#!/bin/sh\nfor a in \"$@\"; do url=\"$a\"; done\ncase \"$url\" in\n  https://feed.example/cc/Packages) cat '{}';;\n  https://feed.example/cc/Packages.sig) cat '{}';;\n  *) echo \"unexpected url $url\" >&2; exit 22;;\nesac\n",
+                idx.display(),
+                sg.display()
+            ),
+        );
+        env.write_exec(
+            "/bin/opkg",
+            &format!("#!/bin/sh\n[ \"$1\" = list-installed ] && echo \"sdxpinn-cellcore - {installed} - CellCore\"\nexit 0\n"),
+        );
+        env
+    }
+
     #[tokio::test]
-    async fn start_upgrade_refuses_unverified_feed_check() {
-        let env = crate::paths::TestSandbox::new("ota-fail-closed");
-        // Write a check record with signatureVerified: null
+    async fn check_downloads_and_verifies_the_index_with_the_pinned_key() {
+        let env = feed_sandbox("ota-check-ok", REPO_INDEX, REPO_INDEX_SIG, "0.0.1-1");
+        crate::paths::TEST_ENV
+            .scope(env.env(), async {
+                let (rec, idx) = check_feed_for(PKG).await;
+                assert!(rec.ok, "{rec:?}");
+                assert_eq!(rec.signature_verified, Some(true));
+                assert_eq!(rec.signer_key_id.as_deref(), Some(FEED_KEY_ID));
+                assert_eq!(rec.index_sha256, Some(hex::encode(Sha256::digest(REPO_INDEX))));
+                let idx = idx.unwrap();
+                assert_eq!(idx.feed_url, "https://feed.example/cc");
+                assert_eq!(rec.available_version, newest(&index_versions(&idx.text, PKG)));
+
+                // The status view reads the verified record; no opkg list call.
+                let info = ota_info(PKG, "0.0.1").await;
+                assert_eq!(info["availableVersion"], serde_json::json!(rec.available_version));
+                assert_eq!(info["updateAvailable"], true);
+                assert_eq!(info["signatureVerified"], true);
+                assert_eq!(info["lastChecked"], rec.checked_at);
+
+                // And the plan is bound to those bytes.
+                let plan = plan_verified_upgrade(PKG, None, false).await.unwrap();
+                assert_eq!(Some(plan.index_sha256.clone()), rec.index_sha256);
+                assert!(plan.ipk_url.starts_with("https://feed.example/cc/sdxpinn-cellcore_"));
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn upgrade_is_refused_when_the_index_does_not_verify() {
+        // A feed host (or MITM) serving a changed index with the old signature.
+        let mut tampered = REPO_INDEX.to_vec();
+        tampered.extend_from_slice(b"\nPackage: sdxpinn-cellcore\nVersion: 99.0.0-1\nFilename: sdxpinn-cellcore_99.0.0-1_sdxpinn.ipk\nSHA256sum: 0000000000000000000000000000000000000000000000000000000000000000\n");
+        let env = feed_sandbox("ota-check-bad", &tampered, REPO_INDEX_SIG, "0.0.1-1");
+        crate::paths::TEST_ENV
+            .scope(env.env(), async {
+                let rec = check_feed().await;
+                assert!(!rec.ok);
+                assert_eq!(rec.signature_verified, Some(false));
+                assert!(rec.available_version.is_none() && rec.index_sha256.is_none());
+                let err = plan_verified_upgrade(PKG, None, false).await.unwrap_err();
+                assert!(err.contains("does not verify"), "{err}");
+                let err = trigger_verified_self_upgrade(PKG, None, false).await.unwrap_err();
+                assert!(err.contains("does not verify"), "{err}");
+                // Nothing was started and the view offers nothing.
+                assert!(read_upgrade_status().is_none());
+                let info = ota_info(PKG, "0.0.1").await;
+                assert!(info["availableVersion"].is_null());
+                assert_eq!(info["updateAvailable"], false);
+                assert_eq!(info["signatureVerified"], false);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_stale_good_verdict_never_authorises_an_upgrade() {
+        // An earlier check passed and its record is still on disk; the feed
+        // now serves something that does not verify. The upgrade must use the
+        // fresh result, not the stored one.
+        let env = feed_sandbox("ota-stale", b"Package: sdxpinn-cellcore\nVersion: 99.0.0-1\n", REPO_INDEX_SIG, "0.0.1-1");
         env.write(
             CHECK_STATE_PATH,
-            r#"{"checkedAt":1700000000,"ok":true,"signatureVerified":null,"error":null}"#,
+            r#"{"checkedAt":1700000000,"ok":true,"signatureVerified":true,"package":"sdxpinn-cellcore","availableVersion":"99.0.0-1"}"#,
         );
         crate::paths::TEST_ENV
             .scope(env.env(), async {
-                let err = start_upgrade("sdxpinn-cellcore", None).await.unwrap_err();
-                assert!(err.contains("signature"), "{err}");
+                assert!(plan_verified_upgrade(PKG, None, false).await.is_err());
+                let rec = read_check_record().unwrap();
+                assert!(!rec.ok && rec.signature_verified == Some(false));
             })
             .await;
+    }
+
+    #[tokio::test]
+    async fn downgrade_is_refused_unless_forced() {
+        let env = feed_sandbox("ota-downgrade", REPO_INDEX, REPO_INDEX_SIG, "999.0.0-1");
+        crate::paths::TEST_ENV
+            .scope(env.env(), async {
+                let err = plan_verified_upgrade(PKG, None, false).await.unwrap_err();
+                assert!(err.contains("not newer"), "{err}");
+                let plan = plan_verified_upgrade(PKG, None, true).await.unwrap();
+                assert!(plan.allow_downgrade);
+                assert_eq!(plan.from, "999.0.0-1");
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn oversized_or_failed_downloads_fail_closed() {
+        let big = vec![b'a'; MAX_INDEX_BYTES + 10];
+        let env = feed_sandbox("ota-big", &big, REPO_INDEX_SIG, "0.0.1-1");
+        crate::paths::TEST_ENV
+            .scope(env.env(), async {
+                let err = fetch_verified_index().await.unwrap_err();
+                assert!(err.contains("larger than"), "{err}");
+            })
+            .await;
+        let env = feed_sandbox("ota-dlfail", REPO_INDEX, REPO_INDEX_SIG, "0.0.1-1");
+        env.write_exec("/bin/curl", "#!/bin/sh\necho 'curl: (22) 404' >&2\nexit 22\n");
+        crate::paths::TEST_ENV
+            .scope(env.env(), async {
+                let err = fetch_verified_index().await.unwrap_err();
+                assert!(err.contains("Feed index download failed"), "{err}");
+            })
+            .await;
+    }
+
+    // -- The installer script, executed against fake tools --------------------
+
+    struct Installer {
+        dir: std::path::PathBuf,
+        ipk: Vec<u8>,
+    }
+
+    const FAKE_OPKG: &str = r#"#!/bin/sh
+st="$FAKE_STATE"
+echo "opkg $*" >> "$st/opkg.log"
+[ "$1" = "-f" ] && shift 2
+bump_pid() { echo $(( $(cat "$st/pid") + 1 )) > "$st/pid"; }
+case "$1" in
+  list-installed) echo "sdxpinn-cellcore - $(cat "$st/installed") - CellCore" ;;
+  install)
+    for a in "$@"; do last="$a"; done
+    case "$last" in
+      */cellcore.ipk)
+        [ -f "$st/rescue_install_fails" ] && exit 1
+        cat "$st/from_pkg" > "$st/installed"; cat "$st/from_run" > "$st/running"; bump_pid ;;
+      *)
+        [ -f "$st/install_fails" ] && exit 1
+        cat "$st/target_pkg" > "$st/installed"; cat "$st/target_run" > "$st/running"; bump_pid ;;
+    esac ;;
+esac
+exit 0
+"#;
+
+    /// `cellcored verify`: behaviour is chosen per running version through
+    /// `mode_<version>`: healthy | down | crashloop | once | legacy.
+    const FAKE_DAEMON: &str = r#"#!/bin/sh
+st="$FAKE_STATE"
+want=""; legacy_args=1
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --expect-version) want="$2"; legacy_args=0; shift ;;
+    --timeout) legacy_args=0; shift ;;
+  esac
+  shift
+done
+run=$(cat "$st/running")
+mode=$(cat "$st/mode_$run" 2>/dev/null || echo healthy)
+n=$(( $(cat "$st/probes_$run" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$st/probes_$run"
+case "$mode" in
+  down) exit 1 ;;
+  crashloop) echo $(( $(cat "$st/pid") + 1 )) > "$st/pid" ;;
+  once) [ "$n" -le 1 ] || exit 1 ;;
+  legacy) [ "$legacy_args" -eq 1 ] || { echo "error=invalid_args" >&2; exit 2; }
+          echo "ok=1 version=$run wan_up=0 iface=none"; exit 0 ;;
+esac
+if [ -n "$want" ] && [ "$want" != "$run" ]; then echo "error=version_mismatch" >&2; exit 1; fi
+echo "ok=1 version=$run pid=$(cat "$st/pid") wan_up=0 iface=none"
+"#;
+
+    impl Installer {
+        fn new(tag: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let id = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("qm-ota-inst-{tag}-{}-{id}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            let me = Self { dir, ipk: b"new-ipk-bytes".to_vec() };
+            for d in ["bin", "state", "usr/sbin", "etc/init.d", "etc/cellcore-rescue", "tmp", "www", "feed"] {
+                fs::create_dir_all(me.dir.join(d)).unwrap();
+            }
+            me.exec("bin/opkg", FAKE_OPKG);
+            me.exec(
+                "bin/curl",
+                "#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = \"-o\" ] && out=\"$2\"; shift; done\n[ -f \"$FAKE_STATE/download_fails\" ] && exit 22\ncp \"$FAKE_STATE/../feed/new.ipk\" \"$out\"\n",
+            );
+            // Each `date +%s` advances a fake clock by 5 s; sleeps are instant.
+            me.exec(
+                "bin/date",
+                "#!/bin/sh\nif [ \"$1\" = \"+%s\" ]; then t=$(( $(cat \"$FAKE_STATE/clock\") + 5 )); echo \"$t\" > \"$FAKE_STATE/clock\"; echo \"$t\"; else echo T; fi\n",
+            );
+            me.exec("bin/sleep", "#!/bin/sh\nexit 0\n");
+            me.exec("bin/sync", "#!/bin/sh\nexit 0\n");
+            me.exec("usr/sbin/cellcored", FAKE_DAEMON);
+            me.exec("etc/init.d/cellcored", "#!/bin/sh\necho \"init $*\" >> \"$FAKE_STATE/init.log\"\nexit 0\n");
+            fs::write(me.dir.join("feed/new.ipk"), &me.ipk).unwrap();
+            fs::write(me.dir.join("etc/cellcore-rescue/cellcore.ipk"), b"old-rescue").unwrap();
+            for (k, v) in [
+                ("clock", "1000"),
+                ("pid", "100"),
+                ("installed", "3.0.0-1"),
+                ("running", "3.0.0"),
+                ("from_pkg", "3.0.0-1"),
+                ("from_run", "3.0.0"),
+                ("target_pkg", "3.1.0-1"),
+                ("target_run", "3.1.0"),
+            ] {
+                me.state(k, v);
+            }
+            me
+        }
+
+        fn exec(&self, rel: &str, body: &str) {
+            use std::os::unix::fs::PermissionsExt;
+            let p = self.dir.join(rel);
+            fs::write(&p, body).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        fn state(&self, key: &str, value: &str) {
+            fs::write(self.dir.join("state").join(key), value).unwrap();
+        }
+
+        fn read(&self, rel: &str) -> String {
+            fs::read_to_string(self.dir.join(rel)).unwrap_or_default()
+        }
+
+        fn rescue(&self) -> Vec<u8> {
+            fs::read(self.dir.join("etc/cellcore-rescue/cellcore.ipk")).unwrap_or_default()
+        }
+
+        /// Run the real INSTALL_SCRIPT with this directory as its root.
+        fn run(&self, expected_sha: &str, allow_downgrade: bool) -> (UpgradeStatus, String) {
+            let root = self.dir.to_str().unwrap();
+            let status = format!("{root}/status.json");
+            let plan = UpgradePlan {
+                pkg: PKG.into(),
+                target: "3.1.0-1".into(),
+                from: "3.0.0-1".into(),
+                meta: VerifiedPkgMeta {
+                    package: PKG.into(),
+                    version: "3.1.0-1".into(),
+                    filename: "sdxpinn-cellcore_3.1.0-1_sdxpinn.ipk".into(),
+                    sha256: expected_sha.into(),
+                },
+                ipk_url: "https://feed.example/cc/sdxpinn-cellcore_3.1.0-1_sdxpinn.ipk".into(),
+                index_sha256: "0".repeat(64),
+                allow_downgrade,
+            };
+            let mut args = plan.installer_args(&status, 42, root);
+            args[5] = format!("{root}/feed.conf");
+            let path = format!("{root}/bin:{}", std::env::var("PATH").unwrap_or_default());
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(INSTALL_SCRIPT)
+                .arg("qm-ota-test")
+                .args(&args)
+                .env("PATH", path)
+                .env("FAKE_STATE", format!("{root}/state"))
+                .output()
+                .expect("run installer");
+            let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            let st: UpgradeStatus = serde_json::from_str(&self.read("status.json"))
+                .unwrap_or_else(|e| panic!("status json: {e}\n{log}"));
+            (st, log)
+        }
+
+        fn good_sha(&self) -> String {
+            hex::encode(Sha256::digest(&self.ipk))
+        }
+    }
+
+    impl Drop for Installer {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn installer_succeeds_only_after_consecutive_answers_at_the_target_version() {
+        let t = Installer::new("ok");
+        let (st, log) = t.run(&t.good_sha(), false);
+        assert_eq!(st.state, "succeeded", "{log}");
+        assert_eq!(st.rollback.as_deref(), Some("none"));
+        assert_eq!(st.installed_after.as_deref(), Some("3.1.0-1"));
+        assert_eq!(st.exit_code, Some(0));
+        assert_eq!((st.target.as_str(), st.from.as_str(), st.started_at), ("3.1.0-1", "3.0.0-1", 42));
+        // Five answers from the same pid were required.
+        assert_eq!(t.read("state/probes_3.1.0").trim(), "5", "{log}");
+        // The rescue package is the new, proven package.
+        assert_eq!(t.rescue(), t.ipk);
+        let opkg = t.read("state/opkg.log");
+        assert!(opkg.contains(&format!("opkg -f {}/feed.conf install {}/tmp/", t.dir.display(), t.dir.display())), "{opkg}");
+        assert!(!opkg.contains("--force-downgrade"), "{opkg}");
+        assert!(!opkg.contains("upgrade"), "{opkg}");
+    }
+
+    #[test]
+    fn installer_refuses_a_package_whose_hash_differs_and_changes_nothing() {
+        let t = Installer::new("sha");
+        let (st, log) = t.run(&"0".repeat(64), false);
+        assert_eq!(st.state, "failed", "{log}");
+        assert_eq!(st.rollback.as_deref(), Some("none"));
+        assert!(st.message.as_deref().unwrap().contains("SHA-256 mismatch"));
+        assert_eq!(st.installed_after.as_deref(), Some("3.0.0-1"));
+        assert!(!t.read("state/opkg.log").contains(" install "), "nothing may be installed");
+        assert_eq!(t.rescue(), b"old-rescue");
+
+        let t = Installer::new("dl");
+        t.state("download_fails", "1");
+        let (st, _) = t.run(&t.good_sha(), false);
+        assert_eq!((st.state.as_str(), st.rollback.as_deref()), ("failed", Some("none")));
+        assert!(st.message.as_deref().unwrap().contains("failed to download"));
+        assert_eq!(t.rescue(), b"old-rescue");
+    }
+
+    #[test]
+    fn a_build_that_answers_once_and_then_dies_is_rolled_back_and_keeps_the_rescue_package() {
+        let t = Installer::new("once");
+        t.state("mode_3.1.0", "once");
+        let (st, log) = t.run(&t.good_sha(), false);
+        assert_eq!(st.state, "failed", "{log}");
+        assert_eq!(st.rollback.as_deref(), Some("ok"), "{log}");
+        assert_eq!(st.installed_after.as_deref(), Some("3.0.0-1"));
+        assert!(st.message.as_deref().unwrap().contains("rolled back to 3.0.0-1, which is healthy"), "{st:?}");
+        // The known-good rescue package was used for the restore and is intact.
+        assert_eq!(t.rescue(), b"old-rescue");
+        assert!(t.read("state/opkg.log").contains("install --force-downgrade --force-reinstall"), "{log}");
+        assert!(t.read("state/init.log").contains("init restart"));
+        // The previous version passed the same five-answer gate.
+        assert_eq!(t.read("state/probes_3.0.0").trim(), "5", "{log}");
+    }
+
+    #[test]
+    fn a_crash_looping_build_never_passes_the_gate() {
+        // Every answer comes from a new process: the daemon keeps restarting.
+        let t = Installer::new("loop");
+        t.state("mode_3.1.0", "crashloop");
+        let (st, log) = t.run(&t.good_sha(), false);
+        assert_eq!((st.state.as_str(), st.rollback.as_deref()), ("failed", Some("ok")), "{log}");
+        assert!(log.contains("daemon restarted during the health window"), "{log}");
+        assert_eq!(t.rescue(), b"old-rescue");
+    }
+
+    #[test]
+    fn a_daemon_still_reporting_the_old_version_fails_the_gate() {
+        // opkg says the target is installed but the old binary is still the
+        // one answering (for example the restart did not happen).
+        let t = Installer::new("oldver");
+        t.state("target_run", "3.0.0");
+        let (st, log) = t.run(&t.good_sha(), false);
+        assert_eq!(st.state, "failed", "{log}");
+        assert_eq!(t.rescue(), b"old-rescue");
+    }
+
+    #[test]
+    fn a_failed_rollback_is_reported_as_such() {
+        let t = Installer::new("rbfail");
+        t.state("mode_3.1.0", "down");
+        t.state("mode_3.0.0", "down");
+        let (st, log) = t.run(&t.good_sha(), false);
+        assert_eq!(st.state, "failed", "{log}");
+        assert_eq!(st.rollback.as_deref(), Some("failed"), "{log}");
+        assert!(st.message.as_deref().unwrap().contains("ROLLBACK FAILED"), "{st:?}");
+        assert_eq!(t.rescue(), b"old-rescue");
+
+        // opkg install itself fails, the rescue restore fails too, and the
+        // snapshot restore leaves a daemon that does not answer.
+        let t = Installer::new("rbfail2");
+        t.state("install_fails", "1");
+        t.state("rescue_install_fails", "1");
+        t.state("mode_3.0.0", "down");
+        let (st, log) = t.run(&t.good_sha(), false);
+        assert_eq!((st.state.as_str(), st.rollback.as_deref()), ("failed", Some("failed")), "{log}");
+        assert!(log.contains("Restoring pre-upgrade snapshot"), "{log}");
+
+        // Same, but the snapshot restore brings the old daemon back.
+        let t = Installer::new("rbsnap");
+        t.state("install_fails", "1");
+        t.state("rescue_install_fails", "1");
+        let (st, log) = t.run(&t.good_sha(), false);
+        assert_eq!((st.state.as_str(), st.rollback.as_deref()), ("failed", Some("ok")), "{log}");
+        assert!(st.message.as_deref().unwrap().contains("opkg install failed; rolled back"), "{st:?}");
+    }
+
+    #[test]
+    fn rollback_to_a_daemon_without_the_new_verify_flags_is_still_checked() {
+        let t = Installer::new("legacy");
+        t.state("mode_3.1.0", "down");
+        t.state("mode_3.0.0", "legacy");
+        let (st, log) = t.run(&t.good_sha(), false);
+        assert_eq!((st.state.as_str(), st.rollback.as_deref()), ("failed", Some("ok")), "{log}");
+    }
+
+    #[test]
+    fn forced_downgrade_passes_force_downgrade_to_opkg() {
+        let t = Installer::new("force");
+        let (st, log) = t.run(&t.good_sha(), true);
+        assert_eq!(st.state, "succeeded", "{log}");
+        assert!(t.read("state/opkg.log").contains("install --force-downgrade"), "{log}");
+    }
+
+    #[test]
+    fn install_script_never_runs_a_blanket_upgrade() {
+        assert!(!INSTALL_SCRIPT.contains("opkg upgrade"), "must never run blanket opkg upgrade");
+        assert!(INSTALL_SCRIPT.contains(&RESCUE_IPK_PATH["/etc/cellcore-rescue/".len()..]));
+        assert!(INSTALL_SCRIPT.contains("uclient-fetch -T 60") && INSTALL_SCRIPT.contains("wget -T 60"));
     }
 }

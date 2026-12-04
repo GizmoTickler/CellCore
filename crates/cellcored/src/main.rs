@@ -429,7 +429,11 @@ mod tests {
 
     #[test]
     fn crate_version_matches_package() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "2.1.1");
+        // The package version in CONTROL/control is the crate version plus a
+        // package revision ("2.1.1-1").
+        let control = include_str!("../../../packaging/sdxpinn-cellcore/CONTROL/control");
+        let pkg = control.lines().find_map(|l| l.strip_prefix("Version:")).expect("Version field").trim();
+        assert_eq!(crate::ota::upstream_version(pkg), env!("CARGO_PKG_VERSION"), "CONTROL/control says {pkg}");
     }
 
     #[test]
