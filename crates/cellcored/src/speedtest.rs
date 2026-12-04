@@ -197,11 +197,21 @@ pub async fn start_speedtest(state: AppState) -> Result<(), String> {
 // Pure-Rust Native Multi-Stream Speedtest & Loaded Bufferbloat Engine
 // ---------------------------------------------------------------------------
 
+/// Fallback send-buffer bound for kernels without `TCP_NOTSENT_LOWAT`.
+const UL_FALLBACK_SNDBUF_BYTES: i32 = 128 * 1024;
+
+/// Connect a measurement socket.
+///
+/// Socket buffers are left to kernel autotuning: pinning `SO_RCVBUF`/`SO_SNDBUF`
+/// switches autotuning off and is clamped by `rmem_max`/`wmem_max`, which on a stock
+/// system caps the per-stream window far below a fast link and under-reports it.
+/// Upload streams pass `notsent_lowat` instead: the socket stops accepting data once
+/// that many bytes are queued but not yet sent, so the byte counter cannot run ahead
+/// of the link, while the in-flight window still grows with the path.
 async fn connect_native_socket(
     addr: SocketAddr,
     bypass_dev: Option<&str>,
-    rcvbuf: Option<i32>,
-    sndbuf: Option<i32>,
+    notsent_lowat: Option<i32>,
 ) -> Result<TcpStream, String> {
     let sock = match addr {
         SocketAddr::V4(_) => TcpSocket::new_v4(),
@@ -210,23 +220,23 @@ async fn connect_native_socket(
     .map_err(|e| format!("socket: {e}"))?;
 
     unsafe {
-        if let Some(sz) = rcvbuf {
-            let _ = libc::setsockopt(
+        if let Some(lowat) = notsent_lowat {
+            let rc = libc::setsockopt(
                 sock.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_RCVBUF,
-                (&sz as *const i32) as *const libc::c_void,
+                libc::IPPROTO_TCP,
+                libc::TCP_NOTSENT_LOWAT,
+                (&lowat as *const i32) as *const libc::c_void,
                 std::mem::size_of::<i32>() as libc::socklen_t,
             );
-        }
-        if let Some(sz) = sndbuf {
-            let _ = libc::setsockopt(
-                sock.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_SNDBUF,
-                (&sz as *const i32) as *const libc::c_void,
-                std::mem::size_of::<i32>() as libc::socklen_t,
-            );
+            if rc != 0 {
+                let _ = libc::setsockopt(
+                    sock.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUF,
+                    (&UL_FALLBACK_SNDBUF_BYTES as *const i32) as *const libc::c_void,
+                    std::mem::size_of::<i32>() as libc::socklen_t,
+                );
+            }
         }
         if let Some(dev) = bypass_dev {
             let mut ifname = dev.as_bytes().to_vec();
@@ -246,6 +256,38 @@ async fn connect_native_socket(
         .map_err(|e| format!("connect: {e}"))?;
     let _ = stream.set_nodelay(true);
     Ok(stream)
+}
+
+/// Largest chunk discarded per wake-up of a download stream.
+const DL_DISCARD_MAX_BYTES: usize = 1024 * 1024;
+
+/// Count and discard up to `max` received bytes without copying them to user space
+/// (`MSG_TRUNC` on a TCP socket). Returns 0 at end of stream.
+async fn discard_received(stream: &TcpStream, max: usize) -> std::io::Result<usize> {
+    let fd = stream.as_raw_fd();
+    loop {
+        stream.readable().await?;
+        let res = stream.try_io(tokio::io::Interest::READABLE, || {
+            let n = unsafe { libc::recv(fd, std::ptr::null_mut(), max, libc::MSG_TRUNC) };
+            if n < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(n as usize)
+            }
+        });
+        match res {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            other => return other,
+        }
+    }
+}
+
+/// The kernel does not implement the copy-free discard for this socket.
+fn discard_unsupported(e: &std::io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::EINVAL) | Some(libc::EFAULT) | Some(libc::EOPNOTSUPP)
+    )
 }
 
 fn parse_http_status(headers: &str) -> u16 {
@@ -419,12 +461,14 @@ async fn native_dl_worker(
     );
     let mut buf = vec![0u8; 64 * 1024];
     while !*stop_rx.borrow() {
-        // 1 MiB SO_RCVBUF per stream × 8 streams = 8 MiB aggregate window (saturates 1.5+ Gbps
-        // without over-filling carrier RLC queues and spiking loaded latency).
+        // Receive window is left to tcp_rmem autotuning (see connect_native_socket).
         let conn = tokio::select! {
             _ = stop_rx.changed() => break,
-            res = connect_native_socket(addr, bypass_dev.as_deref(), Some(1024 * 1024), None) => res,
+            res = connect_native_socket(addr, bypass_dev.as_deref(), None) => res,
         };
+        // Payload is only counted, never inspected: discard it in the kernel. Falls back
+        // to reading into `buf` if this kernel refuses the copy-free discard.
+        let mut discard_in_kernel = true;
         let Ok(mut stream) = conn else {
             tokio::select! {
                 _ = stop_rx.changed() => break,
@@ -466,8 +510,17 @@ async fn native_dl_worker(
             while got < target && !*stop_rx.borrow() {
                 tokio::select! {
                     _ = stop_rx.changed() => break,
-                    res = stream.read(&mut buf) => {
+                    res = async {
+                        if discard_in_kernel {
+                            discard_received(&stream, DL_DISCARD_MAX_BYTES.min(target - got)).await
+                        } else {
+                            stream.read(&mut buf).await
+                        }
+                    } => {
                         match res {
+                            Err(ref e) if discard_in_kernel && discard_unsupported(e) => {
+                                discard_in_kernel = false;
+                            }
                             Ok(0) | Err(_) => {
                                 eof = true;
                                 break;
@@ -535,11 +588,11 @@ async fn native_ul_worker(
         "POST /__up?measId={meas_id} HTTP/1.1\r\nHost: {host}\r\nReferer: https://speed.cloudflare.com/\r\nUser-Agent: CellCore-NativeSpeedtest/1.2\r\nContent-Type: application/octet-stream\r\nContent-Length: {NATIVE_UL_CHUNK_BYTES}\r\nConnection: keep-alive\r\n\r\n"
     );
     while !*stop_rx.borrow() {
-        // Keep SO_SNDBUF bounded (128 KiB per stream) so cellular uploads don't
-        // experience fake initial buffer-fill spikes followed by drain stalls.
+        // Bound the not-yet-sent backlog (128 KiB per stream) so cellular uploads don't
+        // show a fake initial buffer-fill spike followed by a drain stall.
         let conn = tokio::select! {
             _ = stop_rx.changed() => break,
-            res = connect_native_socket(addr, bypass_dev.as_deref(), None, Some(128 * 1024)) => res,
+            res = connect_native_socket(addr, bypass_dev.as_deref(), Some(128 * 1024)) => res,
         };
         let Ok(mut stream) = conn else {
             tokio::select! {
@@ -652,7 +705,7 @@ async fn probe_once_with_keepalive_retry(
     let mut reused = stream_opt.is_some();
     for _attempt in 0..2 {
         if stream_opt.is_none() {
-            match connect_native_socket(addr, bypass_dev, None, None).await {
+            match connect_native_socket(addr, bypass_dev, None).await {
                 Ok(s) => {
                     *stream_opt = Some(s);
                     reused = false;
@@ -838,7 +891,7 @@ async fn run_native_pipeline(
         };
         let conn_res = tokio::select! {
             _ = cancel_rx.changed() => return Ok(()),
-            res = connect_native_socket(cand, bypass_dev.as_deref(), None, None) => res,
+            res = connect_native_socket(cand, bypass_dev.as_deref(), None) => res,
         };
         match conn_res {
             Ok(stream) => {
@@ -881,7 +934,7 @@ async fn run_native_pipeline(
                     // Fallback for custom/mock servers that do not expose /cdn-cgi/trace.
                     probe_path = ProbePath::DownZero;
                     ping_opt = None;
-                    let mut s2 = connect_native_socket(addr, bypass_dev.as_deref(), None, None).await?;
+                    let mut s2 = connect_native_socket(addr, bypass_dev.as_deref(), None).await?;
                     let (_rtt, h, b, clean) =
                         probe_http_rtt(&mut s2, host, meas_id, ProbePath::DownZero).await?;
                     if clean && !header_requests_close(&h) {
@@ -1513,4 +1566,56 @@ mod tests {
         assert_eq!(rf.rsrp, Some(-95));
         assert_eq!(rf.sinr, Some(19));
     }
+    #[tokio::test]
+    async fn download_discard_counts_every_byte_without_reading_it_and_lowat_is_set() {
+        const TOTAL: usize = 300 * 1024 + 17;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let chunk = vec![0xA5u8; 8192];
+            let mut left = TOTAL;
+            while left > 0 {
+                let n = left.min(chunk.len());
+                s.write_all(&chunk[..n]).await.unwrap();
+                left -= n;
+            }
+            let _ = s.shutdown().await;
+        });
+
+        // Download side: buffers stay autotuned (nothing pinned), payload is discarded in the kernel.
+        let stream = connect_native_socket(addr, None, None).await.unwrap();
+        let mut got = 0usize;
+        loop {
+            let n = discard_received(&stream, DL_DISCARD_MAX_BYTES.min(TOTAL + 1024 - got)).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            got += n;
+        }
+        assert_eq!(got, TOTAL);
+        server.await.unwrap();
+
+        // Upload side: the unsent backlog is bounded instead of the send buffer being pinned.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ul = connect_native_socket(addr, None, Some(128 * 1024)).await.unwrap();
+        let mut lowat: i32 = 0;
+        let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                ul.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_NOTSENT_LOWAT,
+                (&mut lowat as *mut i32).cast(),
+                &mut len,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(lowat, 128 * 1024);
+
+        assert!(discard_unsupported(&std::io::Error::from_raw_os_error(libc::EINVAL)));
+        assert!(!discard_unsupported(&std::io::Error::from_raw_os_error(libc::ECONNRESET)));
+    }
+
 }
