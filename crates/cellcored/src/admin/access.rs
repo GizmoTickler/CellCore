@@ -248,10 +248,54 @@ fn write_keys_atomic(content: &str) -> Result<(), String> {
     crate::state::atomic_write(std::path::Path::new(AUTH_KEYS_PATH), content.as_bytes(), 0o600)
 }
 
+/// authorized_keys as text, and whether that is the whole file. At most
+/// `MAX_KEYS_FILE` bytes are read; a larger file is cut at the last complete
+/// line and reported as incomplete. A missing file is empty and complete; any
+/// other read error is an error, never "no keys" (a rewrite based on that
+/// would replace the real file).
+fn load_keys(path: &std::path::Path) -> Result<(String, bool), String> {
+    use std::io::Read;
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((String::new(), true)),
+        Err(e) => return Err(format!("Cannot read authorized_keys: {e}")),
+    };
+    let mut raw = Vec::new();
+    file.take(MAX_KEYS_FILE as u64 + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("Cannot read authorized_keys: {e}"))?;
+    let complete = raw.len() <= MAX_KEYS_FILE;
+    if !complete {
+        raw.truncate(MAX_KEYS_FILE);
+        let keep = raw.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        raw.truncate(keep);
+    }
+    Ok((String::from_utf8_lossy(&raw).into_owned(), complete))
+}
+
+/// For display and for the lock-out guards: what could be read, possibly partial.
 fn read_keys_file() -> String {
-    std::fs::read(crate::paths::p(AUTH_KEYS_PATH))
-        .map(|b| String::from_utf8_lossy(&b[..b.len().min(MAX_KEYS_FILE)]).into_owned())
-        .unwrap_or_default()
+    load_keys(std::path::Path::new(&crate::paths::p(AUTH_KEYS_PATH))).map(|(t, _)| t).unwrap_or_default()
+}
+
+/// For a rewrite: the whole file or a refusal. Rewriting from a partial or
+/// failed read would silently drop the keys that were not seen.
+#[allow(clippy::result_large_err)]
+fn read_keys_for_rewrite() -> Result<String, Response> {
+    match load_keys(std::path::Path::new(&crate::paths::p(AUTH_KEYS_PATH))) {
+        Ok((text, true)) => Ok(text),
+        Ok((_, false)) => Err(conflict(format!(
+            "authorized_keys is larger than {} KiB and cannot be edited here; edit it over SSH.",
+            MAX_KEYS_FILE / 1024
+        ))),
+        Err(e) => Err(server(e)),
+    }
+}
+
+/// Can root still log in over SSH with the password? Only an enabled
+/// instance counts: a disabled one accepts no logins at all.
+pub fn password_login_available(instances: &[DropbearCfg]) -> bool {
+    instances.iter().any(|i| i.enabled && i.password_login())
 }
 
 // ── listening sockets (/proc/net/tcp{,6}) ───────────────────────────────────
@@ -464,7 +508,10 @@ pub async fn post_key(State(ctx): State<HttpCtx>, Json(req): Json<AddKeyReq>) ->
         Err(e) => return bad(format!("Not a valid public key: {e}")),
     };
     let _g = mutate_lock().await;
-    let text = read_keys_file();
+    let text = match read_keys_for_rewrite() {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
     let (keys, _) = parse_authorized_keys(&text);
     if keys.iter().any(|k| k.fingerprint == key.fingerprint) {
         return conflict("This key is already authorized");
@@ -494,7 +541,10 @@ pub struct DeleteKeyReq {
 
 pub async fn delete_key(State(ctx): State<HttpCtx>, Json(req): Json<DeleteKeyReq>) -> Response {
     let _g = mutate_lock().await;
-    let text = read_keys_file();
+    let text = match read_keys_for_rewrite() {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
     let (keys, _) = parse_authorized_keys(&text);
     let Some(target) = keys.iter().find(|k| k.fingerprint == req.fingerprint).cloned() else {
         return bad("No such key");
@@ -504,7 +554,7 @@ pub async fn delete_key(State(ctx): State<HttpCtx>, Json(req): Json<DeleteKeyReq
         Ok(s) => s,
         Err(e) => return server(e),
     };
-    let pw = dropbear_instances(&sections).iter().any(DropbearCfg::password_login);
+    let pw = password_login_available(&dropbear_instances(&sections));
     if !ssh_access_ok(&remaining, pw) {
         return conflict("This is the last key that can open a shell and password login is off; removing it would lock you out of SSH.");
     }
@@ -633,5 +683,61 @@ mod tests {
         assert!(d[0].enabled);
         let s2 = ucicfg::parse_uci_show("dropbear", "dropbear.x=dropbear\n");
         assert!(dropbear_instances(&s2)[0].password_login());
+    }
+
+    /// A disabled instance accepts no logins, so its password setting must
+    /// not make the last shell key look removable.
+    #[test]
+    fn a_disabled_instance_does_not_count_as_password_login() {
+        let both = ucicfg::parse_uci_show(
+            "dropbear",
+            "dropbear.main=dropbear\ndropbear.main.PasswordAuth='off'\ndropbear.spare=dropbear\ndropbear.spare.enable='0'\n",
+        );
+        let d = dropbear_instances(&both);
+        assert_eq!(d.len(), 2);
+        assert!(d.iter().any(|i| !i.enabled && i.password_login()));
+        assert!(!password_login_available(&d));
+        assert!(!ssh_access_ok(&[], password_login_available(&d)));
+        let on = ucicfg::parse_uci_show("dropbear", "dropbear.main=dropbear\n");
+        assert!(password_login_available(&dropbear_instances(&on)));
+    }
+
+    /// A rewrite is only ever based on the whole file: an oversized file is
+    /// reported as partial (cut at a line end) and an unreadable one is an
+    /// error, not an empty key list.
+    #[test]
+    fn keys_are_only_rewritten_from_a_complete_read() {
+        let dir = std::env::temp_dir().join(format!("qm-access-keys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("authorized_keys");
+        assert_eq!(load_keys(&file).unwrap(), (String::new(), true), "no file: no keys");
+
+        std::fs::write(&file, KEYS).unwrap();
+        let (text, complete) = load_keys(&file).unwrap();
+        assert!(complete);
+        assert_eq!(text, KEYS);
+
+        let key_line = KEYS.lines().find(|l| matches!(parse_key_line(l, 1), Ok(Some(_)))).unwrap();
+        let mut big = String::new();
+        while big.len() <= MAX_KEYS_FILE {
+            big.push_str(key_line);
+            big.push('\n');
+        }
+        std::fs::write(&file, &big).unwrap();
+        let (text, complete) = load_keys(&file).unwrap();
+        assert!(!complete);
+        assert!(text.len() <= MAX_KEYS_FILE && text.ends_with('\n'));
+        let (keys, errors) = parse_authorized_keys(&text);
+        assert!(errors.is_empty(), "the cut never leaves half a key");
+        assert!(keys.len() < big.lines().count());
+
+        // exactly at the limit is still complete
+        std::fs::write(&file, &big.as_bytes()[..MAX_KEYS_FILE]).unwrap();
+        assert!(load_keys(&file).unwrap().1);
+
+        // not a file: an error, never "no keys"
+        assert!(load_keys(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
