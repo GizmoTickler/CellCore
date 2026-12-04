@@ -9,19 +9,37 @@ on:
 permissions:
   contents: read
 
+# Third-party actions are pinned by commit SHA (the tag is in the comment).
+# Update a pin only together with a review of the action's diff.
+
 jobs:
   rust:
     name: Rust Check, Test & aarch64-musl Build
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Setup Rust toolchain & musl target
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
         run: |
           set -euo pipefail
-          rustup component add clippy
-          rustup target add aarch64-unknown-linux-musl
+          channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          rustup toolchain install "$channel" --profile minimal \
+            --component clippy --target aarch64-unknown-linux-musl
+          rustc --version
+          cargo --version
+
+      # ------------------------------------------------------------------
+      # C CROSS TOOLCHAIN FOR THE TLS PROVIDER GOES HERE.
+      # The daemon links with the self-contained rust-lld (.cargo/config.toml)
+      # and needs no C compiler today. If the TLS provider is changed to one
+      # with C/assembly sources (ring, aws-lc-rs), install the
+      # aarch64-unknown-linux-musl C cross compiler in this step and export
+      # CC_aarch64_unknown_linux_musl / AR_aarch64_unknown_linux_musl (and
+      # CFLAGS_aarch64_unknown_linux_musl if needed) through $GITHUB_ENV so
+      # the clippy, test and build steps below see them.
+      # ------------------------------------------------------------------
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -30,37 +48,95 @@ jobs:
         run: cargo test --workspace --locked
 
       - name: Build aarch64-unknown-linux-musl release
-        run: cargo build --release --target aarch64-unknown-linux-musl --locked
+        run: cargo build --release --target aarch64-unknown-linux-musl --locked -p cellcored
+
+      - name: Report binary size
+        run: |
+          set -euo pipefail
+          bin=target/aarch64-unknown-linux-musl/release/cellcored
+          printf 'cellcored aarch64-musl: %s bytes\n' "$(stat -c %s "$bin")" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Upload daemon binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: quecmanagerd-aarch64-musl
-          path: target/aarch64-unknown-linux-musl/release/quecmanagerd
+          name: cellcored-aarch64-musl
+          path: target/aarch64-unknown-linux-musl/release/cellcored
           if-no-files-found: error
+
+  supply-chain:
+    name: Dependency advisories, licenses & bans
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: cargo deny (deny.toml)
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check advisories licenses bans sources
+          arguments: --locked --all-features
 
   frontend:
     name: TypeScript & Vite Dist Build
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
           cache: npm
 
-      - name: Install & Build
-        run: |
-          set -euo pipefail
-          npm ci
-          npm run build
+      - name: Install (lockfile only)
+        run: npm ci
+
+      - name: npm audit (runtime dependencies)
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Build
+        run: npm run build
 
       - name: Upload frontend dist
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: quecmanager-dist
+          name: cellcore-dist
           path: dist/
           if-no-files-found: error
+
+  scripts:
+    name: Shell scripts, feed tools & version consistency
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Shell syntax (and shellcheck errors)
+        run: scripts/ci/check-shell.sh
+
+      - name: Workflow YAML parses
+        run: |
+          set -euo pipefail
+          for f in .github/workflows/*.yml; do
+            python3 -c 'import sys, yaml; yaml.safe_load(open(sys.argv[1]))' "$f"
+            echo "ok $f"
+          done
+
+      - name: Version consistency (Cargo / package.json / control)
+        run: scripts/ci/check-versions.sh
+
+      - name: Stale product names
+        run: scripts/ci/check-stale-names.sh
+
+      - name: Feed tool and release script tests
+        run: |
+          set -euo pipefail
+          python3 scripts/tests/test_feed_tools.py
+          bash scripts/tests/test-release.sh
+
+      - name: Installer, flasher and bootstrap tests
+        run: |
+          set -euo pipefail
+          bash scripts/tests/test-install.sh
+          bash scripts/tests/test-flash-and-bootstrap.sh

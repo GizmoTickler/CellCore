@@ -1,49 +1,52 @@
-# Name this workflow
 name: Notify Discord of New Release
 
-# Set the trigger event
 on:
   release:
-    types: [published] # This runs ONLY when a new release is published
+    types: [published]
 
-# Define the job
+# The job needs nothing from the repository token.
+permissions: {}
+
 jobs:
   notify-discord:
-    runs-on: ubuntu-latest # Use the latest available runner
+    runs-on: ubuntu-latest
     steps:
-      # This step cleans up the release body for JSON
-      - name: Format Release Body
-        id: format_body
-        run: |
-          # 1. Get the body from the event, escape newlines, and escape quotes
-          # 2. Store the result in a step output variable named "body"
-          body="${{ github.event.release.body }}"
-          body="${body//'%'/'%25'}"
-          body="${body//$'
-'/'\n'}"
-          body="${body//'"'/'\"'}"
-          echo "body=$body" >> $GITHUB_OUTPUT
+      - name: Send Discord notification
+        # Release fields are attacker-influenced text. They reach the script
+        # only as environment variables and are turned into JSON by jq, never
+        # interpolated into the shell source.
+        env:
+          RELEASE_NAME: ${{ github.event.release.name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_BODY: ${{ github.event.release.body }}
+          RELEASE_URL: ${{ github.event.release.html_url }}
+          RELEASE_AUTHOR: ${{ github.event.release.author.login }}
+          RELEASE_AUTHOR_AVATAR: ${{ github.event.release.author.avatar_url }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
         shell: bash
-
-      # This step sends the formatted data to Discord
-      - name: Send Discord Notification
         run: |
-          curl -X POST -H "Content-Type: application/json" \
-          -d '{
-                "username": "GitHub Releases",
-                "avatar_url": "https://github.githubassets.com/images/modules/logos_page/GitHub-Mark.png",
-                "embeds": [
-                  {
-                    "title": "🎉 New Release: ${{ github.event.release.name }}",
-                    "description": "${{ steps.format_body.outputs.body }}",
-                    "url": "${{ github.event.release.html_url }}",
-                    "color": 15258703,
-                    "author": {
-                      "name": "${{ github.event.release.author.login }}",
-                      "icon_url": "${{ github.event.release.author.avatar_url }}"
-                    }
-                  }
-                ]
-              }' \
-          ${{ secrets.DISCORD_WEBHOOK_URL }}
-        shell: bash
+          set -euo pipefail
+          if [ -z "${DISCORD_WEBHOOK_URL:-}" ]; then
+            echo "DISCORD_WEBHOOK_URL is not configured; skipping notification."
+            exit 0
+          fi
+          title="New release: ${RELEASE_NAME:-$RELEASE_TAG}"
+          jq -n \
+            --arg title "$title" \
+            --arg body "${RELEASE_BODY:-}" \
+            --arg url "$RELEASE_URL" \
+            --arg author "$RELEASE_AUTHOR" \
+            --arg avatar "$RELEASE_AUTHOR_AVATAR" \
+            '{
+              username: "GitHub Releases",
+              avatar_url: "https://github.githubassets.com/images/modules/logos_page/GitHub-Mark.png",
+              embeds: [{
+                title: ($title | .[0:250]),
+                description: ($body | .[0:4000]),
+                url: $url,
+                color: 15258703,
+                author: { name: $author, icon_url: $avatar }
+              }]
+            }' \
+          | curl -fsS --proto '=https' -X POST -H 'Content-Type: application/json' \
+              --data-binary @- --url "$DISCORD_WEBHOOK_URL" >/dev/null
