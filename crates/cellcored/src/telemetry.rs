@@ -54,6 +54,366 @@ pub fn reset_compound_rf_cache() {
     COMPOUND_RF_UNSUPPORTED.store(false, Ordering::Relaxed);
 }
 
+/// Whether the one-line fast tier (`AT+QENG="servingcell";+QCAINFO;+QRSRP;+QRSRQ;+QSINR`)
+/// may be tried: not after it failed on this connection while the separate
+/// commands answered (`AppState::fast_compound_failed_open` holds the AT
+/// device open count at that moment; a reopen makes it eligible again).
+fn fast_compound_allowed(state: &AppState) -> bool {
+    let failed_at = state.fast_compound_failed_open.load(Ordering::Relaxed);
+    failed_at == 0 || failed_at != state.smd.stats().port_opens.load(Ordering::Relaxed)
+}
+
+// ---------------------------------------------------------------------------
+// RF polling cadence and tiers
+// ---------------------------------------------------------------------------
+
+/// RF tick period while a WebSocket client is attached. Only the fast tier
+/// (serving cell, carriers, per-chain signal) runs at this rate.
+const RF_PERIOD_WATCHED: Duration = Duration::from_secs(1);
+/// RF tick period with no client attached (history points, event detectors,
+/// dead-man and Prometheus still need fresh signal data).
+const RF_PERIOD_IDLE: Duration = Duration::from_secs(15);
+/// RF tick period while a speed test owns the link.
+const RF_PERIOD_SPEEDTEST: Duration = Duration::from_secs(5);
+/// How often the slow tier (CFUN, MIMO layers, bearer addresses, timing
+/// advance, SIM slot) is polled with a client attached / with none. A change
+/// of serving cell, RAT, PLMN or carrier set triggers it at once.
+const RF_SLOW_TIER_WATCHED: Duration = Duration::from_secs(15);
+const RF_SLOW_TIER_IDLE: Duration = Duration::from_secs(30);
+/// Minimum spacing between two snapshot refreshes started by the RF loop
+/// (a WebSocket reconnect storm, or a loop tick right after an interactive
+/// refresh, must not turn into back-to-back batches).
+const RF_MIN_SPACING_MS: u64 = 1000;
+
+const CMD_QENG_SERVING: &str = "AT+QENG=\"servingcell\"";
+const CMD_QCAINFO: &str = "AT+QCAINFO";
+const CMD_RF_COMPOUND: &str = "AT+QRSRP;+QRSRQ;+QSINR";
+const CMD_FAST_COMPOUND: &str = "AT+QENG=\"servingcell\";+QCAINFO;+QRSRP;+QRSRQ;+QSINR";
+const CMD_CFUN: &str = "AT+CFUN?";
+const CMD_MIMO_INFO: &str = "AT+QNWCFG=\"nr5g_mimo_info\"";
+const CMD_CGCONTRDP: &str = "AT+CGCONTRDP";
+const CMD_TA_NR: &str = "AT+QNWCFG=\"nr5g_time_advance\"";
+const CMD_TA_LTE: &str = "AT+QNWCFG=\"lte_time_advance\"";
+const CMD_QUIMSLOT: &str = "AT+QUIMSLOT?";
+
+/// Which AT commands a snapshot refresh issues.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RfTier {
+    /// Everything (what every refresh did before tiering). Always used for
+    /// interactive refreshes, the first poll, and identity (re)discovery.
+    Full,
+    /// Serving cell, carrier aggregation and per-chain signal only; the
+    /// slow-changing fields are taken from the previous full poll.
+    Fast,
+}
+
+/// What a snapshot refresh did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RfRefreshOutcome {
+    /// The tier that actually ran (`None`: the AT batch could not run).
+    pub tier: Option<RfTier>,
+    /// Serving cell, RAT, PLMN or the carrier set differs from the previous
+    /// snapshot: slow-tier data is probably stale.
+    pub radio_changed: bool,
+}
+
+/// Tier of the RF loop's next tick: full on the first poll, when one is
+/// pending (viewer attached, radio changed), or when the slow tier is due.
+pub(crate) fn next_rf_tier(
+    init_urcs: bool,
+    force_full: bool,
+    last_full: Option<Instant>,
+    now: Instant,
+    watched: bool,
+) -> RfTier {
+    let slow_period = if watched { RF_SLOW_TIER_WATCHED } else { RF_SLOW_TIER_IDLE };
+    if init_urcs
+        || force_full
+        || last_full.is_none_or(|t| now.saturating_duration_since(t) >= slow_period)
+    {
+        RfTier::Full
+    } else {
+        RfTier::Fast
+    }
+}
+
+/// True when a snapshot refresh completed less than the minimum spacing ago.
+pub(crate) fn rf_refresh_is_recent(last_refresh_ms: u64, now_ms: u64) -> bool {
+    last_refresh_ms != 0 && now_ms.saturating_sub(last_refresh_ms) < RF_MIN_SPACING_MS
+}
+
+/// The stored name of a telemetry command's reply. The first poll after an
+/// (re)open sends URC-arming variants of three commands; their replies are
+/// kept under the plain command so later fast ticks find them.
+fn canonical_telemetry_key(cmd: &str) -> &str {
+    if cmd.starts_with("AT+QCAINFO=1;") {
+        CMD_QCAINFO
+    } else if cmd.starts_with("AT+QNWCFG=\"nr5g_time_advance\",1;") {
+        CMD_TA_NR
+    } else if cmd.starts_with("AT+QNWCFG=\"lte_time_advance\",1;") {
+        CMD_TA_LTE
+    } else {
+        cmd
+    }
+}
+
+/// Split the reply of [`CMD_FAST_COMPOUND`] into the bodies its three parts
+/// would have returned on their own: (serving cell, carriers, signal).
+pub(crate) fn split_fast_compound(body: &str) -> (String, String, String) {
+    let (mut qeng, mut qca, mut sig) = (String::new(), String::new(), String::new());
+    for line in body.lines() {
+        let t = line.trim();
+        let dest = if t.starts_with("+QENG:") {
+            &mut qeng
+        } else if t.starts_with("+QCAINFO:") {
+            &mut qca
+        } else if t.starts_with("+QRSRP:") || t.starts_with("+QRSRQ:") || t.starts_with("+QSINR:") {
+            &mut sig
+        } else {
+            continue;
+        };
+        if !dest.is_empty() {
+            dest.push('\n');
+        }
+        dest.push_str(t);
+    }
+    (qeng, qca, sig)
+}
+
+/// Fast-tier commands: one compound line, or the separate commands where
+/// the compound line (or the RF compound) is known not to work.
+pub(crate) fn build_fast_tier_commands(one_line: bool, include_qspn: bool) -> Vec<(String, Duration)> {
+    let mut cmds: Vec<(String, Duration)> = Vec::with_capacity(5);
+    if one_line && !COMPOUND_RF_UNSUPPORTED.load(Ordering::Relaxed) {
+        cmds.push((CMD_FAST_COMPOUND.into(), Duration::from_secs(5)));
+    } else {
+        cmds.extend(separate_fast_tier_commands());
+    }
+    if include_qspn {
+        cmds.push(("AT+QSPN".into(), Duration::from_secs(3)));
+    }
+    cmds
+}
+
+fn separate_fast_tier_commands() -> Vec<(String, Duration)> {
+    let mut cmds: Vec<(String, Duration)> = vec![
+        (CMD_QENG_SERVING.into(), Duration::from_secs(4)),
+        (CMD_QCAINFO.into(), Duration::from_secs(4)),
+    ];
+    if COMPOUND_RF_UNSUPPORTED.load(Ordering::Relaxed) {
+        cmds.push(("AT+QRSRP".into(), Duration::from_secs(2)));
+        cmds.push(("AT+QRSRQ".into(), Duration::from_secs(2)));
+        cmds.push(("AT+QSINR".into(), Duration::from_secs(2)));
+    } else {
+        cmds.push((CMD_RF_COMPOUND.into(), Duration::from_secs(3)));
+    }
+    cmds
+}
+
+/// The identity of the radio attachment that slow-tier data depends on.
+fn radio_fingerprint(
+    serving: Option<&ServingCellInfo>,
+    carriers: &[crate::parsers::CarrierComponent],
+) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    if let Some(s) = serving {
+        let _ = write!(out, "{}|{}|{}|{:?}|{:?}|{}", s.rat, s.mcc, s.mnc, s.pci, s.arfcn, s.band);
+    }
+    for c in carriers {
+        let _ = write!(out, ";{}:{}:{}:{:?}", c.role, c.band, c.arfcn, c.pci);
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket frames: serialised straight from borrowed data, once per frame
+// ---------------------------------------------------------------------------
+
+#[derive(serde::Serialize)]
+struct RfSnapshotFrame<'a> {
+    channel: &'static str,
+    modem: &'a crate::state::ModemSnapshot,
+}
+
+#[derive(serde::Serialize)]
+struct AlignFrame<'a> {
+    channel: &'static str,
+    align: &'a crate::state::AntennaAlignState,
+}
+
+#[derive(serde::Serialize)]
+struct PingFrame<'a> {
+    channel: &'static str,
+    timestamp: &'a str,
+    host: &'a str,
+    latency: f64,
+    packet_loss: f64,
+    ok: bool,
+}
+
+#[derive(serde::Serialize)]
+struct UptimeFrame<'a> {
+    channel: &'static str,
+    uptime_seconds: u64,
+    uptime_formatted: &'a str,
+    is_connected: bool,
+    disconnect_count: u32,
+    timestamp: &'a str,
+}
+
+#[derive(serde::Serialize)]
+struct MemoryFrame<'a> {
+    channel: &'static str,
+    total: u64,
+    used: u64,
+    available: u64,
+    percent: f64,
+    timestamp: &'a str,
+}
+
+#[derive(serde::Serialize)]
+struct DeviceUptimeFrame<'a> {
+    channel: &'static str,
+    uptime_seconds: u64,
+    uptime_formatted: &'a str,
+    timestamp: &'a str,
+}
+
+#[derive(serde::Serialize, Default, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+struct UsageSummary {
+    today_rx: u64,
+    today_tx: u64,
+    month_rx: u64,
+    month_tx: u64,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NetworkMonitorFrame<'a> {
+    channel: &'static str,
+    interfaces: &'a [TrafficInterfaceStats],
+    usage_summary: UsageSummary,
+}
+
+fn rf_snapshot_frame(modem: &crate::state::ModemSnapshot) -> RfSnapshotFrame<'_> {
+    RfSnapshotFrame { channel: "rf_snapshot", modem }
+}
+
+fn align_frame(align: &crate::state::AntennaAlignState) -> AlignFrame<'_> {
+    AlignFrame { channel: "antenna_align", align }
+}
+
+fn ping_frame(p: &PingPoint) -> PingFrame<'_> {
+    PingFrame {
+        channel: "ping",
+        timestamp: &p.timestamp,
+        host: &p.host,
+        latency: p.latency,
+        packet_loss: p.packet_loss,
+        ok: p.ok,
+    }
+}
+
+fn uptime_frame(sess: &UptimeTelemetry) -> UptimeFrame<'_> {
+    UptimeFrame {
+        channel: "uptime",
+        uptime_seconds: sess.uptime_seconds,
+        uptime_formatted: &sess.uptime_formatted,
+        is_connected: sess.is_connected.unwrap_or(false),
+        disconnect_count: sess.disconnect_count.unwrap_or_else(disconnect_count),
+        timestamp: &sess.timestamp,
+    }
+}
+
+fn memory_frame(mem: &MemoryTelemetry) -> MemoryFrame<'_> {
+    MemoryFrame {
+        channel: "memory",
+        total: mem.total,
+        used: mem.used,
+        available: mem.available,
+        percent: mem.percent,
+        timestamp: &mem.timestamp,
+    }
+}
+
+fn device_uptime_frame(up: &UptimeTelemetry) -> DeviceUptimeFrame<'_> {
+    DeviceUptimeFrame {
+        channel: "device_uptime",
+        uptime_seconds: up.uptime_seconds,
+        uptime_formatted: &up.uptime_formatted,
+        timestamp: &up.timestamp,
+    }
+}
+
+fn usage_summary(u: &DataUsageState, today: &str, month: &str) -> UsageSummary {
+    let d = u.daily.iter().find(|e| e.date == today);
+    let m = u.monthly.iter().find(|e| e.month == month);
+    UsageSummary {
+        today_rx: d.map_or(0, |x| x.rx_bytes),
+        today_tx: d.map_or(0, |x| x.tx_bytes),
+        month_rx: m.map_or(0, |x| x.rx_bytes),
+        month_tx: m.map_or(0, |x| x.tx_bytes),
+    }
+}
+
+/// The frames a WebSocket client is sent the moment it subscribes, built
+/// from cached state (no AT, no file reads): the page shows live values at
+/// once instead of waiting for each channel's next tick. Also wakes the RF
+/// loop so a fresh snapshot follows within one batch instead of up to 15 s.
+pub async fn ws_initial_frames(state: &AppState) -> Vec<axum::extract::ws::Utf8Bytes> {
+    use crate::state::ws_frame;
+    state.wake_rf_loop();
+    let mut out = Vec::with_capacity(7);
+    {
+        let m = state.modem.read().await;
+        if m.updated_at != 0 {
+            out.extend(ws_frame(&rf_snapshot_frame(&m)));
+        }
+    }
+    {
+        let tr = state.traffic.read().await;
+        if !tr.interfaces.is_empty() {
+            let (today, month, _) = format_today_ymd();
+            let summary = usage_summary(&*state.data_usage.read().await, &today, &month);
+            out.extend(ws_frame(&NetworkMonitorFrame {
+                channel: "network-monitor",
+                interfaces: &tr.interfaces,
+                usage_summary: summary,
+            }));
+        }
+    }
+    {
+        let sess = state.session_uptime.read().await;
+        if !sess.timestamp.is_empty() {
+            out.extend(ws_frame(&uptime_frame(&sess)));
+        }
+    }
+    {
+        let mem = state.memory.read().await;
+        if mem.total != 0 {
+            out.extend(ws_frame(&memory_frame(&mem)));
+        }
+    }
+    {
+        let up = state.device_uptime.read().await;
+        if !up.timestamp.is_empty() {
+            out.extend(ws_frame(&device_uptime_frame(&up)));
+        }
+    }
+    if let Some(p) = state.ping_realtime.read().await.back() {
+        out.extend(ws_frame(&ping_frame(p)));
+    }
+    {
+        let a = state.antenna_align.read().await;
+        if a.active {
+            out.extend(ws_frame(&align_frame(&a)));
+        }
+    }
+    out
+}
+
 const ALIGN_KEEP_AWAKE_INTERVAL_MS: u64 = 1000;
 const ALIGN_KEEP_AWAKE_HOST: &str = "speed.cloudflare.com";
 const ALIGN_KEEP_AWAKE_PORT: u16 = 80;
@@ -1000,10 +1360,15 @@ pub fn parse_eth_sysfs_speed(
     }
 }
 
+/// One-`read` fetch of a small `/sys` or `/proc/sys` value (sandbox-mapped).
+fn read_scalar(path: &str) -> Option<String> {
+    crate::parsers::read_sysfs_scalar(std::path::Path::new(&crate::paths::p(path)))
+}
+
 pub fn read_eth0_speed_and_duplex() -> (String, String) {
-    let carrier = fs::read_to_string(crate::paths::p("/sys/class/net/eth0/carrier")).ok();
-    let speed = fs::read_to_string(crate::paths::p("/sys/class/net/eth0/speed")).ok();
-    let duplex = fs::read_to_string(crate::paths::p("/sys/class/net/eth0/duplex")).ok();
+    let carrier = read_scalar("/sys/class/net/eth0/carrier");
+    let speed = read_scalar("/sys/class/net/eth0/speed");
+    let duplex = read_scalar("/sys/class/net/eth0/duplex");
     parse_eth_sysfs_speed(carrier.as_deref(), speed.as_deref(), duplex.as_deref())
 }
 
@@ -1015,51 +1380,92 @@ pub fn is_eth0_degraded_auto(eth_link_speed_cfg: &str, actual_speed: &str, duple
             || duplex.trim().eq_ignore_ascii_case("half"))
 }
 
-pub fn spawn_background_tasks(state: AppState, mut rf_refresh_rx: mpsc::Receiver<()>) {
-    // 1. RF snapshot, identity poller & cell-lock dead-man's-switch (monotonic Instant timers)
-    let st_rf = state.clone();
-    tokio::spawn(async move {
-        let mut init_urcs = true;
-        let mut last_history: Option<Instant> = None;
-        let mut deadman = CellLockDeadmanTracker::default();
-        let mut band_escape = BandLockEscapeTracker::default();
-        loop {
-            st_rf.hb_rf_ms.store(mono_ms(), Ordering::Release);
-            refresh_modem_snapshot(&st_rf, Priority::Telemetry, init_urcs).await;
-            st_rf.hb_rf_ms.store(mono_ms(), Ordering::Release);
-            init_urcs = false;
-
-            let now_inst = Instant::now();
-            tick_cell_lock_deadman(
-                &st_rf,
-                &mut deadman,
-                now_inst,
-                Duration::from_secs(25),
-            )
-            .await;
-            tick_band_lock_escape(&st_rf, &mut band_escape, now_inst).await;
-
-            if last_history.is_none_or(|t| now_inst.saturating_duration_since(t) >= Duration::from_secs(60)) {
-                last_history = Some(now_inst);
-                record_signal_history_point(&st_rf).await;
-            }
-
-            let st_running = st_rf.speedtest_live.read().await.running;
-            let wait_dur = if st_running {
-                Duration::from_secs(5)
-            } else if st_rf.ws_tx.receiver_count() > 0 {
-                Duration::from_secs(3)
-            } else {
-                Duration::from_secs(15)
-            };
-            tokio::select! {
-                _ = tokio::time::sleep(wait_dur) => {}
-                Some(()) = rf_refresh_rx.recv() => {
-                    while rf_refresh_rx.try_recv().is_ok() {}
+/// The RF task: tiered modem snapshot polling, cell-lock dead-man, band-lock
+/// escape and the 60 s signal history. Sleeps `RF_PERIOD_*` between ticks and
+/// is woken early through `rf_refresh_rx` when a viewer attaches.
+async fn rf_loop(st_rf: AppState, mut rf_refresh_rx: mpsc::Receiver<()>) {
+    let mut init_urcs = true;
+    let mut last_history: Option<Instant> = None;
+    let mut deadman = CellLockDeadmanTracker::default();
+    let mut band_escape = BandLockEscapeTracker::default();
+    let mut last_full: Option<Instant> = None;
+    let mut force_full = true;
+    loop {
+        st_rf.hb_rf_ms.store(mono_ms(), Ordering::Release);
+        let watched = st_rf.ws_tx.receiver_count() > 0;
+        let tick_started = Instant::now();
+        let tier = next_rf_tier(init_urcs, force_full, last_full, tick_started, watched);
+        // An interactive refresh that completed a moment ago already
+        // produced (and broadcast) this snapshot: do not repeat the batch.
+        let just_refreshed = !init_urcs
+            && rf_refresh_is_recent(
+                st_rf.rf_last_refresh_ms.load(Ordering::Acquire),
+                mono_ms(),
+            );
+        if !just_refreshed {
+            let outcome =
+                refresh_modem_snapshot_tiered(&st_rf, Priority::Telemetry, init_urcs, tier).await;
+            match outcome.tier {
+                Some(RfTier::Full) => {
+                    last_full = Some(tick_started);
+                    force_full = false;
                 }
+                // Serving cell / carrier set changed: the cached
+                // slow-tier fields describe the previous attachment.
+                Some(RfTier::Fast) => force_full = outcome.radio_changed,
+                None => {}
             }
         }
-    });
+        st_rf.hb_rf_ms.store(mono_ms(), Ordering::Release);
+        init_urcs = false;
+
+        let now_inst = Instant::now();
+        tick_cell_lock_deadman(
+            &st_rf,
+            &mut deadman,
+            now_inst,
+            Duration::from_secs(25),
+        )
+        .await;
+        tick_band_lock_escape(&st_rf, &mut band_escape, now_inst).await;
+
+        if last_history.is_none_or(|t| now_inst.saturating_duration_since(t) >= Duration::from_secs(60)) {
+            last_history = Some(now_inst);
+            record_signal_history_point(&st_rf).await;
+        }
+
+        let st_running = st_rf.speedtest_live.read().await.running;
+        let wait_dur = if st_running {
+            RF_PERIOD_SPEEDTEST
+        } else if force_full || st_rf.ws_tx.receiver_count() > 0 {
+            // A pending full poll (radio change) follows at the minimum spacing.
+            RF_PERIOD_WATCHED
+        } else {
+            RF_PERIOD_IDLE
+        };
+        let woken = tokio::select! {
+            _ = tokio::time::sleep(wait_dur) => false,
+            Some(()) = rf_refresh_rx.recv() => {
+                while rf_refresh_rx.try_recv().is_ok() {}
+                true
+            }
+        };
+        if woken {
+            // A viewer just attached: give it a complete, fresh snapshot,
+            // but keep the minimum spacing so reconnects cannot stack batches.
+            force_full = true;
+            let since = mono_ms()
+                .saturating_sub(st_rf.rf_last_refresh_ms.load(Ordering::Acquire));
+            if since < RF_MIN_SPACING_MS {
+                tokio::time::sleep(Duration::from_millis(RF_MIN_SPACING_MS - since)).await;
+            }
+        }
+    }
+}
+
+pub fn spawn_background_tasks(state: AppState, rf_refresh_rx: mpsc::Receiver<()>) {
+    // 1. RF snapshot, identity poller & cell-lock dead-man's-switch (monotonic Instant timers)
+    tokio::spawn(rf_loop(state.clone(), rf_refresh_rx));
 
     // 2. High-rate Antenna Alignment poller (400 ms only while active & WS client present)
     let st_align = state.clone();
@@ -1081,16 +1487,11 @@ pub fn spawn_background_tasks(state: AppState, mut rf_refresh_rx: mpsc::Receiver
                     if let Ok(mut guard) = keep_awake_conn.try_lock() {
                         *guard = None;
                     }
-                    let snap = {
-                        let mut a = st_align.antenna_align.write().await;
-                        a.active = false;
-                        a.keep_awake = false;
-                        a.clone()
-                    };
-                    st_align.broadcast_with(|| serde_json::json!({
-                        "channel": "antenna_align",
-                        "align": snap,
-                    }));
+                    let mut a = st_align.antenna_align.write().await;
+                    a.active = false;
+                    a.keep_awake = false;
+                    st_align.broadcast_frame(&align_frame(&a));
+                    drop(a);
                 } else {
                     if keep_awake {
                         let now_millis = mono_ms();
@@ -1232,7 +1633,10 @@ pub fn spawn_background_tasks(state: AppState, mut rf_refresh_rx: mpsc::Receiver
                         }
                     }
                 }
-                if last_wan_check.is_none_or(|t| now_inst.saturating_duration_since(t) >= Duration::from_secs(6)) {
+                // Each check forks `ubus` once or twice (non-native mode): keep the
+                // 6 s cadence for a viewer, back off when nobody is watching.
+                let wan_check_period = wan_uptime_check_period(st_net.ws_tx.receiver_count() > 0);
+                if last_wan_check.is_none_or(|t| now_inst.saturating_duration_since(t) >= wan_check_period) {
                     last_wan_check = Some(now_inst);
                     cached_wan_up = query_wan_uptime_ubus().await;
                     if let Ok(mut d) = DISCONNECTS.lock() {
@@ -1343,14 +1747,7 @@ pub fn spawn_background_tasks(state: AppState, mut rf_refresh_rx: mpsc::Receiver
                     }
                     rt.push_back(pt.clone());
                 }
-                st_icmp.broadcast_with(|| serde_json::json!({
-                    "channel": "ping",
-                    "timestamp": pt.timestamp,
-                    "host": pt.host,
-                    "latency": pt.latency,
-                    "packet_loss": pt.packet_loss,
-                    "ok": pt.ok,
-                }));
+                st_icmp.broadcast_frame(&ping_frame(&pt));
 
                 hourly_acc.push(pt.clone());
                 twelve_acc.push(pt.clone());
@@ -1502,34 +1899,79 @@ pub fn spawn_background_tasks(state: AppState, mut rf_refresh_rx: mpsc::Receiver
         }
     });
 
-    // 5. Public IP refresh + QuecProfiles & Scheduled Tasks + SDX75 PHY & QMI DSP telemetry (Instant timers)
+    // 5. Profile drift check + TLS cert info + public IP + SDX75 PHY & QMI DSP
+    //    telemetry + cloudflared scrape (Instant timers). Schedules are NOT
+    //    here: every item below can block on the modem or the network.
     let st_prof = state.clone();
     tokio::spawn(async move {
-        let mut last_public_ip: Option<Instant> = None;
-        let mut last_profiles: Option<Instant> = None;
+        let mut last_cert: Option<Instant> = None;
+        let mut last_drift: Option<Instant> = None;
+        let mut last_phy: Option<Instant> = None;
+        let mut last_cloudflared: Option<Instant> = None;
+        let mut public_ip = PublicIpPolicy::default();
         crate::radio_tuning::enable_phy_telemetry_counters(&st_prof).await;
         loop {
             let now_inst = Instant::now();
-            if last_public_ip.is_none_or(|t| now_inst.saturating_duration_since(t) >= Duration::from_secs(300)) {
-                last_public_ip = Some(now_inst);
-                refresh_public_ip(&st_prof).await;
+            let due = |last: Option<Instant>, period: Duration| {
+                last.is_none_or(|t| now_inst.saturating_duration_since(t) >= period)
+            };
+            // Someone reads what the dashboard pollers produce: a WebSocket
+            // client, or a metrics scrape in the last few minutes.
+            let ws_clients = st_prof.ws_tx.receiver_count() > 0;
+            let watched = ws_clients || crate::obs::metrics::scraped_within(METRICS_WATCH_WINDOW_MS);
+            let dash_period = dashboard_poll_period(watched);
+
+            if due(last_cert, Duration::from_secs(300)) {
+                last_cert = Some(now_inst);
                 let cert = crate::acme::inspect_active_cert().await;
                 *st_prof.tls_cert_info.write().await = cert;
             }
-            if last_profiles.is_none_or(|t| now_inst.saturating_duration_since(t) >= Duration::from_secs(60)) {
-                last_profiles = Some(now_inst);
-                crate::profiles::tick_profiles_and_schedules(&st_prof).await;
+            if due(last_drift, Duration::from_secs(60)) {
+                last_drift = Some(now_inst);
+                crate::profiles::tick_profile_drift(&st_prof).await;
             }
-            let _ = crate::radio_tuning::poll_phy_telemetry(&st_prof).await;
-            let dsp = crate::qmi::dsp::probe_dsp_telemetry().await;
-            *st_prof.dsp_telemetry.write().await = dsp;
-            st_prof
-                .dsp_telemetry_updated_ms
-                .store(mono_ms(), Ordering::Release);
-            poll_cloudflared_metrics(&st_prof).await;
-            tokio::time::sleep(Duration::from_secs(30)).await;
+            maybe_refresh_public_ip(&st_prof, &mut public_ip, ws_clients).await;
+            if due(last_phy, dash_period) {
+                last_phy = Some(now_inst);
+                let _ = crate::radio_tuning::poll_phy_telemetry(&st_prof).await;
+                let dsp = crate::qmi::dsp::probe_dsp_telemetry().await;
+                *st_prof.dsp_telemetry.write().await = dsp;
+                st_prof
+                    .dsp_telemetry_updated_ms
+                    .store(mono_ms(), Ordering::Release);
+            }
+            if due(last_cloudflared, dash_period) {
+                last_cloudflared = Some(now_inst);
+                poll_cloudflared_metrics(&st_prof).await;
+            }
+            tokio::time::sleep(Duration::from_secs(10)).await;
         }
     });
+
+    // 6. Scheduled reboot & scheduled cell lock, in a task of their own: a
+    //    slow or dead AT channel, a hanging curl or a long PHY batch in task 5
+    //    must never delay (or skip) the reboot that is often the recovery for
+    //    exactly that state.
+    let st_sched = state.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(SCHEDULE_TICK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            crate::profiles::tick_schedules(&st_sched).await;
+        }
+    });
+}
+
+/// Schedule evaluation period (three checks per wall-clock minute).
+const SCHEDULE_TICK: Duration = Duration::from_secs(20);
+/// A metrics scrape this recent counts as someone watching the dashboards.
+const METRICS_WATCH_WINDOW_MS: u64 = 5 * 60 * 1000;
+
+/// Period of the pollers that only feed dashboards and Prometheus (PHY
+/// counters, QMI DSP probe, cloudflared scrape).
+fn dashboard_poll_period(watched: bool) -> Duration {
+    if watched { Duration::from_secs(30) } else { Duration::from_secs(120) }
 }
 
 async fn push_bucket(
@@ -2057,7 +2499,23 @@ pub(crate) fn build_telemetry_commands_full(
     cmds
 }
 
+/// Refresh the modem snapshot with the full command set (interactive
+/// handlers rely on every field being fresh when this returns).
 pub async fn refresh_modem_snapshot(state: &AppState, priority: Priority, init_urcs: bool) {
+    let _ = refresh_modem_snapshot_tiered(state, priority, init_urcs, RfTier::Full).await;
+}
+
+/// Refresh the modem snapshot. `RfTier::Fast` polls only the fast-changing
+/// commands and fills the rest from the replies of the last full poll; it
+/// falls back to a full poll whenever those are not available or identity
+/// data is still missing.
+pub(crate) async fn refresh_modem_snapshot_tiered(
+    state: &AppState,
+    priority: Priority,
+    init_urcs: bool,
+    requested: RfTier,
+) -> RfRefreshOutcome {
+    const NOT_RUN: RfRefreshOutcome = RfRefreshOutcome { tier: None, radio_changed: false };
     let qcainfo_cmd = if init_urcs {
         "AT+QCAINFO=1;+QCAINFO;+QCAINFO=0"
     } else {
@@ -2074,8 +2532,17 @@ pub async fn refresh_modem_snapshot(state: &AppState, priority: Priority, init_u
         "AT+QNWCFG=\"lte_time_advance\""
     };
 
-    let (need_static, thermals_empty, cached_wwan_raw, cached_thermals, prev_rat, prev_plmn) = {
+    let (need_static, thermals_empty, cached_wwan_raw, cached_thermals, prev_rat, prev_plmn, cached_slow) = {
         let m = state.modem.read().await;
+        // Replies of the last full poll, reused on fast ticks.
+        let cached_slow: Vec<(&'static str, String)> = if requested == RfTier::Fast {
+            [CMD_CFUN, CMD_MIMO_INFO, CMD_CGCONTRDP, CMD_TA_NR, CMD_TA_LTE, CMD_QUIMSLOT]
+                .into_iter()
+                .filter_map(|k| m.raw_commands.get(k).map(|v| (k, v.clone())))
+                .collect()
+        } else {
+            Vec::new()
+        };
         (
             m.identity.revision.is_empty() || m.identity.model.is_empty(),
             m.thermals.is_empty(),
@@ -2089,6 +2556,7 @@ pub async fn refresh_modem_snapshot(state: &AppState, priority: Priority, init_u
                 .as_ref()
                 .map(|s| (s.mcc.clone(), s.mnc.clone()))
                 .unwrap_or_default(),
+            cached_slow,
         )
     };
     let need_sim_identity = {
@@ -2103,18 +2571,33 @@ pub async fn refresh_modem_snapshot(state: &AppState, priority: Priority, init_u
         && cached_spn.1 == prev_plmn.1
         && !cached_spn.2.is_empty();
 
-    let sysfs_thermals = tokio::task::spawn_blocking(read_sysfs_thermals)
-        .await
-        .unwrap_or_default();
+    // The fast tier needs the last full poll's replies and complete identity
+    // data; interactive refreshes always get everything.
+    let tier = if requested == RfTier::Fast
+        && !init_urcs
+        && priority == Priority::Telemetry
+        && !need_static
+        && !need_sim_identity
+        && cached_slow.iter().any(|(k, _)| *k == CMD_CFUN)
+        && cached_slow.iter().any(|(k, _)| *k == CMD_QUIMSLOT)
+    {
+        RfTier::Fast
+    } else {
+        RfTier::Full
+    };
+
+    let sysfs_thermals = sample_sysfs_thermals().await;
 
     let mono_now_secs = mono_ms() / 1000;
-    let poll_atfwd = should_poll_atfwd(
-        priority,
-        init_urcs,
-        thermals_empty && sysfs_thermals.is_empty(),
-        mono_now_secs,
-        LAST_ATFWD_POLL_SECS.load(std::sync::atomic::Ordering::Relaxed),
-    );
+    // at_fwd commands (QMAP, QTEMP) belong to the slow tier.
+    let poll_atfwd = tier == RfTier::Full
+        && should_poll_atfwd(
+            priority,
+            init_urcs,
+            thermals_empty && sysfs_thermals.is_empty(),
+            mono_now_secs,
+            LAST_ATFWD_POLL_SECS.load(std::sync::atomic::Ordering::Relaxed),
+        );
     let native_mode = crate::dataplane::is_native_mode();
     let include_qmap = poll_atfwd && !native_mode;
     let include_cgcontrdp = !native_mode;
@@ -2126,21 +2609,24 @@ pub async fn refresh_modem_snapshot(state: &AppState, priority: Priority, init_u
         Some(ta_lte_raw)
     };
 
-    let cmds = build_telemetry_commands_full(
-        qcainfo_cmd,
-        ta_nr_cmd,
-        ta_lte_cmd,
-        include_qmap,
-        include_cgcontrdp,
-        include_qtemp,
-        include_qspn,
-        need_static,
-        need_sim_identity,
-    );
+    let cmds = match tier {
+        RfTier::Full => build_telemetry_commands_full(
+            qcainfo_cmd,
+            ta_nr_cmd,
+            ta_lte_cmd,
+            include_qmap,
+            include_cgcontrdp,
+            include_qtemp,
+            include_qspn,
+            need_static,
+            need_sim_identity,
+        ),
+        RfTier::Fast => build_fast_tier_commands(fast_compound_allowed(state), include_qspn),
+    };
 
     let cmd_names: Vec<String> = cmds.iter().map(|(c, _)| c.clone()).collect();
     let Ok(results) = state.smd.exec_batch(cmds, priority).await else {
-        return;
+        return NOT_RUN;
     };
 
     if poll_atfwd {
@@ -2148,9 +2634,60 @@ pub async fn refresh_modem_snapshot(state: &AppState, priority: Priority, init_u
     }
 
     let mut raw_map: BTreeMap<String, String> = BTreeMap::new();
+    if tier == RfTier::Fast {
+        // Slow-tier replies from the last full poll, limited to the commands
+        // a full poll would issue right now (no LTE timing advance on SA, no
+        // CGCONTRDP in native mode).
+        for (k, v) in cached_slow {
+            let wanted = match k {
+                CMD_CGCONTRDP => include_cgcontrdp,
+                CMD_TA_LTE => ta_lte_cmd.is_some(),
+                _ => true,
+            };
+            if wanted {
+                raw_map.insert(k.to_string(), v);
+            }
+        }
+    }
+    let mut fast_compound_failed = false;
     for (name, res) in cmd_names.into_iter().zip(results) {
+        if name == CMD_FAST_COMPOUND {
+            match res {
+                Ok(r) if r.ok && r.body.contains("+QENG:") => {
+                    let (qeng, qca, sig) = split_fast_compound(&r.body);
+                    raw_map.insert(CMD_QENG_SERVING.into(), qeng);
+                    raw_map.insert(CMD_QCAINFO.into(), qca);
+                    raw_map.insert(CMD_RF_COMPOUND.into(), sig);
+                }
+                _ => fast_compound_failed = true,
+            }
+            continue;
+        }
         if let Ok(r) = res {
-            raw_map.insert(name, r.body);
+            raw_map.insert(canonical_telemetry_key(&name).to_string(), r.body);
+        }
+    }
+    if fast_compound_failed {
+        // The one-line form did not produce a serving-cell report: run the
+        // proven separate commands now, and remember the outcome only when
+        // they do answer (a dead channel proves nothing about the firmware).
+        let separate = separate_fast_tier_commands();
+        let names: Vec<String> = separate.iter().map(|(c, _)| c.clone()).collect();
+        if let Ok(fb) = state.smd.exec_batch(separate, priority).await {
+            for (name, res) in names.into_iter().zip(fb) {
+                if let Ok(r) = res {
+                    raw_map.insert(name, r.body);
+                }
+            }
+        }
+        if raw_map.get(CMD_QENG_SERVING).is_some_and(|b| b.contains("+QENG:")) {
+            state.fast_compound_failed_open.store(
+                state.smd.stats().port_opens.load(Ordering::Relaxed).max(1),
+                Ordering::Relaxed,
+            );
+            state.push_daemon_log(
+                "AT: one-line fast telemetry query not supported by this firmware; using separate commands",
+            );
         }
     }
 
@@ -2389,6 +2926,8 @@ pub async fn refresh_modem_snapshot(state: &AppState, priority: Priority, init_u
 
     let sec_snap = state.secrets.read().await.clone();
     let mut modem = state.modem.write().await;
+    let radio_changed = radio_fingerprint(serving.as_ref(), &carriers)
+        != radio_fingerprint(modem.serving.as_ref(), &modem.carriers);
     modem.updated_at = now_secs();
     modem.updated_mono_ms = mono_ms();
     stabilize_idle_mimo_chains(
@@ -2438,15 +2977,6 @@ pub async fn refresh_modem_snapshot(state: &AppState, priority: Priority, init_u
         modem.raw_commands.remove("AT+QMAP=\"WWAN\"");
         modem.raw_commands.remove("AT+CGCONTRDP");
     }
-    if !init_urcs {
-        for stale in [
-            "AT+QCAINFO=1;+QCAINFO;+QCAINFO=0",
-            "AT+QNWCFG=\"nr5g_time_advance\",1;+QNWCFG=\"nr5g_time_advance\"",
-            "AT+QNWCFG=\"lte_time_advance\",1;+QNWCFG=\"lte_time_advance\"",
-        ] {
-            modem.raw_commands.remove(stale);
-        }
-    }
     for (k, v) in raw_map {
         // Never keep raw CGSN/ICCID/CIMI inside raw_commands exposed on regular snapshot
         if k.contains("CGSN") || k.contains("ICCID") || k.contains("CIMI") {
@@ -2455,18 +2985,48 @@ pub async fn refresh_modem_snapshot(state: &AppState, priority: Priority, init_u
         modem.raw_commands.insert(k, v);
     }
 
-    let snap_val = modem.clone();
+    // Readers may proceed; the snapshot is serialised and diffed in place
+    // instead of being cloned on every tick.
+    let modem = modem.downgrade();
+    // Event detectors diff consecutive snapshots here (no extra AT).
+    crate::obs::events::on_snapshot(&modem);
+    let frame = (state.ws_tx.receiver_count() > 0)
+        .then(|| crate::state::ws_frame(&rf_snapshot_frame(&modem)))
+        .flatten();
     drop(modem);
+    state.rf_last_refresh_ms.store(mono_ms(), Ordering::Release);
+    if let Some(frame) = frame {
+        let _ = state.ws_tx.send(frame);
+    }
     if trigger_profile_sync {
         crate::profiles::tick_iccid_profile_sync(state).await;
     }
-    // Event detectors diff consecutive snapshots here (no extra AT).
-    crate::obs::events::on_snapshot(&snap_val);
+    RfRefreshOutcome { tier: Some(tier), radio_changed }
+}
 
-    state.broadcast_with(|| serde_json::json!({
-        "channel": "rf_snapshot",
-        "modem": snap_val,
-    }));
+/// Thermal zones are sampled at most this often; an RF tick inside the
+/// window reuses the last reading without touching sysfs.
+const THERMAL_SAMPLE_PERIOD_MS: u64 = 10_000;
+
+static THERMAL_SAMPLE: std::sync::Mutex<(u64, Vec<crate::parsers::TempSensor>)> =
+    std::sync::Mutex::new((0, Vec::new()));
+
+async fn sample_sysfs_thermals() -> Vec<crate::parsers::TempSensor> {
+    let now = mono_ms();
+    if let Ok(g) = THERMAL_SAMPLE.lock()
+        && g.0 != 0
+        && now.saturating_sub(g.0) < THERMAL_SAMPLE_PERIOD_MS
+        && !cfg!(test)
+    {
+        return g.1.clone();
+    }
+    let fresh = tokio::task::spawn_blocking(read_sysfs_thermals)
+        .await
+        .unwrap_or_default();
+    if let Ok(mut g) = THERMAL_SAMPLE.lock() {
+        *g = (now, fresh.clone());
+    }
+    fresh
 }
 
 fn build_signal_point(vals: &[Option<f64>], ts_ms: u64, label: &str) -> Option<SignalHistoryPoint> {
@@ -2759,13 +3319,7 @@ async fn poll_antenna_alignment(state: &AppState) {
     a.samples += 1;
     a.updated_at = now_secs();
     a.updated_at_ms = now_ms();
-    let snap = a.clone();
-    drop(a);
-
-    state.broadcast_with(|| serde_json::json!({
-        "channel": "antenna_align",
-        "align": snap,
-    }));
+    state.broadcast_frame(&align_frame(&a));
 }
 
 struct NetDevRow {
@@ -2782,7 +3336,7 @@ struct NetDevRow {
 }
 
 fn read_net_dev_samples(read_operstate: bool) -> Option<Vec<NetDevRow>> {
-    let proc_dev = fs::read_to_string(crate::paths::p("/proc/net/dev")).ok()?;
+    let proc_dev = crate::parsers::read_proc_text(&crate::paths::p("/proc/net/dev"), 256 * 1024)?;
     let mut rows = Vec::new();
     for line in proc_dev.lines().skip(2) {
         let Some((name_raw, rest)) = line.split_once(':') else {
@@ -2801,8 +3355,8 @@ fn read_net_dev_samples(read_operstate: bool) -> Option<Vec<NetDevRow>> {
         }
         let oper = if read_operstate {
             Some(
-                fs::read_to_string(crate::paths::p(&format!("/sys/class/net/{name}/operstate")))
-                    .unwrap_or_else(|_| "unknown".into())
+                read_scalar(&format!("/sys/class/net/{name}/operstate"))
+                    .unwrap_or_else(|| "unknown".into())
                     .trim()
                     .to_string(),
             )
@@ -2909,7 +3463,11 @@ async fn poll_network_and_usage(
     let lan_name = lan.map(|l| l.name.clone());
     let rx_bps = primary.map(|p| p.rx.bps).unwrap_or(0);
     let tx_bps = primary.map(|p| p.tx.bps).unwrap_or(0);
-    let now_ms_val = now_secs() * 1000;
+    let wall_now = now_secs();
+    let now_ms_val = wall_now * 1000;
+    // One local-date computation per tick, shared by the usage accounting
+    // and the frame's usage summary.
+    let ymd = format_today_ymd();
 
     if let Some(p) = primary {
         update_persistent_usage_with_clock(
@@ -2918,14 +3476,25 @@ async fn poll_network_and_usage(
             p.rx.bytes_total,
             p.tx.bytes_total,
             tracker,
-            now_secs(),
-            format_today_ymd(),
+            wall_now,
+            ymd.clone(),
             mono_now,
         )
         .await;
     }
 
-    let ws_ifaces = (state.ws_tx.receiver_count() > 0).then(|| ifaces.clone());
+    // Serialised from the fresh rows before they move into the shared state:
+    // no clone of the interface list, no intermediate JSON tree.
+    let frame = if state.ws_tx.receiver_count() > 0 {
+        let summary = usage_summary(&*state.data_usage.read().await, &ymd.0, &ymd.1);
+        crate::state::ws_frame(&NetworkMonitorFrame {
+            channel: "network-monitor",
+            interfaces: &ifaces,
+            usage_summary: summary,
+        })
+    } else {
+        None
+    };
     {
         let mut tr = state.traffic.write().await;
         if let Some(p_name) = primary_name {
@@ -2945,25 +3514,8 @@ async fn poll_network_and_usage(
         });
     }
 
-    if let Some(ws_ifaces) = ws_ifaces {
-        let usage_today = {
-            let u = state.data_usage.read().await;
-            let (today, month, _) = format_today_ymd();
-            let d = u.daily.iter().find(|e| e.date == today).cloned();
-            let m = u.monthly.iter().find(|e| e.month == month).cloned();
-            serde_json::json!({
-                "todayRx": d.as_ref().map(|x| x.rx_bytes).unwrap_or(0),
-                "todayTx": d.as_ref().map(|x| x.tx_bytes).unwrap_or(0),
-                "monthRx": m.as_ref().map(|x| x.rx_bytes).unwrap_or(0),
-                "monthTx": m.as_ref().map(|x| x.tx_bytes).unwrap_or(0),
-            })
-        };
-
-        state.broadcast_with(|| serde_json::json!({
-            "channel": "network-monitor",
-            "interfaces": ws_ifaces,
-            "usageSummary": usage_today,
-        }));
+    if let Some(frame) = frame {
+        let _ = state.ws_tx.send(frame);
     }
 }
 
@@ -3197,6 +3749,11 @@ pub(crate) fn stabilize_idle_mimo_chains(
     }
 }
 
+/// How often the WAN session uptime is sampled.
+fn wan_uptime_check_period(watched: bool) -> Duration {
+    if watched { Duration::from_secs(6) } else { Duration::from_secs(30) }
+}
+
 async fn query_wan_uptime_ubus() -> Option<UptimeTelemetry> {
     if !crate::dataplane::is_native_mode() {
         for iface in ["network.interface.wan", "network.interface.wan_v6"] {
@@ -3258,7 +3815,7 @@ struct FastVitalsRaw {
 fn read_system_vitals_blocking(refresh_slow: bool, native_mode: bool) -> FastVitalsRaw {
     let ts = format_now_hms();
     let mut mem = MemoryTelemetry::default();
-    if let Ok(meminfo) = fs::read_to_string(crate::paths::p("/proc/meminfo")) {
+    if let Some(meminfo) = crate::parsers::read_proc_text(&crate::paths::p("/proc/meminfo"), 64 * 1024) {
         let mut total_kb = 0u64;
         let mut avail_kb = 0u64;
         for line in meminfo.lines() {
@@ -3280,8 +3837,7 @@ fn read_system_vitals_blocking(refresh_slow: bool, native_mode: bool) -> FastVit
         mem.timestamp = ts.clone();
     }
 
-    let dev_secs = fs::read_to_string(crate::paths::p("/proc/uptime"))
-        .ok()
+    let dev_secs = read_scalar("/proc/uptime")
         .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
         .map(|f| f as u64)
         .unwrap_or(0);
@@ -3293,12 +3849,10 @@ fn read_system_vitals_blocking(refresh_slow: bool, native_mode: bool) -> FastVit
         timestamp: ts,
     };
 
-    let conntrack_count = fs::read_to_string(crate::paths::p("/proc/sys/net/netfilter/nf_conntrack_count"))
-        .ok()
+    let conntrack_count = read_scalar("/proc/sys/net/netfilter/nf_conntrack_count")
         .and_then(|s| s.trim().parse::<u64>().ok())
         .unwrap_or(0);
-    let conntrack_max = fs::read_to_string(crate::paths::p("/proc/sys/net/netfilter/nf_conntrack_max"))
-        .ok()
+    let conntrack_max = read_scalar("/proc/sys/net/netfilter/nf_conntrack_max")
         .and_then(|s| s.trim().parse::<u64>().ok())
         .unwrap_or(0);
     let (eth_speed, eth_duplex) = read_eth0_speed_and_duplex();
@@ -3369,40 +3923,18 @@ async fn poll_system_vitals(
         *slow_cache = slow;
     }
 
-    let mem = raw.mem;
-    *state.memory.write().await = mem.clone();
+    state.broadcast_frame(&memory_frame(&raw.mem));
+    *state.memory.write().await = raw.mem;
 
-    let dev_up = raw.dev_up;
-    *state.device_uptime.write().await = dev_up.clone();
+    state.broadcast_frame(&device_uptime_frame(&raw.dev_up));
+    *state.device_uptime.write().await = raw.dev_up;
 
     let sess = match wan_up {
         Some(w) => w,
         None => UptimeTelemetry::disconnected(disconnect_count(), format_now_hms()),
     };
-    *state.session_uptime.write().await = sess.clone();
-    state.broadcast_with(|| serde_json::json!({
-        "channel": "uptime",
-        "uptime_seconds": sess.uptime_seconds,
-        "uptime_formatted": sess.uptime_formatted,
-        "is_connected": sess.is_connected.unwrap_or(false),
-        "disconnect_count": sess.disconnect_count.unwrap_or_else(disconnect_count),
-        "timestamp": sess.timestamp,
-    }));
-
-    state.broadcast_with(|| serde_json::json!({
-        "channel": "memory",
-        "total": mem.total,
-        "used": mem.used,
-        "available": mem.available,
-        "percent": mem.percent,
-        "timestamp": mem.timestamp,
-    }));
-    state.broadcast_with(|| serde_json::json!({
-        "channel": "device_uptime",
-        "uptime_seconds": dev_up.uptime_seconds,
-        "uptime_formatted": dev_up.uptime_formatted,
-        "timestamp": dev_up.timestamp,
-    }));
+    state.broadcast_frame(&uptime_frame(&sess));
+    *state.session_uptime.write().await = sess;
 
     let (keep_alive_enabled, eth_link_speed_cfg) = {
         let s = state.settings.read().await;
@@ -3513,24 +4045,44 @@ fn is_mwan3track_running() -> bool {
 }
 
 fn is_proc_running(needle: &str) -> bool {
-    let Ok(entries) = fs::read_dir(crate::paths::p("/proc")) else {
-        return false;
-    };
+    find_proc_pid(needle).is_some()
+}
+
+fn proc_cmdline_contains(pid: u32, needle: &str) -> bool {
+    fs::read(crate::paths::p(&format!("/proc/{pid}/cmdline")))
+        .is_ok_and(|bytes| String::from_utf8_lossy(&bytes).contains(needle))
+}
+
+/// PID of the first process whose command line contains `needle`
+/// (reads every `/proc/<pid>/cmdline`).
+fn find_proc_pid(needle: &str) -> Option<u32> {
+    let entries = fs::read_dir(crate::paths::p("/proc")).ok()?;
     for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if !name.bytes().all(|b| b.is_ascii_digit()) {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|n| n.parse::<u32>().ok()) else {
             continue;
-        }
-        let cmdline_path = entry.path().join("cmdline");
-        if let Ok(bytes) = fs::read(&cmdline_path) {
-            let text = String::from_utf8_lossy(&bytes);
-            if text.contains(needle) {
-                return true;
-            }
+        };
+        if proc_cmdline_contains(pid, needle) {
+            return Some(pid);
         }
     }
-    false
+    None
 }
+
+/// Like [`is_proc_running`], remembering the PID between calls: while that
+/// process is alive one small read answers; `/proc` is walked again only
+/// when it is gone.
+fn is_proc_running_cached(needle: &str, cached_pid: &mut Option<u32>) -> bool {
+    if let Some(pid) = *cached_pid
+        && proc_cmdline_contains(pid, needle)
+    {
+        return true;
+    }
+    *cached_pid = find_proc_pid(needle);
+    cached_pid.is_some()
+}
+
+static CLOUDFLARED_PID: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
 
 /// Parse `cloudflared_tunnel_ha_connections` from a Prometheus `/metrics` exposition body.
 pub fn parse_cloudflared_metrics(body: &str) -> Option<u64> {
@@ -3587,7 +4139,10 @@ async fn poll_cloudflared_metrics(state: &AppState) {
     let (present, running) = crate::paths::spawn_blocking(|| {
         let present = std::path::Path::new(&crate::paths::p("/usr/bin/cloudflared")).exists()
             || std::path::Path::new(&crate::paths::p("/usr/sbin/cloudflared")).exists();
-        let running = present && is_proc_running("cloudflared");
+        let running = present && {
+            let mut pid = CLOUDFLARED_PID.lock().unwrap_or_else(|e| e.into_inner());
+            is_proc_running_cached("cloudflared", &mut pid)
+        };
         (present, running)
     })
     .await
@@ -3622,7 +4177,116 @@ pub fn format_duration_hms(secs: u64) -> String {
     }
 }
 
-async fn refresh_public_ip(state: &AppState) {
+/// Never look the public IP up more often than this, whatever changes.
+const PUBLIC_IP_MIN_SPACING_MS: u64 = 60_000;
+/// Retry period after a failed lookup.
+const PUBLIC_IP_RETRY_MS: u64 = 5 * 60_000;
+/// Refresh period while a viewer is attached / with nobody watching. The
+/// lookup is a TLS request over the metered cellular link; it used to run
+/// every 5 minutes regardless (288 a day).
+const PUBLIC_IP_REFRESH_WATCHED_MS: u64 = 30 * 60_000;
+const PUBLIC_IP_REFRESH_IDLE_MS: u64 = 6 * 3_600_000;
+
+static PUBLIC_IP_INFLIGHT: AtomicBool = AtomicBool::new(false);
+/// `mono_ms()` of the last successful lookup; 0 = none yet.
+static PUBLIC_IP_LAST_OK_MS: AtomicU64 = AtomicU64::new(0);
+
+/// When the public IP was last looked up, and for which attachment.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct PublicIpPolicy {
+    /// `mono_ms()` of the last attempt; 0 = never.
+    pub last_attempt_ms: u64,
+    /// Bearer addresses + PLMN the last attempt was made for.
+    pub key: String,
+}
+
+/// What identifies the carrier-side address assignment: the bearer addresses
+/// and the serving PLMN. Empty while there is no data bearer and no service
+/// (a lookup could not succeed).
+pub(crate) fn public_ip_key(modem: &crate::state::ModemSnapshot) -> String {
+    let mut key = String::new();
+    for b in &modem.bearers {
+        for a in [b.ipv4.as_deref(), b.ipv6.as_deref()].into_iter().flatten() {
+            if !a.is_empty() {
+                key.push_str(a);
+                key.push(',');
+            }
+        }
+    }
+    if let Some(s) = modem.serving.as_ref().filter(|s| !s.mcc.is_empty()) {
+        key.push_str(&s.mcc);
+        key.push('-');
+        key.push_str(&s.mnc);
+    }
+    key
+}
+
+/// Whether to look the public IP up now: when the bearer address or PLMN
+/// changed, to retry a failure, or when the last answer is older than the
+/// refresh period (short with a viewer, long without). Never while the
+/// modem carries failover traffic with nobody watching.
+pub(crate) fn public_ip_refresh_due(
+    policy: &PublicIpPolicy,
+    now_ms: u64,
+    last_ok_ms: u64,
+    key: &str,
+    watched: bool,
+    failover_active: bool,
+) -> bool {
+    if key.is_empty() {
+        return false;
+    }
+    let since_attempt = now_ms.saturating_sub(policy.last_attempt_ms);
+    if policy.last_attempt_ms != 0 && since_attempt < PUBLIC_IP_MIN_SPACING_MS {
+        return false;
+    }
+    if failover_active && !watched {
+        return false;
+    }
+    if policy.last_attempt_ms == 0 || key != policy.key {
+        return true;
+    }
+    if last_ok_ms < policy.last_attempt_ms {
+        // The last attempt did not succeed.
+        return since_attempt >= PUBLIC_IP_RETRY_MS;
+    }
+    let max_age = if watched { PUBLIC_IP_REFRESH_WATCHED_MS } else { PUBLIC_IP_REFRESH_IDLE_MS };
+    now_ms.saturating_sub(last_ok_ms) >= max_age
+}
+
+/// Start a public-IP lookup in its own task when one is due (it can take
+/// seconds and must not hold up the loop that calls this).
+async fn maybe_refresh_public_ip(state: &AppState, policy: &mut PublicIpPolicy, watched: bool) {
+    let key = public_ip_key(&*state.modem.read().await);
+    let now = mono_ms();
+    if !public_ip_refresh_due(
+        policy,
+        now,
+        PUBLIC_IP_LAST_OK_MS.load(Ordering::Acquire),
+        &key,
+        watched,
+        crate::obs::failover::is_active(),
+    ) {
+        return;
+    }
+    if PUBLIC_IP_INFLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    policy.last_attempt_ms = now;
+    policy.key = key;
+    let st = state.clone();
+    tokio::spawn(async move {
+        if refresh_public_ip(&st).await {
+            PUBLIC_IP_LAST_OK_MS.store(mono_ms(), Ordering::Release);
+        }
+        PUBLIC_IP_INFLIGHT.store(false, Ordering::Release);
+    });
+}
+
+async fn refresh_public_ip(state: &AppState) -> bool {
     // The public IP shown is the carrier's: bind to rmnet while WARP steers
     // modem traffic (no-op otherwise).
     let bind = crate::vpn::bypass_iface();
@@ -3632,16 +4296,18 @@ async fn refresh_public_ip(state: &AppState) {
     }
     args.push("https://api.ipify.org");
     let Ok(out) = run_cmd("curl", &args, Duration::from_secs(5)).await else {
-        return;
+        return false;
     };
     let ip: String = out
         .trim()
         .chars()
         .filter(|c| c.is_ascii_hexdigit() || *c == '.' || *c == ':')
         .collect();
-    if !ip.is_empty() {
-        state.modem.write().await.public_ip = Some(ip);
+    if ip.is_empty() {
+        return false;
     }
+    state.modem.write().await.public_ip = Some(ip);
+    true
 }
 
 async fn connect_keepalive_stream(
@@ -5567,5 +6233,550 @@ mod tests {
             evaluate_band_escape(&mut tr, false, 1, true, t2 + Duration::from_secs(60)),
             BandEscapeAction::Restore
         );
+    }
+
+    // -----------------------------------------------------------------
+    // Tiered RF polling, WebSocket frames, idle-work policies
+    // -----------------------------------------------------------------
+
+    /// Scriptable modem for the telemetry batch.
+    struct TelemetryModem {
+        log: Vec<String>,
+        pci: i32,
+        rsrp: i32,
+        sim_slot: i32,
+        /// Answer the one-line fast query (false: final result ERROR).
+        one_line_ok: bool,
+    }
+
+    impl TelemetryModem {
+        fn qeng(&self) -> String {
+            format!(
+                "+QENG: \"servingcell\",\"NOCONN\",\"NR5G-SA\",\"TDD\",310,260,10250D138,{},B0FB00,521310,41,14,{},-10,14,1,42",
+                self.pci, self.rsrp
+            )
+        }
+        fn qcainfo(&self) -> String {
+            format!("+QCAINFO: \"PCC\",521310,11,\"NR5G BAND 41\",{}", self.pci)
+        }
+        fn signal(&self) -> String {
+            format!(
+                "+QRSRP: {r},{r},{r},{r},NR5G\r\n+QRSRQ: -10,-11,-10,-11,NR5G\r\n+QSINR: 18,16,19,21,NR5G",
+                r = self.rsrp
+            )
+        }
+        /// `None` = final result ERROR.
+        fn answer(&mut self, cmd: &str) -> Option<String> {
+            self.log.push(cmd.to_string());
+            Some(match cmd {
+                CMD_FAST_COMPOUND => {
+                    if !self.one_line_ok {
+                        return None;
+                    }
+                    format!("{}\r\n{}\r\n{}", self.qeng(), self.qcainfo(), self.signal())
+                }
+                CMD_QENG_SERVING => self.qeng(),
+                CMD_QCAINFO | "AT+QCAINFO=1;+QCAINFO;+QCAINFO=0" => self.qcainfo(),
+                CMD_RF_COMPOUND => self.signal(),
+                CMD_CFUN => "+CFUN: 1".into(),
+                CMD_QUIMSLOT => format!("+QUIMSLOT: {}", self.sim_slot),
+                CMD_CGCONTRDP => "+CGCONTRDP: 1,5,\"fast.t-mobile.com\",\"10.20.30.40\"".into(),
+                "AT+QSPN" => "+QSPN: \"T-Mobile\",\"T-Mobile\",\"\",0,\"310260\"".into(),
+                "AT+CGMI" => "+CGMI: Quectel".into(),
+                "AT+CGMM" => "+CGMM: RM551E-GL".into(),
+                "AT+QGMR" => "RM551EGL00AAR01A02M8G".into(),
+                "AT+ICCID" => "+ICCID: 89012601111111111111".into(),
+                "AT+CIMI" => "310260111111111".into(),
+                c if c.contains("nr5g_time_advance") => "+QNWCFG: \"nr5g_time_advance\",1,1024,0".into(),
+                _ => String::new(),
+            })
+        }
+    }
+
+    fn telemetry_modem() -> (Arc<std::sync::Mutex<TelemetryModem>>, crate::smd::SmdClient) {
+        let modem = Arc::new(std::sync::Mutex::new(TelemetryModem {
+            log: Vec::new(),
+            pci: 589,
+            rsrp: -95,
+            sim_slot: 1,
+            one_line_ok: true,
+        }));
+        let m = modem.clone();
+        let (a, mut b) = std::os::unix::net::UnixStream::pair().unwrap();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let mut acc = Vec::new();
+            let mut buf = [0u8; 512];
+            while let Ok(n) = b.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                acc.extend_from_slice(&buf[..n]);
+                while let Some(pos) = acc.iter().position(|&c| c == b'\r') {
+                    let line: Vec<u8> = acc.drain(..=pos).collect();
+                    if acc.first() == Some(&b'\n') {
+                        acc.remove(0);
+                    }
+                    let cmd = String::from_utf8_lossy(&line).trim().to_string();
+                    if cmd.is_empty() {
+                        continue;
+                    }
+                    let reply = match m.lock().unwrap().answer(&cmd) {
+                        None => format!("{cmd}\r\r\nERROR\r\n"),
+                        Some(body) if body.is_empty() => format!("{cmd}\r\r\nOK\r\n"),
+                        Some(body) => format!("{cmd}\r\r\n{body}\r\nOK\r\n"),
+                    };
+                    let _ = b.write_all(reply.as_bytes());
+                }
+            }
+        });
+        use std::os::unix::io::IntoRawFd;
+        let fd_opt = std::sync::Mutex::new(Some(a.into_raw_fd()));
+        let smd = crate::smd::SmdClient::spawn_with_opener(Box::new(move || {
+            fd_opt.lock().unwrap().take().ok_or_else(|| "closed".into())
+        }));
+        (modem, smd)
+    }
+
+    fn take_log(m: &Arc<std::sync::Mutex<TelemetryModem>>) -> Vec<String> {
+        std::mem::take(&mut m.lock().unwrap().log)
+    }
+
+    #[tokio::test]
+    async fn fast_tier_is_one_round_trip_and_keeps_slow_fields_from_the_last_full_poll() {
+        let sbx = crate::paths::TestSandbox::new("rf-tier-fast");
+        let (modem, smd) = telemetry_modem();
+        crate::paths::TEST_ENV
+            .scope(sbx.env(), async {
+                let auth = crate::auth::AuthStore::new(sbx.root.join("sessions"));
+                let app = AppState::for_tests_with_smd(sbx.root.clone(), auth, smd);
+
+                // A fast tick before any full poll has nothing to reuse: it runs full.
+                let out = refresh_modem_snapshot_tiered(&app, Priority::Telemetry, true, RfTier::Fast).await;
+                assert_eq!(out.tier, Some(RfTier::Full));
+                let full_log = take_log(&modem);
+                for needed in [CMD_CFUN, CMD_MIMO_INFO, CMD_CGCONTRDP, CMD_QUIMSLOT, "AT+CGMM"] {
+                    assert!(full_log.iter().any(|c| c == needed), "{needed} missing from {full_log:?}");
+                }
+                assert!(!full_log.iter().any(|c| c == CMD_FAST_COMPOUND));
+                {
+                    let m = app.modem.read().await;
+                    assert_eq!(m.serving.as_ref().and_then(|s| s.pci), Some(589));
+                    assert_eq!(m.identity.sim_slot, 1);
+                    assert_eq!(m.time_advance.nr5g_raw, Some(1024));
+                    assert_eq!(m.bearers.first().and_then(|b| b.ipv4.clone()).as_deref(), Some("10.20.30.40"));
+                    // URC-arming variants are stored under the plain command.
+                    assert!(m.raw_commands.contains_key(CMD_QCAINFO));
+                    assert!(m.raw_commands.contains_key(CMD_TA_NR));
+                    assert!(!m.raw_commands.keys().any(|k| k.contains(",1;")));
+                }
+
+                // Fast tick: one AT round trip. Signal follows the modem; the
+                // slow fields come from the full poll's replies.
+                modem.lock().unwrap().rsrp = -88;
+                let out = refresh_modem_snapshot_tiered(&app, Priority::Telemetry, false, RfTier::Fast).await;
+                assert_eq!(out, RfRefreshOutcome { tier: Some(RfTier::Fast), radio_changed: false });
+                assert_eq!(take_log(&modem), vec![CMD_FAST_COMPOUND.to_string()]);
+                {
+                    let m = app.modem.read().await;
+                    assert_eq!(m.mimo.rsrp.first().copied().flatten(), Some(-88.0));
+                    assert_eq!(m.serving.as_ref().and_then(|s| s.rsrp), Some(-88.0));
+                    assert_eq!(m.carriers.len(), 1);
+                    assert_eq!(m.identity.cfun, 1);
+                    assert_eq!(m.identity.sim_slot, 1);
+                    assert_eq!(m.time_advance.nr5g_raw, Some(1024));
+                    assert_eq!(m.bearers.first().and_then(|b| b.ipv4.clone()).as_deref(), Some("10.20.30.40"));
+                    assert_eq!(m.operator, "T-Mobile");
+                }
+
+                // A SIM swap is invisible to the fast tier, but the cell change
+                // that comes with it is reported so the loop polls everything.
+                {
+                    let mut m = modem.lock().unwrap();
+                    m.pci = 77;
+                    m.sim_slot = 2;
+                }
+                let out = refresh_modem_snapshot_tiered(&app, Priority::Telemetry, false, RfTier::Fast).await;
+                assert_eq!(out, RfRefreshOutcome { tier: Some(RfTier::Fast), radio_changed: true });
+                assert_eq!(app.modem.read().await.identity.sim_slot, 1);
+                take_log(&modem);
+                let out = refresh_modem_snapshot_tiered(&app, Priority::Telemetry, false, RfTier::Full).await;
+                assert_eq!(out.tier, Some(RfTier::Full));
+                assert_eq!(app.modem.read().await.identity.sim_slot, 2);
+                assert!(take_log(&modem).iter().any(|c| c == CMD_QUIMSLOT));
+
+                // Interactive refreshes always poll everything, whatever was asked.
+                let out = refresh_modem_snapshot_tiered(&app, Priority::Interactive, false, RfTier::Fast).await;
+                assert_eq!(out.tier, Some(RfTier::Full));
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn one_line_fast_query_failure_falls_back_to_separate_commands_and_is_remembered() {
+        let sbx = crate::paths::TestSandbox::new("rf-tier-fallback");
+        let (modem, smd) = telemetry_modem();
+        modem.lock().unwrap().one_line_ok = false;
+        crate::paths::TEST_ENV
+            .scope(sbx.env(), async {
+                let auth = crate::auth::AuthStore::new(sbx.root.join("sessions"));
+                let app = AppState::for_tests_with_smd(sbx.root.clone(), auth, smd);
+                refresh_modem_snapshot(&app, Priority::Telemetry, true).await;
+                take_log(&modem);
+                assert!(fast_compound_allowed(&app));
+
+                // First fast tick: the one-line query errors, the separate
+                // commands run in the same tick and the snapshot is complete.
+                modem.lock().unwrap().rsrp = -91;
+                let out = refresh_modem_snapshot_tiered(&app, Priority::Telemetry, false, RfTier::Fast).await;
+                assert_eq!(out.tier, Some(RfTier::Fast));
+                assert_eq!(
+                    take_log(&modem),
+                    vec![
+                        CMD_FAST_COMPOUND.to_string(),
+                        CMD_QENG_SERVING.to_string(),
+                        CMD_QCAINFO.to_string(),
+                        CMD_RF_COMPOUND.to_string(),
+                    ]
+                );
+                {
+                    let m = app.modem.read().await;
+                    assert_eq!(m.mimo.rsrp.first().copied().flatten(), Some(-91.0));
+                    assert_eq!(m.serving.as_ref().and_then(|s| s.pci), Some(589));
+                    assert_eq!(m.carriers.len(), 1);
+                }
+                assert!(!fast_compound_allowed(&app));
+
+                // Later fast ticks go straight to the separate commands.
+                let out = refresh_modem_snapshot_tiered(&app, Priority::Telemetry, false, RfTier::Fast).await;
+                assert_eq!(out.tier, Some(RfTier::Fast));
+                assert_eq!(
+                    take_log(&modem),
+                    vec![CMD_QENG_SERVING.to_string(), CMD_QCAINFO.to_string(), CMD_RF_COMPOUND.to_string()]
+                );
+
+                // A reopened AT channel (modem restart, firmware change) is probed again.
+                app.smd.stats().port_opens.fetch_add(1, Ordering::Relaxed);
+                assert!(fast_compound_allowed(&app));
+            })
+            .await;
+    }
+
+    #[test]
+    fn fast_compound_reply_is_split_by_report_prefix() {
+        let body = "+QENG: \"servingcell\",\"NOCONN\",\"NR5G-SA\",\"TDD\",310,260,10250D138,589,B0FB00,521310,41,14,-95,-10,14,1,42\r\n+QCAINFO: \"PCC\",521310,11,\"NR5G BAND 41\",589\r\n+QCAINFO: \"SCC\",396970,3,\"NR5G BAND 25\",1,112,0,-,-\r\n+QRSRP: -95,-96,-97,-98,NR5G\r\n+QRSRQ: -10,-11,-10,-11,NR5G\r\n+QSINR: 18,16,19,21,NR5G\r\n";
+        let (qeng, qca, sig) = split_fast_compound(body);
+        assert_eq!(qeng.lines().count(), 1);
+        assert_eq!(qca.lines().count(), 2);
+        assert_eq!(sig.lines().count(), 3);
+        let carriers = parse_carrier_aggregation(&qca);
+        assert_eq!(carriers.len(), 2);
+        let serving = parse_serving_cell(&qeng, &carriers).expect("serving");
+        assert_eq!(serving.pci, Some(589));
+        let mimo = parse_mimo_signal(&sig, &sig, &sig);
+        assert_eq!(mimo.rsrp, vec![Some(-95.0), Some(-96.0), Some(-97.0), Some(-98.0)]);
+        // Unsolicited lines and anything unrecognised are dropped.
+        let (q, c, s) = split_fast_compound("+CREG: 1\r\nrandom\r\n");
+        assert!(q.is_empty() && c.is_empty() && s.is_empty());
+
+        assert_eq!(canonical_telemetry_key("AT+QCAINFO=1;+QCAINFO;+QCAINFO=0"), CMD_QCAINFO);
+        assert_eq!(
+            canonical_telemetry_key("AT+QNWCFG=\"nr5g_time_advance\",1;+QNWCFG=\"nr5g_time_advance\""),
+            CMD_TA_NR
+        );
+        assert_eq!(
+            canonical_telemetry_key("AT+QNWCFG=\"lte_time_advance\",1;+QNWCFG=\"lte_time_advance\""),
+            CMD_TA_LTE
+        );
+        assert_eq!(canonical_telemetry_key(CMD_CFUN), CMD_CFUN);
+    }
+
+    #[test]
+    fn rf_loop_tier_and_spacing_rules() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        // First poll, pending full poll, or no full poll yet: full.
+        assert_eq!(next_rf_tier(true, false, Some(at(0)), at(1), true), RfTier::Full);
+        assert_eq!(next_rf_tier(false, true, Some(at(0)), at(1), true), RfTier::Full);
+        assert_eq!(next_rf_tier(false, false, None, at(1), true), RfTier::Full);
+        // With a viewer: fast every tick, slow tier every 15 s.
+        assert_eq!(next_rf_tier(false, false, Some(at(0)), at(1), true), RfTier::Fast);
+        assert_eq!(next_rf_tier(false, false, Some(at(0)), at(14), true), RfTier::Fast);
+        assert_eq!(next_rf_tier(false, false, Some(at(0)), at(15), true), RfTier::Full);
+        // Idle (15 s ticks): every other tick is full.
+        assert_eq!(next_rf_tier(false, false, Some(at(0)), at(15), false), RfTier::Fast);
+        assert_eq!(next_rf_tier(false, false, Some(at(0)), at(30), false), RfTier::Full);
+
+        assert!(!rf_refresh_is_recent(0, 5_000), "no refresh yet");
+        assert!(rf_refresh_is_recent(4_500, 5_000));
+        assert!(!rf_refresh_is_recent(4_000, 5_000));
+
+        // With a viewer the fast tier runs at 1 s and costs one round trip
+        // (or three where the one-line form is unsupported): fewer AT
+        // commands per second than the old 8 every 3 s, and 3x fresher.
+        assert_eq!(RF_PERIOD_WATCHED, Duration::from_secs(1));
+        assert_eq!(build_fast_tier_commands(true, false).len(), 1);
+        assert_eq!(build_fast_tier_commands(false, false).len(), 3);
+        assert_eq!(build_fast_tier_commands(false, true).len(), 4);
+    }
+
+    #[tokio::test]
+    async fn websocket_subscribe_wakes_the_rf_loop_out_of_its_idle_sleep() {
+        let sbx = crate::paths::TestSandbox::new("rf-wake");
+        let (modem, smd) = telemetry_modem();
+        crate::paths::TEST_ENV
+            .scope(sbx.env(), async {
+                let auth = crate::auth::AuthStore::new(sbx.root.join("sessions"));
+                let mut app = AppState::for_tests_with_smd(sbx.root.clone(), auth, smd);
+                let (tx, rx) = mpsc::channel(4);
+                app.rf_refresh_tx = tx;
+                let rf = rf_loop(app.clone(), rx);
+                tokio::pin!(rf);
+
+                // Let the loop do its first poll and settle into the 15 s
+                // no-client sleep.
+                let first_poll = async {
+                    while app.modem.read().await.updated_at == 0 {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                };
+                tokio::select! {
+                    _ = &mut rf => unreachable!("rf loop never returns"),
+                    _ = first_poll => {}
+                }
+                take_log(&modem);
+                modem.lock().unwrap().rsrp = -77;
+
+                // A browser connects: cached frames at once, and a live
+                // rf_snapshot within the minimum spacing plus one batch.
+                let mut ws = app.ws_tx.subscribe();
+                let burst = ws_initial_frames(&app).await;
+                assert!(
+                    burst.iter().any(|f| f.as_str().contains("\"channel\":\"rf_snapshot\"")),
+                    "cached snapshot in the initial burst"
+                );
+                let t0 = Instant::now();
+                let live = async {
+                    loop {
+                        let frame = ws.recv().await.expect("frame");
+                        if frame.as_str().contains("\"channel\":\"rf_snapshot\"") {
+                            return frame;
+                        }
+                    }
+                };
+                let frame = tokio::select! {
+                    _ = &mut rf => unreachable!("rf loop never returns"),
+                    f = tokio::time::timeout(Duration::from_secs(5), live) => {
+                        f.expect("live rf_snapshot must not wait for the 15 s idle sleep")
+                    }
+                };
+                assert!(t0.elapsed() < Duration::from_secs(4), "took {:?}", t0.elapsed());
+                let v: serde_json::Value = serde_json::from_str(frame.as_str()).unwrap();
+                assert_eq!(v["modem"]["mimo"]["rsrp"][0], serde_json::json!(-77.0));
+                // The viewer gets a complete (full-tier) poll.
+                assert!(take_log(&modem).iter().any(|c| c == CMD_QUIMSLOT));
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn ws_frames_keep_their_wire_shape_and_drop_raw_commands() {
+        let sbx = crate::paths::TestSandbox::new("ws-frames");
+        let auth = crate::auth::AuthStore::new(sbx.root.join("sessions"));
+        let app = AppState::for_tests(sbx.root.clone(), auth);
+        let parse = |f: &axum::extract::ws::Utf8Bytes| -> serde_json::Value {
+            serde_json::from_str(f.as_str()).unwrap()
+        };
+        let keys = |v: &serde_json::Value| -> Vec<String> {
+            let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+            k.sort();
+            k
+        };
+
+        // Nothing cached yet: nothing to send (and no placeholder frames).
+        assert!(ws_initial_frames(&app).await.is_empty());
+
+        {
+            let mut m = app.modem.write().await;
+            m.updated_at = 1_800_000_000;
+            m.operator = "T-Mobile".into();
+            m.raw_commands.insert("AT+QENG=\"servingcell\"".into(), "+QENG: secret-ish raw text".into());
+        }
+        {
+            let mut tr = app.traffic.write().await;
+            tr.interfaces = vec![TrafficInterfaceStats {
+                name: "rmnet_data1".into(),
+                state: "up".into(),
+                rx: TrafficDirectionStats { bytes_total: 10, bps: 80, packets_per_sec: 1, errors: 0, drops: 0 },
+                tx: TrafficDirectionStats { bytes_total: 5, bps: 40, packets_per_sec: 1, errors: 0, drops: 0 },
+            }];
+        }
+        let (today, month, _) = format_today_ymd();
+        {
+            let mut u = app.data_usage.write().await;
+            u.daily.push(DailyUsageEntry { date: today, rx_bytes: 111, tx_bytes: 22 });
+            u.monthly.push(MonthlyUsageEntry { month, rx_bytes: 3333, tx_bytes: 444 });
+        }
+        *app.memory.write().await =
+            MemoryTelemetry { total: 600, used: 400, available: 200, percent: 66.7, timestamp: "t".into() };
+        *app.device_uptime.write().await = UptimeTelemetry {
+            uptime_seconds: 90,
+            uptime_formatted: "1m 30s".into(),
+            is_connected: None,
+            disconnect_count: None,
+            timestamp: "t".into(),
+        };
+        *app.session_uptime.write().await = UptimeTelemetry {
+            uptime_seconds: 30,
+            uptime_formatted: "30s".into(),
+            is_connected: Some(true),
+            disconnect_count: Some(2),
+            timestamp: "t".into(),
+        };
+        app.ping_realtime.write().await.push_back(PingPoint {
+            timestamp: "t".into(),
+            ts: 1,
+            host: "1.1.1.1".into(),
+            latency: 23.5,
+            packet_loss: 0.0,
+            ok: true,
+        });
+
+        let frames: Vec<serde_json::Value> = ws_initial_frames(&app).await.iter().map(parse).collect();
+        let by = |ch: &str| frames.iter().find(|f| f["channel"] == ch).unwrap_or_else(|| panic!("{ch} frame"));
+
+        let rf = by("rf_snapshot");
+        assert_eq!(keys(rf), ["channel", "modem"]);
+        assert_eq!(rf["modem"]["operator"], "T-Mobile");
+        assert_eq!(rf["modem"]["updatedAt"], 1_800_000_000u64);
+        assert!(rf["modem"].get("rawCommands").is_none(), "raw AT replies are not sent");
+        for k in ["serving", "carriers", "mimo", "bearers", "timeAdvance", "thermals", "identity", "publicIp"] {
+            assert!(rf["modem"].get(k).is_some(), "modem.{k}");
+        }
+        // The in-memory cache the tiered poller relies on is untouched.
+        assert_eq!(app.modem.read().await.raw_commands.len(), 1);
+
+        let net = by("network-monitor");
+        assert_eq!(keys(net), ["channel", "interfaces", "usageSummary"]);
+        assert_eq!(net["interfaces"][0]["name"], "rmnet_data1");
+        assert_eq!(net["interfaces"][0]["rx"]["bytesTotal"], 10);
+        assert_eq!(
+            net["usageSummary"],
+            serde_json::json!({ "todayRx": 111, "todayTx": 22, "monthRx": 3333, "monthTx": 444 })
+        );
+
+        assert_eq!(
+            *by("memory"),
+            serde_json::json!({ "channel": "memory", "total": 600, "used": 400, "available": 200, "percent": 66.7, "timestamp": "t" })
+        );
+        assert_eq!(
+            *by("device_uptime"),
+            serde_json::json!({ "channel": "device_uptime", "uptime_seconds": 90, "uptime_formatted": "1m 30s", "timestamp": "t" })
+        );
+        assert_eq!(
+            *by("uptime"),
+            serde_json::json!({
+                "channel": "uptime", "uptime_seconds": 30, "uptime_formatted": "30s",
+                "is_connected": true, "disconnect_count": 2, "timestamp": "t"
+            })
+        );
+        assert_eq!(
+            *by("ping"),
+            serde_json::json!({
+                "channel": "ping", "timestamp": "t", "host": "1.1.1.1",
+                "latency": 23.5, "packet_loss": 0.0, "ok": true
+            })
+        );
+        assert!(frames.iter().all(|f| f["channel"] != "antenna_align"), "only while alignment is active");
+
+        app.antenna_align.write().await.active = true;
+        let frames = ws_initial_frames(&app).await;
+        let align = frames.iter().map(parse).find(|f| f["channel"] == "antenna_align").expect("align frame");
+        assert_eq!(keys(&align), ["align", "channel"]);
+        assert_eq!(align["align"]["active"], true);
+
+        // One serialisation per broadcast, the same bytes for every subscriber.
+        let mut a = app.ws_tx.subscribe();
+        let mut b = app.ws_tx.subscribe();
+        app.broadcast_frame(&memory_frame(&*app.memory.read().await));
+        let (fa, fb) = (a.recv().await.unwrap(), b.recv().await.unwrap());
+        assert_eq!(fa.as_str().as_ptr(), fb.as_str().as_ptr(), "subscribers share one buffer");
+    }
+
+    #[test]
+    fn public_ip_lookup_is_event_driven_not_periodic() {
+        let key = "10.20.30.40,310-260";
+        let never = PublicIpPolicy::default();
+        // Nothing to look up without a bearer or service.
+        assert!(!public_ip_refresh_due(&never, 10_000, 0, "", true, false));
+        // First sight of an attachment.
+        assert!(public_ip_refresh_due(&never, 10_000, 0, key, false, false));
+
+        let done = PublicIpPolicy { last_attempt_ms: 100_000, key: key.into() };
+        let ok_at = 101_000;
+        // The old 5-minute timer is gone: an hour later, idle, still nothing.
+        assert!(!public_ip_refresh_due(&done, 100_000 + 3_600_000, ok_at, key, false, false));
+        // 6 h idle refresh; 30 min while someone is watching.
+        assert!(public_ip_refresh_due(&done, ok_at + PUBLIC_IP_REFRESH_IDLE_MS, ok_at, key, false, false));
+        assert!(!public_ip_refresh_due(&done, ok_at + PUBLIC_IP_REFRESH_WATCHED_MS - 1, ok_at, key, true, false));
+        assert!(public_ip_refresh_due(&done, ok_at + PUBLIC_IP_REFRESH_WATCHED_MS, ok_at, key, true, false));
+        // Bearer address or PLMN changed: now, but never more than once a minute.
+        let moved = "10.99.0.7,310-260";
+        assert!(!public_ip_refresh_due(&done, 100_000 + PUBLIC_IP_MIN_SPACING_MS - 1, ok_at, moved, false, false));
+        assert!(public_ip_refresh_due(&done, 100_000 + PUBLIC_IP_MIN_SPACING_MS, ok_at, moved, false, false));
+        // A failed lookup is retried after 5 minutes.
+        assert!(!public_ip_refresh_due(&done, 100_000 + PUBLIC_IP_RETRY_MS - 1, 0, key, false, false));
+        assert!(public_ip_refresh_due(&done, 100_000 + PUBLIC_IP_RETRY_MS, 0, key, false, false));
+        // Carrying failover traffic with nobody watching: no extra requests.
+        assert!(!public_ip_refresh_due(&done, 100_000 + PUBLIC_IP_MIN_SPACING_MS, ok_at, moved, false, true));
+        assert!(public_ip_refresh_due(&done, 100_000 + PUBLIC_IP_MIN_SPACING_MS, ok_at, moved, true, true));
+
+        let mut m = crate::state::ModemSnapshot::default();
+        assert_eq!(public_ip_key(&m), "");
+        m.serving = Some(ServingCellInfo { mcc: "310".into(), mnc: "260".into(), ..Default::default() });
+        assert_eq!(public_ip_key(&m), "310-260");
+        m.bearers.push(crate::parsers::WwanBearerInfo {
+            ipv4: Some("10.20.30.40".into()),
+            ipv6: Some("2607:fb91::2".into()),
+            ..Default::default()
+        });
+        assert_eq!(public_ip_key(&m), "10.20.30.40,2607:fb91::2,310-260");
+    }
+
+    #[test]
+    fn idle_cadences_back_off_when_nobody_is_watching() {
+        assert_eq!(wan_uptime_check_period(true), Duration::from_secs(6));
+        assert_eq!(wan_uptime_check_period(false), Duration::from_secs(30));
+        assert_eq!(dashboard_poll_period(true), Duration::from_secs(30));
+        assert_eq!(dashboard_poll_period(false), Duration::from_secs(120));
+        // Three schedule checks per minute, in a task of their own.
+        assert_eq!(SCHEDULE_TICK, Duration::from_secs(20));
+    }
+
+    #[test]
+    fn process_lookup_reuses_the_cached_pid() {
+        let sbx = crate::paths::TestSandbox::new("proc-pid-cache");
+        sbx.write("/proc/100/cmdline", "/sbin/procd\0");
+        sbx.write("/proc/4242/cmdline", "/usr/bin/cloudflared\0tunnel\0run\0");
+        sbx.write("/proc/meminfo", "MemTotal: 1 kB\n");
+        let mut pid = None;
+        assert!(is_proc_running_cached("cloudflared", &mut pid));
+        assert_eq!(pid, Some(4242));
+
+        // While that PID still matches, /proc is not walked: a second
+        // matching process added now is not picked over the cached one.
+        sbx.write("/proc/7/cmdline", "/usr/bin/cloudflared\0");
+        assert!(is_proc_running_cached("cloudflared", &mut pid));
+        assert_eq!(pid, Some(4242));
+
+        // Process gone (or PID reused by something else): rescan.
+        sbx.write("/proc/4242/cmdline", "/bin/sh\0");
+        assert!(is_proc_running_cached("cloudflared", &mut pid));
+        assert_eq!(pid, Some(7));
+        std::fs::remove_dir_all(sbx.root.join("proc/7")).unwrap();
+        assert!(!is_proc_running_cached("cloudflared", &mut pid));
+        assert_eq!(pid, None);
+        assert!(!is_proc_running("cloudflared"));
     }
 }

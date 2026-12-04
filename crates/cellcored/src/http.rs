@@ -988,23 +988,13 @@ async fn handle_ws_socket(state: AppState, mut socket: WebSocket, token: String)
     ping_check.tick().await;
     let mut last_pong = std::time::Instant::now();
 
-    // Send immediate initial burst so client sees live state instantly
-    let init_ping = state.ping_realtime.read().await.back().cloned();
-    if let Some(p) = init_ping {
-        let _ = socket
-            .send(Message::Text(
-                serde_json::json!({
-                    "channel": "ping",
-                    "timestamp": p.timestamp,
-                    "host": p.host,
-                    "latency": p.latency,
-                    "packet_loss": p.packet_loss,
-                    "ok": p.ok,
-                })
-                .to_string()
-                .into(),
-            ))
-            .await;
+    // Immediate initial burst from cached state (RF snapshot, traffic,
+    // vitals, last ping), and a wake-up of the RF loop so a fresh snapshot
+    // follows at once instead of at the end of its idle sleep.
+    for frame in crate::telemetry::ws_initial_frames(&state).await {
+        if socket.send(Message::Text(frame)).await.is_err() {
+            return;
+        }
     }
 
     loop {

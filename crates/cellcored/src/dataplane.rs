@@ -3681,8 +3681,11 @@ pub async fn shutdown_cleanly(state: &AppState) {
     h.shutdown_requested.store(true, Ordering::Release);
     h.wake.notify_one();
 
+    // Registered before the check: `notify_waiters` stores no permit, so a
+    // supervisor exiting between the check and the wait would be missed.
+    let supervisor_done = h.done_notify.notified();
     if h.supervisor_running.load(Ordering::Acquire) {
-        let _ = tokio::time::timeout(Duration::from_secs(12), h.done_notify.notified()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(12), supervisor_done).await;
     }
 
     if was_native && load_persisted_native_state().is_some_and(|s| s.native_active) {
