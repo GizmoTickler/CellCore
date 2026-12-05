@@ -1,0 +1,57 @@
+# cargo-deny policy for the CellCore workspace. Run in CI and by
+# scripts/release.sh:  cargo deny --locked check advisories licenses bans sources
+#
+# cellcored is GPL-3.0-only and ships as one static binary, so every
+# dependency licence must be compatible with distribution under GPL-3.0.
+
+[graph]
+# The only shipped target, plus the host the tests run on.
+targets = ["aarch64-unknown-linux-musl", "x86_64-unknown-linux-gnu"]
+all-features = true
+
+[advisories]
+# Vulnerabilities and unsound crates fail the check. An exception needs an
+# entry here with the reason it does not apply to this binary.
+version = 2
+yanked = "deny"
+unmaintained = "workspace"
+ignore = [
+    # Unmaintained, not vulnerable: rustls-pemfile 2.x is a thin wrapper over
+    # the PEM parser in rustls-pki-types, which is what replaces it. Its three
+    # call sites are in the TLS setup in http.rs; remove this entry when they
+    # move to rustls_pki_types::pem::PemObject.
+    { id = "RUSTSEC-2025-0134", reason = "thin wrapper over rustls-pki-types; replaced together with the TLS setup in http.rs" },
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.9
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "GPL-3.0-only",
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    # TLS and crypto come from the RustCrypto stack through rustls. A second,
+    # C-based stack must be a deliberate change (it needs a C cross toolchain
+    # for aarch64-musl; see the marked step in .github/workflows/ci-release.yml),
+    # not something a transitive dependency brings in unnoticed.
+    { crate = "openssl-sys", reason = "no OpenSSL in the static musl binary" },
+    { crate = "native-tls", reason = "TLS goes through rustls only" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

@@ -1,21 +1,31 @@
-# CellCore 4.1 design system
+# CellCore design system
 
-One UX, eight themes. Every component is written against **semantic tokens**. A theme (`data-skin`
+One UX, 15 themes. Every component is written against **semantic tokens**. A theme (`data-skin`
 on `<html>`) supplies the token values, the type faces, the card radius and the background, plus a
 default **layout** (`data-layout`: `rail` sidebar, `top` bar, `dock`) and **density**
 (`data-density`: `cozy` | `compact`). Light/dark is a separate `.dark` class on `<html>`; some themes
-have a single look (`darkOnly`).
+have a single look (`darkOnly`). A browser with no saved choice gets **Prism Glass**
+(`public/theme-init.js`).
 
-| Theme | Layout | Density | Character |
+The table mirrors `SKINS` in `src/stores/theme-store.ts`, which is the source of truth.
+
+| Theme (`data-skin`) | Layout | Density | Character |
 |---|---|---|---|
-| Midnight Signal (default) | rail | cozy | Instrument-panel navy, cyan→violet, Space Grotesk numerals |
-| Swiss Mono | top | compact | Off-white/black grid, one signal-red accent, Inter Tight |
-| Aurora Glass | rail | cozy | Frosted glass over a teal/indigo/pink aurora |
-| Ember | rail | cozy | Golden-hour cream, ember→berry, Fraunces numerals |
-| Phosphor | dock | compact | Green-screen CRT, all-mono, scanlines (dark only) |
-| Blueprint | top | compact | Drafting sheet, white linework, grid paper (dark only) |
-| Neo-Brutal | top | cozy | Thick outlines, hard offset shadows, candy colors |
-| Synthwave | dock | cozy | Neon grid horizon, glowing numerals (dark only) |
+| Prism Glass (default) (`prism`) | rail | cozy | Futuristic deep glass, specular bloom & fluid motion (dark only) |
+| Midnight Signal (`midnight`) | rail | cozy | Instrument-panel navy, cyan→violet |
+| Obsidian OLED (`obsidian`) | rail | compact | True pitch-black OLED, emerald→cyan (dark only) |
+| Tokyo Night (`tokyo`) | rail | cozy | Deep indigo-slate, sky blue & violet |
+| Catppuccin (`catppuccin`) | rail | cozy | Velvety Mocha & Latte pastels |
+| Nordic Frost (`nord`) | rail | cozy | Arctic polar slate & glacier cyan |
+| Pine & Copper (`forest`) | rail | cozy | Botanical deep pine & warm copper |
+| Tactical Amber (`radar`) | dock | compact | Avionics HUD, carbon & amber gold (dark only) |
+| Swiss Mono (`swiss`) | top | compact | Black and white, one signal accent |
+| Aurora Glass (`aurora`) | rail | cozy | Frosted glass on teal→indigo→pink |
+| Ember (`ember`) | rail | cozy | Golden-hour warm |
+| Phosphor (`phosphor`) | dock | compact | Green-screen CRT terminal (dark only) |
+| Blueprint (`blueprint`) | top | compact | Drafting sheet, white linework (dark only) |
+| Neo-Brutal (`brutal`) | top | cozy | Thick outlines, hard shadows, candy colors |
+| Synthwave (`synthwave`) | dock | cozy | Neon grid horizon (dark only) |
 
 Themes live in `src/index.css` (one block per skin) and `src/stores/theme-store.ts` (`SKINS`).
 Users switch from Appearance (rail/top bar/dock button) or ⌘K; the layout can be overridden

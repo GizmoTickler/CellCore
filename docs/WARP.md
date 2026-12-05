@@ -170,7 +170,15 @@ Consumer WARP has the same class of risk through `wgcf`. It is updated from the 
 ## Tailscale (tailscale-tiny)
 
 * Install / update `tailscale-tiny` from the feed through a detached opkg job
-  (own session, own log, result written by the script, like OTA).
+  (own session, own log, result written by the script, like OTA). The daemon
+  first verifies the CellCore feed index against its built-in key, then
+  downloads the exact `.ipk` that index names and checks its SHA-256 before
+  `opkg install`. `wgcf` is installed the same way; for these two a failed
+  `opkg update` (some other configured feed is unreachable or unsigned) is
+  logged and does not stop the install of the verified file. `wireguard-tools`
+  and `kmod-wireguard` come from the distribution feeds and are installed only
+  when `/etc/opkg.conf` has `option check_signature` and `opkg update`
+  succeeds. A refusal is a `409` with the reason, and is in the audit log.
 * Start / stop / restart, enable at boot (`/etc/init.d/tailscale`).
 * Sign in with an approval link (interactive) or a pre-auth key. The tiny
   build omits the IPN bus, so `tailscale up` returns at once and the daemon

@@ -224,6 +224,24 @@ pub fn run_boot_reconcile(enforce_uhttpd_loopback: bool) -> ReconcileReport {
     // 9c. Prune legacy QuecManager keep_alive_worker.sh entries from /etc/crontabs/root
     prune_legacy_crontabs(&mut actions, &mut warnings);
 
+    // 9d. opkg must verify feed signatures (installs that predate the enforcing installer)
+    match crate::ota::ensure_opkg_signature_checking() {
+        Ok(true) => {
+            actions.push("Enabled opkg signature checking (option check_signature) in /etc/opkg.conf".to_string());
+            // From now on opkg skips a feed it cannot verify; say which
+            // other feeds that can affect instead of changing it silently.
+            let others = crate::ota::other_configured_feeds();
+            if !others.is_empty() {
+                warnings.push(format!(
+                    "opkg now requires a valid signature for every feed. Other configured feeds: {}. One without a Packages.sig, or whose key is not in /etc/opkg/keys, is skipped by `opkg update` and its packages can no longer be installed",
+                    others.join(", ")
+                ));
+            }
+        }
+        Ok(false) => {}
+        Err(e) => warnings.push(format!("Could not enable opkg signature checking: {e}")),
+    }
+
     // 10. Purge legacy CGI/LuCI leftovers if present
     for stale in [
         "/etc/opkg/keys/6262698f038d1226",

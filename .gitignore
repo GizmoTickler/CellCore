@@ -10,7 +10,6 @@
 /coverage
 /target/
 crates/*/target/
-Cargo.lock
 
 # Docs (tracked in git)
 
@@ -24,7 +23,6 @@ yarn-debug.log*
 yarn-error.log*
 .env*.local
 *.tsbuildinfo
-package-lock.json
 CLAUDE.md
 
 packaging/sdxpinn-cellcore/root/

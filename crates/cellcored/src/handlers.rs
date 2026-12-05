@@ -4124,10 +4124,15 @@ pub async fn get_ota(State(ctx): State<HttpCtx>) -> Response {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OtaReq {
     action: String,
     #[serde(default)]
     version: Option<String>,
+    #[serde(default)]
+    confirm: Option<String>,
+    #[serde(default)]
+    allow_downgrade: bool,
 }
 
 pub async fn post_ota(State(ctx): State<HttpCtx>, Json(body): Json<OtaReq>) -> Response {
@@ -4149,13 +4154,18 @@ pub async fn post_ota(State(ctx): State<HttpCtx>, Json(body): Json<OtaReq>) -> R
                 (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "status": "error", "error": msg, "info": info }))).into_response()
             }
         }
-        "upgrade" => match crate::ota::start_upgrade(&ctx.app.build_package, body.version.as_deref()).await {
-            Ok(st) => {
-                ctx.app.push_daemon_log(format!("OTA upgrade started: {} -> {}", st.from, st.target));
-                (StatusCode::ACCEPTED, Json(serde_json::json!({ "status": "started", "upgrade": st }))).into_response()
+        // Same gate as POST /api/v1/admin/software/self-upgrade.
+        "upgrade" => {
+            let req = crate::admin::opkg::SelfUpgradeRequest {
+                confirm: body.confirm,
+                version: body.version,
+                allow_downgrade: body.allow_downgrade,
+            };
+            match crate::admin::opkg::start_self_upgrade(&ctx, req).await {
+                Ok((_, st)) => (StatusCode::ACCEPTED, Json(serde_json::json!({ "status": "started", "upgrade": st }))).into_response(),
+                Err(resp) => resp,
             }
-            Err(e) => err_resp(StatusCode::CONFLICT, e),
-        },
+        }
         _ => err_resp(StatusCode::BAD_REQUEST, "Unknown OTA action"),
     }
 }

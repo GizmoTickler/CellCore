@@ -127,6 +127,32 @@ pub fn luci_upstream() -> String {
     env::var("QM_LUCI_UPSTREAM").unwrap_or_else(|_| "127.0.0.1:8080".to_string())
 }
 
+/// Create the executable test tool `target` (mode 0755) with `script` as its
+/// content, without this process ever holding `target` open for writing.
+///
+/// Tests run in parallel threads and many of them spawn processes. A file
+/// written here with `fs::write` is open for writing for a moment; a child
+/// forked by another thread in that moment inherits the descriptor until its
+/// `exec`, and running the file while any process still has it open for
+/// writing fails with ETXTBSY ("Text file busy"). So the content goes to a
+/// plain data file next to it and a helper process makes the executable copy:
+/// the only descriptor that ever writes `target` lives in that helper.
+#[cfg(test)]
+pub fn write_executable(target: &std::path::Path, script: &str) {
+    let mut src = target.as_os_str().to_owned();
+    src.push(".src");
+    std::fs::write(&src, script).expect("write test tool source");
+    let status = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(r#"cp "$1" "$2.new" && chmod 755 "$2.new" && mv -f "$2.new" "$2" && rm -f "$1""#)
+        .arg("write-executable")
+        .arg(&src)
+        .arg(target)
+        .status()
+        .expect("run /bin/sh to install a test tool");
+    assert!(status.success(), "could not install test tool {}", target.display());
+}
+
 /// Isolated temporary root + `/bin` directory cleaned up on drop.
 ///
 /// Sets the thread-local fallback for synchronous `#[test]` cases and exposes
@@ -181,10 +207,11 @@ impl TestSandbox {
     }
 
     pub fn write_exec(&self, path: &str, script: &str) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        let target = self.write(path, script);
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod 0755 in TestSandbox");
+        let target = self.root.join(path.trim_start_matches('/'));
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).expect("create parent dirs in TestSandbox");
+        }
+        write_executable(&target, script);
         target
     }
 }

@@ -1,88 +1,245 @@
 #!/usr/bin/env bash
-# Single-command CellCore build, test, cross-compile, package, feed-sign, and optional deploy.
-# Usage: ./scripts/release.sh <version> [--skip-rust] [--deploy]
+# CellCore release: build and sign, publish to a channel, upgrade a modem.
+#
+#   scripts/release.sh build   <version> [--skip-rust]
+#   scripts/release.sh publish <staging|production> <version>
+#   scripts/release.sh deploy  <staging|production> <version>
+#
+# <version> is the package version, for example 2.1.2-1. It is never written
+# by this script: Cargo.toml, Cargo.lock, package.json, package-lock.json,
+# CONTROL/control and CHANGELOG.md are bumped in an ordinary commit first, and
+# `build` refuses to continue unless they all agree.
+#
+# Order of a release (docs/RELEASING.md has the detail):
+#   build               tests, audits, cross build, package, sign; one local
+#                       commit containing the new signed feed/
+#   publish staging     push that commit to the `staging` branch and wait
+#                       until the staging feed URL serves the signed index
+#   deploy staging      upgrade the QA modem from the staging feed and wait
+#                       for it to report the new version
+#   publish production  only while the QA modem runs the new version: push to
+#                       `main`, wait until the production feed URL serves it
+#   deploy production   upgrade the production modem and wait for it
+#
+# The two channels are different feed URLs, so nothing reaches a production
+# device (or its "Check for updates" button) before QA has run it.
 set -euo pipefail
 
 export PATH="$HOME/.cargo/bin:$HOME/.local/share/mise/shims:/usr/local/bin:$PATH"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
+# shellcheck source=scripts/lib/release-lib.sh
+. "$ROOT/scripts/lib/release-lib.sh"
 
-VERSION="${1:-}"
-if [ -z "$VERSION" ]; then
-  echo "Usage: $0 <pkg-version> [--skip-rust] [--deploy]" >&2
-  echo "Example: $0 1.0.0-1" >&2
-  exit 1
-fi
-shift
+TARGET="aarch64-unknown-linux-musl"
+BIN="$ROOT/target/$TARGET/release/cellcored"
+SIGNING_KEY_REF="op://Infrastructure/SDXPINN-opkg-usign/credential"
+STAGING_SSH="${CELLCORE_STAGING_SSH:-root@192.168.228.1}"
+PRODUCTION_SSH="${CELLCORE_PRODUCTION_SSH:-root@192.168.224.1}"
 
-SKIP_RUST=0
-DEPLOY=0
-for arg in "$@"; do
-  case "$arg" in
-    --skip-rust) SKIP_RUST=1 ;;
-    --deploy) DEPLOY=1 ;;
-    *) echo "Unknown flag: $arg" >&2; exit 1 ;;
+usage() {
+  sed -n '2,7p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
+  exit 2
+}
+
+step() { printf '\n==> %s\n' "$*"; }
+
+# Host keys must already be in known_hosts: a release never trusts a key it
+# sees for the first time.
+remote() { # <user@host> <command>
+  ssh -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=10 "$1" "$2"
+}
+
+channel_ssh() {
+  case "$1" in
+    staging) echo "$STAGING_SSH" ;;
+    production) echo "$PRODUCTION_SSH" ;;
   esac
-done
+}
 
-PKG_DIR="$ROOT/packaging/sdxpinn-cellcore"
-USIGN="$ROOT/scripts/feed/usign_x64"
-EXPECTED_USIGN_SHA="961aacc9dc143c3e14bd04732e7917ff2801c2b705131ba9416c38e1022bf169"
+verify_local_feed() { # <version>: feed/ holds this release, signed by the feed key
+  local version="$1" usign ipk want got
+  usign="$(rl_resolve_usign "$ROOT")"
+  "$usign" -V -m "$ROOT/feed/Packages" -x "$ROOT/feed/Packages.sig" -p "$ROOT/feed/usign.pub" ||
+    rl_die "feed/Packages.sig does not verify against feed/usign.pub"
+  [ "$(rl_index_version "$ROOT/feed/Packages")" = "$version" ] ||
+    rl_die "feed/Packages offers $(rl_index_version "$ROOT/feed/Packages"), not $version (run build first)"
+  ipk="$ROOT/feed/${RL_PKG}_${version}_${RL_ARCH}.ipk"
+  [ -s "$ipk" ] || rl_die "missing $ipk"
+  want="$(rl_index_sha256 "$ROOT/feed/Packages" "${ipk##*/}")"
+  got="$(rl_sha256 "$ipk")"
+  [ -n "$want" ] && [ "$want" = "$got" ] || rl_die "feed/Packages does not record the SHA-256 of ${ipk##*/}"
+}
 
-if [ "$(sha256sum "$USIGN" | awk '{print $1}')" != "$EXPECTED_USIGN_SHA" ]; then
-  echo "ERROR: usign_x64 sha256 mismatch!" >&2
-  exit 1
-fi
+staging_runs() { # <version>: the QA modem answers healthy on this version
+  remote "$STAGING_SSH" "cellctl verify --expect-version '$1' --timeout 6"
+}
 
-if [ "$SKIP_RUST" -eq 0 ]; then
-  echo "==> [1/6] Running Rust tests & clippy..."
-  cargo test --workspace
-  cargo clippy --workspace --all-targets -- -D warnings
+cmd_build() {
+  local version="${1:-}" skip_rust=0 arg
+  [ -n "$version" ] || usage
+  shift
+  for arg in "$@"; do
+    case "$arg" in
+      --skip-rust) skip_rust=1 ;;
+      --deploy) rl_die "--deploy is gone: use 'publish' and 'deploy' per channel (see the header of this script)" ;;
+      *) rl_die "unknown flag: $arg" ;;
+    esac
+  done
 
-  echo "==> [2/6] Cross-compiling static aarch64-unknown-linux-musl release binary..."
-  cargo build --release --target aarch64-unknown-linux-musl -p cellcored
-fi
+  step "[1/8] Preflight"
+  rl_check_versions "$ROOT" "$version"
+  rl_tree_clean "$ROOT"
+  [ "$(git rev-parse --abbrev-ref HEAD)" = "main" ] || rl_die "releases are built on main"
+  for tool in cargo npm python3 git op cargo-deny; do
+    command -v "$tool" >/dev/null 2>&1 || rl_die "required tool not found: $tool"
+  done
+  local usign
+  usign="$(rl_resolve_usign "$ROOT")"
+  # Same inputs, same package: file times inside the .ipk come from the commit.
+  SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+  export SOURCE_DATE_EPOCH
 
-echo "==> [3/6] Building React 19 + TypeScript frontend..."
-npm run build
+  step "[2/8] Dependency audit"
+  cargo deny --locked check advisories licenses bans sources
+  npm ci
+  npm audit --omit=dev --audit-level=high
 
-echo "==> [4/6] Staging packaging tree for sdxpinn-cellcore ${VERSION}..."
-rm -rf "$PKG_DIR/root"
-mkdir -p "$PKG_DIR/root/www" "$PKG_DIR/root/etc/init.d" "$PKG_DIR/root/usr/sbin" "$PKG_DIR/root/usr/bin"
-cp -a "$ROOT/dist/." "$PKG_DIR/root/www/"
-mv -f "$PKG_DIR/root/www/index.html" "$PKG_DIR/root/www/login.html"
-cp -f "$ROOT/target/aarch64-unknown-linux-musl/release/cellcored" "$PKG_DIR/root/usr/sbin/cellcored"
-chmod 0755 "$PKG_DIR/root/usr/sbin/cellcored"
-cp -f "$ROOT/scripts/etc/init.d/cellcored" "$PKG_DIR/root/etc/init.d/cellcored"
-chmod 0755 "$PKG_DIR/root/etc/init.d/cellcored"
-cp -f "$ROOT/scripts/etc/init.d/dropbear-lan-watchdog" "$PKG_DIR/root/etc/init.d/dropbear-lan-watchdog"
-chmod 0755 "$PKG_DIR/root/etc/init.d/dropbear-lan-watchdog"
-ln -sf cellcored "$PKG_DIR/root/usr/sbin/r10-modem-ctl"
-ln -sf cellcored "$PKG_DIR/root/usr/sbin/modem-ctl"
-ln -sf ../sbin/cellcored "$PKG_DIR/root/usr/bin/cellctl"
-ln -sf ../sbin/cellcored "$PKG_DIR/root/usr/bin/quecctl"
-ln -sf ../sbin/cellcored "$PKG_DIR/root/usr/bin/menu"
+  if [ "$skip_rust" -eq 0 ]; then
+    step "[3/8] Rust tests, clippy, cross build"
+    cargo test --workspace --locked
+    cargo clippy --workspace --all-targets --locked -- -D warnings
+    cargo build --release --target "$TARGET" --locked -p cellcored
+  else
+    step "[3/8] Reusing the existing cross build (--skip-rust)"
+    rl_binary_is_fresh "$BIN" "$ROOT"
+  fi
+  rl_check_binary "$BIN" "$version"
 
-sed -i "s/^Version:.*/Version: ${VERSION}/" "$PKG_DIR/CONTROL/control"
+  step "[4/8] Script and feed-tool tests"
+  scripts/ci/check-shell.sh
+  scripts/ci/check-versions.sh
+  python3 scripts/tests/test_feed_tools.py
+  bash scripts/tests/test-release.sh
+  bash scripts/tests/test-install.sh
+  bash scripts/tests/test-flash-and-bootstrap.sh
 
-echo "==> [5/6] Packing .ipk and updating signed feed/..."
-TMPDIR=$(mktemp -d)
-KEYFILE=$(mktemp)
-trap 'shred -u "$KEYFILE" 2>/dev/null || rm -f "$KEYFILE"; rm -rf "$TMPDIR"' EXIT
+  step "[5/8] Frontend build"
+  npm run build
 
-python3 "$ROOT/scripts/feed/build_ipk.py" "$PKG_DIR" --out "$TMPDIR"
-python3 "$ROOT/scripts/feed/build_feed.py" --prune-missing "$ROOT/feed" "$TMPDIR/sdxpinn-cellcore_${VERSION}_sdxpinn.ipk"
+  step "[6/8] Package"
+  local work keyfile
+  work="$(mktemp -d)"
+  keyfile="$(mktemp)"
+  # shellcheck disable=SC2064
+  trap "shred -u '$keyfile' 2>/dev/null || rm -f '$keyfile'; rm -rf '$work' '$ROOT/feed.new' '$ROOT/feed.old'" EXIT
+  rl_stage_package "$ROOT" "$BIN" "$ROOT/dist" "$work/pkg"
+  python3 scripts/feed/build_ipk.py "$work/pkg" --out "$work/out"
+  local ipk="$work/out/${RL_PKG}_${version}_${RL_ARCH}.ipk"
+  [ -s "$ipk" ] || rl_die "build_ipk.py did not produce ${ipk##*/}"
 
-chmod 600 "$KEYFILE"
-op read "op://Infrastructure/SDXPINN-opkg-usign/credential" > "$KEYFILE"
-"$USIGN" -S -m "$ROOT/feed/Packages" -s "$KEYFILE" -x "$ROOT/feed/Packages.sig"
-"$USIGN" -V -m "$ROOT/feed/Packages" -x "$ROOT/feed/Packages.sig" -p "$ROOT/feed/usign.pub"
+  # The feed is rebuilt and signed in a scratch copy. feed/ in the checkout
+  # changes only after the signature verifies, so a failure on the way leaves
+  # the tree exactly as it was.
+  step "[7/8] Feed index and signature (scratch copy)"
+  cp -a "$ROOT/feed" "$work/feed"
+  python3 scripts/feed/build_feed.py --prune-missing "$work/feed" "$ipk"
+  chmod 600 "$keyfile"
+  op read "$SIGNING_KEY_REF" > "$keyfile"
+  "$usign" -S -m "$work/feed/Packages" -s "$keyfile" -x "$work/feed/Packages.sig"
+  shred -u "$keyfile" 2>/dev/null || rm -f "$keyfile"
+  "$usign" -V -m "$work/feed/Packages" -x "$work/feed/Packages.sig" -p "$ROOT/feed/usign.pub" ||
+    rl_die "the new index does not verify against feed/usign.pub; feed/ was not changed"
+  [ "$(rl_index_version "$work/feed/Packages")" = "$version" ] ||
+    rl_die "the new index does not offer $version; feed/ was not changed"
 
-echo "==> [6/6] Package & signed feed ready: feed/sdxpinn-cellcore_${VERSION}_sdxpinn.ipk"
+  step "[8/8] Install the signed feed into the checkout and commit it"
+  rm -rf "$ROOT/feed.new" "$ROOT/feed.old"
+  cp -a "$work/feed" "$ROOT/feed.new"
+  mv "$ROOT/feed" "$ROOT/feed.old"
+  mv "$ROOT/feed.new" "$ROOT/feed"
+  rm -rf "$ROOT/feed.old"
+  verify_local_feed "$version"
+  git add -A feed
+  git commit -m "release: ${RL_PKG} ${version}"
 
-if [ "$DEPLOY" -eq 1 ]; then
-  echo "==> Deploying staged rollout: mgateway0 (QA) -> mgateway1 (prod)..."
-  ssh -o StrictHostKeyChecking=accept-new root@192.168.228.1 'cellctl upgrade --check && cellctl upgrade --yes && cellctl verify'
-  ssh -o StrictHostKeyChecking=accept-new root@192.168.224.1 'cellctl upgrade --check && cellctl upgrade --yes && cellctl verify --expect-wan 1'
-fi
+  cat <<EOF
+
+Built and signed ${RL_PKG} ${version} (commit $(git rev-parse --short HEAD), not pushed).
+  install.sh SHA-256 for the release notes: $(rl_sha256 "$ROOT/install.sh")
+Next:
+  scripts/release.sh publish staging ${version}
+  scripts/release.sh deploy  staging ${version}
+  scripts/release.sh publish production ${version}
+  scripts/release.sh deploy  production ${version}
+EOF
+}
+
+cmd_publish() {
+  local channel="${1:-}" version="${2:-}" branch url
+  [ -n "$channel" ] && [ -n "$version" ] || usage
+  branch="$(rl_channel_branch "$channel")"
+  url="$(rl_feed_url "$channel")"
+
+  step "Preflight"
+  rl_check_versions "$ROOT" "$version"
+  rl_tree_clean "$ROOT"
+  verify_local_feed "$version"
+
+  if [ "$channel" = "production" ]; then
+    step "QA gate: the staging modem must be running ${version}"
+    staging_runs "$version" ||
+      rl_die "the staging modem ($STAGING_SSH) is not healthy on ${version}; run 'deploy staging ${version}' first"
+    step "Pushing $(git rev-parse --short HEAD) to origin/${branch}"
+    git push origin "HEAD:refs/heads/${branch}"
+  else
+    step "Pushing $(git rev-parse --short HEAD) to origin/${branch}"
+    git push --force-with-lease origin "HEAD:refs/heads/${branch}"
+  fi
+
+  step "Waiting until ${url} serves the signed index"
+  rl_wait_published "$url" "$ROOT/feed" 900 15
+  echo "Published ${version} on the ${channel} channel."
+}
+
+cmd_deploy() {
+  local channel="${1:-}" version="${2:-}" host url verify_flags tries
+  [ -n "$channel" ] && [ -n "$version" ] || usage
+  rl_channel_branch "$channel" >/dev/null
+  rl_pkg_version_ok "$version"
+  url="$(rl_feed_url "$channel")"
+  host="$(channel_ssh "$channel")"
+  verify_flags="--expect-version '$version' --timeout 6"
+  [ "$channel" = "production" ] && verify_flags="$verify_flags --expect-wan 1"
+
+  step "Preflight"
+  verify_local_feed "$version"
+  rl_wait_published "$url" "$ROOT/feed" 60 10
+  if [ "$channel" = "production" ]; then
+    staging_runs "$version" ||
+      rl_die "the staging modem ($STAGING_SSH) is not healthy on ${version}; production is not upgraded before QA"
+  fi
+  # The modem must be subscribed to the channel being deployed.
+  remote "$host" "grep -qxF 'src/gz CellCore-repo ${url}' /etc/opkg/customfeeds.conf" ||
+    rl_die "$host does not use ${url} as its CellCore-repo feed (/etc/opkg/customfeeds.conf)"
+
+  step "Upgrading ${host} to ${version}"
+  remote "$host" "cellctl upgrade --check && cellctl upgrade --yes"
+
+  step "Waiting for ${host} to report ${version}"
+  tries=0
+  until remote "$host" "cellctl verify $verify_flags"; do
+    tries=$((tries + 1))
+    [ "$tries" -lt 40 ] || rl_die "$host did not report healthy on ${version} within about 10 minutes; check 'cellctl upgrade --check' and the OTA status on the device"
+    sleep 15
+  done
+  echo "${host} runs ${version}."
+}
+
+case "${1:-}" in
+  build) shift; cmd_build "$@" ;;
+  publish) shift; cmd_publish "$@" ;;
+  deploy) shift; cmd_deploy "$@" ;;
+  *) usage ;;
+esac

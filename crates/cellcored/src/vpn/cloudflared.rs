@@ -24,7 +24,7 @@ use super::paths;
 use crate::{
     admin::{
         audit, bad,
-        exec::{ExecOpts, KIB, MIB, run, run_ok},
+        exec::{ExecOpts, KIB, run, run_ok},
         mutate_lock, ok, require_confirm, server,
     },
     auth::now_secs,
@@ -36,11 +36,33 @@ const INIT_PATH: &str = "/etc/init.d/cloudflared";
 const TOKEN_DIR: &str = "/etc/cloudflared";
 const TOKEN_PATH: &str = "/etc/cloudflared/token";
 const DEFAULT_METRICS_PORT: u16 = 20241;
-const GITHUB_RELEASE_API_URL: &str =
-    "https://api.github.com/repos/cloudflare/cloudflared/releases/latest";
 const ASSET_NAME_ARM64: &str = "cloudflared-linux-arm64";
-const EXPECTED_DOWNLOAD_PREFIX: &str =
-    "https://github.com/cloudflare/cloudflared/releases/download/";
+const DOWNLOAD_PREFIX: &str = "https://github.com/cloudflare/cloudflared/releases/download/";
+
+/// The cloudflared release this build of CellCore installs: one reviewed
+/// version and the SHA-256 of its `cloudflared-linux-arm64` asset. The daemon
+/// never asks GitHub what "latest" is and never takes a checksum from the
+/// same place it takes the binary from; the pin travels inside the signed
+/// CellCore package. Bumping it is a release-checklist item
+/// (docs/RELEASING.md): download the asset, compare it with the digest
+/// GitHub publishes for it, then change both constants.
+pub const PINNED_VERSION: &str = "2026.12.0";
+pub const PINNED_SHA256: &str = "113022beb797eb4bb1fa4a32f451aac7ea013dbfad1a55ee22b59c424bf2d373";
+
+fn pinned_download_url() -> String {
+    format!("{DOWNLOAD_PREFIX}{PINNED_VERSION}/{ASSET_NAME_ARM64}")
+}
+
+/// May the pinned release replace `installed`? Never when the installed
+/// binary is newer than the pin (no silent downgrade).
+pub fn pin_may_replace(installed: Option<&str>) -> Result<(), String> {
+    match installed {
+        Some(cur) if crate::ota::compare_versions(cur, PINNED_VERSION) == std::cmp::Ordering::Greater => Err(format!(
+            "cloudflared {cur} is installed and is newer than {PINNED_VERSION}, the version this CellCore release has approved; not downgrading. Update CellCore to get a newer approved cloudflared."
+        )),
+        _ => Ok(()),
+    }
+}
 
 static INSTALL_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
@@ -486,6 +508,7 @@ pub async fn get_cloudflared() -> Response {
     ok(serde_json::json!({
         "installed": installed,
         "version": version,
+        "approvedVersion": PINNED_VERSION,
         "tokenConfigured": token_configured,
         "service": {
             "running": running,
@@ -690,56 +713,6 @@ fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Extract the `cloudflared-linux-arm64` download URL and pinned SHA-256 digest
-/// from a GitHub Releases API JSON response. Fails closed if no valid 64-hex
-/// SHA-256 checksum is published or if the download URL is outside the expected
-/// GitHub release download prefix.
-pub fn parse_release_arm64_asset(release_json: &str) -> Result<(String, String), String> {
-    let v: serde_json::Value =
-        serde_json::from_str(release_json).map_err(|e| format!("parse GitHub release JSON: {e}"))?;
-    let assets = v
-        .get("assets")
-        .and_then(|a| a.as_array())
-        .ok_or("GitHub release metadata missing assets array")?;
-    let asset = assets
-        .iter()
-        .find(|a| a.get("name").and_then(|n| n.as_str()) == Some(ASSET_NAME_ARM64))
-        .ok_or("GitHub release missing cloudflared-linux-arm64 asset")?;
-    let url = asset
-        .get("browser_download_url")
-        .and_then(|u| u.as_str())
-        .map(str::trim)
-        .filter(|u| u.starts_with(EXPECTED_DOWNLOAD_PREFIX))
-        .ok_or("cloudflared asset download URL is missing or outside trusted GitHub release prefix")?
-        .to_string();
-
-    if let Some(raw_digest) = asset.get("digest").and_then(|d| d.as_str()) {
-        let cand = raw_digest
-            .trim()
-            .strip_prefix("sha256:")
-            .unwrap_or(raw_digest.trim());
-        if is_sha256_hex(cand) {
-            return Ok((url, cand.to_ascii_lowercase()));
-        }
-    }
-
-    if let Some(body) = v.get("body").and_then(|b| b.as_str()) {
-        for line in body.lines() {
-            if !line.contains(ASSET_NAME_ARM64) {
-                continue;
-            }
-            for tok in line.split(|c: char| c.is_whitespace() || matches!(c, ':' | '|' | '`' | ',' | ';')) {
-                let cand = tok.strip_prefix("sha256:").unwrap_or(tok);
-                if is_sha256_hex(cand) {
-                    return Ok((url, cand.to_ascii_lowercase()));
-                }
-            }
-        }
-    }
-
-    Err("GitHub release metadata did not include a verifiable SHA-256 checksum for cloudflared-linux-arm64".into())
-}
-
 /// Verify ELF64 little-endian `EM_AARCH64` (183) header before chmod/exec.
 pub fn verify_aarch64_elf_header(bytes: &[u8]) -> Result<(), String> {
     if bytes.len() < 20 {
@@ -823,32 +796,11 @@ async fn run_verified_install(action: String, started: u64) {
     let tmp = PathBuf::from(format!("{}.new.{}", bp.display(), std::process::id()));
 
     let outcome: Result<String, String> = async {
-        append_job_log("Fetching latest cloudflared release metadata and SHA-256 checksum from GitHub...");
-        let meta = run(
-            "curl",
-            &[
-                "-fsSL",
-                "--proto",
-                "=https",
-                "--connect-timeout",
-                "15",
-                "--max-time",
-                "30",
-                "-H",
-                "Accept: application/vnd.github+json",
-                "-H",
-                "User-Agent: CellCore",
-                GITHUB_RELEASE_API_URL,
-            ],
-            ExecOpts::new(35, MIB),
-        )
-        .await?;
-        if !meta.ok() {
-            return Err(format!("fetch GitHub release metadata: {}", meta.err_summary("curl")));
-        }
-        let (download_url, expected_sha) = parse_release_arm64_asset(&meta.stdout_str())?;
+        pin_may_replace(installed_version().await.as_deref())?;
+        let download_url = pinned_download_url();
+        let expected_sha = PINNED_SHA256.to_string();
         append_job_log(&format!(
-            "Downloading {ASSET_NAME_ARM64} (expected SHA-256: {expected_sha})..."
+            "Downloading {ASSET_NAME_ARM64} {PINNED_VERSION} (pinned SHA-256: {expected_sha})..."
         ));
 
         let tmp_s = tmp.display().to_string();
@@ -904,6 +856,11 @@ async fn run_verified_install(action: String, started: u64) {
             .to_string();
         if ver.is_empty() {
             return Err("downloaded binary returned empty --version output".into());
+        }
+        if ver != PINNED_VERSION {
+            return Err(format!(
+                "downloaded binary reports version {ver}, expected the pinned {PINNED_VERSION}"
+            ));
         }
 
         let tmp_install = tmp.clone();
@@ -1130,53 +1087,27 @@ cloudflared_tunnel_server_locations{connection_id=\"3\",edge_location=\"ord02\"}
     }
 
     #[test]
-    fn parses_release_checksum_and_fails_closed_when_missing_or_untrusted() {
-        let sha = "a".repeat(64);
-        let with_digest = serde_json::json!({
-            "assets": [{
-                "name": "cloudflared-linux-arm64",
-                "browser_download_url": "https://github.com/cloudflare/cloudflared/releases/download/2026.5.0/cloudflared-linux-arm64",
-                "digest": format!("sha256:{sha}")
-            }]
-        })
-        .to_string();
-        let (url, got) = parse_release_arm64_asset(&with_digest).unwrap();
-        assert!(url.ends_with("/cloudflared-linux-arm64"));
-        assert_eq!(got, sha);
+    fn install_source_is_one_pinned_release_never_latest() {
+        // A fixed, well-formed pin and a URL built only from it.
+        assert_eq!(PINNED_SHA256.len(), 64);
+        assert!(PINNED_SHA256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        assert!(!PINNED_VERSION.is_empty() && PINNED_VERSION.bytes().all(|b| b.is_ascii_digit() || b == b'.'));
+        assert_eq!(
+            pinned_download_url(),
+            format!("https://github.com/cloudflare/cloudflared/releases/download/{PINNED_VERSION}/cloudflared-linux-arm64")
+        );
+        // The installer has no way to ask for "latest" or to read a checksum
+        // from a release page.
+        let src = include_str!("cloudflared.rs");
+        let prod = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        assert!(!prod.contains("releases/latest") && !prod.contains("api.github.com"));
 
-        let sha_body = "0123456789abcdef".repeat(4);
-        let with_body = serde_json::json!({
-            "body": format!("Checksums:\ncloudflared-linux-arm64: {sha_body}\n"),
-            "assets": [{
-                "name": "cloudflared-linux-arm64",
-                "browser_download_url": "https://github.com/cloudflare/cloudflared/releases/download/2026.5.0/cloudflared-linux-arm64"
-            }]
-        })
-        .to_string();
-        let (_, got2) = parse_release_arm64_asset(&with_body).unwrap();
-        assert_eq!(got2, sha_body);
-
-        // Missing checksum MUST fail closed.
-        let missing = serde_json::json!({
-            "body": "No checksums here",
-            "assets": [{
-                "name": "cloudflared-linux-arm64",
-                "browser_download_url": "https://github.com/cloudflare/cloudflared/releases/download/2026.5.0/cloudflared-linux-arm64"
-            }]
-        })
-        .to_string();
-        assert!(parse_release_arm64_asset(&missing).is_err());
-
-        // Untrusted URL MUST fail closed.
-        let evil = serde_json::json!({
-            "assets": [{
-                "name": "cloudflared-linux-arm64",
-                "browser_download_url": "https://evil.example/cloudflared-linux-arm64",
-                "digest": format!("sha256:{sha}")
-            }]
-        })
-        .to_string();
-        assert!(parse_release_arm64_asset(&evil).is_err());
+        // Never replace a newer installed binary; equal or older is fine.
+        assert!(pin_may_replace(None).is_ok());
+        assert!(pin_may_replace(Some(PINNED_VERSION)).is_ok());
+        assert!(pin_may_replace(Some("2020.1.0")).is_ok());
+        let err = pin_may_replace(Some("2999.1.0")).unwrap_err();
+        assert!(err.contains("not downgrading"), "{err}");
     }
 
     #[test]

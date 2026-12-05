@@ -626,7 +626,9 @@ export function useSystemController(tab: SysTab) {
       await disruptiveFetch(
         "OTA upgrade",
         "/api/v1/system/ota",
-        { method: "POST", body: JSON.stringify({ action: "upgrade", version }) },
+        // The server requires the typed phrase; the dialog the user just
+        // accepted is the confirmation it stands for.
+        { method: "POST", body: JSON.stringify({ action: "upgrade", version, confirm: "UPGRADE" }) },
         { confirmed: true }
       );
       setOtaWatch({ target: version });
@@ -728,7 +730,28 @@ export function useSystemController(tab: SysTab) {
     setBusy(dryRun ? "ab-dryrun" : "ab-flash");
     try {
       const willReboot = !dryRun && abActivateReboot;
+      // A real flash is bound to the package that was inspected: the server
+      // wants its hash back plus a phrase naming the target slot (and a
+      // different phrase when a safety check is off).
+      let inspected = abInspectCurrent ? abInspect : null;
+      if (!dryRun && !inspected?.packageSha256) {
+        inspected = await inspectFirmwareAb({
+          path: trimmed,
+          scope: abScope,
+          allowProjectMismatch: abAllowProjectMismatch,
+          allowNoManifest: abAllowNoManifest,
+        });
+      }
+      const hasOverrides =
+        abScope === "full" || abAllowProjectMismatch || abAllowNoManifest || !abVerifyReadback;
+      const confirmation = dryRun
+        ? {}
+        : {
+            sha256: inspected?.packageSha256,
+            confirm: `FLASH ${inspected?.plan.targetSlot ?? ""}${hasOverrides ? " WITH OVERRIDES" : ""}`,
+          };
       const payload = {
+        ...confirmation,
         path: trimmed,
         scope: abScope,
         dryRun,
@@ -775,7 +798,7 @@ export function useSystemController(tab: SysTab) {
     setBusy("ab-switch");
     const fromSlot: FirmwareAbSlot = firmwareAbQuery.data?.activeSlot ?? (slot === "_a" ? "_b" : "_a");
     try {
-      const body = force ? { slot, reboot, force: true } : { slot, reboot };
+      const body = force ? { slot, reboot, force: true, confirm: `FORCE SWITCH ${slot}` } : { slot, reboot };
       await disruptiveFetch(
         `Switch boot slot to ${slot}`,
         "/api/v1/system/firmware-ab/switch",

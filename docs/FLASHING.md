@@ -125,6 +125,25 @@ Once a modem is running an A/B dual-slot firmware (`ab_dual_slot=1`, such as `R0
 
 ---
 
+Over the HTTP API (`/api/v1/system/firmware-ab/*`) a flash is tied to the package that was
+inspected and to a typed confirmation:
+
+1. `POST .../upload` or `POST .../inspect {path, scope}` returns the package identity
+   (`sha256` / `packageSha256`): the SHA-256 of the zip, or for an unpacked directory the SHA-256
+   of a listing of every file's path, size and SHA-256.
+2. `POST .../flash` must send that value as `sha256` and `confirm: "FLASH _b"` (the target slot).
+   With `scope: "full"` (bootloader partitions), `allowProjectMismatch`, `allowNoManifest` or
+   `verifyReadback: false` the phrase is `FLASH _b WITH OVERRIDES`. A wrong or missing phrase is a
+   `428` whose `confirm` field carries the expected one; a hash that no longer matches the package
+   on the device is a `409`. A `dryRun` needs neither.
+3. `POST .../switch` with `force: true` (activate a slot whose last flash failed) needs an explicit
+   `slot` and `confirm: "FORCE SWITCH _b"`.
+
+Flash starts, refusals and slot switches are written to the audit log with scope, overrides and
+the package hash. `cellctl firmware-flash` on the device keeps its own `--yes` prompts.
+
+---
+
 ## Running the Automated Test Suite
 
 Verify all flasher & bootstrapper validators offline without needing a modem attached:

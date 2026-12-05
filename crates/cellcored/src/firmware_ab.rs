@@ -315,6 +315,10 @@ pub struct InspectReport {
     pub tmp_avail_mib: Option<u64>,
     pub tmp_space_ok: bool,
     pub plan: FlashPlan,
+    /// SHA-256 identity of the package ([`package_sha256`]). Filled in by the
+    /// HTTP inspect endpoint; a flash request must send this value back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -1562,7 +1566,141 @@ pub fn inspect_package(
         tmp_avail_mib,
         tmp_space_ok,
         plan,
+        package_sha256: None,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Package identity and typed confirmation (HTTP flash / forced slot switch)
+// ---------------------------------------------------------------------------
+
+/// Files of a package directory, sorted by relative path. Symlinks and
+/// special files are refused so the identity covers exactly what is read.
+fn package_dir_files(root: &Path) -> Result<Vec<(String, PathBuf, fs::Metadata)>, String> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let rd = fs::read_dir(&dir).map_err(|e| format!("read {}: {e}", dir.display()))?;
+        for ent in rd {
+            let ent = ent.map_err(|e| format!("read {}: {e}", dir.display()))?;
+            let path = ent.path();
+            let meta = fs::symlink_metadata(&path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                let rel = path
+                    .strip_prefix(root)
+                    .map_err(|_| "package walk left the package directory".to_string())?
+                    .to_string_lossy()
+                    .into_owned();
+                out.push((rel, path, meta));
+            } else {
+                return Err(format!(
+                    "firmware package contains a symlink or special file: {}",
+                    path.display()
+                ));
+            }
+            if out.len() > 4096 {
+                return Err("firmware package directory has too many files".into());
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut f = fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut sha = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| format!("read {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        sha.update(&buf[..n]);
+    }
+    Ok(hex::encode(sha.finalize()))
+}
+
+/// SHA-256 identity of a firmware package. For a zip (or any single file) it
+/// is the file's SHA-256, the value the upload endpoint reports. For an
+/// extracted directory it is the SHA-256 of a listing of every file's
+/// relative path, size and SHA-256, in path order.
+pub fn package_sha256(source: &Path) -> Result<String, String> {
+    let meta = fs::symlink_metadata(source).map_err(|e| format!("stat {}: {e}", source.display()))?;
+    if meta.is_file() {
+        return sha256_file(source);
+    }
+    if !meta.is_dir() {
+        return Err("firmware package must be a regular file or a directory".into());
+    }
+    let mut sha = Sha256::new();
+    sha.update(b"cellcore-firmware-dir-v1\n");
+    for (rel, path, meta) in package_dir_files(source)? {
+        let file_sha = sha256_file(&path)?;
+        sha.update(format!("{}\0{rel}\0{file_sha}\n", meta.len()).as_bytes());
+    }
+    Ok(hex::encode(sha.finalize()))
+}
+
+/// Cheap change detector for the window between hashing a package and the
+/// flash worker opening it: inode, size and mtime of every file.
+fn package_fingerprint(source: &Path) -> Result<String, String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let one = |rel: &str, m: &fs::Metadata| {
+        format!("{rel}\0{}\0{}\0{}\0{}.{}\n", m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec())
+    };
+    let meta = fs::symlink_metadata(source).map_err(|e| format!("stat {}: {e}", source.display()))?;
+    if meta.is_file() {
+        return Ok(one("", &meta));
+    }
+    let mut out = String::new();
+    for (rel, _, m) in package_dir_files(source)? {
+        out.push_str(&one(&rel, &m));
+    }
+    Ok(out)
+}
+
+/// The safety overrides a flash request carries, in audit/UI wording.
+pub fn flash_overrides(
+    scope: FlashScope,
+    allow_project_mismatch: bool,
+    allow_no_manifest: bool,
+    verify_readback: bool,
+) -> Vec<&'static str> {
+    let mut v = Vec::new();
+    if scope == FlashScope::Full {
+        v.push("scope=full (bootloader partitions)");
+    }
+    if allow_project_mismatch {
+        v.push("allowProjectMismatch");
+    }
+    if allow_no_manifest {
+        v.push("allowNoManifest");
+    }
+    if !verify_readback {
+        v.push("verifyReadback=false");
+    }
+    v
+}
+
+/// What the caller must type to start a flash of `target`. A request that
+/// widens the blast radius (bootloader scope, or any safety check turned
+/// off) needs a different phrase from an ordinary one, so the confirmation
+/// for a routine rootfs flash can never be replayed for a risky one.
+pub fn flash_confirm_phrase(target: Slot, overrides: &[&str]) -> String {
+    if overrides.is_empty() {
+        format!("FLASH {}", target.suffix())
+    } else {
+        format!("FLASH {} WITH OVERRIDES", target.suffix())
+    }
+}
+
+/// What the caller must type to force-activate a slot whose last flash did
+/// not finish cleanly.
+pub fn force_switch_confirm_phrase(target: Slot) -> String {
+    format!("FORCE SWITCH {}", target.suffix())
 }
 
 // ---------------------------------------------------------------------------
@@ -2769,6 +2907,25 @@ fn err_resp(status: StatusCode, msg: impl Into<String>) -> Response {
         .into_response()
 }
 
+/// Refuse a flash or slot-switch request: one admin audit entry, then the
+/// error response. Every way such a request can be turned down goes through
+/// here or [`refused_confirm`], so an attempt always leaves a record.
+fn refused(ctx: &HttpCtx, what: &str, status: StatusCode, msg: impl Into<String>) -> Response {
+    let msg = msg.into();
+    // The message can quote request text: keep it printable and bounded.
+    let shown: String = msg.chars().filter(|c| !c.is_control()).take(240).collect();
+    crate::admin::audit(ctx, format!("{what} refused: {shown}"));
+    err_resp(status, msg)
+}
+
+/// [`refused`] for a missing or wrong typed confirmation; `resp` is the 428
+/// from `require_confirm`.
+fn refused_confirm(ctx: &HttpCtx, what: &str, given: Option<&str>, resp: Response) -> Response {
+    let how = if given.is_some_and(|g| !g.trim().is_empty()) { "wrong" } else { "missing" };
+    crate::admin::audit(ctx, format!("{what} refused: confirmation phrase {how}"));
+    resp
+}
+
 pub async fn get_firmware_ab(State(ctx): State<HttpCtx>) -> Response {
     let job = ctx.app.ab_flash.job.read().await.clone();
     match crate::paths::spawn_blocking(move || probe_ab_status(job)).await {
@@ -2808,8 +2965,12 @@ pub async fn post_firmware_ab_inspect(Json(body): Json<InspectBody>) -> Response
     };
     let allow_pm = body.allow_project_mismatch;
     let allow_nm = body.allow_no_manifest;
-    match crate::paths::spawn_blocking(move || inspect_package(&source, scope, allow_pm, allow_nm))
-        .await
+    match crate::paths::spawn_blocking(move || {
+        let mut report = inspect_package(&source, scope, allow_pm, allow_nm)?;
+        report.package_sha256 = Some(package_sha256(&source)?);
+        Ok::<_, String>(report)
+    })
+    .await
     {
         Ok(Ok(report)) => (StatusCode::OK, Json(report)).into_response(),
         Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
@@ -2837,6 +2998,13 @@ pub struct FlashBody {
     pub allow_project_mismatch: bool,
     #[serde(default)]
     pub allow_no_manifest: bool,
+    /// Typed confirmation, see [`flash_confirm_phrase`]. Not needed for a dry run.
+    #[serde(default)]
+    pub confirm: Option<String>,
+    /// Package identity from upload or inspect ([`package_sha256`]). The
+    /// flash is refused when the package on disk no longer matches it.
+    #[serde(default)]
+    pub sha256: Option<String>,
 }
 
 fn broadcast_ab_flash_progress(app: &crate::state::AppState, j: &AbJobProgress) {
@@ -2860,16 +3028,19 @@ pub async fn post_firmware_ab_flash(
     State(ctx): State<HttpCtx>,
     Json(body): Json<FlashBody>,
 ) -> Response {
+    let what = if body.dry_run { "firmware flash dry run" } else { "firmware flash" };
     let source = match validate_http_source_path(&body.path) {
         Ok(p) => p,
-        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => return refused(&ctx, what, StatusCode::BAD_REQUEST, e),
     };
     let scope = match body.scope.as_deref() {
         None => FlashScope::Rootfs,
         Some(s) => match FlashScope::parse(s) {
             Some(sc) => sc,
             None => {
-                return err_resp(
+                return refused(
+                    &ctx,
+                    what,
                     StatusCode::BAD_REQUEST,
                     format!("invalid scope '{s}' (expected rootfs, baseband, or full)"),
                 );
@@ -2877,31 +3048,77 @@ pub async fn post_firmware_ab_flash(
         },
     };
     if body.reboot && !body.activate_slot {
-        return err_resp(
-            StatusCode::BAD_REQUEST,
-            "reboot requires activateSlot: true",
-        );
+        return refused(&ctx, what, StatusCode::BAD_REQUEST, "reboot requires activateSlot: true");
     }
 
     let Ok(guard) = Arc::clone(&ctx.app.ab_flash.op_lock).try_lock_owned() else {
-        return err_resp(
-            StatusCode::CONFLICT,
-            "An A/B firmware operation is already running",
-        );
+        return refused(&ctx, what, StatusCode::CONFLICT, "An A/B firmware operation is already running");
     };
 
     let source_inspect = source.clone();
     let allow_pm = body.allow_project_mismatch;
     let allow_nm = body.allow_no_manifest;
-    let inspect = match crate::paths::spawn_blocking(move || {
-        inspect_package(&source_inspect, scope, allow_pm, allow_nm)
+    // Fingerprint first, then hash, then plan: a package that changes after
+    // this point no longer matches the fingerprint the worker re-checks.
+    let (inspect, pkg_sha, fingerprint) = match crate::paths::spawn_blocking(move || {
+        let fingerprint = package_fingerprint(&source_inspect)?;
+        let sha = package_sha256(&source_inspect)?;
+        let report = inspect_package(&source_inspect, scope, allow_pm, allow_nm)?;
+        Ok::<_, String>((report, sha, fingerprint))
     })
     .await
     {
         Ok(Ok(r)) => r,
-        Ok(Err(e)) => return err_resp(StatusCode::BAD_REQUEST, e),
-        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("inspect task failed: {e}")),
+        Ok(Err(e)) => return refused(&ctx, what, StatusCode::BAD_REQUEST, e),
+        Err(e) => return refused(&ctx, what, StatusCode::INTERNAL_SERVER_ERROR, format!("inspect task failed: {e}")),
     };
+
+    let target_slot = inspect.plan.target_slot;
+    let overrides = flash_overrides(scope, allow_pm, allow_nm, body.verify_readback);
+    let describe = format!(
+        "slot {} scope={} package sha256={} activate={} reboot={} overrides=[{}]",
+        target_slot.suffix(),
+        scope.as_str(),
+        crate::ota::audit_hash(&pkg_sha),
+        body.activate_slot,
+        body.reboot,
+        overrides.join(", ")
+    );
+    match body.sha256.as_deref().map(str::trim) {
+        Some(want) if want.eq_ignore_ascii_case(&pkg_sha) => {}
+        Some(_) => {
+            crate::admin::audit(&ctx, format!("firmware flash refused (package hash mismatch): {describe}"));
+            return err_resp(
+                StatusCode::CONFLICT,
+                "the firmware package on the device is not the one that was inspected (sha256 mismatch); inspect it again",
+            );
+        }
+        // A dry run writes nothing, so it may be started without the hash.
+        None if body.dry_run => {}
+        None => {
+            crate::admin::audit(&ctx, format!("firmware flash refused (no package hash sent): {describe}"));
+            return err_resp(
+                StatusCode::PRECONDITION_REQUIRED,
+                "sha256 is required: send the package hash returned by upload or inspect",
+            );
+        }
+    }
+    if !body.dry_run {
+        let phrase = flash_confirm_phrase(target_slot, &overrides);
+        let why = if overrides.is_empty() {
+            format!("Flashing rewrites slot {}. Type the confirmation phrase to continue.", target_slot.suffix())
+        } else {
+            format!(
+                "This flash of slot {} turns off safety checks or writes bootloader partitions ({}). Type the confirmation phrase to continue.",
+                target_slot.suffix(),
+                overrides.join(", ")
+            )
+        };
+        if let Err(resp) = crate::admin::require_confirm(body.confirm.as_deref(), &phrase, &why) {
+            return refused_confirm(&ctx, &format!("firmware flash of {describe}"), body.confirm.as_deref(), resp);
+        }
+        crate::admin::audit(&ctx, format!("firmware flash started: {describe}"));
+    }
 
     let total = inspect.plan.partitions.len();
     let started = crate::auth::now_secs();
@@ -2938,11 +3155,14 @@ pub async fn post_firmware_ab_flash(
     };
     let app = ctx.app.clone();
     let plan = inspect.plan.clone();
-    tokio::spawn(async move {
+    let job = async move {
         let _lock = guard;
         let app_cb = app.clone();
         let plan_run = plan.clone();
         let res = crate::paths::spawn_blocking(move || {
+            if package_fingerprint(&source)? != fingerprint {
+                return Err("the firmware package changed after it was verified; nothing was written".to_string());
+            }
             execute_flash(&plan_run, &source, opts, |line, cur, done, tot| {
                 let snap = {
                     let mut j = app_cb.ab_flash.job.blocking_write();
@@ -3016,7 +3236,20 @@ pub async fn post_firmware_ab_flash(
                 broadcast_ab_flash_progress(&app, &final_snap);
             }
         }
-    });
+    };
+    // The worker outlives the request; under test it keeps the request's
+    // file sandbox so it can never touch the host's paths.
+    #[cfg(test)]
+    let job = {
+        let env = crate::paths::TEST_ENV.try_with(Clone::clone).ok();
+        async move {
+            match env {
+                Some(env) => crate::paths::TEST_ENV.scope(env, job).await,
+                None => job.await,
+            }
+        }
+    };
+    tokio::spawn(job);
 
     (
         StatusCode::ACCEPTED,
@@ -3026,6 +3259,7 @@ pub async fn post_firmware_ab_flash(
             "status": if body.dry_run { "dry-run" } else { "flashing" },
             "targetSlot": inspect.plan.target_slot,
             "partitions": total,
+            "packageSha256": pkg_sha,
         })),
     )
         .into_response()
@@ -3037,34 +3271,56 @@ pub struct SwitchBody {
     pub slot: Option<String>,
     pub reboot: bool,
     pub force: bool,
+    /// Required with `force`, see [`force_switch_confirm_phrase`].
+    pub confirm: Option<String>,
 }
 
 pub async fn post_firmware_ab_switch(
     State(ctx): State<HttpCtx>,
     Json(body): Json<SwitchBody>,
 ) -> Response {
+    let kind = if body.force { "forced firmware slot switch" } else { "firmware slot switch" };
     let target = match body.slot.as_deref() {
         None => None,
         Some(raw) => match Slot::parse(raw) {
             Some(s) => Some(s),
             None => {
-                return err_resp(
+                return refused(
+                    &ctx,
+                    kind,
                     StatusCode::BAD_REQUEST,
                     format!("invalid slot '{raw}' (expected a, b, _a, or _b)"),
                 );
             }
         },
     };
+    if body.force {
+        // Forcing skips the "last flash of this slot failed" guard, so the
+        // caller has to name the slot and type a phrase that names it too.
+        let Some(dest) = target else {
+            return refused(&ctx, kind, StatusCode::BAD_REQUEST, "force requires an explicit slot");
+        };
+        if let Err(resp) = crate::admin::require_confirm(
+            body.confirm.as_deref(),
+            &force_switch_confirm_phrase(dest),
+            "Forcing activates a slot even when its last flash failed or did not finish. Type the confirmation phrase to continue.",
+        ) {
+            return refused_confirm(&ctx, &format!("{kind} to {}", dest.suffix()), body.confirm.as_deref(), resp);
+        }
+    }
     let Ok(_guard) = ctx.app.ab_flash.op_lock.try_lock() else {
-        return err_resp(
-            StatusCode::CONFLICT,
-            "An A/B firmware operation is already running",
-        );
+        return refused(&ctx, kind, StatusCode::CONFLICT, "An A/B firmware operation is already running");
     };
 
     let force = body.force;
+    let what = format!(
+        "firmware slot switch to {} force={force} reboot={}",
+        target.map_or("the other slot", Slot::suffix),
+        body.reboot
+    );
     match crate::paths::spawn_blocking(move || switch_slot(target, false, force)).await {
         Ok(Ok(st)) => {
+            crate::admin::audit(&ctx, format!("{what}: done"));
             ctx.app.push_daemon_log(format!(
                 "firmware-ab: {}",
                 st.message.as_deref().unwrap_or("slot switched")
@@ -3088,8 +3344,11 @@ pub async fn post_firmware_ab_switch(
             )
                 .into_response()
         }
-        Ok(Err(e)) => err_resp(StatusCode::CONFLICT, e),
-        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("switch task failed: {e}")),
+        Ok(Err(e)) => {
+            crate::admin::audit(&ctx, format!("{what}: refused: {e}"));
+            err_resp(StatusCode::CONFLICT, e)
+        }
+        Err(e) => refused(&ctx, &what, StatusCode::INTERNAL_SERVER_ERROR, format!("switch task failed: {e}")),
     }
 }
 
@@ -3757,12 +4016,10 @@ fn run_cli_switch(args: &[String], force_other: bool) -> i32 {
     }
 }
 
+/// Real 58-partition R02A02 dual-slot A/B NAND layout (`/proc/mtd`) verified
+/// on SDX75, shared by the firmware tests.
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Real 58-partition R02A02 Dual-Slot A/B NAND layout verified on SDX75.
-    const PROC_MTD_R02A02: &str = r#"dev:    size   erasesize  name
+pub(crate) const PROC_MTD_R02A02: &str = r#"dev:    size   erasesize  name
 mtd0: 00140000 00040000 "sbl"
 mtd1: 00140000 00040000 "sbl_b"
 mtd2: 00140000 00040000 "mibib"
@@ -3822,6 +4079,10 @@ mtd55: 07380000 00040000 "system"
 mtd56: 07380000 00040000 "system_b"
 mtd57: 11200000 00040000 "usrdata"
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
 
     const PROC_MTD_R01A04_SINGLE_SLOT: &str = r#"dev:    size   erasesize  name
 mtd0: 00140000 00040000 "sbl"

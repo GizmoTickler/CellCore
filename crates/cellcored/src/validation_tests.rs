@@ -25,19 +25,24 @@ struct T {
     cookie: String,
     csrf: String,
     app: AppState,
-    /// File/tool sandbox the requests run under (None: the host's paths).
-    env: Option<TestEnv>,
+    /// File/tool sandbox every request runs under. There is no "host paths"
+    /// mode: a route test must never read or write the machine it runs on.
+    env: TestEnv,
 }
 
 async fn setup(tag: &str) -> T {
     let dir = std::env::temp_dir().join(format!("qm-val-{tag}-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let auth = AuthStore::new(dir.join("sessions"));
-    let app = AppState::for_tests(dir, auth.clone());
-    build(app, auth, None).await
+    let app = AppState::for_tests(dir.clone(), auth.clone());
+    let (root, bin) = (dir.join("root"), dir.join("bin"));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    let env = TestEnv { root: Some(root.display().to_string()), bin: Some(bin.display().to_string()) };
+    build(app, auth, env).await
 }
 
-async fn build(app: AppState, auth: AuthStore, env: Option<TestEnv>) -> T {
+async fn build(app: AppState, auth: AuthStore, env: TestEnv) -> T {
     let ctx = HttpCtx {
         app: app.clone(),
         proxy: Client::builder(TokioExecutor::new()).build_http(),
@@ -64,14 +69,16 @@ async fn send(t: &T, method: Method, uri: &str, body: Value) -> (StatusCode, Val
     let text = if body.is_null() { String::new() } else { body.to_string() };
     let len = (!text.is_empty()).then_some(text.len());
     let fut = tower::ServiceExt::oneshot(t.router.clone(), request(t, method, uri, Body::from(text), len, true));
-    let resp = match &t.env {
-        Some(env) => TEST_ENV.scope(env.clone(), fut).await,
-        None => fut.await,
-    }
-    .unwrap();
+    let resp = TEST_ENV.scope(t.env.clone(), fut).await.unwrap();
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
     (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+/// Summary of every audit entry so far.
+fn audit_summaries(t: &T) -> Vec<String> {
+    let v = serde_json::to_value(t.app.audit.query(&Default::default())).unwrap();
+    v.as_array().unwrap().iter().map(|e| e["summary"].as_str().unwrap_or("").to_string()).collect()
 }
 
 async fn post(t: &T, uri: &str, body: Value) -> (StatusCode, Value) {
@@ -337,9 +344,7 @@ case \"$1\" in\n\
 esac\n"
         );
         let uci = dir.join("bin/uci");
-        std::fs::write(&uci, script).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&uci, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::paths::write_executable(&uci, &script);
         let env = TestEnv { root: Some(dir.join("root").display().to_string()), bin: Some(dir.join("bin").display().to_string()) };
         (Sandbox { dir }, env)
     }
@@ -366,7 +371,7 @@ async fn setup_sandboxed(tag: &str, modem: Option<&FakeModem>) -> (T, Sandbox) {
         Some(m) => AppState::for_tests_with_smd(www, auth.clone(), m.client()),
         None => AppState::for_tests(www, auth.clone()),
     };
-    (build(app, auth, Some(env)).await, sbx)
+    (build(app, auth, env).await, sbx)
 }
 
 async fn setup_modem(tag: &str, radio: Radio) -> (T, FakeModem, Sandbox) {
@@ -1567,7 +1572,7 @@ async fn speedtest_start_rejects_malformed_unknown_and_wrong_content_type_withou
         req.extensions_mut()
             .insert(ConnectInfo(SocketAddr::from(([192, 168, 224, 50], 40000))));
         let router = t.router.clone();
-        let env = t.env.as_ref().unwrap().clone();
+        let env = t.env.clone();
         async move {
             TEST_ENV
                 .scope(env, tower::ServiceExt::oneshot(router, req))
@@ -1601,4 +1606,186 @@ async fn speedtest_start_rejects_malformed_unknown_and_wrong_content_type_withou
     let _ = crate::speedtest::stop_speedtest(&t.app).await;
     assert!(!marker.exists(), "native speedtest must never exec /usr/bin/speedtest");
     assert!(t.app.speedtest_pid.lock().await.is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Firmware flash and forced slot switch: typed confirmation + package hash
+// ---------------------------------------------------------------------------
+
+/// A device with slot A active and a small, valid rootfs package in /tmp/pkg.
+fn firmware_fixture(sbx: &Sandbox) -> String {
+    use md5::Digest as _;
+    let root = sbx.root();
+    let put = |rel: &str, data: &[u8]| {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, data).unwrap();
+        p
+    };
+    put("proc/mtd", crate::firmware_ab::PROC_MTD_R02A02.as_bytes());
+    put("proc/cmdline", b"ubi.mtd=55 SLOT_SUFFIX=_a root=ubi0:rootfs\n");
+    put("etc/quectel-project-version", b"Project Name: RM551EGL00AAA_VA\nProject Rev : RM551EGL00AAR02A02M8G_01.001\n");
+    put("sys/class/ubi/ubi0/mtd_num", b"55\n");
+    put("sys/class/ubi/ubi2/mtd_num", b"57\n");
+    let abctl = put(
+        "sbin/abctl",
+        b"#!/bin/sh\ncase \"$1\" in\n--boot_slot) echo _a ;;\n--get_unbootable) echo 0 ;;\n--get_trialboot_status) echo 0 ;;\n*) exit 0 ;;\nesac\n",
+    );
+    let body = std::fs::read_to_string(&abctl).unwrap();
+    crate::paths::write_executable(&abctl, &body);
+
+    let boot = b"ANDROID!synthetic-boot-image-data-for-test";
+    let mut sys = b"UBI#".to_vec();
+    sys.extend_from_slice(&[0x55u8; 4096]);
+    put("tmp/pkg/update/boot.img", boot);
+    put("tmp/pkg/update/sysfs.ubi", &sys);
+    put(
+        "tmp/pkg/update/firehose/rawprogram_nand_p4K_b256K_update.xml",
+        br#"<?xml version="1.0" ?>
+<data>
+  <erase c_project_name="RM551EGL00AAA_VA" />
+  <program filename="..\boot.img" label="boot" num_partition_sectors="100" />
+  <program filename="..\sysfs.ubi" label="system" num_partition_sectors="200" />
+</data>
+"#,
+    );
+    put(
+        "tmp/pkg/md5.txt",
+        format!(
+            "FILE:\\update\\boot.img:{}\r\nFILE:\\update\\sysfs.ubi:{}\r\n",
+            hex::encode(md5::Md5::digest(boot)),
+            hex::encode(md5::Md5::digest(&sys))
+        )
+        .as_bytes(),
+    );
+    "/tmp/pkg".to_string()
+}
+
+#[tokio::test]
+async fn firmware_flash_needs_the_inspected_hash_and_a_typed_confirmation() {
+    let (t, sbx) = setup_sandboxed("fw-confirm", None).await;
+    let path = firmware_fixture(&sbx);
+    const FLASH: &str = "/api/v1/system/firmware-ab/flash";
+
+    let (st, inspect) = post(&t, "/api/v1/system/firmware-ab/inspect", json!({ "path": path })).await;
+    assert_eq!(st, StatusCode::OK, "{inspect}");
+    let sha = inspect["packageSha256"].as_str().expect("inspect reports the package hash").to_string();
+    assert_eq!(sha.len(), 64);
+    assert_eq!(inspect["plan"]["targetSlot"], "_b", "{inspect}");
+
+    // No hash: refused before anything else.
+    let (st, body) = post(&t, FLASH, json!({ "path": path, "confirm": "FLASH _b" })).await;
+    assert_eq!(st, StatusCode::PRECONDITION_REQUIRED, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("sha256"), "{body}");
+
+    // A hash of some other package: refused, and audited.
+    let (st, body) = post(&t, FLASH, json!({ "path": path, "sha256": "0".repeat(64), "confirm": "FLASH _b" })).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+
+    // Right hash, no or wrong phrase: 428 naming the phrase for this slot.
+    for confirm in [json!(null), json!("FLASH"), json!("FLASH _a"), json!("yes")] {
+        let (st, body) = post(&t, FLASH, json!({ "path": path, "sha256": sha, "confirm": confirm })).await;
+        assert_eq!(st, StatusCode::PRECONDITION_REQUIRED, "{confirm}: {body}");
+        assert_eq!(body["confirm"], "FLASH _b", "{body}");
+    }
+
+    // Any safety override needs the other phrase; the ordinary one is not enough.
+    for overrides in [json!({ "verifyReadback": false }), json!({ "allowNoManifest": true }), json!({ "allowProjectMismatch": true })] {
+        let mut req = json!({ "path": path, "sha256": sha, "confirm": "FLASH _b" });
+        for (k, v) in overrides.as_object().unwrap() {
+            req[k] = v.clone();
+        }
+        let (st, body) = post(&t, FLASH, req).await;
+        assert_eq!(st, StatusCode::PRECONDITION_REQUIRED, "{overrides}: {body}");
+        assert_eq!(body["confirm"], "FLASH _b WITH OVERRIDES", "{body}");
+    }
+
+    // None of the refusals started a job.
+    let job = t.app.ab_flash.job.read().await.clone();
+    assert!(!job.running && job.log.is_empty(), "{job:?}");
+
+    // Every one of them is in the audit log, with what was asked for.
+    let audit = audit_summaries(&t);
+    let count = |needle: &str| audit.iter().filter(|a| a.contains(needle)).count();
+    assert_eq!(count("firmware flash refused (no package hash sent): slot _b"), 1, "{audit:#?}");
+    assert_eq!(count("firmware flash refused (package hash mismatch): slot _b"), 1, "{audit:#?}");
+    assert_eq!(count("refused: confirmation phrase missing"), 1, "{audit:#?}");
+    assert_eq!(count("refused: confirmation phrase wrong"), 6, "{audit:#?}");
+    assert!(audit.iter().any(|a| a.contains("confirmation phrase wrong") && a.contains("overrides=[verifyReadback=false]")), "{audit:#?}");
+    assert_eq!(count("firmware flash started"), 0, "{audit:#?}");
+
+    // So are requests that are malformed or cannot be inspected.
+    for (req, why) in [
+        (json!({ "path": "/etc/passwd", "sha256": sha }), "firmware flash refused: "),
+        (json!({ "path": path, "scope": "everything\nadmin: fake entry" }), "invalid scope 'everythingadmin: fake entry'"),
+        (json!({ "path": path, "reboot": true, "activateSlot": false }), "reboot requires activateSlot"),
+        (json!({ "path": "/tmp/nothing-here", "dryRun": true }), "firmware flash dry run refused: "),
+    ] {
+        let refusals = |a: &[String]| a.iter().filter(|a| a.contains(" refused")).count();
+        let before = refusals(&audit_summaries(&t));
+        let (st, body) = post(&t, FLASH, req.clone()).await;
+        assert!(st.is_client_error(), "{req}: {st} {body}");
+        let after = audit_summaries(&t);
+        assert_eq!(refusals(&after), before + 1, "{req}: {after:#?}");
+        assert!(after.iter().any(|a| a.contains(why)), "{req}: {after:#?}");
+    }
+
+    // The package changes after inspection: the old hash no longer starts a flash.
+    std::fs::write(sbx.root().join("tmp/pkg/update/boot.img"), b"ANDROID!swapped-after-inspect").unwrap();
+    let (st, body) = post(&t, FLASH, json!({ "path": path, "sha256": sha, "confirm": "FLASH _b" })).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("not the one that was inspected"), "{body}");
+    assert!(!t.app.ab_flash.job.read().await.running);
+}
+
+#[tokio::test]
+async fn firmware_dry_run_starts_without_confirmation_and_reports_the_hash() {
+    let (t, sbx) = setup_sandboxed("fw-dry", None).await;
+    let path = firmware_fixture(&sbx);
+    let (st, body) = post(&t, "/api/v1/system/firmware-ab/flash", json!({ "path": path, "dryRun": true })).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["status"], "dry-run");
+    assert_eq!(body["packageSha256"].as_str().unwrap().len(), 64);
+    for _ in 0..200 {
+        if !t.app.ab_flash.job.read().await.running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let job = t.app.ab_flash.job.read().await.clone();
+    assert_eq!(job.ok, Some(true), "{job:?}");
+}
+
+#[tokio::test]
+async fn forced_slot_switch_needs_a_named_slot_and_a_typed_confirmation() {
+    let (t, sbx) = setup_sandboxed("fw-switch", None).await;
+    firmware_fixture(&sbx);
+    const SWITCH: &str = "/api/v1/system/firmware-ab/switch";
+
+    let (st, body) = post(&t, SWITCH, json!({ "force": true })).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+
+    for confirm in [json!(null), json!("FORCE SWITCH _a"), json!("FLASH _b")] {
+        let (st, body) = post(&t, SWITCH, json!({ "slot": "b", "force": true, "confirm": confirm })).await;
+        assert_eq!(st, StatusCode::PRECONDITION_REQUIRED, "{confirm}: {body}");
+        assert_eq!(body["confirm"], "FORCE SWITCH _b", "{body}");
+    }
+
+    let (st, body) = post(&t, SWITCH, json!({ "slot": "z" })).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+
+    // Each refusal is audited, naming the slot where one was given.
+    let audit = audit_summaries(&t);
+    let count = |needle: &str| audit.iter().filter(|a| a.contains(needle)).count();
+    assert_eq!(count("forced firmware slot switch refused: force requires an explicit slot"), 1, "{audit:#?}");
+    assert_eq!(count("forced firmware slot switch to _b refused: confirmation phrase missing"), 1, "{audit:#?}");
+    assert_eq!(count("forced firmware slot switch to _b refused: confirmation phrase wrong"), 2, "{audit:#?}");
+    assert_eq!(count("firmware slot switch refused: invalid slot 'z'"), 1, "{audit:#?}");
+
+    // With the phrase the request reaches the switch itself.
+    let (st, body) = post(&t, SWITCH, json!({ "slot": "b", "force": true, "confirm": "FORCE SWITCH _b" })).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    // An ordinary switch needs no phrase (the dirty-slot guard still applies).
+    let (st, body) = post(&t, SWITCH, json!({ "slot": "b" })).await;
+    assert_ne!(st, StatusCode::PRECONDITION_REQUIRED, "{body}");
 }

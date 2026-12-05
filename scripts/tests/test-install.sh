@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+# Offline tests for install.sh. Every external tool is a fake on PATH and the
+# file system is a scratch directory (CELLCORE_INSTALL_ROOT), so nothing here
+# can reach a modem, the network or this machine's /etc.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+INSTALL="$ROOT/install.sh"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+PASS=0
+FAIL=0
+ok() { PASS=$((PASS + 1)); echo "  ok   $1"; }
+bad() { FAIL=$((FAIL + 1)); echo "  FAIL $1"; }
+check() { # check <description> <command...>
+  local d="$1"; shift
+  if "$@"; then ok "$d"; else bad "$d"; fi
+}
+
+IPK_BYTES="this is the package payload"
+IPK_SHA="$(printf '%s' "$IPK_BYTES" | sha256sum | awk '{print $1}')"
+
+# new_case <name>: fresh root, fake tools, a feed with 2.1.0-1 and 2.1.1-1.
+new_case() {
+  C="$WORK/$1"
+  mkdir -p "$C/root/etc/opkg/keys" "$C/bin" "$C/feed"
+  : > "$C/log"
+  printf 'dest root /\noption check_signature 0\n' > "$C/root/etc/opkg.conf"
+  printf 'WRONG KEY\n' > "$C/root/etc/opkg/keys/14647e6bee9674ba"
+  printf 'src/gz other https://example.invalid/other\nsrc/gz CellCore-repo https://old.invalid/feed\n' \
+    > "$C/root/etc/opkg/customfeeds.conf"
+  cat > "$C/feed/Packages" <<PKG
+Package: sdxpinn-cellcore
+Version: 2.1.0-1
+Filename: sdxpinn-cellcore_2.1.0-1_sdxpinn.ipk
+SHA256sum: $(printf '%064d' 0)
+
+Package: tailscale-tiny
+Version: 1.0-1
+Filename: tailscale-tiny_1.0-1_sdxpinn.ipk
+SHA256sum: $(printf '%064d' 1)
+
+Package: sdxpinn-cellcore
+Version: 2.1.1-1
+Filename: sdxpinn-cellcore_2.1.1-1_sdxpinn.ipk
+SHA256sum: ${IPK_SHA}
+PKG
+  printf 'signature\n' > "$C/feed/Packages.sig"
+  printf '%s' "$IPK_BYTES" > "$C/feed/sdxpinn-cellcore_2.1.1-1_sdxpinn.ipk"
+
+  fake() { printf '#!/bin/sh\n%s\n' "$2" > "$C/bin/$1"; chmod 0755 "$C/bin/$1"; }
+  fake id 'echo 0'
+  fake sleep 'exit 0'
+  fake uci 'echo 192.168.225.1'
+  # curl ... -o <file> <url>: serve the last path component from the feed dir.
+  fake curl '
+out=""; url=""
+while [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift ;; http*) url="$1" ;; esac; shift; done
+echo "curl $url" >> "'"$C"'/log"
+[ -f "'"$C"'/feed/${url##*/}" ] || exit 22
+cp "'"$C"'/feed/${url##*/}" "$out"'
+  # usign -V -m <msg> -x <sig> -p <key>: accept only the embedded key content.
+  fake usign '
+while [ $# -gt 0 ]; do case "$1" in -p) key="$2"; shift ;; esac; shift; done
+echo "usign $key" >> "'"$C"'/log"
+[ -f "'"$C"'/usign_reject" ] && exit 1
+grep -q "^RWQUZH5r7pZ0ulLC3JfaotxtUoYnUmTrN5IzN8RmZXI1xGURn1z+EKfl$" "$key"'
+  fake opkg '
+echo "opkg $*" >> "'"$C"'/log"
+case "$1" in
+  compare-versions) [ "$(printf "%s\n%s\n" "$2" "$4" | sort -V | tail -n1)" = "$2" ] && [ "$2" != "$4" ] ;;
+  update) [ ! -f "'"$C"'/update_fails" ] ;;
+  install) [ ! -f "'"$C"'/install_fails" ] || exit 1; grep -q "^option check_signature$" "'"$C"'/root/etc/opkg.conf" || exit 9 ;;
+esac'
+  fake cellctl '
+echo "cellctl $*" >> "'"$C"'/log"
+[ ! -f "'"$C"'/daemon_down" ]'
+}
+
+run_install() { # run_install [VAR=value ...]; output in $C/out, status in RC
+  set +e
+  env -i PATH="$C/bin:/usr/bin:/bin" CELLCORE_INSTALL_ROOT="$C/root" \
+    CELLCORE_FEED_URL="https://feed.test/feed" "$@" sh "$INSTALL" > "$C/out" 2>&1
+  RC=$?
+  set -e
+}
+
+echo "install.sh: verified install"
+new_case good
+run_install
+check "exits 0" [ "$RC" -eq 0 ]
+check "replaces a wrong key file with the embedded key" \
+  grep -q '^RWQUZH5r7pZ0ulLC3JfaotxtUoYnUmTrN5IzN8RmZXI1xGURn1z+EKfl$' "$C/root/etc/opkg/keys/14647e6bee9674ba"
+check "enables opkg signature checking" grep -qx 'option check_signature' "$C/root/etc/opkg.conf"
+check "leaves no disabled check_signature line" bash -c "! grep -q 'check_signature 0' '$C/root/etc/opkg.conf'"
+check "keeps other opkg.conf lines" grep -qx 'dest root /' "$C/root/etc/opkg.conf"
+check "points the feed at the requested URL once" \
+  bash -c "[ \"\$(grep -c 'CellCore-repo' '$C/root/etc/opkg/customfeeds.conf')\" = 1 ] && grep -qx 'src/gz CellCore-repo https://feed.test/feed' '$C/root/etc/opkg/customfeeds.conf'"
+check "keeps other feeds" grep -q '^src/gz other ' "$C/root/etc/opkg/customfeeds.conf"
+check "verifies the index before opkg runs an update" \
+  bash -c "[ \"\$(grep -n '^usign' '$C/log' | head -1 | cut -d: -f1)\" -lt \"\$(grep -n '^opkg update' '$C/log' | cut -d: -f1)\" ]"
+check "installs the newest version from a local, hash-checked file" \
+  grep -Eq '^opkg install /.*/sdxpinn-cellcore_2\.1\.1-1_sdxpinn\.ipk$' "$C/log"
+check "never installs by package name" bash -c "! grep -qx 'opkg install sdxpinn-cellcore' '$C/log'"
+check "asks the daemon for the installed version" grep -q 'cellctl verify .*--expect-version 2.1.1-1' "$C/log"
+check "stages the verified package as the rescue package" \
+  bash -c "[ \"\$(cat '$C/root/etc/cellcore-rescue/cellcore.ipk')\" = '$IPK_BYTES' ]"
+check "labels the rescue package with its version" \
+  bash -c "[ \"\$(cat '$C/root/etc/cellcore-rescue/cellcore.version')\" = '2.1.1-1' ]"
+check "leaves no temp file next to the rescue package" \
+  bash -c "[ \"\$(ls '$C/root/etc/cellcore-rescue' | wc -l)\" = 2 ]"
+
+echo "install.sh: refusals"
+new_case badsig
+touch "$C/usign_reject"
+run_install
+check "bad index signature: non-zero exit" [ "$RC" -ne 0 ]
+check "bad index signature: opkg never runs" bash -c "! grep -q '^opkg' '$C/log'"
+check "bad index signature: says so" grep -q 'NOT signed by the CellCore key' "$C/out"
+
+new_case nousign
+rm "$C/bin/usign"
+run_install
+check "usign missing: non-zero exit" [ "$RC" -ne 0 ]
+check "usign missing: nothing downloaded or installed" bash -c "! grep -Eq '^(opkg|curl)' '$C/log'"
+check "usign missing: config untouched" grep -q 'check_signature 0' "$C/root/etc/opkg.conf"
+
+new_case badipk
+printf 'swapped payload' > "$C/feed/sdxpinn-cellcore_2.1.1-1_sdxpinn.ipk"
+run_install
+check "package hash mismatch: non-zero exit" [ "$RC" -ne 0 ]
+check "package hash mismatch: opkg install never runs" bash -c "! grep -q '^opkg install' '$C/log'"
+
+# One configured feed is unreachable or unsigned: opkg update exits non-zero.
+# The package is pinned by the verified index, so the install goes on.
+new_case updatefail
+touch "$C/update_fails"
+run_install
+check "opkg update failure: says so" grep -q 'WARNING: opkg update reported a failure' "$C/out"
+check "opkg update failure: still installs only the hash-checked file" \
+  bash -c "[ $RC -eq 0 ] && [ \"\$(grep -c '^opkg install' '$C/log')\" = 1 ] && grep -Eq '^opkg install /.*/sdxpinn-cellcore_2\.1\.1-1_sdxpinn\.ipk$' '$C/log'"
+
+# ...and a dependency that is then missing makes opkg install fail the run.
+new_case updatefail_dep
+touch "$C/update_fails" "$C/install_fails"
+run_install
+check "opkg update and install failure: non-zero exit" [ "$RC" -ne 0 ]
+check "opkg update and install failure: no rescue package staged" [ ! -e "$C/root/etc/cellcore-rescue/cellcore.ipk" ]
+
+new_case unsafe_name
+sed -i 's|^Filename: sdxpinn-cellcore_2.1.1-1_sdxpinn.ipk|Filename: ../../etc/passwd|' "$C/feed/Packages"
+run_install
+check "unsafe file name in index: refused" bash -c "[ $RC -ne 0 ] && ! grep -q '^opkg install' '$C/log'"
+
+new_case daemon_down
+touch "$C/daemon_down"
+run_install
+check "daemon not healthy after install: non-zero exit" [ "$RC" -ne 0 ]
+check "daemon not healthy after install: prints recovery steps" grep -q 'opkg remove sdxpinn-cellcore' "$C/out"
+check "daemon not healthy after install: no rescue package staged" [ ! -e "$C/root/etc/cellcore-rescue/cellcore.ipk" ]
+
+for url in 'http://feed.test/feed' 'https://feed.test/feed;reboot' 'https://user@feed.test/feed' 'ftp://feed.test/feed' 'https://feed.test/$(id)'; do
+  new_case badurl
+  run_install CELLCORE_FEED_URL="$url"
+  check "feed URL refused: $url" bash -c "[ $RC -ne 0 ] && ! grep -Eq '^(opkg|curl|usign)' '$C/log'"
+  rm -rf "$C"
+done
+
+new_case notroot
+printf '#!/bin/sh\necho 1000\n' > "$C/bin/id"
+run_install
+check "not root: refused before any change" bash -c "[ $RC -ne 0 ] && grep -q 'check_signature 0' '$C/root/etc/opkg.conf'"
+
+echo
+echo "install.sh tests: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]

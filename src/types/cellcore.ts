@@ -677,6 +677,8 @@ export interface FirmwareAbInspectReport {
   tmpAvailMib?: number | null;
   tmpSpaceOk: boolean;
   plan: FirmwareAbFlashPlan;
+  /** SHA-256 identity of the package; a flash request must send it back. */
+  packageSha256?: string;
 }
 
 export interface FirmwareAbFlashRequest {

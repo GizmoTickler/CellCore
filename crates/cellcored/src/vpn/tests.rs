@@ -126,6 +126,14 @@ exit 0
         r#"#!/bin/sh
 M=__D__
 echo "curl $*" >> $M/calls.log
+# CellCore feed: index, signature and package downloads.
+out=""; url=""; prev=""
+for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; url="$a"; done
+case "$url" in
+  https://feed.example/cc/Packages) cat $M/fx/Packages; exit 0;;
+  https://feed.example/cc/Packages.sig) cat $M/fx/Packages.sig; exit 0;;
+  https://feed.example/cc/*.ipk) [ -e $M/st/ipk_tampered ] && { echo tampered > "$out"; exit 0; }; cp "__FEED__/${url##*/}" "$out"; exit $?;;
+esac
 cat > $M/st/curl_in; cat $M/st/curl_in >> $M/st/curl_all
 if grep -q 'cloudflareaccess.com/warp' $M/st/curl_in; then cat $M/fx/warp_page.html
 elif grep -q 'request = "DELETE"' $M/st/curl_in; then echo '{"success":true}'
@@ -161,7 +169,7 @@ exit 0
     ),
     (
         "opkg",
-        "#!/bin/sh\nM=__D__\necho \"opkg $*\" >> $M/calls.log\ncase \"$1\" in\n list-installed) [ \"$2\" = tailscale-tiny ] && echo 'tailscale-tiny - 1.104.7'; [ \"$2\" = wgcf ] && echo 'wgcf - 2.3.1';;\n update|install|upgrade) echo \"done $1 $2\";;\nesac\nexit 0\n",
+        "#!/bin/sh\nM=__D__\necho \"opkg $*\" >> $M/calls.log\ncase \"$1\" in\n list-installed) [ \"$2\" = tailscale-tiny ] && echo 'tailscale-tiny - 1.104.7'; [ \"$2\" = wgcf ] && echo 'wgcf - 2.3.1'; [ \"$2\" = wireguard-tools ] && echo 'wireguard-tools - 1.0.20210914-2';;\n update) [ -e $M/st/opkg_update_fails ] && exit 1; echo \"done $1\";;\n install|upgrade) [ -e $M/st/opkg_install_fails ] && exit 1; echo \"done $1 $2\";;\nesac\nexit 0\n",
     ),
 ];
 
@@ -196,9 +204,8 @@ async fn setup(tag: &str) -> Env {
     let d = dir.display().to_string();
     for (name, body) in MOCKS {
         let p = dir.join("bin").join(name);
-        std::fs::write(&p, body.replace("__D__", &d).replace("__PRIV__", PRIV)).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let feed = concat!(env!("CARGO_MANIFEST_DIR"), "/../../feed");
+        crate::paths::write_executable(&p, &body.replace("__D__", &d).replace("__PRIV__", PRIV).replace("__FEED__", feed));
     }
     for (name, body) in [
         ("wg_dump.txt", FX_WG_DUMP),
@@ -211,6 +218,11 @@ async fn setup(tag: &str) -> Env {
     ] {
         std::fs::write(dir.join("fx").join(name), body).unwrap();
     }
+    // The CellCore feed as published in this repository (index + signature).
+    std::fs::write(dir.join("fx/Packages"), include_bytes!("../../../../feed/Packages")).unwrap();
+    std::fs::write(dir.join("fx/Packages.sig"), include_bytes!("../../../../feed/Packages.sig")).unwrap();
+    std::fs::write(dir.join("st/opkg.conf"), "dest root /\noption check_signature\n").unwrap();
+    std::fs::write(dir.join("st/customfeeds.conf"), "src/gz CellCore-repo https://feed.example/cc\n").unwrap();
     std::fs::write(dir.join("st/ts_help"), FX_TS_HELP).unwrap();
     std::fs::write(dir.join("st/ts_status.json"), FX_TS_LOGIN).unwrap();
     // Live rules on the modem before we arrive: tailscale (mwan3 mode), mwan3, main.
@@ -229,6 +241,8 @@ async fn setup(tag: &str) -> Env {
         sys_module: dir.join("sysmod"),
         proc_sys: dir.join("procsys"),
         bin_dirs: vec![dir.join("bin")],
+        opkg_conf: dir.join("st/opkg.conf"),
+        custom_feeds: dir.join("st/customfeeds.conf"),
     }));
     let auth = AuthStore::new(dir.join("sessions"));
     let app = AppState::for_tests(dir.join("www"), auth.clone());
@@ -700,28 +714,161 @@ async fn tailscale_full_manager() {
     assert!(a.contains("exitNode=\"nas01\""), "{a}");
 }
 
+async fn wait_pkg_job() -> super::pkg::Job {
+    for _ in 0..100 {
+        if let Some(j) = super::pkg::read_job().filter(|j| j.state != "running") {
+            return j;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("package job did not finish");
+}
+
 #[tokio::test]
 async fn package_jobs_run_detached() {
     let e = setup("pkg").await;
     let (s, _) = e.call(Method::POST, "/api/v1/vpn/packages", r#"{"package":"busybox","action":"install"}"#).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = e.call(Method::POST, "/api/v1/vpn/packages", r#"{"package":"wgcf","action":"remove"}"#).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    // A CellCore-feed package is installed as the exact file the verified
+    // index names, never by name through opkg.
     let (s, v) = e.call(Method::POST, "/api/v1/vpn/packages", r#"{"package":"tailscale-tiny","action":"upgrade"}"#).await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    let mut done = None;
-    for _ in 0..50 {
-        if let Some(j) = super::pkg::read_job().filter(|j| j.state != "running") {
-            done = Some(j);
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    let j = done.expect("job finished");
+    let j = wait_pkg_job().await;
     assert_eq!(j.state, "succeeded", "{j:?} {}", e.read("run/pkg-job.log"));
     assert_eq!(j.installed_after.as_deref(), Some("1.104.7"));
-    assert!(e.calls().contains("opkg update") && e.calls().contains("opkg upgrade tailscale-tiny"));
+    let calls = e.calls();
+    assert!(calls.contains("opkg update"), "{calls}");
+    assert!(calls.contains("/tailscale-tiny_1.104.7_aarch64_cortex-a53.ipk\n"), "{calls}");
+    assert!(calls.lines().any(|l| l.starts_with("opkg install /") && l.contains("/run/vpn-dl.") && l.ends_with("/tailscale-tiny_1.104.7_aarch64_cortex-a53.ipk")), "{calls}");
+    assert!(!calls.contains("opkg upgrade tailscale-tiny") && !calls.contains("opkg install tailscale-tiny"), "{calls}");
+    let audit = e.audit_all();
+    assert!(audit.contains("sha256 8b513f23:95c60e10:4063d115:468645ca:b2cf2ef8:3afe1248:f6e84e66:cf3ebd70 from the verified CellCore feed"), "{audit}");
     let (s, v) = e.call(Method::GET, "/api/v1/vpn/packages", "").await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["packages"][0]["installed"], "1.104.7");
+}
+
+#[tokio::test]
+async fn pinned_package_with_the_wrong_bytes_is_never_installed() {
+    let e = setup("pkg-tamper").await;
+    std::fs::write(e.dir.join("st/ipk_tampered"), "1").unwrap();
+    let (s, v) = e.call(Method::POST, "/api/v1/vpn/packages", r#"{"package":"wgcf","action":"install"}"#).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let j = wait_pkg_job().await;
+    assert_eq!(j.state, "failed", "{j:?}");
+    assert!(j.message.as_deref().unwrap().contains("SHA-256 mismatch"), "{j:?}");
+    assert!(!e.calls().contains("opkg install"), "{}", e.calls());
+}
+
+#[tokio::test]
+async fn package_install_is_refused_when_the_feed_index_does_not_verify() {
+    let e = setup("pkg-badsig").await;
+    let mut idx = std::fs::read(e.dir.join("fx/Packages")).unwrap();
+    idx.extend_from_slice(b"\nPackage: wgcf\nVersion: 99.0\nFilename: wgcf_99.0_aarch64_generic.ipk\nSHA256sum: 0000000000000000000000000000000000000000000000000000000000000000\n");
+    std::fs::write(e.dir.join("fx/Packages"), idx).unwrap();
+    let (s, v) = e.call(Method::POST, "/api/v1/vpn/packages", r#"{"package":"wgcf","action":"install"}"#).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("does not verify"), "{v}");
+    assert!(super::pkg::read_job().is_none());
+    assert!(!e.calls().contains("opkg"), "{}", e.calls());
+    assert!(e.audit_all().contains("refused"));
+}
+
+#[tokio::test]
+async fn distribution_packages_need_signature_checking_and_a_good_update() {
+    let e = setup("pkg-system").await;
+    // No `option check_signature`: nothing may be installed, from any feed.
+    std::fs::write(e.dir.join("st/opkg.conf"), "dest root /\n").unwrap();
+    for pkg in ["wireguard-tools", "tailscale-tiny"] {
+        let (s, v) = e.call(Method::POST, "/api/v1/vpn/packages", &format!(r#"{{"package":"{pkg}","action":"install"}}"#)).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("signature checking is off"), "{v}");
+    }
+    assert!(!e.calls().contains("opkg"), "{}", e.calls());
+
+    // Signature checking on, but `opkg update` fails: stop before installing.
+    std::fs::write(e.dir.join("st/opkg.conf"), "dest root /\noption check_signature\n").unwrap();
+    std::fs::write(e.dir.join("st/opkg_update_fails"), "1").unwrap();
+    let (s, v) = e.call(Method::POST, "/api/v1/vpn/packages", r#"{"package":"wireguard-tools","action":"install"}"#).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let j = wait_pkg_job().await;
+    assert_eq!(j.state, "failed", "{j:?}");
+    assert!(j.message.as_deref().unwrap().contains("opkg update failed"), "{j:?}");
+    assert!(!e.calls().contains("opkg install"), "{}", e.calls());
+
+    // Update succeeds: installed by name from the distribution feeds.
+    std::fs::remove_file(e.dir.join("st/opkg_update_fails")).unwrap();
+    let (s, v) = e.call(Method::POST, "/api/v1/vpn/packages", r#"{"package":"wireguard-tools","action":"install"}"#).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let j = wait_pkg_job().await;
+    assert_eq!(j.state, "succeeded", "{j:?} {}", e.read("run/pkg-job.log"));
+    assert!(e.calls().contains("opkg install wireguard-tools"), "{}", e.calls());
+}
+
+#[tokio::test]
+async fn a_pinned_package_installs_even_when_another_feed_fails_to_update() {
+    // One configured feed is unreachable or unsigned: `opkg update` exits
+    // non-zero although the other lists were refreshed.
+    let e = setup("pkg-updfail").await;
+    std::fs::write(e.dir.join("st/opkg_update_fails"), "1").unwrap();
+    let (s, v) = e.call(Method::POST, "/api/v1/vpn/packages", r#"{"package":"wgcf","action":"install"}"#).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let j = wait_pkg_job().await;
+    let log = e.read("run/pkg-job.log");
+    assert_eq!(j.state, "succeeded", "{j:?} {log}");
+    assert!(j.message.is_none(), "{j:?}");
+    assert!(log.contains("WARNING: opkg update reported a failure"), "{log}");
+    // Still only the hash-verified file, never by name.
+    let calls = e.calls();
+    assert!(calls.lines().any(|l| l.starts_with("opkg install /") && l.ends_with("/wgcf_2.3.1_aarch64_generic.ipk")), "{calls}");
+    assert!(!calls.contains("opkg install wgcf"), "{calls}");
+
+    // If opkg then cannot install it, the result says why that may be.
+    std::fs::write(e.dir.join("st/opkg_install_fails"), "1").unwrap();
+    let (s, v) = e.call(Method::POST, "/api/v1/vpn/packages", r#"{"package":"wgcf","action":"install"}"#).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let j = wait_pkg_job().await;
+    assert_eq!(j.state, "failed", "{j:?}");
+    assert!(j.message.as_deref().unwrap().contains("after opkg update reported a failure"), "{j:?}");
+
+    // The hash check is not relaxed by any of this.
+    std::fs::remove_file(e.dir.join("st/opkg_install_fails")).unwrap();
+    std::fs::write(e.dir.join("st/ipk_tampered"), "1").unwrap();
+    let before = e.calls().matches("opkg install").count();
+    let (s, v) = e.call(Method::POST, "/api/v1/vpn/packages", r#"{"package":"wgcf","action":"install"}"#).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let j = wait_pkg_job().await;
+    assert!(j.message.as_deref().unwrap().contains("SHA-256 mismatch"), "{j:?}");
+    assert_eq!(e.calls().matches("opkg install").count(), before);
+}
+
+#[tokio::test]
+async fn a_test_with_its_own_sandbox_never_gets_these_mocks() {
+    // While this module's process-wide tool override is active, a caller
+    // inside its own sandbox (any other test running in parallel) must get
+    // its own tools, and a missing tool must not fall through to the mocks.
+    let e = setup("override-scope").await;
+    let sbx = crate::paths::TestSandbox::new("vpn-override-scope");
+    sbx.write_exec("/bin/fw4", "#!/bin/sh\necho own-fw4\n");
+    let (own, missing) = crate::paths::TEST_ENV
+        .scope(sbx.env(), async {
+            (
+                crate::admin::exec::run("fw4", &["reload"], crate::admin::exec::ExecOpts::new(5, 1024)).await,
+                crate::admin::exec::run("curl", &["https://feed.example/cc/Packages"], crate::admin::exec::ExecOpts::new(5, 1024)).await,
+            )
+        })
+        .await;
+    assert_eq!(own.unwrap().stdout_str().trim(), "own-fw4");
+    assert!(missing.is_err(), "the sandbox has no curl; the vpn mock must not answer");
+    assert!(!e.calls().contains("fw4") && !e.calls().contains("curl"), "{}", e.calls());
+    // Outside a sandbox the override still applies.
+    drop(sbx);
+    let out = crate::admin::exec::run("fw4", &["reload"], crate::admin::exec::ExecOpts::new(5, 1024)).await.unwrap();
+    assert!(out.ok());
+    assert!(e.calls().contains("fw4 reload"), "{}", e.calls());
 }
 
 #[tokio::test]
@@ -788,19 +935,13 @@ async fn tailscale_service_stop_waits_for_async_procd_exit() {
     let e = setup("ts_settle").await;
     std::fs::write(e.dir.join("st/ts_running"), "running\n").unwrap();
     let init_mock = e.dir.join("bin/etc__init.d__tailscale");
-    std::fs::write(
+    crate::paths::write_executable(
         &init_mock,
-        format!(
+        &format!(
             "#!/bin/sh\nM={}\ncase \"$1\" in\n  stop) echo 1 > $M/st/ts_stopping;;\n  status) if [ -f $M/st/ts_stopping ]; then rm -f $M/st/ts_stopping; echo running; else echo inactive; fi;;\n  enabled) exit 0;;\nesac\nexit 0\n",
             e.dir.display()
         ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&init_mock, std::fs::Permissions::from_mode(0o755));
-    }
+    );
     let (s, v) = e.call(Method::POST, "/api/v1/vpn/tailscale/service", r#"{"action":"stop"}"#).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["running"], false);
