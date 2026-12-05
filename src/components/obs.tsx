@@ -103,10 +103,11 @@ export function EventRow({ event, showDate = false }: { event: ObsEvent; showDat
         {showDate ? formatDateTime(event.ts) : formatClock(event.ts)}
       </time>
       <Icon className={cn("mt-[3px] h-3.5 w-3.5 shrink-0", tone.text)} aria-hidden />
-      {/* One line each: the title (cut with an ellipsis, whole in the tooltip), then what kind of
-          event it was and how long ago. Side by side from 1024 px, stacked below. */}
+      {/* The title, then what kind of event it was and how long ago. Stacked below 1024 px, where
+          the title wraps; side by side from 1024 px, where it is cut with an ellipsis (whole in the
+          tooltip). */}
       <div className="min-w-0 flex-1 lg:flex lg:items-baseline lg:gap-2">
-        <div className="truncate font-[550] text-ink" title={event.title}>
+        <div className="font-[550] text-ink [overflow-wrap:anywhere] lg:truncate" title={event.title}>
           {event.title}
         </div>
         <div className="shrink-0 whitespace-nowrap text-xs text-muted">

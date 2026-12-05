@@ -180,13 +180,18 @@ export function Facts({ children, cols = 3, className }: { children: React.React
   );
 }
 
-export function Fact({ label, children, sub, title, wrap = false }: { label: React.ReactNode; children: React.ReactNode; sub?: React.ReactNode; title?: string; wrap?: boolean }) {
+export function Fact({ label, children, sub, title }: { label: React.ReactNode; children: React.ReactNode; sub?: React.ReactNode; title?: string }) {
   return (
     <div>
       <dt>{label}</dt>
-      <dd title={title} data-wrap={wrap ? "" : undefined}>
+      <dd title={title}>
         {children}
-        {sub != null && sub !== "" && <small>{sub}</small>}
+        {sub != null && sub !== "" && (
+          <>
+            {" "}
+            <small>{sub}</small>
+          </>
+        )}
       </dd>
     </div>
   );

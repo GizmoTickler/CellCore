@@ -439,17 +439,17 @@
     line-height: 16px;
     color: var(--qm-muted);
   }
+  /* Values wrap rather than clip: at 360 px a fact column is about 150 px, too narrow for a value
+     and its note on one line. The note is an inline block, so it drops below the value as a whole
+     and only breaks itself when it is wider than the column (a long address, say). The gap before
+     it is a space in the markup, so a note that wraps starts flush with the value. */
   .qm-facts dd {
     font-weight: 550;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .qm-facts dd[data-wrap] {
-    white-space: normal;
+    overflow-wrap: anywhere;
   }
   .qm-facts dd small {
-    margin-left: 4px;
+    display: inline-block;
+    max-width: 100%;
     font-size: 12px;
     font-weight: 400;
     color: var(--qm-muted);

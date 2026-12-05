@@ -16,7 +16,7 @@
  *
  * Options
  *   --out <dir>        output directory (default: shots/ in the repo root, gitignored)
- *   --sizes <list>     phone,desktop (default both): 390x844 @2x touch, 1440x900 @1x
+ *   --sizes <list>     phone,narrow,desktop (default phone,desktop): 390x844 @2x touch, 360x780 @2x touch, 1440x900 @1x
  *   --themes <list>    light,dark,black (default light,dark)
  *   --full             capture the whole scrollable page instead of the first viewport
  *   --wait <ms>        settle time after load (default 1600; live frames arrive every second)
@@ -57,6 +57,7 @@ const routesArg = argv.filter((a, i) => !a.startsWith("--") && !(i > 0 && argv[i
 
 const SIZES = {
   phone: { width: 390, height: 844, deviceScaleFactor: 2, mobile: true },
+  narrow: { width: 360, height: 780, deviceScaleFactor: 2, mobile: true },
   desktop: { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false },
 };
 const sizes = opt("sizes", "phone,desktop").split(",");

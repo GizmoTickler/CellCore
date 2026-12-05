@@ -139,7 +139,7 @@ const LinkSection = React.memo(function LinkSection() {
         </div>
       ) : (
         <Facts className="mt-5">
-          <Fact label="Path" sub={pathRole} title={`${verdict.path.value} ${verdict.path.sub}`} wrap>
+          <Fact label="Path" sub={pathRole} title={`${verdict.path.value} ${verdict.path.sub}`}>
             {verdict.path.value}
           </Fact>
           <Fact label="Internet" sub={verdict.latencyMs != null ? (verdict.lossPct ? `${verdict.lossPct}% loss` : "no loss") : verdict.internet.sub} title={`${verdict.internet.value} ${verdict.internet.sub}`}>
@@ -444,7 +444,7 @@ const UsageSection = React.memo(function UsageSection() {
       {quota != null && used != null && (
         <div className="mt-3 border-t border-rule pt-3">
           <div className="mb-1.5 flex items-baseline justify-between gap-3 text-xs text-muted">
-            <span className="min-w-0 truncate">
+            <span className="min-w-0">
               Plan <Fig className="text-ink">{formatPlan(quota)}</Fig> · {cycle!.daysRemaining} {cycle!.daysRemaining === 1 ? "day" : "days"} left
               {cycle!.projectedPct != null ? ` · on pace for ${Math.round(cycle!.projectedPct)}%` : ""}
             </span>
