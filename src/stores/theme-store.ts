@@ -92,6 +92,7 @@ interface ThemeState {
 
 /** Keep these keys in step with public/theme-init.js, which applies them before first paint. */
 const THEME_MODE_STORAGE_KEY = "qm-theme-mode";
+const LEGACY_THEME_STORAGE_KEY = "qm-theme-v32";
 const SKIN_STORAGE_KEY = "qm-skin";
 const LAYOUT_STORAGE_KEY = "qm-layout";
 const MOTION_STORAGE_KEY = "qm-motion";
@@ -184,7 +185,17 @@ const initialSkin: Skin = normalizeSkin(read(SKIN_STORAGE_KEY));
 
 const initialThemeMode: ThemeMode = (() => {
   const v = read(THEME_MODE_STORAGE_KEY);
-  return v === "dark" || v === "light" ? v : "auto";
+  if (v === "dark" || v === "light") return v;
+  if (v == null) {
+    // Builds before v3 stored an explicit light/dark choice under the legacy key: carry it over
+    // instead of silently flipping the console to the OS preference after the update.
+    const legacy = read(LEGACY_THEME_STORAGE_KEY);
+    if (legacy === "dark" || legacy === "light") {
+      store(THEME_MODE_STORAGE_KEY, legacy);
+      return legacy;
+    }
+  }
+  return "auto";
 })();
 
 const initialLayoutPref: LayoutPref = (() => {

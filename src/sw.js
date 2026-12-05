@@ -7,9 +7,11 @@
  *  - The hashed shell assets (entry script, vendor chunk, stylesheet, the two fonts) are
  *    precached at install and served cache-first: their names change with their content.
  *  - Other hashed files under /assets/ are cached as they are first used.
- *  - A navigation goes to the network first (so a new build is picked up at once); if the gateway
- *    does not answer within NAV_TIMEOUT_MS the cached shell is served and the app's own
- *    unreachable screen takes over.
+ *  - A navigation to the console's own shell (/, /index.html, /login.html) goes to the network
+ *    first (so a new build is picked up at once); if the gateway does not answer within
+ *    NAV_TIMEOUT_MS and a shell is cached, the cached shell is served and the app's own
+ *    unreachable screen takes over. Any other document on this origin (LuCI is proxied under
+ *    /cgi-bin/luci, /luci-static and /ubus) is never intercepted and never stored.
  *  - /api/ is never touched, and an HTML answer is never stored for an asset URL (an older
  *    gateway answers a missing asset with the HTML shell).
  */
@@ -62,25 +64,30 @@ self.addEventListener("activate", (event) => {
   );
 });
 
+/* The console is a single page: only these paths are its shell. Everything else on this origin
+   (LuCI under /cgi-bin/, /luci-static/, /ubus, downloads) is not ours to answer or to store. */
+function isShellPath(pathname) {
+  return pathname === "/" || pathname === "/index.html" || pathname === "/login.html";
+}
+
 async function navigation(request) {
   const cache = await caches.open(SHELL_CACHE);
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), NAV_TIMEOUT_MS);
+  const cached = await cache.match(SHELL_URL);
+  // The timeout exists to fall back to the cached shell. With nothing cached there is nothing to
+  // fall back to, and aborting would only turn a slow answer into an error.
+  const controller = cached ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), NAV_TIMEOUT_MS) : null;
   try {
-    const res = await fetch(request, { signal: controller.signal });
+    const res = await fetch(request, controller ? { signal: controller.signal } : undefined);
     if (storable(res) && isHtml(res)) await cache.put(SHELL_URL, await plain(res.clone()));
     // A gateway that is up but failing (5xx while services restart) still gets the cached shell.
-    if (res.status >= 500) {
-      const cached = await cache.match(SHELL_URL);
-      if (cached) return cached;
-    }
+    if (res.status >= 500 && cached) return cached;
     return res;
   } catch (err) {
-    const cached = await cache.match(SHELL_URL);
     if (cached) return cached;
     throw err;
   } finally {
-    clearTimeout(timer);
+    if (timer != null) clearTimeout(timer);
   }
 }
 
@@ -100,7 +107,8 @@ self.addEventListener("fetch", (event) => {
   if (url.origin !== self.location.origin) return;
   if (url.pathname.indexOf("/api/") === 0) return;
   if (request.mode === "navigate") {
-    event.respondWith(navigation(request));
+    // Only the console's own shell; a LuCI page or any other document goes straight to the network.
+    if (isShellPath(url.pathname)) event.respondWith(navigation(request));
     return;
   }
   if (url.pathname.indexOf("/assets/") === 0) {

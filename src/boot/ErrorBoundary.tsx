@@ -1,6 +1,6 @@
 import React from "react";
 import { BrandMark } from "../components/brand";
-import { isChunkLoadError, reloadForNewBuild } from "../lib/chunk-reload.ts";
+import { isChunkLoadError, reloadIfNewBuild } from "../lib/chunk-reload.ts";
 
 interface Props {
   children: React.ReactNode;
@@ -16,9 +16,9 @@ interface State {
 }
 
 /**
- * Catches render and lazy-import failures. A stale code chunk (the gateway was updated while this
- * tab was open) reloads once to pick up the new build; anything else shows what failed, with a
- * reload and a way to copy the details. Without this a render error unmounts the whole console.
+ * Catches render and lazy-import failures. A code chunk that failed to load reloads the page once
+ * if the gateway confirms it now serves a new build; otherwise (the gateway is unreachable) and
+ * for any other error it shows what failed, with a reload and a way to copy the details. Without this a render error unmounts the whole console.
  */
 export class ErrorBoundary extends React.Component<Props, State> {
   state: State = { error: null, copied: false };
@@ -28,7 +28,7 @@ export class ErrorBoundary extends React.Component<Props, State> {
   }
 
   componentDidCatch(error: unknown) {
-    if (isChunkLoadError(error)) reloadForNewBuild();
+    if (isChunkLoadError(error)) void reloadIfNewBuild();
   }
 
   componentDidUpdate(prev: Props) {
@@ -62,12 +62,12 @@ export class ErrorBoundary extends React.Component<Props, State> {
           <div className="flex items-center gap-3">
             <BrandMark />
             <h1 className="qm-display text-[1.3rem] font-semibold text-ink">
-              {stale ? "The gateway was updated" : page ? "The console hit a problem" : "This view hit a problem"}
+              {stale ? "Part of the console did not load" : page ? "The console hit a problem" : "This view hit a problem"}
             </h1>
           </div>
           <p className="mt-3 text-[13.5px] text-ink-2">
             {stale
-              ? "This tab is running an older version of the console than the gateway now serves. Reload to continue."
+              ? "The gateway did not answer, or it was updated while this tab was open. Nothing was changed on the gateway. Reload once it is reachable again."
               : "Something in the page failed to render. The gateway itself is not affected. Reloading usually clears it."}
           </p>
           <div className="mt-5 flex flex-wrap gap-2">

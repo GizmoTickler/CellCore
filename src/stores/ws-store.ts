@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { apiFetch } from "../lib/api";
+import { createHydrateGate } from "../lib/hydrate-gate.ts";
 import { pickActiveRmnetInterfaces } from "../lib/parsers";
 import { HIDDEN_PAUSE_AFTER_MS, mayPauseWhenHidden, wakeAction } from "../lib/visibility-policy.ts";
 import { useAuthStore } from "./auth-store";
@@ -37,7 +38,6 @@ const INITIAL_SPEEDTEST: SpeedtestLiveState = {
 
 let socket: WebSocket | null = null;
 let reconnectTimer: number | null = null;
-let hydrating = false;
 let lastHydrateAt = 0;
 let watchdog: number | null = null;
 let everOpened = false;
@@ -246,57 +246,10 @@ export const useWsStore = create<WsStoreState>((set, get) => ({
     }
   },
 
-  hydrateBootstrap: async (opts) => {
-    if (hydrating) return;
-    hydrating = true;
-    // A speculative call runs in parallel with the session check at boot: a 401 there is an
-    // ordinary "not signed in" and must not redirect or mark the store as hydrated.
-    const speculative = Boolean(opts?.speculative);
-    try {
-      const boot = await apiFetch<BootstrapPayload>("/api/v1/bootstrap", speculative ? { skipAuthRedirect: true } : undefined);
-      lastHydrateAt = Date.now();
-      set((state) => {
-        const pings = Array.isArray(boot.pingHistory)
-          ? boot.pingHistory.map((p) => normalizePing(p)).slice(-180)
-          : state.pingHistory;
-        const ifaces = Array.isArray(boot.traffic?.interfaces) ? boot.traffic.interfaces : [];
-        const hist = Array.isArray(boot.traffic?.history) ? boot.traffic.history : state.traffic.history;
-        return {
-          hydrated: true,
-          version: boot.version || state.version,
-          modem: boot.modem ?? state.modem,
-          signalHistory: boot.signalHistory ?? state.signalHistory,
-          rsrqHistory: boot.rsrqHistory ?? state.rsrqHistory,
-          traffic: buildTrafficState(
-            ifaces,
-            hist,
-            state.traffic,
-            boot.traffic?.primaryIface,
-            boot.traffic?.lanIface
-          ),
-          dataUsage: boot.dataUsage ?? state.dataUsage,
-          usageSummary: boot.dataUsage?.usageSummary ?? state.usageSummary,
-          pingHistory: pings,
-          ping: pings[pings.length - 1] ?? state.ping,
-          memory: boot.memory ?? state.memory,
-          deviceUptime: normalizeUptime(boot.deviceUptime) ?? state.deviceUptime,
-          sessionUptime: normalizeUptime(boot.sessionUptime) ?? state.sessionUptime,
-          internals: boot.internals ?? state.internals,
-          settings: boot.settings ?? state.settings,
-          speedtest: boot.speedtest ?? state.speedtest,
-          speedtestHistory: Array.isArray(boot.speedtestHistory)
-            ? boot.speedtestHistory
-            : state.speedtestHistory,
-          antennaAlign: boot.antennaAlign ?? state.antennaAlign,
-          alerts: Array.isArray(boot.alerts) ? boot.alerts : state.alerts,
-        };
-      });
-    } catch {
-      if (!speculative) set({ hydrated: true });
-    } finally {
-      hydrating = false;
-    }
-  },
+  // A speculative call runs in parallel with the session check at boot. The gate makes a real
+  // call that arrives meanwhile wait for it and, if it failed, run its own request, so a failed
+  // speculative attempt can never leave the signed-in console un-hydrated.
+  hydrateBootstrap: (opts) => hydrateGate(Boolean(opts?.speculative)),
 
   connect: () => {
     if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
@@ -559,6 +512,59 @@ export const useWsStore = create<WsStoreState>((set, get) => ({
     set({ status: "disconnected", stale: false, paused: false });
   },
 }));
+
+/**
+ * One bootstrap request. Resolves true when the store was hydrated from the answer. For a
+ * speculative call a failure (a 401 is an ordinary "not signed in") must not redirect or mark
+ * the store as hydrated; a real call always ends hydrated so the console never waits forever.
+ */
+const hydrateGate = createHydrateGate(async (speculative) => {
+  const set = useWsStore.setState;
+  try {
+    const boot = await apiFetch<BootstrapPayload>("/api/v1/bootstrap", speculative ? { skipAuthRedirect: true } : undefined);
+    lastHydrateAt = Date.now();
+    set((state) => {
+      const pings = Array.isArray(boot.pingHistory)
+        ? boot.pingHistory.map((p) => normalizePing(p)).slice(-180)
+        : state.pingHistory;
+      const ifaces = Array.isArray(boot.traffic?.interfaces) ? boot.traffic.interfaces : [];
+      const hist = Array.isArray(boot.traffic?.history) ? boot.traffic.history : state.traffic.history;
+      return {
+        hydrated: true,
+        version: boot.version || state.version,
+        modem: boot.modem ?? state.modem,
+        signalHistory: boot.signalHistory ?? state.signalHistory,
+        rsrqHistory: boot.rsrqHistory ?? state.rsrqHistory,
+        traffic: buildTrafficState(
+          ifaces,
+          hist,
+          state.traffic,
+          boot.traffic?.primaryIface,
+          boot.traffic?.lanIface
+        ),
+        dataUsage: boot.dataUsage ?? state.dataUsage,
+        usageSummary: boot.dataUsage?.usageSummary ?? state.usageSummary,
+        pingHistory: pings,
+        ping: pings[pings.length - 1] ?? state.ping,
+        memory: boot.memory ?? state.memory,
+        deviceUptime: normalizeUptime(boot.deviceUptime) ?? state.deviceUptime,
+        sessionUptime: normalizeUptime(boot.sessionUptime) ?? state.sessionUptime,
+        internals: boot.internals ?? state.internals,
+        settings: boot.settings ?? state.settings,
+        speedtest: boot.speedtest ?? state.speedtest,
+        speedtestHistory: Array.isArray(boot.speedtestHistory)
+          ? boot.speedtestHistory
+          : state.speedtestHistory,
+        antennaAlign: boot.antennaAlign ?? state.antennaAlign,
+        alerts: Array.isArray(boot.alerts) ? boot.alerts : state.alerts,
+      };
+    });
+    return true;
+  } catch {
+    if (!speculative) set({ hydrated: true });
+    return false;
+  }
+});
 
 function clearHiddenPause() {
   if (hiddenPauseTimer != null) {

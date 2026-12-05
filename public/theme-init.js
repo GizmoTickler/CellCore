@@ -28,6 +28,11 @@
   root.setAttribute("data-skin", skin);
 
   var mode = get("qm-theme-mode");
+  // Builds before v3 stored an explicit light/dark choice under this key; keep honouring it.
+  if (mode == null) {
+    var legacy = get("qm-theme-v32");
+    if (legacy === "dark" || legacy === "light") mode = legacy;
+  }
   var dark = darkOnly[skin] || mode === "dark" || (mode !== "light" && mq("(prefers-color-scheme: dark)"));
   if (dark) root.classList.add("dark");
   else root.classList.remove("dark");

@@ -46,7 +46,11 @@ export function SystemPage() {
       <QueryErrors
         queries={
           tab === "internals"
-            ? [["service internals", ctl.internalsQuery]]
+            ? // Internals also arrive over the live connection; a failed REST call is only an
+              // error when there is nothing at all to show.
+              ctl.internals
+              ? []
+              : [["service internals", ctl.internalsQuery]]
             : tab === "logs"
               ? [["logs", ctl.logsQuery]]
               : tab === "alerts"
