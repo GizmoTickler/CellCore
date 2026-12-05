@@ -364,6 +364,12 @@ assert_cmd_fail "bootstrap.sh rejects disallowed path usr/sbin/cellcored" \
 assert_cmd_fail "bootstrap.sh rejects non-0600 --root-shadow file" \
   "$BOOTSTRAP" --adb --ipk "$TMP_DIR/dummy.ipk" --root-shadow "$TMP_DIR/root_badperm.shadow" --dry-run
 
+printf '%s\n' '$y$j9T$abcdefghijklmnop$ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789./abcd' > "$TMP_DIR/root_yescrypt.shadow"
+chmod 0600 "$TMP_DIR/root_yescrypt.shadow"
+assert_cmd_fail "bootstrap.sh refuses a yescrypt --root-shadow hash" \
+  "$BOOTSTRAP" --adb --ipk "$TMP_DIR/dummy.ipk" --root-shadow "$TMP_DIR/root_yescrypt.shadow" --dry-run
+assert_contains "bootstrap.sh explains the yescrypt refusal" "$LAST_OUT" "yescrypt (\$y\$) hash, which the modem's libc cannot verify"
+
 assert_cmd_fail "bootstrap.sh rejects invalid RFC-1123 --hostname" \
   "$BOOTSTRAP" --adb --ipk "$TMP_DIR/dummy.ipk" --hostname "-invalid_host" --dry-run
 

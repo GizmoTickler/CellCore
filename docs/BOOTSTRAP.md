@@ -75,7 +75,7 @@ Confirm you see `arch=aarch64`, `uid=0`, and at least **32 MiB** free on `/usrda
 ### Full Zero-Touch Provisioning (All Composable Flags)
 
 ```bash
-# Prepare a 0600 file containing a single $6$ / $5$ / $y$ shadow hash:
+# Prepare a 0600 file containing a single $6$ (or $5$) shadow hash; yescrypt $y$ is refused, the modem cannot verify it:
 #   openssl passwd -6 > ./root.shadow && chmod 0600 ./root.shadow
 
 ./bootstrap.sh --adb \
@@ -106,7 +106,7 @@ Confirm you see `arch=aarch64`, `uid=0`, and at least **32 MiB** free on `/usrda
 | `--at-baseline` | Apply SDX75 Ethernet/5G baseline AT commands via `cellctl at` (fallback `/dev/smd7`): `AT+QCFG="pcie/mode",1` and `AT+QMAPWAC=1`. |
 | `--mbn <name>` | With `--at-baseline`: disables MBN AutoSel (`AT+QMBNCFG="AutoSel",0`) and selects `<name>`. |
 | `--lan-gw-ip <ip>` | With `--at-baseline`: configures QMAP LAN IP (`AT+QMAP="LANIP",<start>,<end>,<gw>`). |
-| `--root-shadow <file>` | Read a single `$5$`/`$6$`/`$y$` crypt hash from a `0600` file, update `/etc/shadow` atomically without echoing to stdout or `ps`, and immediately remove the temp file. |
+| `--root-shadow <file>` | Read a single `$5$`/`$6$` crypt hash (yescrypt `$y$` is refused: the modem's libc cannot verify it) from a `0600` file, update `/etc/shadow` atomically without echoing to stdout or `ps`, and immediately remove the temp file. |
 | `--lockdown` | Opt-in final step (runs strictly last; never drops ADB mid-run): requires non-empty `/etc/dropbear/authorized_keys`, disables Dropbear password auth (leaving `Interface` unset so LAN/loopback works), disables `ttyd`, and disables `adbd.init`. |
 | `--dry-run` | Validate all flags, bundles, hashes, and signatures locally and print the execution plan without modifying the modem. |
 | `--revert [--purge]` | Stage reversible rollback to stock factory `ubi0:rootfs`. |

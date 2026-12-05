@@ -338,8 +338,17 @@ validate_root_shadow() {
   fi
   local hash_val
   hash_val=$(grep -v '^[[:space:]]*$' "$sfile" | tr -d '\r\n')
-  if ! printf '%s' "$hash_val" | grep -qE '^\$(5|6|y)\$[A-Za-z0-9./$=+_-]+$'; then
-    echo "ERROR: --root-shadow line must be a valid \$5\$, \$6\$, or \$y\$ crypt hash with no whitespace or colons" >&2
+  case "$hash_val" in
+    '$y$'*|'$gy$'*|'$7$'*)
+      # The modem's musl libc crypt() has no yescrypt/scrypt: a $y$ hash in
+      # /etc/shadow would make every root password login fail.
+      echo "ERROR: --root-shadow holds a yescrypt (\$y\$) hash, which the modem's libc cannot verify; root could no longer log in with a password." >&2
+      echo "       Make a SHA-512 crypt hash instead:  openssl passwd -6   (or: mkpasswd -m sha-512)" >&2
+      return 1
+      ;;
+  esac
+  if ! printf '%s' "$hash_val" | grep -qE '^\$(5|6)\$[A-Za-z0-9./$=+_-]+$'; then
+    echo "ERROR: --root-shadow line must be a SHA-256 (\$5\$) or SHA-512 (\$6\$) crypt hash with no whitespace or colons (make one with: openssl passwd -6)" >&2
     return 1
   fi
 }
