@@ -538,6 +538,26 @@ pub fn validate_name(name: &str) -> Result<String, String> {
     Ok(n.to_string())
 }
 
+/// The time token expiry is checked against.
+///
+/// The modem has no battery-backed clock: until NTP has synced (no SIM
+/// service, cellular down at boot), the wall clock is whatever OpenWrt
+/// restored at boot, or 1970. A clock that is behind would keep an expired
+/// token working, which fails open. So expiry is judged against the later of
+/// the current clock and the latest time this store has itself recorded
+/// with a valid clock (any token's creation or last use): time never runs
+/// backwards for expiry. A clock that is ahead can only make a token expire
+/// early, which fails closed. Tokens with an expiry cannot be created while
+/// the clock is unset (see [`TokenStore::create`]).
+fn expiry_clock(now: u64, tokens: &[TokenRecord]) -> u64 {
+    tokens
+        .iter()
+        .flat_map(|t| [Some(t.created_at), t.last_used_at])
+        .flatten()
+        .filter(|&t| t >= crate::state::MIN_VALID_WALL_CLOCK_SECS)
+        .fold(now, u64::max)
+}
+
 impl TokenStore {
     /// `path = None` keeps tokens in RAM only (tests).
     pub fn new(path: Option<PathBuf>) -> Self {
@@ -643,8 +663,9 @@ impl TokenStore {
     }
 
     pub fn list(&self) -> Vec<TokenInfo> {
-        let now = now_secs();
-        lock(&self.inner).tokens.iter().map(|t| t.info(now)).collect()
+        let g = lock(&self.inner);
+        let now = expiry_clock(now_secs(), &g.tokens);
+        g.tokens.iter().map(|t| t.info(now)).collect()
     }
 
     /// Create a token. Returns its info and the plaintext (shown once).
@@ -661,6 +682,11 @@ impl TokenStore {
             (TokenKind::Rw, None) => Some(DEFAULT_RW_EXPIRY_DAYS),
             (_, days) => days,
         };
+        if effective_days.is_some() && now_secs() < crate::state::MIN_VALID_WALL_CLOCK_SECS {
+            return Err("The clock is not set yet (no time sync), so an expiry date cannot be computed. \
+                        Try again once the modem has synced its time."
+                .into());
+        }
         let id = crate::auth::random_hex(ID_HEX / 2)?;
         let secret = crate::auth::random_hex(SECRET_HEX / 2)?;
         let token = format!("{TOKEN_PREFIX}{id}_{secret}");
@@ -774,12 +800,15 @@ impl TokenStore {
             fail(&mut g);
             return Err(TokenError::Invalid);
         }
-        if g.tokens[idx].expires_at.is_some_and(|e| now >= e) {
+        if g.tokens[idx].expires_at.is_some_and(|e| expiry_clock(now, &g.tokens) >= e) {
             return Err(TokenError::Expired);
         }
         let ip_s = ip.to_string();
         let t = &mut g.tokens[idx];
-        t.last_used_at = Some(now);
+        // A clock that has not been set yet must not move the floor back.
+        if now >= crate::state::MIN_VALID_WALL_CLOCK_SECS || t.last_used_at.is_none() {
+            t.last_used_at = Some(now);
+        }
         t.last_used_ip = Some(ip_s);
         let auth = TokenAuth {
             id: t.id.clone(),
@@ -870,6 +899,34 @@ mod tests {
         assert!(st.create("bad", TokenKind::Read, Some(MAX_EXPIRY_DAYS + 1)).is_err());
         assert!(st.create("bad\nname", TokenKind::Read, None).is_err());
         assert!(st.create("short", TokenKind::Read, None).is_err(), "duplicate name");
+    }
+
+    #[test]
+    fn expiry_is_judged_against_a_clock_that_never_runs_backwards() {
+        let min = crate::state::MIN_VALID_WALL_CLOCK_SECS;
+        let st = TokenStore::ram_only();
+        let (_, tok) = st.create("rw", TokenKind::Rw, None).unwrap();
+        let created = lock(&st.inner).tokens[0].created_at;
+        // The token expired yesterday by the time it was last used (valid clock).
+        {
+            let mut g = lock(&st.inner);
+            g.tokens[0].expires_at = Some(created + 86_400);
+            g.tokens[0].last_used_at = Some(created + 2 * 86_400);
+        }
+        let g = lock(&st.inner);
+        // After a reboot without time sync the clock reads 1970, or a stale
+        // restored date before the expiry: the token stays expired either way.
+        for unsynced in [0, 42, min - 1, created + 3600] {
+            assert!(expiry_clock(unsynced, &g.tokens) >= g.tokens[0].expires_at.unwrap(), "{unsynced}");
+        }
+        // A later, synced clock is used as is.
+        assert_eq!(expiry_clock(created + 10 * 86_400, &g.tokens), created + 10 * 86_400);
+        // Times recorded while the clock was unset never raise the floor.
+        let bogus = vec![TokenRecord { created_at: 5, last_used_at: Some(7), ..g.tokens[0].clone() }];
+        assert_eq!(expiry_clock(3, &bogus), 3);
+        drop(g);
+        assert_eq!(st.authenticate(&tok, ip("192.0.2.9")), Err(TokenError::Expired));
+        assert!(st.list()[0].expired);
     }
 
     #[test]
