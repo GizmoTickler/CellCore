@@ -107,7 +107,7 @@ const LinkSection = React.memo(function LinkSection() {
   return (
     <section
       aria-labelledby="st-link"
-      className={cn(tone === "warn" && "bg-warn-soft", tone === "bad" && "bg-bad-soft", (tone === "warn" || tone === "bad") && "max-lg:-mx-4 max-lg:px-4 lg:-ml-4 lg:rounded-[6px] lg:!pl-4")}
+      className={cn(tone === "warn" && "bg-warn-soft", tone === "bad" && "bg-bad-soft", (tone === "warn" || tone === "bad") && "max-lg:-mx-4 max-lg:!px-4 lg:-ml-4 lg:rounded-[6px] lg:!pl-4")}
     >
       <div className="qm-sec-h">
         <span className="qm-eyebrow">Link</span>
