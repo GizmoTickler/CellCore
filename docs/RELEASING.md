@@ -79,7 +79,10 @@ v<version>`) and put the `install.sh` SHA-256 that `build` printed into the rele
 - `publish` times out: the branch was not pushed or GitHub has not refreshed yet; run it again.
 - `deploy staging` fails: the QA modem either refused the upgrade (`cellctl upgrade --check`
   prints why) or rolled back (the OTA card and `/tmp/cellcore/ota-upgrade.json` say `rollback: ok`
-  or `rollback: failed`). Production has not seen the release. Fix forward with a new package
+  or `rollback: failed`; `rollback: none` means nothing was changed, for example the download
+  failed or opkg was busy). "An upgrade is already running" means another upgrade holds
+  `/tmp/cellcore/ota.lock` (started from the UI, or an earlier `deploy` still in its health gate);
+  wait for it to finish. Production has not seen the release. Fix forward with a new package
   revision (`2.1.2-2`); do not reuse a version that was published.
 - To withdraw a release from staging, push the previous release commit to `staging` again.
 
