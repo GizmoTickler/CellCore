@@ -784,7 +784,7 @@ pub(crate) fn parse_nr5g_tx_pwr(body: &str) -> Option<String> {
 /// With no registered cell there is no link for the per-link readings to
 /// describe: whatever CSI, MCS, rank, pathloss, transmit power or BLER the
 /// modem still reports is left over (or from an attach attempt). Measured
-/// neighbour beams and the RRC state stay.
+/// beams (none tagged serving) and the RRC state stay.
 ///
 /// The null-cipher alert is not cleared here. It already needs RRC
 /// CONNECTED in the same poll (`parse_used_algo`), so with no RRC
@@ -810,6 +810,10 @@ pub(crate) fn scrub_phy_without_cell(phy: &mut PhyDiagnostics, registered: bool)
     phy.lte_dl_bler = None;
     if let Some(sec) = phy.air_security.as_mut() {
         sec.unregistered = sec.null_cipher_alert;
+    }
+    // Measured beams stay, but none of them serves the modem.
+    for b in &mut phy.ssb_beams {
+        b.is_serving = false;
     }
 }
 
@@ -2011,6 +2015,8 @@ mod tests {
         assert!(sec.null_cipher_alert && !sec.unregistered);
         assert_eq!((unreg.nr5g_csi, unreg.nr5g_dl_mcs.is_some(), unreg.nr5g_pathloss_db, unreg.nr5g_active_rank), (None, false, None, None));
         assert_eq!(unreg.ssb_beams.len(), phy.ssb_beams.len(), "measured beams stay");
+        assert!(phy.ssb_beams.iter().any(|b| b.is_serving), "the fixture has a serving beam");
+        assert!(unreg.ssb_beams.iter().all(|b| !b.is_serving), "no serving cell: no beam is serving");
         let mut reg = phy.clone();
         scrub_phy_without_cell(&mut reg, true);
         assert_eq!(reg, phy, "registered: untouched");
