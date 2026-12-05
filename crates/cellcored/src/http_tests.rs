@@ -876,6 +876,137 @@ fn handshake_crypto_cannot_take_more_than_the_tokio_workers() {
     assert!(d.max_handshakes_per_ip < d.max_handshakes, "one client must not take every handshake slot");
 }
 
+#[test]
+fn per_client_limits_count_ipv4_addresses_and_ipv6_slash_64s() {
+    let k = |s: &str| client_key(s.parse().unwrap()).to_string();
+    assert_eq!(k("192.168.224.50"), "192.168.224.50");
+    assert_eq!(k("::ffff:192.168.224.50"), "192.168.224.50");
+    assert_eq!(k("2001:db8:1:2:aaaa:bbbb:cccc:dddd"), "2001:db8:1:2::");
+    assert_eq!(k("2001:db8:1:2::1"), k("2001:db8:1:2:ffff::9"));
+    assert_ne!(k("2001:db8:1:2::1"), k("2001:db8:1:3::1"));
+    // Addresses of one /64 share the per-client waiting slots.
+    let t = Arc::new(ConnTracker::new(ConnLimits::default()));
+    let held: Vec<_> = (1..=6).map(|i| t.try_hello(format!("2001:db8::{i}").parse().unwrap(), false).expect("slot")).collect();
+    assert!(t.try_hello("2001:db8::99".parse().unwrap(), false).is_none());
+    assert!(t.try_hello("2001:db8:0:1::1".parse().unwrap(), false).is_some());
+    drop(held);
+    assert!(t.try_hello("2001:db8::99".parse().unwrap(), false).is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_known_peer_gets_the_reserved_crypto_slot_when_the_others_are_busy() {
+    let t = Arc::new(ConnTracker::new(ConnLimits::default()));
+    let x: std::net::IpAddr = "192.168.224.60".parse().unwrap();
+    let y: std::net::IpAddr = "192.168.224.61".parse().unwrap();
+    let owner: std::net::IpAddr = "192.168.224.62".parse().unwrap();
+    let _x = t.handshake_permit(x, false).await.expect("x");
+    let _y = t.handshake_permit(y, false).await.expect("y");
+    // Both general slots are held (e.g. two clients stalling after their ClientHello).
+    assert!(t.handshake_permit(owner, false).await.is_none(), "an unknown client waits them out");
+    let start = tokio::time::Instant::now();
+    let _o = t.handshake_permit(owner, true).await.expect("the owner uses the reserved slot");
+    assert_eq!(start.elapsed(), Duration::ZERO);
+}
+
+#[tokio::test]
+async fn connections_that_never_send_a_client_hello_do_not_block_a_real_handshake() {
+    let dir = std::env::temp_dir().join(format!("qm-tls-stall-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
+    generate_self_signed_cert(&cert, &key, None).unwrap();
+    let server_cfg = Arc::new(load_tls_config(&cert, &key).unwrap());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let slots = Arc::new(ConnTracker::new(ConnLimits::default()));
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<std::net::IpAddr>();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, peer)) = listener.accept().await else { return };
+            let slots = Arc::clone(&slots);
+            let cfg = Arc::clone(&server_cfg);
+            let done = done_tx.clone();
+            tokio::spawn(async move {
+                if let Some(mut tls) = accept_tls(stream, peer.ip(), false, &slots, async { cfg }).await {
+                    let _ = done.send(peer.ip());
+                    let _ = tls.write_all(b"ok").await;
+                    let _ = tls.shutdown().await;
+                }
+            });
+        }
+    });
+
+    // 32 connections from 8 addresses that open TCP and send nothing: far
+    // more than the 2 crypto slots.
+    let mut stalled = Vec::new();
+    for a in 2..10u8 {
+        for _ in 0..4 {
+            let sock = tokio::net::TcpSocket::new_v4().unwrap();
+            sock.bind(std::net::SocketAddr::from(([127, 0, 0, a], 0))).unwrap();
+            stalled.push(sock.connect(addr).await.unwrap());
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // A real client from another address completes its handshake at once.
+    // The test certificate is a self-signed CA, which webpki refuses as a
+    // server certificate; certificate checks are not what this test is about.
+    #[derive(Debug)]
+    struct AnyCert;
+    impl rustls::client::danger::ServerCertVerifier for AnyCert {
+        fn verify_server_cert(
+            &self,
+            _: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: &rustls::pki_types::ServerName<'_>,
+            _: &[u8],
+            _: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            rustls::crypto::ring::default_provider().signature_verification_algorithms.supported_schemes()
+        }
+    }
+    let client_cfg = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AnyCert))
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+    let started = std::time::Instant::now();
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let name = rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap();
+    let mut tls = tokio::time::timeout(Duration::from_secs(2), connector.connect(name, tcp))
+        .await
+        .expect("handshake blocked by stalled connections")
+        .expect("handshake failed");
+    let mut buf = Vec::new();
+    let _ = tls.read_to_end(&mut buf).await;
+    assert_eq!(buf, b"ok");
+    assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+    assert_eq!(done_rx.recv().await, Some("127.0.0.1".parse().unwrap()));
+    // The stalled ones are still waiting for their ClientHello; none of them got through.
+    assert!(done_rx.try_recv().is_err());
+    drop(stalled);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test(start_paused = true)]
 async fn tls_handshakes_are_bounded_globally_and_per_address() {
     let limits = ConnLimits { max_handshakes: 3, max_handshakes_per_ip: 2, handshake: Duration::from_secs(5), ..ConnLimits::default() };
@@ -884,19 +1015,19 @@ async fn tls_handshakes_are_bounded_globally_and_per_address() {
     let b: std::net::IpAddr = "192.168.224.51".parse().unwrap();
     let c: std::net::IpAddr = "192.168.224.52".parse().unwrap();
 
-    let a1 = t.handshake_permit(a).await.expect("first");
-    let _a2 = t.handshake_permit(a).await.expect("second");
+    let a1 = t.handshake_permit(a, false).await.expect("first");
+    let _a2 = t.handshake_permit(a, false).await.expect("second");
     // a third stalled handshake from the same address waits behind its own and gives up
     let t0 = tokio::time::Instant::now();
-    assert!(t.handshake_permit(a).await.is_none());
+    assert!(t.handshake_permit(a, false).await.is_none());
     assert!(t0.elapsed() >= limits.handshake);
     // it did not take a global slot while waiting: another client still gets in
-    let _b1 = t.handshake_permit(b).await.expect("other client");
+    let _b1 = t.handshake_permit(b, false).await.expect("other client");
     // now all three global slots are busy
-    assert!(t.handshake_permit(c).await.is_none());
+    assert!(t.handshake_permit(c, false).await.is_none());
     // finishing one frees a slot straight away
     drop(a1);
-    let _c1 = t.handshake_permit(c).await.expect("slot released");
+    let _c1 = t.handshake_permit(c, false).await.expect("slot released");
     // per-address bookkeeping does not grow without bound
     assert!(t.hs_per_ip.lock().unwrap().len() <= 3);
     drop((_a2, _b1, _c1));

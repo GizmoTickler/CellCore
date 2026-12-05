@@ -29,7 +29,6 @@ use tokio::{
     net::TcpListener,
     sync::RwLock,
 };
-use tokio_rustls::TlsAcceptor;
 use tower::Service;
 
 use crate::{handlers, state::AppState};
@@ -140,6 +139,7 @@ pub async fn serve_http_and_https(
     for addr in https_addrs {
         let listener = bind_tcp_freebind(addr)?;
         let r = router.clone();
+        let auth = state.auth.clone();
         let tls_ref = Arc::clone(&tls_cfg);
         let slots = Arc::clone(&slots);
         let hs_slots = Arc::clone(&slots);
@@ -147,17 +147,15 @@ pub async fn serve_http_and_https(
             let srv = r.clone();
             let tls_ref = Arc::clone(&tls_ref);
             let hs_slots = Arc::clone(&hs_slots);
+            let known = auth.is_known_peer(peer.ip());
             async move {
                 let _permit = permit;
                 // Handshake crypto is the only CPU an unauthenticated client
-                // can make the daemon spend: bound how many run at once.
-                let Some(hs) = hs_slots.handshake_permit(peer.ip()).await else {
-                    return;
-                };
-                let acceptor = TlsAcceptor::from(Arc::clone(&*tls_ref.read().await));
-                let accepted = tokio::time::timeout(limits.handshake, acceptor.accept(stream)).await;
-                drop(hs);
-                if let Ok(Ok(tls_stream)) = accepted {
+                // can make the daemon spend: bound how many run at once, and
+                // keep clients that stall before their ClientHello out of it.
+                let config = async { Arc::clone(&*tls_ref.read().await) };
+                let accepted = accept_tls(stream, peer.ip(), known, &hs_slots, config).await;
+                if let Some(tls_stream) = accepted {
                     let is_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
                     serve_connection_with(tls_stream, srv, peer, limits, is_h2).await;
                 }
@@ -199,8 +197,18 @@ pub struct ConnLimits {
     /// heavy clients have filled the rest.
     pub reserved: usize,
     pub light_client: usize,
-    /// TLS handshake must complete within this.
+    /// A new TLS connection must send its ClientHello within this. Until it
+    /// does it holds only a cheap waiting slot, never a crypto slot.
+    pub client_hello: Duration,
+    /// Connections waiting for their ClientHello, overall and per client
+    /// ([`client_key`]: an IPv4 address or an IPv6 /64). A known peer (one
+    /// that logged in recently) is not counted against the overall cap.
+    pub max_hello_waiting: usize,
+    pub max_hello_waiting_per_ip: usize,
+    /// After the ClientHello: how long to wait for a crypto slot ...
     pub handshake: Duration,
+    /// ... and how long the rest of the handshake may take once it has one.
+    pub handshake_finish: Duration,
     /// Request headers (incl. on idle keep-alive connections) within this.
     pub header_read: Duration,
     /// HTTP/2 PING keepalive interval.
@@ -214,20 +222,26 @@ pub struct ConnLimits {
     /// New connections one client IP may open: a burst, refilled per second.
     pub new_conn_burst: u32,
     pub new_conn_per_sec: u32,
-    /// TLS handshakes in progress across all clients, and per client IP.
+    /// TLS handshakes past their ClientHello (the crypto step), across all
+    /// clients and per client.
     ///
-    /// The default is 2 overall and 1 per IP. Handshake crypto runs on the
-    /// same 2 tokio workers (`main.rs`) as LinkWatch, failover and IPC. One
-    /// handshake costs about 5 ms of CPU on the A55: a P-384 ECDSA signature
-    /// measured 4.6 ms (`openssl speed ecdsap384` on the staging modem), plus
-    /// about 0.3 ms of X25519. With at most 2 in progress, handshake crypto
-    /// can hold both workers for at most about 5 ms at a time, well inside
-    /// the 1 s control ticks. One slot per IP means one client (or a client
-    /// stalling its handshake until the 5 s timeout) cannot take both slots,
-    /// so a second client can still reach the console. A browser's parallel
-    /// connections just queue for a few ms each.
+    /// The default is 2 overall ([`crate::TOKIO_WORKERS`]) and 1 per client.
+    /// Handshake crypto runs on the same 2 tokio workers as LinkWatch,
+    /// failover and IPC. One handshake costs about 5 ms of CPU on the A55: a
+    /// P-384 ECDSA signature measured 4.6 ms (`openssl speed ecdsap384` on the
+    /// staging modem), plus about 0.3 ms of X25519. With at most 2 in this
+    /// step, handshake crypto can hold both workers for about 5 ms at a time,
+    /// well inside the 1 s control ticks.
+    ///
+    /// Stalling is bounded separately: a connection that never sends its
+    /// ClientHello only holds a waiting slot (`max_hello_waiting`), for at
+    /// most `client_hello`, and one that stalls after it holds a crypto slot
+    /// for at most `handshake_finish`.
     pub max_handshakes: usize,
     pub max_handshakes_per_ip: usize,
+    /// Extra crypto slots only for known peers (addresses that logged in
+    /// recently), so the owner still gets in while others hold the rest.
+    pub reserved_known_handshakes: usize,
 }
 
 impl Default for ConnLimits {
@@ -237,7 +251,11 @@ impl Default for ConnLimits {
             max_per_ip: 32,
             reserved: 24,
             light_client: 4,
+            client_hello: Duration::from_secs(3),
+            max_hello_waiting: 64,
+            max_hello_waiting_per_ip: 6,
             handshake: Duration::from_secs(5),
+            handshake_finish: Duration::from_secs(2),
             header_read: Duration::from_secs(15),
             h2_keep_alive_interval: Duration::from_secs(20),
             h2_keep_alive_timeout: Duration::from_secs(10),
@@ -247,6 +265,7 @@ impl Default for ConnLimits {
             new_conn_per_sec: 10,
             max_handshakes: 2,
             max_handshakes_per_ip: 1,
+            reserved_known_handshakes: 1,
         }
     }
 }
@@ -310,7 +329,42 @@ pub struct ConnTracker {
     inner: std::sync::Mutex<(usize, std::collections::HashMap<std::net::IpAddr, usize>)>,
     rate: std::sync::Mutex<ConnRate>,
     hs_global: Arc<tokio::sync::Semaphore>,
+    hs_reserved: Arc<tokio::sync::Semaphore>,
     hs_per_ip: std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, Arc<tokio::sync::Semaphore>>>,
+    hello_global: Arc<tokio::sync::Semaphore>,
+    hello_per_ip: std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>,
+}
+
+/// The unit the per-client limits count: an IPv4 address (also when it
+/// arrives IPv4-mapped), or the /64 of an IPv6 address, since one host
+/// usually holds a whole /64.
+pub fn client_key(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => std::net::IpAddr::V4(v4),
+            None => std::net::IpAddr::V6(std::net::Ipv6Addr::from(u128::from(v6) & !((1u128 << 64) - 1))),
+        },
+        v4 => v4,
+    }
+}
+
+/// Held while a connection waits for its ClientHello.
+pub struct HelloPermit {
+    tracker: Arc<ConnTracker>,
+    key: std::net::IpAddr,
+    _global: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl Drop for HelloPermit {
+    fn drop(&mut self) {
+        let mut g = self.tracker.hello_per_ip.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = g.get_mut(&self.key) {
+            *c -= 1;
+            if *c == 0 {
+                g.remove(&self.key);
+            }
+        }
+    }
 }
 
 pub struct ConnGuard {
@@ -356,7 +410,10 @@ impl ConnTracker {
             inner: std::sync::Mutex::new((0, std::collections::HashMap::new())),
             rate: std::sync::Mutex::new(ConnRate::new(limits.new_conn_burst, std::time::Instant::now())),
             hs_global: Arc::new(tokio::sync::Semaphore::new(limits.max_handshakes.max(1))),
+            hs_reserved: Arc::new(tokio::sync::Semaphore::new(limits.reserved_known_handshakes)),
             hs_per_ip: std::sync::Mutex::new(std::collections::HashMap::new()),
+            hello_global: Arc::new(tokio::sync::Semaphore::new(limits.max_hello_waiting.max(1))),
+            hello_per_ip: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -365,6 +422,7 @@ impl ConnTracker {
     }
 
     fn try_admit_at(self: &Arc<Self>, ip: std::net::IpAddr, now: std::time::Instant) -> Option<ConnGuard> {
+        let ip = client_key(ip);
         let l = self.limits;
         {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -394,10 +452,25 @@ impl ConnTracker {
         })
     }
 
-    /// Wait (bounded by the handshake deadline) for a handshake slot: first
+    /// A waiting slot for a connection that has not sent its ClientHello
+    /// yet. Never waits: `None` closes the connection at once.
+    pub fn try_hello(self: &Arc<Self>, ip: std::net::IpAddr, known: bool) -> Option<HelloPermit> {
+        let key = client_key(ip);
+        let mut g = self.hello_per_ip.lock().unwrap_or_else(|e| e.into_inner());
+        if g.get(&key).copied().unwrap_or(0) >= self.limits.max_hello_waiting_per_ip {
+            return None;
+        }
+        let global = if known { None } else { Some(Arc::clone(&self.hello_global).try_acquire_owned().ok()?) };
+        *g.entry(key).or_insert(0) += 1;
+        Some(HelloPermit { tracker: Arc::clone(self), key, _global: global })
+    }
+
+    /// Wait (bounded by the handshake deadline) for a crypto slot: first
     /// this client's own, then a global one, so a client that stalls its
-    /// handshakes only queues behind itself. `None`: give up on the connection.
-    pub async fn handshake_permit(self: &Arc<Self>, ip: std::net::IpAddr) -> Option<HandshakePermit> {
+    /// handshakes only queues behind itself. A known peer may also take a
+    /// reserved slot. `None`: give up on the connection.
+    pub async fn handshake_permit(self: &Arc<Self>, ip: std::net::IpAddr, known: bool) -> Option<HandshakePermit> {
+        let ip = client_key(ip);
         let per_ip = {
             let mut g = self.hs_per_ip.lock().unwrap_or_else(|e| e.into_inner());
             Arc::clone(
@@ -408,15 +481,49 @@ impl ConnTracker {
         // From here on the guard owns the table entry's cleanup.
         let mut permit = HandshakePermit { tracker: Arc::clone(self), ip, permits: None };
         let global = Arc::clone(&self.hs_global);
+        let reserved = Arc::clone(&self.hs_reserved);
         let both = async move {
             let mine = per_ip.acquire_owned().await.ok()?;
-            let all = global.acquire_owned().await.ok()?;
+            let all = if known {
+                tokio::select! {
+                    biased;
+                    g = global.acquire_owned() => g.ok()?,
+                    r = reserved.acquire_owned() => r.ok()?,
+                }
+            } else {
+                global.acquire_owned().await.ok()?
+            };
             Some((mine, all))
         };
         let got = tokio::time::timeout(self.limits.handshake, both).await.ok().flatten()?;
         permit.permits = Some(got);
         Some(permit)
     }
+}
+
+/// Accept one TLS connection, with the stall bound kept apart from the CPU
+/// bound: the connection first holds only a waiting slot until its
+/// ClientHello arrives (`client_hello`), and takes a crypto slot only then,
+/// for at most `handshake_finish`. `None`: the connection is dropped.
+pub async fn accept_tls<IO, C>(
+    io: IO,
+    ip: std::net::IpAddr,
+    known: bool,
+    slots: &Arc<ConnTracker>,
+    config: C,
+) -> Option<tokio_rustls::server::TlsStream<IO>>
+where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    C: std::future::Future<Output = Arc<rustls::ServerConfig>>,
+{
+    let l = slots.limits;
+    let waiting = slots.try_hello(ip, known)?;
+    let lazy = tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), io);
+    let start = tokio::time::timeout(l.client_hello, lazy).await.ok()?.ok()?;
+    let _crypto = slots.handshake_permit(ip, known).await?;
+    drop(waiting);
+    let config = config.await;
+    tokio::time::timeout(l.handshake_finish, start.into_stream(config)).await.ok()?.ok()
 }
 
 /// Detect a peer that vanished without closing (suspended laptop, pulled
