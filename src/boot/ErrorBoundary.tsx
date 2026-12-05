@@ -57,46 +57,39 @@ export class ErrorBoundary extends React.Component<Props, State> {
     const stale = isChunkLoadError(error);
     const page = this.props.scope !== "view";
     return (
-      <div role="alert" className={page ? "min-h-screen flex items-center justify-center p-6" : "py-10 flex justify-center"}>
-        <div className="qm-card w-full max-w-md p-6">
-          <div className="flex items-center gap-3">
-            <BrandMark />
-            <h1 className="qm-display text-[1.3rem] font-semibold text-ink">
-              {stale ? "Part of the console did not load" : page ? "The console hit a problem" : "This view hit a problem"}
-            </h1>
-          </div>
-          <p className="mt-3 text-[13.5px] text-ink-2">
+      <div role="alert" className={page ? "flex min-h-dvh justify-center px-5 pt-12 lg:items-center lg:pt-0" : "flex justify-start py-8"}>
+        <div className={page ? "w-full max-w-[480px] lg:-mt-16" : "w-full max-w-[560px]"}>
+          {page && (
+            <div className="mb-8 flex items-center gap-2.5">
+              <BrandMark className="h-7 w-7 text-accent" />
+              <span className="text-lg font-semibold tracking-[-0.02em] text-ink">CellCore</span>
+            </div>
+          )}
+          <h1 className="flex items-center gap-2.5 text-lg font-semibold tracking-[-0.02em] text-ink">
+            <span className="qm-dot" data-tone="bad" aria-hidden />
+            {stale ? "Part of the console did not load" : page ? "The console hit a problem" : "This view hit a problem"}
+          </h1>
+          <p className="mt-2 text-ink-2">
             {stale
               ? "The gateway did not answer, or it was updated while this tab was open. Nothing was changed on the gateway. Reload once it is reachable again."
               : "Something in the page failed to render. The gateway itself is not affected. Reloading usually clears it."}
           </p>
           <div className="mt-5 flex flex-wrap gap-2">
-            <button
-              type="button"
-              onClick={() => window.location.reload()}
-              className="qm-btn inline-flex h-10 items-center justify-center rounded-full bg-ember px-5 text-[13.5px] font-semibold text-on-ember cursor-pointer"
-            >
+            <button type="button" onClick={() => window.location.reload()} className="qm-btn qm-btn-primary">
               Reload
             </button>
             {!page && (
-              <a
-                href="#/"
-                className="qm-btn inline-flex h-10 items-center justify-center rounded-full border border-line bg-raised px-5 text-[13.5px] font-semibold text-ink"
-              >
+              <a href="#/" className="qm-btn">
                 Go to Status
               </a>
             )}
-            <button
-              type="button"
-              onClick={this.copy}
-              className="qm-btn inline-flex h-10 items-center justify-center rounded-full border border-line bg-raised px-5 text-[13.5px] font-semibold text-ink cursor-pointer"
-            >
+            <button type="button" onClick={this.copy} className="qm-btn">
               {copied ? "Copied" : "Copy details"}
             </button>
           </div>
-          <details className="mt-4 text-[12px] text-muted">
-            <summary className="cursor-pointer font-semibold">Technical details</summary>
-            <pre className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-xl bg-sunk p-3 font-mono text-[11.5px] text-ink-2 select-text">
+          <details className="mt-5 border-t border-rule pt-3 text-xs text-muted">
+            <summary className="cursor-pointer font-[550]">Technical details</summary>
+            <pre className="qm-fig mt-2 max-h-48 select-text overflow-auto whitespace-pre-wrap break-words rounded-[6px] bg-fill p-3 text-2xs font-normal text-ink-2">
               {error.stack ?? error.message}
             </pre>
           </details>

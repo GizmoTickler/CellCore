@@ -249,11 +249,12 @@ export function SetupPrompt() {
   return (
     <aside
       aria-label="Setup guide"
-      className="qm-card qm-dialog fixed inset-x-3 bottom-[calc(5rem+env(safe-area-inset-bottom))] z-40 mx-auto flex max-w-md flex-wrap items-center gap-3 p-3.5 shadow-[var(--qm-shadow-pop)] lg:inset-x-auto lg:bottom-5 lg:left-5 lg:mx-0"
+      className="qm-callout qm-pop fixed inset-x-3 bottom-[calc(var(--qm-tabbar-h)+env(safe-area-inset-bottom)+12px)] z-40 mx-auto max-w-md flex-wrap !items-center lg:inset-x-auto lg:bottom-5 lg:right-5 lg:mx-0"
+      data-tone="info"
     >
       <div className="min-w-0 flex-1">
-        <div className="text-[13.5px] font-semibold text-ink">New gateway?</div>
-        <div className="text-[12.5px] text-muted">A three-step guide covers the password, SIM and APN, and antenna aiming.</div>
+        <div className="font-[550] text-ink">New gateway?</div>
+        <div className="text-xs text-ink-2">A three-step guide covers the password, SIM and APN, and antenna aiming.</div>
       </div>
       <div className="flex gap-2">
         <Button

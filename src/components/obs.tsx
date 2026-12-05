@@ -107,15 +107,17 @@ export function EventRow({ event, showDate = false }: { event: ObsEvent; showDat
   const Icon = meta?.icon ?? Activity;
   const tone = eventTone(event);
   return (
-    <div className="flex items-start gap-3 py-2.5 border-b border-line last:border-0 min-w-0">
-      <span className={cn("mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-sunk", tone.text)}>
-        <Icon className="h-3.5 w-3.5" />
-      </span>
+    <div className="flex min-w-0 items-baseline gap-3 border-b border-rule py-2 last:border-0">
+      <time className={cn("qm-fig qm-fig-cell shrink-0 text-muted", showDate ? "w-auto" : "w-11")} dateTime={new Date(event.ts * 1000).toISOString()}>
+        {showDate ? new Date(event.ts * 1000).toLocaleString() : clockTime(event.ts)}
+      </time>
+      <Icon className={cn("h-3.5 w-3.5 shrink-0 translate-y-0.5", tone.text)} aria-hidden />
       <div className="min-w-0 flex-1">
-        <div className="text-[13px] font-semibold text-ink leading-snug break-words">{event.title}</div>
-        <div className="mt-0.5 text-[11.5px] text-muted qm-tabular">
-          {eventLabel(event.type)} · {showDate ? new Date(event.ts * 1000).toLocaleString() : `${clockTime(event.ts)} · ${relTime(event.ts)}`}
-        </div>
+        <span className="break-words font-[550] text-ink">{event.title}</span>
+        <span className="ml-2 whitespace-nowrap text-xs text-muted">
+          {eventLabel(event.type)}
+          {showDate ? "" : ` · ${relTime(event.ts)}`}
+        </span>
       </div>
       {event.severity !== "info" && (
         <Badge variant={tone.badge} className="shrink-0">

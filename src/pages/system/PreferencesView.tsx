@@ -1,6 +1,6 @@
-import { Compass, Palette, Ruler, Thermometer } from "lucide-react";
+import { Compass, Ruler, Thermometer } from "lucide-react";
 import { Button, Card, CardHeader, SegmentedTabs, Switch } from "../../components/ui";
-import { useThemeStore } from "../../stores/theme-store";
+import { APPEARANCES, useAppearance, useThemeStore } from "../../stores/theme-store";
 import { useUiStore } from "../../stores/ui-store";
 import type { SystemController } from "./useSystemController";
 
@@ -11,7 +11,10 @@ export function PreferencesView({ ctl }: { ctl: SystemController }) {
   const km = s?.measurementUnit === "km";
   const haptics = useThemeStore((st) => st.haptics);
   const setHaptics = useThemeStore((st) => st.setHaptics);
-  const openAppearance = useUiStore((st) => st.openAppearance);
+  const appearance = useAppearance();
+  const setAppearance = useThemeStore((st) => st.setAppearance);
+  const motionQuality = useThemeStore((st) => st.motionQuality);
+  const setMotionQuality = useThemeStore((st) => st.setMotionQuality);
   const openSetup = useUiStore((st) => st.openSetup);
   const canVibrate = typeof navigator !== "undefined" && typeof navigator.vibrate === "function";
 
@@ -59,11 +62,15 @@ export function PreferencesView({ ctl }: { ctl: SystemController }) {
 
       <div className="space-y-5 min-w-0">
         <Card>
-          <CardHeader title="Appearance" subtitle="Theme, light or dark mode, layout and motion" icon={<Palette className="h-4 w-4" />} />
+          <CardHeader title="Appearance" subtitle="Saved in this browser. Auto follows this device's light or dark setting." />
           <div className="space-y-4">
-            <Button variant="secondary" onClick={openAppearance}>
-              Open appearance settings
-            </Button>
+            <SegmentedTabs ariaLabel="Appearance" stretch value={appearance} onChange={setAppearance} options={APPEARANCES.map((a) => ({ id: a.id, label: a.label }))} />
+            <Switch
+              label="Reduce motion"
+              description="Values and layers change without transitions. Also follows this device's reduced-motion setting."
+              checked={motionQuality === "reduced"}
+              onChange={(on) => setMotionQuality(on ? "reduced" : "balanced")}
+            />
             <Switch
               label="Vibrate on confirmations"
               description={canVibrate ? "A short vibration when an action is confirmed or a peak is found in Antenna Aim" : "This browser has no vibration support"}

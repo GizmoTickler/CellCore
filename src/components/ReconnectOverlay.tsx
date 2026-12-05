@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import React, { useEffect, useState } from "react";
 import { BrandMark } from "./brand";
 import { advanceReconnect, PROBE_INTERVAL_MS } from "../lib/reconnect-policy.ts";
 import { useReconnectStore } from "../stores/reconnect-store";
@@ -74,29 +74,27 @@ export function ReconnectOverlay() {
 
   return (
     <div className="qm-scrim fixed inset-0 z-[90] flex items-center justify-center p-4" role="alertdialog" aria-modal="true" aria-labelledby="qm-reconnect-title" aria-describedby="qm-reconnect-status">
-      <div className="qm-card qm-dialog w-full max-w-md p-6 shadow-[var(--qm-shadow-pop)]">
-        <div className="flex items-center gap-3">
+      <div className="w-full max-w-md rounded-[12px] bg-raised p-6 shadow-lg">
+        <div className="flex items-center gap-2.5">
           <BrandMark />
-          <h2 id="qm-reconnect-title" className="qm-display text-[1.3rem] font-semibold text-ink">
+          <h2 id="qm-reconnect-title" className="text-md font-semibold tracking-[-0.01em] text-ink">
             {title}
           </h2>
         </div>
-        <p className="mt-3 text-[13.5px] text-ink-2">{detail}</p>
-        <div className="mt-4 h-1.5 overflow-hidden rounded-full bg-line" aria-hidden>
-          <div
-            className={phase === "timeout" ? "h-full w-full bg-saffron" : phase === "back" ? "h-full w-full bg-jade" : "h-full w-1/3 rounded-full bg-ember animate-pulse"}
-          />
+        <p className="mt-3 text-ink-2">{detail}</p>
+        <div className="qm-meter mt-4" data-tone={phase === "timeout" ? "warn" : phase === "back" ? "good" : "accent"} style={{ "--v": phase === "waiting" ? 0.15 : phase === "down" ? 0.6 : 1 } as React.CSSProperties} aria-hidden>
+          <i />
         </div>
-        <p id="qm-reconnect-status" role="status" aria-live="polite" className="mt-3 text-[13px] font-semibold text-ink">
+        <p id="qm-reconnect-status" role="status" aria-live="polite" className="mt-3 font-[550] text-ink">
           {status}
         </p>
-        <p className="mt-1 text-[12px] text-muted qm-tabular">{elapsed} s elapsed</p>
+        <p className="qm-fig mt-1 text-xs text-muted">{elapsed} s elapsed</p>
         {phase === "timeout" && (
           <div className="mt-4 flex flex-wrap gap-2">
-            <button type="button" onClick={() => window.location.reload()} className="qm-btn inline-flex h-10 items-center rounded-full bg-ember px-5 text-[13.5px] font-semibold text-on-ember cursor-pointer">
+            <button type="button" onClick={() => window.location.reload()} className="qm-btn qm-btn-primary">
               Reload now
             </button>
-            <button type="button" onClick={dismiss} className="qm-btn inline-flex h-10 items-center rounded-full border border-line bg-raised px-5 text-[13.5px] font-semibold text-ink cursor-pointer">
+            <button type="button" onClick={dismiss} className="qm-btn">
               Keep working
             </button>
           </div>

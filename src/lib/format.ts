@@ -12,6 +12,17 @@ function usable(v: number | null | undefined): v is number {
   return v != null && Number.isFinite(v);
 }
 
+/**
+ * A signed reading for display: a true minus sign (U+2212), never a hyphen, and the no-data
+ * marker when there is no reading. `fmtSigned(-75)` is "−75"; `fmtSigned(3, { plus: true })` is "+3".
+ */
+export function fmtSigned(n: number | null | undefined, opts: { decimals?: number; plus?: boolean } = {}): string {
+  if (!usable(n)) return NO_DATA;
+  const abs = Math.abs(n).toFixed(opts.decimals ?? 0);
+  const zero = Number(abs) === 0;
+  return `${n < 0 && !zero ? "\u2212" : opts.plus && !zero ? "+" : ""}${abs}`;
+}
+
 /** Three significant figures without trailing zeros: 842, 84.2, 8.42, 0.5. */
 export function sig3(n: number): string {
   const abs = Math.abs(n);

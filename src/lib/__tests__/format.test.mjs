@@ -70,3 +70,13 @@ test("durations", () => {
   assert.equal(formatDuration(90061), "1d 1h 1m");
   assert.equal(formatDuration(null), NO_DATA);
 });
+
+test("fmtSigned uses a true minus sign and the no-data dash", async () => {
+  const { fmtSigned } = await import("../format.ts");
+  assert.equal(fmtSigned(-75), "−75");
+  assert.equal(fmtSigned(22), "22");
+  assert.equal(fmtSigned(3, { plus: true }), "+3");
+  assert.equal(fmtSigned(-10.44, { decimals: 1 }), "−10.4");
+  assert.equal(fmtSigned(null), NO_DATA);
+  assert.equal(fmtSigned(Number.NaN), NO_DATA);
+});

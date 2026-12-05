@@ -1,31 +1,52 @@
 import { useEffect, useState } from "react";
-import { BrandMark } from "../components/brand";
+import { APP_VERSION, BrandMark } from "../components/brand";
 
-/** Placeholder with the outline of the signed-in console, shown while its code and first data load. */
+const bar = (w: string, h = "h-3") => <div className={`qm-skel ${h} ${w}`} />;
+
+/**
+ * The console's own chrome with placeholder bars, shown while its code and first data load, so
+ * the layout does not jump when the real shell replaces it. The bars do not animate.
+ */
 export function ShellSkeleton() {
   return (
-    <div className="min-h-screen lg:grid lg:grid-cols-[15.5rem_1fr]" role="status" aria-label="Loading the console">
-      <aside className="hidden lg:flex flex-col gap-3 border-r border-line p-4">
-        <div className="flex items-center gap-2.5">
+    <div className="min-h-dvh lg:grid lg:grid-cols-[232px_minmax(0,1fr)] lg:grid-rows-[48px_1fr]" role="status" aria-label="Loading the console">
+      <aside className="row-span-2 hidden flex-col border-r border-rule bg-rail lg:flex">
+        <div className="flex h-12 items-center gap-2.5 border-b border-rule px-4">
           <BrandMark />
-          <span className="qm-display text-[1.05rem] font-semibold text-ink">CellCore</span>
+          <span className="text-[14px] font-[650] tracking-[-0.01em] text-ink">CellCore</span>
+          {APP_VERSION && <span className="qm-fig ml-auto text-2xs font-normal text-muted">{APP_VERSION}</span>}
         </div>
-        <div className="mt-4 space-y-2">
-          {[0, 1, 2, 3, 4].map((i) => (
-            <div key={i} className="h-9 rounded-xl bg-line/60" />
+        <div className="space-y-4 px-4 py-5">
+          {["w-16", "w-20", "w-20", "w-24", "w-16", "w-14"].map((w, i) => (
+            <div key={i}>{bar(w)}</div>
           ))}
         </div>
       </aside>
-      <main className="mx-auto w-full max-w-[1500px] space-y-4 p-4 sm:p-6">
-        <div className="flex items-center gap-2.5 lg:hidden">
-          <BrandMark />
-          <span className="qm-display text-[1.05rem] font-semibold text-ink">CellCore</span>
-        </div>
-        <div className="h-9 w-52 rounded-xl bg-line/60" />
-        <div className="h-56 rounded-[var(--qm-radius-card)] bg-line/50" />
-        <div className="grid gap-4 sm:grid-cols-2">
-          <div className="h-36 rounded-[var(--qm-radius-card)] bg-line/50" />
-          <div className="h-36 rounded-[var(--qm-radius-card)] bg-line/50" />
+      <header className="flex h-[52px] items-center gap-2 border-b border-rule px-4 lg:h-12 lg:px-8">
+        <BrandMark className="h-5 w-5 text-accent lg:hidden" />
+        {bar("w-24")}
+        <div className="ml-auto">{bar("w-40")}</div>
+      </header>
+      <main className="px-4 pt-5 lg:px-8 lg:pt-6">
+        <div className="grid max-w-[1160px] gap-8 lg:grid-cols-[7fr_5fr]">
+          <div className="space-y-4">
+            {bar("w-12", "h-2.5")}
+            {bar("w-44", "h-9")}
+            {bar("w-full max-w-md")}
+            <div className="grid grid-cols-2 gap-4 pt-3 sm:grid-cols-3">
+              {[0, 1, 2, 3, 4, 5].map((i) => (
+                <div key={i} className="space-y-2">
+                  {bar("w-14", "h-2.5")}
+                  {bar("w-24")}
+                </div>
+              ))}
+            </div>
+          </div>
+          <div className="space-y-4">
+            {bar("w-14", "h-2.5")}
+            {bar("w-48", "h-14")}
+            {bar("w-full", "h-2")}
+          </div>
         </div>
       </main>
     </div>
@@ -35,13 +56,17 @@ export function ShellSkeleton() {
 /** Placeholder with the outline of the sign-in page. */
 export function LoginSkeleton() {
   return (
-    <div className="min-h-screen flex items-center justify-center p-6" role="status" aria-label="Loading sign-in">
-      <div className="w-full max-w-sm">
+    <div className="flex min-h-dvh justify-center px-5 pt-12 lg:items-center lg:pt-0" role="status" aria-label="Loading sign-in">
+      <div className="w-full max-w-[400px] lg:-mt-16">
         <div className="flex items-center gap-2.5">
-          <BrandMark />
-          <span className="qm-display text-[1.15rem] font-semibold text-ink">CellCore</span>
+          <BrandMark className="h-7 w-7 text-accent" />
+          <span className="text-lg font-semibold tracking-[-0.02em] text-ink">CellCore</span>
         </div>
-        <div className="mt-6 h-64 rounded-[var(--qm-radius-card)] bg-line/50" />
+        <div className="mt-8 space-y-3">
+          {bar("w-40")}
+          {bar("w-full", "h-11")}
+          {bar("w-full", "h-11")}
+        </div>
       </div>
     </div>
   );
@@ -74,34 +99,33 @@ export function GatewayUnreachable({ attempt, onRetry }: { attempt: number; onRe
   }, [attempt, wait, onRetry]);
 
   return (
-    <div className="min-h-screen flex items-center justify-center p-6">
-      <div className="qm-card w-full max-w-md p-6 sm:p-7">
-        <div className="flex items-center gap-3">
-          <BrandMark />
-          <span className="qm-display text-[1.15rem] font-semibold text-ink">CellCore</span>
+    <main className="flex min-h-dvh justify-center px-5 pt-12 lg:items-center lg:pt-0">
+      <div className="w-full max-w-[400px] lg:-mt-16">
+        <div className="flex items-center gap-2.5">
+          <BrandMark className="h-7 w-7 text-accent" />
+          <span className="text-lg font-semibold tracking-[-0.02em] text-ink">CellCore</span>
         </div>
-        <h1 className="qm-display mt-5 text-[1.6rem] font-semibold leading-tight text-ink">Can&apos;t reach the gateway</h1>
-        <p className="mt-2 text-[14px] text-ink-2">
-          It may be restarting, which takes about a minute, or this device is no longer on the gateway&apos;s network. Nothing you
-          entered is lost.
+        <h1 className="mt-8 flex items-center gap-2.5 text-lg font-semibold tracking-[-0.02em] text-ink">
+          <span className="qm-dot" data-tone="bad" aria-hidden />
+          Can&apos;t reach the gateway
+        </h1>
+        <p className="mt-2 text-ink-2">
+          It may be restarting, which takes about a minute, or this device is no longer on the gateway&apos;s network. Nothing you entered is lost.
         </p>
-        <p className="mt-4 text-[13px] text-muted" role="status" aria-live="polite">
-          Trying again in {left} s{attempt > 0 ? ` · attempt ${attempt + 1}` : ""}
-        </p>
-        <div className="mt-5 flex flex-wrap gap-2">
-          <button
-            type="button"
-            onClick={onRetry}
-            className="qm-btn inline-flex h-10 items-center justify-center rounded-full bg-ember px-5 text-[13.5px] font-semibold text-on-ember cursor-pointer"
-          >
+        <div className="mt-5 flex items-center gap-3 border-y border-rule py-3">
+          <p className="min-w-0 flex-1 text-muted" role="status" aria-live="polite">
+            Trying again in <span className="qm-fig text-ink">{left} s</span>
+            {attempt > 0 ? ` · attempt ${attempt + 1}` : ""}
+          </p>
+          <button type="button" onClick={onRetry} className="qm-btn qm-btn-primary">
             Try now
           </button>
         </div>
-        <ul className="mt-5 space-y-1.5 text-[12.5px] text-muted list-disc pl-4">
+        <ul className="mt-4 list-disc space-y-1.5 pl-4 text-xs text-muted">
           <li>Check that this device is connected to the gateway&apos;s LAN or Wi-Fi.</li>
           <li>After an update the address stays the same; the page continues on its own once the gateway answers.</li>
         </ul>
       </div>
-    </div>
+    </main>
   );
 }

@@ -1,0 +1,956 @@
+/* Component classes used only inside the signed-in console. Loaded with the console chunk
+   (imported from src/AuthedApp.tsx), so the sign-in page does not pay for them. Plain CSS over the
+   tokens in src/index.css. The React components in src/components/ui/ are the public surface;
+   reach for these classes directly only where a component does not fit. */
+
+/* ───────── Sections: rules, not boxes ───────── */
+.qm-section {
+  min-width: 0;
+  padding: 24px 0;
+  border-top: 1px solid var(--qm-line);
+}
+.qm-page-head + .qm-section,
+.qm-page-head + * > .qm-section:first-child {
+  border-top-color: transparent;
+}
+.qm-sec-h {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 20px;
+  margin-bottom: 12px;
+}
+.qm-sec-h .qm-meta {
+  margin-left: auto;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--qm-muted);
+  white-space: nowrap;
+}
+.qm-link {
+  color: var(--qm-ember-ink);
+  font-weight: 500;
+  border-radius: 3px;
+}
+.qm-link:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+/* A bordered group for a set of controls that act together (a form, a danger zone). */
+.qm-group {
+  border: 1px solid var(--qm-line-strong);
+  border-radius: 6px;
+  background: var(--qm-raised);
+  padding: 16px;
+}
+.qm-page-head {
+  display: flex;
+  align-items: flex-end;
+  gap: 16px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--qm-line-strong);
+}
+.qm-page-head h1 {
+  font-size: 20px;
+  line-height: 26px;
+  font-weight: 600;
+  letter-spacing: -0.012em;
+}
+
+/* Two columns from 1024 px, 7 / 5 (or even), separated by rules; one column below. */
+.qm-cols {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+.qm-cols > * {
+  min-width: 0;
+  padding: 24px 0;
+  border-top: 1px solid var(--qm-line);
+}
+.qm-cols:first-child > :first-child,
+.qm-cols[data-first] > :first-child {
+  border-top: 0;
+  padding-top: 4px;
+}
+@media (min-width: 1024px) {
+  .qm-cols {
+    grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
+  }
+  .qm-cols[data-ratio="even"] {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+  .qm-cols > * {
+    border-top: 0;
+  }
+  .qm-cols > :nth-child(odd) {
+    padding-right: 32px;
+  }
+  .qm-cols > :nth-child(even) {
+    padding-left: 32px;
+    border-left: 1px solid var(--qm-line);
+  }
+  .qm-cols + .qm-cols {
+    border-top: 1px solid var(--qm-line);
+  }
+  .qm-cols:first-child > *,
+  .qm-cols[data-first] > * {
+    padding-top: 0;
+  }
+}
+
+/* ───────── Key/value lists and fact grids ───────── */
+.qm-kv {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  column-gap: 32px;
+}
+.qm-kv > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 32px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--qm-line);
+}
+.qm-kv[data-flush] > div:last-child {
+  border-bottom: 0;
+}
+.qm-kv dt {
+  color: var(--qm-muted);
+  white-space: nowrap;
+}
+.qm-kv dd {
+  min-width: 0;
+  text-align: right;
+  overflow-wrap: anywhere;
+  font-family: var(--font-mono);
+  font-weight: 500;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+.qm-kv dd[data-text] {
+  font-family: var(--font-sans);
+  font-weight: 550;
+  font-size: inherit;
+}
+@media (min-width: 640px) {
+  .qm-kv[data-cols="2"] {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .qm-kv[data-cols="3"] {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .qm-kv[data-cols="4"] {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (min-width: 1024px) {
+  .qm-kv[data-cols="4"] {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+.qm-facts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  border-top: 1px solid var(--qm-line);
+}
+.qm-facts > div {
+  min-width: 0;
+  padding: 10px 16px 10px 0;
+  border-bottom: 1px solid var(--qm-line);
+}
+.qm-facts dt {
+  margin-bottom: 2px;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--qm-muted);
+}
+.qm-facts dd {
+  font-weight: 550;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.qm-facts dd small {
+  margin-left: 4px;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--qm-muted);
+}
+.qm-facts > div:nth-last-child(-n + 2) {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+@media (min-width: 640px) {
+  .qm-facts[data-cols="3"] {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .qm-facts[data-cols="3"] > div:nth-last-child(-n + 3) {
+    border-bottom: 0;
+    padding-bottom: 0;
+  }
+}
+
+/* ───────── Tables ───────── */
+.qm-tbl {
+  width: 100%;
+  border-collapse: collapse;
+}
+.qm-tbl th {
+  padding: 0 12px 8px 0;
+  border-bottom: 1px solid var(--qm-line-strong);
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  text-align: left;
+  white-space: nowrap;
+  color: var(--qm-muted);
+}
+.qm-tbl td {
+  height: var(--qm-row-h);
+  padding: 0 12px 0 0;
+  border-bottom: 1px solid var(--qm-line);
+  white-space: nowrap;
+  vertical-align: middle;
+}
+.qm-tbl tbody tr:last-child td {
+  border-bottom: 0;
+}
+.qm-tbl th:last-child,
+.qm-tbl td:last-child {
+  padding-right: 0;
+}
+.qm-tbl [data-align="right"] {
+  text-align: right;
+}
+.qm-tbl td[data-num] {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+.qm-tbl td[data-wrap] {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+@media (hover: hover) {
+  .qm-tbl tbody tr:hover td {
+    background: color-mix(in srgb, var(--qm-sunk) 60%, transparent);
+  }
+}
+.qm-tbl tfoot td {
+  border-top: 1px solid var(--qm-line-strong);
+  border-bottom: 0;
+  font-size: 12px;
+  color: var(--qm-muted);
+}
+.qm-tbl th button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  color: inherit;
+}
+/* Below 640 px a column with priority 2 or 3 leaves the row; its value moves to the detail line. */
+@media (max-width: 639.98px) {
+  .qm-tbl [data-priority="2"],
+  .qm-tbl [data-priority="3"] {
+    display: none;
+  }
+}
+@media (min-width: 640px) {
+  .qm-tbl [data-fold] {
+    display: none;
+  }
+}
+.qm-tag {
+  display: inline-block;
+  padding: 0 6px;
+  border: 1px solid var(--qm-line-strong);
+  border-radius: 3px;
+  font: 600 11px/18px var(--font-mono);
+  color: var(--qm-ink-2);
+  white-space: nowrap;
+}
+.qm-tag[data-solid] {
+  border-color: var(--qm-ink);
+  background: var(--qm-ink);
+  color: var(--qm-paper);
+}
+
+/* ───────── Badges ───────── */
+.qm-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: var(--qm-sunk);
+  color: var(--qm-ink-2);
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.qm-badge[data-tone="good"] {
+  background: var(--qm-jade-soft);
+  color: var(--qm-jade-ink);
+}
+.qm-badge[data-tone="warn"] {
+  background: var(--qm-saffron-soft);
+  color: var(--qm-saffron-ink);
+}
+.qm-badge[data-tone="bad"] {
+  background: var(--qm-crimson-soft);
+  color: var(--qm-crimson-ink);
+}
+.qm-badge[data-tone="info"] {
+  background: var(--qm-ember-soft);
+  color: var(--qm-ember-ink);
+}
+
+/* ───────── Form rows ───────── */
+.qm-field {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  row-gap: 8px;
+  padding: 16px 0;
+  border-bottom: 1px solid var(--qm-line);
+}
+.qm-field-label {
+  font-weight: 550;
+}
+.qm-field-hint {
+  margin-top: 2px;
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 400;
+  color: var(--qm-muted);
+}
+.qm-field-error {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--qm-crimson-ink);
+}
+@media (min-width: 1024px) {
+  .qm-field {
+    grid-template-columns: 280px minmax(0, 1fr);
+    column-gap: 32px;
+    align-items: start;
+  }
+  .qm-field-label {
+    padding-top: 8px;
+  }
+  .qm-field-hint {
+    max-width: 34ch;
+  }
+  .qm-field .qm-input {
+    max-width: 280px;
+  }
+}
+select.qm-input {
+  appearance: none;
+  padding-right: 30px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%237f848b' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 6l4 4 4-4'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 8px center;
+  background-size: 16px;
+}
+
+/* Segmented control: one choice of a few, always visible. */
+.qm-seg {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--qm-ctl);
+  border-radius: 6px;
+  max-width: 100%;
+}
+.qm-seg > button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: calc(var(--qm-ctl-h) - 6px);
+  padding: 0 12px;
+  border-radius: 4px;
+  font-weight: 500;
+  color: var(--qm-ink-2);
+  white-space: nowrap;
+  transition: background-color var(--qm-t-fast), color var(--qm-t-fast);
+}
+.qm-seg > button:hover {
+  color: var(--qm-ink);
+}
+.qm-seg > button[aria-checked="true"] {
+  background: var(--qm-ink);
+  color: var(--qm-paper);
+  font-weight: 600;
+}
+@media (max-width: 639.98px) {
+  .qm-seg[data-stretch] {
+    display: flex;
+  }
+  .qm-seg[data-stretch] > button {
+    flex: 1;
+    padding: 0 6px;
+  }
+}
+/* Underline tabs: switch between panels of one view. */
+.qm-tabs {
+  display: flex;
+  gap: 20px;
+  border-bottom: 1px solid var(--qm-line);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.qm-tabs > button {
+  position: relative;
+  height: var(--qm-ctl-h);
+  font-weight: 500;
+  color: var(--qm-muted);
+  white-space: nowrap;
+}
+.qm-tabs > button:hover {
+  color: var(--qm-ink);
+}
+.qm-tabs > button[aria-selected="true"] {
+  color: var(--qm-ink);
+  font-weight: 600;
+}
+.qm-tabs > button[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  background: var(--qm-ember);
+}
+
+.qm-switch {
+  position: relative;
+  flex: none;
+  width: 40px;
+  height: 24px;
+  border-radius: 12px;
+  background: var(--qm-ctl);
+  transition: background-color var(--qm-t-fast);
+}
+.qm-switch::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--qm-paper);
+  transition: transform var(--qm-t-fast) var(--qm-ease);
+}
+.qm-switch[aria-checked="true"] {
+  background: var(--qm-ember);
+}
+.qm-switch[aria-checked="true"]::after {
+  transform: translateX(16px);
+  background: var(--qm-on-ember);
+}
+.qm-switch:disabled {
+  opacity: 0.5;
+}
+@media (pointer: coarse) {
+  .qm-switch {
+    width: 52px;
+    height: 32px;
+    border-radius: 16px;
+  }
+  .qm-switch::after {
+    top: 4px;
+    left: 4px;
+    width: 24px;
+    height: 24px;
+  }
+  .qm-switch[aria-checked="true"]::after {
+    transform: translateX(20px);
+  }
+}
+
+/* Checkbox and band chip (a checkbox drawn as a labelled key). */
+.qm-check {
+  appearance: none;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  border: 1.5px solid var(--qm-ctl);
+  border-radius: 3px;
+  background: var(--qm-raised) center / 12px no-repeat;
+}
+.qm-check:checked {
+  border-color: var(--qm-ember);
+  background-color: var(--qm-ember);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 14 14'%3E%3Cpath d='M3 7.2l2.6 2.6L11 4.4' fill='none' stroke='white' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+.dark .qm-check:checked {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 14 14'%3E%3Cpath d='M3 7.2l2.6 2.6L11 4.4' fill='none' stroke='%230A0F2A' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+.qm-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: calc(var(--qm-ctl-h) - 4px);
+  min-width: 60px;
+  padding: 0 10px 0 8px;
+  border: 1px solid var(--qm-ctl);
+  border-radius: 6px;
+  font: 500 12.5px var(--font-mono);
+  color: var(--qm-muted);
+  cursor: pointer;
+}
+.qm-chip:has(:checked) {
+  border-color: var(--qm-ink-2);
+  color: var(--qm-ink);
+}
+.qm-chip:has(:focus-visible) {
+  outline: 2px solid var(--qm-ember);
+  outline-offset: 2px;
+}
+.qm-chip .qm-check:focus-visible {
+  outline: none;
+}
+
+/* ───────── Meters and the instrument scale ───────── */
+.qm-meter {
+  position: relative;
+  height: 6px;
+  border-radius: 2px;
+  background: var(--qm-sunk);
+  overflow: hidden;
+}
+.qm-meter[data-thin] {
+  height: 4px;
+}
+.qm-meter > i {
+  position: absolute;
+  inset: 0;
+  border-radius: 2px;
+  background: var(--qm-ink-2);
+  transform-origin: left;
+  transform: scaleX(var(--v, 0));
+  transition: transform var(--qm-t-value) var(--qm-ease);
+}
+.qm-meter[data-tone="accent"] > i {
+  background: var(--qm-ember);
+}
+.qm-meter[data-tone="good"] > i,
+.qm-scale[data-tone="good"] .qm-scale-fill {
+  background: var(--qm-jade);
+}
+.qm-meter[data-tone="warn"] > i,
+.qm-scale[data-tone="warn"] .qm-scale-fill {
+  background: var(--qm-saffron);
+}
+.qm-meter[data-tone="bad"] > i,
+.qm-scale[data-tone="bad"] .qm-scale-fill {
+  background: var(--qm-crimson);
+}
+
+/* Track, fill in the tier colour, cuts at the tier thresholds, a needle at the value, an optional
+   peak-hold mark, and tick labels underneath. Only transforms move. */
+.qm-scale {
+  position: relative;
+  padding-bottom: 18px;
+  /* The value marks are full-width layers moved by a transform; clip the part that leaves. */
+  overflow-x: clip;
+  overflow-clip-margin: 2px;
+}
+.qm-scale-track {
+  position: relative;
+  height: 6px;
+  border-radius: 2px;
+  background: var(--qm-sunk);
+}
+.qm-scale[data-size="lg"] .qm-scale-track {
+  height: 8px;
+}
+.qm-scale-fill {
+  position: absolute;
+  inset: 0;
+  border-radius: 2px 0 0 2px;
+  background: var(--qm-muted);
+  transform-origin: left;
+  transform: scaleX(var(--v, 0));
+  transition: transform var(--qm-t-value) var(--qm-ease);
+}
+.qm-scale-cut {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--qm-paper);
+}
+.qm-scale-mark {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  transform: translateX(calc(var(--v, 0) * 100%));
+  transition: transform var(--qm-t-value) var(--qm-ease);
+}
+.qm-scale-needle {
+  position: absolute;
+  left: -1px;
+  top: -4px;
+  bottom: -4px;
+  width: 2px;
+  border-radius: 1px;
+  background: var(--qm-ink);
+}
+.qm-scale[data-size="lg"] .qm-scale-needle {
+  left: -1.5px;
+  top: -6px;
+  bottom: -6px;
+  width: 3px;
+}
+.qm-scale-peak {
+  position: absolute;
+  left: -4px;
+  top: -5px;
+  border: 4px solid transparent;
+  border-top-color: var(--qm-ember);
+  border-bottom: 0;
+}
+.qm-scale[data-size="lg"] .qm-scale-peak {
+  top: -8px;
+}
+.qm-scale-ticks {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 14px;
+  font: 400 11px/14px var(--font-mono);
+  color: var(--qm-muted);
+}
+.qm-scale-ticks span {
+  position: absolute;
+  transform: translateX(-50%);
+}
+.qm-scale-ticks span:first-child {
+  transform: none;
+}
+.qm-scale-ticks span:last-child {
+  transform: translateX(-100%);
+}
+
+/* ───────── Charts (SVG) ───────── */
+.qm-chart {
+  display: block;
+  width: 100%;
+  overflow: visible;
+}
+.qm-chart text {
+  font: 400 11px var(--font-mono);
+  fill: var(--qm-muted);
+}
+.qm-chart .grid {
+  stroke: var(--qm-line);
+  stroke-width: 1;
+}
+.qm-chart .s1 {
+  fill: none;
+  stroke: var(--qm-ember);
+  stroke-width: 1.5;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+.qm-chart .s1-area {
+  fill: var(--qm-ember);
+  opacity: 0.1;
+}
+.qm-chart .s2 {
+  fill: none;
+  stroke: var(--qm-series-2);
+  stroke-width: 1.5;
+  stroke-dasharray: 4 3;
+  stroke-linejoin: round;
+}
+.qm-chart .ink {
+  fill: none;
+  stroke: var(--qm-ink);
+  stroke-width: 1.5;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+.qm-chart .bar {
+  fill: var(--qm-line-strong);
+}
+.qm-chart .bar[data-now] {
+  fill: var(--qm-ink);
+}
+.qm-chart .val {
+  fill: var(--qm-ink);
+  font-weight: 500;
+}
+.qm-chart .pk {
+  fill: var(--qm-ember);
+  stroke: var(--qm-paper);
+  stroke-width: 2;
+}
+.qm-chart .cross {
+  stroke: var(--qm-ink-2);
+  stroke-width: 1;
+  stroke-dasharray: 2 3;
+}
+.qm-chart .mark {
+  stroke: var(--qm-saffron);
+  stroke-width: 1;
+  stroke-dasharray: 2 3;
+}
+
+/* ───────── Layers ───────── */
+.qm-scrim {
+  background: var(--qm-scrim);
+}
+@keyframes qm-layer-in {
+  from {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+}
+.qm-sheet {
+  animation: qm-layer-in var(--qm-t-layer) var(--qm-ease) backwards;
+}
+.qm-pop {
+  border-radius: 6px;
+  background: var(--qm-raised);
+  box-shadow: var(--qm-shadow);
+}
+/* Sticky bar for unsaved changes; on phones it sits above the tab bar. */
+.qm-savebar {
+  position: sticky;
+  bottom: 0;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 24px calc(-1 * var(--qm-gutter)) -48px;
+  padding: 12px var(--qm-gutter);
+  border-top: 1px solid var(--qm-line-strong);
+  background: var(--qm-raised);
+}
+@media (max-width: 1023.98px) {
+  .qm-savebar {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: calc(var(--qm-tabbar-h) + env(safe-area-inset-bottom));
+    margin: 0;
+    padding: 10px 16px;
+    z-index: 6;
+  }
+  html[data-kb] .qm-savebar {
+    bottom: 0;
+  }
+}
+/* The phone tab bar leaves while the on-screen keyboard is open. */
+html[data-kb] .qm-tabbar {
+  display: none;
+}
+
+/* Glossary term: plain label, dotted underline, opens a short explanation. */
+.qm-term {
+  text-decoration: underline dotted color-mix(in srgb, currentColor 55%, transparent);
+  text-underline-offset: 3px;
+  cursor: help;
+}
+.qm-raw {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--qm-ink-2);
+  background: var(--qm-sunk);
+  border-radius: 6px;
+  padding: 10px 12px;
+  overflow-wrap: anywhere;
+}
+
+/* ───────── Shell ───────── */
+.qm-nav-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 6px;
+  color: var(--qm-ink-2);
+  font-weight: 500;
+}
+.qm-nav-item:hover {
+  background: var(--qm-sunk);
+  color: var(--qm-ink);
+}
+.qm-nav-item[aria-current],
+.qm-nav-item[data-open] {
+  color: var(--qm-ink);
+  font-weight: 600;
+}
+.qm-nav-item[data-leaf][aria-current] {
+  background: var(--qm-sunk);
+}
+.qm-nav-item[data-leaf][aria-current]::before {
+  content: "";
+  position: absolute;
+  left: -8px;
+  top: 8px;
+  bottom: 8px;
+  width: 2px;
+  background: var(--qm-ember);
+}
+.qm-nav-sub {
+  margin: 2px 0 8px 17px;
+  padding-left: 9px;
+  border-left: 1px solid var(--qm-line-strong);
+}
+.qm-nav-sub .qm-nav-item {
+  height: 30px;
+  font-weight: 400;
+}
+.qm-nav-sub .qm-nav-item[aria-current] {
+  background: var(--qm-sunk);
+  font-weight: 600;
+}
+.qm-nav-sub .qm-nav-item[aria-current]::before {
+  content: "";
+  position: absolute;
+  left: -10px;
+  top: 6px;
+  bottom: 6px;
+  width: 2px;
+  background: var(--qm-ember);
+}
+@media (pointer: coarse) {
+  .qm-nav-item,
+  .qm-nav-sub .qm-nav-item {
+    height: 44px;
+  }
+}
+.qm-iconbtn {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border-radius: 6px;
+  color: var(--qm-ink-2);
+}
+.qm-iconbtn:hover {
+  background: var(--qm-sunk);
+  color: var(--qm-ink);
+}
+.qm-strip > * {
+  padding: 0 12px;
+  border-left: 1px solid var(--qm-line);
+  line-height: 16px;
+  color: var(--qm-ink-2);
+}
+.qm-strip > :first-child {
+  border-left: 0;
+}
+.qm-strip .k {
+  margin-right: 6px;
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--qm-muted);
+}
+.qm-tab {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 48px;
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 500;
+  color: var(--qm-muted);
+}
+.qm-tab svg {
+  width: 22px;
+  height: 22px;
+  stroke-width: 1.6;
+}
+.qm-tab[aria-current],
+.qm-tab[data-on] {
+  color: var(--qm-ink);
+  font-weight: 650;
+}
+.qm-tab[aria-current] svg,
+.qm-tab[data-on] svg {
+  color: var(--qm-ember);
+  stroke-width: 2;
+}
+.qm-tab[aria-current]::before,
+.qm-tab[data-on]::before {
+  content: "";
+  position: absolute;
+  top: -1px;
+  left: 50%;
+  width: 28px;
+  height: 2px;
+  margin-left: -14px;
+  background: var(--qm-ember);
+}
+
+/* ═════════ Before the redesign ═════════
+   Classes the not-yet-restyled pages still use, mapped onto the new tokens so those pages stay
+   readable. Nothing new may use them. Each page pass removes its uses; when the grep in
+   src/DESIGN-NOTES.md comes back empty this block is deleted. */
+.qm-card,
+.qm-hud-card {
+  border: 1px solid var(--qm-line-strong);
+  border-radius: 6px;
+  background: var(--qm-raised);
+}
+.qm-dialog {
+  box-shadow: var(--qm-shadow);
+}
+.qm-subcard {
+  border-radius: 6px;
+  background: var(--qm-sunk);
+}
+.qm-sun {
+  background: var(--qm-ember);
+  color: var(--qm-on-ember);
+}
+.qm-sun-ink {
+  background: var(--qm-ember);
+  color: var(--qm-on-ember);
+}
+.qm-sun-text {
+  color: var(--qm-ember-ink);
+}
+.qm-display {
+  letter-spacing: -0.02em;
+}
+.qm-tabular {
+  font-variant-numeric: tabular-nums;
+}
+.qm-live-dot {
+  flex: none;
+}
+.qm-fade-x {
+  scrollbar-width: none;
+}

@@ -2,7 +2,6 @@ import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import { ArrowDown, ArrowUp, History, Minus, Play, Radio, Square, Trash2 } from "lucide-react";
 import { apiFetch } from "../../lib/api";
 import { disruptiveFetch, isCancelled } from "../../lib/disruptive";
-import { playHudSuccess } from "../../lib/hud-fx";
 import { RollingNumber, useSpringRef } from "../../lib/motion";
 import { cn } from "../../lib/utils";
 import { useWsStore } from "../../stores/ws-store";
@@ -585,7 +584,6 @@ export function SpeedtestView({ header }: { header: HeaderFn }) {
       wasRunningRef.current = true;
     } else if (wasRunningRef.current && speedtest.phase === "complete") {
       wasRunningRef.current = false;
-      playHudSuccess();
     } else if (!speedtest.running && speedtest.phase !== "complete") {
       wasRunningRef.current = false;
     }

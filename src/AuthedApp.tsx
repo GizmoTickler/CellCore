@@ -1,4 +1,5 @@
 import { Suspense, lazy } from "react";
+import "@/styles/app.css";
 import { QueryCache, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ErrorBoundary } from "@/boot/ErrorBoundary";
 import { AppShell } from "@/components/AppShell";

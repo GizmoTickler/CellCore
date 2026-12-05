@@ -23,7 +23,7 @@ import {
   Zap,
 } from "lucide-react";
 import { Badge, Button, Card, Input, LiveDot, Skeleton } from "../../components/ui";
-import { playHudLock, triggerHaptic } from "../../lib/hud-fx";
+import { triggerHaptic } from "../../lib/haptics";
 import { useThemeStore } from "../../stores/theme-store";
 import { holdTelemetry } from "../../stores/ws-store";
 import { RollingNumber } from "../../lib/motion";
@@ -846,8 +846,7 @@ export function AlignView({
           navigator.vibrate(30);
         }
       } else {
-        // AlignView's own audio is OFF — softly cue HUD lock SFX/haptic if user opted into hudSfx
-        playHudLock();
+        // The view's own audio is off: a short vibration marks the peak instead.
         if (haptics) triggerHaptic(10);
       }
     }

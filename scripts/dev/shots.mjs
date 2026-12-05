@@ -60,7 +60,7 @@ function allRoutes() {
   const out = ["/"];
   let section = "";
   for (const line of src.split("\n")) {
-    const sec = line.match(/^\s*path:\s*"(\/[a-z]*)"/);
+    const sec = line.match(/^\s*route:\s*"(\/[a-z]*)"/);
     if (sec) section = sec[1];
     const sub = line.match(/\{\s*id:\s*"([a-z0-9-]+)"/);
     if (sub && section && section !== "/") out.push(`${section}/${sub[1]}`);
@@ -147,6 +147,9 @@ for (const entry of routes) {
       await cdp("Page.navigate", { url: `${base}/?theme=${theme}&auth=${auth}&scenario=${scenario}#${route}` }, sessionId);
       await sleep(settle);
       await cdp("Runtime.evaluate", { expression: "document.fonts.ready.then(() => 1)", awaitPromise: true }, sessionId);
+      // A page wider than the viewport scrolls sideways on a phone (and pushes fixed bars off screen).
+      const wide = await cdp("Runtime.evaluate", { returnByValue: true, expression: `(() => { const w = ${s.width}; const sw = document.documentElement.scrollWidth; if (sw <= w) return ""; const bad = [...document.querySelectorAll("body *")].filter((e) => e.getBoundingClientRect().right > w + 1 && getComputedStyle(e).position !== "fixed").slice(0, 3).map((e) => e.tagName.toLowerCase() + "." + String(e.className).split(" ").slice(0, 2).join(".")); return "page is " + sw + "px wide in a " + w + "px viewport: " + bad.join(", "); })()` }, sessionId);
+      if (wide.result?.value) errors.push(wide.result.value);
       let clip;
       if (flag("full")) {
         const { result } = await cdp("Runtime.evaluate", { expression: "Math.max(document.documentElement.scrollHeight, document.body.scrollHeight)", returnByValue: true }, sessionId);
