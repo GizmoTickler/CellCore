@@ -877,21 +877,18 @@ fn handshake_crypto_cannot_take_more_than_the_tokio_workers() {
 }
 
 #[test]
-fn per_client_limits_count_ipv4_addresses_and_routed_ipv6_per_slash_64() {
-    let k = |s: &str, local: Option<&str>| client_key(s.parse().unwrap(), local.map(|l| l.parse().unwrap())).to_string();
-    assert_eq!(k("192.168.224.50", None), "192.168.224.50");
-    assert_eq!(k("::ffff:192.168.224.50", None), "192.168.224.50");
-    // Routed IPv6: one /64.
-    assert_eq!(k("2001:db8:1:2:aaaa:bbbb:cccc:dddd", Some("2001:db8:9::1")), "2001:db8:1:2::");
-    assert_eq!(k("2001:db8:1:2::1", None), k("2001:db8:1:2:ffff::9", None));
-    assert_ne!(k("2001:db8:1:2::1", None), k("2001:db8:1:3::1", None));
-    // Link-local and hosts on the LAN prefix the server listens on: per address.
-    assert_eq!(k("fe80::1234", Some("fe80::1")), "fe80::1234");
-    assert_eq!(k("fe80::1234", None), "fe80::1234");
-    assert_eq!(k("2001:db8:1:2::77", Some("2001:db8:1:2::1")), "2001:db8:1:2::77");
+fn per_client_limits_count_ipv4_addresses_and_ipv6_per_slash_64() {
+    let k = |s: &str| client_key(s.parse().unwrap()).to_string();
+    assert_eq!(k("192.168.224.50"), "192.168.224.50");
+    assert_eq!(k("::ffff:192.168.224.50"), "192.168.224.50");
+    assert_eq!(k("2001:db8:1:2:aaaa:bbbb:cccc:dddd"), "2001:db8:1:2::");
+    assert_eq!(k("2001:db8:1:2::1"), k("2001:db8:1:2:ffff::9"));
+    assert_ne!(k("2001:db8:1:2::1"), k("2001:db8:1:3::1"));
+    // Link-local too: a host cannot multiply its budget with self-assigned addresses.
+    assert_eq!(k("fe80::1234"), k("fe80::abcd:1"));
     // Addresses of one routed /64 share the per-client waiting slots.
     let t = Arc::new(ConnTracker::new(ConnLimits::default()));
-    let key = |s: &str| client_key(s.parse().unwrap(), None);
+    let key = |s: &str| client_key(s.parse().unwrap());
     let held: Vec<_> = (1..=6).map(|i| t.try_hello(key(&format!("2001:db8::{i}")), false).expect("slot")).collect();
     assert!(t.try_hello(key("2001:db8::99"), false).is_none());
     assert!(t.try_hello(key("2001:db8:0:1::1"), false).is_some());
@@ -903,13 +900,13 @@ fn per_client_limits_count_ipv4_addresses_and_routed_ipv6_per_slash_64() {
 async fn a_known_peer_gets_in_while_its_slash_64_neighbour_saturates_every_slot() {
     let t = Arc::new(ConnTracker::new(ConnLimits::default()));
     let owner: std::net::IpAddr = "2001:db8:5:6::10".parse().unwrap();
-    let neighbour = client_key("2001:db8:5:6::66".parse().unwrap(), None);
-    assert_eq!(neighbour, client_key(owner, None), "same routed /64");
+    let neighbour = client_key("2001:db8:5:6::66".parse().unwrap());
+    assert_eq!(neighbour, client_key(owner), "same /64");
     // The neighbour fills its waiting slots and holds both general crypto slots
     // (from a second address too), with more handshakes queued behind.
     let _w: Vec<_> = (0..6).map(|_| t.try_hello(neighbour, false).expect("slot")).collect();
     assert!(t.try_hello(neighbour, false).is_none());
-    let other = client_key("2001:db8:7::1".parse().unwrap(), None);
+    let other = client_key("2001:db8:7::1".parse().unwrap());
     let _c1 = t.handshake_permit(neighbour, false).await.unwrap();
     let _c2 = t.handshake_permit(other, false).await.unwrap();
     // A known peer is counted under its own address and reaches the reserved slot.
@@ -995,7 +992,7 @@ async fn connections_that_never_send_a_client_hello_do_not_block_a_real_handshak
             let cfg = Arc::clone(&server_cfg);
             let done = done_tx.clone();
             tokio::spawn(async move {
-                if let Some(mut tls) = accept_tls(stream, peer.ip(), client_key(peer.ip(), None), false, &slots, async { cfg }).await {
+                if let Some(mut tls) = accept_tls(stream, peer.ip(), client_key(peer.ip()), false, &slots, async { cfg }).await {
                     let _ = done.send(peer.ip());
                     let _ = tls.write_all(b"ok").await;
                     let _ = tls.shutdown().await;

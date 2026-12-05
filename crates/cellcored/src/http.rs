@@ -348,27 +348,17 @@ pub struct ConnTracker {
     hello: std::sync::Mutex<(usize, std::collections::HashMap<std::net::IpAddr, usize>)>,
 }
 
-/// The unit the per-client limits count: an IPv4 address (also when it
-/// arrives IPv4-mapped); for IPv6 the full address when it is link-local or
-/// on the same /64 as the address it connected to (a host on the LAN), and
-/// the /64 of a routed address, since one remote host usually holds a whole
-/// /64. `local` is the server address the connection arrived on.
-pub fn client_key(ip: std::net::IpAddr, local: Option<std::net::IpAddr>) -> std::net::IpAddr {
-    const HOST_BITS: u128 = (1u128 << 64) - 1;
+/// The unit the per-client limits count for a client that has not logged
+/// in: an IPv4 address (also when it arrives IPv4-mapped), or the /64 of
+/// any IPv6 address, link-local included, since a host can give itself as
+/// many addresses in its /64 as it likes. Known peers are counted under
+/// their full address instead (see [`accept_tls`]).
+pub fn client_key(ip: std::net::IpAddr) -> std::net::IpAddr {
     match ip {
-        std::net::IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return std::net::IpAddr::V4(v4);
-            }
-            let bits = u128::from(v6);
-            let link_local = v6.segments()[0] & 0xffc0 == 0xfe80;
-            let on_link = matches!(local, Some(std::net::IpAddr::V6(l)) if u128::from(l) & !HOST_BITS == bits & !HOST_BITS);
-            if link_local || on_link {
-                ip
-            } else {
-                std::net::IpAddr::V6(std::net::Ipv6Addr::from(bits & !HOST_BITS))
-            }
-        }
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => std::net::IpAddr::V4(v4),
+            None => std::net::IpAddr::V6(std::net::Ipv6Addr::from(u128::from(v6) & !((1u128 << 64) - 1))),
+        },
         v4 => v4,
     }
 }
@@ -646,7 +636,7 @@ where
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
-                let key = client_key(peer.ip(), stream.local_addr().ok().map(|a| a.ip()));
+                let key = client_key(peer.ip());
                 match slots.try_admit(key) {
                     Some(guard) => {
                         let _ = stream.set_nodelay(true);
