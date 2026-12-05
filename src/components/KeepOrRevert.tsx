@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { formatCountdown, secondsLeft, trialDeadlineMs, trialPhase, trialSubject } from "../lib/radio-trial.ts";
+import { formatCountdown, linkDownKeepText, secondsLeft, trialDeadlineMs, trialPhase, trialSubject } from "../lib/radio-trial.ts";
 import { useLinkVerdict } from "../lib/use-link-verdict";
 import { cn } from "../lib/utils";
 import { useRevertStore } from "../stores/revert-store";
@@ -22,6 +22,7 @@ export function BandRevertHost() {
   const action = useRevertStore((s) => s.action);
   const error = useRevertStore((s) => s.error);
   const restored = useRevertStore((s) => s.restored);
+  const keepBlocked = useRevertStore((s) => s.keepBlocked);
   const verdict = useLinkVerdict();
   const [now, setNow] = useState(() => Date.now());
 
@@ -102,9 +103,11 @@ export function BandRevertHost() {
             </span>
           )}
         </div>
-        <div className={cn("mt-0.5 text-xs text-muted", !error && "truncate")} aria-live="polite">
+        <div className={cn("mt-0.5 text-xs text-muted", !error && !keepBlocked && "truncate")} aria-live="polite">
           {error ? (
             <span className="text-bad-ink">{error}</span>
+          ) : keepBlocked ? (
+            <span className="text-bad-ink">{linkDownKeepText(keepBlocked, what)}</span>
           ) : retrying ? (
             <>
               The modem refused {pending.attempts === 1 ? "once" : `${pending.attempts} times`}
@@ -127,8 +130,13 @@ export function BandRevertHost() {
         <Button variant="secondary" onClick={() => void useRevertStore.getState().revert()} disabled={busy || phase === "due"} loading={action === "reverting"}>
           {retrying ? "Try again now" : "Revert now"}
         </Button>
-        <Button variant="primary" onClick={() => void useRevertStore.getState().keep()} disabled={busy} loading={action === "keeping"}>
-          {retrying ? "Keep new settings" : "Keep"}
+        <Button
+          variant={keepBlocked ? "danger" : "primary"}
+          onClick={() => void useRevertStore.getState().keep(Boolean(keepBlocked))}
+          disabled={busy}
+          loading={action === "keeping"}
+        >
+          {keepBlocked ? "Keep anyway" : retrying ? "Keep new settings" : "Keep"}
         </Button>
       </div>
     </div>

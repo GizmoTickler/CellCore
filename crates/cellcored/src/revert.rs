@@ -399,6 +399,38 @@ fn finish(app: &AppState, id: &str, outcome: &'static str, reason: &'static str,
     });
 }
 
+/// Why the cellular link counts as down for keeping a radio trial, or `None`
+/// when it is up or cannot be told. Keeping a change that took the link down
+/// makes the outage permanent, so the confirm route asks for `force` then.
+///
+/// Mirrors the console's link verdict (`src/lib/link-verdict.ts`): no serving
+/// cell, or a data session reported and none of its bearers connected. Only a
+/// snapshot from a modem that answered its last poll is judged: a silent AT
+/// channel says nothing about the radio, and then nothing is refused.
+pub fn link_down_reason(m: &crate::state::ModemSnapshot) -> Option<&'static str> {
+    if m.answering != Some(true) {
+        return None;
+    }
+    let serving = m.serving.as_ref().is_some_and(|s| {
+        let rat = s.rat.trim();
+        let band = s.band.trim();
+        !rat.is_empty() && !rat.eq_ignore_ascii_case("UNKNOWN") && !band.is_empty() && band != "-"
+    });
+    if !serving {
+        return Some("no serving cell");
+    }
+    let session_down = !m.bearers.is_empty()
+        && !m.bearers.iter().any(|b| {
+            b.status.eq_ignore_ascii_case("CONNECTED") || b.ipv4.is_some() || b.ipv6.is_some()
+        });
+    session_down.then_some("no data session")
+}
+
+/// Whether a radio change is on trial.
+pub fn is_pending(app: &AppState) -> bool {
+    with_state(app, |s| s.pending.is_some())
+}
+
 /// Keep the pending change. `None`: nothing was pending.
 ///
 /// Takes the radio lock, as a revert does: a confirm that arrives while the

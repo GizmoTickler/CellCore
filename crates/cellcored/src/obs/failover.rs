@@ -811,7 +811,7 @@ pub fn disruptive_action(method: &Method, path: &str) -> Option<&'static str> {
     }
 }
 
-fn query_force(query: Option<&str>) -> bool {
+pub(crate) fn query_force(query: Option<&str>) -> bool {
     query.is_some_and(|q| {
         q.split('&').any(|kv| matches!(kv, "force=true" | "force=1"))
     })

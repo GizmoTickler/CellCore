@@ -2034,10 +2034,82 @@ async fn a_revert_the_modem_keeps_refusing_is_retried_until_it_works() {
     m.fail("\"mode_pref\",AUTO", Fail::Cme(3), None);
     crate::revert::expire_for_test(&t.app);
     in_env(&t, crate::revert::tick(&t.app)).await;
-    let (s, v) = post(&t, "/api/v1/cellular/revert/confirm", Value::Null).await;
+    // (The fake modem reports no serving cell, so keeping needs force.)
+    let (s, v) = post(&t, "/api/v1/cellular/revert/confirm", json!({ "force": true })).await;
     assert_eq!((s, v["confirmed"].clone(), v["pendingRevert"].clone()), (StatusCode::OK, json!(true), Value::Null), "{v}");
     assert!(!pending_file.exists());
     assert_eq!(m.radio().mode, "LTE");
+}
+
+#[tokio::test]
+async fn keeping_a_trial_while_the_link_is_down_needs_force() {
+    let start = Radio::new("2:4:66", "41", "41:71", "AUTO", 0);
+    let (t, m, _sbx) = setup_modem("revert-link-down", start.clone()).await;
+    let (s, v) = post(&t, "/api/v1/cellular/mode", json!({ "modePref": "LTE", "commitConfirm": true })).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    // The modem answers and reports no serving cell: the change cost the link.
+    {
+        let mut snap = t.app.modem.write().await;
+        snap.answering = Some(true);
+        snap.serving = None;
+    }
+    let (s, v) = post(&t, "/api/v1/cellular/revert/confirm", json!({})).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!((v["code"].clone(), v["reason"].clone()), (json!("link_down"), json!("no serving cell")), "{v}");
+    assert!(v["pendingRevert"].is_object(), "nothing was kept: {v}");
+
+    // A serving cell but every bearer disconnected is down too.
+    {
+        let mut snap = t.app.modem.write().await;
+        snap.serving = Some(crate::parsers::ServingCellInfo {
+            rat: "LTE".into(),
+            band: "66".into(),
+            ..Default::default()
+        });
+        snap.bearers = vec![crate::parsers::WwanBearerInfo {
+            status: "DISCONNECTED".into(),
+            ..Default::default()
+        }];
+    }
+    let (s, v) = post(&t, "/api/v1/cellular/revert/confirm", Value::Null).await;
+    assert_eq!((s, v["reason"].clone()), (StatusCode::CONFLICT, json!("no data session")), "{v}");
+
+    // force keeps it (body or query).
+    let (s, v) = post(&t, "/api/v1/cellular/revert/confirm?force=true", Value::Null).await;
+    assert_eq!((s, v["confirmed"].clone()), (StatusCode::OK, json!(true)), "{v}");
+    assert_eq!(m.radio().mode, "LTE");
+
+    // A second trial with the link up is kept without force.
+    let (s, _) = post(&t, "/api/v1/cellular/mode", json!({ "modePref": "AUTO", "commitConfirm": true })).await;
+    assert_eq!(s, StatusCode::OK);
+    {
+        // (The change refreshed the snapshot from the fake modem: set it again.)
+        let mut snap = t.app.modem.write().await;
+        snap.answering = Some(true);
+        snap.serving = Some(crate::parsers::ServingCellInfo {
+            rat: "NR5G-SA".into(),
+            band: "n41".into(),
+            ..Default::default()
+        });
+        snap.bearers = vec![crate::parsers::WwanBearerInfo {
+            status: "CONNECTED".into(),
+            ..Default::default()
+        }];
+    }
+    let (s, v) = post(&t, "/api/v1/cellular/revert/confirm", json!({})).await;
+    assert_eq!((s, v["confirmed"].clone()), (StatusCode::OK, json!(true)), "{v}");
+
+    // A modem that does not answer says nothing about the link: not refused.
+    let (s, _) = post(&t, "/api/v1/cellular/mode", json!({ "modePref": "LTE", "commitConfirm": true })).await;
+    assert_eq!(s, StatusCode::OK);
+    {
+        let mut snap = t.app.modem.write().await;
+        snap.answering = Some(false);
+        snap.serving = None;
+    }
+    let (s, v) = post(&t, "/api/v1/cellular/revert/confirm", json!({ "force": false })).await;
+    assert_eq!((s, v["confirmed"].clone()), (StatusCode::OK, json!(true)), "{v}");
 }
 
 #[tokio::test]

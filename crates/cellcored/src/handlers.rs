@@ -1686,7 +1686,29 @@ pub async fn get_radio_revert(State(ctx): State<HttpCtx>) -> Response {
 
 /// POST /api/v1/cellular/revert/confirm: keep the change on trial.
 /// Idempotent: with nothing pending it answers 200 with `confirmed: false`.
-pub async fn post_radio_revert_confirm(State(ctx): State<HttpCtx>) -> Response {
+pub async fn post_radio_revert_confirm(
+    State(ctx): State<HttpCtx>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
+    body: axum::body::Bytes,
+) -> Response {
+    // Keeping a change while the link is down would make the outage stick:
+    // that needs `force: true` (body) or `?force=true`.
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+    let force = body.get("force").and_then(|f| f.as_bool()) == Some(true)
+        || crate::obs::failover::query_force(query.as_deref());
+    if !force && crate::revert::is_pending(&ctx.app) {
+        let reason = crate::revert::link_down_reason(&*ctx.app.modem.read().await);
+        if let Some(reason) = reason {
+            let mut v = crate::revert::status_json(&ctx.app);
+            v["status"] = serde_json::json!("error");
+            v["code"] = serde_json::json!("link_down");
+            v["reason"] = serde_json::json!(reason);
+            v["error"] = serde_json::json!(format!(
+                "The cellular link is down ({reason}). Keeping this change would keep the link down; send force: true to keep it anyway, or let it revert"
+            ));
+            return (StatusCode::CONFLICT, Json(v)).into_response();
+        }
+    }
     let confirmed = crate::revert::confirm(&ctx.app).await.is_some();
     let mut v = crate::revert::status_json(&ctx.app);
     v["status"] = serde_json::json!("success");

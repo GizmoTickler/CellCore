@@ -45,7 +45,7 @@ instead of showing a keep-or-revert countdown. Keep and cancel still work.
 | Route | Effect |
 |---|---|
 | `GET /api/v1/cellular/revert` | `{ pendingRevert, lastRevert, defaultConfirmSecs }` |
-| `POST /api/v1/cellular/revert/confirm` | keep the change; `confirmed` is `false` when nothing was pending. A confirm that arrives while the timeout revert is already writing waits for it and answers `confirmed: false` with `lastRevert.outcome: "reverted"` |
+| `POST /api/v1/cellular/revert/confirm` | keep the change; `confirmed` is `false` when nothing was pending. A confirm that arrives while the timeout revert is already writing waits for it and answers `confirmed: false` with `lastRevert.outcome: "reverted"`. While the cellular link is down (the modem answers but reports no serving cell, or a data session with no bearer connected) it answers HTTP 409 `code: "link_down"` with the `reason` and keeps nothing, unless the request has `"force": true` (or `?force=true`); the console then offers "Keep anyway". A modem that does not answer AT is not judged |
 | `POST /api/v1/cellular/revert/cancel` | put the previous setting back now; 502 with `pendingRevert` still set when the modem refused (the daemon keeps trying) |
 
 `lastRevert` is `{ id, outcome, reason, at, detail }` with `outcome` one of
