@@ -4,7 +4,7 @@ import { AlertTriangle, CheckCircle2, RefreshCw, XCircle } from "lucide-react";
 import { apiFetch } from "../../lib/api";
 import { cn } from "../../lib/utils";
 import { useToastStore } from "../../stores/toast-store";
-import { Button, Card, CardHeader, Skeleton, StateWord } from "../../components/ui";
+import { Button, Card, CardHeader, Skeleton, StateWord, Tag } from "../../components/ui";
 import { ConfirmDialog, LoadError, errText } from "../admin/shared";
 
 interface SecurityCheck {
@@ -34,7 +34,34 @@ const CONFIRM_ACTIONS: Record<string, { title: string; body: string; confirmLabe
     body: "All unsolicited inbound traffic on the cellular interface will be dropped and the firewall is reloaded now. Anything that reaches this gateway from the carrier side (remote management, port forwards, IP Passthrough services) stops working, and connections running over the cellular WAN can be interrupted by the reload.",
     confirmLabel: "Block inbound traffic",
   },
+  dropbear_key_only: {
+    title: "Turn off SSH passwords?",
+    body: "SSH then accepts only the keys listed under Admin, Access. Anyone or anything that signs in over SSH with the password (scripts, a failover watchdog, you on another computer) is refused until it uses a key. This console keeps using the password.",
+    confirmLabel: "Turn off SSH passwords",
+  },
+  lock_usb: {
+    title: "Lock the USB port?",
+    body: "The USB port stops offering a network or a serial console to a computer plugged into it. If USB is how you reach the gateway when the network is down, keep it unlocked.",
+    confirmLabel: "Lock the USB port",
+  },
 };
+
+/**
+ * Checks the daemon cannot fix by itself but that a view of this console can: where to go, and
+ * the label of the link. Shown only while the check does not pass.
+ */
+const FIX_ELSEWHERE: Record<string, { label: string; target: string }> = {
+  tls_key: { label: "Request an ECDSA certificate", target: "qm-sec-cert" },
+  root_hash: { label: "Change the password", target: "qm-sec-pw" },
+};
+
+function goTo(id: string) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.scrollIntoView({ block: "start" });
+  const field = el.closest("section")?.querySelector<HTMLElement>("input, select, button");
+  field?.focus({ preventScroll: true });
+}
 
 interface AuditResp {
   status: string;
@@ -49,6 +76,8 @@ function actionLabel(action: string): string {
       return "Limit SSH to the LAN";
     case "wan_default_deny":
       return "Block inbound traffic";
+    case "wan_default_deny_off":
+      return "Allow inbound traffic";
     case "dropbear_key_only":
       return "Turn off SSH passwords";
     case "apply_sysctls":
@@ -109,6 +138,9 @@ export function SecurityPostureCard() {
   const hasAutoFixable = Boolean(audit?.checks.some((c) => c.status !== "pass" && c.fixAction && !optIn.includes(c.fixAction)));
   const pendingConfirm = confirmAction ? CONFIRM_ACTIONS[confirmAction] : undefined;
   const open = audit ? audit.total - audit.passed : 0;
+  // Opt-in fixes that would apply to a check that does not pass: named, so "Fix the safe ones"
+  // does not read as "fix everything".
+  const optInOpen = audit ? [...new Set(audit.checks.filter((c) => c.status !== "pass" && c.fixAction && optIn.includes(c.fixAction)).map((c) => actionLabel(c.fixAction!)))] : [];
   // What needs attention first; passing checks follow in the daemon's order.
   const checks = audit ? [...audit.checks].sort((a, b) => Number(a.status === "pass") - Number(b.status === "pass")) : [];
 
@@ -154,9 +186,16 @@ export function SecurityPostureCard() {
               pass
             </span>
           </div>
+          {hasAutoFixable && optInOpen.length > 0 && (
+            <p className="mt-1 max-w-prose text-xs text-muted">
+              Fix the safe ones leaves out the opt-in fixes ({optInOpen.join(", ")}): they change how you reach the gateway, so each runs only from its own row.
+            </p>
+          )}
           <ul className="mt-3 border-t border-rule-strong">
             {checks.map((c) => {
               const s = STATUS[c.status];
+              const isOptIn = Boolean(c.fixAction && optIn.includes(c.fixAction));
+              const elsewhere = c.status !== "pass" && !c.fixAction ? FIX_ELSEWHERE[c.id] : undefined;
               return (
                 <li key={c.id} className="flex flex-wrap items-start gap-x-4 gap-y-2 border-b border-rule py-2.5 last:border-b-0">
                   <s.Icon className={cn("mt-0.5 h-4 w-4 shrink-0", s.ink)} aria-hidden />
@@ -164,6 +203,7 @@ export function SecurityPostureCard() {
                     <div className="font-[550] text-ink">
                       {c.title}
                       <span className={cn("ml-2 text-xs font-normal", s.ink)}>{s.word}</span>
+                      {isOptIn && c.status !== "pass" && <Tag className="ml-2 align-[1px]">Opt-in</Tag>}
                     </div>
                     <div className="mt-0.5 break-words text-xs text-muted">{c.detail}</div>
                   </div>
@@ -177,6 +217,11 @@ export function SecurityPostureCard() {
                       onClick={() => (CONFIRM_ACTIONS[c.fixAction!] ? setConfirmAction(c.fixAction!) : void runHarden(c.fixAction!))}
                     >
                       {actionLabel(c.fixAction)}
+                    </Button>
+                  )}
+                  {elsewhere && (
+                    <Button size="sm" variant="secondary" className="ml-8 shrink-0 sm:ml-0" onClick={() => goTo(elsewhere.target)}>
+                      {elsewhere.label}
                     </Button>
                   )}
                 </li>

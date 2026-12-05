@@ -12,14 +12,14 @@
  *   ?theme=light|dark|black|auto    appearance (auto follows the OS setting)
  *   ?auth=0|1                       signed out / signed in (default 1)
  *   ?scenario=<name>                which link state the fixtures describe (default "online")
- *   ?setup=0                        show the first-run setup prompt
  *
  *   e.g. http://127.0.0.1:4173/?theme=dark&scenario=degraded#/cellular/signal
  *
  * Scenarios: online, degraded (weak signal, lossy probes), offline (probes get no reply),
  * noservice, radio-off, failover (carrying failover traffic, 78 % of plan used), empty (fresh
  * gateway: no history, events, messages or speed tests), stale (socket opens, no frames),
- * down (session check answers 503), login-error (every sign-in attempt is refused).
+ * down (session check answers 503), login-error (every sign-in attempt is refused), and the safety-net
+ * scenarios in fixtures/safety.mjs (trial, trial-retry, trial-refused, safe-mode, setup, rsa-cert).
  *
  * Signing in on the mock accepts any password except "wrong".
  *
@@ -39,6 +39,7 @@ import { bootstrap, liveFrames, coreRoutes } from "./fixtures/core.mjs";
 import { viewRoutes } from "./fixtures/views.mjs";
 import { netdiagRoutes, netdiagOverrides } from "./fixtures/netdiag.mjs";
 import { sysadminRoutes, sysadminOverrides, SYSADMIN_SCENARIOS } from "./fixtures/system-admin.mjs";
+import { SAFETY_SCENARIOS, createSafetyState, resetSafety, safetyAuth, safetyBootstrap, safetyFrames, safetyRoutes } from "./fixtures/safety.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, "../..");
@@ -56,7 +57,7 @@ const MIME = {
   ".txt": "text/plain; charset=utf-8",
 };
 
-export const SCENARIOS = ["online", "degraded", "offline", "noservice", "radio-off", "failover", "empty", "stale", "down", "login-error", "speedtest", ...SYSADMIN_SCENARIOS];
+export const SCENARIOS = ["online", "degraded", "offline", "noservice", "radio-off", "failover", "empty", "stale", "down", "login-error", "speedtest", ...SYSADMIN_SCENARIOS, ...SAFETY_SCENARIOS];
 
 function cookies(req) {
   const out = {};
@@ -101,11 +102,6 @@ function seedScript(params) {
   lines.push(`document.cookie="mock_auth=${auth === "0" ? "0" : "1"};path=/";`);
   lines.push(auth === "0" ? `localStorage.removeItem("qm-session-hint");` : `localStorage.setItem("qm-session-hint","1");`);
   lines.push(`document.cookie="mock_scenario=${encodeURIComponent(params.get("scenario") ?? "online")};path=/";`);
-  lines.push(
-    params.get("setup") === "0"
-      ? `localStorage.removeItem("qm-setup-done");localStorage.removeItem("qm-setup-dismissed");`
-      : `localStorage.setItem("qm-setup-done","1");`
-  );
   lines.push(`history.replaceState(null,"",location.pathname+location.hash);`);
   return `<script>try{${lines.join("")}}catch(e){}</script>`;
 }
@@ -146,7 +142,8 @@ function wsAccept(req, socket) {
 
 export function createMockServer({ dist = join(ROOT, "dist"), quiet = true } = {}) {
   const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
-  const routes = { ...viewRoutes, ...netdiagRoutes, ...sysadminRoutes, ...coreRoutes, ...netdiagOverrides };
+  const safety = createSafetyState();
+  const routes = { ...viewRoutes, ...netdiagRoutes, ...sysadminRoutes, ...coreRoutes, ...netdiagOverrides, ...safetyRoutes(safety) };
   Object.assign(routes, sysadminOverrides({ ...routes }));
   const log = { requests: [], unmocked: new Set() };
 
@@ -168,7 +165,7 @@ export function createMockServer({ dist = join(ROOT, "dist"), quiet = true } = {
 
       if (path === "/api/v1/auth/status") {
         if (scenario === "down") return json(res, 503, { error: "cellcored is starting" });
-        return json(res, 200, authed ? { authenticated: true, state: "valid", csrfToken: "mock-csrf", version: pkg.version } : { authenticated: false, state: "invalid" });
+        return json(res, 200, authed ? { authenticated: true, state: "valid", csrfToken: "mock-csrf", version: pkg.version, ...safetyAuth(safety, ctx) } : { authenticated: false, state: "invalid" });
       }
       if (path === "/api/v1/auth/login" && req.method === "POST") {
         const body = await readBody(req);
@@ -185,7 +182,7 @@ export function createMockServer({ dist = join(ROOT, "dist"), quiet = true } = {
         return json(res, 200, { operator: b.modem.operator, rat: b.modem.serving?.rat ?? null, signalTier: scenario === "degraded" ? "weak" : b.modem.serving ? "strong" : null });
       }
       if (!authed) return json(res, 401, { error: "Not signed in" });
-      if (path === "/api/v1/bootstrap") return json(res, 200, bootstrap(ctx));
+      if (path === "/api/v1/bootstrap") return json(res, 200, { ...bootstrap(ctx), ...safetyBootstrap(safety, ctx) });
 
       const handler = routes[`${req.method} ${path}`] ?? (req.method === "GET" ? routes[path] : undefined);
       if (handler !== undefined) {
@@ -216,6 +213,8 @@ export function createMockServer({ dist = join(ROOT, "dist"), quiet = true } = {
     }
     if (file.endsWith("index.html")) {
       let html = readFileSync(file, "utf8");
+      // A document loaded with mock parameters starts its scenario afresh (a new screenshot).
+      if ([...url.searchParams.keys()].length) resetSafety(safety);
       if ([...url.searchParams.keys()].length) html = html.replace(/<script[^>]*theme-init/, (m) => seedScript(url.searchParams) + m);
       res.writeHead(200, { "content-type": MIME[".html"], "cache-control": "no-store" });
       return res.end(html);
@@ -232,7 +231,8 @@ export function createMockServer({ dist = join(ROOT, "dist"), quiet = true } = {
     if (scenario === "stale") return;
     let tick = 0;
     const push = () => {
-      for (const frame of liveFrames({ scenario, version: pkg.version, now: Date.now() }, tick)) send(frame);
+      const fctx = { scenario, version: pkg.version, now: Date.now() };
+      for (const frame of [...safetyFrames(safety, fctx, tick), ...liveFrames(fctx, tick)]) send(frame);
       tick += 1;
     };
     push();

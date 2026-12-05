@@ -45,6 +45,8 @@ function detailEntries(detail: ObsEvent["detail"]): Array<[string, string]> {
       if (typeof v === "number" && /bytes/i.test(k)) return [label, formatBytes(v, 1)];
       if (typeof v === "number" && /secs$/i.test(k)) return [label, formatDuration(v)];
       if (typeof v === "number" && /(At|ts)$/.test(k) && v > 1e9) return [label, formatDateTime(v)];
+      if (typeof v === "boolean") return [label, v ? "yes" : "no"];
+      if (Array.isArray(v) && v.every((x) => typeof x !== "object")) return [label, v.join(", ")];
       if (typeof v === "object") return [label, JSON.stringify(v)];
       return [label, String(v)];
     });

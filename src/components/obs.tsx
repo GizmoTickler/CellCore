@@ -19,6 +19,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Shield,
+  Undo2,
   Wifi,
   WifiOff,
 } from "lucide-react";
@@ -60,6 +61,8 @@ export const EVENT_META: Record<EventType, { label: string; group: EventGroup; i
   modem_ssr: { label: "Modem SSR", group: "recovery", icon: LifeBuoy },
   cell_lock_bypassed: { label: "Cell lock deadman", group: "recovery", icon: LifeBuoy },
   login_throttled: { label: "Login throttled", group: "system", icon: ShieldAlert },
+  radio_reverted: { label: "Radio change reverted", group: "radio", icon: Undo2 },
+  safe_mode: { label: "Safe mode", group: "system", icon: LifeBuoy },
 };
 
 export const EVENT_GROUPS: Array<{ id: EventGroup; label: string }> = [

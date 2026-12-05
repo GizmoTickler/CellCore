@@ -213,9 +213,9 @@ export function OtaView({ ctl }: { ctl: SystemController }) {
         phrase={OTA_UPGRADE_PHRASE}
         confirmLabel={`Install ${available ?? "update"}`}
         tone="primary"
-        onConfirm={() => {
+        onConfirm={(typed) => {
           setConfirm(null);
-          if (available) void ctl.upgradePackage(available);
+          if (available) void ctl.upgradePackage(available, false, typed);
         }}
       >
         <FailoverWarning action="Installing" />
@@ -231,9 +231,9 @@ export function OtaView({ ctl }: { ctl: SystemController }) {
         title={`Go back to CellCore ${available ?? ""}?`}
         phrase={OTA_DOWNGRADE_PHRASE}
         confirmLabel={`Install ${available ?? "older version"}`}
-        onConfirm={() => {
+        onConfirm={(typed) => {
           setConfirm(null);
-          if (available) void ctl.upgradePackage(available, true);
+          if (available) void ctl.upgradePackage(available, true, typed);
         }}
       >
         <FailoverWarning action="Installing" />
@@ -884,9 +884,9 @@ function FirmwareAbSection({ ctl }: { ctl: SystemController }) {
         phraseReason={ctl.abHasOverrides ? "A safety check is off or every partition is being written, so the longer phrase is required." : undefined}
         confirmLabel={ctl.abActivateReboot ? `Flash slot ${slotName(targetSlot)} and restart` : `Flash slot ${slotName(targetSlot)}`}
         tone="primary"
-        onConfirm={() => {
+        onConfirm={(typed) => {
           setFlashOpen(false);
-          void ctl.startAbFlash(false);
+          void ctl.startAbFlash(false, typed);
         }}
       >
         {ctl.abActivateReboot && <FailoverWarning action="Flashing and restarting" />}
@@ -907,6 +907,23 @@ function FirmwareAbSection({ ctl }: { ctl: SystemController }) {
           Slot {slotName(activeSlot)}, which is running now, and the modem's calibration and user data (<Mono>efs2</Mono>, <Mono>usrdata</Mono>) are never written.
           {ctl.abActivateReboot ? " When every image has been verified the modem restarts, and the connection drops for one to two minutes." : " The connection stays up."}
         </p>
+      </ConfirmDialog>
+
+      {/* The daemon asked for a phrase this view did not expect (HTTP 428): typed, never filled in. */}
+      <ConfirmDialog
+        open={ctl.phraseAsk != null}
+        onClose={() => ctl.setPhraseAsk(null)}
+        title={ctl.phraseAsk?.title ?? ""}
+        phrase={ctl.phraseAsk?.phrase ?? null}
+        phraseReason={ctl.phraseAsk?.message}
+        confirmLabel={ctl.phraseAsk?.confirmLabel ?? "Continue"}
+        onConfirm={(typed) => {
+          const ask = ctl.phraseAsk;
+          ctl.setPhraseAsk(null);
+          ask?.run(typed);
+        }}
+      >
+        <p>The gateway asks for a typed confirmation before it goes ahead.</p>
       </ConfirmDialog>
     </>
   );

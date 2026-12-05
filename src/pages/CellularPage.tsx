@@ -1,9 +1,9 @@
 import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { apiFetch } from "../lib/api";
+import { ApiError, apiFetch } from "../lib/api";
 import { disruptiveFetch, isCancelled } from "../lib/disruptive";
-import { revertTarget, sameBandSettings, type BandSettings } from "../lib/keep-or-revert.ts";
-import { useRevertStore } from "../stores/revert-store";
+import { formatCountdown, radioChangeError, withTrial, withTrialQuery } from "../lib/radio-trial.ts";
+import { ingestRadioChange, useRevertStore } from "../stores/revert-store";
 import { describeChannel } from "../lib/rf";
 import { useWsStore } from "../stores/ws-store";
 import { useSubRoute } from "../stores/route-store";
@@ -26,9 +26,10 @@ import { BandsView, type BandGroup, type BandGroupId } from "./cellular/BandsVie
 import { LockView } from "./cellular/LockView";
 import { ScanView, type QscanEntry } from "./cellular/ScanView";
 
-// The keep-or-revert dialog is rendered by the app shell from its own chunk. It is fetched as soon
-// as this page loads, and a band change waits for it, because the change itself can cut the
-// connection to the gateway and the dialog must not depend on the network afterwards.
+// The keep-or-revert bar is rendered by the app shell from its own chunk. It is fetched as soon as
+// this page loads, and a radio change waits for it, because the change itself can cut the
+// connection to the gateway and the bar must not depend on the network afterwards. (The revert
+// itself runs in the daemon either way.)
 const loadKeepOrRevert = () => import("../components/KeepOrRevert");
 void loadKeepOrRevert().catch(() => {});
 
@@ -321,6 +322,18 @@ export function CellularPage() {
     pushToast(msg, kind === "ok" ? "success" : "error");
   }
 
+  /** A radio change the gateway refused: says why, and for a pending trial brings its bar back. */
+  function radioFailed(e: unknown, fallback: string) {
+    if (isCancelled(e)) return;
+    if (e instanceof ApiError) {
+      const r = radioChangeError(e.status, e.message, e.data);
+      if (r.kind === "trial-pending") void useRevertStore.getState().refresh();
+      pushToast(r.title, "error", r.detail);
+      return;
+    }
+    notify("err", e instanceof Error ? e.message : fallback);
+  }
+
   const profilesQuery = useQuery({
     queryKey: ["cellular-profiles"],
     queryFn: () =>
@@ -413,9 +426,10 @@ export function CellularPage() {
   const [selNsa, setSelNsa, nsaD] = useDraft(bandsQuery.data ? bandsQuery.data.nsaNr5gBands ?? NO_BANDS : null, NO_BANDS);
   const modeChanged = modeQuery.data?.modePref != null && modeQuery.data.modePref !== modePref;
   const resetBandDrafts = () => [modeD, nrD, lteD, saD, nsaD].forEach((x) => x.reset());
-  // The keep-or-revert dialog lives in the app shell (it must survive leaving this view); when it
-  // restores the previous settings, drafts made against the reverted state are dropped here.
+  // The keep-or-revert bar lives in the app shell (it must survive leaving this view); when the
+  // daemon restores the previous settings, drafts made against the reverted state are dropped here.
   const restored = useRevertStore((s) => s.restored);
+  const revertSecs = useRevertStore((s) => s.defaultSecs);
   const seenRestored = useRef(restored);
   useEffect(() => {
     if (seenRestored.current === restored) return;
@@ -624,43 +638,38 @@ export function CellularPage() {
       notify("err", `Select at least one band for ${empty.join(", ")}: an empty list would leave the modem without a usable band`);
       return;
     }
-    // What to go back to if the new settings cut the link: the values the gateway reported
-    // before this change. Unknown previous state means no automatic revert is offered.
-    const previous = revertTarget(bandsQuery.data, modeQuery.data);
-    const next: BandSettings = { lteBands: selLte, nsaNr5gBands: selNsa, nr5gBands: selSa, modePref, nr5gDisableMode: Number(nrDisable) };
     setBusy("apply-bands");
     try {
-      if (previous && !sameBandSettings(previous, next)) await loadKeepOrRevert();
-      // One request: the daemon validates bands and mode together, writes them
-      // in an order that never strands the modem without a usable band, and on
-      // failure reports what was applied and what it rolled back.
+      await loadKeepOrRevert();
+      // One request: the daemon validates bands and mode together, writes them in an order that
+      // never strands the modem without a usable band, and holds the change on trial: unless it
+      // is kept in time, the daemon puts the previous settings back by itself.
       // The confirm Modal (with the failover warning) was already shown.
-      await disruptiveFetch(
+      const res = await disruptiveFetch(
         "band and network mode change",
         "/api/v1/cellular/bands",
         {
           method: "POST",
-          body: JSON.stringify({
-            lteBands: selLte,
-            nsaNr5gBands: selNsa,
-            nr5gBands: selSa,
-            modePref,
-            nr5gDisableMode: Number(nrDisable),
-          }),
+          body: JSON.stringify(
+            withTrial({
+              lteBands: selLte,
+              nsaNr5gBands: selNsa,
+              nr5gBands: selSa,
+              modePref,
+              nr5gDisableMode: Number(nrDisable),
+            })
+          ),
         },
         { confirmed: true }
       );
+      ingestRadioChange(res);
       await qc.invalidateQueries({ queryKey: ["cellular-bands"] });
       await qc.invalidateQueries({ queryKey: ["cellular-mode"] });
       resetBandDrafts();
       void hydrateBootstrap();
-      if (previous && !sameBandSettings(previous, next)) {
-        useRevertStore.getState().begin(previous);
-      } else {
-        notify("ok", "Network mode and bands applied");
-      }
+      if (!useRevertStore.getState().pending) notify("ok", "Network mode and bands applied");
     } catch (e) {
-      if (!isCancelled(e)) notify("err", e instanceof Error ? e.message : "Failed applying band locks");
+      radioFailed(e, "Failed applying band locks");
     } finally {
       setBusy(null);
     }
@@ -715,27 +724,31 @@ export function CellularPage() {
   async function applyNrCellLock() {
     setBusy("nr-lock");
     try {
-      await disruptiveFetch(
+      await loadKeepOrRevert();
+      const res = await disruptiveFetch(
         "cell lock",
         "/api/v1/cellular/cell-lock",
         {
           method: "POST",
-          body: JSON.stringify({
-            rat: "nr5g",
-            pci: Number(nrPci),
-            arfcn: Number(nrArfcn),
-            scs: Number(nrScs),
-            band: Number(nrBand),
-            persist: nrPersistDraft,
-          }),
+          body: JSON.stringify(
+            withTrial({
+              rat: "nr5g",
+              pci: Number(nrPci),
+              arfcn: Number(nrArfcn),
+              scs: Number(nrScs),
+              band: Number(nrBand),
+              persist: nrPersistDraft,
+            })
+          ),
         },
         { confirmed: true }
       );
+      ingestRadioChange(res);
       await qc.invalidateQueries({ queryKey: ["cell-lock-state"] });
       nrPersistD.reset();
       notify("ok", `5G pinned to cell ${nrPci} on ARFCN ${nrArfcn}`);
     } catch (e) {
-      if (!isCancelled(e)) notify("err", e instanceof Error ? e.message : "Failed locking NR5G");
+      radioFailed(e, "Failed locking NR5G");
     } finally {
       setBusy(null);
     }
@@ -744,25 +757,29 @@ export function CellularPage() {
   async function applyLteCellLock() {
     setBusy("lte-lock");
     try {
-      await disruptiveFetch(
+      await loadKeepOrRevert();
+      const res = await disruptiveFetch(
         "cell lock",
         "/api/v1/cellular/cell-lock",
         {
           method: "POST",
-          body: JSON.stringify({
-            rat: "lte",
-            pci: Number(ltePci),
-            arfcn: Number(lteEarfcn),
-            persist: ltePersistDraft,
-          }),
+          body: JSON.stringify(
+            withTrial({
+              rat: "lte",
+              pci: Number(ltePci),
+              arfcn: Number(lteEarfcn),
+              persist: ltePersistDraft,
+            })
+          ),
         },
         { confirmed: true }
       );
+      ingestRadioChange(res);
       await qc.invalidateQueries({ queryKey: ["cell-lock-state"] });
       ltePersistD.reset();
       notify("ok", `LTE pinned to cell ${ltePci} on EARFCN ${lteEarfcn}`);
     } catch (e) {
-      if (!isCancelled(e)) notify("err", e instanceof Error ? e.message : "Failed locking LTE");
+      radioFailed(e, "Failed locking LTE");
     } finally {
       setBusy(null);
     }
@@ -794,33 +811,42 @@ export function CellularPage() {
   async function rearmBypassedLock() {
     setBusy("rearm");
     try {
+      await loadKeepOrRevert();
       let applied = false;
       const nrParts = (sched0?.nr5gLock ?? "").split(",").map((x) => Number(x.trim()));
       if (nrParts.length >= 4 && nrParts.every((n) => Number.isFinite(n))) {
-        await disruptiveFetch("re-arm 5G cell lock", "/api/v1/cellular/cell-lock", {
-          method: "POST",
-          body: JSON.stringify({
-            rat: "nr5g",
-            pci: nrParts[0],
-            arfcn: nrParts[1],
-            scs: nrParts[2],
-            band: nrParts[3],
-            persist: activeLocks.nrPersist,
-          }),
-        });
+        ingestRadioChange(
+          await disruptiveFetch("re-arm 5G cell lock", "/api/v1/cellular/cell-lock", {
+            method: "POST",
+            body: JSON.stringify(
+              withTrial({
+                rat: "nr5g",
+                pci: nrParts[0],
+                arfcn: nrParts[1],
+                scs: nrParts[2],
+                band: nrParts[3],
+                persist: activeLocks.nrPersist,
+              })
+            ),
+          })
+        );
         applied = true;
       }
       const lteParts = (sched0?.lteLock ?? "").split(",").map((x) => Number(x.trim()));
       if (lteParts.length >= 3 && lteParts.every((n) => Number.isFinite(n))) {
-        await disruptiveFetch("re-arm LTE cell lock", "/api/v1/cellular/cell-lock", {
-          method: "POST",
-          body: JSON.stringify({
-            rat: "lte",
-            arfcn: lteParts[1],
-            pci: lteParts[2],
-            persist: activeLocks.ltePersist,
-          }),
-        });
+        ingestRadioChange(
+          await disruptiveFetch("re-arm LTE cell lock", "/api/v1/cellular/cell-lock", {
+            method: "POST",
+            body: JSON.stringify(
+              withTrial({
+                rat: "lte",
+                arfcn: lteParts[1],
+                pci: lteParts[2],
+                persist: activeLocks.ltePersist,
+              })
+            ),
+          })
+        );
         applied = true;
       }
       if (!applied) {
@@ -830,7 +856,7 @@ export function CellularPage() {
       await qc.invalidateQueries({ queryKey: ["cell-lock-state"] });
       notify("ok", "Cell lock re-armed");
     } catch (e) {
-      if (!isCancelled(e)) notify("err", e instanceof Error ? e.message : "Failed re-arming cell lock");
+      radioFailed(e, "Failed re-arming cell lock");
     } finally {
       setBusy(null);
     }
@@ -839,11 +865,12 @@ export function CellularPage() {
   async function clearCellLock(rat: "lte" | "nr5g" | "all") {
     setBusy(`clear-${rat}`);
     try {
-      await disruptiveFetch("cell unlock", `/api/v1/cellular/cell-lock?rat=${rat}`, { method: "DELETE" });
+      await loadKeepOrRevert();
+      ingestRadioChange(await disruptiveFetch("cell unlock", withTrialQuery(`/api/v1/cellular/cell-lock?rat=${rat}`), { method: "DELETE" }));
       await qc.invalidateQueries({ queryKey: ["cell-lock-state"] });
       notify("ok", rat === "all" ? "All cell locks released" : `${rat === "lte" ? "LTE" : "5G"} cell lock released`);
     } catch (e) {
-      if (!isCancelled(e)) notify("err", e instanceof Error ? e.message : "Unlock failed");
+      radioFailed(e, "Unlock failed");
     } finally {
       setBusy(null);
     }
@@ -1119,6 +1146,10 @@ export function CellularPage() {
                 cellular link drops briefly while it does, and stays down if that cell is out of reach.
               </p>
             )}
+            <p className="text-xs text-ink-2">
+              The change runs on trial: keep it within <span className="qm-fig">{formatCountdown(revertSecs)}</span> once the link is back, or the gateway puts the
+              previous settings back by itself, even if this page is closed.
+            </p>
           </>
         }
         confirmLabel={confirmLink === "bands" ? "Apply and reconnect" : "Lock and reconnect"}

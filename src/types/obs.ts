@@ -30,7 +30,9 @@ export type EventType =
   | "air_cipher_null"
   | "modem_ssr"
   | "cell_lock_bypassed"
-  | "login_throttled";
+  | "login_throttled"
+  | "radio_reverted"
+  | "safe_mode";
 
 export interface ObsEvent {
   id: number;

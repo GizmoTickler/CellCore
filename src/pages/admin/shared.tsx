@@ -112,12 +112,13 @@ export function ConfirmDialog({
   tone?: "danger" | "primary";
   busy?: boolean;
   disabled?: boolean;
-  onConfirm: () => void;
+  /** Gets the phrase exactly as typed (trimmed), for the caller to send: never a constant. */
+  onConfirm: (typed: string) => void;
 }) {
   return (
     <Modal open={open} onClose={() => !busy && onClose()} title={title}>
       {open && (
-        <ConfirmBody phrase={phrase ?? null} phraseReason={phraseReason} confirmLabel={confirmLabel} tone={tone} busy={busy} disabled={disabled} onConfirm={onConfirm} onClose={onClose}>
+        <ConfirmBody key={phrase ?? ""} phrase={phrase ?? null} phraseReason={phraseReason} confirmLabel={confirmLabel} tone={tone} busy={busy} disabled={disabled} onConfirm={onConfirm} onClose={onClose}>
           {children}
         </ConfirmBody>
       )}
@@ -144,7 +145,7 @@ function ConfirmBody({
   tone: "danger" | "primary";
   busy: boolean;
   disabled: boolean;
-  onConfirm: () => void;
+  onConfirm: (typed: string) => void;
   onClose: () => void;
 }) {
   const [typed, setTyped] = useState("");
@@ -153,7 +154,7 @@ function ConfirmBody({
     <form
       onSubmit={(e) => {
         e.preventDefault();
-        if (matched && !busy && !disabled) onConfirm();
+        if (matched && !busy && !disabled) onConfirm(typed.trim());
       }}
     >
       <div className="space-y-3">{children}</div>

@@ -39,6 +39,8 @@ const RECOVERY_EVENT_TYPES = new Set([
   "cell_lock_bypassed",
   "modem_ssr",
   "r10_action",
+  "radio_reverted",
+  "safe_mode",
 ]);
 
 function runtimeTone(status: string | undefined, enabled: boolean): Tone {

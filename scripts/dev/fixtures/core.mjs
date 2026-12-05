@@ -7,6 +7,7 @@
  * replaced. Histories, usage, events and speed tests are generated around "now" with a seeded
  * generator, so two runs draw the same shapes.
  */
+import { safetyEvents } from "./safety.mjs";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -347,14 +348,14 @@ export function events(ctx) {
   ];
   const out = rows.map(([age, type, severity, title, detail], i) => ({ id: 400 - i, ts: s - age, type, severity, title, detail }));
   if (ctx.scenario === "failover") out.unshift({ id: 401, ts: s - 780, type: "failover_start", severity: "warning", title: "Carrying failover traffic", detail: { source: "hint" } });
-  return out;
+  return [...out, ...safetyEvents(ctx)].sort((a, b) => b.ts - a.ts);
 }
 
 const EVENT_TYPES = [
   "handover", "band_change", "rat_change", "ca_change", "registration_lost", "registration_regained", "bearer_change", "public_ip_change",
   "quecwatch_recovery", "r10_action", "scheduled_reboot", "daemon_start", "ota_install", "failover_start", "failover_end", "work_deferred",
   "forced_action", "usage_threshold", "standby_leak", "sms_received", "vpn", "antenna_degraded", "thermal_throttle", "sar_backoff",
-  "air_cipher_null", "modem_ssr", "cell_lock_bypassed", "login_throttled",
+  "air_cipher_null", "modem_ssr", "cell_lock_bypassed", "login_throttled", "radio_reverted", "safe_mode",
 ];
 
 export function failover(ctx) {

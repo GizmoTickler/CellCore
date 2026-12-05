@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Loader2 } from "lucide-react";
 import { apiFetch } from "../../lib/api";
+import { eabProblems, isRsaKey, normalizeKeyType, type CertKeyType } from "../../lib/acme-form.ts";
 import { useToastStore } from "../../stores/toast-store";
 import { Button, Callout, Card, CardHeader, Field, Input, KV, KVGrid, QueryErrors, SegmentedTabs, Select, Skeleton, StateWord, Switch, type Tone } from "../../components/ui";
 import { NumberUnit, Pre, SecretInput } from "../admin/shared";
@@ -36,11 +37,17 @@ interface ActiveCertInfo {
   notBefore: string;
   notAfter: string;
   daysRemaining: number | null;
+  /** Public-key algorithm of the served certificate: "ECDSA P-384", "RSA-2048". */
+  keyType?: string;
 }
 
 interface AcmeConfigRedacted {
   enabled: boolean;
   issuer: AcmeIssuer;
+  /** The key the next certificate gets; absent on older daemons (they issue P-256 or RSA). */
+  keyType?: CertKeyType;
+  /** The saved issuer needs eabKid and eabHmacKey before it can issue. */
+  requiresEab?: boolean;
   customDirectoryUrl: string;
   email: string;
   domains: string[];
@@ -70,11 +77,16 @@ interface AcmeResponse {
 }
 
 const ISSUER_OPTIONS: Array<{ id: AcmeIssuer; label: string; eab?: "required" | "optional"; hint: string }> = [
+  {
+    id: "google",
+    label: "Google Trust Services (default)",
+    eab: "required",
+    hint: "Needs an account key made with: gcloud publicca external-account-keys create. A key registers one account and expires 7 days after it is made if unused; it is only needed for the first request.",
+  },
+  { id: "google_staging", label: "Google Trust Services (test)", eab: "required", hint: "Google's test authority. Needs a test account key." },
   { id: "letsencrypt", label: "Let's Encrypt", hint: "Free certificates valid for 90 days. No account key needed." },
   { id: "letsencrypt_staging", label: "Let's Encrypt (test)", hint: "Test certificates that browsers do not trust. Use it to try the setup without hitting rate limits." },
   { id: "zerossl", label: "ZeroSSL", eab: "required", hint: "Free certificates valid for 90 days. Needs the account key from the Developer tab at ZeroSSL." },
-  { id: "google", label: "Google Trust Services", eab: "required", hint: "Needs an account key made with: gcloud publicca external-account-keys create" },
-  { id: "google_staging", label: "Google Trust Services (test)", eab: "required", hint: "Google's test authority. Needs a test account key." },
   { id: "custom", label: "Another ACME authority", eab: "optional", hint: "step-ca, Vault, Buypass or any authority with an ACME (RFC 8555) directory address." },
 ];
 
@@ -165,7 +177,8 @@ export function AcmeCertCard() {
   const data = acmeQuery.data;
   const [hydrated, setHydrated] = useState(false);
   const [enabled, setEnabled] = useState(false);
-  const [issuer, setIssuer] = useState<AcmeIssuer>("letsencrypt");
+  const [issuer, setIssuer] = useState<AcmeIssuer>("google");
+  const [keyType, setKeyType] = useState<CertKeyType>("p384");
   const [customUrl, setCustomUrl] = useState("");
   const [email, setEmail] = useState("");
   const [domainsText, setDomainsText] = useState("");
@@ -183,6 +196,7 @@ export function AcmeCertCard() {
     const c = data.config;
     setEnabled(c.enabled);
     setIssuer(c.issuer);
+    setKeyType(normalizeKeyType(c.keyType));
     setCustomUrl(c.customDirectoryUrl);
     setEmail(c.email);
     setDomainsText(c.domains.join(", "));
@@ -210,6 +224,7 @@ export function AcmeCertCard() {
         body: JSON.stringify({
           enabled,
           issuer,
+          keyType,
           customDirectoryUrl: customUrl,
           email,
           domains,
@@ -236,6 +251,7 @@ export function AcmeCertCard() {
   }
 
   async function handleIssue() {
+    if (eabMissing) return;
     const ok = await saveConfig();
     if (!ok) return;
     setBusy("issue");
@@ -261,9 +277,14 @@ export function AcmeCertCard() {
   const certTone: Tone = days != null && days < 0 ? "bad" : trusted ? (days != null && days <= 14 ? "bad" : days != null && days <= 30 ? "warn" : "good") : "muted";
   const certWord = days != null && days < 0 ? "Expired" : trusted ? (days != null && days <= 30 ? "Trusted, expires soon" : "Trusted") : cert?.source === "self-signed" ? "Self-signed" : cert?.source || "Unknown";
   const requesting = busy === "issue" || Boolean(runState?.running);
+  // The server's verdict applies to the saved issuer; a different choice in the form is judged here.
+  const eab = eabProblems(issuer, eabKid, eabHmac, Boolean(data?.config.hasEabHmacKey), data && issuer === data.config.issuer ? data.config.requiresEab : undefined);
+  const eabMissing = Boolean(eab.kid || eab.hmac);
+  const rsa = isRsaKey(cert?.keyType);
+  const savedKeyType = data ? normalizeKeyType(data.config.keyType) : keyType;
 
   return (
-    <Card>
+    <Card id="qm-sec-cert" className="scroll-mt-4">
       <CardHeader
         title="HTTPS certificate"
         subtitle="A certificate from a public authority removes the browser's warning when you open this console. The gateway requests it and renews it by itself, using the ACME protocol."
@@ -286,6 +307,9 @@ export function AcmeCertCard() {
                   {days != null ? (days >= 0 ? `in ${days} days` : `${Math.abs(days)} days ago`) : "—"}
                   {cert.notAfter ? ` · ${cert.notAfter}` : ""}
                 </KV>
+                <KV label="Key" text>
+                  {cert.keyType ? rsa ? <StateWord tone="warn">{cert.keyType}</StateWord> : cert.keyType : "—"}
+                </KV>
                 <KV label="Issued to">{cert.subject || "—"}</KV>
                 <KV label="Issued by">{cert.issuer || "—"}</KV>
                 {cert.sans.length > 0 && (
@@ -297,6 +321,12 @@ export function AcmeCertCard() {
               </KVGrid>
               {!trusted && (
                 <p className="mt-2 max-w-prose text-xs text-muted">The gateway made this certificate itself, so browsers cannot verify it and show a warning. The connection is still encrypted.</p>
+              )}
+              {rsa && (
+                <Callout tone="warn" className="mt-3" title="This certificate has an RSA key">
+                  Signing with RSA is slow on the modem&apos;s processor, so every new connection to this console waits longer. Request a new certificate below; it
+                  gets an ECDSA {keyType === "p256" ? "P-256" : "P-384"} key.
+                </Callout>
               )}
             </div>
           )}
@@ -320,6 +350,26 @@ export function AcmeCertCard() {
               </Select>
             </Field>
 
+            <Field
+              label="Key type"
+              hint={
+                <>
+                  P-384 is the default. P-256 makes each new connection a few milliseconds faster (6 against 10 ms measured on this modem).
+                  {data && keyType !== savedKeyType ? " Takes effect at the next request or renewal; the certificate in use stays until then." : ""}
+                </>
+              }
+            >
+              <SegmentedTabs
+                ariaLabel="Certificate key type"
+                value={keyType}
+                onChange={(v) => setKeyType(v)}
+                options={[
+                  { id: "p384", label: "ECDSA P-384" },
+                  { id: "p256", label: "ECDSA P-256" },
+                ]}
+              />
+            </Field>
+
             {issuer === "custom" && (
               <Field label="Directory address" htmlFor="cc-acme-custom-url" hint="The authority's ACME directory URL.">
                 <Input id="cc-acme-custom-url" type="url" className="!max-w-md font-mono" spellCheck={false} value={customUrl} onChange={(e) => setCustomUrl(e.target.value)} placeholder="https://ca.internal/acme/acme/directory" />
@@ -328,10 +378,20 @@ export function AcmeCertCard() {
 
             {issuerMeta.eab && (
               <>
-                <Field label="Account key ID" htmlFor="cc-acme-eab-kid" hint={`External account binding (EAB), ${issuerMeta.eab === "required" ? "required by this authority" : "only if the authority asks for it"}.`}>
+                <Field
+                  label="Account key ID"
+                  htmlFor="cc-acme-eab-kid"
+                  hint={`External account binding (EAB), ${issuerMeta.eab === "required" ? "required by this authority" : "only if the authority asks for it"}.`}
+                  error={eab.kid}
+                >
                   <Input id="cc-acme-eab-kid" className="font-mono" spellCheck={false} autoComplete="off" value={eabKid} onChange={(e) => setEabKid(e.target.value)} />
                 </Field>
-                <Field label="Account key secret" htmlFor="cc-acme-eab-hmac" hint={data?.config.hasEabHmacKey ? "A secret is saved. Leave blank to keep it." : "The HMAC key that came with the key ID."}>
+                <Field
+                  label="Account key secret"
+                  htmlFor="cc-acme-eab-hmac"
+                  hint={data?.config.hasEabHmacKey ? "A secret is saved. Leave blank to keep it." : "The HMAC key that came with the key ID."}
+                  error={eab.hmac}
+                >
                   <SecretInput id="cc-acme-eab-hmac" autoComplete="new-password" value={eabHmac} onChange={(e) => setEabHmac(e.target.value)} placeholder={data?.config.hasEabHmacKey ? "Saved" : ""} />
                 </Field>
               </>
@@ -417,13 +477,19 @@ export function AcmeCertCard() {
           </div>
 
           <div className="mt-4 flex flex-wrap items-center gap-2">
-            <Button variant="primary" onClick={handleIssue} disabled={busy != null || Boolean(runState?.running)} loading={requesting}>
+            <Button variant="primary" onClick={handleIssue} disabled={busy != null || Boolean(runState?.running) || eabMissing} loading={requesting}>
               {runState?.running ? "Requesting…" : "Save and request now"}
             </Button>
             <Button onClick={saveConfig} disabled={busy != null} loading={busy === "save"}>
               Save only
             </Button>
           </div>
+
+          {eabMissing && !runState?.running && (
+            <p className="mt-2 text-xs text-muted" role="status">
+              {issuerMeta.label.replace(" (default)", "")} needs the account key ID and secret before it issues a certificate.
+            </p>
+          )}
 
           {runState && (runState.running || runState.lastError || runState.lastMessage || runState.log.length > 0) && (
             <div className="mt-4 space-y-2" aria-live="polite">

@@ -1,75 +1,127 @@
 import { create } from "zustand";
-import { disruptiveFetch } from "../lib/disruptive";
-import { decodePending, encodePending, type BandSettings, type PendingRevert } from "../lib/keep-or-revert.ts";
+import { ApiError, apiFetch } from "../lib/api";
+import {
+  DEFAULT_CONFIRM_SECS,
+  REVERT_REFUSED_TEXT,
+  endedTrial,
+  outcomeText,
+  parsePending,
+  parseStatus,
+  trialSubject,
+  type LastRevert,
+  type PendingRevert,
+  type RevertStatus,
+} from "../lib/radio-trial.ts";
+import { useToastStore } from "./toast-store";
 
 /**
- * The pending keep-or-revert confirmation for a band or network mode change.
- *
- * It lives here, not in the Cellular page, so it survives navigation (the dialog is rendered by
- * the app shell), and it is mirrored to sessionStorage so a reload of the tab resumes the
- * countdown or, when the deadline has long passed, asks instead of forgetting.
+ * The radio change on trial, as the daemon reports it (docs/SAFETY.md). The countdown and the
+ * revert run in the daemon; this store mirrors its state from every place it arrives (the answer
+ * to the change itself, the bootstrap, the `radio_revert` WebSocket frame, keep and revert), so
+ * the bar comes back after a reload, a reconnect or a daemon restart. Nothing is kept in the
+ * browser.
  */
-const STORAGE_KEY = "qm-band-revert";
-
-function load(): PendingRevert | null {
-  try {
-    return decodePending(sessionStorage.getItem(STORAGE_KEY));
-  } catch {
-    return null;
-  }
-}
-
-function persist(p: PendingRevert | null) {
-  try {
-    if (p) sessionStorage.setItem(STORAGE_KEY, encodePending(p));
-    else sessionStorage.removeItem(STORAGE_KEY);
-  } catch {
-    // No storage: the confirmation still survives navigation, only not a reload.
-  }
-}
-
 interface RevertState {
   pending: PendingRevert | null;
-  /** "failed" keeps the dialog open with the error and a retry. */
-  status: "idle" | "reverting" | "failed";
+  /** Browser time (ms) at which `pending` arrived; the countdown runs from here. */
+  receivedAt: number;
+  last: LastRevert | null;
+  defaultSecs: number;
+  action: "idle" | "keeping" | "reverting";
+  /** The last keep or revert that did not go through, in words. */
   error: string | null;
-  /** Counts completed restores, so an open Cellular view can drop its drafts. */
+  /** Counts trials that ended with the previous settings back, so the Cellular view drops its drafts. */
   restored: number;
-  begin: (previous: BandSettings) => void;
-  keep: () => void;
-  /** Restores the previous settings. Resolves true when the gateway accepted them. */
-  revert: () => Promise<boolean>;
+  /** Takes any payload that may carry `pendingRevert` / `lastRevert` / `defaultConfirmSecs`. */
+  ingest: (payload: unknown, receivedAt?: number) => void;
+  /** Re-reads GET /api/v1/cellular/revert. */
+  refresh: () => Promise<void>;
+  keep: () => Promise<void>;
+  revert: () => Promise<void>;
 }
 
+const subject = (p: PendingRevert | null) => trialSubject(p?.what ?? []);
+
 export const useRevertStore = create<RevertState>((set, get) => ({
-  pending: load(),
-  status: "idle",
+  pending: null,
+  receivedAt: 0,
+  last: null,
+  defaultSecs: DEFAULT_CONFIRM_SECS,
+  action: "idle",
   error: null,
   restored: 0,
-  begin: (previous) => {
-    const pending = { startedAt: Date.now(), previous };
-    persist(pending);
-    set({ pending, status: "idle", error: null });
+
+  ingest: (payload, receivedAt = Date.now()) => {
+    const next: Partial<RevertStatus> = parseStatus(payload);
+    if (!("pendingRevert" in next) && !("lastRevert" in next) && next.defaultConfirmSecs == null) return;
+    const prev = get().pending;
+    const ended = endedTrial(prev?.id ?? null, next);
+    set((s) => ({
+      pending: "pendingRevert" in next ? (next.pendingRevert ?? null) : s.pending,
+      receivedAt: "pendingRevert" in next ? receivedAt : s.receivedAt,
+      last: "lastRevert" in next ? (next.lastRevert ?? null) : s.last,
+      defaultSecs: next.defaultConfirmSecs ?? s.defaultSecs,
+      // A new trial, or the end of one, clears an error about the previous state of things.
+      error: "pendingRevert" in next && next.pendingRevert?.id !== prev?.id ? null : s.error,
+      restored: ended?.outcome === "reverted" ? s.restored + 1 : s.restored,
+    }));
+    if (ended) {
+      const t = outcomeText(ended, subject(prev));
+      useToastStore.getState().push(t.title, t.tone === "good" ? "success" : t.tone === "bad" ? "error" : "info", t.detail);
+    }
   },
-  keep: () => {
-    persist(null);
-    set({ pending: null, status: "idle", error: null });
-  },
-  revert: async () => {
-    const { pending, status } = get();
-    if (!pending || status === "reverting") return false;
-    set({ status: "reverting", error: null });
+
+  refresh: async () => {
     try {
-      // Restoring the previous settings is the safe direction; the dialog that leads here shows
-      // the failover warning, so no second confirmation is asked.
-      await disruptiveFetch("restore previous bands", "/api/v1/cellular/bands", { method: "POST", body: JSON.stringify(pending.previous) }, { confirmed: true });
-      persist(null);
-      set((s) => ({ pending: null, status: "idle", error: null, restored: s.restored + 1 }));
-      return true;
+      get().ingest(await apiFetch("/api/v1/cellular/revert"));
+    } catch {
+      // The bootstrap and the WebSocket frame carry the same state; the next one fixes this.
+    }
+  },
+
+  keep: async () => {
+    if (get().action !== "idle") return;
+    set({ action: "keeping", error: null });
+    try {
+      const res = await apiFetch<{ confirmed?: boolean; lastRevert?: unknown }>("/api/v1/cellular/revert/confirm", { method: "POST", body: "{}" });
+      get().ingest(res);
+      if (res.confirmed === false && !get().pending) {
+        // The timeout revert was already writing when Keep arrived; it finished first.
+        const last = get().last;
+        if (last?.outcome !== "reverted") useToastStore.getState().push("Nothing was on trial", "info", "The change had already ended.");
+      }
     } catch (e) {
-      // Keep the confirmation (and its stored copy): the owner can retry or keep the new settings.
-      set({ status: "failed", error: e instanceof Error ? e.message : "The gateway did not accept the request." });
-      return false;
+      set({ error: e instanceof Error ? e.message : "The gateway did not answer." });
+    } finally {
+      set({ action: "idle" });
+    }
+  },
+
+  revert: async () => {
+    if (get().action !== "idle") return;
+    set({ action: "reverting", error: null });
+    try {
+      get().ingest(await apiFetch("/api/v1/cellular/revert/cancel", { method: "POST", body: "{}" }));
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 502) {
+        // The modem refused; the trial stays pending and the daemon retries by itself.
+        if (e.data) get().ingest(e.data);
+        set({ error: REVERT_REFUSED_TEXT });
+      } else {
+        set({ error: e instanceof Error ? e.message : "The gateway did not answer." });
+      }
+    } finally {
+      set({ action: "idle" });
     }
   },
 }));
+
+/** For an apply flow: take the `pendingRevert` of a radio change's answer. */
+export function ingestRadioChange(res: unknown) {
+  const o = res && typeof res === "object" ? (res as Record<string, unknown>) : null;
+  if (!o || !("pendingRevert" in o)) return;
+  const pending = parsePending(o.pendingRevert);
+  // A change that wrote nothing answers `pendingRevert: null`; an earlier trial may still run, so
+  // only a new value replaces what the store has.
+  if (pending) useRevertStore.getState().ingest({ pendingRevert: o.pendingRevert });
+}
