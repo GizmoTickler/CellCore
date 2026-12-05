@@ -93,23 +93,20 @@ with the correct password.
 
 The daemon uses rustls with the **ring** provider.
 
-aws-lc-rs was the alternative. It is the rustls default and its P-384 is
-generally faster than ring's on aarch64. It was not adopted in this release
-because it could not be built and measured for this target in the
-development environment: `aws-lc-sys` compiles a large C library and needs C
-library headers for `aarch64-unknown-linux-musl` (a musl cross toolchain or a
-musl sysroot), which ring does not. Without a build there is no measurement on
-the modem, and a provider change without one would be a guess. The numbers
-above are therefore ring only.
+aws-lc-rs was the alternative (it is the rustls default). It was built for
+`aarch64-unknown-linux-musl` on 2026-12-04 against a header-only musl 1.2.5
+sysroot (`make ARCH=aarch64 install-headers`; clang, `--sysroot` in
+`CFLAGS_`/`CXXFLAGS_aarch64_unknown_linux_musl`) and measured on the staging
+modem against ring with the same P-384 certificate, interleaved A/B/A/B,
+40 full TLS 1.3 handshakes per run from a LAN host:
 
-To revisit: install an aarch64 musl cross toolchain (for example
-`musl.cc`'s `aarch64-linux-musl-cross`, or a sysroot built from the musl
-source), point `CC_aarch64_unknown_linux_musl` / `AR_aarch64_unknown_linux_musl`
-at it, switch the `ring` feature of `rustls` and `tokio-rustls` to
-`aws_lc_rs` (and the provider in `http.rs`), and repeat the handshake
-measurement on staging. Adopt it only if the full handshake with a P-384
-certificate is measurably faster and the binary still builds on the CI
-runner.
+| Provider | Median (ms) | p90 (ms) | Binary |
+|---|---|---|---|
+| ring | 11.62 / 11.77 | 12.90 / 14.87 | 8.65 MB |
+| aws-lc-rs | 12.67 / 12.76 | 13.56 / 13.59 | 9.17 MB |
+
+aws-lc-rs was about 1 ms slower and 0.5 MB larger, and needs a musl sysroot
+in CI, so ring stays.
 
 ## Building
 
