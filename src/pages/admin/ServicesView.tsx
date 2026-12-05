@@ -119,7 +119,6 @@ export function ServicesView() {
 
   const tabBar = (
     <Tabs
-      className="mt-4"
       ariaLabel="Services"
       value={section}
       onChange={setSection}

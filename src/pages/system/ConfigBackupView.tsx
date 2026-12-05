@@ -6,6 +6,7 @@ import { useFailoverActive } from "../../components/obs";
 import { useToastStore } from "../../stores/toast-store";
 import { ConfirmDialog, FilePick, Mono, errText } from "../admin/shared";
 import { Step, Steps } from "./parts";
+import { formatDateTime } from "../../lib/format";
 
 /** The phrase the gateway asks for before it restores anything. */
 const RESTORE_PHRASE = "RESTORE";
@@ -76,7 +77,7 @@ function ItemRow({ item, checked, onToggle }: { item: ItemPreview; checked: bool
         <Switch checked={checked} onChange={onToggle} disabled={!item.applicable} ariaLabel={`Restore ${item.label}`} />
       </div>
       {open && n > 0 && (
-        <ul className="mt-2 space-y-1.5 rounded-[6px] bg-fill p-2.5">
+        <ul className="mt-2 space-y-1.5 rounded-ctl bg-fill p-2.5">
           {item.changes.map((c) => (
             <li key={c.field} className="grid gap-x-3 gap-y-0.5 text-xs sm:grid-cols-[minmax(0,12rem)_1fr]">
               <Mono className="text-muted">{c.field}</Mono>
@@ -225,7 +226,7 @@ export function ConfigBackupView() {
               <FilePick inputRef={fileRef} accept=".json,application/json" label="Choose a file" fileName={bundle?.name} busy={checking} onFile={(f) => void choose(f)} />
               {preview && (
                 <p className="mt-2 text-xs text-muted">
-                  Saved {new Date(preview.bundle.createdAt * 1000).toLocaleString()} by version <span className="qm-fig">{preview.bundle.appVersion}</span>.{" "}
+                  Saved {formatDateTime(preview.bundle.createdAt)} by version <span className="qm-fig">{preview.bundle.appVersion}</span>.{" "}
                   {preview.bundle.profiles} connection profile{preview.bundle.profiles === 1 ? "" : "s"}
                   {preview.bundle.includesIdentifiers ? " with SIM numbers" : " without SIM numbers"}
                   {preview.bundle.hasRadio ? ", radio settings included." : ", no radio settings."}

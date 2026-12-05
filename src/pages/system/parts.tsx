@@ -2,6 +2,7 @@ import React from "react";
 import { Check } from "lucide-react";
 import { cn } from "../../lib/utils";
 import type { Tone } from "../../components/ui";
+import { formatWhen } from "../../lib/format";
 
 /**
  * One step of a multi-step flow (flash firmware, restore a backup): a number, what the step is
@@ -28,7 +29,7 @@ export function Step({
       <span
         aria-hidden
         className={cn(
-          "qm-fig mt-px grid h-6 w-6 place-items-center rounded-[3px] border text-xs",
+          "qm-fig mt-px grid h-6 w-6 place-items-center rounded-tag border text-xs",
           state === "done" ? "border-rule-strong text-good-ink" : state === "current" ? "border-ink bg-ink text-paper" : "border-rule-strong text-muted"
         )}
       >
@@ -57,12 +58,7 @@ export function Steps({ children, className, label }: { children: React.ReactNod
 
 /** "just now", "5 min ago", "3 h ago", "2 d ago" from unix seconds. */
 export function relativeTime(unixSecs: number | null | undefined, nowMs: number): string {
-  if (!unixSecs) return "never";
-  const d = Math.max(0, Math.round(nowMs / 1000 - unixSecs));
-  if (d < 45) return "just now";
-  if (d < 3600) return `${Math.round(d / 60)} min ago`;
-  if (d < 86400) return `${Math.round(d / 3600)} h ago`;
-  return `${Math.round(d / 86400)} d ago`;
+  return unixSecs ? formatWhen(unixSecs, nowMs) : "never";
 }
 
 /* ───────────────────────── Heat scale ───────────────────────── */

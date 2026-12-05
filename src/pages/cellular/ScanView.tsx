@@ -20,6 +20,13 @@ import { buildCellMapperUrl, describeChannel, getCarrierMeta, normalizePlmn } fr
 import type { NeighborCellInfo, ServingCellInfo } from "../../types/cellcore";
 import { ConfirmModal, RsrpCell, deltaDb } from "./shared";
 import { FailoverWarning } from "../../components/obs";
+import { formatDateTime } from "../../lib/format";
+
+/** The daemon's "2026-12-05 00:27" as "5 Dec 00:27"; anything unparseable is shown as sent. */
+function scanWhen(ts: string): string {
+  const d = new Date(ts.replace(" ", "T"));
+  return Number.isNaN(d.getTime()) ? ts : formatDateTime(d);
+}
 
 export interface QscanEntry {
   rat: string;
@@ -341,7 +348,7 @@ export function ScanView({
             scanRunning
               ? "The modem is tuning through every band."
               : scanResult?.timestamp
-                ? `Every cell in range, for every operator. Last run ${scanResult.timestamp}.`
+                ? `Every cell in range, for every operator. Last run ${scanWhen(scanResult.timestamp)}.`
                 : "Every cell in range, for every operator."
           }
           action={

@@ -5,6 +5,7 @@ import { apiFetch } from "../../lib/api";
 import { Badge, Button, Callout, Card, CardHeader, CopyButton, DataTable, EmptyState, Input, Modal, Select, Skeleton, type Column } from "../../components/ui";
 import { useToastStore } from "../../stores/toast-store";
 import { ConfirmDialog, DialogFooter, LoadError, Mono, StackField, errText, formatAgo } from "../admin/shared";
+import { formatDate } from "../../lib/format";
 
 type Kind = "read" | "rw";
 
@@ -43,7 +44,7 @@ const now = () => Math.floor(Date.now() / 1000);
 
 function fmtDate(secs: number | null): string {
   if (!secs) return "—";
-  return new Date(secs * 1000).toLocaleDateString([], { year: "numeric", month: "short", day: "numeric" });
+  return formatDate(secs);
 }
 
 export function ApiTokensCard() {
@@ -237,7 +238,7 @@ export function ApiTokensCard() {
               This is the only time the token for <b>{created.name}</b> is shown. The gateway keeps a fingerprint of it, not the token itself. If you lose
               it, revoke it and create another.
             </p>
-            <div className="flex items-start gap-2 rounded-[6px] bg-fill p-3">
+            <div className="flex items-start gap-2 rounded-ctl bg-fill p-3">
               <Mono className="min-w-0 flex-1 select-all text-ink">{created.token}</Mono>
               <CopyButton value={created.token} label="Copy" />
             </div>

@@ -97,7 +97,7 @@ export function SecretInput({ className, ...rest }: Omit<React.InputHTMLAttribut
           onClick={() => setShown((v) => !v)}
           aria-label={shown ? "Hide" : "Show"}
           aria-pressed={shown}
-          className="qm-hit grid h-7 w-7 place-items-center rounded-[6px] text-muted hover:bg-fill hover:text-ink"
+          className="qm-hit grid h-7 w-7 place-items-center rounded-ctl text-muted hover:bg-fill hover:text-ink"
         >
           {shown ? <EyeOff className="h-4 w-4" aria-hidden /> : <Eye className="h-4 w-4" aria-hidden />}
         </button>

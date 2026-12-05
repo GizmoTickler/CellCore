@@ -117,7 +117,7 @@ export default function SetupWizard({ onClose }: { onClose: () => void }) {
                 i === step ? "border-accent font-[550] text-ink" : "border-transparent text-muted hover:text-ink"
               )}
             >
-              <span className={cn("qm-fig grid h-5 w-5 shrink-0 place-items-center rounded-[3px] border text-2xs", i < step ? "border-rule-strong text-good-ink" : i === step ? "border-ink bg-ink text-paper" : "border-rule-strong")} aria-hidden>
+              <span className={cn("qm-fig grid h-5 w-5 shrink-0 place-items-center rounded-tag border text-2xs", i < step ? "border-rule-strong text-good-ink" : i === step ? "border-ink bg-ink text-paper" : "border-rule-strong")} aria-hidden>
                 {i < step ? <Check className="h-3 w-3" /> : i + 1}
               </span>
               <span className="min-w-0 truncate">

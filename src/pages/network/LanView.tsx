@@ -122,8 +122,8 @@ export function LanView({ d, loading, net }: { d: NetworkLanResponse | undefined
 
               {pool && (
                 <div className="mt-5" role="img" aria-label={`DHCP hands out ${pool.count.toLocaleString()} addresses, from ${d.lanIp.poolStart} to ${d.lanIp.poolEnd}`}>
-                  <div className="relative h-1.5 rounded-[2px] bg-fill">
-                    <div className="absolute inset-y-0 rounded-[2px] bg-accent" style={{ left: `${pool.from}%`, width: `${Math.max(1.5, pool.to - pool.from)}%` }} />
+                  <div className="relative h-1.5 rounded-mark bg-fill">
+                    <div className="absolute inset-y-0 rounded-mark bg-accent" style={{ left: `${pool.from}%`, width: `${Math.max(1.5, pool.to - pool.from)}%` }} />
                     <div className="absolute -inset-y-1 w-0.5 bg-ink" style={{ left: `clamp(0px, calc(${pool.gw}% - 1px), calc(100% - 2px))` }} />
                   </div>
                   <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted">
@@ -131,10 +131,10 @@ export function LanView({ d, loading, net }: { d: NetworkLanResponse | undefined
                       <i aria-hidden className="h-3 w-0.5 bg-ink" /> Gateway
                     </span>
                     <span className="inline-flex items-center gap-1.5">
-                      <i aria-hidden className="h-1.5 w-3 rounded-[2px] bg-accent" /> Handed out automatically
+                      <i aria-hidden className="h-1.5 w-3 rounded-mark bg-accent" /> Handed out automatically
                     </span>
                     <span className="inline-flex items-center gap-1.5">
-                      <i aria-hidden className="h-1.5 w-3 rounded-[2px] bg-fill" /> Free for fixed addresses
+                      <i aria-hidden className="h-1.5 w-3 rounded-mark bg-fill" /> Free for fixed addresses
                     </span>
                   </div>
                 </div>

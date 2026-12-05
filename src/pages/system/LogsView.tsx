@@ -88,7 +88,7 @@ function Highlight({ text, term }: { text: string; term: string }) {
     }
     if (j > i) out.push(text.slice(i, j));
     out.push(
-      <mark key={k++} className="rounded-[2px] bg-accent-soft text-ink">
+      <mark key={k++} className="rounded-mark bg-accent-soft text-ink">
         {text.slice(j, j + needle.length)}
       </mark>
     );
@@ -240,7 +240,7 @@ export function LogsView({ ctl }: { ctl: SystemController }) {
               stickToBottomRef.current = true;
               scroller.current?.scrollTo({ top: scroller.current.scrollHeight });
             }}
-            className="qm-hit inline-flex items-center gap-1 rounded-[3px] px-1 py-0.5 text-2xs font-medium text-muted hover:bg-fill hover:text-ink"
+            className="qm-hit inline-flex items-center gap-1 rounded-tag px-1 py-0.5 text-2xs font-medium text-muted hover:bg-fill hover:text-ink"
           >
             <ArrowDownToLine className="h-3.5 w-3.5" aria-hidden /> Newest
           </button>

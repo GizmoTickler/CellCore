@@ -56,7 +56,7 @@ export function ShellSkeleton() {
 /** Placeholder with the outline of the sign-in page. */
 export function LoginSkeleton() {
   return (
-    <div className="flex min-h-dvh justify-center px-5 pt-12 lg:items-center lg:pt-0" role="status" aria-label="Loading sign-in">
+    <div className="flex min-h-dvh justify-center px-4 pt-12 lg:items-center lg:pt-0" role="status" aria-label="Loading sign-in">
       <div className="w-full max-w-[400px] lg:-mt-16">
         <div className="flex items-center gap-2.5">
           <BrandMark className="h-7 w-7 text-accent" />
@@ -99,7 +99,7 @@ export function GatewayUnreachable({ attempt, onRetry }: { attempt: number; onRe
   }, [attempt, wait, onRetry]);
 
   return (
-    <main className="flex min-h-dvh justify-center px-5 pt-12 lg:items-center lg:pt-0">
+    <main className="flex min-h-dvh justify-center px-4 pt-12 lg:items-center lg:pt-0">
       <div className="w-full max-w-[400px] lg:-mt-16">
         <div className="flex items-center gap-2.5">
           <BrandMark className="h-7 w-7 text-accent" />

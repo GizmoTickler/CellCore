@@ -7,6 +7,7 @@ import { useToastStore } from "../../stores/toast-store";
 import { ApiError, apiFetch } from "../../lib/api";
 import { disruptiveFetch, isCancelled } from "../../lib/disruptive";
 import { ADMIN, LoadError, Mono, Pre, TextArea, adminSend, errText, formatAgo, useAdmin, useGuarded } from "./shared";
+import { formatDateTime } from "../../lib/format";
 
 type Guard = "none" | "protected" | "blocked";
 interface Installed {
@@ -89,7 +90,7 @@ function InfoModal({ name, onClose }: { name: string | null; onClose: () => void
               <div key={k} className="contents">
                 <dt className="text-muted">{INFO_LABEL[k]}</dt>
                 <dd className={k === "Description" ? "min-w-0 break-words text-ink-2" : "qm-fig min-w-0 break-words text-ink-2"}>
-                  {k === "Installed-Time" ? new Date(Number(v) * 1000).toLocaleString() : k === "Size" ? formatBinaryBytes(Number(v), 1) : v}
+                  {k === "Installed-Time" ? formatDateTime(Number(v)) : k === "Size" ? formatBinaryBytes(Number(v), 1) : v}
                 </dd>
               </div>
             ))}
@@ -515,7 +516,6 @@ export function SoftwareView() {
       </Cols>
 
       <Tabs
-        className="mt-2"
         ariaLabel="Packages"
         value={tab}
         onChange={setTab}

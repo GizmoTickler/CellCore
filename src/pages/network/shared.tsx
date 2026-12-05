@@ -107,7 +107,7 @@ export function PresetChip({ active, onClick, children }: { active?: boolean; on
       aria-pressed={!!active}
       onClick={onClick}
       className={cn(
-        "qm-touch inline-flex h-[30px] items-center justify-center rounded-[6px] border px-2.5 text-xs font-[550] whitespace-nowrap",
+        "qm-touch inline-flex h-[30px] items-center justify-center rounded-ctl border px-2.5 text-xs font-[550] whitespace-nowrap",
         active ? "border-ink-2 bg-fill text-ink" : "border-rule-strong text-ink-2 hover:bg-fill hover:text-ink"
       )}
     >

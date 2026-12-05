@@ -135,7 +135,7 @@ export function LoginPage({ onSuccess }: { onSuccess?: () => void }) {
   }
 
   return (
-    <main className="flex min-h-dvh flex-col items-center bg-paper px-5 pb-8 pt-12 lg:justify-center lg:pt-8">
+    <main className="flex min-h-dvh flex-col items-center bg-paper px-4 pb-8 pt-12 lg:justify-center lg:pt-8">
       <div className="w-full max-w-[400px] lg:-mt-16">
         <div className="flex items-center gap-2.5">
           <BrandMark className="h-7 w-7 text-accent" />
@@ -172,7 +172,7 @@ export function LoginPage({ onSuccess }: { onSuccess?: () => void }) {
               onClick={() => setShowPassword((v) => !v)}
               aria-label={showPassword ? "Hide password" : "Show password"}
               aria-pressed={showPassword}
-              className="absolute right-0 top-0 grid h-11 w-11 cursor-pointer place-items-center rounded-[6px] text-muted hover:text-ink"
+              className="absolute right-0 top-0 grid h-11 w-11 cursor-pointer place-items-center rounded-ctl text-muted hover:text-ink"
             >
               {showPassword ? <EyeOff className="h-4 w-4" aria-hidden /> : <Eye className="h-4 w-4" aria-hidden />}
             </button>

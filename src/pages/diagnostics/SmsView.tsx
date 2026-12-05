@@ -8,6 +8,8 @@ import { useToastStore } from "../../stores/toast-store";
 import type { SmsMessage } from "../../types/cellcore";
 import { Button, Card, CopyButton, EmptyState, Input, LoadError, Modal, Skeleton, Textarea } from "../../components/ui";
 import { errMsg, useDiagSession, type HeaderFn } from "./shared";
+import { formatDate } from "../../lib/format";
+import { formatClock } from "../../lib/format";
 
 interface Thread {
   key: string;
@@ -28,9 +30,7 @@ function shortWhen(when: string) {
   const m = when.match(/^(\d{4})-(\d{2})-(\d{2}) (\d{2}:\d{2})/);
   if (!m) return when;
   const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
-  const today = new Date();
-  const sameDay = d.toDateString() === today.toDateString();
-  return sameDay ? m[4] : `${d.getDate()} ${d.toLocaleDateString([], { month: "short" })} ${m[4]}`;
+  return d.toDateString() === new Date().toDateString() ? m[4] : `${formatDate(d)} ${m[4]}`;
 }
 
 export function SmsView({ header }: { header: HeaderFn }) {
@@ -90,7 +90,7 @@ export function SmsView({ header }: { header: HeaderFn }) {
         method: "POST",
         body: JSON.stringify({ phone: phone.trim(), message: smsBody }),
       });
-      addSent({ phone: phone.trim(), message: smsBody, ts: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false }) });
+      addSent({ phone: phone.trim(), message: smsBody, ts: formatClock(new Date()) });
       setSmsBody("");
       await qc.invalidateQueries({ queryKey: ["sms-inbox"] });
       push("SMS sent", "success", `To ${phone.trim()}`);
@@ -308,7 +308,7 @@ export function SmsView({ header }: { header: HeaderFn }) {
                     disabled={busy === "sms-del"}
                     aria-label="Delete message"
                     title="Delete message"
-                    className="qm-hit grid h-7 w-7 shrink-0 place-items-center rounded-[6px] text-muted hover:bg-fill hover:text-ink"
+                    className="qm-hit grid h-7 w-7 shrink-0 place-items-center rounded-ctl text-muted hover:bg-fill hover:text-ink"
                   >
                     <Trash2 className="h-3.5 w-3.5" aria-hidden />
                   </button>

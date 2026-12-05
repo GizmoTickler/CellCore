@@ -109,7 +109,7 @@ export function ProcessesView() {
       cell: (p) => (
         <span className="inline-flex items-center justify-end gap-2">
           <Meter pct={Math.min(100, p.cpu)} thin className="hidden w-10 sm:block" tone={p.cpu > 50 ? "warn" : "accent"} />
-          {p.cpu.toFixed(1)} %
+          {p.cpu.toFixed(1)}%
         </span>
       ),
     },
@@ -124,10 +124,10 @@ export function ProcessesView() {
             <span className="qm-fig">{d.load.join("  ") || "—"}</span>
           </Fact>
           <Fact label="CPU in use" sub="all cores">
-            <span className={cpuSum > 80 ? "qm-fig text-warn-ink" : "qm-fig"}>{cpuSum.toFixed(0)} %</span>
+            <span className={cpuSum > 80 ? "qm-fig text-warn-ink" : "qm-fig"}>{cpuSum.toFixed(0)}%</span>
           </Fact>
           <Fact label="Memory in use" sub={`${formatBinaryBytes(d.memAvailableKb * 1024, 0)} free`}>
-            <span className={usedPct > 85 ? "qm-fig text-warn-ink" : "qm-fig"}>{usedPct.toFixed(0)} %</span>
+            <span className={usedPct > 85 ? "qm-fig text-warn-ink" : "qm-fig"}>{usedPct.toFixed(0)}%</span>
           </Fact>
           <Fact label="Processes" sub={`and ${d.processes.filter((p) => p.kernel).length} kernel threads`}>
             <span className="qm-fig">{d.processes.filter((p) => !p.kernel).length}</span>

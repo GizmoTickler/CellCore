@@ -34,7 +34,7 @@ export function AimActionButtons({ audioMode, onToggleSound, onMark, canMark, ma
       </Button>
       <Button size="lg" variant="primary" onClick={onMark} disabled={!canMark} className={bar ? "min-w-0 flex-1" : "min-w-[240px]"}>
         Mark position
-        {markCount > 0 && <span className="qm-fig rounded-[3px] border border-current px-1.5 text-2xs leading-[16px]">{markCount}</span>}
+        {markCount > 0 && <span className="qm-fig rounded-tag border border-current px-1.5 text-2xs leading-[16px]">{markCount}</span>}
       </Button>
       <Button size="lg" onClick={onResetPeak} disabled={resetting} className={cn(bar && "px-3")} title="Forget the best reading and start again (key R)">
         {bar ? "Reset best" : resetLabel}

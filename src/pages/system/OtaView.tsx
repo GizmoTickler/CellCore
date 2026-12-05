@@ -638,7 +638,7 @@ function FirmwareAbSection({ ctl }: { ctl: SystemController }) {
                       if (busyLock) return;
                       handleSelectedFiles(e.dataTransfer.files);
                     }}
-                    className={cn("rounded-[6px] border border-dashed p-3", dragOver ? "border-accent bg-accent-soft" : "border-rule-strong", busyLock && "opacity-60")}
+                    className={cn("rounded-ctl border border-dashed p-3", dragOver ? "border-accent bg-accent-soft" : "border-rule-strong", busyLock && "opacity-60")}
                   >
                     <div className="flex flex-wrap items-center justify-between gap-3">
                       <div className="min-w-0 text-xs text-muted">
@@ -756,7 +756,7 @@ function FirmwareAbSection({ ctl }: { ctl: SystemController }) {
                   </div>
 
                   <details className="group mt-3">
-                    <summary className="qm-touch inline-flex cursor-pointer list-none items-center gap-2 rounded-[3px] text-xs font-[550] text-ink-2 hover:text-ink">
+                    <summary className="qm-touch inline-flex cursor-pointer list-none items-center gap-2 rounded-tag text-xs font-[550] text-ink-2 hover:text-ink">
                       <span className="qm-fig w-3 text-muted group-open:hidden" aria-hidden>
                         +
                       </span>

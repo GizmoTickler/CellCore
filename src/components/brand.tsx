@@ -21,16 +21,3 @@ export function BrandMark({ className }: { className?: string }) {
   );
 }
 
-export function BrandLogo({ compact = false, subtitle }: { compact?: boolean; subtitle?: string }) {
-  return (
-    <div className="flex min-w-0 select-none items-center gap-2.5">
-      <BrandMark />
-      {!compact && (
-        <div className="min-w-0 leading-tight">
-          <span className="text-base font-[650] tracking-[-0.01em] text-ink">CellCore</span>
-          {subtitle && <div className="max-w-[200px] truncate text-2xs text-muted">{subtitle}</div>}
-        </div>
-      )}
-    </div>
-  );
-}

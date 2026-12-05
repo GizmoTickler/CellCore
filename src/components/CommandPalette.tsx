@@ -190,7 +190,7 @@ function CommandPaletteDialog({
       aria-label="Search and commands"
     >
       <div
-        className="qm-sheet flex h-full w-full flex-col overflow-hidden bg-raised shadow-lg lg:h-auto lg:max-h-[60vh] lg:w-[560px] lg:rounded-[12px]"
+        className="qm-sheet flex h-full w-full flex-col overflow-hidden bg-raised shadow-float lg:h-auto lg:max-h-[60vh] lg:w-[560px] lg:rounded-sheet"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex shrink-0 items-center gap-2.5 border-b border-rule pl-4 pr-2 pt-[env(safe-area-inset-top)]">
@@ -202,7 +202,7 @@ function CommandPaletteDialog({
             onChange={(e) => setQ(e.target.value)}
             onKeyDown={onKey}
             placeholder="Search views, settings and actions"
-            className="h-12 w-full bg-transparent text-[16px] text-ink placeholder:text-muted focus:outline-none lg:text-[14px]"
+            className="h-12 w-full bg-transparent text-md text-ink placeholder:text-muted focus:outline-none lg:text-base"
             aria-label="Search views, settings and actions"
             role="combobox"
             aria-expanded="true"
@@ -243,7 +243,7 @@ function CommandPaletteDialog({
                   onMouseMove={() => setCursor(i)}
                   onClick={() => choose(e)}
                   className={cn(
-                    "relative flex h-10 w-full items-center gap-3 rounded-[4px] px-2.5 text-left max-lg:h-12",
+                    "relative flex h-10 w-full items-center gap-3 rounded-tag px-2.5 text-left max-lg:h-12",
                     i === cursor && "bg-fill before:absolute before:bottom-2 before:left-0 before:top-2 before:w-0.5 before:bg-accent"
                   )}
                 >

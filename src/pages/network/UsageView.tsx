@@ -29,7 +29,7 @@ function monthName(key: string): string {
 }
 function shortDay(key: string): string {
   const d = parseYmd(key);
-  return d ? `${MONTHS[d.getUTCMonth()].slice(0, 3)} ${d.getUTCDate()}` : key;
+  return d ? `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()].slice(0, 3)}` : key;
 }
 
 const MIB = 1024 * 1024;
@@ -267,7 +267,7 @@ export function UsageView({ usage: queryUsage, loading }: { usage: DataUsageStat
               <BigFigure value={heroNum} unit={heroUnit} />
               {usedPct != null && (
                 <div className="text-sm text-ink-2">
-                  <span className="qm-fig text-ink">{usedPct}%</span> of the plan
+                  <span className="qm-fig text-ink">{Math.round(usedPct ?? 0)}%</span> of the plan
                 </div>
               )}
             </div>
@@ -281,7 +281,7 @@ export function UsageView({ usage: queryUsage, loading }: { usage: DataUsageStat
             {cycle ? (
               <>
                 Day {Math.min(cycle.cycleDays, Math.floor(cycle.daysElapsed) + 1)} of {cycle.cycleDays}, {cycle.daysRemaining} day{cycle.daysRemaining === 1 ? "" : "s"} left.
-                {cycle.projectedPct != null ? ` On pace for ${cycle.projectedPct}% of the plan by ${shortDay(cycle.cycleEnd)}.` : ""}
+                {cycle.projectedPct != null ? ` On pace for ${Math.round(cycle.projectedPct)}% of the plan by ${shortDay(cycle.cycleEnd)}.` : ""}
               </>
             ) : (
               "Cellular traffic this calendar month. Totals are kept across restarts."

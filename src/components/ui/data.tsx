@@ -138,34 +138,3 @@ export function DataTable<T>({
   );
 }
 
-/** Tiny inline trend line: 1.25 px, no fill, no axes. The number beside it carries the value. */
-export function Sparkline({
-  values,
-  color = "var(--qm-ink-2)",
-  height = 24,
-  className,
-}: {
-  values: Array<number | null | undefined>;
-  color?: string;
-  height?: number;
-  className?: string;
-}) {
-  const pts = values.map((v) => (v == null || !Number.isFinite(v) ? null : v));
-  const nums = pts.filter((v): v is number => v != null);
-  if (nums.length < 2) return <div aria-hidden className={className} style={{ height }} />;
-  const w = 200;
-  const min = Math.min(...nums);
-  const max = Math.max(...nums);
-  const span = max - min || 1;
-  const step = w / Math.max(1, pts.length - 1);
-  let d = "";
-  pts.forEach((v, i) => {
-    if (v == null) return;
-    d += `${d ? "L" : "M"}${(i * step).toFixed(1)} ${(height - 2 - ((v - min) / span) * (height - 4)).toFixed(1)} `;
-  });
-  return (
-    <svg aria-hidden focusable="false" viewBox={`0 0 ${w} ${height}`} preserveAspectRatio="none" className={cn("w-full overflow-visible", className)} style={{ height }}>
-      <path d={d} fill="none" style={{ stroke: color }} strokeWidth="1.25" strokeLinejoin="round" strokeLinecap="round" vectorEffect="non-scaling-stroke" />
-    </svg>
-  );
-}

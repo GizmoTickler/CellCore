@@ -7,6 +7,7 @@ import { Button, Callout, CardHeader, Cols, CopyButton, Input, Kbd, Modal, State
 import { useLiveness } from "../../stores/ws-store";
 import { PresetChip } from "../network/shared";
 import { useDiagSession, type HeaderFn } from "./shared";
+import { formatClock } from "../../lib/format";
 
 const AT_PRESETS: Array<{ group: string; items: Array<{ label: string; cmd: string }> }> = [
   {
@@ -181,7 +182,7 @@ export function AtConsoleView({ header }: { header: HeaderFn }) {
   async function runAtCommand(cmdToRun?: string, confirmed = false) {
     const cmd = (cmdToRun ?? atInput).trim();
     if (!cmd || running) return;
-    const ts = () => new Date().toLocaleTimeString([], { hour12: false });
+    const ts = () => formatClock(new Date(), true);
     let v: AtClassification | null = verdict?.cmd === cmd ? verdict.v : null;
     if (!confirmed) {
       // Ask before anything dangerous or long-blocking leaves the browser; the daemon enforces it again (HTTP 428).
@@ -296,7 +297,7 @@ export function AtConsoleView({ header }: { header: HeaderFn }) {
           </div>
 
           <div
-            className="flex flex-col overflow-hidden rounded-[6px] border border-rule bg-fill"
+            className="flex flex-col overflow-hidden rounded-ctl border border-rule bg-fill"
             onClick={(e) => {
               if ((e.target as HTMLElement).closest("button,a,pre")) return;
               if (!window.getSelection()?.toString()) inputRef.current?.focus();
@@ -442,7 +443,7 @@ export function AtConsoleView({ header }: { header: HeaderFn }) {
                         setAtInput(c);
                         if (!document.querySelector('[role="dialog"]')) inputRef.current?.focus();
                       }}
-                      className="block h-8 w-full truncate rounded-[6px] px-2 text-left font-mono text-xs text-ink-2 hover:bg-fill hover:text-ink"
+                      className="block h-8 w-full truncate rounded-ctl px-2 text-left font-mono text-xs text-ink-2 hover:bg-fill hover:text-ink"
                     >
                       {c}
                     </button>

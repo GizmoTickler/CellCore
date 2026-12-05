@@ -578,7 +578,6 @@ export function NetStatusView() {
   return (
     <>
       <Tabs
-        className="mt-4"
         ariaLabel="Routes and connections"
         value={tab}
         onChange={setTab}

@@ -31,6 +31,7 @@ import {
   type Labels,
   type Vec,
 } from "./aim/model";
+import { formatClock } from "../../lib/format";
 
 const TowerFinderCard = lazy(() => import("../../components/TowerFinderCard").then((m) => ({ default: m.TowerFinderCard })));
 
@@ -775,7 +776,7 @@ export function AlignView({
       pci: align?.servingPci ?? null,
       band: align?.servingBand ?? "",
       beam: align?.ssbBeamId ?? null,
-      ts: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
+      ts: formatClock(new Date(), true),
     };
     const next = [entry, ...bookmarks].slice(0, 25);
     setBookmarks(next);

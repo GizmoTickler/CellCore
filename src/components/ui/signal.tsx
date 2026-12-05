@@ -1,6 +1,6 @@
 import React from "react";
 import { fmtSigned } from "../../lib/format.ts";
-import { SIGNAL_BANDS, SIGNAL_RANGE, TIER_LABEL, metricTone, overallTier, signalBars, tierOf, type SignalMetric } from "../../lib/signal.ts";
+import { SIGNAL_BANDS, SIGNAL_RANGE, TIER_LABEL, metricTone, overallTier, tierOf, type SignalMetric } from "../../lib/signal.ts";
 import { cn } from "../../lib/utils";
 import { Term } from "./overlay";
 import { StateWord, type BadgeVariant } from "./status";
@@ -15,19 +15,6 @@ export function signalQuality(rsrp: number | null | undefined, sinr?: number | n
   if (tier === "weak") return { label: TIER_LABEL[tier], tone: "bad", badge: "danger" };
   if (tier === "fair") return { label: TIER_LABEL[tier], tone: "warn", badge: "warning" };
   return { label: TIER_LABEL[tier], tone: "good", badge: "success" };
-}
-
-/** Four-bar signal glyph for tight places. Bars follow the shared tier table. */
-export function SignalBars({ rsrp, sinr, className }: { rsrp: number | null | undefined; sinr?: number | null; className?: string }) {
-  const level = signalBars(rsrp, sinr);
-  const q = signalQuality(rsrp, sinr);
-  return (
-    <span className={cn("inline-flex h-3.5 items-end gap-[2px]", className)} role="img" aria-label={level === 0 ? "No signal" : `Signal ${q.label.toLowerCase()}, ${level} of 4 bars`}>
-      {[1, 2, 3, 4].map((b) => (
-        <span key={b} className={cn("w-[3px] rounded-[1px]", b <= level ? "bg-ink" : "bg-rule-strong")} style={{ height: `${25 + b * 18.75}%` }} />
-      ))}
-    </span>
-  );
 }
 
 const METRIC: Record<SignalMetric, { label: string; what: string }> = {
@@ -172,10 +159,10 @@ export function Readout({
       <div className="flex items-end gap-4">
         <div className={cn("qm-fig", size === "2xl" ? "qm-fig-2xl" : "qm-fig-xl")}>
           <Figure value={value} />
-          <span className={cn("qm-unit ml-2", size === "2xl" ? "text-[18px]" : "text-[15px]")}>{unit}</span>
+          <span className={cn("qm-unit ml-2", size === "2xl" && "text-lg")}>{unit}</span>
         </div>
         <div className="ml-auto grid justify-items-end gap-0.5 pb-0.5 text-right text-xs text-muted">
-          <span className={size === "2xl" ? "text-[15px]" : "text-sm"}>{state}</span>
+          <span className={size === "2xl" ? "text-md" : "text-sm"}>{state}</span>
           <span>
             <Term k={metric}>{METRIC[metric].label}</Term> · {METRIC[metric].what}
           </span>

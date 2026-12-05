@@ -57,7 +57,7 @@ export class ErrorBoundary extends React.Component<Props, State> {
     const stale = isChunkLoadError(error);
     const page = this.props.scope !== "view";
     return (
-      <div role="alert" className={page ? "flex min-h-dvh justify-center px-5 pt-12 lg:items-center lg:pt-0" : "flex justify-start py-8"}>
+      <div role="alert" className={page ? "flex min-h-dvh justify-center px-4 pt-12 lg:items-center lg:pt-0" : "flex justify-start py-8"}>
         <div className={page ? "w-full max-w-[480px] lg:-mt-16" : "w-full max-w-[560px]"}>
           {page && (
             <div className="mb-8 flex items-center gap-2.5">
@@ -89,7 +89,7 @@ export class ErrorBoundary extends React.Component<Props, State> {
           </div>
           <details className="mt-5 border-t border-rule pt-3 text-xs text-muted">
             <summary className="cursor-pointer font-[550]">Technical details</summary>
-            <pre className="qm-fig mt-2 max-h-48 select-text overflow-auto whitespace-pre-wrap break-words rounded-[6px] bg-fill p-3 text-2xs font-normal text-ink-2">
+            <pre className="qm-fig mt-2 max-h-48 select-text overflow-auto whitespace-pre-wrap break-words rounded-ctl bg-fill p-3 text-2xs font-normal text-ink-2">
               {error.stack ?? error.message}
             </pre>
           </details>

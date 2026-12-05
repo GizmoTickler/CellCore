@@ -1,5 +1,6 @@
 import type React from "react";
 import { create } from "zustand";
+import { formatClock, formatDate } from "../../lib/format";
 
 /** Each sub-view renders the page header itself so it can supply its own actions. */
 export type HeaderFn = (actions?: React.ReactNode) => React.ReactNode;
@@ -10,13 +11,11 @@ export type Tone = "good" | "warn" | "bad" | "info" | "muted";
 export const DASH = "—";
 
 /** "4 Dec" and "22:17" for an epoch in seconds or milliseconds, or a daemon timestamp string. */
-const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 export function whenParts(when: number | string | null | undefined): { date: string; time: string } {
   if (when == null || when === "") return { date: DASH, time: "" };
   const d = typeof when === "number" ? new Date(when < 1e12 ? when * 1000 : when) : new Date(/^\d{4}-\d{2}-\d{2} /.test(when) ? when.replace(" ", "T") : when);
   if (Number.isNaN(d.getTime())) return { date: String(when), time: "" };
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return { date: `${d.getDate()} ${MONTHS[d.getMonth()]}`, time: `${pad(d.getHours())}:${pad(d.getMinutes())}` };
+  return { date: formatDate(d), time: formatClock(d) };
 }
 
 export function errMsg(e: unknown, fallback: string): string {

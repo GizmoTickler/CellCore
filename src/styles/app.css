@@ -279,6 +279,17 @@
     min-height: 20px;
     margin-bottom: 12px;
   }
+  /* Controls in a section heading hang outside its 20 px line, so the eyebrow sits at the same
+     height whether or not the heading carries an action. */
+  .qm-sec-h:has(> .qm-btn, > div:not(.qm-meta) > .qm-btn, > div:not(.qm-meta) > .qm-seg, > .qm-seg) {
+    align-items: flex-start;
+  }
+  .qm-sec-h > :is(.qm-btn, .qm-seg, div:not(.qm-meta):has(> .qm-btn, > .qm-seg)) {
+    margin-top: calc((20px - var(--qm-ctl-h)) / 2);
+  }
+  .qm-sec-h > :is(.qm-btn-sm, div:not(.qm-meta):has(> .qm-btn-sm)) {
+    margin-top: -5px;
+  }
   .qm-sec-h .qm-meta {
     margin-left: auto;
     font-size: 12px;
@@ -489,9 +500,15 @@
   .qm-tbl [data-align="right"]:has(+ :not([data-align="right"])) {
     padding-right: 40px;
   }
-  .qm-tbl th:last-child,
-  .qm-tbl td:last-child {
-    padding-right: 0;
+  /* The narrow column of a 7 / 5 page: tighter gutters so a six-column table still fits. */
+  .qm-cols:not([data-ratio="even"]) > :nth-child(2) .qm-tbl :is(th, td) {
+    padding-right: 12px;
+  }
+  .qm-cols:not([data-ratio="even"]) > :nth-child(2) .qm-tbl [data-align="right"]:has(+ :not([data-align="right"])) {
+    padding-right: 24px;
+  }
+  .qm-tbl :is(th, td):last-child {
+    padding-right: 0 !important;
   }
   .qm-tbl td[data-num] {
     font-family: var(--font-mono);
@@ -530,6 +547,9 @@
     .qm-tbl th,
     .qm-tbl td {
       padding-right: 16px;
+    }
+    .qm-tbl [data-align="right"]:has(+ :not([data-align="right"])) {
+      padding-right: 24px;
     }
     .qm-tbl [data-priority="2"],
     .qm-tbl [data-priority="3"] {
@@ -681,8 +701,11 @@
     border: 1px solid var(--qm-ctl);
     border-radius: 6px;
     max-width: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
   }
   .qm-seg > button {
+    flex: none;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -711,9 +734,10 @@
   @media (max-width: 639.98px) {
     .qm-seg[data-stretch] {
       display: flex;
+      width: 100%;
     }
     .qm-seg[data-stretch] > button {
-      flex: 1;
+      flex: 1 0 auto;
       padding: 0 6px;
     }
   }
@@ -755,6 +779,15 @@
   .qm-scrollrow {
     position: relative;
     min-width: 0;
+  }
+  /* A tab strip that opens a page sits 12 px under the head rule; one further down, 8 px under
+     what precedes it. */
+  .qm-scrollrow:has(> .qm-tabs) {
+    margin-top: 8px;
+  }
+  .qm-page-head + .qm-scrollrow:has(> .qm-tabs),
+  .qm-page-head + * > .qm-scrollrow:first-child:has(> .qm-tabs) {
+    margin-top: 12px;
   }
   .qm-scrollrow > :first-child {
     overflow-x: auto;
@@ -1284,8 +1317,24 @@
     .qm-link,
     .qm-term,
     .qm-switch,
-    .qm-iconbtn {
+    .qm-iconbtn,
+    th[aria-sort] > button {
       position: relative;
+    }
+    th[aria-sort] > button::before {
+      content: "";
+      position: absolute;
+      left: 50%;
+      top: 50%;
+      width: max(100%, 44px);
+      height: max(100%, 44px);
+      transform: translate(-50%, -50%);
+    }
+    .qm-seg > button {
+      min-width: 44px;
+    }
+    .qm-sec-h > :is(.qm-btn, .qm-seg, div:not(.qm-meta):has(> .qm-btn, > .qm-seg)) {
+      margin-top: -12px;
     }
     .qm-hit::before,
     .qm-btn-link::before,

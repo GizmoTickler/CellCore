@@ -4,6 +4,7 @@ import { RefreshCw } from "lucide-react";
 import { apiFetch } from "../../lib/api";
 import { Button, Callout, Card, CardHeader, DataTable, EmptyState, Input, Select, Skeleton, StateWord, type Column } from "../../components/ui";
 import { LoadError } from "../admin/shared";
+import { formatDateTime } from "../../lib/format";
 
 interface AuditEntry {
   id: number;
@@ -45,8 +46,7 @@ function result(e: AuditEntry) {
 }
 
 function fmtTime(ts: number): string {
-  const d = new Date(ts * 1000);
-  return d.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+  return formatDateTime(ts);
 }
 
 export function AuditLogCard() {

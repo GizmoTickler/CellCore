@@ -113,7 +113,7 @@ export function SecurityPostureCard() {
   const checks = audit ? [...audit.checks].sort((a, b) => Number(a.status === "pass") - Number(b.status === "pass")) : [];
 
   return (
-    <Card className="!pt-0">
+    <Card>
       <CardHeader
         title="Security check"
         subtitle="What the gateway exposes and how it is locked down: SSH, the firewall on the cellular side, the USB port, HTTPS, kernel settings and the encryption on the radio link."

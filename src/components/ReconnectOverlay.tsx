@@ -74,7 +74,7 @@ export function ReconnectOverlay() {
 
   return (
     <div className="qm-scrim fixed inset-0 z-[90] flex items-center justify-center p-4" role="alertdialog" aria-modal="true" aria-labelledby="qm-reconnect-title" aria-describedby="qm-reconnect-status">
-      <div className="w-full max-w-md rounded-[12px] bg-raised p-6 shadow-lg">
+      <div className="w-full max-w-md rounded-sheet bg-raised p-6 shadow-float">
         <div className="flex items-center gap-2.5">
           <BrandMark />
           <h2 id="qm-reconnect-title" className="text-md font-semibold tracking-[-0.01em] text-ink">

@@ -207,23 +207,3 @@ export function QueryErrors({ queries, className }: { queries: readonly (readonl
   );
 }
 
-/**
- * Renders one of loading, error (with retry) or content for a query. Data already on screen is
- * kept when a background refresh fails; the error state is for a view that has nothing to show.
- */
-export function QueryBoundary<T>({
-  query,
-  title,
-  skeleton,
-  children,
-}: {
-  query: { data: T | undefined; isLoading: boolean; isError: boolean; error: unknown; refetch: () => unknown };
-  title?: string;
-  skeleton?: React.ReactNode;
-  children: (data: T) => React.ReactNode;
-}) {
-  if (query.data !== undefined) return <>{children(query.data)}</>;
-  if (query.isError) return <LoadError title={title} error={query.error} onRetry={() => void query.refetch()} />;
-  if (query.isLoading) return <>{skeleton ?? <Skeleton className="h-40" />}</>;
-  return null;
-}

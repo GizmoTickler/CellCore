@@ -2,19 +2,14 @@ import { RefreshCw } from "lucide-react";
 import { formatBinaryBytes } from "../../lib/utils";
 import { Button, Callout, Card, CardHeader, Cols, EmptyState, Field, KV, KVGrid, Meter, Skeleton, StateWord, Switch, type Tone } from "../../components/ui";
 import type { SystemController } from "./useSystemController";
+import { formatLinkSpeed, formatWhen } from "../../lib/format";
 
 function loadTone(pct: number): Tone {
   return pct >= 85 ? "bad" : pct >= 60 ? "warn" : "muted";
 }
 
 function ago(ts: number | undefined): string | null {
-  if (!ts) return null;
-  const ms = ts < 1e12 ? ts * 1000 : ts;
-  const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
-  if (s < 60) return "just now";
-  if (s < 3600) return `${Math.round(s / 60)} min ago`;
-  if (s < 86400) return `${Math.round(s / 3600)} h ago`;
-  return new Date(ms).toLocaleString();
+  return ts ? formatWhen(ts) : null;
 }
 
 /** A share of a limit: the figure, what it is out of, a bar and one line of context. */
@@ -95,7 +90,7 @@ export function InternalsView({ ctl }: { ctl: SystemController }) {
             <KV label="Multi-WAN routing" text>
               <StateWord tone={it?.mwan3Running ? "good" : "muted"}>{it?.mwan3Running ? "Running" : "Not running"}</StateWord>
             </KV>
-            <KV label="Ethernet link">{it?.ethSpeed ?? "—"}</KV>
+            <KV label="Ethernet link">{it?.ethSpeed ? formatLinkSpeed(it.ethSpeed) : "—"}</KV>
             <KV label="PCIe power saving">{aspm}</KV>
             <KV label="Auto-sleep">{it?.autosleep || "—"}</KV>
             <KV label="Firmware slot">{it?.bootSlot === "_b" ? "B" : "A"}</KV>

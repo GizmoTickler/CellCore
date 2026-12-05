@@ -307,7 +307,7 @@ const ThroughputSection = React.memo(function ThroughputSection() {
         <span className="qm-eyebrow" id="st-tp">
           Throughput
         </span>
-        <span className="text-xs text-muted">Mbps · {span}</span>
+        <span className="text-xs text-muted max-sm:hidden">Mbps · {span}</span>
         <div className="qm-meta flex items-center gap-4">
           {!testing && (
             <Button variant="link" onClick={startSpeedtest} disabled={busy}>

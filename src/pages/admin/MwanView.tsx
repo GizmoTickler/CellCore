@@ -89,7 +89,7 @@ export function MwanView() {
                     <span className="font-[550] text-ink">{p.name}</span> <Tag>{p.family}</Tag>
                   </span>
                   {p.members.length ? (
-                    <span className="qm-fig text-xs text-ink-2">{p.members.map((m) => `${m.interface} ${m.percent} %`).join(" · ")}</span>
+                    <span className="qm-fig text-xs text-ink-2">{p.members.map((m) => `${m.interface} ${m.percent}%`).join(" · ")}</span>
                   ) : (
                     <StateWord tone="bad">No member is online</StateWord>
                   )}
@@ -103,7 +103,7 @@ export function MwanView() {
           <div className="border-t border-rule">
             {d.config.map((s) => (
               <details key={s.id} className="border-b border-rule">
-                <summary className="flex min-h-[40px] cursor-pointer items-center gap-2 py-1.5">
+                <summary className="flex min-h-[44px] cursor-pointer items-center gap-2 py-1.5">
                   <span className="qm-fig font-[550] text-ink">{s.id}</span> <span className="text-xs text-muted">{s.type}</span>
                 </summary>
                 <dl className="mb-3 grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 text-xs">

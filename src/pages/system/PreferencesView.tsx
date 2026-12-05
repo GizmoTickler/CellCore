@@ -20,7 +20,7 @@ export function PreferencesView({ ctl }: { ctl: SystemController }) {
 
   return (
     <>
-      <Card className="!pt-0">
+      <Card>
         <CardHeader title="Units" meta="Saved on the gateway" />
         <div className="border-t border-rule">
           <Field label="Temperature" hint={`Shown as ${ctl.fmtTemp(45)}.`}>

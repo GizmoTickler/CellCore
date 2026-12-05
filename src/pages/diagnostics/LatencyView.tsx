@@ -11,6 +11,7 @@ import { Button, Card, CardHeader, Field, Input, QueryErrors, SegmentedTabs, Sta
 import { LineChart, type ChartMarker } from "../../components/Charts";
 import { eventLabel } from "../../components/obs";
 import { DASH, errMsg, type HeaderFn, type Tone } from "./shared";
+import { formatClock } from "../../lib/format";
 
 const CHART_EVENT_TYPES = new Set([
   "handover",
@@ -122,7 +123,7 @@ export function LatencyView({ header }: { header: HeaderFn }) {
     [displayedPingPoints]
   );
   const chartLabels = useMemo(
-    () => displayedPingPoints.map((p) => p.timestamp?.slice(11, 19) || new Date(toEpochMs(p.ts)).toLocaleTimeString([], { hour12: false })),
+    () => displayedPingPoints.map((p) => p.timestamp?.slice(11, 19) || formatClock(toEpochMs(p.ts), true)),
     [displayedPingPoints]
   );
   const chartTicks = useMemo(() => {

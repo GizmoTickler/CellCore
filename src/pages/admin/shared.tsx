@@ -5,6 +5,7 @@ import { isCancelled } from "../../lib/disruptive";
 import { cn } from "../../lib/utils";
 import { Button, Callout, Input, LoadError as UiLoadError, Modal, Textarea } from "../../components/ui";
 import { useToastStore } from "../../stores/toast-store";
+import { formatAgo as sharedAgo } from "../../lib/format";
 
 export const ADMIN = "/api/v1/admin";
 
@@ -60,7 +61,7 @@ export function PhraseInput({
     <div className={cn("border-t border-rule pt-3", className)}>
       {reason && <p className="mb-2 text-xs text-ink-2">{reason}</p>}
       <label htmlFor={id} className="block text-xs font-[550] text-ink">
-        Type <span className="qm-fig rounded-[3px] bg-fill px-1 py-0.5 text-ink">{phrase}</span> to continue
+        Type <span className="qm-fig rounded-tag bg-fill px-1 py-0.5 text-ink">{phrase}</span> to continue
       </label>
       <Input
         id={id}
@@ -300,25 +301,6 @@ export function useGuarded() {
 
 /* ───────────────────────── Small parts ───────────────────────── */
 
-/** A message in flow. Kept under this name for the views that import it; it is a `Callout`. */
-export function Notice({
-  tone = "info",
-  title,
-  children,
-  className,
-}: {
-  tone?: "info" | "warn" | "danger";
-  title?: React.ReactNode;
-  children?: React.ReactNode;
-  className?: string;
-}) {
-  return (
-    <Callout tone={tone === "danger" ? "bad" : tone} title={title} className={className}>
-      {children}
-    </Callout>
-  );
-}
-
 export function LoadError({ error, onRetry, title = "Couldn't load this view" }: { error: unknown; onRetry?: () => void; title?: string }) {
   return <UiLoadError title={title} error={error} onRetry={onRetry} />;
 }
@@ -343,11 +325,7 @@ export function TextArea(props: React.TextareaHTMLAttributes<HTMLTextAreaElement
 }
 
 export function formatAgo(secs: number | null | undefined): string {
-  if (secs == null) return "never";
-  if (secs < 90) return "just now";
-  if (secs < 5400) return `${Math.round(secs / 60)} min ago`;
-  if (secs < 172800) return `${Math.round(secs / 3600)} h ago`;
-  return `${Math.round(secs / 86400)} days ago`;
+  return secs == null ? "never" : sharedAgo(secs);
 }
 
 /** A short numeric input with its unit written after it. */
@@ -371,7 +349,7 @@ export function SecretInput({ className, ...rest }: Omit<React.InputHTMLAttribut
         onClick={() => setShow((v) => !v)}
         aria-pressed={show}
         aria-label={show ? "Hide the value" : "Show the value"}
-        className="qm-hit !absolute right-1.5 top-1/2 -translate-y-1/2 rounded-[3px] px-1.5 py-1 text-xs font-medium text-muted hover:bg-fill hover:text-ink"
+        className="qm-hit !absolute right-1.5 top-1/2 -translate-y-1/2 rounded-tag px-1.5 py-1 text-xs font-medium text-muted hover:bg-fill hover:text-ink"
       >
         {show ? "Hide" : "Show"}
       </button>

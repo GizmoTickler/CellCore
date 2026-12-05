@@ -72,7 +72,7 @@ export function MaintenanceView({ ctl }: { ctl: SystemController }) {
 
   return (
     <>
-      <Card className="!pt-0">
+      <Card>
         <CardHeader title="Scheduled restart" meta={loading || !data ? undefined : enabled ? `Restarts ${dayText} at ${ctl.rebTime}` : "Off"} />
         {ctl.maintQuery.isError && !data ? (
           <LoadError title="Couldn't load the restart schedule" error={ctl.maintQuery.error} onRetry={() => void ctl.maintQuery.refetch()} />

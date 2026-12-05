@@ -11,6 +11,7 @@ import { EVENT_GROUPS, EVENT_META, eventLabel, severityLabel, type EventGroup } 
 import { PresetChip } from "../network/shared";
 import { Verdict } from "../network/VpnParts";
 import type { HeaderFn } from "./shared";
+import { formatDate, formatDateTime } from "../../lib/format";
 
 type Range = "24h" | "7d" | "all";
 type SevFilter = "all" | "attention";
@@ -32,7 +33,7 @@ function dayLabel(ts: number): string {
   const yest = new Date(Date.now() - 86_400_000);
   if (d.toDateString() === today.toDateString()) return "Today";
   if (d.toDateString() === yest.toDateString()) return "Yesterday";
-  return d.toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" });
+  return formatDate(d);
 }
 
 function detailEntries(detail: ObsEvent["detail"]): Array<[string, string]> {
@@ -43,7 +44,7 @@ function detailEntries(detail: ObsEvent["detail"]): Array<[string, string]> {
       const label = k.replace(/([A-Z])/g, " $1").toLowerCase();
       if (typeof v === "number" && /bytes/i.test(k)) return [label, formatBytes(v, 1)];
       if (typeof v === "number" && /secs$/i.test(k)) return [label, formatDuration(v)];
-      if (typeof v === "number" && /(At|ts)$/.test(k) && v > 1e9) return [label, new Date(v * 1000).toLocaleString()];
+      if (typeof v === "number" && /(At|ts)$/.test(k) && v > 1e9) return [label, formatDateTime(v)];
       if (typeof v === "object") return [label, JSON.stringify(v)];
       return [label, String(v)];
     });
@@ -82,10 +83,10 @@ function Density({ events, range }: { events: ObsEvent[]; range: Range }) {
         <span className="qm-fig">{range === "24h" ? "24 h ago" : "14 d ago"}</span>
         <span className="flex items-center gap-3">
           <span className="inline-flex items-center gap-1.5">
-            <i className="h-2 w-2 rounded-[2px] bg-warn" aria-hidden /> Has a warning
+            <i className="h-2 w-2 rounded-mark bg-warn" aria-hidden /> Has a warning
           </span>
           <span className="inline-flex items-center gap-1.5">
-            <i className="h-2 w-2 rounded-[2px] bg-bad" aria-hidden /> Has a critical event
+            <i className="h-2 w-2 rounded-mark bg-bad" aria-hidden /> Has a critical event
           </span>
         </span>
         <span className="qm-fig">now</span>

@@ -1,98 +1,117 @@
 # CellCore design system
 
-One UX, one product theme and five alternates. Every component is written against **semantic
-tokens**. A theme (`data-skin` on `<html>`) supplies the token values plus a default **layout**
-(`data-layout`: `rail` sidebar, `top` bar, `dock`) and **density** (`data-density`: `cozy` |
-`compact`). Light/dark is the `.dark` class on `<html>`; the mode is `auto` (follows the OS, the
-default), `light` or `dark` (`qm-theme-mode`). Two themes are `darkOnly`.
+The console looks like an instrument: a flat faceplate, hairline rules instead of boxes, one
+cobalt accent, and figures set in a monospaced face. There is one look, in light and dark, plus a
+true-black variant of dark for OLED phones (`data-skin="black"`). Light/dark is the `.dark` class
+on `<html>`; the mode is `auto` (follows the device, the default), `light` or `dark`, stored per
+browser under `qm-theme-mode`. `public/theme-init.js` applies the choice before first paint and
+must stay in step with `src/stores/theme-store.ts`.
 
-| Theme | Layout | Density | Character |
-|---|---|---|---|
-| Prism (default) | rail | cozy | The product theme: light and dark, follows the device |
-| Midnight | rail | cozy | Instrument-panel navy with a cyan accent |
-| Ember | rail | cozy | Warm paper, serif display face (Fraunces, loaded only with this theme) |
-| Swiss Mono | top | compact | Black and white with one signal accent |
-| Obsidian | rail | compact | True black for OLED screens (dark only) |
-| Phosphor | dock | compact | Green-screen terminal (dark only) |
-
-Prism lives in `src/index.css`; the alternates are in `src/styles/skins.css`, a separate stylesheet
-that is fetched only when one of them is selected. `src/stores/theme-store.ts` (`SKINS`) lists them
-and maps the names of retired themes to the closest remaining one. `public/theme-init.js` applies
-the saved choice before first paint and must stay in step with the store. Users switch from
-Appearance or ⌘K; choices persist per browser.
-
-The first paint preloads two faces only: Plus Jakarta Sans (text and display) and JetBrains Mono.
-
-The signature accent is `qm-sun`, the theme's gradient. Use it sparingly, for the one thing on a
-screen that matters most.
+Two faces load: Inter (text) and JetBrains Mono (figures, identifiers, code). Nothing else.
 
 ## Principles
 
-1. **Answer first.** Every view opens with the verdict (is it healthy, what is it doing), then the
-   detail. Don't show the same fact twice on one screen. The Status headline, the sidebar capsule
-   and the header pill all read `useLinkVerdict()` (`src/lib/link-verdict.ts`): connectivity
-   first, signal quality second.
-2. **Nothing invented.** A value the gateway did not report is shown as "—" (`NO_DATA`), never as
-   a plausible default. A view whose first load failed shows `LoadError`/`QueryErrors` with Retry,
-   not empty controls.
-3. **One threshold table.** Every grading of RSRP, RSRQ or SINR (colour, bars, words, speech)
-   comes from `src/lib/signal.ts`. Units and rounding come from `src/lib/format.ts`: data volumes
-   in decimal units (GB), memory in binary units (GiB), a space before every unit.
-4. **One accent per region.** A card gets at most one gradient or solid-ember element. Everything
-   else is ink and muted text on paper or surface.
-5. **Status is semantic, not decorative.** jade = good, saffron = attention, crimson = bad,
-   ember = brand/action, berry = upload/secondary series. Never use status colors for decoration.
-6. **Numbers are the hero.** Key values use the display face (`qm-display`). Labels are
-   small, muted and sentence-case. Units sit smaller beside the number.
-7. **Every view is a URL.** Sub-views live in the hash (`#/cellular/bands`) through `useSubRoute`,
-   so the rail, the ⌘K palette and the back button all work.
-8. **Plain language.** Prefer "Lock to this cell" over "Apply PCI/ARFCN constraint". Keep the
-   3GPP term as secondary text when it helps experts.
+1. **Rules, not boxes.** A page is a head with a strong rule, then sections separated by
+   hairlines. A border around something means "these controls act together" (`Group`), never
+   decoration. No gradients, no blur, no shadows except on layers that float (menus, sheets).
+2. **One accent.** Cobalt marks the primary action, the selected tab, links and the series you
+   are looking at. Green, amber and red mean good, warning and bad, and nothing else. A category
+   is a neutral tag, not a colour.
+3. **Figures are mono, units are not.** A number is set in JetBrains Mono with tabular digits; its
+   unit follows in Inter, smaller and muted (`Fig`, or `KV`/`StatTile`, which split it for you).
+4. **Say it the same way everywhere.** Every duration, date, percentage and link speed comes from
+   `src/lib/format.ts` (below). A view does not format its own.
+5. **Status is a word with a dot.** `StateWord` (dot + word in the tone's ink). Colour alone never
+   carries a state.
+6. **A row ends in at most two quiet actions.** Three or more fold into one "more" menu
+   (`RowActions`). The one filled button on a page is its primary action.
+7. **Plain language.** Labels say what a thing does for the person; the protocol term is a `Term`
+   with its explanation one tap away.
 
-## Tokens (Tailwind utilities, flip automatically in dark mode, never hand-pair `dark:` variants)
+## Files
+
+| File | Holds | Loaded |
+|---|---|---|
+| `src/index.css` | Tokens, the `@theme` mapping, and only the classes sign-in and the boot screens use (`qm-fig`, `qm-dot`, `qm-btn`, `qm-input`, `qm-callout`, `qm-skel`) | Always (critical path); keep it under 450 lines |
+| `src/styles/app.css` | Everything the signed-in console uses, in `@layer components` so a utility class always wins | With `AuthedApp`, after sign-in |
+| `src/components/ui.tsx` | The barrel every view imports from; the pieces live in `src/components/ui/` | |
+| `src/components/Charts.tsx` | `LineChart`, `BarChart` (hand-written SVG) | With the views that chart |
+| `src/lib/format.ts` | Number, unit, date and duration formatting | |
+
+## Tokens
+
+Colours are roles. Use the utility, never a hex value and never a `dark:` pair.
 
 | Role | Utilities |
 |---|---|
-| Page / card / raised / sunken fill | `bg-paper` `bg-surface` `bg-raised` `bg-sunk` |
-| Borders | `border-line` `border-line-strong` |
-| Text | `text-ink` (primary) `text-ink-2` (secondary) `text-muted` (labels/meta) |
-| Brand / action | `bg-ember` (fill; put `text-on-ember` on it) `text-ember-ink` `bg-ember-soft` |
-| Good | `bg-jade` `text-jade-ink` `bg-jade-soft` |
-| Attention | `bg-saffron` `text-saffron-ink` `bg-saffron-soft` |
-| Bad | `bg-crimson` `text-crimson-ink` `bg-crimson-soft` |
-| Secondary series / upload | `bg-berry` `text-berry-ink` `bg-berry-soft` |
-| Signature | `qm-sun` (bg gradient), `qm-sun-text` (gradient text) |
-| Type | `qm-display` (numerals/headings), `font-mono` (JetBrains Mono), `qm-eyebrow` (caps label), `qm-tabular` |
-| Surfaces | `qm-card` (solid, radius 1.4rem), `qm-subcard` (sunk tile), `qm-chrome` (fixed bars), `qm-scrim` (dialog backdrop) |
-| Touch | `qm-btn`, `qm-field`, `qm-touch` (44 px minimum on coarse pointers), `qm-hit` (enlarges the hit area of a small control) |
+| Ground | `bg-paper` (page), `bg-rail` (side rail), `bg-fill` (wells, code, meter tracks), `bg-raised` (menus, sheets, groups) |
+| Lines | `border-rule` (hairline), `border-rule-strong` (page head, table head), `border-ctl` (inputs, buttons) |
+| Text | `text-ink`, `text-ink-2` (secondary), `text-muted` (labels, units, meta) |
+| Accent | `bg-accent` + `text-on-accent`, `text-accent-ink` (links), `bg-accent-soft` |
+| State | `good`, `warn`, `bad`: each has `bg-*` (marks), `text-*-ink` (words) and `bg-*-soft` (callouts) |
+| Second series | `series-2` (the dashed line in a two-series chart) |
 
-Token names are roles, not hues: `ember` is "brand" in every theme even when it is cyan or pink.
-Never use `text-white` on `bg-ember`/`qm-sun`; use `text-on-ember` (dark text in Phosphor). SVG colors go in `style={{ stroke: "var(--qm-…)" }}`, never presentation
-attributes, because attributes do not resolve `var()`.
+Type scale: `text-2xs` 11, `text-xs` 12, `text-sm` 13, `text-base` 14 (body), `text-md` 16,
+`text-lg` 20 (page title). Figures: `qm-fig` with `qm-fig-sm|md|lg|xl|2xl`. Do not write
+`text-[13.5px]`.
 
-Opacity modifiers work on every token (`bg-ember/15`, `border-jade/40`).
-`stone-*` is remapped to a warm scale, but new code uses the semantic tokens above.
-**No raw hex in components.** Charts that need literal colors read CSS vars (`var(--qm-ember)`).
+Radius: `rounded-mark` 2 (bars, swatches), `rounded-tag` 3 (tags, focus rings on text),
+`rounded-ctl` 6 (inputs, buttons, groups), `rounded-sheet` 12 (dialogs, sheets). The only shadow is
+`shadow-float`, for layers that float above the page.
 
-## Components (`src/components/ui.tsx`)
+Sizes that change with the device: `--qm-ctl-h` and `--qm-row-h` are 36 px with a mouse and 44 px
+on a touch screen; `--qm-gutter` is 32 px, 16 px below 1024 px.
 
-- `PageHeader section sub onSubChange title? hint? actions?`: every page starts with it. It shows the
-  section eyebrow, the active sub-view title and hint, and the sub-view chips wherever the layout
-  has no sub-nav of its own (phones, dock). Pages must **not** render their own top-level tab bar.
-- `Card`, `CardHeader title subtitle icon action`: CardHeader titles are display face.
-- `Badge variant=neutral|success|warning|danger|plum|sage|info dot?`: pill.
-- `Button variant=primary|tier1 (sun gradient, hero CTA only)|tier2 (ink)|tier3 (soft ember)|secondary|ghost|danger|success size=sm|md|lg`.
-- `StatTile`, `Meter pct tone`, `SignalDial`, `SignalGauge`, `signalQuality(rsrp, sinr)`, `LiveDot`, `Kbd`.
-- `SegmentedTabs`: only for *local* toggles inside a card (chart range, unit), not page navigation.
-- `Input`, `Select`, `Switch`, `CopyButton`, `Skeleton`, `Modal` (Esc closes), `ToastViewport`.
-- `LoadError`, `QueryErrors`, `QueryBoundary`, `EmptyState`: the inline error, empty and loading states.
-- `Term k`: a radio term with its plain-language explanation from `src/lib/glossary.ts`.
-- `TypedConfirm word onMatch`: "type WORD to continue" for actions that cannot be undone.
-- `KeepOrRevert`: after a change that can cut the link (bands, network mode) the previous
-  settings come back unless the owner confirms within two minutes.
-- `ReconnectOverlay`: shown while the gateway restarts; it reloads the console when it is back.
-- Feedback goes through the global toast store: `useToastStore((s) => s.push)(title, "success"|"error"|"info", description?)`.
-  Don't add per-page inline toast banners.
+## Formatting (`src/lib/format.ts`)
+
+| What | Helper | Reads |
+|---|---|---|
+| Duration, uptime | `formatDuration(seconds)` | `2m 5s`, `1h 2m`, `4d 18h` (two units) |
+| When something happened | `formatWhen(t)` / `formatAgo(elapsedSeconds)` | `just now`, `12 s ago`, `5 min ago`, then `4 Dec 18:59` |
+| Date, time, both | `formatDate`, `formatClock`, `formatDateTime` | `4 Dec`, `18:59`, `4 Dec 18:59` (24-hour; the year only when it is not this one) |
+| Day key from the daemon | `formatDayKey("2026-11-22")` | `22 Nov` |
+| Percentage | `formatPercent(n)` | `52%` (no space) |
+| Link speed | `formatLinkSpeed(2500)` | `2.5 Gb/s` |
+| Throughput | `formatBitrate`, `bitrateParts`, `formatMbps` | `39.5 Mbps` |
+| Data | `formatBytes` (decimal), `formatBinaryBytes` (storage), `formatPlan` | `57.1 GB`, `47.6 MiB`, `100 GB` |
+| Temperature | `formatTemp(c, unit)` | `52 °C` |
+| Signed figure | `fmtSigned(n)` | `−75` |
+
+`splitUnit("31 ms")` gives `{ value, unit }` for a caller that sets the two itself. A value that is
+missing is `NO_DATA` (an em dash), never `0` or `N/A`.
+
+## Components
+
+- **Page**: `PageHeader` (title, one line of description, page actions). On a phone the title is
+  in the shell header, so the head shows the description with the actions in one row under it,
+  the primary action taking the spare width. Whatever follows the head starts 24 px below its
+  rule; a tab strip that opens a page starts 12 px below.
+- **Sections**: `Card` (a section between hairlines) with `CardHeader` (eyebrow, optional
+  description, `meta` or `action` on the right). The eyebrow sits at the same height whether or
+  not the heading carries a control. `Cols` puts two sections side by side from 1024 px (7 / 5, or
+  `ratio="even"`); `Group` is the one bordered container.
+- **Facts**: `KV`/`KVGrid` (label left, value right), `Facts`/`Fact` (label above value, in a
+  grid), `StatTile` (one large figure), `Fig` (a figure with its unit), `Readout` and `Scale`
+  (a signal figure against its quality bands), `PortBar`, `Meter`.
+- **Tables**: `DataTable`. Numbers are right-aligned mono; a right-aligned column followed by a
+  left-aligned one gets a wider gutter so the two do not read as one. Below 640 px the columns
+  marked `priority` 2 and 3 fold under each row as a quiet line of `label value` pairs. Row
+  actions go through `RowActions`.
+- **Controls**: `Button` (`primary`, `secondary`, `ghost`, `link`, `danger`; `destructive` marks
+  a quiet action that removes something), `Input`, `Select`, `Textarea`, `Checkbox`, `Chip`,
+  `Switch`, `SegmentedTabs` (one choice of a few), `Tabs` (panels of one view: one strip
+  everywhere, a hairline with a 2 px accent line under the selected tab), `ScrollRow` (a row that
+  scrolls sideways and shows a chevron on the side with more), `Field` (label, hint, control),
+  `SaveBar`, `CopyButton`, `TypedConfirm`.
+- **Status**: `StateWord`, `LiveDot`, `Badge`/`Tag` (neutral unless it is a state), `Callout`
+  (the one message block: info, good, warn, bad), `EmptyState`, `Skeleton`, `LoadError`,
+  `QueryErrors`.
+- **Layers**: `Modal`, `Sheet`, `Menu`, `Term`, toasts. Destructive actions confirm in a `Modal`
+  that says plainly what happens (downtime, data loss); the ones that cannot be undone also ask
+  for a typed word.
+- **Charts**: `LineChart` (axis ticks on 1/2/5 steps, at most two series, the second dashed,
+  event markers labelled above the plot) and `BarChart` (neutral bars, the current one in ink,
+  `annotate` labels the peak). No legends that need colour to read.
 
 ## Navigation map (`src/lib/nav.ts`)
 
@@ -100,33 +119,49 @@ Opacity modifiers work on every token (`bg-ember/15`, `border-jade/40`).
 Cell Scan) · `/network` Network (LAN & Ethernet, TTL/MTU/DNS, Data Usage, Data Path, Cloudflare,
 Tailscale) · `/diagnostics` Diagnostics (Speedtest, LinkWatch, Latency, AT Console, SMS, Events) ·
 `/system` System (Device, Internals, Logs, Alerts & Schedule, Updates, Backup & Restore, Security,
-Preferences) · `/admin` Admin: the OpenWrt functions LuCI used to cover. Both backups (CellCore
-settings and the whole OpenWrt configuration) are under System › Backup & Restore.
+Preferences) · `/admin` Admin: the OpenWrt functions LuCI used to cover.
 
-On phones the bottom bar is Status, Cellular, Network, Diagnostics and **More**; the More sheet
-lists every System and Admin view plus the console actions (`mobileMore`). In the top-bar layout
-section labels show from `xl` up (icons with tooltips below).
+From 1024 px the shell is a side rail and a top bar with the live link summary. On phones the
+bottom bar is Status, Cellular, Network, Diagnostics and **More**; the More sheet lists every
+System and Admin view plus the console actions. Restart and Sign out live in the account menu.
+
+## Layout rules
+
+- Status shows its first three rows (link and signal, throughput and usage, carriers and
+  antennas) without scrolling in a 1440 × 900 window.
+- It must work at 375 px: columns stack, tables fold, nothing scrolls sideways except a
+  `ScrollRow`. `scripts/dev/shots.mjs` reports any page wider than its viewport as an error.
+- On a touch screen every control is at least 44 × 44 px. Small text links, switches and icon
+  buttons get there with an invisible hit area (`qm-hit`, and built into `qm-link`, `qm-term`,
+  `qm-switch`, `qm-iconbtn`), not by growing.
+- The last `Field` of a group has no rule under it; a section never ends in two rules.
 
 ## Performance rules
 
-- No `backdrop-filter` on anything that repeats or scrolls. Cards and pills are solid. At most one
-  blurred layer exists (the desktop top bar, full motion only).
-- Animate `transform` and `opacity` only. No animated `box-shadow` or `filter`, no SVG blur filters
-  on elements that change.
-- A canvas draws when its data changes and then stops; there is no idle animation loop.
-- Motion has three levels (`data-motion`: `reduced`, `balanced`, `full`); `prefers-reduced-motion`
-  selects `reduced`. Haptics and sounds are off until switched on in Appearance.
+- No `backdrop-filter`, gradients or animated shadows. Animate `transform` and `opacity` only, and
+  nothing loops: `animate-spin` is allowed only on a spinner that is on screen while a request is
+  in flight.
+- `data-motion="reduced"` (Preferences) and `prefers-reduced-motion` remove transitions.
+- A style that only the signed-in console needs goes in `app.css`, not `index.css`.
 - The live WebSocket is closed after the tab has been hidden for a while and reopened on return;
   a view that must keep it (speed test, Antenna Aim with audio) calls `holdTelemetry()`.
 
-## Layout
+## Checking a change
 
-- The content column is max 1240px. Use a 12-col grid at `lg`. Give the primary task the wider
-  column, with supporting/context content on the right.
-- Card padding is `p-[var(--qm-pad)]` (what `Card` uses) so it follows density.
-- Spacing rhythm: page sections `space-y-6`, card gap `gap-5`, inside cards `space-y-4`.
-- Body text is 13–14px. Use 11px only for meta. No text below 10.5px.
-- Tables: `bg-sunk` header, `divide-line` rows, numbers right-aligned with `qm-tabular`.
-- Destructive actions confirm in a `Modal` and say plainly what happens (downtime, data loss);
-  the ones that cannot be undone also ask for a typed word.
-- It must work at 375px width: stack the columns, keep tables horizontally scrollable, and keep tap targets at 44px or more on touch screens.
+```sh
+npx tsc --noEmit && npm test && npm run build
+
+# Screenshots of the built console against the local mock server (scripts/dev/, not shipped).
+node scripts/dev/shots.mjs all                      # every view, phone + desktop, light + dark
+node scripts/dev/shots.mjs --sizes phone /network/usage
+node scripts/dev/shots.mjs --no-shot --eval scripts/dev/audits/layout.js all   # head-to-section gap, small tap targets
+
+# Each of these should print nothing.
+grep -rnE "backdrop-filter|linear-gradient|radial-gradient" src
+grep -rnE "text-\[[0-9.]+(px|rem)\]|rounded-\[[0-9]+px\]" src
+grep -rnE "animation:.*infinite|animate-(pulse|ping|bounce)" src
+grep -rnE "toLocale(Date|Time)?String\(\[?\]?,? ?\{" src/pages
+```
+
+Look at the screenshots before calling a view done: a phone and a desktop capture, in light and
+in dark.

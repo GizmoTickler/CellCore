@@ -59,7 +59,6 @@ export function WarpView() {
     <div>
       <Tabs
         ariaLabel="Cloudflare service"
-        className="mt-2"
         options={[
           { id: "tunnel", label: "Remote access (Tunnel)", badge: cfPresent ? (cfUp ? `${cfHa} links` : "down") : undefined },
           { id: "warp", label: "Outbound VPN (WARP)" },

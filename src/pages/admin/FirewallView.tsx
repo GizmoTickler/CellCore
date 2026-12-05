@@ -486,7 +486,6 @@ export function FirewallView() {
     <>
       {pend.banner}
       <Tabs
-        className="mt-4"
         ariaLabel="Firewall"
         value={tab}
         onChange={setTab}
