@@ -185,6 +185,7 @@ export function AcmeCertCard() {
   const [validation, setValidation] = useState<ValidationMethod>("dns-01");
   const [eabKid, setEabKid] = useState("");
   const [eabHmac, setEabHmac] = useState("");
+  const [eabTouched, setEabTouched] = useState<{ kid?: boolean; hmac?: boolean }>({});
   const [dnsProvider, setDnsProvider] = useState<DnsProvider>("cloudflare");
   const [dnsCreds, setDnsCreds] = useState<Record<string, string>>({});
   const [propagationSecs, setPropagationSecs] = useState("30");
@@ -280,6 +281,8 @@ export function AcmeCertCard() {
   // The server's verdict applies to the saved issuer; a different choice in the form is judged here.
   const eab = eabProblems(issuer, eabKid, eabHmac, Boolean(data?.config.hasEabHmacKey), data && issuer === data.config.issuer ? data.config.requiresEab : undefined);
   const eabMissing = Boolean(eab.kid || eab.hmac);
+  // A field says what it lacks once it was visited; untouched, the note under the Request button
+  // says it (a fresh form full of red "Required" read as something already wrong).
   const rsa = isRsaKey(cert?.keyType);
   const savedKeyType = data ? normalizeKeyType(data.config.keyType) : keyType;
 
@@ -382,17 +385,17 @@ export function AcmeCertCard() {
                   label="Account key ID"
                   htmlFor="cc-acme-eab-kid"
                   hint={`External account binding (EAB), ${issuerMeta.eab === "required" ? "required by this authority" : "only if the authority asks for it"}.`}
-                  error={eab.kid}
+                  error={eabTouched.kid ? eab.kid : undefined}
                 >
-                  <Input id="cc-acme-eab-kid" className="font-mono" spellCheck={false} autoComplete="off" value={eabKid} onChange={(e) => setEabKid(e.target.value)} />
+                  <Input id="cc-acme-eab-kid" className="font-mono" spellCheck={false} autoComplete="off" value={eabKid} onChange={(e) => setEabKid(e.target.value)} onBlur={() => setEabTouched((t) => ({ ...t, kid: true }))} />
                 </Field>
                 <Field
                   label="Account key secret"
                   htmlFor="cc-acme-eab-hmac"
                   hint={data?.config.hasEabHmacKey ? "A secret is saved. Leave blank to keep it." : "The HMAC key that came with the key ID."}
-                  error={eab.hmac}
+                  error={eabTouched.hmac ? eab.hmac : undefined}
                 >
-                  <SecretInput id="cc-acme-eab-hmac" autoComplete="new-password" value={eabHmac} onChange={(e) => setEabHmac(e.target.value)} placeholder={data?.config.hasEabHmacKey ? "Saved" : ""} />
+                  <SecretInput id="cc-acme-eab-hmac" autoComplete="new-password" value={eabHmac} onChange={(e) => setEabHmac(e.target.value)} onBlur={() => setEabTouched((t) => ({ ...t, hmac: true }))} placeholder={data?.config.hasEabHmacKey ? "Saved" : ""} />
                 </Field>
               </>
             )}

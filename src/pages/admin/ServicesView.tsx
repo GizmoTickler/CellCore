@@ -196,6 +196,9 @@ export function ServicesView() {
     {
       id: "state",
       header: "State",
+      // Folds under the name on a phone: four columns of a long init-script name, a state word,
+      // the switch and the row menu do not fit 390 px (the switch was cut off).
+      priority: 2,
       cell: (s) => <StateWord tone={s.running ? "good" : s.enabled ? "warn" : "muted"}>{s.running ? "Running" : "Stopped"}</StateWord>,
     },
     { id: "order", header: "Start order", num: true, align: "right", priority: 3, cell: (s) => s.start ?? "—" },

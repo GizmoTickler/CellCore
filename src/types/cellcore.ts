@@ -124,6 +124,8 @@ export interface TempSensor {
 
 export interface ModemSnapshot {
   updatedAt: number;
+  /** Whether the modem answered the last poll; null/absent before the first one. */
+  answering?: boolean | null;
   operator: string;
   serving: ServingCellInfo | null;
   carriers: CarrierComponent[];

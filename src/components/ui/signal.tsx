@@ -137,6 +137,8 @@ export function Readout({
   const tier = tierOf(metric, value);
   const tone: Tone = toTone(metricTone(metric, value));
   const state = <StateWord tone={tone}>{tier ? TIER_LABEL[tier] : "No reading"}</StateWord>;
+  // No reading: a quiet dash, and no unit after it ("— dBm" read as a value).
+  const missing = value == null || !Number.isFinite(value);
   if (size === "md") {
     return (
       <div className={className}>
@@ -146,9 +148,9 @@ export function Readout({
           </span>
           <span className="ml-auto text-xs">{state}</span>
         </div>
-        <div className="qm-fig qm-fig-md">
+        <div className={cn("qm-fig qm-fig-md", missing && "text-muted")}>
           <Figure value={value} />
-          <span className="qm-unit ml-1 text-xs">{unit}</span>
+          {!missing && <span className="qm-unit ml-1 text-xs">{unit}</span>}
         </div>
         <Scale metric={metric} value={value} peak={peak} className="mt-3" />
       </div>
@@ -157,9 +159,9 @@ export function Readout({
   return (
     <div className={className}>
       <div className="flex items-end gap-4">
-        <div className={cn("qm-fig", size === "2xl" ? "qm-fig-2xl" : "qm-fig-xl")}>
+        <div className={cn("qm-fig", size === "2xl" ? "qm-fig-2xl" : "qm-fig-xl", missing && "text-muted")}>
           <Figure value={value} />
-          <span className={cn("qm-unit ml-2", size === "2xl" && "text-lg")}>{unit}</span>
+          {!missing && <span className={cn("qm-unit ml-2", size === "2xl" && "text-lg")}>{unit}</span>}
         </div>
         <div className="ml-auto grid justify-items-end gap-0.5 pb-0.5 text-right text-xs text-muted">
           <span className={size === "2xl" ? "text-md" : "text-sm"}>{state}</span>

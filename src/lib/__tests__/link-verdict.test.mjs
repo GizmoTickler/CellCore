@@ -98,6 +98,20 @@ test("radio off and no service come before any signal talk", () => {
   assert.equal(ns.path.value, "No cell");
 });
 
+test("a modem that does not answer is not reported as searching for a network", () => {
+  // What the daemon publishes when every AT command timed out: no cell, operator unknown.
+  const v = linkVerdict({ ...healthy, modemAnswering: false, hasServing: false, operator: "", rsrp: null, sinr: null, cfun: 1, session: "unknown" });
+  assert.equal(v.state, "modem-silent");
+  assert.equal(v.headline, "Modem not answering");
+  assert.doesNotMatch(v.detail, /searching/i);
+  assert.equal(v.path.value, "Unknown");
+  // Even a stale "connected" snapshot does not read as Online while the modem is silent.
+  assert.equal(linkVerdict({ ...healthy, modemAnswering: false }).state, "modem-silent");
+  // Unknown (no poll yet) and answering change nothing.
+  assert.equal(linkVerdict({ ...healthy, modemAnswering: null }).state, "online");
+  assert.equal(linkVerdict({ ...healthy, hasServing: false, modemAnswering: true }).state, "no-service");
+});
+
 test("console reachability is reported as such and never as a link outage", () => {
   assert.equal(linkVerdict({ ...healthy, stale: true }).state, "console-stale");
   assert.equal(linkVerdict({ ...healthy, wsStatus: "connecting" }).headline, "Reconnecting…");

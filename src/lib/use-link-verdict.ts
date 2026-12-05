@@ -12,6 +12,7 @@ export function useLinkVerdict(): LinkVerdict {
   const stale = useWsStore((s) => s.stale);
   const everConnected = useWsStore((s) => s.lastFrameAt != null);
   const hydrated = useWsStore((s) => s.hydrated);
+  const modemAnswering = useWsStore((s) => s.modem?.answering ?? null);
   const serving = useWsStore((s) => s.modem?.serving ?? null);
   const operator = useWsStore((s) => s.modem?.operator ?? null);
   const pccBand = useWsStore((s) => s.modem?.carriers?.find((c) => c.role === "PCC")?.band ?? null);
@@ -35,6 +36,7 @@ export function useLinkVerdict(): LinkVerdict {
       stale,
       everConnected,
       hydrated,
+      modemAnswering,
       hasServing,
       rat: serving?.rat ?? null,
       operator,
@@ -48,5 +50,5 @@ export function useLinkVerdict(): LinkVerdict {
       now: Math.max(clock, probes.length ? probes[probes.length - 1].ts : 0),
       failoverActive,
     });
-  }, [wsStatus, stale, everConnected, hydrated, serving, operator, pccBand, session, cfun, probes, probeHost, clock, failoverActive]);
+  }, [wsStatus, stale, everConnected, hydrated, modemAnswering, serving, operator, pccBand, session, cfun, probes, probeHost, clock, failoverActive]);
 }

@@ -3,6 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { formatDuration } from "../../lib/utils";
 import { Callout, Card, CardHeader, Cols, Field, Input, KV, KVGrid, SaveBar, Select, Skeleton, StateWord, Switch } from "../../components/ui";
 import { useToastStore } from "../../stores/toast-store";
+import { useWsStore } from "../../stores/ws-store";
 import { LoadError, TextArea, adminSend, errText, useAdmin } from "./shared";
 
 interface SystemResp {
@@ -18,6 +19,7 @@ export function SystemTimeView() {
   const zones = useAdmin<{ zones: string[] }>("/system/timezones", { staleTime: Infinity });
   const qc = useQueryClient();
   const toast = useToastStore((s) => s.push);
+  const onCell = useWsStore((s) => Boolean(s.modem?.serving?.band && s.modem.serving.band !== "-"));
   const [hostname, setHostname] = useState("");
   const [zone, setZone] = useState("");
   const [ntpOn, setNtpOn] = useState(true);
@@ -127,7 +129,10 @@ export function SystemTimeView() {
           </KVGrid>
           {d.ntp.enabled && !d.time.ntpdRunning && (
             <Callout tone="warn" className="mt-3" title="Time sync has stopped">
-              The clock still follows the cellular network's time. Check the server names, or restart the sysntpd service under Services.
+              {onCell
+                ? "The clock still follows the cellular network's time."
+                : "With no cellular network either, nothing corrects the clock now; it runs on its own until one of them is back."}{" "}
+              Check the server names, or restart the sysntpd service under Services.
             </Callout>
           )}
         </Card>

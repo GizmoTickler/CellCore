@@ -39,6 +39,7 @@ const STATE_WORD: Record<LinkState, string> = {
   offline: "Offline",
   "no-service": "No service",
   "radio-off": "Radio off",
+  "modem-silent": "Modem silent",
   checking: "Checking",
   "console-stale": "Stale",
   "console-connecting": "Connecting",
