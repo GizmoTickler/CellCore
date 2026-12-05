@@ -220,6 +220,21 @@ pub enum IpcRequest {
     Role { role: String },
     /// Trigger ACME certificate issuance inside the running daemon (supports both HTTP-01 and DNS-01).
     AcmeIssue,
+    /// AT channel counters, latency histogram and per-command table, plus
+    /// daemon start timings. Read-only, no AT, and (unlike `Metrics`) it does
+    /// not count as a metrics scrape, so reading it does not move the daemon
+    /// into its "watched" polling cadence.
+    AtStats,
+    /// Time the telemetry serialisation paths inside the running daemon
+    /// (`cellctl bench`). Touches cached state only: no AT, no device files.
+    Bench {
+        #[serde(default)]
+        iters: Option<u32>,
+    },
+    /// Run the speed test's download and upload workers against a server on
+    /// 127.0.0.1 inside the daemon (`cellctl bench speedtest`): about six
+    /// seconds of loopback traffic, nothing on the WAN.
+    BenchSpeedtest,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -453,29 +468,29 @@ pub(crate) async fn dispatch_ipc(
                 },
             }
         }
-        IpcRequest::QuectelStatus => {
-            let modem = state.modem.read().await.clone();
-            let internals = state.internals.read().await.clone();
-            let json = serde_json::to_string_pretty(&serde_json::json!({
-                "version": state.version,
-                "operator": modem.operator,
-                "serving": modem.serving,
-                "carriers": modem.carriers,
-                "mimo": modem.mimo,
-                "bearers": modem.bearers,
-                "internals": internals,
-            }))
-            .unwrap_or_default();
-            IpcResponse {
-                ok: true,
-                output: format!("{json}\n"),
-                error: None,
-            }
-        }
+        IpcRequest::QuectelStatus => IpcResponse {
+            ok: true,
+            output: quectel_status_json(&state).await,
+            error: None,
+        },
         IpcRequest::Metrics => IpcResponse {
             ok: true,
             output: crate::obs::metrics::render_state(&state).await,
             error: None,
+        },
+        IpcRequest::AtStats => IpcResponse {
+            ok: true,
+            output: at_stats_text(&state),
+            error: None,
+        },
+        IpcRequest::Bench { iters } => IpcResponse {
+            ok: true,
+            output: crate::telemetry::bench_serialisation(&state, iters.unwrap_or(200)).await,
+            error: None,
+        },
+        IpcRequest::BenchSpeedtest => match crate::speedtest::bench_loopback().await {
+            Ok(output) => IpcResponse { ok: true, output, error: None },
+            Err(e) => IpcResponse { ok: false, output: String::new(), error: Some(e) },
         },
         IpcRequest::Role { role } => match crate::obs::failover::Role::parse(&role) {
             Some(r) => IpcResponse {
@@ -531,6 +546,106 @@ pub(crate) async fn dispatch_ipc(
             }
         }
     }
+}
+
+/// Body of the `cellctl status` reply. Serialised from borrowed state: the
+/// snapshot (with its raw AT reply cache) is not cloned and no intermediate
+/// JSON tree is built. Same members and two-space indent as before; the
+/// top-level keys keep their (sorted) order, members of the nested objects
+/// now come in declaration order instead of sorted.
+pub(crate) async fn quectel_status_json(state: &AppState) -> String {
+    #[derive(Serialize)]
+    struct Status<'a> {
+        bearers: &'a [crate::parsers::WwanBearerInfo],
+        carriers: &'a [crate::parsers::CarrierComponent],
+        internals: &'a crate::state::SystemInternals,
+        mimo: &'a crate::parsers::MimoSignalData,
+        operator: &'a str,
+        serving: &'a Option<crate::parsers::ServingCellInfo>,
+        version: &'a str,
+    }
+    let modem = state.modem.read().await;
+    let internals = state.internals.read().await;
+    let mut json = serde_json::to_string_pretty(&Status {
+        bearers: &modem.bearers,
+        carriers: &modem.carriers,
+        internals: &internals,
+        mimo: &modem.mimo,
+        operator: &modem.operator,
+        serving: &modem.serving,
+        version: &state.version,
+    })
+    .unwrap_or_default();
+    json.push('\n');
+    json
+}
+
+/// `key value` lines for `cellctl metrics --at` (and `scripts/dev/bench-modem.sh`).
+pub(crate) fn at_stats_text(state: &AppState) -> String {
+    use std::fmt::Write;
+    use std::sync::atomic::Ordering::Relaxed;
+    let st = state.smd.stats();
+    let mut out = String::with_capacity(2048);
+    let _ = writeln!(out, "at_commands {}", st.commands_total.load(Relaxed));
+    let _ = writeln!(out, "at_errors {}", st.at_errors.load(Relaxed));
+    let _ = writeln!(out, "at_timeouts {}", st.timeouts.load(Relaxed));
+    let _ = writeln!(out, "at_preempted {}", st.preempted.load(Relaxed));
+    let _ = writeln!(out, "at_port_opens {}", st.port_opens.load(Relaxed));
+    let _ = writeln!(out, "rf_polls_fast {}", st.rf_fast_polls.load(Relaxed));
+    let _ = writeln!(out, "rf_polls_full {}", st.rf_full_polls.load(Relaxed));
+    let _ = writeln!(out, "rf_signal_queries_down {}", u8::from(st.signal_queries_down.load(Relaxed)));
+    let _ = writeln!(out, "rf_one_line_allowed {}", u8::from(crate::telemetry::fast_compound_allowed(state)));
+    let count = st.latency_count.load(Relaxed);
+    let _ = writeln!(out, "at_lat_count {count}");
+    let _ = writeln!(out, "at_lat_sum_us {}", st.latency_sum_us.load(Relaxed));
+    let buckets: Vec<u64> = st.latency_buckets.iter().map(|b| b.load(Relaxed)).collect();
+    for q in [50u64, 90, 99] {
+        let _ = writeln!(
+            out,
+            "at_lat_p{q}_le_us {}",
+            latency_quantile_bound_us(&buckets, count, q).map_or_else(|| "inf".to_string(), |b| b.to_string())
+        );
+    }
+    let mut cum = 0u64;
+    for (bound, n) in crate::smd::LATENCY_BUCKETS_US.iter().zip(&buckets) {
+        cum += n;
+        let _ = writeln!(out, "at_lat_bucket_le_us {bound} {cum}");
+    }
+    let _ = writeln!(out, "ws_clients {}", state.ws_tx.receiver_count());
+    let _ = writeln!(out, "daemon_uptime_ms {}", crate::telemetry::process_age_ms().unwrap_or(0));
+    let (first_ms, first_cmds) = crate::telemetry::first_snapshot_timing();
+    let _ = writeln!(out, "first_snapshot_ms {first_ms}");
+    let _ = writeln!(out, "first_snapshot_at_commands {first_cmds}");
+    for row in st.per_command_snapshot() {
+        let _ = writeln!(
+            out,
+            "at_cmd count={} failed={} avg_us={} max_us={} total_ms={} cmd={}",
+            row.count,
+            row.failed,
+            row.total_us / row.count.max(1),
+            row.max_us,
+            row.total_us / 1000,
+            row.command
+        );
+    }
+    out
+}
+
+/// Upper bucket bound (µs) under which `q` percent of the samples fall;
+/// `None` when it lies beyond the last finite bucket (or there are none).
+pub(crate) fn latency_quantile_bound_us(buckets: &[u64], count: u64, q: u64) -> Option<u64> {
+    if count == 0 {
+        return None;
+    }
+    let want = (count * q).div_ceil(100).max(1);
+    let mut cum = 0u64;
+    for (bound, n) in crate::smd::LATENCY_BUCKETS_US.iter().zip(buckets) {
+        cum += n;
+        if cum >= want {
+            return Some(*bound);
+        }
+    }
+    None
 }
 
 fn log_r10_busy(state: &AppState, requested: R10Action, running: R10Action, elapsed: Duration) {
@@ -1015,6 +1130,12 @@ lte_rsrq_db=\nnr_band=n41\nnr_rsrp_dbm=-101\nnr_sinr_db=9\nnr_rsrq_db=-11\n"
     #[test]
     fn metrics_and_role_ops_wire_names() {
         assert_eq!(serde_json::to_string(&IpcRequest::Metrics).unwrap(), r#"{"op":"metrics"}"#);
+        assert_eq!(serde_json::to_string(&IpcRequest::AtStats).unwrap(), r#"{"op":"at-stats"}"#);
+        assert!(matches!(
+            serde_json::from_str::<IpcRequest>(r#"{"op":"bench"}"#).unwrap(),
+            IpcRequest::Bench { iters: None }
+        ));
+        assert_eq!(serde_json::to_string(&IpcRequest::BenchSpeedtest).unwrap(), r#"{"op":"bench-speedtest"}"#);
         let r: IpcRequest = serde_json::from_str(r#"{"op":"role","role":"active"}"#).unwrap();
         assert!(matches!(r, IpcRequest::Role { ref role } if role == "active"));
         // existing ops keep their names
@@ -1173,5 +1294,75 @@ lte_rsrq_db=\nnr_band=n41\nnr_rsrp_dbm=-101\nnr_sinr_db=9\nnr_rsrq_db=-11\n"
         assert_eq!(resolve_wan_family_usable(None, None, true, true, false, 1), (1, 0));
         assert_eq!(resolve_wan_family_usable(None, None, false, false, false, 1), (1, 1));
         assert_eq!(resolve_wan_family_usable(None, None, false, false, false, 0), (0, 0));
+    }
+
+    #[test]
+    fn latency_quantiles_come_from_the_non_cumulative_buckets() {
+        let mut b = [0u64; crate::smd::LATENCY_BUCKETS_US.len()];
+        assert_eq!(latency_quantile_bound_us(&b, 0, 50), None);
+        b[0] = 90; // <= 250 us
+        b[7] = 9; // <= 50 ms
+        b[11] = 1; // <= 1 s
+        assert_eq!(latency_quantile_bound_us(&b, 100, 50), Some(250));
+        assert_eq!(latency_quantile_bound_us(&b, 100, 90), Some(250));
+        assert_eq!(latency_quantile_bound_us(&b, 100, 99), Some(50_000));
+        assert_eq!(latency_quantile_bound_us(&b, 100, 100), Some(1_000_000));
+        // A sample past the last bound is counted but in no bucket.
+        assert_eq!(latency_quantile_bound_us(&b, 101, 100), None);
+        // One sample: every quantile is its bucket.
+        let mut one = [0u64; crate::smd::LATENCY_BUCKETS_US.len()];
+        one[3] = 1;
+        assert_eq!(latency_quantile_bound_us(&one, 1, 50), Some(2_500));
+    }
+
+    #[tokio::test]
+    async fn at_stats_are_reported_without_counting_as_a_scrape() {
+        let sbx = crate::paths::TestSandbox::new("ipc-at-stats");
+        let auth = crate::auth::AuthStore::new(sbx.root.join("sessions"));
+        let app = AppState::for_tests(sbx.root.clone(), auth);
+        let st = app.smd.stats();
+        st.commands_total.fetch_add(3, std::sync::atomic::Ordering::Relaxed);
+        st.observe_latency_us(200);
+        st.observe_latency_us(300);
+        st.observe_latency_us(40_000);
+        st.observe_command("AT+QENG=\"servingcell\"", 40_000, true);
+        st.observe_command("AT+CFUN?", 200, true);
+        st.observe_command("AT+CFUN?", 300, false);
+
+        let text = at_stats_text(&app);
+        assert!(text.contains("at_commands 3\n"), "{text}");
+        assert!(text.contains("at_lat_count 3\n"), "{text}");
+        assert!(text.contains("at_lat_sum_us 40500\n"), "{text}");
+        assert!(text.contains("at_lat_p50_le_us 500\n"), "{text}");
+        assert!(text.contains("at_lat_p99_le_us 50000\n"), "{text}");
+        assert!(text.contains("ws_clients 0\n"), "{text}");
+        // Costliest command first, with its own totals.
+        let rows: Vec<&str> = text.lines().filter(|l| l.starts_with("at_cmd ")).collect();
+        assert_eq!(rows.len(), 2, "{text}");
+        assert!(rows[0].contains("count=1 failed=0 avg_us=40000 max_us=40000") && rows[0].ends_with("cmd=AT+QENG=\"servingcell\""), "{}", rows[0]);
+        assert!(rows[1].contains("count=2 failed=1 avg_us=250 max_us=300") && rows[1].ends_with("cmd=AT+CFUN?"), "{}", rows[1]);
+    }
+
+    #[tokio::test]
+    async fn status_json_keeps_its_fields_and_matches_the_snapshot() {
+        let sbx = crate::paths::TestSandbox::new("ipc-status-json");
+        let auth = crate::auth::AuthStore::new(sbx.root.join("sessions"));
+        let app = AppState::for_tests(sbx.root.clone(), auth);
+        {
+            let mut m = app.modem.write().await;
+            m.operator = "T-Mobile \"5G\"".into();
+            m.carriers.push(crate::parsers::CarrierComponent::default());
+        }
+        let v: serde_json::Value = serde_json::from_str(&quectel_status_json(&app).await).unwrap();
+        let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys, ["bearers", "carriers", "internals", "mimo", "operator", "serving", "version"]);
+        assert_eq!(v["operator"], "T-Mobile \"5G\"");
+        assert_eq!(v["carriers"].as_array().unwrap().len(), 1);
+        assert!(v["serving"].is_null());
+        assert_eq!(v["version"], app.version.as_str());
+        // Same values as serialising the snapshot itself.
+        let m = app.modem.read().await;
+        assert_eq!(v["mimo"], serde_json::to_value(&m.mimo).unwrap());
+        assert_eq!(v["carriers"], serde_json::to_value(&m.carriers).unwrap());
     }
 }

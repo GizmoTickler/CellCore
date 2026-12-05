@@ -1258,6 +1258,139 @@ async fn run_native_transfer_phase(
     Ok((steady_mbps, final_iqm))
 }
 
+// ---------------------------------------------------------------------------
+// Loopback benchmark of the transfer loops (`cellctl bench speedtest`)
+// ---------------------------------------------------------------------------
+
+const BENCH_LOOPBACK_PHASE: Duration = Duration::from_millis(1500);
+const BENCH_LOOPBACK_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+/// CPU time used by the whole process so far.
+fn process_cpu_time() -> Duration {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `ts` is a valid, writable timespec for the duration of the call.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) };
+    if rc != 0 {
+        return Duration::ZERO;
+    }
+    Duration::new(ts.tv_sec.max(0) as u64, ts.tv_nsec.clamp(0, 999_999_999) as u32)
+}
+
+/// A minimal stand-in for the measurement server: `GET /__down` answers with
+/// a fixed-length body, `POST /__up` reads the announced body and acknowledges.
+async fn bench_loopback_serve(mut sock: TcpStream) {
+    let chunk = vec![0x5au8; 256 * 1024];
+    let mut sink = vec![0u8; 256 * 1024];
+    while let Ok((hdr, rest)) = read_http_headers(&mut sock).await {
+        let first = hdr.lines().next().unwrap_or("");
+        if first.starts_with("GET /__down") {
+            let head =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {BENCH_LOOPBACK_BODY_BYTES}\r\nConnection: keep-alive\r\n\r\n");
+            if sock.write_all(head.as_bytes()).await.is_err() {
+                return;
+            }
+            let mut rem = BENCH_LOOPBACK_BODY_BYTES;
+            while rem > 0 {
+                let take = rem.min(chunk.len());
+                if sock.write_all(&chunk[..take]).await.is_err() {
+                    return;
+                }
+                rem -= take;
+            }
+        } else if first.starts_with("POST /__up") {
+            let mut rem = parse_content_length(&hdr).unwrap_or(0).saturating_sub(rest.len());
+            while rem > 0 {
+                let take = rem.min(sink.len());
+                match sock.read(&mut sink[..take]).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => rem -= n,
+                }
+            }
+            if sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok")
+                .await
+                .is_err()
+            {
+                return;
+            }
+        } else {
+            return;
+        }
+    }
+}
+
+/// Run the real download and upload workers against a server on 127.0.0.1
+/// inside this process and report what the loops can move and what it costs.
+///
+/// Loopback has no radio and no NIC, and the stand-in server runs on the same
+/// cores, so the rate is a floor for what the workers themselves can carry;
+/// `cpu_ms_per_gbit` (process CPU, both ends) is the figure to compare
+/// between builds. Refused while a real speed test is running.
+pub async fn bench_loopback() -> Result<String, String> {
+    use std::fmt::Write;
+    if SPEEDTEST_RUNNING.load(Ordering::Acquire) {
+        return Err("a speed test is running".into());
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("bind: {e}"))?;
+    let addr = listener.local_addr().map_err(|e| format!("local_addr: {e}"))?;
+    let server = tokio::spawn(async move {
+        let mut conns = JoinSet::new();
+        while let Ok((sock, _)) = listener.accept().await {
+            let _ = sock.set_nodelay(true);
+            conns.spawn(bench_loopback_serve(sock));
+        }
+    });
+    let payload: Arc<[u8]> = vec![0xa5u8; NATIVE_UL_PAYLOAD_BYTES].into();
+    let mut out = String::new();
+    for (name, upload, streams) in [
+        ("speedtest_loopback_dl", false, 1usize),
+        ("speedtest_loopback_dl", false, NATIVE_DL_STREAMS),
+        ("speedtest_loopback_ul", true, 1),
+        ("speedtest_loopback_ul", true, NATIVE_UL_STREAMS),
+    ] {
+        let bytes = Arc::new(AtomicU64::new(0));
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let mut workers = JoinSet::new();
+        let cpu0 = process_cpu_time();
+        let t0 = Instant::now();
+        for i in 0..streams {
+            let (bytes, stop_rx) = (bytes.clone(), stop_rx.clone());
+            if upload {
+                workers.spawn(native_ul_worker(
+                    addr,
+                    "127.0.0.1".into(),
+                    i as u64,
+                    None,
+                    payload.clone(),
+                    bytes,
+                    stop_rx,
+                ));
+            } else {
+                workers.spawn(native_dl_worker(addr, "127.0.0.1".into(), i as u64, None, bytes, stop_rx));
+            }
+        }
+        tokio::time::sleep(BENCH_LOOPBACK_PHASE).await;
+        let moved = bytes.load(Ordering::Relaxed);
+        let elapsed = t0.elapsed();
+        let cpu = process_cpu_time().saturating_sub(cpu0);
+        let _ = stop_tx.send(true);
+        while workers.join_next().await.is_some() {}
+        let gbit = moved as f64 * 8.0 / 1e9;
+        let _ = writeln!(
+            out,
+            "{name} streams={streams} secs={:.2} mbit_per_s={:.0} cpu_ms={} cpu_ms_per_gbit={:.0}",
+            elapsed.as_secs_f64(),
+            gbit * 1000.0 / elapsed.as_secs_f64().max(1e-9),
+            cpu.as_millis(),
+            if gbit > 0.0 { cpu.as_secs_f64() * 1000.0 / gbit } else { 0.0 },
+        );
+    }
+    server.abort();
+    Ok(out)
+}
+
 pub async fn stop_speedtest(state: &AppState) -> Result<(), String> {
     {
         let mut pid_guard = state.speedtest_pid.lock().await;
@@ -1618,4 +1751,20 @@ mod tests {
         assert!(!discard_unsupported(&std::io::Error::from_raw_os_error(libc::ECONNRESET)));
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn loopback_bench_moves_data_through_both_workers() {
+        let out = bench_loopback().await.unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 4, "{out}");
+        for (line, prefix) in lines.iter().zip([
+            "speedtest_loopback_dl streams=1 ",
+            "speedtest_loopback_dl streams=8 ",
+            "speedtest_loopback_ul streams=1 ",
+            "speedtest_loopback_ul streams=6 ",
+        ]) {
+            assert!(line.starts_with(prefix), "{line}");
+            let rate: f64 = line.split("mbit_per_s=").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+            assert!(rate > 50.0, "{line}");
+        }
+    }
 }

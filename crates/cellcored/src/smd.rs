@@ -65,6 +65,15 @@ pub const LATENCY_BUCKETS_US: [u64; 14] = [
 pub struct SmdStats {
     /// Requests accepted and not yet answered (waiting or executing).
     pub queued: AtomicU64,
+    /// What the telemetry poller learned about this connection: the signal
+    /// queries (`AT+QRSRP` and its siblings) answer ERROR while no cell is
+    /// being served, so they are left out until one is. Cleared on reopen.
+    pub signal_queries_down: std::sync::atomic::AtomicBool,
+    /// `mono_ms()` of the last answered static identity query (0 = none).
+    pub static_identity_tried_ms: AtomicU64,
+    /// Telemetry snapshot refreshes that ran, by tier.
+    pub rf_fast_polls: AtomicU64,
+    pub rf_full_polls: AtomicU64,
     /// Individual AT commands written to the port.
     pub commands_total: AtomicU64,
     /// Commands that completed with a final ERROR / +CME / +CMS result.
@@ -87,6 +96,27 @@ pub struct SmdStats {
     pub console_at_started_ms: AtomicU64,
     /// Bounded timeout budget (ms) of the in-flight console AT command (`0` = none).
     pub console_at_timeout_ms: AtomicU64,
+    /// Count and time per distinct command line, for `cellctl metrics --at`:
+    /// which commands the daemon really sends, how often, and what the modem
+    /// takes to answer each. Bounded (see [`PER_COMMAND_MAX`]).
+    pub per_command: std::sync::Mutex<Vec<CommandStat>>,
+}
+
+/// Distinct command lines tracked individually; the rest share one row.
+pub const PER_COMMAND_MAX: usize = 48;
+/// Commands are keyed by at most this many bytes of the line.
+const PER_COMMAND_KEY_LEN: usize = 48;
+const PER_COMMAND_OTHER: &str = "(other)";
+
+/// One row of the per-command table.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommandStat {
+    pub command: String,
+    pub count: u64,
+    /// Answered with ERROR / +CME / +CMS, or not answered at all.
+    pub failed: u64,
+    pub total_us: u64,
+    pub max_us: u64,
 }
 
 impl SmdStats {
@@ -99,6 +129,42 @@ impl SmdStats {
         self.latency_count.fetch_add(1, AtomicOrdering::Relaxed);
         self.latency_sum_us.fetch_add(us, AtomicOrdering::Relaxed);
         self.last_latency_us.store(us, AtomicOrdering::Relaxed);
+    }
+
+    /// Record one command line in the per-command table.
+    pub fn observe_command(&self, command: &str, us: u64, ok: bool) {
+        let mut end = command.len().min(PER_COMMAND_KEY_LEN);
+        while !command.is_char_boundary(end) {
+            end -= 1;
+        }
+        let key = &command[..end];
+        let mut table = self.per_command.lock().unwrap_or_else(|e| e.into_inner());
+        let idx = match table.iter().position(|c| c.command == key) {
+            Some(i) => i,
+            None if table.len() < PER_COMMAND_MAX => {
+                table.push(CommandStat { command: key.to_string(), ..CommandStat::default() });
+                table.len() - 1
+            }
+            None => match table.iter().position(|c| c.command == PER_COMMAND_OTHER) {
+                Some(i) => i,
+                None => {
+                    table.push(CommandStat { command: PER_COMMAND_OTHER.to_string(), ..CommandStat::default() });
+                    table.len() - 1
+                }
+            },
+        };
+        let row = &mut table[idx];
+        row.count += 1;
+        row.failed += u64::from(!ok);
+        row.total_us += us;
+        row.max_us = row.max_us.max(us);
+    }
+
+    /// The per-command table, most total time first.
+    pub fn per_command_snapshot(&self) -> Vec<CommandStat> {
+        let mut rows = self.per_command.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        rows.sort_by_key(|r| std::cmp::Reverse(r.total_us));
+        rows
     }
 
     fn dequeued(&self) {
@@ -1082,6 +1148,73 @@ fn poll_readable(fd: RawFd, ms: i32) -> Option<bool> {
     }
 }
 
+/// What woke [`poll_readable_or_stop`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadWake {
+    /// `fd` has data (or an error / hang-up that `read` will report).
+    Readable,
+    /// The stop fd was signalled.
+    Stop,
+    /// The timeout passed (only with a finite `ms`).
+    TimedOut,
+}
+
+/// Block until `fd` is readable or `stop_fd` is signalled, for at most `ms`
+/// (`-1` = no limit). `None` = poll unsupported on this fd.
+fn poll_readable_or_stop(fd: RawFd, stop_fd: RawFd, ms: i32) -> Option<ReadWake> {
+    let mut pfds = [
+        libc::pollfd { fd, events: libc::POLLIN, revents: 0 },
+        libc::pollfd { fd: stop_fd, events: libc::POLLIN, revents: 0 },
+    ];
+    loop {
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, ms) };
+        if rc < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return None;
+        }
+        if rc == 0 {
+            return Some(ReadWake::TimedOut);
+        }
+        if pfds[0].revents & libc::POLLNVAL != 0 {
+            return None;
+        }
+        if pfds[1].revents != 0 {
+            return Some(ReadWake::Stop);
+        }
+        return Some(ReadWake::Readable);
+    }
+}
+
+/// An eventfd the port's owner signals to stop the reader thread. Shared by
+/// both sides and closed when the last one drops it, so a late signal can
+/// never be written to a recycled descriptor.
+struct StopFd(RawFd);
+
+impl StopFd {
+    fn new() -> Result<Self, String> {
+        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        if fd < 0 {
+            return Err(format!("eventfd: {}", std::io::Error::last_os_error()));
+        }
+        Ok(StopFd(fd))
+    }
+
+    fn signal(&self) {
+        let one: u64 = 1;
+        // SAFETY: `self.0` is an open eventfd for as long as `self` lives and
+        // `one` is 8 readable bytes.
+        let _ = unsafe { libc::write(self.0, (&raw const one).cast(), 8) };
+    }
+}
+
+impl Drop for StopFd {
+    fn drop(&mut self) {
+        unsafe { libc::close(self.0) };
+    }
+}
+
 enum RxEvent {
     Bytes(Vec<u8>),
     Broken(String),
@@ -1096,6 +1229,7 @@ struct Port {
     writer: std::sync::mpsc::Sender<WriteJob>,
     rx: mpsc::UnboundedReceiver<RxEvent>,
     stop: Arc<AtomicBool>,
+    stop_fd: Arc<StopFd>,
 }
 
 impl Port {
@@ -1109,9 +1243,20 @@ impl Port {
             unsafe { libc::close(fd) };
             return Err(format!("Failed to dup SMD fd: {err}"));
         }
+        let stop_fd = match StopFd::new() {
+            Ok(s) => Arc::new(s),
+            Err(e) => {
+                unsafe {
+                    libc::close(read_fd);
+                    libc::close(fd);
+                }
+                return Err(e);
+            }
+        };
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::unbounded_channel();
         let reader_stop = Arc::clone(&stop);
+        let reader_stop_fd = Arc::clone(&stop_fd);
         let spawned = thread::Builder::new().name("smd-rx".into()).spawn(move || {
             let mut buf = [0u8; 4096];
             let mut use_poll = true;
@@ -1120,9 +1265,14 @@ impl Port {
                     break;
                 }
                 if use_poll {
-                    match poll_readable(read_fd, 250) {
-                        Some(false) => continue,
-                        Some(true) => {}
+                    // Sleeps until the modem sends something or the port is
+                    // dropped: an idle AT channel costs no wakeups at all
+                    // (this used to be a 250 ms poll, four wakeups a second
+                    // for the daemon's whole life).
+                    match poll_readable_or_stop(read_fd, reader_stop_fd.0, -1) {
+                        Some(ReadWake::Readable) => {}
+                        Some(ReadWake::Stop) => break,
+                        Some(ReadWake::TimedOut) => continue,
                         None => use_poll = false,
                     }
                     if reader_stop.load(AtomicOrdering::Relaxed) {
@@ -1174,7 +1324,7 @@ impl Port {
             unsafe { libc::close(fd) };
             return Err(format!("Failed to spawn smd-tx thread: {e}"));
         }
-        Ok(Port { writer: wtx, rx, stop })
+        Ok(Port { writer: wtx, rx, stop, stop_fd })
     }
 
     /// Blocking write happens on the dedicated smd-tx thread, never on a
@@ -1194,8 +1344,9 @@ impl Port {
 
 impl Drop for Port {
     fn drop(&mut self) {
-        // The reader notices within one poll interval and closes its own fd.
+        // The reader wakes at once and closes its own fd.
         self.stop.store(true, AtomicOrdering::Relaxed);
+        self.stop_fd.signal();
     }
 }
 
@@ -1382,6 +1533,7 @@ impl Actor {
                 self.sync_gen += 1;
                 self.healthy.store(true, AtomicOrdering::Relaxed);
                 self.stats.port_opens.fetch_add(1, AtomicOrdering::Relaxed);
+                self.stats.signal_queries_down.store(false, AtomicOrdering::Relaxed);
                 crate::telemetry::reset_compound_rf_cache();
                 Ok(())
             }
@@ -1543,8 +1695,17 @@ impl Actor {
         allow_preempt: bool,
         must_send: Option<Duration>,
     ) -> Result<AtResponse, String> {
+        let began = Instant::now();
         let res = self.exec_one_inner(command, deadline, prio, allow_preempt, must_send).await;
         self.record(&res);
+        match &res {
+            Ok(r) => self.stats.observe_command(command, self.last_latency_us, r.ok),
+            // Not answered: the time spent waiting is what it cost.
+            Err(e) if !never_sent(e) => {
+                self.stats.observe_command(command, began.elapsed().as_micros() as u64, false)
+            }
+            Err(_) => {}
+        }
         res
     }
 
@@ -3508,6 +3669,83 @@ mod tests {
         let results = batch.await.unwrap().unwrap();
         assert_eq!(results.len(), 3);
         assert!(results.iter().all(|r| r.as_ref().is_ok_and(|r| r.ok)));
+        drop(c);
+        let _ = modem;
+    }
+
+    #[test]
+    fn reader_wait_ends_on_data_or_on_the_stop_signal_without_a_timeout() {
+        let (a, b) = socketpair();
+        let stop = StopFd::new().unwrap();
+        // Nothing to read and no stop: a bounded wait reports the timeout.
+        assert_eq!(poll_readable_or_stop(a, stop.0, 20), Some(ReadWake::TimedOut));
+        assert_eq!(unsafe { libc::write(b, b"x".as_ptr().cast(), 1) }, 1);
+        assert_eq!(poll_readable_or_stop(a, stop.0, -1), Some(ReadWake::Readable));
+        // The stop signal wins and needs no timeout to be noticed.
+        stop.signal();
+        assert_eq!(poll_readable_or_stop(a, stop.0, -1), Some(ReadWake::Stop));
+        unsafe {
+            libc::close(a);
+            libc::close(b);
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_the_port_stops_the_blocked_reader_at_once() {
+        let (a, b) = socketpair();
+        // Count the descriptors the reader holds through its dup of `a`: the
+        // peer sees EOF only when every copy is closed.
+        let port = Port::start(a).unwrap();
+        let t0 = Instant::now();
+        drop(port);
+        // Reader (blocked in poll with no timeout) and writer both close
+        // their descriptors: the peer reads EOF promptly.
+        let mut buf = [0u8; 8];
+        let n = tokio::task::spawn_blocking(move || {
+            let mut pfd = libc::pollfd { fd: b, events: libc::POLLIN, revents: 0 };
+            let rc = unsafe { libc::poll(&mut pfd, 1, 3000) };
+            let n = if rc > 0 { unsafe { libc::read(b, buf.as_mut_ptr().cast(), buf.len()) } } else { -2 };
+            unsafe { libc::close(b) };
+            n
+        })
+        .await
+        .unwrap();
+        assert_eq!(n, 0, "reader did not release the device after the port was dropped");
+        assert!(t0.elapsed() < Duration::from_millis(1500), "took {:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn per_command_table_counts_times_and_stays_bounded() {
+        let st = SmdStats::default();
+        st.observe_command("AT+QENG=\"servingcell\"", 30_000, true);
+        st.observe_command("AT+QENG=\"servingcell\"", 50_000, true);
+        st.observe_command("AT+CFUN?", 400, false);
+        let rows = st.per_command_snapshot();
+        assert_eq!(rows[0].command, "AT+QENG=\"servingcell\"");
+        assert_eq!((rows[0].count, rows[0].total_us, rows[0].max_us, rows[0].failed), (2, 80_000, 50_000, 0));
+        assert_eq!((rows[1].count, rows[1].failed), (1, 1));
+        // Console users can send anything: the table never grows past its cap.
+        for i in 0..500 {
+            st.observe_command(&format!("AT+QCFG=\"x\",{i}"), 100, true);
+        }
+        let rows = st.per_command_snapshot();
+        assert!(rows.len() <= PER_COMMAND_MAX + 1, "{}", rows.len());
+        assert_eq!(rows.iter().map(|r| r.count).sum::<u64>(), 503);
+        assert!(rows.iter().any(|r| r.command == PER_COMMAND_OTHER));
+        // Long lines are keyed by a prefix, cut on a character boundary.
+        st.observe_command(&"é".repeat(100), 1, true);
+    }
+
+    #[tokio::test]
+    async fn completed_commands_land_in_the_per_command_table() {
+        let (a, b) = socketpair();
+        let modem = fake_modem(b, false, standard_script(0));
+        let opens = Arc::new(AtomicU64::new(0));
+        let c = client_on(a, opens);
+        let r = c.exec("AT+CFUN?", Priority::Telemetry, Duration::from_secs(2)).await.unwrap();
+        assert!(r.ok);
+        let rows = c.stats().per_command_snapshot();
+        assert!(rows.iter().any(|r| r.command == "AT+CFUN?" && r.count == 1 && r.failed == 0), "{rows:?}");
         drop(c);
         let _ = modem;
     }

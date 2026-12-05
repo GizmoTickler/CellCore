@@ -119,6 +119,7 @@ third-party packages in the feed.
 
 ```sh
 cellctl status                                   # one-screen summary
+cellctl metrics --at                             # AT channel counters, latency and per-command cost (not a scrape)
 cellctl verify --expect-version 2.1.2-1          # daemon answers and runs this version
 cellctl upgrade --check                          # verify the signed feed, show what is offered
 cellctl upgrade --yes                            # install it (health-gated, rolls back on failure)

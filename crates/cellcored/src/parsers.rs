@@ -1349,13 +1349,16 @@ pub fn parse_sysfs_thermal_entry(sensor: &str, raw_millic: &str) -> Option<TempS
     })
 }
 
+/// Most bytes [`read_sysfs_scalar`] returns; a result this long may be cut.
+pub const SYSFS_SCALAR_MAX: usize = 256;
+
 /// Read a small pseudo-file (`/sys` attribute, `/proc/sys` value) with one
 /// `read` call. `fs::read_to_string` issues at least one more to see EOF,
 /// which doubles the syscalls of every per-tick poll.
 pub fn read_sysfs_scalar(path: &Path) -> Option<String> {
     use std::io::Read;
     let mut f = fs::File::open(path).ok()?;
-    let mut buf = [0u8; 256];
+    let mut buf = [0u8; SYSFS_SCALAR_MAX];
     let n = loop {
         match f.read(&mut buf) {
             Ok(n) => break n,
@@ -1370,18 +1373,24 @@ pub fn read_sysfs_scalar(path: &Path) -> Option<String> {
 /// read plus the EOF read), capped at `max` bytes. `fs::read_to_string`
 /// grows from a 32-byte probe on files that report size 0, which costs
 /// several times the reads for `/proc/net/dev` and `/proc/meminfo`.
-pub fn read_proc_text(path: &str, max: usize) -> Option<String> {
+/// Read a single-record pseudo-file (`/proc/meminfo`, `/proc/uptime`) with
+/// one `read` call when it fits `cap` bytes; the kernel hands such a file
+/// over whole. A file that fills the buffer is read to its end.
+pub fn read_proc_once(path: &str, cap: usize) -> Option<String> {
     use std::io::Read;
     let mut f = fs::File::open(path).ok()?;
-    let mut out = Vec::with_capacity(8192.min(max));
-    let mut chunk = [0u8; 8192];
-    while out.len() < max {
-        match f.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => out.extend_from_slice(&chunk[..n.min(max - out.len())]),
+    let mut out = vec![0u8; cap.max(64)];
+    let n = loop {
+        match f.read(&mut out) {
+            Ok(n) => break n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => return None,
         }
+    };
+    let filled = n == out.len();
+    out.truncate(n);
+    if filled {
+        f.read_to_end(&mut out).ok()?;
     }
     String::from_utf8(out).ok()
 }
@@ -1424,7 +1433,10 @@ impl ThermalZoneCache {
         }
     }
 
-    pub fn read(&mut self, base: &str, now: std::time::Instant) -> Vec<TempSensor> {
+    /// List the zones again if the cached list is missing, for another base
+    /// or too old. Reads directory entries and `type` names only, never a
+    /// sensor.
+    fn ensure_scanned(&mut self, base: &str, now: std::time::Instant) {
         // An empty list is retried sooner: zones can register after boot.
         let max_age = if self.zones.is_empty() { 30 } else { THERMAL_ZONE_RESCAN_SECS };
         let stale = self.base != base
@@ -1432,6 +1444,10 @@ impl ThermalZoneCache {
         if stale {
             self.rescan(base, now);
         }
+    }
+
+    pub fn read(&mut self, base: &str, now: std::time::Instant) -> Vec<TempSensor> {
+        self.ensure_scanned(base, now);
         let mut out = Vec::with_capacity(self.zones.len());
         for (temp_path, sensor) in &self.zones {
             let Some(temp_raw) = read_sysfs_scalar(temp_path) else {
@@ -1451,6 +1467,15 @@ static THERMAL_ZONES: std::sync::Mutex<ThermalZoneCache> = std::sync::Mutex::new
     zones: Vec::new(),
     scanned_at: None,
 });
+
+/// Whether sysfs has thermal zones at all. Cheap (no sensor is read): on the
+/// SDX75 reading all 35 `temp` files takes about 0.2 s, listing them does not.
+pub fn sysfs_thermal_zones_present() -> bool {
+    let base = crate::paths::p("/sys/class/thermal");
+    let mut cache = THERMAL_ZONES.lock().unwrap_or_else(|e| e.into_inner());
+    cache.ensure_scanned(&base, std::time::Instant::now());
+    !cache.zones.is_empty()
+}
 
 pub fn read_sysfs_thermals() -> Vec<TempSensor> {
     let base = crate::paths::p("/sys/class/thermal");
@@ -1908,13 +1933,30 @@ mod tests {
         assert_eq!(read_sysfs_scalar(Path::new(&p)).as_deref(), Some("2500\n"));
         assert_eq!(read_sysfs_scalar(Path::new(&crate::paths::p("/sys/missing"))), None);
 
-        // Larger than one chunk: read to EOF, and capped at `max`.
+        // Fits the buffer: one read. Larger: read to its end all the same.
+        sbx.write("/proc/meminfo", "MemTotal: 610960 kB\nMemAvailable: 122908 kB\n");
+        assert_eq!(
+            read_proc_once(&crate::paths::p("/proc/meminfo"), 4096).as_deref(),
+            Some("MemTotal: 610960 kB\nMemAvailable: 122908 kB\n")
+        );
         let big: String = (0..2000).map(|i| format!("iface{i}: 1 2 3 4 5 6 7 8 9 10 11 12\n")).collect();
         assert!(big.len() > 3 * 8192);
         sbx.write("/proc/net/dev", &big);
         let path = crate::paths::p("/proc/net/dev");
-        assert_eq!(read_proc_text(&path, 1 << 20).as_deref(), Some(big.as_str()));
-        assert_eq!(read_proc_text(&path, 10_000).map(|s| s.len()), Some(10_000));
-        assert_eq!(read_proc_text(&crate::paths::p("/proc/missing"), 1024), None);
+        assert_eq!(read_proc_once(&path, 4096).as_deref(), Some(big.as_str()));
+        assert_eq!(read_proc_once(&crate::paths::p("/proc/missing"), 1024), None);
+    }
+
+    #[test]
+    fn thermal_zone_presence_is_answered_without_reading_a_sensor() {
+        let sbx = crate::paths::TestSandbox::new("thermal-present");
+        assert!(!sysfs_thermal_zones_present());
+        sbx.write("/sys/class/thermal/thermal_zone0/type", "cpuss-0\n");
+        // No `temp` file at all: listing the zone must not need it.
+        let mut cache = ThermalZoneCache::default();
+        let base = crate::paths::p("/sys/class/thermal");
+        cache.ensure_scanned(&base, std::time::Instant::now());
+        assert_eq!(cache.zones.len(), 1);
+        assert!(cache.read(&base, std::time::Instant::now()).is_empty());
     }
 }

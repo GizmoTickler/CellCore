@@ -568,6 +568,36 @@ pub fn run_cellctl(args: &[String]) -> i32 {
                 },
             }
         }
+        // Prometheus text of the running daemon; `--at` prints the AT channel
+        // counters and the per-command table instead. Always through IPC: a
+        // daemon that is not running is an error, never started from here.
+        "metrics" => {
+            let req = match args.get(1).map(String::as_str) {
+                None => IpcRequest::Metrics,
+                Some("--at") => IpcRequest::AtStats,
+                Some(_) => {
+                    eprintln!("Usage: cellctl metrics [--at]");
+                    return 2;
+                }
+            };
+            print_ipc_output(&req, IPC_QUICK_TIMEOUT)
+        }
+        // Development aid (scripts/dev/bench-modem.sh): serialisation timings
+        // measured inside the running daemon. Not listed in the usage text.
+        "bench" if args.get(1).map(String::as_str) == Some("speedtest") => {
+            print_ipc_output(&IpcRequest::BenchSpeedtest, IPC_ACTION_TIMEOUT)
+        }
+        "bench" => {
+            let iters = match args.get(1).map(|s| s.parse::<u32>()) {
+                None => None,
+                Some(Ok(n)) => Some(n),
+                Some(Err(_)) => {
+                    eprintln!("Usage: cellctl bench [ITERATIONS | speedtest]");
+                    return 2;
+                }
+            };
+            print_ipc_output(&IpcRequest::Bench { iters }, IPC_ACTION_TIMEOUT)
+        }
         "speedtest" => {
             let status = process::Command::new(crate::paths::p("/usr/bin/speedtest"))
                 .env("HOME", crate::paths::p("/tmp/cellcore"))
@@ -596,9 +626,23 @@ pub fn run_cellctl(args: &[String]) -> i32 {
         "security" => crate::hardening::run_cli(&args[1..]),
         "dataplane-restore" => crate::dataplane::run_dataplane_restore_cli(),
         _ => {
-            eprintln!("Usage: cellctl <status|at <CMD>|reconcile|dataplane-restore|verify [--expect-wan 0|1] [--expect-version V] [--timeout SECS]|upgrade [--check | --yes [--allow-downgrade]]|acme <status|config|issue|reset>|security <audit|harden>|overlay <status|pivot|remount-rw|revert>|firmware-flash <status|inspect|flash|switch|rollback|confirm>|speedtest|lan>");
+            eprintln!("Usage: cellctl <status|metrics [--at]|at <CMD>|reconcile|dataplane-restore|verify [--expect-wan 0|1] [--expect-version V] [--timeout SECS]|upgrade [--check | --yes [--allow-downgrade]]|acme <status|config|issue|reset>|security <audit|harden>|overlay <status|pivot|remount-rw|revert>|firmware-flash <status|inspect|flash|switch|rollback|confirm>|speedtest|lan>");
             2
         }
+    }
+}
+
+/// Send one read-only request to the running daemon and print its output.
+/// Nothing goes to stdout on failure (a caller writing a `.prom` file must
+/// not get an error string as exposition text).
+fn print_ipc_output(req: &IpcRequest, timeout: Duration) -> i32 {
+    match call_daemon_sync_timeout(req, timeout) {
+        Ok(resp) if resp.ok => {
+            out(&resp.output);
+            0
+        }
+        Ok(resp) => err_line(&format!("error=request_failed {}", resp.error.unwrap_or_default())),
+        Err(e) => err_line(&format!("error=daemon_unavailable {e}")),
     }
 }
 
