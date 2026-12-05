@@ -6,11 +6,16 @@
 # Sections (default: all of them, in this order):
 #   info     daemon version, pid, age, binary size, RSS, threads, fds
 #   http     host-side TLS handshake and GET / timings (curl -k, 10 samples)
-#   ipc      on-device `cellctl status` wall time (N runs) and exec-only cost
 #   idle     CPU ticks, syscalls, wakeups and forks over IDLE_SECS, no client
-#   scrape   the same window with one metrics IPC call every 15 s (a scraper)
 #   ipcload  the same window with one `cellctl status` IPC call per second
 #            (the forks in system_forks are then the client's own)
+#   scrape   the same window with one metrics IPC call every 15 s (a scraper)
+#   ipc      on-device `cellctl status` wall time (N runs) and exec-only cost
+#
+# A metrics scrape (the `scrape` and `ipc` sections, and `at` on a daemon
+# without `cellctl metrics --at`) puts the daemon in its "watched" polling
+# cadence for five minutes. For an unwatched `idle` figure run that section
+# first, at least five minutes after the last scrape or dashboard session.
 #   at       AT round trips per second and the latency histogram (via IPC)
 #   bench    `cellctl bench` (serialisation timings inside the daemon)
 #
@@ -28,7 +33,7 @@ if [ -z "$HOST" ]; then
 fi
 shift
 SECTIONS=("$@")
-[ ${#SECTIONS[@]} -eq 0 ] && SECTIONS=(info http ipc idle scrape ipcload at bench)
+[ ${#SECTIONS[@]} -eq 0 ] && SECTIONS=(info http idle ipcload scrape ipc at bench)
 
 IDLE_SECS="${IDLE_SECS:-60}"
 IPC_RUNS="${IPC_RUNS:-50}"
@@ -199,8 +204,13 @@ cellctl status 2>&1 | head -3 | sed 's/^/ipc status: /'"
     at)
       dev "$DEV_LIB
 ipcbin
-/tmp/r10-modem-ctl metrics 2>/dev/null | grep -E '^cellcore_at_(latency_seconds|commands_total|errors_total|timeouts_total|port_opens)' | sed 's/^/at /'
-cellctl metrics --at 2>/dev/null | sed 's/^/at /' || true"
+# \`cellctl metrics --at\` does not count as a scrape; the Prometheus text
+# (a daemon without it) does, and puts the daemon in its watched cadence.
+if cellctl metrics --at >/tmp/cc-bench-at 2>/dev/null && grep -q '^at_commands' /tmp/cc-bench-at; then
+  sed 's/^/at /' /tmp/cc-bench-at
+else
+  /tmp/r10-modem-ctl metrics 2>/dev/null | grep -E '^cellcore_at_(latency_seconds|commands_total|errors_total|timeouts_total|port_opens)' | sed 's/^/at /'
+fi"
       ;;
     bench)
       dev "cellctl bench 2>&1 | sed 's/^/bench /'" || true
