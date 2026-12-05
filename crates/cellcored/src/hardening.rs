@@ -169,19 +169,41 @@ pub(crate) fn wan_guarded_tcp_ports(ssh_port: u16) -> Vec<u16> {
     ports
 }
 
-/// Comment on the terminal drop rule; its presence in the fw4 include is how the
-/// chosen mode survives the automatic rewrites at boot and on SSH port changes.
+/// Comment on the terminal drop rule of the default-deny guard.
 const WAN_DENY_MARKER: &str = "cellcore: WAN default deny";
+/// Present only when the owner switched the cellular-WAN guard back to port
+/// mode (`wan_default_deny_off`). Default deny is the default: the daemon at
+/// every boot (normal and safe mode) and `dropbear-lan-watchdog` install it
+/// unless this file exists.
+pub const WAN_DENY_OFF_MARKER: &str = "/etc/cellcore/wan_default_deny.off";
 /// Marker for "re-apply the hardened sysctls at every boot".
 pub const HARDENED_SYSCTLS_MARKER: &str = "/etc/cellcore/hardened_sysctls";
 const DROPBEAR_AUTHORIZED_KEYS: &str = "/etc/dropbear/authorized_keys";
 
-/// The fw4 include holding the cellular-WAN input guard.
+/// The fw4 include holding the cellular-WAN input guard (hook `input`,
+/// priority -5, so it runs before fw4's own input chain).
 ///
-/// Port mode drops TCP to SSH/80/443 arriving on `rmnet*`/`wwan*`. Default-deny mode
-/// additionally drops every other unsolicited packet arriving there, after letting
-/// through replies to the modem's own traffic, ICMP/ICMPv6 (path MTU, neighbour
-/// discovery, router advertisements) and the DHCPv6 client port. The chain hooks
+/// Port mode drops TCP to SSH/80/443 arriving on `rmnet*`/`wwan*`.
+/// Default-deny mode (the default) accepts, on those interfaces, only:
+///
+/// * replies: `ct state established,related` (this also covers ICMP errors
+///   about the modem's own flows);
+/// * the ICMP errors path-MTU discovery and error reporting need, IPv4
+///   `destination-unreachable` (includes fragmentation-needed),
+///   `time-exceeded`, `parameter-problem`, and IPv6 `destination-unreachable`,
+///   `packet-too-big`, `time-exceeded`, `parameter-problem`;
+/// * IPv6 router advertisements and neighbour solicitation/advertisement,
+///   which the carrier's IPv6 (SLAAC, address resolution) uses;
+/// * DHCPv6 replies to the client: UDP from port 547 to port 546;
+///
+/// and drops everything else: echo requests, MLD, unsolicited TCP/UDP to any
+/// port, DHCPv4, IPsec, anything that is not a reply.
+///
+/// An `accept` here only ends this chain: the packet still goes through fw4's
+/// own input chain, which may drop it. So on a firewall whose fw4 already
+/// drops unsolicited WAN input (production: policy drop, rmnet in no zone),
+/// the guard changes nothing except closing what fw4 itself would let in
+/// (an enabled `Allow-*` rule, a WAN zone with input ACCEPT). The chain hooks
 /// `input` only, so forwarded LAN traffic and IP Passthrough are not affected.
 pub(crate) fn build_wan_guard_nft_chain(ssh_port: u16, default_deny: bool) -> String {
     const WAN: &str = "iifname { \"rmnet*\", \"wwan*\" }";
@@ -201,9 +223,9 @@ pub(crate) fn build_wan_guard_nft_chain(ssh_port: u16, default_deny: bool) -> St
     if default_deny {
         s.push_str(&format!(
             "\t{WAN} ct state established,related accept comment \"cellcore: WAN replies\"\n\
-             \t{WAN} meta l4proto icmp accept comment \"cellcore: WAN ICMP\"\n\
-             \t{WAN} meta l4proto ipv6-icmp accept comment \"cellcore: WAN ICMPv6\"\n\
-             \t{WAN} udp dport 546 accept comment \"cellcore: WAN DHCPv6 client\"\n\
+             \t{WAN} icmp type {{ destination-unreachable, time-exceeded, parameter-problem }} accept comment \"cellcore: WAN ICMP errors\"\n\
+             \t{WAN} icmpv6 type {{ destination-unreachable, packet-too-big, time-exceeded, parameter-problem, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert }} accept comment \"cellcore: WAN ICMPv6 errors and ND\"\n\
+             \t{WAN} meta nfproto ipv6 udp sport 547 udp dport 546 accept comment \"cellcore: WAN DHCPv6 client\"\n\
              \t{WAN} drop comment \"{WAN_DENY_MARKER}\"\n"
         ));
     }
@@ -211,9 +233,91 @@ pub(crate) fn build_wan_guard_nft_chain(ssh_port: u16, default_deny: bool) -> St
     s
 }
 
-/// Whether the installed guard include is in default-deny mode.
+/// Whether the guard should be in default-deny mode: always, unless the
+/// owner opted out.
 pub(crate) fn wan_default_deny_configured() -> bool {
-    fs::read_to_string(crate::paths::p(NFT_SSH_LAN_PATH)).is_ok_and(|s| s.contains(WAN_DENY_MARKER))
+    !Path::new(&crate::paths::p(WAN_DENY_OFF_MARKER)).exists()
+}
+
+/// The rules of a guard chain, one per line, in a form that both
+/// `nft list chain` output and [`build_wan_guard_nft_chain`] reduce to:
+/// indentation, counters and rule handles removed, nft's
+/// `priority filter - 5` written as `priority -5`. The boot watchdog's
+/// `normalise_wan_guard` does the same in shell.
+pub(crate) fn normalise_wan_guard_rules(text: &str) -> Vec<String> {
+    text.lines()
+        .map(|l| {
+            let mut l = l.trim().to_string();
+            if let Some(i) = l.find(" # handle ") {
+                l.truncate(i);
+            }
+            if let Some(i) = l.find(" counter packets ") {
+                let rest = &l[i + " counter packets ".len()..];
+                let mut toks = rest.splitn(4, ' ');
+                let (_, b, _, tail) = (toks.next(), toks.next(), toks.next(), toks.next());
+                if b == Some("bytes") {
+                    l = format!("{}{}", &l[..i], tail.map(|t| format!(" {t}")).unwrap_or_default());
+                }
+            }
+            l.replace("priority filter - 5;", "priority -5;")
+        })
+        .filter(|l| !(l.is_empty() || l == "}" || l.starts_with("table ") || l.starts_with("chain ")))
+        .collect()
+}
+
+/// Whether the running kernel holds exactly the guard `body` describes.
+/// `None` when nftables or fw4's table cannot be read (nothing to compare).
+fn live_wan_guard_matches(body: &str) -> Option<bool> {
+    run_hardening_cmd("nft", &["list", "table", "inet", "fw4"], Duration::from_secs(5)).ok()?;
+    let live = run_hardening_cmd(
+        "nft",
+        &["list", "chain", "inet", "fw4", "cellcore_ssh_wan_guard"],
+        Duration::from_secs(5),
+    )
+    .unwrap_or_default();
+    Some(!live.trim().is_empty() && normalise_wan_guard_rules(&live) == normalise_wan_guard_rules(body))
+}
+
+/// Write the guard include if it differs, check it with `fw4 check`, and
+/// reload fw4. A refused include is replaced by the previous file (or
+/// removed), so a bad include can never stop fw4 from loading.
+///
+/// When the include is already current, the running chain is compared rule
+/// by rule with it (not by a marker comment); a missing, partial, edited or
+/// stale chain makes fw4 reload the include.
+fn install_wan_guard_include(body: &str) -> Result<bool, String> {
+    let mapped = crate::paths::p(NFT_SSH_LAN_PATH);
+    let previous = fs::read_to_string(&mapped).ok();
+    if previous.as_deref() == Some(body) {
+        if live_wan_guard_matches(body) != Some(false) {
+            return Ok(false);
+        }
+        run_hardening_cmd("fw4", &["reload"], Duration::from_secs(30))
+            .map_err(|e| format!("fw4 reload to restore the WAN guard chain failed ({e})"))?;
+        crate::dataplane::request_native_firewall_heal();
+        return Ok(true);
+    }
+    let restore = || match previous.as_deref() {
+        Some(prev) => {
+            let _ = crate::state::atomic_write(Path::new(NFT_SSH_LAN_PATH), prev.as_bytes(), 0o644);
+        }
+        None => {
+            let _ = fs::remove_file(&mapped);
+        }
+    };
+    crate::state::atomic_write(Path::new(NFT_SSH_LAN_PATH), body.as_bytes(), 0o644)?;
+    if let Err(e) = run_hardening_cmd("fw4", &["check"], Duration::from_secs(30)) {
+        restore();
+        return Err(format!("fw4 rejected the WAN guard rules ({e}); previous rules kept"));
+    }
+    if let Err(e) = run_hardening_cmd("fw4", &["reload"], Duration::from_secs(30)) {
+        restore();
+        let _ = run_hardening_cmd("fw4", &["reload"], Duration::from_secs(30));
+        crate::dataplane::request_native_firewall_heal();
+        return Err(format!("fw4 reload failed ({e}); previous rules restored"));
+    }
+    crate::dataplane::request_native_firewall_heal();
+    Ok(true)
 }
 
 /// What a `cellcore_ssh_wan_guard` chain listing actually enforces on cellular interfaces.
@@ -393,48 +497,42 @@ pub(crate) fn fw4_zone_chain_drops(zone_chain: &str) -> bool {
         })
 }
 
-/// Switch the cellular-WAN input guard between port mode and default-deny mode.
-/// The new include is validated with `fw4 check` before the firewall is reloaded;
-/// if fw4 rejects it, the previous file is put back and nothing changes.
+/// Switch the cellular-WAN input guard between default-deny mode (the
+/// default) and port mode. The new include is validated with `fw4 check`
+/// before the firewall is reloaded; if fw4 rejects it, the previous file and
+/// the previous choice are put back and nothing changes.
 pub fn set_wan_default_deny(enable: bool) -> Result<String, String> {
     if !Path::new(&crate::paths::p("/etc/nftables.d")).exists() {
         return Err("WAN default deny needs fw4 (nftables); this firmware has no /etc/nftables.d".into());
     }
     let port = dropbear_configured_port();
     let body = build_wan_guard_nft_chain(port, enable);
-    let mapped = crate::paths::p(NFT_SSH_LAN_PATH);
-    let previous = fs::read_to_string(&mapped).ok();
     let done = if enable {
-        "Cellular WAN default deny enabled: unsolicited inbound traffic on rmnet*/wwan* is dropped (replies, ICMP/ICMPv6 and DHCPv6 client allowed)"
+        "Cellular WAN default deny enabled: unsolicited inbound traffic on rmnet*/wwan* is dropped (replies, ICMP errors, IPv6 RA/ND and DHCPv6 client allowed)"
     } else {
         "Cellular WAN default deny disabled: only SSH/HTTP/HTTPS are blocked on rmnet*/wwan*"
     };
-    if previous.as_deref() == Some(body.as_str()) {
-        return Ok(format!("{done} (already in place)"));
-    }
-    let restore = |why: String| -> String {
-        match previous.as_deref() {
-            Some(prev) => {
-                let _ = crate::state::atomic_write(Path::new(NFT_SSH_LAN_PATH), prev.as_bytes(), 0o644);
-            }
-            None => {
-                let _ = fs::remove_file(&mapped);
+    let marker = crate::paths::p(WAN_DENY_OFF_MARKER);
+    let was_off = Path::new(&marker).exists();
+    let set_marker = |off: bool| -> Result<(), String> {
+        if off {
+            crate::state::atomic_write(Path::new(WAN_DENY_OFF_MARKER), b"1\n", 0o600)
+        } else {
+            match fs::remove_file(&marker) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("remove {WAN_DENY_OFF_MARKER}: {e}")),
+                _ => Ok(()),
             }
         }
-        why
     };
-    crate::state::atomic_write(Path::new(NFT_SSH_LAN_PATH), body.as_bytes(), 0o644)?;
-    if let Err(e) = run_hardening_cmd("fw4", &["check"], Duration::from_secs(30)) {
-        return Err(restore(format!("fw4 rejected the WAN guard rules ({e}); previous rules kept")));
+    set_marker(!enable)?;
+    match install_wan_guard_include(&body) {
+        Ok(true) => Ok(done.into()),
+        Ok(false) => Ok(format!("{done} (already in place)")),
+        Err(e) => {
+            let _ = set_marker(was_off);
+            Err(e)
+        }
     }
-    if let Err(e) = run_hardening_cmd("fw4", &["reload"], Duration::from_secs(30)) {
-        let msg = restore(format!("fw4 reload failed ({e}); previous rules restored"));
-        let _ = run_hardening_cmd("fw4", &["reload"], Duration::from_secs(30));
-        crate::dataplane::request_native_firewall_heal();
-        return Err(msg);
-    }
-    crate::dataplane::request_native_firewall_heal();
-    Ok(done.into())
 }
 
 pub(crate) fn update_firewall_user_ssh_guard(existing: &str, port: u16) -> String {
@@ -542,17 +640,17 @@ fn apply_wan_ssh_drop_rules(port: u16) {
         }
     }
     if Path::new(&crate::paths::p("/etc/nftables.d")).exists() {
-        // Keep whichever mode the owner chose (port guard or default deny).
-        let nft_rule = build_wan_guard_nft_chain(port, wan_default_deny_configured());
-        let nft_mapped = crate::paths::p(NFT_SSH_LAN_PATH);
-        let existing_nft = fs::read_to_string(&nft_mapped).unwrap_or_default();
-        // Only write and reload fw4 when the nftables rule file actually changed,
-        // avoiding redundant reloads that wipe native-mode fw4 rules.
-        if existing_nft != nft_rule
-            && crate::state::atomic_write(Path::new(NFT_SSH_LAN_PATH), nft_rule.as_bytes(), 0o644).is_ok()
-        {
-            let _ = run_hardening_cmd("fw4", &["reload"], Duration::from_secs(5));
-            crate::dataplane::request_native_firewall_heal();
+        // Default deny unless the owner opted out. The file is only written and
+        // fw4 only reloaded when the rules actually change (a reload wipes
+        // native-mode fw4 rules), and a refused include is rolled back.
+        let deny = wan_default_deny_configured();
+        let nft_rule = build_wan_guard_nft_chain(port, deny);
+        if let Err(e) = install_wan_guard_include(&nft_rule) {
+            eprintln!("cellcored: WAN guard: {e}");
+            if deny {
+                // Never leave the cellular WAN without at least the port guard.
+                let _ = install_wan_guard_include(&build_wan_guard_nft_chain(port, false));
+            }
         }
     }
     let fw_user_mapped = crate::paths::p(FIREWALL_USER_PATH);
@@ -709,6 +807,142 @@ pub fn set_dropbear_key_only() -> Result<String, String> {
     Ok(format!("SSH password login disabled ({keys} authorized key(s) installed)"))
 }
 
+/// UCI sections of `uci show <config>` output: name -> (type, options). List
+/// options keep their quoted words joined by spaces.
+type UciSection = (String, String, Vec<(String, String)>);
+
+fn parse_uci_show(text: &str) -> Vec<UciSection> {
+    let mut out: Vec<UciSection> = Vec::new();
+    for line in text.lines() {
+        let Some((key, val)) = line.split_once('=') else { continue };
+        let val = val.split('\'').filter(|w| !w.trim().is_empty()).collect::<Vec<_>>().join(" ");
+        let mut parts = key.splitn(3, '.');
+        let (_cfg, Some(sec)) = (parts.next(), parts.next()) else { continue };
+        match parts.next() {
+            None => out.push((sec.to_string(), val, Vec::new())),
+            Some(opt) => {
+                if let Some(entry) = out.iter_mut().find(|(n, _, _)| n == sec) {
+                    entry.2.push((opt.to_string(), val));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn is_cellular_device(dev: &str) -> bool {
+    dev.starts_with("rmnet") || dev.starts_with("wwan")
+}
+
+/// What in the fw4 configuration lets unsolicited traffic in from, or
+/// through to, the cellular WAN. Empty means nothing does.
+///
+/// `uci_firewall` is `uci show firewall`; `uci_network` is `uci show network`
+/// (to find interfaces whose device is `rmnet*`/`wwan*`); `forward_chain` is
+/// `nft list chain inet fw4 forward`, `None` when it cannot be read.
+///
+/// Cellular zones are the stock `wan`/`wan_all` zones and any zone that
+/// lists a cellular device or a network whose device is cellular. A finding
+/// is: an enabled rule from such a zone (or from any zone, `src '*'`) with
+/// target ACCEPT; such a zone with input or forward ACCEPT; or a forward
+/// chain whose default is not drop/reject (the LAN's global IPv6 prefix and
+/// anything forwarded from the cellular side rely on it).
+pub(crate) fn fw4_wan_policy_findings(uci_firewall: &str, uci_network: &str, forward_chain: Option<&str>) -> Vec<String> {
+    let mut findings = Vec::new();
+    let cellular_networks: Vec<String> = parse_uci_show(uci_network)
+        .into_iter()
+        .filter(|(_, ty, opts)| {
+            ty == "interface"
+                && opts.iter().any(|(k, v)| (k == "device" || k == "ifname") && v.split_whitespace().any(is_cellular_device))
+        })
+        .map(|(name, _, _)| name)
+        .collect();
+    let fw = parse_uci_show(uci_firewall);
+    let opt = |opts: &[(String, String)], k: &str| opts.iter().find(|(o, _)| o == k).map(|(_, v)| v.clone());
+    let mut zones: Vec<String> = Vec::new();
+    for (_, ty, opts) in &fw {
+        if ty != "zone" {
+            continue;
+        }
+        let Some(name) = opt(opts, "name") else { continue };
+        let devices = opt(opts, "device").unwrap_or_default();
+        let networks = opt(opts, "network").unwrap_or_default();
+        let cellular = name == "wan" || name == "wan_all"
+            || devices.split_whitespace().any(is_cellular_device)
+            || networks.split_whitespace().any(|n| cellular_networks.iter().any(|c| c == n));
+        if !cellular {
+            continue;
+        }
+        for chain in ["input", "forward"] {
+            if opt(opts, chain).is_some_and(|v| v.eq_ignore_ascii_case("ACCEPT")) {
+                findings.push(format!("zone '{name}' has {chain} ACCEPT"));
+            }
+        }
+        zones.push(name);
+    }
+    for (sec, ty, opts) in &fw {
+        if ty != "rule" || opt(opts, "enabled").as_deref() == Some("0") {
+            continue;
+        }
+        let Some(src) = opt(opts, "src") else { continue };
+        if !(src == "*" || zones.contains(&src)) {
+            continue;
+        }
+        if !opt(opts, "target").is_some_and(|t| t.eq_ignore_ascii_case("ACCEPT")) {
+            continue;
+        }
+        let name = opt(opts, "name").unwrap_or_else(|| sec.clone());
+        let what = if opt(opts, "dest").is_some() { "forwards" } else { "accepts input" };
+        let proto = opt(opts, "proto").map(|p| format!(" {p}")).unwrap_or_default();
+        let port = opt(opts, "dest_port").map(|p| format!(" port {p}")).unwrap_or_default();
+        findings.push(format!("rule '{name}' {what}{proto}{port} from zone '{src}'"));
+    }
+    match forward_chain {
+        Some(chain) if chain.contains("hook forward") => {
+            let tail_drops = chain
+                .lines()
+                .map(|l| l.split(" comment ").next().unwrap_or(l).trim())
+                .rfind(|l| !l.is_empty() && *l != "}")
+                .is_some_and(|l| matches!(l, "jump handle_reject" | "drop" | "reject") || l.starts_with("reject "));
+            if !chain.contains("policy drop") && !tail_drops {
+                findings.push("the fw4 forward chain neither has policy drop nor ends in drop/reject".into());
+            }
+        }
+        Some(_) => findings.push("the fw4 forward chain was not found".into()),
+        None => {}
+    }
+    findings
+}
+
+/// Fails when fw4 would let unsolicited cellular traffic in or through: see
+/// [`fw4_wan_policy_findings`].
+fn check_wan_fw4_policy() -> SecurityCheck {
+    let mk = |status: &str, detail: String| SecurityCheck {
+        id: "wan_fw4_policy".into(),
+        title: "Cellular WAN firewall zones and rules".into(),
+        status: status.into(),
+        detail,
+        fix_action: None,
+    };
+    let Ok(firewall) = run_hardening_cmd("uci", &["show", "firewall"], Duration::from_secs(3)) else {
+        return mk("warn", "Could not read the firewall configuration (uci show firewall)".into());
+    };
+    let network = run_hardening_cmd("uci", &["show", "network"], Duration::from_secs(3)).unwrap_or_default();
+    let forward = run_hardening_cmd("nft", &["list", "chain", "inet", "fw4", "forward"], Duration::from_secs(2)).ok();
+    let findings = fw4_wan_policy_findings(&firewall, &network, forward.as_deref());
+    if findings.is_empty() {
+        let fwd = if forward.is_some() { "; the forward chain drops by default" } else { "" };
+        return mk("pass", format!("No firewall zone or rule accepts unsolicited traffic from the cellular WAN{fwd}"));
+    }
+    mk(
+        "fail",
+        format!(
+            "fw4 lets unsolicited cellular traffic in or through: {}. Disable those rules (enabled '0') or set the zone to REJECT/DROP in Network > Firewall. The default-deny guard covers input only, not forwarding.",
+            findings.join("; ")
+        ),
+    )
+}
+
 /// Classify what protects the cellular WAN's input path, from the live ruleset.
 ///
 /// Pass means unsolicited inbound traffic on the cellular interface is dropped as a
@@ -730,7 +964,7 @@ fn check_wan_firewall() -> SecurityCheck {
     if guard.default_deny {
         return mk(
             "pass",
-            "Guard chain drops all unsolicited inbound traffic on rmnet*/wwan* (replies, ICMP/ICMPv6 and DHCPv6 client allowed)".into(),
+            "Guard chain drops all unsolicited inbound traffic on rmnet*/wwan* (replies, ICMP errors, IPv6 RA/ND and DHCPv6 client allowed)".into(),
             None,
         );
     }
@@ -1077,7 +1311,15 @@ fn check_air_cipher(phy: &crate::radio_tuning::PhyDiagnostics) -> SecurityCheck 
             id: "air_cipher".into(),
             title: "Over-the-air cellular encryption".into(),
             status: "fail".into(),
-            detail: format!("Null cipher ({}) detected while RRC CONNECTED", sec.cipher_name),
+            detail: if sec.unregistered {
+                format!(
+                    "Null cipher ({}) while RRC CONNECTED and not registered (attach or limited service). \
+                     Normal for a moment before security is set up; if it persists, a rogue cell may be holding the modem",
+                    sec.cipher_name
+                )
+            } else {
+                format!("Null cipher ({}) detected while RRC CONNECTED", sec.cipher_name)
+            },
             fix_action: None,
         },
         Some(sec) => SecurityCheck {
@@ -1108,6 +1350,7 @@ pub async fn run_security_audit(app: &AppState) -> SecurityAuditReport {
             check_dropbear_lan_only(),
             check_dropbear_key_only(),
             check_wan_firewall(),
+            check_wan_fw4_policy(),
             check_usb_gadget(),
             check_kernel_sysctls(),
             check_file_permissions(),
@@ -1265,6 +1508,9 @@ pub fn bind_dropbear_lan_only() -> Result<String, String> {
 /// without redundant `fw4 reload` calls, respect user-configured `Interface` when Dropbear is
 /// listening, and only fall back to clearing `Interface` if Dropbear fails to listen after start.
 pub fn reconcile_dropbear_listener() -> Option<String> {
+    // The cellular-WAN guard does not depend on Dropbear: install it first.
+    let port = dropbear_configured_port();
+    apply_wan_ssh_drop_rules(port);
     if !Path::new(&crate::paths::p("/etc/init.d/dropbear")).exists() {
         return None;
     }
@@ -1272,8 +1518,6 @@ pub fn reconcile_dropbear_listener() -> Option<String> {
     if enabled.trim() == "0" {
         return None;
     }
-    let port = dropbear_configured_port();
-    apply_wan_ssh_drop_rules(port);
     if !matches!(probe_tcp_port_listener(port), Some((false, _))) {
         return None;
     }
@@ -1466,6 +1710,7 @@ pub fn run_cli(args: &[String]) -> i32 {
                 check_dropbear_lan_only(),
                 check_dropbear_key_only(),
                 check_wan_firewall(),
+                check_wan_fw4_policy(),
                 check_usb_gadget(),
                 check_kernel_sysctls(),
                 check_file_permissions(),
@@ -1687,6 +1932,8 @@ mod tests {
         sbx.write_exec("/bin/ip6tables", "#!/bin/sh\nexit 1\n");
         sbx.write_exec("/bin/fw4", "#!/bin/sh\nexit 0\n");
         let nft_file = sbx.root.join("etc/nftables.d/25-cellcore-ssh-lan.nft");
+        // This test starts in port mode: the owner opted out of default deny.
+        sbx.write("/etc/cellcore/wan_default_deny.off", "1\n");
         // Without live `nft` / `iptables`+`ip6tables`, an .nft file on disk alone MUST NOT pass!
         sbx.write_exec("/bin/nft", "#!/bin/sh\nexit 1\n");
 
@@ -1798,7 +2045,7 @@ echo '-A INPUT -i rmnet+ -j DROP'
         assert!(classify_wan_guard_chain(&deny).default_deny);
         // Order matters: replies and ICMP are accepted before the terminal drop.
         let replies = deny.find("ct state established,related accept").unwrap();
-        let icmp6 = deny.find("meta l4proto ipv6-icmp accept").unwrap();
+        let icmp6 = deny.find("icmpv6 type {").unwrap();
         let dhcp6 = deny.find("udp dport 546 accept").unwrap();
         let drop_all = deny.find(WAN_DENY_MARKER).unwrap();
         assert!(replies < drop_all && icmp6 < drop_all && dhcp6 < drop_all);
@@ -1837,6 +2084,253 @@ echo '-A INPUT -i rmnet+ -j DROP'
         assert!(fw4_zone_chain_drops(wan_rejects));
         let wan_accepts = "table inet fw4 {\n\tchain input_wan {\n\t\tjump accept_from_wan\n\t}\n}\n";
         assert!(!fw4_zone_chain_drops(wan_accepts));
+    }
+
+    const STOCK_FW: &str = "firewall.cfg05dc81=zone
+firewall.cfg05dc81.name='wan_all'
+firewall.cfg05dc81.input='REJECT'
+firewall.cfg05dc81.output='ACCEPT'
+firewall.cfg05dc81.forward='REJECT'
+firewall.lan=zone
+firewall.lan.name='lan'
+firewall.lan.network='lan'
+firewall.lan.input='ACCEPT'
+firewall.lan.forward='ACCEPT'
+firewall.cfg0c92bd=rule
+firewall.cfg0c92bd.name='Allow-TCP-Input'
+firewall.cfg0c92bd.src='wan_all'
+firewall.cfg0c92bd.proto='tcp'
+firewall.cfg0c92bd.family='ipv4'
+firewall.cfg0c92bd.target='ACCEPT'
+firewall.cfg0c92bd.enabled='0'
+firewall.cfg0d92bd=rule
+firewall.cfg0d92bd.name='Allow-TCP-Forward'
+firewall.cfg0d92bd.src='wan_all'
+firewall.cfg0d92bd.dest='*'
+firewall.cfg0d92bd.proto='tcp'
+firewall.cfg0d92bd.target='ACCEPT'
+firewall.cfg0d92bd.enabled='0'
+firewall.ssh=rule
+firewall.ssh.name='Allow-SSH-LAN'
+firewall.ssh.src='lan'
+firewall.ssh.proto='tcp'
+firewall.ssh.dest_port='22'
+firewall.ssh.target='ACCEPT'
+";
+    const FWD_DROP: &str = "table inet fw4 {\n\tchain forward {\n\t\ttype filter hook forward priority filter; policy drop;\n\t\tct state established,related accept\n\t\tiifname \"br-lan\" jump forward_lan\n\t\tjump handle_reject\n\t}\n}\n";
+
+    #[test]
+    fn the_boot_watchdog_installs_the_same_guard_as_the_daemon() {
+        // scripts/etc/init.d/dropbear-lan-watchdog runs without the daemon (and while it
+        // is in safe mode); its copy of the rules must not drift from this one.
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/etc/init.d/dropbear-lan-watchdog");
+        for (port, deny) in [(22u16, true), (22, false), (2222, true), (80, true), (443, false)] {
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(format!(". '{script}'; render_wan_guard {port} {}", if deny { 1 } else { 0 }))
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(String::from_utf8_lossy(&out.stdout), build_wan_guard_nft_chain(port, deny), "port {port} deny {deny}");
+        }
+        let text = fs::read_to_string(script).unwrap();
+        assert!(text.contains(WAN_DENY_OFF_MARKER), "the watchdog honours the same opt-out file");
+    }
+
+    /// `nft list chain inet fw4 cellcore_ssh_wan_guard` as nftables 1.0.8 prints `body`
+    /// (format taken from the staging modem).
+    fn nft_listing(body: &str, counters: bool) -> String {
+        let mut out = String::from("table inet fw4 {\n");
+        for (i, l) in body.lines().enumerate() {
+            let l = l.replace("priority -5;", "priority filter - 5;");
+            let l = if counters && l.trim_start().starts_with("iifname") {
+                l.replacen("} ", "} counter packets 3 bytes 180 ", 1)
+            } else {
+                l
+            };
+            out.push_str(&format!("\t{l}{}\n", if l.trim_start().starts_with("iifname") { format!(" # handle {}", i + 10) } else { String::new() }));
+        }
+        out.push_str("}\n");
+        out
+    }
+
+    #[test]
+    fn the_guard_is_reloaded_when_the_live_chain_differs_from_the_include() {
+        let body = build_wan_guard_nft_chain(22, true);
+        assert_eq!(normalise_wan_guard_rules(&nft_listing(&body, false)), normalise_wan_guard_rules(&body));
+        assert_eq!(normalise_wan_guard_rules(&nft_listing(&body, true)), normalise_wan_guard_rules(&body));
+        // The default-deny marker is still there, but a rule was deleted by hand.
+        let partial: String = body.lines().filter(|l| !l.contains("WAN ICMP errors")).map(|l| format!("{l}\n")).collect();
+        assert!(partial.contains(WAN_DENY_MARKER));
+        // A rule edited by hand behind its unchanged comment.
+        let edited = body.replace("icmp type { destination-unreachable,", "icmp type { echo-request, destination-unreachable,");
+
+        for (live, want_reload) in [
+            (Some(nft_listing(&body, true)), false),
+            (Some(nft_listing(&partial, false)), true),
+            (Some(nft_listing(&edited, false)), true),
+            (Some(nft_listing(&build_wan_guard_nft_chain(22, false), false)), true),
+            (None, true),
+        ] {
+            let sbx = TestSandbox::new("hardening-guard-live");
+            let root = sbx.root.display().to_string();
+            sbx.write("/etc/nftables.d/25-cellcore-ssh-lan.nft", &body);
+            if let Some(live) = &live {
+                sbx.write("/live.txt", live);
+            }
+            sbx.write_exec(
+                "/bin/nft",
+                &format!("#!/bin/sh\n[ \"$2\" = table ] && exit 0\n[ -f {root}/live.txt ] || exit 1\ncat {root}/live.txt\n"),
+            );
+            sbx.write_exec("/bin/fw4", &format!("#!/bin/sh\necho \"$1\" >> {root}/fw4.log\n"));
+            crate::paths::TEST_ENV.sync_scope(sbx.env(), || {
+                assert_eq!(install_wan_guard_include(&body), Ok(want_reload), "{live:?}");
+            });
+            let log = fs::read_to_string(sbx.root.join("fw4.log")).unwrap_or_default();
+            assert_eq!(log.contains("reload"), want_reload, "{live:?}: {log}");
+        }
+    }
+
+    #[test]
+    fn the_boot_watchdog_reloads_a_chain_whose_rules_differ() {
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/etc/init.d/dropbear-lan-watchdog");
+        let body = build_wan_guard_nft_chain(22, true);
+        let partial: String = body.lines().filter(|l| !l.contains("WAN ICMP errors")).map(|l| format!("{l}\n")).collect();
+        for (live, want_load) in [
+            (nft_listing(&body, true), false),
+            (nft_listing(&partial, true), true),
+            (nft_listing(&build_wan_guard_nft_chain(22, false), false), true),
+            (String::new(), true),
+        ] {
+            let sbx = TestSandbox::new("watchdog-guard-live");
+            let root = sbx.root.display().to_string();
+            sbx.write("/etc/nftables.d/25-cellcore-ssh-lan.nft", &body);
+            sbx.write("/live.txt", &live);
+            sbx.write_exec(
+                "/bin/nft",
+                &format!(
+                    "#!/bin/sh\ncase \"$1 $2\" in\n'list table') exit 0;;\n'list chain') [ -s {root}/live.txt ] || exit 1; cat {root}/live.txt;;\n'-f -') cat > {root}/loaded.txt;;\nesac\n"
+                ),
+            );
+            sbx.write_exec("/bin/fw4", "#!/bin/sh\nexit 0\n");
+            sbx.write_exec("/bin/logger", "#!/bin/sh\nexit 0\n");
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(format!(
+                    ". '{script}'; WAN_GUARD_NFT='{root}/etc/nftables.d/25-cellcore-ssh-lan.nft'; install_wan_guard 22 1"
+                ))
+                .env("PATH", format!("{root}/bin:/usr/bin:/bin"))
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            let loaded = fs::read_to_string(sbx.root.join("loaded.txt")).ok();
+            assert_eq!(loaded.is_some(), want_load, "{live}");
+            if let Some(l) = loaded {
+                assert!(l.contains(&body), "{l}");
+                assert_eq!(l.starts_with("flush chain inet fw4 cellcore_ssh_wan_guard\n"), !live.is_empty(), "{l}");
+            }
+        }
+    }
+
+    #[test]
+    fn fw4_audit_fails_on_enabled_wan_allow_rules_accepting_zones_and_an_open_forward_chain() {
+        // The stock Quectel layout: Allow-* rules exist but are disabled, LAN rules are fine.
+        assert!(fw4_wan_policy_findings(STOCK_FW, "", Some(FWD_DROP)).is_empty());
+        // The same rules enabled.
+        let enabled = STOCK_FW.replace("firewall.cfg0c92bd.enabled='0'\n", "").replace("firewall.cfg0d92bd.enabled='0'\n", "");
+        let f = fw4_wan_policy_findings(&enabled, "", Some(FWD_DROP));
+        assert_eq!(f.len(), 2, "{f:?}");
+        assert!(f[0].contains("'Allow-TCP-Input' accepts input tcp from zone 'wan_all'"), "{f:?}");
+        assert!(f[1].contains("'Allow-TCP-Forward' forwards tcp"), "{f:?}");
+        // A rule from any zone.
+        let any = format!("{STOCK_FW}firewall.x=rule\nfirewall.x.src='*'\nfirewall.x.target='ACCEPT'\nfirewall.x.dest_port='8080'\n");
+        assert!(fw4_wan_policy_findings(&any, "", Some(FWD_DROP)).iter().any(|s| s.contains("port 8080 from zone '*'")));
+        // DROP/REJECT rules are not findings.
+        let drop = format!("{STOCK_FW}firewall.y=rule\nfirewall.y.src='wan'\nfirewall.y.target='DROP'\n");
+        assert!(fw4_wan_policy_findings(&drop, "", Some(FWD_DROP)).is_empty());
+        // A custom zone that holds the cellular device, directly or through its network, with input ACCEPT.
+        let dev_zone = format!("{STOCK_FW}firewall.c=zone\nfirewall.c.name='cell'\nfirewall.c.device='rmnet_data0'\nfirewall.c.input='ACCEPT'\n");
+        assert!(fw4_wan_policy_findings(&dev_zone, "", Some(FWD_DROP)).iter().any(|s| s.contains("zone 'cell' has input ACCEPT")));
+        let net_zone = format!("{STOCK_FW}firewall.c=zone\nfirewall.c.name='cell'\nfirewall.c.network='wwan' 'wwan6'\nfirewall.c.forward='ACCEPT'\n");
+        let net = "network.wwan=interface\nnetwork.wwan.device='rmnet_data0'\nnetwork.wwan.proto='static'\n";
+        assert!(fw4_wan_policy_findings(&net_zone, net, Some(FWD_DROP)).iter().any(|s| s.contains("zone 'cell' has forward ACCEPT")));
+        assert!(fw4_wan_policy_findings(&net_zone, "", Some(FWD_DROP)).is_empty(), "a LAN-only zone is not cellular");
+        // Forward chain: policy accept with no terminal drop fails; a reject tail passes.
+        let open = FWD_DROP.replace("policy drop", "policy accept").replace("\t\tjump handle_reject\n", "");
+        assert!(fw4_wan_policy_findings(STOCK_FW, "", Some(&open)).iter().any(|s| s.contains("forward chain")));
+        let tail = FWD_DROP.replace("policy drop", "policy accept");
+        assert!(fw4_wan_policy_findings(STOCK_FW, "", Some(&tail)).is_empty());
+        // Unreadable forward chain (no fw4): not judged here.
+        assert!(fw4_wan_policy_findings(STOCK_FW, "", None).is_empty());
+    }
+
+    #[test]
+    fn fw4_policy_check_reads_uci_and_nft() {
+        let sbx = TestSandbox::new("hardening-fw4-policy");
+        let root = sbx.root.display().to_string();
+        sbx.write("/fw.txt", STOCK_FW.replace("firewall.cfg0c92bd.enabled='0'\n", ""));
+        sbx.write("/fwd.txt", FWD_DROP);
+        sbx.write_exec("/bin/uci", &format!("#!/bin/sh\n[ \"$2\" = firewall ] && cat {root}/fw.txt\nexit 0\n"));
+        sbx.write_exec("/bin/nft", &format!("#!/bin/sh\ncat {root}/fwd.txt\n"));
+        crate::paths::TEST_ENV.sync_scope(sbx.env(), || {
+            let c = check_wan_fw4_policy();
+            assert_eq!(c.status, "fail", "{}", c.detail);
+            assert!(c.detail.contains("Allow-TCP-Input"), "{}", c.detail);
+        });
+        sbx.write("/fw.txt", STOCK_FW);
+        crate::paths::TEST_ENV.sync_scope(sbx.env(), || {
+            assert_eq!(check_wan_fw4_policy().status, "pass");
+        });
+    }
+
+    #[test]
+    fn default_deny_is_the_default_and_accepts_only_replies_icmp_errors_nd_and_dhcpv6() {
+        let deny = build_wan_guard_nft_chain(22, true);
+        let rules: Vec<&str> = deny.lines().filter(|l| l.contains("iifname")).collect();
+        let accepts: Vec<&str> = rules.iter().copied().filter(|l| l.contains(" accept")).collect();
+        assert_eq!(accepts.len(), 4, "{deny}");
+        assert!(accepts[0].contains("ct state established,related accept"));
+        assert!(accepts[1].contains("icmp type { destination-unreachable, time-exceeded, parameter-problem } accept"));
+        assert!(accepts[2].contains("icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept"));
+        assert!(accepts[3].contains("meta nfproto ipv6 udp sport 547 udp dport 546 accept"));
+        assert!(!deny.contains("echo-request") && !deny.contains("l4proto icmp accept"), "no blanket ICMP");
+        assert!(rules.last().unwrap().contains("drop comment \"cellcore: WAN default deny\""));
+        assert!(classify_wan_guard_chain(&deny).default_deny);
+
+        let sbx = TestSandbox::new("hardening-deny-default");
+        fs::create_dir_all(sbx.root.join("etc/nftables.d")).unwrap();
+        let fw4_log = sbx.root.join("fw4.log");
+        sbx.write_exec("/bin/fw4", &format!("#!/bin/sh\necho \"$*\" >> {}\nexit 0\n", fw4_log.display()));
+        sbx.write_exec("/bin/uci", "#!/bin/sh\nexit 1\n");
+        sbx.write_exec("/bin/iptables", "#!/bin/sh\nexit 0\n");
+        sbx.write_exec("/bin/ip6tables", "#!/bin/sh\nexit 0\n");
+        let guard = sbx.root.join("etc/nftables.d/25-cellcore-ssh-lan.nft");
+        // A port-mode include from an earlier build, no opt-out: replaced by default deny,
+        // checked before the reload; Dropbear not even installed.
+        fs::write(&guard, build_wan_guard_nft_chain(22, false)).unwrap();
+        crate::paths::TEST_ENV.sync_scope(sbx.env(), || {
+            assert!(wan_default_deny_configured());
+            let _ = reconcile_dropbear_listener();
+            assert_eq!(fs::read_to_string(&guard).unwrap(), build_wan_guard_nft_chain(22, true));
+            assert_eq!(fs::read_to_string(&fw4_log).unwrap(), "check\nreload\n");
+            // unchanged rules: no second reload
+            let _ = reconcile_dropbear_listener();
+            assert_eq!(fs::read_to_string(&fw4_log).unwrap(), "check\nreload\n");
+            // the owner's opt-out is kept across the boot rewrite
+            set_wan_default_deny(false).unwrap();
+            assert!(sbx.root.join("etc/cellcore/wan_default_deny.off").exists());
+            let _ = reconcile_dropbear_listener();
+            assert_eq!(fs::read_to_string(&guard).unwrap(), build_wan_guard_nft_chain(22, false));
+            set_wan_default_deny(true).unwrap();
+            assert!(!sbx.root.join("etc/cellcore/wan_default_deny.off").exists());
+        });
+        // fw4 refuses the include: the port guard is kept instead of no guard.
+        sbx.write_exec("/bin/fw4", &format!("#!/bin/sh\necho \"$*\" >> {}\n[ \"$1\" = check ] && grep -q 'default deny' {} && exit 1\nexit 0\n", fw4_log.display(), guard.display()));
+        fs::remove_file(&guard).unwrap();
+        crate::paths::TEST_ENV.sync_scope(sbx.env(), || {
+            let _ = reconcile_dropbear_listener();
+            assert_eq!(fs::read_to_string(&guard).unwrap(), build_wan_guard_nft_chain(22, false));
+        });
     }
 
     #[test]
@@ -1981,7 +2475,8 @@ echo '-A INPUT -i rmnet+ -j DROP'
         });
 
         let reloads = fs::read_to_string(&fw4_log).unwrap_or_default();
-        assert_eq!(reloads.lines().count(), 1, "fw4 reload must not run twice: {reloads}");
+        assert_eq!(reloads.lines().filter(|l| *l == "reload").count(), 1, "fw4 reload must not run twice: {reloads}");
+        assert_eq!(reloads.lines().next(), Some("check"), "the include is checked before the reload: {reloads}");
         let uci_calls = fs::read_to_string(&uci_log).unwrap_or_default();
         assert!(
             !uci_calls.contains("delete dropbear.@dropbear[0].Interface"),

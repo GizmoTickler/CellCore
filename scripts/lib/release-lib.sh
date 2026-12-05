@@ -113,8 +113,12 @@ rl_feed_url() { # <channel>
   esac
 }
 
-rl_index_version() { # <Packages file>: version of sdxpinn-cellcore in an index
-  awk -v pkg="$RL_PKG" '/^Package:/ { cur = $2 } /^Version:/ && cur == pkg { print $2; exit }' "$1"
+rl_index_versions() { # <Packages file>: every version of sdxpinn-cellcore in an index, newest first
+  awk -v pkg="$RL_PKG" '/^Package:/ { cur = $2 } /^Version:/ && cur == pkg { print $2 }' "$1" | sort -rV
+}
+
+rl_index_version() { # <Packages file>: newest version of sdxpinn-cellcore in an index
+  rl_index_versions "$1" | head -n 1
 }
 
 rl_index_sha256() { # <Packages file> <ipk file name>: SHA-256 the index records for it
@@ -158,22 +162,43 @@ rl_wait_published() { # <feed-url> <local feed dir> [timeout secs] [interval sec
   done
 }
 
-# A usign to sign and verify with: the system one when installed, otherwise
-# the checked-in x86-64 build after its recorded hash matches
-# (feed/PROVENANCE.md explains where that binary comes from).
+# The SHA-256 feed/PROVENANCE.md pins for scripts/feed/usign_x64 (the
+# "SHA-256" row of its "Signing Tool" section). Empty when absent.
+rl_provenance_usign_sha() { # <root>
+  awk '
+    /^## / { insec = ($0 ~ /scripts\/feed\/usign_x64/) }
+    insec && /^\| *SHA-256 *\|/ { gsub(/[`| ]/, "", $0); sub(/^SHA-256/, "", $0); print; exit }
+  ' "$1/feed/PROVENANCE.md" 2>/dev/null
+}
+
+# A usign to sign and verify with, failing closed. The system one when it is
+# installed (preferred: a build the release engineer can account for).
+# Otherwise, on x86-64 Linux only, the checked-in scripts/feed/usign_x64 is
+# used if and only if its SHA-256 equals both the value pinned in
+# feed/PROVENANCE.md and RL_USIGN_X64_SHA; any mismatch, a missing or
+# malformed pin, or another platform is refused. release.sh hands this tool
+# the private feed key, so a tampered binary must never be run.
 rl_resolve_usign() { # <root>
-  if command -v usign >/dev/null 2>&1; then
-    command -v usign
+  local sys pinned got
+  sys="$(command -v usign 2>/dev/null || true)"
+  if [ -n "$sys" ] && [ "$(readlink -f "$sys")" != "$(readlink -f "$1/scripts/feed/usign_x64")" ]; then
+    echo "$sys"
     return 0
   fi
   local bundled="$1/scripts/feed/usign_x64"
-  if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ] && [ -x "$bundled" ]; then
-    [ "$(rl_sha256 "$bundled")" = "$RL_USIGN_X64_SHA" ] ||
-      { rl_die "scripts/feed/usign_x64 does not match the hash recorded in feed/PROVENANCE.md"; return 1; }
-    echo "$bundled"
-    return 0
+  if [ "${RL_UNAME_S:-$(uname -s)}" != "Linux" ] || [ "${RL_UNAME_M:-$(uname -m)}" != "x86_64" ] || [ ! -x "$bundled" ]; then
+    rl_die "usign not found: install it (see feed/PROVENANCE.md)"
+    return 1
   fi
-  rl_die "usign not found: install it (see feed/PROVENANCE.md)"
+  pinned="$(rl_provenance_usign_sha "$1")"
+  [[ "$pinned" =~ ^[0-9a-f]{64}$ ]] ||
+    { rl_die "feed/PROVENANCE.md pins no SHA-256 for scripts/feed/usign_x64; refusing to run it (install usign)"; return 1; }
+  [ "$pinned" = "$RL_USIGN_X64_SHA" ] ||
+    { rl_die "feed/PROVENANCE.md and release-lib.sh pin different hashes for scripts/feed/usign_x64; refusing to run it"; return 1; }
+  got="$(rl_sha256 "$bundled")"
+  [ "$got" = "$pinned" ] ||
+    { rl_die "scripts/feed/usign_x64 (sha256 $got) does not match the hash pinned in feed/PROVENANCE.md; refusing to run it"; return 1; }
+  echo "$bundled"
 }
 
 # Lay out the package tree (CONTROL/ + root/) in <out> from the repository,

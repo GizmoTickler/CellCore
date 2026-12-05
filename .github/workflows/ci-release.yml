@@ -98,6 +98,9 @@ jobs:
       - name: npm audit (runtime dependencies)
         run: npm audit --omit=dev --audit-level=high
 
+      - name: Frontend tests
+        run: npm test
+
       - name: Build
         run: npm run build
 

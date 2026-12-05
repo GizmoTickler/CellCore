@@ -85,6 +85,13 @@ v<version>`) and put the `install.sh` SHA-256 that `build` printed into the rele
   wait for it to finish. Production has not seen the release. Fix forward with a new package
   revision (`2.1.2-2`); do not reuse a version that was published.
 - To withdraw a release from staging, push the previous release commit to `staging` again.
+- To take a unit back to the previous release: the signed index keeps it (N-1) beside the current
+  one, so `cellctl upgrade --yes --allow-downgrade --version <N-1>` (or DOWNGRADE in the console)
+  installs it verified. The manual abort to 2.1.1 with a staged, hash-checked ipk, and what to clean
+  up afterwards, is in [ROLLBACK.md](ROLLBACK.md).
+- Signing uses the system `usign`. The checked-in `scripts/feed/usign_x64` is run only when no
+  system `usign` is installed, and only if its SHA-256 equals the value pinned in
+  `feed/PROVENANCE.md`. Anything else stops the build.
 
 ## What CI checks on every push
 

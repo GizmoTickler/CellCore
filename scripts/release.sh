@@ -117,13 +117,14 @@ cmd_build() {
   fi
   rl_check_binary "$BIN" "$version"
 
-  step "[4/8] Script and feed-tool tests"
+  step "[4/8] Script, feed-tool and frontend tests"
   scripts/ci/check-shell.sh
   scripts/ci/check-versions.sh
   python3 scripts/tests/test_feed_tools.py
   bash scripts/tests/test-release.sh
   bash scripts/tests/test-install.sh
   bash scripts/tests/test-flash-and-bootstrap.sh
+  npm test
 
   step "[5/8] Frontend build"
   npm run build
@@ -144,7 +145,10 @@ cmd_build() {
   # the tree exactly as it was.
   step "[7/8] Feed index and signature (scratch copy)"
   cp -a "$ROOT/feed" "$work/feed"
-  python3 scripts/feed/build_feed.py --prune-missing "$work/feed" "$ipk"
+  # The previous release (N-1) stays in the signed index beside this one, so
+  # a verified rollback can name it (cellctl upgrade --yes --allow-downgrade
+  # --version <N-1>, or DOWNGRADE in the console).
+  python3 scripts/feed/build_feed.py --prune-missing --keep-previous "$RL_PKG" "$work/feed" "$ipk"
   chmod 600 "$keyfile"
   op read "$SIGNING_KEY_REF" > "$keyfile"
   "$usign" -S -m "$work/feed/Packages" -s "$keyfile" -x "$work/feed/Packages.sig"
@@ -153,6 +157,9 @@ cmd_build() {
     rl_die "the new index does not verify against feed/usign.pub; feed/ was not changed"
   [ "$(rl_index_version "$work/feed/Packages")" = "$version" ] ||
     rl_die "the new index does not offer $version; feed/ was not changed"
+  echo "Signed index offers ${RL_PKG}: $(rl_index_versions "$work/feed/Packages" | tr '\n' ' ')"
+  [ "$(rl_index_versions "$work/feed/Packages" | wc -l)" -ge 2 ] ||
+    echo "release: WARNING: no previous ${RL_PKG} version is kept in the index (first release, or its ipk is missing from feed/)" >&2
 
   step "[8/8] Install the signed feed into the checkout and commit it"
   rm -rf "$ROOT/feed.new" "$ROOT/feed.old"

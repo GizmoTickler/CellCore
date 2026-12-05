@@ -15,6 +15,9 @@ import {
   trialSubject,
   withTrial,
   withTrialQuery,
+  keepBody,
+  keepRefusedLinkDown,
+  linkDownKeepText,
 } from "../radio-trial.ts";
 import { mergeSafeMode, readSafeMode, readSetupRequired, safeModeReason, setupCompleteBody, shouldOpenSetup } from "../setup-state.ts";
 import { eabProblems, isRsaKey, normalizeKeyType } from "../acme-form.ts";
@@ -144,6 +147,17 @@ test("revert: 409 and 502 from a radio change are told apart from a failover ref
   assert.equal(modem.kind, "modem");
   assert.match(modem.detail, /could not be read/);
   assert.equal(radioChangeError(400, "bad band", {}).detail, "bad band");
+});
+
+test("revert: Keep while the link is down is refused once, then sent with force", () => {
+  assert.equal(keepRefusedLinkDown(409, { code: "link_down", reason: "no serving cell" }), "no serving cell");
+  assert.equal(keepRefusedLinkDown(409, { code: "link_down" }), "link down");
+  assert.equal(keepRefusedLinkDown(409, { code: "failover_active" }), null);
+  assert.equal(keepRefusedLinkDown(502, { code: "link_down" }), null);
+  assert.equal(keepRefusedLinkDown(409, undefined), null);
+  assert.deepEqual(JSON.parse(keepBody(false)), {});
+  assert.deepEqual(JSON.parse(keepBody(true)), { force: true });
+  assert.match(linkDownKeepText("no data session", "bands"), /link is down \(no data session\)\. Keeping these bands would keep it down/);
 });
 
 test("setup: the gateway's marker decides, once per page load, after the console is live", () => {

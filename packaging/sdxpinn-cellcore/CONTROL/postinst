@@ -33,6 +33,38 @@ if [ -f /etc/quecmanager_alert_recipient ] && [ ! -f /etc/cellcore_alert_recipie
     cp -p /etc/quecmanager_alert_recipient /etc/cellcore_alert_recipient 2>/dev/null || true
 fi
 
+# Unprivileged account for the Cloudflare tunnel (the init script cellcored
+# writes runs cloudflared as this user and refuses to start it without one).
+# Idempotent: an existing user or group is kept as it is.
+if ! grep -qs '^cloudflared:' /etc/group || ! grep -qs '^cloudflared:' /etc/passwd; then
+    [ -f /lib/functions.sh ] && . /lib/functions.sh
+    cf_id=""
+    if grep -qs '^cloudflared:' /etc/group; then
+        cf_id=$(sed -n 's/^cloudflared:[^:]*:\([0-9]*\):.*/\1/p' /etc/group | head -n 1)
+    else
+        cf_id=850
+        while cut -d: -f3 /etc/group /etc/passwd 2>/dev/null | grep -qx "$cf_id"; do cf_id=$((cf_id + 1)); done
+        if command -v group_add >/dev/null 2>&1; then
+            group_add cloudflared "$cf_id"
+        else
+            echo "cloudflared:x:${cf_id}:" >> /etc/group
+        fi
+    fi
+    if ! grep -qs '^cloudflared:' /etc/passwd; then
+        cf_uid="$cf_id"
+        cut -d: -f3 /etc/passwd | grep -qx "$cf_uid" && {
+            cf_uid=850
+            while cut -d: -f3 /etc/passwd | grep -qx "$cf_uid"; do cf_uid=$((cf_uid + 1)); done
+        }
+        if command -v user_add >/dev/null 2>&1; then
+            user_add cloudflared "$cf_uid" "$cf_id" cloudflared /var/empty /bin/false
+        else
+            echo "cloudflared:x:${cf_uid}:${cf_id}:cloudflared:/var/empty:/bin/false" >> /etc/passwd
+            grep -qs '^cloudflared:' /etc/shadow || echo 'cloudflared:*:0:0:99999:7:::' >> /etc/shadow
+        fi
+    fi
+fi
+
 [ -f /etc/config/cellcore ] || touch /etc/config/cellcore
 [ -f /etc/config/cellprofiles ] || touch /etc/config/cellprofiles
 

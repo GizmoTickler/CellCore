@@ -45,7 +45,7 @@ instead of showing a keep-or-revert countdown. Keep and cancel still work.
 | Route | Effect |
 |---|---|
 | `GET /api/v1/cellular/revert` | `{ pendingRevert, lastRevert, defaultConfirmSecs }` |
-| `POST /api/v1/cellular/revert/confirm` | keep the change; `confirmed` is `false` when nothing was pending. A confirm that arrives while the timeout revert is already writing waits for it and answers `confirmed: false` with `lastRevert.outcome: "reverted"` |
+| `POST /api/v1/cellular/revert/confirm` | keep the change; `confirmed` is `false` when nothing was pending. A confirm that arrives while the timeout revert is already writing waits for it and answers `confirmed: false` with `lastRevert.outcome: "reverted"`. While the cellular link is down (the modem answers but reports no serving cell, or a data session with no bearer connected) it answers HTTP 409 `code: "link_down"` with the `reason` and keeps nothing, unless the request has `"force": true` (or `?force=true`); the console then offers "Keep anyway". A modem that does not answer AT is not judged |
 | `POST /api/v1/cellular/revert/cancel` | put the previous setting back now; 502 with `pendingRevert` still set when the modem refused (the daemon keeps trying) |
 
 `lastRevert` is `{ id, outcome, reason, at, detail }` with `outcome` one of
@@ -152,3 +152,48 @@ The marker lives on flash, so `setupRequired` stays true across restarts and
 reboots until the guide is finished or dismissed. Both routes need a
 signed-in browser; API tokens cannot use them. `setupRequired` is not sent to
 callers that are not signed in.
+
+## Cellular WAN input guard (default deny)
+
+The modem's cellular interfaces (`rmnet*`, `wwan*`) get an nftables chain,
+`cellcore_ssh_wan_guard` in `table inet fw4`. It hooks `input` at priority -5, so it runs before
+fw4's own input chain. Default deny is the default. The chain is installed by:
+
+- cellcored at every start, in normal and in safe mode;
+- `dropbear-lan-watchdog` at boot, which works without the daemon and keeps an identical copy of
+  the rules (a unit test compares the two).
+
+Both write `/etc/nftables.d/25-cellcore-ssh-lan.nft` so that a later `fw4 reload` restores the same
+chain. Each include is run through `fw4 check` first, and an include fw4 refuses is removed again.
+
+On `rmnet*`/`wwan*` the chain accepts only:
+
+| Traffic | Why |
+|---|---|
+| `ct state established,related` | Replies to the modem's own traffic, and ICMP errors about it |
+| ICMP `destination-unreachable` (includes fragmentation-needed), `time-exceeded`, `parameter-problem` | Path-MTU discovery and error reporting |
+| ICMPv6 `destination-unreachable`, `packet-too-big`, `time-exceeded`, `parameter-problem` | The same for IPv6 |
+| ICMPv6 router advertisement, neighbour solicitation and neighbour advertisement | The carrier's IPv6 addressing and address resolution |
+| UDP from port 547 to port 546 over IPv6 | DHCPv6 replies to the client |
+
+It drops TCP to the SSH port, 80 and 443 explicitly, and then drops everything else: echo
+requests, MLD, DHCPv4, IPsec, and unsolicited TCP or UDP to any port.
+
+An `accept` in this chain only ends this chain. The packet still has to pass fw4's input chain. On
+a unit where fw4 already drops unsolicited WAN input (input policy drop, cellular interface in no
+zone), the guard therefore changes nothing that works today. It only closes what fw4 would let in,
+such as an enabled `Allow-*` rule or a WAN zone with input `ACCEPT`.
+
+Traffic forwarded through the modem (LAN clients, IP Passthrough) does not pass this chain. The
+security audit check `wan_fw4_policy` covers that side and fails on any of:
+
+- an enabled rule with target `ACCEPT` from `wan`, `wan_all`, a zone that holds a cellular device
+  or network, or `*`;
+- such a zone with input or forward `ACCEPT`;
+- an fw4 forward chain that does not drop by default.
+
+The stock Quectel `Allow-*` rules ship disabled (`enabled '0'`) and do not count.
+
+To keep only the SSH/80/443 drops, run the hardening action `wan_default_deny_off`. It creates
+`/etc/cellcore/wan_default_deny.off`, which the daemon and the watchdog both honour.
+`wan_default_deny` removes the file again.

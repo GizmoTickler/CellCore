@@ -389,6 +389,12 @@ impl AuthStore {
     /// Keep the known-good login addresses in `path` and load what is there.
     /// Without this the list lives in memory only, and after every restart
     /// the owner's address is a stranger to the global login budget again.
+    /// Whether `ip` logged in recently (the known-peer list the login
+    /// throttle keeps). Used to reserve a TLS handshake slot for the owner.
+    pub fn is_known_peer(&self, ip: IpAddr) -> bool {
+        self.throttle.lock().unwrap_or_else(|e| e.into_inner()).is_trusted(ip, Instant::now())
+    }
+
     pub fn with_known_peers(mut self, path: impl Into<PathBuf>) -> Self {
         let path = path.into();
         let loaded = load_known_peers(&path, Instant::now(), now_secs());

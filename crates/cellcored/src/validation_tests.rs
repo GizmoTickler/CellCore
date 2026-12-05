@@ -268,6 +268,10 @@ fn slow_body(total: usize, pause: Duration) -> Body {
     Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|v| (v, rx)) }))
 }
 
+/// The archive-upload slot is one process-wide permit: tests that upload
+/// archives take this lock so they never see each other's upload as busy.
+static ARCHIVE_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn send_slow(t: &T, uri: &str, total: usize, pause: Duration, authed: bool) -> (StatusCode, Value) {
     let req = request(t, Method::POST, uri, slow_body(total, pause), Some(total), authed);
     let resp = tower::ServiceExt::oneshot(t.router.clone(), req).await.unwrap();
@@ -278,11 +282,12 @@ async fn send_slow(t: &T, uri: &str, total: usize, pause: Duration, authed: bool
 
 #[tokio::test(start_paused = true)]
 async fn archive_upload_gets_a_size_appropriate_body_deadline() {
+    let _serial = ARCHIVE_TESTS.lock().await;
     let t = setup("upload").await;
-    // 8 MiB arriving over 20 s (~3.4 Mbit/s): longer than the generic 15 s body
-    // deadline, well within a deadline sized for 8 MiB. The body is read in full
+    // 3 MiB arriving over 20 s (~1.3 Mbit/s): longer than the generic 15 s body
+    // deadline, well within a deadline sized for 3 MiB. The body is read in full
     // and judged on its content (not gzip), not cut off.
-    let total = 8 * 1024 * 1024;
+    let total = 3 * 1024 * 1024;
     let (s, v) = send_slow(&t, "/api/v1/admin/backup/inspect", total, Duration::from_secs(20), true).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     assert_eq!(v["error"], "Not a .tar.gz backup", "upload was cut off by the body deadline: {v}");
@@ -297,8 +302,33 @@ async fn archive_upload_gets_a_size_appropriate_body_deadline() {
     assert_eq!(s, StatusCode::UNAUTHORIZED);
 }
 
+#[tokio::test]
+async fn archive_uploads_are_capped_at_4_mib_and_run_one_at_a_time() {
+    let _serial = ARCHIVE_TESTS.lock().await;
+    let t = setup("upload-mem").await;
+    assert_eq!(crate::admin::backup::MAX_ARCHIVE, 4 * 1024 * 1024);
+    // Over the cap: refused, never buffered.
+    let total = crate::admin::backup::MAX_ARCHIVE + 1;
+    let (s, _) = send_slow(&t, "/api/v1/admin/backup/inspect", total, Duration::from_millis(1), true).await;
+    assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
+    // While another upload holds the slot, a second one is refused before its body is read.
+    {
+        let _busy = crate::admin::backup::ARCHIVE_UPLOADS.try_acquire().unwrap();
+        for uri in ["/api/v1/admin/backup/inspect", "/api/v1/admin/backup/restore?confirm=RESTORE"] {
+            let (s, v) = send_slow(&t, uri, 128 * 1024, Duration::from_millis(1), true).await;
+            assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{uri}: {v}");
+        }
+    }
+    // The slot is released after each request.
+    let (s, v) = send_slow(&t, "/api/v1/admin/backup/inspect", 128 * 1024, Duration::from_millis(1), true).await;
+    assert_eq!((s, v["error"].as_str()), (StatusCode::BAD_REQUEST, Some("Not a .tar.gz backup")));
+    let (s, v) = send_slow(&t, "/api/v1/admin/backup/inspect", 128 * 1024, Duration::from_millis(1), true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn archive_upload_deadline_is_still_bounded() {
+    let _serial = ARCHIVE_TESTS.lock().await;
     let t = setup("upload-cap").await;
     // 1 MiB declared, but the client stalls for 10 minutes: cut off
     let (s, v) = send_slow(&t, "/api/v1/admin/backup/inspect", 1024 * 1024, Duration::from_secs(600), true).await;
@@ -2004,10 +2034,82 @@ async fn a_revert_the_modem_keeps_refusing_is_retried_until_it_works() {
     m.fail("\"mode_pref\",AUTO", Fail::Cme(3), None);
     crate::revert::expire_for_test(&t.app);
     in_env(&t, crate::revert::tick(&t.app)).await;
-    let (s, v) = post(&t, "/api/v1/cellular/revert/confirm", Value::Null).await;
+    // (The fake modem reports no serving cell, so keeping needs force.)
+    let (s, v) = post(&t, "/api/v1/cellular/revert/confirm", json!({ "force": true })).await;
     assert_eq!((s, v["confirmed"].clone(), v["pendingRevert"].clone()), (StatusCode::OK, json!(true), Value::Null), "{v}");
     assert!(!pending_file.exists());
     assert_eq!(m.radio().mode, "LTE");
+}
+
+#[tokio::test]
+async fn keeping_a_trial_while_the_link_is_down_needs_force() {
+    let start = Radio::new("2:4:66", "41", "41:71", "AUTO", 0);
+    let (t, m, _sbx) = setup_modem("revert-link-down", start.clone()).await;
+    let (s, v) = post(&t, "/api/v1/cellular/mode", json!({ "modePref": "LTE", "commitConfirm": true })).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    // The modem answers and reports no serving cell: the change cost the link.
+    {
+        let mut snap = t.app.modem.write().await;
+        snap.answering = Some(true);
+        snap.serving = None;
+    }
+    let (s, v) = post(&t, "/api/v1/cellular/revert/confirm", json!({})).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!((v["code"].clone(), v["reason"].clone()), (json!("link_down"), json!("no serving cell")), "{v}");
+    assert!(v["pendingRevert"].is_object(), "nothing was kept: {v}");
+
+    // A serving cell but every bearer disconnected is down too.
+    {
+        let mut snap = t.app.modem.write().await;
+        snap.serving = Some(crate::parsers::ServingCellInfo {
+            rat: "LTE".into(),
+            band: "66".into(),
+            ..Default::default()
+        });
+        snap.bearers = vec![crate::parsers::WwanBearerInfo {
+            status: "DISCONNECTED".into(),
+            ..Default::default()
+        }];
+    }
+    let (s, v) = post(&t, "/api/v1/cellular/revert/confirm", Value::Null).await;
+    assert_eq!((s, v["reason"].clone()), (StatusCode::CONFLICT, json!("no data session")), "{v}");
+
+    // force keeps it (body or query).
+    let (s, v) = post(&t, "/api/v1/cellular/revert/confirm?force=true", Value::Null).await;
+    assert_eq!((s, v["confirmed"].clone()), (StatusCode::OK, json!(true)), "{v}");
+    assert_eq!(m.radio().mode, "LTE");
+
+    // A second trial with the link up is kept without force.
+    let (s, _) = post(&t, "/api/v1/cellular/mode", json!({ "modePref": "AUTO", "commitConfirm": true })).await;
+    assert_eq!(s, StatusCode::OK);
+    {
+        // (The change refreshed the snapshot from the fake modem: set it again.)
+        let mut snap = t.app.modem.write().await;
+        snap.answering = Some(true);
+        snap.serving = Some(crate::parsers::ServingCellInfo {
+            rat: "NR5G-SA".into(),
+            band: "n41".into(),
+            ..Default::default()
+        });
+        snap.bearers = vec![crate::parsers::WwanBearerInfo {
+            status: "CONNECTED".into(),
+            ..Default::default()
+        }];
+    }
+    let (s, v) = post(&t, "/api/v1/cellular/revert/confirm", json!({})).await;
+    assert_eq!((s, v["confirmed"].clone()), (StatusCode::OK, json!(true)), "{v}");
+
+    // A modem that does not answer says nothing about the link: not refused.
+    let (s, _) = post(&t, "/api/v1/cellular/mode", json!({ "modePref": "LTE", "commitConfirm": true })).await;
+    assert_eq!(s, StatusCode::OK);
+    {
+        let mut snap = t.app.modem.write().await;
+        snap.answering = Some(false);
+        snap.serving = None;
+    }
+    let (s, v) = post(&t, "/api/v1/cellular/revert/confirm", json!({ "force": false })).await;
+    assert_eq!((s, v["confirmed"].clone()), (StatusCode::OK, json!(true)), "{v}");
 }
 
 #[tokio::test]

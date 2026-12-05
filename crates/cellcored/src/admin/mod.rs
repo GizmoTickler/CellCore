@@ -13,7 +13,7 @@ pub mod ucicfg;
 pub mod validate;
 
 mod access;
-mod backup;
+pub(crate) mod backup;
 mod cron;
 mod dhcp;
 mod diag;
@@ -156,7 +156,7 @@ pub fn routes() -> Router<HttpCtx> {
         // Backup
         .route(&r("/backup"), get(backup::get_backup))
         .route(&r("/backup/download"), get(backup::get_download))
-        // Archive uploads (up to 32 MiB) get a body deadline sized to the upload;
+        // Archive uploads (up to 4 MiB, one at a time) get a body deadline sized to the upload;
         // this layer sits inside the auth layer, so only authenticated requests to
         // these two routes get more than the generic 15 s.
         .route(
@@ -174,5 +174,12 @@ pub fn routes() -> Router<HttpCtx> {
 }
 
 async fn archive_upload_deadline(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    // Refused before the body is read, so a second upload costs no RAM.
+    let Ok(_permit) = backup::ARCHIVE_UPLOADS.try_acquire() else {
+        return fail(
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            "another backup upload is being processed; try again when it has finished",
+        );
+    };
     crate::http::upload_deadline_middleware(backup::MAX_ARCHIVE as u64, req, next).await
 }

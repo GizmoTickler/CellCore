@@ -1108,6 +1108,7 @@ mod tests {
             integrity_id: 2,
             integrity_name: "128-NIA2 (AES-CMAC)".into(),
             null_cipher_alert: false,
+            unregistered: false,
         });
         m.dsp.qrtr_available = true;
         m.dsp.sar_rf_state = Some(0);

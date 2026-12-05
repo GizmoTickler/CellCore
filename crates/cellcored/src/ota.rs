@@ -698,26 +698,44 @@ pub fn newest(versions: &[String]) -> Option<String> {
     versions.iter().max_by(|a, b| compare_versions(a, b)).cloned()
 }
 
-/// Pick the version to install. Anything that is not strictly newer than the
-/// installed version is refused; an older version is accepted only with
-/// `allow_downgrade`, and the installed version itself never is.
-pub fn decide_upgrade(
-    installed: Option<&str>,
-    available: Option<&str>,
-    requested: Option<&str>,
-    allow_downgrade: bool,
-) -> Result<String, String> {
+/// Pick the version to install from the versions a verified index offers.
+///
+/// * Upgrade (no `allow_downgrade`): only the newest version in the index,
+///   and only when it is strictly newer than the installed one. A requested
+///   version must be that newest one.
+/// * Downgrade (`allow_downgrade`, which the HTTP API grants only after the
+///   typed DOWNGRADE confirmation): any version the verified index lists
+///   that is older than the installed one. The signed feed keeps the
+///   previous release (N-1) beside the current one, so a rollback can name
+///   it. Without a requested version the newest offered version is used, as
+///   before. The installed version itself is never reinstalled.
+pub fn decide_upgrade(installed: Option<&str>, offered: &[String], requested: Option<&str>, allow_downgrade: bool) -> Result<String, String> {
     let installed = installed.ok_or("Installed version is unknown; refusing to upgrade")?;
-    let available = available.ok_or("The signed feed does not offer this package")?;
+    let available = newest(offered).ok_or("The signed feed does not offer this package")?;
+    if allow_downgrade
+        && let Some(req) = requested
+        && compare_versions(req, available.as_str()) != Ordering::Equal
+    {
+        let Some(found) = offered.iter().find(|v| compare_versions(v, req) == Ordering::Equal) else {
+            return Err(format!("Requested {req} but the signed feed offers only {}; check again", offered.join(", ")));
+        };
+        return match compare_versions(found, installed) {
+            Ordering::Less => Ok(found.clone()),
+            Ordering::Equal => Err(format!("Refusing to install {found}: it is already installed")),
+            Ordering::Greater => Err(format!(
+                "Refusing to install {found} as a downgrade: it is newer than the installed {installed}, and only the newest version ({available}) can be installed as an upgrade"
+            )),
+        };
+    }
     if let Some(req) = requested
-        && compare_versions(req, available) != Ordering::Equal
+        && compare_versions(req, &available) != Ordering::Equal
     {
         return Err(format!("Requested {req} but the signed feed offers {available}; check again"));
     }
-    match compare_versions(available, installed) {
-        Ordering::Greater => Ok(available.to_string()),
+    match compare_versions(&available, installed) {
+        Ordering::Greater => Ok(available),
         Ordering::Equal => Err(format!("Refusing to install {available}: it is already installed")),
-        Ordering::Less if allow_downgrade => Ok(available.to_string()),
+        Ordering::Less if allow_downgrade => Ok(available),
         Ordering::Less => Err(format!(
             "Refusing to install {available}: it is not newer than the installed {installed} (a downgrade must be requested explicitly)"
         )),
@@ -735,6 +753,9 @@ pub struct CheckRecord {
     pub package: Option<String>,
     /// Newest version of that package in the verified index.
     pub available_version: Option<String>,
+    /// Every version of that package in the verified index, newest first
+    /// (the current release and the previous one kept for rollback).
+    pub available_versions: Vec<String>,
     /// SHA-256 of the index bytes the signature was verified over.
     pub index_sha256: Option<String>,
     /// usign key id that signed the index (always the pinned key when `ok`).
@@ -828,12 +849,14 @@ pub async fn ota_info(pkg: &str, daemon_version: &str) -> serde_json::Value {
         .as_ref()
         .filter(|c| c.ok && c.signature_verified == Some(true) && c.package.as_deref() == Some(pkg));
     let available = verified.and_then(|c| c.available_version.clone());
+    let available_versions: Vec<String> = verified.map(|c| c.available_versions.clone()).unwrap_or_default();
     let state = classify(installed.as_deref(), available.as_deref());
     let upgrade = effective_upgrade_status(read_upgrade_status(), pid_alive, installed.as_deref());
     serde_json::json!({
         "package": pkg,
         "installedVersion": installed,
         "availableVersion": available,
+        "availableVersions": available_versions,
         "updateAvailable": state == OtaState::UpdateAvailable,
         "state": state,
         "lastChecked": verified.map(|c| c.checked_at),
@@ -862,7 +885,11 @@ fn record_for(pkg: &str, result: &Result<VerifiedIndex, String>) -> CheckRecord 
         Ok(idx) => {
             rec.ok = true;
             rec.signature_verified = Some(true);
-            rec.available_version = newest(&index_versions(&idx.text, pkg));
+            let mut all = index_versions(&idx.text, pkg);
+            all.sort_by(|a, b| compare_versions(b, a));
+            all.dedup();
+            rec.available_version = all.first().cloned();
+            rec.available_versions = all;
             rec.index_sha256 = Some(idx.sha256.clone());
             rec.signer_key_id = Some(idx.key_id.clone());
         }
@@ -927,6 +954,11 @@ opkg_status="$root/usr/lib/opkg/status"
 HEALTH_NEED=5
 HEALTH_INTERVAL=4
 HEALTH_DEADLINE=120
+# When the cellular WAN was up before the upgrade, the new build must bring
+# it back: the bearer is re-established after the restart (reconnect backoff
+# up to 60 s), so the gate allows longer.
+HEALTH_DEADLINE_WAN=180
+gate_wan=0
 mkdir -p "$dl"
 
 json_esc() {
@@ -965,10 +997,10 @@ rescue_version() {
 probe_daemon() {
   want="$1"
   if [ -n "$want" ]; then
-    out=$("$daemon" verify --expect-wan 0 --timeout 3 --expect-version "$want" 2>/dev/null)
+    out=$("$daemon" verify --expect-wan "$gate_wan" --timeout 3 --expect-version "$want" 2>/dev/null)
     prc=$?
     if [ "$prc" -eq 2 ]; then
-      out=$("$daemon" verify --expect-wan 0 2>/dev/null)
+      out=$("$daemon" verify --expect-wan "$gate_wan" 2>/dev/null)
       prc=$?
       got=$(printf '%s\n' "$out" | sed -n 's/.*version=\([^ ]*\).*/\1/p' | head -n 1)
       [ "$got" = "$want" ] || prc=1
@@ -976,7 +1008,7 @@ probe_daemon() {
       return 1
     fi
   else
-    out=$("$daemon" verify --expect-wan 0 --timeout 3 2>/dev/null)
+    out=$("$daemon" verify --expect-wan "$gate_wan" --timeout 3 2>/dev/null)
     prc=$?
   fi
   [ "$prc" -eq 0 ] || return 1
@@ -987,12 +1019,16 @@ probe_daemon() {
 
 # Passes only after HEALTH_NEED consecutive good answers from the same daemon
 # process (a restart in between starts the count again), all inside
-# HEALTH_DEADLINE seconds of wall-clock time.
+# HEALTH_DEADLINE seconds of wall-clock time. $2 = 1: every answer must also
+# report the cellular WAN up (verify --expect-wan 1).
 health_gate() {
   want="$1"
+  gate_wan="${2:-0}"
   streak=0
   last_pid=""
-  deadline=$(( $(date +%s) + HEALTH_DEADLINE ))
+  limit=$HEALTH_DEADLINE
+  [ "$gate_wan" = "1" ] && limit=$HEALTH_DEADLINE_WAN
+  deadline=$(( $(date +%s) + limit ))
   while [ "$(date +%s)" -lt "$deadline" ]; do
     if pid=$(probe_daemon "$want"); then
       if [ "$pid" = "$last_pid" ]; then
@@ -1003,7 +1039,8 @@ health_gate() {
       fi
       last_pid="$pid"
       if [ "$streak" -ge "$HEALTH_NEED" ]; then
-        echo "[$(date)] health gate passed: $HEALTH_NEED consecutive answers from pid $pid${want:+ at version $want}"
+        echo "[$(date)] health gate passed: $HEALTH_NEED consecutive answers from pid $pid${want:+ at version $want}$( [ "$gate_wan" = "1" ] && echo ' with the WAN up')"
+        gate_wan=0
         return 0
       fi
     else
@@ -1012,7 +1049,8 @@ health_gate() {
     fi
     sleep "$HEALTH_INTERVAL"
   done
-  echo "[$(date)] health gate failed: no $HEALTH_NEED consecutive healthy answers within ${HEALTH_DEADLINE}s"
+  echo "[$(date)] health gate failed: no $HEALTH_NEED consecutive healthy answers$( [ "$gate_wan" = "1" ] && echo ' with the WAN up') within ${limit}s"
+  gate_wan=0
   return 1
 }
 
@@ -1096,6 +1134,17 @@ rolled_back_to() {
   fi
 }
 
+# Record whether the cellular WAN is up before anything changes. If it is,
+# the new build has to bring it back before it counts as healthy, so a build
+# that answers on IPC but breaks cellular data is rolled back and never
+# becomes the rescue package. A unit upgraded while its WAN is down (for
+# example to fix the data plane) is gated on the daemon alone.
+wan_before=0
+if "$daemon" verify --expect-wan 1 --timeout 3 >/dev/null 2>&1; then
+  wan_before=1
+fi
+echo "[$(date)] WAN before the upgrade: $( [ "$wan_before" = "1" ] && echo up || echo down); the health gate $( [ "$wan_before" = "1" ] && echo requires || echo does not require) the WAN"
+
 echo "[$(date)] pinned OTA download $pkg $target from verified feed ($ipk_url)"
 dl_ok=0
 if command -v curl >/dev/null 2>&1; then
@@ -1140,7 +1189,7 @@ fi
 inst=$(installed_now)
 st=failed
 if [ "$rc" -eq 0 ] && [ "$inst" = "$target" ]; then
-  if health_gate "$target_run"; then
+  if health_gate "$target_run" "$wan_before"; then
     st=succeeded
     # The new version is proven healthy: only now replace the rescue package.
     # The version file is removed first and written last, so it never names
@@ -1157,7 +1206,11 @@ if [ "$rc" -eq 0 ] && [ "$inst" = "$target" ]; then
     fi
   else
     rc=1
-    do_rollback "cellcored $target_run did not stay healthy after the upgrade"
+    if [ "$wan_before" = "1" ]; then
+      do_rollback "cellcored $target_run did not stay healthy with the cellular WAN up after the upgrade"
+    else
+      do_rollback "cellcored $target_run did not stay healthy after the upgrade"
+    fi
     inst=$(installed_now)
     if [ "$rollback" = "ok" ]; then
       msg="$target did not pass the health gate; $(rolled_back_to), which is healthy"
@@ -1367,8 +1420,8 @@ pub fn plan_from_index(
     requested: Option<&str>,
     allow_downgrade: bool,
 ) -> Result<UpgradePlan, String> {
-    let available = newest(&index_versions(&idx.text, pkg));
-    let target = decide_upgrade(installed, available.as_deref(), requested, allow_downgrade)?;
+    let offered = index_versions(&idx.text, pkg);
+    let target = decide_upgrade(installed, &offered, requested, allow_downgrade)?;
     let meta = parse_pkg_metadata(&idx.text, pkg, &target)?;
     Ok(UpgradePlan {
         pkg: pkg.to_string(),
@@ -1457,9 +1510,9 @@ pub async fn trigger_verified_self_upgrade(
     Ok(st)
 }
 
-/// `cellctl upgrade [--check] | --yes [--allow-downgrade]`: the same verified
-/// path as the HTTP API, run in the foreground.
-pub fn run_verified_cli_upgrade(check_only: bool, yes: bool, allow_downgrade: bool) -> i32 {
+/// `cellctl upgrade [--check] | --yes [--allow-downgrade] [--version V]`: the
+/// same verified path as the HTTP API, run in the foreground.
+pub fn run_verified_cli_upgrade(check_only: bool, yes: bool, allow_downgrade: bool, requested: Option<&str>) -> i32 {
     let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
         Ok(r) => r,
         Err(e) => {
@@ -1482,9 +1535,10 @@ pub fn run_verified_cli_upgrade(check_only: bool, yes: bool, allow_downgrade: bo
         let available = rec.available_version;
         let update_available = classify(installed.as_deref(), available.as_deref()) == OtaState::UpdateAvailable;
         println!(
-            "package={pkg} installed={} available={} update_available={} signature_verified=1 signer={FEED_KEY_ID} index_sha256={}",
+            "package={pkg} installed={} available={} offered={} update_available={} signature_verified=1 signer={FEED_KEY_ID} index_sha256={}",
             installed.as_deref().unwrap_or("none"),
             available.as_deref().unwrap_or("none"),
+            if rec.available_versions.is_empty() { "none".to_string() } else { rec.available_versions.join(",") },
             if update_available { 1 } else { 0 },
             rec.index_sha256.as_deref().unwrap_or("none"),
         );
@@ -1492,7 +1546,7 @@ pub fn run_verified_cli_upgrade(check_only: bool, yes: bool, allow_downgrade: bo
     }
 
     if !yes {
-        eprintln!("Usage: cellctl upgrade [--check] | cellctl upgrade --yes [--allow-downgrade]");
+        eprintln!("Usage: cellctl upgrade [--check] | cellctl upgrade --yes [--allow-downgrade] [--version V]");
         return 2;
     }
 
@@ -1505,7 +1559,7 @@ pub fn run_verified_cli_upgrade(check_only: bool, yes: bool, allow_downgrade: bo
             return 1;
         }
     };
-    let plan = match rt.block_on(plan_verified_upgrade(&pkg, None, allow_downgrade)) {
+    let plan = match rt.block_on(plan_verified_upgrade(&pkg, requested, allow_downgrade)) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("error=upgrade_refused detail={e}");
@@ -1778,26 +1832,27 @@ mod tests {
 
     #[test]
     fn state_and_upgrade_decisions() {
+        let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<String>>();
         assert_eq!(classify(Some("4.1.0-1"), Some("4.1.1-1")), OtaState::UpdateAvailable);
         assert_eq!(classify(Some("4.1.0-1"), Some("4.1.0-1")), OtaState::UpToDate);
         assert_eq!(classify(Some("4.1.0-1"), Some("3.2.0-1")), OtaState::FeedOlder);
         assert_eq!(classify(None, Some("3.2.0-1")), OtaState::Unknown);
         assert_eq!(classify(Some("4.1.0-1"), None), OtaState::Unknown);
 
-        assert_eq!(decide_upgrade(Some("4.1.0-1"), Some("4.1.1-1"), None, false), Ok("4.1.1-1".into()));
-        assert!(decide_upgrade(Some("4.1.0-1"), Some("3.2.0-1"), None, false).unwrap_err().contains("not newer"));
-        assert!(decide_upgrade(Some("4.1.0-1"), Some("4.1.0-1"), None, false).is_err());
-        assert!(decide_upgrade(None, Some("4.1.1-1"), None, false).is_err());
-        assert!(decide_upgrade(Some("4.1.0-1"), Some("4.1.1-1"), Some("4.1.2-1"), false).is_err());
-        assert!(decide_upgrade(Some("4.1.0-1"), Some("4.1.1-1"), Some("4.1.1-1"), false).is_ok());
+        assert_eq!(decide_upgrade(Some("4.1.0-1"), &v(&["4.1.1-1"]), None, false), Ok("4.1.1-1".into()));
+        assert!(decide_upgrade(Some("4.1.0-1"), &v(&["3.2.0-1"]), None, false).unwrap_err().contains("not newer"));
+        assert!(decide_upgrade(Some("4.1.0-1"), &v(&["4.1.0-1"]), None, false).is_err());
+        assert!(decide_upgrade(None, &v(&["4.1.1-1"]), None, false).is_err());
+        assert!(decide_upgrade(Some("4.1.0-1"), &v(&["4.1.1-1"]), Some("4.1.2-1"), false).is_err());
+        assert!(decide_upgrade(Some("4.1.0-1"), &v(&["4.1.1-1"]), Some("4.1.1-1"), false).is_ok());
 
         // A downgrade needs the explicit flag; reinstalling the same version
         // is refused either way, and the flag never bypasses the other checks.
-        assert_eq!(decide_upgrade(Some("4.1.0-1"), Some("3.2.0-1"), None, true), Ok("3.2.0-1".into()));
-        assert!(decide_upgrade(Some("4.1.0-1"), Some("4.1.0-1"), None, true).unwrap_err().contains("already installed"));
-        assert!(decide_upgrade(None, Some("3.2.0-1"), None, true).is_err());
-        assert!(decide_upgrade(Some("4.1.0-1"), Some("3.2.0-1"), Some("3.1.0-1"), true).is_err());
-        assert_eq!(decide_upgrade(Some("4.1.0-1"), Some("4.1.1-1"), None, true), Ok("4.1.1-1".into()));
+        assert_eq!(decide_upgrade(Some("4.1.0-1"), &v(&["3.2.0-1"]), None, true), Ok("3.2.0-1".into()));
+        assert!(decide_upgrade(Some("4.1.0-1"), &v(&["4.1.0-1"]), None, true).unwrap_err().contains("already installed"));
+        assert!(decide_upgrade(None, &v(&["3.2.0-1"]), None, true).is_err());
+        assert!(decide_upgrade(Some("4.1.0-1"), &v(&["3.2.0-1"]), Some("3.1.0-1"), true).is_err());
+        assert_eq!(decide_upgrade(Some("4.1.0-1"), &v(&["4.1.1-1"]), None, true), Ok("4.1.1-1".into()));
     }
 
     #[test]
@@ -1832,6 +1887,41 @@ mod tests {
         assert!(plan_from_index(&idx, PKG, Some("0.0.1-1"), Some("0.0.2-1"), false).is_err());
         // A package the index does not offer.
         assert!(plan_from_index(&idx, "sdxpinn-other", Some("0.0.1-1"), None, false).is_err());
+    }
+
+    #[test]
+    fn a_downgrade_can_name_any_version_the_verified_index_lists() {
+        let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        let offered = v(&["3.0.0-0", "2.1.1-0"]);
+        // the newest is still what an upgrade installs
+        assert_eq!(decide_upgrade(Some("2.1.1-0"), &offered, None, false), Ok("3.0.0-0".into()));
+        // an upgrade cannot pick the older entry
+        assert!(decide_upgrade(Some("2.0.0-0"), &offered, Some("2.1.1-0"), false).is_err());
+        // rollback to N-1 by name, only with the downgrade flag
+        assert_eq!(decide_upgrade(Some("3.0.0-0"), &offered, Some("2.1.1-0"), true), Ok("2.1.1-0".into()));
+        assert!(decide_upgrade(Some("3.0.0-0"), &offered, Some("2.1.1-0"), false).is_err());
+        // a version the index does not list is refused, even with the flag
+        let e = decide_upgrade(Some("3.0.0-0"), &offered, Some("2.0.0-0"), true).unwrap_err();
+        assert!(e.contains("offers only 3.0.0-0, 2.1.1-0"), "{e}");
+        // the flag does not reinstall the running version nor install a newer N-1 as a "downgrade"
+        assert!(decide_upgrade(Some("2.1.1-0"), &offered, Some("2.1.1-0"), true).unwrap_err().contains("already installed"));
+        assert!(decide_upgrade(Some("2.0.0-0"), &offered, Some("2.1.1-0"), true).unwrap_err().contains("newer than the installed"));
+        // naming the newest with the flag behaves like before (upgrade if newer)
+        assert_eq!(decide_upgrade(Some("2.1.1-0"), &offered, Some("3.0.0-0"), true), Ok("3.0.0-0".into()));
+
+        // the plan pins the N-1 file and hash from the index
+        let text = "Package: sdxpinn-cellcore\nVersion: 3.0.0-0\nSHA256sum: 3333333333333333333333333333333333333333333333333333333333333333\nFilename: sdxpinn-cellcore_3.0.0-0_aarch64_cortex-a53.ipk\n\nPackage: sdxpinn-cellcore\nVersion: 2.1.1-0\nSHA256sum: 2222222222222222222222222222222222222222222222222222222222222222\nFilename: sdxpinn-cellcore_2.1.1-0_aarch64_cortex-a53.ipk\n\n";
+        let idx = VerifiedIndex { text: text.into(), sha256: "ab".repeat(32), key_id: FEED_KEY_ID.into(), feed_url: "https://f/cc".into() };
+        let plan = plan_from_index(&idx, PKG, Some("3.0.0-0"), Some("2.1.1-0"), true).unwrap();
+        assert_eq!(plan.target, "2.1.1-0");
+        assert_eq!(plan.meta.sha256, "2".repeat(64));
+        assert_eq!(plan.ipk_url, "https://f/cc/sdxpinn-cellcore_2.1.1-0_aarch64_cortex-a53.ipk");
+        assert_eq!(plan.installer_args("/s", 1, "")[11], "1");
+        assert!(plan_from_index(&idx, PKG, Some("3.0.0-0"), Some("2.1.1-0"), false).is_err());
+        // the check record lists both, newest first
+        let rec = record_for(PKG, &Ok(idx));
+        assert_eq!(rec.available_version.as_deref(), Some("3.0.0-0"));
+        assert_eq!(rec.available_versions, v(&["3.0.0-0", "2.1.1-0"]));
     }
 
     #[test]
@@ -2225,15 +2315,23 @@ exec /bin/cp "$@"
     /// `mode_<version>`: healthy | down | crashloop | once | legacy.
     const FAKE_DAEMON: &str = r#"#!/bin/sh
 st="$FAKE_STATE"
-want=""; legacy_args=1
+want=""; legacy_args=1; expect_wan=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --expect-version) want="$2"; legacy_args=0; shift ;;
     --timeout) legacy_args=0; shift ;;
+    --expect-wan) expect_wan="$2"; shift ;;
   esac
   shift
 done
 run=$(cat "$st/running")
+echo "$expect_wan" >> "$st/expect_wan_$run"
+wan=$(cat "$st/wan_$run" 2>/dev/null || echo 1)
+# wan_up_after_<version> = N: the WAN comes up from the Nth probe on
+if [ -f "$st/wan_up_after_$run" ]; then
+  k=$(( $(cat "$st/wanprobes_$run" 2>/dev/null || echo 0) + 1 )); echo "$k" > "$st/wanprobes_$run"
+  [ "$k" -ge "$(cat "$st/wan_up_after_$run")" ] && wan=1 || wan=0
+fi
 mode=$(cat "$st/mode_$run" 2>/dev/null || echo healthy)
 n=$(( $(cat "$st/probes_$run" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$st/probes_$run"
 case "$mode" in
@@ -2241,10 +2339,12 @@ case "$mode" in
   crashloop) echo $(( $(cat "$st/pid") + 1 )) > "$st/pid" ;;
   once) [ "$n" -le 1 ] || exit 1 ;;
   legacy) [ "$legacy_args" -eq 1 ] || { echo "error=invalid_args" >&2; exit 2; }
-          echo "ok=1 version=$run wan_up=0 iface=none"; exit 0 ;;
+          [ "$expect_wan" = "1" ] && [ "$wan" != "1" ] && { echo "error=wan_down" >&2; exit 1; }
+          echo "ok=1 version=$run wan_up=$wan iface=rmnet_data0"; exit 0 ;;
 esac
 if [ -n "$want" ] && [ "$want" != "$run" ]; then echo "error=version_mismatch" >&2; exit 1; fi
-echo "ok=1 version=$run pid=$(cat "$st/pid") wan_up=0 iface=none"
+if [ "$expect_wan" = "1" ] && [ "$wan" != "1" ]; then echo "error=wan_down version=$run wan_up=0" >&2; exit 1; fi
+echo "ok=1 version=$run pid=$(cat "$st/pid") wan_up=$wan iface=rmnet_data0"
 "#;
 
     impl Installer {
@@ -2378,6 +2478,46 @@ echo "ok=1 version=$run pid=$(cat "$st/pid") wan_up=0 iface=none"
     }
 
     #[test]
+    fn a_build_that_breaks_the_cellular_wan_is_rolled_back_when_the_wan_was_up() {
+        let t = Installer::new("wanbreak");
+        t.state("wan_3.1.0", "0");
+        let (st, log) = t.run(&t.good_sha(), false);
+        assert_eq!(st.state, "failed", "{log}");
+        assert_eq!(st.rollback.as_deref(), Some("ok"), "{log}");
+        assert!(log.contains("WAN before the upgrade: up"), "{log}");
+        assert!(log.contains("with the WAN up"), "{log}");
+        assert!(st.message.as_deref().unwrap_or_default().contains("did not pass the health gate"), "{st:?}");
+        // the broken build never becomes the rescue package
+        assert_eq!(t.rescue(), b"old-rescue");
+        assert_eq!(t.read("etc/cellcore-rescue/cellcore.version").trim(), "3.0.0-1");
+        // every probe of the new build asked for the WAN
+        let asked = t.read("state/expect_wan_3.1.0");
+        assert!(!asked.is_empty() && asked.lines().all(|l| l == "1"), "{asked}");
+    }
+
+    #[test]
+    fn the_wan_is_not_required_when_it_was_down_before_the_upgrade() {
+        let t = Installer::new("wandown");
+        t.state("wan_3.0.0", "0");
+        t.state("wan_3.1.0", "0");
+        let (st, log) = t.run(&t.good_sha(), false);
+        assert_eq!(st.state, "succeeded", "{log}");
+        assert!(log.contains("WAN before the upgrade: down"), "{log}");
+        assert!(t.read("state/expect_wan_3.1.0").lines().all(|l| l == "0"));
+    }
+
+    #[test]
+    fn a_wan_that_returns_within_the_window_passes_the_gate() {
+        let t = Installer::new("wanslow");
+        // The bearer comes back on the 8th probe (about 30 s of gate time).
+        t.state("wan_up_after_3.1.0", "8");
+        let (st, log) = t.run(&t.good_sha(), false);
+        assert_eq!(st.state, "succeeded", "{log}");
+        assert_eq!(t.rescue(), t.ipk);
+        assert!(log.contains("passed") && log.contains("with the WAN up"), "{log}");
+    }
+
+    #[test]
     fn installer_refuses_a_package_whose_hash_differs_and_changes_nothing() {
         let t = Installer::new("sha");
         let (st, log) = t.run(&"0".repeat(64), false);
@@ -2410,8 +2550,9 @@ echo "ok=1 version=$run pid=$(cat "$st/pid") wan_up=0 iface=none"
         assert_eq!(t.rescue(), b"old-rescue");
         assert!(t.read("state/opkg.log").contains("install --force-downgrade --force-reinstall"), "{log}");
         assert!(t.read("state/init.log").contains("init restart"));
-        // The previous version passed the same five-answer gate.
-        assert_eq!(t.read("state/probes_3.0.0").trim(), "5", "{log}");
+        // The previous version passed the same five-answer gate (plus the one
+        // WAN probe made before the upgrade).
+        assert_eq!(t.read("state/probes_3.0.0").trim(), "6", "{log}");
     }
 
     #[test]
@@ -2510,7 +2651,8 @@ echo "ok=1 version=$run pid=$(cat "$st/pid") wan_up=0 iface=none"
             assert!(st.message.as_deref().unwrap().contains("rolled back to 3.0.0-1, which is healthy"), "{st:?}");
             assert!(log.contains("using the pre-upgrade snapshot first"), "{log}");
             assert!(!t.read("state/opkg.log").contains("--force-reinstall"), "the older rescue package must not be installed\n{log}");
-            assert_eq!(t.read("state/probes_3.0.0").trim(), "5", "{log}");
+            // five gate answers plus the WAN probe made before the upgrade
+            assert_eq!(t.read("state/probes_3.0.0").trim(), "6", "{log}");
         }
     }
 

@@ -47,7 +47,9 @@ pub struct MimoSignalData {
     pub rsrp: Vec<Option<f64>>,
     pub rsrq: Vec<Option<f64>>,
     pub sinr: Vec<Option<f64>>,
-    pub rat: String,
+    /// The RAT the readings are for; `None` when no reply named one (no
+    /// cell). Never guessed.
+    pub rat: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -281,6 +283,17 @@ pub fn parse_scalar_at_value(resp: &str, prefix: &str) -> String {
         return unquote(Some(&line));
     }
     String::new()
+}
+
+/// The subscriber number from `AT+CNUM`: `+CNUM: [<alpha>],<number>,<type>`,
+/// the first line that carries a number. Empty when the SIM stores none.
+pub fn parse_cnum_number(resp: &str) -> String {
+    clean_at_lines(resp)
+        .iter()
+        .filter_map(|line| line.strip_prefix("+CNUM:"))
+        .map(|rest| split_csv_fields(rest.trim()))
+        .find_map(|f| f.get(1).map(|n| unquote(Some(n))).filter(|n| !n.is_empty()))
+        .unwrap_or_default()
 }
 
 pub fn decode_nr_bw_mhz(code: Option<i32>, arfcn: Option<i64>, from_qeng: bool) -> Option<f64> {
@@ -719,10 +732,7 @@ pub fn parse_mimo_signal(qrsrp_resp: &str, qrsrq_resp: &str, qsinr_resp: &str) -
     let pref = (!r1.is_empty()).then_some(r1.as_str());
     let (rsrq, r2) = pick_best(parse_tuples(qrsrq_resp, "+QRSRQ"), pref);
     let (sinr, r3) = pick_best(parse_tuples(qsinr_resp, "+QSINR"), pref);
-    let rat = [r1, r2, r3]
-        .into_iter()
-        .find(|s| !s.is_empty())
-        .unwrap_or_else(|| "NR5G".into());
+    let rat = [r1, r2, r3].into_iter().find(|s| !s.is_empty());
     MimoSignalData {
         rsrp,
         rsrq,
@@ -1697,6 +1707,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cnum_gives_the_number_field_only() {
+        // RM551E-GL with an empty alpha tag: the number is the second field, not the tail.
+        assert_eq!(parse_cnum_number("+CNUM: \"\",\"+15551234567\",145\nOK"), "+15551234567");
+        assert_eq!(parse_cnum_number("AT+CNUM\r\n+CNUM: ,\"15551234567\",129\r\n\r\nOK"), "15551234567");
+        assert_eq!(parse_cnum_number("+CNUM: \"Line 1\",\"15551234567\",129"), "15551234567");
+        // The first line that has a number wins.
+        assert_eq!(parse_cnum_number("+CNUM: \"\",\"\",129\n+CNUM: \"\",\"15550000000\",129"), "15550000000");
+        assert_eq!(parse_cnum_number("OK"), "");
+        assert_eq!(parse_cnum_number("+CME ERROR: 10"), "");
+    }
+
+    #[test]
     fn parses_live_sdx75_responses() {
         let qcainfo = r#"+QCAINFO: "PCC",521310,11,"NR5G BAND 41",589"#;
         let carriers = parse_carrier_aggregation(qcainfo);
@@ -1769,23 +1791,27 @@ mod tests {
 
         let compound = "+QRSRP: -102,-103,-140,-140,LTE\r\n+QRSRP: -93,-101,-92,-92,NR5G\r\n+QRSRQ: -11,-12,-10,-11,NR5G\r\n+QSINR: 15,11,17,20,NR5G\r\nOK";
         let sig = parse_mimo_signal(compound, compound, compound);
-        assert_eq!(sig.rat, "NR5G");
+        assert_eq!(sig.rat.as_deref(), Some("NR5G"));
         assert_eq!(sig.rsrp, vec![Some(-93.0), Some(-101.0), Some(-92.0), Some(-92.0)]);
         assert_eq!(sig.sinr, vec![Some(15.0), Some(11.0), Some(17.0), Some(20.0)]);
 
         // Reverse EN-DC order (NR5G before LTE) must keep NR5G rather than letting LTE overwrite it.
         let compound_rev = "+QRSRP: -93,-101,-92,-92,NR5G\r\n+QRSRP: -102,-103,-140,-140,LTE\r\n+QRSRQ: -10,-11,-10,-11,NR5G\r\n+QRSRQ: -13,-14,-140,-140,LTE\r\n+QSINR: 18,16,19,21,NR5G\r\n+QSINR: 8,7,-32768,-32768,LTE\r\nOK";
         let sig_rev = parse_mimo_signal(compound_rev, compound_rev, compound_rev);
-        assert_eq!(sig_rev.rat, "NR5G");
+        assert_eq!(sig_rev.rat.as_deref(), Some("NR5G"));
         assert_eq!(sig_rev.rsrp, vec![Some(-93.0), Some(-101.0), Some(-92.0), Some(-92.0)]);
         assert_eq!(sig_rev.sinr, vec![Some(18.0), Some(16.0), Some(19.0), Some(21.0)]);
 
         // LTE anchor where modem emits sentinel -140/-32768 NR5G line must fall back cleanly to valid LTE!
         let lte_with_dead_nr = "+QRSRP: -95,-98,-101,-103,LTE\r\n+QRSRP: -140,-140,-140,-140,NR5G\r\n+QRSRQ: -9,-10,-11,-11,LTE\r\n+QRSRQ: -32768,-32768,-32768,-32768,NR5G\r\n+QSINR: 14,12,10,9,LTE\r\n+QSINR: -32768,-32768,-32768,-32768,NR5G\r\nOK";
         let sig_lte = parse_mimo_signal(lte_with_dead_nr, lte_with_dead_nr, lte_with_dead_nr);
-        assert_eq!(sig_lte.rat, "LTE");
+        assert_eq!(sig_lte.rat.as_deref(), Some("LTE"));
         assert_eq!(sig_lte.rsrp, vec![Some(-95.0), Some(-98.0), Some(-101.0), Some(-103.0)]);
         assert_eq!(sig_lte.sinr, vec![Some(14.0), Some(12.0), Some(10.0), Some(9.0)]);
+
+        // No cell: no reply names a RAT, and none is guessed.
+        let nocell = parse_mimo_signal("OK", "+CME ERROR: 30", "");
+        assert_eq!(nocell.rat, None);
 
         let sbx = crate::paths::TestSandbox::new("sysfs-therm");
         sbx.write("/sys/class/thermal/thermal_zone0/type", "sdr0-pa1\n");

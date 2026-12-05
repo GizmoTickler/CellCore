@@ -4,6 +4,8 @@ import {
   DEFAULT_CONFIRM_SECS,
   REVERT_REFUSED_TEXT,
   endedTrial,
+  keepBody,
+  keepRefusedLinkDown,
   outcomeText,
   parsePending,
   parseStatus,
@@ -30,13 +32,16 @@ interface RevertState {
   action: "idle" | "keeping" | "reverting";
   /** The last keep or revert that did not go through, in words. */
   error: string | null;
+  /** Keep was refused because the link is down (the daemon's reason); the next Keep is forced. */
+  keepBlocked: string | null;
   /** Counts trials that ended with the previous settings back, so the Cellular view drops its drafts. */
   restored: number;
   /** Takes any payload that may carry `pendingRevert` / `lastRevert` / `defaultConfirmSecs`. */
   ingest: (payload: unknown, receivedAt?: number) => void;
   /** Re-reads GET /api/v1/cellular/revert. */
   refresh: () => Promise<void>;
-  keep: () => Promise<void>;
+  /** `force` keeps the change although the link is down (after `keepBlocked` was shown). */
+  keep: (force?: boolean) => Promise<void>;
   revert: () => Promise<void>;
 }
 
@@ -49,6 +54,7 @@ export const useRevertStore = create<RevertState>((set, get) => ({
   defaultSecs: DEFAULT_CONFIRM_SECS,
   action: "idle",
   error: null,
+  keepBlocked: null,
   restored: 0,
 
   ingest: (payload, receivedAt = Date.now()) => {
@@ -63,6 +69,7 @@ export const useRevertStore = create<RevertState>((set, get) => ({
       defaultSecs: next.defaultConfirmSecs ?? s.defaultSecs,
       // A new trial, or the end of one, clears an error about the previous state of things.
       error: "pendingRevert" in next && next.pendingRevert?.id !== prev?.id ? null : s.error,
+      keepBlocked: "pendingRevert" in next && next.pendingRevert?.id !== prev?.id ? null : s.keepBlocked,
       restored: ended?.outcome === "reverted" ? s.restored + 1 : s.restored,
     }));
     if (ended) {
@@ -79,11 +86,12 @@ export const useRevertStore = create<RevertState>((set, get) => ({
     }
   },
 
-  keep: async () => {
+  keep: async (force = false) => {
     if (get().action !== "idle") return;
     set({ action: "keeping", error: null });
     try {
-      const res = await apiFetch<{ confirmed?: boolean; lastRevert?: unknown }>("/api/v1/cellular/revert/confirm", { method: "POST", body: "{}" });
+      const res = await apiFetch<{ confirmed?: boolean; lastRevert?: unknown }>("/api/v1/cellular/revert/confirm", { method: "POST", body: keepBody(force) });
+      set({ keepBlocked: null });
       get().ingest(res);
       if (res.confirmed === false && !get().pending) {
         // The timeout revert was already writing when Keep arrived; it finished first.
@@ -91,7 +99,14 @@ export const useRevertStore = create<RevertState>((set, get) => ({
         if (last?.outcome !== "reverted") useToastStore.getState().push("Nothing was on trial", "info", "The change had already ended.");
       }
     } catch (e) {
-      set({ error: e instanceof Error ? e.message : "The gateway did not answer." });
+      const blocked = e instanceof ApiError ? keepRefusedLinkDown(e.status, e.data) : null;
+      if (blocked) {
+        // Nothing was kept; the bar asks again, and a second Keep is forced.
+        if (e instanceof ApiError && e.data) get().ingest(e.data);
+        set({ keepBlocked: blocked });
+      } else {
+        set({ error: e instanceof Error ? e.message : "The gateway did not answer." });
+      }
     } finally {
       set({ action: "idle" });
     }
@@ -99,7 +114,7 @@ export const useRevertStore = create<RevertState>((set, get) => ({
 
   revert: async () => {
     if (get().action !== "idle") return;
-    set({ action: "reverting", error: null });
+    set({ action: "reverting", error: null, keepBlocked: null });
     try {
       get().ingest(await apiFetch("/api/v1/cellular/revert/cancel", { method: "POST", body: "{}" }));
     } catch (e) {

@@ -14,12 +14,37 @@
  *    /cgi-bin/luci, /luci-static and /ubus) is never intercepted and never stored.
  *  - /api/ is never touched, and an HTML answer is never stored for an asset URL (an older
  *    gateway answers a missing asset with the HTML shell).
+ *  - Kill switch for a rollback: every 3.x shell carries <meta name="cellcore-shell" content="3">.
+ *    When the gateway answers a navigation with a console page that lacks it (2.1.1 after a
+ *    downgrade), this worker unregisters itself, drops its caches and hands that page through.
+ *    The logic has to live here: 2.1.1 cannot be changed, and it answers /sw.js with its HTML
+ *    page, so the browser's own update check can never replace this worker with anything else.
  */
 const VERSION = "__SW_VERSION__";
 const PRECACHE = "__SW_PRECACHE__";
 const SHELL_CACHE = "cellcore-shell-" + VERSION;
 const SHELL_URL = "/";
 const NAV_TIMEOUT_MS = 4000;
+
+const SHELL_MARKER = /<meta\s+name="cellcore-shell"\s+content="(\d+)/i;
+
+/* A 3.x (or later) console shell, as opposed to an older console or anything else. */
+function isOurShell(text) {
+  const m = SHELL_MARKER.exec(text);
+  return m != null && Number(m[1]) >= 3;
+}
+
+/* The gateway runs an older console: stop controlling the page and forget every shell cache, so
+   the next load comes from that console alone. */
+async function retire() {
+  try {
+    await self.registration.unregister();
+  } catch (_) {
+    // already gone
+  }
+  const names = await caches.keys();
+  await Promise.all(names.filter((n) => n.indexOf("cellcore-shell-") === 0).map((n) => caches.delete(n)));
+}
 
 function isHtml(response) {
   return (response.headers.get("content-type") || "").indexOf("text/html") !== -1;
@@ -41,7 +66,7 @@ self.addEventListener("install", (event) => {
     (async () => {
       const cache = await caches.open(SHELL_CACHE);
       const shell = await fetch(SHELL_URL, { cache: "no-store", credentials: "same-origin" });
-      if (storable(shell) && isHtml(shell)) await cache.put(SHELL_URL, await plain(shell));
+      if (storable(shell) && isHtml(shell) && isOurShell(await shell.clone().text())) await cache.put(SHELL_URL, await plain(shell));
       await Promise.all(
         PRECACHE.map(async (url) => {
           const res = await fetch(url, { credentials: "same-origin" });
@@ -79,7 +104,14 @@ async function navigation(request) {
   const timer = controller ? setTimeout(() => controller.abort(), NAV_TIMEOUT_MS) : null;
   try {
     const res = await fetch(request, controller ? { signal: controller.signal } : undefined);
-    if (storable(res) && isHtml(res)) await cache.put(SHELL_URL, await plain(res.clone()));
+    if (storable(res) && isHtml(res)) {
+      if (!isOurShell(await res.clone().text())) {
+        // Rolled back to an older console: let it run without this worker (see the header).
+        await retire();
+        return res;
+      }
+      await cache.put(SHELL_URL, await plain(res.clone()));
+    }
     // A gateway that is up but failing (5xx while services restart) still gets the cached shell.
     if (res.status >= 500 && cached) return cached;
     return res;

@@ -22,6 +22,14 @@ pub struct FailoverConfig {
     pub release_secs: u64,
     /// A `r10-modem-ctl role` hint wins for this long after it was sent.
     pub hint_ttl_secs: u64,
+    /// Light-traffic signal: an average rx+tx packet rate (packets/s) at or
+    /// above this, together with at least `activity_min_bps`, also counts as
+    /// carrying traffic (same sustain/release timers; released below half of
+    /// both). 0 turns the packet signal off. See `obs::failover` for why 50.
+    pub activity_pps: u64,
+    /// Byte floor for the packet signal (bit/s), so a burst of tiny probe
+    /// packets never counts on its own.
+    pub activity_min_bps: u64,
 }
 
 impl Default for FailoverConfig {
@@ -32,6 +40,8 @@ impl Default for FailoverConfig {
             sustain_secs: 20,
             release_secs: 300,
             hint_ttl_secs: 180,
+            activity_pps: 50,
+            activity_min_bps: 64_000,
         }
     }
 }

@@ -363,6 +363,15 @@ pub fn start(state: &AppState) {
     let st = load_state();
     MODE.store(mode_code(st.policy), Ordering::Relaxed);
     let app = state.clone();
+    let cf_app = state.clone();
+    tokio::spawn(async move {
+        // A tunnel set up by an older build runs as root: move it to its own account.
+        match cloudflared::upgrade_init_script_privileges().await {
+            Ok(true) => cf_app.push_daemon_log("vpn: cloudflared init script rewritten to run the tunnel as the unprivileged cloudflared user".to_string()),
+            Ok(false) => {}
+            Err(e) => cf_app.push_daemon_log(format!("vpn: could not rewrite the cloudflared init script: {e}")),
+        }
+    });
     tokio::spawn(async move {
         if let Err(e) = warp::reconcile_rules(&load_state()).await {
             app.push_daemon_log(format!("vpn: boot rule reconcile failed: {e}"));

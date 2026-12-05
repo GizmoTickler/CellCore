@@ -626,7 +626,7 @@ pub fn run_cellctl(args: &[String]) -> i32 {
         "security" => crate::hardening::run_cli(&args[1..]),
         "dataplane-restore" => crate::dataplane::run_dataplane_restore_cli(),
         _ => {
-            eprintln!("Usage: cellctl <status|metrics [--at]|at <CMD>|reconcile|dataplane-restore|verify [--expect-wan 0|1] [--expect-version V] [--timeout SECS]|upgrade [--check | --yes [--allow-downgrade]]|acme <status|config|issue|reset>|security <audit|harden>|overlay <status|pivot|remount-rw|revert>|firmware-flash <status|inspect|flash|switch|rollback|confirm>|speedtest|lan>");
+            eprintln!("Usage: cellctl <status|metrics [--at]|at <CMD>|reconcile|dataplane-restore|verify [--expect-wan 0|1] [--expect-version V] [--timeout SECS]|upgrade [--check | --yes [--allow-downgrade] [--version V]]|acme <status|config|issue|reset>|security <audit|harden>|overlay <status|pivot|remount-rw|revert>|firmware-flash <status|inspect|flash|switch|rollback|confirm>|speedtest|lan>");
             2
         }
     }
@@ -712,25 +712,36 @@ fn parse_verify_args(args: &[String]) -> Result<VerifyArgs, String> {
     Ok(out)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct UpgradeArgs {
     check: bool,
     yes: bool,
     allow_downgrade: bool,
+    /// `--version V`: install exactly this version from the verified index
+    /// (with `--allow-downgrade`, any older version the index lists).
+    version: Option<String>,
 }
 
 fn parse_upgrade_args(args: &[String]) -> Result<UpgradeArgs, String> {
-    let mut out = UpgradeArgs { check: false, yes: false, allow_downgrade: false };
-    for a in args {
+    let mut out = UpgradeArgs::default();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
         match a.as_str() {
             "--check" => out.check = true,
             "--yes" | "-y" => out.yes = true,
             "--allow-downgrade" => out.allow_downgrade = true,
+            "--version" => {
+                let v = it.next().ok_or("--version needs a value")?;
+                if v.is_empty() || v.len() > 64 || !v.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+' | b'~' | b':')) {
+                    return Err(format!("invalid --version value {v:?}"));
+                }
+                out.version = Some(v.clone());
+            }
             other => return Err(format!("unknown upgrade flag: {other}")),
         }
     }
-    if out.check && out.allow_downgrade {
-        return Err("--allow-downgrade only applies to an install (--yes)".into());
+    if out.check && (out.allow_downgrade || out.version.is_some()) {
+        return Err("--allow-downgrade and --version only apply to an install (--yes)".into());
     }
     Ok(out)
 }
@@ -805,7 +816,7 @@ fn run_upgrade(args: &[String]) -> i32 {
             return 2;
         }
     };
-    crate::ota::run_verified_cli_upgrade(parsed.check, parsed.yes, parsed.allow_downgrade)
+    crate::ota::run_verified_cli_upgrade(parsed.check, parsed.yes, parsed.allow_downgrade, parsed.version.as_deref())
 }
 
 #[cfg(test)]
@@ -1024,16 +1035,23 @@ mod tests {
 
         assert_eq!(
             parse_upgrade_args(&sv(&["--check"])).unwrap(),
-            UpgradeArgs { check: true, yes: false, allow_downgrade: false }
+            UpgradeArgs { check: true, ..Default::default() }
         );
         assert_eq!(
             parse_upgrade_args(&sv(&["--yes"])).unwrap(),
-            UpgradeArgs { check: false, yes: true, allow_downgrade: false }
+            UpgradeArgs { yes: true, ..Default::default() }
         );
         assert_eq!(
             parse_upgrade_args(&sv(&["--yes", "--allow-downgrade"])).unwrap(),
-            UpgradeArgs { check: false, yes: true, allow_downgrade: true }
+            UpgradeArgs { yes: true, allow_downgrade: true, ..Default::default() }
         );
+        assert_eq!(
+            parse_upgrade_args(&sv(&["--yes", "--allow-downgrade", "--version", "2.1.1-0"])).unwrap(),
+            UpgradeArgs { yes: true, allow_downgrade: true, version: Some("2.1.1-0".into()), ..Default::default() }
+        );
+        assert!(parse_upgrade_args(&sv(&["--yes", "--version"])).is_err());
+        assert!(parse_upgrade_args(&sv(&["--yes", "--version", "2.1.1;reboot"])).is_err());
+        assert!(parse_upgrade_args(&sv(&["--check", "--version", "2.1.1-0"])).is_err());
         assert!(parse_upgrade_args(&sv(&["--check", "--allow-downgrade"])).is_err());
         assert!(parse_upgrade_args(&sv(&["--unknown"])).is_err());
     }

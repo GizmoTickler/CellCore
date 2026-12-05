@@ -98,6 +98,8 @@ pub struct FailoverCfgReq {
     sustain_secs: Option<u64>,
     release_secs: Option<u64>,
     hint_ttl_secs: Option<u64>,
+    activity_pps: Option<u64>,
+    activity_min_bps: Option<u64>,
 }
 
 fn in_range(v: Option<u64>, lo: u64, hi: u64, what: &str) -> Result<Option<u64>, String> {
@@ -114,9 +116,11 @@ async fn post_failover_config(Json(b): Json<FailoverCfgReq>) -> Response {
             in_range(b.sustain_secs, 10, 3600, "sustainSecs")?,
             in_range(b.release_secs, 30, 86_400, "releaseSecs")?,
             in_range(b.hint_ttl_secs, 60, 3600, "hintTtlSecs")?,
+            in_range(b.activity_pps, 0, 1_000_000, "activityPps")?,
+            in_range(b.activity_min_bps, 0, 10_000_000_000, "activityMinBps")?,
         ))
     })();
-    let (base, sustain, release, ttl) = match checked {
+    let (base, sustain, release, ttl, pps, min_bps) = match checked {
         Ok(v) => v,
         Err(e) => return bad(e),
     };
@@ -137,6 +141,12 @@ async fn post_failover_config(Json(b): Json<FailoverCfgReq>) -> Response {
         }
         if let Some(v) = ttl {
             f.hint_ttl_secs = v;
+        }
+        if let Some(v) = pps {
+            f.activity_pps = v;
+        }
+        if let Some(v) = min_bps {
+            f.activity_min_bps = v;
         }
     }
     if let Err(e) = save_config_async().await {

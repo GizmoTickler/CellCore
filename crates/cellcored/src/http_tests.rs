@@ -584,9 +584,21 @@ async fn read_tokens_get_telemetry_without_identifiers_or_client_lists() {
     let dir = web_root("readtok");
     let ctx = HttpCtx::for_tests(&dir);
     let app = ctx.app.clone();
+    let masked = crate::telemetry::store_phone_number(&app, "+15551234567".into()).await;
     {
         let mut m = app.modem.write().await;
-        m.identity.phone_number = "+15551234567".into();
+        m.identity.phone_number = masked;
+        m.serving = Some(crate::parsers::ServingCellInfo {
+            state: "NOCONN".into(),
+            rat: "NR5G-SA".into(),
+            ..Default::default()
+        });
+        m.mimo = crate::parsers::MimoSignalData {
+            rsrp: vec![Some(-90.0), Some(-94.0), None, Some(-92.0)],
+            rsrq: vec![Some(-11.0); 4],
+            sinr: vec![Some(18.0), Some(16.0), None, Some(17.0)],
+            rat: Some("NR5G".into()),
+        };
         m.operator = "Example Mobile".into();
         m.carriers = vec![crate::parsers::CarrierComponent {
             role: "PCC".into(),
@@ -601,6 +613,7 @@ async fn read_tokens_get_telemetry_without_identifiers_or_client_lists() {
     let (_, rw) = app.tokens.create("ops", crate::tokens::TokenKind::Rw, None).unwrap();
     let router = build_router(ctx);
     let (hr, hw) = (format!("Bearer {rd}"), format!("Bearer {rw}"));
+    let ctx_app = app.clone();
 
     let r = send(&router, Method::GET, "/api/v1/bootstrap", &[("authorization", &hr)], "").await;
     assert_eq!(r.status(), StatusCode::OK);
@@ -608,8 +621,13 @@ async fn read_tokens_get_telemetry_without_identifiers_or_client_lists() {
     assert!(!body.contains("15551234567"), "a monitoring token does not learn the phone number");
     assert!(body.contains("Example Mobile"));
     assert!(!body.contains("rawCommands") && !body.contains("raw_commands"), "raw AT output is not part of the snapshot");
+    // The snapshot (bootstrap, WebSocket) carries the masked number for everyone;
+    // the full number is a secret an rw token or a session reads on purpose.
     let r = send(&router, Method::GET, "/api/v1/bootstrap", &[("authorization", &hw)], "").await;
-    assert!(text(r).await.contains("+15551234567"));
+    let body = text(r).await;
+    assert!(!body.contains("15551234567") && body.contains("4567"), "{body}");
+    let r = send(&router, Method::GET, "/api/v1/modem/secrets", &[("authorization", &hw)], "").await;
+    assert_eq!(json(r).await["phoneNumber"], "+15551234567");
 
     // household inventory and logs are closed, Prometheus is open
     for p in ["/api/v1/admin/dhcp", "/api/v1/admin/network/neighbours", "/api/v1/system/logs", "/api/v1/events", "/api/v1/modem/secrets"] {
@@ -621,19 +639,25 @@ async fn read_tokens_get_telemetry_without_identifiers_or_client_lists() {
     let lan = json(r).await;
     assert_eq!(lan["arpClients"].as_array().map(Vec::len), Some(0), "{lan}");
 
-    // what anyone on the LAN sees before signing in: enough for the sign-in
-    // page, nothing that fingerprints the build or the serving cell
+    // What anyone on the LAN sees before signing in: the radio technology and
+    // one coarse tier, computed by the daemon. Nothing else: no model, operator,
+    // bands, bandwidths or per-antenna readings.
     let r = send(&router, Method::GET, "/api/v1/public/preview", &[], "").await;
     assert_eq!(r.status(), StatusCode::OK);
     let raw = text(r).await;
     let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
     let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["carrierCount", "carriers", "mimo", "model", "operator", "rat", "totalBandwidthMhz"]);
-    assert_eq!(v["carriers"][0], serde_json::json!({ "role": "PCC", "band": "n41", "bandwidthMhz": 100.0 }));
-    for leak in ["version", "pci", "arfcn", "521310", "258", "15551234567"] {
+    assert_eq!(keys, ["rat", "signalTier"], "{raw}");
+    // RSRP mean -92 (strong), SINR mean 17 (excellent): the worse, strong.
+    assert_eq!(v, serde_json::json!({ "rat": "NR5G", "signalTier": "strong" }));
+    for leak in ["version", "pci", "arfcn", "521310", "258", "15551234567", "Example", "n41", "-90", "RM551E"] {
         assert!(!raw.contains(leak), "{leak} in {raw}");
     }
+    // Not registered: nothing to report, and nothing invented.
+    ctx_app.modem.write().await.serving = None;
+    let r = send(&router, Method::GET, "/api/v1/public/preview", &[], "").await;
+    assert_eq!(json(r).await, serde_json::json!({ "rat": null, "signalTier": null }));
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -869,6 +893,233 @@ fn new_connections_are_rate_limited_per_address() {
     assert!(rate.take(known, &limits, t0), "a tracked client keeps its own allowance");
 }
 
+#[test]
+fn handshake_crypto_cannot_take_more_than_the_tokio_workers() {
+    let d = ConnLimits::default();
+    assert!(d.max_handshakes <= crate::TOKIO_WORKERS, "{} > {}", d.max_handshakes, crate::TOKIO_WORKERS);
+    assert!(d.max_handshakes_per_ip < d.max_handshakes, "one client must not take every handshake slot");
+}
+
+#[test]
+fn per_client_limits_count_ipv4_addresses_and_ipv6_per_slash_64() {
+    let k = |s: &str| client_key(s.parse().unwrap()).to_string();
+    assert_eq!(k("192.168.224.50"), "192.168.224.50");
+    assert_eq!(k("::ffff:192.168.224.50"), "192.168.224.50");
+    assert_eq!(k("2001:db8:1:2:aaaa:bbbb:cccc:dddd"), "2001:db8:1:2::");
+    assert_eq!(k("2001:db8:1:2::1"), k("2001:db8:1:2:ffff::9"));
+    assert_ne!(k("2001:db8:1:2::1"), k("2001:db8:1:3::1"));
+    // Link-local too: a host cannot multiply its budget with self-assigned addresses.
+    assert_eq!(k("fe80::1234"), k("fe80::abcd:1"));
+    // Addresses of one routed /64 share the per-client waiting slots.
+    let t = Arc::new(ConnTracker::new(ConnLimits::default()));
+    let key = |s: &str| client_key(s.parse().unwrap());
+    let held: Vec<_> = (1..=6).map(|i| t.try_hello(key(&format!("2001:db8::{i}")), false).expect("slot")).collect();
+    assert!(t.try_hello(key("2001:db8::99"), false).is_none());
+    assert!(t.try_hello(key("2001:db8:0:1::1"), false).is_some());
+    drop(held);
+    assert!(t.try_hello(key("2001:db8::99"), false).is_some());
+}
+
+#[test]
+fn the_accept_path_keys_a_known_peer_by_its_own_address() {
+    let owner: std::net::IpAddr = "2001:db8:5:6::10".parse().unwrap();
+    let t = Arc::new(ConnTracker::new(ConnLimits::default()).with_known_peers(move |ip| ip == owner));
+    assert_eq!(t.peer_key(owner), (owner, true));
+    assert_eq!(t.peer_key("2001:db8:5:6::66".parse().unwrap()), ("2001:db8:5:6::".parse().unwrap(), false));
+    assert_eq!(t.peer_key("::ffff:192.168.224.9".parse().unwrap()), ("192.168.224.9".parse().unwrap(), false));
+    // A neighbour in the owner's /64 uses up its connection cap and its new-connection rate.
+    let mut held = Vec::new();
+    for i in 0..200u16 {
+        if let Some(g) = t.admit_peer(format!("2001:db8:5:6::{:x}", 0x100 + i).parse().unwrap()) {
+            held.push(g);
+        }
+    }
+    assert!(t.admit_peer("2001:db8:5:6::ffff".parse().unwrap()).is_none(), "the /64 is exhausted");
+    // The owner is still admitted, under its own address and as known.
+    let g = t.admit_peer(owner).expect("known peer admitted");
+    assert_eq!((g.key(), g.known()), (owner, true));
+    // Without a recognised login the same address shares the /64's budget.
+    let plain = Arc::new(ConnTracker::new(ConnLimits::default()));
+    let _n: Vec<_> = (0..200u16).filter_map(|i| plain.admit_peer(format!("2001:db8:5:6::{:x}", 0x100 + i).parse().unwrap())).collect();
+    assert!(plain.admit_peer(owner).is_none());
+}
+
+#[tokio::test]
+async fn a_known_peer_gets_in_while_its_slash_64_neighbour_saturates_every_slot() {
+    let t = Arc::new(ConnTracker::new(ConnLimits::default()));
+    let owner: std::net::IpAddr = "2001:db8:5:6::10".parse().unwrap();
+    let neighbour = client_key("2001:db8:5:6::66".parse().unwrap());
+    assert_eq!(neighbour, client_key(owner), "same /64");
+    // The neighbour fills its waiting slots and holds both general crypto slots
+    // (from a second address too), with more handshakes queued behind.
+    let _w: Vec<_> = (0..6).map(|_| t.try_hello(neighbour, false).expect("slot")).collect();
+    assert!(t.try_hello(neighbour, false).is_none());
+    let other = client_key("2001:db8:7::1".parse().unwrap());
+    let _c1 = t.handshake_permit(neighbour, false).await.unwrap();
+    let _c2 = t.handshake_permit(other, false).await.unwrap();
+    // A known peer is counted under its own address and reaches the reserved slot.
+    let _h = t.try_hello(owner, true).expect("own waiting slot");
+    let got = tokio::time::timeout(Duration::from_millis(100), t.handshake_permit(owner, true)).await;
+    assert!(matches!(got, Ok(Some(_))), "the owner must get the reserved crypto slot");
+}
+
+#[test]
+fn a_new_stranger_is_admitted_while_heavy_clients_sit_at_their_cap() {
+    let l = ConnLimits::default();
+    let t = Arc::new(ConnTracker::new(l));
+    // Ten heavy clients each try to hold their full 6 waiting slots: the first
+    // ones fill the pool up to the reserve, the rest get only 2 each.
+    let mut held = Vec::new();
+    for c in 1..=10u8 {
+        let k: std::net::IpAddr = [10, 0, 0, c].into();
+        while let Some(p) = t.try_hello(k, false) {
+            held.push(p);
+        }
+    }
+    assert_eq!(held.len(), (l.max_hello_waiting - l.hello_reserved) + 2 * l.hello_light_client);
+    // New clients still get a slot each, until the reserve itself is used up.
+    let mut newcomers = Vec::new();
+    for c in 1..=8u8 {
+        let k: std::net::IpAddr = [10, 1, 0, c].into();
+        newcomers.push(t.try_hello(k, false).expect("a new client gets a reserved slot"));
+    }
+    // A heavy client cannot take a reserved slot.
+    assert!(t.try_hello([10, 0, 0, 1].into(), false).is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_client_cannot_queue_more_than_its_crypto_waiting_cap() {
+    let l = ConnLimits::default();
+    let t = Arc::new(ConnTracker::new(l));
+    let a: std::net::IpAddr = "192.168.224.70".parse().unwrap();
+    let _held = t.handshake_permit(a, false).await.unwrap();
+    let queued: Vec<_> = (0..l.max_handshake_waiting_per_ip).map(|_| {
+        let t = Arc::clone(&t);
+        tokio::spawn(async move { t.handshake_permit(a, false).await.is_some() })
+    }).collect();
+    tokio::task::yield_now().await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    // Four already wait behind the held slot (the cap): the next is refused at once.
+    let start = tokio::time::Instant::now();
+    assert!(t.handshake_permit(a, false).await.is_none());
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    drop(queued);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_known_peer_gets_the_reserved_crypto_slot_when_the_others_are_busy() {
+    let t = Arc::new(ConnTracker::new(ConnLimits::default()));
+    let x: std::net::IpAddr = "192.168.224.60".parse().unwrap();
+    let y: std::net::IpAddr = "192.168.224.61".parse().unwrap();
+    let owner: std::net::IpAddr = "192.168.224.62".parse().unwrap();
+    let _x = t.handshake_permit(x, false).await.expect("x");
+    let _y = t.handshake_permit(y, false).await.expect("y");
+    // Both general slots are held (e.g. two clients stalling after their ClientHello).
+    assert!(t.handshake_permit(owner, false).await.is_none(), "an unknown client waits them out");
+    let start = tokio::time::Instant::now();
+    let _o = t.handshake_permit(owner, true).await.expect("the owner uses the reserved slot");
+    assert_eq!(start.elapsed(), Duration::ZERO);
+}
+
+#[tokio::test]
+async fn connections_that_never_send_a_client_hello_do_not_block_a_real_handshake() {
+    let dir = std::env::temp_dir().join(format!("qm-tls-stall-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
+    generate_self_signed_cert(&cert, &key, None).unwrap();
+    let server_cfg = Arc::new(load_tls_config(&cert, &key).unwrap());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let slots = Arc::new(ConnTracker::new(ConnLimits::default()));
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<std::net::IpAddr>();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, peer)) = listener.accept().await else { return };
+            let slots = Arc::clone(&slots);
+            let cfg = Arc::clone(&server_cfg);
+            let done = done_tx.clone();
+            tokio::spawn(async move {
+                if let Some(mut tls) = accept_tls(stream, client_key(peer.ip()), false, &slots, async { cfg }).await {
+                    let _ = done.send(peer.ip());
+                    let _ = tls.write_all(b"ok").await;
+                    let _ = tls.shutdown().await;
+                }
+            });
+        }
+    });
+
+    // 32 connections from 8 addresses that open TCP and send nothing: far
+    // more than the 2 crypto slots.
+    let mut stalled = Vec::new();
+    for a in 2..10u8 {
+        for _ in 0..4 {
+            let sock = tokio::net::TcpSocket::new_v4().unwrap();
+            sock.bind(std::net::SocketAddr::from(([127, 0, 0, a], 0))).unwrap();
+            stalled.push(sock.connect(addr).await.unwrap());
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // A real client from another address completes its handshake at once.
+    // The test certificate is a self-signed CA, which webpki refuses as a
+    // server certificate; certificate checks are not what this test is about.
+    #[derive(Debug)]
+    struct AnyCert;
+    impl rustls::client::danger::ServerCertVerifier for AnyCert {
+        fn verify_server_cert(
+            &self,
+            _: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: &rustls::pki_types::ServerName<'_>,
+            _: &[u8],
+            _: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            rustls::crypto::ring::default_provider().signature_verification_algorithms.supported_schemes()
+        }
+    }
+    let client_cfg = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AnyCert))
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+    let started = std::time::Instant::now();
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let name = rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap();
+    let mut tls = tokio::time::timeout(Duration::from_secs(2), connector.connect(name, tcp))
+        .await
+        .expect("handshake blocked by stalled connections")
+        .expect("handshake failed");
+    let mut buf = Vec::new();
+    let _ = tls.read_to_end(&mut buf).await;
+    assert_eq!(buf, b"ok");
+    assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+    assert_eq!(done_rx.recv().await, Some("127.0.0.1".parse().unwrap()));
+    // The stalled ones are still waiting for their ClientHello; none of them got through.
+    assert!(done_rx.try_recv().is_err());
+    drop(stalled);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test(start_paused = true)]
 async fn tls_handshakes_are_bounded_globally_and_per_address() {
     let limits = ConnLimits { max_handshakes: 3, max_handshakes_per_ip: 2, handshake: Duration::from_secs(5), ..ConnLimits::default() };
@@ -877,19 +1128,19 @@ async fn tls_handshakes_are_bounded_globally_and_per_address() {
     let b: std::net::IpAddr = "192.168.224.51".parse().unwrap();
     let c: std::net::IpAddr = "192.168.224.52".parse().unwrap();
 
-    let a1 = t.handshake_permit(a).await.expect("first");
-    let _a2 = t.handshake_permit(a).await.expect("second");
+    let a1 = t.handshake_permit(a, false).await.expect("first");
+    let _a2 = t.handshake_permit(a, false).await.expect("second");
     // a third stalled handshake from the same address waits behind its own and gives up
     let t0 = tokio::time::Instant::now();
-    assert!(t.handshake_permit(a).await.is_none());
+    assert!(t.handshake_permit(a, false).await.is_none());
     assert!(t0.elapsed() >= limits.handshake);
     // it did not take a global slot while waiting: another client still gets in
-    let _b1 = t.handshake_permit(b).await.expect("other client");
+    let _b1 = t.handshake_permit(b, false).await.expect("other client");
     // now all three global slots are busy
-    assert!(t.handshake_permit(c).await.is_none());
+    assert!(t.handshake_permit(c, false).await.is_none());
     // finishing one frees a slot straight away
     drop(a1);
-    let _c1 = t.handshake_permit(c).await.expect("slot released");
+    let _c1 = t.handshake_permit(c, false).await.expect("slot released");
     // per-address bookkeeping does not grow without bound
     assert!(t.hs_per_ip.lock().unwrap().len() <= 3);
     drop((_a2, _b1, _c1));

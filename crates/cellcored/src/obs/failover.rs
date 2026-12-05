@@ -162,31 +162,68 @@ pub struct EpisodeSummary {
     pub source: Source,
 }
 
-/// Throughput side of the decision, with hysteresis: on after the average
-/// has stayed >= baseline for `sustain_secs`, off after it has stayed below
-/// half the baseline for `release_secs`.
+/// Traffic side of the decision, with hysteresis: on after the 10 s average
+/// has stayed "busy" for `sustain_secs`, off after it has stayed "quiet" for
+/// `release_secs`. Two signals count as busy:
+///
+/// * throughput: average rx+tx >= `baseline_bps` (quiet below half of it);
+/// * activity, for light traffic far below the baseline: average rx+tx
+///   packet rate >= `activity_pps` *and* average >= `activity_min_bps`
+///   (quiet when the packet rate is below half of `activity_pps`).
+///
+/// Why 50 packets/s and 64 kbit/s: on standby the cellular link still carries
+/// Route10's own probes. Its upload autorate pings one of six reflectors every
+/// 0.2 s (about 5 echo requests + 5 replies a second, ~84-byte packets, about
+/// 7 kbit/s), mwan3 tracks with one ping per 5 s per target, and an HTTP
+/// health check every few seconds adds a short burst of a few dozen packets,
+/// which the 10 s average spreads to a few packets/s. The modem's own
+/// telemetry (latency ping, DNS, NTP) adds a few more. That is about 10-15
+/// packets/s and under 20 kbit/s, so 50 packets/s plus a 64 kbit/s floor
+/// leaves a margin of 3x or more, while a household on the backup WAN (TCP
+/// ACKs, keepalives, push channels, DNS, IoT cloud sessions) is well above
+/// 50 packets/s even when it moves far less than 2 Mbit/s.
+///
+/// These thresholds are reasoned from the probe schedules, not measured: they
+/// must be confirmed on a unit with SIM service (standby packet rate with
+/// Route10's probes running, and a light-traffic failover) before relying on
+/// them. They are settings (`activityPps`, `activityMinBps`; 0 pps turns the
+/// signal off).
+///
 /// Uses monotonic `Instant` so NTP clock jumps never trigger false failover episodes.
 #[derive(Debug, Default, Clone)]
 pub struct ThroughputDetector {
-    window: VecDeque<u64>,
+    window: VecDeque<(u64, u64)>,
     above_since: Option<Instant>,
     below_since: Option<Instant>,
     pub active: bool,
     pub avg_bps: u64,
+    pub avg_pps: u64,
 }
 
 impl ThroughputDetector {
+    #[cfg(test)]
     pub fn tick(&mut self, mono_now: Instant, bps: u64, cfg: &FailoverConfig) -> bool {
+        self.tick_with_packets(mono_now, bps, 0, cfg)
+    }
+
+    /// One second of input: rx+tx bit/s and rx+tx packets/s.
+    pub fn tick_with_packets(&mut self, mono_now: Instant, bps: u64, pps: u64, cfg: &FailoverConfig) -> bool {
         if self.window.len() >= AVG_WINDOW {
             self.window.pop_front();
         }
-        self.window.push_back(bps);
-        self.avg_bps = self.window.iter().sum::<u64>() / self.window.len() as u64;
+        self.window.push_back((bps, pps));
+        let n = self.window.len() as u64;
+        self.avg_bps = self.window.iter().map(|s| s.0).sum::<u64>() / n;
+        self.avg_pps = self.window.iter().map(|s| s.1).sum::<u64>() / n;
         let base = cfg.baseline_bps.max(1);
-        if self.avg_bps >= base {
+        let busy_packets = cfg.activity_pps > 0
+            && self.avg_pps >= cfg.activity_pps
+            && self.avg_bps >= cfg.activity_min_bps;
+        let quiet_packets = cfg.activity_pps == 0 || self.avg_pps < cfg.activity_pps / 2;
+        if self.avg_bps >= base || busy_packets {
             self.above_since.get_or_insert(mono_now);
             self.below_since = None;
-        } else if self.avg_bps < base / 2 {
+        } else if self.avg_bps < base / 2 && quiet_packets {
             self.below_since.get_or_insert(mono_now);
             self.above_since = None;
         } else {
@@ -320,6 +357,7 @@ impl FailoverRuntime {
     /// When `speedtest_active` is true, throughput activation and release transitions
     /// are frozen (preserving any active episode) while explicit Route10 `Role` hints
     /// are still honored immediately.
+    #[cfg(test)]
     pub fn tick_with_self_traffic(
         &mut self,
         now: u64,
@@ -329,11 +367,26 @@ impl FailoverRuntime {
         speedtest_active: bool,
         cfg: &FailoverConfig,
     ) -> Option<Transition> {
+        self.tick_with_activity(now, mono_now, bps, 0, bytes, speedtest_active, cfg)
+    }
+
+    /// [`Self::tick_with_self_traffic`] with the rx+tx packet rate as well.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tick_with_activity(
+        &mut self,
+        now: u64,
+        mono_now: Instant,
+        bps: u64,
+        pps: u64,
+        bytes: u64,
+        speedtest_active: bool,
+        cfg: &FailoverConfig,
+    ) -> Option<Transition> {
         let (tp, counted_bytes) = if speedtest_active {
             self.throughput.freeze();
             (self.throughput.active, 0)
         } else {
-            (self.throughput.tick(mono_now, bps, cfg), bytes)
+            (self.throughput.tick_with_packets(mono_now, bps, pps, cfg), bytes)
         };
         self.apply_decision(tp, now, mono_now, counted_bytes, cfg)
     }
@@ -451,11 +504,17 @@ pub fn on_tick(now: u64, bps: u64, bytes: u64) {
 
 /// Called every second by the obs loop with lock-free self-traffic awareness.
 pub fn on_tick_with_self_traffic(now: u64, bps: u64, bytes: u64, speedtest_active: bool) {
+    on_tick_with_activity(now, bps, 0, bytes, speedtest_active);
+}
+
+/// Called every second by the obs loop: rx+tx bit/s, rx+tx packets/s, bytes
+/// moved since the last tick, and whether a local speed test is running.
+pub fn on_tick_with_activity(now: u64, bps: u64, pps: u64, bytes: u64, speedtest_active: bool) {
     let mono_now = Instant::now();
     let cfg = lock(&obs().config).failover.clone();
     let tr = {
         let mut f = lock(&obs().failover);
-        let tr = f.tick_with_self_traffic(now, mono_now, bps, bytes, speedtest_active, &cfg);
+        let tr = f.tick_with_activity(now, mono_now, bps, pps, bytes, speedtest_active, &cfg);
         ACTIVE.store(f.active, Ordering::Relaxed);
         tr
     };
@@ -506,7 +565,9 @@ pub fn status_json() -> serde_json::Value {
         "source": f.source,
         "since": f.since,
         "avgBps": f.throughput.avg_bps,
+        "avgPps": f.throughput.avg_pps,
         "baselineBps": cfg.baseline_bps,
+        "activityPps": cfg.activity_pps,
         "throughputActive": f.throughput.active,
         "hint": hint,
         "episode": f.episode,
@@ -750,7 +811,7 @@ pub fn disruptive_action(method: &Method, path: &str) -> Option<&'static str> {
     }
 }
 
-fn query_force(query: Option<&str>) -> bool {
+pub(crate) fn query_force(query: Option<&str>) -> bool {
     query.is_some_and(|q| {
         q.split('&').any(|kv| matches!(kv, "force=true" | "force=1"))
     })
@@ -867,7 +928,137 @@ mod tests {
     use super::*;
 
     fn cfg() -> FailoverConfig {
-        FailoverConfig { throughput_detect: true, baseline_bps: 1000, sustain_secs: 30, release_secs: 60, hint_ttl_secs: 180 }
+        FailoverConfig {
+            throughput_detect: true,
+            baseline_bps: 1000,
+            sustain_secs: 30,
+            release_secs: 60,
+            hint_ttl_secs: 180,
+            ..FailoverConfig::default()
+        }
+    }
+
+    /// Per-second (bit/s, packets/s) from cumulative rx+tx byte and packet
+    /// counters, as telemetry derives them from /proc/net/dev.
+    fn rates(counters: &[(u64, u64)]) -> Vec<(u64, u64)> {
+        counters.windows(2).map(|w| ((w[1].0 - w[0].0) * 8, w[1].1 - w[0].1)).collect()
+    }
+
+    /// Synthetic standby counters for `secs` seconds: Route10's autorate (an
+    /// 84-byte echo request + reply every 0.2 s), mwan3 tracking (one ping
+    /// per 5 s), an HTTP health check every 10 s (30 packets, 12 KB), and
+    /// the modem's own latency ping and a DNS lookup each second.
+    fn standby_counters(secs: u64) -> Vec<(u64, u64)> {
+        let (mut bytes, mut pkts) = (0u64, 0u64);
+        let mut out = vec![(0, 0)];
+        for t in 1..=secs {
+            bytes += 10 * 84;
+            pkts += 10;
+            if t % 5 == 0 {
+                bytes += 2 * 84;
+                pkts += 2;
+            }
+            if t % 10 == 0 {
+                bytes += 12_000;
+                pkts += 30;
+            }
+            bytes += 2 * 84 + 2 * 90;
+            pkts += 4;
+            out.push((bytes, pkts));
+        }
+        out
+    }
+
+    #[test]
+    fn light_traffic_is_detected_by_packet_rate_but_route10_probes_are_not() {
+        let c = FailoverConfig::default();
+        assert_eq!((c.activity_pps, c.activity_min_bps, c.baseline_bps), (50, 64_000, 2_000_000));
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+
+        // 30 minutes of standby probes never count.
+        let standby = rates(&standby_counters(1800));
+        let mut f = FailoverRuntime::default();
+        for (i, &(bps, pps)) in standby.iter().enumerate() {
+            let tr = f.tick_with_activity(i as u64, at(i as u64), bps, pps, bps / 8, false, &c);
+            assert!(tr.is_none(), "probe traffic started an episode at {i}s");
+        }
+        assert!(f.throughput.avg_pps < c.activity_pps / 2, "standby {} pps", f.throughput.avg_pps);
+        assert!(f.throughput.avg_bps < c.activity_min_bps, "standby {} bit/s", f.throughput.avg_bps);
+
+        // Light household traffic on top: ~90 packets/s of ACKs, keepalives and
+        // small requests averaging 350 bytes, about 250 kbit/s: far below the
+        // 2 Mbit/s baseline, so only the packet signal can see it.
+        let mut counters = standby_counters(600);
+        let (mut b, mut p) = *counters.last().unwrap();
+        let base_len = counters.len();
+        for i in 0..base_len - 1 {
+            let (sb, sp) = (counters[i + 1].0 - counters[i].0, counters[i + 1].1 - counters[i].1);
+            b += sb + 90 * 350;
+            p += sp + 90;
+            counters.push((b, p));
+        }
+        let light = rates(&counters[base_len - 1..]);
+        let mut f = FailoverRuntime::default();
+        let mut started = None;
+        for (i, &(bps, pps)) in light.iter().enumerate() {
+            assert!(bps < c.baseline_bps, "light traffic must stay under the throughput baseline");
+            if let Some(Transition::Started(ep)) = f.tick_with_activity(i as u64, at(i as u64), bps, pps, bps / 8, false, &c) {
+                assert_eq!(ep.source, Source::Throughput);
+                started = Some(i as u64);
+                break;
+            }
+        }
+        let started = started.expect("light traffic was never detected");
+        assert!((c.sustain_secs..c.sustain_secs + 2).contains(&started), "started at {started}s");
+
+        // Back to probes only: released after release_secs below half the rate.
+        let mut ended = None;
+        for (i, &(bps, pps)) in standby.iter().enumerate() {
+            let s = started + 1 + i as u64;
+            if let Some(Transition::Ended(_)) = f.tick_with_activity(s, at(s), bps, pps, bps / 8, false, &c) {
+                ended = Some(i as u64);
+                break;
+            }
+        }
+        let ended = ended.expect("never released");
+        assert!(ended >= c.release_secs && ended <= c.release_secs + AVG_WINDOW as u64, "released after {ended}s");
+    }
+
+    #[test]
+    fn the_packet_signal_needs_its_byte_floor_and_can_be_turned_off() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let c = FailoverConfig::default();
+        // A flood of tiny probe packets (200 pps of 84 bytes = 134 kbit/s) passes the floor...
+        let mut d = ThroughputDetector::default();
+        for t in 0..60 {
+            d.tick_with_packets(at(t), 200 * 84 * 8, 200, &c);
+        }
+        assert!(d.active);
+        // ...100 pps of 60-byte packets (48 kbit/s) does not.
+        let mut d = ThroughputDetector::default();
+        for t in 0..60 {
+            d.tick_with_packets(at(t), 100 * 60 * 8, 100, &c);
+        }
+        assert!(!d.active, "small packets alone must not count");
+        // activityPps 0 turns the signal off.
+        let off = FailoverConfig { activity_pps: 0, ..c.clone() };
+        let mut d = ThroughputDetector::default();
+        for t in 0..60 {
+            d.tick_with_packets(at(t), 500_000, 400, &off);
+        }
+        assert!(!d.active);
+        // Between half and full rate the state holds (no flapping).
+        let mut d = ThroughputDetector::default();
+        for t in 0..30 {
+            d.tick_with_packets(at(t), 200_000, 80, &c);
+        }
+        assert!(d.active);
+        for t in 30..1000 {
+            d.tick_with_packets(at(t), 100_000, 30, &c);
+        }
+        assert!(d.active, "30 pps is above half of 50: hold");
     }
 
     #[test]

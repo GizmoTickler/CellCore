@@ -231,6 +231,26 @@ export function radioChangeError(status: number, message: string, data?: Record<
   return { kind: "other", title: "The change was not applied", detail: message };
 }
 
+/**
+ * Keep (POST /api/v1/cellular/revert/confirm) refused because the cellular link is down: the daemon
+ * answers 409 `code: link_down` with the reason, and keeps the change only with `force: true`.
+ * Returns the reason, or null for any other answer.
+ */
+export function keepRefusedLinkDown(status: number, data?: Record<string, unknown>): string | null {
+  if (status !== 409 || data?.code !== "link_down") return null;
+  return typeof data.reason === "string" && data.reason ? data.reason : "link down";
+}
+
+/** The body of a Keep: forced only after the person saw the link-down warning. */
+export function keepBody(force: boolean): string {
+  return JSON.stringify(force ? { force: true } : {});
+}
+
+/** The bar's warning once Keep was refused for a down link. */
+export function linkDownKeepText(reason: string, subject = "radio settings"): string {
+  return `The cellular link is down (${reason}). Keeping these ${subject} would keep it down; let them revert unless you are sure.`;
+}
+
 /** What a refused revert (cancel, HTTP 502) means: the daemon keeps trying by itself. */
 export const REVERT_REFUSED_TEXT =
   "The modem refused to go back to the previous settings. The gateway keeps trying by itself; you can also keep the new settings.";

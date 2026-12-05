@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronDown, ChevronLeft, ChevronRight, Compass, Copy, Ellipsis, FileDown, Gauge, LogOut, Moon, Palette, Power, RefreshCw, Search, Sun, SunMoon, Terminal, User, Zap } from "lucide-react";
 import { ApiError, apiFetch, confirmFirmwareAbSlot, getFirmwareAbStatus } from "../lib/api";
 import { nextThemeMode } from "../lib/appearance.ts";
-import { importWithReload, isVersionSkew } from "../lib/chunk-reload.ts";
+import { importWithReload, isVersionSkew, reloadOnceForSkew } from "../lib/chunk-reload.ts";
 import { disruptiveFetch, isCancelled } from "../lib/disruptive";
 import { fmtSigned } from "../lib/format.ts";
 import { ratLabel, type LinkState, type VerdictTone } from "../lib/link-verdict.ts";
@@ -153,6 +153,13 @@ const Banners = React.memo(function Banners() {
   const alerts = useWsStore((s) => s.alerts);
   const dismissAlert = useWsStore((s) => s.dismissAlert);
   const versionSkew = isVersionSkew(APP_VERSION, daemonVersion);
+  // The gateway came back with another version (an upgrade while this tab was open, or the
+  // service worker served the old shell during the restart): pick up the new console by itself,
+  // once per version and only if the gateway really serves another build. The banner stays as
+  // the manual way.
+  useEffect(() => {
+    if (versionSkew && daemonVersion) void reloadOnceForSkew(daemonVersion);
+  }, [versionSkew, daemonVersion]);
   const [confirmingSlot, setConfirmingSlot] = useState(false);
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
   const safeMode = useGatewayStore((s) => s.safeMode);
