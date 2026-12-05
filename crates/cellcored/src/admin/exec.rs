@@ -152,7 +152,10 @@ fn take_capture(c: &Arc<Mutex<Capture>>) -> (Vec<u8>, bool) {
 
 /// Test-only program override: when set, `run("uci", ..)` executes
 /// `<dir>/uci` if that file exists (absolute paths map to `<dir>/_etc__init.d__x`
-/// style names), so route-level tests drive mocked binaries. Never set outside
+/// style names), so route-level tests drive mocked binaries. It applies only
+/// to callers that have no per-test sandbox of their own (`paths::TEST_ENV` /
+/// `TestSandbox`): a test that brought its own tools always gets those, so
+/// one test's mocks never answer another test's commands. Never set outside
 /// tests; production resolves programs through PATH as before.
 #[cfg(test)]
 pub static BIN_OVERRIDE: std::sync::RwLock<Option<std::path::PathBuf>> = std::sync::RwLock::new(None);
@@ -163,8 +166,11 @@ pub fn mock_name(prog: &str) -> String {
 }
 
 fn resolve(prog: &str) -> std::ffi::OsString {
+    let program = crate::paths::program(prog);
+    // `program` differs from `prog` exactly when a per-test sandbox maps it.
     #[cfg(test)]
-    if let Ok(g) = BIN_OVERRIDE.read()
+    if program == prog
+        && let Ok(g) = BIN_OVERRIDE.read()
         && let Some(dir) = g.as_ref()
     {
         let p = dir.join(mock_name(prog));
@@ -172,7 +178,7 @@ fn resolve(prog: &str) -> std::ffi::OsString {
             return p.into_os_string();
         }
     }
-    crate::paths::program(prog).into()
+    program.into()
 }
 
 /// Run `prog args…` with no shell. Errors only when the process cannot be spawned;
