@@ -236,7 +236,9 @@ pub async fn bench_serialisation(state: &AppState, iters: u32) -> String {
 // ---------------------------------------------------------------------------
 
 /// RF tick period while a WebSocket client is attached. Only the fast tier
-/// (serving cell, carriers, per-chain signal) runs at this rate.
+/// (serving cell, carriers, per-chain signal) runs at this rate. This is the
+/// only place the watched cadence is set (the RF loop reads it, nothing else
+/// assumes it). 1 s is not yet validated on a unit with a SIM: tune it here.
 const RF_PERIOD_WATCHED: Duration = Duration::from_secs(1);
 /// RF tick period with no client attached (history points, event detectors,
 /// dead-man and Prometheus still need fresh signal data).
