@@ -7,6 +7,8 @@ export interface ReconnectRequest {
   /** One sentence on what to expect. */
   detail: string;
   limits?: Partial<ReconnectLimits>;
+  /** The caller already saw the gateway stop answering (see `startReconnect`). */
+  alreadyDown?: boolean;
 }
 
 interface ReconnectState {
@@ -33,7 +35,7 @@ export const useReconnectStore = create<ReconnectState>((set) => ({
       title: req.title,
       detail: req.detail,
       limits: { ...DEFAULT_LIMITS, ...req.limits },
-      progress: startReconnect(Date.now()),
+      progress: startReconnect(Date.now(), req.alreadyDown),
     }),
   setProgress: (progress) => set({ progress }),
   dismiss: () => set({ active: false, progress: null }),

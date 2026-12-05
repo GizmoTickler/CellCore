@@ -36,6 +36,13 @@ test("reconnect: times out, and still recovers if the gateway answers later", ()
   assert.equal(p.phase, "back");
 });
 
+test("reconnect: a hand-over after the gateway went away reloads on the first answer", () => {
+  let p = startReconnect(0, true);
+  assert.equal(p.phase, "down");
+  p = advanceReconnect(p, true, 2_000);
+  assert.equal(p.phase, "back", "no grace period: it was seen down already");
+});
+
 test("password rules", () => {
   assert.deepEqual(passwordProblems("longenough1", "longenough1", "old-password"), []);
   assert.equal(passwordProblems("short", "short", "old").length, 1);

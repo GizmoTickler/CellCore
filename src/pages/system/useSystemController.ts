@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ApiError,
@@ -12,6 +12,7 @@ import {
 import { disruptiveFetch, isCancelled } from "../../lib/disruptive";
 import { useWsStore } from "../../stores/ws-store";
 import { useToastStore } from "../../stores/toast-store";
+import { useReconnectStore } from "../../stores/reconnect-store";
 import { useDraft } from "../../lib/draft";
 
 const DEFAULT_REB_DAYS = ["sunday"];
@@ -239,6 +240,40 @@ export function useSystemController(tab: SysTab) {
   }, [pkgInfoQuery.data, otaWatch, pushToast]);
 
   const abRebootInFlight = abRebootWatch != null && !abRebootWatch.arrived;
+
+  // An install restarts CellCore underneath this page. Once the status poll finds it gone, the
+  // shared reconnect overlay takes over (the same one a plain reboot uses): it waits, reloads
+  // when CellCore answers again, and says so if it does not.
+  const otaHandedOff = useRef<string | null>(null);
+  useEffect(() => {
+    if (!otaWatch) {
+      otaHandedOff.current = null;
+      return;
+    }
+    if (otaHandedOff.current === otaWatch.target) return;
+    if (pkgInfoQuery.failureCount > 0 || pkgInfoQuery.isError) {
+      otaHandedOff.current = otaWatch.target;
+      useReconnectStore.getState().begin({
+        title: `Installing CellCore ${otaWatch.target}`,
+        detail: "CellCore is restarting into the new version. This console reloads when it answers again; if the new version does not stay healthy, the previous one is put back.",
+        alreadyDown: true,
+      });
+    }
+  }, [otaWatch, pkgInfoQuery.failureCount, pkgInfoQuery.isError]);
+
+  // A slot switch or a flash that reboots: the gateway goes down for one to two minutes.
+  const abHandedOff = useRef<number | null>(null);
+  useEffect(() => {
+    if (!abRebootWatch || abRebootWatch.arrived || abHandedOff.current === abRebootWatch.startedAt) return;
+    abHandedOff.current = abRebootWatch.startedAt;
+    const slot = abRebootWatch.targetSlot === "_a" ? "A" : abRebootWatch.targetSlot === "_b" ? "B" : abRebootWatch.targetSlot;
+    useReconnectStore.getState().begin({
+      title: `Restarting into slot ${slot}`,
+      detail: "The modem restarts on the other firmware slot. The cellular link and this console go down, usually for one to two minutes. After it is back, keep the slot once the link looks right.",
+      limits: { timeoutMs: 600_000 },
+      alreadyDown: abRebootWatch.seenDown,
+    });
+  }, [abRebootWatch]);
 
   const firmwareAbQuery = useQuery<FirmwareAbStatus>({
     queryKey: ["firmware-ab"],

@@ -101,7 +101,6 @@ export function OtaView({ ctl }: { ctl: SystemController }) {
               from={upgrade?.from || installed || ""}
               target={upgrade?.target || ctl.otaWatch?.target || available || ""}
               log={d?.upgradeLog ?? []}
-              reconnecting={q.isError}
             />
           ) : canInstall ? (
             <div className="space-y-4">
@@ -250,7 +249,8 @@ export function OtaView({ ctl }: { ctl: SystemController }) {
   );
 }
 
-function InstallProgress({ from, target, log, reconnecting }: { from: string; target: string; log: string[]; reconnecting: boolean }) {
+/** While the installer runs. When CellCore restarts, the shared reconnect overlay takes over. */
+function InstallProgress({ from, target, log }: { from: string; target: string; log: string[] }) {
   const paneRef = useRef<HTMLPreElement | null>(null);
   useEffect(() => {
     const el = paneRef.current;
@@ -261,7 +261,7 @@ function InstallProgress({ from, target, log, reconnecting }: { from: string; ta
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
         <StateWord tone="info">Installing</StateWord>
         <Loader2 className="h-4 w-4 animate-spin text-muted" aria-hidden />
-        <span className="text-xs text-muted">{reconnecting ? "CellCore is restarting. Waiting for it to come back." : "Keep this page open. It reloads when the new version is running."}</span>
+        <span className="text-xs text-muted">Keep this page open. It reloads when the new version is running.</span>
       </div>
       <VersionChange from={from} to={target} />
       <div>
@@ -308,19 +308,11 @@ function FirmwareAbSection({ ctl }: { ctl: SystemController }) {
   const [switchTarget, setSwitchTarget] = useState<FirmwareAbSlot | null>(null);
   const [flashOpen, setFlashOpen] = useState(false);
   const [dragOver, setDragOver] = useState(false);
-  const [rebootNow, setRebootNow] = useState(() => Date.now());
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const logPreRef = useRef<HTMLPreElement | null>(null);
 
   const watch = ctl.abRebootWatch;
   const rebooting = Boolean(watch && !watch.arrived);
-
-  useEffect(() => {
-    if (!rebooting) return;
-    setRebootNow(Date.now());
-    const t = window.setInterval(() => setRebootNow(Date.now()), 1000);
-    return () => window.clearInterval(t);
-  }, [rebooting]);
 
   const activeSlot = st?.activeSlot ?? null;
   const inactiveSlot = st?.inactiveSlot ?? null;
@@ -357,7 +349,6 @@ function FirmwareAbSection({ ctl }: { ctl: SystemController }) {
   if (st?.abUpdaterEnabled) vendorScripts.push("ab-updater");
   if (st?.mirrorCopyEnabled) vendorScripts.push("mirror_copy");
 
-  const rebootElapsedSecs = watch ? Math.max(0, Math.floor((rebootNow - watch.startedAt) / 1000)) : 0;
   const uploadProg = ctl.abUploadProgress;
 
   function handleSelectedFiles(files: FileList | null) {
@@ -505,24 +496,6 @@ function FirmwareAbSection({ ctl }: { ctl: SystemController }) {
           </Callout>
         ) : (
           <div className="space-y-6">
-            {watch && !watch.arrived && (
-              <Callout
-                tone="info"
-                role="status"
-                title={
-                  <span className="inline-flex flex-wrap items-center gap-2">
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
-                    Restarting into slot {slotName(watch.targetSlot)}
-                    <span className="qm-fig text-xs font-normal text-ink-2">{rebootElapsedSecs} s</span>
-                  </span>
-                }
-              >
-                {watch.seenDown
-                  ? "The modem went offline as expected. This page checks every few seconds and continues when it is back. A restart usually takes one to two minutes."
-                  : "Waiting for the modem to restart. Keep this page open; it reconnects by itself."}
-              </Callout>
-            )}
-
             {watch?.arrived && (
               <Callout
                 tone={needsConfirm ? "warn" : "good"}

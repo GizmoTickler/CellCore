@@ -29,8 +29,12 @@ export interface ReconnectLimits {
 export const DEFAULT_LIMITS: ReconnectLimits = { graceMs: 45_000, timeoutMs: 300_000 };
 export const PROBE_INTERVAL_MS = 2_000;
 
-export function startReconnect(now: number): ReconnectProgress {
-  return { phase: "waiting", startedAt: now, downAt: null };
+/**
+ * `alreadyDown`: the caller handed over because its own polling found the gateway gone (an update
+ * restarting the service), so the first answer means it is back, with no grace period to sit out.
+ */
+export function startReconnect(now: number, alreadyDown = false): ReconnectProgress {
+  return alreadyDown ? { phase: "down", startedAt: now, downAt: now } : { phase: "waiting", startedAt: now, downAt: null };
 }
 
 export function advanceReconnect(
