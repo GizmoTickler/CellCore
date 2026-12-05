@@ -1789,3 +1789,223 @@ async fn forced_slot_switch_needs_a_named_slot_and_a_typed_confirmation() {
     let (st, body) = post(&t, SWITCH, json!({ "slot": "b" })).await;
     assert_ne!(st, StatusCode::PRECONDITION_REQUIRED, "{body}");
 }
+
+// ---------------------------------------------------------------------------
+// Keep-or-revert for radio changes, first-run marker, safe mode
+// ---------------------------------------------------------------------------
+
+async fn in_env<F: std::future::Future>(t: &T, f: F) -> F::Output {
+    TEST_ENV.scope(t.env.clone(), f).await
+}
+
+#[tokio::test]
+async fn band_change_on_trial_is_kept_on_confirm_and_put_back_on_cancel() {
+    let start = Radio::new("2:4:66", "41", "41:71", "AUTO", 0);
+    let (t, m, sbx) = setup_modem("revert-confirm", start.clone()).await;
+    let pending_file = sbx.root().join("etc/cellcore/pending-revert.json");
+    let narrow = json!({ "lteBands": ["66"], "nsaNr5gBands": ["41"], "nr5gBands": ["41"], "commitConfirm": true });
+
+    // a window outside 15..600 is refused before any write
+    let (s, v) = post(&t, "/api/v1/cellular/bands", json!({ "lteBands": ["66"], "nsaNr5gBands": ["41"], "nr5gBands": ["41"], "confirmSeconds": 5 })).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(m.writes().is_empty());
+
+    let (s, v) = post(&t, "/api/v1/cellular/bands", narrow.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["pendingRevert"]["windowSecs"], 90, "{v}");
+    assert_eq!(v["pendingRevert"]["what"], json!(["bands"]), "{v}");
+    assert!(v["pendingRevert"]["remainingSecs"].as_u64().is_some_and(|n| (89..=90).contains(&n)), "{v}");
+    assert_eq!(v["pendingRevert"]["radio"]["previous"]["lteBands"], json!(["2", "4", "66"]), "{v}");
+    assert!(pending_file.exists(), "the trial is on flash before the response");
+    assert_eq!(m.radio().lte, "66");
+
+    // visible in the status route and the bootstrap payload
+    let (_, v) = send(&t, Method::GET, "/api/v1/cellular/revert", Value::Null).await;
+    assert_eq!(v["pendingRevert"]["what"], json!(["bands"]), "{v}");
+    assert_eq!(v["defaultConfirmSecs"], 90);
+
+    // a change that does not ask for a window cannot decide the open question
+    let (s, v) = post(&t, "/api/v1/cellular/mode", json!({ "modePref": "LTE" })).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(m.radio().mode, "AUTO");
+
+    // keep it
+    let (s, v) = post(&t, "/api/v1/cellular/revert/confirm", Value::Null).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!((v["confirmed"].clone(), v["pendingRevert"].clone()), (json!(true), Value::Null), "{v}");
+    assert_eq!(v["lastRevert"]["outcome"], "confirmed", "{v}");
+    assert!(!pending_file.exists());
+    assert_eq!(m.radio().lte, "66", "kept");
+    // confirming again is harmless
+    let (s, v) = post(&t, "/api/v1/cellular/revert/confirm", Value::Null).await;
+    assert_eq!((s, v["confirmed"].clone()), (StatusCode::OK, json!(false)));
+
+    // a second trial, cancelled: the modem is back where that trial started
+    let (s, v) = post(&t, "/api/v1/cellular/bands", json!({ "lteBands": ["2"], "nsaNr5gBands": ["41"], "nr5gBands": ["41"], "confirmSeconds": 30 })).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["pendingRevert"]["windowSecs"], 30, "{v}");
+    assert_eq!(m.radio().lte, "2");
+    let (s, v) = post(&t, "/api/v1/cellular/revert/cancel", Value::Null).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!((v["reverted"].clone(), v["lastRevert"]["outcome"].clone(), v["lastRevert"]["reason"].clone()), (json!(true), json!("reverted"), json!("cancel")), "{v}");
+    assert_eq!(m.radio(), Radio::new("66", "41", "41", "AUTO", 0));
+    assert!(!pending_file.exists());
+    assert!(m.snapshots().iter().all(usable), "{:?}", m.snapshots());
+}
+
+#[tokio::test]
+async fn unconfirmed_radio_change_reverts_at_the_deadline_and_across_a_restart() {
+    let start = Radio::new("2:4:66", "41", "41:71", "AUTO", 0);
+    let (t, m, sbx) = setup_modem("revert-timeout", start.clone()).await;
+    let pending_file = sbx.root().join("etc/cellcore/pending-revert.json");
+
+    // bands and mode in one trial, then a second change inside the window
+    let (s, v) = post(&t, "/api/v1/cellular/bands", json!({ "lteBands": ["66"], "nsaNr5gBands": [], "nr5gBands": [], "modePref": "LTE", "confirmSeconds": 90 })).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = post(&t, "/api/v1/cellular/bands", json!({ "lteBands": ["2"], "nsaNr5gBands": [], "nr5gBands": [], "confirmSeconds": 90 })).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["pendingRevert"]["radio"]["previous"]["modePref"], "AUTO", "still reverts to the first starting point: {v}");
+    assert_eq!(m.radio(), Radio::new("2", "", "", "LTE", 0));
+
+    // not due yet: a tick does nothing
+    in_env(&t, crate::revert::tick(&t.app)).await;
+    assert_eq!(m.radio().mode, "LTE");
+
+    // the window runs out with no confirmation
+    crate::revert::expire_for_test(&t.app);
+    in_env(&t, crate::revert::tick(&t.app)).await;
+    assert_eq!(m.radio(), start, "everything is back, in an order that never strands the modem");
+    assert!(m.snapshots().iter().all(usable), "{:?}", m.snapshots());
+    assert!(!pending_file.exists());
+    let (_, v) = send(&t, Method::GET, "/api/v1/cellular/revert", Value::Null).await;
+    assert_eq!((v["pendingRevert"].clone(), v["lastRevert"]["outcome"].clone(), v["lastRevert"]["reason"].clone()), (Value::Null, json!("reverted"), json!("timeout")), "{v}");
+
+    // daemon restart in the middle of a window: the trial comes back from flash
+    let (s, v) = post(&t, "/api/v1/cellular/mode", json!({ "modePref": "LTE", "commitConfirm": true })).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["pendingRevert"]["what"], json!(["mode"]), "{v}");
+    assert!(pending_file.exists());
+    crate::revert::forget_for_test(&t.app);
+    assert!(in_env(&t, async { crate::revert::load_persisted(&t.app) }).await);
+    let (_, v) = send(&t, Method::GET, "/api/v1/cellular/revert", Value::Null).await;
+    assert_eq!(v["pendingRevert"]["what"], json!(["mode"]), "{v}");
+    assert!(v["pendingRevert"]["remainingSecs"].as_u64().is_some_and(|n| (20..=90).contains(&n)), "{v}");
+    crate::revert::expire_for_test(&t.app);
+    in_env(&t, crate::revert::tick(&t.app)).await;
+    assert_eq!(m.radio(), start);
+
+    // the modem refuses the revert: the trial stays pending and is retried
+    let (s, v) = post(&t, "/api/v1/cellular/mode", json!({ "modePref": "LTE", "commitConfirm": true })).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    m.fail("\"mode_pref\",AUTO", Fail::Cme(3), Some(1));
+    crate::revert::expire_for_test(&t.app);
+    in_env(&t, crate::revert::tick(&t.app)).await;
+    assert_eq!(m.radio().mode, "LTE", "the write was refused");
+    let (_, v) = send(&t, Method::GET, "/api/v1/cellular/revert", Value::Null).await;
+    assert_eq!(v["pendingRevert"]["attempts"], 1, "{v}");
+    crate::revert::expire_for_test(&t.app);
+    in_env(&t, crate::revert::tick(&t.app)).await;
+    assert_eq!(m.radio(), start, "second attempt succeeds");
+
+    // someone changed the radio again by other means: the revert leaves it alone
+    let (s, v) = post(&t, "/api/v1/cellular/mode", json!({ "modePref": "LTE", "commitConfirm": true })).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    m.with(|st| st.radio.mode = "LTE:NR5G".into());
+    let writes_before = m.writes().len();
+    crate::revert::expire_for_test(&t.app);
+    in_env(&t, crate::revert::tick(&t.app)).await;
+    assert_eq!(m.writes().len(), writes_before, "no write over a newer change");
+    let (_, v) = send(&t, Method::GET, "/api/v1/cellular/revert", Value::Null).await;
+    assert_eq!((v["pendingRevert"].clone(), v["lastRevert"]["outcome"].clone()), (Value::Null, json!("superseded")), "{v}");
+}
+
+#[tokio::test]
+async fn cell_lock_on_trial_is_removed_again_unless_kept() {
+    let (t, m, sbx) = setup_modem("revert-lock", Radio::new("2:66", "41", "41", "AUTO", 0)).await;
+    let lock = json!({ "rat": "lte", "pci": 371, "arfcn": 66786, "persist": true, "confirmSeconds": 60 });
+    let (s, v) = post(&t, "/api/v1/cellular/cell-lock", lock.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["pendingRevert"]["what"], json!(["cellLock"]), "{v}");
+    assert_eq!(v["pendingRevert"]["cellLock"]["applied"]["lte"], "1,66786,371", "{v}");
+    assert_eq!(m.with(|s| s.lock4g.clone()), Some("1,66786,371".to_string()));
+
+    // not kept: unlocked on the modem, in the settings and in save_ctrl
+    crate::revert::expire_for_test(&t.app);
+    in_env(&t, crate::revert::tick(&t.app)).await;
+    assert_eq!(m.with(|s| s.lock4g.clone()), None);
+    assert_eq!(m.with(|s| s.save_ctrl.clone()), Some("0,0".to_string()));
+    assert_eq!(t.app.settings.read().await.cell_lock_lte, "");
+    let saved = std::fs::read_to_string(sbx.root().join("etc/cellcore/settings.json")).unwrap();
+    assert!(!saved.contains("1,66786,371"), "{saved}");
+
+    // kept: stays
+    let (s, _) = post(&t, "/api/v1/cellular/cell-lock", lock.clone()).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, v) = post(&t, "/api/v1/cellular/revert/confirm", Value::Null).await;
+    assert_eq!((s, v["confirmed"].clone()), (StatusCode::OK, json!(true)));
+    assert_eq!(m.with(|s| s.lock4g.clone()), Some("1,66786,371".to_string()));
+
+    // an unlock on trial, cancelled: the lock is put back
+    let (s, v) = send(&t, Method::DELETE, "/api/v1/cellular/cell-lock?rat=lte&confirmSeconds=60", Value::Null).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["pendingRevert"]["cellLock"]["previous"]["lte"], "1,66786,371", "{v}");
+    assert_eq!(m.with(|s| s.lock4g.clone()), None);
+    let (s, v) = post(&t, "/api/v1/cellular/revert/cancel", Value::Null).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(m.with(|s| s.lock4g.clone()), Some("1,66786,371".to_string()));
+    assert_eq!(t.app.settings.read().await.cell_lock_lte, "1,66786,371");
+    assert!(t.app.settings.read().await.cell_lock_lte_persist);
+}
+
+#[tokio::test]
+async fn first_run_marker_decides_setup_required_and_survives_restarts() {
+    let (t, sbx) = setup_sandboxed("setup-marker", None).await;
+    let marker = sbx.root().join("etc/cellcore/setup.json");
+    let status = || async { send(&t, Method::GET, "/api/v1/auth/status", Value::Null).await.1 };
+
+    // fresh install: the first start writes "pending"
+    assert!(in_env(&t, async { crate::handlers::settle_setup_marker_at_start() }).await);
+    assert!(std::fs::read_to_string(&marker).unwrap().contains("pending"));
+    assert_eq!(status().await["setupRequired"], true);
+    let (_, v) = send(&t, Method::GET, "/api/v1/bootstrap", Value::Null).await;
+    assert_eq!(v["setupRequired"], true, "{v}");
+    // ...and stays pending however much state the daemon writes afterwards
+    std::fs::write(sbx.root().join("etc/cellcore/settings.json"), "{}").unwrap();
+    assert!(in_env(&t, async { crate::handlers::settle_setup_marker_at_start() }).await, "a restart does not finish the guide");
+
+    // not offered to callers that are not logged in
+    let fut = tower::ServiceExt::oneshot(t.router.clone(), request(&t, Method::GET, "/api/v1/auth/status", Body::empty(), None, false));
+    let resp = in_env(&t, fut).await.unwrap();
+    let body: Value = serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1 << 16).await.unwrap()).unwrap();
+    assert!(body.get("setupRequired").is_none(), "{body}");
+
+    let (s, v) = post(&t, "/api/v1/system/setup/complete", json!({ "skipped": true })).await;
+    assert_eq!((s, v["setupRequired"].clone()), (StatusCode::OK, json!(false)), "{v}");
+    assert!(std::fs::read_to_string(&marker).unwrap().contains("skipped"));
+    assert_eq!(status().await["setupRequired"], false);
+    assert!(!in_env(&t, async { crate::handlers::settle_setup_marker_at_start() }).await);
+
+    // the guide can be shown again
+    let (s, _) = send(&t, Method::DELETE, "/api/v1/system/setup/complete", Value::Null).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(status().await["setupRequired"], true);
+
+    // an install that was in use before the guide existed never sees it
+    std::fs::remove_file(&marker).unwrap();
+    assert!(!in_env(&t, async { crate::handlers::settle_setup_marker_at_start() }).await);
+    assert!(std::fs::read_to_string(&marker).unwrap().contains("existing-install"));
+    assert_eq!(status().await["setupRequired"], false);
+}
+
+#[tokio::test]
+async fn safe_mode_is_reported_and_exit_is_refused_when_not_in_it() {
+    let (t, _sbx) = setup_sandboxed("safe-mode", None).await;
+    let (s, v) = send(&t, Method::GET, "/api/v1/system/safe-mode", Value::Null).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!((v["active"].clone(), v["threshold"].clone(), v["windowSecs"].clone()), (json!(false), json!(4), json!(600)), "{v}");
+    let (s, _) = post(&t, "/api/v1/system/safe-mode/exit", Value::Null).await;
+    assert_eq!(s, StatusCode::CONFLICT, "never signals the process outside safe mode");
+    let (_, v) = send(&t, Method::GET, "/api/v1/bootstrap", Value::Null).await;
+    assert_eq!(v["safeMode"]["active"], false, "{v}");
+    assert_eq!(v["pendingRevert"], Value::Null, "{v}");
+}

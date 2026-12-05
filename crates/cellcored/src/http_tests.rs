@@ -297,6 +297,85 @@ async fn large_files_are_streamed_and_links_out_of_the_root_are_ignored() {
     let _ = fs::remove_dir_all(&outside);
 }
 
+/// The UI bundle is held once, not three times: a file with a brotli twin
+/// keeps only the twin in memory, a gzip twin is kept only where there is no
+/// brotli one, and whatever is not held is streamed, byte for byte the same.
+#[tokio::test]
+async fn one_representation_per_file_is_held_and_the_rest_streams_unchanged() {
+    let dir = web_root("onecopy");
+    let big: String = (0..40_000u32).map(|i| format!("export const v{i} = {i};\n")).collect();
+    assert!(big.len() as u64 > STATIC_INLINE_IDENTITY_MAX);
+    fs::write(dir.join("assets/vendor-DDDD4444.js"), &big).unwrap();
+    fs::write(dir.join("assets/vendor-DDDD4444.js.br"), b"br-twin-of-vendor").unwrap();
+    fs::write(dir.join("assets/vendor-DDDD4444.js.gz"), b"gz-twin-of-vendor").unwrap();
+    // a text file shipped without twins: gzipped once at load
+    let page_src: String = (0..8_000u32).map(|i| format!("export const p{i} = {i};\n")).collect();
+    assert!((STATIC_INLINE_IDENTITY_MAX..=STATIC_GZIP_AT_LOAD_MAX).contains(&(page_src.len() as u64)));
+    fs::write(dir.join("assets/page-EEEE5555.js"), &page_src).unwrap();
+    // more brotli twins than the budget holds
+    let blob = vec![0x5au8; 700 * 1024];
+    for i in 0..4 {
+        fs::write(dir.join(format!("assets/chunk{i}-FFFF666{i}.js")), "export {};\n").unwrap();
+        fs::write(dir.join(format!("assets/chunk{i}-FFFF666{i}.js.br")), &blob).unwrap();
+    }
+
+    let cache = Arc::new(StaticCache::new(dir.clone()));
+    let set = cache.current();
+    let vendor = &set.files["assets/vendor-DDDD4444.js"];
+    assert!(vendor.br.as_ref().is_some_and(|v| v.body.is_some()), "the brotli twin is what browsers ask for");
+    assert!(vendor.identity.body.is_none(), "the uncompressed copy is streamed");
+    assert!(vendor.gzip.as_ref().is_some_and(|v| v.body.is_none()), "the gzip twin too");
+    let page = &set.files["assets/page-EEEE5555.js"];
+    assert!(page.gzip.as_ref().is_some_and(|v| v.body.is_some()));
+    assert!(page.identity.body.is_none(), "dropped once its gzip form exists");
+    assert!(set.files["favicon.svg"].identity.body.is_some(), "a tiny file with no twin stays inline");
+    let held: u64 = set
+        .files
+        .values()
+        .flat_map(|f| [Some(&f.identity), f.br.as_ref(), f.gzip.as_ref()])
+        .flatten()
+        .filter_map(|v| v.body.as_ref().map(|b| b.len() as u64))
+        .sum();
+    assert!(held <= STATIC_CACHE_MAX_BYTES as u64, "{held}");
+    let chunks_in_ram = (0..4).filter(|i| set.files[&format!("assets/chunk{i}-FFFF666{i}.js")].br.as_ref().is_some_and(|v| v.body.is_some())).count();
+    assert!((1..4).contains(&chunks_in_ram), "the budget holds some of them, not all: {chunks_in_ram}");
+
+    let get = |uri: String, enc: &'static str| {
+        let cache = Arc::clone(&cache);
+        async move {
+            let mut b = axum::http::Request::builder().uri(uri);
+            if !enc.is_empty() {
+                b = b.header(header::ACCEPT_ENCODING, enc);
+            }
+            let r = static_handler(cache, b.body(Body::empty()).unwrap()).await;
+            let (status, ce, len) = (r.status(), hdr(&r, "content-encoding").to_string(), hdr(&r, "content-length").to_string());
+            (status, ce, len, axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap())
+        }
+    };
+    // every representation of the same file, whether held or streamed
+    let (s, ce, len, body) = get("/assets/vendor-DDDD4444.js".into(), "").await;
+    assert_eq!((s, ce.as_str(), len), (StatusCode::OK, "", big.len().to_string()));
+    assert!(body[..] == *big.as_bytes());
+    let (s, ce, _, body) = get("/assets/vendor-DDDD4444.js".into(), "br, gzip").await;
+    assert_eq!((s, ce.as_str(), &body[..]), (StatusCode::OK, "br", &b"br-twin-of-vendor"[..]));
+    let (s, ce, _, body) = get("/assets/vendor-DDDD4444.js".into(), "gzip").await;
+    assert_eq!((s, ce.as_str(), &body[..]), (StatusCode::OK, "gzip", &b"gz-twin-of-vendor"[..]));
+    let (s, ce, _, body) = get("/assets/page-EEEE5555.js".into(), "").await;
+    assert_eq!((s, ce.as_str()), (StatusCode::OK, ""));
+    assert!(body[..] == *page_src.as_bytes());
+    let (s, ce, _, body) = get("/assets/page-EEEE5555.js".into(), "gzip").await;
+    assert_eq!((s, ce.as_str()), (StatusCode::OK, "gzip"));
+    let mut plain = String::new();
+    std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(&body[..]), &mut plain).unwrap();
+    assert!(plain == page_src);
+    for i in 0..4 {
+        let (s, ce, len, body) = get(format!("/assets/chunk{i}-FFFF666{i}.js"), "br").await;
+        assert_eq!((s, ce.as_str(), len), (StatusCode::OK, "br", blob.len().to_string()), "chunk {i}");
+        assert!(body[..] == blob[..], "chunk {i}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// A page load right after an in-place upgrade gets the new shell, so the
 /// chunks it names exist; and a burst of requests costs one directory walk.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

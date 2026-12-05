@@ -387,18 +387,50 @@ pub fn resolve_pin(host: &str, port: u16, ips: &[std::net::IpAddr]) -> String {
     format!("{host}:{port}:{}", addrs.join(","))
 }
 
+/// A validated webhook URL with its host in the one spelling used for both
+/// the lookup and curl: lower case, no trailing dot. curl keys its `resolve`
+/// entries on the host exactly as it appears in the URL, so `Hooks.Example.COM`
+/// or `hooks.example.com.` in the URL would miss a pin written for
+/// `hooks.example.com` and curl would resolve the name a second time, unvetted.
+/// Returns `(url, host_without_brackets, port)`.
+pub fn canonical_webhook_url(url: &str) -> Result<(String, String, u16), String> {
+    let (scheme, rest) = url.split_once("://").ok_or("Webhook URL has no scheme")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let (authority, path) = match rest.find(['/', '?']) {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    let (_, port) = super::config::extract_url_host_port(url).ok_or("Webhook URL has no host")?;
+    // Everything before the port, as written (an IPv6 literal keeps its brackets).
+    let host_part = if authority.starts_with('[') {
+        &authority[..=authority.find(']').ok_or("Webhook URL has no host")?]
+    } else {
+        authority.rsplit_once(':').map_or(authority, |(h, _)| h)
+    };
+    let explicit_port = authority.len() > host_part.len();
+    let host = host_part.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return Err("Webhook URL has no host".into());
+    }
+    let port_part = if explicit_port { format!(":{port}") } else { String::new() };
+    let bare = host.trim_start_matches('[').trim_end_matches(']').to_string();
+    Ok((format!("{scheme}://{host}{port_part}{path}"), bare, port))
+}
+
 /// Resolve the webhook host once, refuse blocked addresses, and return the
-/// pin that makes curl use those same addresses. Checking one lookup and
+/// URL to give curl together with the pin that makes curl use those same
+/// addresses. The URL is rewritten to the canonical host spelling so the pin
+/// key always matches it. Checking one lookup and
 /// letting curl do another would let a rebinding name answer "public" here
 /// and "127.0.0.1" there. A name that does not resolve is refused: nothing
 /// unchecked is ever handed to curl. IP literals were vetted by
 /// `validate_url` and need no pin.
-async fn vet_and_pin(url: &str) -> Result<Option<String>, String> {
-    let Some((host, port)) = super::config::extract_url_host_port(url) else {
-        return Err("Webhook URL has no host".into());
-    };
-    if host.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>().is_ok() {
-        return Ok(None);
+async fn vet_and_pin(url: &str) -> Result<(String, Option<String>), String> {
+    let (url, host, port) = canonical_webhook_url(url)?;
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        // Checked again here: the canonical spelling is what curl will parse.
+        check_resolved_webhook_ips(&[ip])?;
+        return Ok((url, None));
     }
     let addrs = tokio::time::timeout(std::time::Duration::from_secs(3), tokio::net::lookup_host((host.as_str(), port)))
         .await
@@ -414,13 +446,13 @@ async fn vet_and_pin(url: &str) -> Result<Option<String>, String> {
         return Err(format!("Webhook host {host} did not resolve"));
     }
     check_resolved_webhook_ips(&ips)?;
-    Ok(Some(resolve_pin(&host, port, &ips)))
+    Ok((url, Some(resolve_pin(&host, port, &ips))))
 }
 
 async fn curl_post(url: &str, headers: &[(String, String)], body: &str) -> Result<(), String> {
     // Re-validate at send time: the stored config may predate a validator.
     let url = super::config::validate_url(url)?;
-    let pin = vet_and_pin(&url).await?;
+    let (url, pin) = vet_and_pin(&url).await?;
     for (k, v) in headers {
         super::config::validate_header_name(k)?;
         super::config::validate_header_value(v)?;
@@ -986,10 +1018,41 @@ mod tests {
         assert_eq!(resolve_pin("hooks.example.com", 8443, &[v4, v6]), "hooks.example.com:8443:93.184.216.34,[2606:2800:220:1::1]");
     }
 
+    #[test]
+    fn the_pin_key_is_the_host_exactly_as_curl_sees_it() {
+        // Case and a trailing dot are removed from the URL itself, so the
+        // host curl looks up in its resolve table is the pinned one.
+        for (given, url, host, port) in [
+            ("https://Hooks.Example.COM/a?b=C", "https://hooks.example.com/a?b=C", "hooks.example.com", 443),
+            ("https://hooks.example.com./x", "https://hooks.example.com/x", "hooks.example.com", 443),
+            ("http://HOOKS.example.com.:8080/x", "http://hooks.example.com:8080/x", "hooks.example.com", 8080),
+            ("https://hooks.example.com..", "https://hooks.example.com", "hooks.example.com", 443),
+            ("https://[2606:2800:220:1::1]:8443/x", "https://[2606:2800:220:1::1]:8443/x", "2606:2800:220:1::1", 8443),
+            ("http://93.184.216.34/x", "http://93.184.216.34/x", "93.184.216.34", 80),
+        ] {
+            let (u, h, p) = canonical_webhook_url(given).unwrap();
+            assert_eq!((u.as_str(), h.as_str(), p), (url, host, port), "{given}");
+            let pin = resolve_pin(&h, p, &["93.184.216.34".parse().unwrap()]);
+            assert!(pin.starts_with(&format!("{host}:{port}:")), "{pin}");
+            // the URL handed to curl names exactly the pinned host
+            let authority = u.split_once("://").unwrap().1.split(['/', '?']).next().unwrap().to_string();
+            let written = authority.trim_start_matches('[').split(']').next().unwrap().split(':').next().unwrap().to_string();
+            if !host.contains(':') {
+                assert_eq!(written, host, "{given}");
+            }
+        }
+        assert!(canonical_webhook_url("https://./x").is_err());
+    }
+
     #[tokio::test]
     async fn webhook_names_are_vetted_and_fail_closed() {
         // an IP literal needs no lookup and no pin
-        assert_eq!(vet_and_pin("https://93.184.216.34/hook").await, Ok(None));
+        assert_eq!(vet_and_pin("https://93.184.216.34/hook").await, Ok(("https://93.184.216.34/hook".to_string(), None)));
+        // spelled with capitals and a trailing dot it is still loopback
+        let e = vet_and_pin("https://LocalHost./hook").await.unwrap_err();
+        assert!(e.contains("blocked address"), "{e}");
+        let e = vet_and_pin("http://127.0.0.1./hook").await.unwrap_err();
+        assert!(e.contains("blocked address"), "{e}");
         // a name that resolves to loopback is refused, not handed to curl
         let e = vet_and_pin("https://localhost/hook").await.unwrap_err();
         assert!(e.contains("blocked address"), "{e}");

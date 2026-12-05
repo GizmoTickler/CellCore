@@ -1,6 +1,5 @@
 use std::{
     fs,
-    io::BufReader,
     net::SocketAddr,
     os::fd::FromRawFd,
     path::{Path, PathBuf},
@@ -25,7 +24,7 @@ use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::{TokioExecutor, TokioIo, TokioTimer},
 };
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use tokio::{
     net::TcpListener,
     sync::RwLock,
@@ -680,6 +679,9 @@ pub(crate) fn build_router(ctx: HttpCtx) -> Router {
         .route("/api/v1/cellular/bands", get(handlers::get_bands).post(handlers::post_bands))
         .route("/api/v1/cellular/mode", get(handlers::get_mode).post(handlers::post_mode))
         .route("/api/v1/cellular/cell-lock", get(handlers::get_cell_lock).post(handlers::post_cell_lock).delete(handlers::delete_cell_lock))
+        .route("/api/v1/cellular/revert", get(handlers::get_radio_revert))
+        .route("/api/v1/cellular/revert/confirm", post(handlers::post_radio_revert_confirm))
+        .route("/api/v1/cellular/revert/cancel", post(handlers::post_radio_revert_cancel))
         .route("/api/v1/cellular/scan", get(handlers::get_cell_scan).post(handlers::post_cell_scan).delete(handlers::delete_cell_scan))
         .route("/api/v1/cellular/align", get(handlers::get_antenna_align).post(handlers::post_antenna_align))
         .route("/api/v1/cellular/tower-finder", get(crate::tower_finder::get_tower_finder).put(crate::tower_finder::put_tower_finder))
@@ -704,6 +706,9 @@ pub(crate) fn build_router(ctx: HttpCtx) -> Router {
         .route("/api/v1/system/logs", get(handlers::get_logs))
         .route("/api/v1/system/maintenance", get(handlers::get_maintenance).post(handlers::post_maintenance))
         .route("/api/v1/system/reboot", post(handlers::post_reboot))
+        .route("/api/v1/system/safe-mode", get(handlers::get_safe_mode))
+        .route("/api/v1/system/safe-mode/exit", post(handlers::post_safe_mode_exit))
+        .route("/api/v1/system/setup/complete", post(handlers::post_setup_complete).delete(handlers::delete_setup_complete))
         .route("/api/v1/system/ota", get(handlers::get_ota).post(handlers::post_ota))
         .route("/api/v1/system/firmware-ab", get(crate::firmware_ab::get_firmware_ab))
         .route("/api/v1/system/firmware-ab/staged", get(crate::firmware_ab::get_firmware_ab_staged))
@@ -1188,6 +1193,12 @@ async fn ws_pump<S>(
             return;
         }
     }
+    // A radio change still on trial: the keep-or-revert dialog reappears.
+    if let Some(frame) = crate::revert::ws_initial_frame(&state)
+        && !ws_send(&mut socket, Message::Text(frame)).await
+    {
+        return;
+    }
 
     loop {
         tokio::select! {
@@ -1356,9 +1367,14 @@ fn static_path_check(path: &str) -> Result<Vec<String>, Response> {
 #[derive(Clone, Copy)]
 struct StaticHit;
 
-/// RAM the cached bodies may use. The shipped UI is ~1 MiB of precompressed
-/// variants plus fonts; anything beyond the budget is read from disk per request.
-const STATIC_CACHE_MAX_BYTES: usize = 6 * 1024 * 1024;
+/// RAM the cached bodies may use. Only what a browser asks for on the hot
+/// path is held: the brotli variant of each file (about 350 KiB for the
+/// shipped UI) and the few small files that have no precompressed twin. The
+/// gzip and uncompressed twins, fonts and icons are streamed from disk (the
+/// page cache keeps them warm, and the kernel can drop them under pressure,
+/// which it cannot do with a copy on the daemon's heap). Anything beyond the
+/// budget is streamed too.
+const STATIC_CACHE_MAX_BYTES: usize = 2 * 1024 * 1024;
 const STATIC_CACHE_MAX_FILES: usize = 2048;
 /// Largest single file read into memory (to cache and hash it). The web root
 /// is shared with the rest of the system, so anything larger that turns up
@@ -1367,9 +1383,11 @@ const STATIC_CACHE_MAX_FILES: usize = 2048;
 const STATIC_FILE_MAX_IN_RAM: u64 = 4 * 1024 * 1024;
 const STATIC_STREAM_CHUNK: u64 = 64 * 1024;
 const STATIC_MAX_DEPTH: usize = 6;
-/// An uncompressed body this small is kept in RAM even when a precompressed
-/// variant exists (clients that send no Accept-Encoding are rare).
-const STATIC_INLINE_IDENTITY_MAX: u64 = 32 * 1024;
+/// A file with no precompressed twin is kept in RAM only when it is this
+/// small (the shell, the manifest); larger ones (fonts, icons: fetched once
+/// per browser, then cached) are streamed. An uncompressed twin of a
+/// precompressed file is never kept: clients without Accept-Encoding are rare.
+const STATIC_INLINE_IDENTITY_MAX: u64 = 8 * 1024;
 /// Text files shipped without a precompressed sibling are gzipped once at
 /// load instead of on every request.
 const STATIC_GZIP_AT_LOAD_MIN: u64 = 256;
@@ -1553,18 +1571,18 @@ fn read_static_exact(path: &Path, size: u64) -> std::io::Result<Option<Vec<u8>>>
 fn load_static_set(listing: StaticListing, fingerprint: [u8; 32]) -> StaticSet {
     use std::io::Write;
     let by_rel: std::collections::HashMap<&str, &StaticEntry> = listing.iter().map(|e| (e.0.as_str(), e)).collect();
-    let mut budget = STATIC_CACHE_MAX_BYTES as u64;
+    let budget = std::cell::Cell::new(STATIC_CACHE_MAX_BYTES as u64);
     // Only a file that will be kept in RAM is read (and hashed for its
     // validator); every other one is described by its metadata alone.
-    let mut load = |entry: &StaticEntry, keep: bool| -> Option<StaticVariant> {
+    let load = |entry: &StaticEntry, keep: bool| -> Option<StaticVariant> {
         let (_, path, size, mtime_s, mtime_ns) = entry;
         let stamp = (*mtime_s, *mtime_ns);
         if keep
             && *size <= STATIC_FILE_MAX_IN_RAM
-            && *size <= budget
+            && *size <= budget.get()
             && let Some(bytes) = read_static_exact(path, *size).ok()?
         {
-            budget -= *size;
+            budget.set(budget.get() - *size);
             return Some(StaticVariant {
                 etag: static_etag(&bytes),
                 len: *size,
@@ -1592,21 +1610,23 @@ fn load_static_set(listing: StaticListing, fingerprint: [u8; 32]) -> StaticSet {
         }
         let content_type = static_content_type(rel);
         let br = by_rel.get(format!("{rel}.br").as_str()).and_then(|p| load(p, true));
-        let mut gzip = by_rel.get(format!("{rel}.gz").as_str()).and_then(|p| load(p, true));
+        // The gzip twin is held only when it is the best encoding there is.
+        let mut gzip = by_rel.get(format!("{rel}.gz").as_str()).and_then(|p| load(p, br.is_none()));
         let has_encoded = br.is_some() || gzip.is_some();
-        let Some(identity) = load(entry, !has_encoded || *size <= STATIC_INLINE_IDENTITY_MAX) else {
+        let gzip_at_load = !has_encoded
+            && static_is_text(content_type)
+            && (STATIC_GZIP_AT_LOAD_MIN..=STATIC_GZIP_AT_LOAD_MAX).contains(size);
+        let keep_identity = !has_encoded && *size <= STATIC_INLINE_IDENTITY_MAX;
+        let Some(mut identity) = load(entry, keep_identity || gzip_at_load) else {
             continue;
         };
-        if !has_encoded
-            && static_is_text(content_type)
-            && (STATIC_GZIP_AT_LOAD_MIN..=STATIC_GZIP_AT_LOAD_MAX).contains(size)
-            && let Some(raw) = identity.body.as_ref()
-        {
+        if gzip_at_load && let Some(raw) = identity.body.clone() {
             let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
-            if enc.write_all(raw).is_ok()
+            if enc.write_all(&raw).is_ok()
                 && let Ok(gz) = enc.finish()
                 && gz.len() < raw.len()
             {
+                budget.set(budget.get().saturating_sub(gz.len() as u64));
                 gzip = Some(StaticVariant {
                     etag: static_etag(&gz),
                     len: gz.len() as u64,
@@ -1615,6 +1635,13 @@ fn load_static_set(listing: StaticListing, fingerprint: [u8; 32]) -> StaticSet {
                     stamp: (0, 0),
                 });
             }
+        }
+        if !keep_identity && identity.body.is_some() {
+            // Read only to be compressed: the original is streamed for the
+            // rare client that cannot take gzip. Its validator stays the
+            // content hash taken above; size and mtime are still checked.
+            budget.set(budget.get() + identity.len);
+            identity.body = None;
         }
         files.insert(rel.clone(), Arc::new(StaticFile { content_type, identity, br, gzip }));
     }
@@ -2252,7 +2279,9 @@ pub fn resolve_tls_pair(src: &TlsSources) -> (PathBuf, PathBuf) {
     (PathBuf::from(p(target_c)), PathBuf::from(p(target_k)))
 }
 
-/// Generate a fresh 10-year ECDSA P-256 self-signed cert/key pair using `openssl`.
+/// Generate a fresh 10-year ECDSA P-384 self-signed cert/key pair (signed
+/// with SHA-384) using `openssl`. P-384 is the certificate key type for
+/// every certificate CellCore creates; see docs/TLS.md.
 pub fn generate_self_signed_cert(cert_path: &Path, key_path: &Path, lan_ip: Option<&str>) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -2292,7 +2321,8 @@ pub fn generate_self_signed_cert(cert_path: &Path, key_path: &Path, lan_ip: Opti
             "-newkey",
             "ec",
             "-pkeyopt",
-            "ec_paramgen_curve:prime256v1",
+            "ec_paramgen_curve:secp384r1",
+            "-sha384",
             "-nodes",
             "-days",
             "3650",
@@ -2328,7 +2358,7 @@ pub fn generate_self_signed_cert(cert_path: &Path, key_path: &Path, lan_ip: Opti
     crate::state::atomic_write(key_path, &key_bytes, 0o600)?;
     crate::state::atomic_write(cert_path, &cert_bytes, 0o644)?;
     eprintln!(
-        "cellcored: generated self-signed ECDSA P-256 TLS certificate at {}",
+        "cellcored: generated self-signed ECDSA P-384 TLS certificate at {}",
         cert_path.display()
     );
     Ok(())
@@ -2354,7 +2384,7 @@ fn ensure_self_signed_fallback(src: &TlsSources, lan_ip: Option<&str>) -> Result
     Ok((target_c, target_k))
 }
 
-/// Ensure a valid, loadable TLS pair exists (auto-generating a self-signed ECDSA P-256
+/// Ensure a valid, loadable TLS pair exists (auto-generating a self-signed ECDSA P-384
 /// cert under `/etc/cellcore/tls/` on factory modems that have no cert yet, or falling
 /// back to self-signed if the ACME pair has a mismatched/corrupt key).
 pub fn ensure_tls_pair(src: &TlsSources, lan_ip: Option<&str>) -> Result<(PathBuf, PathBuf), String> {
@@ -2426,8 +2456,7 @@ fn parse_asn1_time_unix(tag: u8, bytes: &[u8]) -> Option<i64> {
 /// Extract the leaf certificate's `notAfter` Unix timestamp directly in-process
 /// from PEM bytes (zero `openssl` subprocess forks).
 pub fn parse_pem_leaf_not_after_unix(pem_bytes: &[u8]) -> Result<i64, String> {
-    let mut rd = std::io::Cursor::new(pem_bytes);
-    let cert = rustls_pemfile::certs(&mut rd)
+    let cert = CertificateDer::pem_slice_iter(pem_bytes)
         .next()
         .ok_or_else(|| "no PEM certificate found".to_string())?
         .map_err(|e| format!("invalid PEM cert: {e}"))?;
@@ -2557,23 +2586,110 @@ fn extract_cert_public_key_bytes(cert_der: &[u8]) -> Result<&[u8], String> {
     Ok(&bs_body[1..])
 }
 
+/// Public-key algorithm of a certificate, read from its SubjectPublicKeyInfo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CertKeyKind {
+    EcP256,
+    EcP384,
+    EcOther,
+    Ed25519,
+    /// RSA with the modulus size in bits.
+    Rsa(u32),
+    Unknown,
+}
+
+impl CertKeyKind {
+    pub fn label(self) -> String {
+        match self {
+            Self::EcP256 => "ECDSA P-256".into(),
+            Self::EcP384 => "ECDSA P-384".into(),
+            Self::EcOther => "ECDSA (other curve)".into(),
+            Self::Ed25519 => "Ed25519".into(),
+            Self::Rsa(bits) => format!("RSA-{bits}"),
+            Self::Unknown => "unknown".into(),
+        }
+    }
+}
+
+/// Key algorithm of a DER certificate (no subprocess).
+pub fn cert_key_kind_der(cert_der: &[u8]) -> CertKeyKind {
+    const OID_EC: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+    const OID_P256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+    const OID_P384: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x22];
+    const OID_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+    const OID_ED25519: &[u8] = &[0x2b, 0x65, 0x70];
+    let parse = || -> Option<CertKeyKind> {
+        let (_, cert_seq, _) = der_read_tlv(cert_der)?;
+        let (_, mut tbs, _) = der_read_tlv(cert_seq)?;
+        if tbs.first() == Some(&0xA0) {
+            tbs = der_read_tlv(tbs)?.2;
+        }
+        for _ in 0..5 {
+            tbs = der_read_tlv(tbs)?.2;
+        }
+        let (_, spki, _) = der_read_tlv(tbs)?;
+        let (_, alg, spki_rem) = der_read_tlv(spki)?;
+        let (oid_tag, oid, params) = der_read_tlv(alg)?;
+        if oid_tag != 0x06 {
+            return None;
+        }
+        Some(if oid == OID_EC {
+            match der_read_tlv(params) {
+                Some((0x06, c, _)) if c == OID_P256 => CertKeyKind::EcP256,
+                Some((0x06, c, _)) if c == OID_P384 => CertKeyKind::EcP384,
+                _ => CertKeyKind::EcOther,
+            }
+        } else if oid == OID_ED25519 {
+            CertKeyKind::Ed25519
+        } else if oid == OID_RSA {
+            // BIT STRING { 0 unused bits, SEQUENCE { INTEGER modulus, ... } }
+            let bits = (|| {
+                let (_, bs, _) = der_read_tlv(spki_rem)?;
+                let (_, rsa_seq, _) = der_read_tlv(bs.get(1..)?)?;
+                let (_, modulus, _) = der_read_tlv(rsa_seq)?;
+                let m = modulus.iter().skip_while(|b| **b == 0).count();
+                Some((m * 8) as u32)
+            })()
+            .unwrap_or(0);
+            CertKeyKind::Rsa(bits)
+        } else {
+            CertKeyKind::Unknown
+        })
+    };
+    parse().unwrap_or(CertKeyKind::Unknown)
+}
+
+/// Key algorithm of the leaf certificate in a PEM file; `Unknown` when the
+/// file cannot be read or parsed.
+pub fn cert_key_kind_pem_file(path: &Path) -> CertKeyKind {
+    let Ok(pem) = fs::read(path) else {
+        return CertKeyKind::Unknown;
+    };
+    match CertificateDer::pem_slice_iter(&pem).next() {
+        Some(Ok(der)) => cert_key_kind_der(der.as_ref()),
+        _ => CertKeyKind::Unknown,
+    }
+}
+
 fn load_tls_config(cert_path: &Path, key_path: &Path) -> Result<rustls::ServerConfig, String> {
-    let cert_file = fs::File::open(cert_path)
-        .map_err(|e| format!("open {}: {e}", cert_path.display()))?;
-    let mut cert_reader = BufReader::new(cert_file);
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
+    // PEM parsing is rustls-pki-types' own (the unmaintained rustls-pemfile
+    // wrapper is gone). Read the files ourselves so the error names the path.
+    let cert_pem = fs::read(cert_path).map_err(|e| format!("open {}: {e}", cert_path.display()))?;
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_pem)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("parse certs {}: {e}", cert_path.display()))?;
     if certs.is_empty() {
         return Err(format!("No certificates in {}", cert_path.display()));
     }
 
-    let key_file = fs::File::open(key_path)
-        .map_err(|e| format!("open {}: {e}", key_path.display()))?;
-    let mut key_reader = BufReader::new(key_file);
-    let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut key_reader)
-        .map_err(|e| format!("parse key {}: {e}", key_path.display()))?
-        .ok_or_else(|| format!("No private key in {}", key_path.display()))?;
+    let key_pem = fs::read(key_path).map_err(|e| format!("open {}: {e}", key_path.display()))?;
+    let key: PrivateKeyDer<'static> = match PrivateKeyDer::from_pem_slice(&key_pem) {
+        Ok(k) => k,
+        Err(rustls::pki_types::pem::Error::NoItemsFound) => {
+            return Err(format!("No private key in {}", key_path.display()));
+        }
+        Err(e) => return Err(format!("parse key {}: {e}", key_path.display())),
+    };
 
     // Validate that the private key actually matches the leaf certificate's public key
     // (ServerConfig::with_single_cert only checks algorithm compatibility, not key equality).
@@ -2838,9 +2954,67 @@ mod tests {
         assert_eq!(cert, PathBuf::from(&sc));
         assert_eq!(key, PathBuf::from(&sk));
         assert!(load_tls_config(&cert, &key).is_ok(), "generated cert must load in rustls");
+        assert_eq!(cert_key_kind_pem_file(&cert), CertKeyKind::EcP384, "bootstrap cert must be P-384");
+        let text = std::process::Command::new("openssl")
+            .args(["x509", "-noout", "-text", "-in"])
+            .arg(&cert)
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&text.stdout).contains("ecdsa-with-SHA384"),
+            "bootstrap cert must be signed with SHA-384"
+        );
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(fs::metadata(&key).unwrap().permissions().mode() & 0o777, 0o600);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn certificate_key_kind_is_read_from_the_spki() {
+        let dir = std::env::temp_dir().join(format!("cc-tls-kind-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let make = |name: &str, args: &[&str]| -> PathBuf {
+            let cert = dir.join(format!("{name}.crt"));
+            let ok = std::process::Command::new("openssl")
+                .args(["req", "-x509", "-nodes", "-days", "2", "-subj", "/CN=t", "-newkey"])
+                .args(args)
+                .arg("-keyout")
+                .arg(dir.join(format!("{name}.key")))
+                .arg("-out")
+                .arg(&cert)
+                .output()
+                .unwrap();
+            assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+            cert
+        };
+        assert_eq!(cert_key_kind_pem_file(&make("rsa", &["rsa:2048"])), CertKeyKind::Rsa(2048));
+        assert_eq!(CertKeyKind::Rsa(2048).label(), "RSA-2048");
+        assert_eq!(
+            cert_key_kind_pem_file(&make("p256", &["ec", "-pkeyopt", "ec_paramgen_curve:prime256v1"])),
+            CertKeyKind::EcP256
+        );
+        assert_eq!(
+            cert_key_kind_pem_file(&make("p384", &["ec", "-pkeyopt", "ec_paramgen_curve:secp384r1"])),
+            CertKeyKind::EcP384
+        );
+        assert_eq!(cert_key_kind_pem_file(&make("ed", &["ed25519"])), CertKeyKind::Ed25519);
+        assert_eq!(cert_key_kind_pem_file(&dir.join("missing.crt")), CertKeyKind::Unknown);
+        assert_eq!(cert_key_kind_der(&[0x30, 0x03, 0x02, 0x01, 0x00]), CertKeyKind::Unknown);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn key_exchange_prefers_x25519_and_p384_certificates_can_sign() {
+        let provider = rustls::crypto::ring::default_provider();
+        assert_eq!(provider.kx_groups[0].name(), rustls::NamedGroup::X25519);
+        assert!(
+            provider
+                .signature_verification_algorithms
+                .mapping
+                .iter()
+                .any(|(s, _)| *s == rustls::SignatureScheme::ECDSA_NISTP384_SHA384)
+        );
     }
 
     async fn spawn_test_server(limits: ConnLimits) -> SocketAddr {

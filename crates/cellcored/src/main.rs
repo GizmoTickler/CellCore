@@ -20,6 +20,8 @@ mod paths;
 mod profiles;
 mod qmi;
 mod reconcile;
+mod revert;
+mod safemode;
 mod secroutes;
 mod smd;
 mod sms;
@@ -309,6 +311,9 @@ fn main() {
             process::exit(1);
         }
     };
+    // Counted only now: a refused second copy is not a start. From here to
+    // the end of the clean shutdown, any exit is an abnormal one.
+    let _ = safemode::begin(env!("CARGO_PKG_VERSION"));
     // Daemon path only, before any thread exists (the flag is per-thread).
     // The outcome goes to the daemon log once it exists; a refusal also to stderr.
     if let auth::NoNewPrivs::Refused(errno) = auth::apply_no_new_privs() {
@@ -328,6 +333,8 @@ fn main() {
 async fn async_main() {
     let _ = fs::create_dir_all(paths::p(ETC_QM_DIR));
     let _ = fs::create_dir_all(paths::p(TMP_QM_DIR));
+    // Before anything below writes its own state under /etc/cellcore.
+    let setup_required = handlers::settle_setup_marker_at_start();
     let _ = fs::create_dir_all(paths::p(&format!("{TMP_QM_DIR}/signal_graphs")));
 
     let (detected_lan, loopback_mgmt) =
@@ -457,11 +464,26 @@ async fn async_main() {
     if let Some(outcome) = auth::no_new_privs_outcome() {
         state.push_daemon_log(outcome.log_line());
     }
+    if setup_required {
+        state.push_daemon_log("First-run setup is pending");
+    }
     obs::start(&state);
-    vpn::start(&state);
-    dataplane::start(&state);
-    acme::spawn_renewal_task();
-    firmware_ab::spawn_boot_auto_confirm(state.clone());
+    if safemode::active() {
+        // Crash loop: management plane and AT channel only (see safemode.rs).
+        let banner = safemode::banner_now();
+        state.push_daemon_log(banner.clone());
+        obs::emit(obs::EventKind::SafeMode, obs::Severity::Critical, "Daemon started in safe mode", safemode::status_json());
+        eprintln!("cellcored: {banner}");
+        // Whatever a crashed native data plane left behind goes back to the
+        // vendor connection manager; with nothing left behind this is a no-op.
+        dataplane::shutdown_cleanly(&state).await;
+    } else {
+        vpn::start(&state);
+        dataplane::start(&state);
+        acme::spawn_renewal_task();
+        firmware_ab::spawn_boot_auto_confirm(state.clone());
+    }
+    revert::spawn(state.clone());
     hardening::spawn_dropbear_boot_watchdog(state.clone());
     spawn_background_tasks(state.clone(), rf_refresh_rx);
     spawn_liveness_watchdog(&state);
@@ -503,6 +525,8 @@ async fn async_main() {
     // Anything recorded during the data-plane shutdown (skipped when clean).
     let _ = tokio::task::spawn_blocking(|| obs::flush_now(true)).await;
     state.audit.flush_now();
+    // Last: only a shutdown that got this far counts as a clean one.
+    safemode::mark_clean_exit();
 }
 
 /// Upper bound for the data-plane part of a clean shutdown; below the

@@ -86,10 +86,12 @@ fn run_state() -> &'static RwLock<AcmeRunState> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AcmeIssuer {
-    #[default]
     Letsencrypt,
     LetsencryptStaging,
     Zerossl,
+    /// Google Trust Services (Google Public CA). The default issuer; needs
+    /// External Account Binding credentials from a Google Cloud project.
+    #[default]
     Google,
     GoogleStaging,
     Custom,
@@ -130,6 +132,60 @@ impl AcmeIssuer {
     }
 }
 
+/// Key type of the certificate (the key in the CSR and in `privkey.pem`).
+/// It is independent of the ACME account key, which stays P-256 because every
+/// CA accepts ES256 account signatures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum CertKeyType {
+    /// NIST P-384 (secp384r1), CSR signed with SHA-384. The default.
+    #[default]
+    #[serde(rename = "p384", alias = "P-384", alias = "ec384", alias = "secp384r1")]
+    P384,
+    /// NIST P-256 (prime256v1), CSR signed with SHA-256.
+    #[serde(rename = "p256", alias = "P-256", alias = "ec256", alias = "prime256v1")]
+    P256,
+}
+
+impl CertKeyType {
+    /// OpenSSL curve name.
+    pub fn curve(self) -> &'static str {
+        match self {
+            Self::P384 => "secp384r1",
+            Self::P256 => "prime256v1",
+        }
+    }
+
+    /// OpenSSL digest flag used to sign the CSR (matched to the curve size).
+    pub fn digest_flag(self) -> &'static str {
+        match self {
+            Self::P384 => "-sha384",
+            Self::P256 => "-sha256",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::P384 => "ECDSA P-384",
+            Self::P256 => "ECDSA P-256",
+        }
+    }
+
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::P384 => "p384",
+            Self::P256 => "p256",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "p384" | "p-384" | "ec384" | "secp384r1" => Ok(Self::P384),
+            "p256" | "p-256" | "ec256" | "prime256v1" => Ok(Self::P256),
+            other => Err(format!("unknown key type {other:?} (expected p384 or p256)")),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum ValidationMethod {
@@ -143,6 +199,9 @@ pub enum ValidationMethod {
 pub struct AcmeConfig {
     pub enabled: bool,
     pub issuer: AcmeIssuer,
+    /// Certificate key type; a config written before this field existed
+    /// gets the default (P-384) at its next issuance or renewal.
+    pub key_type: CertKeyType,
     pub custom_directory_url: String,
     pub email: String,
     pub domains: Vec<String>,
@@ -160,7 +219,8 @@ impl Default for AcmeConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            issuer: AcmeIssuer::Letsencrypt,
+            issuer: AcmeIssuer::Google,
+            key_type: CertKeyType::P384,
             custom_directory_url: String::new(),
             email: String::new(),
             domains: Vec::new(),
@@ -198,6 +258,8 @@ pub struct ActiveCertInfo {
     pub not_before: String,
     pub not_after: String,
     pub days_remaining: Option<i64>,
+    /// Public-key algorithm of the leaf, e.g. "ECDSA P-384" or "RSA-2048".
+    pub key_type: String,
 }
 
 pub fn load_config() -> AcmeConfig {
@@ -395,10 +457,14 @@ async fn sign_es256(key_path: &Path, input: &[u8]) -> Result<String, String> {
     Ok(b64url(&sig))
 }
 
-async fn generate_domain_key_and_csr_der(domains: &[String]) -> Result<(Vec<u8>, Vec<u8>), String> {
+async fn generate_domain_key_and_csr_der(
+    domains: &[String],
+    key_type: CertKeyType,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    static CSR_SEQ: AtomicU64 = AtomicU64::new(0);
     let key_out = run(
         "openssl",
-        &["ecparam", "-name", "prime256v1", "-genkey", "-noout"],
+        &["ecparam", "-name", key_type.curve(), "-genkey", "-noout"],
         ExecOpts::new(10, 16 * 1024),
     )
     .await?;
@@ -407,7 +473,12 @@ async fn generate_domain_key_and_csr_der(domains: &[String]) -> Result<(Vec<u8>,
     }
     let tmp_dir = PathBuf::from(crate::paths::p("/tmp/cellcore"));
     let _ = fs::create_dir_all(&tmp_dir);
-    let tmp_key = tmp_dir.join(format!("acme-domain-{}.key", crate::auth::now_secs()));
+    let tmp_key = tmp_dir.join(format!(
+        "acme-domain-{}-{}-{}.key",
+        std::process::id(),
+        crate::auth::now_secs(),
+        CSR_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
     atomic_write(&tmp_key, &key_out.stdout, 0o600)?;
 
     let cn = domains.first().map(String::as_str).unwrap_or("cellcore.local");
@@ -424,6 +495,7 @@ async fn generate_domain_key_and_csr_der(domains: &[String]) -> Result<(Vec<u8>,
         &[
             "req",
             "-new",
+            key_type.digest_flag(),
             "-key",
             tmp_key.to_str().unwrap_or(""),
             "-subj",
@@ -689,6 +761,7 @@ pub async fn inspect_active_cert() -> ActiveCertInfo {
     let mut info = ActiveCertInfo {
         source: source.into(),
         path: path.clone(),
+        key_type: crate::http::cert_key_kind_pem_file(Path::new(&path)).label(),
         ..Default::default()
     };
     for line in out.lines() {
@@ -1075,8 +1148,8 @@ async fn issue_inner(
     }
 
     // Generate domain private key + CSR and finalize order
-    append_log("Generating ECDSA P-256 certificate key & CSR...").await;
-    let (domain_key_pem, csr_der) = generate_domain_key_and_csr_der(&cfg.domains).await?;
+    append_log(format!("Generating {} certificate key & CSR...", cfg.key_type.label())).await;
+    let (domain_key_pem, csr_der) = generate_domain_key_and_csr_der(&cfg.domains, cfg.key_type).await?;
     let fin_resp = post_jws(
         &acct_key_path,
         &finalize_url,
@@ -1192,6 +1265,8 @@ fn redacted_config(cfg: &AcmeConfig) -> serde_json::Value {
     serde_json::json!({
         "enabled": cfg.enabled,
         "issuer": cfg.issuer,
+        "keyType": cfg.key_type,
+        "requiresEab": cfg.issuer.requires_eab(),
         "customDirectoryUrl": cfg.custom_directory_url,
         "email": cfg.email,
         "domains": cfg.domains,
@@ -1223,6 +1298,7 @@ pub async fn get_acme(State(_ctx): State<HttpCtx>) -> Response {
 pub struct PutAcmeReq {
     pub enabled: Option<bool>,
     pub issuer: Option<AcmeIssuer>,
+    pub key_type: Option<CertKeyType>,
     pub custom_directory_url: Option<String>,
     pub email: Option<String>,
     pub domains: Option<Vec<String>>,
@@ -1243,6 +1319,9 @@ pub async fn put_acme(State(ctx): State<HttpCtx>, Json(req): Json<PutAcmeReq>) -
         }
         if let Some(iss) = req.issuer {
             cfg.issuer = iss;
+        }
+        if let Some(kt) = req.key_type {
+            cfg.key_type = kt;
         }
         if let Some(u) = req.custom_directory_url {
             cfg.custom_directory_url = u.trim().to_string();
@@ -1460,6 +1539,10 @@ fn apply_cli_config_args(cfg: &mut AcmeConfig, args: &[String]) -> Result<(), St
                 cfg.issuer = parse_issuer_cli(&next_val(&mut i, "--issuer")?)?;
                 touched = true;
             }
+            "--key-type" => {
+                cfg.key_type = CertKeyType::parse(&next_val(&mut i, "--key-type")?)?;
+                touched = true;
+            }
             "--directory-url" => {
                 cfg.custom_directory_url = next_val(&mut i, "--directory-url")?.trim().to_string();
                 touched = true;
@@ -1556,7 +1639,9 @@ fn print_acme_cli_usage() {
          \x20 status [--json]      Show active TLS cert and redacted ACME configuration\n\
          \x20 config [OPTIONS]     Update ACME settings atomically in /etc/cellcore/acme.json\n\
          \x20   --enabled <true|false>\n\
-         \x20   --issuer <letsencrypt|letsencrypt-staging|zerossl|google|google-staging|custom>\n\
+         \x20   --issuer <google|google-staging|letsencrypt|letsencrypt-staging|zerossl|custom>\n\
+         \x20            (default google = Google Trust Services; needs --eab-kid/--eab-hmac)\n\
+         \x20   --key-type <p384|p256>   certificate key (default p384)\n\
          \x20   --directory-url <https://...>\n\
          \x20   --email <addr>\n\
          \x20   --domains <d1,d2>\n\
@@ -1614,9 +1699,10 @@ pub fn run_cli(args: &[String]) -> i32 {
                         .unwrap_or_else(|| "none".into()),
                 );
                 println!(
-                    "acme_enabled={} issuer={} validation={:?} domains={} dns_provider={} has_eab={}",
+                    "acme_enabled={} issuer={} key_type={} validation={:?} domains={} dns_provider={} has_eab={}",
                     cfg.enabled,
                     cfg.issuer.key_tag(),
+                    cfg.key_type.tag(),
                     cfg.validation,
                     if cfg.domains.is_empty() { "none".to_string() } else { cfg.domains.join(",") },
                     cfg.dns_provider.as_str(),
@@ -1751,6 +1837,112 @@ mod tests {
         assert!(AcmeIssuer::Google.requires_eab());
         assert!(AcmeIssuer::Custom.directory_url("http://insecure").is_err());
         assert!(AcmeIssuer::Custom.directory_url("https://ca.local/acme/directory").is_ok());
+    }
+
+    #[test]
+    fn google_trust_services_with_p384_is_the_default() {
+        let cfg = AcmeConfig::default();
+        assert_eq!(cfg.issuer, AcmeIssuer::Google);
+        assert_eq!(cfg.key_type, CertKeyType::P384);
+        assert!(cfg.issuer.requires_eab());
+        // A config saved by an older build has no keyType: it gets P-384 and
+        // keeps the issuer it named.
+        let old: AcmeConfig = serde_json::from_str(r#"{"enabled":true,"issuer":"letsencrypt","domains":["a.example.com"]}"#).unwrap();
+        assert_eq!(old.issuer, AcmeIssuer::Letsencrypt);
+        assert_eq!(old.key_type, CertKeyType::P384);
+        // An empty or new config is Google Trust Services.
+        let fresh: AcmeConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(fresh.issuer, AcmeIssuer::Google);
+        // The key type round-trips and P-256 stays selectable.
+        let p256: AcmeConfig = serde_json::from_str(r#"{"keyType":"p256"}"#).unwrap();
+        assert_eq!(p256.key_type, CertKeyType::P256);
+        let json = serde_json::to_value(AcmeConfig::default()).unwrap();
+        assert_eq!(json["keyType"], "p384");
+        assert_eq!(json["issuer"], "google");
+        assert_eq!(redacted_config(&AcmeConfig::default())["requiresEab"], true);
+        assert_eq!(CertKeyType::parse("P-384"), Ok(CertKeyType::P384));
+        assert_eq!(CertKeyType::parse("ec256"), Ok(CertKeyType::P256));
+        assert!(CertKeyType::parse("rsa2048").is_err());
+    }
+
+    fn openssl_text(args: &[&str], stdin: &[u8]) -> String {
+        use std::io::Write;
+        let mut child = std::process::Command::new("openssl")
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("openssl");
+        child.stdin.take().unwrap().write_all(stdin).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "openssl {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    #[tokio::test]
+    async fn certificate_key_and_csr_are_p384_by_default_and_p256_on_request() {
+        // Real openssl, scratch files under a private root.
+        let root = std::env::temp_dir().join(format!("qm-acme-csr-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let env = crate::paths::TestEnv { root: Some(root.to_string_lossy().into_owned()), bin: None };
+        crate::paths::TEST_ENV.scope(env, p384_csr_case()).await;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    async fn p384_csr_case() {
+        let domains = vec!["gw.example.com".to_string(), "*.gw.example.com".to_string()];
+        for (kt, curve, sig, bits) in [
+            (CertKeyType::default(), "P-384", "ecdsa-with-SHA384", "384 bit"),
+            (CertKeyType::P256, "P-256", "ecdsa-with-SHA256", "256 bit"),
+        ] {
+            let (key_pem, csr_der) = generate_domain_key_and_csr_der(&domains, kt).await.expect("key + CSR");
+            // The CSR verifies against its own key, names every domain and uses the matching digest.
+            let csr = openssl_text(&["req", "-inform", "DER", "-noout", "-text", "-verify"], &csr_der);
+            assert!(csr.contains(&format!("NIST CURVE: {curve}")), "{kt:?}: {csr}");
+            assert!(csr.contains(sig), "{kt:?}: {csr}");
+            assert!(csr.contains("DNS:gw.example.com") && csr.contains("DNS:*.gw.example.com"), "{csr}");
+            assert!(csr.contains("CN=gw.example.com") || csr.contains("CN = gw.example.com"), "{csr}");
+            // The private key that will be written to privkey.pem is on the same curve...
+            let key = openssl_text(&["ec", "-noout", "-text"], &key_pem);
+            assert!(key.contains(bits) && key.contains(&format!("NIST CURVE: {curve}")), "{kt:?}: {key}");
+            // ...and is the one in the CSR.
+            let csr_pub = openssl_text(&["req", "-inform", "DER", "-noout", "-pubkey"], &csr_der);
+            let key_pub = openssl_text(&["ec", "-pubout"], &key_pem);
+            assert_eq!(csr_pub.trim(), key_pub.trim(), "{kt:?}: CSR public key is not the generated key");
+            // rustls can load the key file as written.
+            use rustls::pki_types::pem::PemObject;
+            assert!(rustls::pki_types::PrivateKeyDer::from_pem_slice(&key_pem).is_ok());
+        }
+        // No key material is left behind in the scratch directory.
+        let left: Vec<_> = fs::read_dir(crate::paths::p("/tmp/cellcore")).map(|d| d.flatten().collect()).unwrap_or_default();
+        assert!(left.iter().all(|e| !e.file_name().to_string_lossy().starts_with("acme-domain-")), "{left:?}");
+    }
+
+    #[test]
+    fn eab_binds_the_p256_account_key_whatever_the_certificate_key_is() {
+        // RFC 8555 7.3.4: the EAB JWS is HS256 over the account JWK, keyed
+        // by the CA-issued kid, with the newAccount URL. Verify the MAC and
+        // the three protected fields, as Google's endpoint does.
+        let (jwk, _) = p256_jwk_and_thumbprint(&[7u8; 32], &[9u8; 32]);
+        let url = "https://dv.acme-v02.api.pki.goog/new-account";
+        let hmac_b64 = "c3VwZXJzZWNyZXRrZXk="; // "supersecretkey"
+        let eab = build_eab_jws(" gts-kid-123 ", hmac_b64, url, &jwk).unwrap();
+        let dec = |s: &str| {
+            let std: String = s.replace('-', "+").replace('_', "/");
+            decode_base64_std(&format!("{std}{}", "=".repeat((4 - std.len() % 4) % 4))).unwrap()
+        };
+        let protected: serde_json::Value = serde_json::from_slice(&dec(eab["protected"].as_str().unwrap())).unwrap();
+        assert_eq!(protected, serde_json::json!({ "alg": "HS256", "kid": "gts-kid-123", "url": url }));
+        let payload: serde_json::Value = serde_json::from_slice(&dec(eab["payload"].as_str().unwrap())).unwrap();
+        assert_eq!(payload, jwk);
+        assert_eq!(payload["crv"], "P-256", "the account key stays ES256 / P-256");
+        let signing_input = format!("{}.{}", eab["protected"].as_str().unwrap(), eab["payload"].as_str().unwrap());
+        let mac = hmac_sha256(b"supersecretkey", signing_input.as_bytes());
+        assert_eq!(eab["signature"].as_str().unwrap(), b64url(&mac));
+        // A key that is not base64 is refused before anything is sent.
+        assert!(build_eab_jws("kid", "not base64 !!", url, &jwk).is_err());
     }
 
     #[test]

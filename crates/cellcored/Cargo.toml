@@ -19,7 +19,6 @@ hyper-util = { version = "0.1", features = ["tokio", "server-auto", "client-lega
 futures-util = "0.3"
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "logging", "ring"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["tls12", "logging", "ring"] }
-rustls-pemfile = "2"
 # gzip for the few small static files shipped without a precompressed twin
 # (already in the tree through tower-http; no new code).
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
