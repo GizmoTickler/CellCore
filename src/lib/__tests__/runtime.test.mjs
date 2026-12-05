@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
-import { RELOAD_GUARD_MS, isChunkLoadError, isVersionSkew, mayAutoReload, shellNamesOtherBuild } from "../chunk-reload.ts";
+import { RELOAD_GUARD_MS, isChunkLoadError, isVersionSkew, mayAutoReload, shellNamesOtherBuild, skewReloadDue } from "../chunk-reload.ts";
 import { createHydrateGate } from "../hydrate-gate.ts";
 import { FRESH_FRAME_MS, mayPauseWhenHidden, wakeAction } from "../visibility-policy.ts";
 
@@ -123,6 +123,7 @@ function loadServiceWorker({ network }) {
     };
   };
   const fetched = [];
+  const registration = { unregistered: 0, unregister: async () => (registration.unregistered += 1, true) };
   const sandbox = {
     URL,
     Response,
@@ -142,6 +143,7 @@ function loadServiceWorker({ network }) {
     self: {
       location: { origin: "https://gw.test" },
       addEventListener: (type, fn) => (listeners[type] = fn),
+      registration,
       skipWaiting: async () => {},
       clients: { claim: async () => {} },
     },
@@ -163,20 +165,23 @@ function loadServiceWorker({ network }) {
     listeners.install({ waitUntil: (p) => (done = p) });
     await done;
   };
-  return { dispatch, install, fetched, shellCache: () => stores.get("cellcore-shell-test") };
+  return { dispatch, install, fetched, registration, stores, shellCache: () => stores.get("cellcore-shell-test") };
 }
 
 const html = (body, status = 200) => new Response(body, { status, headers: { "content-type": "text/html; charset=utf-8" } });
+/* A 3.x console shell carries the build marker (index.html). */
+const shell3 = (body) => html(`<meta name="cellcore-shell" content="3" />${body}`);
+const text3 = async (res) => (await res.text()).replace(/^<meta[^>]*>/, "");
 
 test("service worker leaves LuCI and every other document alone", async () => {
-  const sw = loadServiceWorker({ network: async (path) => html(path === "/" ? "SHELL" : "LUCI") });
+  const sw = loadServiceWorker({ network: async (path) => (path === "/" ? shell3("SHELL") : html("LUCI")) });
   await sw.install();
   for (const path of ["/cgi-bin/luci", "/cgi-bin/luci/admin/status", "/luci-static/x.html", "/ubus", "/ubus/session", "/some/other/page"]) {
     assert.equal(sw.dispatch(path), null, `${path} must not be intercepted`);
   }
   assert.equal(sw.dispatch("/api/v1/auth/status", "cors"), null);
   // the cached shell is still the console's
-  assert.equal(await sw.shellCache().get("/").clone().text(), "SHELL");
+  assert.equal(await text3(sw.shellCache().get("/").clone()), "SHELL");
 });
 
 test("service worker serves the cached shell when the gateway fails, and refreshes it when it answers", async () => {
@@ -185,17 +190,53 @@ test("service worker serves the cached shell when the gateway fails, and refresh
     network: async () => {
       if (mode === "down") throw new TypeError("Failed to fetch");
       if (mode === "5xx") return html("starting", 503);
-      return html(mode === "ok" ? "SHELL v1" : "SHELL v2");
+      return shell3(mode === "ok" ? "SHELL v1" : "SHELL v2");
     },
   });
   await sw.install();
   mode = "down";
-  assert.equal(await (await sw.dispatch("/")).text(), "SHELL v1");
+  assert.equal(await text3(await sw.dispatch("/")), "SHELL v1");
   mode = "5xx";
-  assert.equal(await (await sw.dispatch("/index.html")).text(), "SHELL v1");
+  assert.equal(await text3(await sw.dispatch("/index.html")), "SHELL v1");
   mode = "new";
-  assert.equal(await (await sw.dispatch("/login.html")).text(), "SHELL v2");
-  assert.equal(await sw.shellCache().get("/").clone().text(), "SHELL v2");
+  assert.equal(await text3(await sw.dispatch("/login.html")), "SHELL v2");
+  assert.equal(await text3(sw.shellCache().get("/").clone()), "SHELL v2");
+  assert.equal(sw.registration.unregistered, 0);
+});
+
+test("service worker removes itself when the gateway serves an older console (rollback to 2.1.1)", async () => {
+  let console2 = false;
+  const sw = loadServiceWorker({
+    network: async () => (console2 ? html('<div id="root"></div><script type="module" src="./assets/index-old.js"></script>') : shell3("SHELL 3")),
+  });
+  await sw.install();
+  // another, older cache name left by an earlier 3.x build goes too; foreign caches stay
+  sw.stores.set("cellcore-shell-older", new Map());
+  sw.stores.set("someone-else", new Map());
+  console2 = true;
+  const res = await sw.dispatch("/");
+  assert.match(await res.text(), /index-old\.js/, "the older console is handed through, not the cached 3.x shell");
+  assert.equal(sw.registration.unregistered, 1);
+  assert.deepEqual([...sw.stores.keys()], ["someone-else"]);
+  // a later navigation while the worker is still attached does the same, and caches nothing
+  const again = await sw.dispatch("/index.html");
+  assert.match(await again.text(), /index-old\.js/);
+  assert.equal(sw.shellCache(), undefined);
+});
+
+test("service worker install does not cache a shell without the 3.x marker", async () => {
+  const sw = loadServiceWorker({ network: async () => html("<html>2.1.1</html>") });
+  await sw.install();
+  assert.equal(sw.shellCache()?.get("/"), undefined);
+});
+
+test("version skew reloads once per daemon version, never in a loop", () => {
+  assert.equal(skewReloadDue(true, "3.0.1", null), true, "first detection after the gateway came back");
+  assert.equal(skewReloadDue(true, "3.0.1", "3.0.1"), false, "already tried for this version");
+  assert.equal(skewReloadDue(true, "3.0.2", "3.0.1"), true, "a later upgrade is a new chance");
+  assert.equal(skewReloadDue(false, "3.0.1", null), false);
+  assert.equal(skewReloadDue(true, "", null), false);
+  assert.equal(skewReloadDue(true, null, null), false);
 });
 
 test("service worker does not abort a slow navigation when no shell is cached", async () => {

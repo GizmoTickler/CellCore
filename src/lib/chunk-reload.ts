@@ -157,3 +157,37 @@ export function isVersionSkew(appVersion: string, daemonVersion: string | null |
   if (!a || !d) return false;
   return a !== d;
 }
+
+const SKEW_RELOAD_KEY = "qm-skew-reload-for";
+
+/**
+ * After an upgrade the service worker may have served the old cached shell while the gateway
+ * restarted, so the tab runs the old console against the new daemon. Is an automatic reload due?
+ * Once per daemon version per tab: `triedFor` is the daemon version a reload was last attempted
+ * for, so a skew that a reload does not cure (the gateway still serves this build) never loops.
+ */
+export function skewReloadDue(skew: boolean, daemonVersion: string | null | undefined, triedFor: string | null): boolean {
+  const d = (daemonVersion ?? "").trim();
+  return skew && d !== "" && triedFor !== d;
+}
+
+/**
+ * Version skew was detected (the gateway came back with another version): reload once, and only
+ * when the gateway demonstrably serves another build (`reloadIfNewBuild`, which also keeps its own
+ * 60 s guard). Without session storage nothing is attempted: the guard could not hold.
+ */
+export async function reloadOnceForSkew(daemonVersion: string): Promise<boolean> {
+  let triedFor: string | null;
+  try {
+    triedFor = sessionStorage.getItem(SKEW_RELOAD_KEY);
+  } catch {
+    return false;
+  }
+  if (!skewReloadDue(true, daemonVersion, triedFor)) return false;
+  try {
+    sessionStorage.setItem(SKEW_RELOAD_KEY, daemonVersion.trim());
+  } catch {
+    return false;
+  }
+  return reloadIfNewBuild();
+}
