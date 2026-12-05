@@ -11,7 +11,9 @@
 #   3. takes the package file name and SHA-256 from the verified index,
 #      downloads that exact .ipk, checks the hash, and only then installs it;
 #   4. waits for the daemon to answer with the installed version and exits
-#      non-zero with recovery steps when it does not.
+#      non-zero with recovery steps when it does not;
+#   5. keeps the verified package as the rescue package the OTA rollback and
+#      the boot watchdog restore from.
 set -eu
 
 FEED_NAME="CellCore-repo"
@@ -32,6 +34,7 @@ OPKG_CONF="$R/etc/opkg.conf"
 CUSTOM_FEEDS="$R/etc/opkg/customfeeds.conf"
 KEY_DIR="$R/etc/opkg/keys"
 KEY_FILE="$KEY_DIR/$PUBKEY_ID"
+RESCUE_DIR="$R/etc/cellcore-rescue"
 
 die() {
     echo "ERROR: $*" >&2
@@ -142,9 +145,15 @@ esac
 printf '%s' "$BEST_SHA" | grep -qE '^[0-9a-f]{64}$' || die "the feed index has no valid SHA-256 for $BEST_FILE"
 
 # 6. Package lists for dependency resolution. With check_signature on, opkg
-#    verifies each list itself; a failure here stops the install.
+#    verifies each list itself and drops one that does not verify. `opkg
+#    update` exits non-zero when any single feed fails, which must not stop
+#    the install of a file that is already pinned by the verified index: if
+#    a dependency really is unavailable, `opkg install` below fails by itself.
 echo "Updating opkg package lists..."
-opkg update || die "opkg update failed (a feed is unreachable or its signature did not verify); nothing was installed"
+if ! opkg update; then
+    echo "WARNING: opkg update reported a failure (a configured feed is unreachable or its signature did not verify)." >&2
+    echo "         Continuing: ${PKG} ${BEST_VER} is pinned by the signed CellCore index." >&2
+fi
 
 # 7. Download exactly the file the verified index names, check it, install it.
 echo "Downloading ${BEST_FILE}..."
@@ -175,6 +184,19 @@ ERROR: ${PKG} ${BEST_VER} is installed but the daemon did not report healthy.
   Remove it again:      opkg remove ${PKG}
 EOF
     exit 1
+fi
+
+# 9. Keep the package that was just verified and proven healthy as the rescue
+#    package. The version file is removed first and written last, so it never
+#    names a version other than the package next to it.
+if mkdir -p "$RESCUE_DIR" && rm -f "$RESCUE_DIR/cellcore.version" &&
+    cp -f "$WORK/$BEST_FILE" "$RESCUE_DIR/cellcore.ipk.tmp" &&
+    mv -f "$RESCUE_DIR/cellcore.ipk.tmp" "$RESCUE_DIR/cellcore.ipk" &&
+    printf '%s\n' "$BEST_VER" > "$RESCUE_DIR/cellcore.version"; then
+    echo "Rescue package staged at /etc/cellcore-rescue/cellcore.ipk (${BEST_VER})."
+else
+    rm -f "$RESCUE_DIR/cellcore.ipk.tmp"
+    echo "WARNING: could not stage the rescue package under /etc/cellcore-rescue; a failed update will be rolled back from a snapshot instead." >&2
 fi
 
 echo "Done. Open https://$(uci -q get network.lan.ipaddr || echo 192.168.225.1)/"

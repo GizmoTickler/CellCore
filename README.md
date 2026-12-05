@@ -47,7 +47,7 @@ Download the installer, check it, then run it. Do not pipe it into a shell.
 
 ```sh
 curl -fsSLo /tmp/install.sh https://raw.githubusercontent.com/GizmoTickler/CellCore/main/install.sh
-echo "7f597d3379416e61824f811d082749095c499c78c5e29ff08ad04dba39d44338  install.sh" | (cd /tmp && sha256sum -c -) && sh /tmp/install.sh
+echo "c8071e992a02c42d7763fac73bd297e2ff1fce0c21cb9ca08432d02b13ab2556  install.sh" | (cd /tmp && sha256sum -c -) && sh /tmp/install.sh
 ```
 
 The SHA-256 above is that of `install.sh` in this commit (CI fails when they differ); each release's
@@ -57,8 +57,10 @@ and use the hash from that release's notes.
 `install.sh` trusts nothing it downloads. It writes the CellCore feed key that is embedded in the
 script, turns on opkg signature checking (`option check_signature`), verifies the feed index with
 `usign` against that key (and stops if `usign` is missing), then installs exactly the `.ipk` whose
-SHA-256 the verified index records, and finally waits for the daemon to report the installed
-version.
+SHA-256 the verified index records, waits for the daemon to report the installed version, and
+keeps that package under `/etc/cellcore-rescue/` for rollbacks. A failed `opkg update` (another
+configured feed is unreachable or unsigned) is reported and does not stop the install, because the
+package is already pinned by the verified index.
 
 - **Feed key id (fingerprint):** `14647e6bee9674ba`
 - **Public key:** `RWQUZH5r7pZ0ulLC3JfaotxtUoYnUmTrN5IzN8RmZXI1xGURn1z+EKfl`

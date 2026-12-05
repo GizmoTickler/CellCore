@@ -837,8 +837,13 @@ echo "==> Staging verified rescue package -> /etc/cellcore-rescue/cellcore.ipk..
 run_remote "
   mkdir -p /etc/cellcore-rescue
   if [ -f /tmp/sdxpinn-cellcore.ipk ]; then
+    # The version file tells the OTA rollback which version this package
+    # is. It is removed first and written last so it never names another one.
+    rm -f /etc/cellcore-rescue/cellcore.version
     cp -f /tmp/sdxpinn-cellcore.ipk /etc/cellcore-rescue/cellcore.ipk.tmp && \
-      mv -f /etc/cellcore-rescue/cellcore.ipk.tmp /etc/cellcore-rescue/cellcore.ipk
+      mv -f /etc/cellcore-rescue/cellcore.ipk.tmp /etc/cellcore-rescue/cellcore.ipk && \
+      RESCUE_VER=\$(opkg list-installed sdxpinn-cellcore | awk '\$1 == \"sdxpinn-cellcore\" { print \$3; exit }') && \
+      [ -n \"\$RESCUE_VER\" ] && printf '%s\n' \"\$RESCUE_VER\" > /etc/cellcore-rescue/cellcore.version
     rm -f /tmp/sdxpinn-cellcore.ipk
   fi
 "

@@ -71,7 +71,7 @@ echo "opkg $*" >> "'"$C"'/log"
 case "$1" in
   compare-versions) [ "$(printf "%s\n%s\n" "$2" "$4" | sort -V | tail -n1)" = "$2" ] && [ "$2" != "$4" ] ;;
   update) [ ! -f "'"$C"'/update_fails" ] ;;
-  install) grep -q "^option check_signature$" "'"$C"'/root/etc/opkg.conf" || exit 9 ;;
+  install) [ ! -f "'"$C"'/install_fails" ] || exit 1; grep -q "^option check_signature$" "'"$C"'/root/etc/opkg.conf" || exit 9 ;;
 esac'
   fake cellctl '
 echo "cellctl $*" >> "'"$C"'/log"
@@ -104,6 +104,12 @@ check "installs the newest version from a local, hash-checked file" \
   grep -Eq '^opkg install /.*/sdxpinn-cellcore_2\.1\.1-1_sdxpinn\.ipk$' "$C/log"
 check "never installs by package name" bash -c "! grep -qx 'opkg install sdxpinn-cellcore' '$C/log'"
 check "asks the daemon for the installed version" grep -q 'cellctl verify .*--expect-version 2.1.1-1' "$C/log"
+check "stages the verified package as the rescue package" \
+  bash -c "[ \"\$(cat '$C/root/etc/cellcore-rescue/cellcore.ipk')\" = '$IPK_BYTES' ]"
+check "labels the rescue package with its version" \
+  bash -c "[ \"\$(cat '$C/root/etc/cellcore-rescue/cellcore.version')\" = '2.1.1-1' ]"
+check "leaves no temp file next to the rescue package" \
+  bash -c "[ \"\$(ls '$C/root/etc/cellcore-rescue' | wc -l)\" = 2 ]"
 
 echo "install.sh: refusals"
 new_case badsig
@@ -126,11 +132,21 @@ run_install
 check "package hash mismatch: non-zero exit" [ "$RC" -ne 0 ]
 check "package hash mismatch: opkg install never runs" bash -c "! grep -q '^opkg install' '$C/log'"
 
+# One configured feed is unreachable or unsigned: opkg update exits non-zero.
+# The package is pinned by the verified index, so the install goes on.
 new_case updatefail
 touch "$C/update_fails"
 run_install
-check "opkg update failure: non-zero exit" [ "$RC" -ne 0 ]
-check "opkg update failure: opkg install never runs" bash -c "! grep -q '^opkg install' '$C/log'"
+check "opkg update failure: says so" grep -q 'WARNING: opkg update reported a failure' "$C/out"
+check "opkg update failure: still installs only the hash-checked file" \
+  bash -c "[ $RC -eq 0 ] && [ \"\$(grep -c '^opkg install' '$C/log')\" = 1 ] && grep -Eq '^opkg install /.*/sdxpinn-cellcore_2\.1\.1-1_sdxpinn\.ipk$' '$C/log'"
+
+# ...and a dependency that is then missing makes opkg install fail the run.
+new_case updatefail_dep
+touch "$C/update_fails" "$C/install_fails"
+run_install
+check "opkg update and install failure: non-zero exit" [ "$RC" -ne 0 ]
+check "opkg update and install failure: no rescue package staged" [ ! -e "$C/root/etc/cellcore-rescue/cellcore.ipk" ]
 
 new_case unsafe_name
 sed -i 's|^Filename: sdxpinn-cellcore_2.1.1-1_sdxpinn.ipk|Filename: ../../etc/passwd|' "$C/feed/Packages"
@@ -142,6 +158,7 @@ touch "$C/daemon_down"
 run_install
 check "daemon not healthy after install: non-zero exit" [ "$RC" -ne 0 ]
 check "daemon not healthy after install: prints recovery steps" grep -q 'opkg remove sdxpinn-cellcore' "$C/out"
+check "daemon not healthy after install: no rescue package staged" [ ! -e "$C/root/etc/cellcore-rescue/cellcore.ipk" ]
 
 for url in 'http://feed.test/feed' 'https://feed.test/feed;reboot' 'https://user@feed.test/feed' 'ftp://feed.test/feed' 'https://feed.test/$(id)'; do
   new_case badurl
