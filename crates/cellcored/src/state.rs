@@ -107,6 +107,10 @@ pub struct ModemSnapshot {
     pub thermals: Vec<TempSensor>,
     pub identity: ModemIdentity,
     pub public_ip: Option<String>,
+    /// Raw AT replies of the last polls, kept in memory as the cache the
+    /// tiered poller reuses between slow-tier ticks. Never serialised: no
+    /// client reads it and it made up roughly a third of every frame.
+    #[serde(skip_serializing, default)]
     pub raw_commands: BTreeMap<String, String>,
 }
 
@@ -604,8 +608,14 @@ pub struct AppState {
     pub smd: SmdClient,
     pub auth: AuthStore,
     pub ws_tx: broadcast::Sender<axum::extract::ws::Utf8Bytes>,
-    #[allow(dead_code)]
+    /// Wakes the RF loop out of its inter-tick sleep (see [`AppState::wake_rf_loop`]).
     pub rf_refresh_tx: mpsc::Sender<()>,
+    /// `mono_ms()` of the last completed modem snapshot refresh by any caller
+    /// (RF loop or an interactive handler); 0 = none yet.
+    pub rf_last_refresh_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// AT device open count at which the one-line fast telemetry query was
+    /// found unsupported; 0 = not known to fail.
+    pub fast_compound_failed_open: Arc<std::sync::atomic::AtomicU64>,
     pub modem: Arc<RwLock<ModemSnapshot>>,
     pub secrets: Arc<RwLock<ModemSecrets>>,
     pub rsrp_hist: Arc<RwLock<VecDeque<SignalHistoryPoint>>>,
@@ -766,6 +776,8 @@ impl AppState {
             last_sim_slot: Arc::new(std::sync::atomic::AtomicI32::new(0)),
             sim_switched_at_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             sched_boot_checked: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            rf_last_refresh_ms: Default::default(),
+            fast_compound_failed_open: Default::default(),
             spn_cache: Default::default(),
             ab_flash: Arc::new(crate::firmware_ab::AbFlashState::new()),
             console_at_window: Arc::new(std::sync::Mutex::new(ConsoleAtWindow::default())),
@@ -790,6 +802,25 @@ impl AppState {
                 logs.pop_front();
             }
             logs.push_back(tx_line);
+        }
+    }
+
+    /// Ask the RF loop for a tick now instead of at the end of its sleep
+    /// (a viewer just attached). Never blocks; duplicates coalesce.
+    pub fn wake_rf_loop(&self) {
+        let _ = self.rf_refresh_tx.try_send(());
+    }
+
+    /// Serialise `frame` straight to its wire text (no intermediate
+    /// `serde_json::Value` tree) and send it to every WebSocket subscriber.
+    /// The text is produced once and shared by reference between subscribers.
+    /// Skipped entirely while nobody is subscribed.
+    pub fn broadcast_frame<T: Serialize>(&self, frame: &T) {
+        if self.ws_tx.receiver_count() == 0 {
+            return;
+        }
+        if let Some(text) = ws_frame(frame) {
+            let _ = self.ws_tx.send(text);
         }
     }
 
@@ -1071,6 +1102,11 @@ pub async fn save_json_compact_tmpfs_async<T: Serialize + Send + 'static>(
     tokio::task::spawn_blocking(move || save_json_compact_tmpfs(&mapped, &value, mode))
         .await
         .map_err(|e| format!("save task failed: {e}"))?
+}
+
+/// Wire text of one WebSocket frame.
+pub fn ws_frame<T: Serialize>(frame: &T) -> Option<axum::extract::ws::Utf8Bytes> {
+    serde_json::to_string(frame).ok().map(axum::extract::ws::Utf8Bytes::from)
 }
 
 pub fn format_now_hms() -> String {

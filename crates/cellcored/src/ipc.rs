@@ -230,6 +230,12 @@ pub struct IpcResponse {
     pub error: Option<String>,
 }
 
+/// True when a process accepts connections on the IPC socket at `path`
+/// (a leftover socket file with no listener refuses the connection).
+pub fn ipc_socket_is_live(path: &str) -> bool {
+    std::os::unix::net::UnixStream::connect(path).is_ok()
+}
+
 pub fn spawn_ipc_server(state: AppState, enforce_uhttpd_loopback: bool) {
     tokio::spawn(async move {
         let sock_path = ipc_socket_path();
@@ -238,6 +244,14 @@ pub fn spawn_ipc_server(state: AppState, enforce_uhttpd_loopback: bool) {
             let _ = fs::create_dir_all(parent);
         }
         if sock.exists() {
+            // Only a stale socket file is removed. One that a live process
+            // answers on belongs to another daemon and must stay reachable.
+            if ipc_socket_is_live(&sock_path) {
+                state.push_daemon_log(format!(
+                    "{sock_path} is served by another process; leaving it in place (IPC not started)"
+                ));
+                return;
+            }
             let _ = fs::remove_file(sock);
         }
         let Ok(listener) = UnixListener::bind(sock) else {

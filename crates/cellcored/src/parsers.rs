@@ -1349,31 +1349,115 @@ pub fn parse_sysfs_thermal_entry(sensor: &str, raw_millic: &str) -> Option<TempS
     })
 }
 
-pub fn read_sysfs_thermals() -> Vec<TempSensor> {
-    let base_s = crate::paths::p("/sys/class/thermal");
-    let Ok(rd) = fs::read_dir(Path::new(&base_s)) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for ent in rd.flatten() {
-        let fname = ent.file_name();
-        let Some(name) = fname.to_str() else { continue };
-        if !name.starts_with("thermal_zone") {
-            continue;
+/// Read a small pseudo-file (`/sys` attribute, `/proc/sys` value) with one
+/// `read` call. `fs::read_to_string` issues at least one more to see EOF,
+/// which doubles the syscalls of every per-tick poll.
+pub fn read_sysfs_scalar(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut f = fs::File::open(path).ok()?;
+    let mut buf = [0u8; 256];
+    let n = loop {
+        match f.read(&mut buf) {
+            Ok(n) => break n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
         }
-        let dir = ent.path();
-        let Ok(sensor) = fs::read_to_string(dir.join("type")) else {
-            continue;
-        };
-        let Ok(temp_raw) = fs::read_to_string(dir.join("temp")) else {
-            continue;
-        };
-        if let Some(t) = parse_sysfs_thermal_entry(&sensor, &temp_raw) {
-            out.push(t);
+    };
+    std::str::from_utf8(&buf[..n]).ok().map(str::to_string)
+}
+
+/// Read a `/proc` text file in large chunks until EOF (normally one data
+/// read plus the EOF read), capped at `max` bytes. `fs::read_to_string`
+/// grows from a 32-byte probe on files that report size 0, which costs
+/// several times the reads for `/proc/net/dev` and `/proc/meminfo`.
+pub fn read_proc_text(path: &str, max: usize) -> Option<String> {
+    use std::io::Read;
+    let mut f = fs::File::open(path).ok()?;
+    let mut out = Vec::with_capacity(8192.min(max));
+    let mut chunk = [0u8; 8192];
+    while out.len() < max {
+        match f.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&chunk[..n.min(max - out.len())]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
         }
     }
-    out.sort_by(|a, b| a.sensor.cmp(&b.sensor));
-    out
+    String::from_utf8(out).ok()
+}
+
+/// How long the list of thermal zones (their paths and `type` names, which
+/// do not change at runtime) is reused before the directory is listed again.
+const THERMAL_ZONE_RESCAN_SECS: u64 = 600;
+
+/// Thermal zones found under one sysfs base directory. Only `temp` is read
+/// per sample; the directory listing and the `type` files are read when the
+/// cache is empty, was built for another base, or is older than
+/// [`THERMAL_ZONE_RESCAN_SECS`].
+#[derive(Default)]
+pub struct ThermalZoneCache {
+    base: String,
+    /// (`.../temp` path, zone type).
+    zones: Vec<(std::path::PathBuf, String)>,
+    scanned_at: Option<std::time::Instant>,
+}
+
+impl ThermalZoneCache {
+    fn rescan(&mut self, base: &str, now: std::time::Instant) {
+        self.base = base.to_string();
+        self.zones.clear();
+        self.scanned_at = Some(now);
+        let Ok(rd) = fs::read_dir(Path::new(base)) else {
+            return;
+        };
+        for ent in rd.flatten() {
+            let fname = ent.file_name();
+            let Some(name) = fname.to_str() else { continue };
+            if !name.starts_with("thermal_zone") {
+                continue;
+            }
+            let dir = ent.path();
+            let Some(sensor) = read_sysfs_scalar(&dir.join("type")) else {
+                continue;
+            };
+            self.zones.push((dir.join("temp"), sensor.trim().to_string()));
+        }
+    }
+
+    pub fn read(&mut self, base: &str, now: std::time::Instant) -> Vec<TempSensor> {
+        // An empty list is retried sooner: zones can register after boot.
+        let max_age = if self.zones.is_empty() { 30 } else { THERMAL_ZONE_RESCAN_SECS };
+        let stale = self.base != base
+            || self.scanned_at.is_none_or(|t| now.saturating_duration_since(t).as_secs() >= max_age);
+        if stale {
+            self.rescan(base, now);
+        }
+        let mut out = Vec::with_capacity(self.zones.len());
+        for (temp_path, sensor) in &self.zones {
+            let Some(temp_raw) = read_sysfs_scalar(temp_path) else {
+                continue;
+            };
+            if let Some(t) = parse_sysfs_thermal_entry(sensor, &temp_raw) {
+                out.push(t);
+            }
+        }
+        out.sort_by(|a, b| a.sensor.cmp(&b.sensor));
+        out
+    }
+}
+
+static THERMAL_ZONES: std::sync::Mutex<ThermalZoneCache> = std::sync::Mutex::new(ThermalZoneCache {
+    base: String::new(),
+    zones: Vec::new(),
+    scanned_at: None,
+});
+
+pub fn read_sysfs_thermals() -> Vec<TempSensor> {
+    let base = crate::paths::p("/sys/class/thermal");
+    THERMAL_ZONES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .read(&base, std::time::Instant::now())
 }
 
 pub fn parse_mbn_list(resp: &str) -> Vec<MbnProfile> {
@@ -1772,5 +1856,65 @@ mod tests {
             assert!(obj.contains_key(key), "missing key {key} in {v}");
             assert!(obj[key].is_null(), "expected null for {key}, got {}", obj[key]);
         }
+    }
+
+    #[test]
+    fn thermal_zone_list_is_cached_and_only_temp_is_reread() {
+        let sbx = crate::paths::TestSandbox::new("thermal-cache");
+        sbx.write("/sys/class/thermal/thermal_zone0/type", "sdr0-pa1\n");
+        sbx.write("/sys/class/thermal/thermal_zone0/temp", "41250\n");
+        sbx.write("/sys/class/thermal/cooling_device0/type", "ignored\n");
+        let base = crate::paths::p("/sys/class/thermal");
+        let t0 = std::time::Instant::now();
+        let at = |s: u64| t0 + std::time::Duration::from_secs(s);
+        let mut cache = ThermalZoneCache::default();
+
+        let first = cache.read(&base, at(0));
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].celsius, 41.3);
+
+        // A new temperature is seen at once; the zone's name is not read
+        // again (a changed `type` file is ignored until the rescan).
+        sbx.write("/sys/class/thermal/thermal_zone0/temp", "55000\n");
+        sbx.write("/sys/class/thermal/thermal_zone0/type", "renamed\n");
+        sbx.write("/sys/class/thermal/thermal_zone1/type", "late-zone\n");
+        sbx.write("/sys/class/thermal/thermal_zone1/temp", "30000\n");
+        let second = cache.read(&base, at(15));
+        assert_eq!(second.len(), 1);
+        assert_eq!((second[0].sensor.as_str(), second[0].celsius), ("sdr0-pa1", 55.0));
+
+        // After the rescan period the directory is listed again.
+        let third = cache.read(&base, at(THERMAL_ZONE_RESCAN_SECS));
+        let names: Vec<&str> = third.iter().map(|t| t.sensor.as_str()).collect();
+        assert_eq!(names, ["late-zone", "renamed"]);
+
+        // A different base (another sandbox / mount) never reuses the list.
+        let other = crate::paths::TestSandbox::new("thermal-cache-other");
+        let other_base = crate::paths::p("/sys/class/thermal");
+        assert_ne!(other_base, base);
+        assert!(cache.read(&other_base, at(THERMAL_ZONE_RESCAN_SECS + 1)).is_empty());
+        // An empty list is retried soon: zones can register after boot.
+        other.write("/sys/class/thermal/thermal_zone0/type", "xo-therm\n");
+        other.write("/sys/class/thermal/thermal_zone0/temp", "25000\n");
+        assert!(cache.read(&other_base, at(THERMAL_ZONE_RESCAN_SECS + 10)).is_empty());
+        assert_eq!(cache.read(&other_base, at(THERMAL_ZONE_RESCAN_SECS + 40)).len(), 1);
+    }
+
+    #[test]
+    fn pseudo_file_readers_return_whole_contents() {
+        let sbx = crate::paths::TestSandbox::new("pseudo-read");
+        sbx.write("/sys/class/net/eth0/speed", "2500\n");
+        let p = crate::paths::p("/sys/class/net/eth0/speed");
+        assert_eq!(read_sysfs_scalar(Path::new(&p)).as_deref(), Some("2500\n"));
+        assert_eq!(read_sysfs_scalar(Path::new(&crate::paths::p("/sys/missing"))), None);
+
+        // Larger than one chunk: read to EOF, and capped at `max`.
+        let big: String = (0..2000).map(|i| format!("iface{i}: 1 2 3 4 5 6 7 8 9 10 11 12\n")).collect();
+        assert!(big.len() > 3 * 8192);
+        sbx.write("/proc/net/dev", &big);
+        let path = crate::paths::p("/proc/net/dev");
+        assert_eq!(read_proc_text(&path, 1 << 20).as_deref(), Some(big.as_str()));
+        assert_eq!(read_proc_text(&path, 10_000).map(|s| s.len()), Some(10_000));
+        assert_eq!(read_proc_text(&crate::paths::p("/proc/missing"), 1024), None);
     }
 }

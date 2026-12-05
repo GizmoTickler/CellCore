@@ -192,6 +192,14 @@ pub fn start(state: &AppState) {
         // A restart in the middle of an episode: keep counting from here.
         lock(&OBS.failover).resume(ep.clone());
     }
+    // A scheduled reboot deferred by a previous run: dropped if the device
+    // has rebooted since, otherwise kept with the age it already has.
+    failover::reconcile_deferral_at_start(
+        &mut prev,
+        &mut lock(&OBS.failover),
+        crate::auth::now_secs(),
+        crate::ipc::read_proc_uptime_secs(),
+    );
     let dirty_at_start = disk_baseline.as_ref() != Some(&prev);
     *lock(&OBS.last_flushed) = disk_baseline;
     *lock(&OBS.persisted) = prev;

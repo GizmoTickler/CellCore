@@ -73,8 +73,27 @@ fn flock_file(path: &str, blocking: bool) -> Result<Option<DeviceLock>, String> 
 
 /// Daemon side: block until the device lock is ours (a CLI fallback that is
 /// mid-sequence finishes first).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn acquire_daemon_lock(path: &str) -> Result<DeviceLock, String> {
     flock_file(path, true)?.ok_or_else(|| "lock unavailable".to_string())
+}
+
+/// Daemon start: take the device lock, waiting at most `wait` for a holder
+/// to let go (a CLI fallback finishing its sequence, or the previous daemon
+/// still shutting down during a restart). `Ok(None)` means another process
+/// still holds it: the caller must not touch the modem, reconcile or the IPC
+/// socket.
+pub fn acquire_daemon_lock_within(path: &str, wait: Duration) -> Result<Option<DeviceLock>, String> {
+    let deadline = Instant::now() + wait;
+    loop {
+        if let Some(lock) = flock_file(path, false)? {
+            return Ok(Some(lock));
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// Any other process running as `cellcored` (covers daemons from older

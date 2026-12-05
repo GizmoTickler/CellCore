@@ -177,6 +177,59 @@ fn resolve_listen_addrs(
     format_listen_addrs_with_extra(detected_lan, loopback_mgmt, port)
 }
 
+/// How long a starting daemon waits for the device lock before giving up.
+/// Longer than procd's kill timeout for the previous instance (30 s in the
+/// init script) and than the CLI's direct-access budget, so a restart or a
+/// CLI fallback in progress never makes the new daemon exit.
+const DAEMON_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(40);
+
+const DAEMON_USAGE: &str = "usage: cellcored                      run the daemon (no arguments)
+       cellcored --version | -V | version
+       cellcored verify | upgrade [...]
+       cellcored overlay | firmware-flash | acme | security [...]
+       cellcored reconcile | dataplane-restore";
+
+/// The daemon itself takes no arguments. Anything `main` did not recognise
+/// as a subcommand is a mistake and must never start a second daemon.
+fn daemon_args_verdict(first_arg: Option<&str>) -> Result<(), String> {
+    match first_arg {
+        None => Ok(()),
+        Some(other) => Err(format!("cellcored: unknown argument '{other}'\n{DAEMON_USAGE}")),
+    }
+}
+
+/// Single-instance guard, run before anything touches the modem, the system
+/// configuration or the IPC socket. `Ok(lock)` is the device lock to hold for
+/// the daemon's lifetime (`None` only when the lock file itself cannot be
+/// used, in which case the CLI falls back to process detection as before).
+/// `Err` means another daemon is alive: the caller exits non-zero.
+fn single_instance_guard(
+    lock_path: &str,
+    sock_path: &str,
+    wait: std::time::Duration,
+) -> Result<Option<cli::DeviceLock>, String> {
+    let lock = match cli::acquire_daemon_lock_within(lock_path, wait) {
+        Ok(Some(lock)) => Some(lock),
+        Ok(None) => {
+            return Err(format!(
+                "another instance holds {lock_path}; refusing to start a second daemon"
+            ));
+        }
+        Err(e) => {
+            eprintln!("cellcored: device lock unavailable ({e}); CLI falls back to process detection");
+            None
+        }
+    };
+    // A daemon that does not hold the lock (an older build, or one that
+    // could not open the lock file) still answers on its socket.
+    if ipc::ipc_socket_is_live(sock_path) {
+        return Err(format!(
+            "another instance answers on {sock_path}; refusing to start a second daemon"
+        ));
+    }
+    Ok(lock)
+}
+
 fn main() {
     let _ = rustls_rustcrypto::provider().install_default();
 
@@ -198,6 +251,10 @@ fn main() {
     match args.get(1).map(|s| s.as_str()) {
         Some("--version" | "-V" | "version") => {
             println!("cellcored {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        Some("--help" | "-h" | "help") => {
+            println!("{DAEMON_USAGE}");
             return;
         }
         Some("verify" | "upgrade") => {
@@ -229,8 +286,29 @@ fn main() {
             let code = dataplane::run_dataplane_restore_cli();
             process::exit(code);
         }
-        _ => {}
+        other => {
+            if let Err(msg) = daemon_args_verdict(other) {
+                eprintln!("{msg}");
+                process::exit(2);
+            }
+        }
     }
+
+    // Own the AT device for the daemon's whole lifetime; `r10-modem-ctl` /
+    // `cellctl` only open it directly when they can take this lock. Taken
+    // before the boot reconcile, the AT device and the IPC socket so a second
+    // copy of the daemon can never disturb the running one.
+    let device_lock = match single_instance_guard(
+        &cli::daemon_lock_path(),
+        &ipc::ipc_socket_path(),
+        DAEMON_LOCK_WAIT,
+    ) {
+        Ok(lock) => lock,
+        Err(msg) => {
+            eprintln!("cellcored: {msg}");
+            process::exit(1);
+        }
+    };
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -239,6 +317,7 @@ fn main() {
         .expect("Failed to create tokio runtime");
 
     rt.block_on(async_main());
+    drop(device_lock);
 }
 
 async fn async_main() {
@@ -279,15 +358,6 @@ async fn async_main() {
     let smd_dev = paths::smd_device();
     let www_dir = PathBuf::from(env::var("QM_WWW_DIR").unwrap_or_else(|_| paths::p("/www")));
 
-    // Own the AT device for the daemon's whole lifetime; `r10-modem-ctl` /
-    // `cellctl` only open it directly when they can take this lock.
-    let lock_path = cli::daemon_lock_path();
-    let device_lock = tokio::task::spawn_blocking(move || cli::acquire_daemon_lock(&lock_path))
-        .await
-        .unwrap_or_else(|e| Err(e.to_string()));
-    if let Err(e) = &device_lock {
-        eprintln!("cellcored: device lock unavailable ({e}); CLI falls back to process detection");
-    }
     let smd = SmdClient::spawn(smd_dev);
     let auth = AuthStore::new(paths::p(SESSION_DIR));
     auth.ensure_dir();
@@ -370,6 +440,8 @@ async fn async_main() {
         last_sim_slot: Arc::new(std::sync::atomic::AtomicI32::new(0)),
         sim_switched_at_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         sched_boot_checked: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        rf_last_refresh_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        fast_compound_failed_open: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         spn_cache: Arc::new(RwLock::new((String::new(), String::new(), String::new()))),
         ab_flash: Arc::new(firmware_ab::AbFlashState::new()),
         console_at_window: Arc::new(std::sync::Mutex::new(state::ConsoleAtWindow::default())),
@@ -407,12 +479,27 @@ async fn async_main() {
             _ = int.recv() => {},
         }
     }
-    dataplane::shutdown_cleanly(&state).await;
+    // Persist first: these are bounded local writes, and the data-plane
+    // shutdown below can take many seconds (supervisor wait, vendor restore).
+    // If procd's kill timeout lands in the middle of that, counters, events,
+    // the audit tail and the clean-shutdown flag are already on flash.
     flush_persistent_state(&state).await;
-    state.push_daemon_log("cellcored shutting down cleanly");
     state.audit.flush_now();
-    drop(device_lock);
+    if tokio::time::timeout(DATAPLANE_SHUTDOWN_BUDGET, dataplane::shutdown_cleanly(&state))
+        .await
+        .is_err()
+    {
+        state.push_daemon_log("dataplane shutdown exceeded its budget; exiting");
+    }
+    state.push_daemon_log("cellcored shutting down cleanly");
+    // Anything recorded during the data-plane shutdown (skipped when clean).
+    let _ = tokio::task::spawn_blocking(|| obs::flush_now(true)).await;
+    state.audit.flush_now();
 }
+
+/// Upper bound for the data-plane part of a clean shutdown; below the
+/// `term_timeout` the init script gives procd before it sends SIGKILL.
+const DATAPLANE_SHUTDOWN_BUDGET: std::time::Duration = std::time::Duration::from_secs(25);
 
 #[cfg(test)]
 mod tests {
@@ -428,12 +515,100 @@ mod tests {
     }
 
     #[test]
+    fn init_script_kill_timeout_covers_clean_shutdown() {
+        // procd sends SIGKILL `term_timeout` seconds after SIGTERM (default 5).
+        // It must exceed the data-plane shutdown budget, and the next
+        // daemon's lock wait must exceed it in turn.
+        let init = include_str!("../../../scripts/etc/init.d/cellcored");
+        let line = init
+            .lines()
+            .find(|l| l.contains("procd_set_param term_timeout"))
+            .expect("term_timeout line");
+        let secs: u64 = line.split_whitespace().last().unwrap().parse().expect("seconds");
+        assert!(secs > super::DATAPLANE_SHUTDOWN_BUDGET.as_secs(), "{line}");
+        assert!(super::DAEMON_LOCK_WAIT.as_secs() > secs, "{line}");
+    }
+
+    #[test]
     fn crate_version_matches_package() {
         // The package version in CONTROL/control is the crate version plus a
         // package revision ("2.1.1-1").
         let control = include_str!("../../../packaging/sdxpinn-cellcore/CONTROL/control");
         let pkg = control.lines().find_map(|l| l.strip_prefix("Version:")).expect("Version field").trim();
         assert_eq!(crate::ota::upstream_version(pkg), env!("CARGO_PKG_VERSION"), "CONTROL/control says {pkg}");
+    }
+
+    #[test]
+    fn unknown_arguments_never_start_a_daemon() {
+        assert!(super::daemon_args_verdict(None).is_ok());
+        // `cellcored r10 metrics` once started a second daemon on a live unit.
+        for bad in ["r10", "metrics", "status", "--foreground", ""] {
+            let err = super::daemon_args_verdict(Some(bad)).expect_err(bad);
+            assert!(err.contains("unknown argument"), "{err}");
+            assert!(err.contains("usage: cellcored"), "{err}");
+        }
+    }
+
+    fn guard_paths(tag: &str) -> (std::path::PathBuf, String, String) {
+        let dir = std::env::temp_dir().join(format!("cc-guard-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = dir.join("cellcored.lock").to_str().unwrap().to_string();
+        let sock = dir.join("cellcored.sock").to_str().unwrap().to_string();
+        (dir, lock, sock)
+    }
+
+    #[test]
+    fn second_instance_is_refused_while_the_lock_is_held() {
+        use std::time::{Duration, Instant};
+        let (dir, lock, sock) = guard_paths("lock");
+        let first = super::single_instance_guard(&lock, &sock, Duration::from_millis(50))
+            .expect("first instance starts")
+            .expect("lock taken");
+        let t0 = Instant::now();
+        let err = super::single_instance_guard(&lock, &sock, Duration::from_millis(250))
+            .err()
+            .expect("second instance must be refused");
+        assert!(err.contains("another instance holds"), "{err}");
+        assert!(t0.elapsed() >= Duration::from_millis(250), "waited for the holder first");
+        // The holder going away (restart, CLI fallback done) lets the next one in.
+        drop(first);
+        assert!(super::single_instance_guard(&lock, &sock, Duration::from_millis(50)).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn lock_wait_lets_a_restarting_predecessor_finish() {
+        use std::time::Duration;
+        let (dir, lock, sock) = guard_paths("handover");
+        let old = crate::cli::acquire_daemon_lock_within(&lock, Duration::ZERO).unwrap().expect("old daemon");
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(old);
+        });
+        let got = super::single_instance_guard(&lock, &sock, Duration::from_secs(10)).expect("new daemon starts");
+        assert!(got.is_some());
+        releaser.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn live_ipc_socket_refuses_start_and_is_left_in_place() {
+        use std::time::Duration;
+        let (dir, lock, sock) = guard_paths("sock");
+        // A daemon that does not hold the lock but answers on the socket.
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let err = super::single_instance_guard(&lock, &sock, Duration::from_millis(50))
+            .err()
+            .expect("live socket must refuse the start");
+        assert!(err.contains("answers on"), "{err}");
+        assert!(std::path::Path::new(&sock).exists(), "live socket must not be unlinked");
+        assert!(std::os::unix::net::UnixStream::connect(&sock).is_ok(), "still reachable");
+        // Once that process is gone the leftover file is stale and no obstacle.
+        drop(listener);
+        assert!(!crate::ipc::ipc_socket_is_live(&sock));
+        assert!(super::single_instance_guard(&lock, &sock, Duration::from_millis(50)).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

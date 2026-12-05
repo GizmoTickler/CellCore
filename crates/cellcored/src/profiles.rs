@@ -505,7 +505,11 @@ pub async fn toggle_profile_pause(index: usize, paused: bool) -> Result<(), Prof
 }
 
 static LAST_DRIFT_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Epoch minute of the reboot slot last acted on (run, skipped or deferred).
 static LAST_REBOOT_MIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Epoch minute at which the reboot schedule was last evaluated with a valid
+/// wall clock; 0 = not yet. The next evaluation covers the minutes after it.
+static LAST_SCHED_EVAL_MIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// What the drift check last did, so it applies a fix once instead of every
 /// 5 minutes when the modem does not (or cannot yet) reflect it.
@@ -856,8 +860,10 @@ pub async fn tick_cell_lock_scheduler(
     }
 }
 
-pub async fn tick_profiles_and_schedules(state: &AppState) {
-    // 1. QuecProfiles drift check every 5 min (monotonic clock, read-first, non-disruptive)
+/// QuecProfiles drift check every 5 min (monotonic clock, read-first,
+/// non-disruptive). Runs AT commands, so it lives apart from
+/// [`tick_scheduled_reboot`]: a slow modem must not delay a scheduled reboot.
+pub async fn tick_profile_drift(state: &AppState) {
     let mono_now = mono_secs();
     let last_drift = LAST_DRIFT_SECS.load(std::sync::atomic::Ordering::Relaxed);
     let failover_active = crate::obs::failover::is_active();
@@ -868,64 +874,122 @@ pub async fn tick_profiles_and_schedules(state: &AppState) {
         LAST_DRIFT_SECS.store(mono_now, std::sync::atomic::Ordering::Relaxed);
         sync_active_iccid_profile(state, mono_now).await;
     }
+}
 
-    // 2. Scheduled Cell Lock & Scheduled Reboot in local wall-clock time
-    let now = now_secs();
-    let (hhmm, now_min, weekday) = {
-        let dt = crate::tz::local_at(now as i64);
-        (
-            format!("{:02}:{:02}", dt.hour, dt.minute),
-            u16::from(dt.hour) * 60 + u16::from(dt.minute),
-            dt.weekday_name(),
-        )
+/// A scheduled reboot whose minute was missed (the schedule task was late,
+/// or the clock stepped over it) still runs if it is at most this late.
+/// Small on purpose: a daemon that comes back hours later must not reboot.
+pub const SCHEDULED_REBOOT_CATCHUP_MINS: u64 = 5;
+
+/// The scheduled-reboot slot (as an epoch minute) that falls inside the
+/// window `(last_eval_min, now_min]`, if any. The window never reaches back
+/// more than [`SCHEDULED_REBOOT_CATCHUP_MINS`]; with no previous evaluation,
+/// or a clock that did not move forward, only the current minute counts.
+///
+/// The old check compared the current `HH:MM` for equality from a loop whose
+/// period was longer than a minute, so the slot was skipped whenever no tick
+/// landed inside it.
+pub fn scheduled_reboot_slot_due(
+    time_hhmm: &str,
+    days: &[String],
+    last_eval_min: Option<u64>,
+    now_min: u64,
+    local_at: impl Fn(i64) -> crate::tz::LocalDateTime,
+) -> Option<u64> {
+    let first = match last_eval_min {
+        Some(prev) if prev < now_min => {
+            (prev + 1).max(now_min.saturating_sub(SCHEDULED_REBOOT_CATCHUP_MINS))
+        }
+        _ => now_min,
     };
+    (first..=now_min).find(|&m| {
+        let dt = local_at((m * 60) as i64);
+        format!("{:02}:{:02}", dt.hour, dt.minute) == time_hhmm
+            && days.iter().any(|d| d.eq_ignore_ascii_case(dt.weekday_name()))
+    })
+}
+
+/// Scheduled Cell Lock in local wall-clock time. Called every 60 s from its
+/// own task: it waits for the radio lock and for AT replies, which the
+/// scheduled reboot must never wait behind.
+pub async fn tick_cell_lock_schedule(state: &AppState) {
+    let now_min = {
+        let dt = crate::tz::local_at(now_secs() as i64);
+        u16::from(dt.hour) * 60 + u16::from(dt.minute)
+    };
+    let cfg = state.settings.read().await.clone();
+    tick_cell_lock_scheduler(state, &cfg, now_min).await;
+}
+
+/// Scheduled Reboot in local wall-clock time. Called every 20 s from its own
+/// task (never behind PHY polling, the public-IP lookup, the profile drift
+/// check or the cell-lock scheduler). Nothing here waits on the modem.
+pub async fn tick_scheduled_reboot(state: &AppState) {
+    let now = now_secs();
 
     let cfg = state.settings.read().await.clone();
-    if cfg.scheduled_reboot_enabled
-        && cfg.scheduled_reboot_time == hhmm
-        && cfg.scheduled_reboot_days.iter().any(|d| d.eq_ignore_ascii_case(weekday))
-    {
+    if !cfg.scheduled_reboot_enabled {
+        // Enabling it later starts from that minute, not from a stale window.
+        LAST_SCHED_EVAL_MIN.store(0, std::sync::atomic::Ordering::Relaxed);
+    } else {
         let this_min = now / 60;
-        if LAST_REBOOT_MIN.load(std::sync::atomic::Ordering::Relaxed) != this_min {
+        // A pre-NTP clock anchors nothing: the jump to real time must not
+        // look like a missed slot.
+        let clock_valid = now >= crate::state::MIN_VALID_WALL_CLOCK_SECS;
+        let last_eval = LAST_SCHED_EVAL_MIN.load(std::sync::atomic::Ordering::Relaxed);
+        let slot = scheduled_reboot_slot_due(
+            &cfg.scheduled_reboot_time,
+            &cfg.scheduled_reboot_days,
+            (clock_valid && last_eval != 0).then_some(last_eval),
+            this_min,
+            crate::tz::local_at,
+        );
+        if clock_valid {
+            LAST_SCHED_EVAL_MIN.store(this_min, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(slot_min) = slot
+            && LAST_REBOOT_MIN.load(std::sync::atomic::Ordering::Relaxed) != slot_min
+        {
+            LAST_REBOOT_MIN.store(slot_min, std::sync::atomic::Ordering::Relaxed);
+            let late_mins = this_min.saturating_sub(slot_min);
+            let weekday = crate::tz::local_at((slot_min * 60) as i64).weekday_name();
             let uptime = read_proc_uptime_secs();
             let last_persisted = read_last_scheduled_reboot_min();
             if let Err(reason) = should_allow_scheduled_reboot(now, uptime, last_persisted) {
-                LAST_REBOOT_MIN.store(this_min, std::sync::atomic::Ordering::Relaxed);
                 state.push_daemon_log(format!("Scheduled reboot skipped: {reason}"));
             } else if state.ab_flash.job.read().await.running {
-                LAST_REBOOT_MIN.store(this_min, std::sync::atomic::Ordering::Relaxed);
                 state.push_daemon_log(
                     "Scheduled reboot deferred: A/B NAND firmware flash is in progress",
                 );
                 crate::obs::failover::defer_scheduled_reboot(now);
             } else if crate::obs::failover::is_active() {
-                LAST_REBOOT_MIN.store(this_min, std::sync::atomic::Ordering::Relaxed);
                 state.push_daemon_log("Scheduled reboot deferred: modem is carrying failover traffic");
                 crate::obs::failover::defer_scheduled_reboot(now);
+            } else if let Err(e) = persist_last_scheduled_reboot_min(this_min) {
+                state.push_daemon_log(format!(
+                    "Scheduled reboot aborted: failed to persist last_scheduled_reboot_min: {e}"
+                ));
             } else {
-                LAST_REBOOT_MIN.store(this_min, std::sync::atomic::Ordering::Relaxed);
-                if let Err(e) = persist_last_scheduled_reboot_min(this_min) {
-                    state.push_daemon_log(format!(
-                        "Scheduled reboot aborted: failed to persist last_scheduled_reboot_min: {e}"
-                    ));
-                } else {
+                if late_mins == 0 {
                     state.push_daemon_log("Scheduled reboot triggered");
-                    crate::obs::emit(
-                        crate::obs::EventKind::ScheduledReboot,
-                        crate::obs::Severity::Info,
-                        "Scheduled reboot",
-                        serde_json::json!({ "time": hhmm, "day": weekday, "ran": true }),
-                    );
-                    crate::obs::set_boot_reason("scheduled reboot");
-                    crate::telemetry::flush_persistent_state(state).await;
-                    let _ = run_cmd("sync", &[], Duration::from_secs(3)).await;
-                    let _ = run_cmd("/sbin/reboot", &[], Duration::from_secs(3)).await;
+                } else {
+                    state.push_daemon_log(format!(
+                        "Scheduled reboot triggered ({late_mins} min after its slot)"
+                    ));
                 }
+                crate::obs::emit(
+                    crate::obs::EventKind::ScheduledReboot,
+                    crate::obs::Severity::Info,
+                    "Scheduled reboot",
+                    serde_json::json!({ "time": cfg.scheduled_reboot_time, "day": weekday, "ran": true }),
+                );
+                crate::obs::set_boot_reason("scheduled reboot");
+                crate::telemetry::flush_persistent_state(state).await;
+                let _ = run_cmd("sync", &[], Duration::from_secs(3)).await;
+                let _ = run_cmd("/sbin/reboot", &[], Duration::from_secs(3)).await;
             }
         }
     }
-
-    tick_cell_lock_scheduler(state, &cfg, now_min).await;
 }
 
 /// Minutes-of-day window; `start > end` wraps past midnight.
@@ -944,6 +1008,93 @@ fn in_time_window(now: u16, start: u16, end: u16) -> bool {
 mod tests {
     use super::*;
     use crate::parsers::MbnProfile;
+
+    /// 2026-07-05 (a Sunday) 04:00 UTC as an epoch minute.
+    fn sunday_0400_min() -> u64 {
+        let days = crate::obs::usage_cycle::Civil::new(2026, 7, 5).days() as u64;
+        days * 1440 + 4 * 60
+    }
+
+    fn utc(ts: i64) -> crate::tz::LocalDateTime {
+        crate::tz::local_at_offset(ts, 0)
+    }
+
+    /// Run the schedule check at each tick (epoch seconds) the way
+    /// `tick_scheduled_reboot` does: carry the last-evaluated minute, and act on a
+    /// slot once (`LAST_REBOOT_MIN`). Returns the slots acted on.
+    fn run_ticks(ticks: impl Iterator<Item = u64>, days: &[String]) -> Vec<u64> {
+        let mut last_eval = None;
+        let mut last_slot = None;
+        let mut fired = Vec::new();
+        for t in ticks {
+            let now_min = t / 60;
+            let slot = scheduled_reboot_slot_due("04:00", days, last_eval, now_min, utc);
+            last_eval = Some(now_min);
+            if let Some(slot) = slot
+                && last_slot != Some(slot)
+            {
+                last_slot = Some(slot);
+                fired.push(slot);
+            }
+        }
+        fired
+    }
+
+    #[test]
+    fn scheduled_reboot_minute_is_never_skipped_by_slow_ticks() {
+        let slot = sunday_0400_min();
+        let days = vec!["Sunday".to_string()];
+        assert_eq!(utc((slot * 60) as i64).weekday_name(), "sunday");
+
+        // The failure this replaces: ticks at 03:59:57 and 04:01:03 (a loop
+        // period over 60 s) never see "04:00" with an equality check.
+        let before = slot * 60 - 3;
+        let after = slot * 60 + 63;
+        assert_eq!(run_ticks([before, after].into_iter(), &days), vec![slot]);
+
+        // Any cadence from the 20 s task to a badly delayed one, at every
+        // phase, hits the slot exactly once.
+        for period in [20u64, 59, 61, 66, 90, 130, 290] {
+            for phase in 0..period {
+                let start = slot * 60 - 1800 + phase;
+                let ticks = (0..).map(|i| start + i * period).take_while(|t| *t < slot * 60 + 1800);
+                assert_eq!(run_ticks(ticks, &days), vec![slot], "period {period} phase {phase}");
+            }
+        }
+    }
+
+    #[test]
+    fn scheduled_reboot_catch_up_is_bounded_and_day_aware() {
+        let slot = sunday_0400_min();
+        let sunday = vec!["sunday".to_string()];
+        // On time, and up to the catch-up bound late.
+        assert_eq!(scheduled_reboot_slot_due("04:00", &sunday, Some(slot - 1), slot, utc), Some(slot));
+        assert_eq!(
+            scheduled_reboot_slot_due("04:00", &sunday, Some(slot - 1), slot + SCHEDULED_REBOOT_CATCHUP_MINS, utc),
+            Some(slot)
+        );
+        // Later than that (daemon was down, or the clock stepped far ahead): no reboot.
+        assert_eq!(
+            scheduled_reboot_slot_due("04:00", &sunday, Some(slot - 1), slot + SCHEDULED_REBOOT_CATCHUP_MINS + 1, utc),
+            None
+        );
+        assert_eq!(scheduled_reboot_slot_due("04:00", &sunday, Some(slot - 600), slot + 240, utc), None);
+        // First evaluation after a start: this minute only, never the past.
+        assert_eq!(scheduled_reboot_slot_due("04:00", &sunday, None, slot + 1, utc), None);
+        assert_eq!(scheduled_reboot_slot_due("04:00", &sunday, None, slot, utc), Some(slot));
+        // Already evaluated this minute, or the clock stepped back: the
+        // window is the current minute, which the slot guard deduplicates.
+        assert_eq!(scheduled_reboot_slot_due("04:00", &sunday, Some(slot), slot + 1, utc), None);
+        assert_eq!(scheduled_reboot_slot_due("04:00", &sunday, Some(slot + 30), slot + 2, utc), None);
+        // Wrong weekday, and a slot just before midnight caught after it.
+        assert_eq!(scheduled_reboot_slot_due("04:00", &["monday".to_string()], Some(slot - 1), slot + 1, utc), None);
+        let sat_2359 = slot - 4 * 60 - 1;
+        assert_eq!(
+            scheduled_reboot_slot_due("23:59", &["saturday".to_string()], Some(sat_2359 - 1), sat_2359 + 2, utc),
+            Some(sat_2359)
+        );
+        assert_eq!(scheduled_reboot_slot_due("23:59", &sunday, Some(sat_2359 - 1), sat_2359 + 2, utc), None);
+    }
 
     fn mbn(name: &str, selected: bool, activated: bool) -> MbnProfile {
         MbnProfile { index: 0, selected, activated, name: name.into(), version: String::new(), date: String::new() }

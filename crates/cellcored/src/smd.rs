@@ -50,9 +50,14 @@ const ECHO_RESTORE_ATTEMPTS: u32 = 3;
 
 pub type Opener = Box<dyn FnMut() -> Result<RawFd, String> + Send>;
 
-/// Upper bounds (ms) of the AT latency histogram buckets; the implicit last
-/// bucket is +Inf.
-pub const LATENCY_BUCKETS_MS: [u64; 8] = [25, 50, 100, 250, 500, 1000, 2500, 5000];
+/// Upper bounds (µs) of the AT latency histogram buckets; the implicit last
+/// bucket is +Inf. A typical round trip on the SMD channel is well under a
+/// millisecond, so the scale starts at 250 µs: with the previous 25 ms floor
+/// every sample but one in a million landed in the first bucket.
+pub const LATENCY_BUCKETS_US: [u64; 14] = [
+    250, 500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000,
+    2_500_000, 5_000_000,
+];
 
 /// Lock-free counters kept by the AT actor. Read by the metrics renderer;
 /// observing them never touches the modem.
@@ -68,11 +73,14 @@ pub struct SmdStats {
     pub preempted: AtomicU64,
     /// Port open/write/read failures.
     pub broken: AtomicU64,
+    /// Successful opens of the AT device (1 after the first). Capability
+    /// probes cached "for this connection" are keyed on it.
+    pub port_opens: AtomicU64,
     /// Non-cumulative per-bucket counts for completed commands.
-    pub latency_buckets: [AtomicU64; LATENCY_BUCKETS_MS.len()],
+    pub latency_buckets: [AtomicU64; LATENCY_BUCKETS_US.len()],
     pub latency_count: AtomicU64,
-    pub latency_sum_ms: AtomicU64,
-    pub last_latency_ms: AtomicU64,
+    pub latency_sum_us: AtomicU64,
+    pub last_latency_us: AtomicU64,
     /// Active raw console AT commands in flight (refcount).
     pub console_at_inflight: AtomicU64,
     /// Monotonic timestamp (`mono_ms()`) when the current console AT window began (`0` = none).
@@ -82,13 +90,15 @@ pub struct SmdStats {
 }
 
 impl SmdStats {
-    pub fn observe_latency(&self, ms: u64) {
-        if let Some(i) = LATENCY_BUCKETS_MS.iter().position(|&b| ms <= b) {
+    /// Record one completed command's round trip (request written to final
+    /// result code received), in microseconds.
+    pub fn observe_latency_us(&self, us: u64) {
+        if let Some(i) = LATENCY_BUCKETS_US.iter().position(|&b| us <= b) {
             self.latency_buckets[i].fetch_add(1, AtomicOrdering::Relaxed);
         }
         self.latency_count.fetch_add(1, AtomicOrdering::Relaxed);
-        self.latency_sum_ms.fetch_add(ms, AtomicOrdering::Relaxed);
-        self.last_latency_ms.store(ms, AtomicOrdering::Relaxed);
+        self.latency_sum_us.fetch_add(us, AtomicOrdering::Relaxed);
+        self.last_latency_us.store(us, AtomicOrdering::Relaxed);
     }
 
     fn dequeued(&self) {
@@ -225,6 +235,7 @@ impl SmdClient {
             echo_restore_refused_gen: None,
             unresponsive: false,
             consecutive_resync_failures: 0,
+            last_latency_us: 0,
             consecutive_timeouts: 0,
         };
         tokio::spawn(actor.run());
@@ -1227,6 +1238,9 @@ struct Actor {
     /// Consecutive resync timeouts on the current open fd. At `>= MAX_CONSECUTIVE_RESYNC_FAILURES`,
     /// the fd is treated as wedged and reopened via `mark_broken`.
     consecutive_resync_failures: u32,
+    /// Round trip of the most recently completed command in µs
+    /// (`AtResponse` only carries whole milliseconds).
+    last_latency_us: u64,
     /// Consecutive AT command timeouts in `send_and_wait` on the current open fd.
     consecutive_timeouts: u32,
 }
@@ -1367,6 +1381,7 @@ impl Actor {
                 // A fresh start: a pending echo restore is tried again.
                 self.sync_gen += 1;
                 self.healthy.store(true, AtomicOrdering::Relaxed);
+                self.stats.port_opens.fetch_add(1, AtomicOrdering::Relaxed);
                 crate::telemetry::reset_compound_rf_cache();
                 Ok(())
             }
@@ -1740,7 +1755,7 @@ impl Actor {
         match res {
             Ok(r) => {
                 st.commands_total.fetch_add(1, AtomicOrdering::Relaxed);
-                st.observe_latency(r.latency_ms);
+                st.observe_latency_us(self.last_latency_us);
                 if !r.ok {
                     st.at_errors.fetch_add(1, AtomicOrdering::Relaxed);
                 }
@@ -1836,6 +1851,7 @@ impl Actor {
                 self.consecutive_resync_failures = 0;
                 self.consecutive_timeouts = 0;
                 self.healthy.store(true, AtomicOrdering::Relaxed);
+                self.last_latency_us = started.elapsed().as_micros() as u64;
                 Ok(make_response(command, ok, raw, started))
             }
             WaitOutcome::Broken(e) => Err(self.mark_broken(&e)),
@@ -1888,7 +1904,10 @@ impl Actor {
         let prompt_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         match self.wait_response(prompt_deadline, None, true).await {
             WaitOutcome::Prompt => {}
-            WaitOutcome::Done(ok, raw) => return Ok(make_response(cmgs_cmd, ok, raw, started)),
+            WaitOutcome::Done(ok, raw) => {
+                self.last_latency_us = started.elapsed().as_micros() as u64;
+                return Ok(make_response(cmgs_cmd, ok, raw, started));
+            }
             WaitOutcome::Broken(e) => return Err(self.mark_broken(&e)),
             WaitOutcome::TimedOut | WaitOutcome::Preempted => {
                 let _ = self.write_raw(vec![0x1b]).await;
@@ -1904,7 +1923,10 @@ impl Actor {
         }
         let deadline = tokio::time::Instant::now() + timeout;
         match self.wait_response(deadline, None, false).await {
-            WaitOutcome::Done(ok, raw) => Ok(make_response(cmgs_cmd, ok, raw, started)),
+            WaitOutcome::Done(ok, raw) => {
+                self.last_latency_us = started.elapsed().as_micros() as u64;
+                Ok(make_response(cmgs_cmd, ok, raw, started))
+            }
             WaitOutcome::Broken(e) => Err(self.mark_broken(&e)),
             _ => {
                 self.framer.abandon(Instant::now() + STALE_TTL);

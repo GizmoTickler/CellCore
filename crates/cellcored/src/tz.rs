@@ -374,7 +374,9 @@ thread_local! {
     static TEST_TZ_ENV: std::cell::RefCell<Option<Option<String>>> = const { std::cell::RefCell::new(None) };
 }
 
-pub fn resolve_posix_tz() -> Option<PosixTz> {
+/// Resolve the system timezone from its sources: `TZ` in the environment,
+/// then `/etc/TZ`, `/tmp/TZ`, and the UCI system section.
+fn resolve_posix_tz_uncached() -> Option<PosixTz> {
     #[cfg(test)]
     if let Some(ov) = TEST_TZ_ENV.with(|cell| cell.borrow().clone()) {
         if let Some(spec) = ov
@@ -394,6 +396,59 @@ pub fn resolve_posix_tz() -> Option<PosixTz> {
     read_tz_file("/etc/TZ")
         .or_else(|| read_tz_file("/tmp/TZ"))
         .or_else(read_uci_system_tz)
+}
+
+/// How long a resolved timezone is reused. Resolution reads `/etc/TZ` and
+/// scans the zone table; timestamps are formatted several times a second
+/// from the async workers. A change made outside the daemon (LuCI, `uci`)
+/// is picked up within this window; the daemon's own timezone write calls
+/// [`invalidate_cache`].
+#[cfg_attr(test, allow(dead_code))]
+const TZ_CACHE_TTL_MS: u64 = 30_000;
+
+struct TzCacheEntry {
+    resolved_mono_ms: u64,
+    tz: Option<PosixTz>,
+}
+
+static TZ_CACHE: std::sync::RwLock<Option<TzCacheEntry>> = std::sync::RwLock::new(None);
+
+fn cached_or_resolve(
+    cache: &std::sync::RwLock<Option<TzCacheEntry>>,
+    now_mono_ms: u64,
+    ttl_ms: u64,
+    resolve: impl FnOnce() -> Option<PosixTz>,
+) -> Option<PosixTz> {
+    if let Ok(g) = cache.read()
+        && let Some(e) = g.as_ref()
+        && now_mono_ms.saturating_sub(e.resolved_mono_ms) < ttl_ms
+    {
+        return e.tz.clone();
+    }
+    let tz = resolve();
+    if let Ok(mut g) = cache.write() {
+        *g = Some(TzCacheEntry { resolved_mono_ms: now_mono_ms, tz: tz.clone() });
+    }
+    tz
+}
+
+/// Forget the cached timezone (the daemon just changed the system timezone).
+pub fn invalidate_cache() {
+    if let Ok(mut g) = TZ_CACHE.write() {
+        *g = None;
+    }
+}
+
+pub fn resolve_posix_tz() -> Option<PosixTz> {
+    // Tests switch timezone sources per thread and per sandbox: never cached.
+    #[cfg(test)]
+    {
+        resolve_posix_tz_uncached()
+    }
+    #[cfg(not(test))]
+    {
+        cached_or_resolve(&TZ_CACHE, crate::state::mono_ms(), TZ_CACHE_TTL_MS, resolve_posix_tz_uncached)
+    }
 }
 
 #[allow(deprecated)]
@@ -520,6 +575,48 @@ mod tests {
         let chatham = interpret_tz_spec("Pacific/Chatham").unwrap();
         assert_eq!(chatham.utc_offset_secs(jan), 13 * 3600 + 45 * 60);
         assert_eq!(chatham.utc_offset_secs(jul), 12 * 3600 + 45 * 60);
+    }
+
+    #[test]
+    fn timezone_is_resolved_once_per_ttl_and_again_after_invalidation() {
+        use std::cell::Cell;
+        let cache = std::sync::RwLock::new(None);
+        let calls = Cell::new(0u32);
+        let est = || {
+            calls.set(calls.get() + 1);
+            interpret_tz_spec("EST5EDT,M3.2.0,M11.1.0")
+        };
+        let ts = Civil::new(2026, 1, 15).days() * 86_400;
+        for now in [1_000u64, 1_001, 15_000, 30_999] {
+            let tz = cached_or_resolve(&cache, now, 30_000, est).expect("tz");
+            assert_eq!(tz.utc_offset_secs(ts), -5 * 3600);
+        }
+        assert_eq!(calls.get(), 1, "one resolution serves every call inside the TTL");
+
+        // TTL elapsed: an external change (LuCI, uci) is picked up.
+        let utc = || {
+            calls.set(calls.get() + 1);
+            interpret_tz_spec("UTC0")
+        };
+        let tz = cached_or_resolve(&cache, 31_000, 30_000, utc).expect("tz");
+        assert_eq!(tz.utc_offset_secs(ts), 0);
+        assert_eq!(calls.get(), 2);
+
+        // "No timezone configured" is cached too (no file read per timestamp).
+        *cache.write().unwrap() = None;
+        let none = || {
+            calls.set(calls.get() + 1);
+            None
+        };
+        assert!(cached_or_resolve(&cache, 40_000, 30_000, none).is_none());
+        assert!(cached_or_resolve(&cache, 40_500, 30_000, est).is_none());
+        assert_eq!(calls.get(), 3);
+
+        // The daemon's own timezone write drops the entry at once.
+        *TZ_CACHE.write().unwrap() =
+            Some(TzCacheEntry { resolved_mono_ms: crate::state::mono_ms(), tz: interpret_tz_spec("UTC0") });
+        invalidate_cache();
+        assert!(TZ_CACHE.read().unwrap().is_none());
     }
 
     #[test]
