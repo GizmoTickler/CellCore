@@ -169,7 +169,7 @@ exit 0
     ),
     (
         "opkg",
-        "#!/bin/sh\nM=__D__\necho \"opkg $*\" >> $M/calls.log\ncase \"$1\" in\n list-installed) [ \"$2\" = tailscale-tiny ] && echo 'tailscale-tiny - 1.104.7'; [ \"$2\" = wgcf ] && echo 'wgcf - 2.3.1'; [ \"$2\" = wireguard-tools ] && echo 'wireguard-tools - 1.0.20210914-2';;\n update) [ -e $M/st/opkg_update_fails ] && exit 1; echo \"done $1\";;\n install|upgrade) echo \"done $1 $2\";;\nesac\nexit 0\n",
+        "#!/bin/sh\nM=__D__\necho \"opkg $*\" >> $M/calls.log\ncase \"$1\" in\n list-installed) [ \"$2\" = tailscale-tiny ] && echo 'tailscale-tiny - 1.104.7'; [ \"$2\" = wgcf ] && echo 'wgcf - 2.3.1'; [ \"$2\" = wireguard-tools ] && echo 'wireguard-tools - 1.0.20210914-2';;\n update) [ -e $M/st/opkg_update_fails ] && exit 1; echo \"done $1\";;\n install|upgrade) [ -e $M/st/opkg_install_fails ] && exit 1; echo \"done $1 $2\";;\nesac\nexit 0\n",
     ),
 ];
 
@@ -205,9 +205,7 @@ async fn setup(tag: &str) -> Env {
     for (name, body) in MOCKS {
         let p = dir.join("bin").join(name);
         let feed = concat!(env!("CARGO_MANIFEST_DIR"), "/../../feed");
-        std::fs::write(&p, body.replace("__D__", &d).replace("__PRIV__", PRIV).replace("__FEED__", feed)).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::paths::write_executable(&p, &body.replace("__D__", &d).replace("__PRIV__", PRIV).replace("__FEED__", feed));
     }
     for (name, body) in [
         ("wg_dump.txt", FX_WG_DUMP),
@@ -811,6 +809,69 @@ async fn distribution_packages_need_signature_checking_and_a_good_update() {
 }
 
 #[tokio::test]
+async fn a_pinned_package_installs_even_when_another_feed_fails_to_update() {
+    // One configured feed is unreachable or unsigned: `opkg update` exits
+    // non-zero although the other lists were refreshed.
+    let e = setup("pkg-updfail").await;
+    std::fs::write(e.dir.join("st/opkg_update_fails"), "1").unwrap();
+    let (s, v) = e.call(Method::POST, "/api/v1/vpn/packages", r#"{"package":"wgcf","action":"install"}"#).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let j = wait_pkg_job().await;
+    let log = e.read("run/pkg-job.log");
+    assert_eq!(j.state, "succeeded", "{j:?} {log}");
+    assert!(j.message.is_none(), "{j:?}");
+    assert!(log.contains("WARNING: opkg update reported a failure"), "{log}");
+    // Still only the hash-verified file, never by name.
+    let calls = e.calls();
+    assert!(calls.lines().any(|l| l.starts_with("opkg install /") && l.ends_with("/wgcf_2.3.1_aarch64_generic.ipk")), "{calls}");
+    assert!(!calls.contains("opkg install wgcf"), "{calls}");
+
+    // If opkg then cannot install it, the result says why that may be.
+    std::fs::write(e.dir.join("st/opkg_install_fails"), "1").unwrap();
+    let (s, v) = e.call(Method::POST, "/api/v1/vpn/packages", r#"{"package":"wgcf","action":"install"}"#).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let j = wait_pkg_job().await;
+    assert_eq!(j.state, "failed", "{j:?}");
+    assert!(j.message.as_deref().unwrap().contains("after opkg update reported a failure"), "{j:?}");
+
+    // The hash check is not relaxed by any of this.
+    std::fs::remove_file(e.dir.join("st/opkg_install_fails")).unwrap();
+    std::fs::write(e.dir.join("st/ipk_tampered"), "1").unwrap();
+    let before = e.calls().matches("opkg install").count();
+    let (s, v) = e.call(Method::POST, "/api/v1/vpn/packages", r#"{"package":"wgcf","action":"install"}"#).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let j = wait_pkg_job().await;
+    assert!(j.message.as_deref().unwrap().contains("SHA-256 mismatch"), "{j:?}");
+    assert_eq!(e.calls().matches("opkg install").count(), before);
+}
+
+#[tokio::test]
+async fn a_test_with_its_own_sandbox_never_gets_these_mocks() {
+    // While this module's process-wide tool override is active, a caller
+    // inside its own sandbox (any other test running in parallel) must get
+    // its own tools, and a missing tool must not fall through to the mocks.
+    let e = setup("override-scope").await;
+    let sbx = crate::paths::TestSandbox::new("vpn-override-scope");
+    sbx.write_exec("/bin/fw4", "#!/bin/sh\necho own-fw4\n");
+    let (own, missing) = crate::paths::TEST_ENV
+        .scope(sbx.env(), async {
+            (
+                crate::admin::exec::run("fw4", &["reload"], crate::admin::exec::ExecOpts::new(5, 1024)).await,
+                crate::admin::exec::run("curl", &["https://feed.example/cc/Packages"], crate::admin::exec::ExecOpts::new(5, 1024)).await,
+            )
+        })
+        .await;
+    assert_eq!(own.unwrap().stdout_str().trim(), "own-fw4");
+    assert!(missing.is_err(), "the sandbox has no curl; the vpn mock must not answer");
+    assert!(!e.calls().contains("fw4") && !e.calls().contains("curl"), "{}", e.calls());
+    // Outside a sandbox the override still applies.
+    drop(sbx);
+    let out = crate::admin::exec::run("fw4", &["reload"], crate::admin::exec::ExecOpts::new(5, 1024)).await.unwrap();
+    assert!(out.ok());
+    assert!(e.calls().contains("fw4 reload"), "{}", e.calls());
+}
+
+#[tokio::test]
 async fn read_tokens_see_status_never_secrets_or_mutations() {
     let e = setup("tokens").await;
     consumer_installed(&e).await;
@@ -874,19 +935,13 @@ async fn tailscale_service_stop_waits_for_async_procd_exit() {
     let e = setup("ts_settle").await;
     std::fs::write(e.dir.join("st/ts_running"), "running\n").unwrap();
     let init_mock = e.dir.join("bin/etc__init.d__tailscale");
-    std::fs::write(
+    crate::paths::write_executable(
         &init_mock,
-        format!(
+        &format!(
             "#!/bin/sh\nM={}\ncase \"$1\" in\n  stop) echo 1 > $M/st/ts_stopping;;\n  status) if [ -f $M/st/ts_stopping ]; then rm -f $M/st/ts_stopping; echo running; else echo inactive; fi;;\n  enabled) exit 0;;\nesac\nexit 0\n",
             e.dir.display()
         ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&init_mock, std::fs::Permissions::from_mode(0o755));
-    }
+    );
     let (s, v) = e.call(Method::POST, "/api/v1/vpn/tailscale/service", r#"{"action":"stop"}"#).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["running"], false);

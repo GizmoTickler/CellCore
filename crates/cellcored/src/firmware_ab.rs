@@ -2907,6 +2907,25 @@ fn err_resp(status: StatusCode, msg: impl Into<String>) -> Response {
         .into_response()
 }
 
+/// Refuse a flash or slot-switch request: one admin audit entry, then the
+/// error response. Every way such a request can be turned down goes through
+/// here or [`refused_confirm`], so an attempt always leaves a record.
+fn refused(ctx: &HttpCtx, what: &str, status: StatusCode, msg: impl Into<String>) -> Response {
+    let msg = msg.into();
+    // The message can quote request text: keep it printable and bounded.
+    let shown: String = msg.chars().filter(|c| !c.is_control()).take(240).collect();
+    crate::admin::audit(ctx, format!("{what} refused: {shown}"));
+    err_resp(status, msg)
+}
+
+/// [`refused`] for a missing or wrong typed confirmation; `resp` is the 428
+/// from `require_confirm`.
+fn refused_confirm(ctx: &HttpCtx, what: &str, given: Option<&str>, resp: Response) -> Response {
+    let how = if given.is_some_and(|g| !g.trim().is_empty()) { "wrong" } else { "missing" };
+    crate::admin::audit(ctx, format!("{what} refused: confirmation phrase {how}"));
+    resp
+}
+
 pub async fn get_firmware_ab(State(ctx): State<HttpCtx>) -> Response {
     let job = ctx.app.ab_flash.job.read().await.clone();
     match crate::paths::spawn_blocking(move || probe_ab_status(job)).await {
@@ -3009,16 +3028,19 @@ pub async fn post_firmware_ab_flash(
     State(ctx): State<HttpCtx>,
     Json(body): Json<FlashBody>,
 ) -> Response {
+    let what = if body.dry_run { "firmware flash dry run" } else { "firmware flash" };
     let source = match validate_http_source_path(&body.path) {
         Ok(p) => p,
-        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => return refused(&ctx, what, StatusCode::BAD_REQUEST, e),
     };
     let scope = match body.scope.as_deref() {
         None => FlashScope::Rootfs,
         Some(s) => match FlashScope::parse(s) {
             Some(sc) => sc,
             None => {
-                return err_resp(
+                return refused(
+                    &ctx,
+                    what,
                     StatusCode::BAD_REQUEST,
                     format!("invalid scope '{s}' (expected rootfs, baseband, or full)"),
                 );
@@ -3026,17 +3048,11 @@ pub async fn post_firmware_ab_flash(
         },
     };
     if body.reboot && !body.activate_slot {
-        return err_resp(
-            StatusCode::BAD_REQUEST,
-            "reboot requires activateSlot: true",
-        );
+        return refused(&ctx, what, StatusCode::BAD_REQUEST, "reboot requires activateSlot: true");
     }
 
     let Ok(guard) = Arc::clone(&ctx.app.ab_flash.op_lock).try_lock_owned() else {
-        return err_resp(
-            StatusCode::CONFLICT,
-            "An A/B firmware operation is already running",
-        );
+        return refused(&ctx, what, StatusCode::CONFLICT, "An A/B firmware operation is already running");
     };
 
     let source_inspect = source.clone();
@@ -3053,8 +3069,8 @@ pub async fn post_firmware_ab_flash(
     .await
     {
         Ok(Ok(r)) => r,
-        Ok(Err(e)) => return err_resp(StatusCode::BAD_REQUEST, e),
-        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("inspect task failed: {e}")),
+        Ok(Err(e)) => return refused(&ctx, what, StatusCode::BAD_REQUEST, e),
+        Err(e) => return refused(&ctx, what, StatusCode::INTERNAL_SERVER_ERROR, format!("inspect task failed: {e}")),
     };
 
     let target_slot = inspect.plan.target_slot;
@@ -3080,6 +3096,7 @@ pub async fn post_firmware_ab_flash(
         // A dry run writes nothing, so it may be started without the hash.
         None if body.dry_run => {}
         None => {
+            crate::admin::audit(&ctx, format!("firmware flash refused (no package hash sent): {describe}"));
             return err_resp(
                 StatusCode::PRECONDITION_REQUIRED,
                 "sha256 is required: send the package hash returned by upload or inspect",
@@ -3098,7 +3115,7 @@ pub async fn post_firmware_ab_flash(
             )
         };
         if let Err(resp) = crate::admin::require_confirm(body.confirm.as_deref(), &phrase, &why) {
-            return resp;
+            return refused_confirm(&ctx, &format!("firmware flash of {describe}"), body.confirm.as_deref(), resp);
         }
         crate::admin::audit(&ctx, format!("firmware flash started: {describe}"));
     }
@@ -3262,12 +3279,15 @@ pub async fn post_firmware_ab_switch(
     State(ctx): State<HttpCtx>,
     Json(body): Json<SwitchBody>,
 ) -> Response {
+    let kind = if body.force { "forced firmware slot switch" } else { "firmware slot switch" };
     let target = match body.slot.as_deref() {
         None => None,
         Some(raw) => match Slot::parse(raw) {
             Some(s) => Some(s),
             None => {
-                return err_resp(
+                return refused(
+                    &ctx,
+                    kind,
                     StatusCode::BAD_REQUEST,
                     format!("invalid slot '{raw}' (expected a, b, _a, or _b)"),
                 );
@@ -3278,21 +3298,18 @@ pub async fn post_firmware_ab_switch(
         // Forcing skips the "last flash of this slot failed" guard, so the
         // caller has to name the slot and type a phrase that names it too.
         let Some(dest) = target else {
-            return err_resp(StatusCode::BAD_REQUEST, "force requires an explicit slot");
+            return refused(&ctx, kind, StatusCode::BAD_REQUEST, "force requires an explicit slot");
         };
         if let Err(resp) = crate::admin::require_confirm(
             body.confirm.as_deref(),
             &force_switch_confirm_phrase(dest),
             "Forcing activates a slot even when its last flash failed or did not finish. Type the confirmation phrase to continue.",
         ) {
-            return resp;
+            return refused_confirm(&ctx, &format!("{kind} to {}", dest.suffix()), body.confirm.as_deref(), resp);
         }
     }
     let Ok(_guard) = ctx.app.ab_flash.op_lock.try_lock() else {
-        return err_resp(
-            StatusCode::CONFLICT,
-            "An A/B firmware operation is already running",
-        );
+        return refused(&ctx, kind, StatusCode::CONFLICT, "An A/B firmware operation is already running");
     };
 
     let force = body.force;
@@ -3331,7 +3348,7 @@ pub async fn post_firmware_ab_switch(
             crate::admin::audit(&ctx, format!("{what}: refused: {e}"));
             err_resp(StatusCode::CONFLICT, e)
         }
-        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("switch task failed: {e}")),
+        Err(e) => refused(&ctx, &what, StatusCode::INTERNAL_SERVER_ERROR, format!("switch task failed: {e}")),
     }
 }
 

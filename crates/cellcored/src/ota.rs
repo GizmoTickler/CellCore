@@ -40,6 +40,8 @@ pub const FEED_CONF_TMP: &str = "/tmp/cellcore/opkg-feed.conf";
 pub const CHECK_STATE_PATH: &str = "/tmp/cellcore/ota-check.json";
 pub const UPGRADE_STATUS_PATH: &str = "/tmp/cellcore/ota-upgrade.json";
 pub const UPGRADE_LOG_PATH: &str = "/tmp/cellcore/ota-upgrade.log";
+/// `flock`ed for the whole of a self-upgrade (see [`UpgradeLock`]).
+pub const UPGRADE_LOCK_PATH: &str = "/tmp/cellcore/ota.lock";
 #[cfg(test)]
 pub const RESCUE_IPK_PATH: &str = "/etc/cellcore-rescue/cellcore.ipk";
 /// Lists directory of the feed-only opkg config. Private to the daemon: the
@@ -477,6 +479,45 @@ pub fn ensure_opkg_signature_checking() -> Result<bool, String> {
     Ok(true)
 }
 
+/// Names of the feeds configured in an opkg config text, in order.
+fn feed_names(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            match (it.next(), it.next(), it.next()) {
+                (Some("src") | Some("src/gz"), Some(name), Some(_)) => Some(name.to_string()),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// Feeds other than the CellCore one that opkg is configured with
+/// (`/etc/opkg.conf` and every `/etc/opkg/*.conf`). With signature checking
+/// on, opkg skips any of them that has no valid `Packages.sig` or whose key
+/// is not in `/etc/opkg/keys`.
+pub fn other_configured_feeds() -> Vec<String> {
+    let mut files = vec![std::path::PathBuf::from(crate::paths::p(OPKG_CONF))];
+    if let Ok(dir) = fs::read_dir(crate::paths::p("/etc/opkg")) {
+        let mut extra: Vec<_> = dir
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "conf"))
+            .collect();
+        extra.sort();
+        files.extend(extra);
+    }
+    let mut names: Vec<String> = Vec::new();
+    for f in files {
+        for n in feed_names(&fs::read_to_string(f).unwrap_or_default()) {
+            if n != FEED_NAME && !names.contains(&n) {
+                names.push(n);
+            }
+        }
+    }
+    names
+}
+
 /// URL of the CellCore feed as configured in opkg (validated).
 pub fn feed_url_from_conf(opkg_conf: &str, custom_feeds: &str) -> Result<String, String> {
     build_feed_conf(opkg_conf, custom_feeds, FEED_NAME).map(|fc| fc.feed_url)
@@ -855,16 +896,30 @@ pub async fn check_feed() -> CheckRecord {
 /// On failure the previous version is restored, the same gate is run against
 /// it, and the outcome is written as `rollback` = `ok` | `failed` | `none`.
 ///
+/// A failed `opkg install` that changed nothing (opkg's own lock was held, a
+/// dependency could not be resolved) is reported as such and nothing is
+/// restored. Otherwise the previous version is restored from the rescue
+/// package when that package is exactly the previous version, else from the
+/// snapshot taken before the install; the gate after a restore asks for the
+/// version that was actually restored.
+///
+/// The script's stdin is the upgrade lock file (see [`acquire_upgrade_lock`]):
+/// the lock is held for as long as the script runs. Commands that can leave a
+/// long-lived process behind (`opkg install` runs the package's postinst, the
+/// init script) get `/dev/null` instead so they never keep the lock.
+///
 /// `$13` is a root prefix (empty in production) so the script can be executed
-/// against fake tools in tests.
+/// against fake tools in tests. `$14` is the SHA-256 of the verified index the
+/// upgrade was planned from; it is written into the final status.
 const INSTALL_SCRIPT: &str = r#"
 status="$1"; pkg="$2"; target="$3"; from="$4"; started="$5"; feed_conf="$6"; ipk_url="$7"; expected_sha="$8"; ipk_name="$9"
-target_run="${10}"; from_run="${11}"; allow_downgrade="${12}"; root="${13}"
+target_run="${10}"; from_run="${11}"; allow_downgrade="${12}"; root="${13}"; index_sha="${14}"
 dl="$root/tmp/cellcore-ota-dl.$$"
 rb="$root/tmp/cellcore-ota-rb.$$"
 ipk_path="$dl/$ipk_name"
 rescue_dir="$root/etc/cellcore-rescue"
 rescue_ipk="$rescue_dir/cellcore.ipk"
+rescue_ver="$rescue_dir/cellcore.version"
 daemon="$root/usr/sbin/cellcored"
 initd="$root/etc/init.d/cellcored"
 opkg_info="$root/usr/lib/opkg/info"
@@ -880,6 +935,28 @@ json_esc() {
 
 installed_now() {
   opkg list-installed "$pkg" | sed -n "s/^$pkg - \([^ ]*\).*/\1/p" | head -n 1
+}
+
+# The version a daemon reports for a package version: epoch and package
+# revision removed (2.1.1-1 -> 2.1.1).
+run_ver() {
+  v="$1"
+  case "$v" in [0-9]*:*) v="${v#*:}" ;; esac
+  case "$v" in *-*) v="${v%-*}" ;; esac
+  printf '%s' "$v"
+}
+
+# Version of the staged rescue package: the file written next to it when it
+# was staged, else the control file inside the package. Empty when unknown.
+rescue_version() {
+  [ -f "$rescue_ipk" ] || return 0
+  if [ -s "$rescue_ver" ]; then
+    head -n 1 "$rescue_ver" | tr -d ' \t\r\n'
+    return 0
+  fi
+  tar -xzOf "$rescue_ipk" ./control.tar.gz control.tar.gz 2>/dev/null \
+    | tar -xzOf - ./control control 2>/dev/null \
+    | sed -n 's/^Version: *//p' | head -n 1 | tr -d ' \t\r\n'
 }
 
 # One health probe. $1 = version the running daemon must report ("" = any).
@@ -951,45 +1028,71 @@ snapshot_current() {
   cp -a "$opkg_info"/sdxpinn-cellcore.* "$rb/opkg-info/" 2>/dev/null || true
 }
 
-# Restores the previous version, then runs the health gate against it.
-# Sets rollback=ok|failed.
+restore_rescue() {
+  [ -f "$rescue_ipk" ] || return 1
+  echo "[$(date)] Restoring rescue package $rescue_ipk (version ${1:-unknown})"
+  opkg install --force-downgrade --force-reinstall "$rescue_ipk" </dev/null
+}
+
+restore_snapshot() {
+  [ -d "$rb" ] && [ -x "$rb/cellcored" ] || return 1
+  echo "[$(date)] Restoring pre-upgrade snapshot from $rb"
+  cp -af "$rb/cellcored" "$daemon" || return 1
+  if [ -d "$rb/www" ]; then
+    rm -rf "$root/www"
+    cp -a "$rb/www" "$root/www"
+  fi
+  [ -f "$rb/init.d-cellcored" ] && cp -af "$rb/init.d-cellcored" "$initd"
+  [ -f "$rb/init.d-dropbear-lan-watchdog" ] && cp -af "$rb/init.d-dropbear-lan-watchdog" "$root/etc/init.d/dropbear-lan-watchdog"
+  if [ -d "$rb/etc/cellcore" ]; then
+    mkdir -p "$root/etc/cellcore"
+    cp -af "$rb/etc/cellcore/." "$root/etc/cellcore/"
+  fi
+  [ -f "$rb/opkg-status" ] && cp -af "$rb/opkg-status" "$opkg_status"
+  if [ -d "$rb/opkg-info" ]; then
+    rm -f "$opkg_info"/sdxpinn-cellcore.* 2>/dev/null || true
+    cp -af "$rb/opkg-info/." "$opkg_info/" 2>/dev/null || true
+  fi
+  return 0
+}
+
+# Restores the previous version, then runs the health gate against the
+# version that is installed after the restore. The rescue package is used
+# first only when it is exactly the version being rolled back from; a rescue
+# package of another (or unknown) version is the last resort after the
+# snapshot. Sets rollback=ok|failed and restored=<installed version>.
 do_rollback() {
   reason="$1"
   echo "[$(date)] ERROR: $reason -- running rollback"
+  rv=$(rescue_version)
   rb_done=0
-  if [ -f "$rescue_ipk" ]; then
-    echo "[$(date)] Attempting rescue package restore from $rescue_ipk"
-    if opkg install --force-downgrade --force-reinstall "$rescue_ipk"; then
-      rb_done=1
-    fi
+  if [ -n "$from" ] && [ "$rv" = "$from" ]; then
+    restore_rescue "$rv" && rb_done=1
+    [ "$rb_done" -eq 1 ] || { restore_snapshot && rb_done=1; }
+  else
+    [ -f "$rescue_ipk" ] && echo "[$(date)] rescue package is version ${rv:-unknown}, not ${from:-the previous version}; using the pre-upgrade snapshot first"
+    restore_snapshot && rb_done=1
+    [ "$rb_done" -eq 1 ] || { restore_rescue "$rv" && rb_done=1; }
   fi
-  if [ "$rb_done" -ne 1 ] && [ -d "$rb" ]; then
-    echo "[$(date)] Restoring pre-upgrade snapshot from $rb"
-    [ -x "$rb/cellcored" ] && cp -af "$rb/cellcored" "$daemon"
-    if [ -d "$rb/www" ]; then
-      rm -rf "$root/www"
-      cp -a "$rb/www" "$root/www"
-    fi
-    [ -f "$rb/init.d-cellcored" ] && cp -af "$rb/init.d-cellcored" "$initd"
-    [ -f "$rb/init.d-dropbear-lan-watchdog" ] && cp -af "$rb/init.d-dropbear-lan-watchdog" "$root/etc/init.d/dropbear-lan-watchdog"
-    if [ -d "$rb/etc/cellcore" ]; then
-      mkdir -p "$root/etc/cellcore"
-      cp -af "$rb/etc/cellcore/." "$root/etc/cellcore/"
-    fi
-    [ -f "$rb/opkg-status" ] && cp -af "$rb/opkg-status" "$opkg_status"
-    if [ -d "$rb/opkg-info" ]; then
-      rm -f "$opkg_info"/sdxpinn-cellcore.* 2>/dev/null || true
-      cp -af "$rb/opkg-info/." "$opkg_info/" 2>/dev/null || true
-    fi
-  fi
+  [ "$rb_done" -eq 1 ] || echo "[$(date)] ERROR: neither the snapshot nor the rescue package could be restored"
   sync
-  "$initd" restart >/dev/null 2>&1 || "$initd" start >/dev/null 2>&1 || true
-  if health_gate "$from_run"; then
+  "$initd" restart >/dev/null 2>&1 </dev/null || "$initd" start >/dev/null 2>&1 </dev/null || true
+  restored=$(installed_now)
+  if health_gate "$(run_ver "$restored")"; then
     rollback=ok
-    echo "[$(date)] rollback verified: previous version ${from:-unknown} is running and healthy"
+    echo "[$(date)] rollback verified: ${restored:-the restored version} is running and healthy"
   else
     rollback=failed
     echo "[$(date)] ERROR: ROLLBACK FAILED: the restored daemon is not healthy"
+  fi
+}
+
+# What the rollback ended on, for the status message.
+rolled_back_to() {
+  if [ -n "$restored" ] && [ "$restored" != "$from" ]; then
+    printf 'restored %s from the rescue package (the version before the upgrade was %s)' "$restored" "${from:-unknown}"
+  else
+    printf 'rolled back to %s' "${from:-the previous version}"
   fi
 }
 
@@ -1007,6 +1110,7 @@ fi
 rc=1
 install_attempted=0
 rollback=none
+restored=""
 msg=""
 force=""
 [ "$allow_downgrade" = "1" ] && force="--force-downgrade"
@@ -1016,11 +1120,11 @@ if [ "$dl_ok" -eq 1 ] && [ -f "$ipk_path" ]; then
     echo "[$(date)] verified SHA-256 ($actual_sha); snapshotting current install and running opkg install $ipk_path"
     snapshot_current
     install_attempted=1
-    opkg -f "$feed_conf" install $force "$ipk_path"
+    opkg -f "$feed_conf" install $force "$ipk_path" </dev/null
     rc=$?
     if [ "$rc" -ne 0 ]; then
       echo "[$(date)] feed-only opkg install exited $rc; retrying verified local ipk with system dependency resolution"
-      opkg install $force "$ipk_path"
+      opkg install $force "$ipk_path" </dev/null
       rc=$?
     fi
   else
@@ -1039,8 +1143,12 @@ if [ "$rc" -eq 0 ] && [ "$inst" = "$target" ]; then
   if health_gate "$target_run"; then
     st=succeeded
     # The new version is proven healthy: only now replace the rescue package.
+    # The version file is removed first and written last, so it never names
+    # a version other than the package next to it.
     mkdir -p "$rescue_dir"
+    rm -f "$rescue_ver"
     if cp -f "$ipk_path" "$rescue_ipk.tmp" && mv -f "$rescue_ipk.tmp" "$rescue_ipk"; then
+      printf '%s\n' "$target" > "$rescue_ver.tmp" && mv -f "$rescue_ver.tmp" "$rescue_ver"
       sync
       echo "[$(date)] staged verified rescue package -> $rescue_ipk"
     else
@@ -1052,19 +1160,27 @@ if [ "$rc" -eq 0 ] && [ "$inst" = "$target" ]; then
     do_rollback "cellcored $target_run did not stay healthy after the upgrade"
     inst=$(installed_now)
     if [ "$rollback" = "ok" ]; then
-      msg="$target did not pass the health gate; rolled back to ${from:-the previous version}, which is healthy"
+      msg="$target did not pass the health gate; $(rolled_back_to), which is healthy"
     else
       msg="$target did not pass the health gate and the ROLLBACK FAILED: the daemon is not healthy (recover with: opkg install --force-reinstall $rescue_ipk)"
     fi
   fi
 elif [ "$install_attempted" -eq 1 ]; then
   [ "$rc" -ne 0 ] || rc=1
-  do_rollback "opkg install did not produce $target (installed: ${inst:-none})"
-  inst=$(installed_now)
-  if [ "$rollback" = "ok" ]; then
-    msg="opkg install failed; rolled back to ${from:-the previous version}, which is healthy"
+  # opkg can fail before it touches anything (its lock is held by another
+  # opkg, a dependency cannot be resolved). Restoring and restarting a
+  # daemon that was never replaced would only cause an outage.
+  if [ -n "$from" ] && [ "$inst" = "$from" ] && cmp -s "$daemon" "$rb/cellcored" && probe_daemon "$from_run" >/dev/null; then
+    msg="opkg install failed before changing anything; $from is still installed and running"
+    echo "[$(date)] ERROR: $msg"
   else
-    msg="opkg install failed and the ROLLBACK FAILED: the daemon is not healthy (recover with: opkg install --force-reinstall $rescue_ipk)"
+    do_rollback "opkg install did not produce $target (installed: ${inst:-none})"
+    inst=$(installed_now)
+    if [ "$rollback" = "ok" ]; then
+      msg="opkg install failed; $(rolled_back_to), which is healthy"
+    else
+      msg="opkg install failed and the ROLLBACK FAILED: the daemon is not healthy (recover with: opkg install --force-reinstall $rescue_ipk)"
+    fi
   fi
 fi
 rm -rf "$dl" "$rb"
@@ -1079,13 +1195,100 @@ if [ -n "$msg_e" ]; then
 else
   msg_json="null"
 fi
-printf '{"state":"%s","target":"%s","from":"%s","startedAt":%s,"finishedAt":%s,"exitCode":%s,"installedAfter":"%s","message":%s,"rollback":"%s"}\n' \
-  "$st_e" "$target_e" "$from_e" "$started" "$(date +%s)" "$rc" "$inst_e" "$msg_json" "$rollback" > "$status.tmp" && mv "$status.tmp" "$status"
+index_e=$(json_esc "$index_sha")
+if [ -n "$index_e" ]; then
+  index_json="\"$index_e\""
+else
+  index_json="null"
+fi
+printf '{"state":"%s","target":"%s","from":"%s","startedAt":%s,"finishedAt":%s,"exitCode":%s,"installedAfter":"%s","message":%s,"rollback":"%s","indexSha256":%s}\n' \
+  "$st_e" "$target_e" "$from_e" "$started" "$(date +%s)" "$rc" "$inst_e" "$msg_json" "$rollback" "$index_json" > "$status.tmp" && mv "$status.tmp" "$status"
 "#;
 
-/// Spawn `/bin/sh -c script _ args...` detached: new session, stdin closed,
-/// stdout/stderr appended to `log`. Returns the pid.
-pub fn spawn_detached(script: &str, args: &[&str], log: &Path) -> Result<u32, String> {
+/// Held from before the feed is fetched until the installer has finished, so
+/// only one self-upgrade can be planned or installed at a time, across the
+/// daemon's HTTP handlers and `cellctl upgrade` alike.
+///
+/// It is a `flock` on [`UPGRADE_LOCK_PATH`]. The lock belongs to the open
+/// file description, which the installer inherits as its stdin: it stays held
+/// while the installer runs even though the daemon that started it is
+/// restarted by the upgrade, and the kernel releases it when the last holder
+/// exits, however that happens. There is no stale state to clean up.
+#[derive(Debug)]
+pub struct UpgradeLock {
+    file: fs::File,
+}
+
+impl UpgradeLock {
+    /// A second handle on the same lock, to give to the installer as stdin.
+    fn for_installer(&self) -> Result<Stdio, String> {
+        self.file.try_clone().map(Stdio::from).map_err(|e| format!("upgrade lock: {e}"))
+    }
+}
+
+/// How long a refused attempt is retried before the lock counts as held. A
+/// child forked by a previous holder carries a duplicate of the lock fd from
+/// `fork` until its `exec` closes it, so a lock that was just released can
+/// look held for a few hundred microseconds. A real holder keeps it for the
+/// length of an upgrade.
+const UPGRADE_LOCK_GRACE: Duration = Duration::from_millis(300);
+const UPGRADE_LOCK_STEP: Duration = Duration::from_millis(20);
+const UPGRADE_LOCK_HELD: &str = "An upgrade is already running";
+
+/// Take the upgrade lock (async callers). Fails with "already running" when
+/// another request, `cellctl upgrade` or a running installer holds it.
+pub async fn acquire_upgrade_lock() -> Result<UpgradeLock, String> {
+    let deadline = std::time::Instant::now() + UPGRADE_LOCK_GRACE;
+    loop {
+        match try_upgrade_lock() {
+            Err(e) if e == UPGRADE_LOCK_HELD && std::time::Instant::now() < deadline => tokio::time::sleep(UPGRADE_LOCK_STEP).await,
+            other => return other,
+        }
+    }
+}
+
+/// [`acquire_upgrade_lock`] for the CLI, outside a runtime.
+fn acquire_upgrade_lock_blocking() -> Result<UpgradeLock, String> {
+    let deadline = std::time::Instant::now() + UPGRADE_LOCK_GRACE;
+    loop {
+        match try_upgrade_lock() {
+            Err(e) if e == UPGRADE_LOCK_HELD && std::time::Instant::now() < deadline => std::thread::sleep(UPGRADE_LOCK_STEP),
+            other => return other,
+        }
+    }
+}
+
+/// One attempt at the upgrade lock, without waiting.
+fn try_upgrade_lock() -> Result<UpgradeLock, String> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = crate::paths::p(UPGRADE_LOCK_PATH);
+    if let Some(parent) = Path::new(&path).parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    // Never written: as the installer's stdin it reads as empty.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(|e| format!("open {UPGRADE_LOCK_PATH}: {e}"))?;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(match err.kind() {
+            std::io::ErrorKind::WouldBlock => UPGRADE_LOCK_HELD.to_string(),
+            _ => format!("lock {UPGRADE_LOCK_PATH}: {err}"),
+        });
+    }
+    Ok(UpgradeLock { file })
+}
+
+/// Spawn `/bin/sh -c script _ args...` detached: new session, stdin closed
+/// (or `stdin` when given), stdout/stderr appended to `log`. Returns the pid.
+pub fn spawn_detached(script: &str, args: &[&str], log: &Path, stdin: Option<Stdio>) -> Result<u32, String> {
     use std::os::unix::process::CommandExt;
     if let Some(parent) = log.parent() {
         let _ = fs::create_dir_all(parent);
@@ -1098,7 +1301,7 @@ pub fn spawn_detached(script: &str, args: &[&str], log: &Path) -> Result<u32, St
     let err = out.try_clone().map_err(|e| e.to_string())?;
     let mut cmd = std::process::Command::new(crate::paths::p("/bin/sh"));
     cmd.arg("-c").arg(script).arg("qm-ota").args(args);
-    cmd.stdin(Stdio::null()).stdout(out).stderr(err);
+    cmd.stdin(stdin.unwrap_or_else(Stdio::null)).stdout(out).stderr(err);
     unsafe {
         cmd.pre_exec(|| {
             if libc::setsid() < 0 {
@@ -1145,8 +1348,15 @@ impl UpgradePlan {
             upstream_version(&self.from).to_string(),
             if self.allow_downgrade { "1" } else { "0" }.to_string(),
             root.to_string(),
+            self.index_sha256.clone(),
         ]
     }
+}
+
+/// Root prefix the installer works under: empty on a device, the sandbox
+/// root under a test sandbox.
+fn installer_root() -> String {
+    crate::paths::p("/").trim_end_matches('/').to_string()
 }
 
 /// Decide what to install from a verified index. Pure: no I/O.
@@ -1186,7 +1396,8 @@ fn overlay_space_check() -> Result<(), String> {
 
 /// Refresh and verify the signed index, then plan the upgrade from those
 /// exact bytes. Every entry point (both HTTP endpoints and the CLI) goes
-/// through here, so there is no stored verdict that could go stale.
+/// through here, so there is no stored verdict that could go stale. Callers
+/// that go on to install hold the [`UpgradeLock`] across this call.
 pub async fn plan_verified_upgrade(pkg: &str, requested: Option<&str>, allow_downgrade: bool) -> Result<UpgradePlan, String> {
     if upgrade_running() {
         return Err("An upgrade is already running".into());
@@ -1201,13 +1412,17 @@ pub async fn plan_verified_upgrade(pkg: &str, requested: Option<&str>, allow_dow
 /// The one self-upgrade entry point for the HTTP API: space check, fresh
 /// signature verification against the pinned key, target pinned to the
 /// verified index bytes, then the detached installer with its health gate
-/// and rollback.
+/// and rollback. The upgrade lock is taken first and handed to the
+/// installer, so a second request made while the feed is still being fetched
+/// is refused instead of starting a second installer.
 pub async fn trigger_verified_self_upgrade(
     pkg: &str,
     requested: Option<&str>,
     allow_downgrade: bool,
 ) -> Result<UpgradeStatus, String> {
+    let lock = acquire_upgrade_lock().await?;
     let plan = plan_verified_upgrade(pkg, requested, allow_downgrade).await?;
+    let installer_stdin = lock.for_installer()?;
     let started = now_secs();
     let _ = fs::write(crate::paths::p(UPGRADE_LOG_PATH), b"");
     let mut st = UpgradeStatus {
@@ -1221,9 +1436,9 @@ pub async fn trigger_verified_self_upgrade(
     let status_path = crate::paths::p(UPGRADE_STATUS_PATH);
     // Record "running" before launching so a fast installer's final write wins.
     let _ = atomic_write_tmpfs(Path::new(&status_path), &serde_json::to_vec(&st).unwrap_or_default(), 0o644);
-    let args = plan.installer_args(&status_path, started, "");
+    let args = plan.installer_args(&status_path, started, &installer_root());
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let pid = spawn_detached(INSTALL_SCRIPT, &arg_refs, Path::new(&crate::paths::p(UPGRADE_LOG_PATH))).inspect_err(|e| {
+    let pid = spawn_detached(INSTALL_SCRIPT, &arg_refs, Path::new(&crate::paths::p(UPGRADE_LOG_PATH)), Some(installer_stdin)).inspect_err(|e| {
         let failed = UpgradeStatus {
             state: "failed".into(),
             message: Some(e.clone()),
@@ -1281,8 +1496,24 @@ pub fn run_verified_cli_upgrade(check_only: bool, yes: bool, allow_downgrade: bo
         return 2;
     }
 
+    // Held until the installer below has returned; a daemon-started upgrade
+    // or a second `cellctl upgrade` is refused here.
+    let lock = match acquire_upgrade_lock_blocking() {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("error=upgrade_refused detail={e}");
+            return 1;
+        }
+    };
     let plan = match rt.block_on(plan_verified_upgrade(&pkg, None, allow_downgrade)) {
         Ok(p) => p,
+        Err(e) => {
+            eprintln!("error=upgrade_refused detail={e}");
+            return 1;
+        }
+    };
+    let installer_stdin = match lock.for_installer() {
+        Ok(s) => s,
         Err(e) => {
             eprintln!("error=upgrade_refused detail={e}");
             return 1;
@@ -1313,8 +1544,10 @@ pub fn run_verified_cli_upgrade(check_only: bool, yes: bool, allow_downgrade: bo
         .arg("-c")
         .arg(INSTALL_SCRIPT)
         .arg("qm-ota-cli")
-        .args(plan.installer_args(&status_path, started, ""))
+        .args(plan.installer_args(&status_path, started, &installer_root()))
+        .stdin(installer_stdin)
         .status();
+    drop(lock);
 
     let final_st = read_upgrade_status();
     match status {
@@ -1582,7 +1815,8 @@ mod tests {
         // Installer arguments: the hash and file name come from the index,
         // the running versions are the package versions without revision.
         let args = plan.installer_args("/s", 7, "");
-        assert_eq!(args.len(), 13);
+        assert_eq!(args.len(), 14);
+        assert_eq!(args[13], idx.sha256);
         assert_eq!(args[7], expected.sha256);
         assert_eq!(args[8], expected.filename);
         assert_eq!(args[9], upstream_version(&available));
@@ -1641,7 +1875,7 @@ mod tests {
         let log = dir.join("log");
         let marker = dir.join("sid");
         let script = r#"echo "$$ $(cut -d' ' -f6 /proc/$$/stat)" > "$1"; echo hello"#;
-        let pid = spawn_detached(script, &[marker.to_str().unwrap()], &log).unwrap();
+        let pid = spawn_detached(script, &[marker.to_str().unwrap()], &log, None).unwrap();
         for _ in 0..100 {
             if fs::read_to_string(&marker).is_ok_and(|s| !s.trim().is_empty()) && fs::read_to_string(&log).is_ok_and(|s| s.contains("hello")) {
                 break;
@@ -1691,6 +1925,17 @@ mod tests {
     }
 
     #[test]
+    fn other_feeds_are_listed_without_the_cellcore_feed() {
+        let sbx = crate::paths::TestSandbox::new("ota-otherfeeds");
+        assert!(other_configured_feeds().is_empty());
+        sbx.write("/etc/opkg.conf", "dest root /\nsrc/gz inline https://a.example/x\n# src/gz off https://a.example/off\n");
+        sbx.write("/etc/opkg/customfeeds.conf", "src/gz CellCore-repo https://feed.example/cc\nsrc/gz mine https://b.example/y\n");
+        sbx.write("/etc/opkg/distfeeds.conf", "src/gz openwrt_base https://c.example/base\nsrc mine https://b.example/dup\nsrc/gz broken\n");
+        sbx.write("/etc/opkg/keys/abcd", "src/gz notaconf https://d.example\n");
+        assert_eq!(other_configured_feeds(), ["inline", "mine", "openwrt_base"]);
+    }
+
+    #[test]
     fn validate_feed_url_requires_https_or_private_local_http() {
         assert!(validate_feed_url("https://raw.githubusercontent.com/org/repo/main/feed").is_ok());
         assert!(validate_feed_url("https://raw.githubusercontent.com/org/repo/staging/feed").is_ok());
@@ -1718,13 +1963,13 @@ mod tests {
     fn feed_sandbox(tag: &str, index: &[u8], sig: &str, installed: &str) -> crate::paths::TestSandbox {
         let env = crate::paths::TestSandbox::new(tag);
         env.write("/etc/opkg.conf", "dest root /\noption check_signature\narch all 1\n");
-        env.write("/etc/opkg/customfeeds.conf", "src/gz CellCore-repo https://feed.example/cc\n");
+        env.write("/etc/opkg/customfeeds.conf", "src/gz CellCore-repo https://ota-feed.example/cc\n");
         let idx = env.write("/srv/Packages", index);
         let sg = env.write("/srv/Packages.sig", sig);
         env.write_exec(
             "/bin/curl",
             &format!(
-                "#!/bin/sh\nfor a in \"$@\"; do url=\"$a\"; done\ncase \"$url\" in\n  https://feed.example/cc/Packages) cat '{}';;\n  https://feed.example/cc/Packages.sig) cat '{}';;\n  *) echo \"unexpected url $url\" >&2; exit 22;;\nesac\n",
+                "#!/bin/sh\nfor a in \"$@\"; do url=\"$a\"; done\ncase \"$url\" in\n  https://ota-feed.example/cc/Packages) cat '{}';;\n  https://ota-feed.example/cc/Packages.sig) cat '{}';;\n  *) echo \"unexpected url $url\" >&2; exit 22;;\nesac\n",
                 idx.display(),
                 sg.display()
             ),
@@ -1747,7 +1992,7 @@ mod tests {
                 assert_eq!(rec.signer_key_id.as_deref(), Some(FEED_KEY_ID));
                 assert_eq!(rec.index_sha256, Some(hex::encode(Sha256::digest(REPO_INDEX))));
                 let idx = idx.unwrap();
-                assert_eq!(idx.feed_url, "https://feed.example/cc");
+                assert_eq!(idx.feed_url, "https://ota-feed.example/cc");
                 assert_eq!(rec.available_version, newest(&index_versions(&idx.text, PKG)));
 
                 // The status view reads the verified record; no opkg list call.
@@ -1760,7 +2005,7 @@ mod tests {
                 // And the plan is bound to those bytes.
                 let plan = plan_verified_upgrade(PKG, None, false).await.unwrap();
                 assert_eq!(Some(plan.index_sha256.clone()), rec.index_sha256);
-                assert!(plan.ipk_url.starts_with("https://feed.example/cc/sdxpinn-cellcore_"));
+                assert!(plan.ipk_url.starts_with("https://ota-feed.example/cc/sdxpinn-cellcore_"));
             })
             .await;
     }
@@ -1844,6 +2089,84 @@ mod tests {
             .await;
     }
 
+    // -- One upgrade at a time ------------------------------------------------
+
+    #[tokio::test]
+    async fn the_upgrade_lock_is_exclusive_and_follows_the_installer() {
+        let env = crate::paths::TestSandbox::new("ota-lock");
+        crate::paths::TEST_ENV
+            .scope(env.env(), async {
+                let lock = acquire_upgrade_lock().await.unwrap();
+                let err = acquire_upgrade_lock().await.unwrap_err();
+                assert!(err.contains("already running"), "{err}");
+
+                // Handed to an installer as stdin, it stays held after the
+                // starter lets go (the daemon is restarted by the upgrade) and
+                // is released when the installer exits, without any cleanup.
+                let release = env.root.join("release");
+                env.write_exec("/bin/sh", "#!/bin/sh\nexec /bin/sh \"$@\"\n");
+                let script = r#"while [ ! -e "$1" ]; do sleep 0.05; done"#;
+                let stdin = lock.for_installer().unwrap();
+                let pid = spawn_detached(script, &[release.to_str().unwrap()], &env.root.join("log"), Some(stdin)).unwrap();
+                drop(lock);
+                let err = acquire_upgrade_lock().await.unwrap_err();
+                assert!(err.contains("already running"), "{err}");
+                fs::write(&release, b"").unwrap();
+                let mut got = None;
+                for _ in 0..100 {
+                    if !pid_alive(pid) {
+                        got = acquire_upgrade_lock().await.ok();
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                assert!(got.is_some(), "the lock must be free once the installer has exited");
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_second_upgrade_request_during_the_feed_fetch_starts_nothing() {
+        // The index download takes a while (cellular); a second request
+        // arrives in that window. Exactly one installer may be started.
+        let env = feed_sandbox("ota-two", REPO_INDEX, REPO_INDEX_SIG, "0.0.1-1");
+        let curl = fs::read_to_string(env.root.join("bin/curl")).unwrap();
+        env.write_exec("/bin/curl", &curl.replacen("#!/bin/sh\n", "#!/bin/sh\nsleep 1\n", 1));
+        // The installer's own tools: a download that fails, so the script
+        // ends by itself with nothing installed.
+        env.write_exec("/bin/sh", &format!("#!/bin/sh\nPATH=\"{}/bin:$PATH\"; export PATH\nexec /bin/sh \"$@\"\n", env.root.display()));
+        crate::paths::TEST_ENV
+            .scope(env.env(), async {
+                let (a, b) = tokio::join!(
+                    trigger_verified_self_upgrade(PKG, None, false),
+                    trigger_verified_self_upgrade(PKG, None, false)
+                );
+                let (started, refused) = match (a, b) {
+                    (Ok(st), Err(e)) | (Err(e), Ok(st)) => (st, e),
+                    other => panic!("exactly one request may start an installer: {other:?}"),
+                };
+                assert!(refused.contains("already running"), "{refused}");
+                assert_eq!(started.state, "running");
+                let pid = started.pid.unwrap();
+                for _ in 0..200 {
+                    if !pid_alive(pid) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                assert!(!pid_alive(pid), "installer did not finish");
+                // One installer ran: one download line in the log, one result.
+                let log = fs::read_to_string(crate::paths::p(UPGRADE_LOG_PATH)).unwrap();
+                assert_eq!(log.matches("pinned OTA download").count(), 1, "{log}");
+                let st = read_upgrade_status().unwrap();
+                assert_eq!((st.state.as_str(), st.rollback.as_deref()), ("failed", Some("none")), "{log}");
+                assert_eq!(st.index_sha256, started.index_sha256);
+                // And the lock is free again for the next attempt.
+                assert!(acquire_upgrade_lock().await.is_ok());
+            })
+            .await;
+    }
+
     // -- The installer script, executed against fake tools --------------------
 
     struct Installer {
@@ -1851,25 +2174,51 @@ mod tests {
         ipk: Vec<u8>,
     }
 
-    const FAKE_OPKG: &str = r#"#!/bin/sh
-st="$FAKE_STATE"
+    /// opkg against a fake root. The installed version is the content of
+    /// `usr/lib/opkg/status` and the daemon "binary" carries a `# build=`
+    /// line, so a snapshot restore (plain file copies) really brings the old
+    /// version back. `install_fails` fails before anything is changed;
+    /// `install_breaks` replaces the daemon and then fails.
+    const FAKE_OPKG: &str = r##"#!/bin/sh
+st="$FAKE_STATE"; root="$st/.."
 echo "opkg $*" >> "$st/opkg.log"
 [ "$1" = "-f" ] && shift 2
 bump_pid() { echo $(( $(cat "$st/pid") + 1 )) > "$st/pid"; }
+# put <package version> <daemon version>: unpack, record, postinst restart.
+put() { echo "# build=$2" >> "$root/usr/sbin/cellcored"; echo "$1" > "$root/usr/lib/opkg/status"; echo "$2" > "$st/running"; bump_pid; }
 case "$1" in
-  list-installed) echo "sdxpinn-cellcore - $(cat "$st/installed") - CellCore" ;;
+  list-installed) echo "sdxpinn-cellcore - $(cat "$root/usr/lib/opkg/status") - CellCore" ;;
   install)
     for a in "$@"; do last="$a"; done
     case "$last" in
       */cellcore.ipk)
         [ -f "$st/rescue_install_fails" ] && exit 1
-        cat "$st/from_pkg" > "$st/installed"; cat "$st/from_run" > "$st/running"; bump_pid ;;
+        put "$(cat "$st/rescue_pkg")" "$(cat "$st/rescue_run")" ;;
       *)
         [ -f "$st/install_fails" ] && exit 1
-        cat "$st/target_pkg" > "$st/installed"; cat "$st/target_run" > "$st/running"; bump_pid ;;
+        [ -f "$st/install_breaks" ] && { echo "# build=$(cat "$st/target_run")" >> "$root/usr/sbin/cellcored"; exit 1; }
+        put "$(cat "$st/target_pkg")" "$(cat "$st/target_run")" ;;
     esac ;;
 esac
 exit 0
+"##;
+
+    /// The init script: the daemon that comes up is the one on disk.
+    const FAKE_INITD: &str = r#"#!/bin/sh
+st="$FAKE_STATE"
+echo "init $*" >> "$st/init.log"
+sed -n 's/^# build=//p' "$st/../usr/sbin/cellcored" | tail -n 1 > "$st/running"
+echo $(( $(cat "$st/pid") + 1 )) > "$st/pid"
+exit 0
+"#;
+
+    /// `cp` that cannot write the daemon into the snapshot directory while
+    /// `snapshot_fails` is set (a full /tmp), and is the real `cp` otherwise.
+    const FAKE_CP: &str = r#"#!/bin/sh
+if [ -f "$FAKE_STATE/snapshot_fails" ]; then
+  for a in "$@"; do case "$a" in */cellcore-ota-rb.*/cellcored) exit 1 ;; esac; done
+fi
+exec /bin/cp "$@"
 "#;
 
     /// `cellcored verify`: behaviour is chosen per running version through
@@ -1905,7 +2254,7 @@ echo "ok=1 version=$run pid=$(cat "$st/pid") wan_up=0 iface=none"
             let dir = std::env::temp_dir().join(format!("qm-ota-inst-{tag}-{}-{id}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
             let me = Self { dir, ipk: b"new-ipk-bytes".to_vec() };
-            for d in ["bin", "state", "usr/sbin", "etc/init.d", "etc/cellcore-rescue", "tmp", "www", "feed"] {
+            for d in ["bin", "state", "usr/sbin", "usr/lib/opkg", "etc/init.d", "etc/cellcore-rescue", "tmp", "www", "feed"] {
                 fs::create_dir_all(me.dir.join(d)).unwrap();
             }
             me.exec("bin/opkg", FAKE_OPKG);
@@ -1920,17 +2269,21 @@ echo "ok=1 version=$run pid=$(cat "$st/pid") wan_up=0 iface=none"
             );
             me.exec("bin/sleep", "#!/bin/sh\nexit 0\n");
             me.exec("bin/sync", "#!/bin/sh\nexit 0\n");
-            me.exec("usr/sbin/cellcored", FAKE_DAEMON);
-            me.exec("etc/init.d/cellcored", "#!/bin/sh\necho \"init $*\" >> \"$FAKE_STATE/init.log\"\nexit 0\n");
+            me.exec("bin/cp", FAKE_CP);
+            me.exec("usr/sbin/cellcored", &format!("{FAKE_DAEMON}# build=3.0.0\n"));
+            me.exec("etc/init.d/cellcored", FAKE_INITD);
             fs::write(me.dir.join("feed/new.ipk"), &me.ipk).unwrap();
+            fs::write(me.dir.join("usr/lib/opkg/status"), "3.0.0-1\n").unwrap();
+            // The staged rescue package is the running version, as after an
+            // OTA or bootstrap.sh install of 3.0.0-1.
             fs::write(me.dir.join("etc/cellcore-rescue/cellcore.ipk"), b"old-rescue").unwrap();
+            fs::write(me.dir.join("etc/cellcore-rescue/cellcore.version"), "3.0.0-1\n").unwrap();
             for (k, v) in [
                 ("clock", "1000"),
                 ("pid", "100"),
-                ("installed", "3.0.0-1"),
                 ("running", "3.0.0"),
-                ("from_pkg", "3.0.0-1"),
-                ("from_run", "3.0.0"),
+                ("rescue_pkg", "3.0.0-1"),
+                ("rescue_run", "3.0.0"),
                 ("target_pkg", "3.1.0-1"),
                 ("target_run", "3.1.0"),
             ] {
@@ -1940,10 +2293,7 @@ echo "ok=1 version=$run pid=$(cat "$st/pid") wan_up=0 iface=none"
         }
 
         fn exec(&self, rel: &str, body: &str) {
-            use std::os::unix::fs::PermissionsExt;
-            let p = self.dir.join(rel);
-            fs::write(&p, body).unwrap();
-            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            crate::paths::write_executable(&self.dir.join(rel), body);
         }
 
         fn state(&self, key: &str, value: &str) {
@@ -1972,8 +2322,8 @@ echo "ok=1 version=$run pid=$(cat "$st/pid") wan_up=0 iface=none"
                     filename: "sdxpinn-cellcore_3.1.0-1_sdxpinn.ipk".into(),
                     sha256: expected_sha.into(),
                 },
-                ipk_url: "https://feed.example/cc/sdxpinn-cellcore_3.1.0-1_sdxpinn.ipk".into(),
-                index_sha256: "0".repeat(64),
+                ipk_url: "https://ota-feed.example/cc/sdxpinn-cellcore_3.1.0-1_sdxpinn.ipk".into(),
+                index_sha256: "ab".repeat(32),
                 allow_downgrade,
             };
             let mut args = plan.installer_args(&status, 42, root);
@@ -2014,10 +2364,13 @@ echo "ok=1 version=$run pid=$(cat "$st/pid") wan_up=0 iface=none"
         assert_eq!(st.installed_after.as_deref(), Some("3.1.0-1"));
         assert_eq!(st.exit_code, Some(0));
         assert_eq!((st.target.as_str(), st.from.as_str(), st.started_at), ("3.1.0-1", "3.0.0-1", 42));
+        // The finished record still says which verified index it came from.
+        assert_eq!(st.index_sha256, Some("ab".repeat(32)));
         // Five answers from the same pid were required.
         assert_eq!(t.read("state/probes_3.1.0").trim(), "5", "{log}");
-        // The rescue package is the new, proven package.
+        // The rescue package is the new, proven package, labelled as such.
         assert_eq!(t.rescue(), t.ipk);
+        assert_eq!(t.read("etc/cellcore-rescue/cellcore.version").trim(), "3.1.0-1");
         let opkg = t.read("state/opkg.log");
         assert!(opkg.contains(&format!("opkg -f {}/feed.conf install {}/tmp/", t.dir.display(), t.dir.display())), "{opkg}");
         assert!(!opkg.contains("--force-downgrade"), "{opkg}");
@@ -2031,6 +2384,7 @@ echo "ok=1 version=$run pid=$(cat "$st/pid") wan_up=0 iface=none"
         assert_eq!(st.state, "failed", "{log}");
         assert_eq!(st.rollback.as_deref(), Some("none"));
         assert!(st.message.as_deref().unwrap().contains("SHA-256 mismatch"));
+        assert_eq!(st.index_sha256, Some("ab".repeat(32)));
         assert_eq!(st.installed_after.as_deref(), Some("3.0.0-1"));
         assert!(!t.read("state/opkg.log").contains(" install "), "nothing may be installed");
         assert_eq!(t.rescue(), b"old-rescue");
@@ -2093,10 +2447,11 @@ echo "ok=1 version=$run pid=$(cat "$st/pid") wan_up=0 iface=none"
         assert!(st.message.as_deref().unwrap().contains("ROLLBACK FAILED"), "{st:?}");
         assert_eq!(t.rescue(), b"old-rescue");
 
-        // opkg install itself fails, the rescue restore fails too, and the
-        // snapshot restore leaves a daemon that does not answer.
+        // opkg install fails after replacing the daemon, the rescue restore
+        // fails too, and the snapshot restore leaves a daemon that does not
+        // answer.
         let t = Installer::new("rbfail2");
-        t.state("install_fails", "1");
+        t.state("install_breaks", "1");
         t.state("rescue_install_fails", "1");
         t.state("mode_3.0.0", "down");
         let (st, log) = t.run(&t.good_sha(), false);
@@ -2105,11 +2460,107 @@ echo "ok=1 version=$run pid=$(cat "$st/pid") wan_up=0 iface=none"
 
         // Same, but the snapshot restore brings the old daemon back.
         let t = Installer::new("rbsnap");
-        t.state("install_fails", "1");
+        t.state("install_breaks", "1");
         t.state("rescue_install_fails", "1");
         let (st, log) = t.run(&t.good_sha(), false);
         assert_eq!((st.state.as_str(), st.rollback.as_deref()), ("failed", Some("ok")), "{log}");
-        assert!(st.message.as_deref().unwrap().contains("opkg install failed; rolled back"), "{st:?}");
+        assert!(st.message.as_deref().unwrap().contains("opkg install failed; rolled back to 3.0.0-1"), "{st:?}");
+        assert!(t.read("usr/sbin/cellcored").trim_end().ends_with("# build=3.0.0"), "the old daemon is back on disk");
+    }
+
+    #[test]
+    fn an_install_that_fails_before_changing_anything_restores_and_restarts_nothing() {
+        // For example opkg's own lock is held by another opkg.
+        let t = Installer::new("nochange");
+        t.state("install_fails", "1");
+        let (st, log) = t.run(&t.good_sha(), false);
+        assert_eq!((st.state.as_str(), st.rollback.as_deref()), ("failed", Some("none")), "{log}");
+        assert!(st.message.as_deref().unwrap().contains("before changing anything"), "{st:?}");
+        assert_eq!(st.installed_after.as_deref(), Some("3.0.0-1"));
+        assert!(!t.read("state/opkg.log").contains("--force-reinstall"), "{log}");
+        assert_eq!(t.read("state/init.log"), "", "the running daemon must not be restarted");
+        assert_eq!(t.read("state/pid").trim(), "100", "same daemon process as before");
+        assert_eq!(t.rescue(), b"old-rescue");
+
+        // Nothing changed on disk, but the daemon does not answer: restore.
+        let t = Installer::new("nochange-down");
+        t.state("install_fails", "1");
+        t.state("mode_3.0.0", "down");
+        let (st, log) = t.run(&t.good_sha(), false);
+        assert_eq!((st.state.as_str(), st.rollback.as_deref()), ("failed", Some("failed")), "{log}");
+    }
+
+    #[test]
+    fn a_rescue_package_of_another_version_is_not_used_while_the_snapshot_works() {
+        // The running 3.0.0-1 came from install.sh / a manual opkg install on
+        // top of an older OTA: the staged rescue package is still 2.9.0-1.
+        for version_file in [Some("2.9.0-1\n"), None] {
+            let t = Installer::new("rescue-old");
+            t.state("mode_3.1.0", "once");
+            t.state("rescue_pkg", "2.9.0-1");
+            t.state("rescue_run", "2.9.0");
+            match version_file {
+                Some(v) => fs::write(t.dir.join("etc/cellcore-rescue/cellcore.version"), v).unwrap(),
+                // No version file and a package whose control cannot be read.
+                None => fs::remove_file(t.dir.join("etc/cellcore-rescue/cellcore.version")).unwrap(),
+            }
+            let (st, log) = t.run(&t.good_sha(), false);
+            assert_eq!((st.state.as_str(), st.rollback.as_deref()), ("failed", Some("ok")), "{log}");
+            assert_eq!(st.installed_after.as_deref(), Some("3.0.0-1"), "{log}");
+            assert!(st.message.as_deref().unwrap().contains("rolled back to 3.0.0-1, which is healthy"), "{st:?}");
+            assert!(log.contains("using the pre-upgrade snapshot first"), "{log}");
+            assert!(!t.read("state/opkg.log").contains("--force-reinstall"), "the older rescue package must not be installed\n{log}");
+            assert_eq!(t.read("state/probes_3.0.0").trim(), "5", "{log}");
+        }
+    }
+
+    #[test]
+    fn a_last_resort_rescue_of_another_version_is_gated_and_reported_as_that_version() {
+        // No usable snapshot, and the only rescue package is older than the
+        // version being rolled back from.
+        let t = Installer::new("rescue-last");
+        t.state("mode_3.1.0", "down");
+        t.state("snapshot_fails", "1");
+        t.state("rescue_pkg", "2.9.0-1");
+        t.state("rescue_run", "2.9.0");
+        fs::write(t.dir.join("etc/cellcore-rescue/cellcore.version"), "2.9.0-1\n").unwrap();
+        let (st, log) = t.run(&t.good_sha(), false);
+        // A healthy 2.9.0 is running: that is a successful rollback, to 2.9.0-1.
+        assert_eq!((st.state.as_str(), st.rollback.as_deref()), ("failed", Some("ok")), "{log}");
+        assert_eq!(st.installed_after.as_deref(), Some("2.9.0-1"), "{log}");
+        let msg = st.message.unwrap();
+        assert!(msg.contains("restored 2.9.0-1 from the rescue package") && msg.contains("3.0.0-1"), "{msg}");
+        assert!(!msg.contains("ROLLBACK FAILED"), "{msg}");
+        assert_eq!(t.read("state/probes_2.9.0").trim(), "5", "{log}");
+
+        // The same restore with a daemon that does not come up is a failure.
+        let t = Installer::new("rescue-last-down");
+        t.state("mode_3.1.0", "down");
+        t.state("mode_2.9.0", "down");
+        t.state("snapshot_fails", "1");
+        t.state("rescue_pkg", "2.9.0-1");
+        t.state("rescue_run", "2.9.0");
+        fs::write(t.dir.join("etc/cellcore-rescue/cellcore.version"), "2.9.0-1\n").unwrap();
+        let (st, log) = t.run(&t.good_sha(), false);
+        assert_eq!(st.rollback.as_deref(), Some("failed"), "{log}");
+    }
+
+    #[test]
+    fn rescue_version_is_read_from_the_package_when_no_version_file_exists() {
+        // A real ipk (tar.gz holding control.tar.gz) staged by an older
+        // installer, without the version file.
+        let t = Installer::new("rescue-ipk");
+        t.state("mode_3.1.0", "once");
+        let build = t.dir.join("ipk-build");
+        fs::create_dir_all(&build).unwrap();
+        fs::write(build.join("control"), "Package: sdxpinn-cellcore\nVersion: 3.0.0-1\nArchitecture: sdxpinn\n").unwrap();
+        let sh = |cmd: &str| assert!(std::process::Command::new("/bin/sh").arg("-c").arg(cmd).current_dir(&build).status().unwrap().success(), "{cmd}");
+        sh("tar -czf control.tar.gz ./control && echo 2.0 > debian-binary && tar -czf ../etc/cellcore-rescue/cellcore.ipk debian-binary control.tar.gz");
+        fs::remove_file(t.dir.join("etc/cellcore-rescue/cellcore.version")).unwrap();
+        let (st, log) = t.run(&t.good_sha(), false);
+        assert_eq!((st.state.as_str(), st.rollback.as_deref()), ("failed", Some("ok")), "{log}");
+        assert!(log.contains("Restoring rescue package") && log.contains("(version 3.0.0-1)"), "{log}");
+        assert!(t.read("state/opkg.log").contains("install --force-downgrade --force-reinstall"), "{log}");
     }
 
     #[test]

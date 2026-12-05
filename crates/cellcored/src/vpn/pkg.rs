@@ -3,11 +3,16 @@
 //! itself), so a slow cellular download never blocks a request and survives a
 //! daemon restart.
 //!
-//! Nothing is installed unless opkg signature checking is on and `opkg
-//! update` succeeds. Packages that come from the CellCore feed are installed
-//! only as the exact `.ipk` named (file name and SHA-256) by the feed index
-//! verified against the key pinned in the daemon, so a package of the same
-//! name in another feed can never be picked instead.
+//! Nothing is installed unless opkg signature checking is on. Packages that
+//! come from the CellCore feed are installed only as the exact `.ipk` named
+//! (file name and SHA-256) by the feed index verified against the key pinned
+//! in the daemon, so a package of the same name in another feed can never be
+//! picked instead. For those, `opkg update` only refreshes the lists used to
+//! resolve dependencies: one unreachable or unverifiable feed among several
+//! makes it exit non-zero, which is logged and does not stop the install of
+//! the verified file (opkg itself refuses when a dependency is missing).
+//! Packages installed by name from the distribution feeds do need a clean
+//! `opkg update`.
 
 use std::path::{Path, PathBuf};
 
@@ -99,10 +104,13 @@ status="$1"; opkg="$2"; action="$3"; pkg="$4"; started="$5"; mode="$6"; url="$7"
 msg=""
 rc=1
 echo "[$(date)] opkg update"
-if ! "$opkg" update; then
+upd=0
+"$opkg" update || upd=1
+if [ "$upd" -ne 0 ] && [ "$mode" != "pinned" ]; then
   msg="opkg update failed; nothing was installed"
   echo "[$(date)] ERROR: $msg"
 elif [ "$mode" = "pinned" ]; then
+  [ "$upd" -eq 0 ] || echo "[$(date)] WARNING: opkg update reported a failure (a feed is unreachable or its signature did not verify); continuing because $name is pinned by the signed CellCore index"
   dl="${status%/*}/vpn-dl.$$"
   rm -rf "$dl"; mkdir -p "$dl"
   echo "[$(date)] downloading $name from the verified CellCore feed ($url)"
@@ -123,6 +131,9 @@ elif [ "$mode" = "pinned" ]; then
       echo "[$(date)] verified SHA-256 ($got); opkg install $name"
       "$opkg" install "$dl/$name"
       rc=$?
+      if [ "$rc" -ne 0 ] && [ "$upd" -ne 0 ]; then
+        msg="opkg install of $name failed after opkg update reported a failure; a dependency may be unavailable until every configured feed updates"
+      fi
     else
       msg="SHA-256 mismatch for $name; nothing was installed"
       echo "[$(date)] ERROR: SHA-256 mismatch for $name (expected $sha, got ${got:-missing})"
@@ -221,6 +232,7 @@ pub fn start_job(package: &str, action: &str, source: &Source) -> Result<Job, St
         SCRIPT,
         &[&jf, &opkg, action, package, &started_s, mode, url, sha, name, &extra_path],
         Path::new(&log_file()),
+        None,
     )?;
     job.pid = Some(pid);
     if read_job().is_some_and(|j| j.state == "running") {

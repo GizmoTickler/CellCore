@@ -75,6 +75,12 @@ async fn send(t: &T, method: Method, uri: &str, body: Value) -> (StatusCode, Val
     (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
 }
 
+/// Summary of every audit entry so far.
+fn audit_summaries(t: &T) -> Vec<String> {
+    let v = serde_json::to_value(t.app.audit.query(&Default::default())).unwrap();
+    v.as_array().unwrap().iter().map(|e| e["summary"].as_str().unwrap_or("").to_string()).collect()
+}
+
 async fn post(t: &T, uri: &str, body: Value) -> (StatusCode, Value) {
     send(t, Method::POST, uri, body).await
 }
@@ -338,9 +344,7 @@ case \"$1\" in\n\
 esac\n"
         );
         let uci = dir.join("bin/uci");
-        std::fs::write(&uci, script).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&uci, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::paths::write_executable(&uci, &script);
         let env = TestEnv { root: Some(dir.join("root").display().to_string()), bin: Some(dir.join("bin").display().to_string()) };
         (Sandbox { dir }, env)
     }
@@ -1627,8 +1631,8 @@ fn firmware_fixture(sbx: &Sandbox) -> String {
         "sbin/abctl",
         b"#!/bin/sh\ncase \"$1\" in\n--boot_slot) echo _a ;;\n--get_unbootable) echo 0 ;;\n--get_trialboot_status) echo 0 ;;\n*) exit 0 ;;\nesac\n",
     );
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&abctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let body = std::fs::read_to_string(&abctl).unwrap();
+    crate::paths::write_executable(&abctl, &body);
 
     let boot = b"ANDROID!synthetic-boot-image-data-for-test";
     let mut sys = b"UBI#".to_vec();
@@ -1700,6 +1704,32 @@ async fn firmware_flash_needs_the_inspected_hash_and_a_typed_confirmation() {
     let job = t.app.ab_flash.job.read().await.clone();
     assert!(!job.running && job.log.is_empty(), "{job:?}");
 
+    // Every one of them is in the audit log, with what was asked for.
+    let audit = audit_summaries(&t);
+    let count = |needle: &str| audit.iter().filter(|a| a.contains(needle)).count();
+    assert_eq!(count("firmware flash refused (no package hash sent): slot _b"), 1, "{audit:#?}");
+    assert_eq!(count("firmware flash refused (package hash mismatch): slot _b"), 1, "{audit:#?}");
+    assert_eq!(count("refused: confirmation phrase missing"), 1, "{audit:#?}");
+    assert_eq!(count("refused: confirmation phrase wrong"), 6, "{audit:#?}");
+    assert!(audit.iter().any(|a| a.contains("confirmation phrase wrong") && a.contains("overrides=[verifyReadback=false]")), "{audit:#?}");
+    assert_eq!(count("firmware flash started"), 0, "{audit:#?}");
+
+    // So are requests that are malformed or cannot be inspected.
+    for (req, why) in [
+        (json!({ "path": "/etc/passwd", "sha256": sha }), "firmware flash refused: "),
+        (json!({ "path": path, "scope": "everything\nadmin: fake entry" }), "invalid scope 'everythingadmin: fake entry'"),
+        (json!({ "path": path, "reboot": true, "activateSlot": false }), "reboot requires activateSlot"),
+        (json!({ "path": "/tmp/nothing-here", "dryRun": true }), "firmware flash dry run refused: "),
+    ] {
+        let refusals = |a: &[String]| a.iter().filter(|a| a.contains(" refused")).count();
+        let before = refusals(&audit_summaries(&t));
+        let (st, body) = post(&t, FLASH, req.clone()).await;
+        assert!(st.is_client_error(), "{req}: {st} {body}");
+        let after = audit_summaries(&t);
+        assert_eq!(refusals(&after), before + 1, "{req}: {after:#?}");
+        assert!(after.iter().any(|a| a.contains(why)), "{req}: {after:#?}");
+    }
+
     // The package changes after inspection: the old hash no longer starts a flash.
     std::fs::write(sbx.root().join("tmp/pkg/update/boot.img"), b"ANDROID!swapped-after-inspect").unwrap();
     let (st, body) = post(&t, FLASH, json!({ "path": path, "sha256": sha, "confirm": "FLASH _b" })).await;
@@ -1740,6 +1770,17 @@ async fn forced_slot_switch_needs_a_named_slot_and_a_typed_confirmation() {
         assert_eq!(st, StatusCode::PRECONDITION_REQUIRED, "{confirm}: {body}");
         assert_eq!(body["confirm"], "FORCE SWITCH _b", "{body}");
     }
+
+    let (st, body) = post(&t, SWITCH, json!({ "slot": "z" })).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+
+    // Each refusal is audited, naming the slot where one was given.
+    let audit = audit_summaries(&t);
+    let count = |needle: &str| audit.iter().filter(|a| a.contains(needle)).count();
+    assert_eq!(count("forced firmware slot switch refused: force requires an explicit slot"), 1, "{audit:#?}");
+    assert_eq!(count("forced firmware slot switch to _b refused: confirmation phrase missing"), 1, "{audit:#?}");
+    assert_eq!(count("forced firmware slot switch to _b refused: confirmation phrase wrong"), 2, "{audit:#?}");
+    assert_eq!(count("firmware slot switch refused: invalid slot 'z'"), 1, "{audit:#?}");
 
     // With the phrase the request reaches the switch itself.
     let (st, body) = post(&t, SWITCH, json!({ "slot": "b", "force": true, "confirm": "FORCE SWITCH _b" })).await;
