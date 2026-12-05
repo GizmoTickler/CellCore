@@ -149,12 +149,13 @@ pub async fn serve_http_and_https(
             let hs_slots = Arc::clone(&hs_slots);
             let known = auth.is_known_peer(peer.ip());
             async move {
-                let _permit = permit;
+                let permit = permit;
                 // Handshake crypto is the only CPU an unauthenticated client
                 // can make the daemon spend: bound how many run at once, and
                 // keep clients that stall before their ClientHello out of it.
                 let config = async { Arc::clone(&*tls_ref.read().await) };
-                let accepted = accept_tls(stream, peer.ip(), known, &hs_slots, config).await;
+                let key = permit.key();
+                let accepted = accept_tls(stream, peer.ip(), key, known, &hs_slots, config).await;
                 if let Some(tls_stream) = accepted {
                     let is_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
                     serve_connection_with(tls_stream, srv, peer, limits, is_h2).await;
@@ -205,6 +206,10 @@ pub struct ConnLimits {
     /// that logged in recently) is not counted against the overall cap.
     pub max_hello_waiting: usize,
     pub max_hello_waiting_per_ip: usize,
+    /// The last `hello_reserved` overall waiting slots only go to clients
+    /// holding fewer than `hello_light_client` of them.
+    pub hello_reserved: usize,
+    pub hello_light_client: usize,
     /// After the ClientHello: how long to wait for a crypto slot ...
     pub handshake: Duration,
     /// ... and how long the rest of the handshake may take once it has one.
@@ -239,6 +244,8 @@ pub struct ConnLimits {
     /// for at most `handshake_finish`.
     pub max_handshakes: usize,
     pub max_handshakes_per_ip: usize,
+    /// Handshakes of one client waiting for a crypto slot; more are dropped.
+    pub max_handshake_waiting_per_ip: usize,
     /// Extra crypto slots only for known peers (addresses that logged in
     /// recently), so the owner still gets in while others hold the rest.
     pub reserved_known_handshakes: usize,
@@ -254,6 +261,8 @@ impl Default for ConnLimits {
             client_hello: Duration::from_secs(3),
             max_hello_waiting: 64,
             max_hello_waiting_per_ip: 6,
+            hello_reserved: 16,
+            hello_light_client: 2,
             handshake: Duration::from_secs(5),
             handshake_finish: Duration::from_secs(2),
             header_read: Duration::from_secs(15),
@@ -265,6 +274,7 @@ impl Default for ConnLimits {
             new_conn_per_sec: 10,
             max_handshakes: 2,
             max_handshakes_per_ip: 1,
+            max_handshake_waiting_per_ip: 4,
             reserved_known_handshakes: 1,
         }
     }
@@ -331,20 +341,44 @@ pub struct ConnTracker {
     hs_global: Arc<tokio::sync::Semaphore>,
     hs_reserved: Arc<tokio::sync::Semaphore>,
     hs_per_ip: std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, Arc<tokio::sync::Semaphore>>>,
-    hello_global: Arc<tokio::sync::Semaphore>,
-    hello_per_ip: std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>,
+    /// Handshakes waiting for a crypto slot, per client.
+    hs_waiting: std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>,
+    /// Connections waiting for their ClientHello: the total of unknown
+    /// clients, and per client.
+    hello: std::sync::Mutex<(usize, std::collections::HashMap<std::net::IpAddr, usize>)>,
 }
 
 /// The unit the per-client limits count: an IPv4 address (also when it
-/// arrives IPv4-mapped), or the /64 of an IPv6 address, since one host
-/// usually holds a whole /64.
-pub fn client_key(ip: std::net::IpAddr) -> std::net::IpAddr {
+/// arrives IPv4-mapped); for IPv6 the full address when it is link-local or
+/// on the same /64 as the address it connected to (a host on the LAN), and
+/// the /64 of a routed address, since one remote host usually holds a whole
+/// /64. `local` is the server address the connection arrived on.
+pub fn client_key(ip: std::net::IpAddr, local: Option<std::net::IpAddr>) -> std::net::IpAddr {
+    const HOST_BITS: u128 = (1u128 << 64) - 1;
     match ip {
-        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => std::net::IpAddr::V4(v4),
-            None => std::net::IpAddr::V6(std::net::Ipv6Addr::from(u128::from(v6) & !((1u128 << 64) - 1))),
-        },
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return std::net::IpAddr::V4(v4);
+            }
+            let bits = u128::from(v6);
+            let link_local = v6.segments()[0] & 0xffc0 == 0xfe80;
+            let on_link = matches!(local, Some(std::net::IpAddr::V6(l)) if u128::from(l) & !HOST_BITS == bits & !HOST_BITS);
+            if link_local || on_link {
+                ip
+            } else {
+                std::net::IpAddr::V6(std::net::Ipv6Addr::from(bits & !HOST_BITS))
+            }
+        }
         v4 => v4,
+    }
+}
+
+fn count_down(map: &mut std::collections::HashMap<std::net::IpAddr, usize>, key: &std::net::IpAddr) {
+    if let Some(c) = map.get_mut(key) {
+        *c -= 1;
+        if *c == 0 {
+            map.remove(key);
+        }
     }
 }
 
@@ -352,24 +386,41 @@ pub fn client_key(ip: std::net::IpAddr) -> std::net::IpAddr {
 pub struct HelloPermit {
     tracker: Arc<ConnTracker>,
     key: std::net::IpAddr,
-    _global: Option<tokio::sync::OwnedSemaphorePermit>,
+    counted: bool,
 }
 
 impl Drop for HelloPermit {
     fn drop(&mut self) {
-        let mut g = self.tracker.hello_per_ip.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(c) = g.get_mut(&self.key) {
-            *c -= 1;
-            if *c == 0 {
-                g.remove(&self.key);
-            }
+        let mut g = self.tracker.hello.lock().unwrap_or_else(|e| e.into_inner());
+        if self.counted {
+            g.0 = g.0.saturating_sub(1);
         }
+        count_down(&mut g.1, &self.key);
+    }
+}
+
+/// Counts one handshake waiting for a crypto slot.
+struct CryptoWait {
+    tracker: Arc<ConnTracker>,
+    key: std::net::IpAddr,
+}
+
+impl Drop for CryptoWait {
+    fn drop(&mut self) {
+        count_down(&mut self.tracker.hs_waiting.lock().unwrap_or_else(|e| e.into_inner()), &self.key);
     }
 }
 
 pub struct ConnGuard {
     tracker: Arc<ConnTracker>,
     ip: std::net::IpAddr,
+}
+
+impl ConnGuard {
+    /// The [`client_key`] this connection is counted under.
+    pub fn key(&self) -> std::net::IpAddr {
+        self.ip
+    }
 }
 
 impl Drop for ConnGuard {
@@ -412,8 +463,8 @@ impl ConnTracker {
             hs_global: Arc::new(tokio::sync::Semaphore::new(limits.max_handshakes.max(1))),
             hs_reserved: Arc::new(tokio::sync::Semaphore::new(limits.reserved_known_handshakes)),
             hs_per_ip: std::sync::Mutex::new(std::collections::HashMap::new()),
-            hello_global: Arc::new(tokio::sync::Semaphore::new(limits.max_hello_waiting.max(1))),
-            hello_per_ip: std::sync::Mutex::new(std::collections::HashMap::new()),
+            hs_waiting: std::sync::Mutex::new(std::collections::HashMap::new()),
+            hello: std::sync::Mutex::new((0, std::collections::HashMap::new())),
         }
     }
 
@@ -421,8 +472,8 @@ impl ConnTracker {
         self.try_admit_at(ip, std::time::Instant::now())
     }
 
+    /// `ip` is the [`client_key`] of the peer.
     fn try_admit_at(self: &Arc<Self>, ip: std::net::IpAddr, now: std::time::Instant) -> Option<ConnGuard> {
-        let ip = client_key(ip);
         let l = self.limits;
         {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -453,24 +504,53 @@ impl ConnTracker {
     }
 
     /// A waiting slot for a connection that has not sent its ClientHello
-    /// yet. Never waits: `None` closes the connection at once.
-    pub fn try_hello(self: &Arc<Self>, ip: std::net::IpAddr, known: bool) -> Option<HelloPermit> {
-        let key = client_key(ip);
-        let mut g = self.hello_per_ip.lock().unwrap_or_else(|e| e.into_inner());
-        if g.get(&key).copied().unwrap_or(0) >= self.limits.max_hello_waiting_per_ip {
+    /// yet. Never waits: `None` closes the connection at once. `key` is the
+    /// [`client_key`] for a stranger and the full address for a known peer,
+    /// which does not count against the overall cap.
+    ///
+    /// The last `hello_reserved` overall slots only go to clients holding
+    /// fewer than `hello_light_client` waiting slots, so clients sitting at
+    /// their per-client cap cannot lock out a new one.
+    pub fn try_hello(self: &Arc<Self>, key: std::net::IpAddr, known: bool) -> Option<HelloPermit> {
+        let l = self.limits;
+        let mut g = self.hello.lock().unwrap_or_else(|e| e.into_inner());
+        let mine = g.1.get(&key).copied().unwrap_or(0);
+        if mine >= l.max_hello_waiting_per_ip {
             return None;
         }
-        let global = if known { None } else { Some(Arc::clone(&self.hello_global).try_acquire_owned().ok()?) };
-        *g.entry(key).or_insert(0) += 1;
-        Some(HelloPermit { tracker: Arc::clone(self), key, _global: global })
+        if !known {
+            if g.0 >= l.max_hello_waiting {
+                return None;
+            }
+            if g.0 >= l.max_hello_waiting.saturating_sub(l.hello_reserved) && mine >= l.hello_light_client {
+                return None;
+            }
+            g.0 += 1;
+        }
+        *g.1.entry(key).or_insert(0) += 1;
+        Some(HelloPermit { tracker: Arc::clone(self), key, counted: !known })
     }
 
     /// Wait (bounded by the handshake deadline) for a crypto slot: first
     /// this client's own, then a global one, so a client that stalls its
     /// handshakes only queues behind itself. A known peer may also take a
     /// reserved slot. `None`: give up on the connection.
+    /// At most `max_handshake_waiting_per_ip` handshakes of one client wait
+    /// at a time; more are refused at once. `ip` is the key, as for
+    /// [`Self::try_hello`].
     pub async fn handshake_permit(self: &Arc<Self>, ip: std::net::IpAddr, known: bool) -> Option<HandshakePermit> {
-        let ip = client_key(ip);
+        let _waiting = {
+            let mut g = self.hs_waiting.lock().unwrap_or_else(|e| e.into_inner());
+            let n = g.entry(ip).or_insert(0);
+            if *n >= self.limits.max_handshake_waiting_per_ip {
+                if *n == 0 {
+                    g.remove(&ip);
+                }
+                return None;
+            }
+            *n += 1;
+            CryptoWait { tracker: Arc::clone(self), key: ip }
+        };
         let per_ip = {
             let mut g = self.hs_per_ip.lock().unwrap_or_else(|e| e.into_inner());
             Arc::clone(
@@ -505,9 +585,14 @@ impl ConnTracker {
 /// bound: the connection first holds only a waiting slot until its
 /// ClientHello arrives (`client_hello`), and takes a crypto slot only then,
 /// for at most `handshake_finish`. `None`: the connection is dropped.
+///
+/// `ip` is the peer's address and `key` its [`client_key`]. A known peer
+/// (one that logged in recently) is counted under its full address, so
+/// neighbours sharing its /64 cannot use up its slots.
 pub async fn accept_tls<IO, C>(
     io: IO,
     ip: std::net::IpAddr,
+    key: std::net::IpAddr,
     known: bool,
     slots: &Arc<ConnTracker>,
     config: C,
@@ -517,11 +602,12 @@ where
     C: std::future::Future<Output = Arc<rustls::ServerConfig>>,
 {
     let l = slots.limits;
-    let waiting = slots.try_hello(ip, known)?;
+    let key = if known { ip } else { key };
+    let waiting = slots.try_hello(key, known)?;
     let lazy = tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), io);
     let start = tokio::time::timeout(l.client_hello, lazy).await.ok()?.ok()?;
-    let _crypto = slots.handshake_permit(ip, known).await?;
     drop(waiting);
+    let _crypto = slots.handshake_permit(key, known).await?;
     let config = config.await;
     tokio::time::timeout(l.handshake_finish, start.into_stream(config)).await.ok()?.ok()
 }
@@ -560,7 +646,8 @@ where
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
-                match slots.try_admit(peer.ip()) {
+                let key = client_key(peer.ip(), stream.local_addr().ok().map(|a| a.ip()));
+                match slots.try_admit(key) {
                     Some(guard) => {
                         let _ = stream.set_nodelay(true);
                         set_tcp_keepalive(&stream);

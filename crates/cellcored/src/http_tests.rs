@@ -877,20 +877,88 @@ fn handshake_crypto_cannot_take_more_than_the_tokio_workers() {
 }
 
 #[test]
-fn per_client_limits_count_ipv4_addresses_and_ipv6_slash_64s() {
-    let k = |s: &str| client_key(s.parse().unwrap()).to_string();
-    assert_eq!(k("192.168.224.50"), "192.168.224.50");
-    assert_eq!(k("::ffff:192.168.224.50"), "192.168.224.50");
-    assert_eq!(k("2001:db8:1:2:aaaa:bbbb:cccc:dddd"), "2001:db8:1:2::");
-    assert_eq!(k("2001:db8:1:2::1"), k("2001:db8:1:2:ffff::9"));
-    assert_ne!(k("2001:db8:1:2::1"), k("2001:db8:1:3::1"));
-    // Addresses of one /64 share the per-client waiting slots.
+fn per_client_limits_count_ipv4_addresses_and_routed_ipv6_per_slash_64() {
+    let k = |s: &str, local: Option<&str>| client_key(s.parse().unwrap(), local.map(|l| l.parse().unwrap())).to_string();
+    assert_eq!(k("192.168.224.50", None), "192.168.224.50");
+    assert_eq!(k("::ffff:192.168.224.50", None), "192.168.224.50");
+    // Routed IPv6: one /64.
+    assert_eq!(k("2001:db8:1:2:aaaa:bbbb:cccc:dddd", Some("2001:db8:9::1")), "2001:db8:1:2::");
+    assert_eq!(k("2001:db8:1:2::1", None), k("2001:db8:1:2:ffff::9", None));
+    assert_ne!(k("2001:db8:1:2::1", None), k("2001:db8:1:3::1", None));
+    // Link-local and hosts on the LAN prefix the server listens on: per address.
+    assert_eq!(k("fe80::1234", Some("fe80::1")), "fe80::1234");
+    assert_eq!(k("fe80::1234", None), "fe80::1234");
+    assert_eq!(k("2001:db8:1:2::77", Some("2001:db8:1:2::1")), "2001:db8:1:2::77");
+    // Addresses of one routed /64 share the per-client waiting slots.
     let t = Arc::new(ConnTracker::new(ConnLimits::default()));
-    let held: Vec<_> = (1..=6).map(|i| t.try_hello(format!("2001:db8::{i}").parse().unwrap(), false).expect("slot")).collect();
-    assert!(t.try_hello("2001:db8::99".parse().unwrap(), false).is_none());
-    assert!(t.try_hello("2001:db8:0:1::1".parse().unwrap(), false).is_some());
+    let key = |s: &str| client_key(s.parse().unwrap(), None);
+    let held: Vec<_> = (1..=6).map(|i| t.try_hello(key(&format!("2001:db8::{i}")), false).expect("slot")).collect();
+    assert!(t.try_hello(key("2001:db8::99"), false).is_none());
+    assert!(t.try_hello(key("2001:db8:0:1::1"), false).is_some());
     drop(held);
-    assert!(t.try_hello("2001:db8::99".parse().unwrap(), false).is_some());
+    assert!(t.try_hello(key("2001:db8::99"), false).is_some());
+}
+
+#[tokio::test]
+async fn a_known_peer_gets_in_while_its_slash_64_neighbour_saturates_every_slot() {
+    let t = Arc::new(ConnTracker::new(ConnLimits::default()));
+    let owner: std::net::IpAddr = "2001:db8:5:6::10".parse().unwrap();
+    let neighbour = client_key("2001:db8:5:6::66".parse().unwrap(), None);
+    assert_eq!(neighbour, client_key(owner, None), "same routed /64");
+    // The neighbour fills its waiting slots and holds both general crypto slots
+    // (from a second address too), with more handshakes queued behind.
+    let _w: Vec<_> = (0..6).map(|_| t.try_hello(neighbour, false).expect("slot")).collect();
+    assert!(t.try_hello(neighbour, false).is_none());
+    let other = client_key("2001:db8:7::1".parse().unwrap(), None);
+    let _c1 = t.handshake_permit(neighbour, false).await.unwrap();
+    let _c2 = t.handshake_permit(other, false).await.unwrap();
+    // A known peer is counted under its own address and reaches the reserved slot.
+    let _h = t.try_hello(owner, true).expect("own waiting slot");
+    let got = tokio::time::timeout(Duration::from_millis(100), t.handshake_permit(owner, true)).await;
+    assert!(matches!(got, Ok(Some(_))), "the owner must get the reserved crypto slot");
+}
+
+#[test]
+fn a_new_stranger_is_admitted_while_heavy_clients_sit_at_their_cap() {
+    let l = ConnLimits::default();
+    let t = Arc::new(ConnTracker::new(l));
+    // Ten heavy clients each try to hold their full 6 waiting slots: the first
+    // ones fill the pool up to the reserve, the rest get only 2 each.
+    let mut held = Vec::new();
+    for c in 1..=10u8 {
+        let k: std::net::IpAddr = [10, 0, 0, c].into();
+        while let Some(p) = t.try_hello(k, false) {
+            held.push(p);
+        }
+    }
+    assert_eq!(held.len(), (l.max_hello_waiting - l.hello_reserved) + 2 * l.hello_light_client);
+    // New clients still get a slot each, until the reserve itself is used up.
+    let mut newcomers = Vec::new();
+    for c in 1..=8u8 {
+        let k: std::net::IpAddr = [10, 1, 0, c].into();
+        newcomers.push(t.try_hello(k, false).expect("a new client gets a reserved slot"));
+    }
+    // A heavy client cannot take a reserved slot.
+    assert!(t.try_hello([10, 0, 0, 1].into(), false).is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_client_cannot_queue_more_than_its_crypto_waiting_cap() {
+    let l = ConnLimits::default();
+    let t = Arc::new(ConnTracker::new(l));
+    let a: std::net::IpAddr = "192.168.224.70".parse().unwrap();
+    let _held = t.handshake_permit(a, false).await.unwrap();
+    let queued: Vec<_> = (0..l.max_handshake_waiting_per_ip).map(|_| {
+        let t = Arc::clone(&t);
+        tokio::spawn(async move { t.handshake_permit(a, false).await.is_some() })
+    }).collect();
+    tokio::task::yield_now().await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    // Four already wait behind the held slot (the cap): the next is refused at once.
+    let start = tokio::time::Instant::now();
+    assert!(t.handshake_permit(a, false).await.is_none());
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    drop(queued);
 }
 
 #[tokio::test(start_paused = true)]
@@ -927,7 +995,7 @@ async fn connections_that_never_send_a_client_hello_do_not_block_a_real_handshak
             let cfg = Arc::clone(&server_cfg);
             let done = done_tx.clone();
             tokio::spawn(async move {
-                if let Some(mut tls) = accept_tls(stream, peer.ip(), false, &slots, async { cfg }).await {
+                if let Some(mut tls) = accept_tls(stream, peer.ip(), client_key(peer.ip(), None), false, &slots, async { cfg }).await {
                     let _ = done.send(peer.ip());
                     let _ = tls.write_all(b"ok").await;
                     let _ = tls.shutdown().await;
