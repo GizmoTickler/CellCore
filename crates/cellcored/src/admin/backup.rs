@@ -19,7 +19,19 @@ use super::{
 };
 use crate::http::HttpCtx;
 
-pub const MAX_ARCHIVE: usize = 32 * MIB;
+/// Largest backup archive the daemon builds or accepts.
+///
+/// The whole archive is held in RAM (the request body, plus the copy piped
+/// to `tar`/`sysupgrade`), on a modem with about 110 MB free. A real
+/// `sysupgrade -b` of this unit is 157 files, 716 KiB before compression
+/// (measured on the staging modem); compressed it is a few hundred KiB.
+/// 4 MiB is more than five times the uncompressed size, and with one upload
+/// at a time ([`ARCHIVE_UPLOADS`]) the worst case is about 8 MiB of RAM
+/// instead of 64 MiB per request at the old 32 MiB cap.
+pub const MAX_ARCHIVE: usize = 4 * MIB;
+/// One archive upload (inspect or restore) at a time; a second one gets 429
+/// before its body is read.
+pub static ARCHIVE_UPLOADS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 pub const MAX_ARCHIVE_ENTRIES: usize = 5000;
 pub const BACKUP_SCOPE: &str = "sysupgrade (/etc config files listed by sysupgrade -l; runtime state outside /etc is excluded)";
 
@@ -292,7 +304,7 @@ async fn run_sysupgrade_backup() -> Result<ExecOut, String> {
 
 fn backup_archive_err(res: Result<ExecOut, String>) -> (StatusCode, String) {
     match res {
-        Ok(o) if o.truncated => (StatusCode::INTERNAL_SERVER_ERROR, "backup larger than 32 MiB".into()),
+        Ok(o) if o.truncated => (StatusCode::INTERNAL_SERVER_ERROR, "backup larger than 4 MiB".into()),
         Ok(o) => (StatusCode::SERVICE_UNAVAILABLE, o.err_summary("sysupgrade -b")),
         Err(e) => (StatusCode::SERVICE_UNAVAILABLE, e),
     }
@@ -303,7 +315,7 @@ pub async fn get_download(State(ctx): State<HttpCtx>) -> Response {
         let _sg = sysupgrade_lock().await;
         match run_sysupgrade_backup().await {
             Ok(o) if o.ok() && !o.truncated && is_gzip(&o.stdout) => Ok(o),
-            Ok(o) if o.truncated => Err((StatusCode::INTERNAL_SERVER_ERROR, "backup larger than 32 MiB".into())),
+            Ok(o) if o.truncated => Err((StatusCode::INTERNAL_SERVER_ERROR, "backup larger than 4 MiB".into())),
             _ => {
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 match run_sysupgrade_backup().await {

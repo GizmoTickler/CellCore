@@ -268,6 +268,10 @@ fn slow_body(total: usize, pause: Duration) -> Body {
     Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|v| (v, rx)) }))
 }
 
+/// The archive-upload slot is one process-wide permit: tests that upload
+/// archives take this lock so they never see each other's upload as busy.
+static ARCHIVE_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn send_slow(t: &T, uri: &str, total: usize, pause: Duration, authed: bool) -> (StatusCode, Value) {
     let req = request(t, Method::POST, uri, slow_body(total, pause), Some(total), authed);
     let resp = tower::ServiceExt::oneshot(t.router.clone(), req).await.unwrap();
@@ -278,11 +282,12 @@ async fn send_slow(t: &T, uri: &str, total: usize, pause: Duration, authed: bool
 
 #[tokio::test(start_paused = true)]
 async fn archive_upload_gets_a_size_appropriate_body_deadline() {
+    let _serial = ARCHIVE_TESTS.lock().await;
     let t = setup("upload").await;
-    // 8 MiB arriving over 20 s (~3.4 Mbit/s): longer than the generic 15 s body
-    // deadline, well within a deadline sized for 8 MiB. The body is read in full
+    // 3 MiB arriving over 20 s (~1.3 Mbit/s): longer than the generic 15 s body
+    // deadline, well within a deadline sized for 3 MiB. The body is read in full
     // and judged on its content (not gzip), not cut off.
-    let total = 8 * 1024 * 1024;
+    let total = 3 * 1024 * 1024;
     let (s, v) = send_slow(&t, "/api/v1/admin/backup/inspect", total, Duration::from_secs(20), true).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     assert_eq!(v["error"], "Not a .tar.gz backup", "upload was cut off by the body deadline: {v}");
@@ -297,8 +302,33 @@ async fn archive_upload_gets_a_size_appropriate_body_deadline() {
     assert_eq!(s, StatusCode::UNAUTHORIZED);
 }
 
+#[tokio::test]
+async fn archive_uploads_are_capped_at_4_mib_and_run_one_at_a_time() {
+    let _serial = ARCHIVE_TESTS.lock().await;
+    let t = setup("upload-mem").await;
+    assert_eq!(crate::admin::backup::MAX_ARCHIVE, 4 * 1024 * 1024);
+    // Over the cap: refused, never buffered.
+    let total = crate::admin::backup::MAX_ARCHIVE + 1;
+    let (s, _) = send_slow(&t, "/api/v1/admin/backup/inspect", total, Duration::from_millis(1), true).await;
+    assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
+    // While another upload holds the slot, a second one is refused before its body is read.
+    {
+        let _busy = crate::admin::backup::ARCHIVE_UPLOADS.try_acquire().unwrap();
+        for uri in ["/api/v1/admin/backup/inspect", "/api/v1/admin/backup/restore?confirm=RESTORE"] {
+            let (s, v) = send_slow(&t, uri, 128 * 1024, Duration::from_millis(1), true).await;
+            assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{uri}: {v}");
+        }
+    }
+    // The slot is released after each request.
+    let (s, v) = send_slow(&t, "/api/v1/admin/backup/inspect", 128 * 1024, Duration::from_millis(1), true).await;
+    assert_eq!((s, v["error"].as_str()), (StatusCode::BAD_REQUEST, Some("Not a .tar.gz backup")));
+    let (s, v) = send_slow(&t, "/api/v1/admin/backup/inspect", 128 * 1024, Duration::from_millis(1), true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn archive_upload_deadline_is_still_bounded() {
+    let _serial = ARCHIVE_TESTS.lock().await;
     let t = setup("upload-cap").await;
     // 1 MiB declared, but the client stalls for 10 minutes: cut off
     let (s, v) = send_slow(&t, "/api/v1/admin/backup/inspect", 1024 * 1024, Duration::from_secs(600), true).await;
