@@ -37,12 +37,26 @@ render_wan_guard() {
 	printf '}\n'
 }
 
+# The rules of a guard chain, one per line, in a form that `nft list chain`
+# output and render_wan_guard output both reduce to: indentation, counters and
+# rule handles removed, nft's "priority filter - 5" written as "priority -5".
+# hardening.rs normalise_wan_guard_rules does the same.
+normalise_wan_guard() {
+	sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/ # handle [0-9]*$//' \
+		-e 's/ counter packets [0-9]* bytes [0-9]*//' -e 's/priority filter - 5;/priority -5;/' |
+		grep -v -e '^table ' -e '^chain ' -e '^}$' -e '^$'
+}
+
 # Load the guard into the running fw4 table in one nft transaction (no window
 # without rules), and keep the fw4 include in step so a later fw4 reload
 # brings back the same chain. An include fw4 refuses is never left behind.
+# The live chain is reloaded whenever its rules differ from the rendered ones
+# (compared rule by rule, not by a marker comment), so a chain an older build
+# left behind, or one edited or partly deleted by hand, is always replaced.
 install_wan_guard() { # <port> <deny>
 	body=$(render_wan_guard "$1" "$2")
-	if [ -d /etc/nftables.d ]; then
+	rewritten=0
+	if [ -d "$(dirname "$WAN_GUARD_NFT")" ]; then
 		cur=$(cat "$WAN_GUARD_NFT" 2>/dev/null)
 		if [ "$cur" != "$body" ]; then
 			prev=""
@@ -54,19 +68,14 @@ install_wan_guard() { # <port> <deny>
 				return 1
 			fi
 			rm -f "$prev"
+			rewritten=1
 		fi
 	fi
 	if command -v nft >/dev/null 2>&1 && nft list table inet fw4 >/dev/null 2>&1; then
 		live=$(nft list chain inet fw4 cellcore_ssh_wan_guard 2>/dev/null)
-		need=0
-		[ -n "$live" ] || need=1
-		case "$live" in *"tcp dport $1 drop"*) ;; *) need=1 ;; esac
-		if [ "$2" = 1 ]; then
-			case "$live" in *"cellcore: WAN default deny"*) ;; *) need=1 ;; esac
-		else
-			case "$live" in *"cellcore: WAN default deny"*) need=1 ;; esac
-		fi
-		if [ "$need" = 1 ]; then
+		want=$(printf '%s\n' "$body" | normalise_wan_guard)
+		have=$(printf '%s\n' "$live" | normalise_wan_guard)
+		if [ "$rewritten" = 1 ] || [ -z "$live" ] || [ "$have" != "$want" ]; then
 			{
 				[ -n "$live" ] && echo "flush chain inet fw4 cellcore_ssh_wan_guard"
 				echo "table inet fw4 {"

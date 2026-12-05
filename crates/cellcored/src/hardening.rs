@@ -239,14 +239,63 @@ pub(crate) fn wan_default_deny_configured() -> bool {
     !Path::new(&crate::paths::p(WAN_DENY_OFF_MARKER)).exists()
 }
 
+/// The rules of a guard chain, one per line, in a form that both
+/// `nft list chain` output and [`build_wan_guard_nft_chain`] reduce to:
+/// indentation, counters and rule handles removed, nft's
+/// `priority filter - 5` written as `priority -5`. The boot watchdog's
+/// `normalise_wan_guard` does the same in shell.
+pub(crate) fn normalise_wan_guard_rules(text: &str) -> Vec<String> {
+    text.lines()
+        .map(|l| {
+            let mut l = l.trim().to_string();
+            if let Some(i) = l.find(" # handle ") {
+                l.truncate(i);
+            }
+            if let Some(i) = l.find(" counter packets ") {
+                let rest = &l[i + " counter packets ".len()..];
+                let mut toks = rest.splitn(4, ' ');
+                let (_, b, _, tail) = (toks.next(), toks.next(), toks.next(), toks.next());
+                if b == Some("bytes") {
+                    l = format!("{}{}", &l[..i], tail.map(|t| format!(" {t}")).unwrap_or_default());
+                }
+            }
+            l.replace("priority filter - 5;", "priority -5;")
+        })
+        .filter(|l| !(l.is_empty() || l == "}" || l.starts_with("table ") || l.starts_with("chain ")))
+        .collect()
+}
+
+/// Whether the running kernel holds exactly the guard `body` describes.
+/// `None` when nftables or fw4's table cannot be read (nothing to compare).
+fn live_wan_guard_matches(body: &str) -> Option<bool> {
+    run_hardening_cmd("nft", &["list", "table", "inet", "fw4"], Duration::from_secs(5)).ok()?;
+    let live = run_hardening_cmd(
+        "nft",
+        &["list", "chain", "inet", "fw4", "cellcore_ssh_wan_guard"],
+        Duration::from_secs(5),
+    )
+    .unwrap_or_default();
+    Some(!live.trim().is_empty() && normalise_wan_guard_rules(&live) == normalise_wan_guard_rules(body))
+}
+
 /// Write the guard include if it differs, check it with `fw4 check`, and
 /// reload fw4. A refused include is replaced by the previous file (or
 /// removed), so a bad include can never stop fw4 from loading.
+///
+/// When the include is already current, the running chain is compared rule
+/// by rule with it (not by a marker comment); a missing, partial, edited or
+/// stale chain makes fw4 reload the include.
 fn install_wan_guard_include(body: &str) -> Result<bool, String> {
     let mapped = crate::paths::p(NFT_SSH_LAN_PATH);
     let previous = fs::read_to_string(&mapped).ok();
     if previous.as_deref() == Some(body) {
-        return Ok(false);
+        if live_wan_guard_matches(body) != Some(false) {
+            return Ok(false);
+        }
+        run_hardening_cmd("fw4", &["reload"], Duration::from_secs(30))
+            .map_err(|e| format!("fw4 reload to restore the WAN guard chain failed ({e})"))?;
+        crate::dataplane::request_native_firewall_heal();
+        return Ok(true);
     }
     let restore = || match previous.as_deref() {
         Some(prev) => {
@@ -2078,6 +2127,101 @@ firewall.ssh.target='ACCEPT'
         }
         let text = fs::read_to_string(script).unwrap();
         assert!(text.contains(WAN_DENY_OFF_MARKER), "the watchdog honours the same opt-out file");
+    }
+
+    /// `nft list chain inet fw4 cellcore_ssh_wan_guard` as nftables 1.0.8 prints `body`
+    /// (format taken from the staging modem).
+    fn nft_listing(body: &str, counters: bool) -> String {
+        let mut out = String::from("table inet fw4 {\n");
+        for (i, l) in body.lines().enumerate() {
+            let l = l.replace("priority -5;", "priority filter - 5;");
+            let l = if counters && l.trim_start().starts_with("iifname") {
+                l.replacen("} ", "} counter packets 3 bytes 180 ", 1)
+            } else {
+                l
+            };
+            out.push_str(&format!("\t{l}{}\n", if l.trim_start().starts_with("iifname") { format!(" # handle {}", i + 10) } else { String::new() }));
+        }
+        out.push_str("}\n");
+        out
+    }
+
+    #[test]
+    fn the_guard_is_reloaded_when_the_live_chain_differs_from_the_include() {
+        let body = build_wan_guard_nft_chain(22, true);
+        assert_eq!(normalise_wan_guard_rules(&nft_listing(&body, false)), normalise_wan_guard_rules(&body));
+        assert_eq!(normalise_wan_guard_rules(&nft_listing(&body, true)), normalise_wan_guard_rules(&body));
+        // The default-deny marker is still there, but a rule was deleted by hand.
+        let partial: String = body.lines().filter(|l| !l.contains("WAN ICMP errors")).map(|l| format!("{l}\n")).collect();
+        assert!(partial.contains(WAN_DENY_MARKER));
+        // A rule edited by hand behind its unchanged comment.
+        let edited = body.replace("icmp type { destination-unreachable,", "icmp type { echo-request, destination-unreachable,");
+
+        for (live, want_reload) in [
+            (Some(nft_listing(&body, true)), false),
+            (Some(nft_listing(&partial, false)), true),
+            (Some(nft_listing(&edited, false)), true),
+            (Some(nft_listing(&build_wan_guard_nft_chain(22, false), false)), true),
+            (None, true),
+        ] {
+            let sbx = TestSandbox::new("hardening-guard-live");
+            let root = sbx.root.display().to_string();
+            sbx.write("/etc/nftables.d/25-cellcore-ssh-lan.nft", &body);
+            if let Some(live) = &live {
+                sbx.write("/live.txt", live);
+            }
+            sbx.write_exec(
+                "/bin/nft",
+                &format!("#!/bin/sh\n[ \"$2\" = table ] && exit 0\n[ -f {root}/live.txt ] || exit 1\ncat {root}/live.txt\n"),
+            );
+            sbx.write_exec("/bin/fw4", &format!("#!/bin/sh\necho \"$1\" >> {root}/fw4.log\n"));
+            crate::paths::TEST_ENV.sync_scope(sbx.env(), || {
+                assert_eq!(install_wan_guard_include(&body), Ok(want_reload), "{live:?}");
+            });
+            let log = fs::read_to_string(sbx.root.join("fw4.log")).unwrap_or_default();
+            assert_eq!(log.contains("reload"), want_reload, "{live:?}: {log}");
+        }
+    }
+
+    #[test]
+    fn the_boot_watchdog_reloads_a_chain_whose_rules_differ() {
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/etc/init.d/dropbear-lan-watchdog");
+        let body = build_wan_guard_nft_chain(22, true);
+        let partial: String = body.lines().filter(|l| !l.contains("WAN ICMP errors")).map(|l| format!("{l}\n")).collect();
+        for (live, want_load) in [
+            (nft_listing(&body, true), false),
+            (nft_listing(&partial, true), true),
+            (nft_listing(&build_wan_guard_nft_chain(22, false), false), true),
+            (String::new(), true),
+        ] {
+            let sbx = TestSandbox::new("watchdog-guard-live");
+            let root = sbx.root.display().to_string();
+            sbx.write("/etc/nftables.d/25-cellcore-ssh-lan.nft", &body);
+            sbx.write("/live.txt", &live);
+            sbx.write_exec(
+                "/bin/nft",
+                &format!(
+                    "#!/bin/sh\ncase \"$1 $2\" in\n'list table') exit 0;;\n'list chain') [ -s {root}/live.txt ] || exit 1; cat {root}/live.txt;;\n'-f -') cat > {root}/loaded.txt;;\nesac\n"
+                ),
+            );
+            sbx.write_exec("/bin/fw4", "#!/bin/sh\nexit 0\n");
+            sbx.write_exec("/bin/logger", "#!/bin/sh\nexit 0\n");
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(format!(
+                    ". '{script}'; WAN_GUARD_NFT='{root}/etc/nftables.d/25-cellcore-ssh-lan.nft'; install_wan_guard 22 1"
+                ))
+                .env("PATH", format!("{root}/bin:/usr/bin:/bin"))
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            let loaded = fs::read_to_string(sbx.root.join("loaded.txt")).ok();
+            assert_eq!(loaded.is_some(), want_load, "{live}");
+            if let Some(l) = loaded {
+                assert!(l.contains(&body), "{l}");
+                assert_eq!(l.starts_with("flush chain inet fw4 cellcore_ssh_wan_guard\n"), !live.is_empty(), "{l}");
+            }
+        }
     }
 
     #[test]
