@@ -1,15 +1,41 @@
-import { useState } from "react";
+import React, { useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Activity, Check, Cpu, Radio, RefreshCw, ShieldAlert, ShieldCheck, SlidersHorizontal } from "lucide-react";
+import { RefreshCw } from "lucide-react";
 import { apiFetch } from "../../lib/api";
 import { disruptiveFetch, isCancelled } from "../../lib/disruptive";
 import { resetAll, useDraft } from "../../lib/draft";
+import { fmtSigned } from "../../lib/format.ts";
+import { TIER_LABEL, metricTone, tierOf } from "../../lib/signal.ts";
 import { cn } from "../../lib/utils";
 import { useToastStore } from "../../stores/toast-store";
-import { Badge, Button, Card, CardHeader, Input, Meter, Select, Skeleton, Switch } from "../../components/ui";
+import { useWsStore } from "../../stores/ws-store";
+import type { CarrierComponent } from "../../types/cellcore";
+import {
+  Button,
+  Callout,
+  Card,
+  CardHeader,
+  Cols,
+  CopyButton,
+  DataTable,
+  EmptyState,
+  Field,
+  Figure,
+  Input,
+  KV,
+  KVGrid,
+  LoadError,
+  PageHeader,
+  SaveBar,
+  Select,
+  Skeleton,
+  StateWord,
+  Switch,
+  Tag,
+  type Column,
+} from "../../components/ui";
 import { FailoverWarning } from "../../components/obs";
-import { ConfirmModal } from "./shared";
-import { LoadError, errText } from "../admin/shared";
+import { ConfirmModal, RsrpCell } from "./shared";
 
 interface CsiMetrics {
   mcs: number;
@@ -160,6 +186,21 @@ interface DspResp {
 const KEY = ["cellular-tuning"];
 const DSP_KEY = ["cellular-dsp"];
 const RAT_OPTIONS = ["LTE:NR5G:WCDMA", "NR5G:LTE:WCDMA", "NR5G:LTE", "LTE:NR5G"];
+const DASH = <span className="text-muted">—</span>;
+
+const DSP_CAPABILITY_LABEL: Record<keyof DspCapabilities, string> = {
+  tmd: "Thermal mitigation",
+  sar: "SAR",
+  smartTransmit: "Smart Transmit",
+  antSwitch: "Antenna switch",
+  locGnss: "GNSS",
+  wmsSms: "SMS",
+  timeSvc: "Time",
+};
+
+function errText(e: unknown, fallback = "Request failed"): string {
+  return e instanceof Error && e.message ? e.message : fallback;
+}
 
 function parseBandText(raw: string): string[] {
   return raw
@@ -184,6 +225,202 @@ function parseArfcnInput(raw: string): { valid: string[]; invalid: string[] } {
   return { valid, invalid };
 }
 
+function pathlossWord(db: number): string {
+  return db < 105 ? "low loss" : db < 125 ? "moderate loss" : "high loss, cell edge";
+}
+
+/** A value with its unit, or the no-data dash. */
+function Val({ v, unit, signed = false }: { v: number | string | null | undefined; unit?: string; signed?: boolean }) {
+  if (v == null || v === "") return DASH;
+  return (
+    <>
+      {signed && typeof v === "number" ? <Figure value={v} /> : v}
+      {unit && <span className="qm-unit ml-1 font-sans text-xs">{unit}</span>}
+    </>
+  );
+}
+
+/* ───────── Live sections: each subscribes to the store slice it draws ───────── */
+
+const ServingCellSection = React.memo(function ServingCellSection({ phy }: { phy: PhyDiagnostics | undefined }) {
+  const serving = useWsStore((s) => s.modem?.serving ?? null);
+  const operator = useWsStore((s) => s.modem?.operator ?? "");
+  const stale = useWsStore((s) => s.stale);
+  return (
+    <Card>
+      <CardHeader
+        title="Serving cell"
+        meta={
+          serving ? (
+            <StateWord tone={stale ? "muted" : "good"} hollow={stale}>
+              {stale ? "Stale" : "Live"}
+            </StateWord>
+          ) : undefined
+        }
+      />
+      {!serving ? (
+        <EmptyState title="No serving cell" hint="The modem is not registered on a cell right now." />
+      ) : (
+        <KVGrid cols={4} flush>
+          <KV label="Operator" text>
+            {operator || "—"}
+          </KV>
+          <KV label="PLMN">
+            {serving.mcc}-{serving.mnc}
+          </KV>
+          <KV label="RAT">{serving.rat || "—"}</KV>
+          <KV label="Duplex">{serving.duplexMode || "—"}</KV>
+          <KV label="Band">{serving.band || "—"}</KV>
+          <KV label="ARFCN">{serving.arfcn ?? "—"}</KV>
+          <KV label="PCI">{serving.pci ?? "—"}</KV>
+          <KV label="Cell ID">{serving.cellId || "—"}</KV>
+          <KV label="TAC">{serving.tac || "—"}</KV>
+          <KV label="SCS">
+            <Val v={serving.scsKhz} unit="kHz" />
+          </KV>
+          <KV label="DL bandwidth">
+            <Val v={serving.dlBandwidthMhz} unit="MHz" />
+          </KV>
+          <KV label="UL bandwidth">
+            <Val v={serving.ulBandwidthMhz} unit="MHz" />
+          </KV>
+          <KV label="RSRP">
+            <Val v={serving.rsrp} unit="dBm" signed />
+          </KV>
+          <KV label="RSRQ">
+            <Val v={serving.rsrq} unit="dB" signed />
+          </KV>
+          <KV label="SINR">
+            <Val v={serving.sinr} unit="dB" signed />
+          </KV>
+          <KV label="Srxlev">
+            <Val v={serving.srxlev} signed />
+          </KV>
+          <KV label="RRC state">{phy?.rrcState ? phy.rrcState.stateName : "—"}</KV>
+          <KV label="RRC time" text>
+            {phy?.rrcTimeSummary || "—"}
+          </KV>
+          <KV label="C-RNTI">{phy?.cRnti != null ? `0x${phy.cRnti.toString(16).toUpperCase()}` : "—"}</KV>
+          <KV label="Ciphering">{phy?.airSecurity ? phy.airSecurity.cipherName : "—"}</KV>
+          <KV label="Integrity">{phy?.airSecurity ? phy.airSecurity.integrityName : "—"}</KV>
+          {serving.nsaNr5gBand && (
+            <>
+              <KV label="NSA NR band">{serving.nsaNr5gBand}</KV>
+              <KV label="NSA NR ARFCN">{serving.nsaNr5gArfcn ?? "—"}</KV>
+              <KV label="NSA NR PCI">{serving.nsaNr5gPci ?? "—"}</KV>
+            </>
+          )}
+        </KVGrid>
+      )}
+    </Card>
+  );
+});
+
+const CARRIER_COLUMNS: Array<Column<CarrierComponent>> = [
+  { id: "role", header: "Role", width: "56px", cell: (c) => <Tag solid={c.role === "PCC"}>{c.role}</Tag> },
+  { id: "band", header: "Band", num: true, cell: (c) => <span className="text-ink">{c.band}</span> },
+  { id: "dl", header: "DL MHz", num: true, align: "right", cell: (c) => c.bandwidthMhz ?? "—" },
+  { id: "layers", header: "DL layers", num: true, align: "right", cell: (c) => c.dlMimoLayers ?? "—" },
+  { id: "arfcn", header: "ARFCN", num: true, priority: 2, cell: (c) => c.arfcn },
+  { id: "pci", header: "PCI", num: true, priority: 2, cell: (c) => c.pci ?? "—" },
+  { id: "rsrp", header: "RSRP", num: true, align: "right", priority: 3, cell: (c) => <Figure value={c.rsrp} /> },
+  { id: "rsrq", header: "RSRQ", num: true, align: "right", priority: 3, cell: (c) => <Figure value={c.rsrq} /> },
+  { id: "sinr", header: "SINR", num: true, align: "right", priority: 3, cell: (c) => <Figure value={c.sinr} /> },
+  { id: "rssi", header: "RSSI", num: true, align: "right", priority: 3, cell: (c) => <Figure value={c.rssi} /> },
+  {
+    id: "ul",
+    header: "Uplink",
+    priority: 3,
+    cell: (c) => (c.ulConfigured ? <span className="qm-fig qm-fig-cell">{c.ulBandwidthMhz != null ? `${c.ulBandwidthMhz} MHz` : "yes"}</span> : <span className="text-muted">DL only</span>),
+    foldText: (c) => (c.ulConfigured ? (c.ulBandwidthMhz != null ? `${c.ulBandwidthMhz} MHz` : "yes") : "DL only"),
+  },
+  { id: "ull", header: "UL layers", num: true, align: "right", priority: 3, cell: (c) => c.ulMimoLayers ?? "—" },
+];
+
+const NO_CARRIERS: CarrierComponent[] = [];
+
+const CarriersSection = React.memo(function CarriersSection() {
+  const carriers = useWsStore((s) => s.modem?.carriers ?? NO_CARRIERS);
+  const totalMhz = carriers.reduce((n, c) => n + (c.bandwidthMhz ?? 0), 0);
+  const totalLayers = carriers.reduce((n, c) => n + (c.dlMimoLayers ?? 0), 0);
+  // Many firmwares report no per-carrier signal; a column with nothing in it is left out.
+  const columns = useMemo(
+    () => CARRIER_COLUMNS.filter((col) => !(col.id === "rsrp" || col.id === "rsrq" || col.id === "sinr" || col.id === "rssi") || carriers.some((c) => c[col.id as "rsrp"] != null)),
+    [carriers]
+  );
+  return (
+    <Card>
+      <CardHeader title="Component carriers" meta={carriers.length > 0 ? `${carriers.length} ${carriers.length === 1 ? "carrier" : "carriers"}` : undefined} />
+      <DataTable
+        caption="Component carriers"
+        columns={columns}
+        rows={carriers}
+        rowKey={(c, i) => `${c.role}-${c.arfcn}-${c.pci}-${i}`}
+        empty={<EmptyState title="No carriers reported" hint="The modem lists its carriers here once it is connected." />}
+        footer={
+          carriers.length > 1 ? (
+            <>
+              Aggregate <span className="qm-fig text-ink">{totalMhz} MHz</span> downlink
+              {totalLayers > 0 && (
+                <>
+                  {" "}
+                  over <span className="qm-fig text-ink">{totalLayers}</span> layers
+                </>
+              )}
+            </>
+          ) : undefined
+        }
+      />
+    </Card>
+  );
+});
+
+type ChainRow = { idx: number; rsrp: number | null; rsrq: number | null; sinr: number | null };
+
+const CHAIN_COLUMNS: Array<Column<ChainRow>> = [
+  { id: "port", header: "Chain", num: true, width: "56px", cell: (r) => <span className="text-ink">RX{r.idx}</span> },
+  { id: "rsrp", header: "RSRP dBm", cell: (r) => <RsrpCell value={r.rsrp} /> },
+  { id: "rsrq", header: "RSRQ", num: true, align: "right", priority: 2, cell: (r) => <Figure value={r.rsrq} /> },
+  { id: "sinr", header: "SINR", num: true, align: "right", cell: (r) => <Figure value={r.sinr} /> },
+  {
+    id: "q",
+    header: "Quality",
+    cell: (r) => {
+      const tier = tierOf("rsrp", r.rsrp);
+      return tier ? <StateWord tone={metricTone("rsrp", r.rsrp)}>{TIER_LABEL[tier]}</StateWord> : <span className="text-muted">Idle</span>;
+    },
+  },
+];
+
+const ChainsSection = React.memo(function ChainsSection() {
+  const mimo = useWsStore((s) => s.modem?.mimo ?? null);
+  const rows: ChainRow[] = [0, 1, 2, 3].map((idx) => ({
+    idx,
+    rsrp: mimo?.rsrp?.[idx] ?? null,
+    rsrq: mimo?.rsrq?.[idx] ?? null,
+    sinr: mimo?.sinr?.[idx] ?? null,
+  }));
+  return (
+    <section>
+      <CardHeader title="Receive chains" meta={mimo?.rat || undefined} />
+      <DataTable caption="Receive chains" columns={CHAIN_COLUMNS} rows={rows} rowKey={(r) => r.idx} />
+    </section>
+  );
+});
+
+const RawSection = React.memo(function RawSection() {
+  const raw = useWsStore((s) => s.modem?.serving?.raw ?? "");
+  if (!raw) return null;
+  return (
+    <Card>
+      <CardHeader title="Raw serving-cell response" action={<CopyButton value={raw} label="Copy" />} />
+      <pre className="qm-raw max-h-48 overflow-auto whitespace-pre-wrap">{raw}</pre>
+    </Card>
+  );
+});
+
+/* ───────── The view ───────── */
+
 export function RadioTuningCard() {
   const qc = useQueryClient();
   const toast = useToastStore((s) => s.push);
@@ -205,26 +442,11 @@ export function RadioTuningCard() {
 
   // Drafts: 15s polling/refetches never clobber edits in progress.
   const [draft, setDraft, draftD] = useDraft<RadioTuningState | null>(saved ?? null, null);
-  const [ltePrioText, setLtePrioText, ltePrioD] = useDraft(
-    saved ? saved.lteBandPriority.join(":") : null,
-    ""
-  );
-  const [nrPrioText, setNrPrioText, nrPrioD] = useDraft(
-    saved ? saved.nr5gBandPriority.join(":") : null,
-    ""
-  );
-  const [prefFreqText, setPrefFreqText, prefFreqD] = useDraft(
-    saved ? (saved.nr5gPrefFreqList ?? []).join(", ") : null,
-    ""
-  );
-  const [earfcnLockText, setEarfcnLockText, earfcnLockD] = useDraft(
-    saved ? (saved.nr5gEarfcnLock ?? []).join(", ") : null,
-    ""
-  );
-  const [a3OffsetText, setA3OffsetText, a3OffsetD] = useDraft(
-    saved ? (saved.eventA3Offset != null ? String(saved.eventA3Offset) : "") : null,
-    ""
-  );
+  const [ltePrioText, setLtePrioText, ltePrioD] = useDraft(saved ? saved.lteBandPriority.join(":") : null, "");
+  const [nrPrioText, setNrPrioText, nrPrioD] = useDraft(saved ? saved.nr5gBandPriority.join(":") : null, "");
+  const [prefFreqText, setPrefFreqText, prefFreqD] = useDraft(saved ? (saved.nr5gPrefFreqList ?? []).join(", ") : null, "");
+  const [earfcnLockText, setEarfcnLockText, earfcnLockD] = useDraft(saved ? (saved.nr5gEarfcnLock ?? []).join(", ") : null, "");
+  const [a3OffsetText, setA3OffsetText, a3OffsetD] = useDraft(saved ? (saved.eventA3Offset != null ? String(saved.eventA3Offset) : "") : null, "");
   const [busy, setBusy] = useState(false);
   const [confirmSimSwitch, setConfirmSimSwitch] = useState(false);
 
@@ -302,7 +524,8 @@ export function RadioTuningCard() {
   }
 
   const patch = buildPatch();
-  const dirty = Object.keys(patch).length > 0;
+  const changeCount = Object.keys(patch).length;
+  const dirty = changeCount > 0;
   const simSlotChanged = patch.simSlot !== undefined;
 
   async function executeApply(confirmed = false) {
@@ -355,456 +578,373 @@ export function RadioTuningCard() {
 
   const caSwitches = draft
     ? ([
-        { key: "lteCaEnabled", label: "LTE Carrier Aggregation", desc: "Aggregate multiple LTE carriers (disable_lte_ca=0)" },
-        { key: "nrCaEnabled", label: "NR5G Carrier Aggregation", desc: "Aggregate Sub-6 5G NR carriers (disable_nr_ca=0)" },
-        { key: "lte4mimoEnabled", label: "LTE 4×4 MIMO", desc: "4-layer downlink spatial multiplexing on LTE (dis_4mimo_enable=0)" },
-        { key: "nr4mimoEnabled", label: "NR5G 4×4 MIMO", desc: "4-layer downlink spatial multiplexing on 5G NR" },
-        { key: "nrUl256qamFr1", label: "NR5G UL 256QAM (FR1)", desc: "Higher-order Sub-6 uplink modulation when RF margin allows" },
-        { key: "dssEnabled", label: "Dynamic Spectrum Sharing", desc: "Share spectrum between LTE and NR5G on DSS towers" },
-        { key: "nrdcEnabled", label: "NR-DC Dual Connectivity", desc: "Aggregate FR1 and FR2 NR carriers (nrdc_mode)" },
+        { key: "lteCaEnabled", label: "LTE carrier aggregation", desc: "Combine several LTE carriers for more bandwidth.", term: "disable_lte_ca" },
+        { key: "nrCaEnabled", label: "5G carrier aggregation", desc: "Combine several sub-6 5G carriers.", term: "disable_nr_ca" },
+        { key: "lte4mimoEnabled", label: "LTE 4×4 MIMO", desc: "Four downlink layers on LTE.", term: "dis_4mimo_enable" },
+        { key: "nr4mimoEnabled", label: "5G 4×4 MIMO", desc: "Four downlink layers on 5G.", term: "" },
+        { key: "nrUl256qamFr1", label: "5G uplink 256QAM", desc: "Denser uplink modulation on sub-6 when the signal allows.", term: "FR1" },
+        { key: "dssEnabled", label: "Dynamic spectrum sharing", desc: "Use spectrum that a tower shares between LTE and 5G.", term: "DSS" },
+        { key: "nrdcEnabled", label: "NR dual connectivity", desc: "Combine sub-6 and mmWave 5G carriers.", term: "nrdc_mode" },
       ] as const).filter((item) => draft[item.key] !== null)
     : [];
 
   const latencySwitches = draft
     ? ([
-        { key: "lteCdrxEnabled", label: "LTE C-DRX", desc: "Connected DRX sleep cycle; disabling lowers jitter on AC-powered gateways" },
-        { key: "nrCdrxEnabled", label: "NR5G C-DRX", desc: "5G connected sleep cycle; disabling cuts wake-up latency spikes" },
-        { key: "rrcInactiveEnabled", label: "RRC Inactive", desc: "Keep RAN context suspended instead of full idle release" },
-        { key: "dataCentric", label: "Data-centric mode", desc: "Prefer packet throughput over voice CS/IMS paging (ue_usage_setting=1)" },
-        { key: "overheatIndEnabled", label: "Overheat indication", desc: "Enable thermal mitigation indications in NR5G stack (overheat_ind)" },
+        { key: "lteCdrxEnabled", label: "LTE connected sleep", desc: "The radio naps between packets. Off lowers jitter on a mains-powered gateway.", term: "C-DRX" },
+        { key: "nrCdrxEnabled", label: "5G connected sleep", desc: "Same for 5G. Off removes wake-up latency spikes.", term: "C-DRX" },
+        { key: "rrcInactiveEnabled", label: "RRC inactive", desc: "Suspend the connection instead of releasing it, so it resumes faster.", term: "" },
+        { key: "dataCentric", label: "Data-centric mode", desc: "Prefer data throughput over voice paging.", term: "ue_usage_setting" },
+        { key: "overheatIndEnabled", label: "Overheat indication", desc: "Tell the network when the modem is hot so it can ease off.", term: "overheat_ind" },
       ] as const).filter((item) => draft[item.key] !== null)
     : [];
 
-  const ratOptions = draft?.ratAcqOrder && !RAT_OPTIONS.includes(draft.ratAcqOrder)
-    ? [draft.ratAcqOrder, ...RAT_OPTIONS]
-    : RAT_OPTIONS;
-
+  const ratOptions = draft?.ratAcqOrder && !RAT_OPTIONS.includes(draft.ratAcqOrder) ? [draft.ratAcqOrder, ...RAT_OPTIONS] : RAT_OPTIONS;
   const txDetail = phy?.nr5gTxPwrDetail;
-  const txPct = txDetail && txDetail.maxDbm > 0
-    ? Math.max(0, Math.min(100, Math.round(((txDetail.puschDbm + 20) / (txDetail.maxDbm + 20)) * 100)))
-    : 0;
+  const rank = phy?.nr5gActiveRank ?? phy?.nr5gMimoLayers ?? null;
+  const edited = (k: keyof RadioTuningState) => Boolean(saved && draft && draft[k] !== saved[k]);
+
+  const switchRow = (item: { key: keyof RadioTuningState; label: string; desc: string; term: string }) =>
+    draft && (
+      <Field
+        key={item.key}
+        label={
+          <>
+            {item.label}
+            {item.term && <span className="ml-1.5 font-mono text-2xs font-normal text-muted">{item.term}</span>}
+          </>
+        }
+        hint={item.desc}
+        edited={edited(item.key)}
+      >
+        <Switch checked={Boolean(draft[item.key])} onChange={(next) => setDraft({ ...draft, [item.key]: next })} ariaLabel={item.label} />
+      </Field>
+    );
 
   return (
-    <Card className="space-y-5">
-      <CardHeader
-        title="RF, Carrier Aggregation & SDX75 PHY Telemetry"
-        subtitle="Baseband steering, Dual-SIM switching, live 5G PHY/QoS/Security counters, and QMI DSP thermal/SAR status"
-        icon={<SlidersHorizontal className="h-4 w-4" />}
-        action={
-          <Button
-            size="sm"
-            variant="ghost"
-            disabled={q.isFetching || dspQ.isFetching}
-            onClick={() => void forceReload()}
-          >
-            <RefreshCw className={cn("h-3.5 w-3.5", (q.isFetching || dspQ.isFetching) && "animate-spin")} />
-            Reload
+    <div className={cn(dirty && "max-lg:pb-16")}>
+      <PageHeader
+        section="/cellular"
+        sub="tuning"
+        actions={
+          <Button disabled={q.isFetching || dspQ.isFetching} onClick={() => void forceReload()}>
+            <RefreshCw className={cn("h-4 w-4", (q.isFetching || dspQ.isFetching) && "animate-spin")} aria-hidden />
+            Reload<span className="max-sm:hidden"> from modem</span>
           </Button>
         }
       />
 
-      {q.error ? (
-        <LoadError error={q.error} onRetry={() => void q.refetch()} />
+      {phy?.airSecurity?.nullCipherAlert && (
+        <Callout tone="bad" className="mt-4" title="The radio link is not encrypted">
+          The connection is up with a null cipher ({phy.airSecurity.cipherName}). Check that the serving cell and its PCI are the ones you expect.
+        </Callout>
+      )}
+
+      <ServingCellSection phy={phy} />
+      <CarriersSection />
+
+      {q.error && !q.data ? (
+        <LoadError className="mt-4" title="Couldn't load radio diagnostics and tuning" error={q.error} onRetry={() => void q.refetch()} />
       ) : !draft || !phy ? (
-        <Skeleton className="h-48 w-full" />
+        <Skeleton className="mt-4 h-64" />
       ) : (
-        <div className="space-y-5">
-          {/* ── Live SDX75 PHY, QoS & Air-Security Telemetry ── */}
-          <div className="space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-[12.5px] font-semibold text-ink-2">
-                <Activity className="h-3.5 w-3.5 text-ember-ink" />
-                Live SDX75 PHY, QoS & Air Security
-              </div>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {phy.rrcState && (
-                  <Badge variant={phy.rrcState.stateCode === 2 ? "success" : "neutral"}>
-                    RRC {phy.rrcState.stateName}
-                  </Badge>
+        <>
+          <Cols>
+            <section>
+              <CardHeader title="Physical layer" subtitle="What the 5G link is doing right now." />
+              <KVGrid cols={2} flush>
+                <KV label="UL TX power (PUSCH)">{txDetail ? <Val v={txDetail.puschDbm} unit="dBm" signed /> : <Val v={phy.nr5gTxPwr} />}</KV>
+                <KV label="UL TX power max">
+                  <Val v={txDetail?.maxDbm} unit="dBm" signed />
+                </KV>
+                <KV label="Power headroom">
+                  {txDetail ? (
+                    <>
+                      <Val v={txDetail.headroomDb} unit="dB" signed />
+                      {txDetail.headroomDb <= 2 && <span className="ml-2 font-sans text-xs text-warn-ink">near limit</span>}
+                    </>
+                  ) : (
+                    DASH
+                  )}
+                </KV>
+                <KV label="PUCCH power">
+                  <Val v={txDetail?.pucchDbm} unit="dBm" signed />
+                </KV>
+                <KV label="SRS power">
+                  <Val v={txDetail?.srsDbm} unit="dBm" signed />
+                </KV>
+                <KV label="Pathloss">
+                  {phy.nr5gPathlossDb != null ? (
+                    <>
+                      <Val v={phy.nr5gPathlossDb} unit="dB" />
+                      <span className="ml-2 font-sans text-xs text-muted">{pathlossWord(phy.nr5gPathlossDb)}</span>
+                    </>
+                  ) : (
+                    DASH
+                  )}
+                </KV>
+                <KV label="DL MCS">{phy.nr5gDlMcs ? `${phy.nr5gDlMcs.mcs} · ${phy.nr5gDlMcs.modulation}` : "—"}</KV>
+                <KV label="UL MCS">{phy.nr5gUlMcs ? `${phy.nr5gUlMcs.mcs} · ${phy.nr5gUlMcs.modulation}` : "—"}</KV>
+                <KV label="DL rank (layers)">{rank ?? "—"}</KV>
+                <KV label="CQI">{phy.nr5gCsi?.cqi ?? "—"}</KV>
+                <KV label="RI">{phy.nr5gCsi?.ri ?? "—"}</KV>
+                <KV label="PMI">{phy.nr5gCsi?.pmi ?? "—"}</KV>
+                {phy.lteCsi && (
+                  <>
+                    <KV label="LTE CQI">{phy.lteCsi.cqi}</KV>
+                    <KV label="LTE RI / MCS">
+                      {phy.lteCsi.ri} / {phy.lteCsi.mcs}
+                    </KV>
+                  </>
                 )}
-                {phy.rrcTimeSummary && (
-                  <Badge variant="neutral">{phy.rrcTimeSummary}</Badge>
-                )}
-                {phy.cRnti != null && (
-                  <Badge variant="neutral">C-RNTI 0x{phy.cRnti.toString(16).toUpperCase()}</Badge>
-                )}
-                {phy.airSecurity && (
-                  <Badge variant={phy.airSecurity.nullCipherAlert ? "danger" : phy.airSecurity.cipherId > 0 ? "success" : "neutral"}>
-                    {phy.airSecurity.nullCipherAlert ? (
-                      <ShieldAlert className="h-3 w-3 mr-1 inline" />
-                    ) : (
-                      <ShieldCheck className="h-3 w-3 mr-1 inline" />
-                    )}
-                    {phy.airSecurity.cipherName}
-                  </Badge>
-                )}
-              </div>
-            </div>
+                <KV label="Session AMBR">{phy.nr5gAmbr || "—"}</KV>
+                <KV label="Overheat reported" text>
+                  {phy.overheatInd == null ? "—" : phy.overheatInd ? <StateWord tone="warn">Yes</StateWord> : "No"}
+                </KV>
+                <KV label="Fast path (SFE)" text>
+                  {phy.sfeEnabled == null ? "—" : phy.sfeEnabled ? "On" : "Off"}
+                </KV>
+              </KVGrid>
+            </section>
+            <ChainsSection />
+          </Cols>
 
-            {phy.airSecurity?.nullCipherAlert && (
-              <div className="rounded-xl border border-crimson/40 bg-crimson-soft px-3.5 py-2.5 text-[12.5px] text-crimson-ink">
-                <strong>Unencrypted Air-Interface Warning:</strong> RRC is CONNECTED with null cipher ({phy.airSecurity.cipherName}). Verify your serving cell and PCI.
-              </div>
-            )}
-
-            <div className="grid gap-2.5 grid-cols-2 sm:grid-cols-3 lg:grid-cols-6">
-              <div className="qm-subcard p-3 min-w-0">
-                <div className="text-[11px] font-semibold text-muted">UL TX Power / HPUE</div>
-                <div className="mt-1 font-mono text-[13px] font-semibold text-ink qm-tabular truncate">
-                  {txDetail ? `${txDetail.puschDbm} / ${txDetail.maxDbm} dBm` : (phy.nr5gTxPwr ?? "--")}
-                </div>
-                {txDetail && (
-                  <div className="mt-1.5 space-y-1">
-                    <Meter pct={txPct} tone={txDetail.headroomDb <= 2 ? "saffron" : "jade"} thin />
-                    <div className="text-[10.5px] text-muted qm-tabular">
-                      Headroom {txDetail.headroomDb} dB · PUCCH {txDetail.pucchDbm}
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              <div className="qm-subcard p-3 min-w-0">
-                <div className="text-[11px] font-semibold text-muted">RF Pathloss</div>
-                <div className="mt-1 font-mono text-[13px] font-semibold text-ink qm-tabular">
-                  {phy.nr5gPathlossDb != null ? `${phy.nr5gPathlossDb} dB` : "--"}
-                </div>
-                <div className="mt-0.5 text-[10.5px] text-muted">
-                  {phy.nr5gPathlossDb != null
-                    ? phy.nr5gPathlossDb < 105
-                      ? "Low attenuation"
-                      : phy.nr5gPathlossDb < 125
-                        ? "Moderate link loss"
-                        : "High cell-edge loss"
-                    : "Awaiting NR5G"}
-                </div>
-              </div>
-
-              <div className="qm-subcard p-3 min-w-0">
-                <div className="text-[11px] font-semibold text-muted">DL MCS / Mod</div>
-                <div className="mt-1 font-mono text-[13px] font-semibold text-ink qm-tabular">
-                  {phy.nr5gDlMcs ? `MCS ${phy.nr5gDlMcs.mcs}` : "--"}
-                </div>
-                <div className="mt-0.5">
-                  <Badge variant={phy.nr5gDlMcs?.modOrder === 3 ? "success" : "neutral"}>
-                    {phy.nr5gDlMcs?.modulation ?? "--"}
-                  </Badge>
-                </div>
-              </div>
-
-              <div className="qm-subcard p-3 min-w-0">
-                <div className="text-[11px] font-semibold text-muted">UL MCS / Mod</div>
-                <div className="mt-1 font-mono text-[13px] font-semibold text-ink qm-tabular">
-                  {phy.nr5gUlMcs ? `MCS ${phy.nr5gUlMcs.mcs}` : "--"}
-                </div>
-                <div className="mt-0.5">
-                  <Badge variant={phy.nr5gUlMcs && phy.nr5gUlMcs.modOrder >= 2 ? "info" : "neutral"}>
-                    {phy.nr5gUlMcs?.modulation ?? "--"}
-                  </Badge>
-                </div>
-              </div>
-
-              <div className="qm-subcard p-3 min-w-0">
-                <div className="text-[11px] font-semibold text-muted">MIMO / CSI</div>
-                <div className="mt-1 font-mono text-[13px] font-semibold text-ink qm-tabular truncate">
-                  {(phy.nr5gActiveRank ?? phy.nr5gMimoLayers) != null ? `${phy.nr5gActiveRank ?? phy.nr5gMimoLayers}×L` : "--"}
-                  {phy.nr5gCsi ? ` · CQI ${phy.nr5gCsi.cqi}` : ""}
-                </div>
-                <div className="mt-0.5 text-[10.5px] text-muted truncate">
-                  {phy.nr5gCsi ? `RI ${phy.nr5gCsi.ri} · PMI ${phy.nr5gCsi.pmi}` : "Spatial rank"}
-                </div>
-              </div>
-
-              <div className="qm-subcard p-3 min-w-0 space-y-1">
-                <div className="text-[11px] font-semibold text-muted">Overheat / SFE</div>
-                <div className="flex flex-wrap gap-1">
-                  <Badge variant={phy.overheatInd ? "warning" : "neutral"}>
-                    {phy.overheatInd == null ? "THM --" : phy.overheatInd ? "THM On" : "THM Off"}
-                  </Badge>
-                  <Badge variant={phy.sfeEnabled ? "info" : "neutral"}>
-                    {phy.sfeEnabled == null ? "SFE --" : phy.sfeEnabled ? "SFE On" : "SFE Off"}
-                  </Badge>
-                </div>
-              </div>
-            </div>
-
-            {/* Carrier 5QI QoS Priority & Session-AMBR Caps */}
-            {(phy.qosBearers.length > 0 || phy.ambrCaps.length > 0) && (
-              <div className="grid gap-3 md:grid-cols-2">
-                {phy.qosBearers.length > 0 && (
-                  <div className="qm-subcard p-3.5 space-y-2">
-                    <div className="text-[11.5px] font-semibold text-muted">Carrier 5QI / QoS Priority</div>
-                    <div className="space-y-1.5">
-                      {phy.qosBearers.map((q) => (
-                        <div key={`${q.cid}-${q.qfi}`} className="flex items-center justify-between gap-2 text-[12px]">
-                          <span className="font-mono text-ink truncate">{q.apn}</span>
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            <Badge variant={q.fiveQi <= 6 ? "success" : q.fiveQi <= 7 ? "info" : "warning"}>
-                              5QI {q.fiveQi}
-                            </Badge>
-                            <span className="text-[11px] text-muted hidden sm:inline">{q.priorityLabel}</span>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                {phy.ambrCaps.length > 0 && (
-                  <div className="qm-subcard p-3.5 space-y-2">
-                    <div className="text-[11.5px] font-semibold text-muted">Provisioned Session-AMBR Caps</div>
-                    <div className="space-y-1.5">
-                      {phy.ambrCaps.map((a) => (
-                        <div key={a.apn} className="flex items-center justify-between gap-2 text-[12px]">
-                          <span className="font-mono text-ink truncate">{a.apn}</span>
-                          <span className="font-mono text-ink-2 qm-tabular shrink-0">
-                            ↓ {a.dlMbps.toLocaleString()} / ↑ {a.ulMbps.toLocaleString()} Mbps
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* 5G SSB Beam Array */}
-            {phy.ssbBeams.length > 0 && (
-              <div className="qm-subcard p-3.5 space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 text-[11.5px] font-semibold text-muted">
-                    <Radio className="h-3.5 w-3.5" />
-                    5G NR SSB Beamforming Array ({phy.ssbBeams.length} tracked beams)
-                  </div>
-                </div>
-                <div className="flex flex-wrap gap-2">
-                  {phy.ssbBeams.slice(0, 8).map((b, idx) => (
-                    <div
-                      key={`${b.pci}-${b.beamId}-${idx}`}
-                      className={cn(
-                        "rounded-xl border px-2.5 py-1.5 text-[11.5px] font-mono qm-tabular",
-                        b.isServing
-                          ? "border-ember/50 bg-ember-soft text-ember-ink font-semibold"
-                          : "border-line bg-surface text-ink-2"
-                      )}
-                    >
-                      <span>{b.isServing ? "★ " : ""}Beam #{b.beamId}</span>
-                      <span className="text-muted"> · PCI {b.pci} · </span>
-                      <span>{b.rsrpDbm} dBm</span>
-                      <span className="text-muted"> ({b.rsrqDb} dB)</span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {/* QMI DSP Hardware Telemetry (TMD + SAR + QRTR Services) */}
-            {dsp && (
-              <div className="qm-subcard p-3.5 space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 text-[11.5px] font-semibold text-muted">
-                    <Cpu className="h-3.5 w-3.5" />
-                    SDX75 QRTR QMI DSP Services ({dsp.dspServiceCount} active)
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <Badge variant={dsp.anyThrottling ? "warning" : "success"}>
-                      {dsp.anyThrottling ? "Thermal Mitigation Active" : "TMD Nominal (No Throttle)"}
-                    </Badge>
-                    <Badge variant={dsp.sarRfState && dsp.sarRfState > 0 ? "warning" : "neutral"}>
-                      {dsp.sarLabel}
-                    </Badge>
-                    {dsp.sarRfState != null && dsp.sarRfState > 0 && (
-                      <Button size="sm" variant="secondary" disabled={busy} onClick={() => void lockSarZero()}>
-                        Lock SAR 0 (No Backoff)
-                      </Button>
-                    )}
-                  </div>
-                </div>
-                {dsp.tmdDevices.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5">
-                    {dsp.tmdDevices.map((d) => (
-                      <Badge key={d.name} variant={d.throttling ? "warning" : "neutral"}>
-                        {d.name}: L{d.currentLevel}/{d.maxLevel}
-                      </Badge>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-
-          {caSwitches.length > 0 && (
-            <div className="space-y-2.5 border-t border-line pt-4">
-              <div className="text-[12.5px] font-semibold text-ink-2">Carrier Aggregation & MIMO</div>
-              <div className="grid gap-3 md:grid-cols-2">
-                {caSwitches.map((item) => (
-                  <div key={item.key} className="qm-subcard p-3.5 min-w-0">
-                    <Switch
-                      checked={Boolean(draft[item.key])}
-                      onChange={(next) => setDraft({ ...draft, [item.key]: next })}
-                      label={item.label}
-                      description={item.desc}
-                    />
-                  </div>
-                ))}
-              </div>
-            </div>
+          {(phy.qosBearers.length > 0 || phy.ambrCaps.length > 0) && (
+            <Cols ratio="even">
+              <section>
+                <CardHeader title="QoS flows" subtitle="The priority class (5QI) the network gave each data session." />
+                <DataTable
+                  caption="QoS flows"
+                  columns={[
+                    { id: "apn", header: "APN", num: true, wrap: true, cell: (b: QosBearerEntry) => <span className="text-ink">{b.apn}</span> },
+                    { id: "cid", header: "CID", num: true, align: "right", priority: 2, cell: (b) => b.cid },
+                    { id: "qfi", header: "QFI", num: true, align: "right", priority: 2, cell: (b) => b.qfi },
+                    { id: "5qi", header: "5QI", num: true, align: "right", cell: (b) => b.fiveQi },
+                    { id: "prio", header: "Class", cell: (b) => <span className="text-ink-2">{b.priorityLabel}</span> },
+                  ]}
+                  rows={phy.qosBearers}
+                  rowKey={(b) => `${b.cid}-${b.qfi}`}
+                  empty={<EmptyState title="No QoS flows reported" />}
+                />
+              </section>
+              <section>
+                <CardHeader title="Provisioned rate caps" subtitle="The most the network allows per session (Session-AMBR)." />
+                <DataTable
+                  caption="Session rate caps"
+                  columns={[
+                    { id: "apn", header: "APN", num: true, wrap: true, cell: (a: AmbrEntry) => <span className="text-ink">{a.apn}</span> },
+                    { id: "dl", header: "Down Mbps", num: true, align: "right", cell: (a) => a.dlMbps.toLocaleString() },
+                    { id: "ul", header: "Up Mbps", num: true, align: "right", cell: (a) => a.ulMbps.toLocaleString() },
+                  ]}
+                  rows={phy.ambrCaps}
+                  rowKey={(a) => a.apn}
+                  empty={<EmptyState title="No rate caps reported" />}
+                />
+              </section>
+            </Cols>
           )}
 
-          <div className="space-y-2.5">
-            <div className="text-[12.5px] font-semibold text-ink-2">Latency, Acquisition & Dual-SIM</div>
-            <div className="grid gap-3 md:grid-cols-2">
-              {latencySwitches.map((item) => (
-                <div key={item.key} className="qm-subcard p-3.5 min-w-0">
-                  <Switch
-                    checked={Boolean(draft[item.key])}
-                    onChange={(next) => setDraft({ ...draft, [item.key]: next })}
-                    label={item.label}
-                    description={item.desc}
-                  />
-                </div>
-              ))}
-              {draft.ratAcqOrder !== null && (
-                <label className="qm-subcard p-3.5 min-w-0 block">
-                  <div className="text-[13px] font-semibold text-ink">RAT acquisition order</div>
-                  <div className="text-[12px] text-muted mt-0.5 mb-2">Scan order during initial attach and recovery (rat_acq_order)</div>
-                  <Select
-                    aria-label="RAT acquisition order"
-                    value={draft.ratAcqOrder}
-                    onChange={(e) => setDraft({ ...draft, ratAcqOrder: e.target.value })}
-                  >
-                    {ratOptions.map((opt) => (
-                      <option key={opt} value={opt}>
-                        {opt}
-                      </option>
-                    ))}
-                  </Select>
-                </label>
-              )}
-              {draft.simSlot !== null && (
-                <label className="qm-subcard p-3.5 min-w-0 block">
-                  <div className="text-[13px] font-semibold text-ink">Active SIM slot (Dual-SIM)</div>
-                  <div className="text-[12px] text-muted mt-0.5 mb-2">
-                    Switch hardware USIM slot (AT+QUIMSLOT){draft.simDetEnabled != null ? ` · Hot-detect ${draft.simDetEnabled ? "On" : "Off"}` : ""}
-                  </div>
-                  <Select
-                    aria-label="Active SIM slot"
-                    value={String(draft.simSlot)}
-                    onChange={(e) => setDraft({ ...draft, simSlot: Number(e.target.value) })}
-                  >
-                    <option value="1">SIM Slot 1 (Primary)</option>
-                    <option value="2">SIM Slot 2 (Secondary / eSIM)</option>
-                  </Select>
-                </label>
-              )}
-            </div>
-          </div>
+          {phy.ssbBeams.length > 0 && (
+            <Card>
+              <CardHeader title="SSB beams" subtitle="The tower's beams the modem can hear; it is served by the one tagged Serving." meta={`${phy.ssbBeams.length} tracked`} />
+              <DataTable
+                caption="SSB beams"
+                columns={[
+                  {
+                    id: "beam",
+                    header: "Beam",
+                    cell: (b: SsbBeamEntry) => (
+                      <span className="inline-flex items-center gap-2">
+                        <span className="qm-fig qm-fig-cell text-ink">{b.beamId}</span>
+                        {b.isServing && <Tag solid>Serving</Tag>}
+                      </span>
+                    ),
+                  },
+                  { id: "pci", header: "PCI", num: true, cell: (b) => b.pci },
+                  { id: "rsrp", header: "RSRP dBm", cell: (b) => <RsrpCell value={b.rsrpDbm} />, width: "40%" },
+                  { id: "rsrq", header: "RSRQ dB", num: true, align: "right", cell: (b) => fmtSigned(b.rsrqDb) },
+                ]}
+                rows={phy.ssbBeams.slice(0, 8)}
+                rowKey={(b, i) => `${b.pci}-${b.beamId}-${i}`}
+              />
+            </Card>
+          )}
 
-          <div className="space-y-2.5">
-            <div className="text-[12.5px] font-semibold text-ink-2">Band Priority, Frequency Steering & Handover Offset</div>
-            <div className="grid gap-3 md:grid-cols-2">
-              <label className="qm-subcard p-3.5 min-w-0 block">
-                <div className="text-[13px] font-semibold text-ink">NR5G band priority</div>
-                <div className="text-[12px] text-muted mt-0.5 mb-2">Colon-separated priority list; leave blank to clear (0)</div>
-                <Input
-                  className="font-mono"
-                  placeholder="41:77:25:71"
-                  value={nrPrioText}
-                  onChange={(e) => setNrPrioText(e.target.value)}
+          {dsp && (
+            <Cols>
+              <section>
+                <CardHeader title="Modem thermal and transmit limits" subtitle="Read from the modem's own processor (QMI services over QRTR)." />
+                <KVGrid flush>
+                  <KV label="Thermal throttling" text>
+                    <StateWord tone={dsp.anyThrottling ? "warn" : "good"}>{dsp.anyThrottling ? "Throttling" : "Not throttling"}</StateWord>
+                  </KV>
+                  <KV label="Transmit power backoff (SAR)" text>
+                    <span className="inline-flex flex-wrap items-center justify-end gap-2">
+                      {dsp.sarRfState != null && dsp.sarRfState > 0 ? <StateWord tone="warn">{dsp.sarLabel}</StateWord> : dsp.sarLabel}
+                      {dsp.sarRfState != null && dsp.sarRfState > 0 && (
+                        <Button size="sm" disabled={busy} onClick={() => void lockSarZero()}>
+                          Remove backoff
+                        </Button>
+                      )}
+                    </span>
+                  </KV>
+                  <KV label="Services answering">{dsp.dspServiceCount}</KV>
+                  <KV label="Available" text>
+                    {(Object.keys(DSP_CAPABILITY_LABEL) as Array<keyof DspCapabilities>)
+                      .filter((k) => dsp.capabilities?.[k])
+                      .map((k) => DSP_CAPABILITY_LABEL[k])
+                      .join(", ") || "—"}
+                  </KV>
+                </KVGrid>
+              </section>
+              <section>
+                <CardHeader title="Thermal mitigation devices" />
+                <DataTable
+                  caption="Thermal mitigation devices"
+                  columns={[
+                    { id: "name", header: "Device", num: true, cell: (d: TmdDeviceInfo) => <span className="text-ink">{d.name}</span> },
+                    { id: "lvl", header: "Level", num: true, align: "right", cell: (d) => `${d.currentLevel} / ${d.maxLevel}` },
+                    { id: "req", header: "Requested", num: true, align: "right", priority: 2, cell: (d) => d.requestedLevel },
+                    {
+                      id: "st",
+                      header: "State",
+                      cell: (d) => (d.throttling ? <StateWord tone="warn">Throttling</StateWord> : <span className="text-muted">Idle</span>),
+                    },
+                  ]}
+                  rows={dsp.tmdDevices}
+                  rowKey={(d) => d.name}
+                  empty={<EmptyState title="No devices reported" />}
                 />
-              </label>
-              <label className="qm-subcard p-3.5 min-w-0 block">
-                <div className="text-[13px] font-semibold text-ink">LTE band priority</div>
-                <div className="text-[12px] text-muted mt-0.5 mb-2">Colon-separated priority list; leave blank to clear (0)</div>
-                <Input
-                  className="font-mono"
-                  placeholder="66:2:41"
-                  value={ltePrioText}
-                  onChange={(e) => setLtePrioText(e.target.value)}
-                />
-              </label>
-              <label className="qm-subcard p-3.5 min-w-0 block">
-                <div className="text-[13px] font-semibold text-ink">Preferred 5G NR-ARFCN list</div>
-                <div className="text-[12px] text-muted mt-0.5 mb-2">Up to 32 preferred ARFCN:SCS pairs (e.g. 501390:30; SCS auto-defaults if omitted)</div>
-                <Input
-                  className={cn("font-mono", prefParsed.invalid.length > 0 && "border-crimson focus:border-crimson")}
-                  placeholder="501390:30, 521310:30"
-                  value={prefFreqText}
-                  onChange={(e) => setPrefFreqText(e.target.value)}
-                />
-                {prefParsed.invalid.length > 0 && (
-                  <p className="mt-1.5 text-[11.5px] font-medium text-crimson-ink">
-                    Invalid ARFCN entry: <span className="font-mono">{prefParsed.invalid.join(", ")}</span>. Use digits or ARFCN:SCS (15/30/60/120).
-                  </p>
-                )}
-              </label>
-              <label className="qm-subcard p-3.5 min-w-0 block">
-                <div className="text-[13px] font-semibold text-ink">Multi-ARFCN 5G frequency lock</div>
-                <div className="text-[12px] text-muted mt-0.5 mb-2">Lock PCC attach to ARFCN:SCS pairs (still aggregates SCCs); leave blank to unlock</div>
-                <Input
-                  className={cn("font-mono", lockParsed.invalid.length > 0 && "border-crimson focus:border-crimson")}
-                  placeholder="501390:30"
-                  value={earfcnLockText}
-                  onChange={(e) => setEarfcnLockText(e.target.value)}
-                />
-                {lockParsed.invalid.length > 0 && (
-                  <p className="mt-1.5 text-[11.5px] font-medium text-crimson-ink">
-                    Invalid ARFCN entry: <span className="font-mono">{lockParsed.invalid.join(", ")}</span>. Use digits or ARFCN:SCS (15/30/60/120).
-                  </p>
-                )}
-              </label>
-              {draft.eventA3Enabled !== null && (
-                <div className="qm-subcard p-3.5 min-w-0 md:col-span-2 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <Switch
-                    checked={Boolean(draft.eventA3Enabled)}
-                    onChange={(next) => setDraft({ ...draft, eventA3Enabled: next })}
-                    label="Event A3 handover hysteresis offset"
-                    description="Reduce ping-pong handovers between equal-strength sectors (event_a3_offset)"
-                  />
-                  <div className="flex items-center gap-2 shrink-0">
-                    <span className="text-[12px] text-muted">Offset (0–255)</span>
-                    <Input
-                      type="number"
-                      min={0}
-                      max={255}
-                      className="w-24 font-mono"
-                      value={a3OffsetText}
-                      onChange={(e) => setA3OffsetText(e.target.value)}
-                    />
-                  </div>
-                </div>
-              )}
-            </div>
-          </div>
+              </section>
+            </Cols>
+          )}
 
-          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
-            <span className="text-[12px] text-muted">
-              Some baseband switches (CA / MIMO / C-DRX / SIM slot) require a cellular reconnect or reboot to take effect.
-            </span>
-            <div className="flex items-center gap-2">
-              {dirty && (
-                <Button size="sm" variant="ghost" disabled={busy} onClick={resetDraft}>
-                  Discard
-                </Button>
-              )}
-              <Button size="sm" variant="primary" disabled={!dirty || hasInvalidArfcn || busy} onClick={handleApplyClick}>
-                <Check className="h-3.5 w-3.5" />
-                {busy ? "Applying…" : simSlotChanged ? `Switch to SIM ${draft.simSlot} & Apply` : "Apply Radio Tuning"}
-              </Button>
-            </div>
-          </div>
-        </div>
+          <Card>
+            <CardHeader
+              title="Tuning"
+              subtitle="Modem switches for experts. Some take effect only after the modem reconnects or restarts."
+              meta={dirty ? <span className="text-accent">{changeCount} edited</span> : "Matches the modem"}
+            />
+
+            {caSwitches.length > 0 && <h3 className="mt-4 border-b border-rule-strong pb-2 font-[550] text-ink">Aggregation and MIMO</h3>}
+            {caSwitches.map(switchRow)}
+
+            <h3 className="mt-6 border-b border-rule-strong pb-2 font-[550] text-ink">Latency, acquisition and SIM</h3>
+            {latencySwitches.map(switchRow)}
+            {draft.ratAcqOrder !== null && (
+              <Field label="Search order" hint="Which network types the modem tries first when it attaches or recovers (rat_acq_order)." htmlFor="rt-rat" edited={edited("ratAcqOrder")}>
+                <Select id="rt-rat" className="font-mono" value={draft.ratAcqOrder} onChange={(e) => setDraft({ ...draft, ratAcqOrder: e.target.value })}>
+                  {ratOptions.map((opt) => (
+                    <option key={opt} value={opt}>
+                      {opt}
+                    </option>
+                  ))}
+                </Select>
+              </Field>
+            )}
+            {draft.simSlot !== null && (
+              <Field
+                label="Active SIM slot"
+                hint={
+                  <>
+                    Switching drops the connection and registers on the other SIM (AT+QUIMSLOT).
+                    {draft.simDetEnabled != null ? ` SIM hot-swap detection is ${draft.simDetEnabled ? "on" : "off"}.` : ""}
+                  </>
+                }
+                htmlFor="rt-sim"
+                edited={edited("simSlot")}
+              >
+                <Select id="rt-sim" value={String(draft.simSlot)} onChange={(e) => setDraft({ ...draft, simSlot: Number(e.target.value) })}>
+                  <option value="1">Slot 1 (primary)</option>
+                  <option value="2">Slot 2 (secondary or eSIM)</option>
+                </Select>
+              </Field>
+            )}
+
+            <h3 className="mt-6 border-b border-rule-strong pb-2 font-[550] text-ink">Band priority and frequency steering</h3>
+            <Field label="5G band priority" hint="Bands in order of preference, separated by colons. Empty clears the list." htmlFor="rt-nrprio" edited={saved != null && nrPrioText !== saved.nr5gBandPriority.join(":")}>
+              <Input id="rt-nrprio" className="font-mono" placeholder="41:77:25:71" value={nrPrioText} onChange={(e) => setNrPrioText(e.target.value)} />
+            </Field>
+            <Field label="LTE band priority" hint="Bands in order of preference, separated by colons. Empty clears the list." htmlFor="rt-lteprio" edited={saved != null && ltePrioText !== saved.lteBandPriority.join(":")}>
+              <Input id="rt-lteprio" className="font-mono" placeholder="66:2:41" value={ltePrioText} onChange={(e) => setLtePrioText(e.target.value)} />
+            </Field>
+            <Field
+              label="Preferred 5G channels"
+              hint="Up to 32 NR-ARFCN:SCS pairs the modem should try first, for example 501390:30. SCS may be left out."
+              htmlFor="rt-pref"
+              error={prefParsed.invalid.length > 0 ? `Not a channel: ${prefParsed.invalid.join(", ")}. Use digits, or ARFCN:SCS with SCS 15, 30, 60 or 120.` : undefined}
+            >
+              <Input
+                id="rt-pref"
+                className="font-mono"
+                placeholder="501390:30, 521310:30"
+                value={prefFreqText}
+                onChange={(e) => setPrefFreqText(e.target.value)}
+                aria-invalid={prefParsed.invalid.length > 0 || undefined}
+                aria-describedby={prefParsed.invalid.length > 0 ? "rt-pref-error" : undefined}
+              />
+            </Field>
+            <Field
+              label="5G channel lock"
+              hint="Attach the primary carrier only on these NR-ARFCN:SCS pairs; secondary carriers are still added. Empty unlocks."
+              htmlFor="rt-lock"
+              error={lockParsed.invalid.length > 0 ? `Not a channel: ${lockParsed.invalid.join(", ")}. Use digits, or ARFCN:SCS with SCS 15, 30, 60 or 120.` : undefined}
+            >
+              <Input
+                id="rt-lock"
+                className="font-mono"
+                placeholder="501390:30"
+                value={earfcnLockText}
+                onChange={(e) => setEarfcnLockText(e.target.value)}
+                aria-invalid={lockParsed.invalid.length > 0 || undefined}
+                aria-describedby={lockParsed.invalid.length > 0 ? "rt-lock-error" : undefined}
+              />
+            </Field>
+            {draft.eventA3Enabled !== null && (
+              <Field
+                label="Handover offset"
+                hint="How much stronger a neighbour must be before the modem asks to move (Event A3, 0 to 255). Higher stops ping-pong between equal cells."
+                edited={edited("eventA3Enabled") || (saved != null && a3OffsetText.trim() !== (saved.eventA3Offset != null ? String(saved.eventA3Offset) : ""))}
+              >
+                <div className="flex items-center gap-4">
+                  <Switch checked={Boolean(draft.eventA3Enabled)} onChange={(next) => setDraft({ ...draft, eventA3Enabled: next })} ariaLabel="Handover offset" />
+                  <Input type="number" min={0} max={255} className="!w-24 font-mono" value={a3OffsetText} onChange={(e) => setA3OffsetText(e.target.value)} aria-label="Handover offset value, 0 to 255" />
+                </div>
+              </Field>
+            )}
+          </Card>
+
+          <RawSection />
+
+          <SaveBar
+            open={dirty}
+            message={`${changeCount} unsaved ${changeCount === 1 ? "change" : "changes"}`}
+            detail={
+              hasInvalidArfcn
+                ? "Fix the channel list marked above before applying."
+                : simSlotChanged
+                  ? "Switching the SIM slot drops the connection and registers on the other SIM."
+                  : "Some switches take effect after the modem reconnects."
+            }
+            onSave={handleApplyClick}
+            onDiscard={resetDraft}
+            saving={busy}
+            disabled={hasInvalidArfcn}
+            saveLabel={simSlotChanged ? `Switch to SIM ${draft.simSlot} and apply` : "Apply tuning"}
+          />
+        </>
       )}
 
       <ConfirmModal
         open={confirmSimSwitch}
-        title={`Switch active SIM to Slot ${draft?.simSlot ?? ""}?`}
+        title={`Switch the active SIM to slot ${draft?.simSlot ?? ""}?`}
         body={
-          <div className="space-y-2">
+          <>
             <FailoverWarning action="Switching SIM slots" />
             <p>
-              Changing the hardware USIM slot (<code className="font-mono">AT+QUIMSLOT</code>) drops the active cellular session and re-registers on the new SIM. Make sure a valid SIM is installed in Slot {draft?.simSlot}.
+              Changing the SIM slot (<code className="font-mono">AT+QUIMSLOT</code>) drops the cellular session and registers on the other SIM. Make sure a
+              working SIM is in slot {draft?.simSlot}.
             </p>
-          </div>
+          </>
         }
         confirmLabel={`Switch to SIM ${draft?.simSlot ?? ""}`}
         tone="primary"
@@ -815,6 +955,6 @@ export function RadioTuningCard() {
           void executeApply(true);
         }}
       />
-    </Card>
+    </div>
   );
 }

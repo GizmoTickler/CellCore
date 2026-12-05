@@ -10,6 +10,7 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { cellularFrames } from "./cellular.mjs";
 
 const CAPTURE = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), "modem-status.json"), "utf8"));
 
@@ -417,6 +418,8 @@ export function liveFrames(ctx, tick) {
     frames.push({ channel: "memory", total: 1_920 * MB, used: 742 * MB + (tick % 30) * MB, available: 1_178 * MB });
     frames.push({ channel: "device-uptime", ...uptime(9 * 86400 + 4 * 3600 + 12 * 60 + tick) });
   }
+  // Antenna Aim samples, only while that view has asked for them.
+  frames.push(...cellularFrames(ctx, tick));
   return frames;
 }
 

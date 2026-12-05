@@ -9,11 +9,13 @@
  * return is the type argument of the view's `apiFetch<...>()` call.
  *
  * Still without a fixture (their views render the load-error or empty state):
- *   cellular: tuning, dsp, scan            network: dataplane/status, dataplane/profiles,
+ *   network: dataplane/status, dataplane/profiles,
  *   vpn/cloudflared, vpn/tailscale         diagnostics: modem/at/classify
  *   system: logs, notify, admin/backup, security/audit, system/acme, audit
  *   admin: everything under /api/v1/admin/
  */
+import { cellularRoutes } from "./cellular.mjs";
+
 const sec = (ctx) => Math.floor(ctx.now / 1000);
 const empty = (ctx) => ctx.scenario === "empty";
 
@@ -64,6 +66,9 @@ export const viewRoutes = {
     cellLockDeadmanSecs: 180,
     schedule: { enabled: false, startTime: "01:00", endTime: "06:00", lteLock: "", nr5gLock: "589,501390,30,41", ltePersist: false, nr5gPersist: false, deadmanEnabled: true, deadmanSecs: 180, bypassed: false },
   }),
+
+  // Advanced Radio, Cell Lock, Cell Scan, tower finder, Antenna Aim: fixtures/cellular.mjs.
+  ...cellularRoutes,
 
   /* ── Network ── */
   "/api/v1/network/lan": (ctx) => ({
