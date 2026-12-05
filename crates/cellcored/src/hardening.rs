@@ -41,7 +41,15 @@ pub struct SecurityAuditReport {
     pub passed: usize,
     pub total: usize,
     pub checks: Vec<SecurityCheck>,
+    /// Fix actions that `harden_all` never applies; a client must not offer its
+    /// "harden everything" control just because one of these is outstanding.
+    pub opt_in_actions: &'static [&'static str],
 }
+
+/// Fix actions that are only ever applied on their own explicit request, never by
+/// `harden_all`: each can cut off access (WAN default deny reloads the firewall on the
+/// backup WAN, key-only SSH locks out password users, the USB lock removes the gadget).
+pub const HARDEN_OPT_IN_ACTIONS: &[&str] = &["wan_default_deny", "dropbear_key_only", "lock_usb", "unlock_usb"];
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -270,6 +278,64 @@ pub(crate) fn classify_wan_guard_chain(chain_text: &str) -> WanGuardPosture {
         }
     }
     posture
+}
+
+/// Listening sockets bound to every address, parsed from `/proc/net/{tcp,tcp6,udp,udp6}`
+/// text: `(is_udp, port)`, sorted and de-duplicated. TCP rows count in state LISTEN
+/// (`0A`); UDP rows when unconnected (remote port 0). Sockets bound to one address
+/// (loopback, the LAN bridge) are not reported.
+pub(crate) fn parse_wildcard_listeners(proc_text: &str, is_udp: bool) -> Vec<(bool, u16)> {
+    let mut out = Vec::new();
+    for line in proc_text.lines().skip(1) {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 4 {
+            continue;
+        }
+        let (Some((laddr, lport)), Some((_, rport))) = (f[1].rsplit_once(':'), f[2].rsplit_once(':')) else {
+            continue;
+        };
+        let wildcard = !laddr.is_empty() && laddr.bytes().all(|b| b == b'0');
+        let listening = if is_udp {
+            u16::from_str_radix(rport, 16) == Ok(0)
+        } else {
+            f[3].eq_ignore_ascii_case("0A")
+        };
+        if !wildcard || !listening {
+            continue;
+        }
+        if let Ok(port) = u16::from_str_radix(lport, 16)
+            && port != 0
+        {
+            out.push((is_udp, port));
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Wildcard listeners on this system that the port-mode guard does not drop, as
+/// `tcp/53`-style labels (at most 16, then a count of the rest).
+fn unguarded_wildcard_listeners(dropped_tcp_ports: &[String]) -> Vec<String> {
+    let mut all = Vec::new();
+    for (file, is_udp) in [("tcp", false), ("tcp6", false), ("udp", true), ("udp6", true)] {
+        if let Ok(text) = fs::read_to_string(crate::paths::p(&format!("/proc/net/{file}"))) {
+            all.extend(parse_wildcard_listeners(&text, is_udp));
+        }
+    }
+    all.sort_unstable();
+    all.dedup();
+    let mut labels: Vec<String> = all
+        .into_iter()
+        .filter(|(is_udp, port)| *is_udp || !dropped_tcp_ports.iter().any(|p| p == &port.to_string()))
+        .map(|(is_udp, port)| format!("{}/{port}", if is_udp { "udp" } else { "tcp" }))
+        .collect();
+    if labels.len() > 16 {
+        let rest = labels.len() - 16;
+        labels.truncate(16);
+        labels.push(format!("and {rest} more"));
+    }
+    labels
 }
 
 /// What fw4's own `input` chain does with packets arriving on `iface`.
@@ -707,10 +773,16 @@ fn check_wan_firewall() -> SecurityCheck {
         } else {
             format!("only TCP {} is blocked", guard.dropped_tcp_ports.join("/"))
         };
+        let exposed = unguarded_wildcard_listeners(&guard.dropped_tcp_ports);
+        let exposed = if exposed.is_empty() {
+            String::new()
+        } else {
+            format!(". Listening on all addresses and not blocked: {}", exposed.join(", "))
+        };
         return mk(
             "warn",
             format!(
-                "Unsolicited inbound traffic on the cellular WAN is not dropped as a whole ({}); {ports}, so UDP services, DNS and any other listener are reachable from the carrier side",
+                "Unsolicited inbound traffic on the cellular WAN is not dropped as a whole ({}); {ports}, so UDP services, DNS and any other listener are reachable from the carrier side{exposed}",
                 open.join("; ")
             ),
             Some("wan_default_deny"),
@@ -982,6 +1054,7 @@ pub async fn run_security_audit(app: &AppState) -> SecurityAuditReport {
         passed,
         total,
         checks,
+        opt_in_actions: HARDEN_OPT_IN_ACTIONS,
     }
 }
 
@@ -1321,6 +1394,7 @@ pub fn run_cli(args: &[String]) -> i32 {
                 passed,
                 total,
                 checks,
+                opt_in_actions: HARDEN_OPT_IN_ACTIONS,
             };
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
@@ -1359,6 +1433,61 @@ pub fn run_cli(args: &[String]) -> i32 {
 mod tests {
     use super::*;
     use crate::paths::TestSandbox;
+
+    #[test]
+    fn wildcard_listeners_are_parsed_from_proc_net_and_guarded_ports_left_out() {
+        let tcp = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+   0: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1 1 0 100 0 0 10 0\n\
+   1: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 2 1 0 100 0 0 10 0\n\
+   2: 00000000:0035 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 3 1 0 100 0 0 10 0\n\
+   3: 0AE40101:D2F0 0AE40102:01BB 01 00000000:00000000 00:00000000 00000000     0        0 4 1 0 100 0 0 10 0\n";
+        assert_eq!(parse_wildcard_listeners(tcp, false), vec![(false, 22), (false, 53)]);
+        let tcp6 = "  sl  local_address                         remote_address                        st\n\
+   0: 00000000000000000000000000000000:01BB 00000000000000000000000000000000:0000 0A 0 0 0\n\
+   1: 00000000000000000000000001000000:14E9 00000000000000000000000000000000:0000 0A 0 0 0\n";
+        assert_eq!(parse_wildcard_listeners(tcp6, false), vec![(false, 443)]);
+        let udp = "   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n\
+  100: 00000000:0035 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 5 2 0 0\n\
+  101: 00000000:0044 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 6 2 0 0\n\
+  102: 00000000:C350 08080808:0035 01 00000000:00000000 00:00000000 00000000     0        0 7 2 0 0\n\
+  103: 0101A8C0:0043 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 8 2 0 0\n";
+        assert_eq!(parse_wildcard_listeners(udp, true), vec![(true, 53), (true, 68)]);
+        assert!(parse_wildcard_listeners("", false).is_empty());
+        assert!(parse_wildcard_listeners("header\ngarbage line\n", true).is_empty());
+
+        let sbx = TestSandbox::new("hardening_listeners");
+        sbx.write("/proc/net/tcp", tcp);
+        sbx.write("/proc/net/tcp6", tcp6);
+        sbx.write("/proc/net/udp", udp);
+        crate::paths::TEST_ENV.sync_scope(sbx.env(), || {
+            // The port-mode guard drops TCP 22/80/443: those are not reported, the rest is.
+            let guarded = ["22".to_string(), "80".to_string(), "443".to_string()];
+            assert_eq!(unguarded_wildcard_listeners(&guarded), ["tcp/53", "udp/53", "udp/68"]);
+            assert_eq!(
+                unguarded_wildcard_listeners(&[]),
+                ["tcp/22", "tcp/53", "tcp/443", "udp/53", "udp/68"]
+            );
+        });
+    }
+
+    #[test]
+    fn audit_report_names_the_actions_harden_all_never_applies() {
+        let report = SecurityAuditReport {
+            score_pct: 50,
+            passed: 1,
+            total: 2,
+            checks: Vec::new(),
+            opt_in_actions: HARDEN_OPT_IN_ACTIONS,
+        };
+        let v = serde_json::to_value(&report).unwrap();
+        let listed: Vec<&str> = v["optInActions"].as_array().unwrap().iter().filter_map(|a| a.as_str()).collect();
+        // The header "harden everything" control must ignore exactly these.
+        assert_eq!(listed, ["wan_default_deny", "dropbear_key_only", "lock_usb", "unlock_usb"]);
+        // What harden_all does apply is never listed as opt-in.
+        for auto in ["dropbear_lan_only", "fix_perms", "apply_sysctls"] {
+            assert!(!HARDEN_OPT_IN_ACTIONS.contains(&auto));
+        }
+    }
 
     #[test]
     fn tightens_loose_sensitive_file_permissions_to_0600() {

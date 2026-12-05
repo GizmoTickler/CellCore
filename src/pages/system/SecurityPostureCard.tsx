@@ -6,6 +6,7 @@ import { cn } from "../../lib/utils";
 import { useToastStore } from "../../stores/toast-store";
 import { Badge, Button, Card, CardHeader, Meter, Skeleton } from "../../components/ui";
 import { LoadError, errText } from "../admin/shared";
+import { ConfirmModal } from "../cellular/shared";
 
 interface SecurityCheck {
   id: string;
@@ -20,7 +21,21 @@ interface SecurityAuditReport {
   passed: number;
   total: number;
   checks: SecurityCheck[];
+  /** Fix actions "Harden Recommended" never applies (absent on older daemons). */
+  optInActions?: string[];
 }
+
+/** Used when the daemon does not report `optInActions`. */
+const DEFAULT_OPT_IN_ACTIONS = ["wan_default_deny", "dropbear_key_only", "lock_usb", "unlock_usb"];
+
+/** Actions that can cut off access to the gateway and are confirmed before they run. */
+const CONFIRM_ACTIONS: Record<string, { title: string; body: string; confirmLabel: string }> = {
+  wan_default_deny: {
+    title: "Enable WAN default deny?",
+    body: "All unsolicited inbound traffic on the cellular interface will be dropped and the firewall is reloaded now. Anything that reaches this gateway from the carrier side (remote management, port forwards, IP Passthrough services) stops working, and connections running over the cellular WAN can be interrupted by the reload.",
+    confirmLabel: "Enable default deny",
+  },
+};
 
 interface AuditResp {
   status: string;
@@ -54,6 +69,7 @@ export function SecurityPostureCard() {
   const qc = useQueryClient();
   const toast = useToastStore((s) => s.push);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [confirmAction, setConfirmAction] = useState<string | null>(null);
 
   const q = useQuery({
     queryKey: KEY,
@@ -82,15 +98,13 @@ export function SecurityPostureCard() {
   }
 
   const audit = q.data?.audit;
+  // Only what "Harden Recommended" (harden_all) actually applies counts; opt-in
+  // actions keep their own per-row button.
+  const optIn = audit?.optInActions ?? DEFAULT_OPT_IN_ACTIONS;
   const hasAutoFixable = Boolean(
-    audit?.checks.some(
-      (c) =>
-        c.status !== "pass" &&
-        c.fixAction &&
-        c.fixAction !== "lock_usb" &&
-        c.fixAction !== "unlock_usb"
-    )
+    audit?.checks.some((c) => c.status !== "pass" && c.fixAction && !optIn.includes(c.fixAction))
   );
+  const pendingConfirm = confirmAction ? CONFIRM_ACTIONS[confirmAction] : undefined;
 
   return (
     <Card className="space-y-4">
@@ -189,7 +203,9 @@ export function SecurityPostureCard() {
                       variant={c.status === "pass" ? "ghost" : "secondary"}
                       className="shrink-0"
                       disabled={busyAction !== null}
-                      onClick={() => void runHarden(c.fixAction!)}
+                      onClick={() =>
+                        CONFIRM_ACTIONS[c.fixAction!] ? setConfirmAction(c.fixAction!) : void runHarden(c.fixAction!)
+                      }
                     >
                       {c.fixAction.includes("usb") ? (
                         <Usb className="h-3 w-3" />
@@ -205,6 +221,19 @@ export function SecurityPostureCard() {
           </div>
         </div>
       )}
+      <ConfirmModal
+        open={pendingConfirm !== undefined}
+        title={pendingConfirm?.title ?? ""}
+        body={pendingConfirm?.body ?? ""}
+        confirmLabel={pendingConfirm?.confirmLabel ?? "Apply"}
+        busy={busyAction !== null}
+        onConfirm={() => {
+          const action = confirmAction;
+          setConfirmAction(null);
+          if (action) void runHarden(action);
+        }}
+        onClose={() => setConfirmAction(null)}
+      />
     </Card>
   );
 }
