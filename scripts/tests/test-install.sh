@@ -172,6 +172,29 @@ printf '#!/bin/sh\necho 1000\n' > "$C/bin/id"
 run_install
 check "not root: refused before any change" bash -c "[ $RC -ne 0 ] && grep -q 'check_signature 0' '$C/root/etc/opkg.conf'"
 
+echo "package postinst: cloudflared account"
+# The account block of CONTROL/postinst, run against scratch copies of
+# /etc/passwd, /etc/group and /etc/shadow (with and without OpenWrt's
+# /lib/functions.sh helpers absent).
+PI="$WORK/postinst"
+mkdir -p "$PI/etc"
+awk '/^# Unprivileged account for the Cloudflare/ { f = 1 } f && /^\[ -f \/etc\/config\/cellcore \]/ { exit } f' \
+  "$ROOT/packaging/sdxpinn-cellcore/CONTROL/postinst" |
+  sed "s#/etc/#$PI/etc/#g; s#/lib/functions.sh#$PI/no-functions.sh#g" > "$PI/account.sh"
+check "the account block was found in postinst" grep -q 'cloudflared' "$PI/account.sh"
+printf 'root:x:0:0:root:/root:/bin/ash\ntaken:x:850:850::/:/bin/false\n' > "$PI/etc/passwd"
+printf 'root:x:0:\ntaken:x:850:\n' > "$PI/etc/group"
+: > "$PI/etc/shadow"
+sh "$PI/account.sh" && sh "$PI/account.sh"
+check "creates user and group once, on a free id, with no shell and a locked password" bash -c "
+  [ \$(grep -c '^cloudflared:' '$PI/etc/passwd') -eq 1 ] && [ \$(grep -c '^cloudflared:' '$PI/etc/group') -eq 1 ] &&
+  grep -qx 'cloudflared:x:851:851:cloudflared:/var/empty:/bin/false' '$PI/etc/passwd' &&
+  grep -qx 'cloudflared:x:851:' '$PI/etc/group' && grep -q '^cloudflared:\\*:' '$PI/etc/shadow'"
+printf 'root:x:0:0::/:/bin/ash\n' > "$PI/etc/passwd"
+printf 'root:x:0:\ncloudflared:x:900:\n' > "$PI/etc/group"
+sh "$PI/account.sh"
+check "an existing group is reused for the user" grep -qx 'cloudflared:x:900:900:cloudflared:/var/empty:/bin/false' "$PI/etc/passwd"
+
 echo
 echo "install.sh tests: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

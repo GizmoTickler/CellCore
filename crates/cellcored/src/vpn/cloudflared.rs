@@ -289,6 +289,32 @@ fn save_config(cfg: &CloudflaredConfig) -> Result<(), String> {
     crate::state::atomic_write(&cfg_file(), &bytes, 0o600)
 }
 
+/// The unprivileged account the tunnel runs as. Created by the package
+/// postinst (`CONTROL/postinst`); the init script refuses to start the
+/// tunnel at all rather than fall back to root when it is missing.
+pub const RUN_USER: &str = "cloudflared";
+
+/// Marker in the rendered init script: a script without it was written by an
+/// older build (tunnel as root) and is rewritten at daemon start.
+const PRIV_DROP_MARKER: &str = "procd_set_param user cloudflared";
+
+/// The procd init script for the tunnel.
+///
+/// cloudflared needs no privilege: it only dials out to the Cloudflare edge
+/// (QUIC/HTTP2 on 7844) and binds its metrics listener on loopback at a port
+/// of 1024 or more, so it runs as `cloudflared` with `no_new_privs` and no
+/// capabilities. Its one optional feature that needs more, proxying ICMP from
+/// WARP clients through the tunnel, needs `CAP_NET_RAW` or a
+/// `net.ipv4.ping_group_range` covering its group; it is left off (cloudflared
+/// logs that the ICMP proxy is disabled and carries TCP/UDP as before). The
+/// loopback address, which does need root, is added by this script before
+/// procd drops privileges. The token file is handed to the account as
+/// 0400 cloudflared:cloudflared inside a 0750 root:cloudflared directory.
+/// `LD_PRELOAD` cannot be cleared here (procd sets its own line-buffering
+/// library for logged services); the install accepts only a static binary
+/// instead, see [`verify_static_elf`]. `no_new_privs` is requested; procd
+/// builds that do not implement it ignore the parameter, which leaves an
+/// unprivileged process with no capabilities either way.
 pub fn render_init_script(cfg: &CloudflaredConfig) -> String {
     let port = if cfg.metrics_port >= 1024 {
         cfg.metrics_port
@@ -306,6 +332,7 @@ pub fn render_init_script(cfg: &CloudflaredConfig) -> String {
     } else {
         format!("        --protocol {} \\\n", cfg.protocol)
     };
+    let token_dir = TOKEN_PATH.rsplit_once('/').map(|(d, _)| d).unwrap_or("/etc/cloudflared");
     format!(
         "#!/bin/sh /etc/rc.common\n\
 START=96\n\
@@ -315,6 +342,13 @@ USE_PROCD=1\n\
 start_service() {{\n\
     [ -x {BIN_PATH} ] || return 0\n\
     [ -s {TOKEN_PATH} ] || return 0\n\
+    # Never run the tunnel as root: without its account it does not start.\n\
+    if ! grep -qs '^{RUN_USER}:' /etc/passwd || ! grep -qs '^{RUN_USER}:' /etc/group; then\n\
+        logger -t cloudflared 'account {RUN_USER} is missing (reinstall CellCore); tunnel not started'\n\
+        return 1\n\
+    fi\n\
+    chown root:{RUN_USER} {token_dir} && chmod 0750 {token_dir} || return 1\n\
+    chown {RUN_USER}:{RUN_USER} {TOKEN_PATH} && chmod 0400 {TOKEN_PATH} || return 1\n\
 {loop_cmd}\
     procd_open_instance cloudflared\n\
     procd_set_param command {BIN_PATH} \\\n\
@@ -325,6 +359,9 @@ start_service() {{\n\
         tunnel run \\\n\
 {proto_line}\
         --token-file {TOKEN_PATH}\n\
+    {PRIV_DROP_MARKER}\n\
+    procd_set_param group {RUN_USER}\n\
+    procd_set_param no_new_privs 1\n\
     procd_set_param env GOMEMLIMIT=48MiB GOGC=50\n\
     procd_set_param respawn 3600 10 0\n\
     procd_set_param stdout 0\n\
@@ -334,6 +371,26 @@ start_service() {{\n\
 }}\n",
         cfg.edge_ip_version,
     )
+}
+
+/// At daemon start: an init script written by an older build runs the tunnel
+/// as root. Rewrite it from its own settings (the token is untouched) and
+/// restart the tunnel if it was running. Returns whether it was rewritten.
+pub async fn upgrade_init_script_privileges() -> Result<bool, String> {
+    let path = init_path();
+    let Ok(script) = std::fs::read_to_string(&path) else {
+        return Ok(false);
+    };
+    if script.contains(PRIV_DROP_MARKER) {
+        return Ok(false);
+    }
+    // The script being replaced is what runs today; keep its settings.
+    let cfg = parse_init_script_config(&script);
+    crate::state::atomic_write(&path, render_init_script(&cfg).as_bytes(), 0o755)?;
+    if is_running() {
+        let _ = run(&path.display().to_string(), &["restart"], ExecOpts::new(20, 16 * KIB)).await;
+    }
+    Ok(true)
 }
 
 pub fn parse_metrics(body: &str) -> LiveMetrics {
@@ -580,6 +637,7 @@ pub async fn post_config(State(ctx): State<HttpCtx>, Json(req): Json<ConfigReq>)
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
+                // the init script hands it to the cloudflared group as 0750
                 let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
             }
             crate::state::atomic_write(&token_path(), tok.as_bytes(), 0o600)?;
@@ -734,6 +792,40 @@ pub fn verify_aarch64_elf_header(bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// How much of the file [`verify_downloaded_binary`] keeps to read the
+/// program headers (a Go binary has fewer than 16, right after the header).
+const ELF_PREFIX: usize = 4096;
+
+/// The tunnel must be a static binary: no `PT_INTERP`, so the dynamic loader
+/// never runs and `LD_PRELOAD` / library search paths cannot inject code into
+/// it. (procd itself sets `LD_PRELOAD=/lib/libsetlbf.so` for any service whose
+/// output it logs, so clearing the variable in the init script is not
+/// possible; a static binary makes it irrelevant.) Upstream's
+/// `cloudflared-linux-arm64` is built with `CGO_ENABLED=0`.
+pub fn verify_static_elf(prefix: &[u8]) -> Result<(), String> {
+    verify_aarch64_elf_header(prefix)?;
+    if prefix.len() < 64 {
+        return Err("downloaded cloudflared binary is truncated (no full ELF header)".into());
+    }
+    let phoff = u64::from_le_bytes(prefix[32..40].try_into().unwrap_or_default()) as usize;
+    let phentsize = u16::from_le_bytes([prefix[54], prefix[55]]) as usize;
+    let phnum = u16::from_le_bytes([prefix[56], prefix[57]]) as usize;
+    if phnum == 0 {
+        return Ok(());
+    }
+    if phentsize < 56 || phoff.checked_add(phentsize * phnum).is_none_or(|end| end > prefix.len()) {
+        return Err("cloudflared program headers are not where a static Go binary has them; refusing it".into());
+    }
+    for i in 0..phnum {
+        let at = phoff + i * phentsize;
+        let p_type = u32::from_le_bytes(prefix[at..at + 4].try_into().unwrap_or_default());
+        if p_type == 3 {
+            return Err("cloudflared is dynamically linked (PT_INTERP); only a static build is accepted".into());
+        }
+    }
+    Ok(())
+}
+
 /// Stream-verify a downloaded binary's ELF64 aarch64 header AND SHA-256 digest
 /// BEFORE marking executable, running `--version`, or moving into place.
 pub fn verify_downloaded_binary(path: &Path, expected_sha256: &str) -> Result<String, String> {
@@ -743,20 +835,20 @@ pub fn verify_downloaded_binary(path: &Path, expected_sha256: &str) -> Result<St
     }
     let mut f = std::fs::File::open(path).map_err(|e| format!("open downloaded binary: {e}"))?;
     let mut hasher = Sha256::new();
-    let mut header = Vec::with_capacity(64);
+    let mut header = Vec::with_capacity(ELF_PREFIX);
     let mut buf = [0u8; 64 * 1024];
     loop {
         let n = f.read(&mut buf).map_err(|e| format!("read downloaded binary: {e}"))?;
         if n == 0 {
             break;
         }
-        if header.len() < 64 {
-            let take = (64 - header.len()).min(n);
+        if header.len() < ELF_PREFIX {
+            let take = (ELF_PREFIX - header.len()).min(n);
             header.extend_from_slice(&buf[..take]);
         }
         hasher.update(&buf[..n]);
     }
-    verify_aarch64_elf_header(&header)?;
+    verify_static_elf(&header)?;
     let actual = hex::encode(hasher.finalize());
     if actual != want {
         return Err(format!("SHA-256 checksum mismatch: expected {want}, got {actual}"));
@@ -1064,6 +1156,50 @@ mod tests {
     }
 
     #[test]
+    fn the_tunnel_runs_unprivileged_with_its_token_readable_by_it_alone() {
+        let script = render_init_script(&CloudflaredConfig { loopback_ip: Some("10.254.224.1".into()), ..Default::default() });
+        for want in [
+            "procd_set_param user cloudflared",
+            "procd_set_param group cloudflared",
+            "procd_set_param no_new_privs 1",
+            "chown cloudflared:cloudflared /etc/cloudflared/token && chmod 0400 /etc/cloudflared/token || return 1",
+            "chown root:cloudflared /etc/cloudflared && chmod 0750 /etc/cloudflared || return 1",
+        ] {
+            assert!(script.contains(want), "missing {want:?} in\n{script}");
+        }
+        // no capabilities are granted, and the metrics port is never privileged
+        assert!(!script.contains("capabilities"));
+        assert!(script.contains("--metrics 127.0.0.1:20241"));
+        let low = render_init_script(&CloudflaredConfig { metrics_port: 80, ..Default::default() });
+        assert!(low.contains("--metrics 127.0.0.1:20241"), "{low}");
+        // a missing account stops the start instead of running as root, and
+        // the account check comes before any instance is opened
+        let check = script.find("grep -qs '^cloudflared:' /etc/passwd").unwrap();
+        let ret = script[check..].find("return 1").unwrap() + check;
+        assert!(ret < script.find("procd_open_instance").unwrap());
+        // the loopback address (needs root) is set by the script before procd drops privileges
+        assert!(script.find("ip addr replace").unwrap() < script.find("procd_open_instance").unwrap());
+        // the token is passed as a file, never on argv
+        assert!(!script.contains("--token "));
+    }
+
+    #[test]
+    fn a_root_init_script_from_an_older_build_is_rewritten_at_start() {
+        let env = crate::paths::TestSandbox::new("cf-priv");
+        let old = "#!/bin/sh /etc/rc.common\nUSE_PROCD=1\nstart_service() {\n    procd_open_instance cloudflared\n    procd_set_param command /usr/bin/cloudflared \\\n        --edge-ip-version 6 \\\n        --metrics 127.0.0.1:20242 \\\n        tunnel run \\\n        --token-file /etc/cloudflared/token\n    procd_close_instance\n}\n";
+        env.write("/etc/init.d/cloudflared", old);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(crate::paths::TEST_ENV.scope(env.env(), async {
+            assert!(upgrade_init_script_privileges().await.unwrap());
+            let now = std::fs::read_to_string(init_path()).unwrap();
+            assert!(now.contains("procd_set_param user cloudflared"), "{now}");
+            assert!(now.contains("--edge-ip-version 6") && now.contains("127.0.0.1:20242"), "settings kept: {now}");
+            // idempotent
+            assert!(!upgrade_init_script_privileges().await.unwrap());
+        }));
+    }
+
+    #[test]
     fn parses_prometheus_metrics_and_colos() {
         let sample = "\
 # HELP cloudflared_tunnel_ha_connections Number of active HA connections
@@ -1136,5 +1272,31 @@ cloudflared_tunnel_server_locations{connection_id=\"3\",edge_location=\"ord02\"}
         let bad_bin = sbx.write("/tmp/cf-x86", &x86_elf);
         let x86_digest = hex::encode(Sha256::digest(&x86_elf));
         assert!(verify_downloaded_binary(&bad_bin, &x86_digest).is_err());
+
+        // Static vs dynamic: two program headers right after the ELF header.
+        let elf_with = |types: [u32; 2]| {
+            let mut e = good_elf.clone();
+            e[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+            e[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+            e[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum
+            for t in types {
+                let mut ph = vec![0u8; 56];
+                ph[0..4].copy_from_slice(&t.to_le_bytes());
+                e.extend_from_slice(&ph);
+            }
+            e
+        };
+        let stat = elf_with([6, 1]); // PT_PHDR, PT_LOAD
+        assert!(verify_static_elf(&stat).is_ok());
+        let dynamic = elf_with([6, 3]); // PT_INTERP
+        assert!(verify_static_elf(&dynamic).unwrap_err().contains("dynamically linked"));
+        let dyn_bin = sbx.write("/tmp/cf-dyn", &dynamic);
+        assert!(verify_downloaded_binary(&dyn_bin, &hex::encode(Sha256::digest(&dynamic))).is_err());
+        let st_bin = sbx.write("/tmp/cf-static", &stat);
+        assert!(verify_downloaded_binary(&st_bin, &hex::encode(Sha256::digest(&stat))).is_ok());
+        // program headers pointing past the data are refused, not skipped
+        let mut cut = stat.clone();
+        cut.truncate(100);
+        assert!(verify_static_elf(&cut).is_err());
     }
 }
