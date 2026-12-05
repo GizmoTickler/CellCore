@@ -22,10 +22,10 @@ import {
   Wifi,
   WifiOff,
 } from "lucide-react";
-import { cn, formatBitrate, formatBytes, formatDuration } from "../lib/utils";
+import { cn, formatBitrate, formatBytes, formatClock, formatDateTime, formatDuration, formatWhen } from "../lib/utils";
 import { useObsStore } from "../stores/obs-store";
 import type { EventSeverity, EventType, ObsEvent } from "../types/obs";
-import { Badge, Button, Modal, type BadgeVariant } from "./ui";
+import { Badge, Button, Callout, Modal, type BadgeVariant } from "./ui";
 
 /* ───────────────────────── Event vocabulary ───────────────────────── */
 
@@ -79,26 +79,14 @@ export function eventLabel(t: string): string {
 const POSITIVE: EventType[] = ["registration_regained", "failover_end"];
 
 export function eventTone(e: Pick<ObsEvent, "type" | "severity">): { badge: BadgeVariant; dot: string; text: string } {
-  if (e.severity === "critical") return { badge: "danger", dot: "bg-crimson", text: "text-crimson-ink" };
-  if (e.severity === "warning") return { badge: "warning", dot: "bg-saffron", text: "text-saffron-ink" };
-  if (POSITIVE.includes(e.type)) return { badge: "success", dot: "bg-jade", text: "text-jade-ink" };
-  return { badge: "neutral", dot: "bg-line-strong", text: "text-ink-2" };
+  if (e.severity === "critical") return { badge: "danger", dot: "bg-bad", text: "text-bad-ink" };
+  if (e.severity === "warning") return { badge: "warning", dot: "bg-warn", text: "text-warn-ink" };
+  if (POSITIVE.includes(e.type)) return { badge: "success", dot: "bg-good", text: "text-good-ink" };
+  return { badge: "neutral", dot: "bg-rule-strong", text: "text-ink-2" };
 }
 
 export function severityLabel(s: EventSeverity): string {
   return s === "critical" ? "Critical" : s === "warning" ? "Warning" : "Info";
-}
-
-export function relTime(ts: number, now = Date.now() / 1000): string {
-  const d = Math.max(0, Math.round(now - ts));
-  if (d < 45) return "just now";
-  if (d < 3600) return `${Math.round(d / 60)} min ago`;
-  if (d < 86400) return `${Math.round(d / 3600)} h ago`;
-  return `${Math.round(d / 86400)} d ago`;
-}
-
-export function clockTime(ts: number): string {
-  return new Date(ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
 }
 
 /** One event line: icon, title, meta. */
@@ -107,20 +95,24 @@ export function EventRow({ event, showDate = false }: { event: ObsEvent; showDat
   const Icon = meta?.icon ?? Activity;
   const tone = eventTone(event);
   return (
-    <div className="flex min-w-0 items-baseline gap-3 border-b border-rule py-2 last:border-0">
-      <time className={cn("qm-fig qm-fig-cell shrink-0 text-muted", showDate ? "w-auto" : "w-11")} dateTime={new Date(event.ts * 1000).toISOString()}>
-        {showDate ? new Date(event.ts * 1000).toLocaleString() : clockTime(event.ts)}
+    <div className="flex min-w-0 items-start gap-3 border-b border-rule py-2 last:border-0">
+      <time className={cn("qm-fig qm-fig-cell shrink-0 text-muted", showDate ? "w-[88px]" : "w-11")} dateTime={new Date(event.ts * 1000).toISOString()}>
+        {showDate ? formatDateTime(event.ts) : formatClock(event.ts)}
       </time>
-      <Icon className={cn("h-3.5 w-3.5 shrink-0 translate-y-0.5", tone.text)} aria-hidden />
-      <div className="min-w-0 flex-1">
-        <span className="break-words font-[550] text-ink">{event.title}</span>
-        <span className="ml-2 whitespace-nowrap text-xs text-muted">
+      <Icon className={cn("mt-[3px] h-3.5 w-3.5 shrink-0", tone.text)} aria-hidden />
+      {/* One line each: the title (cut with an ellipsis, whole in the tooltip), then what kind of
+          event it was and how long ago. Side by side from 1024 px, stacked below. */}
+      <div className="min-w-0 flex-1 lg:flex lg:items-baseline lg:gap-2">
+        <div className="truncate font-[550] text-ink" title={event.title}>
+          {event.title}
+        </div>
+        <div className="shrink-0 whitespace-nowrap text-xs text-muted">
           {eventLabel(event.type)}
-          {showDate ? "" : ` · ${relTime(event.ts)}`}
-        </span>
+          {showDate ? "" : ` · ${formatWhen(event.ts)}`}
+        </div>
       </div>
       {event.severity !== "info" && (
-        <Badge variant={tone.badge} className="shrink-0">
+        <Badge variant={tone.badge} className="mt-0.5 shrink-0">
           {severityLabel(event.severity)}
         </Badge>
       )}
@@ -154,16 +146,10 @@ export function FailoverWarning({ action }: { action?: string }) {
   if (!f?.active) return null;
   const since = f.episode ? formatDuration(Date.now() / 1000 - f.episode.startedAt) : null;
   return (
-    <div role="alert" className="flex items-start gap-2.5 rounded-xl bg-crimson-soft px-3 py-2.5 text-crimson-ink">
-      <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
-      <div className="text-[12.5px] leading-snug">
-        <div className="font-bold">This modem is carrying failover traffic</div>
-        <div className="mt-0.5">
-          The primary link is down and production traffic runs over cellular{since ? ` (for ${since}` : ""}
-          {since ? `, ${formatBytes(f.episode?.bytes ?? 0, 1)} so far)` : ""}. {action ? `${action} will` : "This will"} interrupt it.
-        </div>
-      </div>
-    </div>
+    <Callout tone="bad" role="alert" title="This modem is carrying failover traffic">
+      The primary link is down and production traffic runs over cellular{since ? ` (for ${since}` : ""}
+      {since ? `, ${formatBytes(f.episode?.bytes ?? 0, 1)} so far)` : ""}. {action ? `${action} will` : "This will"} interrupt it.
+    </Callout>
   );
 }
 
@@ -177,7 +163,7 @@ export function FailoverConfirmHost() {
       <div className="space-y-4">
         <FailoverWarning action={pending?.label ? pending.label[0].toUpperCase() + pending.label.slice(1) : undefined} />
         {f && (
-          <p className="text-[12.5px] text-muted qm-tabular">
+          <p className="text-xs text-muted">
             Current cellular load {formatBitrate(f.avgBps)} · baseline {formatBitrate(f.baselineBps)}
           </p>
         )}

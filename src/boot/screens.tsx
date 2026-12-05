@@ -13,7 +13,7 @@ export function ShellSkeleton() {
       <aside className="row-span-2 hidden flex-col border-r border-rule bg-rail lg:flex">
         <div className="flex h-12 items-center gap-2.5 border-b border-rule px-4">
           <BrandMark />
-          <span className="text-[14px] font-[650] tracking-[-0.01em] text-ink">CellCore</span>
+          <span className="text-base font-[650] tracking-[-0.01em] text-ink">CellCore</span>
           {APP_VERSION && <span className="qm-fig ml-auto text-2xs font-normal text-muted">{APP_VERSION}</span>}
         </div>
         <div className="space-y-4 px-4 py-5">

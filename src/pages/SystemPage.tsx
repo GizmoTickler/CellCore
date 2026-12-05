@@ -20,7 +20,7 @@ export { validateImeiLuhn } from "./system/useSystemController";
 const loading = <Skeleton className="mt-4 h-64" />;
 
 export function SystemPage() {
-  const [tab, setTab] = useSubRoute<SysTab>("/system", SYS_TABS, "hardware");
+  const [tab] = useSubRoute<SysTab>("/system", SYS_TABS, "hardware");
   const ctl = useSystemController(tab);
   const liveness = useLiveness();
 
@@ -43,7 +43,7 @@ export function SystemPage() {
 
   return (
     <>
-      <PageHeader section="/system" sub={tab} onSubChange={(id) => setTab(id as SysTab)} actions={actions} />
+      <PageHeader section="/system" sub={tab} actions={actions} />
       <QueryErrors
         className="mt-4"
         queries={

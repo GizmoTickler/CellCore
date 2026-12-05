@@ -1,11 +1,12 @@
 import React from "react";
 import { AlertTriangle, CheckCircle2, Info, RefreshCw, XCircle } from "lucide-react";
 import { cn } from "../../lib/utils";
-import { toTone, type LegacyTone, type Tone } from "./tone";
+import { toTone, type Tone } from "./tone";
 
 /* ───────── Badge: a short neutral or status label inside a row ───────── */
 
-export type BadgeVariant = "neutral" | "success" | "sage" | "info" | "plum" | "warning" | "danger";
+/** `neutral` for a category or a role; the status variants only for live state, always with a word. */
+export type BadgeVariant = "neutral" | "success" | "info" | "warning" | "danger";
 
 export function Badge({
   children,
@@ -45,7 +46,7 @@ export function StateWord({
   hollow = false,
   className,
 }: {
-  tone?: Tone | LegacyTone;
+  tone?: Tone;
   children: React.ReactNode;
   /** A hollow dot: the reading is not current (stale, paused). */
   hollow?: boolean;
@@ -61,7 +62,7 @@ export function StateWord({
 }
 
 /** The dot alone, for a place that already carries the word. It does not pulse. */
-export function LiveDot({ tone = "jade", stale = false, className }: { tone?: Tone | LegacyTone; stale?: boolean; className?: string }) {
+export function LiveDot({ tone = "good", stale = false, className }: { tone?: Tone; stale?: boolean; className?: string }) {
   return <span className={cn("qm-dot inline-block", className)} data-tone={toTone(tone)} data-hollow={stale ? "" : undefined} aria-hidden />;
 }
 
@@ -104,6 +105,11 @@ export function Callout({
 
 /* ───────── Meter: a share of a whole ───────── */
 
+/**
+ * A share of a whole (storage, plan, load) or the progress of a running operation. The fill is
+ * ink; `warn` and `bad` colour it once a threshold is crossed. `accent` is for progress and for
+ * the one bar in a set that is the primary (the PCC in a carrier table), never for a quantity.
+ */
 export function Meter({
   pct,
   tone = "muted",
@@ -112,16 +118,14 @@ export function Meter({
   label,
 }: {
   pct: number;
-  tone?: Tone | LegacyTone | "accent";
+  tone?: Tone | "accent";
   className?: string;
   thin?: boolean;
   /** Accessible name. Without one the meter is decorative and the number beside it speaks. */
   label?: string;
-  /** Accepted for old call sites; nothing shimmers any more. */
-  shimmer?: boolean;
 }) {
   const clamped = Math.max(0, Math.min(100, Number.isFinite(pct) ? pct : 0));
-  const t = tone === "accent" || tone === "ember" || tone === "sun" || tone === "berry" ? "accent" : toTone(tone);
+  const t = tone === "accent" ? "accent" : tone === "warn" || tone === "bad" ? tone : "muted";
   return (
     <div
       className={cn("qm-meter", className)}

@@ -2,12 +2,12 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Activity, ChevronDown } from "lucide-react";
 import { apiFetch } from "../../lib/api";
-import { cn, formatBitrate, formatBytes, formatDuration } from "../../lib/utils";
+import { cn, formatBitrate, formatBytes, formatClock, formatDuration } from "../../lib/utils";
 import { useObsStore } from "../../stores/obs-store";
 import { useLiveness } from "../../stores/ws-store";
 import type { EventType, EventsResponse, ObsEvent } from "../../types/obs";
 import { Button, Card, CardHeader, Cols, EmptyState, KV, KVGrid, LoadError, SegmentedTabs, Skeleton, StateWord } from "../../components/ui";
-import { EVENT_GROUPS, EVENT_META, clockTime, eventLabel, severityLabel, type EventGroup } from "../../components/obs";
+import { EVENT_GROUPS, EVENT_META, eventLabel, severityLabel, type EventGroup } from "../../components/obs";
 import { PresetChip } from "../network/shared";
 import { Verdict } from "../network/VpnParts";
 import type { HeaderFn } from "./shared";
@@ -102,7 +102,7 @@ function TimelineItem({ e }: { e: ObsEvent }) {
   const body = (
     <>
       <time className="qm-fig qm-fig-cell w-[72px] shrink-0 text-muted max-sm:w-11" dateTime={new Date(e.ts * 1000).toISOString()}>
-        {clockTime(e.ts)}
+        {formatClock(e.ts)}
       </time>
       <Icon className="h-3.5 w-3.5 shrink-0 translate-y-0.5 text-muted" aria-hidden />
       <span className="min-w-0 flex-1">

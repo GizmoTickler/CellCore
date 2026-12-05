@@ -27,7 +27,7 @@ export function BrandLogo({ compact = false, subtitle }: { compact?: boolean; su
       <BrandMark />
       {!compact && (
         <div className="min-w-0 leading-tight">
-          <span className="text-[14px] font-[650] tracking-[-0.01em] text-ink">CellCore</span>
+          <span className="text-base font-[650] tracking-[-0.01em] text-ink">CellCore</span>
           {subtitle && <div className="max-w-[200px] truncate text-2xs text-muted">{subtitle}</div>}
         </div>
       )}

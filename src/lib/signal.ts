@@ -8,7 +8,7 @@
 
 export type SignalMetric = "rsrp" | "rsrq" | "sinr";
 export type SignalTier = "excellent" | "strong" | "fair" | "weak";
-export type SignalTone = "jade" | "saffron" | "crimson" | "muted";
+export type SignalTone = "good" | "warn" | "bad" | "muted";
 
 export interface TierBand {
   tier: SignalTier;
@@ -52,10 +52,10 @@ export const TIER_LABEL: Record<SignalTier, string> = {
 };
 
 export const TIER_TONE: Record<SignalTier, Exclude<SignalTone, "muted">> = {
-  excellent: "jade",
-  strong: "jade",
-  fair: "saffron",
-  weak: "crimson",
+  excellent: "good",
+  strong: "good",
+  fair: "warn",
+  weak: "bad",
 };
 
 export const TIER_BARS: Record<SignalTier, 1 | 2 | 3 | 4> = {
@@ -115,9 +115,9 @@ export function signalPercent(metric: SignalMetric, value: number | null | undef
 }
 
 const TONE_TEXT_CLASS: Record<SignalTone, string> = {
-  jade: "text-jade-ink",
-  saffron: "text-saffron-ink",
-  crimson: "text-crimson-ink",
+  good: "text-good-ink",
+  warn: "text-warn-ink",
+  bad: "text-bad-ink",
   muted: "text-muted",
 };
 

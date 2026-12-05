@@ -86,7 +86,7 @@ export function JackMapper({
             <Button size="sm" onClick={() => onPreset(PRESET_SEQUENTIAL)} title="Jack 1 to 4 are RX0 to RX3 in order">
               In order, RX0 to RX3
             </Button>
-            <Button size="sm" variant="ghost" onClick={() => onPreset(["", "", "", ""])}>
+            <Button size="sm" variant="ghost" destructive onClick={() => onPreset(["", "", "", ""])}>
               Clear names
             </Button>
           </div>

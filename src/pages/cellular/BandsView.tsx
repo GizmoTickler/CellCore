@@ -1,3 +1,4 @@
+import { RefreshCw } from "lucide-react";
 import { Button, Callout, Card, CardHeader, Chip, Field, PageHeader, SaveBar, SegmentedTabs, Skeleton, Term } from "../../components/ui";
 import { cn } from "../../lib/utils";
 import type { CarrierComponent, ServingCellInfo } from "../../types/cellcore";
@@ -174,7 +175,8 @@ export function BandsView({
         }
         actions={
           <Button onClick={onReload} title="Discard edits and read the settings from the modem again">
-            Reload<span className="max-sm:hidden"> from modem</span>
+            <RefreshCw className="h-4 w-4" aria-hidden />
+            Refresh
           </Button>
         }
       />

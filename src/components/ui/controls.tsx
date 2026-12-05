@@ -4,26 +4,22 @@ import { cn, copyToClipboard } from "../../lib/utils";
 
 /* ───────── Button ───────── */
 
-/** `tier1`, `tier2`, `tier3` and `success` are the names from before the redesign. */
-type ButtonVariant = "primary" | "secondary" | "ghost" | "danger" | "link" | "tier1" | "tier2" | "tier3" | "success";
+type ButtonVariant = "primary" | "secondary" | "ghost" | "danger" | "link";
 type ButtonSize = "sm" | "md" | "lg";
 
 const BTN: Record<ButtonVariant, string> = {
   primary: "qm-btn-primary",
-  tier1: "qm-btn-primary",
-  success: "qm-btn-primary",
   secondary: "",
-  tier2: "",
   ghost: "qm-btn-ghost",
-  tier3: "qm-btn-ghost",
   danger: "qm-btn-danger",
   link: "qm-btn-link",
 };
 
 /**
  * One primary per view. `secondary` (the default) for everything else that changes something,
- * `ghost` for toolbar and icon actions, `danger` for what cannot be undone, `link` for navigation
- * written as text. `loading` shows a spinner and blocks a second click.
+ * `ghost` for row, toolbar and icon actions (`destructive` keeps a ghost quiet until hovered),
+ * `danger` for what cannot be undone, `link` for navigation written as text. `loading` shows a
+ * spinner and blocks a second click.
  */
 export function Button({
   children,
@@ -34,13 +30,15 @@ export function Button({
   disabled,
   loading = false,
   iconOnly = false,
+  destructive = false,
   ...rest
-}: React.ButtonHTMLAttributes<HTMLButtonElement> & { variant?: ButtonVariant; size?: ButtonSize; loading?: boolean; iconOnly?: boolean }) {
+}: React.ButtonHTMLAttributes<HTMLButtonElement> & { variant?: ButtonVariant; size?: ButtonSize; loading?: boolean; iconOnly?: boolean; destructive?: boolean }) {
   return (
     <button
       type={type}
       disabled={disabled || loading}
       aria-busy={loading || undefined}
+      data-danger={destructive ? "" : undefined}
       className={cn("qm-btn", BTN[variant], size === "sm" && "qm-btn-sm", size === "lg" && "qm-btn-lg", iconOnly && "qm-btn-icon", className)}
       {...rest}
     >
@@ -257,7 +255,8 @@ export function Tabs<T extends string>({
 }) {
   const { refs, onKeyDown, tabIndex } = useRoving(options, value, onChange);
   return (
-    <div role="tablist" aria-label={ariaLabel} className={cn("qm-tabs", className)}>
+    <ScrollRow className={className}>
+      <div role="tablist" aria-label={ariaLabel} className="qm-tabs">
       {options.map((o, i) => (
         <button
           key={o.id}
@@ -275,6 +274,39 @@ export function Tabs<T extends string>({
           {o.badge != null && <span className="qm-fig ml-1.5 text-2xs text-muted">{o.badge}</span>}
         </button>
       ))}
+      </div>
+    </ScrollRow>
+  );
+}
+
+/**
+ * A single row that scrolls sideways when it does not fit (tabs, quick-pick chips). The edge
+ * with more to see is capped with a chevron stub, so a cut-off item never looks like a mistake.
+ * The first child is the scroller.
+ */
+export function ScrollRow({ children, className }: { children: React.ReactElement; className?: string }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [more, setMore] = useState({ l: false, r: false });
+  useEffect(() => {
+    const el = ref.current?.firstElementChild as HTMLElement | null;
+    if (!el) return;
+    const update = () => {
+      const l = el.scrollLeft > 1;
+      const r = el.scrollLeft + el.clientWidth < el.scrollWidth - 1;
+      setMore((m) => (m.l === l && m.r === r ? m : { l, r }));
+    };
+    update();
+    el.addEventListener("scroll", update, { passive: true });
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => {
+      el.removeEventListener("scroll", update);
+      ro.disconnect();
+    };
+  }, []);
+  return (
+    <div ref={ref} className={cn("qm-scrollrow", className)} data-more-l={more.l ? "" : undefined} data-more-r={more.r ? "" : undefined}>
+      {children}
     </div>
   );
 }
@@ -282,7 +314,7 @@ export function Tabs<T extends string>({
 /* ───────── Small pieces ───────── */
 
 export function Kbd({ children }: { children: React.ReactNode }) {
-  return <kbd className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-[4px] border border-rule px-1 text-2xs font-medium text-muted">{children}</kbd>;
+  return <kbd className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-tag border border-rule px-1 text-2xs font-medium text-muted">{children}</kbd>;
 }
 
 export function CopyButton({ value, label, className }: { value: string; label?: string; className?: string }) {
@@ -300,7 +332,7 @@ export function CopyButton({ value, label, className }: { value: string; label?:
       onClick={handleCopy}
       title={copied ? "Copied" : `Copy ${label ?? "value"}`}
       aria-label={copied ? "Copied" : `Copy ${label ?? "value"}`}
-      className={cn("qm-hit inline-flex shrink-0 items-center gap-1 rounded-[3px] px-1 py-0.5 text-2xs font-medium text-muted hover:bg-fill hover:text-ink", className)}
+      className={cn("qm-hit inline-flex shrink-0 items-center gap-1 rounded-tag px-1 py-0.5 text-2xs font-medium text-muted hover:bg-fill hover:text-ink", className)}
     >
       {copied ? <Check className="h-3.5 w-3.5 text-good-ink" aria-hidden /> : <Copy className="h-3.5 w-3.5" aria-hidden />}
       {label && <span>{copied ? "Copied" : label}</span>}

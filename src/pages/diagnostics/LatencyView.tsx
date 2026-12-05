@@ -246,7 +246,11 @@ export function LatencyView({ header }: { header: HeaderFn }) {
             <StatTile label="Median" value={msOr(summary?.median)} sub={summary ? `${summary.count} pings` : undefined} />
             <StatTile label="95th percentile" value={msOr(summary?.p95)} sub="19 in 20 replies are faster" />
             <StatTile label="Best / worst" value={summary?.best != null ? `${summary.best} / ${summary.worst} ms` : DASH} />
-            <StatTile label="Lost" value={summary ? `${summary.loss}%` : DASH} tone={summary && summary.loss >= 5 ? "rose" : summary && summary.loss > 0 ? "amber" : "neutral"} />
+            <StatTile
+              label="Lost"
+              value={summary ? `${summary.loss}%` : DASH}
+              sub={summary && summary.loss >= 5 ? <StateWord tone="bad">Heavy loss</StateWord> : summary && summary.loss > 0 ? <StateWord tone="warn">Some loss</StateWord> : undefined}
+            />
           </div>
         </div>
       </Card>

@@ -116,6 +116,12 @@ export function quotaBytesToGbField(bytes: number | null | undefined): { gb: num
   return { gb: Math.round((bytes / GB) * 100) / 100, legacyBinary: false };
 }
 
+/** A plan cap the way the owner typed it: "100 GB" for a cap stored as 100 GB or as 100 GiB. */
+export function formatPlan(bytes: number | null | undefined): string {
+  const { gb } = quotaBytesToGbField(bytes);
+  return gb == null ? NO_DATA : `${gb} GB`;
+}
+
 export type TemperatureUnit = "celsius" | "fahrenheit";
 
 /** "54 °C" or "129.2 °F", always with a space before the unit. */
@@ -132,6 +138,7 @@ export function withUnit(value: number | null | undefined, unit: string, decimal
   return `${text} ${unit}`;
 }
 
+/** Elapsed or remaining time at two units of precision: "3d 4h", "23h 23m", "41m 5s", "12s". */
 export function formatDuration(seconds: number | null | undefined): string {
   if (!usable(seconds) || seconds < 0) return NO_DATA;
   const s = Math.floor(seconds);
@@ -139,8 +146,86 @@ export function formatDuration(seconds: number | null | undefined): string {
   const h = Math.floor((s % 86400) / 3600);
   const m = Math.floor((s % 3600) / 60);
   const rem = s % 60;
-  if (d > 0) return `${d}d ${h}h ${m}m`;
-  if (h > 0) return `${h}h ${m}m ${rem}s`;
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${m}m`;
   if (m > 0) return `${m}m ${rem}s`;
   return `${rem}s`;
+}
+
+/** A share: "52%", no space, whole numbers unless `decimals` says otherwise. */
+export function formatPercent(pct: number | null | undefined, decimals = 0): string {
+  if (!usable(pct)) return NO_DATA;
+  return `${pct.toFixed(decimals)}%`;
+}
+
+/** Ethernet link speed from megabits per second, or from the driver's "2500Mb/s": "2.5 Gb/s", "100 Mb/s". */
+export function formatLinkSpeed(speed: number | string | null | undefined): string {
+  const mbps = typeof speed === "string" ? Number.parseFloat(speed) : speed;
+  if (!usable(mbps) || mbps <= 0) return NO_DATA;
+  return mbps >= 1000 ? `${Math.round(mbps / 100) / 10} Gb/s` : `${Math.round(mbps)} Mb/s`;
+}
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"] as const;
+const two = (n: number) => String(n).padStart(2, "0");
+
+function toDate(when: number | Date | null | undefined): Date | null {
+  if (when instanceof Date) return Number.isFinite(when.getTime()) ? when : null;
+  if (!usable(when) || when <= 0) return null;
+  // Unix seconds or milliseconds: anything past the year 2286 in seconds is milliseconds.
+  return new Date(when > 1e11 ? when : when * 1000);
+}
+
+/** Wall-clock time, 24-hour: "18:59" ("18:59:07" with `seconds`). Takes unix seconds, ms or a Date. */
+export function formatClock(when: number | Date | null | undefined, seconds = false): string {
+  const d = toDate(when);
+  if (!d) return NO_DATA;
+  return `${two(d.getHours())}:${two(d.getMinutes())}${seconds ? `:${two(d.getSeconds())}` : ""}`;
+}
+
+/** A calendar day: "4 Dec", with the year when it is not the current one ("4 Dec 2025"). */
+export function formatDate(when: number | Date | null | undefined, now: Date = new Date()): string {
+  const d = toDate(when);
+  if (!d) return NO_DATA;
+  return `${d.getDate()} ${MONTHS[d.getMonth()]}${d.getFullYear() === now.getFullYear() ? "" : ` ${d.getFullYear()}`}`;
+}
+
+/** A day key from the daemon ("2026-11-22") as "22 Nov"; anything else comes back unchanged. */
+export function formatDayKey(key: string | null | undefined): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(key ?? "");
+  return m ? `${+m[3]} ${MONTHS[+m[2] - 1]}` : (key ?? NO_DATA);
+}
+
+/** The one date-and-time form: "4 Dec 18:59". */
+export function formatDateTime(when: number | Date | null | undefined, now: Date = new Date()): string {
+  const d = toDate(when);
+  if (!d) return NO_DATA;
+  return `${formatDate(d, now)} ${formatClock(d)}`;
+}
+
+/**
+ * When something happened. Relative while it is under an hour old ("just now", "12 s ago",
+ * "5 min ago"), the date and time after that ("4 Dec 18:59").
+ */
+export function formatWhen(when: number | Date | null | undefined, nowMs: number = Date.now()): string {
+  const d = toDate(when);
+  if (!d) return NO_DATA;
+  const age = Math.round((nowMs - d.getTime()) / 1000);
+  if (age < 0 || age >= 3600) return formatDateTime(d, new Date(nowMs));
+  if (age < 5) return "just now";
+  if (age < 60) return `${age} s ago`;
+  return `${Math.round(age / 60)} min ago`;
+}
+
+/** `formatWhen` for a caller that only knows how many seconds have passed. */
+export function formatAgo(elapsedSecs: number | null | undefined, nowMs: number = Date.now()): string {
+  if (!usable(elapsedSecs) || elapsedSecs < 0) return NO_DATA;
+  return formatWhen(new Date(nowMs - elapsedSecs * 1000), nowMs);
+}
+
+const UNIT_RE = /^(.*\d)\s(ms|s|min|h|days?|dBm|dB|[kMG]?Hz|[kMG]?bps|[MG]b\/s|[kMGT]?B|[KMGT]iB|°[CF]|mV|V|mA|W|km|mi|m|ft|packets|addresses)$/;
+
+/** Splits "31 ms" into its figure and unit so they can be set in different faces. */
+export function splitUnit(text: string): { value: string; unit: string } {
+  const m = UNIT_RE.exec(text);
+  return m ? { value: m[1], unit: m[2] } : { value: text, unit: "" };
 }

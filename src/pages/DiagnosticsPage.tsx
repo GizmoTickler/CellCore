@@ -66,16 +66,12 @@ export function DiagnosticsPage() {
         <>
           {actions}
           <Button
-            variant="secondary"
-            size="sm"
-            className="max-lg:!flex-none"
             onClick={() => void handleDiagnosticSnapshot()}
             loading={snapBusy}
-            aria-label="Diagnostic snapshot"
             title="Downloads a JSON report of the gateway's state. Serial numbers, SIM identifiers and tokens are left out."
           >
-            {!snapBusy && <FileDown className="h-3.5 w-3.5" aria-hidden />}
-            <span className="max-lg:hidden">Diagnostic snapshot</span>
+            {!snapBusy && <FileDown className="h-4 w-4" aria-hidden />}
+            Snapshot
           </Button>
         </>
       }

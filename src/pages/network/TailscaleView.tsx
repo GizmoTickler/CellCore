@@ -229,7 +229,7 @@ export function TailscaleView() {
                 )}
                 {st?.backendState === "Running" && (
                   <Button
-                    variant="ghost"
+                    variant="ghost" destructive
                     disabled={busy !== null}
                     onClick={() =>
                       guard.run({

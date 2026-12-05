@@ -110,7 +110,7 @@ export const AimPositions = React.memo(function AimPositions({
         rowKey={(b) => b.id}
         empty={<EmptyState className="!py-2" title="No marked positions" hint="Mark a spot to compare it with the next one. Marks stay in this browser." />}
         rowActions={(b) => (
-          <Button variant="ghost" size="sm" onClick={() => onRemove(b.id)} aria-label={`Remove ${b.label}`}>
+          <Button variant="ghost" destructive size="sm" onClick={() => onRemove(b.id)} aria-label={`Remove ${b.label}`}>
             Remove
           </Button>
         )}

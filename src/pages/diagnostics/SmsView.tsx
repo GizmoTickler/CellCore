@@ -157,7 +157,7 @@ export function SmsView({ header }: { header: HeaderFn }) {
               {smsMessages.length > 0 && (
                 <span className="qm-meta">
                   <Button
-                    variant="ghost"
+                    variant="ghost" destructive
                     size="sm"
                     onClick={() =>
                       setConfirm({
@@ -245,7 +245,7 @@ export function SmsView({ header }: { header: HeaderFn }) {
                   </span>
                   <span className="qm-meta">
                     <Button
-                      variant="ghost"
+                      variant="ghost" destructive
                       size="sm"
                       onClick={() =>
                         setConfirm({

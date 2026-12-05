@@ -28,6 +28,9 @@
  *                      "click:Text" (first visible button, tab, link or switch whose text or
  *                      aria-label contains Text), "type:Text" (into the focused field), "wait:ms"
  *   --tag <name>       appended to the file name, to keep shots taken with --do apart
+ *   --eval <file>      run the JavaScript expression in <file> in each page after it settles and
+ *                      print what it returns (JSON) under the file name: layout and hit-area audits
+ *   --no-shot          with --eval: measure only, write no PNG
  *   --chromium <path>  browser binary (default /usr/bin/chromium, or $CHROMIUM)
  *
  * File names: <route>-<size>-<theme>.png, e.g. status-phone-dark.png, cellular-signal-desktop-light.png.
@@ -48,7 +51,8 @@ const opt = (name, fallback) => {
   const i = argv.indexOf(`--${name}`);
   return i >= 0 ? argv[i + 1] : fallback;
 };
-const VALUE_OPTS = new Set(["out", "sizes", "themes", "wait", "scenario", "chromium", "dist", "do", "tag"]);
+const VALUE_OPTS = new Set(["out", "sizes", "themes", "wait", "scenario", "chromium", "dist", "do", "tag", "eval"]);
+const evalSrc = opt("eval", "") ? readFileSync(resolve(opt("eval", "")), "utf8") : "";
 const routesArg = argv.filter((a, i) => !a.startsWith("--") && !(i > 0 && argv[i - 1].startsWith("--") && VALUE_OPTS.has(argv[i - 1].slice(2))));
 
 const SIZES = {
@@ -169,6 +173,11 @@ for (const entry of routes) {
       // A page wider than the viewport scrolls sideways on a phone (and pushes fixed bars off screen).
       const wide = await cdp("Runtime.evaluate", { returnByValue: true, expression: `(() => { const w = ${s.width}; const sw = document.documentElement.scrollWidth; if (sw <= w) return ""; const bad = [...document.querySelectorAll("body *")].filter((e) => e.getBoundingClientRect().right > w + 1 && getComputedStyle(e).position !== "fixed").slice(0, 3).map((e) => e.tagName.toLowerCase() + "." + String(e.className).split(" ").slice(0, 2).join(".")); return "page is " + sw + "px wide in a " + w + "px viewport: " + bad.join(", "); })()` }, sessionId);
       if (wide.result?.value) errors.push(wide.result.value);
+      let measured;
+      if (evalSrc) {
+        const r = await cdp("Runtime.evaluate", { returnByValue: true, awaitPromise: true, expression: evalSrc }, sessionId);
+        measured = r.exceptionDetails ? `eval failed: ${r.exceptionDetails.exception?.description ?? r.exceptionDetails.text}` : r.result?.value;
+      }
       let clip;
       if (flag("full")) {
         const { result } = await cdp("Runtime.evaluate", { expression: "Math.max(document.documentElement.scrollHeight, document.body.scrollHeight)", returnByValue: true }, sessionId);
@@ -177,15 +186,18 @@ for (const entry of routes) {
         await sleep(250);
         clip = { x: 0, y: 0, width: s.width, height, scale: 1 };
       }
-      const shot = await cdp("Page.captureScreenshot", { format: "png", ...(clip ? { clip, captureBeyondViewport: true } : {}) }, sessionId);
       const file = join(outDir, `${name}-${size}-${theme}.png`);
-      writeFileSync(file, Buffer.from(shot.data, "base64"));
+      if (!flag("no-shot")) {
+        const shot = await cdp("Page.captureScreenshot", { format: "png", ...(clip ? { clip, captureBeyondViewport: true } : {}) }, sessionId);
+        writeFileSync(file, Buffer.from(shot.data, "base64"));
+      }
       listeners.delete(onEvent);
       await cdp("Target.closeTarget", { targetId });
       const unmocked = [...log.unmocked];
       if (errors.length) failed = true;
       report.push({ file, errors, unmocked });
       console.log(file);
+      if (measured !== undefined) console.log(`  measured       ${typeof measured === "string" ? measured : JSON.stringify(measured)}`);
     }
   }
 }

@@ -16,10 +16,10 @@ const ADMIN_TABS = ["system", "access", "services", "cron", "processes", "softwa
 type AdminTab = (typeof ADMIN_TABS)[number];
 
 export function AdminPage() {
-  const [tab, setTab] = useSubRoute<AdminTab>("/admin", ADMIN_TABS, "system");
+  const [tab] = useSubRoute<AdminTab>("/admin", ADMIN_TABS, "system");
   return (
     <>
-      <PageHeader section="/admin" sub={tab} onSubChange={(id) => setTab(id as AdminTab)} />
+      <PageHeader section="/admin" sub={tab} />
       <>
         {tab === "system" && <SystemTimeView />}
         {tab === "access" && <AccessView />}

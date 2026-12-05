@@ -2,7 +2,7 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 /* CellCore "Instrument". A flat neutral faceplate, hairline rules instead of cards, tabular mono
-   figures, one cobalt accent, status colour only next to a word. How to use it: src/DESIGN-NOTES.md.
+   figures, one cobalt accent, status colour only next to a word. How to use it: docs/DESIGN.md.
 
    This file is the critical stylesheet: tokens, base, the Tailwind utilities, and the few
    component classes the boot screens and the sign-in page need. Classes only the signed-in
@@ -33,33 +33,31 @@
   /* surfaces */
   --qm-paper: #fafaf8;
   --qm-rail: #f2f2ef;
-  --qm-sunk: #edede9;
+  --qm-fill: #edede9;
   --qm-raised: #ffffff;
-  --qm-surface: #ffffff;
-  --qm-line: #e2e2dd;
-  --qm-line-strong: #c6c6bf;
+  --qm-rule: #e2e2dd;
+  --qm-rule-strong: #c6c6bf;
   --qm-ctl: #7f848b;
   /* ink */
   --qm-ink: #131517;
   --qm-ink-2: #40454b;
   --qm-muted: #646a71;
   /* the one accent */
-  --qm-ember: #2a4bd7;
-  --qm-ember-ink: #2a4bd7;
-  --qm-ember-soft: #e7ebfb;
-  --qm-on-ember: #ffffff;
+  --qm-accent: #2a4bd7;
+  --qm-accent-ink: #2a4bd7;
+  --qm-accent-soft: #e7ebfb;
+  --qm-on-accent: #ffffff;
   /* status: mark colour, text-safe ink, soft ground */
-  --qm-jade: #1a9150;
-  --qm-jade-ink: #146c3d;
-  --qm-jade-soft: #e3f3ea;
-  --qm-on-jade: #ffffff;
-  --qm-saffron: #b07500;
-  --qm-saffron-ink: #7a5200;
-  --qm-saffron-soft: #fbf0d5;
-  --qm-crimson: #d5392f;
-  --qm-crimson-ink: #a8261d;
-  --qm-crimson-soft: #fbe6e3;
-  --qm-on-crimson: #ffffff;
+  --qm-good: #1a9150;
+  --qm-good-ink: #146c3d;
+  --qm-good-soft: #e3f3ea;
+  --qm-warn: #b07500;
+  --qm-warn-ink: #7a5200;
+  --qm-warn-soft: #fbf0d5;
+  --qm-bad: #d5392f;
+  --qm-bad-ink: #a8261d;
+  --qm-bad-soft: #fbe6e3;
+  --qm-on-bad: #ffffff;
   /* filled state marks (a solid chip with text on it) */
   --qm-state-good: #146c3d;
   --qm-on-state-good: #ffffff;
@@ -86,29 +84,28 @@
   color-scheme: dark;
   --qm-paper: #0d0e10;
   --qm-rail: #08090a;
-  --qm-sunk: #1b1d20;
+  --qm-fill: #1b1d20;
   --qm-raised: #15171a;
-  --qm-surface: #15171a;
-  --qm-line: #24272b;
-  --qm-line-strong: #3d4147;
+  --qm-rule: #24272b;
+  --qm-rule-strong: #3d4147;
   --qm-ctl: #757a82;
   --qm-ink: #edeeef;
   --qm-ink-2: #b9bdc2;
   --qm-muted: #8d939a;
-  --qm-ember: #8fa6ff;
-  --qm-ember-ink: #8fa6ff;
-  --qm-ember-soft: #1a2248;
-  --qm-on-ember: #0a0f2a;
-  --qm-jade: #39c277;
-  --qm-jade-ink: #5ad08d;
-  --qm-jade-soft: #12301f;
-  --qm-saffron: #e6b03c;
-  --qm-saffron-ink: #edbe5a;
-  --qm-saffron-soft: #33270a;
-  --qm-crimson: #f0655a;
-  --qm-crimson-ink: #ff8a80;
-  --qm-crimson-soft: #3a1614;
-  --qm-on-crimson: #1c0602;
+  --qm-accent: #8fa6ff;
+  --qm-accent-ink: #8fa6ff;
+  --qm-accent-soft: #1a2248;
+  --qm-on-accent: #0a0f2a;
+  --qm-good: #39c277;
+  --qm-good-ink: #5ad08d;
+  --qm-good-soft: #12301f;
+  --qm-warn: #e6b03c;
+  --qm-warn-ink: #edbe5a;
+  --qm-warn-soft: #33270a;
+  --qm-bad: #f0655a;
+  --qm-bad-ink: #ff8a80;
+  --qm-bad-soft: #3a1614;
+  --qm-on-bad: #1c0602;
   --qm-state-good: #39c277;
   --qm-on-state-good: #06140d;
   --qm-state-bad: #f0655a;
@@ -122,10 +119,9 @@
 :root.dark[data-skin="black"] {
   --qm-paper: #000000;
   --qm-rail: #000000;
-  --qm-sunk: #16181b;
+  --qm-fill: #16181b;
   --qm-raised: #0e0f11;
-  --qm-surface: #0e0f11;
-  --qm-line: #202327;
+  --qm-rule: #202327;
   --qm-ctl: #7a8088;
 }
 
@@ -148,58 +144,35 @@
 
   --color-paper: var(--qm-paper);
   --color-rail: var(--qm-rail);
-  --color-fill: var(--qm-sunk);
+  --color-fill: var(--qm-fill);
   --color-raised: var(--qm-raised);
-  --color-rule: var(--qm-line);
-  --color-rule-strong: var(--qm-line-strong);
+  --color-rule: var(--qm-rule);
+  --color-rule-strong: var(--qm-rule-strong);
   --color-ctl: var(--qm-ctl);
   --color-ink: var(--qm-ink);
   --color-ink-2: var(--qm-ink-2);
   --color-muted: var(--qm-muted);
-  --color-accent: var(--qm-ember);
-  --color-accent-soft: var(--qm-ember-soft);
-  --color-on-accent: var(--qm-on-ember);
-  --color-good: var(--qm-jade);
-  --color-good-ink: var(--qm-jade-ink);
-  --color-good-soft: var(--qm-jade-soft);
-  --color-warn: var(--qm-saffron);
-  --color-warn-ink: var(--qm-saffron-ink);
-  --color-warn-soft: var(--qm-saffron-soft);
-  --color-bad: var(--qm-crimson);
-  --color-bad-ink: var(--qm-crimson-ink);
-  --color-bad-soft: var(--qm-crimson-soft);
-  --color-on-bad: var(--qm-on-crimson);
+  --color-accent: var(--qm-accent);
+  --color-accent-ink: var(--qm-accent-ink);
+  --color-accent-soft: var(--qm-accent-soft);
+  --color-on-accent: var(--qm-on-accent);
+  --color-good: var(--qm-good);
+  --color-good-ink: var(--qm-good-ink);
+  --color-good-soft: var(--qm-good-soft);
+  --color-warn: var(--qm-warn);
+  --color-warn-ink: var(--qm-warn-ink);
+  --color-warn-soft: var(--qm-warn-soft);
+  --color-bad: var(--qm-bad);
+  --color-bad-ink: var(--qm-bad-ink);
+  --color-bad-soft: var(--qm-bad-soft);
+  --color-on-bad: var(--qm-on-bad);
   --color-series-2: var(--qm-series-2);
-
-  /* Names from before the redesign. They resolve to the same tokens so pages that still use them
-     keep rendering; new code uses the names above. Remove with the last use (DESIGN-NOTES.md). */
-  --color-surface: var(--qm-surface);
-  --color-sunk: var(--qm-sunk);
-  --color-line: var(--qm-line);
-  --color-line-strong: var(--qm-line-strong);
-  --color-ember: var(--qm-ember);
-  --color-ember-ink: var(--qm-ember-ink);
-  --color-ember-soft: var(--qm-ember-soft);
-  --color-on-ember: var(--qm-on-ember);
-  --color-jade: var(--qm-jade);
-  --color-jade-ink: var(--qm-jade-ink);
-  --color-jade-soft: var(--qm-jade-soft);
-  --color-on-jade: var(--qm-on-jade);
-  --color-saffron: var(--qm-saffron);
-  --color-saffron-ink: var(--qm-saffron-ink);
-  --color-saffron-soft: var(--qm-saffron-soft);
-  --color-crimson: var(--qm-crimson);
-  --color-crimson-ink: var(--qm-crimson-ink);
-  --color-crimson-soft: var(--qm-crimson-soft);
-  --color-on-crimson: var(--qm-on-crimson);
-  --color-berry: var(--qm-ember);
-  --color-berry-ink: var(--qm-ember-ink);
-  --color-berry-soft: var(--qm-ember-soft);
 
   --radius-mark: 2px;
   --radius-tag: 3px;
   --radius-ctl: 6px;
   --radius-sheet: 12px;
+  --shadow-float: var(--qm-shadow);
 }
 
 @theme {
@@ -216,21 +189,6 @@
   --text-lg: 20px;
   --text-lg--line-height: 26px;
 
-  /* The radius and shadow scales are flattened so the generic utilities cannot draw a pill card
-     or an in-flow shadow: a control is 6 px, a sheet 12 px, and only popovers cast a shadow. */
-  --radius-sm: 3px;
-  --radius-md: 4px;
-  --radius-lg: 6px;
-  --radius-xl: 6px;
-  --radius-2xl: 6px;
-  --radius-3xl: 12px;
-  --shadow-2xs: 0 0 #0000;
-  --shadow-xs: 0 0 #0000;
-  --shadow-sm: 0 0 #0000;
-  --shadow-md: 0 0 #0000;
-  --shadow-lg: var(--qm-shadow);
-  --shadow-xl: var(--qm-shadow);
-  --shadow-2xl: var(--qm-shadow);
 }
 
 @layer base {
@@ -255,10 +213,10 @@
     }
   }
   ::selection {
-    background: color-mix(in srgb, var(--qm-ember) 26%, transparent);
+    background: color-mix(in srgb, var(--qm-accent) 26%, transparent);
   }
   :focus-visible {
-    outline: 2px solid var(--qm-ember);
+    outline: 2px solid var(--qm-accent);
     outline-offset: 2px;
     border-radius: 3px;
   }
@@ -292,15 +250,7 @@
 
 @layer components {
   /* ───────── Type ───────── */
-  .qm-eyebrow {
-    font-size: 11px;
-    line-height: 16px;
-    font-weight: 600;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    color: var(--qm-muted);
-  }
-  /* Figures: every number that is a reading. Mono, tabular, sized by the -cell … -2xl steps. */
+  /* Figures: every number that is a reading. Mono, tabular; sizes are in styles/app.css. */
   .qm-fig {
     font-family: var(--font-mono);
     font-weight: 500;
@@ -308,70 +258,6 @@
     font-feature-settings: "zero" 0;
     letter-spacing: -0.01em;
   }
-  .qm-fig-cell {
-    font-size: 12.5px;
-    line-height: 20px;
-  }
-  .qm-fig-sm {
-    font-size: 16px;
-    line-height: 20px;
-    letter-spacing: -0.02em;
-  }
-  .qm-fig-md {
-    font-size: 28px;
-    line-height: 28px;
-    letter-spacing: -0.03em;
-  }
-  .qm-fig-lg {
-    font-size: 34px;
-    line-height: 34px;
-    letter-spacing: -0.035em;
-  }
-  .qm-fig-xl {
-    font-size: 64px;
-    line-height: 58px;
-    letter-spacing: -0.045em;
-    margin-left: -0.07em;
-  }
-  .qm-fig-2xl {
-    font-size: 112px;
-    line-height: 100px;
-    letter-spacing: -0.06em;
-    margin-left: -0.07em;
-  }
-  @media (max-width: 1023.98px) {
-    .qm-fig-xl {
-      font-size: 72px;
-      line-height: 64px;
-    }
-    .qm-fig-2xl {
-      font-size: clamp(88px, 29vw, 116px);
-      line-height: 0.88;
-    }
-  }
-  /* The minus sign of a figure sits tight against its digits. */
-  .qm-neg {
-    letter-spacing: -0.16em;
-  }
-  .qm-unit {
-    font-family: var(--font-sans);
-    font-weight: 500;
-    letter-spacing: 0;
-    color: var(--qm-muted);
-  }
-  .qm-verdict {
-    font-size: 40px;
-    line-height: 40px;
-    font-weight: 650;
-    letter-spacing: -0.03em;
-  }
-  @media (max-width: 1023.98px) {
-    .qm-verdict {
-      font-size: 34px;
-      line-height: 36px;
-    }
-  }
-
   /* ───────── State: a dot plus a word, never colour alone ───────── */
   .qm-dot {
     width: 8px;
@@ -381,56 +267,20 @@
     background: var(--qm-muted);
   }
   .qm-dot[data-tone="good"] {
-    background: var(--qm-jade);
+    background: var(--qm-good);
   }
   .qm-dot[data-tone="warn"] {
-    background: var(--qm-saffron);
+    background: var(--qm-warn);
   }
   .qm-dot[data-tone="bad"] {
-    background: var(--qm-crimson);
+    background: var(--qm-bad);
   }
   .qm-dot[data-tone="info"] {
-    background: var(--qm-ember);
-  }
-  /* The verdict's dot: larger, with a still halo in its own colour. */
-  .qm-verdict .qm-dot {
-    width: 14px;
-    height: 14px;
-    margin: 0 3px 0 4px;
-    box-shadow: 0 0 0 4px var(--qm-sunk);
-  }
-  .qm-verdict .qm-dot[data-tone="good"] {
-    box-shadow: 0 0 0 4px var(--qm-jade-soft);
-  }
-  .qm-verdict .qm-dot[data-tone="warn"] {
-    box-shadow: 0 0 0 4px color-mix(in srgb, var(--qm-saffron) 28%, transparent);
-  }
-  .qm-verdict .qm-dot[data-tone="bad"] {
-    box-shadow: 0 0 0 4px color-mix(in srgb, var(--qm-crimson) 26%, transparent);
+    background: var(--qm-accent);
   }
   .qm-dot[data-hollow] {
     background: transparent;
     box-shadow: inset 0 0 0 1.5px var(--qm-muted);
-  }
-  .qm-state {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-weight: 600;
-    white-space: nowrap;
-    color: var(--qm-ink-2);
-  }
-  .qm-state[data-tone="good"] {
-    color: var(--qm-jade-ink);
-  }
-  .qm-state[data-tone="warn"] {
-    color: var(--qm-saffron-ink);
-  }
-  .qm-state[data-tone="bad"] {
-    color: var(--qm-crimson-ink);
-  }
-  .qm-state[data-tone="info"] {
-    color: var(--qm-ember-ink);
   }
 
   /* ───────── Controls ───────── */
@@ -448,69 +298,21 @@
     font-weight: 550;
     white-space: nowrap;
     user-select: none;
-    transition: background-color var(--qm-t-fast), border-color var(--qm-t-fast);
+    transition: background-color var(--qm-t-fast), border-color var(--qm-t-fast), color var(--qm-t-fast);
   }
   .qm-btn:hover:not(:disabled) {
-    background: var(--qm-sunk);
+    background: var(--qm-fill);
   }
   .qm-btn:disabled {
-    opacity: 0.5;
-  }
-  .qm-btn[aria-pressed="true"] {
-    background: var(--qm-sunk);
-    border-color: var(--qm-ink-2);
+    opacity: 0.4;
   }
   .qm-btn-primary {
-    background: var(--qm-ember);
-    border-color: var(--qm-ember);
-    color: var(--qm-on-ember);
+    background: var(--qm-accent);
+    border-color: var(--qm-accent);
+    color: var(--qm-on-accent);
   }
   .qm-btn-primary:hover:not(:disabled) {
-    background: color-mix(in srgb, var(--qm-ember) 88%, var(--qm-ink));
-  }
-  .qm-btn-ghost {
-    border-color: transparent;
-    color: var(--qm-ink-2);
-  }
-  .qm-btn-ghost:hover:not(:disabled) {
-    color: var(--qm-ink);
-  }
-  .qm-btn-danger {
-    border-color: var(--qm-crimson);
-    color: var(--qm-crimson-ink);
-  }
-  .qm-btn-danger:hover:not(:disabled) {
-    background: var(--qm-crimson-soft);
-  }
-  .qm-btn-link {
-    height: auto;
-    padding: 0;
-    border: 0;
-    border-radius: 3px;
-    color: var(--qm-ember-ink);
-    font-weight: 500;
-  }
-  .qm-btn-link:hover:not(:disabled) {
-    background: transparent;
-    text-decoration: underline;
-    text-underline-offset: 3px;
-  }
-  .qm-btn-sm {
-    height: 30px;
-    padding: 0 10px;
-    font-size: 12px;
-  }
-  .qm-btn-lg {
-    height: 48px;
-    padding: 0 18px;
-    font-size: 14px;
-  }
-  .qm-btn-icon {
-    width: var(--qm-ctl-h);
-    padding: 0;
-  }
-  .qm-btn-icon.qm-btn-sm {
-    width: 30px;
+    background: color-mix(in srgb, var(--qm-accent) 88%, var(--qm-ink));
   }
 
   .qm-input {
@@ -524,28 +326,24 @@
     color: var(--qm-ink);
     transition: border-color var(--qm-t-fast);
   }
-  textarea.qm-input {
-    height: auto;
-    min-height: 88px;
-    padding: 8px 10px;
-  }
   .qm-input::placeholder {
     color: var(--qm-muted);
+    font-family: var(--font-sans);
   }
   .qm-input:hover:not(:disabled) {
     border-color: var(--qm-ink-2);
   }
   .qm-input:focus-visible {
     outline-offset: 0;
-    border-color: var(--qm-ember);
+    border-color: var(--qm-accent);
     border-radius: 6px;
   }
   .qm-input:disabled {
     opacity: 0.55;
-    background: var(--qm-sunk);
+    background: var(--qm-fill);
   }
   .qm-input[aria-invalid="true"] {
-    border-color: var(--qm-crimson);
+    border-color: var(--qm-bad);
   }
   /* iOS zooms the page when a focused field is under 16 px. */
   @media (pointer: coarse) {
@@ -557,35 +355,34 @@
   /* ───────── Callout: the one message block (info, good, warn, bad) ───────── */
   .qm-callout {
     display: flex;
+    flex-wrap: wrap;
     align-items: flex-start;
-    gap: 10px;
+    gap: 8px 10px;
     padding: 10px 12px;
-    border-left: 3px solid var(--qm-ember);
+    border-left: 3px solid var(--qm-accent);
     border-radius: 3px;
-    background: var(--qm-ember-soft);
+    background: var(--qm-accent-soft);
     color: var(--qm-ink);
   }
   .qm-callout[data-tone="good"] {
-    border-left-color: var(--qm-jade);
-    background: var(--qm-jade-soft);
+    border-left-color: var(--qm-good);
+    background: var(--qm-good-soft);
   }
   .qm-callout[data-tone="warn"] {
-    border-left-color: var(--qm-saffron);
-    background: var(--qm-saffron-soft);
+    border-left-color: var(--qm-warn);
+    background: var(--qm-warn-soft);
   }
   .qm-callout[data-tone="bad"] {
-    border-left-color: var(--qm-crimson);
-    background: var(--qm-crimson-soft);
+    border-left-color: var(--qm-bad);
+    background: var(--qm-bad-soft);
   }
 
-  /* ───────── Placeholders ───────── */
+  /* ───────── Placeholders and assistive ───────── */
   .qm-skel {
     display: block;
     border-radius: 3px;
-    background: var(--qm-sunk);
+    background: var(--qm-fill);
   }
-
-  /* ───────── Assistive ───────── */
   .qm-sr-only {
     position: absolute;
     width: 1px;
@@ -597,46 +394,14 @@
     white-space: nowrap;
     border: 0;
   }
-  .qm-skip {
-    position: absolute;
-    left: -999px;
-    top: 8px;
-    z-index: 100;
-    padding: 8px 12px;
-    border-radius: 6px;
-    background: var(--qm-ink);
-    color: var(--qm-paper);
-    font-weight: 600;
-  }
-  .qm-skip:focus {
-    left: 8px;
-  }
 }
 
-/* ───────── Touch targets ─────────
-   On touch devices every control is at least 44 px in its smaller dimension. `.qm-hit` extends
-   the tap area of a small icon control without growing its box. */
+/* ───────── Touch targets: 44 px in the smaller dimension on touch devices ───────── */
 @media (pointer: coarse) {
   .qm-btn,
   .qm-touch {
     min-height: 44px;
     min-width: 44px;
-  }
-  .qm-btn-link {
-    min-height: 0;
-    min-width: 0;
-  }
-  .qm-hit {
-    position: relative;
-  }
-  .qm-hit::before {
-    content: "";
-    position: absolute;
-    left: 50%;
-    top: 50%;
-    width: max(100%, 44px);
-    height: max(100%, 44px);
-    transform: translate(-50%, -50%);
   }
 }
 

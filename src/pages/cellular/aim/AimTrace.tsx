@@ -67,8 +67,8 @@ export const AimTrace = React.memo(function AimTrace({
       <svg className="qm-chart" width={width} height={height} viewBox={`0 0 ${width} ${height}`} role="img" aria-label={`${title}: last 60 seconds of RSRP, now ${fmtSigned(last.v)} dBm${peak != null ? `, best ${fmtSigned(peak)} dBm` : ""}`}>
         {peak != null && (
           <>
-            <rect x={left} y={bandTop} width={w} height={Math.max(0, bandBottom - bandTop)} style={{ fill: "var(--qm-ember-soft)" }} />
-            <text x={left + 6} y={Math.min(bandBottom - 5, bandTop + 14)} style={{ fill: "var(--qm-ember-ink)" }}>
+            <rect x={left} y={bandTop} width={w} height={Math.max(0, bandBottom - bandTop)} style={{ fill: "var(--qm-accent-soft)" }} />
+            <text x={left + 6} y={Math.min(bandBottom - 5, bandTop + 14)} style={{ fill: "var(--qm-accent-ink)" }}>
               within 3 dB of best
             </text>
           </>
@@ -81,7 +81,7 @@ export const AimTrace = React.memo(function AimTrace({
             </text>
           </g>
         ))}
-        {peak != null && <line x1={left} x2={left + w} y1={bandTop} y2={bandTop} style={{ stroke: "var(--qm-ember)", strokeWidth: 1.5, strokeDasharray: "2 4" }} />}
+        {peak != null && <line x1={left} x2={left + w} y1={bandTop} y2={bandTop} style={{ stroke: "var(--qm-accent)", strokeWidth: 1.5, strokeDasharray: "2 4" }} />}
         <path className="ink" d={d} />
         <circle className="pk" cx={x(best.t)} cy={y(best.v)} r={3.5} />
         {best !== last && (

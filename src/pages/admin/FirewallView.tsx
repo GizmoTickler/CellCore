@@ -551,7 +551,7 @@ export function FirewallView() {
                     <span className="font-[550] text-ink">
                       {f.src} <ArrowRight className="inline h-3.5 w-3.5 text-muted" aria-label="to" /> {f.dest}
                     </span>
-                    <Button variant="ghost" size="sm" aria-label={`Remove ${f.src} to ${f.dest}`} disabled={pend.active} onClick={() => delForwarding(f)}>
+                    <Button variant="ghost" destructive size="sm" aria-label={`Remove ${f.src} to ${f.dest}`} disabled={pend.active} onClick={() => delForwarding(f)}>
                       Remove
                     </Button>
                   </li>

@@ -77,11 +77,20 @@ function useWidth<T extends HTMLElement>(): [React.RefObject<T | null>, number] 
   return [ref, width];
 }
 
-function niceCeil(v: number): number {
-  if (v <= 0) return 1;
-  const pow = 10 ** Math.floor(Math.log10(v));
-  const n = v / pow;
-  return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 3 ? 3 : n <= 5 ? 5 : 10) * pow;
+/**
+ * Round axis ticks for a range: steps of 1, 2 or 5 times a power of ten, three to five lines,
+ * starting and ending on a tick so the axis never reads 167 / 333 / 500.
+ */
+export function niceTicks(lo: number, hi: number, target = 4): number[] {
+  if (!(hi > lo)) hi = lo + 1;
+  const raw = (hi - lo) / Math.max(1, target - 1);
+  const pow = 10 ** Math.floor(Math.log10(raw));
+  const n = raw / pow;
+  const step = (n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10) * pow;
+  const first = Math.floor(lo / step + 1e-9) * step;
+  const out: number[] = [];
+  for (let v = first; v < hi + step - 1e-9; v += step) out.push(Math.round(v / step) * step);
+  return out;
 }
 
 function linePath(values: Array<number | null | undefined>, x: (i: number) => number, y: (v: number) => number): string {
@@ -142,21 +151,19 @@ export const LineChart = React.memo(function LineChart({
     const nums = series.flatMap((s) => s.values.filter((v): v is number => v != null && Number.isFinite(v)));
     if (nums.length === 0 || count < 2 || width < 40) return null;
     const lo = min ?? Math.min(...nums);
-    const rawHi = max ?? Math.max(...nums);
-    const hi = max ?? (min === 0 ? niceCeil(rawHi) : rawHi);
-    const pad = min != null && max != null ? 0 : min === 0 ? 0 : (hi - lo || 1) * 0.08;
-    const y0 = min ?? lo - pad;
-    const y1 = (max ?? hi + pad) || 1;
+    const hi = max ?? Math.max(...nums);
+    // The axis runs between round ticks; a fixed min or max is kept as given.
+    const grid = niceTicks(lo, hi > lo ? hi : lo + 1).filter((g) => (min == null || g >= min) && (max == null || g <= max));
+    const y0 = min ?? grid[0];
+    const y1 = max ?? grid[grid.length - 1];
     const left = 34;
     const right = 6;
-    const top = peak ? 16 : 6;
+    const top = peak || markers?.length ? 16 : 6;
     const bottom = xTicks ? 22 : 6;
     const w = width - left - right;
     const h = height - top - bottom;
     const x = (i: number) => left + (count === 1 ? 0 : (i / (count - 1)) * w);
     const y = (v: number) => top + h - ((v - y0) / (y1 - y0 || 1)) * h;
-    const steps = 3;
-    const grid = Array.from({ length: steps + 1 }, (_, i) => y0 + ((y1 - y0) * i) / steps);
     let pk: { i: number; v: number } | null = null;
     if (peak) {
       series[0].values.forEach((v, i) => {
@@ -164,7 +171,7 @@ export const LineChart = React.memo(function LineChart({
       });
     }
     return { x, y, left, right, top, h, w, grid, y0, pk: pk as { i: number; v: number } | null };
-  }, [series, count, width, height, min, max, peak, xTicks]);
+  }, [series, count, width, height, min, max, peak, xTicks, markers]);
 
   if (!geo) {
     return (
@@ -182,8 +189,9 @@ export const LineChart = React.memo(function LineChart({
     if (v != null && Number.isFinite(v)) lastIdx = i;
   });
   const area = s1 && firstIdx >= 0 && !s1.slice(1).includes("M") ? `${s1}L${x(lastIdx).toFixed(1)} ${y(y0).toFixed(1)}L${x(firstIdx).toFixed(1)} ${y(y0).toFixed(1)}Z` : "";
-  const span = grid[grid.length - 1] - grid[0];
-  const tick = (v: number) => (Math.abs(span) >= 10 ? String(Math.round(v)) : sig3(v));
+  const tick = (v: number) => (Number.isInteger(v) ? String(v).replace("-", "\u2212") : sig3(v).replace("-", "\u2212"));
+  // Marker labels are written above the plot; one that would run into the previous is left out.
+  let labelEnd = -Infinity;
 
   const onMove = (e: React.PointerEvent) => {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -212,13 +220,27 @@ export const LineChart = React.memo(function LineChart({
             </text>
           </g>
         ))}
-        {markers?.map((m) =>
-          m.index >= 0 && m.index < count ? (
-            <line key={`${m.index}-${m.label}`} className="mark" x1={x(m.index)} x2={x(m.index)} y1={top} y2={top + h}>
-              <title>{m.label}</title>
-            </line>
-          ) : null
-        )}
+        {markers?.map((m) => {
+          if (m.index < 0 || m.index >= count) return null;
+          const mx = x(m.index);
+          const end = mx > left + w * 0.7;
+          const est = m.label.length * 6.6 + 8;
+          const from = end ? mx - est : mx;
+          const show = from > labelEnd && !(pk && Math.abs(x(pk.i) - mx) < est);
+          if (show) labelEnd = from + est;
+          return (
+            <g key={`${m.index}-${m.label}`}>
+              <line className="mark" x1={mx} x2={mx} y1={top} y2={top + h}>
+                <title>{m.label}</title>
+              </line>
+              {show && (
+                <text x={mx + (end ? -4 : 4)} y={11} textAnchor={end ? "end" : "start"}>
+                  {m.label}
+                </text>
+              )}
+            </g>
+          );
+        })}
         {area && <path className="s1-area" d={area} />}
         {series[1] && <path className="s2" d={linePath(series[1].values, x, y)} />}
         <path className="s1" d={s1} />
@@ -269,15 +291,18 @@ export const LineChart = React.memo(function LineChart({
 });
 
 /**
- * Bars for a short run of totals (days of data use). The last bar is "now" and is drawn in ink
- * with its value; `divider` draws a dotted line before that index (a billing cycle boundary).
+ * Bars for a short run of totals (days of data use). The last bar is "now" and is drawn in ink;
+ * the largest bar is annotated with its value (`annotate` formats it); `divider` draws a dotted
+ * line before that index (a billing cycle boundary). A bar takes at most 60% of its slot.
  */
+const bx0 = (i: number, slot: number, bw: number) => i * slot + (slot - bw) / 2;
+
 export const BarChart = React.memo(function BarChart({
   values,
   height = 110,
   startLabel,
   endLabel,
-  nowLabel,
+  annotate,
   divider,
   dividerLabel,
   ariaLabel,
@@ -287,8 +312,8 @@ export const BarChart = React.memo(function BarChart({
   height?: number;
   startLabel?: string;
   endLabel?: string;
-  /** Value text over the last bar. */
-  nowLabel?: string;
+  /** Text for the largest bar, from its value. */
+  annotate?: (value: number) => string;
   divider?: number | null;
   dividerLabel?: string;
   ariaLabel: string;
@@ -302,8 +327,12 @@ export const BarChart = React.memo(function BarChart({
   const h = height - top - bottom;
   const max = Math.max(...values, 1);
   const slot = width / n;
-  const bw = Math.max(2, Math.min(26, slot - Math.min(8, slot * 0.25)));
-  const bx = (i: number) => i * slot + (slot - bw) / 2;
+  const bw = Math.max(2, Math.min(22, slot * 0.6));
+  const pk = values.reduce((best, v, i) => (v > values[best] ? i : best), 0);
+  const pkText = annotate && values[pk] > 0 ? annotate(values[pk]) : "";
+  const pkX = bx0(pk, slot, bw) + bw / 2;
+  const pkHalf = pkText.length * 3.4;
+  const bx = (i: number) => bx0(i, slot, bw);
   const bh = (v: number) => Math.max(v > 0 ? 2 : 0, (v / max) * h);
   return (
     <div ref={ref} className={className}>
@@ -312,9 +341,9 @@ export const BarChart = React.memo(function BarChart({
           <rect key={i} className="bar" data-now={i === n - 1 ? "" : undefined} x={bx(i)} y={top + h - bh(v)} width={bw} height={bh(v)} rx={1} />
         ))}
         {divider != null && divider > 0 && divider < n && <line className="cross" x1={divider * slot} x2={divider * slot} y1={top - 6} y2={top + h} />}
-        {nowLabel && (
-          <text className="val" x={bx(n - 1) + bw / 2} y={top + h - bh(values[n - 1]) - 6} textAnchor="middle">
-            {nowLabel}
+        {pkText && (
+          <text className="val" x={Math.max(pkHalf, Math.min(width - pkHalf, pkX))} y={top + h - bh(values[pk]) - 6} textAnchor="middle">
+            {pkText}
           </text>
         )}
         {startLabel && (
@@ -336,92 +365,3 @@ export const BarChart = React.memo(function BarChart({
     </div>
   );
 });
-
-/* ───────── Names from before the redesign ─────────
-   Thin wrappers so views that have not been restyled keep working. Colour props are accepted and
-   ignored: series colours are fixed by the system. New code uses LineChart. */
-
-export interface SeriesConfig extends ChartSeries {
-  values: number[];
-  stroke?: string;
-  fillStart?: string;
-}
-
-export function InteractiveAreaChart({
-  series,
-  labels,
-  markers,
-  height = 175,
-  minOverride,
-  maxOverride,
-  showPeakBadge = false,
-  emptyLabel,
-}: {
-  series: SeriesConfig[];
-  labels?: string[];
-  markers?: ChartMarker[];
-  height?: number;
-  minOverride?: number;
-  maxOverride?: number;
-  showPeakBadge?: boolean;
-  emptyLabel?: string;
-}) {
-  return <LineChart series={series.slice(0, 2)} labels={labels} markers={markers} height={height} min={minOverride} max={maxOverride} peak={showPeakBadge} emptyLabel={emptyLabel} />;
-}
-
-export function SmoothAreaChart({
-  values,
-  labels,
-  markers,
-  label = "Value",
-  unit = "",
-  height = 175,
-  minOverride,
-  maxOverride,
-  emptyLabel,
-}: {
-  values: number[];
-  labels?: string[];
-  markers?: ChartMarker[];
-  label?: string;
-  stroke?: string;
-  unit?: string;
-  height?: number;
-  minOverride?: number;
-  maxOverride?: number;
-  emptyLabel?: string;
-}) {
-  const series = useMemo(() => [{ label, values, unit }], [label, values, unit]);
-  return <LineChart series={series} labels={labels} markers={markers} height={height} min={minOverride} max={maxOverride} emptyLabel={emptyLabel} />;
-}
-
-export function DualAreaChart({
-  primaryValues,
-  secondaryValues,
-  labels,
-  markers,
-  primaryLabel = "Download",
-  secondaryLabel = "Upload",
-  unit = "Mbps",
-  height = 175,
-}: {
-  primaryValues: number[];
-  secondaryValues: number[];
-  labels?: string[];
-  markers?: ChartMarker[];
-  primaryLabel?: string;
-  secondaryLabel?: string;
-  primaryColor?: string;
-  secondaryColor?: string;
-  unit?: string;
-  height?: number;
-}) {
-  const series = useMemo(
-    () => [
-      { label: primaryLabel, values: primaryValues, unit },
-      { label: secondaryLabel, values: secondaryValues, unit },
-    ],
-    [primaryLabel, primaryValues, secondaryLabel, secondaryValues, unit]
-  );
-  return <LineChart series={series} labels={labels} markers={markers} height={height} min={0} />;
-}

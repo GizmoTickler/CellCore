@@ -219,7 +219,7 @@ export function AccessView() {
             rowKey={(k) => k.fingerprint + k.line}
             empty={<EmptyState title="No keys yet" hint="Paste a public key below to sign in without a password." />}
             rowActions={(k) => (
-              <Button variant="ghost" size="sm" aria-label={`Remove the key ${k.comment || k.fingerprint}`} onClick={() => remove(k)}>
+              <Button variant="ghost" destructive size="sm" aria-label={`Remove the key ${k.comment || k.fingerprint}`} onClick={() => remove(k)}>
                 Remove
               </Button>
             )}

@@ -162,7 +162,7 @@ export function ApiTokensCard() {
           rowKey={(t) => t.id}
           empty={<EmptyState title="No API tokens" hint="Create one to let a script or a monitoring system read this gateway without your password." />}
           rowActions={(t) => (
-            <Button size="sm" variant="ghost" aria-label={`Revoke ${t.name}`} onClick={() => setRevoke(t)}>
+            <Button size="sm" variant="ghost" destructive aria-label={`Revoke ${t.name}`} onClick={() => setRevoke(t)}>
               Revoke
             </Button>
           )}

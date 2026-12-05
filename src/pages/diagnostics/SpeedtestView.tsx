@@ -500,7 +500,7 @@ export function SpeedtestView({ header }: { header: HeaderFn }) {
           meta={speedtestHistory.length > 0 ? `${speedtestHistory.length} of 50 kept, newest first` : undefined}
           action={
             speedtestHistory.length > 0 && (
-              <Button variant="ghost" size="sm" onClick={() => setConfirmClear(true)} disabled={busy === "speedtest-clear"}>
+              <Button variant="ghost" destructive size="sm" onClick={() => setConfirmClear(true)} disabled={busy === "speedtest-clear"}>
                 Clear…
               </Button>
             )

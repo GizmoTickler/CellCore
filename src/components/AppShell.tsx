@@ -10,7 +10,7 @@ import { ratLabel, type LinkState, type VerdictTone } from "../lib/link-verdict.
 import { NAV, sectionFor, subFor } from "../lib/nav";
 import { setupDismissed, setupDone } from "../lib/setup-state.ts";
 import { useLinkVerdict } from "../lib/use-link-verdict";
-import { cn, copyToClipboard, formatBitrate, formatBytes, formatDuration } from "../lib/utils";
+import { cn, copyToClipboard, formatBitrate, formatBytes, formatDuration, formatLinkSpeed } from "../lib/utils";
 import { useAuthStore } from "../stores/auth-store";
 import { useObsStore } from "../stores/obs-store";
 import { useReconnectStore } from "../stores/reconnect-store";
@@ -46,7 +46,7 @@ const STATE_WORD: Record<LinkState, string> = {
 };
 
 export function verdictTone(tone: VerdictTone): Tone {
-  return tone === "jade" ? "good" : tone === "saffron" ? "warn" : tone === "crimson" ? "bad" : "muted";
+  return tone === "good" ? "good" : tone === "warn" ? "warn" : tone === "bad" ? "bad" : "muted";
 }
 
 /** Everything the chrome shows about the link, from the one shared verdict. */
@@ -67,7 +67,7 @@ function useLink() {
 function StatusLine() {
   const { verdict, operator, serving, band, carrierCount, attached } = useLink();
   return (
-    <a href={hrefFor("/")} className="qm-strip ml-auto flex min-w-0 items-center whitespace-nowrap rounded-[3px] text-xs" aria-label={`Link status: ${verdict.headline}. Open Status.`}>
+    <a href={hrefFor("/")} className="qm-strip ml-auto flex min-w-0 items-center whitespace-nowrap rounded-tag text-xs" aria-label={`Link status: ${verdict.headline}. Open Status.`}>
       <span>
         <StateWord tone={verdictTone(verdict.tone)} hollow={!verdict.live}>
           {STATE_WORD[verdict.state]}
@@ -101,15 +101,26 @@ function StatusLine() {
 }
 
 /** Phone header chip: the state dot with RSRP when the link is up, the state word when it is not. */
-function StatusChip() {
+function StatusChip({ aim = false }: { aim?: boolean }) {
   const { verdict, serving } = useLink();
+  // Antenna Aim shows the reading itself in its hero; the chip says whether that reading is live.
+  if (aim) {
+    return (
+      <span className="ml-auto inline-flex items-center whitespace-nowrap px-1 text-sm">
+        <StateWord tone={verdict.live ? "good" : "muted"} hollow={!verdict.live}>
+          {verdict.live ? "Live" : "Stale"}
+        </StateWord>
+      </span>
+    );
+  }
   const showRsrp = verdict.live && (verdict.state === "online" || verdict.state === "degraded") && serving?.rsrp != null;
   return (
-    <a href={hrefFor("/")} className="qm-touch ml-auto inline-flex items-center gap-1.5 whitespace-nowrap rounded-[3px] px-1 text-sm" aria-label={`Link status: ${verdict.headline}. Open Status.`}>
+    <a href={hrefFor("/")} className="qm-touch ml-auto inline-flex items-center gap-1.5 whitespace-nowrap rounded-tag px-1 text-sm" aria-label={`Link status: ${verdict.headline}. Open Status.`}>
       <StateWord tone={verdictTone(verdict.tone)} hollow={!verdict.live}>
         {showRsrp ? (
           <span className="qm-fig font-medium text-ink-2">
-            <Figure value={serving!.rsrp} /> dBm
+            <Figure value={serving!.rsrp} />
+            <span className="qm-unit">dBm</span>
           </span>
         ) : (
           STATE_WORD[verdict.state]
@@ -294,14 +305,7 @@ function SetupPromptGate() {
 
 /* ───────── Rail (desktop) ───────── */
 
-function ethLabel(speed: string | undefined): string {
-  const m = /^(\d+)\s*Mb\/s$/i.exec(speed ?? "");
-  if (!m) return speed || "—";
-  const mb = Number(m[1]);
-  return mb >= 1000 ? `${mb / 1000} Gb/s` : `${mb} Mb/s`;
-}
-
-function Rail({ route, sub, onRestart, onLogout }: { route: Section; sub: string | null; onRestart: () => void; onLogout: () => void }) {
+function Rail({ route, sub }: { route: Section; sub: string | null }) {
   const model = useWsStore((s) => s.modem?.identity?.model || null);
   const ethSpeed = useWsStore((s) => s.internals?.ethSpeed);
   const bootSlot = useWsStore((s) => s.internals?.bootSlot || null);
@@ -309,7 +313,7 @@ function Rail({ route, sub, onRestart, onLogout }: { route: Section; sub: string
     <aside className="sticky top-0 row-span-2 hidden h-dvh flex-col border-r border-rule bg-rail lg:flex">
       <a href={hrefFor("/")} className="flex h-12 shrink-0 items-center gap-2.5 border-b border-rule px-4" aria-label="CellCore, Status">
         <BrandMark />
-        <span className="text-[14px] font-[650] tracking-[-0.01em] text-ink">CellCore</span>
+        <span className="text-base font-[650] tracking-[-0.01em] text-ink">CellCore</span>
         {APP_VERSION && <span className="qm-fig ml-auto text-2xs font-normal text-muted">{APP_VERSION}</span>}
       </a>
       <nav className="min-h-0 flex-1 overflow-y-auto px-2 py-3" aria-label="Sections">
@@ -347,18 +351,10 @@ function Rail({ route, sub, onRestart, onLogout }: { route: Section; sub: string
           <dt className="text-muted">Modem</dt>
           <dd className="qm-fig truncate text-right">{model ?? "—"}</dd>
           <dt className="text-muted">Ethernet</dt>
-          <dd className="qm-fig text-right">{ethLabel(ethSpeed)}</dd>
+          <dd className="qm-fig text-right">{formatLinkSpeed(ethSpeed)}</dd>
           <dt className="text-muted">Boot slot</dt>
           <dd className="qm-fig text-right">{bootSlot ? bootSlot.replace(/^_/, "").toUpperCase() : "—"}</dd>
         </dl>
-        <div className="-mx-1.5 mt-2 flex items-center gap-1">
-          <button type="button" className="qm-btn qm-btn-ghost qm-btn-sm !px-1.5" onClick={onRestart}>
-            <Power className="h-3.5 w-3.5" aria-hidden /> Restart
-          </button>
-          <button type="button" className="qm-btn qm-btn-ghost qm-btn-sm ml-auto !px-1.5" onClick={onLogout}>
-            <LogOut className="h-3.5 w-3.5" aria-hidden /> Sign out
-          </button>
-        </div>
       </div>
     </aside>
   );
@@ -606,7 +602,7 @@ export function AppShell({ route, children }: { route: NavRoute; onNavigate?: (r
         Skip to content
       </a>
 
-      <Rail route={section} sub={sub} onRestart={() => setRebootModal(true)} onLogout={() => void onLogout()} />
+      <Rail route={section} sub={sub} />
 
       {/* Top bar (desktop) */}
       <header className="sticky top-0 z-20 hidden h-12 items-center gap-4 border-b border-rule bg-paper px-8 lg:flex">
@@ -632,7 +628,7 @@ export function AppShell({ route, children }: { route: NavRoute; onNavigate?: (r
           <button
             type="button"
             onClick={() => setPaletteOpen(true)}
-            className="flex h-[30px] min-w-[150px] items-center gap-2 rounded-[6px] border border-ctl pl-2.5 pr-2 text-muted hover:bg-fill hover:text-ink"
+            className="flex h-[30px] min-w-[150px] items-center gap-2 rounded-ctl border border-ctl pl-2.5 pr-2 text-muted hover:bg-fill hover:text-ink"
             aria-label="Search views, settings and actions"
             aria-keyshortcuts="Meta+K Control+K"
           >
@@ -676,7 +672,7 @@ export function AppShell({ route, children }: { route: NavRoute; onNavigate?: (r
             {activeSection.label}
           </div>
         )}
-        <StatusChip />
+        <StatusChip aim={section === "/cellular" && activeView?.id === "align"} />
         <button type="button" onClick={() => setPaletteOpen(true)} className="qm-touch grid h-11 w-11 place-items-center text-ink-2" aria-label="Search views, settings and actions">
           <Search className="h-5 w-5" aria-hidden />
         </button>
@@ -729,7 +725,7 @@ export function AppShell({ route, children }: { route: NavRoute; onNavigate?: (r
               setMoreOpen(false);
               setPaletteOpen(true);
             }}
-            className="qm-input flex items-center gap-2 text-left !text-[14px] text-muted"
+            className="qm-input flex items-center gap-2 text-left !text-base text-muted"
           >
             <Search className="h-4 w-4" aria-hidden /> Search views, settings and actions
           </button>

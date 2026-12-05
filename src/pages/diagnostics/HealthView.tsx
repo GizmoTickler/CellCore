@@ -1,3 +1,4 @@
+import { RefreshCw } from "lucide-react";
 import { useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiFetch } from "../../lib/api";
@@ -225,16 +226,14 @@ export function HealthView({ header }: { header: HeaderFn }) {
     <>
       {header(
         <Button
-          variant="secondary"
-          size="sm"
-          className="max-lg:!flex-none"
           loading={fetching}
           onClick={() => {
             void healthQuery.refetch();
             void qwQuery.refetch();
           }}
         >
-          Check again
+          {!fetching && <RefreshCw className="h-4 w-4" aria-hidden />}
+          Refresh
         </Button>
       )}
 

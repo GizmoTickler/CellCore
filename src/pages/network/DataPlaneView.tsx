@@ -590,7 +590,7 @@ export function DataPlaneView() {
             title="Control"
             action={
               <Button size="sm" variant="secondary" loading={busy === "reconnect"} disabled={busy !== null} onClick={() => void triggerReconnect()}>
-                {config.mode === "native" ? "Reconnect" : "Read again"}
+                {config.mode === "native" ? "Reconnect" : "Refresh"}
               </Button>
             }
           />

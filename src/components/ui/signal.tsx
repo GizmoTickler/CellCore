@@ -6,15 +6,15 @@ import { Term } from "./overlay";
 import { StateWord, type BadgeVariant } from "./status";
 import { toTone, type Tone } from "./tone";
 
-export type SignalQuality = { label: string; tone: "jade" | "ember" | "saffron" | "crimson" | "muted"; badge: BadgeVariant };
+export type SignalQuality = { label: string; tone: "good" | "ember" | "warn" | "bad" | "muted"; badge: BadgeVariant };
 
 /** Overall link quality as a labelled tone. Thresholds come from lib/signal.ts (worse of RSRP and SINR). */
 export function signalQuality(rsrp: number | null | undefined, sinr?: number | null): SignalQuality {
   const tier = overallTier(rsrp, sinr);
   if (tier == null) return { label: "No signal", tone: "muted", badge: "neutral" };
-  if (tier === "weak") return { label: TIER_LABEL[tier], tone: "crimson", badge: "danger" };
-  if (tier === "fair") return { label: TIER_LABEL[tier], tone: "saffron", badge: "warning" };
-  return { label: TIER_LABEL[tier], tone: "jade", badge: "success" };
+  if (tier === "weak") return { label: TIER_LABEL[tier], tone: "bad", badge: "danger" };
+  if (tier === "fair") return { label: TIER_LABEL[tier], tone: "warn", badge: "warning" };
+  return { label: TIER_LABEL[tier], tone: "good", badge: "success" };
 }
 
 /** Four-bar signal glyph for tight places. Bars follow the shared tier table. */

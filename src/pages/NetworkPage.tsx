@@ -74,8 +74,8 @@ export function NetworkPage() {
         sub={tab}
         actions={
           !standaloneTab && (
-            <Button variant="secondary" size="sm" loading={fetching} onClick={() => (tab === "usage" ? usageQuery.refetch() : lanQuery.refetch())}>
-              {!fetching && <RefreshCw className="h-3.5 w-3.5" aria-hidden />}
+            <Button loading={fetching} onClick={() => (tab === "usage" ? usageQuery.refetch() : lanQuery.refetch())}>
+              {!fetching && <RefreshCw className="h-4 w-4" aria-hidden />}
               Refresh
             </Button>
           )

@@ -628,7 +628,7 @@ export function RadioTuningCard() {
         actions={
           <Button disabled={q.isFetching || dspQ.isFetching} onClick={() => void forceReload()}>
             <RefreshCw className={cn("h-4 w-4", (q.isFetching || dspQ.isFetching) && "animate-spin")} aria-hidden />
-            Reload<span className="max-sm:hidden"> from modem</span>
+            Refresh
           </Button>
         }
       />

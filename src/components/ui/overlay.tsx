@@ -1,6 +1,6 @@
 import React, { useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { X } from "lucide-react";
+import { MoreHorizontal, X } from "lucide-react";
 import { GLOSSARY, type GlossaryKey } from "../../lib/glossary.ts";
 import { cn } from "../../lib/utils";
 import { useToastStore } from "../../stores/toast-store";
@@ -109,7 +109,7 @@ export function Modal({
         aria-labelledby={`${modalId}-t`}
         tabIndex={-1}
         className={cn(
-          "qm-sheet flex max-h-[88dvh] w-full flex-col overflow-hidden rounded-t-[12px] bg-raised shadow-lg focus:outline-none lg:max-h-[85vh] lg:rounded-[12px]",
+          "qm-sheet flex max-h-[88dvh] w-full flex-col overflow-hidden rounded-t-sheet bg-raised shadow-float focus:outline-none lg:max-h-[85vh] lg:rounded-sheet",
           size === "lg" ? "lg:max-w-2xl" : "lg:max-w-md"
         )}
         onClick={(e) => e.stopPropagation()}
@@ -188,7 +188,7 @@ export function Menu({ label, trigger, items, align = "right", className }: { la
                 setOpen(false);
                 it.onSelect();
               }}
-              className={cn("flex h-9 w-full items-center gap-2.5 rounded-[4px] px-2.5 text-left hover:bg-fill focus-visible:bg-fill", it.danger ? "text-bad-ink" : "text-ink")}
+              className={cn("qm-touch flex h-9 w-full items-center gap-2.5 rounded-tag px-2.5 text-left hover:bg-fill focus-visible:bg-fill", it.danger ? "text-bad-ink" : "text-ink")}
             >
               {it.icon}
               <span className="flex-1">{it.label}</span>
@@ -198,6 +198,57 @@ export function Menu({ label, trigger, items, align = "right", className }: { la
         </div>
       )}
     </div>
+  );
+}
+
+/* ───────── Row actions ───────── */
+
+export interface RowAction {
+  label: string;
+  /** What the action applies to, for the accessible name: "Edit" + "profile Home 5G". */
+  onSelect: () => void;
+  icon?: React.ReactNode;
+  danger?: boolean;
+  disabled?: boolean;
+}
+
+/**
+ * The actions at the end of a table or list row. One or two show as quiet buttons; three or
+ * more fold into a single "more" menu so a row never ends in a run of words. `subject` names
+ * the row for screen readers ("profile Home 5G").
+ */
+export function RowActions({ actions, subject }: { actions: Array<RowAction | false | null | undefined>; subject: string }) {
+  const list = actions.filter((a): a is RowAction => !!a);
+  if (list.length === 0) return null;
+  if (list.length > 2) {
+    return (
+      <span className="inline-flex justify-end">
+        <Menu
+          label={`Actions for ${subject}`}
+          className="qm-iconbtn"
+          trigger={<MoreHorizontal className="h-4 w-4" aria-hidden />}
+          items={list.filter((a) => !a.disabled).map((a) => ({ label: a.label, icon: a.icon, onSelect: a.onSelect, danger: a.danger }))}
+        />
+      </span>
+    );
+  }
+  return (
+    <span className="inline-flex items-center justify-end gap-1">
+      {list.map((a) => (
+        <button
+          key={a.label}
+          type="button"
+          className="qm-btn qm-btn-ghost qm-btn-sm"
+          data-danger={a.danger ? "" : undefined}
+          disabled={a.disabled}
+          onClick={a.onSelect}
+          aria-label={`${a.label} ${subject}`}
+        >
+          {a.icon}
+          {a.label}
+        </button>
+      ))}
+    </span>
   );
 }
 

@@ -88,7 +88,7 @@ export default function SetupWizard({ onClose }: { onClose: () => void }) {
     }
   }
 
-  const sessionOk = verdict.session.tone === "jade";
+  const sessionOk = verdict.session.tone === "good";
   const registered = verdict.path.value !== "No cell";
   const pwReady = Boolean(current) && problems.length === 0;
 
@@ -179,7 +179,7 @@ export default function SetupWizard({ onClose }: { onClose: () => void }) {
               <Check3 label="Network" value={registered ? [operator, ratLabel(serving?.rat)].filter(Boolean).join(", ") || "Registered" : "Not registered"} tone={registered ? "good" : "bad"} />
               <Check3 label="Access point (APN)" value={apn || "None"} tone={apn ? "good" : "muted"} />
               <Check3 label="Data session" value={verdict.session.value} tone={sessionOk ? "good" : "bad"} />
-              <Check3 label="Internet" value={verdict.internet.value} tone={verdict.internet.tone === "jade" ? "good" : verdict.internet.tone === "crimson" ? "bad" : "muted"} />
+              <Check3 label="Internet" value={verdict.internet.value} tone={verdict.internet.tone === "good" ? "good" : verdict.internet.tone === "bad" ? "bad" : "muted"} />
             </KVGrid>
           )}
           {hydrated && !sessionOk && (

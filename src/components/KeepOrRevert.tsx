@@ -7,7 +7,7 @@ import { useRevertStore } from "../stores/revert-store";
 import { useToastStore } from "../stores/toast-store";
 import { useWsStore } from "../stores/ws-store";
 import { FailoverWarning } from "./obs";
-import { Button, LiveDot, Modal } from "./ui";
+import { Button, LiveDot, Meter, Modal } from "./ui";
 
 /**
  * Shown right after a change that can cut the link. Counts down; "Keep" confirms the change,
@@ -92,16 +92,14 @@ export function KeepOrRevert({
       ) : (
         <p>
           The new {what} are applied. Check that the connection came back, then keep them. If you do nothing, the previous settings are restored in{" "}
-          <strong className="text-ink qm-tabular">{left} s</strong>.
+          <strong className="qm-fig text-ink">{left} s</strong>.
         </p>
       )}
-      <div className="mt-4 flex items-center gap-2.5 rounded-2xl border border-line bg-sunk px-3.5 py-3" role="status" aria-live="polite">
+      <div className="mt-4 flex items-center gap-2.5 rounded-ctl bg-fill px-3 py-2.5" role="status" aria-live="polite">
         <LiveDot tone={verdict.tone} />
         <div className="min-w-0">
-          <div className={cn("text-[13.5px] font-bold", verdict.tone === "crimson" ? "text-crimson-ink" : verdict.tone === "saffron" ? "text-saffron-ink" : "text-ink")}>
-            {verdict.headline}
-          </div>
-          <div className="truncate text-[12px] text-muted">{[verdict.path.value, verdict.signal.sub].filter(Boolean).join(" · ")}</div>
+          <div className={cn("font-semibold", verdict.tone === "bad" ? "text-bad-ink" : verdict.tone === "warn" ? "text-warn-ink" : "text-ink")}>{verdict.headline}</div>
+          <div className="truncate text-xs text-muted">{[verdict.path.value, verdict.signal.sub].filter(Boolean).join(" · ")}</div>
         </div>
       </div>
       {asking ? (
@@ -109,9 +107,7 @@ export function KeepOrRevert({
           <FailoverWarning action="Restoring the previous settings" />
         </div>
       ) : (
-        <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-line" aria-hidden>
-          <div className="h-full rounded-full bg-ember transition-[width] duration-500 ease-linear" style={{ width: `${(left / KEEP_WINDOW_S) * 100}%` }} />
-        </div>
+        <Meter className="mt-3" thin pct={(left / KEEP_WINDOW_S) * 100} tone="accent" />
       )}
       <div className="mt-5 flex flex-wrap justify-end gap-2">
         <Button variant="secondary" onClick={() => onRevert(false)} disabled={reverting}>

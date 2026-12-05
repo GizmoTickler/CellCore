@@ -159,7 +159,7 @@ function PolarCompassSvg({
     <svg viewBox="0 0 280 280" className="qm-chart mx-auto block w-full max-w-[280px] select-none" role="img" aria-labelledby={titleId}>
       <title id={titleId}>Compass: {summary}</title>
 
-      <circle cx={cx} cy={cy} r={maxR} fill="none" style={{ stroke: "var(--qm-line-strong)" }} strokeWidth="1" />
+      <circle cx={cx} cy={cy} r={maxR} fill="none" style={{ stroke: "var(--qm-rule-strong)" }} strokeWidth="1" />
       {[0.75, 0.5, 0.25].map((f) => (
         <circle key={f} className="grid" cx={cx} cy={cy} r={maxR * f} fill="none" />
       ))}
@@ -170,7 +170,7 @@ function PolarCompassSvg({
         const med = deg % 30 === 0;
         const [x1, y1] = toXY(deg, maxR);
         const [x2, y2] = toXY(deg, maxR - (major ? 9 : med ? 6 : 3));
-        return <line key={deg} x1={x1} y1={y1} x2={x2} y2={y2} style={{ stroke: major ? "var(--qm-ink)" : "var(--qm-line-strong)" }} strokeWidth={major ? 1.5 : 1} />;
+        return <line key={deg} x1={x1} y1={y1} x2={x2} y2={y2} style={{ stroke: major ? "var(--qm-ink)" : "var(--qm-rule-strong)" }} strokeWidth={major ? 1.5 : 1} />;
       })}
 
       {Object.entries(sweep).map(([k, bin]) => {
@@ -192,9 +192,9 @@ function PolarCompassSvg({
           const [tx, ty] = toXY(targetBearing, maxR);
           return (
             <g>
-              <path d={wedgePath(targetBearing - 10, targetBearing + 10, maxR)} style={{ fill: "var(--qm-ember-soft)" }} />
-              <line x1={cx} y1={cy} x2={tx} y2={ty} style={{ stroke: "var(--qm-ember)" }} strokeWidth="2" />
-              <circle cx={tx} cy={ty} r="5" style={{ fill: "var(--qm-ember)", stroke: "var(--qm-paper)" }} strokeWidth="2">
+              <path d={wedgePath(targetBearing - 10, targetBearing + 10, maxR)} style={{ fill: "var(--qm-accent-soft)" }} />
+              <line x1={cx} y1={cy} x2={tx} y2={ty} style={{ stroke: "var(--qm-accent)" }} strokeWidth="2" />
+              <circle cx={tx} cy={ty} r="5" style={{ fill: "var(--qm-accent)", stroke: "var(--qm-paper)" }} strokeWidth="2">
                 <title>{targetLabel ?? `Tower at ${targetBearing}°`}</title>
               </circle>
             </g>
@@ -231,7 +231,7 @@ function PolarCompassSvg({
         );
       })}
 
-      <circle cx={cx} cy={cy} r="20" style={{ fill: "var(--qm-paper)", stroke: "var(--qm-line-strong)" }} strokeWidth="1" />
+      <circle cx={cx} cy={cy} r="20" style={{ fill: "var(--qm-paper)", stroke: "var(--qm-rule-strong)" }} strokeWidth="1" />
       <text x={cx} y={cy + 4} textAnchor="middle" className="val">
         {liveRsrp != null ? fmtSigned(Math.round(liveRsrp)) : "—"}
       </text>
@@ -399,8 +399,8 @@ function SightlineMap({
           {geom.towerPx && (
             <>
               <line x1={geom.homePx.x} y1={geom.homePx.y} x2={geom.towerPx.x} y2={geom.towerPx.y} stroke={halo} strokeWidth="5" strokeOpacity="0.8" />
-              <line x1={geom.homePx.x} y1={geom.homePx.y} x2={geom.towerPx.x} y2={geom.towerPx.y} style={{ stroke: "var(--qm-ember)" }} strokeWidth="2.5" />
-              <circle cx={geom.towerPx.x} cy={geom.towerPx.y} r="6" style={{ fill: "var(--qm-ember)" }} stroke={halo} strokeWidth="2" />
+              <line x1={geom.homePx.x} y1={geom.homePx.y} x2={geom.towerPx.x} y2={geom.towerPx.y} style={{ stroke: "var(--qm-accent)" }} strokeWidth="2.5" />
+              <circle cx={geom.towerPx.x} cy={geom.towerPx.y} r="6" style={{ fill: "var(--qm-accent)" }} stroke={halo} strokeWidth="2" />
               <text x={geom.towerPx.x + 11} y={geom.towerPx.y + 4} style={{ fill: mark, stroke: halo, fontWeight: 600 }} strokeWidth="3" paintOrder="stroke">
                 {target?.tower.label}
               </text>
@@ -865,7 +865,7 @@ export function TowerFinderCard({
               {compassActive ? "Phone compass on" : "Use this phone's compass"}
             </Button>
             {sweptCount > 0 && (
-              <Button variant="ghost" onClick={() => setSweep({})}>
+              <Button variant="ghost" destructive onClick={() => setSweep({})}>
                 Clear sweep
               </Button>
             )}
@@ -884,7 +884,7 @@ export function TowerFinderCard({
                   onChange={(e) => setManualHeading(Number(e.target.value))}
                   aria-valuetext={`${manualHeading}° ${cardinalFromDeg(manualHeading)}`}
                   className="h-11 min-w-0 flex-1"
-                  style={{ accentColor: "var(--qm-ember)" }}
+                  style={{ accentColor: "var(--qm-accent)" }}
                 />
                 <span className="qm-fig w-[7ch] text-right text-sm text-ink">
                   {manualHeading}° {cardinalFromDeg(manualHeading)}
@@ -953,7 +953,7 @@ export function TowerFinderCard({
                   Save key
                 </Button>
                 {data?.hasOpencellidKey && (
-                  <Button variant="ghost" onClick={() => saveApiKey(true)} disabled={busy === "apikey"}>
+                  <Button variant="ghost" destructive onClick={() => saveApiKey(true)} disabled={busy === "apikey"}>
                     Remove
                   </Button>
                 )}

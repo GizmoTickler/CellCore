@@ -7,7 +7,7 @@ import { bitrateParts, fmtSigned } from "../lib/format.ts";
 import { ratLabel, type LinkState } from "../lib/link-verdict.ts";
 import { getBandMetadata } from "../lib/parsers";
 import { useLinkVerdict } from "../lib/use-link-verdict";
-import { cn, formatBinaryBytes, formatBytes, formatMbps, formatTemp, NO_DATA } from "../lib/utils";
+import { cn, formatBinaryBytes, formatBytes, formatDayKey, formatDuration, formatLinkSpeed, formatMbps, formatPercent, formatPlan, formatTemp, NO_DATA } from "../lib/utils";
 import { hrefFor, type Section } from "../stores/route-store";
 import { useObsStore } from "../stores/obs-store";
 import { useToastStore } from "../stores/toast-store";
@@ -24,6 +24,7 @@ import {
   EmptyState,
   Fact,
   Facts,
+  Fig,
   Figure,
   KV,
   KVGrid,
@@ -59,12 +60,6 @@ const RECOVERY: Partial<Record<LinkState, { label: string; section: Section; sub
   "no-service": { label: "Scan for cells", section: "/cellular", sub: "scan" },
   "radio-off": { label: "Open radio settings", section: "/cellular", sub: "tuning" },
 };
-
-const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-function shortDay(key: string | undefined): string | undefined {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(key ?? "");
-  return m ? `${MONTHS[+m[2] - 1]} ${+m[3]}` : undefined;
-}
 
 function SectionLink({ section, sub, children }: { section: Section; sub: string; children: React.ReactNode }) {
   return (
@@ -104,16 +99,19 @@ const LinkSection = React.memo(function LinkSection() {
     }
   }
 
+  // The operator and technology have their own facts; the path adds only the failover role.
+  const pathRole = verdict.path.sub.includes(" · ") ? verdict.path.sub.split(" · ").slice(1).join(" · ") : undefined;
+
   return (
     <section
       aria-labelledby="st-link"
-      className={cn(tone === "warn" && "bg-warn-soft", tone === "bad" && "bg-bad-soft", (tone === "warn" || tone === "bad") && "max-lg:-mx-4 max-lg:!px-4 lg:-ml-4 lg:rounded-[6px] lg:!pl-4")}
+      className={cn(tone === "warn" && "bg-warn-soft", tone === "bad" && "bg-bad-soft", (tone === "warn" || tone === "bad") && "max-lg:-mx-4 max-lg:!px-4 lg:-ml-4 lg:rounded-ctl lg:!pl-4")}
     >
       <div className="qm-sec-h">
         <span className="qm-eyebrow">Link</span>
         <FailoverBadge />
         <div className="qm-meta">
-          <button type="button" className="qm-btn qm-btn-ghost qm-btn-sm qm-btn-icon -my-1" onClick={refresh} disabled={refreshing} aria-label="Refresh radio telemetry" title="Refresh radio telemetry">
+          <button type="button" className="qm-btn qm-btn-ghost qm-btn-sm qm-btn-icon -my-1 -mr-2 max-lg:-mr-3.5" onClick={refresh} disabled={refreshing} aria-label="Refresh radio telemetry" title="Refresh radio telemetry">
             <RefreshCw className="h-3.5 w-3.5" aria-hidden />
           </button>
         </div>
@@ -139,11 +137,11 @@ const LinkSection = React.memo(function LinkSection() {
         </div>
       ) : (
         <Facts className="mt-5">
-          <Fact label="Path" sub={verdict.path.sub} title={`${verdict.path.value} ${verdict.path.sub}`}>
+          <Fact label="Path" sub={pathRole} title={`${verdict.path.value} ${verdict.path.sub}`} wrap>
             {verdict.path.value}
           </Fact>
           <Fact label="Internet" sub={verdict.latencyMs != null ? (verdict.lossPct ? `${verdict.lossPct}% loss` : "no loss") : verdict.internet.sub} title={`${verdict.internet.value} ${verdict.internet.sub}`}>
-            {verdict.latencyMs != null ? <span className="qm-fig">{Math.round(verdict.latencyMs)} ms</span> : verdict.internet.value}
+            {verdict.latencyMs != null ? <Fig>{`${Math.round(verdict.latencyMs)} ms`}</Fig> : verdict.internet.value}
           </Fact>
           <Fact label="Session" sub={verdict.session.sub} title={`${verdict.session.value} ${verdict.session.sub}`}>
             {verdict.session.value}
@@ -154,7 +152,7 @@ const LinkSection = React.memo(function LinkSection() {
           <Fact label="Technology" sub={attached ? serving?.duplexMode : undefined}>
             {attached ? ratLabel(serving?.rat) : NO_DATA}
           </Fact>
-          <Fact label="Aggregation" sub={count > 0 && totalBw > 0 ? <span className="qm-fig font-normal">{totalBw} MHz</span> : undefined}>
+          <Fact label="Aggregation" sub={count > 0 && totalBw > 0 ? <Fig className="font-normal">{`${totalBw} MHz`}</Fig> : undefined}>
             {count > 1 ? `${count} carriers` : attached ? "Single carrier" : NO_DATA}
           </Fact>
         </Facts>
@@ -246,7 +244,7 @@ const SignalSection = React.memo(function SignalSection() {
         </div>
       </div>
       <Readout metric="rsrp" value={serving?.rsrp} size="xl" />
-      <div className="mt-6 grid grid-cols-2 gap-6">
+      <div className="mt-4 grid grid-cols-2 gap-6">
         <Readout metric="sinr" value={serving?.sinr} />
         <Readout metric="rsrq" value={serving?.rsrq} />
       </div>
@@ -310,7 +308,12 @@ const ThroughputSection = React.memo(function ThroughputSection() {
           Throughput
         </span>
         <span className="text-xs text-muted">Mbps · {span}</span>
-        <div className="qm-meta">
+        <div className="qm-meta flex items-center gap-4">
+          {!testing && (
+            <Button variant="link" onClick={startSpeedtest} disabled={busy}>
+              Run speedtest
+            </Button>
+          )}
           <SectionLink section="/diagnostics" sub="speedtest">
             Speedtest
           </SectionLink>
@@ -329,7 +332,7 @@ const ThroughputSection = React.memo(function ThroughputSection() {
               </div>
               <div className="qm-fig qm-fig-md">
                 {f.rate.value}
-                <span className="qm-unit ml-1 text-xs">{f.rate.unit}</span>
+                <span className="qm-unit">{f.rate.unit}</span>
               </div>
             </div>
           ))}
@@ -340,14 +343,14 @@ const ThroughputSection = React.memo(function ThroughputSection() {
             <dd className="qm-fig text-right">{peaks.tx > 0 ? formatMbps(peaks.tx / 1e6) : NO_DATA}</dd>
           </dl>
         </div>
-        <LineChart series={series} xTicks={xTicks} min={0} height={168} peak emptyLabel="Waiting for traffic samples" ariaLabel={`Download and upload rate, ${span}`} />
+        <LineChart series={series} xTicks={xTicks} min={0} height={148} peak emptyLabel="Waiting for traffic samples" ariaLabel={`Download and upload rate, ${span}`} />
       </div>
-      {testing ? (
+      {testing && (
         <div className="mt-4 border-t border-rule pt-3" role="status">
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
             <span className="font-[550] capitalize">Speedtest · {speedtest.phase}</span>
-            <span className="qm-fig text-xs">↓ {formatMbps(speedtest.downloadMbps)} Mbps</span>
-            <span className="qm-fig text-xs">↑ {formatMbps(speedtest.uploadMbps)} Mbps</span>
+            <Fig className="text-xs">{`↓ ${formatMbps(speedtest.downloadMbps)} Mbps`}</Fig>
+            <Fig className="text-xs">{`↑ ${formatMbps(speedtest.uploadMbps)} Mbps`}</Fig>
             {speedtest.bufferbloatGrade && <span className="text-xs text-muted">Latency under load: grade {speedtest.bufferbloatGrade}</span>}
             <span className="qm-fig ml-auto text-xs text-muted">{speedtest.progress}%</span>
             {running && (
@@ -357,12 +360,6 @@ const ThroughputSection = React.memo(function ThroughputSection() {
             )}
           </div>
           <Meter className="mt-2" pct={speedtest.progress} tone="accent" thin label="Speedtest progress" />
-        </div>
-      ) : (
-        <div className="mt-4">
-          <Button size="sm" onClick={startSpeedtest} disabled={busy}>
-            Run speedtest
-          </Button>
         </div>
       )}
     </section>
@@ -411,26 +408,32 @@ const UsageSection = React.memo(function UsageSection() {
           <div className="mb-1 text-xs text-muted">{cycle ? "This cycle" : "This month"}</div>
           <div className="qm-fig qm-fig-lg">
             {num}
-            <span className="qm-unit ml-1.5 text-sm">{unit}</span>
+            <span className="qm-unit">{unit}</span>
           </div>
         </div>
         <dl className="ml-auto grid grid-cols-[auto_auto] gap-x-4 gap-y-0.5 text-xs">
           <dt className="text-muted">Today</dt>
-          <dd className="qm-fig text-right">{todayBytes != null ? formatBytes(todayBytes, 1) : NO_DATA}</dd>
+          <dd className="text-right">
+            <Fig>{todayBytes != null ? formatBytes(todayBytes, 1) : NO_DATA}</Fig>
+          </dd>
           <dt className="text-muted">Download</dt>
-          <dd className="qm-fig text-right">{rx != null ? formatBytes(rx, 1) : NO_DATA}</dd>
+          <dd className="text-right">
+            <Fig>{rx != null ? formatBytes(rx, 1) : NO_DATA}</Fig>
+          </dd>
           <dt className="text-muted">Upload</dt>
-          <dd className="qm-fig text-right">{tx != null ? formatBytes(tx, 1) : NO_DATA}</dd>
+          <dd className="text-right">
+            <Fig>{tx != null ? formatBytes(tx, 1) : NO_DATA}</Fig>
+          </dd>
         </dl>
       </div>
       {bars.length > 0 ? (
         <BarChart
           className="mt-4"
           values={bars}
-          height={112}
-          startLabel={shortDay(daily[0]?.date)}
+          height={92}
+          startLabel={daily[0]?.date ? formatDayKey(daily[0].date) : undefined}
           endLabel="Today"
-          nowLabel={bars[bars.length - 1] > 0 ? bars[bars.length - 1].toFixed(1) : undefined}
+          annotate={(v) => `${v.toFixed(1)} GB`}
           ariaLabel={`Daily data use for the last ${bars.length} days${todayBytes != null ? `. Today ${formatBytes(todayBytes, 1)}.` : ""}`}
         />
       ) : (
@@ -438,17 +441,16 @@ const UsageSection = React.memo(function UsageSection() {
       )}
       {quota != null && used != null && (
         <div className="mt-3 border-t border-rule pt-3">
-          <div className="mb-1.5 flex items-baseline justify-between gap-3 text-xs">
-            <span className="text-muted">
-              Plan <span className="qm-fig text-ink">{formatBytes(quota, 0)}</span>
+          <div className="mb-1.5 flex items-baseline justify-between gap-3 text-xs text-muted">
+            <span className="min-w-0 truncate">
+              Plan <Fig className="text-ink">{formatPlan(quota)}</Fig> · {cycle!.daysRemaining} {cycle!.daysRemaining === 1 ? "day" : "days"} left
+              {cycle!.projectedPct != null ? ` · on pace for ${Math.round(cycle!.projectedPct)}%` : ""}
             </span>
-            <span className={cn("qm-fig", used >= 95 ? "text-bad-ink" : used >= 80 ? "text-warn-ink" : "text-ink")}>{Math.round(used)}% used</span>
+            <span className="shrink-0">
+              <span className="qm-fig text-ink">{formatPercent(used)}</span> used{used >= 95 ? <StateWord tone="bad" className="ml-2">Nearly out</StateWord> : used >= 80 ? <StateWord tone="warn" className="ml-2">Running low</StateWord> : null}
+            </span>
           </div>
-          <Meter pct={used} tone={used >= 95 ? "bad" : used >= 80 ? "warn" : "accent"} thin label="Plan used" />
-          <p className="mt-1.5 text-xs text-muted">
-            {cycle!.daysRemaining} {cycle!.daysRemaining === 1 ? "day" : "days"} left
-            {cycle!.projectedPct != null ? ` · on pace for ${Math.round(cycle!.projectedPct)}% by ${shortDay(cycle!.cycleEnd) ?? "the end of the cycle"}` : ""}
-          </p>
+          <Meter pct={used} tone={used >= 95 ? "bad" : used >= 80 ? "warn" : "muted"} thin label="Plan used" />
         </div>
       )}
     </section>
@@ -475,18 +477,7 @@ const CarriersSection = React.memo(function CarriersSection() {
         noFold: true,
         cell: (c) => <Meter thin pct={((c.bandwidthMhz ?? 0) / maxBw) * 100} tone={c.role === "PCC" ? "accent" : "muted"} className="min-w-12" />,
       },
-      {
-        id: "width",
-        header: "Width",
-        align: "right",
-        num: true,
-        cell: (c) => (
-          <>
-            {c.bandwidthMhz ?? NO_DATA}
-            <span className="qm-unit"> MHz</span>
-          </>
-        ),
-      },
+      { id: "width", header: "Width, MHz", align: "right", num: true, cell: (c) => c.bandwidthMhz ?? NO_DATA },
       { id: "arfcn", header: <Term k="arfcn">ARFCN</Term>, align: "right", num: true, priority: 2, cell: (c) => c.arfcn },
       { id: "pci", header: <Term k="pci">PCI</Term>, align: "right", num: true, priority: 2, cell: (c) => c.pci ?? NO_DATA },
       { id: "mimo", header: "MIMO DL×UL", align: "right", num: true, priority: 3, cell: (c) => (c.dlMimoLayers != null ? `${c.dlMimoLayers}×${c.ulMimoLayers ?? 1}` : NO_DATA) },
@@ -494,7 +485,7 @@ const CarriersSection = React.memo(function CarriersSection() {
         id: "ul",
         header: "Uplink",
         priority: 3,
-        foldText: (c) => (c.role === "PCC" || c.ulConfigured ? "yes" : "no"),
+        foldText: (c) => (c.role === "PCC" || c.ulConfigured ? <Check className="inline h-3 w-3 text-good-ink" aria-label="yes" /> : NO_DATA),
         cell: (c) =>
           c.role === "PCC" || c.ulConfigured ? (
             <span className="inline-flex items-center gap-1 text-xs font-[550]">
@@ -778,33 +769,33 @@ const DeviceSection = React.memo(function DeviceSection() {
         </span>
         <div className="qm-meta">
           <SectionLink section="/system" sub="hardware">
-            Hardware
+            Device
           </SectionLink>
         </div>
       </div>
       <KVGrid cols={2} flush>
-        <KV label="Ethernet">{[lanIface, internals?.ethSpeed].filter(Boolean).join(" · ") || NO_DATA}</KV>
-        <KV label="Session uptime">{sessionUptime?.uptimeFormatted ?? sessionUptime?.uptime_formatted ?? NO_DATA}</KV>
-        <KV label="Memory">{memory ? `${Math.round(memory.used / 1048576)} / ${Math.round(memory.total / 1048576)} MiB · ${memPct}%` : NO_DATA}</KV>
-        <KV label="Gateway uptime">{deviceUptime?.uptimeFormatted ?? deviceUptime?.uptime_formatted ?? NO_DATA}</KV>
-        <KV label="Storage">{internals?.usrdataTotalBytes ? `${formatBinaryBytes(internals.usrdataUsedBytes)} / ${formatBinaryBytes(internals.usrdataTotalBytes)} · ${storePct}%` : NO_DATA}</KV>
+        <KV label="Ethernet">{[lanIface, internals?.ethSpeed ? formatLinkSpeed(internals.ethSpeed) : null].filter(Boolean).join(" · ") || NO_DATA}</KV>
+        <KV label="Session uptime">{sessionUptime?.uptimeSeconds ? formatDuration(sessionUptime.uptimeSeconds) : NO_DATA}</KV>
+        <KV label="Memory">{memory ? `${Math.round(memory.used / 1048576)} / ${Math.round(memory.total / 1048576)} MiB · ${formatPercent(memPct)}` : NO_DATA}</KV>
+        <KV label="Gateway uptime">{deviceUptime?.uptimeSeconds ? formatDuration(deviceUptime.uptimeSeconds) : NO_DATA}</KV>
+        <KV label="Storage">{internals?.usrdataTotalBytes ? `${formatBinaryBytes(internals.usrdataUsedBytes)} / ${formatBinaryBytes(internals.usrdataTotalBytes)} · ${formatPercent(storePct)}` : NO_DATA}</KV>
         <KV label="LinkWatch" text>
-          <a href={hrefFor("/diagnostics", "health")}>
+          <a className="qm-link" href={hrefFor("/diagnostics", "health")}>
             <StateWord tone={!lwEnabled ? "muted" : lwRecovering ? "warn" : "good"}>{!lwEnabled ? "Off" : lwRecovering ? "Recovering" : "Armed"}</StateWord>
           </a>
         </KV>
         <KV label="Temperature" text>
           {hottest ? (
-            <StateWord tone={heatTone}>
-              <span className="qm-fig">{formatTemp(hottest.celsius, settings?.temperatureUnit === "fahrenheit" ? "fahrenheit" : "celsius")}</span>
-              <span className="font-normal text-muted">{throttling ? "throttling" : hottest.sensor}</span>
-            </StateWord>
+            <span className="inline-flex items-baseline gap-2">
+              <Fig className="text-ink">{formatTemp(hottest.celsius, settings?.temperatureUnit === "fahrenheit" ? "fahrenheit" : "celsius")}</Fig>
+              <StateWord tone={heatTone}>{throttling ? "Throttling" : heatTone === "bad" ? "Hot" : heatTone === "warn" ? "Warm" : "Normal"}</StateWord>
+            </span>
           ) : (
             NO_DATA
           )}
         </KV>
         <KV label="Cell lock" text>
-          <a href={hrefFor("/cellular", "lock")}>
+          <a className="qm-link" href={hrefFor("/cellular", "lock")}>
             <StateWord tone={bypassed ? "bad" : locked ? "warn" : "muted"}>
               {bypassed ? "Released automatically" : locked ? (pulse?.cellLock.pci != null ? `Locked to PCI ${pulse.cellLock.pci}` : "Locked") : "Not locked"}
             </StateWord>
@@ -845,8 +836,8 @@ export function OverviewPage() {
 
   const dim = !live && "opacity-60";
   return (
-    <>
-      <Cols first>
+    <div className="qm-status">
+      <Cols flush>
         <LinkSection />
         <div className={cn(dim)}>
           <SignalSection />
@@ -867,6 +858,6 @@ export function OverviewPage() {
       <div className={cn(dim)}>
         <DeviceSection />
       </div>
-    </>
+    </div>
   );
 }

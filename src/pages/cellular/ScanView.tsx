@@ -245,9 +245,9 @@ export function ScanView({
         sub="scan"
         actions={
           <>
-            <Button onClick={onRefresh} disabled={fetching} aria-label="Refresh neighbouring cells" className="max-sm:!w-11 max-sm:!min-w-0 max-sm:!px-0">
+            <Button onClick={onRefresh} disabled={fetching} title="Read the neighbouring cells again">
               <RefreshCw className="h-4 w-4" aria-hidden />
-              <span className="max-sm:hidden">Refresh</span>
+              Refresh
             </Button>
             <Button variant="primary" onClick={() => setConfirmScan(true)} disabled={busy === "qscan" || scanRunning}>
               {scanRunning ? (
@@ -346,7 +346,7 @@ export function ScanView({
           }
           action={
             hasSurvey && !scanRunning ? (
-              <Button size="sm" variant="ghost" onClick={onClearScan} disabled={busy === "qscan-clear"}>
+              <Button size="sm" variant="ghost" destructive onClick={onClearScan} disabled={busy === "qscan-clear"}>
                 Clear results
               </Button>
             ) : undefined

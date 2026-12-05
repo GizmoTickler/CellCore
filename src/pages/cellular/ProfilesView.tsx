@@ -12,6 +12,7 @@ import {
   KV,
   KVGrid,
   PageHeader,
+  RowActions,
   Skeleton,
   StateWord,
   Switch,
@@ -185,24 +186,14 @@ export function ProfilesView({
               />
             }
             rowActions={({ p, idx }) => (
-              <span className="inline-flex items-center justify-end gap-1">
-                <Button variant="ghost" size="sm" onClick={() => onTogglePause({ ...p, index: idx })} disabled={busy === `pause-${idx}`}>
-                  {isPaused(p) ? "Resume" : "Pause"}
-                </Button>
-                <Button variant="ghost" size="sm" onClick={() => onEditProfile(p, idx)} aria-label={`Edit profile ${p.name}`}>
-                  Edit
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="text-bad-ink"
-                  onClick={() => setConfirmDelete({ idx, name: p.name })}
-                  disabled={busy === `del-${idx}`}
-                  aria-label={`Delete profile ${p.name}`}
-                >
-                  Delete
-                </Button>
-              </span>
+              <RowActions
+                subject={`profile ${p.name}`}
+                actions={[
+                  { label: isPaused(p) ? "Resume" : "Pause", onSelect: () => onTogglePause({ ...p, index: idx }), disabled: busy === `pause-${idx}` },
+                  { label: "Edit", onSelect: () => onEditProfile(p, idx) },
+                  { label: "Delete…", onSelect: () => setConfirmDelete({ idx, name: p.name }), danger: true, disabled: busy === `del-${idx}` },
+                ]}
+              />
             )}
           />
         )}

@@ -1,6 +1,7 @@
 import React from "react";
 import { ChevronDown, ChevronUp } from "lucide-react";
 import { cn } from "../../lib/utils";
+import { withUnitMark } from "./layout";
 
 export interface Column<T> {
   id: string;
@@ -61,11 +62,13 @@ export function DataTable<T>({
 }) {
   const folded = columns.filter((c) => (c.priority ?? 1) > 1 && !c.noFold);
   const span = columns.length + (rowActions ? 1 : 0);
+  // On a phone a table left with one column needs no header row.
+  const solo = columns.filter((c) => (c.priority ?? 1) === 1).length <= 1;
   if (rows.length === 0 && empty) return <>{empty}</>;
   return (
     <table className={cn("qm-tbl", className)} style={dense ? ({ "--qm-row-h": "32px" } as React.CSSProperties) : undefined}>
       <caption className="qm-sr-only">{caption}</caption>
-      <thead>
+      <thead data-solo={solo ? "" : undefined}>
         <tr>
           {columns.map((c) => {
             const active = sort?.id === c.id;
@@ -101,21 +104,20 @@ export function DataTable<T>({
           const key = rowKey(row, i);
           return (
             <React.Fragment key={key}>
-              <tr onClick={onRowClick ? () => onRowClick(row) : undefined} className={cn(onRowClick && "cursor-pointer", folded.length > 0 && "max-sm:[&>td]:!border-b-0")}>
+              <tr onClick={onRowClick ? () => onRowClick(row) : undefined} className={onRowClick ? "cursor-pointer" : undefined} data-folds={folded.length > 0 ? "" : undefined}>
                 {columns.map((c) => (
                   <td key={c.id} data-align={c.align} data-num={c.num ? "" : undefined} data-priority={c.priority} data-wrap={c.wrap ? "" : undefined}>
-                    {c.cell(row, i)}
+                    {c.num ? withUnitMark(c.cell(row, i)) : c.cell(row, i)}
                   </td>
                 ))}
                 {rowActions && <td data-align="right">{rowActions(row)}</td>}
               </tr>
               {folded.length > 0 && (
                 <tr data-fold aria-hidden>
-                  <td colSpan={span} className="!h-auto !whitespace-normal pb-2.5 text-xs text-muted">
-                    {folded.map((c, n) => (
-                      <span key={c.id} className="mr-3 inline-block">
-                        {c.header} <span className="qm-fig text-ink-2">{c.foldText ? c.foldText(row) : c.cell(row, i)}</span>
-                        {n < folded.length - 1 ? "" : ""}
+                  <td colSpan={span}>
+                    {folded.map((c) => (
+                      <span key={c.id} className="inline-block">
+                        {c.header} <span>{c.foldText ? c.foldText(row) : c.cell(row, i)}</span>
                       </span>
                     ))}
                   </td>
@@ -147,8 +149,6 @@ export function Sparkline({
   color?: string;
   height?: number;
   className?: string;
-  /** Accepted for old call sites; sparklines have no fill. */
-  fill?: boolean;
 }) {
   const pts = values.map((v) => (v == null || !Number.isFinite(v) ? null : v));
   const nums = pts.filter((v): v is number => v != null);

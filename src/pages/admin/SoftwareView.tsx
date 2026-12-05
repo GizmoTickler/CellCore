@@ -569,7 +569,7 @@ export function SoftwareView() {
                   <Button variant="ghost" size="sm" aria-label={`Details of ${p.name}`} onClick={() => setInfo(p.name)}>
                     Details
                   </Button>
-                  <Button variant="ghost" size="sm" aria-label={`Remove ${p.name}`} disabled={p.guard === "blocked"} title={p.guard === "blocked" ? "CellCore cannot remove itself." : undefined} onClick={() => remove(p)}>
+                  <Button variant="ghost" destructive size="sm" aria-label={`Remove ${p.name}`} disabled={p.guard === "blocked"} title={p.guard === "blocked" ? "CellCore cannot remove itself." : undefined} onClick={() => remove(p)}>
                     Remove
                   </Button>
                 </span>
