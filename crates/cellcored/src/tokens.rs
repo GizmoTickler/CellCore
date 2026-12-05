@@ -13,7 +13,7 @@
 //!   clients, DHCP leases), no logs, no secrets, no mutations, no WebSocket.
 //! * `rw` (operations): every GET a session can make except the
 //!   session-only ones, plus the mutations in [`RW_MUTATE`] — radio,
-//!   network, firewall, services, reboot, VPN control, the AT console for
+//!   network, firewall, services, reboot, VPN service start/stop, the AT console for
 //!   non-dangerous lines. Typed confirmations and the failover gate's
 //!   `force:true` apply exactly as for a browser.
 //!
@@ -100,6 +100,15 @@ pub const SESSION_ONLY_MUTATE: &[&str] = &[
     // Tailscale SSH can be switched on here, and login picks the tailnet
     "/api/v1/vpn/tailscale/login",
     "/api/v1/vpn/tailscale/settings",
+    // Remote-access enrolment: these pick whose tunnel or Zero Trust
+    // organisation the gateway joins. Access granted this way survives the
+    // revocation of the token that set it up, so a token may not do it.
+    "/api/v1/vpn/cloudflared/config",
+    "/api/v1/vpn/warp/register",
+    "/api/v1/vpn/warp/license",
+    "/api/v1/vpn/warp/teams",
+    // where WARP carries traffic (modem only, or the whole LAN)
+    "/api/v1/vpn/warp/policy",
 ];
 
 /// The WebSocket authenticates with the session cookie and is re-validated
@@ -166,15 +175,10 @@ pub const RW_MUTATE: &[&str] = &[
     "/api/v1/admin/dhcp/dnsmasq",
     "/api/v1/admin/diag/run",
     "/api/v1/admin/diag/jobs/{id}",
-    "/api/v1/vpn/warp/register",
-    "/api/v1/vpn/warp/license",
-    "/api/v1/vpn/warp/teams",
     "/api/v1/vpn/warp/connection",
-    "/api/v1/vpn/warp/policy",
     "/api/v1/vpn/warp/remove",
     "/api/v1/vpn/tailscale/service",
     "/api/v1/vpn/tailscale/logout",
-    "/api/v1/vpn/cloudflared/config",
     "/api/v1/vpn/cloudflared/service",
     "/api/v1/vpn/cloudflared/remove",
 ];
@@ -970,6 +974,36 @@ mod tests {
         }
         assert!(!is_session_only("/api/v1/security/tokensx"));
         assert!(!is_session_only("/api/v1/system/passwords"));
+    }
+
+    #[test]
+    fn remote_access_enrolment_needs_a_login_session() {
+        // A leaked rw token must not be able to point cloudflared at another
+        // tunnel or enrol WARP into another Zero Trust organisation: that
+        // access would outlive the token's revocation.
+        for p in [
+            "/api/v1/vpn/cloudflared/config",
+            "/api/v1/vpn/warp/register",
+            "/api/v1/vpn/warp/license",
+            "/api/v1/vpn/warp/teams",
+            "/api/v1/vpn/warp/policy",
+        ] {
+            assert!(SESSION_ONLY_MUTATE.contains(&p), "{p}");
+            assert!(!RW_MUTATE.contains(&p), "{p}");
+            for k in [TokenKind::Read, TokenKind::Rw] {
+                let e = token_may_access(k, &Method::POST, p, None).unwrap_err();
+                if k == TokenKind::Rw {
+                    assert!(e.contains("interactive login session"), "{p}: {e}");
+                }
+            }
+        }
+        // starting, stopping and removing an already enrolled service stays an operation
+        for p in ["/api/v1/vpn/cloudflared/service", "/api/v1/vpn/warp/connection", "/api/v1/vpn/cloudflared/remove", "/api/v1/vpn/warp/remove"] {
+            assert!(token_may_access(TokenKind::Rw, &Method::POST, p, None).is_ok(), "{p}");
+        }
+        // status stays readable
+        assert!(token_may_access(TokenKind::Read, &Method::GET, "/api/v1/vpn/cloudflared", None).is_ok());
+        assert!(token_may_access(TokenKind::Read, &Method::GET, "/api/v1/vpn/warp", None).is_ok());
     }
 
     #[test]

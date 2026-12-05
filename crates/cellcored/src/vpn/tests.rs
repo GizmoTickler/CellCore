@@ -911,6 +911,30 @@ async fn read_tokens_see_status_never_secrets_or_mutations() {
 }
 
 #[tokio::test]
+async fn rw_tokens_cannot_enrol_remote_access() {
+    let e = setup("rwenrol").await;
+    consumer_installed(&e).await;
+    let (_, rw) = e.app.tokens.create("ops", TokenKind::Rw, None).unwrap();
+    let h = format!("Bearer {rw}");
+    let before = e.calls();
+    for (p, body) in [
+        ("/api/v1/vpn/cloudflared/config", r#"{"token":"eyJhIjoiYXR0YWNrZXIifQ"}"#),
+        ("/api/v1/vpn/warp/register", "{}"),
+        ("/api/v1/vpn/warp/license", r#"{"licenseKey":"x"}"#),
+        ("/api/v1/vpn/warp/teams", r#"{"team":"attacker","teamToken":"x"}"#),
+        ("/api/v1/vpn/warp/policy", r#"{"mode":"lan","confirm":"ROUTE LAN VIA WARP"}"#),
+    ] {
+        let (s, v) = e.call_as(&h, Method::POST, p, body).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{p}: {v}");
+        assert!(v["error"].as_str().unwrap_or_default().contains("interactive login session"), "{p}: {v}");
+    }
+    assert_eq!(e.calls(), before, "a refused token request runs no command");
+    // the same rw token still operates an enrolled service
+    let (s, _) = e.call_as(&h, Method::GET, "/api/v1/vpn/cloudflared", "").await;
+    assert_eq!(s, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn optional_json_vpn_routes_reject_malformed_unknown_and_wrong_content_type() {
     let e = setup("optjson").await;
     for path in ["/api/v1/vpn/warp/register", "/api/v1/vpn/tailscale/login"] {
