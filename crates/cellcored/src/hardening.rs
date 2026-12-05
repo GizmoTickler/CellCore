@@ -1311,7 +1311,15 @@ fn check_air_cipher(phy: &crate::radio_tuning::PhyDiagnostics) -> SecurityCheck 
             id: "air_cipher".into(),
             title: "Over-the-air cellular encryption".into(),
             status: "fail".into(),
-            detail: format!("Null cipher ({}) detected while RRC CONNECTED", sec.cipher_name),
+            detail: if sec.unregistered {
+                format!(
+                    "Null cipher ({}) while RRC CONNECTED and not registered (attach or limited service). \
+                     Normal for a moment before security is set up; if it persists, a rogue cell may be holding the modem",
+                    sec.cipher_name
+                )
+            } else {
+                format!("Null cipher ({}) detected while RRC CONNECTED", sec.cipher_name)
+            },
             fix_action: None,
         },
         Some(sec) => SecurityCheck {

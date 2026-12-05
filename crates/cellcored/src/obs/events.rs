@@ -823,6 +823,7 @@ pub fn on_phy_diagnostics(phy: &crate::radio_tuning::PhyDiagnostics) {
                 "rat": sec.rat,
                 "cipherName": sec.cipher_name,
                 "integrityName": sec.integrity_name,
+                "unregistered": sec.unregistered,
             }),
         )
     };
