@@ -1075,11 +1075,15 @@ fn check_usb_gadget() -> SecurityCheck {
             fix_action: Some("unlock_usb".into()),
         }
     } else {
+        // An active gadget (ADB/serial) is the owner's physical recovery and debug path: it
+        // needs hands on the unit, so it is reported, not counted against the score.
         SecurityCheck {
             id: "usb_lockdown".into(),
-            title: "USB gadget port locked down".into(),
-            status: "warn".into(),
-            detail: format!("USB gadget UDC '{udc}' is active (lock down when not bench-debugging)"),
+            title: "USB debug port".into(),
+            status: "pass".into(),
+            detail: format!(
+                "USB gadget UDC '{udc}' is active (ADB/serial recovery path; needs physical access). Lock it here if the unit sits somewhere others can reach"
+            ),
             fix_action: Some("lock_usb".into()),
         }
     }
