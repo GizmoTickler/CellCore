@@ -127,7 +127,8 @@ pub async fn serve_http_and_https(
     drop(ctx);
 
     let limits = ConnLimits::default();
-    let slots = Arc::new(ConnTracker::new(limits));
+    let known_auth = state.auth.clone();
+    let slots = Arc::new(ConnTracker::new(limits).with_known_peers(move |ip| known_auth.is_known_peer(ip)));
     let fallback_host = Arc::new(
         https_addrs
             .iter()
@@ -139,7 +140,6 @@ pub async fn serve_http_and_https(
     for addr in https_addrs {
         let listener = bind_tcp_freebind(addr)?;
         let r = router.clone();
-        let auth = state.auth.clone();
         let tls_ref = Arc::clone(&tls_cfg);
         let slots = Arc::clone(&slots);
         let hs_slots = Arc::clone(&slots);
@@ -147,15 +147,13 @@ pub async fn serve_http_and_https(
             let srv = r.clone();
             let tls_ref = Arc::clone(&tls_ref);
             let hs_slots = Arc::clone(&hs_slots);
-            let known = auth.is_known_peer(peer.ip());
             async move {
                 let permit = permit;
                 // Handshake crypto is the only CPU an unauthenticated client
                 // can make the daemon spend: bound how many run at once, and
                 // keep clients that stall before their ClientHello out of it.
                 let config = async { Arc::clone(&*tls_ref.read().await) };
-                let key = permit.key();
-                let accepted = accept_tls(stream, peer.ip(), key, known, &hs_slots, config).await;
+                let accepted = accept_tls(stream, permit.key(), permit.known(), &hs_slots, config).await;
                 if let Some(tls_stream) = accepted {
                     let is_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
                     serve_connection_with(tls_stream, srv, peer, limits, is_h2).await;
@@ -336,6 +334,8 @@ impl ConnRate {
 /// clients, a per-IP new-connection rate, and the TLS handshake gate.
 pub struct ConnTracker {
     limits: ConnLimits,
+    /// Whether an address logged in recently (`AuthStore::is_known_peer`).
+    known_peer: Option<Arc<dyn Fn(std::net::IpAddr) -> bool + Send + Sync>>,
     inner: std::sync::Mutex<(usize, std::collections::HashMap<std::net::IpAddr, usize>)>,
     rate: std::sync::Mutex<ConnRate>,
     hs_global: Arc<tokio::sync::Semaphore>,
@@ -404,12 +404,18 @@ impl Drop for CryptoWait {
 pub struct ConnGuard {
     tracker: Arc<ConnTracker>,
     ip: std::net::IpAddr,
+    known: bool,
 }
 
 impl ConnGuard {
-    /// The [`client_key`] this connection is counted under.
+    /// The key this connection is counted under ([`ConnTracker::peer_key`]).
     pub fn key(&self) -> std::net::IpAddr {
         self.ip
+    }
+
+    /// Whether the peer had logged in recently when it connected.
+    pub fn known(&self) -> bool {
+        self.known
     }
 }
 
@@ -448,6 +454,7 @@ impl ConnTracker {
     pub fn new(limits: ConnLimits) -> Self {
         Self {
             limits,
+            known_peer: None,
             inner: std::sync::Mutex::new((0, std::collections::HashMap::new())),
             rate: std::sync::Mutex::new(ConnRate::new(limits.new_conn_burst, std::time::Instant::now())),
             hs_global: Arc::new(tokio::sync::Semaphore::new(limits.max_handshakes.max(1))),
@@ -458,8 +465,29 @@ impl ConnTracker {
         }
     }
 
-    pub fn try_admit(self: &Arc<Self>, ip: std::net::IpAddr) -> Option<ConnGuard> {
-        self.try_admit_at(ip, std::time::Instant::now())
+    /// Recognise addresses that logged in recently.
+    pub fn with_known_peers(mut self, f: impl Fn(std::net::IpAddr) -> bool + Send + Sync + 'static) -> Self {
+        self.known_peer = Some(Arc::new(f));
+        self
+    }
+
+    /// The one keying rule for every per-client limit (connection cap, new
+    /// connection rate, ClientHello wait, crypto wait): a known peer is
+    /// counted under its full address, anyone else under [`client_key`].
+    pub fn peer_key(&self, ip: std::net::IpAddr) -> (std::net::IpAddr, bool) {
+        let ip = match ip {
+            std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, std::net::IpAddr::V4),
+            v4 => v4,
+        };
+        if self.known_peer.as_ref().is_some_and(|f| f(ip)) { (ip, true) } else { (client_key(ip), false) }
+    }
+
+    /// Admit a new connection from `peer` (keyed with [`Self::peer_key`]).
+    pub fn admit_peer(self: &Arc<Self>, peer: std::net::IpAddr) -> Option<ConnGuard> {
+        let (key, known) = self.peer_key(peer);
+        let mut g = self.try_admit_at(key, std::time::Instant::now())?;
+        g.known = known;
+        Some(g)
     }
 
     /// `ip` is the [`client_key`] of the peer.
@@ -490,6 +518,7 @@ impl ConnTracker {
         Some(ConnGuard {
             tracker: Arc::clone(self),
             ip,
+            known: false,
         })
     }
 
@@ -576,12 +605,11 @@ impl ConnTracker {
 /// ClientHello arrives (`client_hello`), and takes a crypto slot only then,
 /// for at most `handshake_finish`. `None`: the connection is dropped.
 ///
-/// `ip` is the peer's address and `key` its [`client_key`]. A known peer
-/// (one that logged in recently) is counted under its full address, so
-/// neighbours sharing its /64 cannot use up its slots.
+/// `key` and `known` come from [`ConnTracker::peer_key`] (via the
+/// connection's [`ConnGuard`]): a known peer is counted under its full
+/// address, so neighbours sharing its /64 cannot use up its slots.
 pub async fn accept_tls<IO, C>(
     io: IO,
-    ip: std::net::IpAddr,
     key: std::net::IpAddr,
     known: bool,
     slots: &Arc<ConnTracker>,
@@ -592,7 +620,6 @@ where
     C: std::future::Future<Output = Arc<rustls::ServerConfig>>,
 {
     let l = slots.limits;
-    let key = if known { ip } else { key };
     let waiting = slots.try_hello(key, known)?;
     let lazy = tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), io);
     let start = tokio::time::timeout(l.client_hello, lazy).await.ok()?.ok()?;
@@ -636,8 +663,7 @@ where
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
-                let key = client_key(peer.ip());
-                match slots.try_admit(key) {
+                match slots.admit_peer(peer.ip()) {
                     Some(guard) => {
                         let _ = stream.set_nodelay(true);
                         set_tcp_keepalive(&stream);
@@ -3065,20 +3091,20 @@ mod tests {
         let t = Arc::new(ConnTracker::new(limits));
         let attacker: std::net::IpAddr = "192.168.224.50".parse().unwrap();
         let owner: std::net::IpAddr = "192.168.224.10".parse().unwrap();
-        let mut held: Vec<ConnGuard> = (0..6).filter_map(|_| t.try_admit(attacker)).collect();
+        let mut held: Vec<ConnGuard> = (0..6).filter_map(|_| t.admit_peer(attacker)).collect();
         assert_eq!(held.len(), 6, "attacker reaches only the reserve boundary / per-IP cap");
-        assert!(t.try_admit(attacker).is_none(), "per-IP cap");
+        assert!(t.admit_peer(attacker).is_none(), "per-IP cap");
         let second: std::net::IpAddr = "192.168.224.51".parse().unwrap();
-        held.extend((0..6).filter_map(|_| t.try_admit(second)));
+        held.extend((0..6).filter_map(|_| t.admit_peer(second)));
         // second heavy client is held out of the reserved slots
         assert_eq!(held.len(), 6 + 2);
         // the owner still gets in on a reserved slot
-        let o1 = t.try_admit(owner).expect("owner admitted");
-        let o2 = t.try_admit(owner).expect("owner admitted");
-        assert!(t.try_admit(owner).is_none(), "global cap");
+        let o1 = t.admit_peer(owner).expect("owner admitted");
+        let o2 = t.admit_peer(owner).expect("owner admitted");
+        assert!(t.admit_peer(owner).is_none(), "global cap");
         drop((o1, o2));
         held.clear();
-        assert!(t.try_admit(attacker).is_some(), "slots released on drop");
+        assert!(t.admit_peer(attacker).is_some(), "slots released on drop");
     }
 
     #[test]

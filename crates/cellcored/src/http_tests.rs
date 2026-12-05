@@ -896,6 +896,30 @@ fn per_client_limits_count_ipv4_addresses_and_ipv6_per_slash_64() {
     assert!(t.try_hello(key("2001:db8::99"), false).is_some());
 }
 
+#[test]
+fn the_accept_path_keys_a_known_peer_by_its_own_address() {
+    let owner: std::net::IpAddr = "2001:db8:5:6::10".parse().unwrap();
+    let t = Arc::new(ConnTracker::new(ConnLimits::default()).with_known_peers(move |ip| ip == owner));
+    assert_eq!(t.peer_key(owner), (owner, true));
+    assert_eq!(t.peer_key("2001:db8:5:6::66".parse().unwrap()), ("2001:db8:5:6::".parse().unwrap(), false));
+    assert_eq!(t.peer_key("::ffff:192.168.224.9".parse().unwrap()), ("192.168.224.9".parse().unwrap(), false));
+    // A neighbour in the owner's /64 uses up its connection cap and its new-connection rate.
+    let mut held = Vec::new();
+    for i in 0..200u16 {
+        if let Some(g) = t.admit_peer(format!("2001:db8:5:6::{:x}", 0x100 + i).parse().unwrap()) {
+            held.push(g);
+        }
+    }
+    assert!(t.admit_peer("2001:db8:5:6::ffff".parse().unwrap()).is_none(), "the /64 is exhausted");
+    // The owner is still admitted, under its own address and as known.
+    let g = t.admit_peer(owner).expect("known peer admitted");
+    assert_eq!((g.key(), g.known()), (owner, true));
+    // Without a recognised login the same address shares the /64's budget.
+    let plain = Arc::new(ConnTracker::new(ConnLimits::default()));
+    let _n: Vec<_> = (0..200u16).filter_map(|i| plain.admit_peer(format!("2001:db8:5:6::{:x}", 0x100 + i).parse().unwrap())).collect();
+    assert!(plain.admit_peer(owner).is_none());
+}
+
 #[tokio::test]
 async fn a_known_peer_gets_in_while_its_slash_64_neighbour_saturates_every_slot() {
     let t = Arc::new(ConnTracker::new(ConnLimits::default()));
@@ -992,7 +1016,7 @@ async fn connections_that_never_send_a_client_hello_do_not_block_a_real_handshak
             let cfg = Arc::clone(&server_cfg);
             let done = done_tx.clone();
             tokio::spawn(async move {
-                if let Some(mut tls) = accept_tls(stream, peer.ip(), client_key(peer.ip()), false, &slots, async { cfg }).await {
+                if let Some(mut tls) = accept_tls(stream, client_key(peer.ip()), false, &slots, async { cfg }).await {
                     let _ = done.send(peer.ip());
                     let _ = tls.write_all(b"ok").await;
                     let _ = tls.shutdown().await;
