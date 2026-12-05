@@ -4677,6 +4677,13 @@ impl Drop for SupervisorRunGuard {
 /// Apply a single QMI indication to the cached snapshot / native handles.
 /// Returns `true` if the supervisor should wake immediately for a full pass
 /// (`WDS_PKT_SRVC_STATUS_IND` or an actual `NAS_SYS_INFO_IND` registration transition).
+/// While WDS sessions are being started, whether an indication must wait
+/// until the start result is known: only WDS indications of a family being
+/// started. Everything else is applied at once.
+fn indication_waits_for_start(ind: &QmiIndication, start_v4: bool, start_v6: bool) -> bool {
+    (ind.tag == "WDS_V4" && start_v4) || (ind.tag == "WDS_V6" && start_v6)
+}
+
 async fn apply_qmi_indication(
     h: &DataplaneHub,
     nh: &mut NativeHandles,
@@ -5678,9 +5685,14 @@ async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                     let mut v6_snap_tmp = snap.wds_v6.clone();
                     let mut v4_warns = Vec::new();
                     let mut v6_warns = Vec::new();
-                    // A start attempt can take up to 30 s. Keep emptying the indication queue
-                    // meanwhile so nothing is lost; the indications are applied right after.
+                    // A start attempt can take up to 30 s. Keep reading indications meanwhile.
+                    // Those about a family that is not being started (an established session,
+                    // NAS registration) are applied at once, so a PDN drop on the other family
+                    // strips its stale rmnet state now, not 30 s later. Only the indications of
+                    // a family being started wait, until its new client is known.
                     let mut deferred_inds: Vec<QmiIndication> = Vec::new();
+                    let mut applied_during_start = false;
+                    let mut wake_after_start = false;
                     let (v4_start_res, v6_start_res) = {
                         let starts = async { tokio::join!(
                         async {
@@ -5725,7 +5737,14 @@ async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                             tokio::select! {
                                 biased;
                                 res = &mut starts => break res,
-                                Some(ind) = ind_rx.recv(), if deferred_inds.len() < 1024 => deferred_inds.push(ind),
+                                Some(ind) = ind_rx.recv(), if deferred_inds.len() < 1024 => {
+                                    if indication_waits_for_start(&ind, start_v4, start_v6) {
+                                        deferred_inds.push(ind);
+                                    } else {
+                                        applied_during_start = true;
+                                        wake_after_start |= apply_qmi_indication(&h, &mut nh, &cfg, ind).await;
+                                    }
+                                }
                             }
                         }
                     };
@@ -5801,8 +5820,8 @@ async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                         }
                     }
 
-                    if !deferred_inds.is_empty() {
-                        let mut wake_again = false;
+                    if !deferred_inds.is_empty() || applied_during_start {
+                        let mut wake_again = wake_after_start;
                         for ind in deferred_inds {
                             wake_again |= apply_qmi_indication(&h, &mut nh, &cfg, ind).await;
                         }
@@ -6869,6 +6888,18 @@ async fn post_reconnect(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn only_indications_of_a_family_being_started_wait_for_the_start() {
+        let ind = |service, tag| QmiIndication { service, tag, client_port: 7, msg_id: 0x22, tlvs: vec![] };
+        // v6 starting while v4 is up: a v4 PDN drop is applied at once.
+        assert!(!indication_waits_for_start(&ind(SVC_WDS, "WDS_V4"), false, true));
+        assert!(indication_waits_for_start(&ind(SVC_WDS, "WDS_V6"), false, true));
+        // NAS registration changes never wait.
+        assert!(!indication_waits_for_start(&ind(SVC_NAS, "NAS"), true, true));
+        assert!(indication_waits_for_start(&ind(SVC_WDS, "WDS_V4"), true, true));
+        assert!(!indication_waits_for_start(&ind(SVC_WDS, "WDS_V6"), true, false));
+    }
     use super::*;
 
     #[test]
