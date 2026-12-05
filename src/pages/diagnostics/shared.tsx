@@ -4,34 +4,20 @@ import { create } from "zustand";
 /** Each sub-view renders the page header itself so it can supply its own actions. */
 export type HeaderFn = (actions?: React.ReactNode) => React.ReactNode;
 
-export type Tone = "jade" | "saffron" | "crimson" | "ember" | "berry" | "muted";
+export type Tone = "good" | "warn" | "bad" | "info" | "muted";
 
-export const TONE_INK: Record<Tone, string> = {
-  jade: "text-jade-ink",
-  saffron: "text-saffron-ink",
-  crimson: "text-crimson-ink",
-  ember: "text-ember-ink",
-  berry: "text-berry-ink",
-  muted: "text-muted",
-};
+/** A missing reading. */
+export const DASH = "—";
 
-export const TONE_SOFT: Record<Tone, string> = {
-  jade: "bg-jade-soft",
-  saffron: "bg-saffron-soft",
-  crimson: "bg-crimson-soft",
-  ember: "bg-ember-soft",
-  berry: "bg-berry-soft",
-  muted: "bg-sunk",
-};
-
-export const TONE_FILL: Record<Tone, string> = {
-  jade: "bg-jade",
-  saffron: "bg-saffron",
-  crimson: "bg-crimson",
-  ember: "bg-ember",
-  berry: "bg-berry",
-  muted: "bg-line-strong",
-};
+/** "4 Dec" and "22:17" for an epoch in seconds or milliseconds, or a daemon timestamp string. */
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+export function whenParts(when: number | string | null | undefined): { date: string; time: string } {
+  if (when == null || when === "") return { date: DASH, time: "" };
+  const d = typeof when === "number" ? new Date(when < 1e12 ? when * 1000 : when) : new Date(/^\d{4}-\d{2}-\d{2} /.test(when) ? when.replace(" ", "T") : when);
+  if (Number.isNaN(d.getTime())) return { date: String(when), time: "" };
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return { date: `${d.getDate()} ${MONTHS[d.getMonth()]}`, time: `${pad(d.getHours())}:${pad(d.getMinutes())}` };
+}
 
 export function errMsg(e: unknown, fallback: string): string {
   return e instanceof Error ? e.message : fallback;
@@ -40,16 +26,16 @@ export function errMsg(e: unknown, fallback: string): string {
 /** Bufferbloat grade → status tone and a plain-language verdict. */
 export function gradeMeta(grade: string | null | undefined): { tone: Tone; verdict: string; detail: string } {
   const g = (grade ?? "").trim().toUpperCase();
-  if (!g || g === "--") return { tone: "muted", verdict: "No grade yet", detail: "Run a test to measure latency under load." };
-  if (g.startsWith("A")) return { tone: "jade", verdict: "Barely any lag under load", detail: "Calls and games stay smooth while the link is busy." };
-  if (g === "B") return { tone: "saffron", verdict: "Mild lag under load", detail: "Busy transfers add a little delay to calls and games." };
-  if (g === "C") return { tone: "saffron", verdict: "Noticeable lag under load", detail: "Downloads will make calls and games feel sluggish." };
-  return { tone: "crimson", verdict: "Severe lag under load", detail: "Latency balloons while the link is busy: calls stutter, games rubber-band." };
+  if (!g || g === "--" || g === DASH) return { tone: "muted", verdict: "No grade yet", detail: "Run a test to measure latency under load." };
+  if (g.startsWith("A")) return { tone: "good", verdict: "Barely any lag under load", detail: "Calls and games stay smooth while the link is busy." };
+  if (g === "B") return { tone: "warn", verdict: "Mild lag under load", detail: "Busy transfers add a little delay to calls and games." };
+  if (g === "C") return { tone: "warn", verdict: "Noticeable lag under load", detail: "Downloads will make calls and games feel sluggish." };
+  return { tone: "bad", verdict: "Severe lag under load", detail: "Delay grows sharply while the link is busy: calls stutter and games lag." };
 }
 
 /** Big-number formatting for throughput: drop decimals once the number is large. */
 export function fmtMbps(v: number | null | undefined): string {
-  if (v == null || !Number.isFinite(v) || v === 0) return "--";
+  if (v == null || !Number.isFinite(v) || v === 0) return DASH;
   if (v >= 100) return String(Math.round(v));
   return v.toFixed(1);
 }

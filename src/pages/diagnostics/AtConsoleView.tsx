@@ -1,53 +1,54 @@
 import { useEffect, useRef, useState } from "react";
-import { CornerDownLeft, Eraser, ShieldAlert, Terminal } from "lucide-react";
+import { Loader2 } from "lucide-react";
 import { ApiError, apiFetch, classifyAtCommand, type AtClass, type AtClassification } from "../../lib/api";
 import type { AtCommandItem } from "../../types/cellcore";
 import { cn } from "../../lib/utils";
-import { Badge, Button, Card, CopyButton, Input, Kbd, LiveDot, Modal } from "../../components/ui";
+import { Button, Callout, CardHeader, Cols, CopyButton, Input, Kbd, Modal, StateWord } from "../../components/ui";
 import { useLiveness } from "../../stores/ws-store";
+import { PresetChip } from "../network/shared";
 import { useDiagSession, type HeaderFn } from "./shared";
 
 const AT_PRESETS: Array<{ group: string; items: Array<{ label: string; cmd: string }> }> = [
   {
-    group: "Radio & CA",
+    group: "Radio",
     items: [
-      { label: "Serving Cell", cmd: 'AT+QENG="servingcell"' },
-      { label: "CA Info", cmd: "AT+QCAINFO" },
-      { label: "RSRP / SINR", cmd: "AT+QRSRP;+QSINR" },
-      { label: "NR Time Adv", cmd: 'AT+QNWCFG="nr5g_time_advance"' },
+      { label: "Serving cell", cmd: 'AT+QENG="servingcell"' },
+      { label: "Carrier aggregation", cmd: "AT+QCAINFO" },
+      { label: "Signal levels", cmd: "AT+QRSRP;+QSINR" },
+      { label: "Timing advance", cmd: 'AT+QNWCFG="nr5g_time_advance"' },
     ],
   },
   {
-    group: "Device Info",
+    group: "Device",
     items: [
       { label: "Firmware", cmd: "AT+QGMR" },
-      { label: "Model / Vendor", cmd: "AT+CGMI;+CGMM" },
-      { label: "Thermals", cmd: "AT+QTEMP" },
-      { label: "3GPP Release", cmd: 'AT+QNWCFG="3gpp_rel"' },
+      { label: "Maker and model", cmd: "AT+CGMI;+CGMM" },
+      { label: "Temperatures", cmd: "AT+QTEMP" },
+      { label: "3GPP release", cmd: 'AT+QNWCFG="3gpp_rel"' },
     ],
   },
   {
-    group: "Bearer & Locks",
+    group: "Data session and locks",
     items: [
-      { label: "PDP & DNS64", cmd: "AT+CGCONTRDP" },
-      { label: "WWAN Map", cmd: 'AT+QMAP="WWAN"' },
-      { label: "Cell Locks", cmd: 'AT+QNWLOCK="common/4g";+QNWLOCK="common/5g"' },
-      { label: "MBN List", cmd: 'AT+QMBNCFG="List"' },
+      { label: "Data session", cmd: "AT+CGCONTRDP" },
+      { label: "WAN address map", cmd: 'AT+QMAP="WWAN"' },
+      { label: "Cell locks", cmd: 'AT+QNWLOCK="common/4g";+QNWLOCK="common/5g"' },
+      { label: "Carrier profiles", cmd: 'AT+QMBNCFG="List"' },
     ],
   },
 ];
 
 type ExtendedAtClass = AtClass | "blocked";
 
-const CLASS_BADGE: Record<ExtendedAtClass, { label: string; variant: "success" | "warning" | "danger" }> = {
-  read: { label: "read-only", variant: "success" },
-  caution: { label: "caution", variant: "warning" },
-  dangerous: { label: "dangerous", variant: "danger" },
-  blocked: { label: "blocked", variant: "danger" },
+const CLASS_WORD: Record<ExtendedAtClass, { label: string; tone: "good" | "warn" | "bad" }> = {
+  read: { label: "Read only", tone: "good" },
+  caution: { label: "Changes a setting", tone: "warn" },
+  dangerous: { label: "Dangerous", tone: "bad" },
+  blocked: { label: "Blocked", tone: "bad" },
 };
 
-function badgeForClass(cls: string) {
-  return CLASS_BADGE[cls as ExtendedAtClass] ?? { label: cls, variant: "danger" as const };
+function wordForClass(cls: string) {
+  return CLASS_WORD[cls as ExtendedAtClass] ?? { label: cls, tone: "bad" as const };
 }
 
 const CONFIRM_WORD = "SEND";
@@ -92,25 +93,35 @@ async function execAtCommand(
   }
 }
 
-/** Colour the modem's reply: final result codes get status colour, `+TAG:` prefixes go bold. */
+/** The modem's reply, line by line: `+TAG:` prefixes in ink, the final result code as a word. */
 function ResponseLines({ text, failed }: { text: string; failed: boolean }) {
   const lines = text.replace(/\r/g, "").split("\n");
   return (
     <>
       {lines.map((line, i) => {
         const t = line.trim();
-        if (t === "OK") return <div key={i} className="text-jade-ink font-semibold">OK</div>;
-        if (/^(\+CM[ES] )?ERROR/.test(t)) return <div key={i} className="text-crimson-ink font-semibold">{line}</div>;
+        if (t === "OK")
+          return (
+            <div key={i} className="font-semibold text-good-ink">
+              OK
+            </div>
+          );
+        if (/^(\+CM[ES] )?ERROR/.test(t))
+          return (
+            <div key={i} className="font-semibold text-bad-ink">
+              {line}
+            </div>
+          );
         const m = line.match(/^(\s*\+[A-Z0-9]+:)(.*)$/);
         if (m)
           return (
             <div key={i}>
-              <span className="font-semibold text-ink">{m[1]}</span>
-              <span className="text-ink-2">{m[2]}</span>
+              <span className="text-ink">{m[1]}</span>
+              {m[2]}
             </div>
           );
         return (
-          <div key={i} className={cn(failed ? "text-crimson-ink" : "text-ink-2", !line && "h-[1.4em]")}>
+          <div key={i} className={cn(failed && "text-bad-ink", !line && "h-[1.6em]")}>
             {line}
           </div>
         );
@@ -248,109 +259,86 @@ export function AtConsoleView({ header }: { header: HeaderFn }) {
   }
 
   const transcript = entries.map((x) => `> ${x.cmd}\n${x.resp}`).join("\n\n");
+  const classified = verdict && verdict.cmd === atInput.trim() ? verdict : null;
 
-  const presetButtons = (compact: boolean) =>
-    AT_PRESETS.map((grp) => (
-      <div key={grp.group} className={compact ? "contents" : "space-y-2"}>
-        {!compact && <div className="qm-eyebrow pt-2">{grp.group}</div>}
-        <div className={compact ? "contents" : "flex flex-wrap gap-1.5"}>
-        {grp.items.map((p) => (
-          <button
-            key={p.cmd}
-            type="button"
-            title={p.cmd}
-            disabled={Boolean(running)}
-            onClick={() => runAtCommand(p.cmd)}
-            className={cn(
-              "group text-left transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed",
-              "shrink-0 rounded-full border border-line bg-raised px-3.5 py-2 text-[12.5px] font-semibold text-ink hover:border-ember hover:text-ember-ink"
-            )}
-          >
-            {p.label}
-          </button>
-        ))}
-        </div>
-      </div>
-    ));
+  const presetChips = AT_PRESETS.flatMap((grp) => grp.items).map((p) => (
+    <PresetChip key={p.cmd} onClick={() => !running && void runAtCommand(p.cmd)}>
+      {p.label}
+    </PresetChip>
+  ));
 
   return (
     <>
       {header(
-        atLog.length > 0 ? (
-          <Button variant="secondary" size="sm" onClick={clearAt}>
-            <Eraser className="h-3.5 w-3.5" />
-            Clear screen
-          </Button>
-        ) : undefined
+        <Button variant="secondary" size="sm" className="max-lg:!flex-none" onClick={clearAt} disabled={atLog.length === 0} aria-label="Clear console">
+          Clear
+        </Button>
       )}
 
-      {/* Quick commands as chips on small screens */}
-      <div className="lg:hidden -mx-4 px-4 overflow-x-auto">
-        <div className="flex gap-1.5 w-max pb-1">{presetButtons(true)}</div>
-      </div>
+      <Cols first>
+        <section>
+          <div className="qm-sec-h flex-wrap">
+            <h2 className="qm-eyebrow">Modem console</h2>
+            {running ? (
+              <span className="inline-flex items-center gap-1.5 text-xs text-muted" aria-live="polite">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
+                Waiting for the modem
+              </span>
+            ) : (
+              !liveness.live && <StateWord tone="warn">{liveness.label.split(" ·")[0]}</StateWord>
+            )}
+            <span className="qm-meta">{entries.length > 0 && <CopyButton value={transcript} label="Copy all" />}</span>
+          </div>
 
-      <div className="grid gap-5 lg:grid-cols-12 items-start">
-        <div className="lg:col-span-8 min-w-0 space-y-2">
+          {/* Quick commands scroll sideways on small screens; the right column lists them on wide ones. */}
+          <div className="mb-3 overflow-x-auto lg:hidden" role="group" aria-label="Quick commands">
+            <div className="flex w-max gap-2">{presetChips}</div>
+          </div>
+
           <div
-            className="qm-card overflow-hidden flex flex-col"
+            className="flex flex-col overflow-hidden rounded-[6px] border border-rule bg-fill"
             onClick={(e) => {
               if ((e.target as HTMLElement).closest("button,a,pre")) return;
               if (!window.getSelection()?.toString()) inputRef.current?.focus();
             }}
           >
-            {/* Title bar */}
-            <div className="flex items-center justify-between gap-2 border-b border-line bg-sunk px-4 py-2.5">
-              <div className="flex items-center gap-2 min-w-0 font-mono text-[12px] text-ink-2">
-                <Terminal className="h-3.5 w-3.5 shrink-0 text-muted" />
-                <span className="truncate">cellcored ▸ /dev/smd11</span>
-                {running ? (
-                  <LiveDot tone="ember" />
-                ) : (
-                  <LiveDot tone={liveness.tone} />
-                )}
-                {!liveness.live && (
-                  <span className="text-[11px] font-sans font-semibold text-saffron-ink">
-                    {liveness.label.split(" ·")[0]}
-                  </span>
-                )}
-              </div>
-              {entries.length > 0 && <CopyButton value={transcript} label="Copy all" />}
-            </div>
-
-            {/* Scrollback */}
-            <div ref={scrollRef} className="h-[42vh] min-h-[260px] lg:h-[480px] overflow-y-auto bg-sunk/40 px-4 py-3 font-mono text-[12.5px] leading-[1.55]">
+            {/* Scrollback: oldest at the top, the prompt pinned underneath. */}
+            <div
+              ref={scrollRef}
+              tabIndex={0}
+              role="log"
+              aria-label="Console output"
+              className="h-[46vh] min-h-[260px] overflow-y-auto px-3 py-2 font-mono text-xs leading-[1.6] text-ink-2 lg:h-[480px]"
+            >
               {entries.length === 0 && !running && (
-                <div className="text-muted space-y-1">
-                  <div>Modem console ready. Commands run in a priority queue alongside the daemon.</div>
-                  <div>Type a command and press Enter, or pick one from Quick commands.</div>
+                <div className="font-sans text-sm text-muted">
+                  <p className="font-[550] text-ink">Nothing sent yet</p>
+                  <p className="mt-1 text-xs">Type an AT command below and press Enter, or pick a quick command. Replies appear here, oldest first.</p>
                 </div>
               )}
               {entries.map((item) => (
-                <div key={item.id} className="group py-2 first:pt-0">
+                <div key={item.id} className="border-b border-rule py-2 first:pt-0 last:border-0">
                   <div className="flex items-start justify-between gap-3">
-                    <div className="min-w-0 break-all">
-                      <span className="text-ember-ink font-bold select-none">❯ </span>
-                      <span className="font-semibold text-ink">{item.cmd}</span>
+                    <div className="min-w-0 break-all text-ink">
+                      <span className="select-none text-muted">&gt; </span>
+                      {item.cmd}
                     </div>
-                    <div className="flex shrink-0 items-center gap-2 text-[11px] text-muted">
-                      <span className={item.ok ? "text-jade-ink" : "text-crimson-ink"}>{item.ok ? "ok" : "err"}</span>
-                      <span className="qm-tabular">{item.latencyMs} ms</span>
-                      <span className="hidden sm:inline qm-tabular">{item.ts}</span>
-                      <CopyButton value={item.resp} className="opacity-60 group-hover:opacity-100" />
+                    <div className="flex shrink-0 items-center gap-2 text-2xs text-muted">
+                      {!item.ok && <span className="font-sans font-[550] text-bad-ink">Failed</span>}
+                      <span>{item.latencyMs} ms</span>
+                      <span className="max-sm:hidden">{item.ts}</span>
+                      <CopyButton value={item.resp} />
                     </div>
                   </div>
-                  <pre className="mt-1 whitespace-pre-wrap break-words pl-4 font-mono text-[12.5px]">
+                  <pre className="mt-0.5 whitespace-pre-wrap break-words pl-[2ch] font-mono">
                     <ResponseLines text={item.resp} failed={!item.ok} />
                   </pre>
                 </div>
               ))}
               {running && (
-                <div className="py-2">
-                  <span className="text-ember-ink font-bold">❯ </span>
-                  <span className="font-semibold text-ink">{running}</span>
-                  <div className="pl-4 text-muted">
-                    waiting for modem<span className="inline-block w-2 h-[1.1em] align-text-bottom ml-1 bg-ember qm-live-dot" />
-                  </div>
+                <div className="py-2 text-ink">
+                  <span className="select-none text-muted">&gt; </span>
+                  {running}
                 </div>
               )}
             </div>
@@ -361,9 +349,11 @@ export function AtConsoleView({ header }: { header: HeaderFn }) {
                 e.preventDefault();
                 void runAtCommand();
               }}
-              className="flex items-center gap-2 border-t border-line bg-raised px-3 sm:px-4 py-2.5"
+              className="flex items-center gap-2 border-t border-rule-strong bg-paper px-3 py-2"
             >
-              <span className="font-mono font-bold text-ember-ink select-none">❯</span>
+              <span className="select-none font-mono text-sm text-muted" aria-hidden>
+                &gt;
+              </span>
               <input
                 ref={inputRef}
                 value={atInput}
@@ -372,116 +362,125 @@ export function AtConsoleView({ header }: { header: HeaderFn }) {
                   setRecallIdx(-1);
                 }}
                 onKeyDown={onKeyDown}
-                placeholder="AT+QENG=&quot;servingcell&quot;"
+                placeholder={'AT+QENG="servingcell"'}
                 aria-label="AT command"
+                aria-describedby="at-class"
                 spellCheck={false}
                 autoCapitalize="characters"
                 autoComplete="off"
-                className="min-w-0 flex-1 h-10 bg-transparent font-mono text-[16px] sm:text-[13.5px] text-ink placeholder:text-muted/70 focus:outline-none"
+                className="h-11 min-w-0 flex-1 bg-transparent font-mono text-base text-ink placeholder:text-muted focus:outline-none lg:h-9 lg:text-sm"
               />
-              <Button type="submit" variant="primary" size="sm" disabled={Boolean(running) || !atInput.trim()} className="h-9">
-                {running ? "Running…" : "Run"}
-                <CornerDownLeft className="h-3.5 w-3.5" />
+              <Button type="submit" variant="primary" size="sm" disabled={Boolean(running) || !atInput.trim()} loading={Boolean(running)}>
+                Send
               </Button>
             </form>
-            {verdict && verdict.cmd === atInput.trim() && (
-              <div className="flex min-w-0 items-center gap-2 border-t border-line bg-raised px-3 sm:px-4 py-2 text-[12px]" aria-live="polite">
-                {verdict.v ? (
-                  <>
-                    <Badge variant={badgeForClass(verdict.v.class).variant} dot>
-                      {badgeForClass(verdict.v.class).label}
-                    </Badge>
-                    <span className="min-w-0 truncate text-muted">
-                      {verdict.v.parts.length > 1 ? `${verdict.v.parts.length} commands · ` : ""}
-                      {verdict.v.reason}
-                    </span>
-                  </>
-                ) : (
-                  <>
-                    <Badge variant="danger">refused</Badge>
-                    <span className="min-w-0 truncate text-crimson-ink">{verdict.error}</span>
-                  </>
-                )}
-              </div>
-            )}
+            <div id="at-class" className="flex min-h-9 min-w-0 items-center gap-2 border-t border-rule bg-paper px-3 text-xs" aria-live="polite">
+              {!classified ? (
+                <span className="text-muted">The gateway checks each command before it is sent.</span>
+              ) : classified.v ? (
+                <>
+                  <StateWord tone={wordForClass(classified.v.class).tone}>{wordForClass(classified.v.class).label}</StateWord>
+                  <span className="min-w-0 truncate text-muted">
+                    {classified.v.parts.length > 1 ? `${classified.v.parts.length} commands. ` : ""}
+                    {classified.v.reason}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <StateWord tone="bad">Refused</StateWord>
+                  <span className="min-w-0 truncate text-muted">{classified.error}</span>
+                </>
+              )}
+            </div>
           </div>
-          <div className="hidden sm:flex flex-wrap items-center gap-x-4 gap-y-1 px-1 text-[11.5px] text-muted">
-            <span className="flex items-center gap-1"><Kbd>↵</Kbd> run</span>
-            <span className="flex items-center gap-1"><Kbd>↑</Kbd><Kbd>↓</Kbd> recall</span>
-            <span className="flex items-center gap-1"><Kbd>Esc</Kbd> clear line</span>
-            <span className="flex items-center gap-1"><Kbd>Ctrl</Kbd><Kbd>L</Kbd> clear screen</span>
-            <span className="ml-auto">Keeps the last 15 replies · 30 s timeout (60 s scans)</span>
-          </div>
-        </div>
 
-        <Card className="hidden lg:block lg:col-span-4 min-w-0 space-y-1">
-          <div>
-            <div className="qm-display text-[1.05rem] font-semibold text-ink">Quick commands</div>
-            <p className="text-[12px] text-muted">Click to run instantly · hover to see the command</p>
+          <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted max-lg:hidden">
+            <span className="flex items-center gap-1">
+              <Kbd>↵</Kbd> send
+            </span>
+            <span className="flex items-center gap-1">
+              <Kbd>↑</Kbd>
+              <Kbd>↓</Kbd> earlier commands
+            </span>
+            <span className="flex items-center gap-1">
+              <Kbd>Esc</Kbd> clear the line
+            </span>
+            <span className="flex items-center gap-1">
+              <Kbd>Ctrl</Kbd>
+              <Kbd>L</Kbd> clear the console
+            </span>
           </div>
-          <div className="space-y-2">{presetButtons(false)}</div>
+          <p className="mt-2 text-xs text-muted">Keeps the last 15 replies. Commands time out after 30 s, network scans after 60 s.</p>
+        </section>
+
+        <section className="max-lg:hidden">
+          <CardHeader title="Quick commands" meta="Sent as soon as you pick one" />
+          {AT_PRESETS.map((grp) => (
+            <div key={grp.group} className="border-b border-rule py-3 first:pt-0 last:border-0">
+              <div className="mb-2 text-xs text-muted">{grp.group}</div>
+              <div className="flex flex-wrap gap-2">
+                {grp.items.map((p) => (
+                  <span key={p.cmd} title={p.cmd}>
+                    <PresetChip onClick={() => !running && void runAtCommand(p.cmd)}>{p.label}</PresetChip>
+                  </span>
+                ))}
+              </div>
+            </div>
+          ))}
           {recall.length > 0 && (
-            <div className="mt-4 border-t border-line pt-2">
-              <div className="qm-eyebrow pt-2 pb-1">Recent</div>
-              {recall.slice(0, 6).map((c) => (
-                <button
-                  key={c}
-                  type="button"
-                  onClick={() => {
-                    setAtInput(c);
-                    if (!document.querySelector('[role="dialog"]')) inputRef.current?.focus();
-                  }}
-                  className="block w-full truncate rounded-xl px-2 py-1.5 text-left font-mono text-[12px] text-ink-2 hover:bg-sunk hover:text-ink cursor-pointer"
-                  title="Put in the prompt"
-                >
-                  {c}
-                </button>
-              ))}
+            <div className="mt-5 border-t border-rule pt-4">
+              <div className="qm-sec-h">
+                <h3 className="qm-eyebrow">Sent this session</h3>
+                <span className="qm-meta">Pick one to edit it</span>
+              </div>
+              <ul>
+                {recall.slice(0, 6).map((c) => (
+                  <li key={c}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAtInput(c);
+                        if (!document.querySelector('[role="dialog"]')) inputRef.current?.focus();
+                      }}
+                      className="block h-8 w-full truncate rounded-[6px] px-2 text-left font-mono text-xs text-ink-2 hover:bg-fill hover:text-ink"
+                    >
+                      {c}
+                    </button>
+                  </li>
+                ))}
+              </ul>
             </div>
           )}
-        </Card>
-      </div>
-      <Modal
-        open={pending !== null}
-        onClose={() => setPending(null)}
-        title={pending?.v?.class === "caution" ? "Run a long-blocking scan command?" : "Send a dangerous AT command?"}
-      >
+        </section>
+      </Cols>
+
+      <Modal open={pending !== null} onClose={() => setPending(null)} title={pending?.v?.class === "caution" ? "Run a long network scan?" : "Send this command?"}>
         {pending && (
-          <div className="space-y-3">
-            <div className="rounded-xl border border-line bg-sunk px-3 py-2 font-mono text-[12.5px] text-ink break-all">{pending.cmd}</div>
-            {pending.v && (
-              <ul className="space-y-1">
+          <>
+            <div className="qm-raw break-all text-ink">{pending.cmd}</div>
+            {pending.v && pending.v.parts.some((p) => p.class !== "read") && (
+              <ul className="mt-3 border-t border-rule">
                 {pending.v.parts
                   .filter((p) => p.class !== "read")
                   .map((p, i) => (
-                    <li key={i} className="flex items-start gap-2 text-[12.5px]">
-                      <Badge variant={badgeForClass(p.class).variant}>{badgeForClass(p.class).label}</Badge>
-                      <span>
-                        <span className="font-mono text-ink">{p.name}</span> {p.reason}
-                      </span>
+                    <li key={i} className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 border-b border-rule py-2 text-sm last:border-0">
+                      <span className="font-mono text-ink">{p.name}</span>
+                      <StateWord tone={wordForClass(p.class).tone}>{wordForClass(p.class).label}</StateWord>
+                      <span className="basis-full text-xs text-muted">{p.reason}</span>
                     </li>
                   ))}
               </ul>
             )}
-            <div className="rounded-xl border border-crimson/40 bg-crimson-soft p-3 space-y-2">
-              <p className="flex gap-2 text-[12.5px] text-crimson-ink">
-                <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
-                <span>This modem is the backup WAN. The command can drop the cellular link or change modem identity until it is undone, and it is recorded in the audit log.</span>
-              </p>
-              <label className="block text-[12px] font-semibold text-ink-2">
-                Type <span className="font-mono text-ink">{CONFIRM_WORD}</span> to continue
-                <Input
-                  autoFocus
-                  className="mt-1.5 font-mono"
-                  value={typed}
-                  onChange={(e) => setTyped(e.target.value)}
-                  autoComplete="off"
-                  spellCheck={false}
-                  aria-label={`Type ${CONFIRM_WORD} to confirm`}
-                />
-              </label>
-            </div>
-            <div className="flex flex-wrap justify-end gap-2 pt-1">
+            <Callout tone={pending.v?.class === "caution" ? "warn" : "bad"} className="mt-3" title={pending.v?.class === "caution" ? "The modem stops answering while it scans" : "This can take the connection down"}>
+              {pending.v?.class === "caution"
+                ? "A scan can take up to a minute. Data may pause until it finishes."
+                : "The command can drop the cellular link or change how the modem identifies itself, and it stays that way until you undo it. It is recorded in the audit log."}
+            </Callout>
+            <label className="mt-4 block text-xs font-[550] text-ink-2">
+              Type <span className="font-mono text-ink">{CONFIRM_WORD}</span> to continue
+              <Input autoFocus className="mt-1.5 font-mono" value={typed} onChange={(e) => setTyped(e.target.value)} autoComplete="off" spellCheck={false} aria-label={`Type ${CONFIRM_WORD} to confirm`} />
+            </label>
+            <div className="mt-5 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
               <Button variant="secondary" onClick={() => setPending(null)}>
                 Cancel
               </Button>
@@ -497,7 +496,7 @@ export function AtConsoleView({ header }: { header: HeaderFn }) {
                 Send command
               </Button>
             </div>
-          </div>
+          </>
         )}
       </Modal>
     </>

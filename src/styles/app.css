@@ -93,8 +93,10 @@
     border-top: 1px solid var(--qm-line);
   }
   .qm-cols:first-child > *,
-  .qm-cols[data-first] > * {
-    padding-top: 0;
+  .qm-cols[data-first] > *,
+  .qm-cols:first-child > :first-child,
+  .qm-cols[data-first] > :first-child {
+    padding-top: 4px;
   }
 }
 

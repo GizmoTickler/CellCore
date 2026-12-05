@@ -1,6 +1,6 @@
 import { useCallback, useState } from "react";
 import type React from "react";
-import { FileDown, Loader2 } from "lucide-react";
+import { FileDown } from "lucide-react";
 import { Button, PageHeader } from "../components/ui";
 import { apiFetch } from "../lib/api";
 import { useSubRoute } from "../stores/route-store";
@@ -22,16 +22,9 @@ function snapshotFilename(now = new Date()): string {
 }
 
 export function DiagnosticsPage() {
-  const [tab, setTab] = useSubRoute<DiagTab>("/diagnostics", DIAG_TABS, "speedtest");
+  const [tab] = useSubRoute<DiagTab>("/diagnostics", DIAG_TABS, "speedtest");
   const [snapBusy, setSnapBusy] = useState(false);
   const pushToast = useToastStore((s) => s.push);
-
-  const onSubChange = useCallback(
-    (id: string) => {
-      if ((DIAG_TABS as readonly string[]).includes(id)) setTab(id as DiagTab);
-    },
-    [setTab]
-  );
 
   const handleDiagnosticSnapshot = useCallback(async () => {
     if (snapBusy) return;
@@ -51,7 +44,7 @@ export function DiagnosticsPage() {
       pushToast(
         "Diagnostic snapshot downloaded",
         "success",
-        `${filename} · Redacted (zero IMEI, ICCID, or tokens)`
+        `${filename}. Serial numbers, SIM identifiers and tokens are left out.`
       );
     } catch (e) {
       pushToast(
@@ -69,19 +62,20 @@ export function DiagnosticsPage() {
     <PageHeader
       section="/diagnostics"
       sub={tab}
-      onSubChange={onSubChange}
       actions={
         <>
           {actions}
           <Button
             variant="secondary"
             size="sm"
+            className="max-lg:!flex-none"
             onClick={() => void handleDiagnosticSnapshot()}
-            disabled={snapBusy}
-            title="Download redacted JSON snapshot (zero IMEI, ICCID, or tokens)"
+            loading={snapBusy}
+            aria-label="Diagnostic snapshot"
+            title="Downloads a JSON report of the gateway's state. Serial numbers, SIM identifiers and tokens are left out."
           >
-            {snapBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FileDown className="h-3.5 w-3.5" />}
-            {snapBusy ? "Capturing…" : "Diagnostic Snapshot"}
+            {!snapBusy && <FileDown className="h-3.5 w-3.5" aria-hidden />}
+            <span className="max-lg:hidden">Diagnostic snapshot</span>
           </Button>
         </>
       }
@@ -89,7 +83,7 @@ export function DiagnosticsPage() {
   );
 
   return (
-    <div className="space-y-6">
+    <div>
       {tab === "speedtest" && <SpeedtestView header={header} />}
       {tab === "health" && <HealthView header={header} />}
       {tab === "latency" && <LatencyView header={header} />}

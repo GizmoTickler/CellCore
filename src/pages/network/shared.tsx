@@ -1,5 +1,4 @@
 import type React from "react";
-import { HardDrive, Zap } from "lucide-react";
 import { cn } from "../../lib/utils";
 import type { MpdnRule } from "../../types/cellcore";
 
@@ -68,7 +67,7 @@ export function netmaskBits(mask: string | undefined): number | null {
 /** "/22 · 1,022 addresses" style summary for a dotted netmask. */
 export function netmaskSummary(mask: string | undefined): string {
   const bits = netmaskBits(mask);
-  if (bits == null) return mask || "--";
+  if (bits == null) return mask || "—";
   const hosts = bits >= 31 ? 2 ** (32 - bits) : 2 ** (32 - bits) - 2;
   return `/${bits} · ${hosts.toLocaleString()} addresses`;
 }
@@ -79,78 +78,106 @@ export function splitUnit(s: string): [string, string] {
   return i > 0 ? [s.slice(0, i), s.slice(i + 1)] : [s, ""];
 }
 
-export function BigValue({
-  value,
-  unit,
-  className,
-  unitClassName,
-}: {
-  value: React.ReactNode;
-  unit?: React.ReactNode;
-  className?: string;
-  unitClassName?: string;
-}) {
+/**
+ * What applying does and whether it survives a reboot, as one muted line under a block's actions.
+ * Every settings block ends with one so the consequence is never a guess.
+ */
+export function ApplyNote({ effect, persist }: { effect: React.ReactNode; persist: React.ReactNode }) {
   return (
-    <div className={cn("qm-display font-semibold leading-none text-ink qm-tabular", className)}>
-      {value}
-      {unit && <span className={cn("ml-1.5 text-[0.42em] font-semibold text-muted align-baseline", unitClassName)}>{unit}</span>}
+    <p className="mt-3 max-w-prose text-xs text-muted [overflow-wrap:anywhere]">
+      {effect} {persist}
+    </p>
+  );
+}
+
+/** A row of shortcuts that fill the inputs beside them (they never apply anything). */
+export function Presets({ label = "Quick fill", children }: { label?: string; children: React.ReactNode }) {
+  return (
+    <div className="mt-2 flex flex-wrap items-center gap-2">
+      <span className="text-xs text-muted">{label}</span>
+      {children}
+    </div>
+  );
+}
+
+export function PresetChip({ active, onClick, children }: { active?: boolean; onClick: () => void; children: React.ReactNode }) {
+  return (
+    <button
+      type="button"
+      aria-pressed={!!active}
+      onClick={onClick}
+      className={cn(
+        "qm-touch inline-flex h-[30px] items-center justify-center rounded-[6px] border px-2.5 text-xs font-[550] whitespace-nowrap",
+        active ? "border-ink-2 bg-fill text-ink" : "border-rule-strong text-ink-2 hover:bg-fill hover:text-ink"
+      )}
+    >
+      {children}
+    </button>
+  );
+}
+
+/** The button row that ends a settings block. */
+export function Actions({ children, className }: { children: React.ReactNode; className?: string }) {
+  return <div className={cn("mt-4 flex flex-wrap items-center gap-2 max-sm:[&>.qm-btn]:flex-1", className)}>{children}</div>;
+}
+
+/** A headline figure with its unit: the one big number of a section. */
+export function BigFigure({ value, unit, size = "lg", className }: { value: React.ReactNode; unit?: React.ReactNode; size?: "md" | "lg"; className?: string }) {
+  return (
+    <div className={cn("qm-fig flex items-baseline gap-1.5 text-ink", size === "lg" ? "qm-fig-lg" : "qm-fig-md", className)}>
+      <span className="min-w-0 truncate">{value}</span>
+      {unit && <span className="qm-unit text-sm">{unit}</span>}
     </div>
   );
 }
 
 /**
- * Small footer that says what Apply does and whether the setting survives a reboot.
- * Every settings card ends with one so the consequence is never a guess.
+ * One choice out of a few where each needs a sentence: a ruled list of radio rows. The current
+ * choice carries the accent mark and an "In use" badge; picking another calls `onPick`.
  */
-export function ApplyNote({ effect, persist }: { effect: React.ReactNode; persist: React.ReactNode }) {
-  return (
-    <div className="grid gap-2 sm:grid-cols-2 break-words border-t border-line pt-3.5 text-[12px] leading-snug text-ink-2">
-      {/* overflow-wrap:anywhere also lowers the min-content width, so a long path (e.g. /etc/cellcore/...)
-          wraps instead of widening the grid track past the card at 1024 px. */}
-      <div className="flex min-w-0 items-start gap-2">
-        <Zap className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ember-ink" />
-        <span className="min-w-0 [overflow-wrap:anywhere]">{effect}</span>
-      </div>
-      <div className="flex min-w-0 items-start gap-2">
-        <HardDrive className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted" />
-        <span className="min-w-0 [overflow-wrap:anywhere]">{persist}</span>
-      </div>
-    </div>
-  );
-}
-
-/** Field label with plain-language name first and the technical term as secondary text. */
-export function FieldLabel({ children, term, htmlFor }: { children: React.ReactNode; term?: string; htmlFor?: string }) {
-  return (
-    <label htmlFor={htmlFor} className="mb-1.5 flex items-baseline justify-between gap-2 text-[12.5px] font-semibold text-ink-2">
-      <span>{children}</span>
-      {term && <span className="font-mono text-[11px] font-medium text-muted">{term}</span>}
-    </label>
-  );
-}
-
-/** Fill-the-inputs shortcut chip (never applies anything by itself). */
-export function PresetChip({
-  active,
-  onClick,
-  children,
+export function ChoiceList<T extends string>({
+  ariaLabel,
+  options,
+  value,
+  onPick,
+  disabled,
 }: {
-  active?: boolean;
-  onClick: () => void;
-  children: React.ReactNode;
+  ariaLabel: string;
+  options: ReadonlyArray<{ id: T; title: string; body: string }>;
+  value: T;
+  onPick: (id: T) => void;
+  /** Options that cannot be picked right now. */
+  disabled?: (id: T) => boolean;
 }) {
   return (
-    <button
-      type="button"
-      onClick={onClick}
-      className={cn(
-        "inline-flex h-8 items-center rounded-full border px-3 text-[12px] font-semibold transition cursor-pointer whitespace-nowrap",
-        active
-          ? "border-ember/50 bg-ember-soft text-ember-ink"
-          : "border-line bg-raised text-ink-2 hover:border-line-strong hover:text-ink"
-      )}
-    >
-      {children}
-    </button>
+    <div role="radiogroup" aria-label={ariaLabel} className="border-t border-rule">
+      {options.map((o) => {
+        const on = value === o.id;
+        return (
+          <button
+            key={o.id}
+            type="button"
+            role="radio"
+            aria-checked={on}
+            disabled={!on && !!disabled?.(o.id)}
+            onClick={() => !on && onPick(o.id)}
+            className={cn("flex w-full items-start gap-3 border-b border-rule py-3 text-left disabled:opacity-55", !on && "enabled:hover:bg-fill/60")}
+          >
+            <span aria-hidden className={cn("mt-0.5 grid h-4 w-4 shrink-0 place-items-center rounded-full border-[1.5px]", on ? "border-accent" : "border-ctl")}>
+              {on && <span className="h-2 w-2 rounded-full bg-accent" />}
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="block font-[550] text-ink">{o.title}</span>
+              <span className="mt-0.5 block max-w-prose text-xs text-muted">{o.body}</span>
+            </span>
+            {on && (
+              <span className="qm-badge" data-tone="info">
+                In use
+              </span>
+            )}
+          </button>
+        );
+      })}
+    </div>
   );
 }

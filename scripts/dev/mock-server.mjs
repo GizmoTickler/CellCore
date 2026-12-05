@@ -37,6 +37,7 @@ import { dirname, extname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { bootstrap, liveFrames, coreRoutes } from "./fixtures/core.mjs";
 import { viewRoutes } from "./fixtures/views.mjs";
+import { netdiagRoutes, netdiagOverrides } from "./fixtures/netdiag.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, "../..");
@@ -54,7 +55,7 @@ const MIME = {
   ".txt": "text/plain; charset=utf-8",
 };
 
-export const SCENARIOS = ["online", "degraded", "offline", "noservice", "radio-off", "failover", "empty", "stale", "down", "login-error"];
+export const SCENARIOS = ["online", "degraded", "offline", "noservice", "radio-off", "failover", "empty", "stale", "down", "login-error", "speedtest"];
 
 function cookies(req) {
   const out = {};
@@ -144,7 +145,7 @@ function wsAccept(req, socket) {
 
 export function createMockServer({ dist = join(ROOT, "dist"), quiet = true } = {}) {
   const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
-  const routes = { ...viewRoutes, ...coreRoutes };
+  const routes = { ...viewRoutes, ...netdiagRoutes, ...coreRoutes, ...netdiagOverrides };
   const log = { requests: [], unmocked: new Set() };
 
   const server = http.createServer(async (req, res) => {

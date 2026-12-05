@@ -1,7 +1,6 @@
 import { useDraft } from "../../lib/draft";
-import { Globe, Ruler, Timer } from "lucide-react";
-import { Badge, Button, Card, CardHeader, Input } from "../../components/ui";
-import { ApplyNote, BigValue, FieldLabel, PresetChip, type NetMutator, type NetworkLanResponse } from "./shared";
+import { Button, Card, CardHeader, Field, Input, KV, KVGrid, StateWord } from "../../components/ui";
+import { Actions, ApplyNote, PresetChip, Presets, type NetMutator, type NetworkLanResponse } from "./shared";
 
 const TTL_PRESETS = [64, 65, 128];
 const MTU_PRESETS = [1500, 1460, 1420, 1280];
@@ -35,44 +34,31 @@ export function PolicyView({ d, net }: { d: NetworkLanResponse | undefined; net:
   const liveDns = dnsFromOption(d?.dns?.uciOption);
   const dnsCustom = !!d?.dns?.uciOption;
 
+  const inRange = (v: string, lo: number, hi: number) => /^\d+$/.test(v.trim()) && Number(v) >= lo && Number(v) <= hi;
+  const ttlErr = ttlVal !== "" && !inRange(ttlVal, 1, 255) ? "Enter a value from 1 to 255." : undefined;
+  const hlErr = hlVal !== "" && !inRange(hlVal, 1, 255) ? "Enter a value from 1 to 255." : undefined;
+  const mtuErr = mtuVal !== "" && !inRange(mtuVal, 1280, 1500) ? "Enter a value from 1280 to 1500." : undefined;
+
   return (
-    <div className="grid gap-5 lg:grid-cols-12">
+    <div>
       {/* TTL / hop limit */}
-      <Card className="lg:col-span-7 min-w-0 space-y-5">
+      <Card>
         <CardHeader
           title="Outgoing hop count"
-          subtitle="Rewrites the TTL on everything leaving over cellular, so LAN traffic looks like it came from the gateway itself"
-          icon={<Timer className="h-4 w-4" />}
-          action={
-            ttlOn ? (
-              <Badge variant="success" dot>
-                Override on
-              </Badge>
-            ) : (
-              <Badge variant="neutral">Off</Badge>
-            )
-          }
-         
+          subtitle="Rewrites the hop count (TTL) on everything leaving over cellular, so traffic from LAN devices looks like it came from the gateway itself."
+          meta={d ? <StateWord tone={ttlOn ? "good" : "muted"}>{ttlOn ? "Override on" : "Off"}</StateWord> : undefined}
         />
-
-        <div className="grid grid-cols-2 gap-3">
-          <div className="qm-subcard p-4">
-            <div className="text-[12px] font-semibold text-muted">
-              IPv4 <span className="font-mono font-medium">· TTL</span>
-            </div>
-            <BigValue value={ttlOn ? d?.ttl?.ttl ?? "--" : "As sent"} className={ttlOn ? "mt-2 text-[2.4rem]" : "mt-3 text-[1.35rem] text-muted"} />
-          </div>
-          <div className="qm-subcard p-4">
-            <div className="text-[12px] font-semibold text-muted">
-              IPv6 <span className="font-mono font-medium">· hop limit</span>
-            </div>
-            <BigValue value={ttlOn ? d?.ttl?.hl ?? "--" : "As sent"} className={ttlOn ? "mt-2 text-[2.4rem]" : "mt-3 text-[1.35rem] text-muted"} />
-          </div>
-        </div>
-
-        <div className="space-y-3">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="mr-1 text-[12px] text-muted">Quick fill</span>
+        <KVGrid cols={2}>
+          <KV label="IPv4 TTL now" text={!ttlOn}>
+            {ttlOn ? d?.ttl?.ttl ?? "—" : "As sent"}
+          </KV>
+          <KV label="IPv6 hop limit now" text={!ttlOn}>
+            {ttlOn ? d?.ttl?.hl ?? "—" : "As sent"}
+          </KV>
+        </KVGrid>
+        <Field label="IPv4 TTL" hint="1 to 255. Most plans expect 64 or 65." htmlFor="ttl-v4" edited={ttlD.dirty} error={ttlErr}>
+          <Input id="ttl-v4" type="number" inputMode="numeric" min={1} max={255} value={ttlVal} onChange={(e) => setTtlVal(e.target.value)} className="font-mono" aria-invalid={!!ttlErr} aria-describedby={ttlErr ? "ttl-v4-error" : undefined} />
+          <Presets>
             {TTL_PRESETS.map((v) => (
               <PresetChip
                 key={v}
@@ -85,203 +71,148 @@ export function PolicyView({ d, net }: { d: NetworkLanResponse | undefined; net:
                 {v}
               </PresetChip>
             ))}
-          </div>
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <FieldLabel htmlFor="ttl-v4" term="1–255">IPv4 TTL</FieldLabel>
-              <Input id="ttl-v4" type="number" min={1} max={255} value={ttlVal} onChange={(e) => setTtlVal(e.target.value)} className="qm-tabular" />
-            </div>
-            <div>
-              <FieldLabel htmlFor="ttl-v6" term="1–255">IPv6 hop limit</FieldLabel>
-              <Input id="ttl-v6" type="number" min={1} max={255} value={hlVal} onChange={(e) => setHlVal(e.target.value)} className="qm-tabular" />
-            </div>
-          </div>
-          <div className="flex flex-wrap gap-2">
-            <Button
-              variant="primary"
-              disabled={busy === "ttl"}
-              onClick={() =>
-                apply(
-                  "ttl",
-                  { action: "ttl", enabled: true, ttl: Number(ttlVal) || 65, hl: Number(hlVal) || 65 },
-                  "Applied TTL / Hop Limit override",
-                  [ttlD, hlD]
-                )
-              }
-            >
-              {ttlOn ? "Update override" : "Turn on override"}
-            </Button>
-            <Button
-              variant="ghost"
-              disabled={busy === "ttl"}
-              onClick={() => apply("ttl", { action: "ttl", enabled: false, ttl: 0, hl: 0 }, "Disabled TTL override", [ttlD, hlD])}
-            >
-              Turn off
-            </Button>
-          </div>
-        </div>
-
-        <ApplyNote
-          effect="Applies instantly to the cellular interfaces (mangle rule on rmnet+). Open connections aren't interrupted."
-          persist="Saved as a firewall include, so it comes back after reboot."
-        />
+          </Presets>
+        </Field>
+        <Field label="IPv6 hop limit" hint="The same setting for IPv6 traffic." htmlFor="ttl-v6" edited={hlD.dirty} error={hlErr}>
+          <Input id="ttl-v6" type="number" inputMode="numeric" min={1} max={255} value={hlVal} onChange={(e) => setHlVal(e.target.value)} className="font-mono" aria-invalid={!!hlErr} aria-describedby={hlErr ? "ttl-v6-error" : undefined} />
+        </Field>
+        <Actions>
+          <Button
+            variant="primary"
+            loading={busy === "ttl"}
+            disabled={busy === "ttl"}
+            onClick={() =>
+              apply(
+                "ttl",
+                { action: "ttl", enabled: true, ttl: Number(ttlVal) || 65, hl: Number(hlVal) || 65 },
+                "Applied TTL / Hop Limit override",
+                [ttlD, hlD]
+              )
+            }
+          >
+            {ttlOn ? "Update override" : "Turn on override"}
+          </Button>
+          <Button variant="ghost" disabled={busy === "ttl" || !ttlOn} onClick={() => apply("ttl", { action: "ttl", enabled: false, ttl: 0, hl: 0 }, "Disabled TTL override", [ttlD, hlD])}>
+            Turn off
+          </Button>
+        </Actions>
+        <ApplyNote effect="Applies at once to the cellular interfaces; open connections are not interrupted." persist="Saved, so it comes back after a restart." />
       </Card>
 
       {/* MTU */}
-      <Card className="lg:col-span-5 min-w-0 space-y-5">
+      <Card>
         <CardHeader
           title="Largest packet size"
-          subtitle="Lower it if some sites stall or VPNs misbehave"
-          icon={<Ruler className="h-4 w-4" />}
-          action={<Badge variant={mtuCustom ? "warning" : "neutral"}>{mtuCustom ? "Custom" : "Default"}</Badge>}
-         
+          subtitle="The MTU of the cellular interface. Lower it if some sites stall or a VPN misbehaves."
+          meta={d ? <StateWord tone={mtuCustom ? "info" : "muted"}>{mtuCustom ? "Custom" : "Default"}</StateWord> : undefined}
         />
-        <div className="qm-subcard p-4">
-          <div className="text-[12px] font-semibold text-muted">
-            Cellular interface <span className="font-mono font-medium">· MTU</span>
+        <KVGrid cols={2}>
+          <KV label="Size now">{d?.mtu?.value ?? 1500} bytes</KV>
+        </KVGrid>
+        <Field label="New size" hint="1280 to 1500 bytes." htmlFor="mtu" edited={mtuD.dirty} error={mtuErr}>
+          <div className="flex items-center gap-2">
+            <Input id="mtu" type="number" inputMode="numeric" min={1280} max={1500} value={mtuVal} onChange={(e) => setMtuVal(e.target.value)} className="font-mono" aria-invalid={!!mtuErr} aria-describedby={mtuErr ? "mtu-error" : undefined} />
+            <span className="text-xs text-muted">bytes</span>
           </div>
-          <BigValue value={d?.mtu?.value ?? 1500} unit="bytes" className="mt-2 text-[2.4rem]" />
-        </div>
-
-        <div className="space-y-3">
-          <div className="flex flex-wrap items-center gap-1.5">
+          <Presets>
             {MTU_PRESETS.map((v) => (
               <PresetChip key={v} active={mtuVal === String(v)} onClick={() => setMtuVal(String(v))}>
                 {v}
               </PresetChip>
             ))}
-          </div>
-          <div>
-            <FieldLabel htmlFor="mtu" term="1280–1500">New size</FieldLabel>
-            <Input id="mtu" type="number" min={1280} max={1500} value={mtuVal} onChange={(e) => setMtuVal(e.target.value)} className="qm-tabular" />
-          </div>
-          <div className="flex flex-wrap gap-2">
-            <Button
-              variant="primary"
-              disabled={busy === "mtu"}
-              onClick={() => apply("mtu", { action: "mtu", enabled: true, mtu: Number(mtuVal) || 1420 }, `Set MTU to ${mtuVal}`, [mtuD])}
-            >
-              Set to {mtuVal || "…"}
-            </Button>
-            <Button
-              variant="ghost"
-              disabled={busy === "mtu"}
-              onClick={() => apply("mtu", { action: "mtu", enabled: false, mtu: 1500 }, "Reset MTU to 1500", [mtuD])}
-            >
-              Reset to 1500
-            </Button>
-          </div>
-        </div>
-
-        <ApplyNote
-          effect="Changes every rmnet data interface immediately."
-          persist="A custom size is saved and re-applied at boot; Reset removes it."
-        />
+          </Presets>
+        </Field>
+        <Actions>
+          <Button
+            variant="primary"
+            loading={busy === "mtu"}
+            disabled={busy === "mtu"}
+            onClick={() => apply("mtu", { action: "mtu", enabled: true, mtu: Number(mtuVal) || 1420 }, `Set MTU to ${mtuVal}`, [mtuD])}
+          >
+            Set to {mtuVal || "…"}
+          </Button>
+          <Button variant="ghost" disabled={busy === "mtu" || !mtuCustom} onClick={() => apply("mtu", { action: "mtu", enabled: false, mtu: 1500 }, "Reset MTU to 1500", [mtuD])}>
+            Reset to 1500
+          </Button>
+        </Actions>
+        <ApplyNote effect="Changes every cellular data interface immediately." persist="A custom size is saved and applied again at boot; Reset removes it." />
       </Card>
 
       {/* LAN DNS */}
-      <Card className="lg:col-span-12 min-w-0 space-y-5">
+      <Card>
         <CardHeader
           title="DNS for LAN devices"
-          subtitle="Which resolvers the gateway tells DHCP clients to use"
-          icon={<Globe className="h-4 w-4" />}
-          action={
-            <Badge variant={dnsCustom ? "success" : "neutral"} dot={dnsCustom}>
-              {dnsCustom ? "Custom DNS" : "Carrier Auto"}
-            </Badge>
-          }
-         
+          subtitle="Which name servers the gateway tells devices to use when they join the network."
+          meta={d ? <StateWord tone={dnsCustom ? "good" : "muted"}>{dnsCustom ? "Custom servers" : "Carrier servers"}</StateWord> : undefined}
         />
-
-        <div className="grid gap-5 lg:grid-cols-12">
-          <div className="lg:col-span-5 min-w-0 space-y-3">
-            <div className="text-[12px] font-semibold text-muted">
-              Handing out now <span className="font-mono font-medium">· DHCP option 6</span>
-            </div>
-            {dnsCustom ? (
-              <ol className="space-y-2">
-                {(liveDns.length ? liveDns : [d?.dns?.uciOption ?? ""]).map((s, i) => (
-                  <li key={`${s}-${i}`} className="qm-subcard flex items-center gap-3 px-4 py-3">
-                    <span className="text-[11px] font-semibold text-muted w-16">{i === 0 ? "Primary" : i === 1 ? "Secondary" : `#${i + 1}`}</span>
-                    <span className="font-mono text-[15px] font-semibold text-ink">{s}</span>
-                  </li>
-                ))}
-              </ol>
-            ) : (
-              <div className="qm-subcard px-4 py-4">
-                <div className="qm-display text-[1.35rem] font-semibold text-ink">Carrier DNS</div>
-                <div className="mt-1 text-[12.5px] text-muted">Devices get the gateway as resolver, which forwards to the carrier's servers.</div>
-              </div>
-            )}
-            {d?.dhcpDnsRaw?.trim() && (
-              <details className="text-[12px] text-muted">
-                <summary className="cursor-pointer select-none font-semibold">Modem's own DHCP DNS report</summary>
-                <pre className="mt-2 qm-subcard p-3 font-mono text-[11.5px] whitespace-pre-wrap break-all text-ink-2">{d.dhcpDnsRaw.trim()}</pre>
-              </details>
-            )}
-          </div>
-
-          <div className="lg:col-span-7 min-w-0 space-y-3">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="mr-1 text-[12px] text-muted">Quick fill</span>
-              {DNS_PRESETS.map((p) => (
-                <PresetChip
-                  key={p.label}
-                  active={dns1 === p.servers[0] && dns2 === p.servers[1]}
-                  onClick={() => {
-                    setDns1(p.servers[0]);
-                    setDns2(p.servers[1]);
-                  }}
-                >
-                  {p.label}
-                </PresetChip>
-              ))}
-            </div>
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div>
-                <FieldLabel htmlFor="dns1" term="IPv4">Primary</FieldLabel>
-                <Input id="dns1" value={dns1} onChange={(e) => setDns1(e.target.value)} placeholder="1.1.1.1" className="font-mono" />
-              </div>
-              <div>
-                <FieldLabel htmlFor="dns2" term="IPv4">Secondary</FieldLabel>
-                <Input id="dns2" value={dns2} onChange={(e) => setDns2(e.target.value)} placeholder="8.8.8.8" className="font-mono" />
-              </div>
-            </div>
-            <div className="flex flex-wrap gap-2">
-              <Button
-                variant="primary"
-                disabled={busy === "dns"}
-                onClick={() =>
-                  apply(
-                    "dns",
-                    {
-                      action: "dns",
-                      enabled: true,
-                      nic: "lan",
-                      servers: [dns1.trim(), dns2.trim()].filter(Boolean),
-                    },
-                    "Applied custom LAN DHCP DNS",
-                    [dns1D, dns2D]
-                  )
-                }
+        <KVGrid cols={2}>
+          {dnsCustom ? (
+            (liveDns.length ? liveDns : [d?.dns?.uciOption ?? ""]).map((s, i) => (
+              <KV key={`${s}-${i}`} label={i === 0 ? "Primary now" : i === 1 ? "Secondary now" : `Server ${i + 1} now`}>
+                {s}
+              </KV>
+            ))
+          ) : (
+            <KV label="Handing out now" text>
+              The gateway, forwarding to the carrier
+            </KV>
+          )}
+        </KVGrid>
+        <Field label="Primary server" hint="An IPv4 address." htmlFor="dns1" edited={dns1D.dirty}>
+          <Input id="dns1" value={dns1} onChange={(e) => setDns1(e.target.value)} placeholder="1.1.1.1" className="font-mono" inputMode="decimal" autoCapitalize="off" spellCheck={false} />
+          <Presets>
+            {DNS_PRESETS.map((p) => (
+              <PresetChip
+                key={p.label}
+                active={dns1 === p.servers[0] && dns2 === p.servers[1]}
+                onClick={() => {
+                  setDns1(p.servers[0]);
+                  setDns2(p.servers[1]);
+                }}
               >
-                Use these servers
-              </Button>
-              <Button
-                variant="ghost"
-                disabled={busy === "dns"}
-                onClick={() => apply("dns", { action: "dns", enabled: false, nic: "lan" }, "Restored carrier DNS", [dns1D, dns2D])}
-              >
-                Go back to carrier DNS
-              </Button>
-            </div>
-          </div>
-        </div>
-
+                {p.label}
+              </PresetChip>
+            ))}
+          </Presets>
+        </Field>
+        <Field label="Secondary server" hint="Used when the primary does not answer." htmlFor="dns2" edited={dns2D.dirty}>
+          <Input id="dns2" value={dns2} onChange={(e) => setDns2(e.target.value)} placeholder="8.8.8.8" className="font-mono" inputMode="decimal" autoCapitalize="off" spellCheck={false} />
+        </Field>
+        <Actions>
+          <Button
+            variant="primary"
+            loading={busy === "dns"}
+            disabled={busy === "dns"}
+            onClick={() =>
+              apply(
+                "dns",
+                {
+                  action: "dns",
+                  enabled: true,
+                  nic: "lan",
+                  servers: [dns1.trim(), dns2.trim()].filter(Boolean),
+                },
+                "Applied custom LAN DHCP DNS",
+                [dns1D, dns2D]
+              )
+            }
+          >
+            Use these servers
+          </Button>
+          <Button variant="ghost" disabled={busy === "dns" || !dnsCustom} onClick={() => apply("dns", { action: "dns", enabled: false, nic: "lan" }, "Restored carrier DNS", [dns1D, dns2D])}>
+            Go back to carrier DNS
+          </Button>
+        </Actions>
         <ApplyNote
-          effect="Restarts the gateway's DHCP/DNS service (a second or two). Devices switch on their next DHCP renewal, or reconnect them."
-          persist="Saved to the DHCP config; kept after reboot."
+          effect="Restarts the gateway's address service for a second or two. Devices switch the next time they renew their lease, or when you reconnect them."
+          persist="Kept after a restart."
         />
+        {d?.dhcpDnsRaw?.trim() && (
+          <details className="mt-4 text-xs text-muted">
+            <summary className="qm-touch inline-flex cursor-pointer select-none items-center font-[550] text-ink-2">The modem's own DNS report</summary>
+            <pre className="qm-raw mt-2 whitespace-pre-wrap break-all">{d.dhcpDnsRaw.trim()}</pre>
+          </details>
+        )}
       </Card>
     </div>
   );
