@@ -2,12 +2,17 @@ import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { brotliCompressSync, constants, gzipSync } from "node:zlib";
 
-const assetsDir = join(process.cwd(), "dist", "assets");
+// The daemon serves the whole web root through a static handler that prefers a `.br` or `.gz`
+// sibling, so files in the root (service worker, theme bootstrap, manifest, icons) are
+// precompressed as well as the hashed assets. HTML is left alone on purpose: packaging renames
+// index.html to login.html, and a compressed copy under the old name would be left behind.
+const dist = join(process.cwd(), "dist");
+const COMPRESSIBLE = /\.(js|css|svg|json|webmanifest)$/i;
 
-try {
-  for (const name of readdirSync(assetsDir)) {
-    if (!/\.(js|css|svg)$/i.test(name)) continue;
-    const p = join(assetsDir, name);
+function precompress(dir) {
+  for (const name of readdirSync(dir)) {
+    if (!COMPRESSIBLE.test(name)) continue;
+    const p = join(dir, name);
     if (!statSync(p).isFile()) continue;
     const raw = readFileSync(p);
     if (raw.length < 256) continue;
@@ -24,6 +29,11 @@ try {
       writeFileSync(`${p}.gz`, gz);
     }
   }
+}
+
+try {
+  precompress(join(dist, "assets"));
+  precompress(dist);
 } catch (err) {
   console.error("precompress-dist failed:", err);
   process.exit(1);
