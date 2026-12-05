@@ -5,7 +5,6 @@ import { disruptiveFetch, isCancelled } from "../lib/disruptive";
 import { revertTarget, sameBandSettings, type BandSettings } from "../lib/keep-or-revert.ts";
 import { useRevertStore } from "../stores/revert-store";
 import { describeChannel } from "../lib/rf";
-import { cn } from "../lib/utils";
 import { useWsStore } from "../stores/ws-store";
 import { useSubRoute } from "../stores/route-store";
 import { useToastStore } from "../stores/toast-store";
@@ -17,8 +16,8 @@ import type {
   NeighborCellInfo,
   QuecProfileItem,
 } from "../types/cellcore";
-import { Button, Input, LiveDot, Modal, PageHeader, QueryErrors, Select, Skeleton, signalQuality } from "../components/ui";
-import { ConfirmModal, Field, TONE_TEXT, rsrpTone } from "./cellular/shared";
+import { Button, Input, Modal, PageHeader, QueryErrors, Select, Skeleton } from "../components/ui";
+import { ConfirmModal, FormField } from "./cellular/shared";
 import { FailoverWarning } from "../components/obs";
 import { useDraft } from "../lib/draft";
 import { useLockForm } from "./cellular/lock-form";
@@ -65,29 +64,6 @@ function bandUniverse(base: string[], ...extra: string[][]) {
 }
 
 const EMPTY_CARRIERS: CarrierComponent[] = [];
-
-const ServingChip = React.memo(function ServingChip() {
-  const serving = useWsStore((s) => s.modem?.serving ?? null);
-  if (!serving) return null;
-  const quality = signalQuality(serving.rsrp ?? null, serving.sinr ?? null);
-  return (
-    <div className="flex items-center gap-3 rounded-full border border-line bg-surface py-1.5 pl-3 pr-4 shadow-[var(--qm-shadow)]">
-      <LiveDot tone={quality.tone} />
-      <div className="leading-tight">
-        <div className="text-[11px] font-semibold text-muted">
-          {serving.rat} · cell <span className="font-mono">{serving.pci ?? "—"}</span>
-        </div>
-        <div className="flex items-baseline gap-2">
-          <span className="qm-display text-[1.05rem] font-semibold text-ink">{serving.band}</span>
-          <span className={cn("text-[12.5px] font-bold qm-tabular", TONE_TEXT[rsrpTone(serving.rsrp)])}>
-            {serving.rsrp ?? "—"} dBm
-          </span>
-          <span className="text-[11.5px] text-muted">{quality.label}</span>
-        </div>
-      </div>
-    </div>
-  );
-});
 
 const BandsTab = React.memo(function BandsTab(
   props: Omit<React.ComponentProps<typeof BandsView>, "serving" | "carriers">
@@ -285,7 +261,7 @@ const AlignTab = React.memo(function AlignTab({
   }, [liveAlignRsrp, peakRsrp, liveAlignSinr, alignData?.peakMeanRsrp, alignData?.peakMeanSinr]);
 
   return (
-    <Suspense fallback={<Skeleton className="h-64" />}>
+    <Suspense fallback={<ViewFallback sub="align" />}>
       <AlignView
         active={Boolean(alignData?.active)}
         samples={alignData?.samples ?? 0}
@@ -308,6 +284,16 @@ const AlignTab = React.memo(function AlignTab({
     </Suspense>
   );
 });
+
+/** The page heading plus a block the size of the view, while a lazy view's code loads. */
+function ViewFallback({ sub }: { sub: CellTab }) {
+  return (
+    <>
+      <PageHeader section="/cellular" sub={sub} />
+      <Skeleton className="mt-4 h-64" />
+    </>
+  );
+}
 
 /** A failed first load: there is nothing true to show, so the view is replaced by the error. */
 function failedWithoutData(q: { isError: boolean; data: unknown }): boolean {
@@ -961,25 +947,28 @@ export function CellularPage() {
     setTab("lock");
   }
 
-  return (
-    <div className="space-y-6">
-      <PageHeader section="/cellular" sub={tab} onSubChange={(id) => setTab(id as CellTab)} actions={<ServingChip />} />
+  // Each view draws its own page heading (with its actions). When a view has nothing to show
+  // because its first load failed, the heading and the error stand in for it.
+  const failedQueries: Array<readonly [string, { data: unknown; isError: boolean; error: unknown; refetch: () => unknown }]> =
+    tab === "profiles"
+      ? [["SIM profiles", profilesQuery]]
+      : tab === "bands"
+        ? [["band settings", bandsQuery], ["network mode", modeQuery]]
+        : tab === "lock"
+          ? [["cell lock state", cellLockQuery]]
+          : tab === "scan"
+            ? [["scan results", scanQuery]]
+            : [];
+  const viewFailed = failedQueries.some(([, q]) => failedWithoutData(q));
 
-      <QueryErrors
-        queries={
-          tab === "profiles"
-            ? [["SIM profiles", profilesQuery]]
-            : tab === "bands"
-              ? [["band settings", bandsQuery], ["network mode", modeQuery]]
-              : tab === "lock"
-                ? [["cell lock state", cellLockQuery]]
-                : tab === "scan"
-                  ? [["scan results", scanQuery]]
-                  : tab === "tuning"
-                    ? [["network mode", modeQuery]]
-                    : []
-        }
-      />
+  return (
+    <>
+      {viewFailed && (
+        <>
+          <PageHeader section="/cellular" sub={tab} />
+          <QueryErrors className="mt-4" queries={failedQueries} />
+        </>
+      )}
 
       {tab === "profiles" && !failedWithoutData(profilesQuery) && (
         <ProfilesView
@@ -1027,7 +1016,7 @@ export function CellularPage() {
       )}
 
       {tab === "tuning" && (
-        <Suspense fallback={<Skeleton className="h-64" />}>
+        <Suspense fallback={<ViewFallback sub="tuning" />}>
           <RadioTuningCard />
         </Suspense>
       )}
@@ -1069,7 +1058,7 @@ export function CellularPage() {
 
       {tab === "align" && <AlignTab busy={busy} setBusy={setBusy} notify={notify} />}
 
-      {tab === "scan" && (
+      {tab === "scan" && !failedWithoutData(scanQuery) && (
         <ScanTab
           loading={scanQuery.isLoading}
           fetching={scanQuery.isFetching}
@@ -1117,7 +1106,7 @@ export function CellularPage() {
               : "Lock LTE to this cell?"
         }
         body={
-          <div className="space-y-2">
+          <>
             <FailoverWarning action={confirmLink === "bands" ? "Changing bands" : "A cell lock"} />
             {confirmLink === "bands" ? (
               <p>
@@ -1130,7 +1119,7 @@ export function CellularPage() {
                 cellular link drops briefly while it does, and stays down if that cell is out of reach.
               </p>
             )}
-          </div>
+          </>
         }
         confirmLabel={confirmLink === "bands" ? "Apply and reconnect" : "Lock and reconnect"}
         tone="primary"
@@ -1152,12 +1141,10 @@ export function CellularPage() {
         title={profileModal?.id != null ? `Edit ${profileModal.name || "profile"}` : "New SIM profile"}
       >
         {profileModal && (
-          <form onSubmit={saveProfile} className="space-y-4">
-            <p className="text-[12.5px] text-muted">
-              Applied automatically whenever a SIM with this ICCID is in the modem.
-            </p>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <Field label="Name" htmlFor="pf-name">
+          <form onSubmit={saveProfile} className="space-y-5">
+            <p className="text-xs text-muted">Applied whenever a SIM with this number is in the modem.</p>
+            <div className="grid grid-cols-1 gap-x-3 gap-y-4 sm:grid-cols-2">
+              <FormField label="Name" htmlFor="pf-name" className="sm:col-span-2">
                 <Input
                   id="pf-name"
                   value={profileModal.name}
@@ -1165,51 +1152,47 @@ export function CellularPage() {
                   placeholder="T-Mobile home"
                   required
                 />
-              </Field>
-              <Field label="SIM number" term="ICCID" htmlFor="pf-iccid">
-                <div className="flex gap-1.5">
+              </FormField>
+              <FormField label="SIM number" term="ICCID" htmlFor="pf-iccid" className="sm:col-span-2">
+                <div className="flex gap-2">
                   <Input
                     id="pf-iccid"
                     value={profileModal.iccid}
                     onChange={(e) => setProfileModal({ ...profileModal, iccid: e.target.value })}
                     className="font-mono"
+                    inputMode="numeric"
                     required
                   />
                   <Button
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    className="h-10 shrink-0 rounded-xl px-2.5 text-[11.5px]"
+                    className="shrink-0"
                     onClick={() => void fillCurrentSimIccid()}
-                    disabled={busy === "fill-iccid"}
-                    title="Read the inserted SIM's full ICCID from the modem"
+                    loading={busy === "fill-iccid"}
+                    title="Read the inserted SIM's number from the modem"
                   >
-                    {busy === "fill-iccid" ? "…" : "Use current SIM"}
+                    Use this SIM
                   </Button>
                 </div>
-              </Field>
-              <Field label="Access point" term="APN" htmlFor="pf-apn" className="sm:col-span-2">
+              </FormField>
+              <FormField label="Access point" term="APN" htmlFor="pf-apn" className="sm:col-span-2">
                 <Input
                   id="pf-apn"
                   value={profileModal.apn}
                   onChange={(e) => setProfileModal({ ...profileModal, apn: e.target.value })}
                   placeholder="fast.t-mobile.com"
                   className="font-mono"
+                  autoCapitalize="off"
+                  spellCheck={false}
                   required
                 />
-              </Field>
-              <Field label="IP version" term="PDP type" htmlFor="pf-pdp">
-                <Select
-                  id="pf-pdp"
-                  value={profileModal.pdp_type}
-                  onChange={(e) => setProfileModal({ ...profileModal, pdp_type: e.target.value })}
-                >
-                  <option value="IPV4V6">IPv4 + IPv6 (IPV4V6)</option>
-                  <option value="IPV6">IPv6 only (IPV6)</option>
-                  <option value="IP">IPv4 only (IP)</option>
+              </FormField>
+              <FormField label="IP version" term="PDP type" htmlFor="pf-pdp">
+                <Select id="pf-pdp" value={profileModal.pdp_type} onChange={(e) => setProfileModal({ ...profileModal, pdp_type: e.target.value })}>
+                  <option value="IPV4V6">IPv4 and IPv6</option>
+                  <option value="IPV6">IPv6 only</option>
+                  <option value="IP">IPv4 only</option>
                 </Select>
-              </Field>
-              <Field label="Networks" term="network type" htmlFor="pf-net">
+              </FormField>
+              <FormField label="Networks" term="mode" htmlFor="pf-net">
                 <Input
                   id="pf-net"
                   list="pf-net-options"
@@ -1223,29 +1206,27 @@ export function CellularPage() {
                   <option value="LTE" />
                   <option value="AUTO" />
                 </datalist>
-              </Field>
-              <Field label="TTL override" term="0 = off" htmlFor="pf-ttl">
+              </FormField>
+              <FormField label="TTL override" htmlFor="pf-ttl" hint="0 leaves the TTL alone.">
                 <Input
                   id="pf-ttl"
                   inputMode="numeric"
                   value={profileModal.ttl ?? ""}
                   onChange={(e) => setProfileModal({ ...profileModal, ttl: e.target.value })}
                   placeholder="65"
-                  className="qm-tabular"
+                  className="font-mono"
                 />
-              </Field>
+              </FormField>
             </div>
-            <div className="flex flex-col-reverse gap-2 pt-1 sm:flex-row sm:justify-end">
-              <Button variant="secondary" onClick={() => setProfileModal(null)}>
-                Cancel
-              </Button>
-              <Button type="submit" variant="primary" disabled={busy === "save-prof"}>
-                {busy === "save-prof" ? "Saving…" : "Save profile"}
+            <div className="flex flex-col-reverse gap-2 lg:flex-row lg:justify-end">
+              <Button onClick={() => setProfileModal(null)}>Cancel</Button>
+              <Button type="submit" variant="primary" loading={busy === "save-prof"}>
+                Save profile
               </Button>
             </div>
           </form>
         )}
       </Modal>
-    </div>
+    </>
   );
 }

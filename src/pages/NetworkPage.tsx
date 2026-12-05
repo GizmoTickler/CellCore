@@ -2,7 +2,6 @@ import { Suspense, lazy, useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { RefreshCw } from "lucide-react";
 import { apiFetch } from "../lib/api";
-import { cn } from "../lib/utils";
 import { useToastStore } from "../stores/toast-store";
 import { navigate, useRouteStore, useSubRoute } from "../stores/route-store";
 import type { DataUsageState } from "../types/cellcore";
@@ -22,7 +21,7 @@ type Tab = (typeof TABS)[number];
 export function NetworkPage() {
   const qc = useQueryClient();
   const push = useToastStore((s) => s.push);
-  const [tab, setTab] = useSubRoute<Tab>("/network", TABS, "lan");
+  const [tab] = useSubRoute<Tab>("/network", TABS, "lan");
   // Legacy & convenience aliases: #/network/vpn -> tailscale; #/network/cloudflare or #/network/tunnel -> warp.
   const rawSub = useRouteStore((s) => s.sub);
   useEffect(() => {
@@ -69,20 +68,14 @@ export function NetworkPage() {
   const standaloneTab = tab === "warp" || tab === "tailscale" || tab === "dataplane";
 
   return (
-    <div className="space-y-6">
+    <div>
       <PageHeader
         section="/network"
         sub={tab}
-        onSubChange={(id) => setTab(id as Tab)}
         actions={
           !standaloneTab && (
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => (tab === "usage" ? usageQuery.refetch() : lanQuery.refetch())}
-              aria-label="Refresh"
-            >
-              <RefreshCw className={cn("h-3.5 w-3.5", fetching && "animate-spin")} />
+            <Button loading={fetching} onClick={() => (tab === "usage" ? usageQuery.refetch() : lanQuery.refetch())}>
+              {!fetching && <RefreshCw className="h-4 w-4" aria-hidden />}
               Refresh
             </Button>
           )
@@ -90,26 +83,37 @@ export function NetworkPage() {
       />
 
       <QueryErrors
+        className="mt-4"
         queries={tab === "usage" ? [["data usage", usageQuery]] : tab === "lan" || tab === "policy" ? [["LAN settings", lanQuery]] : []}
       />
       {tab === "lan" && <LanView d={d} loading={lanQuery.isLoading} net={net} />}
       {tab === "policy" && <PolicyView d={d} net={net} />}
       {tab === "usage" && <UsageView usage={usageQuery.data ?? null} loading={usageQuery.isLoading} />}
       {tab === "dataplane" && (
-        <Suspense fallback={<Skeleton className="h-64" />}>
+        <Suspense fallback={<ViewSkeleton />}>
           <DataPlaneView />
         </Suspense>
       )}
       {tab === "warp" && (
-        <Suspense fallback={<Skeleton className="h-64" />}>
+        <Suspense fallback={<ViewSkeleton />}>
           <WarpView />
         </Suspense>
       )}
       {tab === "tailscale" && (
-        <Suspense fallback={<Skeleton className="h-64" />}>
+        <Suspense fallback={<ViewSkeleton />}>
           <TailscaleView />
         </Suspense>
       )}
+    </div>
+  );
+}
+
+/** Shown while a lazily loaded view's code arrives: a heading-sized block and a body block. */
+function ViewSkeleton() {
+  return (
+    <div className="space-y-4 py-6" aria-busy="true" aria-label="Loading">
+      <Skeleton className="h-4 w-40" />
+      <Skeleton className="h-40 w-full" />
     </div>
   );
 }

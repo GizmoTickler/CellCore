@@ -1,10 +1,9 @@
 import { useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { Activity, Cable, Pencil, Play, Plus, RotateCw, Route as RouteIcon, Square, Trash2, Users } from "lucide-react";
+import { MoreHorizontal, Plus } from "lucide-react";
 import { formatBytes, formatDuration } from "../../lib/utils";
-import { Badge, Button, Card, CardHeader, Input, Modal, SegmentedTabs, Select, Skeleton, StatTile, Switch } from "../../components/ui";
-import { Field } from "../system/parts";
-import { DataTable, EmptyRow, LoadError, Mono, Notice, Td, adminSend, useAdmin, useGuarded } from "./shared";
+import { Badge, Button, Card, CardHeader, Cols, DataTable, EmptyState, Fact, Facts, Input, Menu, Meter, Modal, SegmentedTabs, Select, Skeleton, StateWord, Switch, Tabs, type Column } from "../../components/ui";
+import { DialogFooter, LoadError, Mono, StackField, adminSend, useAdmin, useGuarded } from "./shared";
 
 interface Iface {
   name: string;
@@ -61,77 +60,98 @@ interface ConnResp {
   accounting: boolean;
 }
 
+const IFACE_ACTION: Record<"up" | "down" | "renew", { title: string; verb: string; effect: string }> = {
+  up: { title: "Bring up", verb: "Bring up", effect: "is started" },
+  down: { title: "Take down", verb: "Take down", effect: "is stopped. Everything using it loses its connection" },
+  renew: { title: "Renew the address of", verb: "Renew", effect: "asks for its address again. Connections on it may reconnect" },
+};
+
 function Interfaces({ guard }: { guard: ReturnType<typeof useGuarded> }) {
   const q = useAdmin<{ interfaces: Iface[] }>("/network/interfaces", { refetchInterval: 10000 });
   const qc = useQueryClient();
-  if (q.isLoading) return <Skeleton className="h-64" />;
-  if (q.error || !q.data) return <LoadError error={q.error} onRetry={() => q.refetch()} />;
+  if (q.isLoading) return <Skeleton className="mt-6 h-64" />;
+  if (q.error || !q.data) return <LoadError title="Couldn't load the interfaces" error={q.error} onRetry={() => q.refetch()} />;
   const list = [...q.data.interfaces].sort((a, b) => Number(b.up) - Number(a.up) || a.name.localeCompare(b.name));
 
   const act = (name: string, action: "up" | "down" | "renew") =>
     guard.run({
-      title: `${action[0].toUpperCase()}${action.slice(1)} interface “${name}”?`,
+      title: `${IFACE_ACTION[action].title} “${name}”?`,
       body: (
         <p>
-          Runs <b className="font-mono">ubus call network.interface.{name} {action}</b>. Active flows on <b className="font-mono">{name}</b> may reconnect.
+          The interface <b className="qm-fig">{name}</b> {IFACE_ACTION[action].effect}.
         </p>
       ),
-      confirmLabel: action[0].toUpperCase() + action.slice(1),
+      confirmLabel: IFACE_ACTION[action].verb,
       tone: action === "down" ? "danger" : "primary",
       action: (confirm) => adminSend("POST", "/network/interfaces/action", { name, action, confirm }),
-      success: `${name}: ${action} completed`,
+      success: `${name}: done`,
       onDone: () => {
         void qc.invalidateQueries({ queryKey: ["admin", "/network/interfaces"] });
         void qc.invalidateQueries({ queryKey: ["admin", "/network/routes"] });
       },
     });
 
+  const columns: Array<Column<Iface>> = [
+    {
+      id: "name",
+      header: "Interface",
+      cell: (i) => (
+        <>
+          <span className="qm-fig font-[550] text-ink">{i.name}</span>
+          <span className="qm-fig ml-2 text-xs text-muted">{i.l3Device || i.device || ""}</span>
+        </>
+      ),
+    },
+    { id: "state", header: "State", cell: (i) => <StateWord tone={i.up ? "good" : "muted"}>{i.up ? "Up" : "Down"}</StateWord> },
+    {
+      id: "addr",
+      header: "Addresses",
+      num: true,
+      wrap: true,
+      priority: 2,
+      cell: (i) =>
+        i.ipv4.length + i.ipv6.length ? (
+          [...i.ipv4, ...i.ipv6].map((a) => (
+            <span key={a} className="block">
+              {a}
+            </span>
+          ))
+        ) : (
+          "—"
+        ),
+      foldText: (i) => [...i.ipv4, ...i.ipv6].join(", ") || "—",
+    },
+    { id: "proto", header: "Method", priority: 3, cell: (i) => i.proto },
+    { id: "up", header: "Up for", num: true, align: "right", priority: 3, cell: (i) => (i.up ? formatDuration(i.uptime) : "—") },
+    { id: "rx", header: "Received", num: true, align: "right", priority: 2, cell: (i) => (i.rxBytes != null ? formatBytes(i.rxBytes, 1) : "—") },
+    { id: "tx", header: "Sent", num: true, align: "right", priority: 2, cell: (i) => (i.txBytes != null ? formatBytes(i.txBytes, 1) : "—") },
+  ];
+
   return (
-    <Card>
-      <CardHeader title="Interfaces" subtitle="netifd logical interfaces" icon={<Cable className="h-4 w-4" />} />
-      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-        {list.map((i) => {
-          const downDisabled = i.name === "lan" || i.name === "loopback";
+    <Card role="tabpanel">
+      <CardHeader title="Interfaces" subtitle="The gateway's network connections, as its network manager (netifd) sees them." meta="Refreshes every 10 s" />
+      <DataTable
+        caption="Network interfaces"
+        columns={columns}
+        rows={list}
+        rowKey={(i) => i.name}
+        empty={<EmptyState title="No interfaces" />}
+        rowActions={(i) => {
+          const fixed = i.name === "lan" || i.name === "loopback";
           return (
-            <div key={i.name} className="qm-subcard min-w-0 space-y-1.5 p-3.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-semibold text-ink">{i.name}</span>
-                <Badge variant={i.up ? "success" : "neutral"} dot>
-                  {i.up ? formatDuration(i.uptime) : "down"}
-                </Badge>
-              </div>
-              <div className="text-[11.5px] text-muted">
-                {i.proto} · <Mono>{i.l3Device || i.device || "—"}</Mono>
-              </div>
-              {[...i.ipv4, ...i.ipv6].map((a) => (
-                <Mono key={a} className="block text-ink-2">
-                  {a}
-                </Mono>
-              ))}
-              {i.dns.length > 0 && <div className="text-[11.5px] text-muted">DNS {i.dns.join(", ")}</div>}
-              {i.rxBytes != null && (
-                <div className="text-[11.5px] text-muted qm-tabular">
-                  ↓ {formatBytes(i.rxBytes, 1)} · ↑ {formatBytes(i.txBytes ?? 0, 1)}
-                </div>
-              )}
-              <div className="flex flex-wrap gap-1 pt-1">
-                <Button variant="ghost" size="sm" className="h-7 px-2 text-[11.5px]" onClick={() => act(i.name, "renew")}>
-                  <RotateCw className="h-3 w-3" /> Renew
-                </Button>
-                {i.up ? (
-                  <Button variant="ghost" size="sm" className="h-7 px-2 text-[11.5px]" disabled={downDisabled} title={downDisabled ? "Protected management interface" : "Bring interface down"} onClick={() => act(i.name, "down")}>
-                    <Square className="h-3 w-3" /> Down
-                  </Button>
-                ) : (
-                  <Button variant="ghost" size="sm" className="h-7 px-2 text-[11.5px]" onClick={() => act(i.name, "up")}>
-                    <Play className="h-3 w-3" /> Up
-                  </Button>
-                )}
-              </div>
-            </div>
+            <span className="inline-flex justify-end">
+              <Menu
+                label={`Actions for ${i.name}`}
+                trigger={<MoreHorizontal className="h-4 w-4" aria-hidden />}
+                items={[
+                  { label: "Renew the address", onSelect: () => act(i.name, "renew") },
+                  ...(i.up ? (fixed ? [] : [{ label: "Take down", danger: true, onSelect: () => act(i.name, "down") }]) : [{ label: "Bring up", onSelect: () => act(i.name, "up") }]),
+                ]}
+              />
+            </span>
           );
-        })}
-      </div>
+        }}
+      />
     </Card>
   );
 }
@@ -141,14 +161,43 @@ function Routes() {
   const [fam, setFam] = useState<"ipv4" | "ipv6">("ipv4");
   const [all, setAll] = useState(false);
   const rows = useMemo(() => (q.data?.[fam] ?? []).filter((r) => all || (r.table !== "local" && r.kind === "unicast")), [q.data, fam, all]);
+  const columns: Array<Column<Route>> = [
+    {
+      id: "dst",
+      header: "Destination",
+      num: true,
+      cell: (r) => (
+        <span className="text-ink">
+          {r.kind !== "unicast" && <span className="text-muted">{r.kind} </span>}
+          {r.dst}
+        </span>
+      ),
+    },
+    { id: "via", header: "Via", num: true, cell: (r) => r.via ?? "Direct" },
+    {
+      id: "dev",
+      header: "Interface",
+      num: true,
+      priority: 2,
+      cell: (r) => (
+        <>
+          {r.dev ?? "—"} {r.flags.includes("linkdown") && <Badge variant="warning">Link down</Badge>}
+        </>
+      ),
+      foldText: (r) => `${r.dev ?? "—"}${r.flags.includes("linkdown") ? " (link down)" : ""}`,
+    },
+    { id: "table", header: "Table", num: true, priority: 3, cell: (r) => r.table },
+    { id: "metric", header: "Metric", num: true, align: "right", priority: 3, cell: (r) => r.metric ?? "—" },
+    { id: "src", header: "Source", num: true, priority: 3, cell: (r) => `${r.src ?? "—"}${r.mtu ? ` mtu ${r.mtu}` : ""}` },
+  ];
   return (
     <Card>
       <CardHeader
-        title="Routing tables"
-        subtitle="ip route show table all"
-        icon={<RouteIcon className="h-4 w-4" />}
+        title="Routes in use"
+        subtitle="Where the gateway sends traffic for each destination right now. Metric: lower wins."
         action={
           <SegmentedTabs
+            ariaLabel="IP version"
             value={fam}
             onChange={setFam}
             options={[
@@ -161,41 +210,21 @@ function Routes() {
       {q.isLoading ? (
         <Skeleton className="h-48" />
       ) : q.error ? (
-        <LoadError error={q.error} />
+        <LoadError title="Couldn't load the routes" error={q.error} onRetry={() => q.refetch()} />
       ) : (
         <>
-          <div className="mb-3">
-            <Switch label="Show local, broadcast and multicast routes" checked={all} onChange={setAll} />
+          <div className="mb-3 max-w-md">
+            <Switch label="Show local and broadcast routes too" checked={all} onChange={setAll} />
           </div>
-          <DataTable head={["Destination", "Via", "Device", "Table", "Metric", "Source"]}>
-            {rows.length === 0 && <EmptyRow cols={6}>No routes.</EmptyRow>}
-            {rows.map((r, i) => (
-              <tr key={i}>
-                <Td mono className="text-ink">
-                  {r.kind !== "unicast" && <span className="text-muted">{r.kind} </span>}
-                  {r.dst}
-                </Td>
-                <Td mono>{r.via ?? "—"}</Td>
-                <Td mono>
-                  {r.dev ?? "—"} {r.flags.includes("linkdown") && <Badge variant="warning">link down</Badge>}
-                </Td>
-                <Td>{r.table}</Td>
-                <Td num>{r.metric ?? ""}</Td>
-                <Td mono className="text-muted">
-                  {r.src ?? ""}
-                  {r.mtu ? ` mtu ${r.mtu}` : ""}
-                </Td>
-              </tr>
-            ))}
-          </DataTable>
+          <DataTable dense caption="Routes" columns={columns} rows={rows} rowKey={(_, i) => i} empty={<EmptyState title="No routes" hint={fam === "ipv6" ? "The gateway has no IPv6 routes." : undefined} />} />
           {q.data && q.data.rules.length > 0 && (
-            <details className="mt-4">
-              <summary className="cursor-pointer text-[12.5px] font-semibold text-ink-2">Policy rules ({q.data.rules.length})</summary>
-              <ul className="mt-2 space-y-0.5">
+            <details className="mt-4 border-t border-rule pt-2">
+              <summary className="qm-hit cursor-pointer text-xs font-[550] text-ink-2">
+                Rules that pick a routing table <span className="qm-fig ml-1 text-muted">{q.data.rules.length}</span>
+              </summary>
+              <ul className="qm-raw mt-2 max-h-64 overflow-auto" tabIndex={0}>
                 {q.data.rules.map((r) => (
-                  <li key={r}>
-                    <Mono className="text-muted">{r}</Mono>
-                  </li>
+                  <li key={r}>{r}</li>
                 ))}
               </ul>
             </details>
@@ -206,31 +235,50 @@ function Routes() {
   );
 }
 
+const NEIGH: Record<string, ["good" | "bad" | "muted" | "warn", string]> = {
+  REACHABLE: ["good", "Reachable"],
+  PERMANENT: ["good", "Permanent"],
+  FAILED: ["bad", "Not answering"],
+  STALE: ["muted", "Not checked lately"],
+  DELAY: ["muted", "Checking"],
+  PROBE: ["muted", "Checking"],
+  INCOMPLETE: ["warn", "No answer yet"],
+};
+
 function Neighbours() {
   const q = useAdmin<{ neighbours: Neighbour[] }>("/network/neighbours", { refetchInterval: 15000 });
+  const columns: Array<Column<Neighbour>> = [
+    {
+      id: "addr",
+      header: "Address",
+      num: true,
+      wrap: true,
+      cell: (n) => (
+        <span className="text-ink">
+          {n.address} {n.router && <Badge variant="info">Router</Badge>}
+        </span>
+      ),
+    },
+    { id: "mac", header: "MAC", num: true, priority: 2, cell: (n) => n.lladdr ?? "—" },
+    { id: "dev", header: "Interface", num: true, priority: 3, cell: (n) => n.dev },
+    {
+      id: "state",
+      header: "State",
+      cell: (n) => {
+        const [tone, word] = NEIGH[n.state] ?? ["muted", n.state || "—"];
+        return <StateWord tone={tone}>{word}</StateWord>;
+      },
+    },
+  ];
   return (
-    <Card>
-      <CardHeader title="Neighbours" subtitle="ARP and IPv6 neighbour cache" icon={<Users className="h-4 w-4" />} />
+    <Card role="tabpanel">
+      <CardHeader title="Devices next to the gateway" subtitle="Every device the gateway has talked to directly on its networks (the ARP and IPv6 neighbour tables)." meta={q.data ? `${q.data.neighbours.length}` : undefined} />
       {q.isLoading ? (
         <Skeleton className="h-32" />
       ) : q.error || !q.data ? (
-        <LoadError error={q.error} />
+        <LoadError title="Couldn't load the devices" error={q.error} onRetry={() => q.refetch()} />
       ) : (
-        <DataTable head={["Address", "MAC", "Device", "State"]}>
-          {q.data.neighbours.length === 0 && <EmptyRow cols={4}>No neighbours.</EmptyRow>}
-          {q.data.neighbours.map((n) => (
-            <tr key={`${n.address}-${n.dev}`}>
-              <Td mono className="text-ink">
-                {n.address} {n.router && <Badge variant="info">router</Badge>}
-              </Td>
-              <Td mono>{n.lladdr ?? "—"}</Td>
-              <Td mono>{n.dev}</Td>
-              <Td>
-                <Badge variant={n.state === "REACHABLE" || n.state === "PERMANENT" ? "success" : n.state === "FAILED" ? "danger" : "neutral"}>{n.state || "—"}</Badge>
-              </Td>
-            </tr>
-          ))}
-        </DataTable>
+        <DataTable dense caption="Neighbours" columns={columns} rows={q.data.neighbours} rowKey={(n) => `${n.address}-${n.dev}`} empty={<EmptyState title="No devices seen" />} />
       )}
     </Card>
   );
@@ -238,59 +286,58 @@ function Neighbours() {
 
 function Connections() {
   const q = useAdmin<ConnResp>("/network/connections", { refetchInterval: 10000 });
-  if (q.isLoading) return <Skeleton className="h-64" />;
-  if (q.error || !q.data) return <LoadError error={q.error} onRetry={() => q.refetch()} />;
+  if (q.isLoading) return <Skeleton className="mt-6 h-64" />;
+  if (q.error || !q.data) return <LoadError title="Couldn't load the connections" error={q.error} onRetry={() => q.refetch()} />;
   const d = q.data;
   const pct = d.max ? (d.count / d.max) * 100 : null;
+  const protos = Object.entries(d.byProto).sort((a, b) => b[1] - a[1]);
+  const columns: Array<Column<Conn>> = [
+    { id: "proto", header: "Protocol", num: true, width: "80px", cell: (c) => c.proto.toUpperCase() },
+    { id: "src", header: "From", num: true, wrap: true, cell: (c) => `${c.src}${c.sport != null ? `:${c.sport}` : ""}` },
+    { id: "dst", header: "To", num: true, wrap: true, cell: (c) => `${c.dst}${c.dport != null ? `:${c.dport}` : ""}` },
+    { id: "state", header: "State", priority: 3, cell: (c) => (c.state ? c.state.toLowerCase().replace(/_/g, " ") : `${c.ttl} s left`) },
+    { id: "bytes", header: "Data", num: true, align: "right", priority: 2, cell: (c) => (d.accounting ? formatBytes(c.bytes, 1) : "—") },
+  ];
   return (
-    <div className="space-y-5">
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        <StatTile label="Tracked connections" value={String(d.count)} sub={d.max ? `${pct!.toFixed(1)}% of ${d.max}` : undefined} tone={pct && pct > 80 ? "amber" : "neutral"} />
-        {Object.entries(d.byProto)
-          .sort((a, b) => b[1] - a[1])
-          .slice(0, 3)
-          .map(([p, n]) => (
-            <StatTile key={p} label={p.toUpperCase()} value={String(n)} sub="flows" />
+    <>
+      <Card role="tabpanel">
+        <CardHeader title="Connections through the gateway" meta="Refreshes every 10 s" />
+        <Facts cols={2} className="lg:!grid-cols-4 lg:[&>div]:!border-b-0 lg:[&>div]:!pb-0">
+          <Fact label="Open connections" sub={d.max ? `of ${d.max}` : undefined}>
+            <span className={pct && pct > 80 ? "qm-fig text-warn-ink" : "qm-fig"}>{d.count}</span>
+          </Fact>
+          {protos.slice(0, 3).map(([p, n]) => (
+            <Fact key={p} label={p.toUpperCase()}>
+              <span className="qm-fig">{n}</span>
+            </Fact>
           ))}
-      </div>
-      <div className="grid gap-5 lg:grid-cols-12">
-        <Card className="min-w-0 lg:col-span-4">
-          <CardHeader title="Top talkers" subtitle={d.accounting ? "By bytes, original source" : "By flows (byte counters off)"} icon={<Activity className="h-4 w-4" />} />
-          <ul className="space-y-2">
-            {d.topTalkers.map((t) => (
-              <li key={t.address} className="flex items-center justify-between gap-3 text-[12.5px]">
-                <Mono className="text-ink">{t.address}</Mono>
-                <span className="shrink-0 text-muted qm-tabular">
-                  {t.flows} · {formatBytes(t.bytes, 1)}
-                </span>
-              </li>
-            ))}
-          </ul>
-        </Card>
-        <Card className="min-w-0 lg:col-span-8">
-          <CardHeader title="Active connections" subtitle={`Largest ${d.connections.length} by bytes`} />
-          {!d.accounting && <Notice className="mb-3">Byte counters are off (net.netfilter.nf_conntrack_acct=0), so sizes show as 0.</Notice>}
-          <DataTable head={["Proto", "Source", "Destination", "State", "Bytes"]}>
-            {d.connections.length === 0 && <EmptyRow cols={5}>No connections.</EmptyRow>}
-            {d.connections.map((c, i) => (
-              <tr key={i}>
-                <Td className="uppercase text-[12px]">{c.proto}</Td>
-                <Td mono>
-                  {c.src}
-                  {c.sport != null ? `:${c.sport}` : ""}
-                </Td>
-                <Td mono>
-                  {c.dst}
-                  {c.dport != null ? `:${c.dport}` : ""}
-                </Td>
-                <Td className="text-[12px] text-muted">{c.state ?? `${c.ttl}s`}</Td>
-                <Td num>{formatBytes(c.bytes, 1)}</Td>
-              </tr>
-            ))}
-          </DataTable>
-        </Card>
-      </div>
-    </div>
+        </Facts>
+        {pct != null && <Meter className="mt-3" thin pct={pct} tone={pct > 80 ? "warn" : "accent"} label="Share of the connection table in use" />}
+      </Card>
+      <Cols ratio="wide">
+        <div>
+          <CardHeader title="Largest connections" subtitle={d.accounting ? `The ${d.connections.length} that moved the most data.` : "Data counting is off on this gateway, so sizes are not shown."} />
+          <DataTable dense caption="Active connections" columns={columns} rows={d.connections} rowKey={(_, i) => i} empty={<EmptyState title="No open connections" />} />
+        </div>
+        <div>
+          <CardHeader title="Busiest devices" subtitle={d.accounting ? "By data sent and received." : "By number of connections."} />
+          {d.topTalkers.length === 0 ? (
+            <EmptyState title="Nothing yet" />
+          ) : (
+            <ul className="border-t border-rule">
+              {d.topTalkers.map((t) => (
+                <li key={t.address} className="flex items-baseline justify-between gap-3 border-b border-rule py-1.5">
+                  <Mono className="text-ink">{t.address}</Mono>
+                  <span className="qm-fig shrink-0 text-xs text-ink-2">
+                    {t.flows} conn.{d.accounting ? ` · ${formatBytes(t.bytes, 1)}` : ""}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      </Cols>
+    </>
   );
 }
 
@@ -346,8 +393,8 @@ function StaticRoutes({ guard }: { guard: ReturnType<typeof useGuarded> }) {
     const f = form;
     setForm(null);
     guard.run({
-      title: `${f.id ? "Update" : "Add"} static route “${f.target}”?`,
-      body: <p>Saves this route into UCI <b className="font-mono">network</b> and reloads netifd.</p>,
+      title: `${f.id ? "Save" : "Add"} the route to ${f.target}?`,
+      body: <p>The route is saved in the network settings and applied at once. It stays after a restart.</p>,
       confirmLabel: "Save",
       tone: "primary",
       action: (confirm) =>
@@ -363,147 +410,159 @@ function StaticRoutes({ guard }: { guard: ReturnType<typeof useGuarded> }) {
           disabled: f.disabled,
           confirm,
         }),
-      success: "Static route saved",
+      success: "Route saved",
       onDone: refresh,
     });
   };
 
-  const del = (r: StaticRoute) =>
+  const del = (r: { id: string; target: string }) =>
     guard.run({
-      title: `Delete static route “${r.target}”?`,
-      body: <p>Removes this static route from UCI <b className="font-mono">network</b> and reloads netifd.</p>,
+      title: `Delete the route to ${r.target}?`,
+      body: <p>The route is removed from the network settings and stops applying at once.</p>,
       confirmLabel: "Delete",
       action: (confirm) => adminSend("DELETE", "/network/static-route", { id: r.id, confirm }),
-      success: "Static route removed",
+      success: "Route deleted",
       onDone: refresh,
     });
 
+  const columns: Array<Column<StaticRoute>> = [
+    {
+      id: "target",
+      header: "Destination",
+      num: true,
+      wrap: true,
+      cell: (r) => (
+        <span className={r.disabled ? "text-muted" : "text-ink"}>
+          {r.target}
+          {r.netmask ? ` / ${r.netmask}` : ""}
+          {r.disabled && <Badge className="ml-2">Off</Badge>}
+        </span>
+      ),
+    },
+    { id: "gw", header: "Via", num: true, cell: (r) => r.gateway ?? "Direct" },
+    { id: "if", header: "Interface", num: true, priority: 2, cell: (r) => r.interface },
+    { id: "metric", header: "Metric", num: true, align: "right", priority: 3, cell: (r) => r.metric ?? "—" },
+    { id: "table", header: "Table", num: true, align: "right", priority: 3, cell: (r) => r.table ?? "Main" },
+  ];
+
   return (
-    <Card>
+    <Card role="tabpanel">
       <CardHeader
-        title="Static Routes (UCI)"
-        subtitle="Persistent IPv4/IPv6 routes in /etc/config/network"
-        icon={<RouteIcon className="h-4 w-4" />}
+        title="Your routes"
+        subtitle="Routes you add (static routes). They are kept across restarts."
         action={
-          <Button variant="tier3" size="sm" onClick={() => setForm(blank())}>
-            <Plus className="h-3.5 w-3.5" /> Add
+          <Button size="sm" onClick={() => setForm(blank())}>
+            <Plus className="h-3.5 w-3.5" aria-hidden /> Add a route
           </Button>
         }
       />
       {q.isLoading ? (
         <Skeleton className="h-36" />
       ) : q.error || !q.data ? (
-        <LoadError error={q.error} onRetry={() => q.refetch()} />
+        <LoadError title="Couldn't load your routes" error={q.error} onRetry={() => q.refetch()} />
       ) : (
-        <DataTable head={["Family", "Target", "Gateway", "Interface", "Metric / Table", ""]}>
-          {q.data.routes.length === 0 && <EmptyRow cols={6}>No persistent static routes configured.</EmptyRow>}
-          {q.data.routes.map((r) => (
-            <tr key={r.id} className={r.disabled ? "text-muted" : ""}>
-              <Td className="uppercase text-[12px]">{r.family}</Td>
-              <Td mono className="text-ink">
-                {r.target}
-                {r.netmask ? ` / ${r.netmask}` : ""}
-                {r.disabled && <Badge variant="neutral" className="ml-1.5">Off</Badge>}
-              </Td>
-              <Td mono>{r.gateway ?? "—"}</Td>
-              <Td mono>{r.interface}</Td>
-              <Td mono className="text-muted">
-                {r.metric != null ? `m=${r.metric}` : "—"}
-                {r.table != null ? ` t=${r.table}` : ""}
-              </Td>
-              <Td>
-                <div className="flex justify-end">
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="px-2"
-                    aria-label={`Edit static route ${r.target}`}
-                    onClick={() =>
-                      setForm({
-                        id: r.id,
-                        family: r.family,
-                        interface: r.interface,
-                        target: r.target,
-                        netmask: r.netmask ?? "",
-                        gateway: r.gateway ?? "",
-                        metric: r.metric != null ? String(r.metric) : "",
-                        table: r.table != null ? String(r.table) : "",
-                        disabled: r.disabled,
-                      })
-                    }
-                  >
-                    <Pencil className="h-3.5 w-3.5" />
-                  </Button>
-                  <Button variant="ghost" size="sm" className="px-2 text-crimson-ink" aria-label={`Delete static route ${r.target}`} onClick={() => del(r)}>
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </Button>
-                </div>
-              </Td>
-            </tr>
-          ))}
-        </DataTable>
+        <DataTable
+          caption="Static routes"
+          columns={columns}
+          rows={q.data.routes}
+          rowKey={(r) => r.id}
+          empty={<EmptyState title="No routes of your own" hint="The gateway uses only the routes its connections set up." />}
+          rowActions={(r) => (
+            <Button
+              variant="ghost"
+              size="sm"
+              aria-label={`Edit the route to ${r.target}`}
+              onClick={() =>
+                setForm({
+                  id: r.id,
+                  family: r.family,
+                  interface: r.interface,
+                  target: r.target,
+                  netmask: r.netmask ?? "",
+                  gateway: r.gateway ?? "",
+                  metric: r.metric != null ? String(r.metric) : "",
+                  table: r.table != null ? String(r.table) : "",
+                  disabled: r.disabled,
+                })
+              }
+            >
+              Edit
+            </Button>
+          )}
+        />
       )}
-      <Modal open={!!form} onClose={() => setForm(null)} title={form?.id ? "Edit static route" : "New static route"}>
+      <Modal open={!!form} onClose={() => setForm(null)} title={form?.id ? "Edit the route" : "Add a route"}>
         {form && (
           <form
-            className="space-y-3"
             onSubmit={(e) => {
               e.preventDefault();
               submit();
             }}
           >
-            <div className="grid grid-cols-2 gap-3">
-              <Field label="Family" htmlFor="sr-fam">
-                <Select id="sr-fam" value={form.family} disabled={!!form.id} onChange={(e) => setForm({ ...form, family: e.target.value as "ipv4" | "ipv6" })}>
-                  <option value="ipv4">IPv4</option>
-                  <option value="ipv6">IPv6</option>
-                </Select>
-              </Field>
-              <Field label="Interface" htmlFor="sr-iface">
-                {ifaceNames.length > 0 ? (
-                  <Select id="sr-iface" value={form.interface} onChange={(e) => setForm({ ...form, interface: e.target.value })}>
-                    {!ifaceNames.includes(form.interface) && <option value={form.interface}>{form.interface}</option>}
-                    {ifaceNames.map((n) => (
-                      <option key={n} value={n}>
-                        {n}
-                      </option>
-                    ))}
+            <div className="space-y-4">
+              <div className="grid grid-cols-2 gap-3">
+                <StackField label="IP version" htmlFor="sr-fam">
+                  <Select id="sr-fam" className="w-full" value={form.family} disabled={!!form.id} onChange={(e) => setForm({ ...form, family: e.target.value as "ipv4" | "ipv6" })}>
+                    <option value="ipv4">IPv4</option>
+                    <option value="ipv6">IPv6</option>
                   </Select>
-                ) : (
-                  <Input id="sr-iface" value={form.interface} onChange={(e) => setForm({ ...form, interface: e.target.value })} required />
+                </StackField>
+                <StackField label="Out through" htmlFor="sr-iface">
+                  {ifaceNames.length > 0 ? (
+                    <Select id="sr-iface" className="w-full" value={form.interface} onChange={(e) => setForm({ ...form, interface: e.target.value })}>
+                      {!ifaceNames.includes(form.interface) && <option value={form.interface}>{form.interface}</option>}
+                      {ifaceNames.map((n) => (
+                        <option key={n} value={n}>
+                          {n}
+                        </option>
+                      ))}
+                    </Select>
+                  ) : (
+                    <Input id="sr-iface" className="w-full font-mono" value={form.interface} onChange={(e) => setForm({ ...form, interface: e.target.value })} required />
+                  )}
+                </StackField>
+              </div>
+              <StackField label="Destination" htmlFor="sr-tgt" hint={form.family === "ipv4" ? "A network such as 10.20.0.0/16" : "A network such as fd00:1::/64"}>
+                <Input id="sr-tgt" className="w-full font-mono" value={form.target} onChange={(e) => setForm({ ...form, target: e.target.value })} required autoFocus autoCapitalize="off" spellCheck={false} />
+              </StackField>
+              <StackField label="Via" htmlFor="sr-gw" hint="The next router's address. Blank if the destination is directly on the interface.">
+                <Input id="sr-gw" className="w-full font-mono" value={form.gateway} onChange={(e) => setForm({ ...form, gateway: e.target.value })} autoCapitalize="off" spellCheck={false} />
+              </StackField>
+              <div className="grid grid-cols-3 gap-3">
+                {form.family === "ipv4" && (
+                  <StackField label="Netmask" htmlFor="sr-nm" hint="Only without /16.">
+                    <Input id="sr-nm" className="w-full font-mono" value={form.netmask} onChange={(e) => setForm({ ...form, netmask: e.target.value })} />
+                  </StackField>
                 )}
-              </Field>
+                <StackField label="Metric" htmlFor="sr-met" hint="Lower wins.">
+                  <Input id="sr-met" className="w-full font-mono" inputMode="numeric" value={form.metric} onChange={(e) => setForm({ ...form, metric: e.target.value })} />
+                </StackField>
+                <StackField label="Table" htmlFor="sr-tbl" hint="Blank: main.">
+                  <Input id="sr-tbl" className="w-full font-mono" inputMode="numeric" value={form.table} onChange={(e) => setForm({ ...form, table: e.target.value })} />
+                </StackField>
+              </div>
+              <Switch label="On" description="A route that is off is kept but not used." checked={!form.disabled} onChange={(b) => setForm({ ...form, disabled: !b })} />
             </div>
-            <div className="grid grid-cols-2 gap-3">
-              <Field label="Target" htmlFor="sr-tgt" hint={form.family === "ipv4" ? "e.g. 10.20.0.0/16" : "e.g. fd00:1::/64"}>
-                <Input id="sr-tgt" className="font-mono" value={form.target} onChange={(e) => setForm({ ...form, target: e.target.value })} required />
-              </Field>
-              <Field label="Gateway (optional)" htmlFor="sr-gw">
-                <Input id="sr-gw" className="font-mono" value={form.gateway} onChange={(e) => setForm({ ...form, gateway: e.target.value })} />
-              </Field>
-            </div>
-            <div className="grid grid-cols-3 gap-3">
-              {form.family === "ipv4" && (
-                <Field label="Netmask" htmlFor="sr-nm" hint="If not CIDR">
-                  <Input id="sr-nm" className="font-mono" value={form.netmask} onChange={(e) => setForm({ ...form, netmask: e.target.value })} />
-                </Field>
+            <DialogFooter className={form.id ? "lg:justify-between" : undefined}>
+              {form.id && (
+                <Button
+                  variant="danger"
+                  onClick={() => {
+                    const f = form;
+                    setForm(null);
+                    del({ id: f.id!, target: f.target });
+                  }}
+                >
+                  Delete
+                </Button>
               )}
-              <Field label="Metric" htmlFor="sr-met">
-                <Input id="sr-met" inputMode="numeric" value={form.metric} onChange={(e) => setForm({ ...form, metric: e.target.value })} />
-              </Field>
-              <Field label="Table" htmlFor="sr-tbl" hint="excl. 255, 51820">
-                <Input id="sr-tbl" inputMode="numeric" value={form.table} onChange={(e) => setForm({ ...form, table: e.target.value })} />
-              </Field>
-            </div>
-            <Switch label="Disabled" checked={form.disabled} onChange={(b) => setForm({ ...form, disabled: b })} />
-            <div className="flex justify-end gap-2 pt-2">
-              <Button variant="secondary" onClick={() => setForm(null)}>
-                Cancel
-              </Button>
-              <Button type="submit" variant="primary" disabled={!form.target.trim()}>
-                Save
-              </Button>
-            </div>
+              <div className="flex flex-col-reverse gap-2 lg:flex-row [&>.qm-btn]:max-lg:w-full">
+                <Button onClick={() => setForm(null)}>Cancel</Button>
+                <Button type="submit" variant="primary" disabled={!form.target.trim()}>
+                  Review
+                </Button>
+              </div>
+            </DialogFooter>
           </form>
         )}
       </Modal>
@@ -511,16 +570,34 @@ function StaticRoutes({ guard }: { guard: ReturnType<typeof useGuarded> }) {
   );
 }
 
+type NetTab = "interfaces" | "routes" | "neighbours" | "connections";
+
 export function NetStatusView() {
   const guard = useGuarded();
+  const [tab, setTab] = useState<NetTab>("interfaces");
   return (
-    <div className="space-y-5">
-      <Interfaces guard={guard} />
-      <Routes />
-      <StaticRoutes guard={guard} />
-      <Neighbours />
-      <Connections />
+    <>
+      <Tabs
+        ariaLabel="Routes and connections"
+        value={tab}
+        onChange={setTab}
+        options={[
+          { id: "interfaces", label: "Interfaces" },
+          { id: "routes", label: "Routes" },
+          { id: "neighbours", label: "Nearby devices" },
+          { id: "connections", label: "Connections" },
+        ]}
+      />
+      {tab === "interfaces" && <Interfaces guard={guard} />}
+      {tab === "routes" && (
+        <>
+          <StaticRoutes guard={guard} />
+          <Routes />
+        </>
+      )}
+      {tab === "neighbours" && <Neighbours />}
+      {tab === "connections" && <Connections />}
       {guard.modal}
-    </div>
+    </>
   );
 }

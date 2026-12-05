@@ -1,24 +1,13 @@
-import { tierOf } from "../lib/signal.ts";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import {
-  CheckCircle2,
-  Compass,
-  Copy,
-  ExternalLink,
-  KeyRound,
-  LocateFixed,
-  MapPin,
-  Navigation,
-  Radio,
-  Search,
-  Trash2,
-} from "lucide-react";
-import { Badge, Button, Card, Input } from "./ui";
+import { ExternalLink, LocateFixed, Trash2 } from "lucide-react";
+import { ChartFrame } from "./Charts";
+import { Button, Callout, Cols, CopyButton, Fact, Facts, Input, SegmentedTabs, Tag } from "./ui";
 import { apiFetch } from "@/lib/api";
+import { fmtSigned } from "@/lib/format.ts";
 import { angularDiffDeg, cardinalFromDeg, parseLatLonInput } from "@/lib/rf";
-import { cn, copyToClipboard } from "@/lib/utils";
+import { signalPercent } from "@/lib/signal.ts";
+import { FormField } from "@/pages/cellular/shared";
 import { useWsStore } from "@/stores/ws-store";
-import { TONE_TEXT, rsrpPct, rsrpTone } from "@/pages/cellular/shared";
 
 interface HomeLocation {
   lat: number;
@@ -103,11 +92,6 @@ function chooseZoom(radiusMeters: number, lat: number, fitRadiusPx: number): num
   return Math.max(9, Math.min(16, z));
 }
 
-/** Heat-map colour for an RSRP sample, from the shared signal tiers. */
-function binColor(rsrp: number): string {
-  const tier = tierOf("rsrp", rsrp);
-  return tier === "excellent" ? "var(--qm-jade)" : tier === "strong" ? "var(--qm-ember)" : tier === "fair" ? "var(--qm-saffron)" : "var(--qm-crimson)";
-}
 
 function fmtDist(meters: number, unit: "mi" | "km"): string {
   if (unit === "mi") {
@@ -119,7 +103,12 @@ function fmtDist(meters: number, unit: "mi" | "km"): string {
   return `${Math.round(meters)} m`;
 }
 
-/** Pure-SVG 360° Polar Compass + Signal Sweep Heatmap + Target Bearing Ray. */
+
+/**
+ * The compass: north up, the bearing to the pinned tower in the accent, the way the phone (or the
+ * slider) points in ink, and one spoke per 10° sector that has been swept, as long as the best
+ * reading taken in that direction. The longest spoke is drawn solid.
+ */
 function PolarCompassSvg({
   heading,
   targetBearing,
@@ -133,7 +122,7 @@ function PolarCompassSvg({
   sweep: Record<number, SweepBin>;
   liveRsrp: number | null;
 }) {
-  const gid = useId().replace(/:/g, "");
+  const titleId = useId();
   const cx = 140;
   const cy = 140;
   const maxR = 104;
@@ -158,180 +147,93 @@ function PolarCompassSvg({
     return best;
   }, [sweep]);
 
-  const aligned =
-    heading != null && targetBearing != null && Math.abs(angularDiffDeg(heading, targetBearing)) <= 10;
+  const summary = [
+    heading != null ? `pointing ${heading}° ${cardinalFromDeg(heading)}` : null,
+    targetBearing != null ? `tower at ${targetBearing}° ${cardinalFromDeg(targetBearing)}` : "no tower pinned",
+    bestBin ? `strongest swept direction ${bestBin.idx * 10}° at ${bestBin.rsrp} dBm` : null,
+  ]
+    .filter(Boolean)
+    .join(", ");
 
   return (
-    <svg viewBox="0 0 280 280" className="w-full max-w-[270px] mx-auto select-none">
-      <defs>
-        <radialGradient id={`rad-${gid}`} cx="50%" cy="50%" r="50%">
-          <stop offset="0%" style={{ stopColor: "var(--qm-ember)", stopOpacity: 0.08 }} />
-          <stop offset="100%" style={{ stopColor: "var(--qm-ember)", stopOpacity: 0 }} />
-        </radialGradient>
-      </defs>
+    <svg viewBox="0 0 280 280" className="qm-chart mx-auto block w-full max-w-[280px] select-none" role="img" aria-labelledby={titleId}>
+      <title id={titleId}>Compass: {summary}</title>
 
-      {/* Radar base rings */}
-      <circle cx={cx} cy={cy} r={maxR} fill={`url(#rad-${gid})`} className="stroke-line-strong" strokeWidth="1.5" />
+      <circle cx={cx} cy={cy} r={maxR} fill="none" style={{ stroke: "var(--qm-rule-strong)" }} strokeWidth="1" />
       {[0.75, 0.5, 0.25].map((f) => (
-        <circle
-          key={f}
-          cx={cx}
-          cy={cy}
-          r={maxR * f}
-          fill="none"
-          className="stroke-line"
-          strokeWidth="1"
-          strokeDasharray="3 4"
-        />
+        <circle key={f} className="grid" cx={cx} cy={cy} r={maxR * f} fill="none" />
       ))}
 
-      {/* Degree ticks */}
       {Array.from({ length: 36 }, (_, i) => {
         const deg = i * 10;
         const major = deg % 90 === 0;
         const med = deg % 30 === 0;
         const [x1, y1] = toXY(deg, maxR);
-        const [x2, y2] = toXY(deg, maxR - (major ? 10 : med ? 6 : 3));
-        return (
-          <line
-            key={deg}
-            x1={x1}
-            y1={y1}
-            x2={x2}
-            y2={y2}
-            className={major ? "stroke-ink" : "stroke-line-strong"}
-            strokeWidth={major ? 1.8 : 1}
-          />
-        );
+        const [x2, y2] = toXY(deg, maxR - (major ? 9 : med ? 6 : 3));
+        return <line key={deg} x1={x1} y1={y1} x2={x2} y2={y2} style={{ stroke: major ? "var(--qm-ink)" : "var(--qm-rule-strong)" }} strokeWidth={major ? 1.5 : 1} />;
       })}
 
-      {/* 360° Polar Signal Sweep Petals */}
       {Object.entries(sweep).map(([k, bin]) => {
         const idx = Number(k);
-        const start = idx * 10 - 5;
-        const end = idx * 10 + 5;
-        const pct = Math.max(0.18, rsrpPct(bin.bestRsrp) / 100);
-        const r = maxR * pct;
+        const r = maxR * Math.max(0.18, signalPercent("rsrp", bin.bestRsrp) / 100);
         const isBest = bestBin?.idx === idx;
         return (
-          <path
-            key={idx}
-            d={wedgePath(start, end, r)}
-            style={{ fill: binColor(bin.bestRsrp), stroke: isBest ? "var(--qm-ink)" : "none" }}
-            fillOpacity={isBest ? 0.65 : 0.38}
-            strokeWidth={isBest ? 1.5 : 0}
-          >
+          <path key={idx} d={wedgePath(idx * 10 - 4, idx * 10 + 4, r)} style={{ fill: "var(--qm-ink)" }} fillOpacity={isBest ? 0.85 : 0.22}>
             <title>
-              {idx * 10}° ({cardinalFromDeg(idx * 10)}): {bin.bestRsrp} dBm
-              {bin.bestSinr != null ? ` · SINR ${bin.bestSinr} dB` : ""} ({bin.count} samples)
+              {idx * 10}° {cardinalFromDeg(idx * 10)}: {bin.bestRsrp} dBm
+              {bin.bestSinr != null ? `, SINR ${bin.bestSinr} dB` : ""} ({bin.count} {bin.count === 1 ? "reading" : "readings"})
             </title>
           </path>
         );
       })}
 
-      {/* Target Tower ±10° Cone + Bearing Arrow */}
-      {targetBearing != null && (
-        <g>
-          <path
-            d={wedgePath(targetBearing - 10, targetBearing + 10, maxR)}
-            style={{ fill: aligned ? "var(--qm-jade)" : "var(--qm-ember)" }}
-            fillOpacity={aligned ? 0.28 : 0.16}
-          />
-          {(() => {
-            const [tx, ty] = toXY(targetBearing, maxR);
-            return (
-              <>
-                <line
-                  x1={cx}
-                  y1={cy}
-                  x2={tx}
-                  y2={ty}
-                  style={{ stroke: aligned ? "var(--qm-jade)" : "var(--qm-ember)" }}
-                  strokeWidth="2.5"
-                  strokeDasharray="5 3"
-                />
-                <circle
-                  cx={tx}
-                  cy={ty}
-                  r="6"
-                  style={{ fill: aligned ? "var(--qm-jade)" : "var(--qm-ember)", stroke: "var(--qm-raised)" }}
-                  strokeWidth="2"
-                >
-                  <title>{targetLabel ?? `Target ${targetBearing}°`}</title>
-                </circle>
-              </>
-            );
-          })()}
-        </g>
-      )}
+      {targetBearing != null &&
+        (() => {
+          const [tx, ty] = toXY(targetBearing, maxR);
+          return (
+            <g>
+              <path d={wedgePath(targetBearing - 10, targetBearing + 10, maxR)} style={{ fill: "var(--qm-accent-soft)" }} />
+              <line x1={cx} y1={cy} x2={tx} y2={ty} style={{ stroke: "var(--qm-accent)" }} strokeWidth="2" />
+              <circle cx={tx} cy={ty} r="5" style={{ fill: "var(--qm-accent)", stroke: "var(--qm-paper)" }} strokeWidth="2">
+                <title>{targetLabel ?? `Tower at ${targetBearing}°`}</title>
+              </circle>
+            </g>
+          );
+        })()}
 
-      {/* Live Heading Needle */}
-      {heading != null && (
-        <g>
-          {(() => {
-            const [hx, hy] = toXY(heading, maxR - 6);
-            const [bx, by] = toXY(heading + 180, 18);
-            return (
-              <>
-                <line
-                  x1={bx}
-                  y1={by}
-                  x2={hx}
-                  y2={hy}
-                  style={{ stroke: aligned ? "var(--qm-jade)" : "var(--qm-ink)" }}
-                  strokeWidth="3"
-                  strokeLinecap="round"
-                />
-                <circle
-                  cx={hx}
-                  cy={hy}
-                  r="4.5"
-                  style={{ fill: aligned ? "var(--qm-jade)" : "var(--qm-ink)" }}
-                />
-              </>
-            );
-          })()}
-        </g>
-      )}
+      {heading != null &&
+        (() => {
+          const [hx, hy] = toXY(heading, maxR - 6);
+          const [bx, by] = toXY(heading + 180, 20);
+          const [lx, ly] = toXY(heading - 8, maxR - 20);
+          const [rx, ry] = toXY(heading + 8, maxR - 20);
+          return (
+            <g>
+              <line x1={bx} y1={by} x2={hx} y2={hy} style={{ stroke: "var(--qm-ink)" }} strokeWidth="2.5" />
+              <path d={`M ${hx} ${hy} L ${lx} ${ly} L ${rx} ${ry} Z`} style={{ fill: "var(--qm-ink)" }} />
+            </g>
+          );
+        })()}
 
-      {/* Cardinal labels */}
-      {[
-        ["N", 0],
-        ["E", 90],
-        ["S", 180],
-        ["W", 270],
-      ].map(([lbl, deg]) => {
-        const [lx, ly] = toXY(deg as number, maxR + 18);
+      {(
+        [
+          ["N", 0],
+          ["E", 90],
+          ["S", 180],
+          ["W", 270],
+        ] as const
+      ).map(([lbl, deg]) => {
+        const [lx, ly] = toXY(deg, maxR + 18);
         return (
-          <text
-            key={lbl as string}
-            x={lx}
-            y={ly + 4}
-            textAnchor="middle"
-            className={cn("text-[12px] font-bold", lbl === "N" ? "fill-ember-ink" : "fill-muted")}
-          >
-            {lbl}
-          </text>
-        );
-      })}
-      {[
-        ["NE", 45],
-        ["SE", 135],
-        ["SW", 225],
-        ["NW", 315],
-      ].map(([lbl, deg]) => {
-        const [lx, ly] = toXY(deg as number, maxR + 16);
-        return (
-          <text key={lbl as string} x={lx} y={ly + 3.5} textAnchor="middle" className="text-[9.5px] font-semibold fill-muted">
+          <text key={lbl} x={lx} y={ly + 4} textAnchor="middle" className={lbl === "N" ? "val" : undefined}>
             {lbl}
           </text>
         );
       })}
 
-      {/* Center hub */}
-      <circle cx={cx} cy={cy} r="18" className="fill-raised stroke-line-strong" strokeWidth="1.5" />
-      <text x={cx} y={cy + 4} textAnchor="middle" className="text-[11px] font-bold fill-ink font-mono">
-        {liveRsrp != null ? `${Math.round(liveRsrp)}` : "—"}
+      <circle cx={cx} cy={cy} r="20" style={{ fill: "var(--qm-paper)", stroke: "var(--qm-rule-strong)" }} strokeWidth="1" />
+      <text x={cx} y={cy + 4} textAnchor="middle" className="val">
+        {liveRsrp != null ? fmtSigned(Math.round(liveRsrp)) : "—"}
       </text>
     </svg>
   );
@@ -421,170 +323,117 @@ function SightlineMap({
     return { W, H, zoom, tiles, homePx, towerPx, taRadiusPx };
   }, [home, target, taMeters, boxSize, mapStyle]);
 
+
+  const mapMeta = target ? (
+    <span className="qm-fig">
+      {target.bearingDeg}° {target.cardinal} · {fmtDist(target.distanceMeters, unit)}
+    </span>
+  ) : undefined;
+
   if (!geom || !home) {
     return (
-      <div className="flex h-[220px] flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-line-strong bg-sunk/50 px-4 text-center">
-        <MapPin className="h-6 w-6 text-muted" />
-        <div className="text-[12.5px] font-semibold text-ink">Set your Home location to unlock the sightline map</div>
-        <div className="text-[11.5px] text-muted">
-          Tap <strong>Use Phone GPS</strong> or paste coordinates below to see the Timing Advance ring &amp; tower bearing.
+      <ChartFrame title="Sightline">
+        <div ref={boxRef} className="flex h-[240px] flex-col justify-center border border-rule px-4">
+          <p className="text-sm font-semibold text-ink">No gateway location yet</p>
+          <p className="mt-1 max-w-[46ch] text-xs text-muted">Save where the gateway is, below, to draw the line from it to the tower and the distance the network reports.</p>
         </div>
-      </div>
+      </ChartFrame>
     );
   }
 
   const isSat = mapStyle === "satellite";
   const allTilesFailed = geom.tiles.length > 0 && failedTileKeys.size >= geom.tiles.length;
-  const labelFill = isSat || allTilesFailed ? "#ffffff" : "#0f172a";
-  const labelStroke = isSat || allTilesFailed ? "#0f172a" : "#ffffff";
+  // The overlay sits on map imagery, not on the page ground, so it carries its own halo.
+  const onDark = isSat && !allTilesFailed;
+  const mark = allTilesFailed ? "var(--qm-ink)" : onDark ? "#ffffff" : "#14171a";
+  const halo = allTilesFailed ? "var(--qm-paper)" : onDark ? "#14171a" : "#ffffff";
 
   return (
-    <div ref={boxRef} className="relative h-[240px] w-full overflow-hidden rounded-2xl border border-line bg-[#0f172a]">
-      {!allTilesFailed && (
-        <div className="pointer-events-none absolute inset-0">
-          {geom.tiles.map((t) => {
-            const tileKey = `${mapStyle}-${geom.zoom}-${t.x}-${t.y}`;
-            if (failedTileKeys.has(tileKey)) return null;
-            return (
-              <img
-                key={tileKey}
-                src={t.url}
-                alt=""
-                width={256}
-                height={256}
-                onError={() =>
-                  setFailedTileKeys((prev) => {
-                    if (prev.has(tileKey)) return prev;
-                    const next = new Set(prev);
-                    next.add(tileKey);
-                    return next;
-                  })
-                }
-                style={{
-                  position: "absolute",
-                  left: `${t.left}px`,
-                  top: `${t.top}px`,
-                  width: "256px",
-                  height: "256px",
-                  maxWidth: "none",
-                }}
-              />
-            );
-          })}
-        </div>
-      )}
-      <svg
-        viewBox={`0 0 ${geom.W} ${geom.H}`}
-        width={geom.W}
-        height={geom.H}
-        className="relative z-[1] h-full w-full"
-      >
-        {/* Subtle scrim for crisp overlay legibility */}
-        <rect x="0" y="0" width={geom.W} height={geom.H} fill="#0b1220" fillOpacity={allTilesFailed ? 0.95 : isSat ? 0.22 : 0.08} />
-
-        {/* Timing Advance distance ring around Home */}
-        {geom.taRadiusPx != null && (
-          <circle
-            cx={geom.homePx.x}
-            cy={geom.homePx.y}
-            r={geom.taRadiusPx}
-            fill={isSat ? "rgba(251,191,36,0.12)" : "rgba(245,158,11,0.09)"}
-            stroke={isSat ? "#fbbf24" : "#d97706"}
-            strokeWidth="2.2"
-            strokeDasharray="6 4"
-          />
+    <ChartFrame title="Sightline" meta={mapMeta}>
+      <div ref={boxRef} className="relative h-[240px] w-full overflow-hidden border border-rule bg-fill">
+        {!allTilesFailed && (
+          <div className="pointer-events-none absolute inset-0">
+            {geom.tiles.map((t) => {
+              const tileKey = `${mapStyle}-${geom.zoom}-${t.x}-${t.y}`;
+              if (failedTileKeys.has(tileKey)) return null;
+              return (
+                <img
+                  key={tileKey}
+                  src={t.url}
+                  alt=""
+                  width={256}
+                  height={256}
+                  onError={() =>
+                    setFailedTileKeys((prev) => {
+                      if (prev.has(tileKey)) return prev;
+                      const next = new Set(prev);
+                      next.add(tileKey);
+                      return next;
+                    })
+                  }
+                  style={{ position: "absolute", left: `${t.left}px`, top: `${t.top}px`, width: "256px", height: "256px", maxWidth: "none" }}
+                />
+              );
+            })}
+          </div>
         )}
-
-        {/* Sightline vector Home -> Tower */}
-        {geom.towerPx && (
-          <>
-            <line
-              x1={geom.homePx.x}
-              y1={geom.homePx.y}
-              x2={geom.towerPx.x}
-              y2={geom.towerPx.y}
-              stroke={isSat ? "#34d399" : "#059669"}
-              strokeWidth="3"
-              strokeDasharray="7 4"
-            />
-            <circle cx={geom.towerPx.x} cy={geom.towerPx.y} r="11" fill="rgba(239,68,68,0.28)" />
-            <circle cx={geom.towerPx.x} cy={geom.towerPx.y} r="5.5" fill="#dc2626" stroke="#ffffff" strokeWidth="2" />
-            <text
-              x={geom.towerPx.x + 10}
-              y={geom.towerPx.y + 4}
-              fill={labelFill}
-              stroke={labelStroke}
-              strokeWidth="3"
-              paintOrder="stroke"
-              fontSize="11.5"
-              fontWeight="700"
-            >
-              {target?.tower.label}
-            </text>
-          </>
-        )}
-
-        {/* Home pin */}
-        <circle cx={geom.homePx.x} cy={geom.homePx.y} r="10" fill="rgba(16,185,129,0.28)" />
-        <circle cx={geom.homePx.x} cy={geom.homePx.y} r="5.5" fill="#059669" stroke="#ffffff" strokeWidth="2" />
-        <text
-          x={geom.homePx.x + 9}
-          y={geom.homePx.y - 7}
-          fill={labelFill}
-          stroke={labelStroke}
-          strokeWidth="3"
-          paintOrder="stroke"
-          fontSize="11"
-          fontWeight="700"
+        <svg
+          viewBox={`0 0 ${geom.W} ${geom.H}`}
+          width={geom.W}
+          height={geom.H}
+          className="qm-chart relative z-[1] h-full w-full"
+          role="img"
+          aria-label={
+            target
+              ? `Map: the tower ${target.tower.label} is ${fmtDist(target.distanceMeters, unit)} away at ${target.bearingDeg}° ${target.cardinal} from ${home.label || "the gateway"}`
+              : `Map centred on ${home.label || "the gateway"}; no tower pinned`
+          }
         >
-          {home.label || "Home"}
-        </text>
-      </svg>
-
-      {/* Corner overlay badges */}
-      <div className="pointer-events-none absolute top-2 left-2 z-[2] flex flex-wrap gap-1.5">
-        {target && (
-          <span className="rounded-full bg-black/75 px-2.5 py-0.5 text-[11px] font-bold text-emerald-300 qm-tabular">
-            {target.bearingDeg}° {target.cardinal} · {fmtDist(target.distanceMeters, unit)}
-          </span>
-        )}
-        {taMeters != null && taMeters > 0 && (
-          <span className="rounded-full bg-black/75 px-2.5 py-0.5 text-[10.5px] font-semibold text-amber-300 qm-tabular">
-            TA ring ~{fmtDist(taMeters, unit)}
-          </span>
-        )}
-      </div>
-
-      {/* Street / Satellite toggle */}
-      <div className="absolute top-2 right-2 z-[2] inline-flex overflow-hidden rounded-full bg-black/70 p-0.5 text-[10px] font-semibold">
-        <button
-          type="button"
-          onClick={() => setMapStyle("street")}
-          className={cn(
-            "rounded-full px-2 py-0.5 transition",
-            !isSat ? "bg-white text-slate-900" : "text-white/80 hover:text-white"
+          {geom.taRadiusPx != null && (
+            <>
+              <circle cx={geom.homePx.x} cy={geom.homePx.y} r={geom.taRadiusPx} fill="none" stroke={halo} strokeWidth="3.5" strokeOpacity="0.7" />
+              <circle cx={geom.homePx.x} cy={geom.homePx.y} r={geom.taRadiusPx} fill="none" stroke={mark} strokeWidth="1.5" strokeDasharray="5 4" />
+            </>
           )}
-        >
-          Street
-        </button>
-        <button
-          type="button"
-          onClick={() => setMapStyle("satellite")}
-          className={cn(
-            "rounded-full px-2 py-0.5 transition",
-            isSat ? "bg-white text-slate-900" : "text-white/80 hover:text-white"
-          )}
-        >
-          Satellite
-        </button>
-      </div>
 
-      {!allTilesFailed && (
-        <span className="pointer-events-none absolute bottom-1 right-2 z-[2] rounded bg-black/60 px-1.5 py-0.5 text-[9px] text-white/85">
-          © Esri
-        </span>
-      )}
-    </div>
+          {geom.towerPx && (
+            <>
+              <line x1={geom.homePx.x} y1={geom.homePx.y} x2={geom.towerPx.x} y2={geom.towerPx.y} stroke={halo} strokeWidth="5" strokeOpacity="0.8" />
+              <line x1={geom.homePx.x} y1={geom.homePx.y} x2={geom.towerPx.x} y2={geom.towerPx.y} style={{ stroke: "var(--qm-accent)" }} strokeWidth="2.5" />
+              <circle cx={geom.towerPx.x} cy={geom.towerPx.y} r="6" style={{ fill: "var(--qm-accent)" }} stroke={halo} strokeWidth="2" />
+              <text x={geom.towerPx.x + 11} y={geom.towerPx.y + 4} style={{ fill: mark, stroke: halo, fontWeight: 600 }} strokeWidth="3" paintOrder="stroke">
+                {target?.tower.label}
+              </text>
+            </>
+          )}
+
+          <rect x={geom.homePx.x - 5} y={geom.homePx.y - 5} width="10" height="10" fill={mark} stroke={halo} strokeWidth="2" />
+          <text x={geom.homePx.x + 10} y={geom.homePx.y - 8} style={{ fill: mark, stroke: halo, fontWeight: 600 }} strokeWidth="3" paintOrder="stroke">
+            {home.label || "Gateway"}
+          </text>
+        </svg>
+
+        {!allTilesFailed && <span className="pointer-events-none absolute bottom-1 right-1.5 z-[2] bg-paper px-1 text-2xs text-muted">© Esri</span>}
+      </div>
+      <div className="mt-2 flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+        <p className="text-xs text-muted">
+          {allTilesFailed
+            ? "Map imagery could not be loaded; the line and distances are still correct."
+            : taMeters != null && taMeters > 0
+              ? `Dashed ring: about ${fmtDist(taMeters, unit)}, the distance the network's timing reports.`
+              : "Square: the gateway. Dot: the tower."}
+        </p>
+        <SegmentedTabs
+          ariaLabel="Map imagery"
+          value={mapStyle}
+          onChange={setMapStyle}
+          options={[
+            { id: "street", label: "Street" },
+            { id: "satellite", label: "Satellite" },
+          ]}
+        />
+      </div>
+    </ChartFrame>
   );
 }
 
@@ -608,7 +457,6 @@ export function TowerFinderCard({
   const [towerLabel, setTowerLabel] = useState("");
   const [showApiKey, setShowApiKey] = useState(false);
   const [apiKeyInput, setApiKeyInput] = useState("");
-  const [copiedGnb, setCopiedGnb] = useState(false);
 
   // Compass & 360° Polar Sweep
   const [compassActive, setCompassActive] = useState(false);
@@ -707,12 +555,12 @@ export function TowerFinderCard({
       if (typeof DOE?.requestPermission === "function") {
         const perm = await DOE.requestPermission();
         if (perm !== "granted") {
-          setMsg({ tone: "warn", text: "Compass permission denied — use the manual bearing slider instead." });
+          setMsg({ tone: "warn", text: "The browser refused the compass. Set the bearing by hand instead." });
           return;
         }
       }
       setCompassActive(true);
-      setMsg({ tone: "ok", text: "Live phone compass active — rotate slowly to paint the 360° signal heatmap." });
+      setMsg({ tone: "ok", text: "Compass on. Turn slowly through a full circle to record each direction." });
     } catch {
       setCompassActive(true);
     }
@@ -736,7 +584,7 @@ export function TowerFinderCard({
 
   const usePhoneGps = () => {
     if (!navigator.geolocation) {
-      setMsg({ tone: "err", text: "Browser Geolocation API is unavailable. Paste Home lat, lon manually." });
+      setMsg({ tone: "err", text: "This browser cannot give a location. Enter the latitude and longitude instead." });
       return;
     }
     setBusy("gps");
@@ -751,16 +599,16 @@ export function TowerFinderCard({
           });
           setData(res);
           setHomeInput(`${pos.coords.latitude.toFixed(5)}, ${pos.coords.longitude.toFixed(5)}`);
-          setMsg({ tone: "ok", text: "Home location saved from GPS." });
+          setMsg({ tone: "ok", text: "Gateway location saved from this device." });
         } catch (e) {
-          setMsg({ tone: "err", text: e instanceof Error ? e.message : "Failed to save GPS location" });
+          setMsg({ tone: "err", text: e instanceof Error ? e.message : "The location could not be saved." });
         } finally {
           setBusy(null);
         }
       },
       (err) => {
         setBusy(null);
-        setMsg({ tone: "warn", text: `GPS error (${err.message}). Paste "lat, lon" directly instead.` });
+        setMsg({ tone: "warn", text: `No location from this device (${err.message}). Enter the latitude and longitude instead.` });
       },
       { enableHighAccuracy: true, timeout: 10000 }
     );
@@ -769,7 +617,7 @@ export function TowerFinderCard({
   const saveHomeManual = async () => {
     const parsed = parseLatLonInput(homeInput);
     if (!parsed) {
-      setMsg({ tone: "warn", text: 'Enter Home as "lat, lon" or paste a Google Maps / CellMapper URL.' });
+      setMsg({ tone: "warn", text: "Enter the gateway location as latitude, longitude, or paste a map link." });
       return;
     }
     setBusy("home");
@@ -779,9 +627,9 @@ export function TowerFinderCard({
         body: JSON.stringify({ home: { lat: parsed.lat, lon: parsed.lon, label: "Home" } }),
       });
       setData(res);
-      setMsg({ tone: "ok", text: "Home coordinates saved." });
+      setMsg({ tone: "ok", text: "Gateway location saved." });
     } catch (e) {
-      setMsg({ tone: "err", text: e instanceof Error ? e.message : "Failed to save Home" });
+      setMsg({ tone: "err", text: e instanceof Error ? e.message : "The location could not be saved." });
     } finally {
       setBusy(null);
     }
@@ -790,7 +638,7 @@ export function TowerFinderCard({
   const pinTowerManual = async () => {
     const parsed = parseLatLonInput(towerInput);
     if (!parsed) {
-      setMsg({ tone: "warn", text: 'Paste Tower "lat, lon" or a CellMapper / Google Maps URL.' });
+      setMsg({ tone: "warn", text: "Enter the tower location as latitude, longitude, or paste a map link." });
       return;
     }
     setBusy("tower");
@@ -801,7 +649,7 @@ export function TowerFinderCard({
         body: JSON.stringify({
           upsertTower: {
             id: s?.gnbId ? `gnb-${s.gnbId}` : s?.pci != null ? `pci-${s.pci}` : "",
-            label: towerLabel.trim() || (s ? `${s.band || s.rat} PCI ${s.pci ?? "?"}` : "Target Tower"),
+            label: towerLabel.trim() || (s ? `${s.band || s.rat} PCI ${s.pci ?? "?"}` : "Tower"),
             mcc: s?.mcc ?? "",
             mnc: s?.mnc ?? "",
             rat: s?.rat ?? "",
@@ -820,9 +668,9 @@ export function TowerFinderCard({
       setData(res);
       setTowerInput("");
       setTowerLabel("");
-      setMsg({ tone: "ok", text: "Tower pinned — bearing & sightline updated!" });
+      setMsg({ tone: "ok", text: "Tower pinned. The bearing and the map are updated." });
     } catch (e) {
-      setMsg({ tone: "err", text: e instanceof Error ? e.message : "Failed to pin tower" });
+      setMsg({ tone: "err", text: e instanceof Error ? e.message : "The tower could not be pinned." });
     } finally {
       setBusy(null);
     }
@@ -866,13 +714,13 @@ export function TowerFinderCard({
         setData(saved);
         setMsg({
           tone: "ok",
-          text: `Found tower via ${res.source} (${res.lat.toFixed(5)}, ${res.lon.toFixed(5)})${res.accuracyMeters ? ` ±${Math.round(res.accuracyMeters)}m` : ""} and pinned it!`,
+          text: `Found in ${res.source} at ${res.lat.toFixed(5)}, ${res.lon.toFixed(5)}${res.accuracyMeters ? `, within ${Math.round(res.accuracyMeters)} m` : ""}, and pinned.`,
         });
       } else {
-        setMsg({ tone: "warn", text: res.message || "Tower not in public DB — open CellMapper to copy its coordinates." });
+        setMsg({ tone: "warn", text: res.message || "This tower is not in the public database. Open CellMapper and copy its location from there." });
       }
     } catch (e) {
-      setMsg({ tone: "err", text: e instanceof Error ? e.message : "Lookup failed" });
+      setMsg({ tone: "err", text: e instanceof Error ? e.message : "The lookup failed." });
     } finally {
       setBusy(null);
     }
@@ -900,9 +748,9 @@ export function TowerFinderCard({
       });
       setData(res);
       setApiKeyInput("");
-      setMsg({ tone: "ok", text: clear ? "OpenCelliD API key removed." : "OpenCelliD API key saved (0600 on modem)." });
+      setMsg({ tone: "ok", text: clear ? "OpenCelliD key removed." : "OpenCelliD key saved on the gateway." });
     } catch (e) {
-      setMsg({ tone: "err", text: e instanceof Error ? e.message : "Failed to save API key" });
+      setMsg({ tone: "err", text: e instanceof Error ? e.message : "The key could not be saved." });
     } finally {
       setBusy(null);
     }
@@ -922,330 +770,217 @@ export function TowerFinderCard({
     return best;
   }, [sweep]);
 
-  const copyGnb = async () => {
-    const val = serving?.gnbId != null ? String(serving.gnbId) : serving?.enbId != null ? String(serving.enbId) : "";
-    if (!val) return;
-    if (await copyToClipboard(val)) {
-      setCopiedGnb(true);
-      window.setTimeout(() => setCopiedGnb(false), 1800);
-    }
-  };
+  const aligned = headingDelta != null && Math.abs(headingDelta) <= 10;
+  const guidance =
+    targetBearing == null
+      ? "Pin the tower to get a bearing to turn to."
+      : headingDelta == null
+        ? `The tower is at ${targetBearing}° ${cardinalFromDeg(targetBearing)}.`
+        : aligned
+          ? "Pointing at the tower."
+          : headingDelta > 0
+            ? `Turn ${Math.round(headingDelta)}° to the right.`
+            : `Turn ${Math.round(Math.abs(headingDelta))}° to the left.`;
+  const stationId = serving?.gnbId ?? serving?.enbId ?? null;
+  const sweptCount = Object.keys(sweep).length;
 
   return (
-    <Card>
-      <div className="flex flex-wrap items-start justify-between gap-3 mb-4">
-        <div>
-          <h3 className="qm-display text-[1.12rem] font-semibold text-ink flex items-center gap-2">
-            <Compass className="h-4.5 w-4.5 text-ember-ink" /> Visual Tower Finder &amp; Polar Aim Radar
-          </h3>
-          <p className="text-[12px] text-muted">
-            Start in the tower&apos;s direction with live compass + sightline map, then sweep 360° to see the strongest RF lobe
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
+    <div>
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm">
+        {serving ? (
+          <>
+            <Tag>{serving.rat || "Cellular"}</Tag>
+            <span className="qm-fig text-ink">
+              {serving.band || "—"} · PCI {serving.pci ?? "—"}
+            </span>
+            {stationId != null && (
+              <span className="inline-flex items-center gap-1 text-muted">
+                {serving.gnbId != null ? "gNB" : "eNB"} <span className="qm-fig text-ink">{stationId}</span>
+                <CopyButton value={String(stationId)} label="ID" />
+              </span>
+            )}
+            {serving.sectorId != null && (
+              <span className="text-muted">
+                Sector <span className="qm-fig text-ink">{serving.sectorId}</span>
+              </span>
+            )}
+            {serving.tacDec != null && (
+              <span className="text-muted">
+                TAC <span className="qm-fig text-ink">{serving.tacDec}</span>
+              </span>
+            )}
+          </>
+        ) : (
+          <span className="text-muted">Waiting for the serving cell.</span>
+        )}
+        <span className="ml-auto flex flex-wrap items-center gap-2">
           {serving?.cellmapperUrl && (
-            <a
-              href={serving.cellmapperUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1.5 rounded-xl border border-line-strong bg-raised px-3 py-1.5 text-[12px] font-semibold text-ink hover:bg-sunk transition"
-            >
-              <ExternalLink className="h-3.5 w-3.5 text-ember-ink" />
-              Open on CellMapper
+            <a href={serving.cellmapperUrl} target="_blank" rel="noopener noreferrer" className="qm-link qm-touch inline-flex items-center gap-1 text-xs">
+              CellMapper
+              <ExternalLink className="h-3 w-3" aria-hidden />
             </a>
           )}
-          <Button size="sm" variant="secondary" onClick={runAutoLookup} disabled={busy === "lookup"}>
-            <Search className="h-3.5 w-3.5" />
-            {busy === "lookup" ? "Looking up…" : "Auto-lookup tower"}
+          <Button size="sm" onClick={runAutoLookup} loading={busy === "lookup"}>
+            Look up this tower
           </Button>
-        </div>
+        </span>
       </div>
 
       {msg && (
-        <div
-          className={cn(
-            "mb-3 rounded-xl px-3 py-2 text-[12px] font-medium",
-            msg.tone === "ok"
-              ? "bg-jade-soft text-jade-ink"
-              : msg.tone === "warn"
-                ? "bg-saffron-soft text-saffron-ink"
-                : "bg-crimson-soft text-crimson-ink"
-          )}
-        >
+        <Callout tone={msg.tone === "ok" ? "good" : msg.tone === "warn" ? "warn" : "bad"} className="mt-3" role={msg.tone === "err" ? "alert" : "status"}>
           {msg.text}
-        </div>
+        </Callout>
       )}
 
-      {/* Serving Cell ID Decoder strip */}
-      {serving && (
-        <div className="mb-4 flex flex-wrap items-center gap-2 rounded-2xl border border-line bg-sunk/60 px-3.5 py-2.5 text-[12px] qm-tabular">
-          <Badge variant="plum">{serving.rat || "Cellular"}</Badge>
-          <span className="font-semibold text-ink">
-            {serving.band || "—"} · PCI {serving.pci ?? "—"}
-          </span>
-          {serving.gnbId != null && (
-            <button
-              type="button"
-              onClick={copyGnb}
-              className="inline-flex items-center gap-1 rounded-lg bg-raised px-2 py-0.5 font-mono text-[11.5px] font-semibold text-ink hover:bg-line/50 cursor-pointer"
-              title="Click to copy gNB ID for CellMapper search"
-            >
-              gNB {serving.gnbId}
-              {copiedGnb ? <CheckCircle2 className="h-3 w-3 text-jade-ink" /> : <Copy className="h-3 w-3 text-muted" />}
-            </button>
-          )}
-          {serving.enbId != null && (
-            <button
-              type="button"
-              onClick={copyGnb}
-              className="inline-flex items-center gap-1 rounded-lg bg-raised px-2 py-0.5 font-mono text-[11.5px] font-semibold text-ink hover:bg-line/50 cursor-pointer"
-            >
-              eNB {serving.enbId}
-              {copiedGnb ? <CheckCircle2 className="h-3 w-3 text-jade-ink" /> : <Copy className="h-3 w-3 text-muted" />}
-            </button>
-          )}
-          {serving.sectorId != null && <span className="text-muted">Sector {serving.sectorId}</span>}
-          {serving.tacDec != null && <span className="text-muted">TAC {serving.tacDec}</span>}
-          {serving.taMeters != null && serving.taMeters > 0 && (
-            <span className="ml-auto font-semibold text-ember-ink">
-              TA ~{fmtDist(serving.taMeters, distUnit)}
-            </span>
-          )}
-        </div>
-      )}
-
-      <div className="grid gap-5 lg:grid-cols-12">
-        {/* Left: Polar Compass + 360° Sweep Plot */}
-        <div className="lg:col-span-5 flex flex-col items-center">
-          <PolarCompassSvg
-            heading={activeHeading}
-            targetBearing={targetBearing}
-            targetLabel={activeTarget ? `${activeTarget.tower.label} (${activeTarget.bearingDeg}°)` : null}
-            sweep={sweep}
-            liveRsrp={meanRsrp}
-          />
-
-          {/* Turn guidance banner */}
-          <div className="mt-2 flex flex-wrap items-center justify-center gap-2 text-[12px] qm-tabular">
-            {activeHeading != null && (
-              <Badge variant="neutral">
-                Heading {activeHeading}° {cardinalFromDeg(activeHeading)}
-              </Badge>
+      <Cols ratio="even">
+        <div className="min-w-0">
+          <ChartFrame title="Compass" meta={activeHeading != null ? <span className="qm-fig">{activeHeading}° {cardinalFromDeg(activeHeading)}</span> : undefined}>
+            <PolarCompassSvg
+              heading={activeHeading}
+              targetBearing={targetBearing}
+              targetLabel={activeTarget ? `${activeTarget.tower.label} (${activeTarget.bearingDeg}°)` : null}
+              sweep={sweep}
+              liveRsrp={meanRsrp}
+            />
+          </ChartFrame>
+          <p className="mt-3 text-md font-semibold text-ink" role="status">
+            {guidance}
+          </p>
+          <p className="mt-1 text-xs text-muted">
+            {peakSweep ? (
+              <>
+                Strongest direction swept so far:{" "}
+                <span className="qm-fig text-ink">
+                  {peakSweep.deg}° {cardinalFromDeg(peakSweep.deg)}
+                </span>{" "}
+                at <span className="qm-fig text-ink">{fmtSigned(peakSweep.rsrp)} dBm</span>.
+              </>
+            ) : (
+              "Turn through a full circle to record the reading in each direction. The centre figure is RSRP in dBm."
             )}
-            {headingDelta != null && (
-              <Badge variant={Math.abs(headingDelta) <= 10 ? "success" : "warning"}>
-                {Math.abs(headingDelta) <= 10
-                  ? "Aligned on tower!"
-                  : headingDelta > 0
-                    ? `Turn ${Math.round(headingDelta)}° right →`
-                    : `← Turn ${Math.round(Math.abs(headingDelta))}° left`}
-              </Badge>
-            )}
-            {peakSweep && (
-              <Badge variant="info">
-                Sweep peak: {peakSweep.deg}° {cardinalFromDeg(peakSweep.deg)} ({peakSweep.rsrp} dBm)
-              </Badge>
-            )}
-          </div>
+          </p>
 
-          <div className="mt-3 flex flex-wrap items-center justify-center gap-2 w-full">
-            <Button
-              size="sm"
-              variant={compassActive ? "primary" : "secondary"}
-              className="min-h-10"
-              onClick={toggleCompass}
-            >
-              <Navigation className="h-3.5 w-3.5" />
-              {compassActive ? "Phone Compass: ON" : "Enable Phone Compass"}
+          <div className="mt-4 flex flex-wrap items-center gap-2">
+            <Button variant={compassActive ? "primary" : "secondary"} aria-pressed={compassActive} onClick={toggleCompass}>
+              {compassActive ? "Phone compass on" : "Use this phone's compass"}
             </Button>
-            {Object.keys(sweep).length > 0 && (
-              <Button size="sm" variant="ghost" className="min-h-10" onClick={() => setSweep({})}>
+            {sweptCount > 0 && (
+              <Button variant="ghost" destructive onClick={() => setSweep({})}>
                 Clear sweep
               </Button>
             )}
           </div>
 
-          {/* Manual Azimuth slider for desktop/attic sweep without phone magnetometer */}
           {!compassActive && (
-            <div className="mt-3 w-full max-w-[300px] qm-subcard p-2.5">
-              <div className="flex items-center justify-between text-[11px] text-muted mb-1 qm-tabular">
-                <span>Manual bearing sweep</span>
-                <span className="font-mono font-bold text-ink">
-                  {manualHeading}° {cardinalFromDeg(manualHeading)}
-                </span>
-              </div>
-              <div className="flex items-center gap-2">
+            <FormField label="Bearing by hand" htmlFor="tf-bearing" hint="Without a phone compass: set the direction the antenna points, then record the reading there." className="mt-4">
+              <div className="flex items-center gap-3">
                 <input
+                  id="tf-bearing"
                   type="range"
                   min={0}
                   max={359}
                   step={5}
                   value={manualHeading}
                   onChange={(e) => setManualHeading(Number(e.target.value))}
-                  className="flex-1 accent-[var(--qm-ember)]"
+                  aria-valuetext={`${manualHeading}° ${cardinalFromDeg(manualHeading)}`}
+                  className="h-11 min-w-0 flex-1"
+                  style={{ accentColor: "var(--qm-accent)" }}
                 />
-                <Button size="sm" variant="secondary" onClick={logManualSweep} disabled={meanRsrp == null}>
-                  Plot
+                <span className="qm-fig w-[7ch] text-right text-sm text-ink">
+                  {manualHeading}° {cardinalFromDeg(manualHeading)}
+                </span>
+                <Button onClick={logManualSweep} disabled={meanRsrp == null}>
+                  Record
                 </Button>
               </div>
-            </div>
+            </FormField>
           )}
         </div>
 
-        {/* Right: Sightline Map + Home & Tower Pin Controls */}
-        <div className="lg:col-span-7 space-y-3 min-w-0">
-          <SightlineMap
-            home={data?.home ?? null}
-            target={activeTarget}
-            taMeters={serving?.taMeters ?? null}
-            unit={distUnit}
-          />
+        <div className="min-w-0">
+          <SightlineMap home={data?.home ?? null} target={activeTarget} taMeters={serving?.taMeters ?? null} unit={distUnit} />
 
-          {/* TA Cross-Check callout */}
           {activeTarget && (
-            <div className="grid grid-cols-3 gap-2 text-[11.5px] qm-tabular">
-              <div className="qm-subcard p-2">
-                <div className="text-[10px] uppercase font-semibold text-muted">Tower Bearing</div>
-                <div className="font-bold text-ink mt-0.5">
-                  {activeTarget.bearingDeg}° {activeTarget.cardinal}
-                </div>
-              </div>
-              <div className="qm-subcard p-2">
-                <div className="text-[10px] uppercase font-semibold text-muted">Direct Distance</div>
-                <div className="font-bold text-ink mt-0.5">
-                  {fmtDist(activeTarget.distanceMeters, distUnit)}
-                </div>
-              </div>
-              <div className="qm-subcard p-2">
-                <div className="text-[10px] uppercase font-semibold text-muted">vs Timing Advance</div>
-                <div
-                  className={cn(
-                    "font-bold mt-0.5",
-                    activeTarget.taDeltaMeters == null
-                      ? "text-muted"
-                      : Math.abs(activeTarget.taDeltaMeters) <= 600
-                        ? "text-jade-ink"
-                        : "text-saffron-ink"
-                  )}
-                >
-                  {activeTarget.taDeltaMeters == null
-                    ? "—"
-                    : `${activeTarget.taDeltaMeters >= 0 ? "+" : "-"}${fmtDist(Math.abs(activeTarget.taDeltaMeters), distUnit)}`}
-                </div>
-              </div>
-            </div>
+            <Facts cols={3} className="mt-4">
+              <Fact label="Tower bearing">
+                {activeTarget.bearingDeg}° {activeTarget.cardinal}
+              </Fact>
+              <Fact label="Distance" sub="straight line">
+                {fmtDist(activeTarget.distanceMeters, distUnit)}
+              </Fact>
+              <Fact
+                label="Against timing"
+                sub={activeTarget.taDeltaMeters == null ? "no timing reading" : Math.abs(activeTarget.taDeltaMeters) <= 600 ? "agrees" : "does not agree; check the pin"}
+                title="Pinned distance minus the distance the network's timing advance reports. Within about 600 m the two agree."
+              >
+                {activeTarget.taDeltaMeters == null ? "—" : `${activeTarget.taDeltaMeters >= 0 ? "+" : "−"}${fmtDist(Math.abs(activeTarget.taDeltaMeters), distUnit)}`}
+              </Fact>
+            </Facts>
           )}
 
-          {/* Home + Tower Coordinate Forms */}
-          <div className="grid gap-2.5 sm:grid-cols-2">
-            <div className="qm-subcard p-2.5 space-y-1.5">
-              <div className="flex items-center justify-between">
-                <span className="text-[11px] font-semibold text-ink">1. Home / Modem Location</span>
-                <button
-                  type="button"
-                  onClick={usePhoneGps}
-                  disabled={busy === "gps"}
-                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-ember-ink hover:underline cursor-pointer"
-                >
-                  <LocateFixed className="h-3 w-3" />
-                  {busy === "gps" ? "Locating…" : "Use Phone GPS"}
-                </button>
-              </div>
-              <div className="flex gap-1.5">
-                <Input
-                  value={homeInput}
-                  onChange={(e) => setHomeInput(e.target.value)}
-                  placeholder="39.1234, -84.5678"
-                  className="h-9 text-[12px]"
-                />
-                <Button size="sm" variant="secondary" onClick={saveHomeManual} disabled={busy === "home"}>
+          <div className="mt-5 grid gap-4 sm:grid-cols-2">
+            <FormField label="Gateway location" htmlFor="tf-home" hint="Latitude, longitude, or a pasted map link.">
+              <div className="flex gap-2">
+                <Input id="tf-home" value={homeInput} onChange={(e) => setHomeInput(e.target.value)} placeholder="39.1234, -84.5678" className="min-w-0 flex-1" />
+                <Button onClick={saveHomeManual} loading={busy === "home"}>
                   Save
                 </Button>
               </div>
-            </div>
+              <Button variant="link" className="qm-touch mt-1" onClick={usePhoneGps} disabled={busy === "gps"}>
+                <LocateFixed className="h-3.5 w-3.5" aria-hidden />
+                {busy === "gps" ? "Locating…" : "Use this device's location"}
+              </Button>
+            </FormField>
 
-            <div className="qm-subcard p-2.5 space-y-1.5">
-              <div className="flex items-center justify-between">
-                <span className="text-[11px] font-semibold text-ink">2. Pin Tower (CellMapper / Maps)</span>
-                <button
-                  type="button"
-                  onClick={() => setShowApiKey((v) => !v)}
-                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-muted hover:text-ink cursor-pointer"
-                >
-                  <KeyRound className="h-3 w-3" />
-                  {data?.hasOpencellidKey ? "OpenCelliD: Keyed" : "API Key"}
-                </button>
-              </div>
-              <div className="flex gap-1.5">
-                <Input
-                  value={towerInput}
-                  onChange={(e) => setTowerInput(e.target.value)}
-                  placeholder="Paste lat, lon or Maps URL"
-                  className="h-9 text-[12px]"
-                />
-                <Button size="sm" variant="primary" onClick={pinTowerManual} disabled={busy === "tower"}>
+            <FormField label="Tower location" htmlFor="tf-tower" hint="Copy it from CellMapper or a map, then pin it to the serving cell.">
+              <div className="flex gap-2">
+                <Input id="tf-tower" value={towerInput} onChange={(e) => setTowerInput(e.target.value)} placeholder="Latitude, longitude or map link" className="min-w-0 flex-1" />
+                <Button variant="primary" onClick={pinTowerManual} loading={busy === "tower"}>
                   Pin
                 </Button>
               </div>
-            </div>
+              <Button variant="link" className="qm-touch mt-1" aria-expanded={showApiKey} onClick={() => setShowApiKey((v) => !v)}>
+                {data?.hasOpencellidKey ? "OpenCelliD key saved" : "Add an OpenCelliD key for lookups"}
+              </Button>
+            </FormField>
           </div>
 
           {showApiKey && (
-            <div className="qm-subcard p-2.5 flex flex-wrap items-center gap-2">
-              <Input
-                type="password"
-                value={apiKeyInput}
-                onChange={(e) => setApiKeyInput(e.target.value)}
-                placeholder="Optional free OpenCelliD API key (1,000 req/day)"
-                className="h-9 flex-1 min-w-[200px] text-[12px]"
-              />
-              <Button size="sm" variant="secondary" onClick={() => saveApiKey(false)} disabled={!apiKeyInput.trim() || busy === "apikey"}>
-                Save key
-              </Button>
-              {data?.hasOpencellidKey && (
-                <Button size="sm" variant="ghost" onClick={() => saveApiKey(true)} disabled={busy === "apikey"}>
-                  Remove
+            <FormField label="OpenCelliD key" htmlFor="tf-key" hint="Optional and free (1,000 lookups a day). Stored on the gateway, readable only by it." className="mt-4">
+              <div className="flex flex-wrap gap-2">
+                <Input id="tf-key" type="password" autoComplete="off" value={apiKeyInput} onChange={(e) => setApiKeyInput(e.target.value)} className="min-w-[12rem] flex-1" />
+                <Button onClick={() => saveApiKey(false)} disabled={!apiKeyInput.trim()} loading={busy === "apikey"}>
+                  Save key
                 </Button>
-              )}
-            </div>
+                {data?.hasOpencellidKey && (
+                  <Button variant="ghost" destructive onClick={() => saveApiKey(true)} disabled={busy === "apikey"}>
+                    Remove
+                  </Button>
+                )}
+              </div>
+            </FormField>
           )}
 
-          {/* Pinned towers list */}
           {data && data.pinnedTowers.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
-              <span className="font-semibold text-muted mr-1">Pinned towers:</span>
-              {data.pinnedTowers.map((t) => (
-                <span
-                  key={t.id}
-                  className="inline-flex items-center gap-1.5 rounded-full border border-line bg-raised px-2.5 py-1 text-ink"
-                >
-                  <Radio className="h-3 w-3 text-ember-ink" />
-                  <span className="font-semibold">{t.label}</span>
-                  <span className="font-mono text-[10.5px] text-muted">
-                    {t.lat.toFixed(4)}, {t.lon.toFixed(4)}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => deleteTower(t.id)}
-                    className="text-muted hover:text-crimson-ink cursor-pointer"
-                    aria-label={`Delete pinned tower ${t.label}`}
-                  >
-                    <Trash2 className="h-3 w-3" />
-                  </button>
-                </span>
-              ))}
-            </div>
-          )}
-
-          {/* Hidden live RSRP legend reference */}
-          {meanRsrp != null && (
-            <div className="flex items-center justify-between text-[11px] text-muted">
-              <span>Sweep color scale: emerald ≥ −85 · saffron ≥ −95 · ember ≥ −105 · crimson &lt; −105 dBm</span>
-              <span className={cn("font-mono font-semibold", TONE_TEXT[rsrpTone(meanRsrp)])}>{meanRsrp} dBm</span>
+            <div className="mt-5">
+              <h3 className="qm-eyebrow">Pinned towers</h3>
+              <ul className="mt-1 border-t border-rule">
+                {data.pinnedTowers.map((t) => (
+                  <li key={t.id} className="flex min-h-11 items-center gap-3 border-b border-rule text-sm">
+                    <span className="min-w-0 truncate font-medium text-ink">{t.label}</span>
+                    <span className="qm-fig ml-auto shrink-0 text-xs text-muted">
+                      {t.lat.toFixed(4)}, {t.lon.toFixed(4)}
+                    </span>
+                    <Button variant="ghost" size="sm" iconOnly className="qm-touch" onClick={() => deleteTower(t.id)} loading={busy === `del-${t.id}`} aria-label={`Remove pinned tower ${t.label}`}>
+                      <Trash2 className="h-3.5 w-3.5" aria-hidden />
+                    </Button>
+                  </li>
+                ))}
+              </ul>
             </div>
           )}
         </div>
-      </div>
-    </Card>
+      </Cols>
+    </div>
   );
 }

@@ -1,59 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {
-  MIN_FRAME_MS,
-  TRANSITION_MS,
-  alignStart,
-  easeOutCubic,
-  lerpInto,
-  maxDrawsPerTransition,
-  sanitizeSeries,
-  seriesScale,
-  transitionProgress,
-} from "../osc-transition.ts";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { RELOAD_GUARD_MS, isChunkLoadError, isVersionSkew, mayAutoReload, shellNamesOtherBuild } from "../chunk-reload.ts";
 import { createHydrateGate } from "../hydrate-gate.ts";
 import { FRESH_FRAME_MS, mayPauseWhenHidden, wakeAction } from "../visibility-policy.ts";
-
-test("a waveform transition is bounded and ends exactly on the target", () => {
-  assert.equal(transitionProgress(1000, 1000), 0);
-  assert.equal(transitionProgress(1000, 1000 + TRANSITION_MS), 1);
-  assert.equal(transitionProgress(1000, 5000), 1);
-  assert.equal(easeOutCubic(0), 0);
-  assert.equal(easeOutCubic(1), 1);
-  assert.equal(easeOutCubic(7), 1);
-  const out = [];
-  lerpInto(out, [0, 10, 20], [10, 10, 0], easeOutCubic(1));
-  assert.deepEqual(out, [10, 10, 0]);
-  lerpInto(out, [0, 10, 20], [10, 10, 0], 0);
-  assert.deepEqual(out, [0, 10, 20]);
-});
-
-test("draws per 1 Hz sample stay far below a display-rate loop", () => {
-  const draws = maxDrawsPerTransition();
-  assert.ok(draws <= 12, `expected at most 12 draws per sample, got ${draws}`);
-  assert.ok(TRANSITION_MS < 500, "the transition must finish well inside the 1 s sample period");
-  assert.ok(MIN_FRAME_MS >= 30);
-});
-
-test("alignStart shapes the previous curve like the next series", () => {
-  // first data: no transition source
-  assert.deepEqual(alignStart([], [1, 2, 3]), [1, 2, 3]);
-  // one appended sample grows out of the previous tip
-  assert.deepEqual(alignStart([1, 2, 3], [1, 2, 3, 9]), [1, 2, 3, 3]);
-  // capped window slides by one
-  assert.deepEqual(alignStart([1, 2, 3], [2, 3, 9]), [2, 3, 3]);
-  // arbitrary length change is resampled
-  assert.deepEqual(alignStart([0, 10, 20, 30, 40], [0, 0, 0]), [0, 20, 40]);
-});
-
-test("series sanitising and scale", () => {
-  assert.deepEqual(sanitizeSeries([1, Number.NaN, -5, Infinity, 2]), [1, 0, 0, 0, 2]);
-  assert.equal(seriesScale([]), 1e-3);
-  assert.ok(Math.abs(seriesScale([0, 100]) - 112) < 1e-9);
-});
 
 test("stale-chunk errors are recognised across browsers", () => {
   assert.ok(isChunkLoadError(new TypeError("Failed to fetch dynamically imported module: https://gw/assets/CellularPage-abc.js")));

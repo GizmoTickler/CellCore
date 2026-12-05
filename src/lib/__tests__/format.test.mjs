@@ -66,7 +66,54 @@ test("temperature and unit helpers are consistent", () => {
 
 test("durations", () => {
   assert.equal(formatDuration(59), "59s");
-  assert.equal(formatDuration(3723), "1h 2m 3s");
-  assert.equal(formatDuration(90061), "1d 1h 1m");
+  assert.equal(formatDuration(125), "2m 5s");
+  assert.equal(formatDuration(3723), "1h 2m");
+  assert.equal(formatDuration(90061), "1d 1h");
   assert.equal(formatDuration(null), NO_DATA);
+});
+
+test("percent, link speed and units read the same everywhere", async () => {
+  const { formatPercent, formatLinkSpeed, splitUnit } = await import("../format.ts");
+  assert.equal(formatPercent(52), "52%");
+  assert.equal(formatPercent(69.74, 1), "69.7%");
+  assert.equal(formatPercent(null), NO_DATA);
+  assert.equal(formatLinkSpeed(2500), "2.5 Gb/s");
+  assert.equal(formatLinkSpeed(1000), "1 Gb/s");
+  assert.equal(formatLinkSpeed(100), "100 Mb/s");
+  assert.equal(formatLinkSpeed("2500Mb/s"), "2.5 Gb/s");
+  assert.equal(formatLinkSpeed("-1"), NO_DATA);
+  assert.equal(formatLinkSpeed(0), NO_DATA);
+  assert.deepEqual(splitUnit("31 ms"), { value: "31", unit: "ms" });
+  assert.deepEqual(splitUnit("27 / 65 ms"), { value: "27 / 65", unit: "ms" });
+  assert.deepEqual(splitUnit("47.6 MiB"), { value: "47.6", unit: "MiB" });
+  assert.deepEqual(splitUnit("5G SA"), { value: "5G SA", unit: "" });
+  assert.deepEqual(splitUnit("52%"), { value: "52%", unit: "" });
+});
+
+test("dates are '4 Dec 18:59'; relative only under an hour", async () => {
+  const { formatDateTime, formatDate, formatClock, formatWhen, formatAgo } = await import("../format.ts");
+  const now = new Date(2026, 11, 5, 9, 30, 0);
+  const at = new Date(2026, 11, 4, 18, 59, 7);
+  assert.equal(formatDateTime(at, now), "4 Dec 18:59");
+  assert.equal(formatDateTime(at.getTime() / 1000, now), "4 Dec 18:59");
+  assert.equal(formatDateTime(at.getTime(), now), "4 Dec 18:59");
+  assert.equal(formatDate(new Date(2025, 0, 9), now), "9 Jan 2025");
+  assert.equal(formatClock(at, true), "18:59:07");
+  assert.equal(formatWhen(new Date(now.getTime() - 12_000), now.getTime()), "12 s ago");
+  assert.equal(formatWhen(new Date(now.getTime() - 300_000), now.getTime()), "5 min ago");
+  assert.equal(formatWhen(new Date(now.getTime() - 2_000), now.getTime()), "just now");
+  assert.equal(formatWhen(at, now.getTime()), "4 Dec 18:59");
+  assert.equal(formatAgo(5 * 3600, now.getTime()), "5 Dec 04:30");
+  assert.equal(formatAgo(null), NO_DATA);
+  assert.equal(formatDateTime(0), NO_DATA);
+});
+
+test("fmtSigned uses a true minus sign and the no-data dash", async () => {
+  const { fmtSigned } = await import("../format.ts");
+  assert.equal(fmtSigned(-75), "−75");
+  assert.equal(fmtSigned(22), "22");
+  assert.equal(fmtSigned(3, { plus: true }), "+3");
+  assert.equal(fmtSigned(-10.44, { decimals: 1 }), "−10.4");
+  assert.equal(fmtSigned(null), NO_DATA);
+  assert.equal(fmtSigned(Number.NaN), NO_DATA);
 });

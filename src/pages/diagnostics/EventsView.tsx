@@ -1,14 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Activity, ChevronDown, RefreshCw } from "lucide-react";
+import { Activity, ChevronDown } from "lucide-react";
 import { apiFetch } from "../../lib/api";
-import { cn, formatBitrate, formatBytes, formatDuration } from "../../lib/utils";
+import { cn, formatBitrate, formatBytes, formatClock, formatDuration } from "../../lib/utils";
 import { useObsStore } from "../../stores/obs-store";
 import { useLiveness } from "../../stores/ws-store";
 import type { EventType, EventsResponse, ObsEvent } from "../../types/obs";
-import { Badge, Button, Card, CardHeader, LiveDot, SegmentedTabs, Skeleton } from "../../components/ui";
-import { EVENT_GROUPS, EVENT_META, clockTime, eventLabel, eventTone, severityLabel, type EventGroup } from "../../components/obs";
+import { Button, Card, CardHeader, Cols, EmptyState, KV, KVGrid, LoadError, SegmentedTabs, Skeleton, StateWord } from "../../components/ui";
+import { EVENT_GROUPS, EVENT_META, eventLabel, severityLabel, type EventGroup } from "../../components/obs";
+import { PresetChip } from "../network/shared";
+import { Verdict } from "../network/VpnParts";
 import type { HeaderFn } from "./shared";
+import { formatDate, formatDateTime } from "../../lib/format";
 
 type Range = "24h" | "7d" | "all";
 type SevFilter = "all" | "attention";
@@ -30,7 +33,7 @@ function dayLabel(ts: number): string {
   const yest = new Date(Date.now() - 86_400_000);
   if (d.toDateString() === today.toDateString()) return "Today";
   if (d.toDateString() === yest.toDateString()) return "Yesterday";
-  return d.toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" });
+  return formatDate(d);
 }
 
 function detailEntries(detail: ObsEvent["detail"]): Array<[string, string]> {
@@ -41,18 +44,18 @@ function detailEntries(detail: ObsEvent["detail"]): Array<[string, string]> {
       const label = k.replace(/([A-Z])/g, " $1").toLowerCase();
       if (typeof v === "number" && /bytes/i.test(k)) return [label, formatBytes(v, 1)];
       if (typeof v === "number" && /secs$/i.test(k)) return [label, formatDuration(v)];
-      if (typeof v === "number" && /(At|ts)$/.test(k) && v > 1e9) return [label, new Date(v * 1000).toLocaleString()];
+      if (typeof v === "number" && /(At|ts)$/.test(k) && v > 1e9) return [label, formatDateTime(v)];
       if (typeof v === "object") return [label, JSON.stringify(v)];
       return [label, String(v)];
     });
 }
 
-/** Hour (24 h) or day (7 d / all) buckets, each tinted by its worst severity. */
+/** Events per hour (24 h) or per day (otherwise). Bars are neutral; a bucket holding a warning or a critical event is toned, and the legend names the tones. */
 function Density({ events, range }: { events: ObsEvent[]; range: Range }) {
-  const now = Date.now() / 1000;
   const slots = range === "24h" ? 24 : 14;
   const width = range === "24h" ? 3600 : 86_400;
   const buckets = useMemo(() => {
+    const now = Date.now() / 1000;
     const b = Array.from({ length: slots }, () => ({ n: 0, worst: 0 }));
     for (const e of events) {
       const idx = slots - 1 - Math.floor((now - e.ts) / width);
@@ -61,65 +64,71 @@ function Density({ events, range }: { events: ObsEvent[]; range: Range }) {
       b[idx].worst = Math.max(b[idx].worst, e.severity === "critical" ? 2 : e.severity === "warning" ? 1 : 0);
     }
     return b;
-  }, [events, slots, width, now]);
+  }, [events, slots, width]);
   const max = Math.max(1, ...buckets.map((x) => x.n));
+  const unit = range === "24h" ? "hour" : "day";
   return (
     <div>
-      <div className="flex h-14 items-end gap-[3px]" role="img" aria-label={`Events per ${range === "24h" ? "hour" : "day"}`}>
+      <div className="flex h-16 items-end gap-0.5 border-b border-rule-strong" role="img" aria-label={`Events per ${unit}, oldest on the left. Busiest ${unit}: ${max}.`}>
         {buckets.map((b, i) => (
           <div
             key={i}
             title={`${b.n} event${b.n === 1 ? "" : "s"}`}
-            className={cn(
-              "flex-1 rounded-t-md min-h-[3px]",
-              b.n === 0 ? "bg-line" : b.worst === 2 ? "bg-crimson" : b.worst === 1 ? "bg-saffron" : "bg-ember/70"
-            )}
-            style={{ height: `${b.n === 0 ? 6 : 18 + (b.n / max) * 82}%` }}
+            className={cn("flex-1 rounded-t-[2px]", b.n === 0 ? "bg-transparent" : b.worst === 2 ? "bg-bad" : b.worst === 1 ? "bg-warn" : "bg-rule-strong")}
+            style={{ height: `${b.n === 0 ? 0 : 12 + (b.n / max) * 88}%` }}
           />
         ))}
       </div>
-      <div className="mt-1.5 flex justify-between text-[11px] text-muted qm-tabular">
-        <span>{range === "24h" ? "24 h ago" : "14 days ago"}</span>
-        <span>now</span>
+      <div className="mt-1.5 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-xs text-muted">
+        <span className="qm-fig">{range === "24h" ? "24 h ago" : "14 d ago"}</span>
+        <span className="flex items-center gap-3">
+          <span className="inline-flex items-center gap-1.5">
+            <i className="h-2 w-2 rounded-mark bg-warn" aria-hidden /> Has a warning
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <i className="h-2 w-2 rounded-mark bg-bad" aria-hidden /> Has a critical event
+          </span>
+        </span>
+        <span className="qm-fig">now</span>
       </div>
     </div>
   );
 }
 
+/** One line of the timeline: time, icon, what happened, and the severity as a word. Opens to show the recorded detail. */
 function TimelineItem({ e }: { e: ObsEvent }) {
   const [open, setOpen] = useState(false);
-  const meta = EVENT_META[e.type];
-  const Icon = meta?.icon ?? Activity;
-  const tone = eventTone(e);
+  const Icon = EVENT_META[e.type]?.icon ?? Activity;
   const rows = detailEntries(e.detail);
-  return (
-    <li className="relative pl-9">
-      <span className={cn("absolute left-0 top-0.5 flex h-7 w-7 items-center justify-center rounded-full border-2 border-surface bg-sunk", tone.text)}>
-        <Icon className="h-3.5 w-3.5" />
+  const body = (
+    <>
+      <time className="qm-fig qm-fig-cell w-[72px] shrink-0 text-muted max-sm:w-11" dateTime={new Date(e.ts * 1000).toISOString()}>
+        {formatClock(e.ts)}
+      </time>
+      <Icon className="h-3.5 w-3.5 shrink-0 translate-y-0.5 text-muted" aria-hidden />
+      <span className="min-w-0 flex-1">
+        <span className="break-words font-[550] text-ink">{e.title}</span>
+        <span className="block text-xs text-muted sm:ml-2 sm:inline">{eventLabel(e.type)}</span>
       </span>
-      <button
-        type="button"
-        onClick={() => rows.length && setOpen((v) => !v)}
-        className={cn("w-full text-left min-h-[36px]", rows.length ? "cursor-pointer" : "cursor-default")}
-        aria-expanded={rows.length ? open : undefined}
-      >
-        <div className="flex items-start gap-2">
-          <div className="min-w-0 flex-1">
-            <div className="text-[13.5px] font-semibold text-ink leading-snug break-words">{e.title}</div>
-            <div className="mt-0.5 text-[11.5px] text-muted qm-tabular">
-              {clockTime(e.ts)} · {eventLabel(e.type)}
-            </div>
-          </div>
-          {e.severity !== "info" && <Badge variant={tone.badge}>{severityLabel(e.severity)}</Badge>}
-          {rows.length > 0 && <ChevronDown className={cn("mt-1 h-4 w-4 shrink-0 text-muted transition-transform", open && "rotate-180")} />}
-        </div>
-      </button>
+      {e.severity !== "info" && <StateWord tone={e.severity === "critical" ? "bad" : "warn"}>{severityLabel(e.severity)}</StateWord>}
+      {rows.length > 0 ? <ChevronDown className={cn("h-4 w-4 shrink-0 translate-y-0.5 text-muted", open && "rotate-180")} aria-hidden /> : <span className="w-4 shrink-0" aria-hidden />}
+    </>
+  );
+  return (
+    <li className="border-b border-rule last:border-0">
+      {rows.length > 0 ? (
+        <button type="button" onClick={() => setOpen((v) => !v)} aria-expanded={open} className="flex min-h-11 w-full items-baseline gap-3 py-2.5 text-left hover:bg-fill lg:min-h-0">
+          {body}
+        </button>
+      ) : (
+        <div className="flex items-baseline gap-3 py-2.5">{body}</div>
+      )}
       {open && rows.length > 0 && (
-        <dl className="qm-subcard mt-2 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 p-3 text-[12px]">
+        <dl className="qm-raw mb-3 grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-0.5 sm:ml-[84px]">
           {rows.map(([k, v]) => (
             <div key={k} className="contents">
-              <dt className="text-muted capitalize">{k}</dt>
-              <dd className="min-w-0 break-all font-mono text-[11.5px] text-ink-2">{v}</dd>
+              <dt className="text-muted">{k}</dt>
+              <dd className="min-w-0 break-all text-ink">{v}</dd>
             </div>
           ))}
         </dl>
@@ -208,154 +217,142 @@ export function EventsView({ header }: { header: HeaderFn }) {
     setGroups((cur) => (cur.includes(g) ? cur.filter((x) => x !== g) : [...cur, g]));
   }
 
+  const headline = q.isLoading ? "Loading events" : total === 0 ? `No events ${rangeText}` : `${total} event${total === 1 ? "" : "s"} ${rangeText}`;
+
   return (
     <>
       {header(
         <>
-          <span className="inline-flex items-center gap-2 rounded-full border border-line bg-surface px-3 py-1.5 text-[12px] font-semibold text-ink-2">
-            <LiveDot tone={liveness.tone} /> {liveness.live ? "Live" : liveness.label.split(" ·")[0]}
-          </span>
-          <Button variant="secondary" size="sm" onClick={() => void q.refetch()} disabled={q.isFetching}>
-            <RefreshCw className={cn("h-3.5 w-3.5", q.isFetching && "animate-spin")} /> Refresh
+          <StateWord tone={liveness.live ? "good" : "warn"}>{liveness.live ? "Live" : liveness.label.split(" ·")[0]}</StateWord>
+          <Button variant="secondary" size="sm" className="max-lg:!flex-none" onClick={() => void q.refetch()} loading={q.isFetching}>
+            Refresh
           </Button>
         </>
       )}
 
-      <div className="grid gap-5 lg:grid-cols-12">
-        <Card className="lg:col-span-8">
-          <CardHeader
-            title={
-              q.isLoading
-                ? "Loading events…"
-                : total === 0
-                  ? `Quiet: no events ${rangeText}`
-                  : `${total} event${total === 1 ? "" : "s"} ${rangeText}`
-            }
-            subtitle={attention > 0 ? `${attention} need${attention === 1 ? "s" : ""} attention (warning or critical)` : "Nothing above info level"}
-            action={
-              <SegmentedTabs
-                options={[
-                  { id: "24h", label: "24 h" },
-                  { id: "7d", label: "7 days" },
-                  { id: "all", label: "All" },
-                ]}
-                value={range}
-                onChange={setRange}
-              />
-            }
-          />
-          <Density events={q.data?.events ?? []} range={range} />
-        </Card>
-
-        <Card className="lg:col-span-4">
-          <CardHeader
-            title={failover?.active ? "Carrying failover traffic" : "Standby"}
-            subtitle={
-              failover?.active
-                ? failover.source === "hint"
-                  ? "Upstream router reported this link as active"
-                  : "Sustained traffic above the baseline"
-                : "Backup link idle; fiber is primary"
-            }
-            action={<Badge variant={failover?.active ? "warning" : "success"} dot>{failover?.active ? "Active" : "Standby"}</Badge>}
-          />
-          <div className="space-y-2 text-[13px] qm-tabular">
-            {failover?.active && failover.episode && (
-              <div className="flex justify-between gap-3">
-                <span className="text-muted">This episode</span>
-                <span className="font-semibold text-ink">
-                  {formatDuration(Date.now() / 1000 - failover.episode.startedAt)} · {formatBytes(failover.episode.bytes, 1)}
-                </span>
-              </div>
-            )}
-            <div className="flex justify-between gap-3">
-              <span className="text-muted">Cellular load</span>
-              <span className="font-semibold text-ink">
-                {formatBitrate(failover?.avgBps ?? 0)} <span className="text-muted">/ {formatBitrate(failover?.baselineBps ?? 0)}</span>
-              </span>
-            </div>
-            {failover?.lastEpisode && (
-              <div className="flex justify-between gap-3">
-                <span className="text-muted">Last episode</span>
-                <span className="font-semibold text-ink text-right">
-                  {formatDuration(failover.lastEpisode.durationSecs)} · {formatBytes(failover.lastEpisode.bytes, 1)}
-                </span>
-              </div>
-            )}
-            <div className="flex justify-between gap-3">
-              <span className="text-muted">Episodes recorded</span>
-              <span className="font-semibold text-ink">{failover?.episodesTotal ?? 0}</span>
-            </div>
+      <Cols first>
+        <section>
+          <CardHeader title="Activity" />
+          <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-3">
+            <Verdict tone={q.isLoading ? "muted" : attention > 0 ? "warn" : "good"} title={headline}>
+              {q.isLoading ? "" : attention > 0 ? `${attention} ${attention === 1 ? "is a warning or critical" : "are warnings or critical"}.` : "Nothing above information level."}
+            </Verdict>
+            <SegmentedTabs
+              ariaLabel="Time range"
+              options={[
+                { id: "24h", label: "24 h" },
+                { id: "7d", label: "7 days" },
+                { id: "all", label: "All" },
+              ]}
+              value={range}
+              onChange={setRange}
+            />
           </div>
-        </Card>
-      </div>
+          <div className="mt-4">
+            <Density events={q.data?.events ?? []} range={range} />
+          </div>
+        </section>
+
+        <section>
+          <CardHeader title="Backup link" meta="Is this gateway carrying the traffic" />
+          <Verdict tone={failover?.active ? "warn" : "good"} title={failover?.active ? "Carrying your traffic" : "On standby"}>
+            {failover?.active
+              ? failover.source === "hint"
+                ? "The upstream router reports that it switched to this link."
+                : "Traffic has stayed above the idle level, which means the main line is down."
+              : "The main line is up. This link is idle and ready."}
+          </Verdict>
+          <KVGrid className="mt-4" flush>
+            {failover?.active && failover.episode && (
+              <KV label="This time">
+                {formatDuration(Date.now() / 1000 - failover.episode.startedAt)} · {formatBytes(failover.episode.bytes, 1)}
+              </KV>
+            )}
+            <KV label="Traffic now">{formatBitrate(failover?.avgBps ?? 0)}</KV>
+            <KV label="Idle level">{formatBitrate(failover?.baselineBps ?? 0)}</KV>
+            {failover?.lastEpisode && (
+              <KV label="Last time">
+                {formatDuration(failover.lastEpisode.durationSecs)} · {formatBytes(failover.lastEpisode.bytes, 1)}
+              </KV>
+            )}
+            <KV label="Times recorded">{failover?.episodesTotal ?? 0}</KV>
+          </KVGrid>
+        </section>
+      </Cols>
 
       <Card>
-        <div className="mb-4 flex flex-wrap items-center gap-2">
-          <span className="qm-eyebrow mr-1">Show</span>
-          {EVENT_GROUPS.map((g) => {
-            const on = groups.includes(g.id);
-            return (
-              <button
-                key={g.id}
-                type="button"
-                aria-pressed={on}
-                onClick={() => toggleGroup(g.id)}
-                className={cn(
-                  "min-h-[36px] rounded-full border px-3.5 text-[12.5px] font-semibold transition cursor-pointer",
-                  on ? "border-transparent bg-ink text-paper" : "border-line bg-surface text-ink-2 hover:border-line-strong"
-                )}
-              >
-                {g.label}
-              </button>
-            );
-          })}
+        <div className="qm-sec-h flex-wrap">
+          <h2 className="qm-eyebrow">Timeline</h2>
+          <span className="text-xs text-muted">{events.length > 0 ? `${events.length} shown, newest first` : ""}</span>
+          <span className="qm-meta">
+            <SegmentedTabs
+              ariaLabel="Severity"
+              options={[
+                { id: "all", label: "All" },
+                { id: "attention", label: "Warnings and critical" },
+              ]}
+              value={sev}
+              onChange={setSev}
+            />
+          </span>
+        </div>
+        <div className="mb-3 flex flex-wrap items-center gap-2" role="group" aria-label="Filter by kind">
+          {EVENT_GROUPS.map((g) => (
+            <PresetChip key={g.id} active={groups.includes(g.id)} onClick={() => toggleGroup(g.id)}>
+              {g.label}
+            </PresetChip>
+          ))}
           {groups.length > 0 && (
-            <Button variant="ghost" size="sm" onClick={() => setGroups([])}>
-              Clear
+            <Button variant="link" size="sm" onClick={() => setGroups([])}>
+              Show every kind
             </Button>
           )}
-          <SegmentedTabs
-            className="sm:ml-auto"
-            options={[
-              { id: "all", label: "All levels" },
-              { id: "attention", label: "Warnings+" },
-            ]}
-            value={sev}
-            onChange={setSev}
-          />
         </div>
 
         {q.isLoading ? (
-          <div className="space-y-3">
-            <Skeleton className="h-12" />
-            <Skeleton className="h-12" />
-            <Skeleton className="h-12" />
+          <div className="space-y-2" aria-busy="true">
+            <Skeleton className="h-9" />
+            <Skeleton className="h-9" />
+            <Skeleton className="h-9" />
           </div>
         ) : q.isError ? (
-          <div className="rounded-2xl bg-crimson-soft px-4 py-4 text-[13px] text-crimson-ink">
-            Could not load events: {q.error instanceof Error ? q.error.message : "unknown error"}
-          </div>
+          <LoadError title="Could not load events" error={q.error} onRetry={() => void q.refetch()} />
         ) : byDay.length === 0 ? (
-          <div className="rounded-2xl bg-sunk px-4 py-8 text-center text-[13px] text-muted">No events match these filters.</div>
+          <EmptyState
+            title={total === 0 && groups.length === 0 ? "Nothing has happened in this range" : "No events match these filters"}
+            hint={total === 0 && groups.length === 0 ? "Band changes, reconnects, failovers and usage alerts are listed here as they happen." : "Choose a longer range or show every kind."}
+            action={
+              groups.length > 0 || sev !== "all" ? (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => {
+                    setGroups([]);
+                    setSev("all");
+                  }}
+                >
+                  Clear filters
+                </Button>
+              ) : undefined
+            }
+          />
         ) : (
-          <div className="space-y-6">
-            {byDay.map((day) => (
-              <section key={day.key}>
-                <h4 className="qm-eyebrow mb-3">
-                  {day.label} · {day.items.length}
-                </h4>
-                <ol className="relative space-y-4 before:absolute before:left-[13px] before:top-2 before:bottom-2 before:w-px before:bg-line">
-                  {day.items.map((e) => (
-                    <TimelineItem key={e.id} e={e} />
-                  ))}
-                </ol>
-              </section>
-            ))}
-          </div>
+          byDay.map((day) => (
+            <section key={day.key} className="mt-4 first:mt-0">
+              <h3 className="flex items-baseline gap-2 border-b border-rule-strong pb-1.5 text-xs font-[550] text-ink-2">
+                {day.label}
+                <span className="qm-fig font-normal text-muted">{day.items.length}</span>
+              </h3>
+              <ol>
+                {day.items.map((e) => (
+                  <TimelineItem key={e.id} e={e} />
+                ))}
+              </ol>
+            </section>
+          ))
         )}
-        <p className="mt-5 text-[11.5px] text-muted">
-          The modem keeps the latest 1,000 events ({q.data?.stored ?? 0} stored now) and saves them to flash hourly and on shutdown.
+        <p className="mt-4 text-xs text-muted">
+          The gateway keeps the newest 1,000 events (<span className="qm-fig">{q.data?.stored ?? 0}</span> stored now). They are saved to storage every hour and at shutdown.
         </p>
       </Card>
     </>

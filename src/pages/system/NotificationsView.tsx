@@ -1,15 +1,14 @@
 import { useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { BellRing, MessageSquare, Plus, Send, ShieldAlert, Trash2, Webhook } from "lucide-react";
+import { Plus, Send, Trash2 } from "lucide-react";
 import { apiFetch } from "../../lib/api";
-import { cn, formatBitrate } from "../../lib/utils";
+import { formatBitrate } from "../../lib/utils";
 import { useObsStore } from "../../stores/obs-store";
 import { useToastStore } from "../../stores/toast-store";
 import type { FailoverStatus, NotifyResponse } from "../../types/obs";
-import { Badge, Button, Card, CardHeader, Input, Select, Skeleton, Switch } from "../../components/ui";
+import { Button, Callout, Card, CardHeader, Field, Group, Input, SaveBar, Select, Skeleton, StateWord, Switch } from "../../components/ui";
 import { EVENT_GROUPS, EVENT_META, eventLabel } from "../../components/obs";
-import { Field, Verdict } from "./parts";
-import { LoadError } from "../admin/shared";
+import { LoadError, NumberUnit, StackField } from "../admin/shared";
 import { useDraft } from "../../lib/draft";
 
 type Sink = "email" | "webhook" | "ntfy";
@@ -97,48 +96,47 @@ function toBody(d: Draft) {
   };
 }
 
-function SinkBlock({
-  icon,
+/** One delivery channel: what it is, its switch, its settings and a test button. */
+function Channel({
   title,
   hint,
   on,
   onToggle,
   onTest,
   testing,
+  disabled,
   children,
 }: {
-  icon: React.ReactNode;
   title: string;
   hint: React.ReactNode;
   on: boolean;
   onToggle: (v: boolean) => void;
   onTest: () => void;
   testing: boolean;
+  disabled: boolean;
   children?: React.ReactNode;
 }) {
   return (
-    <div className="qm-subcard p-4 space-y-3">
-      <div className="flex items-start justify-between gap-3">
-        <div className="flex min-w-0 items-start gap-3">
-          <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-ember-soft text-ember-ink">{icon}</span>
-          <div className="min-w-0">
-            <div className="text-[13.5px] font-semibold text-ink">{title}</div>
-            <div className="text-[12px] text-muted mt-0.5">{hint}</div>
-          </div>
+    <Group className="space-y-4">
+      <div className="flex items-start justify-between gap-4">
+        <div className="min-w-0">
+          <h3 className="font-semibold text-ink">{title}</h3>
+          <div className="mt-0.5 text-xs text-muted">{hint}</div>
         </div>
-        <Switch checked={on} onChange={onToggle} ariaLabel={`Send to ${title}`} />
+        <Switch checked={on} onChange={onToggle} ariaLabel={`Send through ${title}`} />
       </div>
       {children}
-      <div className="flex justify-end">
-        <Button variant="ghost" size="sm" onClick={onTest} disabled={testing}>
-          <Send className="h-3.5 w-3.5" /> {testing ? "Sending…" : "Send test"}
+      <div className="border-t border-rule pt-3">
+        <Button size="sm" onClick={onTest} loading={testing} disabled={disabled}>
+          {!testing && <Send className="h-3.5 w-3.5" aria-hidden />}
+          {testing ? "Sending…" : "Send a test"}
         </Button>
       </div>
-    </div>
+    </Group>
   );
 }
 
-export function NotificationsCard({ smtpConfigured }: { smtpConfigured: boolean }) {
+export function NotificationsCard({ smtpConfigured, emailAccount }: { smtpConfigured: boolean; emailAccount: React.ReactNode }) {
   const qc = useQueryClient();
   const push = useToastStore((s) => s.push);
   const q = useQuery({ queryKey: ["obs-notify"], queryFn: () => apiFetch<NotifyResponse>("/api/v1/notify") });
@@ -202,101 +200,95 @@ export function NotificationsCard({ smtpConfigured }: { smtpConfigured: boolean 
 
   if (q.isError && !d) {
     return (
-      <Card className="lg:col-span-12">
-        <LoadError title="Could not load notification settings" error={q.error} onRetry={() => void q.refetch()} />
+      <Card>
+        <CardHeader title="Notifications" />
+        <LoadError title="Couldn't load the notification settings" error={q.error} onRetry={() => void q.refetch()} />
       </Card>
     );
   }
   if (q.isLoading || !d) {
     return (
-      <Card className="lg:col-span-12">
+      <Card>
+        <CardHeader title="Notifications" />
         <Skeleton className="h-64" />
       </Card>
     );
   }
 
+  const emailReady = smtpConfigured || Boolean(st?.emailReady);
+
   return (
     <>
-      <Card className="lg:col-span-7 min-w-0">
+      <Card>
         <CardHeader
           title="Notifications"
-          subtitle="Push events to your phone, inbox or monitoring"
-          icon={<BellRing className="h-4 w-4" />}
-          action={
-            <div className="flex items-center gap-1.5">
-              {draft.dirty && <Badge variant="warning">Unsaved</Badge>}
-              <Badge variant={!d.enabled ? "neutral" : failedTotal > 0 && st?.lastError ? "warning" : "success"} dot>
-                {!d.enabled ? "Off" : `${sentTotal} sent${failedTotal ? ` · ${failedTotal} failed` : ""}`}
-              </Badge>
-            </div>
+          meta={
+            !d.enabled ? (
+              "Off"
+            ) : (
+              <span className="qm-fig">
+                {sentTotal} sent{failedTotal ? ` · ${failedTotal} failed` : ""}
+              </span>
+            )
           }
         />
-        <div className="space-y-4">
-          <Switch
-            checked={d.enabled}
-            onChange={(v) => set({ enabled: v })}
-            label="Send notifications"
-            description="Events still appear in Diagnostics › Events when this is off"
-          />
-          {st?.lastError && (
-            <div className="rounded-xl bg-saffron-soft px-3 py-2 text-[12px] text-saffron-ink break-words">
-              Last failure ({st.lastError.sink}): {st.lastError.error}
+        <div className="border-t border-rule">
+          <Field label="Send notifications" hint="Events are always recorded under Diagnostics, Events. This sends them to you as well.">
+            <div className="flex items-center gap-3">
+              <Switch checked={d.enabled} onChange={(v) => set({ enabled: v })} ariaLabel="Send notifications" />
+              <span className="text-xs text-muted">{d.enabled ? "On" : "Off"}</span>
             </div>
-          )}
+          </Field>
+        </div>
+        {st?.lastError && (
+          <Callout tone="warn" className="mt-4" title={`The last message through ${st.lastError.sink} failed`}>
+            <span className="font-mono">{st.lastError.error}</span>
+          </Callout>
+        )}
 
-          <SinkBlock
-            icon={<BellRing className="h-4 w-4" />}
+        <div className="mt-4 grid items-start gap-4 lg:grid-cols-3">
+          <Channel
             title="Email"
-            hint={
-              smtpConfigured || st?.emailReady ? (
-                <Verdict tone="jade">Uses the email account above</Verdict>
-              ) : (
-                <Verdict tone="saffron">Set up the email account above first</Verdict>
-              )
-            }
+            hint={emailReady ? "Sends from the account below." : <StateWord tone="warn">Needs an account first</StateWord>}
             on={d.email}
             onToggle={(v) => set({ email: v })}
             onTest={() => void test("email")}
             testing={busy === "test-email"}
-          />
+            disabled={busy != null}
+          >
+            {emailAccount}
+          </Channel>
 
-          <SinkBlock
-            icon={<Webhook className="h-4 w-4" />}
+          <Channel
             title="Webhook"
-            hint="POST JSON to any URL, or alerts in Alertmanager's v2 format"
+            hint="Posts each event to a URL of yours, as JSON or in Alertmanager's format."
             on={d.webhook}
             onToggle={(v) => set({ webhook: v })}
             onTest={() => void test("webhook")}
             testing={busy === "test-webhook"}
+            disabled={busy != null}
           >
-            <div className="grid gap-3 sm:grid-cols-[1fr_170px]">
-              <Field label="URL" htmlFor="qm-wh-url">
-                <Input
-                  id="qm-wh-url"
-                  inputMode="url"
-                  autoComplete="off"
-                  value={d.webhookUrl}
-                  onChange={(e) => set({ webhookUrl: e.target.value })}
-                  placeholder="https://hooks.example.com/modem"
-                />
-              </Field>
-              <Field label="Format" htmlFor="qm-wh-fmt">
-                <Select id="qm-wh-fmt" value={d.webhookFormat} onChange={(e) => set({ webhookFormat: e.target.value as Draft["webhookFormat"] })}>
-                  <option value="json">JSON event</option>
-                  <option value="alertmanager">Alertmanager</option>
-                </Select>
-              </Field>
-            </div>
-            {d.webhookFormat === "alertmanager" && (
-              <p className="text-[12px] text-muted">Use the full endpoint, e.g. http://alertmanager:9093/api/v2/alerts. Events resolve after 15 minutes.</p>
-            )}
+            <StackField label="URL" htmlFor="qm-wh-url">
+              <Input id="qm-wh-url" type="url" inputMode="url" autoComplete="off" spellCheck={false} className="font-mono" value={d.webhookUrl} onChange={(e) => set({ webhookUrl: e.target.value })} placeholder="https://hooks.example.com/modem" />
+            </StackField>
+            <StackField
+              label="Format"
+              htmlFor="qm-wh-fmt"
+              hint={d.webhookFormat === "alertmanager" ? "Use the full endpoint, for example http://alertmanager:9093/api/v2/alerts. Events resolve after 15 minutes." : undefined}
+            >
+              <Select id="qm-wh-fmt" value={d.webhookFormat} onChange={(e) => set({ webhookFormat: e.target.value as Draft["webhookFormat"] })}>
+                <option value="json">JSON event</option>
+                <option value="alertmanager">Alertmanager</option>
+              </Select>
+            </StackField>
             <div className="space-y-2">
-              <div className="text-[12.5px] font-semibold text-ink-2">Headers</div>
+              <div className="text-xs font-[550] text-ink">Request headers</div>
               {d.headers.map((h, i) => (
-                <div key={i} className="grid grid-cols-[1fr_1fr_auto] gap-2">
+                <div key={i} className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] gap-2">
                   <Input
                     aria-label="Header name"
                     value={h.name}
+                    spellCheck={false}
                     onChange={(e) => set({ headers: d.headers.map((x, j) => (j === i ? { ...x, name: e.target.value } : x)) })}
                     placeholder="Authorization"
                   />
@@ -306,164 +298,124 @@ export function NotificationsCard({ smtpConfigured }: { smtpConfigured: boolean 
                     autoComplete="new-password"
                     value={h.value}
                     onChange={(e) => set({ headers: d.headers.map((x, j) => (j === i ? { ...x, value: e.target.value } : x)) })}
-                    placeholder={h.saved ? "Saved; type to replace" : "Value"}
+                    placeholder={h.saved ? "Saved" : "Value"}
                   />
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="h-10 px-2.5"
-                    aria-label={`Remove header ${h.name}`}
-                    onClick={() => set({ headers: d.headers.filter((_, j) => j !== i) })}
-                  >
-                    <Trash2 className="h-4 w-4" />
+                  <Button variant="ghost" iconOnly aria-label={`Remove header ${h.name}`} onClick={() => set({ headers: d.headers.filter((_, j) => j !== i) })}>
+                    <Trash2 className="h-4 w-4" aria-hidden />
                   </Button>
                 </div>
               ))}
               {d.headers.length < 8 && (
                 <Button variant="ghost" size="sm" onClick={() => set({ headers: [...d.headers, { name: "", value: "", saved: false }] })}>
-                  <Plus className="h-3.5 w-3.5" /> Add header
+                  <Plus className="h-3.5 w-3.5" aria-hidden /> Add a header
                 </Button>
               )}
-              <p className="text-[11.5px] text-muted">Header values are stored on the gateway and never shown again.</p>
+              <p className="text-xs text-muted">Header values are kept on the gateway and never shown again. Type a new value to replace one.</p>
             </div>
-          </SinkBlock>
+          </Channel>
 
-          <SinkBlock
-            icon={<Send className="h-4 w-4" />}
+          <Channel
             title="ntfy"
-            hint="Phone push through ntfy.sh or your own ntfy server"
+            hint="Push messages on your phone through ntfy.sh or your own ntfy server."
             on={d.ntfy}
             onToggle={(v) => set({ ntfy: v })}
             onTest={() => void test("ntfy")}
             testing={busy === "test-ntfy"}
+            disabled={busy != null}
           >
-            <div className="grid gap-3 sm:grid-cols-2">
-              <Field label="Topic URL" htmlFor="qm-ntfy-url">
-                <Input
-                  id="qm-ntfy-url"
-                  inputMode="url"
-                  autoComplete="off"
-                  value={d.ntfyUrl}
-                  onChange={(e) => set({ ntfyUrl: e.target.value })}
-                  placeholder="https://ntfy.sh/your-topic"
-                />
-              </Field>
-              <Field
-                label="Access token"
-                htmlFor="qm-ntfy-token"
-                aside={
-                  d.ntfyTokenSet && !d.clearToken ? (
-                    <button type="button" className="text-[11.5px] font-semibold text-crimson-ink hover:underline cursor-pointer" onClick={() => set({ clearToken: true, ntfyToken: "" })}>
-                      Remove
-                    </button>
-                  ) : undefined
-                }
-              >
-                <Input
-                  id="qm-ntfy-token"
-                  type="password"
-                  autoComplete="new-password"
-                  value={d.ntfyToken}
-                  onChange={(e) => set({ ntfyToken: e.target.value, clearToken: false })}
-                  placeholder={d.clearToken ? "Will be removed on save" : d.ntfyTokenSet ? "Saved; type to replace" : "Optional"}
-                />
-              </Field>
-            </div>
-          </SinkBlock>
-
-          <div className="flex flex-wrap justify-end gap-2 pt-1">
-            <Button variant="secondary" onClick={() => void test("all")} disabled={busy != null}>
-              <Send className="h-4 w-4" /> Test all enabled
-            </Button>
-            <Button variant="primary" onClick={() => void save()} disabled={busy != null}>
-              {busy === "save" ? "Saving…" : "Save notifications"}
-            </Button>
-          </div>
+            <StackField label="Topic URL" htmlFor="qm-ntfy-url">
+              <Input id="qm-ntfy-url" type="url" inputMode="url" autoComplete="off" spellCheck={false} className="font-mono" value={d.ntfyUrl} onChange={(e) => set({ ntfyUrl: e.target.value })} placeholder="https://ntfy.sh/your-topic" />
+            </StackField>
+            <StackField
+              label="Access token"
+              htmlFor="qm-ntfy-token"
+              hint={d.clearToken ? "The saved token is removed when you save." : d.ntfyTokenSet ? "A token is saved. Type a new one to replace it." : "Only for a protected topic."}
+            >
+              <div className="flex gap-2">
+                <Input id="qm-ntfy-token" type="password" autoComplete="new-password" value={d.ntfyToken} onChange={(e) => set({ ntfyToken: e.target.value, clearToken: false })} placeholder={d.ntfyTokenSet && !d.clearToken ? "Saved" : ""} />
+                {d.ntfyTokenSet && !d.clearToken && (
+                  <Button className="shrink-0" onClick={() => set({ clearToken: true, ntfyToken: "" })}>
+                    Remove
+                  </Button>
+                )}
+              </div>
+            </StackField>
+          </Channel>
+        </div>
+        <div className="mt-4">
+          <Button onClick={() => void test("all")} disabled={busy != null} loading={busy === "test-all"}>
+            {busy !== "test-all" && <Send className="h-4 w-4" aria-hidden />} Test every channel that is on
+          </Button>
         </div>
       </Card>
 
-      <Card className="lg:col-span-5 min-w-0">
-        <CardHeader
-          title="What to send"
-          subtitle="Per event type, with quiet hours and limits"
-          icon={<ShieldAlert className="h-4 w-4" />}
-          action={draft.dirty ? <Badge variant="warning">Unsaved</Badge> : undefined}
-        />
-        <div className="space-y-5">
+      <Card>
+        <CardHeader title="What to send" meta="Per kind of event" />
+        <div className="grid gap-x-12 gap-y-6 sm:grid-cols-2 lg:grid-cols-3">
           {grouped.map((g) => (
-            <div key={g.id}>
-              <div className="qm-eyebrow mb-2">{g.label}</div>
-              <div className="space-y-2.5">
+            <div key={g.id} className="min-w-0">
+              <h3 className="border-b border-rule-strong pb-2 font-semibold text-ink">{g.label}</h3>
+              <ul>
                 {g.types.map((t) => (
-                  <Switch
-                    key={t.type}
-                    checked={d.kinds[t.type] ?? t.default}
-                    onChange={(v) => set({ kinds: { ...d.kinds, [t.type]: v } })}
-                    label={eventLabel(t.type)}
-                  />
+                  <li key={t.type} className="flex min-h-9 items-center border-b border-rule py-1.5 last:border-b-0">
+                    <Switch checked={d.kinds[t.type] ?? t.default} onChange={(v) => set({ kinds: { ...d.kinds, [t.type]: v } })} label={eventLabel(t.type)} />
+                  </li>
                 ))}
-              </div>
+              </ul>
             </div>
           ))}
-
-          <div className="grid grid-cols-2 gap-3 border-t border-line pt-4">
-            <Field label="Repeat after" htmlFor="qm-dedupe" hint="Same event, minutes">
-              <Input id="qm-dedupe" type="number" min={0} max={1440} value={d.dedupeMin} onChange={(e) => set({ dedupeMin: e.target.value })} className="qm-tabular" />
-            </Field>
-            <Field label="At most" htmlFor="qm-rate" hint="Messages per hour">
-              <Input id="qm-rate" type="number" min={1} max={120} value={d.ratePerHour} onChange={(e) => set({ ratePerHour: e.target.value })} className="qm-tabular" />
-            </Field>
-          </div>
-
-          <div className="space-y-3 border-t border-line pt-4">
-            <Switch checked={d.quietEnabled} onChange={(v) => set({ quietEnabled: v })} label="Quiet hours" description="Hold back non-urgent messages overnight" />
-            <div className={cn("grid grid-cols-2 gap-3", !d.quietEnabled && "opacity-50")}>
-              <Field label="From" htmlFor="qm-quiet-start">
-                <Input id="qm-quiet-start" type="time" value={d.quietStart} onChange={(e) => set({ quietStart: e.target.value })} disabled={!d.quietEnabled} className="qm-tabular" />
-              </Field>
-              <Field label="Until" htmlFor="qm-quiet-end">
-                <Input id="qm-quiet-end" type="time" value={d.quietEnd} onChange={(e) => set({ quietEnd: e.target.value })} disabled={!d.quietEnabled} className="qm-tabular" />
-              </Field>
-            </div>
-            <Switch
-              checked={d.allowCritical}
-              onChange={(v) => set({ allowCritical: v })}
-              disabled={!d.quietEnabled}
-              label="Critical still gets through"
-              description="Registration lost, quota at 95% and above"
-            />
-          </div>
-
-          <div className="space-y-3 border-t border-line pt-4">
-            <div className="flex items-start gap-3">
-              <MessageSquare className="mt-0.5 h-4 w-4 shrink-0 text-muted" />
-              <div className="min-w-0 flex-1">
-                <Switch checked={d.sms} onChange={(v) => set({ sms: v })} label="Forward carrier SMS" description="New texts on the SIM become SMS received events" />
-              </div>
-            </div>
-            {d.sms && (
-              <Field label="Check every" htmlFor="qm-sms-min" hint="Minutes (2 or more)">
-                <Input id="qm-sms-min" type="number" min={2} max={1440} value={d.smsMin} onChange={(e) => set({ smsMin: e.target.value })} className="qm-tabular" />
-              </Field>
-            )}
-            <p className="rounded-xl bg-saffron-soft px-3 py-2 text-[12px] text-saffron-ink">
-              This is the only feature here that talks to the modem: each check reads the SIM inbox (a few light AT commands). Everything else uses data the
-              daemon already has.
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center justify-end gap-2 border-t border-line pt-4">
-            {draft.dirty && (
-              <Button variant="ghost" size="sm" onClick={() => draft.reset()} disabled={busy != null}>
-                Discard
-              </Button>
-            )}
-            <Button variant="primary" size="sm" onClick={() => void save()} disabled={busy != null || !draft.dirty}>
-              {busy === "save" ? "Saving…" : "Save changes"}
-            </Button>
-          </div>
         </div>
       </Card>
+
+      <Card>
+        <CardHeader title="Limits and quiet hours" />
+        <div className="border-t border-rule">
+          <Field label="Repeat the same event after" htmlFor="qm-dedupe" hint="An event that keeps happening is sent once, then again only after this long.">
+            <NumberUnit id="qm-dedupe" unit="minutes" min={0} max={1440} value={d.dedupeMin} onChange={(e) => set({ dedupeMin: e.target.value })} />
+          </Field>
+          <Field label="Send at most" htmlFor="qm-rate" hint="A cap across all channels, so a bad night does not flood you.">
+            <NumberUnit id="qm-rate" unit="messages an hour" min={1} max={120} value={d.ratePerHour} onChange={(e) => set({ ratePerHour: e.target.value })} />
+          </Field>
+          <Field label="Quiet hours" hint="Holds back messages that are not urgent during these hours.">
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+              <Switch checked={d.quietEnabled} onChange={(v) => set({ quietEnabled: v })} ariaLabel="Quiet hours" />
+              <span className="inline-flex items-center gap-2">
+                <Input aria-label="Quiet hours start" type="time" value={d.quietStart} onChange={(e) => set({ quietStart: e.target.value })} disabled={!d.quietEnabled} className="!w-28 font-mono" />
+                <span className="text-xs text-muted">to</span>
+                <Input aria-label="Quiet hours end" type="time" value={d.quietEnd} onChange={(e) => set({ quietEnd: e.target.value })} disabled={!d.quietEnabled} className="!w-28 font-mono" />
+              </span>
+            </div>
+          </Field>
+          <Field label="Let critical events through" hint="Lost registration and data use at 95% or more are sent even during quiet hours.">
+            <Switch checked={d.allowCritical} onChange={(v) => set({ allowCritical: v })} disabled={!d.quietEnabled} ariaLabel="Let critical events through during quiet hours" />
+          </Field>
+          <Field
+            label="Forward text messages"
+            hint="New texts on the SIM become events, so they reach you through the channels above. Each check reads the SIM inbox, which briefly uses the modem's command channel."
+          >
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+              <Switch checked={d.sms} onChange={(v) => set({ sms: v })} ariaLabel="Forward text messages" />
+              {d.sms && (
+                <span className="inline-flex items-center gap-2">
+                  <span className="text-xs text-muted">check every</span>
+                  <NumberUnit aria-label="Check for text messages every" unit="minutes" min={2} max={1440} value={d.smsMin} onChange={(e) => set({ smsMin: e.target.value })} />
+                </span>
+              )}
+            </div>
+          </Field>
+        </div>
+      </Card>
+
+      <SaveBar
+        open={draft.dirty}
+        message="Unsaved notification changes"
+        detail="Takes effect immediately."
+        onSave={() => void save()}
+        onDiscard={() => draft.reset()}
+        saving={busy === "save"}
+        disabled={busy != null && busy !== "save"}
+        saveLabel="Save notifications"
+      />
     </>
   );
 }
@@ -479,6 +431,7 @@ export function FailoverCard() {
   const [release, setRelease, releaseD] = useDraft(f ? String(Math.round(f.config.releaseSecs / 60)) : null, "");
   const [detect, setDetect, detectD] = useDraft(f ? f.config.throughputDetect : null, true);
   const [busy, setBusy] = useState(false);
+  const dirty = mbpsD.dirty || sustainD.dirty || releaseD.dirty || detectD.dirty;
 
   async function save() {
     setBusy(true);
@@ -503,51 +456,46 @@ export function FailoverCard() {
   }
 
   return (
-    <Card className="lg:col-span-12 min-w-0">
+    <Card>
       <CardHeader
-        title="Failover awareness"
-        subtitle="When this modem carries production traffic, it holds back its own disruptive work"
-        icon={<ShieldAlert className="h-4 w-4" />}
-        action={<Badge variant={f?.active ? "warning" : "success"} dot>{f?.active ? "Carrying failover traffic" : "Standby"}</Badge>}
+        title="Failover"
+        subtitle="When this gateway is the backup link and the main link fails, it carries your real traffic. While that lasts it holds back its own disruptive work."
+        meta={<StateWord tone={f?.active ? "warn" : "muted"}>{f?.active ? "Carrying failover traffic" : "On standby"}</StateWord>}
       />
-      <div className="grid gap-5 lg:grid-cols-12">
-        <div className="lg:col-span-7 space-y-4">
-          <Switch
-            checked={detect}
-            onChange={setDetect}
-            label="Detect from traffic"
-            description="Without an upstream router hint, sustained cellular traffic above the baseline counts as failover"
-          />
-          <div className={cn("grid gap-3 sm:grid-cols-3", !detect && "opacity-50")}>
-            <Field label="Baseline" htmlFor="qm-fo-mbps" hint="Mbit/s, down + up">
-              <Input id="qm-fo-mbps" type="number" min={0.1} step={0.1} value={mbps} onChange={(e) => setMbps(e.target.value)} disabled={!detect} className="qm-tabular" />
-            </Field>
-            <Field label="Above it for" htmlFor="qm-fo-sustain" hint="Seconds">
-              <Input id="qm-fo-sustain" type="number" min={10} value={sustain} onChange={(e) => setSustain(e.target.value)} disabled={!detect} className="qm-tabular" />
-            </Field>
-            <Field label="Quiet for" htmlFor="qm-fo-release" hint="Minutes to return to standby">
-              <Input id="qm-fo-release" type="number" min={1} value={release} onChange={(e) => setRelease(e.target.value)} disabled={!detect} className="qm-tabular" />
-            </Field>
+      <div className="border-t border-rule">
+        <Field label="Detect failover from traffic" hint="Use when the main router cannot tell this gateway that it has failed over. Steady traffic above the level below counts as failover.">
+          <div className="flex items-center gap-3">
+            <Switch checked={detect} onChange={setDetect} ariaLabel="Detect failover from traffic" />
+            <span className="text-xs text-muted">{detect ? "On" : "Off"}</span>
           </div>
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <span className="text-[12px] text-muted qm-tabular">
-              Now {formatBitrate(f?.avgBps ?? 0)}
-              {f?.hint ? ` · Router hint "${f.hint.role}" ${f.hint.fresh ? `${f.hint.ageSecs} s ago` : "(expired)"}` : " · no router hint"}
-            </span>
-            <Button variant="primary" onClick={() => void save()} disabled={busy || !f}>
-              {busy ? "Saving…" : "Save detection"}
-            </Button>
-          </div>
-        </div>
-        <div className="lg:col-span-5 qm-subcard p-4 text-[12.5px] text-ink-2 space-y-2">
-          <div className="font-semibold text-ink">While carrying failover traffic</div>
-          <ul className="list-disc space-y-1 pl-4">
-            <li>The scheduled reboot waits until the link has been quiet for 10 minutes (and is skipped after 6 hours).</li>
-            <li>The cell-lock schedule, MBN/APN realignment and LinkWatch resets are held.</li>
-            <li>Surveys, updates, speedtests, band and cell locks and reboots ask before running.</li>
-            <li>External router IPC recovery commands always run.</li>
-          </ul>
-        </div>
+        </Field>
+        <Field label="Traffic level" htmlFor="qm-fo-mbps" hint="Download plus upload. Set it above what the standby link carries when idle.">
+          <NumberUnit id="qm-fo-mbps" unit="Mbps" min={0.1} step={0.1} value={mbps} onChange={(e) => setMbps(e.target.value)} disabled={!detect} />
+        </Field>
+        <Field label="Above that level for" htmlFor="qm-fo-sustain" hint="How long traffic must stay high before it counts.">
+          <NumberUnit id="qm-fo-sustain" unit="seconds" min={10} value={sustain} onChange={(e) => setSustain(e.target.value)} disabled={!detect} />
+        </Field>
+        <Field label="Back to standby after" htmlFor="qm-fo-release" hint="How long traffic must stay low before failover is considered over.">
+          <NumberUnit id="qm-fo-release" unit="minutes" min={1} value={release} onChange={(e) => setRelease(e.target.value)} disabled={!detect} />
+        </Field>
+      </div>
+      <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-2">
+        <Button variant={dirty ? "primary" : "secondary"} onClick={() => void save()} loading={busy} disabled={!f || !dirty}>
+          Save failover detection
+        </Button>
+        <span className="text-xs text-muted">
+          Traffic now <span className="qm-fig text-ink-2">{formatBitrate(f?.avgBps ?? 0)}</span>
+          {f?.hint ? ` · the router last reported "${f.hint.role}" ${f.hint.fresh ? `${f.hint.ageSecs} s ago` : "(no longer current)"}` : " · the router sends no failover signal"}
+        </span>
+      </div>
+      <div className="mt-6">
+        <h3 className="text-xs font-[550] text-ink-2">While carrying failover traffic</h3>
+        <ul className="mt-1.5 max-w-prose list-disc space-y-1 pl-5 text-ink-2 marker:text-muted">
+          <li>The scheduled restart waits until the link has been quiet for 10 minutes, and is skipped after 6 hours.</li>
+          <li>The cell lock schedule, carrier profile realignment and LinkWatch resets are held.</li>
+          <li>Cell scans, updates, speed tests, band and cell locks and restarts ask before they run.</li>
+          <li>Recovery commands from the main router always run.</li>
+        </ul>
       </div>
     </Card>
   );

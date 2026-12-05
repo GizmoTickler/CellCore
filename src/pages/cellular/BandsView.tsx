@@ -1,8 +1,7 @@
-import { AlertTriangle, Check, RefreshCw, Undo2 } from "lucide-react";
-import { Badge, Button, Card, CardHeader, LiveDot, Skeleton } from "../../components/ui";
+import { RefreshCw } from "lucide-react";
+import { Button, Callout, Card, CardHeader, Chip, Field, PageHeader, SaveBar, SegmentedTabs, Skeleton, Term } from "../../components/ui";
 import { cn } from "../../lib/utils";
 import type { CarrierComponent, ServingCellInfo } from "../../types/cellcore";
-import { ChoiceTile } from "./shared";
 
 export type BandGroupId = "sa" | "nsa" | "lte";
 
@@ -33,10 +32,10 @@ const BAND_INFO: Record<string, { mhz: number; name: string; duplex: "FDD" | "TD
 };
 
 type Tier = "low" | "mid" | "high";
-const TIERS: { id: Tier; label: string; hint: string }[] = [
-  { id: "low", label: "Low band", hint: "Long reach, gets indoors" },
-  { id: "mid", label: "Mid band", hint: "Balanced speed and range" },
-  { id: "high", label: "High band", hint: "Most capacity, shortest reach" },
+const TIERS: { id: Tier; label: string; range: string; hint: string }[] = [
+  { id: "low", label: "Low", range: "under 1 GHz", hint: "Long reach, gets indoors" },
+  { id: "mid", label: "Mid", range: "1 to 3 GHz", hint: "Balanced speed and range" },
+  { id: "high", label: "High", range: "over 3 GHz", hint: "Most capacity, shortest reach" },
 ];
 
 function tierOf(band: string): Tier {
@@ -48,22 +47,28 @@ function tierOf(band: string): Tier {
 
 function freqLabel(band: string): string {
   const mhz = BAND_INFO[band]?.mhz;
-  if (!mhz) return "—";
+  if (!mhz) return "";
   return mhz >= 1000 ? `${(mhz / 1000).toFixed(mhz % 1000 === 0 ? 0 : 1)} GHz` : `${mhz} MHz`;
 }
 
 const MODES = [
-  { value: "AUTO", label: "Automatic", hint: "5G and LTE, modem decides", term: "AUTO" },
-  { value: "LTE:NR5G", label: "LTE + 5G", hint: "Both, LTE-anchored preference", term: "LTE:NR5G" },
-  { value: "NR5G", label: "5G only", hint: "Never falls back to LTE", term: "NR5G" },
-  { value: "LTE", label: "LTE only", hint: "5G radio off", term: "LTE" },
+  { id: "AUTO", label: "Automatic", hint: "5G and LTE; the modem decides." },
+  { id: "LTE:NR5G", label: "LTE + 5G", hint: "Both, preferring an LTE anchor." },
+  { id: "NR5G", label: "5G only", hint: "Never falls back to LTE." },
+  { id: "LTE", label: "LTE only", hint: "The 5G radio stays off." },
 ];
 
 const NR_MODES = [
-  { value: "0", label: "Standalone + non-standalone", hint: "All 5G modes allowed", term: "SA + NSA" },
-  { value: "1", label: "Non-standalone only", hint: "5G rides on an LTE anchor", term: "SA off" },
-  { value: "2", label: "Standalone only", hint: "Pure 5G core, no LTE anchor", term: "NSA off" },
+  { id: "0", label: "SA + NSA", short: "SA + NSA", hint: "Both kinds of 5G are allowed." },
+  { id: "1", label: "NSA only", short: "SA off", hint: "5G rides on an LTE anchor; standalone is off." },
+  { id: "2", label: "SA only", short: "NSA off", hint: "Standalone 5G only; no LTE anchor." },
 ];
+
+const GROUP_HINT: Record<BandGroupId, string> = {
+  sa: "5G that connects on its own, without LTE.",
+  nsa: "5G carriers added on top of an LTE connection.",
+  lte: "4G. Also the anchor for non-standalone 5G.",
+};
 
 export interface BandGroup {
   id: BandGroupId;
@@ -73,74 +78,6 @@ export interface BandGroup {
   supported: string[];
   selected: string[];
   saved: string[];
-}
-
-function BandChip({
-  band,
-  prefix,
-  on,
-  inUse,
-  changed,
-  onClick,
-}: {
-  band: string;
-  prefix: string;
-  on: boolean;
-  inUse: boolean;
-  changed: boolean;
-  onClick: () => void;
-}) {
-  const info = BAND_INFO[band];
-  return (
-    <button
-      type="button"
-      role="checkbox"
-      aria-checked={on}
-      aria-label={`${prefix}${band}`}
-      onClick={onClick}
-      title={`${prefix}${band}${info ? ` · ${info.name} · ${info.duplex}` : ""}`}
-      className={cn(
-        "group relative flex min-h-[3.6rem] min-w-[5.4rem] flex-col items-start justify-center rounded-2xl border px-3 py-2 text-left transition cursor-pointer active:translate-y-px",
-        on
-          ? "border-ember bg-ember-soft text-ink shadow-[0_6px_16px_-12px_var(--qm-ember)]"
-          : "border-dashed border-line-strong bg-transparent text-muted hover:border-ink-2/40 hover:text-ink-2"
-      )}
-    >
-      <span className="flex w-full items-center justify-between gap-2">
-        <span className={cn("qm-display text-[1.15rem] font-semibold leading-none", on ? "text-ink" : "text-muted")}>
-          {prefix}
-          {band}
-        </span>
-        <span
-          className={cn(
-            "flex h-4 w-4 items-center justify-center rounded-full transition",
-            on ? "bg-ember text-on-ember" : "border border-line-strong"
-          )}
-        >
-          {on && <Check className="h-2.5 w-2.5" strokeWidth={3.5} />}
-        </span>
-      </span>
-      <span className="mt-1 text-[11px] font-medium leading-none qm-tabular">
-        {freqLabel(band)}
-        {info && info.name !== freqLabel(band) && <span className="text-muted"> · {info.name}</span>}
-      </span>
-      {(inUse || changed) && (
-        <span className="absolute -top-2 left-2.5 flex gap-1">
-          {inUse && (
-            <span className="inline-flex items-center gap-1 rounded-full bg-jade px-1.5 py-[1px] text-[10px] font-bold text-on-jade">
-              <span className="h-1 w-1 rounded-full bg-on-jade" />
-              in use
-            </span>
-          )}
-          {changed && (
-            <span className="rounded-full bg-saffron px-1.5 py-[1px] text-[10px] font-bold text-black">
-              {on ? "added" : "removed"}
-            </span>
-          )}
-        </span>
-      )}
-    </button>
-  );
 }
 
 export function BandsView({
@@ -200,225 +137,182 @@ export function BandsView({
   const droppingLive = groups.some((g) => g.saved.some((b) => inUse(g.id, b) && !g.selected.includes(b)));
   const emptyGroup = groups.find((g) => g.selected.length === 0);
 
-  const modeLabel = MODES.find((m) => m.value === modePref)?.label ?? modePref;
+  const modeLabel = MODES.find((m) => m.id === modePref)?.label ?? modePref;
+  // A mode the modem reports that is not one of the four offered still shows as selected.
+  const modeOptions = MODES.some((m) => m.id === modePref) ? MODES : [...MODES, { id: modePref, label: modePref, hint: "Set outside this page." }];
+  const aggregated = carriers.filter((c) => c.role === "SCC").map((c) => c.band);
+
+  const summary = [
+    modeChanged ? `Mode ${modeLabel}` : "",
+    nrChanged ? `5G ${NR_MODES.find((m) => m.id === nrDisable)?.short ?? nrDisable}` : "",
+    ...diffs.map(({ g, added, removed }) =>
+      added.length + removed.length > 0
+        ? `${g.title}: ${[...added.map((b) => `+${g.prefix}${b}`), ...removed.map((b) => `−${g.prefix}${b}`)].join(" ")}`
+        : ""
+    ),
+  ]
+    .filter(Boolean)
+    .join(" · ");
 
   return (
-    <div className="space-y-5 pb-6">
-      {/* Answer first: what the modem is allowed to use right now */}
-      <Card className="overflow-hidden">
-        <div className="relative z-[1] grid gap-5 lg:grid-cols-12 lg:items-center">
-          <div className="lg:col-span-5 min-w-0">
-            <div className="qm-eyebrow">Allowed right now</div>
-            {loading ? (
-              <Skeleton className="mt-2 h-10 w-3/4" />
-            ) : (
-              <div className="mt-1 qm-display text-[1.9rem] font-semibold leading-tight text-ink">
-                {modeLabel}
-                <span className="text-muted"> · </span>
-                <span className="qm-sun-text">{groups.reduce((n, g) => n + g.saved.length, 0)} bands</span>
-              </div>
-            )}
-            {serving && (
-              <div className="mt-2 flex flex-wrap items-center gap-2 text-[12.5px] text-ink-2">
-                <LiveDot tone="jade" />
-                Connected on <strong className="text-ink">{serving.band}</strong>
-                {carriers.length > 1 && (
-                  <span className="text-muted">
-                    with {carriers.filter((c) => c.role === "SCC").map((c) => c.band).join(", ")} aggregated
-                  </span>
-                )}
-              </div>
-            )}
-          </div>
-          <div className="lg:col-span-7 grid grid-cols-3 gap-2.5">
-            {groups.map((g) => (
-              <div key={g.id} className="qm-subcard px-3.5 py-3 min-w-0">
-                <div className="truncate text-[11.5px] font-semibold text-muted">{g.title}</div>
-                <div className="mt-0.5 flex items-baseline gap-1">
-                  <span className="qm-display text-[1.6rem] font-semibold text-ink qm-tabular leading-none">{g.saved.length}</span>
-                  <span className="text-[11.5px] text-muted">/ {g.supported.length}</span>
-                </div>
-                <div className="mt-1 truncate font-mono text-[10.5px] text-muted">{g.term}</div>
-              </div>
-            ))}
-          </div>
-        </div>
+    <div className={cn(pending && "max-lg:pb-16")}>
+      <PageHeader
+        section="/cellular"
+        sub="bands"
+        hint={
+          serving ? (
+            <>
+              Connected on <span className="qm-fig text-ink">{serving.band}</span>
+              {aggregated.length > 0 && (
+                <>
+                  {" "}
+                  with <span className="qm-fig text-ink">{aggregated.join(", ")}</span> aggregated
+                </>
+              )}
+              .
+            </>
+          ) : undefined
+        }
+        actions={
+          <Button onClick={onReload} title="Discard edits and read the settings from the modem again">
+            <RefreshCw className="h-4 w-4" aria-hidden />
+            Refresh
+          </Button>
+        }
+      />
+
+      <Card>
+        <CardHeader title="Network" />
+        <Field
+          label="Network mode"
+          hint={modeOptions.find((m) => m.id === modePref)?.hint}
+          edited={modeChanged}
+        >
+          {loading ? (
+            <Skeleton className="h-9 max-w-md" />
+          ) : (
+            <SegmentedTabs ariaLabel="Network mode" stretch options={modeOptions} value={modePref} onChange={setModePref} />
+          )}
+        </Field>
+        <Field
+          label={
+            <>
+              5G mode <span className="ml-1 font-normal text-muted">(<Term k="nsa">SA and NSA</Term>)</span>
+            </>
+          }
+          hint={NR_MODES.find((m) => m.id === nrDisable)?.hint}
+          edited={nrChanged}
+          className="!border-b-0"
+        >
+          {loading ? (
+            <Skeleton className="h-9 max-w-sm" />
+          ) : (
+            <SegmentedTabs ariaLabel="5G mode" stretch options={NR_MODES} value={nrDisable} onChange={setNrDisable} />
+          )}
+        </Field>
       </Card>
 
-      {/* Network mode */}
       <Card>
         <CardHeader
-          title="Which networks to use"
-          subtitle="Pick how the modem chooses between 5G and LTE."
-          action={
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={onReload}
-              title="Discard edits and reload from the modem"
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
-              Reload
-            </Button>
+          title={
+            <>
+              Allowed <Term k="band">bands</Term>
+            </>
           }
+          subtitle="The modem only connects on bands that are ticked. A dot marks a band it is using right now."
         />
-        <div className="grid gap-5 lg:grid-cols-2">
-          <div>
-            <div className="mb-2 flex items-baseline gap-1.5 text-[12.5px] font-semibold text-ink-2">
-              Network mode <span className="font-mono text-[11px] font-medium text-muted">mode_pref</span>
-            </div>
-            <div role="radiogroup" aria-label="Network mode" className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              {MODES.map((m) => (
-                <ChoiceTile
-                  key={m.value}
-                  selected={modePref === m.value}
-                  onClick={() => setModePref(m.value)}
-                  label={m.label}
-                  hint={m.hint}
-                  term={m.term}
-                />
-              ))}
-            </div>
-          </div>
-          <div>
-            <div className="mb-2 flex items-baseline gap-1.5 text-[12.5px] font-semibold text-ink-2">
-              5G flavour <span className="font-mono text-[11px] font-medium text-muted">nr5g_disable_mode</span>
-            </div>
-            <div role="radiogroup" aria-label="5G mode" className="grid grid-cols-1 gap-2">
-              {NR_MODES.map((m) => (
-                <ChoiceTile
-                  key={m.value}
-                  selected={nrDisable === m.value}
-                  onClick={() => setNrDisable(m.value)}
-                  label={m.label}
-                  hint={m.hint}
-                  term={`${m.term} (${m.value})`}
-                />
-              ))}
-            </div>
-          </div>
-        </div>
-      </Card>
-
-      {/* Bands */}
-      {groups.map((g) => {
-        const tiers = TIERS.map((t) => ({ ...t, bands: g.supported.filter((b) => tierOf(b) === t.id) })).filter(
-          (t) => t.bands.length > 0
-        );
-        return (
-          <Card key={g.id}>
-            <CardHeader
-              title={g.title}
-              subtitle={
+        {groups.map((g) => {
+          const tiers = TIERS.map((t) => ({ ...t, bands: g.supported.filter((b) => tierOf(b) === t.id) })).filter((t) => t.bands.length > 0);
+          const live = g.supported.filter((b) => inUse(g.id, b));
+          const edited = g.selected.join(",") !== g.saved.join(",");
+          return (
+            <Field
+              key={g.id}
+              label={g.title}
+              edited={edited}
+              hint={
                 <>
-                  <span className="qm-tabular">
+                  {GROUP_HINT[g.id]}
+                  <span className="mt-1.5 block qm-fig text-ink-2">
                     {g.selected.length} of {g.supported.length} allowed
                   </span>
-                  <span className="font-mono text-[11px]"> · {g.term}</span>
+                  {live.length > 0 && <span className="block text-good-ink">In use now: {live.map((b) => g.prefix + b).join(", ")}</span>}
+                  <span className="mt-2 flex gap-4">
+                    <Button variant="link" onClick={() => onSetGroup(g.id, [...g.supported])}>
+                      All
+                    </Button>
+                    <Button variant="link" onClick={() => onSetGroup(g.id, [])}>
+                      None
+                    </Button>
+                    {edited && (
+                      <Button variant="link" onClick={() => onSetGroup(g.id, [...g.saved])}>
+                        Undo
+                      </Button>
+                    )}
+                  </span>
                 </>
               }
-              action={
-                <div className="flex items-center gap-1">
-                  <Button variant="ghost" size="sm" onClick={() => onSetGroup(g.id, [...g.supported])}>
-                    All
-                  </Button>
-                  <Button variant="ghost" size="sm" onClick={() => onSetGroup(g.id, [])}>
-                    None
-                  </Button>
-                  {g.selected.join(",") !== g.saved.join(",") && (
-                    <Button variant="ghost" size="sm" onClick={() => onSetGroup(g.id, [...g.saved])}>
-                      <Undo2 className="h-3.5 w-3.5" />
-                      Undo
-                    </Button>
-                  )}
-                </div>
-              }
-            />
-            {loading ? (
-              <Skeleton className="h-20" />
-            ) : (
-              <div className="grid gap-4 md:grid-cols-3">
-                {tiers.map((t) => (
-                  <div key={t.id} className="min-w-0">
-                    <div className="mb-2.5 flex items-baseline justify-between gap-2 border-b border-line pb-1.5">
-                      <span className="text-[12.5px] font-semibold text-ink-2">{t.label}</span>
-                      <span className="text-[11px] text-muted truncate">{t.hint}</span>
+            >
+              {loading ? (
+                <Skeleton className="h-24" />
+              ) : (
+                <div className="grid gap-3" role="group" aria-label={`${g.title} bands`}>
+                  {tiers.map((t) => (
+                    <div key={t.id} className="grid grid-cols-1 gap-1.5 sm:grid-cols-[84px_minmax(0,1fr)] sm:gap-3">
+                      <div className="text-xs text-muted sm:pt-2" title={t.hint}>
+                        <span className="font-[550] text-ink-2">{t.label}</span>
+                        <span className="sm:block"> {t.range}</span>
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        {t.bands.map((b) => {
+                          const on = g.selected.includes(b);
+                          const using = inUse(g.id, b);
+                          const info = BAND_INFO[b];
+                          return (
+                            <Chip
+                              key={b}
+                              checked={on}
+                              onChange={() => onToggle(g.id, b)}
+                              title={[`${g.prefix}${b}`, freqLabel(b), info?.name, info?.duplex, using ? "in use now" : ""].filter(Boolean).join(" · ")}
+                              className={cn("qm-touch", on !== g.saved.includes(b) && "bg-accent-soft")}
+                            >
+                              {g.prefix}
+                              {b}
+                              {using && (
+                                <span className="qm-dot ml-0.5" data-tone="good" role="img" aria-label="in use now" />
+                              )}
+                            </Chip>
+                          );
+                        })}
+                      </div>
                     </div>
-                    <div className="flex flex-wrap gap-2 pt-1">
-                      {t.bands.map((b) => {
-                        const on = g.selected.includes(b);
-                        return (
-                          <BandChip
-                            key={b}
-                            band={b}
-                            prefix={g.prefix}
-                            on={on}
-                            inUse={inUse(g.id, b)}
-                            changed={on !== g.saved.includes(b)}
-                            onClick={() => onToggle(g.id, b)}
-                          />
-                        );
-                      })}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </Card>
-        );
-      })}
-
-      {/* Review & apply bar */}
-      {pending && (
-        <div className="sticky bottom-[4.5rem] lg:bottom-5 z-40 flex justify-center pointer-events-none">
-          <div className="qm-card qm-rise pointer-events-auto flex w-full max-w-3xl flex-wrap items-center gap-3 px-4 py-3 shadow-[var(--qm-shadow-pop)]">
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-2 text-[13.5px] font-semibold text-ink">
-                <span className="h-2 w-2 rounded-full bg-saffron" />
-                {changeCount} unsaved {changeCount === 1 ? "change" : "changes"}
-              </div>
-              <div className="mt-0.5 flex flex-wrap gap-x-3 gap-y-0.5 text-[12px] text-muted qm-tabular">
-                {modeChanged && <span>Mode → {modeLabel}</span>}
-                {nrChanged && <span>5G → {NR_MODES.find((m) => m.value === nrDisable)?.term}</span>}
-                {diffs.map(({ g, added, removed }) =>
-                  added.length + removed.length > 0 ? (
-                    <span key={g.id}>
-                      {g.title}:{" "}
-                      {added.length > 0 && <span className="text-jade-ink">+{added.map((b) => g.prefix + b).join(" ")}</span>}
-                      {added.length > 0 && removed.length > 0 && " "}
-                      {removed.length > 0 && <span className="text-crimson-ink">−{removed.map((b) => g.prefix + b).join(" ")}</span>}
-                    </span>
-                  ) : null
-                )}
-              </div>
-              {(droppingLive || emptyGroup) && (
-                <div className="mt-1 flex items-start gap-1.5 text-[12px] font-semibold text-saffron-ink">
-                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                  {droppingLive
-                    ? "You're removing a band the modem is using now. The link will drop and re-attach."
-                    : `No ${emptyGroup?.title} bands selected.`}
+                  ))}
                 </div>
               )}
-            </div>
-            <div className="flex items-center gap-2">
-              <Button variant="ghost" size="sm" onClick={onReload}>
-                Discard
-              </Button>
-              <Button variant="tier1" size="md" onClick={onApply} disabled={busy === "apply-bands"}>
-                <Check className="h-4 w-4" />
-                {busy === "apply-bands" ? "Applying…" : "Apply to modem"}
-              </Button>
-            </div>
-          </div>
-        </div>
+            </Field>
+          );
+        })}
+      </Card>
+
+      {pending && (droppingLive || emptyGroup) && (
+        <Callout tone="warn" className="mt-4" title={droppingLive ? "You are removing a band the modem is using now" : `No ${emptyGroup?.title} bands are selected`}>
+          {droppingLive
+            ? "The link drops when you apply, and comes back on one of the bands that stay allowed."
+            : "A network that is switched on needs at least one band, or the modem has nothing to connect on."}
+        </Callout>
       )}
-      {!pending && !loading && (
-        <div className="flex justify-center">
-          <Badge variant="success" dot>
-            Matches the modem
-          </Badge>
-        </div>
-      )}
+
+      {!pending && !loading && <p className="mt-2 text-xs text-muted">These settings match what the modem is using.</p>}
+
+      <SaveBar
+        open={pending}
+        message={`${changeCount} unsaved ${changeCount === 1 ? "change" : "changes"}`}
+        detail={`${summary}. Applying reconnects the modem; if the link does not return, the previous settings are restored.`}
+        onSave={onApply}
+        onDiscard={onReload}
+        saving={busy === "apply-bands"}
+        saveLabel="Apply to modem"
+      />
     </div>
   );
 }

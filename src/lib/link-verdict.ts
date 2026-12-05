@@ -39,7 +39,7 @@ export function sessionState(bearers: readonly BearerLike[] | null | undefined):
   return bearers.some((b) => (b.status ?? "").toUpperCase() === "CONNECTED" || Boolean(b.ipv4) || Boolean(b.ipv6)) ? "up" : "down";
 }
 
-export type VerdictTone = "jade" | "saffron" | "crimson" | "muted";
+export type VerdictTone = "good" | "warn" | "bad" | "muted";
 
 export interface ProbeSample {
   ok: boolean;
@@ -151,32 +151,32 @@ export function linkVerdict(input: LinkVerdictInput): LinkVerdict {
       : {
           value: TIER_LABEL[tier],
           sub: `${input.rsrp} dBm${input.sinr != null ? ` · SINR ${input.sinr} dB` : ""}`,
-          tone: tier === "weak" ? "crimson" : tier === "fair" ? "saffron" : "jade",
+          tone: tier === "weak" ? "bad" : tier === "fair" ? "warn" : "good",
           tier,
         };
 
   const session: LinkVerdict["session"] = !input.hasServing
     ? { value: "Not registered", sub: "Data session", tone: "muted" }
     : attached
-      ? { value: "Connected", sub: "Data session", tone: "jade" }
+      ? { value: "Connected", sub: "Data session", tone: "good" }
       : input.session === "unknown"
         ? { value: "Not reported", sub: "Data session", tone: "muted" }
         : probesOk
           ? { value: "Unconfirmed", sub: "Data session", tone: "muted" }
-          : { value: "No session", sub: "Data session", tone: "crimson" };
+          : { value: "No session", sub: "Data session", tone: "bad" };
 
   const internet: LinkVerdict["internet"] =
     probe.count === 0
       ? { value: "Not measured", sub: input.probeHost ? `Probe to ${input.probeHost}` : "Internet probe", tone: "muted" }
       : probesDown
-        ? { value: "No reply", sub: `${probe.lossPct}% loss${input.probeHost ? ` · ${input.probeHost}` : ""}`, tone: "crimson" }
+        ? { value: "No reply", sub: `${probe.lossPct}% loss${input.probeHost ? ` · ${input.probeHost}` : ""}`, tone: "bad" }
         : probe.latencyMs == null
           ? // Only one or two samples so far and none answered: too little to call the link down.
-            { value: "No reply yet", sub: `${probe.count} probe${probe.count === 1 ? "" : "s"}${input.probeHost ? ` · ${input.probeHost}` : ""}`, tone: "saffron" }
+            { value: "No reply yet", sub: `${probe.count} probe${probe.count === 1 ? "" : "s"}${input.probeHost ? ` · ${input.probeHost}` : ""}`, tone: "warn" }
           : {
               value: `${probe.latencyMs} ms`,
               sub: `${probe.lossPct}% loss${input.probeHost ? ` · ${input.probeHost}` : ""}`,
-              tone: (probe.lossPct ?? 0) >= LOSS_DEGRADED_PCT || probe.latencyMs >= LATENCY_DEGRADED_MS ? "saffron" : "jade",
+              tone: (probe.lossPct ?? 0) >= LOSS_DEGRADED_PCT || probe.latencyMs >= LATENCY_DEGRADED_MS ? "warn" : "good",
             };
 
   const path: LinkVerdict["path"] = !input.hasServing
@@ -187,7 +187,7 @@ export function linkVerdict(input: LinkVerdictInput): LinkVerdict {
           input.failoverActive == null
             ? (operator ?? "Cellular")
             : `${operator ?? "Cellular"} · ${input.failoverActive ? "carrying failover traffic" : "standby"}`,
-        tone: input.failoverActive ? "saffron" : "jade",
+        tone: input.failoverActive ? "warn" : "good",
       };
 
   const base = { internet, signal, session, path, lossPct: probe.lossPct, latencyMs: probe.latencyMs };
@@ -198,7 +198,7 @@ export function linkVerdict(input: LinkVerdictInput): LinkVerdict {
       return {
         ...base,
         state: "console-stale",
-        tone: "saffron",
+        tone: "warn",
         live: false,
         headline: "Gateway not responding",
         detail: "The console is connected but no telemetry has arrived for several seconds. The readings below are the last known values.",
@@ -208,7 +208,7 @@ export function linkVerdict(input: LinkVerdictInput): LinkVerdict {
       return {
         ...base,
         state: "console-connecting",
-        tone: "saffron",
+        tone: "warn",
         live: false,
         headline: input.everConnected ? "Reconnecting…" : "Connecting…",
         detail: "Opening the live telemetry connection to the gateway.",
@@ -217,7 +217,7 @@ export function linkVerdict(input: LinkVerdictInput): LinkVerdict {
     return {
       ...base,
       state: "console-down",
-      tone: "crimson",
+      tone: "bad",
       live: false,
       headline: "Can't reach the gateway",
       detail: "This browser lost its connection to the gateway. That says nothing about the cellular link itself; the readings below are the last known values.",
@@ -239,7 +239,7 @@ export function linkVerdict(input: LinkVerdictInput): LinkVerdict {
     return {
       ...base,
       state: "radio-off",
-      tone: "crimson",
+      tone: "bad",
       live: true,
       headline: "Radio is off",
       detail: `The modem's radio is switched off (functionality level ${input.cfun}). Turn it back on under Cellular to reconnect.`,
@@ -250,7 +250,7 @@ export function linkVerdict(input: LinkVerdictInput): LinkVerdict {
     return {
       ...base,
       state: "no-service",
-      tone: "crimson",
+      tone: "bad",
       live: true,
       headline: "No cellular service",
       detail: "The modem is searching for a network. Check the SIM, the antennas and any band or cell lock.",
@@ -264,7 +264,7 @@ export function linkVerdict(input: LinkVerdictInput): LinkVerdict {
     return {
       ...base,
       state: "offline",
-      tone: "crimson",
+      tone: "bad",
       live: true,
       headline: "No internet",
       detail: attached
@@ -280,7 +280,7 @@ export function linkVerdict(input: LinkVerdictInput): LinkVerdict {
       return {
         ...base,
         state: "offline",
-        tone: "crimson",
+        tone: "bad",
         live: true,
         headline: "No internet",
         detail: `Registered${on} but there is no data session. Check the APN profile and that the SIM plan is active.`,
@@ -289,7 +289,7 @@ export function linkVerdict(input: LinkVerdictInput): LinkVerdict {
     return {
       ...base,
       state: "degraded",
-      tone: "saffron",
+      tone: "warn",
       live: true,
       headline: "Connection not confirmed",
       detail: `Registered${on}, but the modem did not report its data session${probe.count === 0 ? " and no internet probe has answered yet" : " and the latest probe got no reply"}.`,
@@ -301,7 +301,7 @@ export function linkVerdict(input: LinkVerdictInput): LinkVerdict {
     return {
       ...base,
       state: "degraded",
-      tone: "saffron",
+      tone: "warn",
       live: true,
       headline: "Unstable connection",
       detail: `The last ${probe.count === 1 ? "probe" : `${probe.count} probes`}${input.probeHost ? ` to ${input.probeHost}` : ""} got no reply; waiting for more before calling the link down. ${tierWords}.`,
@@ -312,7 +312,7 @@ export function linkVerdict(input: LinkVerdictInput): LinkVerdict {
     return {
       ...base,
       state: "degraded",
-      tone: "saffron",
+      tone: "warn",
       live: true,
       headline: "Unstable connection",
       detail: `${probe.lossPct}% of recent probes were lost. ${tierWords}.`,
@@ -322,7 +322,7 @@ export function linkVerdict(input: LinkVerdictInput): LinkVerdict {
     return {
       ...base,
       state: "degraded",
-      tone: "saffron",
+      tone: "warn",
       live: true,
       headline: "Slow connection",
       detail: `Replies take about ${probe.latencyMs} ms. ${tierWords}.`,
@@ -332,7 +332,7 @@ export function linkVerdict(input: LinkVerdictInput): LinkVerdict {
     return {
       ...base,
       state: "degraded",
-      tone: "saffron",
+      tone: "warn",
       live: true,
       headline: "Online, weak signal",
       detail: `${tierWords}. Speeds will be low and the link may drop; try Antenna Aim.`,
@@ -342,7 +342,7 @@ export function linkVerdict(input: LinkVerdictInput): LinkVerdict {
   return {
     ...base,
     state: "online",
-    tone: "jade",
+    tone: "good",
     live: true,
     headline: "Online",
     detail:

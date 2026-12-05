@@ -1,10 +1,14 @@
 import { useEffect, useRef, useState } from "react";
-import { Play, Square } from "lucide-react";
 import { apiFetch } from "../../lib/api";
-import { Badge, Button, Card, CardHeader, Input, SegmentedTabs, Select } from "../../components/ui";
+import { Button, Card, CardHeader, Input, SegmentedTabs, Select, StateWord } from "../../components/ui";
 import { useToastStore } from "../../stores/toast-store";
-import { Field } from "../system/parts";
-import { ADMIN, Pre, adminSend, errText } from "./shared";
+import { ADMIN, Pre, StackField, adminSend, errText } from "./shared";
+
+const TOOL_HINT: Record<Tool, string> = {
+  ping: "Sends a few small packets and reports how long each answer takes and how many are lost.",
+  traceroute: "Lists every router on the way to the target, with the delay to each.",
+  nslookup: "Asks a DNS server for the addresses behind a name.",
+};
 
 type Tool = "ping" | "traceroute" | "nslookup";
 interface JobChunk {
@@ -30,7 +34,7 @@ export function ToolsView() {
   const [job, setJob] = useState<{ id: number; argv: string[] } | null>(null);
   const [status, setStatus] = useState<JobChunk | null>(null);
   const offset = useRef(0);
-  const pre = useRef<HTMLDivElement>(null);
+  const pre = useRef<HTMLPreElement>(null);
 
   // Poll the running job for new output.
   useEffect(() => {
@@ -46,7 +50,7 @@ export function ToolsView() {
         if (!r.done) window.setTimeout(tick, 700);
       } catch (e) {
         if (alive) setStatus((s) => (s ? { ...s, done: true } : s));
-        toast("Lost track of the job", "error", errText(e));
+        toast("Lost contact with the running test", "error", errText(e));
       }
     };
     void tick();
@@ -56,7 +60,7 @@ export function ToolsView() {
   }, [job, toast]);
 
   useEffect(() => {
-    pre.current?.querySelector("pre")?.scrollTo({ top: 1e9 });
+    pre.current?.scrollTo({ top: 1e9 });
   }, [out]);
 
   const valid = HOST_RE.test(host.trim()) && !host.trim().startsWith("-");
@@ -76,82 +80,89 @@ export function ToolsView() {
       });
       setJob(r);
     } catch (e) {
-      toast("Could not start", "error", errText(e));
+      toast("Couldn't start the test", "error", errText(e));
     }
   }
 
   return (
     <Card>
-      <CardHeader
-        title="Network tools"
-        subtitle="Runs on the gateway itself, through the cellular WAN"
-        action={
-          <SegmentedTabs
-            value={tool}
-            onChange={setTool}
-            options={[
-              { id: "ping", label: "Ping" },
-              { id: "traceroute", label: "Traceroute" },
-              { id: "nslookup", label: "DNS lookup" },
-            ]}
-          />
-        }
+      <CardHeader title="Network test" subtitle="Runs on the gateway itself, so it tests the gateway's own connection, not your computer's." />
+      <SegmentedTabs
+        ariaLabel="Test"
+        stretch
+        value={tool}
+        onChange={setTool}
+        options={[
+          { id: "ping", label: "Ping" },
+          { id: "traceroute", label: "Trace route" },
+          { id: "nslookup", label: "DNS lookup" },
+        ]}
       />
+      <p className="mt-2 text-xs text-muted">{TOOL_HINT[tool]}</p>
       <form
-        className="grid gap-3 sm:grid-cols-[1fr_auto_auto_auto] sm:items-end"
+        className="mt-4 grid gap-3 sm:grid-cols-[minmax(0,20rem)_9rem_6rem_auto] sm:items-end"
         onSubmit={(e) => {
           e.preventDefault();
           if (valid && !running) void run();
         }}
       >
-        <Field label="Host or IP" htmlFor="tool-host">
-          <Input id="tool-host" value={host} onChange={(e) => setHost(e.target.value)} autoCapitalize="off" spellCheck={false} aria-invalid={!valid} />
-        </Field>
+        <StackField label="Target" htmlFor="tool-host" error={!valid && host.trim() ? "Enter a host name or an IP address." : undefined}>
+          <Input id="tool-host" className="w-full font-mono" value={host} onChange={(e) => setHost(e.target.value)} autoCapitalize="off" spellCheck={false} aria-invalid={!valid || undefined} placeholder="example.com or 1.1.1.1" />
+        </StackField>
         {tool !== "nslookup" ? (
-          <Field label="Family" htmlFor="tool-fam">
-            <Select id="tool-fam" value={family} onChange={(e) => setFamily(e.target.value)}>
-              <option value="auto">Auto</option>
+          <StackField label="Protocol" htmlFor="tool-fam">
+            <Select id="tool-fam" className="w-full" value={family} onChange={(e) => setFamily(e.target.value)}>
+              <option value="auto">Automatic</option>
               <option value="ipv4">IPv4</option>
               <option value="ipv6">IPv6</option>
             </Select>
-          </Field>
+          </StackField>
         ) : (
-          <Field label="DNS server" htmlFor="tool-srv">
-            <Input id="tool-srv" value={server} onChange={(e) => setServer(e.target.value)} placeholder="system" />
-          </Field>
+          <StackField label="DNS server" htmlFor="tool-srv">
+            <Input id="tool-srv" className="w-full font-mono" value={server} onChange={(e) => setServer(e.target.value)} placeholder="Gateway's own" autoCapitalize="off" spellCheck={false} />
+          </StackField>
         )}
         {tool === "ping" ? (
-          <Field label="Count" htmlFor="tool-count">
-            <Select id="tool-count" value={count} onChange={(e) => setCount(e.target.value)}>
+          <StackField label="Packets" htmlFor="tool-count">
+            <Select id="tool-count" className="w-full" value={count} onChange={(e) => setCount(e.target.value)}>
               {["1", "4", "10"].map((c) => (
                 <option key={c} value={c}>
                   {c}
                 </option>
               ))}
             </Select>
-          </Field>
+          </StackField>
         ) : (
           <span className="hidden sm:block" />
         )}
-        <Button type="submit" variant="primary" size="lg" className="h-10" disabled={!valid || running}>
-          {running ? <Square className="h-4 w-4" /> : <Play className="h-4 w-4" />}
+        <Button type="submit" variant="primary" className="sm:justify-self-start sm:px-6" disabled={!valid} loading={running}>
           {running ? "Running…" : "Run"}
         </Button>
       </form>
-      <div ref={pre} className="mt-4 space-y-2">
-        {job && (
-          <div className="flex flex-wrap items-center gap-2 text-[12px] text-muted">
-            <span className="font-mono">{job.argv.join(" ")}</span>
-            {status?.done &&
-              (status.timedOut ? (
-                <Badge variant="warning">Stopped after time limit</Badge>
+      <div className="mt-5" aria-live="polite">
+        <div className="mb-1.5 flex min-h-5 flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+          <h3 className="qm-eyebrow">Output</h3>
+          {job && <span className="qm-fig text-muted">{job.argv.join(" ")}</span>}
+          <span className="ml-auto flex flex-wrap items-center gap-3">
+            {status?.truncated && <StateWord tone="warn">Output cut short</StateWord>}
+            {running ? (
+              <StateWord tone="muted" hollow>
+                Running
+              </StateWord>
+            ) : status?.done ? (
+              status.timedOut ? (
+                <StateWord tone="warn">Stopped at the time limit</StateWord>
+              ) : status.exitCode === 0 ? (
+                <StateWord tone="good">Finished</StateWord>
               ) : (
-                <Badge variant={status.exitCode === 0 ? "success" : "danger"}>exit {status.exitCode ?? "?"}</Badge>
-              ))}
-            {status?.truncated && <Badge variant="warning">Output truncated</Badge>}
-          </div>
-        )}
-        <Pre className="min-h-40">{out || (running ? "…" : "Output appears here.")}</Pre>
+                <StateWord tone="bad">Failed, exit code {status.exitCode ?? "unknown"}</StateWord>
+              )
+            ) : null}
+          </span>
+        </div>
+        <Pre ref={pre} className="min-h-40">
+          {out || <span className="text-muted">{running ? "Waiting for the first line…" : "Nothing run yet. Pick a test and a target, then Run."}</span>}
+        </Pre>
       </div>
     </Card>
   );

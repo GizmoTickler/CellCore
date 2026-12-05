@@ -1,6 +1,5 @@
 import { useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Activity, Zap } from "lucide-react";
 import { apiFetch } from "../../lib/api";
 import { useDraft } from "../../lib/draft";
 import { cn } from "../../lib/utils";
@@ -8,10 +7,11 @@ import { useWsStore } from "../../stores/ws-store";
 import { useObsStore } from "../../stores/obs-store";
 import { useToastStore } from "../../stores/toast-store";
 import type { PingPoint } from "../../types/cellcore";
-import { Badge, Button, Card, CardHeader, Input, LiveDot, QueryErrors, SegmentedTabs, Switch } from "../../components/ui";
-import { SmoothAreaChart, type ChartMarker } from "../../components/Charts";
+import { Button, Card, CardHeader, Field, Input, QueryErrors, SegmentedTabs, StatTile, StateWord, Switch } from "../../components/ui";
+import { LineChart, type ChartMarker } from "../../components/Charts";
 import { eventLabel } from "../../components/obs";
-import { TONE_FILL, TONE_INK, errMsg, type HeaderFn, type Tone } from "./shared";
+import { DASH, errMsg, type HeaderFn, type Tone } from "./shared";
+import { formatClock } from "../../lib/format";
 
 const CHART_EVENT_TYPES = new Set([
   "handover",
@@ -37,11 +37,11 @@ interface LatencyResp {
 
 function rttMeta(p: PingPoint | undefined): { tone: Tone; label: string } {
   if (!p) return { tone: "muted", label: "Waiting for samples" };
-  if (!p.ok || !Number.isFinite(p.latency)) return { tone: "crimson", label: "No reply" };
-  if (p.latency < 60) return { tone: "jade", label: "Snappy" };
-  if (p.latency < 120) return { tone: "jade", label: "Good" };
-  if (p.latency < 250) return { tone: "saffron", label: "Sluggish" };
-  return { tone: "crimson", label: "Poor" };
+  if (!p.ok || !Number.isFinite(p.latency)) return { tone: "bad", label: "No reply" };
+  if (p.latency < 60) return { tone: "good", label: "Fast" };
+  if (p.latency < 120) return { tone: "good", label: "Good" };
+  if (p.latency < 250) return { tone: "warn", label: "Slow" };
+  return { tone: "bad", label: "Very slow" };
 }
 
 export function LatencyView({ header }: { header: HeaderFn }) {
@@ -102,20 +102,44 @@ export function LatencyView({ header }: { header: HeaderFn }) {
     return out;
   }, [displayedPingPoints, recentEvents, latWindow]);
 
-  const latencySummary = useMemo(() => {
-    if (displayedPingPoints.length === 0) return { min: "--", avg: "--", max: "--", loss: "--" };
-    const okVals = displayedPingPoints
-      .filter((p) => p.ok && Number.isFinite(p.latency))
-      .map((p) => p.latency);
-    const losses = displayedPingPoints.map((p) =>
-      p.ok ? Number(p.packetLoss ?? p.packet_loss ?? 0) : 100
-    );
+  const summary = useMemo(() => {
+    if (displayedPingPoints.length === 0) return null;
+    const ok = displayedPingPoints.filter((p) => p.ok && Number.isFinite(p.latency)).map((p) => p.latency).sort((a, b) => a - b);
+    const lost = displayedPingPoints.map((p) => (p.ok ? Number(p.packetLoss ?? p.packet_loss ?? 0) : 100));
+    const at = (q: number) => (ok.length ? Math.round(ok[Math.min(ok.length - 1, Math.floor(q * ok.length))]) : null);
     return {
-      min: okVals.length > 0 ? `${Math.round(Math.min(...okVals))}` : "--",
-      avg: okVals.length > 0 ? `${Math.round(okVals.reduce((a, b) => a + b, 0) / okVals.length)}` : "--",
-      max: okVals.length > 0 ? `${Math.round(Math.max(...okVals))}` : "--",
-      loss: `${Math.round((losses.reduce((a, b) => a + b, 0) / losses.length) * 10) / 10}`,
+      best: ok.length ? Math.round(ok[0]) : null,
+      median: at(0.5),
+      p95: at(0.95),
+      worst: ok.length ? Math.round(ok[ok.length - 1]) : null,
+      loss: Math.round((lost.reduce((a, b) => a + b, 0) / lost.length) * 10) / 10,
+      count: displayedPingPoints.length,
     };
+  }, [displayedPingPoints]);
+
+  // Lost pings break the line, and each one is marked on the axis.
+  const chartSeries = useMemo(
+    () => [{ label: "Round trip", values: displayedPingPoints.map((p) => (p.ok && Number.isFinite(p.latency) ? p.latency : null)), unit: "ms" }],
+    [displayedPingPoints]
+  );
+  const chartLabels = useMemo(
+    () => displayedPingPoints.map((p) => p.timestamp?.slice(11, 19) || formatClock(toEpochMs(p.ts), true)),
+    [displayedPingPoints]
+  );
+  const chartTicks = useMemo(() => {
+    const n = chartLabels.length;
+    if (n < 2) return undefined;
+    const hm = (s: string) => s.slice(0, 5);
+    return [hm(chartLabels[0]), hm(chartLabels[Math.floor((n - 1) / 2)]), hm(chartLabels[n - 1])];
+  }, [chartLabels]);
+  const lostMarks = useMemo(() => {
+    const n = displayedPingPoints.length;
+    if (n < 2) return [];
+    const out: number[] = [];
+    displayedPingPoints.forEach((p, i) => {
+      if (!p.ok) out.push((i / (n - 1)) * 100);
+    });
+    return out;
   }, [displayedPingPoints]);
 
   async function updateLatencyCfg(patch: { enabled?: boolean; host?: string; interval?: number; keepAlive?: boolean }) {
@@ -127,7 +151,7 @@ export function LatencyView({ header }: { header: HeaderFn }) {
       });
       await qc.invalidateQueries({ queryKey: ["diag-latency"] });
       if (patch.host !== undefined) hostD.reset();
-      push("Latency & CA probe settings updated", "success");
+      push("Latency probe settings saved", "success");
     } catch (e) {
       push("Update failed", "error", errMsg(e, "Update failed"));
     } finally {
@@ -138,168 +162,127 @@ export function LatencyView({ header }: { header: HeaderFn }) {
   const last = pingHistory[pingHistory.length - 1];
   const now = rttMeta(last);
   const strip = pingHistory.slice(-60);
-  const stripMax = Math.max(80, ...strip.filter((p) => p.ok && Number.isFinite(p.latency)).map((p) => p.latency));
-  const recentLoss = strip.length ? Math.round((strip.filter((p) => !p.ok).length / strip.length) * 1000) / 10 : null;
+  const stripLost = strip.filter((p) => !p.ok).length;
   const probeOn = Boolean(cfg?.enabled ?? true);
+  const host = last?.host ?? cfg?.host;
+  const windowLabel = latWindow === "realtime" ? "Live" : latWindow === "hourly" ? "Last hour" : latWindow === "twelvehour" ? "Last 12 hours" : "Last 24 hours";
+  const msOr = (v: number | null | undefined) => (v == null ? DASH : `${v} ms`);
 
   return (
     <>
       {header(
-        <Badge variant={probeOn ? "success" : "neutral"} dot>
-          {probeOn ? (cfg?.host ? `Probing ${cfg.host}` : "Probe on") : "Probe paused"}
-        </Badge>
+        <StateWord tone={probeOn ? "good" : "muted"} hollow={!probeOn}>
+          {probeOn ? "Probe on" : "Probe paused"}
+        </StateWord>
       )}
 
-      {latWindow !== "realtime" && <QueryErrors queries={[["latency history", latencyQuery]]} />}
-
-      {/* ── Right now ── */}
-      <Card className="overflow-hidden p-0 sm:p-0">
-        <div className="relative z-[1] grid lg:grid-cols-12">
-          <div className="lg:col-span-5 p-5 sm:p-7 space-y-3 min-w-0">
-            <div className="flex items-center gap-2 text-[12.5px] font-semibold text-ink-2">
-              {last ? <LiveDot tone={now.tone === "muted" ? "muted" : now.tone === "jade" ? "jade" : now.tone === "saffron" ? "saffron" : "crimson"} /> : <span className="h-2 w-2 rounded-full bg-line-strong" />}
-              Right now{(last?.host ?? cfg?.host) ? ` · ${last?.host ?? cfg?.host}` : ""}
+      <Card>
+        <div className="flex flex-wrap items-end justify-between gap-x-6 gap-y-4">
+          <div className="min-w-0">
+            <div className="qm-sec-h !mb-2">
+              <h2 className="qm-eyebrow">Round trip now</h2>
+              {host && <span className="qm-fig text-xs text-muted">{host}</span>}
             </div>
-            <div className="flex items-baseline gap-2">
-              <span className={cn("qm-display qm-tabular font-semibold leading-[0.9] text-[4.2rem] sm:text-[5.2rem]", now.tone === "crimson" ? "text-crimson-ink" : "text-ink")}>
-                {last && last.ok && Number.isFinite(last.latency) ? Math.round(last.latency) : "--"}
+            <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+              <span className="flex items-baseline gap-1.5">
+                <span className={cn("qm-fig qm-fig-xl", !(last && last.ok && Number.isFinite(last.latency)) && "text-muted")}>
+                  {last && last.ok && Number.isFinite(last.latency) ? Math.round(last.latency) : DASH}
+                </span>
+                <span className="qm-unit">ms</span>
               </span>
-              <span className="text-[15px] font-semibold text-muted">ms</span>
+              <StateWord tone={now.tone} hollow={!last}>
+                {now.label}
+              </StateWord>
             </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <span className={cn("qm-display text-[1.2rem] font-semibold", TONE_INK[now.tone])}>{now.label}</span>
-              {recentLoss != null && (
-                <span className="text-[12.5px] text-muted qm-tabular">· {recentLoss}% loss in the last {strip.length} pings</span>
-              )}
-            </div>
-            <div className="flex flex-wrap gap-1.5 pt-1">
-              <Badge variant={cfg?.keepAlive ? "info" : "neutral"}>
-                <Zap className="h-3 w-3" />
-                Keep-alive {cfg?.keepAlive ? "on" : "off"}
-              </Badge>
-              <Badge>Every {cfg?.interval ?? 5}s</Badge>
-            </div>
+            <p className="mt-2 text-xs text-muted">
+              {strip.length > 0 ? (
+                <>
+                  <span className="qm-fig text-ink-2">{stripLost}</span> of the last <span className="qm-fig text-ink-2">{strip.length}</span> pings lost.
+                </>
+              ) : probeOn ? (
+                "Waiting for the first reply."
+              ) : (
+                "Turn the probe on to measure latency."
+              )}{" "}
+              One ping every {cfg?.interval ?? 5} s.
+            </p>
           </div>
-          <div className="lg:col-span-7 border-t lg:border-t-0 lg:border-l border-line bg-sunk/70 p-5 sm:p-7 flex flex-col justify-end min-w-0">
-            <div className="flex items-center justify-between text-[11.5px] text-muted mb-2">
-              <span className="font-semibold">Last {strip.length || 0} pings</span>
-              <span className="flex items-center gap-3">
-                <span className="flex items-center gap-1"><span className="h-2 w-2 rounded-sm bg-jade" />&lt;120</span>
-                <span className="flex items-center gap-1"><span className="h-2 w-2 rounded-sm bg-saffron" />&lt;250</span>
-                <span className="flex items-center gap-1"><span className="h-2 w-2 rounded-sm bg-crimson" />slow / lost</span>
-              </span>
-            </div>
-            <div className="flex h-28 sm:h-32 items-end gap-[2px]" role="img" aria-label="Recent ping round-trip times">
-              {strip.length === 0 && <div className="m-auto text-[12.5px] text-muted">Waiting for the first ping…</div>}
-              {strip.map((p, i) => {
-                const m = rttMeta(p);
-                const h = p.ok && Number.isFinite(p.latency) ? Math.max(6, (p.latency / stripMax) * 100) : 100;
-                return (
-                  <div
-                    key={`${p.ts}-${i}`}
-                    title={p.ok ? `${Math.round(p.latency)} ms` : "lost"}
-                    className={cn("flex-1 min-w-[2px] rounded-t-[3px] transition-[height]", TONE_FILL[m.tone], !p.ok && "opacity-40")}
-                    style={{ height: `${h}%` }}
-                  />
-                );
-              })}
-            </div>
-          </div>
+          <SegmentedTabs
+            ariaLabel="Time range"
+            value={latWindow}
+            onChange={setLatWindow}
+            options={[
+              { id: "realtime", label: "Live" },
+              { id: "hourly", label: "1 h" },
+              { id: "twelvehour", label: "12 h" },
+              { id: "daily", label: "24 h" },
+            ]}
+          />
         </div>
-      </Card>
-
-      {/* ── History ── */}
-      <Card className="min-w-0">
-        <CardHeader
-          title="Round-trip history"
-          subtitle={latWindow === "realtime" ? "Live stream from the modem" : "Rolled up on the gateway, refreshed every 15 s"}
-          icon={<Activity className="h-4 w-4" />}
-          action={
-            <SegmentedTabs
-              value={latWindow}
-              onChange={setLatWindow}
-              options={[
-                { id: "realtime", label: "Live" },
-                { id: "hourly", label: "1h" },
-                { id: "twelvehour", label: "12h" },
-                { id: "daily", label: "24h" },
-              ]}
-            />
-          }
-        />
-        <div className="grid grid-cols-4 gap-2 mb-4">
-          {[
-            { k: "Best", v: latencySummary.min, u: "ms" },
-            { k: "Average", v: latencySummary.avg, u: "ms" },
-            { k: "Worst", v: latencySummary.max, u: "ms" },
-            { k: "Loss", v: latencySummary.loss, u: "%" },
-          ].map((s) => (
-            <div key={s.k} className="qm-subcard px-3 py-2.5 min-w-0">
-              <div className="text-[11px] font-semibold text-muted">{s.k}</div>
-              <div className="flex items-baseline gap-1">
-                <span className="qm-display qm-tabular text-[1.35rem] sm:text-[1.6rem] font-semibold text-ink leading-tight">{s.v}</span>
-                {s.v !== "--" && <span className="text-[11px] text-muted">{s.u}</span>}
+        <div className="mt-5">
+          {latWindow !== "realtime" && <QueryErrors queries={[["latency history", latencyQuery]]} />}
+          <LineChart
+            series={chartSeries}
+            labels={chartLabels}
+            xTicks={chartTicks}
+            markers={latencyMarkers}
+            min={0}
+            height={200}
+            emptyLabel={latWindow !== "realtime" && latencyQuery.isLoading ? "Loading…" : "No pings in this range yet."}
+            ariaLabel={`Ping round-trip time, ${windowLabel.toLowerCase()}`}
+          />
+          {lostMarks.length > 0 && (
+            <div className="mt-1 flex items-center gap-2 text-xs text-muted">
+              <div className="relative h-2 flex-1" aria-hidden>
+                {lostMarks.map((x, i) => (
+                  <i key={i} className="absolute top-0 h-2 w-px bg-bad" style={{ left: `${x}%` }} />
+                ))}
               </div>
+              <span className="shrink-0">
+                <span className="qm-fig text-ink-2">{lostMarks.length}</span> lost
+              </span>
             </div>
-          ))}
-        </div>
-        <SmoothAreaChart
-          values={displayedPingPoints.map((p) => p.latency)}
-          labels={displayedPingPoints.map(
-            (p) =>
-              p.timestamp.slice(11, 16) ||
-              new Date(p.ts).toLocaleTimeString([], { hour12: false, hour: "2-digit", minute: "2-digit" })
           )}
-          markers={latencyMarkers}
-          label="RTT"
-          unit="ms"
-          stroke="var(--qm-ember)"
-          height={230}
-          minOverride={0}
-          emptyLabel="No latency samples collected yet for this window."
-        />
+          <div className="mt-4 grid grid-cols-2 gap-x-6 gap-y-4 sm:grid-cols-4">
+            <StatTile label="Median" value={msOr(summary?.median)} sub={summary ? `${summary.count} pings` : undefined} />
+            <StatTile label="95th percentile" value={msOr(summary?.p95)} sub="19 in 20 replies are faster" />
+            <StatTile label="Best / worst" value={summary?.best != null ? `${summary.best} / ${summary.worst} ms` : DASH} />
+            <StatTile
+              label="Lost"
+              value={summary ? `${summary.loss}%` : DASH}
+              sub={summary && summary.loss >= 5 ? <StateWord tone="bad">Heavy loss</StateWord> : summary && summary.loss > 0 ? <StateWord tone="warn">Some loss</StateWord> : undefined}
+            />
+          </div>
+        </div>
       </Card>
 
       {/* ── Settings ── */}
-      <div className="grid gap-5 md:grid-cols-2">
-        <Card className="min-w-0 space-y-4">
-          <Switch
-            label="Ping probe"
-            description={cfg?.host ? `Measures round-trip time to ${cfg.host}${cfg.interval ? ` every ${cfg.interval} s` : ""}` : "Measures round-trip time to a host you choose"}
-            checked={probeOn}
-            onChange={(v) => updateLatencyCfg({ enabled: v })}
-            disabled={busy}
-          />
+      <Card>
+        <CardHeader title="Probe settings" />
+        <Field label="Measure latency" hint="Sends one small ping at a time. Uses a few megabytes a month." >
+          <Switch ariaLabel="Measure latency" checked={probeOn} onChange={(v) => updateLatencyCfg({ enabled: v })} disabled={busy} />
+        </Field>
+        <Field label="Host to ping" hint="An address that always answers, such as a public DNS server." htmlFor="lat-host" edited={hostD.dirty}>
           <form
-            className="flex gap-2"
+            className="flex flex-wrap gap-2"
             onSubmit={(e) => {
               e.preventDefault();
               void updateLatencyCfg({ host: pingHostInput });
             }}
           >
-            <Input
-              value={pingHostInput}
-              onChange={(e) => setPingHostInput(e.target.value)}
-              placeholder="8.8.8.8"
-              aria-label="Ping target host"
-              className="font-mono"
-            />
-            <Button type="submit" variant="secondary" className="h-10 shrink-0" disabled={busy}>
-              Apply host
+            <Input id="lat-host" value={pingHostInput} onChange={(e) => setPingHostInput(e.target.value)} placeholder="8.8.8.8" className="font-mono" autoCapitalize="off" spellCheck={false} />
+            <Button type="submit" variant="secondary" disabled={busy || !hostD.dirty}>
+              Apply
             </Button>
           </form>
-        </Card>
-        <Card className="min-w-0 space-y-3">
-          <Switch
-            label="Carrier keep-alive"
-            description="A tiny ping every second so the network doesn't drop your extra 5G carriers when the link goes quiet."
-            checked={Boolean(cfg?.keepAlive)}
-            onChange={(v) => updateLatencyCfg({ keepAlive: v })}
-            disabled={busy}
-          />
-          <p className="text-[11.5px] text-muted">RRC / 4CA keep-alive · 1 Hz ICMP.</p>
-        </Card>
-      </div>
+        </Field>
+        <Field
+          label="Keep extra carriers active"
+          hint="Sends a ping every second so the network does not release your additional 5G carriers when the link goes quiet. Costs a little data and battery on the tower side, nothing on yours."
+        >
+          <Switch ariaLabel="Keep extra carriers active" checked={Boolean(cfg?.keepAlive)} onChange={(v) => updateLatencyCfg({ keepAlive: v })} disabled={busy} />
+        </Field>
+      </Card>
     </>
   );
 }

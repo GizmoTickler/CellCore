@@ -1,10 +1,10 @@
-import { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Award, CheckCircle2, Globe, KeyRound, Loader2, RefreshCw, ShieldCheck, TriangleAlert } from "lucide-react";
+import { Loader2 } from "lucide-react";
 import { apiFetch } from "../../lib/api";
 import { useToastStore } from "../../stores/toast-store";
-import { Badge, Button, Card, CardHeader, Input, QueryErrors, SegmentedTabs, Select, Switch } from "../../components/ui";
-import { Field } from "./parts";
+import { Button, Callout, Card, CardHeader, Field, Input, KV, KVGrid, QueryErrors, SegmentedTabs, Select, Skeleton, StateWord, Switch, type Tone } from "../../components/ui";
+import { NumberUnit, Pre, SecretInput } from "../admin/shared";
 
 type AcmeIssuer =
   | "letsencrypt"
@@ -70,12 +70,12 @@ interface AcmeResponse {
 }
 
 const ISSUER_OPTIONS: Array<{ id: AcmeIssuer; label: string; eab?: "required" | "optional"; hint: string }> = [
-  { id: "letsencrypt", label: "Let's Encrypt (Production)", hint: "Free 90-day DV certs, no EAB required" },
-  { id: "letsencrypt_staging", label: "Let's Encrypt (Staging)", hint: "Untrusted test certs with high rate limits" },
-  { id: "zerossl", label: "ZeroSSL", eab: "required", hint: "Free 90-day certs; requires EAB Key ID + HMAC Key from ZeroSSL Developer tab" },
-  { id: "google", label: "Google Public CA (GTS)", eab: "required", hint: "Google Trust Services DV certs; requires EAB from gcloud publicca external-account-keys create" },
-  { id: "google_staging", label: "Google Public CA (Staging)", eab: "required", hint: "GTS test CA; requires staging EAB credentials" },
-  { id: "custom", label: "Custom ACME Directory", eab: "optional", hint: "Step-CA, Vault, Buypass, or any RFC 8555 HTTPS directory" },
+  { id: "letsencrypt", label: "Let's Encrypt", hint: "Free certificates valid for 90 days. No account key needed." },
+  { id: "letsencrypt_staging", label: "Let's Encrypt (test)", hint: "Test certificates that browsers do not trust. Use it to try the setup without hitting rate limits." },
+  { id: "zerossl", label: "ZeroSSL", eab: "required", hint: "Free certificates valid for 90 days. Needs the account key from the Developer tab at ZeroSSL." },
+  { id: "google", label: "Google Trust Services", eab: "required", hint: "Needs an account key made with: gcloud publicca external-account-keys create" },
+  { id: "google_staging", label: "Google Trust Services (test)", eab: "required", hint: "Google's test authority. Needs a test account key." },
+  { id: "custom", label: "Another ACME authority", eab: "optional", hint: "step-ca, Vault, Buypass or any authority with an ACME (RFC 8555) directory address." },
 ];
 
 interface DnsFieldDef {
@@ -91,63 +91,63 @@ const DNS_PROVIDERS: Array<{ id: DnsProvider; label: string; fields: DnsFieldDef
     id: "cloudflare",
     label: "Cloudflare",
     fields: [
-      { key: "apiToken", label: "API Token (Zone:DNS:Edit)", placeholder: "Cloudflare scoped API token", secret: true },
-      { key: "zoneId", label: "Zone ID (optional — auto-detected)", placeholder: "Leave blank to auto-detect", optional: true },
+      { key: "apiToken", label: "API token", placeholder: "With the Zone, DNS, Edit permission", secret: true },
+      { key: "zoneId", label: "Zone ID", placeholder: "Blank: found automatically", optional: true },
     ],
   },
   {
     id: "route53",
     label: "AWS Route 53",
     fields: [
-      { key: "accessKeyId", label: "AWS Access Key ID", placeholder: "AKIA..." },
-      { key: "secretAccessKey", label: "AWS Secret Access Key", placeholder: "Secret key", secret: true },
-      { key: "hostedZoneId", label: "Hosted Zone ID", placeholder: "Z0123456789ABCDEF" },
+      { key: "accessKeyId", label: "Access key ID", placeholder: "AKIA..." },
+      { key: "secretAccessKey", label: "Secret access key", placeholder: "Secret key", secret: true },
+      { key: "hostedZoneId", label: "Hosted zone ID", placeholder: "Z0123456789ABCDEF" },
     ],
   },
   {
     id: "digitalocean",
     label: "DigitalOcean",
-    fields: [{ key: "apiToken", label: "Personal Access Token", placeholder: "dop_v1_...", secret: true }],
+    fields: [{ key: "apiToken", label: "Personal access token", placeholder: "dop_v1_...", secret: true }],
   },
   {
     id: "hetzner",
     label: "Hetzner DNS",
-    fields: [{ key: "apiToken", label: "Hetzner DNS API Token", placeholder: "API token", secret: true }],
+    fields: [{ key: "apiToken", label: "API token", placeholder: "API token", secret: true }],
   },
   {
     id: "porkbun",
     label: "Porkbun",
     fields: [
-      { key: "apiKey", label: "API Key", placeholder: "pk1_..." },
-      { key: "secretApiKey", label: "Secret API Key", placeholder: "sk1_...", secret: true },
+      { key: "apiKey", label: "API key", placeholder: "pk1_..." },
+      { key: "secretApiKey", label: "Secret API key", placeholder: "sk1_...", secret: true },
     ],
   },
   {
     id: "duckdns",
     label: "DuckDNS",
-    fields: [{ key: "token", label: "DuckDNS Token", placeholder: "UUID token", secret: true }],
+    fields: [{ key: "token", label: "Token", placeholder: "The token from your DuckDNS page", secret: true }],
   },
   {
     id: "desec",
     label: "deSEC",
-    fields: [{ key: "apiToken", label: "deSEC API Token", placeholder: "API token", secret: true }],
+    fields: [{ key: "apiToken", label: "API token", placeholder: "API token", secret: true }],
   },
   {
     id: "rfc2136",
-    label: "RFC 2136 / Knot DNS (TSIG)",
+    label: "Your own DNS server (RFC 2136)",
     fields: [
-      { key: "server", label: "Authoritative DNS Server (IP[:port])", placeholder: "192.168.120.53:53" },
-      { key: "zone", label: "Zone Apex", placeholder: "example.com" },
-      { key: "tsigKeyName", label: "TSIG Key Name (HMAC-SHA256)", placeholder: "acme-update." },
-      { key: "tsigSecret", label: "TSIG Secret (Base64)", placeholder: "Base64 HMAC-SHA256 secret", secret: true },
+      { key: "server", label: "DNS server, address and port", placeholder: "192.168.120.53:53" },
+      { key: "zone", label: "Zone", placeholder: "example.com" },
+      { key: "tsigKeyName", label: "TSIG key name", placeholder: "acme-update." },
+      { key: "tsigSecret", label: "TSIG secret", placeholder: "HMAC-SHA256, Base64", secret: true },
     ],
   },
   {
     id: "webhook",
-    label: "Custom HTTPS Webhook",
+    label: "A webhook of yours",
     fields: [
-      { key: "url", label: "Webhook HTTPS URL", placeholder: "https://dns-hook.example.com/acme" },
-      { key: "bearerToken", label: "Bearer Token (optional)", placeholder: "Optional Authorization token", secret: true, optional: true },
+      { key: "url", label: "Webhook URL", placeholder: "https://dns-hook.example.com/acme" },
+      { key: "bearerToken", label: "Bearer token", placeholder: "Only if the webhook needs one", secret: true, optional: true },
     ],
   },
 ];
@@ -225,10 +225,10 @@ export function AcmeCertCard() {
       setEabHmac("");
       setDnsCreds({});
       await qc.invalidateQueries({ queryKey: ["system-acme"] });
-      pushToast("ACME settings saved", "success");
+      pushToast("Certificate settings saved", "success");
       return true;
     } catch (e) {
-      pushToast("Failed to save ACME settings", "error", e instanceof Error ? e.message : String(e));
+      pushToast("Couldn't save the certificate settings", "error", e instanceof Error ? e.message : String(e));
       return false;
     } finally {
       setBusy(null);
@@ -242,13 +242,13 @@ export function AcmeCertCard() {
     try {
       await apiFetch("/api/v1/system/acme/issue", { method: "POST", body: "{}" });
       pushToast(
-        "ACME certificate issuance started",
+        "Certificate request started",
         "success",
-        "Watch progress below; TLS reloads automatically on completion."
+        "Progress is shown on this page. HTTPS switches to the new certificate by itself."
       );
       await qc.invalidateQueries({ queryKey: ["system-acme"] });
     } catch (e) {
-      pushToast("Could not start ACME issuance", "error", e instanceof Error ? e.message : String(e));
+      pushToast("Couldn't start the certificate request", "error", e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(null);
     }
@@ -257,282 +257,200 @@ export function AcmeCertCard() {
   const cert = data?.cert;
   const runState = data?.runState;
   const days = cert?.daysRemaining ?? null;
-  const certVariant =
-    cert?.source === "acme"
-      ? days != null && days <= 14
-        ? "danger"
-        : days != null && days <= 30
-          ? "warning"
-          : "success"
-      : "info";
+  const trusted = cert?.source === "acme";
+  const certTone: Tone = days != null && days < 0 ? "bad" : trusted ? (days != null && days <= 14 ? "bad" : days != null && days <= 30 ? "warn" : "good") : "muted";
+  const certWord = days != null && days < 0 ? "Expired" : trusted ? (days != null && days <= 30 ? "Trusted, expires soon" : "Trusted") : cert?.source === "self-signed" ? "Self-signed" : cert?.source || "Unknown";
+  const requesting = busy === "issue" || Boolean(runState?.running);
 
   return (
     <Card>
       <CardHeader
-        title="TLS & ACME Certificates"
-        subtitle="Automated HTTPS certificates via Let's Encrypt, ZeroSSL, Google Public CA, or custom ACME (HTTP-01 & DNS-01)"
-        icon={<Award className="h-4 w-4" />}
-        action={
-          <div className="flex flex-wrap items-center gap-2">
-            <Button variant="secondary" size="sm" onClick={saveConfig} disabled={busy != null}>
-              {busy === "save" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ShieldCheck className="h-3.5 w-3.5" />}
-              Save
-            </Button>
-            <Button variant="primary" size="sm" onClick={handleIssue} disabled={busy != null || Boolean(runState?.running)}>
-              {busy === "issue" || runState?.running ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <RefreshCw className="h-3.5 w-3.5" />
-              )}
-              {runState?.running ? "Issuing…" : "Issue / Renew Now"}
-            </Button>
-          </div>
-        }
+        title="HTTPS certificate"
+        subtitle="A certificate from a public authority removes the browser's warning when you open this console. The gateway requests it and renews it by itself, using the ACME protocol."
       />
 
-      <QueryErrors className="mb-5" queries={[["certificate settings", acmeQuery]]} />
+      <QueryErrors className="mb-4" queries={[["the certificate settings", acmeQuery]]} />
 
-      {/* Active certificate banner */}
-      {cert && (
-        <div className="mb-5 rounded-2xl border border-line bg-sunk/60 p-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-2">
-              <Badge variant={certVariant} dot>
-                {cert.source === "acme" ? "Trusted ACME" : cert.source === "self-signed" ? "CellCore Self-Signed" : cert.source}
-              </Badge>
-              {days != null && (
-                <span className="text-[12px] font-semibold text-ink qm-tabular">
-                  {days >= 0 ? `${days} days remaining` : `Expired ${Math.abs(days)}d ago`}
-                </span>
+      {!data && acmeQuery.isLoading ? (
+        <Skeleton className="h-40" />
+      ) : (
+        <>
+          {cert && (
+            <div className="mb-6">
+              <h3 className="mb-1 text-xs font-[550] text-ink-2">In use now</h3>
+              <KVGrid cols={2} className="border-t border-rule">
+                <KV label="Certificate" text>
+                  <StateWord tone={certTone}>{certWord}</StateWord>
+                </KV>
+                <KV label="Expires">
+                  {days != null ? (days >= 0 ? `in ${days} days` : `${Math.abs(days)} days ago`) : "—"}
+                  {cert.notAfter ? ` · ${cert.notAfter}` : ""}
+                </KV>
+                <KV label="Issued to">{cert.subject || "—"}</KV>
+                <KV label="Issued by">{cert.issuer || "—"}</KV>
+                {cert.sans.length > 0 && (
+                  <KV label="Valid for" className="sm:col-span-2">
+                    {cert.sans.slice(0, 8).join(", ")}
+                    {cert.sans.length > 8 ? ` and ${cert.sans.length - 8} more` : ""}
+                  </KV>
+                )}
+              </KVGrid>
+              {!trusted && (
+                <p className="mt-2 max-w-prose text-xs text-muted">The gateway made this certificate itself, so browsers cannot verify it and show a warning. The connection is still encrypted.</p>
               )}
             </div>
-            {cert.notAfter && <span className="text-[11.5px] text-muted font-mono">Expires {cert.notAfter}</span>}
-          </div>
-          <div className="mt-2 grid gap-1 text-[12px] text-ink-2 sm:grid-cols-2">
-            <div className="truncate">
-              <span className="text-muted">Subject: </span>
-              <span className="font-mono">{cert.subject || "—"}</span>
-            </div>
-            <div className="truncate">
-              <span className="text-muted">Issuer: </span>
-              <span className="font-mono">{cert.issuer || "—"}</span>
-            </div>
-          </div>
-          {cert.sans.length > 0 && (
-            <div className="mt-2 flex flex-wrap gap-1.5">
-              {cert.sans.slice(0, 8).map((san) => (
-                <span key={san} className="rounded-md border border-line bg-surface px-2 py-0.5 text-[11px] font-mono text-ink-2">
-                  {san}
-                </span>
-              ))}
-            </div>
           )}
-        </div>
-      )}
 
-      {/* Configuration form */}
-      <div className="grid gap-4 lg:grid-cols-12">
-        <div className="lg:col-span-6 space-y-4">
-          <Switch
-            label="Automatic ACME renewal"
-            description="Checks every 6 hours and renews automatically before expiry with zero-downtime TLS reload"
-            checked={enabled}
-            onChange={setEnabled}
-          />
+          <h3 className="mb-1 text-xs font-[550] text-ink-2">Request a trusted certificate</h3>
+          <div className="border-t border-rule">
+            <Field label="Renew automatically" hint="Checks every 6 hours and renews before the certificate expires. HTTPS keeps working while it switches.">
+              <div className="flex items-center gap-3">
+                <Switch checked={enabled} onChange={setEnabled} ariaLabel="Renew automatically" />
+                <span className="text-xs text-muted">{enabled ? "On" : "Off"}</span>
+              </div>
+            </Field>
 
-          <Field label="ACME Certificate Authority (Issuer)" htmlFor="cc-acme-issuer" hint={issuerMeta.hint}>
-            <Select id="cc-acme-issuer" value={issuer} onChange={(e) => setIssuer(e.target.value as AcmeIssuer)}>
-              {ISSUER_OPTIONS.map((o) => (
-                <option key={o.id} value={o.id}>
-                  {o.label}
-                </option>
-              ))}
-            </Select>
-          </Field>
+            <Field label="Certificate authority" htmlFor="cc-acme-issuer" hint={issuerMeta.hint}>
+              <Select id="cc-acme-issuer" value={issuer} onChange={(e) => setIssuer(e.target.value as AcmeIssuer)}>
+                {ISSUER_OPTIONS.map((o) => (
+                  <option key={o.id} value={o.id}>
+                    {o.label}
+                  </option>
+                ))}
+              </Select>
+            </Field>
 
-          {issuer === "custom" && (
-            <Field label="Custom ACME Directory URL" htmlFor="cc-acme-custom-url">
-              <Input
-                id="cc-acme-custom-url"
-                value={customUrl}
-                onChange={(e) => setCustomUrl(e.target.value)}
-                placeholder="https://ca.internal/acme/acme/directory"
+            {issuer === "custom" && (
+              <Field label="Directory address" htmlFor="cc-acme-custom-url" hint="The authority's ACME directory URL.">
+                <Input id="cc-acme-custom-url" type="url" className="!max-w-md font-mono" spellCheck={false} value={customUrl} onChange={(e) => setCustomUrl(e.target.value)} placeholder="https://ca.internal/acme/acme/directory" />
+              </Field>
+            )}
+
+            {issuerMeta.eab && (
+              <>
+                <Field label="Account key ID" htmlFor="cc-acme-eab-kid" hint={`External account binding (EAB), ${issuerMeta.eab === "required" ? "required by this authority" : "only if the authority asks for it"}.`}>
+                  <Input id="cc-acme-eab-kid" className="font-mono" spellCheck={false} autoComplete="off" value={eabKid} onChange={(e) => setEabKid(e.target.value)} />
+                </Field>
+                <Field label="Account key secret" htmlFor="cc-acme-eab-hmac" hint={data?.config.hasEabHmacKey ? "A secret is saved. Leave blank to keep it." : "The HMAC key that came with the key ID."}>
+                  <SecretInput id="cc-acme-eab-hmac" autoComplete="new-password" value={eabHmac} onChange={(e) => setEabHmac(e.target.value)} placeholder={data?.config.hasEabHmacKey ? "Saved" : ""} />
+                </Field>
+              </>
+            )}
+
+            <Field label="Names on the certificate" htmlFor="cc-acme-domains" hint="The host names you open this console with, separated by commas. A wildcard such as *.example.com needs the DNS record method.">
+              <Input id="cc-acme-domains" className="!max-w-md font-mono" spellCheck={false} autoCapitalize="off" value={domainsText} onChange={(e) => setDomainsText(e.target.value)} placeholder="gateway.example.com" />
+            </Field>
+
+            <Field label="Contact email" htmlFor="cc-acme-email" hint="The authority sends expiry notices here.">
+              <Input id="cc-acme-email" type="email" inputMode="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="admin@example.com" />
+            </Field>
+
+            <Field
+              label="How to prove you own the name"
+              hint={
+                validation === "http-01"
+                  ? "HTTP-01: the authority fetches a file from this gateway on port 80, so the name must reach the gateway from the internet."
+                  : "DNS-01: the gateway adds a temporary record at your DNS provider. Works for a gateway that cannot be reached from the internet, and for wildcards."
+              }
+            >
+              <SegmentedTabs
+                ariaLabel="Validation method"
+                stretch
+                value={validation}
+                onChange={(v) => setValidation(v as ValidationMethod)}
+                options={[
+                  { id: "dns-01", label: "DNS record" },
+                  { id: "http-01", label: "HTTP on port 80" },
+                ]}
               />
             </Field>
-          )}
 
-          <Field
-            label="Domains (comma-separated)"
-            htmlFor="cc-acme-domains"
-            hint="Wildcard domains (*.example.com) require DNS-01 validation"
-          >
-            <Input
-              id="cc-acme-domains"
-              value={domainsText}
-              onChange={(e) => setDomainsText(e.target.value)}
-              placeholder="mgateway1.example.com"
-            />
-          </Field>
+            {validation === "dns-01" && (
+              <>
+                <Field label="DNS provider" htmlFor="cc-acme-dns-provider" hint="Where the DNS records for the name are managed.">
+                  <Select
+                    id="cc-acme-dns-provider"
+                    value={dnsProvider}
+                    onChange={(e) => {
+                      setDnsProvider(e.target.value as DnsProvider);
+                      setDnsCreds({});
+                    }}
+                  >
+                    {DNS_PROVIDERS.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.label}
+                      </option>
+                    ))}
+                  </Select>
+                </Field>
 
-          <Field label="Account Email (expiry notices)" htmlFor="cc-acme-email">
-            <Input
-              id="cc-acme-email"
-              type="email"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              placeholder="admin@example.com"
-            />
-          </Field>
+                {providerMeta.fields.map((f) => {
+                  const isSaved = data?.config.dnsProvider === dnsProvider && savedKeys.has(f.key);
+                  const common = {
+                    id: `cc-dns-${f.key}`,
+                    value: dnsCreds[f.key] ?? "",
+                    onChange: (e: React.ChangeEvent<HTMLInputElement>) => setDnsCreds((prev) => ({ ...prev, [f.key]: e.target.value })),
+                    placeholder: isSaved ? "Saved" : f.placeholder,
+                    autoComplete: "off",
+                  };
+                  return (
+                    <Field
+                      key={`${dnsProvider}-${f.key}`}
+                      label={f.label}
+                      htmlFor={`cc-dns-${f.key}`}
+                      hint={isSaved ? "A value is saved. Leave blank to keep it." : f.optional ? "Optional." : undefined}
+                    >
+                      {f.secret ? <SecretInput {...common} autoComplete="new-password" /> : <Input {...common} className="font-mono" spellCheck={false} />}
+                    </Field>
+                  );
+                })}
 
-          {issuerMeta.eab && (
-            <div className="rounded-2xl border border-line bg-sunk/40 p-3.5 space-y-3">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-ink">
-                  <KeyRound className="h-3.5 w-3.5 text-ember-ink" />
-                  External Account Binding (EAB)
-                </div>
-                {data?.config.hasEabHmacKey && <Badge variant="success">HMAC Saved</Badge>}
-              </div>
-              <Field label="EAB Key ID (KID)" htmlFor="cc-acme-eab-kid">
-                <Input
-                  id="cc-acme-eab-kid"
-                  value={eabKid}
-                  onChange={(e) => setEabKid(e.target.value)}
-                  placeholder="EAB Key Identifier"
-                />
-              </Field>
-              <Field label="EAB HMAC Key (Base64URL)" htmlFor="cc-acme-eab-hmac">
-                <Input
-                  id="cc-acme-eab-hmac"
-                  type="password"
-                  value={eabHmac}
-                  onChange={(e) => setEabHmac(e.target.value)}
-                  placeholder={data?.config.hasEabHmacKey ? "•••••••• (saved — leave blank to keep)" : "Paste EAB HMAC key"}
-                />
-              </Field>
-            </div>
-          )}
-        </div>
+                <Field label="Wait for the DNS record" htmlFor="cc-acme-prop" hint="How long to wait after adding the record before asking the authority to check it.">
+                  <NumberUnit id="cc-acme-prop" unit="seconds" min={5} max={300} value={propagationSecs} onChange={(e) => setPropagationSecs(e.target.value)} />
+                </Field>
+              </>
+            )}
 
-        <div className="lg:col-span-6 space-y-4">
-          <div>
-            <div className="qm-eyebrow mb-2">Challenge Validation Method</div>
-            <SegmentedTabs
-              value={validation}
-              onChange={(v) => setValidation(v as ValidationMethod)}
-              options={[
-                { id: "dns-01", label: "DNS-01 (Private LAN / Wildcards)" },
-                { id: "http-01", label: "HTTP-01 (Port 80)" },
-              ]}
-            />
+            <Field label="Renew ahead of expiry by" htmlFor="cc-acme-renew">
+              <NumberUnit id="cc-acme-renew" unit="days" min={7} max={60} value={renewDays} onChange={(e) => setRenewDays(e.target.value)} />
+            </Field>
           </div>
 
-          {validation === "http-01" ? (
-            <div className="rounded-2xl border border-line bg-sunk/50 p-4 text-[12.5px] text-ink-2 space-y-1.5">
-              <div className="flex items-center gap-2 font-semibold text-ink">
-                <Globe className="h-4 w-4 text-ember-ink" />
-                Built-in HTTP-01 Responder on Port 80
-              </div>
-              <p>
-                CellCore serves <code className="font-mono text-[11.5px]">/.well-known/acme-challenge/&lt;token&gt;</code>{" "}
-                directly on port 80 — even when <strong>Redirect HTTP to HTTPS</strong> is enabled. Your domain&apos;s DNS A/AAAA
-                record must reach this modem on TCP port 80 during validation.
-              </p>
-            </div>
-          ) : (
-            <div className="space-y-3 rounded-2xl border border-line bg-sunk/40 p-4">
-              <Field label="DNS Provider" htmlFor="cc-acme-dns-provider">
-                <Select
-                  id="cc-acme-dns-provider"
-                  value={dnsProvider}
-                  onChange={(e) => {
-                    setDnsProvider(e.target.value as DnsProvider);
-                    setDnsCreds({});
-                  }}
-                >
-                  {DNS_PROVIDERS.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.label}
-                    </option>
-                  ))}
-                </Select>
-              </Field>
+          <div className="mt-4 flex flex-wrap items-center gap-2">
+            <Button variant="primary" onClick={handleIssue} disabled={busy != null || Boolean(runState?.running)} loading={requesting}>
+              {runState?.running ? "Requesting…" : "Save and request now"}
+            </Button>
+            <Button onClick={saveConfig} disabled={busy != null} loading={busy === "save"}>
+              Save only
+            </Button>
+          </div>
 
-              {providerMeta.fields.map((f) => {
-                const isSaved = data?.config.dnsProvider === dnsProvider && savedKeys.has(f.key);
-                return (
-                  <Field
-                    key={`${dnsProvider}-${f.key}`}
-                    label={f.label}
-                    aside={isSaved ? <Badge variant="success">Saved</Badge> : undefined}
-                    htmlFor={`cc-dns-${f.key}`}
-                  >
-                    <Input
-                      id={`cc-dns-${f.key}`}
-                      type={f.secret ? "password" : "text"}
-                      value={dnsCreds[f.key] ?? ""}
-                      onChange={(e) => setDnsCreds((prev) => ({ ...prev, [f.key]: e.target.value }))}
-                      placeholder={isSaved ? "•••••••• (saved — leave blank to keep)" : f.placeholder}
-                    />
-                  </Field>
-                );
-              })}
-
-              <div className="grid grid-cols-2 gap-3 pt-1">
-                <Field label="DNS Propagation Wait (s)" htmlFor="cc-acme-prop">
-                  <Input
-                    id="cc-acme-prop"
-                    type="number"
-                    min={5}
-                    max={300}
-                    value={propagationSecs}
-                    onChange={(e) => setPropagationSecs(e.target.value)}
-                  />
-                </Field>
-                <Field label="Renew Before Expiry (days)" htmlFor="cc-acme-renew">
-                  <Input
-                    id="cc-acme-renew"
-                    type="number"
-                    min={7}
-                    max={60}
-                    value={renewDays}
-                    onChange={(e) => setRenewDays(e.target.value)}
-                  />
-                </Field>
-              </div>
-            </div>
-          )}
-
-          {/* Live issuance status / log */}
           {runState && (runState.running || runState.lastError || runState.lastMessage || runState.log.length > 0) && (
-            <div className="rounded-2xl border border-line bg-surface p-3.5 space-y-2">
-              <div className="flex items-center gap-2 text-[12.5px] font-semibold">
-                {runState.running ? (
-                  <>
-                    <Loader2 className="h-3.5 w-3.5 animate-spin text-ember-ink" />
-                    <span className="text-ink">Issuance in progress…</span>
-                  </>
-                ) : runState.lastError ? (
-                  <>
-                    <TriangleAlert className="h-3.5 w-3.5 text-crimson-ink" />
-                    <span className="text-crimson-ink">{runState.lastError}</span>
-                  </>
-                ) : (
-                  <>
-                    <CheckCircle2 className="h-3.5 w-3.5 text-jade-ink" />
-                    <span className="text-jade-ink">{runState.lastMessage}</span>
-                  </>
-                )}
-              </div>
-              {runState.log.length > 0 && (
-                <pre className="max-h-36 overflow-y-auto rounded-xl bg-sunk p-2.5 text-[11px] font-mono text-ink-2 whitespace-pre-wrap">
-                  {runState.log.join("\n")}
-                </pre>
-              )}
+            <div className="mt-4 space-y-2" aria-live="polite">
+              {runState.running ? (
+                <Callout
+                  tone="info"
+                  role="status"
+                  title={
+                    <span className="inline-flex items-center gap-2">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden /> Requesting the certificate
+                    </span>
+                  }
+                >
+                  This takes up to a few minutes. HTTPS keeps using the current certificate until the new one is ready.
+                </Callout>
+              ) : runState.lastError ? (
+                <Callout tone="bad" title="The last request failed">
+                  <span className="font-mono">{runState.lastError}</span> The certificate in use has not changed.
+                </Callout>
+              ) : runState.lastMessage ? (
+                <Callout tone="good" title={runState.lastMessage} />
+              ) : null}
+              {runState.log.length > 0 && <Pre className="max-h-40">{runState.log.join("\n")}</Pre>}
             </div>
           )}
-        </div>
-      </div>
+        </>
+      )}
     </Card>
   );
 }

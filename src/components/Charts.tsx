@@ -1,82 +1,16 @@
-import React, { useEffect, useId, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { sig3 } from "../lib/format.ts";
+import { cn } from "../lib/utils";
 
-interface PointCoord {
-  x: number;
-  y: number;
-}
+/**
+ * Charts are plain SVG sized to their container. They redraw when their data or width changes
+ * and at no other time: no canvas, no animation loop. Series 1 is the accent line over a faint
+ * area, series 2 a dashed neutral line. Colours come from the tokens, never from a prop.
+ */
 
-function buildMonotonePath(pts: PointCoord[]): string {
-  if (pts.length === 0) return "";
-  if (pts.length === 1) return `M ${pts[0].x.toFixed(2)} ${pts[0].y.toFixed(2)}`;
-  if (pts.length === 2) {
-    return `M ${pts[0].x.toFixed(2)} ${pts[0].y.toFixed(2)} L ${pts[1].x.toFixed(2)} ${pts[1].y.toFixed(2)}`;
-  }
-
-  const n = pts.length;
-  const dx: number[] = [];
-  const dy: number[] = [];
-  const slopes: number[] = [];
-
-  for (let i = 0; i < n - 1; i++) {
-    const ddx = pts[i + 1].x - pts[i].x || 1;
-    const ddy = pts[i + 1].y - pts[i].y;
-    dx.push(ddx);
-    dy.push(ddy);
-    slopes.push(ddy / ddx);
-  }
-
-  const tangents: number[] = [slopes[0]];
-  for (let i = 1; i < n - 1; i++) {
-    if (slopes[i - 1] * slopes[i] <= 0) {
-      tangents.push(0);
-    } else {
-      tangents.push((slopes[i - 1] + slopes[i]) / 2);
-    }
-  }
-  tangents.push(slopes[n - 2]);
-
-  for (let i = 0; i < n - 1; i++) {
-    if (Math.abs(slopes[i]) < 1e-6) {
-      tangents[i] = 0;
-      tangents[i + 1] = 0;
-    } else {
-      const a = tangents[i] / slopes[i];
-      const b = tangents[i + 1] / slopes[i];
-      const s = a * a + b * b;
-      if (s > 9) {
-        const tau = 3 / Math.sqrt(s);
-        tangents[i] = tau * a * slopes[i];
-        tangents[i + 1] = tau * b * slopes[i];
-      }
-    }
-  }
-
-  let d = `M ${pts[0].x.toFixed(2)} ${pts[0].y.toFixed(2)}`;
-  for (let i = 0; i < n - 1; i++) {
-    const h = dx[i] / 3;
-    const cp1x = pts[i].x + h;
-    const cp1y = pts[i].y + tangents[i] * h;
-    const cp2x = pts[i + 1].x - h;
-    const cp2y = pts[i + 1].y - tangents[i + 1] * h;
-    d += ` C ${cp1x.toFixed(2)} ${cp1y.toFixed(2)}, ${cp2x.toFixed(2)} ${cp2y.toFixed(2)}, ${pts[i + 1].x.toFixed(2)} ${pts[i + 1].y.toFixed(2)}`;
-  }
-  return d;
-}
-
-function formatTickValue(v: number, span: number, unit = ""): string {
-  let numStr: string;
-  if (Math.abs(v) < 0.005) numStr = "0";
-  else if (span <= 0.5) numStr = v.toFixed(2);
-  else if (span <= 4) numStr = v.toFixed(1);
-  else numStr = String(Math.round(v));
-  return unit ? `${numStr} ${unit}` : numStr;
-}
-
-export interface SeriesConfig {
+export interface ChartSeries {
   label: string;
-  values: number[];
-  stroke: string;
-  fillStart: string;
+  values: Array<number | null | undefined>;
   unit?: string;
 }
 
@@ -86,679 +20,348 @@ export interface ChartMarker {
   tone?: "info" | "warn" | "danger";
 }
 
-function markerColor(tone?: "info" | "warn" | "danger"): string {
-  if (tone === "danger") return "var(--qm-crimson)";
-  if (tone === "warn") return "var(--qm-saffron)";
-  return "var(--qm-ember)";
-}
-
-function markerPriority(tone?: "info" | "warn" | "danger"): number {
-  if (tone === "danger") return 3;
-  if (tone === "warn") return 2;
-  return 1;
-}
-
-export const InteractiveAreaChart = React.memo(function InteractiveAreaChart({
-  series,
-  labels,
-  markers,
-  height = 175,
-  minOverride,
-  maxOverride,
-  showPeakBadge = true,
-  emptyLabel = "Waiting for telemetry samples...",
+/** Heading, optional meta and legend around a chart, so every chart is framed the same way. */
+export function ChartFrame({
+  title,
+  meta,
+  legend,
+  children,
+  className,
 }: {
-  series: SeriesConfig[];
+  title?: React.ReactNode;
+  meta?: React.ReactNode;
+  /** Series names in order; drawn with the matching line sample. */
+  legend?: string[];
+  children: React.ReactNode;
+  className?: string;
+}) {
+  return (
+    <figure className={cn("min-w-0", className)}>
+      {(title || meta || legend) && (
+        <figcaption className="qm-sec-h flex-wrap">
+          {title && <span className="qm-eyebrow">{title}</span>}
+          {legend?.map((name, i) => (
+            <span key={name} className="inline-flex items-center gap-1.5 text-xs text-muted">
+              <LegendSwatch index={i} />
+              {name}
+            </span>
+          ))}
+          {meta && <span className="qm-meta">{meta}</span>}
+        </figcaption>
+      )}
+      {children}
+    </figure>
+  );
+}
+
+/** The line sample that names a series: solid accent for the first, dashed neutral for the second. */
+export function LegendSwatch({ index = 0 }: { index?: number }) {
+  return <i aria-hidden className={cn("inline-block h-0 w-3.5 border-t-2", index === 0 ? "border-accent" : "border-dashed border-series-2")} />;
+}
+
+function useWidth<T extends HTMLElement>(): [React.RefObject<T | null>, number] {
+  const ref = useRef<T>(null);
+  const [width, setWidth] = useState(0);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    setWidth(el.clientWidth);
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver((entries) => {
+      const w = Math.round(entries[0].contentRect.width);
+      setWidth((prev) => (prev === w ? prev : w));
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  return [ref, width];
+}
+
+/**
+ * Round axis ticks for a range: steps of 1, 2 or 5 times a power of ten, three to five lines,
+ * starting and ending on a tick so the axis never reads 167 / 333 / 500.
+ */
+export function niceTicks(lo: number, hi: number, target = 4): number[] {
+  if (!(hi > lo)) hi = lo + 1;
+  const raw = (hi - lo) / Math.max(1, target - 1);
+  const pow = 10 ** Math.floor(Math.log10(raw));
+  const n = raw / pow;
+  const step = (n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10) * pow;
+  const first = Math.floor(lo / step + 1e-9) * step;
+  const out: number[] = [];
+  for (let v = first; v < hi + step - 1e-9; v += step) out.push(Math.round(v / step) * step);
+  return out;
+}
+
+function linePath(values: Array<number | null | undefined>, x: (i: number) => number, y: (v: number) => number): string {
+  let d = "";
+  let pen = false;
+  values.forEach((v, i) => {
+    if (v == null || !Number.isFinite(v)) {
+      pen = false;
+      return;
+    }
+    d += `${pen ? "L" : "M"}${x(i).toFixed(1)} ${y(v).toFixed(1)}`;
+    pen = true;
+  });
+  return d;
+}
+
+export interface LineChartProps {
+  /** One or two series on a shared axis. */
+  series: ChartSeries[];
+  /** One label per sample, shown in the tooltip. */
   labels?: string[];
+  /** Labels under the x axis, evenly spread from first to last sample. */
+  xTicks?: string[];
   markers?: ChartMarker[];
   height?: number;
-  minOverride?: number;
-  maxOverride?: number;
-  showPeakBadge?: boolean;
+  min?: number;
+  max?: number;
+  /** Annotate the highest point of series 1 with its value. */
+  peak?: boolean;
   emptyLabel?: string;
-}) {
-  const uid = useId().replace(/:/g, "");
-  const containerRef = useRef<HTMLDivElement>(null);
-  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  /** What the chart shows, for assistive tech. */
+  ariaLabel?: string;
+  className?: string;
+}
 
-  const count = useMemo(
-    () => Math.max(0, ...series.map((s) => s.values.length)),
-    [series]
-  );
+/**
+ * Line chart with a value axis, an optional peak annotation and a crosshair read-out on hover
+ * or touch. Missing samples break the line; they are never drawn as zero.
+ */
+export const LineChart = React.memo(function LineChart({
+  series,
+  labels,
+  xTicks,
+  markers,
+  height = 180,
+  min,
+  max,
+  peak = false,
+  emptyLabel = "No samples yet",
+  ariaLabel,
+  className,
+}: LineChartProps) {
+  const [ref, width] = useWidth<HTMLDivElement>();
+  const [hover, setHover] = useState<number | null>(null);
+  const count = Math.max(0, ...series.map((s) => s.values.length));
 
-  const width = 560;
-  const padL = 44;
-  const padR = 14;
-  const padT = 24;
-  const padB = 22;
-  const plotW = width - padL - padR;
-  const plotH = height - padT - padB;
-
-  const { minVal, maxVal, ticks } = useMemo(() => {
-    const allVals = series.flatMap((s) => s.values.filter((v) => Number.isFinite(v)));
-    if (allVals.length === 0) {
-      return { minVal: 0, maxVal: 1, ticks: [0, 0.5, 1] };
-    }
-    let lo = minOverride ?? Math.min(...allVals);
-    let hi = maxOverride ?? Math.max(...allVals);
-    if (Math.abs(hi - lo) < 1e-4) {
-      const pad = Math.max(0.2, Math.abs(lo) * 0.1);
-      lo = lo - pad;
-      hi = hi + pad;
-    } else {
-      const margin = (hi - lo) * 0.14;
-      if (minOverride == null) lo = lo >= 0 ? Math.max(0, lo - margin) : lo - margin;
-      if (maxOverride == null) hi = hi + margin;
-    }
-    const mid = (lo + hi) / 2;
-    return { minVal: lo, maxVal: hi, ticks: [hi, mid, lo] };
-  }, [series, minOverride, maxOverride]);
-
-  const span = Math.max(0.0001, maxVal - minVal);
-
-  const computedSeries = useMemo(() => {
-    return series.map((s) => {
-      const len = s.values.length;
-      const coords: PointCoord[] = s.values.map((val, i) => {
-        const x = len <= 1 ? padL + plotW : padL + (i / (len - 1)) * plotW;
-        const clamped = Math.max(minVal, Math.min(maxVal, val));
-        const y = padT + (1 - (clamped - minVal) / span) * plotH;
-        return { x, y };
+  const geo = useMemo(() => {
+    const nums = series.flatMap((s) => s.values.filter((v): v is number => v != null && Number.isFinite(v)));
+    if (nums.length === 0 || count < 2 || width < 40) return null;
+    const lo = min ?? Math.min(...nums);
+    const hi = max ?? Math.max(...nums);
+    // The axis runs between round ticks; a fixed min or max is kept as given.
+    const grid = niceTicks(lo, hi > lo ? hi : lo + 1).filter((g) => (min == null || g >= min) && (max == null || g <= max));
+    const y0 = min ?? grid[0];
+    const y1 = max ?? grid[grid.length - 1];
+    const left = 34;
+    const right = 6;
+    const top = peak || markers?.length ? 16 : 6;
+    const bottom = xTicks ? 22 : 6;
+    const w = width - left - right;
+    const h = height - top - bottom;
+    const x = (i: number) => left + (count === 1 ? 0 : (i / (count - 1)) * w);
+    const y = (v: number) => top + h - ((v - y0) / (y1 - y0 || 1)) * h;
+    let pk: { i: number; v: number } | null = null;
+    if (peak) {
+      series[0].values.forEach((v, i) => {
+        if (v != null && Number.isFinite(v) && (pk == null || v > pk.v)) pk = { i, v };
       });
-      const linePath = buildMonotonePath(coords);
-      const areaPath =
-        coords.length >= 2
-          ? `${linePath} L ${coords[coords.length - 1].x.toFixed(2)} ${(padT + plotH).toFixed(2)} L ${coords[0].x.toFixed(2)} ${(padT + plotH).toFixed(2)} Z`
-          : "";
-      return { ...s, coords, linePath, areaPath };
-    });
-  }, [series, minVal, maxVal, span, plotW, plotH]);
-
-  const peakPoint = useMemo(() => {
-    const primary = computedSeries[0];
-    if (!showPeakBadge || !primary || primary.values.length < 3) return null;
-    let bestIdx = 0;
-    let bestVal = -Infinity;
-    for (let i = 0; i < primary.values.length; i++) {
-      if (primary.values[i] > bestVal) {
-        bestVal = primary.values[i];
-        bestIdx = i;
-      }
     }
-    const pt = primary.coords[bestIdx];
-    if (!pt) return null;
-    const text = formatTickValue(bestVal, span, primary.unit ?? "");
-    return { x: pt.x, y: pt.y, text };
-  }, [computedSeries, showPeakBadge, span]);
+    return { x, y, left, right, top, h, w, grid, y0, pk: pk as { i: number; v: number } | null };
+  }, [series, count, width, height, min, max, peak, xTicks, markers]);
 
-  useEffect(() => {
-    if (hoverIdx == null) return;
-    const onOutsidePointerDown = (e: PointerEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        setHoverIdx(null);
-      }
-    };
-    document.addEventListener("pointerdown", onOutsidePointerDown);
-    return () => document.removeEventListener("pointerdown", onOutsidePointerDown);
-  }, [hoverIdx]);
-
-  function handlePointerMove(e: React.PointerEvent<SVGSVGElement>) {
-    if (count === 0) return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    if (rect.width <= 0) return;
-    const relX = ((e.clientX - rect.left) / rect.width) * width;
-    const clampedX = Math.max(padL, Math.min(padL + plotW, relX));
-    const idx = count <= 1 ? 0 : Math.round(((clampedX - padL) / plotW) * (count - 1));
-    setHoverIdx(Math.max(0, Math.min(count - 1, idx)));
-  }
-
-  const validMarkers = useMemo(() => {
-    if (!markers || markers.length === 0 || count === 0) return [];
-    return markers.filter((m) => Number.isFinite(m.index) && m.index >= 0 && m.index < count);
-  }, [markers, count]);
-
-  const groupedMarkers = useMemo(() => {
-    const byIdx = new Map<number, { index: number; tone: "info" | "warn" | "danger"; items: ChartMarker[] }>();
-    for (const m of validMarkers) {
-      const idx = Math.round(m.index);
-      const tone = m.tone ?? "info";
-      const existing = byIdx.get(idx);
-      if (!existing) {
-        byIdx.set(idx, { index: idx, tone, items: [m] });
-      } else {
-        existing.items.push(m);
-        if (markerPriority(tone) > markerPriority(existing.tone)) {
-          existing.tone = tone;
-        }
-      }
-    }
-    return [...byIdx.values()];
-  }, [validMarkers]);
-
-  if (count === 0) {
+  if (!geo) {
     return (
-      <div
-        className="flex items-center justify-center rounded-xl border border-dashed border-line text-xs text-muted"
-        style={{ height }}
-      >
-        {emptyLabel}
+      <div ref={ref} className={cn("flex items-center text-xs text-muted", className)} style={{ height }}>
+        {count < 2 ? emptyLabel : null}
       </div>
     );
   }
 
-  const activeIdx = hoverIdx != null && hoverIdx < count ? hoverIdx : null;
-  const activeX =
-    activeIdx != null
-      ? count <= 1
-        ? padL + plotW
-        : padL + (activeIdx / (count - 1)) * plotW
-      : null;
+  const { x, y, left, top, h, w, grid, y0, pk } = geo;
+  const s1 = linePath(series[0].values, x, y);
+  const firstIdx = series[0].values.findIndex((v) => v != null && Number.isFinite(v));
+  let lastIdx = -1;
+  series[0].values.forEach((v, i) => {
+    if (v != null && Number.isFinite(v)) lastIdx = i;
+  });
+  const area = s1 && firstIdx >= 0 && !s1.slice(1).includes("M") ? `${s1}L${x(lastIdx).toFixed(1)} ${y(y0).toFixed(1)}L${x(firstIdx).toFixed(1)} ${y(y0).toFixed(1)}Z` : "";
+  const tick = (v: number) => (Number.isInteger(v) ? String(v).replace("-", "\u2212") : sig3(v).replace("-", "\u2212"));
+  // Marker labels are written above the plot; one that would run into the previous is left out.
+  let labelEnd = -Infinity;
 
-  const markerSnapRadius = Math.min(3, Math.max(1, Math.round(count / 50)));
-  const nearbyMarkers =
-    activeIdx != null && validMarkers.length > 0
-      ? [...validMarkers]
-          .filter((m) => Math.abs(Math.round(m.index) - activeIdx) <= markerSnapRadius)
-          .sort((a, b) => Math.abs(a.index - activeIdx) - Math.abs(b.index - activeIdx))
-          .slice(0, 3)
-      : [];
-
-  const unit = series[0]?.unit ?? "";
+  const onMove = (e: React.PointerEvent) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const rel = (e.clientX - rect.left - left) / (w || 1);
+    setHover(Math.max(0, Math.min(count - 1, Math.round(rel * (count - 1)))));
+  };
 
   return (
-    <div ref={containerRef} className="relative select-none">
+    <div ref={ref} className={cn("relative", className)}>
       <svg
+        className="qm-chart touch-pan-y"
+        width={width}
+        height={height}
         viewBox={`0 0 ${width} ${height}`}
-        className="w-full overflow-visible touch-pan-y"
-        style={{ height }}
-        onPointerDown={handlePointerMove}
-        onPointerMove={handlePointerMove}
-        onPointerLeave={(e) => {
-          if (e.pointerType !== "touch") setHoverIdx(null);
-        }}
-        onPointerCancel={() => setHoverIdx(null)}
-        onLostPointerCapture={() => setHoverIdx(null)}
+        role="img"
+        aria-label={ariaLabel ?? series.map((s) => s.label).join(" and ")}
+        onPointerMove={onMove}
+        onPointerDown={onMove}
+        onPointerLeave={() => setHover(null)}
       >
-        <defs>
-          {computedSeries.map((s, idx) => (
-            <linearGradient key={idx} id={`qm-area-${uid}-${idx}`} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" style={{ stopColor: s.fillStart, stopOpacity: 0.22 }} />
-              <stop offset="100%" style={{ stopColor: s.fillStart, stopOpacity: 0.01 }} />
-            </linearGradient>
-          ))}
-        </defs>
-
-        {/* Horizontal grid lines + Y ticks */}
-        {ticks.map((t, idx) => {
-          const y = padT + (1 - (t - minVal) / span) * plotH;
-          return (
-            <g key={idx}>
-              <line
-                x1={padL}
-                y1={y}
-                x2={padL + plotW}
-                y2={y}
-                stroke="currentColor"
-                className="text-line"
-              />
-              <text
-                x={padL - 8}
-                y={y + 3}
-                textAnchor="end"
-                className="fill-muted text-[9.5px] qm-tabular"
-              >
-                {formatTickValue(t, span, "")}
-              </text>
-            </g>
-          );
-        })}
-
-        {/* Area fills */}
-        {computedSeries.map((s, idx) =>
-          s.areaPath ? (
-            <path key={`a-${idx}`} d={s.areaPath} fill={`url(#qm-area-${uid}-${idx})`} />
-          ) : null
-        )}
-
-        {/* Spline paths + glowing live-tip beacon */}
-        {computedSeries.map((s, idx) => {
-          let last: PointCoord | undefined;
-          for (let i = s.values.length - 1; i >= 0; i--) {
-            if (Number.isFinite(s.values[i])) {
-              last = s.coords[i];
-              break;
-            }
-          }
-          return (
-            <g key={`l-${idx}`}>
-              {s.linePath && (
-                <path
-                  d={s.linePath}
-                  fill="none"
-                  style={{ stroke: s.stroke }}
-                  strokeWidth="2.1"
-                  strokeLinecap="round"
-                />
-              )}
-              {last && activeIdx == null && (
-                <g className="pointer-events-none">
-                  <g opacity="0.42">
-                    <circle
-                      cx={last.x}
-                      cy={last.y}
-                      r="5.6"
-                      className="qm-beacon-pulse"
-                      style={{ fill: s.stroke }}
-                    />
-                  </g>
-                  <circle
-                    cx={last.x}
-                    cy={last.y}
-                    r="3.2"
-                    style={{ fill: s.stroke, stroke: "var(--qm-surface)" }}
-                    strokeWidth="1.2"
-                  />
-                  <circle cx={last.x} cy={last.y} r="1.15" fill="#ffffff" opacity="0.9" />
-                </g>
-              )}
-            </g>
-          );
-        })}
-
-        {/* Editorial Plum Peak Callout Badge */}
-        {peakPoint && activeIdx == null && (
-          <g>
-            {(() => {
-              const pillW = Math.max(46, peakPoint.text.length * 6.2 + 14);
-              const px = Math.max(padL + pillW / 2, Math.min(padL + plotW - pillW / 2, peakPoint.x));
-              const tipX = Math.max(px - pillW / 2 + 6, Math.min(px + pillW / 2 - 6, peakPoint.x));
-              const py = Math.max(16, peakPoint.y - 12);
-              return (
-                <>
-                  <rect
-                    x={px - pillW / 2}
-                    y={py - 14}
-                    width={pillW}
-                    height={16}
-                    rx={6}
-                    style={{ fill: "var(--qm-ink)" }}
-                  />
-                  <polygon
-                    points={`${tipX - 4},${py + 2} ${tipX + 4},${py + 2} ${tipX},${py + 6}`}
-                    style={{ fill: "var(--qm-ink)" }}
-                  />
-                  <text
-                    x={px}
-                    y={py - 3.5}
-                    textAnchor="middle"
-                    style={{ fill: "var(--qm-paper)" }}
-                    className="text-[9px] font-bold qm-tabular"
-                  >
-                    {peakPoint.text}
-                  </text>
-                </>
-              );
-            })()}
-          </g>
-        )}
-
-        {/* X axis edge labels */}
-        {labels && labels.length > 0 && (
-          <g>
-            <text
-              x={padL}
-              y={height - 4}
-              textAnchor="start"
-              className="fill-muted text-[9.5px] qm-tabular"
-            >
-              {labels[0]}
-            </text>
-            {labels.length > 2 && (
-              <text
-                x={padL + plotW / 2}
-                y={height - 4}
-                textAnchor="middle"
-                className="fill-muted text-[9.5px] qm-tabular"
-              >
-                {labels[Math.floor(labels.length / 2)]}
-              </text>
-            )}
-            <text
-              x={padL + plotW}
-              y={height - 4}
-              textAnchor="end"
-              className="fill-muted text-[9.5px] qm-tabular"
-            >
-              {labels[labels.length - 1]}
+        {grid.map((g, i) => (
+          <g key={i}>
+            <line className="grid" x1={left} x2={left + w} y1={y(g)} y2={y(g)} />
+            <text x={left - 8} y={y(g) + 4} textAnchor="end">
+              {tick(g)}
             </text>
           </g>
-        )}
-
-        {/* Event marker ticks + top dots */}
-        {groupedMarkers.length > 0 && (
-          <g>
-            {groupedMarkers.map((gm) => {
-              const mx = count <= 1 ? padL + plotW : padL + (gm.index / (count - 1)) * plotW;
-              const col = markerColor(gm.tone);
-              const isNear = activeIdx != null && Math.abs(gm.index - activeIdx) <= markerSnapRadius;
-              return (
-                <g key={`m-${gm.index}`}>
-                  <line
-                    x1={mx}
-                    y1={padT}
-                    x2={mx}
-                    y2={padT + plotH}
-                    style={{ stroke: col }}
-                    strokeWidth={isNear ? "1.6" : "1.15"}
-                    strokeDasharray="2.5 3"
-                    opacity={isNear ? "0.9" : "0.5"}
-                  />
-                  <circle
-                    cx={mx}
-                    cy={padT - 1}
-                    r={isNear ? "6" : "4.4"}
-                    fill="none"
-                    style={{ stroke: col }}
-                    strokeWidth={isNear ? "1.35" : "1"}
-                    opacity={isNear ? "0.62" : "0.38"}
-                  />
-                  <circle
-                    cx={mx}
-                    cy={padT - 1}
-                    r={isNear ? "3.3" : "2.4"}
-                    style={{ fill: col, stroke: "var(--qm-surface)" }}
-                    strokeWidth="1.25"
-                  />
-                </g>
-              );
-            })}
-          </g>
-        )}
-
-        {/* Hover crosshair + active dots (GPU-glided transform for smooth touch scrubbing) */}
-        {activeIdx != null && activeX != null && (
-          <g className="pointer-events-none">
-            <line
-              x1={0}
-              y1={padT}
-              x2={0}
-              y2={padT + plotH}
-              style={{
-                stroke: "var(--qm-muted)",
-                transform: `translate3d(${activeX}px, 0, 0)`,
-                transition: "transform 85ms cubic-bezier(0.22, 1, 0.36, 1)",
-              }}
-              strokeDasharray="3 3"
-              opacity="0.55"
-            />
-            {computedSeries.map((s, idx) => {
-              const pt = s.coords[activeIdx];
-              if (!pt) return null;
-              return (
-                <g
-                  key={`h-${idx}`}
-                  style={{
-                    transform: `translate3d(${pt.x}px, ${pt.y}px, 0)`,
-                    transition: "transform 85ms cubic-bezier(0.22, 1, 0.36, 1)",
-                  }}
-                >
-                  <circle cx={0} cy={0} r="7.5" style={{ fill: s.stroke }} opacity="0.2" />
-                  <circle
-                    cx={0}
-                    cy={0}
-                    r="4"
-                    style={{ fill: s.stroke, stroke: "var(--qm-surface)" }}
-                    strokeWidth="1.5"
-                  />
-                </g>
-              );
-            })}
-          </g>
-        )}
-      </svg>
-
-      {/* Bottom Centered Dot Legend */}
-      <div className="mt-1 flex items-center justify-center gap-5 text-xs text-ink-2">
-        {series.map((s) => (
-          <div key={s.label} className="inline-flex items-center gap-1.5">
-            <span className="h-2 w-3.5 rounded-full" style={{ backgroundColor: s.stroke }} />
-            <span className="font-medium">{s.label}</span>
-          </div>
         ))}
-      </div>
-
-      {/* Floating Hover Callout Pill */}
-      {activeIdx != null && activeX != null && (
+        {markers?.map((m) => {
+          if (m.index < 0 || m.index >= count) return null;
+          const mx = x(m.index);
+          const end = mx > left + w * 0.7;
+          const est = m.label.length * 6.6 + 8;
+          const from = end ? mx - est : mx;
+          const show = from > labelEnd && !(pk && Math.abs(x(pk.i) - mx) < est);
+          if (show) labelEnd = from + est;
+          return (
+            <g key={`${m.index}-${m.label}`}>
+              <line className="mark" x1={mx} x2={mx} y1={top} y2={top + h}>
+                <title>{m.label}</title>
+              </line>
+              {show && (
+                <text x={mx + (end ? -4 : 4)} y={11} textAnchor={end ? "end" : "start"}>
+                  {m.label}
+                </text>
+              )}
+            </g>
+          );
+        })}
+        {area && <path className="s1-area" d={area} />}
+        {series[1] && <path className="s2" d={linePath(series[1].values, x, y)} />}
+        <path className="s1" d={s1} />
+        {pk && (
+          <g>
+            <circle className="pk" cx={x(pk.i)} cy={y(pk.v)} r={3.5} />
+            <text className="val" x={x(pk.i) + (pk.i > count * 0.8 ? -8 : 8)} y={y(pk.v) + 1} textAnchor={pk.i > count * 0.8 ? "end" : "start"}>
+              {sig3(pk.v)}
+              {series[0].unit ? ` ${series[0].unit}` : ""}
+            </text>
+          </g>
+        )}
+        {xTicks?.map((t, i) => (
+          <text key={`${t}-${i}`} x={left + (xTicks.length === 1 ? 0 : (i / (xTicks.length - 1)) * w)} y={height - 4} textAnchor={i === 0 ? "start" : i === xTicks.length - 1 ? "end" : "middle"}>
+            {t}
+          </text>
+        ))}
+        {hover != null && <line className="cross" x1={x(hover)} x2={x(hover)} y1={top} y2={top + h} />}
+      </svg>
+      {hover != null && (
         <div
-          data-testid="chart-hover-tooltip"
-          className="pointer-events-none absolute top-1 z-20 max-w-[240px] rounded-lg border border-line bg-ink text-paper px-2.5 py-1.5 text-[11px] shadow-md"
-          style={{
-            left: `${Math.max(10, Math.min(72, (activeX / width) * 100))}%`,
-          }}
+          className="qm-pop pointer-events-none absolute top-0 z-10 px-2 py-1.5 text-xs"
+          style={x(hover) > width / 2 ? { right: width - x(hover) + 8 } : { left: x(hover) + 8 }}
         >
-          {labels?.[activeIdx] && (
-            <div className="text-[10px] opacity-70 mb-0.5 qm-tabular">
-              {labels[activeIdx]}
+          {labels?.[hover] && <div className="text-muted">{labels[hover]}</div>}
+          {markers?.filter((m) => m.index === hover).map((m) => (
+            <div key={m.label} className="text-warn-ink">
+              {m.label}
             </div>
-          )}
-          <div className="space-y-0.5">
-            {series.map((s, i) => {
-              const val = s.values[activeIdx];
-              if (val == null) return null;
-              return (
-                <div key={i} className="flex items-center gap-2 qm-tabular">
-                  <span
-                    className="h-2 w-2 rounded-full shrink-0"
-                    style={{ backgroundColor: s.stroke }}
-                  />
-                  <span className="opacity-80">{s.label}:</span>
-                  <span className="font-semibold">
-                    {formatTickValue(val, span, s.unit ?? unit)}
-                  </span>
-                </div>
-              );
-            })}
-          </div>
-          {nearbyMarkers.length > 0 && (
-            <div className="mt-1.5 space-y-0.5 border-t border-paper/15 pt-1">
-              {nearbyMarkers.map((m, i) => (
-                <div key={`tm-${m.index}-${i}`} className="flex items-start gap-1.5 text-[10.5px] leading-tight">
-                  <span
-                    className="mt-1 h-1.5 w-1.5 rounded-full shrink-0"
-                    style={{ backgroundColor: markerColor(m.tone) }}
-                  />
-                  <span className="font-medium break-words">{m.label}</span>
-                </div>
-              ))}
-            </div>
-          )}
+          ))}
+          {series.map((s, i) => {
+            const v = s.values[hover];
+            return (
+              <div key={s.label} className="flex items-center gap-1.5 whitespace-nowrap">
+                <LegendSwatch index={i} />
+                <span className="text-ink-2">{s.label}</span>
+                <span className="qm-fig ml-auto pl-2 text-ink">
+                  {v == null || !Number.isFinite(v) ? "—" : sig3(v)}
+                  {s.unit ? ` ${s.unit}` : ""}
+                </span>
+              </div>
+            );
+          })}
         </div>
       )}
     </div>
   );
 });
 
-export const SmoothAreaChart = React.memo(function SmoothAreaChart({
+/**
+ * Bars for a short run of totals (days of data use). The last bar is "now" and is drawn in ink;
+ * the largest bar is annotated with its value (`annotate` formats it); `divider` draws a dotted
+ * line before that index (a billing cycle boundary). A bar takes at most 60% of its slot.
+ */
+const bx0 = (i: number, slot: number, bw: number) => i * slot + (slot - bw) / 2;
+
+export const BarChart = React.memo(function BarChart({
   values,
-  labels,
-  markers,
-  label = "Value",
-  stroke = "var(--qm-ember)",
-  unit = "",
-  height = 175,
-  minOverride,
-  maxOverride,
-  emptyLabel,
+  height = 110,
+  startLabel,
+  endLabel,
+  annotate,
+  divider,
+  dividerLabel,
+  ariaLabel,
+  className,
 }: {
   values: number[];
-  labels?: string[];
-  markers?: ChartMarker[];
-  label?: string;
-  stroke?: string;
-  unit?: string;
   height?: number;
-  minOverride?: number;
-  maxOverride?: number;
-  emptyLabel?: string;
+  startLabel?: string;
+  endLabel?: string;
+  /** Text for the largest bar, from its value. */
+  annotate?: (value: number) => string;
+  divider?: number | null;
+  dividerLabel?: string;
+  ariaLabel: string;
+  className?: string;
 }) {
-  const series = useMemo<SeriesConfig[]>(
-    () => [{ label, values, stroke, fillStart: stroke, unit }],
-    [label, values, stroke, unit]
-  );
+  const [ref, width] = useWidth<HTMLDivElement>();
+  const n = values.length;
+  if (n === 0 || width < 40) return <div ref={ref} className={className} style={{ height }} />;
+  const top = 16;
+  const bottom = 20;
+  const h = height - top - bottom;
+  const max = Math.max(...values, 1);
+  const slot = width / n;
+  const bw = Math.max(2, Math.min(22, slot * 0.6));
+  const pk = values.reduce((best, v, i) => (v > values[best] ? i : best), 0);
+  const pkText = annotate && values[pk] > 0 ? annotate(values[pk]) : "";
+  const pkX = bx0(pk, slot, bw) + bw / 2;
+  const pkHalf = pkText.length * 3.4;
+  const bx = (i: number) => bx0(i, slot, bw);
+  const bh = (v: number) => Math.max(v > 0 ? 2 : 0, (v / max) * h);
   return (
-    <InteractiveAreaChart
-      series={series}
-      labels={labels}
-      markers={markers}
-      height={height}
-      minOverride={minOverride}
-      maxOverride={maxOverride}
-      emptyLabel={emptyLabel}
-    />
-  );
-});
-
-export const DualAreaChart = React.memo(function DualAreaChart({
-  primaryValues,
-  secondaryValues,
-  labels,
-  markers,
-  primaryLabel = "Download",
-  secondaryLabel = "Upload",
-  primaryColor = "var(--qm-jade)",
-  secondaryColor = "var(--qm-berry)",
-  unit = "Mbps",
-  height = 175,
-}: {
-  primaryValues: number[];
-  secondaryValues: number[];
-  labels?: string[];
-  markers?: ChartMarker[];
-  primaryLabel?: string;
-  secondaryLabel?: string;
-  primaryColor?: string;
-  secondaryColor?: string;
-  unit?: string;
-  height?: number;
-}) {
-  const series = useMemo<SeriesConfig[]>(
-    () => [
-      { label: primaryLabel, values: primaryValues, stroke: primaryColor, fillStart: primaryColor, unit },
-      { label: secondaryLabel, values: secondaryValues, stroke: secondaryColor, fillStart: secondaryColor, unit },
-    ],
-    [primaryLabel, primaryValues, primaryColor, secondaryLabel, secondaryValues, secondaryColor, unit]
-  );
-  return (
-    <InteractiveAreaChart
-      series={series}
-      labels={labels}
-      markers={markers}
-      height={height}
-      minOverride={0}
-    />
-  );
-});
-
-const PLUM_PALETTE = ["var(--qm-ember)", "var(--qm-berry)", "var(--qm-saffron)", "var(--qm-jade)", "var(--qm-muted)"];
-
-export interface DonutSlice {
-  label: string;
-  value: number;
-  displayValue?: string;
-  color?: string;
-}
-
-export function DonutInsightsChart({
-  slices,
-  centerTop,
-  centerSub,
-}: {
-  slices: DonutSlice[];
-  centerTop?: string;
-  centerSub?: string;
-}) {
-  const valid = slices.filter((s) => s.value > 0);
-  const total = valid.reduce((acc, s) => acc + s.value, 0);
-
-  if (valid.length === 0 || total <= 0) {
-    return (
-      <div className="py-6 text-center text-xs text-muted">
-        Collecting distribution telemetry…
-      </div>
-    );
-  }
-
-  const size = 132;
-  const cx = size / 2;
-  const cy = size / 2;
-  const r = 44;
-  const circ = 2 * Math.PI * r;
-
-  let offset = 0;
-  const segments = valid.map((s, idx) => {
-    const pct = s.value / total;
-    const rawLen = pct * circ;
-    const gap = valid.length > 1 ? Math.min(2.5, rawLen * 0.25) : 0;
-    const dash = Math.max(1, rawLen - gap);
-    const seg = {
-      ...s,
-      pctRounded: Math.round(pct * 100),
-      color: s.color ?? PLUM_PALETTE[idx % PLUM_PALETTE.length],
-      dashArray: `${dash} ${circ - dash}`,
-      dashOffset: -offset,
-    };
-    offset += rawLen;
-    return seg;
-  });
-
-  return (
-    <div className="flex flex-col sm:flex-row items-center gap-5">
-      <div className="relative h-[132px] w-[132px] shrink-0">
-        <svg viewBox={`0 0 ${size} ${size}`} className="h-full w-full -rotate-90">
-          {segments.map((seg, i) => (
-            <circle
-              key={i}
-              cx={cx}
-              cy={cy}
-              r={r}
-              fill="none"
-              style={{ stroke: seg.color }}
-              strokeWidth="22"
-              strokeDasharray={seg.dashArray}
-              strokeDashoffset={seg.dashOffset}
-            />
-          ))}
-        </svg>
-        {(centerTop || centerSub) && (
-          <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center text-center leading-tight">
-            {centerTop && (
-              <span className="text-sm font-bold text-ink qm-tabular">
-                {centerTop}
-              </span>
-            )}
-            {centerSub && (
-              <span className="text-[10px] text-muted">{centerSub}</span>
-            )}
-          </div>
-        )}
-      </div>
-
-      <div className="flex-1 w-full space-y-2">
-        {segments.map((seg, idx) => (
-          <div key={idx} className="flex items-center justify-between gap-2 text-xs">
-            <div className="flex items-center gap-2 min-w-0">
-              <span
-                className="h-2.5 w-2.5 rounded-full shrink-0"
-                style={{ backgroundColor: seg.color }}
-              />
-              <span className="text-ink-2 truncate">{seg.label}</span>
-            </div>
-            <span className="font-bold text-ink qm-tabular shrink-0">
-              {seg.displayValue ?? `${seg.pctRounded}%`}
-            </span>
-          </div>
+    <div ref={ref} className={className}>
+      <svg className="qm-chart" width={width} height={height} viewBox={`0 0 ${width} ${height}`} role="img" aria-label={ariaLabel}>
+        {values.map((v, i) => (
+          <rect key={i} className="bar" data-now={i === n - 1 ? "" : undefined} x={bx(i)} y={top + h - bh(v)} width={bw} height={bh(v)} rx={1} />
         ))}
-      </div>
+        {divider != null && divider > 0 && divider < n && <line className="cross" x1={divider * slot} x2={divider * slot} y1={top - 6} y2={top + h} />}
+        {pkText && (
+          <text className="val" x={Math.max(pkHalf, Math.min(width - pkHalf, pkX))} y={top + h - bh(values[pk]) - 6} textAnchor="middle">
+            {pkText}
+          </text>
+        )}
+        {startLabel && (
+          <text x={0} y={height - 4}>
+            {startLabel}
+          </text>
+        )}
+        {dividerLabel && divider != null && divider > 0 && divider < n && (
+          <text x={Math.min(width - 60, Math.max(60, divider * slot))} y={height - 4} textAnchor="middle">
+            {dividerLabel}
+          </text>
+        )}
+        {endLabel && (
+          <text x={width} y={height - 4} textAnchor="end">
+            {endLabel}
+          </text>
+        )}
+      </svg>
     </div>
   );
-}
+});

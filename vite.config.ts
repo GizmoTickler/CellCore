@@ -11,15 +11,13 @@ const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), 
 // gateway so the UI can be developed against real telemetry.
 const devTarget = process.env.QM_DEV_TARGET;
 
-/** The two faces every first paint needs. Anything else loads with the skin that uses it. */
-const CRITICAL_FONTS = [/plus-jakarta-sans-latin-wght-normal-[\w-]+\.woff2$/, /jetbrains-mono-latin-wght-normal-[\w-]+\.woff2$/];
+/** The two faces every first paint needs: the text face and the mono used for figures. */
+const CRITICAL_FONTS = [/inter-latin-wght-normal-[\w-]+\.woff2$/, /jetbrains-mono-latin-wght-normal-[\w-]+\.woff2$/];
 
 /**
  * Build-time shell wiring:
  *  - preloads the two critical fonts from index.html (they are otherwise discovered only after
  *    the stylesheet is parsed);
- *  - writes the alternate-skin stylesheet URL into a <meta> that public/theme-init.js reads, so a
- *    saved non-default skin is applied before first paint;
  *  - emits sw.js from src/sw.js with the list of hashed shell assets and a version derived from it.
  */
 function shellPlugin(): Plugin {
@@ -31,13 +29,9 @@ function shellPlugin(): Plugin {
       handler(html, ctx) {
         const files = Object.keys(ctx.bundle ?? {});
         const fonts = files.filter((f) => CRITICAL_FONTS.some((re) => re.test(f)));
-        const skins = files.find((f) => /assets\/skins-[\w-]+\.css$/.test(f));
         // Placed right after the charset/viewport metas (the charset declaration has to stay in
-        // the first bytes of the document) and before theme-init.js, which reads the skins meta.
-        const lines = [
-          ...(skins ? [`<meta name="qm-skins-css" content="./${skins}" />`] : []),
-          ...fonts.map((f) => `<link rel="preload" as="font" type="font/woff2" href="./${f}" crossorigin />`),
-        ];
+        // the first bytes of the document).
+        const lines = fonts.map((f) => `<link rel="preload" as="font" type="font/woff2" href="./${f}" crossorigin />`);
         const anchor = /<meta name="viewport"[^>]*>\n/;
         if (!anchor.test(html)) throw new Error("index.html: viewport meta not found, cannot place preload tags");
         return html.replace(anchor, (m) => m + lines.map((l) => `    ${l}\n`).join(""));

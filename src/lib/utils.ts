@@ -38,5 +38,5 @@ export function maskSecretId(value: string | null | undefined, keepTail = 4): st
 }
 
 // Formatting and signal grading live in their own pure modules; re-exported here so pages keep one import.
-export { formatBinaryBytes, formatBitrate, formatBytes, formatDuration, formatMbps, formatTemp, NO_DATA, withUnit } from "./format.ts";
+export { formatAgo, formatBinaryBytes, formatBitrate, formatBytes, formatClock, formatDate, formatDateTime, formatDayKey, formatDuration, formatLinkSpeed, formatMbps, formatPercent, formatPlan, formatTemp, formatWhen, NO_DATA, splitUnit, withUnit } from "./format.ts";
 export { signalColorClass, signalPercent } from "./signal.ts";

@@ -1,9 +1,8 @@
 import { useMemo, useState } from "react";
-import { ArrowRightLeft, Check, EthernetPort, Laptop, Network } from "lucide-react";
-import { cn } from "../../lib/utils";
-import { Badge, Button, Card, CardHeader, CopyButton, Input, LiveDot, Modal, Select, Skeleton } from "../../components/ui";
+import { Button, Card, CardHeader, Cols, CopyButton, DataTable, EmptyState, Field, Input, KV, KVGrid, Modal, SegmentedTabs, Skeleton, StateWord, type Column } from "../../components/ui";
 import { FailoverWarning } from "../../components/obs";
-import { ApplyNote, BigValue, FieldLabel, netmaskBits, netmaskDotted, netmaskSummary, type NetMutator, type NetworkLanResponse } from "./shared";
+import type { MpdnRule } from "../../types/cellcore";
+import { Actions, ApplyNote, BigFigure, PresetChip, netmaskBits, netmaskDotted, netmaskSummary, type NetMutator, type NetworkLanResponse } from "./shared";
 
 const USBNET_MAP: Record<string, string> = {
   "0": "RMNET / QMI (0)",
@@ -14,10 +13,10 @@ const USBNET_MAP: Record<string, string> = {
 };
 
 const ETH_LIMITS: Array<{ id: string; label: string; hint: string }> = [
-  { id: "auto", label: "Automatic", hint: "Fastest both ends support" },
-  { id: "1000", label: "1 Gb/s", hint: "Cap at gigabit" },
-  { id: "100", label: "100 Mb/s", hint: "For fussy or long cables" },
-  { id: "10", label: "10 Mb/s", hint: "Legacy devices only" },
+  { id: "auto", label: "Auto", hint: "The fastest speed both ends support." },
+  { id: "1000", label: "1 Gb/s", hint: "Capped at gigabit." },
+  { id: "100", label: "100 Mb/s", hint: "For long or marginal cables." },
+  { id: "10", label: "10 Mb/s", hint: "For legacy devices only." },
 ];
 
 function ipToInt(ip: string | undefined): number | null {
@@ -37,9 +36,9 @@ function parseSpeed(raw: string | undefined): { value: string; unit: string; up:
 
 function modeLabel(r: { mode: string; mac: string }): string {
   return r.mode === "1"
-    ? "ETH Passthrough"
+    ? "Ethernet passthrough"
     : r.mode === "2"
-      ? "USB-RNDIS Passthrough"
+      ? "USB (RNDIS) passthrough"
       : r.mac
         ? `Mode ${r.mode}`
         : "Inactive";
@@ -81,287 +80,210 @@ export function LanView({ d, loading, net }: { d: NetworkLanResponse | undefined
   }, [d?.lanIp]);
 
   const passOn = mpdnMode === "1";
+  const limitOpt = ETH_LIMITS.find((o) => o.id === limit);
+
+  const ruleColumns: Array<Column<MpdnRule>> = [
+    { id: "slot", header: "Slot", num: true, width: "56px", cell: (r) => r.slot },
+    { id: "mode", header: "State", cell: (r) => <StateWord tone={r.mode !== "0" ? "good" : "muted"}>{modeLabel(r)}</StateWord> },
+    { id: "apn", header: "APN", num: true, priority: 2, cell: (r) => `#${r.apnSlot}` },
+    {
+      id: "device",
+      header: "Device",
+      align: "right",
+      priority: 2,
+      cell: (r) => {
+        const name = r.mac ? nameForMac(r.mac) : null;
+        return r.mac ? (
+          <span className="inline-flex min-w-0 items-center justify-end gap-2">
+            {name && <span className="truncate font-[550]">{name}</span>}
+            <span className="qm-fig qm-fig-cell text-ink-2">{r.mac}</span>
+            <CopyButton value={r.mac} />
+          </span>
+        ) : (
+          <span className="text-muted">—</span>
+        );
+      },
+    },
+  ];
 
   return (
-    <div className="space-y-6">
-      <div className="grid gap-5 lg:grid-cols-12">
-        {/* LAN identity: the answer to "what network are my devices on?" */}
-        <Card className="lg:col-span-7 min-w-0 space-y-5">
-          <CardHeader
-            title="Local network"
-            subtitle="What devices plugged into the gateway see"
-            icon={<Network className="h-4 w-4" />}
-            action={<Badge variant="plum">USB mode · {usbnetLabel}</Badge>}
-           
-          />
+    <div>
+      <Cols first>
+        {/* What network the devices behind the gateway are on. */}
+        <section>
+          <CardHeader title="Local network" meta={`USB mode · ${usbnetLabel}`} />
           {d?.lanIp ? (
             <>
-              <div>
-                <div className="text-[12px] font-semibold text-muted">Gateway address</div>
-                <div className="mt-1 flex items-center gap-2 min-w-0">
-                  <BigValue value={d.lanIp.gatewayIp || "--"} className="text-[2rem] sm:text-[2.6rem] break-all" />
-                  {d.lanIp.gatewayIp && <CopyButton value={d.lanIp.gatewayIp} label="Copy" />}
-                </div>
+              <div className="text-xs text-muted">Gateway address</div>
+              <div className="mt-1.5 flex items-center gap-2">
+                <BigFigure value={d.lanIp.gatewayIp || "—"} />
+                {d.lanIp.gatewayIp && <CopyButton value={d.lanIp.gatewayIp} label="Copy" />}
               </div>
 
               {pool && (
-                <div className="space-y-2">
-                  <div className="relative h-3 rounded-full bg-sunk border border-line overflow-hidden">
-                    <div
-                      className="absolute inset-y-0 bg-ember/70 rounded-full"
-                      style={{ left: `${pool.from}%`, width: `${Math.max(1.5, pool.to - pool.from)}%` }}
-                    />
-                    <div
-                      className="absolute inset-y-0 z-10 w-1 bg-ink rounded-full"
-                      style={{ left: `clamp(2px, calc(${pool.gw}% - 2px), calc(100% - 6px))` }}
-                    />
+                <div className="mt-5" role="img" aria-label={`DHCP hands out ${pool.count.toLocaleString()} addresses, from ${d.lanIp.poolStart} to ${d.lanIp.poolEnd}`}>
+                  <div className="relative h-1.5 rounded-mark bg-fill">
+                    <div className="absolute inset-y-0 rounded-mark bg-accent" style={{ left: `${pool.from}%`, width: `${Math.max(1.5, pool.to - pool.from)}%` }} />
+                    <div className="absolute -inset-y-1 w-0.5 bg-ink" style={{ left: `clamp(0px, calc(${pool.gw}% - 1px), calc(100% - 2px))` }} />
                   </div>
-                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11.5px] text-muted">
+                  <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted">
                     <span className="inline-flex items-center gap-1.5">
-                      <span className="h-2 w-2 rounded-full bg-ink" /> Gateway
+                      <i aria-hidden className="h-3 w-0.5 bg-ink" /> Gateway
                     </span>
                     <span className="inline-flex items-center gap-1.5">
-                      <span className="h-2 w-2 rounded-full bg-ember/70" /> Handed out by DHCP ({pool.count.toLocaleString()})
+                      <i aria-hidden className="h-1.5 w-3 rounded-mark bg-accent" /> Handed out automatically
                     </span>
                     <span className="inline-flex items-center gap-1.5">
-                      <span className="h-2 w-2 rounded-full border border-line-strong bg-sunk" /> Free for static use
+                      <i aria-hidden className="h-1.5 w-3 rounded-mark bg-fill" /> Free for fixed addresses
                     </span>
                   </div>
                 </div>
               )}
 
-              <dl className="grid gap-3 sm:grid-cols-2">
-                <div className="qm-subcard p-3.5 min-w-0">
-                  <dt className="text-[12px] font-semibold text-muted">
-                    Addresses handed out <span className="font-mono font-medium">· DHCP pool</span>
-                  </dt>
-                  <dd className="mt-1.5 font-mono text-[13px] text-ink break-all">
-                    {d.lanIp.poolStart && d.lanIp.poolEnd ? `${d.lanIp.poolStart} → ${d.lanIp.poolEnd}` : "Disabled"}
-                  </dd>
-                </div>
-                <div className="qm-subcard p-3.5 min-w-0">
-                  <dt className="text-[12px] font-semibold text-muted">
-                    Network size <span className="font-mono font-medium">· netmask</span>
-                  </dt>
-                  <dd className="mt-1.5 text-[13px] text-ink">
-                    {netmaskSummary(d.lanIp.netmask)}
-                    <span className="ml-2 font-mono text-[12px] text-muted">{netmaskDotted(d.lanIp.netmask)}</span>
-                  </dd>
-                </div>
-              </dl>
+              <KVGrid className="mt-4" flush>
+                <KV label="Automatic addresses (DHCP)">{d.lanIp.poolStart && d.lanIp.poolEnd ? `${d.lanIp.poolStart} – ${d.lanIp.poolEnd}` : "Off"}</KV>
+                <KV label="Addresses handed out">{pool ? pool.count.toLocaleString() : "—"}</KV>
+                <KV label="Network size">{netmaskSummary(d.lanIp.netmask)}</KV>
+                <KV label="Netmask">{netmaskDotted(d.lanIp.netmask) || "—"}</KV>
+              </KVGrid>
             </>
           ) : loading ? (
             <div className="space-y-3">
-              <Skeleton className="h-12 w-2/3" />
-              <Skeleton className="h-3 w-full" />
-              <Skeleton className="h-16 w-full" />
+              <Skeleton className="h-9 w-56" />
+              <Skeleton className="h-2 w-full" />
+              <Skeleton className="h-32 w-full" />
             </div>
           ) : (
-            <div className="qm-subcard p-4 text-[13px] text-muted">The modem didn't report its LAN bridge settings.</div>
+            <EmptyState title="No LAN settings reported" hint="The modem did not answer with its LAN bridge settings. Refresh to ask again." />
           )}
-        </Card>
+        </section>
 
-        {/* Ethernet PHY: current link first, then the cap. */}
-        <Card className="lg:col-span-5 min-w-0 space-y-4">
-          <CardHeader
-            title="Ethernet port"
-            subtitle="Physical link to the LAN cable"
-            icon={<EthernetPort className="h-4 w-4" />}
-           
-          />
+        {/* Ethernet PHY: the current link first, then the cap. */}
+        <section>
+          <CardHeader title="Ethernet port" meta={limit === "auto" ? "No cap" : `Capped at ${limitOpt?.label ?? `${limit} Mb/s`}`} />
           <div className="flex items-end justify-between gap-3">
             <div>
-              <div className="text-[12px] font-semibold text-muted">Negotiated speed</div>
-              <div className="mt-1 flex items-center gap-2.5">
-                {speed.up && <LiveDot tone="jade" />}
-                <BigValue value={speed.value} unit={speed.unit} className={cn("text-[2.4rem]", !speed.up && "text-muted text-[1.8rem]")} />
-              </div>
+              <div className="text-xs text-muted">Negotiated speed</div>
+              {loading && !d ? <Skeleton className="mt-1.5 h-9 w-32" /> : <BigFigure className="mt-1.5" value={speed.up ? speed.value : "—"} unit={speed.unit} />}
             </div>
-            <Badge variant={limit === "auto" ? "neutral" : "warning"}>
-              {limit === "auto" ? "No cap" : `Capped at ${limit}M`}
-            </Badge>
+            {d && <StateWord tone={speed.up ? "good" : "muted"} hollow={!speed.up}>{speed.up ? "Link up" : "No link"}</StateWord>}
           </div>
 
-          <div>
-            <div className="mb-2 flex items-baseline justify-between gap-2 text-[12.5px] font-semibold text-ink-2">
-              <span>Speed cap</span>
-              <span className="font-mono text-[11px] font-medium text-muted">ethtool advertise</span>
+          <div className="mt-5 border-t border-rule pt-4">
+            <div id="eth-cap-label" className="font-[550]">
+              Speed cap
             </div>
-            <div role="radiogroup" aria-label="Ethernet speed cap" className="grid grid-cols-2 gap-2">
-              {ETH_LIMITS.map((opt) => {
-                const active = limit === opt.id;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    role="radio"
-                    aria-checked={active}
-                    disabled={busy === "eth"}
-                    onClick={() => {
-                      if (!active) setPendingEth(opt);
-                    }}
-                    className={cn(
-                      "min-h-[3.4rem] rounded-2xl border px-3 py-2 text-left transition cursor-pointer disabled:opacity-50 disabled:cursor-wait",
-                      active
-                        ? "border-ember bg-ember-soft"
-                        : "border-line bg-raised hover:border-line-strong hover:bg-sunk"
-                    )}
-                  >
-                    <div className="flex items-center justify-between gap-1">
-                      <span className={cn("text-[13px] font-semibold", active ? "text-ember-ink" : "text-ink")}>{opt.label}</span>
-                      {active && <Check className="h-3.5 w-3.5 text-ember-ink" />}
-                    </div>
-                    <div className="text-[11px] text-muted leading-snug">{opt.hint}</div>
-                  </button>
-                );
-              })}
-            </div>
+            <p className="mb-3 mt-0.5 text-xs text-muted">The fastest speed the port offers the device on the other end of the cable.</p>
+            <SegmentedTabs
+              ariaLabel="Ethernet speed cap"
+              stretch
+              options={ETH_LIMITS.map((o) => ({ id: o.id, label: o.label }))}
+              value={limit}
+              onChange={(id) => {
+                const opt = ETH_LIMITS.find((o) => o.id === id);
+                if (opt && id !== limit && busy !== "eth") setPendingEth(opt);
+              }}
+            />
+            {limitOpt && <p className="mt-2 text-xs text-ink-2">{limitOpt.hint}</p>}
           </div>
-          <ApplyNote
-            effect="Takes effect on tap: the port renegotiates, so wired devices drop for a few seconds."
-            persist="Saved to the gateway config; kept after reboot."
-          />
-        </Card>
-      </div>
+          <ApplyNote effect="Changing the cap renegotiates the port, so wired devices drop for a few seconds." persist="The setting is kept after a restart." />
+        </section>
+      </Cols>
 
       {/* IP passthrough: rules in force first, then the editor. */}
-      <Card className="space-y-5">
+      <Card>
         <CardHeader
           title="IP passthrough"
-          subtitle="Hand the cellular public IP straight to one device, bypassing the gateway's NAT"
-          icon={<ArrowRightLeft className="h-4 w-4" />}
-          action={
-            activeRules.length > 0 ? (
-              <Badge variant="success" dot>
-                On · {activeRules.length} rule{activeRules.length > 1 ? "s" : ""}
-              </Badge>
-            ) : (
-              <Badge variant="neutral">Off</Badge>
-            )
+          subtitle="Hands the carrier's public address straight to one device, such as your own router, instead of sharing it through the gateway."
+          meta={
+            d ? (
+              <StateWord tone={activeRules.length > 0 ? "good" : "muted"}>{activeRules.length > 0 ? `On · ${activeRules.length} rule${activeRules.length > 1 ? "s" : ""}` : "Off"}</StateWord>
+            ) : undefined
           }
-         
         />
 
-        <div className="grid gap-5 lg:grid-cols-12">
-          <div className="lg:col-span-6 min-w-0 space-y-2">
-            <div className="flex items-baseline justify-between gap-2">
-              <span className="text-[12.5px] font-semibold text-ink-2">Rules in the modem</span>
-              <span className="font-mono text-[11px] text-muted">AT+QMAP="MPDN_RULE"</span>
+        {loading && !d ? (
+          <Skeleton className="h-24 w-full" />
+        ) : (
+          <DataTable
+            caption="Passthrough rules stored in the modem"
+            columns={ruleColumns}
+            rows={rules}
+            rowKey={(r) => `${r.slot}-${r.apnSlot}`}
+            empty={<EmptyState title="No passthrough rules" hint="The modem returned no rule slots. Every device shares the gateway's address." />}
+          />
+        )}
+
+        <h3 className="qm-eyebrow mt-6 border-b border-rule-strong pb-2">Change a rule</h3>
+        <Field label="Device" hint="Pick a device seen on the LAN, or type its hardware (MAC) address." htmlFor="mpdn-mac">
+          {clients.length > 0 && (
+            <div className="mb-2 flex flex-wrap gap-2">
+              {clients.map((c) => (
+                <PresetChip key={`${c.ip}-${c.mac}`} active={mpdnMac.toLowerCase() === c.mac.toLowerCase()} onClick={() => setMpdnMac(c.mac)}>
+                  {c.hostname !== "*" ? c.hostname : c.ip}
+                  <span className="qm-fig ml-2 text-muted max-sm:hidden">{c.mac}</span>
+                </PresetChip>
+              ))}
             </div>
-            {rules.length > 0 ? (
-              <ul className="rounded-2xl border border-line divide-y divide-line overflow-hidden">
-                {rules.map((r) => {
-                  const on = r.mode !== "0";
-                  const name = r.mac ? nameForMac(r.mac) : null;
-                  return (
-                    <li key={`${r.slot}-${r.apnSlot}`} className={cn("flex flex-wrap items-center gap-x-3 gap-y-1.5 px-3.5 py-2.5", on ? "bg-jade-soft" : "bg-surface")}>
-                      <span className="w-14 shrink-0 text-[12.5px] font-semibold text-ink">Slot {r.slot}</span>
-                      <Badge variant={on ? "success" : "neutral"}>{modeLabel(r)}</Badge>
-                      <span className="text-[11.5px] text-muted qm-tabular">APN #{r.apnSlot}</span>
-                      <span className="ml-auto flex min-w-0 items-center gap-1.5">
-                        {name && <span className="truncate text-[12.5px] font-semibold text-ink">{name}</span>}
-                        <span className={cn("font-mono text-[12px]", r.mac ? "text-ink-2" : "text-muted")}>{r.mac || "No device"}</span>
-                        {r.mac && <CopyButton value={r.mac}/>}
-                      </span>
-                    </li>
-                  );
-                })}
-              </ul>
-            ) : (
-              <div className="qm-subcard p-4 text-[13px] text-muted">No MPDN rules returned.</div>
-            )}
-          </div>
-
-          <div className="lg:col-span-6 min-w-0 qm-subcard p-4 sm:p-5 space-y-4">
-            <div className="text-[14px] font-semibold text-ink">Change a rule</div>
-
-            <div>
-              <div className="mb-1.5 flex items-baseline justify-between gap-2 text-[12.5px] font-semibold text-ink-2">
-                <span>Pick a device on the LAN</span>
-                <span className="font-mono text-[11px] font-medium text-muted">ARP table</span>
-              </div>
-              {clients.length > 0 ? (
-                <div className="flex flex-wrap gap-1.5">
-                  {clients.map((c) => {
-                    const on = mpdnMac.toLowerCase() === c.mac.toLowerCase();
-                    return (
-                      <button
-                        key={`${c.ip}-${c.mac}`}
-                        type="button"
-                        onClick={() => setMpdnMac(c.mac)}
-                        className={cn(
-                          "inline-flex min-h-9 items-center gap-2 rounded-full border px-3 py-1 text-left transition cursor-pointer",
-                          on ? "border-ember bg-ember-soft text-ember-ink" : "border-line bg-raised text-ink-2 hover:border-line-strong"
-                        )}
-                      >
-                        <Laptop className="h-3.5 w-3.5 shrink-0" />
-                        <span className="text-[12px] font-semibold">{c.hostname !== "*" ? c.hostname : c.ip}</span>
-                        <span className="font-mono text-[11px] opacity-80">{c.mac}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              ) : (
-                <div className="text-[12px] text-muted">No devices seen yet. Type a MAC address below.</div>
-              )}
-            </div>
-
-            <div>
-              <FieldLabel htmlFor="mpdn-mac" term="MAC">Device hardware address</FieldLabel>
-              <Input id="mpdn-mac" value={mpdnMac} onChange={(e) => setMpdnMac(e.target.value)} placeholder="aa:bb:cc:dd:ee:ff" className="font-mono" />
-            </div>
-
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <FieldLabel htmlFor="mpdn-slot" term="rule slot">Slot</FieldLabel>
-                <Select id="mpdn-slot" value={mpdnSlot} onChange={(e) => setMpdnSlot(e.target.value)}>
-                  <option value="0">Slot 0</option>
-                  <option value="1">Slot 1</option>
-                </Select>
-              </div>
-              <div>
-                <FieldLabel htmlFor="mpdn-mode" term="mode">Passthrough</FieldLabel>
-                <Select id="mpdn-mode" value={mpdnMode} onChange={(e) => setMpdnMode(e.target.value)}>
-                  <option value="1">ETH Passthrough (1)</option>
-                  <option value="0">Disable Passthrough (0)</option>
-                </Select>
-              </div>
-            </div>
-
-            <Button
-              variant={passOn ? "primary" : "secondary"}
-              className="w-full sm:w-auto"
-              disabled={busy === "mpdn"}
-              onClick={() =>
-                mutate(
-                  "mpdn",
-                  {
-                    action: "mpdn_rule",
-                    slot: Number(mpdnSlot),
-                    mode: Number(mpdnMode),
-                    mac: mpdnMac.trim() || undefined,
-                  },
-                  `Updated MPDN rule slot ${mpdnSlot}`
-                )
-              }
-            >
-              {passOn ? `Pass the public IP through on slot ${mpdnSlot}` : `Turn off passthrough on slot ${mpdnSlot}`}
-            </Button>
-          </div>
-        </div>
-
+          )}
+          <Input id="mpdn-mac" value={mpdnMac} onChange={(e) => setMpdnMac(e.target.value)} placeholder="aa:bb:cc:dd:ee:ff" className="font-mono" autoCapitalize="off" spellCheck={false} />
+        </Field>
+        <Field label="Rule slot" hint="The modem stores two rules.">
+          <SegmentedTabs
+            ariaLabel="Rule slot"
+            options={[
+              { id: "0", label: "Slot 0" },
+              { id: "1", label: "Slot 1" },
+            ]}
+            value={mpdnSlot}
+            onChange={setMpdnSlot}
+          />
+        </Field>
+        <Field label="Passthrough" hint="Off returns the device to a normal LAN address.">
+          <SegmentedTabs
+            ariaLabel="Passthrough"
+            options={[
+              { id: "1", label: "On, over Ethernet" },
+              { id: "0", label: "Off" },
+            ]}
+            value={mpdnMode}
+            onChange={setMpdnMode}
+          />
+        </Field>
+        <Actions>
+          <Button
+            variant="primary"
+            loading={busy === "mpdn"}
+            disabled={busy === "mpdn"}
+            onClick={() =>
+              mutate(
+                "mpdn",
+                {
+                  action: "mpdn_rule",
+                  slot: Number(mpdnSlot),
+                  mode: Number(mpdnMode),
+                  mac: mpdnMac.trim() || undefined,
+                },
+                `Updated MPDN rule slot ${mpdnSlot}`
+              )
+            }
+          >
+            {passOn ? `Pass the public address through on slot ${mpdnSlot}` : `Turn off passthrough on slot ${mpdnSlot}`}
+          </Button>
+        </Actions>
         <ApplyNote
-          effect="Written to the modem on Apply. The chosen device gets the carrier IP on its next DHCP renewal; others keep using the LAN."
-          persist="Stored in the modem's own config; survives reboots until you turn it off."
+          effect="The chosen device gets the carrier address the next time it renews its lease; other devices keep using the LAN."
+          persist="The rule is stored in the modem and survives restarts until you turn it off."
         />
       </Card>
+
       {/* Renegotiating the port drops every wired device: confirm first (DESIGN.md). */}
       <Modal open={pendingEth != null} onClose={() => setPendingEth(null)} title="Change the Ethernet speed?">
         <div className="space-y-4">
           <FailoverWarning action="Renegotiating the Ethernet port" />
           <p>
-            The Ethernet port renegotiates at {pendingEth?.label ?? ""}. The wired link (and everything behind it, including the router using this
-            modem) drops for a few seconds and then reconnects.
+            The Ethernet port renegotiates at {pendingEth?.label === "Auto" ? "the fastest common speed" : pendingEth?.label ?? ""}. The wired link, and everything behind it including the router using
+            this modem, drops for a few seconds and then reconnects.
           </p>
           <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
             <Button variant="secondary" onClick={() => setPendingEth(null)}>

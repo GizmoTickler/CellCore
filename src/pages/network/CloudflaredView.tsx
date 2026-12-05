@@ -1,62 +1,61 @@
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Download, KeyRound, Play, RefreshCw, ShieldAlert, ShieldCheck, Square, Terminal, Trash2 } from "lucide-react";
 import { ApiError, apiFetch } from "../../lib/api";
 import { isCancelled } from "../../lib/disruptive";
-import { cn } from "../../lib/utils";
-import { Badge, Button, Card, CardHeader, Input, LiveDot, Modal, Skeleton, Switch } from "../../components/ui";
+import { Button, Callout, Card, CardHeader, Checkbox, Cols, EmptyState, Field, Input, KV, KVGrid, LoadError, Modal, SegmentedTabs, Skeleton, StateWord, Switch, Tag } from "../../components/ui";
 import { useToastStore } from "../../stores/toast-store";
-import { LoadError, Notice, errText } from "../admin/shared";
-import { Fact } from "./VpnParts";
+import { PhraseInput, errText } from "../admin/shared";
+import { Actions, ApplyNote } from "./shared";
+import { JobLog, RawPane, SecretInput, Verdict } from "./VpnParts";
 import { VPN, vpnPost, vpnPostGuarded, type CloudflaredConfig, type CloudflaredStatus } from "./vpn-api";
 
 const KEY = ["vpn", "cloudflared"];
 
 const EDGE_OPTS: Array<{ id: CloudflaredConfig["edgeIpVersion"]; label: string; hint: string }> = [
-  { id: "auto", label: "Auto (v4 + v6)", hint: "Best default — uses IPv6 natively on 5G SA" },
-  { id: "6", label: "IPv6 Only", hint: "Forces IPv6 edge connections" },
-  { id: "4", label: "IPv4 Only", hint: "Forces IPv4 edge connections" },
+  { id: "auto", label: "Auto", hint: "IPv4 and IPv6. The best default: uses IPv6 natively on 5G standalone." },
+  { id: "6", label: "IPv6 only", hint: "Connects to Cloudflare over IPv6 only." },
+  { id: "4", label: "IPv4 only", hint: "Connects to Cloudflare over IPv4 only." },
 ];
 
 const PROTO_OPTS: Array<{ id: CloudflaredConfig["protocol"]; label: string; hint: string }> = [
-  { id: "http2", label: "HTTP/2", hint: "Most reliable over cellular / 464XLAT MTU" },
-  { id: "quic", label: "QUIC", hint: "UDP/7844 transport" },
-  { id: "auto", label: "Auto", hint: "Tries QUIC then falls back to HTTP/2" },
+  { id: "http2", label: "HTTP/2", hint: "The most reliable choice over cellular." },
+  { id: "quic", label: "QUIC", hint: "Faster where the carrier passes UDP port 7844." },
+  { id: "auto", label: "Auto", hint: "Tries QUIC, then falls back to HTTP/2." },
 ];
 
 function verdict(d: CloudflaredStatus) {
   if (!d.installed) {
     return {
       title: "Not installed",
-      body: "Install the official cloudflared binary to publish this modem's UI & SSH securely through Cloudflare Zero Trust.",
+      body: "Install cloudflared to reach this gateway's console and SSH through Cloudflare Zero Trust.",
       tone: "muted" as const,
     };
   }
   if (!d.tokenConfigured) {
     return {
-      title: "Needs tunnel token",
-      body: "Paste a Zero Trust tunnel token below to connect this modem to Cloudflare.",
-      tone: "saffron" as const,
+      title: "Needs a tunnel token",
+      body: "Paste a Zero Trust tunnel token under Tunnel settings to connect this gateway to Cloudflare.",
+      tone: "warn" as const,
     };
   }
   if (!d.service.running) {
     return {
       title: "Stopped",
-      body: "The tunnel is configured, but the cloudflared daemon is currently stopped.",
-      tone: "crimson" as const,
+      body: "The tunnel is set up, but the cloudflared service is stopped.",
+      tone: "bad" as const,
     };
   }
   if (!d.metrics.connected) {
     return {
       title: "Connecting",
-      body: "cloudflared is running and establishing edge connections with Cloudflare.",
-      tone: "saffron" as const,
+      body: "cloudflared is running and opening its connections to Cloudflare.",
+      tone: "warn" as const,
     };
   }
   return {
     title: "Connected",
-    body: `Active Zero Trust tunnel with ${d.metrics.haConnections} HA edge connections proxying loopback UI (:443), SSH (:22), and WARP private routing.`,
-    tone: "jade" as const,
+    body: `The tunnel holds ${d.metrics.haConnections} redundant connection${d.metrics.haConnections === 1 ? "" : "s"} to Cloudflare, carrying the console and SSH.`,
+    tone: "good" as const,
   };
 }
 
@@ -109,8 +108,14 @@ export function CloudflaredView() {
     }
   }
 
-  if (q.error) return <LoadError error={q.error} onRetry={() => q.refetch()} />;
-  if (!d) return <Skeleton className="h-64 w-full" />;
+  if (q.error && !q.data) return <LoadError className="mt-6" title="Couldn't load the tunnel status" error={q.error} onRetry={() => q.refetch()} />;
+  if (!d)
+    return (
+      <div className="space-y-4 py-6" aria-busy="true">
+        <Skeleton className="h-7 w-48" />
+        <Skeleton className="h-40 w-full" />
+      </div>
+    );
 
   const v = verdict(d);
   const job = d.job?.job;
@@ -171,289 +176,197 @@ export function CloudflaredView() {
     }
   }
 
+  const edgeHint = EDGE_OPTS.find((o) => o.id === edgeIp)?.hint;
+  const protoHint = PROTO_OPTS.find((o) => o.id === protocol)?.hint;
+
   return (
-    <div className="grid gap-5 lg:grid-cols-12">
-      <div className="lg:col-span-7 min-w-0 space-y-5">
-        <Card className="space-y-5">
-          <CardHeader
-            title="Remote Access (Cloudflare Tunnel)"
-            subtitle="Reach this modem's UI & SSH securely via Cloudflare Zero Trust — works even if your router is down"
-            icon={<ShieldCheck className="h-4 w-4" />}
-            action={
-              <Badge variant={d.metrics.connected ? "success" : d.service.running ? "warning" : "neutral"}>
-                {d.metrics.connected
-                  ? `${d.metrics.haConnections} HA edges`
-                  : d.service.running
-                    ? "Connecting"
-                    : d.installed
-                      ? "Stopped"
-                      : "Not installed"}
-              </Badge>
-            }
-          />
-          <div className="qm-subcard p-5 space-y-2">
-            <div className="flex items-center gap-2.5">
-              <LiveDot tone={v.tone} />
-              <span className="qm-display text-[1.9rem] font-semibold leading-none text-ink">{v.title}</span>
-            </div>
-            <p className="text-[13px] text-ink-2 max-w-prose">{v.body}</p>
-            {d.metrics.edgeLocations.length > 0 && (
-              <div className="flex flex-wrap gap-1.5 pt-2">
-                {d.metrics.edgeLocations.map((colo) => (
-                  <span
-                    key={colo}
-                    className="rounded-full border border-line bg-surface px-2.5 py-0.5 font-mono text-[11px] text-ink-2"
-                  >
-                    {colo}
-                  </span>
-                ))}
-              </div>
-            )}
-          </div>
-
-          <dl className="grid gap-3 grid-cols-2 sm:grid-cols-4">
-            <Fact label="Version">
-              <span className="font-mono text-[12px]">{d.version ?? "--"}</span>
-            </Fact>
-            <Fact label="HA Edges">{d.metrics.haConnections}</Fact>
-            <Fact label="Requests">{d.metrics.totalRequests}</Fact>
-            <Fact label="Loopback IP">
-              <span className="font-mono text-[12px]">{d.config.loopbackIp ?? "none"}</span>
-            </Fact>
-          </dl>
-
+    <div>
+      <Cols>
+        <section>
+          <CardHeader title="Remote access" meta={d.version ? `cloudflared ${d.version}` : undefined} />
+          <Verdict tone={v.tone} title={v.title}>
+            {v.body}
+          </Verdict>
+          <KVGrid cols={2} className="mt-4">
+            <KV label="Connections to Cloudflare">{d.metrics.haConnections}</KV>
+            <KV label="Requests carried">{d.metrics.totalRequests.toLocaleString()}</KV>
+            <KV label="Cloudflare sites" text={d.metrics.edgeLocations.length === 0}>
+              {d.metrics.edgeLocations.length > 0 ? (
+                <span className="inline-flex flex-wrap justify-end gap-1">
+                  {d.metrics.edgeLocations.map((colo) => (
+                    <Tag key={colo}>{colo}</Tag>
+                  ))}
+                </span>
+              ) : (
+                <span className="font-normal text-muted">—</span>
+              )}
+            </KV>
+            <KV label="Private address">{d.config.loopbackIp ?? "—"}</KV>
+          </KVGrid>
           {d.installed && (
-            <div className="flex flex-wrap gap-2">
+            <Actions>
               {d.service.running ? (
                 <>
-                  <Button
-                    variant="secondary"
-                    disabled={busy !== null}
-                    onClick={() => act("restart", () => vpnPost("/cloudflared/service", { action: "restart" }), "Tunnel restarted")}
-                  >
-                    <RefreshCw className="h-3.5 w-3.5" />
+                  <Button variant="secondary" loading={busy === "restart"} disabled={busy !== null} onClick={() => act("restart", () => vpnPost("/cloudflared/service", { action: "restart" }), "Tunnel restarted")}>
                     Restart
                   </Button>
-                  <Button
-                    variant="secondary"
-                    disabled={busy !== null}
-                    onClick={() => act("stop", () => vpnPost("/cloudflared/service", { action: "stop" }), "Tunnel stopped")}
-                  >
-                    <Square className="h-3.5 w-3.5" />
+                  <Button variant="secondary" loading={busy === "stop"} disabled={busy !== null} onClick={() => act("stop", () => vpnPost("/cloudflared/service", { action: "stop" }), "Tunnel stopped")}>
                     Stop
                   </Button>
                 </>
               ) : (
-                <Button
-                  variant="primary"
-                  disabled={busy !== null || !d.tokenConfigured}
-                  onClick={() => act("start", () => vpnPost("/cloudflared/service", { action: "start" }), "Tunnel started")}
-                >
-                  <Play className="h-3.5 w-3.5" />
+                <Button variant="primary" loading={busy === "start"} disabled={busy !== null || !d.tokenConfigured} onClick={() => act("start", () => vpnPost("/cloudflared/service", { action: "start" }), "Tunnel started")}>
                   Start tunnel
                 </Button>
               )}
-              <Button variant="ghost" onClick={() => setShowLogs((s) => !s)}>
-                <Terminal className="h-3.5 w-3.5" />
-                {showLogs ? "Hide logs" : `Logs (${d.logs.length})`}
+              <Button variant="ghost" aria-expanded={showLogs} onClick={() => setShowLogs((s) => !s)}>
+                {showLogs ? "Hide log" : `Show log (${d.logs.length})`}
               </Button>
-            </div>
+            </Actions>
           )}
-        </Card>
+        </section>
 
-        {showLogs && (
-          <Card className="space-y-3">
-            <CardHeader title="Recent cloudflared Logs" subtitle="Filtered from syslog (last 20 entries)" icon={<Terminal className="h-4 w-4" />} />
-            {d.logs.length === 0 ? (
-              <p className="text-[13px] text-muted">No recent cloudflared log lines in syslog.</p>
-            ) : (
-              <pre className="max-h-60 overflow-auto rounded-xl bg-surface-2 p-3 font-mono text-[11px] leading-relaxed text-ink-2 whitespace-pre-wrap break-all">
-                {d.logs.join("\n")}
-              </pre>
-            )}
-          </Card>
-        )}
-
-        <Card className="space-y-4">
-          <CardHeader
-            title="Tunnel Configuration"
-            subtitle="Remote ingress rules are managed in Cloudflare Zero Trust; paste your tunnel token here"
-            icon={<KeyRound className="h-4 w-4" />}
-            action={
-              <Badge variant={d.tokenConfigured ? "success" : "warning"}>
-                {d.tokenConfigured ? "Token saved" : "No token"}
-              </Badge>
-            }
-          />
-
-          <div className="space-y-1.5">
-            <label htmlFor="cf-tunnel-token" className="text-[12px] font-medium text-ink">
-              Tunnel Token <span className="text-muted font-normal">(write-only, stored 0600)</span>
-            </label>
-            <Input
-              id="cf-tunnel-token"
-              type="password"
-              autoComplete="off"
-              value={token}
-              onChange={(e) => {
-                setToken(e.target.value);
-                setDirty(true);
-              }}
-              placeholder={d.tokenConfigured ? "Token saved on modem — paste a new token only to replace it" : "eyJhIjoi… (from Cloudflare Zero Trust → Tunnels)"}
-            />
-          </div>
-
-          <div className="grid gap-4 sm:grid-cols-2">
-            <div className="space-y-2">
-              <div className="text-[12px] font-medium text-ink">Edge IP Version</div>
-              <div className="grid gap-1.5">
-                {EDGE_OPTS.map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => {
-                      setEdgeIp(opt.id);
-                      setDirty(true);
-                    }}
-                    className={cn(
-                      "rounded-xl border px-3 py-2 text-left transition cursor-pointer",
-                      edgeIp === opt.id ? "border-ember bg-ember-soft" : "border-line bg-surface hover:border-line-strong"
-                    )}
-                  >
-                    <div className="text-[13px] font-medium text-ink">{opt.label}</div>
-                    <div className="text-[11px] text-muted">{opt.hint}</div>
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="space-y-2">
-              <div className="text-[12px] font-medium text-ink">Transport Protocol</div>
-              <div className="grid gap-1.5">
-                {PROTO_OPTS.map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => {
-                      setProtocol(opt.id);
-                      setDirty(true);
-                    }}
-                    className={cn(
-                      "rounded-xl border px-3 py-2 text-left transition cursor-pointer",
-                      protocol === opt.id ? "border-ember bg-ember-soft" : "border-line bg-surface hover:border-line-strong"
-                    )}
-                  >
-                    <div className="text-[13px] font-medium text-ink">{opt.label}</div>
-                    <div className="text-[11px] text-muted">{opt.hint}</div>
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
-
-          <div className="space-y-1.5">
-            <label htmlFor="cf-loopback-ip" className="text-[12px] font-medium text-ink">
-              WARP Private Loopback IP <span className="text-muted font-normal">(optional `/32` on `lo`)</span>
-            </label>
-            <Input
-              id="cf-loopback-ip"
-              value={loopbackIp}
-              onChange={(e) => {
-                setLoopbackIp(e.target.value);
-                setDirty(true);
-              }}
-              placeholder="e.g. 10.254.224.1"
-            />
-            <p className="text-[11px] text-muted">
-              Optional non-overlapping private IPv4 bound to loopback so WARP clients can reach SSH & UI directly when routed in Zero Trust.
-            </p>
-          </div>
-
-          <div className="flex items-center justify-between rounded-xl border border-line bg-surface px-4 py-3">
-            <div>
-              <div className="text-[13px] font-medium text-ink">Start automatically on boot</div>
-              <div className="text-[11px] text-muted">Enables `/etc/init.d/cloudflared` under procd auto-respawn</div>
-            </div>
-            <Switch
-              checked={autostart}
-              onChange={(v) => {
-                setAutostart(v);
-                setDirty(true);
-              }}
-              label="Autostart cloudflared on boot"
-            />
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-            <div className="flex flex-wrap gap-2">
-              <Button variant="primary" disabled={busy !== null || (!dirty && !token.trim())} onClick={saveConfig}>
-                {busy === "save" ? "Saving…" : "Save & Apply"}
-              </Button>
-              {dirty && (
-                <Button variant="ghost" onClick={() => { setDirty(false); setToken(""); }}>
-                  Reset
-                </Button>
-              )}
-            </div>
-            {(d.installed || d.tokenConfigured) && (
-              <Button variant="danger" size="sm" disabled={busy !== null} onClick={openRemoveModal}>
-                <Trash2 className="h-3.5 w-3.5" />
-                Remove tunnel
-              </Button>
-            )}
-          </div>
-        </Card>
-      </div>
-
-      <div className="lg:col-span-5 min-w-0 space-y-5">
-        <Card className="space-y-4">
-          <CardHeader
-            title="cloudflared Binary"
-            subtitle="Official static ARM64 binary from GitHub Releases"
-            icon={<Download className="h-4 w-4" />}
-            action={<Badge variant={d.installed ? "success" : "neutral"}>{d.version ?? "Not installed"}</Badge>}
-          />
-          <p className="text-[13px] text-ink-2">
-            Downloads the official static `cloudflared-linux-arm64` binary (~36 MiB), verifies `--version` before swapping in `/usr/bin/cloudflared`, and runs with `GOMEMLIMIT=48MiB` and `--no-autoupdate`.
+        <section>
+          <CardHeader title="Where to point the tunnel" />
+          <p className="max-w-prose text-sm text-ink-2">In Cloudflare Zero Trust, point the tunnel's public hostnames at these addresses inside the gateway.</p>
+          <KVGrid className="mt-3" flush>
+            <KV label="Console">https://127.0.0.1:443</KV>
+            <KV label="SSH">ssh://127.0.0.1:22</KV>
+          </KVGrid>
+          <p className="mt-3 max-w-prose text-xs text-muted">
+            Turn on "No TLS Verify" for the console hostname. The tunnel dials out over cellular, so the console and SSH stay reachable even when your router or main internet line is down.
           </p>
+        </section>
+      </Cols>
+
+      {showLogs && (
+        <Card>
+          <CardHeader title="Recent cloudflared log" meta="Last 20 lines from the system log" />
+          {d.logs.length === 0 ? <EmptyState className="!py-0" title="No recent log lines" hint="cloudflared has not written to the system log lately." /> : <RawPane className="max-h-60" label="cloudflared log">{d.logs.join("\n")}</RawPane>}
+        </Card>
+      )}
+
+      <Card>
+        <CardHeader
+          title="Tunnel settings"
+          subtitle="Which hostnames the tunnel serves is managed in Cloudflare Zero Trust. Here you give the gateway its token and choose how it connects."
+          meta={<StateWord tone={d.tokenConfigured ? "good" : "warn"}>{d.tokenConfigured ? "Token saved" : "No token"}</StateWord>}
+        />
+        <Field
+          label="Tunnel token"
+          hint={d.tokenConfigured ? "A token is saved and is never shown again. Paste a new one only to replace it." : "From Cloudflare Zero Trust, under Networks, Tunnels."}
+          htmlFor="cf-tunnel-token"
+          edited={!!token.trim()}
+        >
+          <SecretInput
+            id="cf-tunnel-token"
+            value={token}
+            onChange={(e) => {
+              setToken(e.target.value);
+              setDirty(true);
+            }}
+            placeholder={d.tokenConfigured ? "Saved" : "eyJhIjoi…"}
+          />
+        </Field>
+        <Field label="Connect over" hint={edgeHint}>
+          <SegmentedTabs
+            ariaLabel="IP version used to reach Cloudflare"
+            stretch
+            options={EDGE_OPTS.map((o) => ({ id: o.id, label: o.label }))}
+            value={edgeIp}
+            onChange={(id) => {
+              setEdgeIp(id);
+              setDirty(true);
+            }}
+          />
+        </Field>
+        <Field label="Transport" hint={protoHint}>
+          <SegmentedTabs
+            ariaLabel="Transport protocol"
+            stretch
+            options={PROTO_OPTS.map((o) => ({ id: o.id, label: o.label }))}
+            value={protocol}
+            onChange={(id) => {
+              setProtocol(id);
+              setDirty(true);
+            }}
+          />
+        </Field>
+        <Field label="Private address" hint="Optional. An unused private IPv4 address that WARP clients in your organization can use to reach the console and SSH directly." htmlFor="cf-loopback-ip">
+          <Input
+            id="cf-loopback-ip"
+            className="font-mono"
+            value={loopbackIp}
+            onChange={(e) => {
+              setLoopbackIp(e.target.value);
+              setDirty(true);
+            }}
+            placeholder="10.254.224.1"
+            inputMode="decimal"
+            autoCapitalize="off"
+            spellCheck={false}
+          />
+        </Field>
+        <Field label="Start at boot" hint="Starts the tunnel when the gateway powers on and restarts it if it stops.">
+          <Switch
+            checked={autostart}
+            onChange={(v) => {
+              setAutostart(v);
+              setDirty(true);
+            }}
+            ariaLabel="Start cloudflared at boot"
+          />
+        </Field>
+        <Actions>
+          <Button variant="primary" loading={busy === "save"} disabled={busy !== null || (!dirty && !token.trim())} onClick={saveConfig}>
+            Save and apply
+          </Button>
+          {dirty && (
+            <Button
+              variant="ghost"
+              onClick={() => {
+                setDirty(false);
+                setToken("");
+              }}
+            >
+              Discard
+            </Button>
+          )}
+          {(d.installed || d.tokenConfigured) && (
+            <Button variant="secondary" className="sm:ml-auto" disabled={busy !== null} onClick={openRemoveModal}>
+              Remove tunnel…
+            </Button>
+          )}
+        </Actions>
+        <ApplyNote effect="Saving restarts the tunnel with the new settings; the cellular connection is not touched." persist="Kept across restarts." />
+      </Card>
+
+      <Card>
+        <CardHeader title="cloudflared program" meta={d.installed ? `Installed · ${d.version ?? "version unknown"}` : "Not installed"} />
+        <p className="max-w-prose text-sm text-ink-2">
+          Downloads Cloudflare's official program for this hardware (about 36 MiB) and checks that it runs before replacing the installed copy. Automatic self-updates are off, so it only changes when you update it here.
+        </p>
+        <Actions>
           <Button
             variant={d.installed ? "secondary" : "primary"}
+            loading={jobRunning}
             disabled={busy !== null || jobRunning}
             onClick={() => act("install", () => vpnPost("/cloudflared/install", {}), d.installed ? "Update started" : "Install started")}
           >
-            <Download className="h-3.5 w-3.5" />
-            {jobRunning ? "Downloading…" : d.installed ? "Update cloudflared" : "Install cloudflared"}
+            {jobRunning ? "Downloading" : d.installed ? "Update cloudflared" : "Install cloudflared"}
           </Button>
-          {job && (
-            <div className="space-y-2">
-              <Notice tone={job.state === "failed" ? "danger" : "info"}>
-                {job.action}: <strong>{job.state}</strong>
-                {job.versionAfter ? ` (${job.versionAfter})` : ""}
-                {job.message ? ` — ${job.message}` : ""}
-              </Notice>
-              {d.job.log.length > 0 && (
-                <pre className="max-h-40 overflow-auto rounded-xl bg-surface-2 p-2.5 font-mono text-[11px] text-ink-2 whitespace-pre-wrap break-all">
-                  {d.job.log.join("\n")}
-                </pre>
-              )}
-            </div>
-          )}
-        </Card>
-
-        <Card className="space-y-3">
-          <CardHeader title="How Ingress Works" subtitle="Loopback targets inside this modem" icon={<ShieldCheck className="h-4 w-4" />} />
-          <p className="text-[13px] text-ink-2">
-            Point your Cloudflare Zero Trust tunnel public hostnames at this modem's loopback listeners:
-          </p>
-          <ul className="space-y-1.5 text-[12px] text-ink-2 font-mono">
-            <li>• UI: <code>https://127.0.0.1:443</code> (enable No TLS Verify)</li>
-            <li>• SSH: <code>ssh://127.0.0.1:22</code></li>
-          </ul>
-          <p className="text-[12px] text-muted">
-            Because `cloudflared` dials outbound over IPv6/IPv4, your remote UI & SSH stay reachable even if your downstream router or fiber ISP is down.
-          </p>
-        </Card>
-      </div>
+        </Actions>
+        {job && (
+          <>
+            <JobLog label={`${job.action}${job.versionAfter ? ` (${job.versionAfter})` : ""}`} state={job.state} log={d.job.log} />
+            {job.message && (
+              <Callout tone={job.state === "failed" ? "bad" : "info"} className="mt-2">
+                {job.message}
+              </Callout>
+            )}
+          </>
+        )}
+      </Card>
 
       <Modal
         open={removeOpen}
@@ -462,62 +375,29 @@ export function CloudflaredView() {
         }}
         title="Remove Cloudflare Tunnel?"
       >
-        <div className="space-y-3 text-[13px] text-ink-2">
-          <p>Stops and disables the cloudflared service and removes its init script and loopback IP.</p>
-          <label className="flex items-center gap-2 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={delToken}
-              onChange={(e) => setDelToken(e.target.checked)}
-              disabled={busy === "remove"}
-            />
-            <span>
-              Also delete the stored tunnel token (<code className="font-mono">/etc/cloudflared/token</code>)
-            </span>
+        <div className="space-y-3 text-sm text-ink-2">
+          <p>Stops and disables the cloudflared service and removes its start-up script and private address. Remote access through Cloudflare ends.</p>
+          <label className="qm-touch flex cursor-pointer items-center gap-2.5">
+            <Checkbox checked={delToken} onChange={(e) => setDelToken(e.target.checked)} disabled={busy === "remove"} />
+            <span>Also delete the stored tunnel token</span>
           </label>
-          <label className="flex items-center gap-2 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={delBin}
-              onChange={(e) => setDelBin(e.target.checked)}
-              disabled={busy === "remove"}
-            />
-            <span>
-              Also delete the <code className="font-mono">cloudflared</code> binary (~36 MiB)
-            </span>
+          <label className="qm-touch flex cursor-pointer items-center gap-2.5">
+            <Checkbox checked={delBin} onChange={(e) => setDelBin(e.target.checked)} disabled={busy === "remove"} />
+            <span>Also delete the cloudflared program (about 36 MiB)</span>
           </label>
-          <div className="rounded-xl border border-crimson/40 bg-crimson-soft p-3 space-y-2">
-            {removeServerMsg && (
-              <p className="flex gap-2 text-[12.5px] text-crimson-ink">
-                <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
-                <span>{removeServerMsg}</span>
-              </p>
-            )}
-            <label className="block text-[12px] font-semibold text-ink-2">
-              Type <span className="font-mono text-ink">{removePhrase}</span> to continue
-              <Input
-                autoFocus
-                className="mt-1.5 font-mono"
-                value={removeTyped}
-                onChange={(e) => setRemoveTyped(e.target.value)}
-                autoComplete="off"
-                spellCheck={false}
-                disabled={busy === "remove"}
-                aria-label={`Type ${removePhrase} to confirm`}
-              />
-            </label>
-          </div>
+          {removeServerMsg && (
+            <Callout tone="bad" role="alert">
+              {removeServerMsg}
+            </Callout>
+          )}
+          <PhraseInput phrase={removePhrase} value={removeTyped} onChange={setRemoveTyped} />
         </div>
-        <div className="mt-5 flex flex-wrap justify-end gap-2">
+        <div className="mt-5 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
           <Button variant="secondary" onClick={() => setRemoveOpen(false)} disabled={busy === "remove"}>
             Cancel
           </Button>
-          <Button
-            variant="danger"
-            onClick={confirmRemove}
-            disabled={busy === "remove" || removeTyped.trim() !== removePhrase}
-          >
-            {busy === "remove" ? "Removing…" : "Remove"}
+          <Button variant="danger" onClick={confirmRemove} loading={busy === "remove"} disabled={busy === "remove" || removeTyped.trim() !== removePhrase}>
+            Remove tunnel
           </Button>
         </div>
       </Modal>

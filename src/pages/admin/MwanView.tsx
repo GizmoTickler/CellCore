@@ -1,7 +1,6 @@
-import { GitFork } from "lucide-react";
 import { formatDuration } from "../../lib/utils";
-import { Badge, Card, CardHeader, Skeleton } from "../../components/ui";
-import { DataTable, LoadError, Mono, Notice, Td, useAdmin } from "./shared";
+import { Callout, Card, CardHeader, Cols, DataTable, EmptyState, Skeleton, StateWord, Tag, type Column, type Tone } from "../../components/ui";
+import { LoadError, useAdmin } from "./shared";
 
 interface MwanIface {
   name: string;
@@ -20,97 +19,106 @@ interface MwanResp {
   config: { id: string; type: string; options: Record<string, string | string[]> }[];
 }
 
-const STATUS: Record<string, "success" | "warning" | "danger" | "neutral"> = { online: "success", connecting: "warning", disconnecting: "warning", offline: "danger", notracking: "neutral", disabled: "neutral" };
+const STATUS: Record<string, [Tone, string]> = {
+  online: ["good", "Online"],
+  connecting: ["warn", "Connecting"],
+  disconnecting: ["warn", "Disconnecting"],
+  offline: ["bad", "Offline"],
+  notracking: ["muted", "Not checked"],
+  disabled: ["muted", "Off"],
+};
 
 export function MwanView() {
   const q = useAdmin<MwanResp>("/mwan3", { refetchInterval: 10000 });
-  if (q.isLoading) return <Skeleton className="h-96" />;
-  if (q.error || !q.data) return <LoadError error={q.error} onRetry={() => q.refetch()} />;
+  if (q.isLoading) return <Skeleton className="mt-6 h-96" />;
+  if (q.error || !q.data) return <LoadError title="Couldn't load the multi-WAN status" error={q.error} onRetry={() => q.refetch()} />;
   const d = q.data;
   const enabled = d.interfaces.filter((i) => i.enabled);
   const online = enabled.filter((i) => i.status === "online");
 
+  const columns: Array<Column<MwanIface>> = [
+    { id: "name", header: "Interface", cell: (i) => <span className={i.enabled ? "qm-fig font-[550] text-ink" : "qm-fig text-muted"}>{i.name}</span> },
+    {
+      id: "status",
+      header: "State",
+      cell: (i) => {
+        const [tone, word] = STATUS[i.status] ?? ["muted", i.status];
+        return <StateWord tone={tone}>{word}</StateWord>;
+      },
+    },
+    { id: "uptime", header: "Online for", num: true, align: "right", priority: 2, cell: (i) => (i.up ? formatDuration(i.uptime) : "—") },
+    { id: "score", header: "Score", num: true, align: "right", priority: 2, cell: (i) => i.score },
+    { id: "lost", header: "Checks lost", num: true, align: "right", priority: 3, cell: (i) => i.lost },
+    {
+      id: "track",
+      header: "Checked against",
+      priority: 3,
+      wrap: true,
+      cell: (i) => (i.trackIps.length ? <span className="qm-fig text-xs text-ink-2">{i.trackIps.map((t) => `${t.ip} ${t.status}`).join(", ")}</span> : "—"),
+      foldText: (i) => (i.trackIps.length ? i.trackIps.map((t) => `${t.ip} ${t.status}`).join(", ") : "—"),
+    },
+  ];
+
   return (
-    <div className="space-y-5">
-      <Notice tone="danger" title="Read-only on purpose">
-        mwan3 is kept on this gateway because the QSDK data path relies on its routing tables and marks. Editing it can take the cellular WAN down, so this view only
-        shows status and config. Change it from a shell only if you know what QCMAP expects.
-      </Notice>
-      {!d.available && <Notice tone="warn">mwan3 is not answering on ubus (service stopped?). Config is shown below.</Notice>}
+    <>
+      <Callout className="mt-4" tone="info" title="This view only shows; it does not change anything">
+        Multi-WAN (mwan3) decides which internet connection new traffic uses. The modem's own data path depends on its routing tables, so editing it here
+        could take the cellular connection down.
+      </Callout>
+      {!d.available && (
+        <Callout className="mt-3" tone="warn" title="The multi-WAN service is not answering">
+          It may be stopped. The saved configuration is still shown below.
+        </Callout>
+      )}
 
       <Card>
-        <CardHeader
-          title="Interfaces"
-          subtitle={`${online.length} of ${enabled.length} tracked interfaces online`}
-          icon={<GitFork className="h-4 w-4" />}
-        />
-        <DataTable head={["Interface", "Status", "Uptime", "Score", "Lost", "Tracking"]}>
-          {d.interfaces.map((i) => (
-            <tr key={i.name} className={i.enabled ? "" : "text-muted"}>
-              <Td className={i.enabled ? "font-semibold text-ink" : "font-semibold text-muted"}>{i.name}</Td>
-              <Td>
-                <Badge variant={STATUS[i.status] ?? "neutral"} dot>
-                  {i.status}
-                </Badge>
-              </Td>
-              <Td num>{i.up ? formatDuration(i.uptime) : "—"}</Td>
-              <Td num>{i.score}</Td>
-              <Td num>{i.lost}</Td>
-              <Td className="text-[12px] text-muted">{i.trackIps.length ? i.trackIps.map((t) => `${t.ip} (${t.status})`).join(", ") : "—"}</Td>
-            </tr>
-          ))}
-        </DataTable>
+        <CardHeader title="Connections" meta={`${online.length} of ${enabled.length} online`} />
+        <DataTable caption="Multi-WAN interfaces" columns={columns} rows={d.interfaces} rowKey={(i) => i.name} empty={<EmptyState title="No interfaces are configured for multi-WAN" />} />
       </Card>
 
-      <div className="grid gap-5 lg:grid-cols-12">
-        <Card className="min-w-0 lg:col-span-5">
-          <CardHeader title="Active policies" subtitle="Where new connections go" />
-          <ul className="space-y-2">
-            {d.policies.map((p) => (
-              <li key={`${p.family}-${p.name}`} className="qm-subcard flex items-center justify-between gap-3 p-3">
-                <div>
-                  <div className="text-[13px] font-semibold text-ink">{p.name}</div>
-                  <div className="text-[11.5px] text-muted">{p.family}</div>
-                </div>
-                <div className="flex flex-wrap justify-end gap-1">
+      <Cols>
+        <div>
+          <CardHeader title="Where new connections go" subtitle="Each policy splits traffic between its members by the share shown." />
+          {d.policies.length === 0 ? (
+            <EmptyState title="No policy is active" hint="The service reports no policies, usually because it is stopped." />
+          ) : (
+            <ul className="border-t border-rule">
+              {d.policies.map((p) => (
+                <li key={`${p.family}-${p.name}`} className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-rule py-2">
+                  <span>
+                    <span className="font-[550] text-ink">{p.name}</span> <Tag>{p.family}</Tag>
+                  </span>
                   {p.members.length ? (
-                    p.members.map((m) => (
-                      <Badge key={m.interface} variant="info">
-                        {m.interface} {m.percent}%
-                      </Badge>
-                    ))
+                    <span className="qm-fig text-xs text-ink-2">{p.members.map((m) => `${m.interface} ${m.percent}%`).join(" · ")}</span>
                   ) : (
-                    <Badge variant="danger">unreachable</Badge>
+                    <StateWord tone="bad">No member is online</StateWord>
                   )}
-                </div>
-              </li>
-            ))}
-            {d.policies.length === 0 && <li className="text-[13px] text-muted">No policy data.</li>}
-          </ul>
-        </Card>
-        <Card className="min-w-0 lg:col-span-7">
-          <CardHeader title="Configuration" subtitle="/etc/config/mwan3 (read-only)" />
-          <div className="space-y-2">
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+        <div>
+          <CardHeader title="Saved configuration" meta="/etc/config/mwan3" />
+          <div className="border-t border-rule">
             {d.config.map((s) => (
-              <details key={s.id} className="qm-subcard p-3">
-                <summary className="cursor-pointer text-[13px]">
-                  <span className="font-semibold text-ink">{s.id}</span> <span className="text-muted">· {s.type}</span>
+              <details key={s.id} className="border-b border-rule">
+                <summary className="flex min-h-[44px] cursor-pointer items-center gap-2 py-1.5">
+                  <span className="qm-fig font-[550] text-ink">{s.id}</span> <span className="text-xs text-muted">{s.type}</span>
                 </summary>
-                <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-[12px]">
+                <dl className="mb-3 grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 text-xs">
                   {Object.entries(s.options).map(([k, v]) => (
                     <div key={k} className="contents">
                       <dt className="text-muted">{k}</dt>
-                      <dd>
-                        <Mono>{Array.isArray(v) ? v.join(" ") : v}</Mono>
-                      </dd>
+                      <dd className="qm-fig break-all text-ink-2">{Array.isArray(v) ? v.join(" ") : v}</dd>
                     </div>
                   ))}
                 </dl>
               </details>
             ))}
           </div>
-        </Card>
-      </div>
-    </div>
+        </div>
+      </Cols>
+    </>
   );
 }

@@ -1,15 +1,20 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 
-/* ───────────────────────── Fonts ─────────────────────────
-   Two families on the critical path, both preloaded from index.html by the build:
-   one variable sans for text and display, one mono for readouts and code. Latin subsets. */
+/* CellCore "Instrument". A flat neutral faceplate, hairline rules instead of cards, tabular mono
+   figures, one cobalt accent, status colour only next to a word. How to use it: docs/DESIGN.md.
+
+   This file is the critical stylesheet: tokens, base, the Tailwind utilities, and the few
+   component classes the boot screens and the sign-in page need. Classes only the signed-in
+   console uses live in src/styles/app.css, which loads with that chunk. */
+
+/* ───────── Fonts: one text face, one mono, both preloaded by the build (vite.config.ts) ───────── */
 @font-face {
-  font-family: "Plus Jakarta Sans";
+  font-family: "Inter";
   font-style: normal;
   font-display: swap;
-  font-weight: 200 800;
-  src: url("../node_modules/@fontsource-variable/plus-jakarta-sans/files/plus-jakarta-sans-latin-wght-normal.woff2") format("woff2-variations");
+  font-weight: 100 900;
+  src: url("../node_modules/@fontsource-variable/inter/files/inter-latin-wght-normal.woff2") format("woff2-variations");
 }
 @font-face {
   font-family: "JetBrains Mono";
@@ -19,822 +24,403 @@
   src: url("../node_modules/@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2") format("woff2-variations");
 }
 
-/* ───────────────────────── Design tokens: Prism (default theme) ─────────────────────────
-   Light is the base; `.dark` on <html> switches to the dark set. Which one applies follows the
-   OS colour scheme until the owner picks a mode (see public/theme-init.js and theme-store).
-   Each hue has three roles: X (fill), X-ink (text-safe on surfaces), X-soft (tint).
-   `on-X` is the text colour that clears 4.5:1 on the X fill. */
+/* ───────── Tokens ───────── */
 :root {
-  --qm-font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
-  --qm-font-display: var(--qm-font-sans);
-  --qm-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
-  --qm-display-weight: 650;
-  --qm-radius-card: 1.25rem;
-  --qm-radius-sub: 0.9rem;
-  --qm-card-bg: var(--qm-surface);
-  /* Sticky chrome (header, tab bar): near-opaque so it reads without any backdrop blur. */
-  --qm-chrome-bg: color-mix(in oklab, var(--qm-paper) 96%, transparent);
-
-  --qm-paper: #f2f5fa;
-  --qm-surface: #ffffff;
-  --qm-raised: #ffffff;
-  --qm-sunk: #edf1f7;
-  --qm-line: #dae2ee;
-  --qm-line-strong: #b9c7da;
-  --qm-ink: #0b1524;
-  --qm-ink-2: #33445c;
-  --qm-muted: #586981;
-
-  --qm-ember: #0e7490;
-  --qm-ember-ink: #0b6078;
-  --qm-ember-soft: #daf1f7;
-  --qm-on-ember: #ffffff;
-  --qm-jade: #0b7a57;
-  --qm-jade-ink: #086546;
-  --qm-jade-soft: #d9f2e7;
-  --qm-on-jade: #ffffff;
-  --qm-berry: #6d3fd0;
-  --qm-berry-ink: #5a31b4;
-  --qm-berry-soft: #ebe4fb;
-  --qm-saffron: #c97a00;
-  --qm-saffron-ink: #8a5200;
-  --qm-saffron-soft: #fcefd2;
-  --qm-crimson: #cf2847;
-  --qm-crimson-ink: #ab1735;
-  --qm-crimson-soft: #fce3e8;
-  --qm-on-crimson: #ffffff;
-
-  --qm-dial-a: #0284c7;
-  --qm-dial-b: #0e9bb3;
-  --qm-dial-c: #0f9f78;
-  --qm-sun: linear-gradient(118deg, #0f9f78 0%, #0e9bb3 52%, #6d3fd0 100%);
-  --qm-sun-soft: linear-gradient(118deg, #d9f2e7 0%, #daf1f7 52%, #ebe4fb 100%);
-  --qm-sun-ink: linear-gradient(118deg, #0b7a57 0%, #0e7490 52%, #5a31b4 100%);
-  --qm-shadow: 0 1px 2px rgba(15, 23, 42, 0.06), 0 14px 34px -22px rgba(15, 23, 42, 0.28);
-  --qm-shadow-pop: 0 24px 60px -24px rgba(14, 116, 144, 0.35), 0 14px 32px -18px rgba(15, 23, 42, 0.3);
-  --qm-bg-image:
-    radial-gradient(980px 560px at 10% -10%, rgba(14, 155, 179, 0.09), transparent 62%),
-    radial-gradient(880px 520px at 92% 4%, rgba(109, 63, 208, 0.06), transparent 60%);
   color-scheme: light;
+  --qm-font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --qm-font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+
+  /* surfaces */
+  --qm-paper: #fafaf8;
+  --qm-rail: #f2f2ef;
+  --qm-fill: #edede9;
+  --qm-raised: #ffffff;
+  --qm-rule: #e2e2dd;
+  --qm-rule-strong: #c6c6bf;
+  --qm-ctl: #7f848b;
+  /* ink */
+  --qm-ink: #131517;
+  --qm-ink-2: #40454b;
+  --qm-muted: #646a71;
+  /* the one accent */
+  --qm-accent: #2a4bd7;
+  --qm-accent-ink: #2a4bd7;
+  --qm-accent-soft: #e7ebfb;
+  --qm-on-accent: #ffffff;
+  /* status: mark colour, text-safe ink, soft ground */
+  --qm-good: #1a9150;
+  --qm-good-ink: #146c3d;
+  --qm-good-soft: #e3f3ea;
+  --qm-warn: #b07500;
+  --qm-warn-ink: #7a5200;
+  --qm-warn-soft: #fbf0d5;
+  --qm-bad: #d5392f;
+  --qm-bad-ink: #a8261d;
+  --qm-bad-soft: #fbe6e3;
+  --qm-on-bad: #ffffff;
+  /* filled state marks (a solid chip with text on it) */
+  --qm-state-good: #146c3d;
+  --qm-on-state-good: #ffffff;
+  --qm-state-warn: #e6b03c;
+  --qm-on-state-warn: #1a1300;
+  --qm-state-bad: #a8261d;
+  --qm-on-state-bad: #ffffff;
+
+  --qm-series-2: #40454b;
+  --qm-scrim: rgba(19, 21, 23, 0.45);
+  --qm-shadow: 0 8px 24px rgba(19, 21, 23, 0.12), 0 1px 2px rgba(19, 21, 23, 0.08);
+
+  --qm-ctl-h: 36px;
+  --qm-row-h: 36px;
+  --qm-gutter: 32px;
+  --qm-tabbar-h: 0px;
+  --qm-ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+  --qm-t-fast: 120ms;
+  --qm-t-value: 240ms;
+  --qm-t-layer: 200ms;
 }
 
-.dark {
-  --qm-radius-card: 1.5rem;
-  --qm-radius-sub: 1rem;
-  /* Pre-mixed glass: the old translucent card over the paper colour, without a backdrop pass. */
-  --qm-card-bg: linear-gradient(155deg, #0f1728 0%, #080c18 100%);
-  --qm-paper: #04070f;
-  --qm-surface: #0a101d;
-  --qm-raised: #0f172a;
-  --qm-sunk: rgba(15, 23, 42, 0.56);
-  --qm-line: rgba(148, 198, 255, 0.14);
-  --qm-line-strong: rgba(148, 215, 255, 0.28);
-  --qm-ink: #f0f6ff;
-  --qm-ink-2: #b8cae6;
-  --qm-muted: #7890b5;
-
-  --qm-ember: #22d3ee;
-  --qm-ember-ink: #67e8f9;
-  --qm-ember-soft: rgba(34, 211, 238, 0.14);
-  --qm-on-ember: #03151d;
-  --qm-jade: #10b981;
-  --qm-jade-ink: #34d399;
-  --qm-jade-soft: rgba(16, 185, 129, 0.14);
-  --qm-on-jade: #031510;
-  --qm-berry: #a78bfa;
-  --qm-berry-ink: #c4b5fd;
-  --qm-berry-soft: rgba(167, 139, 250, 0.15);
-  --qm-saffron: #f59e0b;
-  --qm-saffron-ink: #fcd34d;
-  --qm-saffron-soft: rgba(245, 158, 11, 0.14);
-  --qm-crimson: #f43f5e;
-  --qm-crimson-ink: #fda4af;
-  --qm-crimson-soft: rgba(244, 63, 94, 0.15);
-  --qm-on-crimson: #1a0508;
-
-  --qm-dial-a: #38bdf8;
-  --qm-dial-b: #22d3ee;
-  --qm-dial-c: #34d399;
-  --qm-sun: linear-gradient(118deg, #34d399 0%, #22d3ee 52%, #a78bfa 100%);
-  --qm-sun-soft: linear-gradient(
-    118deg,
-    rgba(52, 211, 153, 0.14) 0%,
-    rgba(34, 211, 238, 0.14) 52%,
-    rgba(167, 139, 250, 0.14) 100%
-  );
-  --qm-sun-ink: linear-gradient(118deg, #10b981 0%, #06b6d4 52%, #7c3aed 100%);
-  --qm-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.14),
-    inset 0 -1px 0 rgba(34, 211, 238, 0.06),
-    0 20px 50px -24px rgba(0, 0, 0, 0.85);
-  --qm-shadow-pop:
-    inset 0 1px 0 rgba(255, 255, 255, 0.18),
-    0 24px 64px -18px rgba(34, 211, 238, 0.32),
-    0 18px 44px -16px rgba(0, 0, 0, 0.9);
-  --qm-bg-image:
-    radial-gradient(980px 560px at 10% -10%, rgba(34, 211, 238, 0.13), transparent 62%),
-    radial-gradient(880px 520px at 92% 4%, rgba(139, 92, 246, 0.10), transparent 60%),
-    radial-gradient(960px 600px at 50% 108%, rgba(52, 211, 153, 0.09), transparent 64%);
+:root.dark {
   color-scheme: dark;
+  --qm-paper: #0d0e10;
+  --qm-rail: #08090a;
+  --qm-fill: #1b1d20;
+  --qm-raised: #15171a;
+  --qm-rule: #24272b;
+  --qm-rule-strong: #3d4147;
+  --qm-ctl: #757a82;
+  --qm-ink: #edeeef;
+  --qm-ink-2: #b9bdc2;
+  --qm-muted: #8d939a;
+  --qm-accent: #8fa6ff;
+  --qm-accent-ink: #8fa6ff;
+  --qm-accent-soft: #1a2248;
+  --qm-on-accent: #0a0f2a;
+  --qm-good: #39c277;
+  --qm-good-ink: #5ad08d;
+  --qm-good-soft: #12301f;
+  --qm-warn: #e6b03c;
+  --qm-warn-ink: #edbe5a;
+  --qm-warn-soft: #33270a;
+  --qm-bad: #f0655a;
+  --qm-bad-ink: #ff8a80;
+  --qm-bad-soft: #3a1614;
+  --qm-on-bad: #1c0602;
+  --qm-state-good: #39c277;
+  --qm-on-state-good: #06140d;
+  --qm-state-bad: #f0655a;
+  --qm-on-state-bad: #1c0602;
+  --qm-series-2: #7e848b;
+  --qm-scrim: rgba(0, 0, 0, 0.6);
+  --qm-shadow: 0 12px 32px rgba(0, 0, 0, 0.6), 0 0 0 1px #2a2d32;
 }
 
-/* Prism card light: a pointer-following sheen on hover devices only. */
-:root[data-skin="prism"] .qm-card:not(.qm-dialog) {
-  isolation: isolate;
-}
-:root[data-skin="prism"] .qm-card:not(.qm-reticle):not(.qm-dialog)::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  pointer-events: none;
-  z-index: -1;
-  opacity: 0;
-  background:
-    radial-gradient(
-      460px circle at var(--qm-mx, 50%) var(--qm-my, 0%),
-      rgba(103, 232, 249, 0.11) 0%,
-      rgba(167, 139, 250, 0.04) 42%,
-      transparent 70%
-    ),
-    linear-gradient(180deg, rgba(255, 255, 255, 0.06) 0%, transparent 28%);
-  transition: opacity 260ms ease;
-}
-@media (hover: hover) {
-  :root[data-skin="prism"] .qm-card:not(.qm-reticle):not(.qm-dialog):hover::before {
-    opacity: 1;
-  }
-  :root[data-skin="prism"] .qm-card.qm-reticle:not(.qm-dialog):hover {
-    background:
-      radial-gradient(
-        460px circle at var(--qm-mx, 50%) var(--qm-my, 0%),
-        rgba(103, 232, 249, 0.09) 0%,
-        rgba(167, 139, 250, 0.03) 42%,
-        transparent 70%
-      ),
-      var(--qm-card-bg);
-  }
+/* "Black": the dark theme on a true-black ground, for OLED screens. */
+:root.dark[data-skin="black"] {
+  --qm-paper: #000000;
+  --qm-rail: #000000;
+  --qm-fill: #16181b;
+  --qm-raised: #0e0f11;
+  --qm-rule: #202327;
+  --qm-ctl: #7a8088;
 }
 
+@media (pointer: coarse) {
+  :root {
+    --qm-ctl-h: 44px;
+    --qm-row-h: 44px;
+  }
+}
+@media (max-width: 1023.98px) {
+  :root {
+    --qm-gutter: 16px;
+    --qm-tabbar-h: 60px;
+  }
+}
 
 @theme inline {
   --font-sans: var(--qm-font-sans);
-  --font-display: var(--qm-font-display);
   --font-mono: var(--qm-font-mono);
 
   --color-paper: var(--qm-paper);
-  --color-surface: var(--qm-surface);
+  --color-rail: var(--qm-rail);
+  --color-fill: var(--qm-fill);
   --color-raised: var(--qm-raised);
-  --color-sunk: var(--qm-sunk);
-  --color-line: var(--qm-line);
-  --color-line-strong: var(--qm-line-strong);
+  --color-rule: var(--qm-rule);
+  --color-rule-strong: var(--qm-rule-strong);
+  --color-ctl: var(--qm-ctl);
   --color-ink: var(--qm-ink);
   --color-ink-2: var(--qm-ink-2);
   --color-muted: var(--qm-muted);
+  --color-accent: var(--qm-accent);
+  --color-accent-ink: var(--qm-accent-ink);
+  --color-accent-soft: var(--qm-accent-soft);
+  --color-on-accent: var(--qm-on-accent);
+  --color-good: var(--qm-good);
+  --color-good-ink: var(--qm-good-ink);
+  --color-good-soft: var(--qm-good-soft);
+  --color-warn: var(--qm-warn);
+  --color-warn-ink: var(--qm-warn-ink);
+  --color-warn-soft: var(--qm-warn-soft);
+  --color-bad: var(--qm-bad);
+  --color-bad-ink: var(--qm-bad-ink);
+  --color-bad-soft: var(--qm-bad-soft);
+  --color-on-bad: var(--qm-on-bad);
+  --color-series-2: var(--qm-series-2);
 
-  --color-ember: var(--qm-ember);
-  --color-on-ember: var(--qm-on-ember);
-  --color-on-crimson: var(--qm-on-crimson);
-  --color-on-jade: var(--qm-on-jade);
-  --color-ember-ink: var(--qm-ember-ink);
-  --color-ember-soft: var(--qm-ember-soft);
-  --color-saffron: var(--qm-saffron);
-  --color-saffron-ink: var(--qm-saffron-ink);
-  --color-saffron-soft: var(--qm-saffron-soft);
-  --color-berry: var(--qm-berry);
-  --color-berry-ink: var(--qm-berry-ink);
-  --color-berry-soft: var(--qm-berry-soft);
-  --color-jade: var(--qm-jade);
-  --color-jade-ink: var(--qm-jade-ink);
-  --color-jade-soft: var(--qm-jade-soft);
-  --color-crimson: var(--qm-crimson);
-  --color-crimson-ink: var(--qm-crimson-ink);
-  --color-crimson-soft: var(--qm-crimson-soft);
+  --radius-mark: 2px;
+  --radius-tag: 3px;
+  --radius-ctl: 6px;
+  --radius-sheet: 12px;
+  --shadow-float: var(--qm-shadow);
 }
 
-/* Warm the neutral scale so every legacy stone-* utility lands on-palette. */
 @theme {
-  --color-stone-50: #fcf7f0;
-  --color-stone-100: #f6ede2;
-  --color-stone-200: #ecddcb;
-  --color-stone-300: #dcc6ae;
-  --color-stone-400: #b39a83;
-  --color-stone-500: #8f7462;
-  --color-stone-600: #6c5545;
-  --color-stone-700: #4f3d31;
-  --color-stone-800: #36281f;
-  --color-stone-900: #241914;
-  --color-stone-950: #160f0b;
-  --text-xs: 0.78rem;
-  --text-xs--line-height: 1.15rem;
+  --text-2xs: 11px;
+  --text-2xs--line-height: 16px;
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 13px;
+  --text-sm--line-height: 20px;
+  --text-base: 14px;
+  --text-base--line-height: 20px;
+  --text-md: 16px;
+  --text-md--line-height: 22px;
+  --text-lg: 20px;
+  --text-lg--line-height: 26px;
+
 }
 
 @layer base {
-  html,
+  html {
+    -webkit-text-size-adjust: 100%;
+    min-height: 100%;
+  }
   body {
     min-height: 100%;
+    background-color: var(--qm-paper);
+    color: var(--qm-ink);
     font-family: var(--font-sans);
+    font-size: 13px;
+    line-height: 20px;
+    font-feature-settings: "cv11", "ss03";
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
   }
-
-  body {
-    background-color: var(--qm-paper);
-    background-image: var(--qm-bg-image);
-    background-attachment: fixed;
-    color: var(--qm-ink);
-    font-size: 14px;
-  }
-
-  @media (hover: none), (pointer: coarse) {
+  @media (max-width: 1023.98px) {
     body {
-      background-attachment: scroll;
+      font-size: 14px;
     }
   }
-
-  @supports (-webkit-touch-callout: none) {
-    body {
-      background-attachment: scroll;
-    }
-  }
-
   ::selection {
-    background: color-mix(in oklab, var(--qm-ember) 28%, transparent);
+    background: color-mix(in srgb, var(--qm-accent) 26%, transparent);
   }
-
   :focus-visible {
-    outline: 2px solid var(--qm-ember-ink);
+    outline: 2px solid var(--qm-accent);
     outline-offset: 2px;
+    border-radius: 3px;
   }
-
+  /* The page heading receives focus on navigation so screen readers announce the new view; it is
+     not a control, so it shows no ring. */
+  [data-route-heading]:focus {
+    outline: none;
+  }
   code,
   kbd,
   pre,
+  samp,
   .font-mono {
     font-family: var(--font-mono);
-    font-feature-settings: "zero" 1;
+    font-feature-settings: "zero" 0;
+  }
+  button,
+  [role="button"],
+  summary,
+  label[for] {
+    cursor: pointer;
+  }
+  button:disabled {
+    cursor: not-allowed;
+  }
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in srgb, var(--qm-muted) 45%, transparent) transparent;
   }
 }
 
-/* ───────────────────────── Surfaces ───────────────────────── */
-/* Cards are solid surfaces. Nothing in the flow of the page uses backdrop-filter: a blur pass per
-   card buys no visible difference over a static page background and costs a compositor surface each. */
-.qm-card {
-  background: var(--qm-card-bg);
-  border: 1px solid var(--qm-line);
-  border-radius: var(--qm-radius-card);
-  box-shadow: var(--qm-shadow);
-}
-
-.qm-dialog {
-  background: var(--qm-surface);
-}
-
-/* Sticky chrome. Solid by default; the one blurred layer in the product is the top bar, and only
-   with full motion on a fine pointer (desktop). Phones, balanced and reduced motion stay solid. */
-.qm-chrome {
-  background: var(--qm-chrome-bg);
-}
-@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
-  @supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-    :root[data-motion="full"] .qm-chrome-blur {
-      background: color-mix(in oklab, var(--qm-paper) 82%, transparent);
-      -webkit-backdrop-filter: blur(14px) saturate(140%);
-      backdrop-filter: blur(14px) saturate(140%);
-    }
-  }
-}
-
-/* Dimmed backdrop behind dialogs and sheets: a flat scrim, no blur. */
-.qm-scrim {
-  background: color-mix(in oklab, #05080f 58%, transparent);
-}
-
-.qm-subcard {
-  background: var(--qm-sunk);
-  border: 1px solid color-mix(in oklab, var(--qm-line) 70%, transparent);
-  border-radius: var(--qm-radius-sub);
-}
-
-.qm-sun {
-  background: var(--qm-sun);
-}
-
-/* The sun gradient where text sits on it (hero, tier-1 buttons, the primary carrier segment): a per-skin
-   text-safe variant (every stop >= 4.5:1 against --qm-on-ember); falls back to the decorative gradient
-   where that already passes. */
-.qm-sun-ink {
-  background: var(--qm-sun-ink, var(--qm-sun));
-}
-
-.qm-sun-text {
-  background: var(--qm-sun);
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-}
-
-.qm-display {
-  font-family: var(--font-display);
-  font-weight: var(--qm-display-weight);
-  font-variation-settings: "SOFT" 100, "WONK" 0;
-  font-feature-settings: "lnum" 1, "tnum" 1;
-  letter-spacing: -0.02em;
-}
-
-.qm-tabular {
-  font-variant-numeric: tabular-nums lining-nums;
-}
-
-.qm-eyebrow {
-  font-size: 0.68rem;
-  font-weight: 700;
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
-  color: var(--qm-muted);
-}
-
-/* Legacy pipeline chevrons (kept for pages that still use them) */
-.qm-chevron {
-  border-radius: 0.6rem;
-}
-@media (min-width: 640px) {
-  .qm-chevron {
-    border-radius: 0;
-    clip-path: polygon(0% 0%, calc(100% - 10px) 0%, 100% 50%, calc(100% - 10px) 100%, 0% 100%, 10px 50%);
-  }
-  .qm-chevron-first {
-    clip-path: polygon(0% 0%, calc(100% - 10px) 0%, 100% 50%, calc(100% - 10px) 100%, 0% 100%);
-    border-top-left-radius: 0.6rem;
-    border-bottom-left-radius: 0.6rem;
-  }
-}
-
-/* ───────────────────────── Layout & density ───────────────────────── */
-@media (min-width: 1024px) {
-  :root[data-layout="rail"] .qm-subchips,
-  :root[data-layout="top"] .qm-subchips {
-    display: none;
-  }
-}
-:root[data-density="compact"] body {
-  font-size: 13px;
-}
-/* Card padding is a variable so pages using <Card>/Panel follow density. */
-:root {
-  --qm-pad: 1.25rem;
-}
-@media (min-width: 640px) {
-  :root {
-    --qm-pad: 1.5rem;
-  }
-  :root[data-density="compact"] {
-    --qm-pad: 1.1rem;
-  }
-}
-
-/* ───────────────────────── Motion ───────────────────────── */
-@keyframes qm-rise {
-  from {
-    opacity: 0;
-    transform: translateY(6px);
-  }
-  to {
-    opacity: 1;
-    transform: none;
-  }
-}
-.qm-rise {
-  animation: qm-rise 420ms cubic-bezier(0.2, 0.7, 0.2, 1) backwards;
-}
-
-/* Live-dot pulse: a ring on a pseudo-element, animated with transform and opacity only so it
-   stays on the compositor (the old version animated box-shadow and repainted every frame). */
-@keyframes qm-breathe {
-  0% {
-    transform: scale(1);
-    opacity: 0.45;
-  }
-  60%,
-  100% {
-    transform: scale(2.6);
-    opacity: 0;
-  }
-}
-.qm-live-dot {
-  position: relative;
-}
-.qm-live-dot::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  background: currentColor;
-  opacity: 0;
-  pointer-events: none;
-}
-:root[data-motion="full"] .qm-live-dot::after {
-  animation: qm-breathe 2.2s ease-out infinite;
-}
-
-@keyframes qm-sweep {
-  from {
-    transform: rotate(0deg);
-  }
-  to {
-    transform: rotate(360deg);
-  }
-}
-
-/* ───────────────────────── Futuristic Glass & Game-HUD Primitives ───────────────────────── */
 @layer components {
-  :root[data-skin="prism"] .qm-card:not(.qm-dialog),
-  .qm-reticle,
-  .qm-energy-shimmer {
-    position: relative;
+  /* ───────── Type ───────── */
+  /* Figures: every number that is a reading. Mono, tabular; sizes are in styles/app.css. */
+  .qm-fig {
+    font-family: var(--font-mono);
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "zero" 0;
+    letter-spacing: -0.01em;
   }
-}
-
-.qm-hud-card {
-  border-top-color: color-mix(in oklab, var(--qm-line-strong) 72%, rgba(255, 255, 255, 0.28));
-  transition:
-    border-color 240ms ease,
-    transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-@media (hover: hover) {
-  .qm-hud-card:hover {
-    border-color: var(--qm-line-strong);
-    transform: translateY(-1.5px);
+  /* ───────── State: a dot plus a word, never colour alone ───────── */
+  .qm-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex: none;
+    background: var(--qm-muted);
   }
-}
-
-.qm-reticle::before,
-.qm-reticle::after {
-  content: "";
-  position: absolute;
-  width: 8px;
-  height: 8px;
-  pointer-events: none;
-  opacity: 0.32;
-  transition: opacity 220ms ease, border-color 220ms ease;
-}
-.qm-reticle::before {
-  top: 6px;
-  left: 6px;
-  border-top: 1px solid var(--qm-ember-ink);
-  border-left: 1px solid var(--qm-ember-ink);
-  border-top-left-radius: 2px;
-}
-.qm-reticle::after {
-  right: 6px;
-  bottom: 6px;
-  border-right: 1px solid var(--qm-ember-ink);
-  border-bottom: 1px solid var(--qm-ember-ink);
-  border-bottom-right-radius: 2px;
-}
-@media (hover: hover) {
-  .qm-reticle:hover::before,
-  .qm-reticle:hover::after {
-    opacity: 0.72;
+  .qm-dot[data-tone="good"] {
+    background: var(--qm-good);
   }
-}
-
-.qm-spring-press {
-  transition:
-    transform 200ms cubic-bezier(0.22, 1, 0.36, 1),
-    background-color 180ms ease,
-    border-color 180ms ease,
-    color 180ms ease;
-}
-.qm-spring-press:active:not(:disabled) {
-  transform: scale(0.97);
-}
-
-/* Sliding selection pill under the active tab or chip. A tinted solid: it sits inside chrome that
-   is already opaque, so it needs no backdrop filter of its own. */
-.qm-glass-pill {
-  background: color-mix(in oklab, var(--qm-ember) 16%, var(--qm-raised));
-  border: 1px solid color-mix(in oklab, var(--qm-ember) 34%, var(--qm-line-strong));
-  box-shadow: 0 4px 14px -8px color-mix(in oklab, var(--qm-ember) 45%, transparent);
-}
-
-@keyframes qm-energy-shimmer {
-  0% {
-    transform: translateX(-120%) skewX(-18deg);
+  .qm-dot[data-tone="warn"] {
+    background: var(--qm-warn);
   }
-  100% {
-    transform: translateX(220%) skewX(-18deg);
+  .qm-dot[data-tone="bad"] {
+    background: var(--qm-bad);
   }
-}
-.qm-energy-shimmer {
-  overflow: hidden;
-}
-.qm-energy-shimmer::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  width: 55%;
-  pointer-events: none;
-  background: linear-gradient(
-    90deg,
-    transparent 0%,
-    rgba(255, 255, 255, 0.28) 50%,
-    transparent 100%
-  );
-  transform: translateX(-120%) skewX(-18deg);
-  animation: qm-energy-shimmer 2.8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
-  will-change: transform;
-}
+  .qm-dot[data-tone="info"] {
+    background: var(--qm-accent);
+  }
+  .qm-dot[data-hollow] {
+    background: transparent;
+    box-shadow: inset 0 0 0 1.5px var(--qm-muted);
+  }
 
-.qm-dormant-hatch {
-  background-image: repeating-linear-gradient(
-    -45deg,
-    transparent 0 4px,
-    color-mix(in oklab, var(--qm-ink) 9%, transparent) 4px 6px
-  );
-}
-
-/* Attention ring for long-lived warnings (failover, trial boot, bypassed lock). The ring is a
-   static box-shadow on a pseudo-element; only its opacity animates, which the compositor handles. */
-@keyframes qm-scan-alert {
-  0%,
-  100% {
+  /* ───────── Controls ───────── */
+  .qm-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    height: var(--qm-ctl-h);
+    padding: 0 14px;
+    border: 1px solid var(--qm-ctl);
+    border-radius: 6px;
+    background: transparent;
+    color: var(--qm-ink);
+    font-weight: 550;
+    white-space: nowrap;
+    user-select: none;
+    transition: background-color var(--qm-t-fast), border-color var(--qm-t-fast), color var(--qm-t-fast);
+  }
+  .qm-btn:hover:not(:disabled) {
+    background: var(--qm-fill);
+  }
+  .qm-btn:disabled {
     opacity: 0.4;
   }
-  50% {
-    opacity: 1;
+  .qm-btn-primary {
+    background: var(--qm-accent);
+    border-color: var(--qm-accent);
+    color: var(--qm-on-accent);
   }
-}
-.qm-scan-alert {
-  position: relative;
-}
-.qm-scan-alert::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  width: auto;
-  height: auto;
-  border: 0;
-  border-radius: inherit;
-  pointer-events: none;
-  opacity: 0.7;
-  box-shadow:
-    inset 0 0 0 1px color-mix(in oklab, var(--qm-alert-color, var(--qm-saffron)) 58%, transparent),
-    0 0 18px -4px color-mix(in oklab, var(--qm-alert-color, var(--qm-saffron)) 34%, transparent);
-}
-:root[data-motion="full"] .qm-scan-alert::after {
-  animation: qm-scan-alert 2.8s ease-in-out infinite;
+  .qm-btn-primary:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--qm-accent) 88%, var(--qm-ink));
+  }
+
+  .qm-input {
+    display: block;
+    width: 100%;
+    height: var(--qm-ctl-h);
+    padding: 0 10px;
+    border: 1px solid var(--qm-ctl);
+    border-radius: 6px;
+    background: var(--qm-raised);
+    color: var(--qm-ink);
+    transition: border-color var(--qm-t-fast);
+  }
+  .qm-input::placeholder {
+    color: var(--qm-muted);
+    font-family: var(--font-sans);
+  }
+  .qm-input:hover:not(:disabled) {
+    border-color: var(--qm-ink-2);
+  }
+  .qm-input:focus-visible {
+    outline-offset: 0;
+    border-color: var(--qm-accent);
+    border-radius: 6px;
+  }
+  .qm-input:disabled {
+    opacity: 0.55;
+    background: var(--qm-fill);
+  }
+  .qm-input[aria-invalid="true"] {
+    border-color: var(--qm-bad);
+  }
+  /* iOS zooms the page when a focused field is under 16 px. */
+  @media (pointer: coarse) {
+    .qm-input {
+      font-size: 16px;
+    }
+  }
+
+  /* ───────── Callout: the one message block (info, good, warn, bad) ───────── */
+  .qm-callout {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 8px 10px;
+    padding: 10px 12px;
+    border-left: 3px solid var(--qm-accent);
+    border-radius: 3px;
+    background: var(--qm-accent-soft);
+    color: var(--qm-ink);
+  }
+  .qm-callout[data-tone="good"] {
+    border-left-color: var(--qm-good);
+    background: var(--qm-good-soft);
+  }
+  .qm-callout[data-tone="warn"] {
+    border-left-color: var(--qm-warn);
+    background: var(--qm-warn-soft);
+  }
+  .qm-callout[data-tone="bad"] {
+    border-left-color: var(--qm-bad);
+    background: var(--qm-bad-soft);
+  }
+
+  /* ───────── Placeholders and assistive ───────── */
+  .qm-skel {
+    display: block;
+    border-radius: 3px;
+    background: var(--qm-fill);
+  }
+  .qm-sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
 }
 
-/* Leading-edge halo of the throughput waveform: positioned by the canvas code once per draw, pulsed
-   here on the compositor so the canvas itself can sleep between samples. */
-.qm-osc-halo {
-  position: absolute;
-  left: 0;
-  top: 0;
-  width: 14px;
-  height: 14px;
-  border-radius: 9999px;
-  pointer-events: none;
-  will-change: transform;
-}
-.qm-osc-halo::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  background: currentColor;
-  opacity: 0.22;
-}
-:root[data-motion="full"] .qm-osc-halo::after {
-  animation: qm-osc-halo 2s ease-in-out infinite;
-}
-@keyframes qm-osc-halo {
-  0%,
-  100% {
-    transform: scale(0.7);
-    opacity: 0.34;
-  }
-  50% {
-    transform: scale(1.05);
-    opacity: 0.16;
+/* ───────── Touch targets: 44 px in the smaller dimension on touch devices ───────── */
+@media (pointer: coarse) {
+  .qm-btn,
+  .qm-touch {
+    min-height: 44px;
+    min-width: 44px;
   }
 }
 
-@keyframes qm-page-enter {
-  from {
-    opacity: 0;
-    transform: translateY(10px) scale(0.992);
-  }
-  to {
-    opacity: 1;
-    transform: none;
-  }
-}
-.qm-page-enter {
-  animation: qm-page-enter 260ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
-}
-
-.qm-stagger > * {
-  animation: qm-page-enter 280ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
-}
-.qm-stagger > :nth-child(1) { animation-delay: 0ms; }
-.qm-stagger > :nth-child(2) { animation-delay: 35ms; }
-.qm-stagger > :nth-child(3) { animation-delay: 70ms; }
-.qm-stagger > :nth-child(4) { animation-delay: 105ms; }
-.qm-stagger > :nth-child(5) { animation-delay: 140ms; }
-.qm-stagger > :nth-child(6) { animation-delay: 175ms; }
-.qm-stagger > :nth-child(n + 7) { animation-delay: 195ms; }
-
-@keyframes qm-grade-slam {
-  0% {
-    opacity: 0;
-    transform: scale(0.72) translateY(6px);
-  }
-  100% {
-    opacity: 1;
-    transform: scale(1) translateY(0);
-  }
-}
-.qm-grade-slam {
-  animation: qm-grade-slam 380ms cubic-bezier(0.34, 1.56, 0.64, 1) backwards;
-}
-
-@keyframes qm-radar-ring {
-  0% {
-    transform: scale(0.35);
-    opacity: 0.65;
-  }
-  100% {
-    transform: scale(1.15);
-    opacity: 0;
-  }
-}
-.qm-radar-ring {
-  animation: qm-radar-ring 1.9s cubic-bezier(0.16, 1, 0.3, 1) infinite;
-  transform-origin: center;
-  transform-box: fill-box;
-}
-
-@keyframes qm-beacon-pulse {
-  0%,
-  100% {
-    transform: scale(1);
-    opacity: 0.85;
-  }
-  50% {
-    transform: scale(1.65);
-    opacity: 0.18;
-  }
-}
-.qm-beacon-pulse {
-  animation: qm-beacon-pulse 2.2s ease-in-out infinite;
-  transform-origin: center;
-  transform-box: fill-box;
-}
-
-@keyframes qm-flow-dash {
-  from {
-    stroke-dashoffset: 24;
-  }
-  to {
-    stroke-dashoffset: 0;
-  }
-}
-.qm-flow-dash {
-  animation: qm-flow-dash 1.1s linear infinite;
-}
-
-/* Motion modes.
-   full     : everything, including ambient loops (default on desktop).
-   balanced : interaction springs and entry transitions, no ambient loops (default on touch devices).
-   reduced  : no animation; also applied when the OS asks for reduced motion.
-   The ambient loops above are declared under [data-motion="full"], so balanced and reduced need
-   no overrides for them. */
-:root:not([data-motion="full"]) .qm-energy-shimmer::after,
-:root:not([data-motion="full"]) .qm-radar-ring,
-:root:not([data-motion="full"]) .qm-beacon-pulse,
-:root:not([data-motion="full"]) .qm-flow-dash {
-  animation: none;
-}
-:root:not([data-motion="full"]) .qm-energy-shimmer::after {
-  opacity: 0;
-}
-
-:root[data-motion="reduced"] .qm-rise,
-:root[data-motion="reduced"] .qm-page-enter,
-:root[data-motion="reduced"] .qm-stagger > *,
-:root[data-motion="reduced"] .qm-grade-slam,
-:root[data-motion="reduced"] .animate-pulse,
-:root[data-motion="reduced"] .animate-spin {
-  animation: none;
-}
-:root[data-motion="reduced"] .qm-hud-card:hover,
-:root[data-motion="reduced"] .qm-spring-press:active:not(:disabled) {
-  transform: none;
-}
-:root[data-motion="reduced"] * {
+/* ───────── Motion: transitions only, nothing loops (the spinner aside) ───────── */
+:root[data-motion="reduced"] *,
+:root[data-motion="reduced"] *::before,
+:root[data-motion="reduced"] *::after {
+  transition-duration: 0.01ms !important;
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
   scroll-behavior: auto !important;
 }
-
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
   *::after {
+    transition-duration: 0.01ms !important;
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
-  .qm-energy-shimmer::after {
-    opacity: 0;
-  }
-  .qm-hud-card:hover,
-  .qm-spring-press:active:not(:disabled) {
-    transform: none;
-  }
-}
-
-/* ───────────────────────── Touch targets ─────────────────────────
-   On touch devices every control is at least 44 px in its smaller dimension. Desktop density is
-   unchanged. `.qm-hit` extends the tap area of a small icon control without growing its box. */
-@media (pointer: coarse) {
-  .qm-btn,
-  .qm-touch,
-  .qm-field {
-    min-height: 44px;
-  }
-  .qm-btn,
-  .qm-touch {
-    min-width: 44px;
-  }
-  .qm-btn-lg {
-    min-height: 48px;
-  }
-  .qm-hit {
-    position: relative;
-  }
-  .qm-hit::before {
-    content: "";
-    position: absolute;
-    left: 50%;
-    top: 50%;
-    width: max(100%, 44px);
-    height: max(100%, 44px);
-    transform: translate(-50%, -50%);
-  }
-}
-
-/* ───────────────────────── Focus & assistive ───────────────────────── */
-.qm-sr-only {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  margin: -1px;
-  padding: 0;
-  overflow: hidden;
-  clip: rect(0, 0, 0, 0);
-  white-space: nowrap;
-  border: 0;
-}
-/* The page heading receives focus on navigation so screen readers announce the new view; it is
-   not a control, so it shows no ring. */
-[data-route-heading]:focus {
-  outline: none;
-}
-
-/* Glossary term: plain label, dotted underline, opens a short explanation. */
-.qm-term {
-  text-decoration: underline dotted color-mix(in oklab, currentColor 55%, transparent);
-  text-underline-offset: 3px;
-  cursor: help;
-}
-
-/* Horizontal chip rows fade at the edge that has more to scroll to. */
-.qm-fade-x {
-  -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 16px, #000 calc(100% - 28px), transparent 100%);
-  mask-image: linear-gradient(90deg, transparent 0, #000 16px, #000 calc(100% - 28px), transparent 100%);
-}
-
-/* Bottom sheet (phones) */
-@keyframes qm-sheet-in {
-  from {
-    transform: translateY(18px);
-    opacity: 0;
-  }
-  to {
-    transform: none;
-    opacity: 1;
-  }
-}
-.qm-sheet {
-  animation: qm-sheet-in 220ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
-}
-:root[data-motion="reduced"] .qm-sheet {
-  animation: none;
-}
-
-* {
-  scrollbar-width: thin;
-  scrollbar-color: color-mix(in oklab, var(--qm-muted) 45%, transparent) transparent;
 }

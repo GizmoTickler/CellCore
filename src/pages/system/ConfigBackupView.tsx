@@ -1,11 +1,15 @@
 import { useRef, useState } from "react";
-import { ArrowRight, Download, FileJson, RadioTower, Upload } from "lucide-react";
+import { ArrowRight, Download } from "lucide-react";
 import { ApiError, apiFetch } from "../../lib/api";
-import { cn } from "../../lib/utils";
-import { Badge, Button, Card, CardHeader, Switch } from "../../components/ui";
+import { Badge, Button, Callout, CardHeader, Cols, Field, StateWord, Switch } from "../../components/ui";
 import { useFailoverActive } from "../../components/obs";
 import { useToastStore } from "../../stores/toast-store";
-import { Mono, Notice, errText, useGuarded } from "../admin/shared";
+import { ConfirmDialog, FilePick, Mono, errText } from "../admin/shared";
+import { Step, Steps } from "./parts";
+import { formatDateTime } from "../../lib/format";
+
+/** The phrase the gateway asks for before it restores anything. */
+const RESTORE_PHRASE = "RESTORE";
 
 const BASE = "/api/v1/system/config-backup";
 const MAX_BYTES = 128 * 1024;
@@ -48,38 +52,38 @@ function ItemRow({ item, checked, onToggle }: { item: ItemPreview; checked: bool
   const [open, setOpen] = useState(false);
   const n = item.changes.length;
   return (
-    <li className="py-3">
+    <li className="border-b border-rule py-2.5">
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-[13px] font-semibold text-ink">{item.label}</span>
+            <span className="font-[550] text-ink">{item.label}</span>
             {!item.applicable ? (
-              <Badge variant="neutral">not in bundle</Badge>
+              <Badge>Not in the file</Badge>
             ) : n === 0 ? (
-              <Badge variant="neutral">no change</Badge>
+              <Badge>Same as now</Badge>
             ) : (
               <Badge variant={item.radio ? "warning" : "info"}>
                 {n} change{n === 1 ? "" : "s"}
               </Badge>
             )}
           </div>
-          {item.note && <p className="mt-1 text-[12px] text-saffron-ink">{item.note}</p>}
+          {item.note && <p className="mt-1 text-xs text-warn-ink">{item.note}</p>}
           {n > 0 && (
-            <button type="button" className="mt-1 text-[12px] font-semibold text-ember-ink cursor-pointer" onClick={() => setOpen((x) => !x)} aria-expanded={open}>
-              {open ? "Hide changes" : "Show changes"}
+            <button type="button" className="qm-link qm-hit mt-1 text-xs" onClick={() => setOpen((x) => !x)} aria-expanded={open}>
+              {open ? "Hide the changes" : "Show the changes"}
             </button>
           )}
         </div>
         <Switch checked={checked} onChange={onToggle} disabled={!item.applicable} ariaLabel={`Restore ${item.label}`} />
       </div>
       {open && n > 0 && (
-        <ul className="mt-2 space-y-1 rounded-xl border border-line bg-sunk p-2.5">
+        <ul className="mt-2 space-y-1.5 rounded-ctl bg-fill p-2.5">
           {item.changes.map((c) => (
-            <li key={c.field} className="grid gap-1 text-[12px] sm:grid-cols-[minmax(0,12rem)_1fr]">
+            <li key={c.field} className="grid gap-x-3 gap-y-0.5 text-xs sm:grid-cols-[minmax(0,12rem)_1fr]">
               <Mono className="text-muted">{c.field}</Mono>
               <span className="flex min-w-0 flex-wrap items-center gap-1.5">
-                <Mono className="text-ink-2 line-through decoration-1">{show(c.from)}</Mono>
-                <ArrowRight className="h-3 w-3 shrink-0 text-muted" />
+                <Mono className="text-muted line-through decoration-1">{show(c.from)}</Mono>
+                <ArrowRight className="h-3 w-3 shrink-0 text-muted" aria-label="becomes" />
                 <Mono className="text-ink">{show(c.to)}</Mono>
               </span>
             </li>
@@ -92,7 +96,8 @@ function ItemRow({ item, checked, onToggle }: { item: ItemPreview; checked: bool
 
 export function ConfigBackupView() {
   const toast = useToastStore((s) => s.push);
-  const guard = useGuarded();
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [applying, setApplying] = useState(false);
   const failoverLive = useFailoverActive();
   const fileRef = useRef<HTMLInputElement>(null);
   const [identifiers, setIdentifiers] = useState(false);
@@ -114,9 +119,9 @@ export function ConfigBackupView() {
       a.download = `cellcore-config-${b.createdAt}.json`;
       a.click();
       window.setTimeout(() => URL.revokeObjectURL(url), 5000);
-      toast("Configuration exported", "success", b.radio ? "Includes the current radio preferences." : "The modem did not answer; radio preferences are not included.");
+      toast("Settings file downloaded", "success", b.radio ? "It includes the current radio settings." : "The modem did not answer, so the radio settings are not in it.");
     } catch (e) {
-      toast("Export failed", "error", errText(e));
+      toast("Couldn't make the settings file", "error", errText(e));
     } finally {
       setExporting(false);
     }
@@ -135,7 +140,7 @@ export function ConfigBackupView() {
     setBundle(null);
     if (!f) return;
     if (f.size > MAX_BYTES) {
-      toast("File too large", "error", "Configuration bundles are well under 128 KiB.");
+      toast("That file is too large", "error", "A settings file is smaller than 128 KB.");
       reset();
       return;
     }
@@ -146,7 +151,7 @@ export function ConfigBackupView() {
       try {
         json = JSON.parse(text);
       } catch {
-        throw new Error("Not a JSON file");
+        throw new Error("This is not a settings file (it is not JSON).");
       }
       const p = await apiFetch<Preview>(`${BASE}/preview`, { method: "POST", body: text });
       setBundle({ name: f.name, json });
@@ -154,7 +159,7 @@ export function ConfigBackupView() {
       setSelected(Object.fromEntries(p.items.map((i) => [i.id, i.defaultSelected])));
     } catch (e) {
       const errs = e instanceof ApiError && Array.isArray(e.data?.errors) ? (e.data?.errors as string[]) : [];
-      toast("Bundle rejected", "error", errs.length ? errs.slice(0, 3).join("; ") : errText(e));
+      toast("Couldn't read that settings file", "error", errs.length ? errs.slice(0, 3).join("; ") : errText(e));
       reset();
     } finally {
       setChecking(false);
@@ -164,146 +169,154 @@ export function ConfigBackupView() {
   const items = preview?.items ?? [];
   const chosen = items.filter((i) => selected[i.id] && i.applicable);
   const chosenRadio = chosen.filter((i) => i.radio);
+  const blocked = failoverLive || Boolean(preview?.failoverActive);
 
-  const apply = () => {
+  async function apply() {
     if (!bundle || chosen.length === 0) return;
-    guard.run({
-      title: "Restore the selected settings?",
-      body: (
-        <>
-          <p>
-            {chosen.length} item{chosen.length === 1 ? "" : "s"} from <b>{bundle.name}</b> are written over the current configuration, settings first and radio
-            items last. There is no undo; export the current configuration first if unsure.
-          </p>
-          {chosenRadio.length > 0 && (
-            <p className="text-crimson-ink text-[12.5px]">
-              Radio: {chosenRadio.map((i) => i.label).join(", ")}. The cellular link can drop while these apply.
-            </p>
-          )}
-        </>
-      ),
-      confirmLabel: "Restore",
-      action: (confirm) =>
-        apiFetch<{ status: string; results: ItemResult[] }>(`${BASE}/apply`, {
-          method: "POST",
-          body: JSON.stringify({ bundle: bundle.json, items: chosen.map((i) => i.id), ...(confirm ? { confirm } : {}) }),
-        }),
-      onDone: (res) => {
-        setResults(res.results);
-        const failed = res.results.filter((r) => !r.ok).length;
-        toast(failed ? "Restore finished with errors" : "Configuration restored", failed ? "error" : "success", failed ? `${failed} item(s) failed` : undefined);
-        reset();
-      },
-    });
-  };
+    setApplying(true);
+    try {
+      const res = await apiFetch<{ status: string; results: ItemResult[] }>(`${BASE}/apply`, {
+        method: "POST",
+        body: JSON.stringify({ bundle: bundle.json, items: chosen.map((i) => i.id), confirm: RESTORE_PHRASE }),
+      });
+      setConfirmOpen(false);
+      setResults(res.results);
+      const failed = res.results.filter((r) => !r.ok).length;
+      toast(failed ? "Restore finished, with errors" : "Settings restored", failed ? "error" : "success", failed ? `${failed} of ${res.results.length} items could not be restored. See the list.` : undefined);
+      reset();
+    } catch (e) {
+      setConfirmOpen(false);
+      toast("Couldn't restore the settings", "error", errText(e));
+    } finally {
+      setApplying(false);
+    }
+  }
 
   const group = (radio: boolean) => items.filter((i) => i.radio === radio);
+  const toggle = (id: string) => (v: boolean) => setSelected((s) => ({ ...s, [id]: v }));
 
   return (
-    <div className="space-y-5">
-      <div className="grid gap-5 lg:grid-cols-12">
-        <Card className="min-w-0 lg:col-span-5">
-          <CardHeader title="Export settings" subtitle="CellCore configuration as a versioned JSON bundle" icon={<Download className="h-4 w-4" />} />
-          <div className="space-y-4">
-            <p className="text-[13px] text-ink-2">
-              Units, monitoring, maintenance, data plan, TTL/MTU/DNS policy, APN profiles, the cell-lock schedule, dataplane/kernel tuning config, radio tuning
-              settings, and the radio preferences read from the modem now (bands, network mode, cell locks, carrier firmware).
-            </p>
-            <Notice tone="info" title="Never included (by design)">
-              The SMTP password, API tokens, login sessions, and Qualcomm EFS NV / XQCN factory calibration items (never auto-overwritten on restore; back up
-              XQCN separately with QPST/QFIL if needed). For OpenWrt itself use Admin › Backup &amp; Restore.
-            </Notice>
-            <Switch
-              label="Include SIM identifiers"
-              description="ICCID and IMEI in APN profiles. Needed to restore profiles on a different gateway; treat the file as private."
-              checked={identifiers}
-              onChange={setIdentifiers}
-            />
-            <Button variant="primary" onClick={exportBundle} disabled={exporting}>
-              <FileJson className="h-4 w-4" />
-              {exporting ? "Reading modem…" : "Download bundle"}
-            </Button>
+    <section className="qm-section" aria-labelledby="cc-cfg-backup">
+      <CardHeader
+        title={<span id="cc-cfg-backup">CellCore settings</span>}
+        subtitle="The settings of this console and the modem: units, alerts, the data plan, connection profiles, bands and locks. Use it to move a setup to another gateway or to go back after an experiment."
+      />
+      <Cols ratio="even" first>
+        <div>
+          <h3 className="mb-1 font-semibold text-ink">Save to a file</h3>
+          <p className="max-w-prose text-xs text-muted">
+            Downloads one JSON file with the settings as they are now, including the radio settings read from the modem. It never contains the email
+            password, API tokens, sign-in sessions or the modem's factory calibration.
+          </p>
+          <div className="mt-2 border-t border-rule">
+            <Field label="Include the SIM and device numbers" hint="ICCID and IMEI inside connection profiles. Needed to restore profiles on a different gateway. Keep such a file private.">
+              <Switch checked={identifiers} onChange={setIdentifiers} ariaLabel="Include the SIM and device numbers" />
+            </Field>
           </div>
-        </Card>
+          <Button className="mt-3" variant="primary" onClick={exportBundle} loading={exporting}>
+            {!exporting && <Download className="h-4 w-4" aria-hidden />}
+            {exporting ? "Reading the modem…" : "Download the settings file"}
+          </Button>
+        </div>
 
-        <Card className="min-w-0 lg:col-span-7">
-          <CardHeader title="Restore settings" subtitle="Check what would change, pick items, then apply" icon={<Upload className="h-4 w-4" />} />
-          <div className="space-y-4">
-            <input
-              ref={fileRef}
-              type="file"
-              accept=".json,application/json"
-              className="block w-full text-[13px] text-ink-2 file:mr-3 file:cursor-pointer file:rounded-full file:border file:border-line file:bg-raised file:px-3 file:py-1.5 file:text-[12.5px] file:font-semibold file:text-ink"
-              onChange={(e) => void choose(e.target.files?.[0] ?? null)}
-              aria-label="Configuration bundle"
-            />
-            {checking && <p className="text-[12.5px] text-muted">Validating and comparing with the current configuration…</p>}
-            {!preview && !checking && <p className="text-[12.5px] text-muted">Nothing is changed until you review the differences and confirm.</p>}
-
-            {preview && (
-              <>
-                <Notice tone="info" title={`Exported ${new Date(preview.bundle.createdAt * 1000).toLocaleString()} · v${preview.bundle.appVersion}`}>
-                  {preview.bundle.profiles} APN profile{preview.bundle.profiles === 1 ? "" : "s"}
-                  {preview.bundle.includesIdentifiers ? " with SIM identifiers" : " without SIM identifiers"}
-                  {preview.bundle.hasRadio ? ", radio preferences included." : ", no radio preferences."}
-                </Notice>
-                {(failoverLive || preview.failoverActive) && (
-                  <Notice tone="danger" title="WAN is failed over to this modem">
-                    Restores are refused while traffic depends on the cellular link. Try again after it fails back.
-                  </Notice>
-                )}
-
-                <div>
-                  <div className="qm-eyebrow">Settings</div>
-                  <ul className="divide-y divide-line">
+        <div>
+          <h3 className="mb-3 font-semibold text-ink">Restore from a file</h3>
+          <Steps label="Restore settings from a file">
+            <Step n={1} title="Choose the settings file" state={preview ? "done" : "current"} hint="Nothing changes yet. The gateway only compares the file with the current settings.">
+              <FilePick inputRef={fileRef} accept=".json,application/json" label="Choose a file" fileName={bundle?.name} busy={checking} onFile={(f) => void choose(f)} />
+              {preview && (
+                <p className="mt-2 text-xs text-muted">
+                  Saved {formatDateTime(preview.bundle.createdAt)} by version <span className="qm-fig">{preview.bundle.appVersion}</span>.{" "}
+                  {preview.bundle.profiles} connection profile{preview.bundle.profiles === 1 ? "" : "s"}
+                  {preview.bundle.includesIdentifiers ? " with SIM numbers" : " without SIM numbers"}
+                  {preview.bundle.hasRadio ? ", radio settings included." : ", no radio settings."}
+                </p>
+              )}
+            </Step>
+            <Step n={2} title="Pick what to restore" state={preview ? "current" : "todo"} hint={preview ? undefined : "The list of differences appears here once a file is chosen."}>
+              {preview && (
+                <>
+                  <h4 className="qm-eyebrow">Settings</h4>
+                  <ul className="mt-1 border-t border-rule">
                     {group(false).map((i) => (
-                      <ItemRow key={i.id} item={i} checked={Boolean(selected[i.id])} onToggle={(v) => setSelected((s) => ({ ...s, [i.id]: v }))} />
+                      <ItemRow key={i.id} item={i} checked={Boolean(selected[i.id])} onToggle={toggle(i.id)} />
                     ))}
                   </ul>
-                </div>
-
-                <div className="rounded-2xl border border-saffron/45 p-3">
-                  <div className="flex items-center gap-2 text-[12.5px] font-semibold text-saffron-ink">
-                    <RadioTower className="h-4 w-4" /> Radio (applied last, off by default)
+                  {group(true).length > 0 && (
+                    <>
+                      <h4 className="qm-eyebrow mt-4">Radio</h4>
+                      <p className="mt-1 text-xs text-muted">Off unless you turn them on. They change how the modem connects, are applied last, and the cellular link can drop while they apply.</p>
+                      <ul className="mt-1 border-t border-rule">
+                        {group(true).map((i) => (
+                          <ItemRow key={i.id} item={i} checked={Boolean(selected[i.id])} onToggle={toggle(i.id)} />
+                        ))}
+                      </ul>
+                    </>
+                  )}
+                </>
+              )}
+            </Step>
+            <Step n={3} title="Restore" state={preview ? "current" : "todo"} hint={preview ? "The chosen items replace the current settings. There is no undo, so save the current settings to a file first if you are unsure." : undefined}>
+              {preview && (
+                <>
+                  {blocked && (
+                    <Callout tone="warn" className="mb-3" title="The internet is running on this modem right now">
+                      Restoring is refused while the connection depends on the cellular link. Try again once the main connection is back.
+                    </Callout>
+                  )}
+                  <div className="flex flex-wrap gap-2">
+                    <Button variant={chosenRadio.length ? "danger" : "primary"} onClick={() => setConfirmOpen(true)} disabled={chosen.length === 0 || blocked}>
+                      Restore {chosen.length} item{chosen.length === 1 ? "" : "s"}…
+                    </Button>
+                    <Button variant="ghost" onClick={reset}>
+                      Cancel
+                    </Button>
                   </div>
-                  <p className="mt-1 text-[12px] text-muted">These change how the modem attaches. Pick each one deliberately; the link can drop while they apply.</p>
-                  <ul className="divide-y divide-line">
-                    {group(true).map((i) => (
-                      <ItemRow key={i.id} item={i} checked={Boolean(selected[i.id])} onToggle={(v) => setSelected((s) => ({ ...s, [i.id]: v }))} />
-                    ))}
-                  </ul>
-                </div>
+                </>
+              )}
+            </Step>
+          </Steps>
 
-                <div className="flex flex-wrap items-center justify-end gap-2">
-                  <Button variant="secondary" onClick={reset} disabled={guard.busy}>
-                    Discard
-                  </Button>
-                  <Button
-                    variant={chosenRadio.length ? "danger" : "primary"}
-                    onClick={apply}
-                    disabled={guard.busy || chosen.length === 0 || failoverLive || preview.failoverActive}
-                  >
-                    Restore {chosen.length || ""} item{chosen.length === 1 ? "" : "s"}…
-                  </Button>
-                </div>
-              </>
-            )}
-
-            {results && (
-              <ul className="space-y-1 rounded-xl border border-line bg-sunk p-3">
+          {results && (
+            <div className="mt-4" aria-live="polite">
+              <h4 className="qm-eyebrow">Result of the last restore</h4>
+              <ul className="mt-1 border-t border-rule">
                 {results.map((r) => (
-                  <li key={r.id} className="flex flex-wrap items-center gap-2 text-[12.5px]">
-                    <Badge variant={r.ok ? "success" : "danger"}>{r.ok ? "ok" : "failed"}</Badge>
+                  <li key={r.id} className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 border-b border-rule py-2 text-xs">
+                    <StateWord tone={r.ok ? "good" : "bad"}>{r.ok ? "Restored" : "Failed"}</StateWord>
                     <Mono className="text-ink">{r.id}</Mono>
-                    <span className={cn("min-w-0", r.ok ? "text-muted" : "text-crimson-ink")}>{r.message}</span>
+                    <span className="min-w-0 text-muted">{r.message}</span>
                   </li>
                 ))}
               </ul>
-            )}
-          </div>
-        </Card>
-      </div>
-      {guard.modal}
-    </div>
+            </div>
+          )}
+        </div>
+      </Cols>
+
+      <ConfirmDialog
+        open={confirmOpen}
+        onClose={() => setConfirmOpen(false)}
+        title="Restore these settings?"
+        phrase={RESTORE_PHRASE}
+        confirmLabel={`Restore ${chosen.length} item${chosen.length === 1 ? "" : "s"}`}
+        busy={applying}
+        onConfirm={() => void apply()}
+      >
+        <p>
+          {chosen.length} item{chosen.length === 1 ? "" : "s"} from <b className="break-all">{bundle?.name}</b> replace the current settings. This cannot be undone.
+        </p>
+        <ul className="list-disc pl-5 text-xs text-ink-2">
+          {chosen.map((i) => (
+            <li key={i.id}>{i.label}</li>
+          ))}
+        </ul>
+        {chosenRadio.length > 0 && (
+          <Callout tone="warn" title="The cellular link can drop">
+            {chosenRadio.map((i) => i.label).join(", ")} change how the modem connects. It reconnects by itself, usually within a minute.
+          </Callout>
+        )}
+      </ConfirmDialog>
+    </section>
   );
 }

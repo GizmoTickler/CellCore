@@ -1,362 +1,44 @@
-import { Suspense, lazy, memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import {
-  AlertTriangle,
-  ArrowDownRight,
-  ArrowLeft,
-  ArrowRight,
-  ArrowUpRight,
-  Bookmark,
-  CheckCircle2,
-  ChevronDown,
-  ChevronUp,
-  Compass,
-  Copy,
-  Crosshair,
-  Play,
-  Radio,
-  RotateCcw,
-  Sparkles,
-  Sun,
-  Trash2,
-  Volume2,
-  VolumeX,
-  Zap,
-} from "lucide-react";
-import { Badge, Button, Card, Input, LiveDot, Skeleton } from "../../components/ui";
-import { playHudLock, triggerHaptic } from "../../lib/hud-fx";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ChevronDown, ChevronUp } from "lucide-react";
+import { Button, Callout, Cols, PageHeader, SegmentedTabs, Skeleton } from "../../components/ui";
+import { triggerHaptic } from "../../lib/haptics";
 import { useThemeStore } from "../../stores/theme-store";
-import { holdTelemetry } from "../../stores/ws-store";
-import { RollingNumber } from "../../lib/motion";
-import { cn, copyToClipboard } from "../../lib/utils";
+import { holdTelemetry, useWsStore } from "../../stores/ws-store";
+import { copyToClipboard } from "../../lib/utils";
 import type { AntennaAlignState } from "../../types/cellcore";
-import { TONE_BG, TONE_TEXT, rsrpPct, rsrpTone, rsrpWord } from "./shared";
+import { AimActionBar, AimActionButtons, AimSettings } from "./aim/AimActions";
+import { AimAntennas, AimLink } from "./aim/AimAntennas";
+import { AimPositions } from "./aim/AimPositions";
+import { AimBlock, AimHero, AimScale, type AimReading } from "./aim/AimReadout";
+import { AimTrace } from "./aim/AimTrace";
+import { JackMapper } from "./aim/JackMapper";
+import {
+  AUDIO_VOL_KEY,
+  CHAINS,
+  JACK_SLOTS,
+  changeOver10s,
+  computeAimScore,
+  labelSortRank,
+  loadBookmarks,
+  loadSavedVolume,
+  saveBookmarks,
+  speakText,
+  useAimHistory,
+  useIsDesktop,
+  type AlignBookmark,
+  type AudioMode,
+  type FocusTarget,
+  type Labels,
+  type Vec,
+} from "./aim/model";
+import { formatClock } from "../../lib/format";
 
-const TowerFinderCard = lazy(() =>
-  import("../../components/TowerFinderCard").then((m) => ({ default: m.TowerFinderCard }))
-);
+const TowerFinderCard = lazy(() => import("../../components/TowerFinderCard").then((m) => ({ default: m.TowerFinderCard })));
 
-type Vec = (number | null)[];
-type AudioMode = "off" | "voice" | "tone" | "geiger";
-type FocusTarget = "all" | 0 | 1 | 2 | 3;
-
-interface AlignBookmark {
-  id: string;
-  label: string;
-  meanRsrp: number | null;
-  peakMeanRsrp: number | null;
-  meanSinr: number | null;
-  spread: number | null;
-  pci: number | null;
-  band: string;
-  beam: number | null;
-  ts: string;
-}
-
-const BOOKMARKS_KEY = "qm.align.bookmarks.v1";
-const AUDIO_VOL_KEY = "qm.align.volume.v1";
-
-const CHAINS = [
-  { idx: 0 as const, id: "RX0", name: "Main (PRX)", role: "PRX · TX0", tx: "TX0" },
-  { idx: 1 as const, id: "RX1", name: "Diversity (DRX)", role: "DRX", tx: null },
-  { idx: 2 as const, id: "RX2", name: "MIMO 3", role: "MIMO · TX1", tx: "TX1" },
-  { idx: 3 as const, id: "RX3", name: "MIMO 4", role: "MIMO", tx: null },
-] as const;
-
-const JACK_SLOTS = [
-  { slot: 0, title: "Jack 1 · Far Left" },
-  { slot: 1, title: "Jack 2 · Ctr Left" },
-  { slot: 2, title: "Jack 3 · Ctr Right" },
-  { slot: 3, title: "Jack 4 · Far Right" },
-] as const;
-
-const HISTORY = 90; // ~36 s at 400 ms
-
-function loadBookmarks(): AlignBookmark[] {
-  try {
-    const raw = window.localStorage.getItem(BOOKMARKS_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as AlignBookmark[]).slice(0, 25) : [];
-  } catch {
-    return [];
-  }
-}
-
-function saveBookmarks(list: AlignBookmark[]) {
-  try {
-    window.localStorage.setItem(BOOKMARKS_KEY, JSON.stringify(list.slice(0, 25)));
-  } catch {
-    // ignore storage errors
-  }
-}
-
-function loadSavedVolume(): number {
-  try {
-    const v = Number(window.localStorage.getItem(AUDIO_VOL_KEY));
-    if (Number.isFinite(v) && v >= 0.2 && v <= 1) return v;
-  } catch {
-    // ignore
-  }
-  return 0.75;
-}
-
-function computeAimScore(rsrpVal: number | null, sinrVal: number | null): number {
-  if (rsrpVal == null) return 0;
-  return Math.max(0, Math.min(100, Math.round(((rsrpVal + 125) / 55) * 70 + ((sinrVal ?? 5) + 5) * 1.2)));
-}
-
-/** Sort rank so physical left-to-right jack labels display in natural bulkhead order. */
-function labelSortRank(label: string, fallbackIdx: number): number {
-  const s = label.toLowerCase();
-  if (s.includes("jack 1") || s.includes("j1") || s.includes("far left") || s.includes("port 1")) return 0;
-  if (s.includes("jack 2") || s.includes("j2") || s.includes("ctr left") || s.includes("center left") || s.includes("port 2")) return 1;
-  if (s.includes("jack 3") || s.includes("j3") || s.includes("ctr right") || s.includes("center right") || s.includes("port 3")) return 2;
-  if (s.includes("jack 4") || s.includes("j4") || s.includes("far right") || s.includes("port 4")) return 3;
-  return 10 + fallbackIdx;
-}
-
-/** Half-ring "aim score" gauge with a best-seen tick. */
-/** Memoised: re-renders only when the score or the session best changes, not on every sample. */
-const AimGauge = memo(function AimGauge({ score, best }: { score: number; best: number }) {
-  const gid = useId().replace(/:/g, "");
-  const r = 80;
-  const cx = 100;
-  const cy = 96;
-  const pt = (frac: number, rad = r) => {
-    const a = Math.PI * (1 - frac);
-    return [cx + rad * Math.cos(a), cy - rad * Math.sin(a)] as const;
-  };
-  const arc = (from: number, to: number) => {
-    const [x1, y1] = pt(from);
-    const [x2, y2] = pt(to);
-    return `M ${x1} ${y1} A ${r} ${r} 0 0 1 ${x2} ${y2}`;
-  };
-  const f = Math.max(0.005, Math.min(1, score / 100));
-  const [kx, ky] = pt(f);
-  const [b1x, b1y] = pt(best / 100, r - 14);
-  const [b2x, b2y] = pt(best / 100, r + 14);
-  const ticks = Array.from({ length: 11 }, (_, i) => {
-    const [x1, y1] = pt(i / 10, r - 16);
-    const [x2, y2] = pt(i / 10, r - (i % 5 === 0 ? 24 : 20));
-    return (
-      <line
-        key={i}
-        x1={x1}
-        y1={y1}
-        x2={x2}
-        y2={y2}
-        strokeWidth={i % 5 === 0 ? 1.6 : 1}
-        strokeLinecap="round"
-        className="stroke-line-strong"
-      />
-    );
-  });
-  return (
-    <svg viewBox="0 0 200 112" className="w-full max-w-[260px] overflow-visible" aria-hidden>
-      <defs>
-        <linearGradient id={`aim-${gid}`} x1="0" y1="0" x2="1" y2="0">
-          <stop offset="0%" style={{ stopColor: "var(--qm-berry)" }} />
-          <stop offset="50%" style={{ stopColor: "var(--qm-ember)" }} />
-          <stop offset="100%" style={{ stopColor: "var(--qm-saffron)" }} />
-        </linearGradient>
-      </defs>
-      <path d={arc(0, 1)} fill="none" strokeWidth="14" strokeLinecap="round" className="stroke-line" />
-      {ticks}
-      <path d={arc(0, f)} fill="none" stroke={`url(#aim-${gid})`} strokeWidth="22" strokeLinecap="round" opacity=".16" />
-      <path d={arc(0, f)} fill="none" stroke={`url(#aim-${gid})`} strokeWidth="14" strokeLinecap="round" />
-      {best > 0 && (
-        <line x1={b1x} y1={b1y} x2={b2x} y2={b2y} strokeWidth="2.5" strokeLinecap="round" style={{ stroke: "var(--qm-ink)" }}>
-          <title>Best this session: {best}</title>
-        </line>
-      )}
-      <circle cx={kx} cy={ky} r="8" style={{ fill: "var(--qm-raised)", stroke: "var(--qm-ember)" }} strokeWidth="3" />
-    </svg>
-  );
-});
-
-/** Rolling trace of RSRP (selected chain or 4-chain mean) with peak-hold line. */
-const Trace = memo(function Trace({ points, peak }: { points: number[]; peak: number | null }) {
-  const gid = useId().replace(/:/g, "");
-  const W = 600;
-  const H = 156;
-  if (points.length < 2) {
-    return (
-      <div className="flex h-[156px] items-center justify-center rounded-2xl border border-dashed border-line-strong text-[12.5px] text-muted">
-        Waiting for live 400 ms samples…
-      </div>
-    );
-  }
-  const all = peak != null ? [...points, peak] : points;
-  const lo = Math.floor(Math.min(...all) - 2);
-  const hi = Math.ceil(Math.max(...all) + 2);
-  const y = (v: number) => H - ((v - lo) / (hi - lo || 1)) * H;
-  const span = Math.min(HISTORY, Math.max(points.length, 24));
-  const x = (i: number) => (i / (span - 1)) * W;
-  const off = span - points.length;
-  const line = points.map((v, i) => `${i === 0 ? "M" : "L"} ${x(i + off).toFixed(1)} ${y(v).toFixed(1)}`).join(" ");
-  const area = `${line} L ${x(span - 1)} ${H} L ${x(off)} ${H} Z`;
-  const last = points[points.length - 1];
-  return (
-    <div className="relative">
-      <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" className="h-[156px] w-full overflow-visible">
-        <defs>
-          <linearGradient id={`tr-${gid}`} x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" style={{ stopColor: "var(--qm-ember)", stopOpacity: 0.34 }} />
-            <stop offset="100%" style={{ stopColor: "var(--qm-ember)", stopOpacity: 0 }} />
-          </linearGradient>
-        </defs>
-        {[0.25, 0.5, 0.75].map((g) => (
-          <line key={g} x1="0" x2={W} y1={H * g} y2={H * g} className="stroke-line" strokeDasharray="2 6" vectorEffect="non-scaling-stroke" />
-        ))}
-        {peak != null && (
-          <line x1="0" x2={W} y1={y(peak)} y2={y(peak)} strokeWidth="1.5" strokeDasharray="6 5" vectorEffect="non-scaling-stroke" style={{ stroke: "var(--qm-berry)" }} />
-        )}
-        <path d={area} fill={`url(#tr-${gid})`} />
-        <path d={line} fill="none" strokeWidth="2.75" strokeLinejoin="round" strokeLinecap="round" vectorEffect="non-scaling-stroke" style={{ stroke: "var(--qm-ember)" }} />
-      </svg>
-      <span
-        className="pointer-events-none absolute right-0 h-3.5 w-3.5 -translate-y-1/2 translate-x-1/2 rounded-full border-2 border-raised bg-ember shadow"
-        style={{ top: `${(y(last) / H) * 100}%` }}
-      />
-      <div className="pointer-events-none absolute inset-y-0 left-1 flex flex-col justify-between py-0.5 text-[11px] font-semibold text-muted qm-tabular">
-        <span>{hi} dBm</span>
-        <span>{lo} dBm</span>
-      </div>
-      {peak != null && (
-        <span
-          className="pointer-events-none absolute right-2 -translate-y-full rounded-full bg-berry-soft px-2 py-0.5 text-[10.5px] font-bold text-berry-ink qm-tabular"
-          style={{ top: `${(y(peak) / H) * 100}%` }}
-        >
-          peak {peak}
-        </span>
-      )}
-    </div>
-  );
-});
-
-/** Clickable vertical level meter for one receive chain (click to solo/focus!). */
-const ChainMeter = memo(function ChainMeter({
-  id,
-  name,
-  jackLabel,
-  tx,
-  rsrp,
-  peak,
-  sinr,
-  peakSinr,
-  rsrq,
-  focused,
-  dimmed,
-  idx,
-  onSelect,
-}: {
-  id: string;
-  name: string;
-  jackLabel: string;
-  tx: string | null;
-  rsrp: number | null;
-  peak: number | null;
-  sinr: number | null;
-  peakSinr: number | null;
-  rsrq: number | null;
-  focused: boolean;
-  dimmed: boolean;
-  idx: number;
-  /** Stable callback (receives the chain index) so the memo holds between samples. */
-  onSelect: (idx: number) => void;
-}) {
-  const tone = rsrpTone(rsrp);
-  const gap = rsrp != null && peak != null ? Math.round((rsrp - peak) * 10) / 10 : null;
-  const atPeak = gap != null && gap >= -1;
-  return (
-    <button
-      type="button"
-      onClick={() => onSelect(idx)}
-      aria-pressed={focused}
-      className={cn(
-        "qm-subcard qm-hud-card qm-spring-press flex flex-col p-3.5 sm:p-4 min-w-0 text-left transition-all cursor-pointer",
-        focused
-          ? "qm-reticle ring-2 ring-ember bg-raised shadow-[var(--qm-shadow)]"
-          : "hover:border-line-strong",
-        dimmed && "opacity-65 hover:opacity-100"
-      )}
-    >
-      <div className="flex items-center justify-between gap-1 w-full">
-        <span className="flex items-center gap-1.5 min-w-0">
-          <span className="font-mono text-[12.5px] font-bold text-ink">{id}</span>
-          {tx && <span className="rounded bg-ember-soft px-1.5 py-0.5 text-[9.5px] font-bold text-ember-ink">{tx}</span>}
-          {focused && <span className="rounded bg-jade-soft px-1.5 py-0.5 text-[9.5px] font-bold text-jade-ink">SOLO</span>}
-        </span>
-        <span className="truncate text-[11px] font-semibold text-ember-ink">
-          {jackLabel || <span className="font-normal text-muted">{name}</span>}
-        </span>
-      </div>
-      <div className="mt-3 flex items-end gap-3 w-full">
-        <div className="relative h-32 sm:h-40 w-5 sm:w-6 shrink-0 overflow-hidden rounded-full bg-line/80">
-          <div
-            className={cn("absolute inset-x-0 bottom-0 rounded-full transition-[height] duration-300 ease-out", TONE_BG[tone])}
-            style={{ height: `${rsrpPct(rsrp)}%` }}
-          />
-          {peak != null && (
-            <div
-              className="absolute inset-x-0 h-[3px] bg-berry transition-[bottom] duration-300"
-              style={{ bottom: `calc(${rsrpPct(peak)}% - 1.5px)` }}
-              title={`Peak ${peak} dBm`}
-            />
-          )}
-        </div>
-        <div className="min-w-0 pb-0.5">
-          <div className={cn("qm-display text-[1.75rem] sm:text-[2.15rem] font-semibold leading-none qm-tabular", rsrp == null ? "text-muted" : "text-ink")}>
-            {rsrp ?? "—"}
-          </div>
-          <div className="mt-1 text-[11px] font-semibold text-muted">dBm RSRP</div>
-          <div className={cn("mt-2 text-[12px] font-semibold", TONE_TEXT[tone])}>{rsrpWord(rsrp)}</div>
-        </div>
-      </div>
-      <div className="mt-3 space-y-1 border-t border-line pt-2.5 text-[11.5px] qm-tabular w-full">
-        <div className="flex justify-between gap-2">
-          <span className="text-muted">vs peak</span>
-          <span className={cn("font-semibold", gap == null ? "text-muted" : atPeak ? "text-jade-ink" : "text-berry-ink")}>
-            {gap == null ? "—" : atPeak ? "at peak" : `${gap} dB`}
-          </span>
-        </div>
-        <div className="flex justify-between gap-2">
-          <span className="text-muted">SINR</span>
-          <span className="font-semibold text-ink-2">
-            {sinr ?? "—"}
-            <span className="text-muted font-normal"> / {peakSinr ?? "—"}</span>
-          </span>
-        </div>
-        <div className="flex justify-between gap-2">
-          <span className="text-muted">RSRQ</span>
-          <span className="font-semibold text-ink-2">{rsrq ?? "—"}</span>
-        </div>
-      </div>
-    </button>
-  );
-});
-
-function skewTone(db: number | null | undefined): "success" | "warning" | "danger" | "neutral" {
-  if (db == null) return "neutral";
-  if (db <= 3) return "success";
-  if (db <= 6) return "warning";
-  return "danger";
-}
-
-function speakText(text: string, volume: number) {
-  try {
-    if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
-    window.speechSynthesis.cancel();
-    const u = new SpeechSynthesisUtterance(text);
-    u.rate = 1.15;
-    u.pitch = 1.0;
-    u.volume = Math.max(0.2, Math.min(1, volume));
-    window.speechSynthesis.speak(u);
-  } catch {
-    // ignore speech synthesis errors
-  }
-}
-
+/**
+ * Antenna Aim. This file is the controller: what is being aimed, the sound, the wake lock, the
+ * jack detection, handover watch and the marked positions. What is drawn lives in ./aim/.
+ */
 export function AlignView({
   active,
   samples,
@@ -392,13 +74,13 @@ export function AlignView({
   onResetPeaks: () => void;
   onResetChainPeak?: (chainIdx: number) => void;
   antennaLabels?: string[];
-  onSaveAntennaLabels?: (labels: [string, string, string, string]) => void;
+  onSaveAntennaLabels?: (labels: Labels) => void;
 }) {
   const [focus, setFocus] = useState<FocusTarget>("all");
-  const [meanTrace, setMeanTrace] = useState<number[]>([]);
-  const [chainTraces, setChainTraces] = useState<[number[], number[], number[], number[]]>([[], [], [], []]);
-  const [bestMeanScore, setBestMeanScore] = useState(0);
-  const [bestChainScores, setBestChainScores] = useState<[number, number, number, number]>([0, 0, 0, 0]);
+  const history = useAimHistory();
+  // Best aim scores this session. Kept in a ref and raised while rendering (a maximum, so doing it
+  // twice changes nothing): a state update per sample would re-render the view once more per frame.
+  const bestScoresRef = useRef<{ mean: number; chains: [number, number, number, number] }>({ mean: 0, chains: [0, 0, 0, 0] });
 
   const [audioMode, setAudioMode] = useState<AudioMode>("off");
   const [volume, setVolume] = useState<number>(loadSavedVolume);
@@ -414,7 +96,7 @@ export function AlignView({
 
   // Port identification & label editor state
   const [mapperOpen, setMapperOpen] = useState(false);
-  const [draftLabels, setDraftLabels] = useState<[string, string, string, string]>(["", "", "", ""]);
+  const [draftLabels, setDraftLabels] = useState<Labels>(["", "", "", ""]);
   const [detectStep, setDetectStep] = useState<number | null>(null); // 0..3 jack slot
   const [detectAssigned, setDetectAssigned] = useState<(number | null)[]>([null, null, null, null]); // slot -> chainIdx
   const [detectBaseline, setDetectBaseline] = useState<(number | null)[]>([null, null, null, null]);
@@ -425,9 +107,8 @@ export function AlignView({
   const [bookmarks, setBookmarks] = useState<AlignBookmark[]>(loadBookmarks);
   const [copiedBookmarks, setCopiedBookmarks] = useState(false);
   const [handover, setHandover] = useState<{ from: string; to: string } | null>(null);
-  const [justHitPeak, setJustHitPeak] = useState(false);
-  const [lockPulseSeq, setLockPulseSeq] = useState(0);
-  const peakPulseTimerRef = useRef<number | null>(null);
+  // The sound to return to when the bar's sound button turns it back on.
+  const lastSoundRef = useRef<AudioMode>("tone");
 
   const audioCtxRef = useRef<AudioContext | null>(null);
   const masterBusRef = useRef<DynamicsCompressorNode | null>(null);
@@ -444,7 +125,7 @@ export function AlignView({
   const lastSpokenAtRef = useRef<number>(0);
   const lastSpokenValRef = useRef<number | null>(null);
 
-  const normLabels: [string, string, string, string] = useMemo(
+  const normLabels: Labels = useMemo(
     () => [
       antennaLabels?.[0]?.trim() ?? "",
       antennaLabels?.[1]?.trim() ?? "",
@@ -473,14 +154,20 @@ export function AlignView({
   const focusCur = focus === "all" ? summary.meanCur : (rsrp[focus] ?? null);
   const focusPeak = focus === "all" ? summary.meanPeak : (peakRsrp[focus] ?? null);
   const focusSinr = focus === "all" ? summary.meanSinr : (sinr[focus] ?? null);
-  const focusPeakSinr = focus === "all" ? (summary.peakMeanSinr ?? null) : (peakSinr[focus] ?? null);
   const focusScore = focus === "all" ? summary.score : computeAimScore(focusCur, focusSinr);
-  const focusBest = focus === "all" ? bestMeanScore : bestChainScores[focus];
-  const focusTrace = focus === "all" ? meanTrace : chainTraces[focus];
-  const focusTitle =
-    focus === "all"
-      ? "All 4 Antennas (Average)"
-      : `${CHAINS[focus].id} · ${normLabels[focus] || CHAINS[focus].role}`;
+  {
+    const best = bestScoresRef.current;
+    if (summary.meanCur != null) best.mean = Math.max(best.mean, summary.score);
+    for (const c of CHAINS) best.chains[c.idx] = Math.max(best.chains[c.idx], computeAimScore(rsrp[c.idx] ?? null, sinr[c.idx] ?? null));
+  }
+  const focusBest = focus === "all" ? bestScoresRef.current.mean : bestScoresRef.current.chains[focus];
+  const focusRsrq = useMemo(() => {
+    if (focus !== "all") return rsrq[focus] ?? null;
+    const live = rsrq.filter((v): v is number => v != null);
+    return live.length > 0 ? Math.round((live.reduce((a, b) => a + b, 0) / live.length) * 10) / 10 : null;
+  }, [focus, rsrq]);
+  const focusTrace = history.trace(focus);
+  const focusTitle = focus === "all" ? "All antennas" : normLabels[focus] ? `${normLabels[focus]} (${CHAINS[focus].id})` : CHAINS[focus].id;
 
   const liveFocusRef = useRef({
     focus,
@@ -710,10 +397,6 @@ export function AlignView({
 
   useEffect(() => {
     return () => {
-      if (peakPulseTimerRef.current != null) {
-        window.clearTimeout(peakPulseTimerRef.current);
-        peakPulseTimerRef.current = null;
-      }
       stopToneNodes();
       if (typeof window !== "undefined" && "speechSynthesis" in window) {
         try {
@@ -774,12 +457,9 @@ export function AlignView({
   // Reset all traces & peaks when Reset All Peaks clicked
   useEffect(() => {
     if (resetSeq === 0) return;
-    setMeanTrace([]);
-    setChainTraces([[], [], [], []]);
-    setBestMeanScore(0);
-    setBestChainScores([0, 0, 0, 0]);
+    history.clear();
+    bestScoresRef.current = { mean: 0, chains: [0, 0, 0, 0] };
     setHandover(null);
-    setJustHitPeak(false);
     prevFocusPeakRef.current = null;
     lastSpokenValRef.current = null;
     baseCellRef.current =
@@ -793,7 +473,6 @@ export function AlignView({
   useEffect(() => {
     prevFocusPeakRef.current = focusPeak;
     lastSpokenValRef.current = null;
-    setJustHitPeak(false);
   }, [focus]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // WebSocket-driven trace updates, Voice readout, Peak chime & Port Auto-Detect
@@ -802,37 +481,13 @@ export function AlignView({
     if (sampleKey === lastSampleKeyRef.current) return;
     lastSampleKeyRef.current = sampleKey;
 
-    if (summary.meanCur != null) {
-      setMeanTrace((t) => [...t.slice(-(HISTORY - 1)), summary.meanCur!]);
-      setBestMeanScore((b) => Math.max(b, summary.score));
-    }
-    setChainTraces((prev) => [
-      rsrp[0] != null ? [...prev[0].slice(-(HISTORY - 1)), rsrp[0]] : prev[0],
-      rsrp[1] != null ? [...prev[1].slice(-(HISTORY - 1)), rsrp[1]] : prev[1],
-      rsrp[2] != null ? [...prev[2].slice(-(HISTORY - 1)), rsrp[2]] : prev[2],
-      rsrp[3] != null ? [...prev[3].slice(-(HISTORY - 1)), rsrp[3]] : prev[3],
-    ]);
-    setBestChainScores((prev) => [
-      Math.max(prev[0], computeAimScore(rsrp[0] ?? null, sinr[0] ?? null)),
-      Math.max(prev[1], computeAimScore(rsrp[1] ?? null, sinr[1] ?? null)),
-      Math.max(prev[2], computeAimScore(rsrp[2] ?? null, sinr[2] ?? null)),
-      Math.max(prev[3], computeAimScore(rsrp[3] ?? null, sinr[3] ?? null)),
-    ]);
+    // The fast stream records itself as frames arrive; without it, record what the page was given.
+    if (!align) history.push(Date.now(), rsrp);
 
     // Peak detector for currently focused target
     const isNewPeak =
       focusPeak != null && prevFocusPeakRef.current != null && focusPeak > prevFocusPeakRef.current;
     if (isNewPeak) {
-      setJustHitPeak(true);
-      setLockPulseSeq((n) => n + 1);
-      if (peakPulseTimerRef.current != null) {
-        window.clearTimeout(peakPulseTimerRef.current);
-      }
-      peakPulseTimerRef.current = window.setTimeout(() => {
-        setJustHitPeak(false);
-        peakPulseTimerRef.current = null;
-      }, 2400);
-
       if (audioMode === "voice") {
         speakText(`Minus ${Math.abs(Math.round(focusPeak))}, new peak`, volume);
         lastSpokenAtRef.current = Date.now();
@@ -846,8 +501,7 @@ export function AlignView({
           navigator.vibrate(30);
         }
       } else {
-        // AlignView's own audio is OFF — softly cue HUD lock SFX/haptic if user opted into hudSfx
-        playHudLock();
+        // The view's own audio is off: a short vibration marks the peak instead.
         if (haptics) triggerHaptic(10);
       }
     }
@@ -906,7 +560,7 @@ export function AlignView({
               const slotTitle = JACK_SLOTS[detectStep].title;
               const nextAssigned = [...detectAssigned];
               nextAssigned[detectStep] = top.ch;
-              const nextLabels: [string, string, string, string] = [...draftLabels] as [string, string, string, string];
+              const nextLabels: Labels = [...draftLabels] as Labels;
               nextLabels[top.ch] = slotTitle;
 
               // If 3 jacks are assigned, the 4th remaining jack maps deterministically to the last chain!
@@ -922,7 +576,7 @@ export function AlignView({
                 setDetectAssigned(nextAssigned);
                 setDraftLabels(nextLabels);
                 setDetectStep(null);
-                setDetectLastMsg(`Mapped all 4 jacks! (${slotTitle} → RX${top.ch}, auto-completed remaining port)`);
+                setDetectLastMsg(`All four jacks identified. ${slotTitle} is RX${top.ch}; the last one was filled in.`);
                 playChime("peak", true);
                 speakText(`${slotTitle} is R X ${top.ch}. All four ports mapped!`, volume);
                 onSaveAntennaLabels?.(nextLabels);
@@ -933,7 +587,7 @@ export function AlignView({
                 setDetectStep(nextStep);
                 setDetectBaseline([rsrp[0] ?? null, rsrp[1] ?? null, rsrp[2] ?? null, rsrp[3] ?? null]);
                 detectHitStreakRef.current = { chain: -1, count: 0 };
-                setDetectLastMsg(`Detected ${slotTitle} → RX${top.ch}! Now touch/loosen ${JACK_SLOTS[nextStep].title}…`);
+                setDetectLastMsg(`${slotTitle} is RX${top.ch}. Now cover or loosen ${JACK_SLOTS[nextStep].title}.`);
                 playChime("confirm", true);
                 speakText(`R X ${top.ch}. Next, touch ${JACK_SLOTS[nextStep].title}`, volume);
               }
@@ -999,6 +653,7 @@ export function AlignView({
         }
         return;
       }
+      lastSoundRef.current = next;
       ensureAudioGraph();
       if (next === "voice") {
         const curTxt = focusCur != null ? `minus ${Math.abs(Math.round(focusCur))}` : "waiting for signal";
@@ -1055,19 +710,11 @@ export function AlignView({
       onResetPeaks();
     } else {
       onResetChainPeak(focus);
-      setChainTraces((prev) => {
-        const next: [number[], number[], number[], number[]] = [...prev] as [number[], number[], number[], number[]];
-        next[focus] = rsrp[focus] != null ? [rsrp[focus]!] : [];
-        return next;
-      });
-      setBestChainScores((prev) => {
-        const next: [number, number, number, number] = [...prev] as [number, number, number, number];
-        next[focus] = computeAimScore(rsrp[focus] ?? null, sinr[focus] ?? null);
-        return next;
-      });
+      history.restartChain(focus);
+      bestScoresRef.current.chains[focus] = computeAimScore(rsrp[focus] ?? null, sinr[focus] ?? null);
       prevFocusPeakRef.current = rsrp[focus] ?? null;
     }
-  }, [focus, onResetChainPeak, onResetPeaks, rsrp, sinr]);
+  }, [focus, history, onResetChainPeak, onResetPeaks, rsrp, sinr]);
 
   // Laptop keyboard shortcuts (0 = All, 1-4 = ordered antennas, N = Next, R = Reset Peak, M = Audio)
   useEffect(() => {
@@ -1101,22 +748,22 @@ export function AlignView({
     setDetectBaseline([rsrp[0] ?? null, rsrp[1] ?? null, rsrp[2] ?? null, rsrp[3] ?? null]);
     detectHitStreakRef.current = { chain: -1, count: 0 };
     setDetectStep(0);
-    setDetectLastMsg(`Step 1 of 4: Cover with your hand or loosen ${JACK_SLOTS[0].title}…`);
+    setDetectLastMsg(`Step 1 of 4. Cover with your hand, or loosen, ${JACK_SLOTS[0].title}.`);
     playChime("confirm", true);
     speakText(`Touch or loosen ${JACK_SLOTS[0].title}`, volume);
   };
 
-  const applyPresetLabels = (preset: [string, string, string, string]) => {
+  const applyPresetLabels = (preset: Labels) => {
     setDraftLabels(preset);
     setDetectStep(null);
-    setDetectLastMsg("Applied preset jack labels.");
+    setDetectLastMsg("Preset names applied.");
     onSaveAntennaLabels?.(preset);
   };
 
   const addBookmark = () => {
     const defaultName =
       focus === "all"
-        ? `${bookmarks.length + 1} · All 4`
+        ? `${bookmarks.length + 1} · All antennas`
         : `${bookmarks.length + 1} · ${CHAINS[focus].id}`;
     const label = bookmarkLabel.trim() || defaultName;
     const entry: AlignBookmark = {
@@ -1129,7 +776,7 @@ export function AlignView({
       pci: align?.servingPci ?? null,
       band: align?.servingBand ?? "",
       beam: align?.ssbBeamId ?? null,
-      ts: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
+      ts: formatClock(new Date(), true),
     };
     const next = [entry, ...bookmarks].slice(0, 25);
     setBookmarks(next);
@@ -1173,893 +820,243 @@ export function AlignView({
     return bestId;
   }, [bookmarks]);
 
-  const prevWindow = focusTrace.length > 6 ? focusTrace.slice(-7, -2).reduce((a, b) => a + b, 0) / 5 : null;
-  const delta = prevWindow != null && focusCur != null ? Math.round((focusCur - prevWindow) * 10) / 10 : 0;
-  const trend = delta > 0.6 ? "up" : delta < -0.6 ? "down" : "flat";
-  const scoreTone = focusScore >= 70 ? "jade" : focusScore >= 45 ? "saffron" : focusCur == null ? "muted" : "crimson";
-  const peakGap = focusCur != null && focusPeak != null ? Math.round((focusCur - focusPeak) * 10) / 10 : null;
-  const isPeakLocked = peakGap != null && peakGap >= -1;
-  const showNewPeakPill = justHitPeak || (peakGap != null && peakGap >= 0 && focusPeak != null && samples > 1);
-  const heroDecimals = focus === "all" ? 1 : 0;
 
-  return (
-    <div className="flex flex-col gap-4 sm:gap-5">
-      {/* 1. Target Antenna Selector + Hands-Free Audio Controls */}
-      <Card className="p-3.5 sm:p-4 space-y-3.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <div className="text-[11px] font-bold uppercase tracking-wider text-muted">
-              1. Select What You Are Adjusting
-            </div>
-            <p className="text-[12px] text-muted">
-              Solo a single antenna to get full 1:1 dB sensitivity &amp; audio feedback without the other 3 averaging it out
-            </p>
-          </div>
-          <Button
-            size="sm"
-            variant={mapperOpen ? "primary" : "secondary"}
-            onClick={() => {
-              setMapperOpen((v) => !v);
-              if (mapperOpen) setDetectStep(null);
-            }}
-          >
-            <Crosshair className="h-3.5 w-3.5" />
-            {normLabels.some((l) => l) ? "Edit Jack Map" : "Identify Jacks"}
+  const stale = useWsStore((s) => s.stale);
+  const isDesktop = useIsDesktop();
+  const change10 = changeOver10s(focusTrace);
+  const activeChains = align?.activeChains ?? rsrp.filter((v) => v != null).length;
+  const reading: AimReading = {
+    target: focusTitle,
+    rsrp: focusCur,
+    sinr: focusSinr,
+    rsrq: focusRsrq,
+    peak: focusPeak,
+    change: change10,
+    samples: align?.samples ?? samples,
+    sampleKey: `${align?.updatedAtMs ?? 0}:${align?.samples ?? samples}`,
+    active,
+    stale,
+  };
+
+  const closeMapper = () => {
+    setMapperOpen(false);
+    setDetectStep(null);
+  };
+
+  const testSound = () => {
+    if (audioMode === "voice") {
+      speakText(`${focus === "all" ? "All four" : CHAINS[focus].id}, ${focusCur != null ? `minus ${Math.abs(Math.round(focusCur))} d B m` : "ready"}`, volume);
+    } else {
+      playChime("confirm", true);
+    }
+  };
+
+  const actions = {
+    audioMode,
+    onToggleSound: () => selectAudioMode(audioMode === "off" ? lastSoundRef.current : "off"),
+    onMark: addBookmark,
+    canMark: focusCur != null,
+    markCount: bookmarks.length,
+    onResetPeak: handleResetActivePeak,
+    resetLabel: focus === "all" ? "Reset best" : `Reset ${CHAINS[focus].id} best`,
+    resetting: busy === "align-reset",
+  };
+
+  const targetPicker = (
+    <SegmentedTabs
+      ariaLabel="What to aim"
+      stretch
+      className={isDesktop ? undefined : "w-full"}
+      value={String(focus)}
+      onChange={(id) => selectFocus(id === "all" ? "all" : (Number(id) as FocusTarget))}
+      options={[{ id: "all", label: "All" }, ...orderedChains.map((c) => ({ id: String(c.idx), label: c.id }))]}
+    />
+  );
+
+  const handoverNote = handover && (
+    <Callout
+      tone="warn"
+      role="alert"
+      className={isDesktop ? "mt-4" : "mt-4"}
+      title="The modem moved to a different cell"
+      action={
+        <Button
+          size="sm"
+          onClick={() => {
+            baseCellRef.current = { pci: align?.servingPci ?? null, band: align?.servingBand ?? "" };
+            setHandover(null);
+            onResetPeaks();
+          }}
+        >
+          Reset best
+        </Button>
+      }
+    >
+      From <span className="qm-fig">{handover.from}</span> to <span className="qm-fig">{handover.to}</span>. The best reading was taken on the old cell and may not
+      apply to this one.{" "}
+      <Button
+        variant="link"
+        onClick={() => {
+          baseCellRef.current = { pci: align?.servingPci ?? null, band: align?.servingBand ?? "" };
+          lastObservedCellRef.current = baseCellRef.current;
+          setHandover(null);
+        }}
+      >
+        Keep it
+      </Button>
+    </Callout>
+  );
+
+  const trace = <AimTrace points={focusTrace} peak={focusPeak} title={focusTitle} height={isDesktop ? 180 : 140} />;
+
+  const antennas = (
+    <AimAntennas
+      chains={orderedChains}
+      labels={normLabels}
+      rsrp={rsrp}
+      sinr={sinr}
+      rsrq={rsrq}
+      peakRsrp={peakRsrp}
+      peakSinr={peakSinr}
+      focus={focus}
+      align={align}
+      activeChains={activeChains}
+      onSelect={toggleChain}
+      onIdentify={() => setMapperOpen(true)}
+    />
+  );
+
+  const positions = (
+    <AimPositions
+      bookmarks={bookmarks}
+      bestId={bestBookmarkId}
+      label={bookmarkLabel}
+      onLabel={setBookmarkLabel}
+      onAdd={addBookmark}
+      canAdd={focusCur != null}
+      onRemove={removeBookmark}
+      onClear={clearBookmarks}
+      onCopy={copyBookmarksTable}
+      copied={copiedBookmarks}
+      showAdd={isDesktop}
+    />
+  );
+
+  const link = <AimLink align={align} score={focusCur == null ? null : focusScore} bestScore={focusBest} />;
+
+  const settings = (
+    <AimSettings
+      audioMode={audioMode}
+      onAudioMode={selectAudioMode}
+      volume={volume}
+      onCycleVolume={cycleVolume}
+      onTestSound={testSound}
+      wakeSupported={wakeSupported}
+      wakeEnabled={wakeEnabled}
+      wakeActive={wakeActive}
+      onWake={(next) => wakeSupported && setWakeEnabled(next)}
+      keepAwake={keepAwake}
+      onKeepAwake={onToggleKeepAwake}
+      keepAwakeBusy={busy === "align-awake"}
+      haptics={haptics}
+      onHaptics={setHaptics}
+    />
+  );
+
+  const tower = (
+    <section className="qm-section" aria-labelledby="aim-tower">
+      <div className="qm-sec-h !mb-0">
+        <h2 className="qm-eyebrow" id="aim-tower">
+          Tower direction
+        </h2>
+        <span className="text-xs text-muted max-sm:hidden">Compass bearing to the tower, a sweep log and a sightline map</span>
+        <div className="qm-meta">
+          <Button variant="ghost" size="sm" aria-expanded={showOutdoorTools} aria-controls="aim-tower-body" onClick={() => setShowOutdoorTools((v) => !v)}>
+            {showOutdoorTools ? "Hide" : "Show"}
+            {showOutdoorTools ? <ChevronUp className="h-3.5 w-3.5" aria-hidden /> : <ChevronDown className="h-3.5 w-3.5" aria-hidden />}
           </Button>
-        </div>
-
-        {/* Tactile Target Pills: All 4 + Each Antenna */}
-        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 qm-tabular">
-          <button
-            type="button"
-            onClick={() => selectFocus("all")}
-            className={cn(
-              "flex flex-col justify-between rounded-2xl border p-3 text-left transition-all cursor-pointer min-h-[68px]",
-              focus === "all"
-                ? "border-ember bg-ember-soft/45 ring-2 ring-ember"
-                : "border-line bg-sunk/70 hover:border-line-strong"
-            )}
-          >
-            <div className="flex items-center justify-between gap-1">
-              <span className="text-[12px] font-bold text-ink">All 4</span>
-              <span className="text-[10px] font-semibold text-muted">Panel</span>
-            </div>
-            <div className="mt-1 flex items-baseline justify-between gap-1">
-              <span className={cn("qm-display text-[1.25rem] font-semibold leading-none", TONE_TEXT[rsrpTone(summary.meanCur)])}>
-                {summary.meanCur ?? "—"}
-              </span>
-              <span className="text-[10.5px] text-muted">
-                {align?.rsrpSpread != null ? `Δ${align.rsrpSpread}dB` : "dBm"}
-              </span>
-            </div>
-          </button>
-
-          {orderedChains.map((c, posIdx) => {
-            const val = rsrp[c.idx] ?? null;
-            const isSel = focus === c.idx;
-            const jLabel = normLabels[c.idx];
-            return (
-              <button
-                key={c.id}
-                type="button"
-                onClick={() => selectFocus(isSel ? "all" : c.idx)}
-                title={`Shortcut key: ${posIdx + 1}`}
-                className={cn(
-                  "flex flex-col justify-between rounded-2xl border p-3 text-left transition-all cursor-pointer min-h-[68px]",
-                  isSel
-                    ? "border-ember bg-ember-soft/45 ring-2 ring-ember"
-                    : "border-line bg-sunk/70 hover:border-line-strong"
-                )}
-              >
-                <div className="flex items-center justify-between gap-1 min-w-0">
-                  <span className="font-mono text-[12px] font-bold text-ink">{c.id}</span>
-                  {c.tx ? (
-                    <span className="rounded bg-ember-soft px-1.5 py-0.5 text-[9.5px] font-bold text-ember-ink">{c.tx}</span>
-                  ) : (
-                    <span className="text-[10px] text-muted">{c.role}</span>
-                  )}
-                </div>
-                {jLabel && (
-                  <div className="truncate text-[11px] font-semibold text-ember-ink mt-0.5">{jLabel}</div>
-                )}
-                <div className="mt-1 flex items-baseline justify-between gap-1">
-                  <span className={cn("qm-display text-[1.25rem] font-semibold leading-none", TONE_TEXT[rsrpTone(val)])}>
-                    {val ?? "—"}
-                  </span>
-                  <span className="text-[10.5px] text-muted">
-                    {sinr[c.idx] != null ? `${sinr[c.idx]}dB` : "idle"}
-                  </span>
-                </div>
-              </button>
-            );
-          })}
-        </div>
-
-        {/* Audio Mode Bar + Volume + Test + Keep-Awake + Reset */}
-        <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-line">
-          <div className="inline-flex rounded-xl border border-line bg-sunk p-1 gap-1" role="group" aria-label="Audio feedback mode">
-            {(
-              [
-                { id: "off", label: "Mute" },
-                { id: "voice", label: "Voice" },
-                { id: "tone", label: "Tone" },
-                { id: "geiger", label: "Geiger" },
-              ] as const
-            ).map((m) => (
-              <button
-                key={m.id}
-                type="button"
-                onClick={() => selectAudioMode(m.id)}
-                className={cn(
-                  "rounded-lg px-2.5 py-1.5 text-[12px] font-semibold transition-colors cursor-pointer flex items-center gap-1.5",
-                  audioMode === m.id
-                    ? "bg-ember text-on-ember shadow-sm"
-                    : "text-ink-2 hover:text-ink"
-                )}
-              >
-                {m.id === "off" ? <VolumeX className="h-3.5 w-3.5" /> : m.id === "voice" ? <Volume2 className="h-3.5 w-3.5" /> : null}
-                {m.label}
-              </button>
-            ))}
-          </div>
-
-          <Button
-            size="sm"
-            variant="secondary"
-            onClick={cycleVolume}
-            title="Cycle audio loudness (40% / 75% / 100%)"
-          >
-            Vol {Math.round(volume * 100)}%
-          </Button>
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => {
-              if (audioMode === "voice") {
-                speakText(
-                  `${focus === "all" ? "All four" : CHAINS[focus].id}, ${focusCur != null ? `minus ${Math.abs(Math.round(focusCur))} d B m` : "ready"}`,
-                  volume
-                );
-              } else {
-                playChime("confirm", true);
-              }
-            }}
-            title="Play an audible test sound to verify laptop speakers"
-          >
-            <Play className="h-3.5 w-3.5" />
-            Test sound
-          </Button>
-
-          <div className="sm:ml-auto flex flex-wrap items-center gap-2">
-            <Button
-              size="sm"
-              variant="secondary"
-              onClick={handleResetActivePeak}
-              disabled={busy === "align-reset"}
-            >
-              <RotateCcw className="h-3.5 w-3.5" />
-              {focus === "all" ? "Reset all peaks" : `Reset ${CHAINS[focus].id} peak`}
-            </Button>
-            <Button
-              size="sm"
-              variant={keepAwake ? "primary" : "secondary"}
-              onClick={() => onToggleKeepAwake(!keepAwake)}
-              disabled={busy === "align-awake"}
-              title="1 Hz 32 KiB cellular keep-alive burst keeps secondary RX2/RX3 chains awake continuously"
-            >
-              <Zap className="h-3.5 w-3.5" />
-              {keepAwake ? "4×4 Awake: ON" : "4×4 Awake: OFF"}
-            </Button>
-            <Button
-              size="sm"
-              variant={wakeEnabled ? "primary" : "ghost"}
-              disabled={!wakeSupported}
-              onClick={() => wakeSupported && setWakeEnabled((v) => !v)}
-              title={wakeSupported ? "Keep screen from dimming while aiming" : "Screen Wake Lock requires HTTPS"}
-            >
-              <Sun className="h-3.5 w-3.5" />
-              {!wakeSupported
-                ? "HTTPS required"
-                : wakeEnabled
-                  ? wakeActive
-                    ? "Screen Awake"
-                    : "Wake…"
-                  : "Wake Lock"}
-            </Button>
-          </div>
-        </div>
-      </Card>
-
-      {/* Guided Port Identifier & Jack Label Editor Drawer */}
-      {mapperOpen && (
-        <Card className="border-ember/50 bg-raised p-4 space-y-3.5">
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div>
-              <h3 className="qm-display text-[1.05rem] font-semibold text-ink flex items-center gap-2">
-                <Sparkles className="h-4 w-4 text-ember-ink" /> Identify Which Physical Jack Maps to RX0–RX3
-              </h3>
-              <p className="text-[12px] text-muted mt-0.5">
-                Auto-detect ports hands-free by touching/loosening one antenna at a time, or apply a 1-click hardware preset. Saved to the modem.
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              {detectStep == null ? (
-                <Button size="sm" variant="primary" onClick={startAutoDetect}>
-                  <Crosshair className="h-3.5 w-3.5" />
-                  Start Guided Auto-Detect
-                </Button>
-              ) : (
-                <Button size="sm" variant="secondary" onClick={() => setDetectStep(null)}>
-                  Stop Auto-Detect
-                </Button>
-              )}
-              <Button size="sm" variant="ghost" onClick={() => { setMapperOpen(false); setDetectStep(null); }}>
-                Close
-              </Button>
-            </div>
-          </div>
-
-          {detectStep != null && (
-            <div className="rounded-2xl border border-ember/45 bg-ember-soft/30 p-3.5 flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <div className="text-[12px] font-bold uppercase tracking-wide text-ember-ink">
-                  Auto-Detecting · Step {detectStep + 1} of 4 ({JACK_SLOTS[detectStep].title})
-                </div>
-                <div className="text-[13.5px] font-semibold text-ink mt-0.5">
-                  Wrap your hand tightly around (or unscrew) <span className="underline">{JACK_SLOTS[detectStep].title}</span> until it shifts ≥5 dB…
-                </div>
-                {detectLastMsg && <div className="text-[12px] text-muted mt-1">{detectLastMsg}</div>}
-              </div>
-              <Button
-                size="sm"
-                variant="secondary"
-                onClick={() => setDetectBaseline([rsrp[0] ?? null, rsrp[1] ?? null, rsrp[2] ?? null, rsrp[3] ?? null])}
-              >
-                Re-snapshot baseline
-              </Button>
-            </div>
-          )}
-
-          {detectStep == null && detectLastMsg && (
-            <div className="text-[12px] font-semibold text-jade-ink">{detectLastMsg}</div>
-          )}
-
-          {/* Quick Hardware Presets */}
-          <div className="flex flex-wrap items-center gap-2 text-[12px]">
-            <span className="font-semibold text-muted">1-Click Presets:</span>
-            <Button
-              size="sm"
-              variant="secondary"
-              onClick={() =>
-                applyPresetLabels([
-                  "Jack 1 · Far Left",
-                  "Jack 4 · Far Right",
-                  "Jack 2 · Ctr Left",
-                  "Jack 3 · Ctr Right",
-                ])
-              }
-              title="Verified Quectel RM551E-GL MHF4 0·1·2·3 sequential bulkhead order (ANT0=RX0, ANT1=RX2, ANT2=RX3, ANT3=RX1)"
-            >
-              RM551E-GL Sequential (J1=RX0, J2=RX2, J3=RX3, J4=RX1)
-            </Button>
-            <Button
-              size="sm"
-              variant="secondary"
-              onClick={() =>
-                applyPresetLabels([
-                  "Jack 1 · Far Left",
-                  "Jack 2 · Ctr Left",
-                  "Jack 3 · Ctr Right",
-                  "Jack 4 · Far Right",
-                ])
-              }
-            >
-              1:1 Sequential (RX0·RX1·RX2·RX3)
-            </Button>
-            <Button size="sm" variant="ghost" onClick={() => applyPresetLabels(["", "", "", ""])}>
-              Clear labels
-            </Button>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
-            {CHAINS.map((c) => (
-              <div key={c.id} className="space-y-1">
-                <label className="flex items-center justify-between text-[11.5px] font-semibold text-ink-2">
-                  <span>
-                    {c.id} <span className="text-muted font-normal">({c.role})</span>
-                  </span>
-                  <span className="font-mono text-muted">{rsrp[c.idx] ?? "—"} dBm</span>
-                </label>
-                <Input
-                  value={draftLabels[c.idx]}
-                  placeholder="e.g. Jack 1 · Far Left"
-                  onChange={(e) => {
-                    const next: [string, string, string, string] = [...draftLabels] as [string, string, string, string];
-                    next[c.idx] = e.target.value;
-                    setDraftLabels(next);
-                  }}
-                />
-              </div>
-            ))}
-          </div>
-
-          <div className="flex justify-end gap-2">
-            <Button
-              size="sm"
-              variant="primary"
-              disabled={busy === "align-labels"}
-              onClick={() => {
-                onSaveAntennaLabels?.(draftLabels);
-                setMapperOpen(false);
-              }}
-            >
-              <CheckCircle2 className="h-3.5 w-3.5" />
-              Save labels to modem
-            </Button>
-          </div>
-        </Card>
-      )}
-
-      {handover && (
-        <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-saffron/45 bg-saffron-soft p-3.5 text-[12.5px] text-saffron-ink">
-          <div className="flex items-start gap-2.5">
-            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-            <div>
-              <div className="font-bold">Cell / Band handover detected</div>
-              <div>
-                Switched from <span className="font-mono">{handover.from}</span> to <span className="font-mono">{handover.to}</span>. Peak holds from the old cell may not apply to this sector.
-              </div>
-            </div>
-          </div>
-          <div className="flex items-center gap-2">
-            <Button
-              size="sm"
-              variant="secondary"
-              onClick={() => {
-                baseCellRef.current = { pci: align?.servingPci ?? null, band: align?.servingBand ?? "" };
-                setHandover(null);
-                onResetPeaks();
-              }}
-            >
-              Accept &amp; reset peaks
-            </Button>
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() => {
-                baseCellRef.current = { pci: align?.servingPci ?? null, band: align?.servingBand ?? "" };
-                lastObservedCellRef.current = baseCellRef.current;
-                setHandover(null);
-              }}
-            >
-              Dismiss
-            </Button>
-          </div>
-        </div>
-      )}
-
-      {/* 2. Live readout, gauge and trace. On phones this comes first: someone on a ladder needs the
-          number, not the controls. On desktop it keeps its place under the selector. */}
-      <Card className="order-first lg:order-none overflow-hidden p-0 sm:p-0">
-        <div className="relative z-[1] grid lg:grid-cols-12">
-          <div className="lg:col-span-5 flex flex-col justify-between border-b lg:border-b-0 lg:border-r border-line px-5 py-5 sm:p-6">
-            <div className="flex items-center justify-between gap-2">
-              <span className="flex items-center gap-2 text-[12px] font-semibold text-ink-2">
-                <LiveDot tone={active ? "jade" : "saffron"} />
-                {active ? "Live · 400 ms" : "Starting fast sampling…"}
-              </span>
-              <div className="flex items-center gap-1.5">
-                <Button size="sm" variant="ghost" onClick={() => stepFocus(-1)} title="Previous antenna" aria-label="Previous antenna">
-                  <ArrowLeft className="h-3.5 w-3.5" />
-                </Button>
-                <Button size="sm" variant="secondary" onClick={() => stepFocus(1)} title="Next antenna (Shortcut: N)">
-                  Next <ArrowRight className="h-3.5 w-3.5" />
-                </Button>
-              </div>
-            </div>
-
-            {/* Big Across-the-Room Readout with Target-Lock Reticle */}
-            <div className="my-4 flex flex-col items-center text-center qm-tabular">
-              <div className="inline-flex items-center gap-2 rounded-full bg-sunk px-3 py-1 text-[12px] font-bold text-ink">
-                {focus === "all" ? "AIMING ALL 4" : `SOLOING ${focusTitle.toUpperCase()}`}
-              </div>
-
-              <div
-                className={cn(
-                  "relative mt-3 flex items-center justify-center rounded-2xl px-8 py-4 sm:px-10 sm:py-5 transition-colors duration-300",
-                  isPeakLocked && "bg-jade-soft/30"
-                )}
-              >
-                {/* Target-Lock SVG corner brackets + inner crosshair ring */}
-                <svg
-                  viewBox="0 0 240 120"
-                  preserveAspectRatio="none"
-                  className="pointer-events-none absolute inset-0 h-full w-full overflow-visible"
-                  aria-hidden
-                >
-                  {/* Inner crosshair ring & lock pulse */}
-                  <g
-                    className="transition-transform duration-300 ease-out"
-                    style={{
-                      transformOrigin: "120px 60px",
-                      transform: isPeakLocked ? "scale(0.92)" : "scale(1)",
-                    }}
-                  >
-                    <circle
-                      cx="120"
-                      cy="60"
-                      r="50"
-                      fill="none"
-                      stroke={isPeakLocked ? "var(--qm-jade)" : "var(--qm-line-strong)"}
-                      strokeWidth={isPeakLocked ? "1.25" : "0.9"}
-                      strokeDasharray="3 5"
-                      opacity={isPeakLocked ? "0.6" : "0.32"}
-                    />
-                    {/* 4 cardinal crosshair ticks */}
-                    <line x1="120" y1="3" x2="120" y2="12" stroke={isPeakLocked ? "var(--qm-jade)" : "var(--qm-line-strong)"} strokeWidth="1.2" opacity={isPeakLocked ? "0.8" : "0.38"} />
-                    <line x1="120" y1="108" x2="120" y2="117" stroke={isPeakLocked ? "var(--qm-jade)" : "var(--qm-line-strong)"} strokeWidth="1.2" opacity={isPeakLocked ? "0.8" : "0.38"} />
-                    <line x1="56" y1="60" x2="66" y2="60" stroke={isPeakLocked ? "var(--qm-jade)" : "var(--qm-line-strong)"} strokeWidth="1.2" opacity={isPeakLocked ? "0.8" : "0.38"} />
-                    <line x1="174" y1="60" x2="184" y2="60" stroke={isPeakLocked ? "var(--qm-jade)" : "var(--qm-line-strong)"} strokeWidth="1.2" opacity={isPeakLocked ? "0.8" : "0.38"} />
-                  </g>
-
-                  {/* Emerald lock radar ripple when within 1.0 dB of peak or setting a new peak */}
-                  {isPeakLocked && (
-                    <circle
-                      key={`lock-ring-${lockPulseSeq}`}
-                      cx="120"
-                      cy="60"
-                      r="52"
-                      fill="none"
-                      stroke="var(--qm-jade)"
-                      strokeWidth={justHitPeak ? "2" : "1.3"}
-                      className="qm-radar-ring"
-                    />
-                  )}
-
-                  {/* 4 dynamic corner targeting brackets that tighten inward on peak lock */}
-                  <g
-                    fill="none"
-                    stroke={isPeakLocked ? "var(--qm-jade-ink)" : "var(--qm-ember-ink)"}
-                    strokeWidth={isPeakLocked ? "2.4" : "1.6"}
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    opacity={isPeakLocked ? "0.95" : "0.42"}
-                  >
-                    <path
-                      d="M 6 24 L 6 6 L 26 6"
-                      className="transition-transform duration-300 ease-out"
-                      style={{ transform: isPeakLocked ? "translate(6px, 4px)" : "translate(0px, 0px)" }}
-                    />
-                    <path
-                      d="M 214 6 L 234 6 L 234 24"
-                      className="transition-transform duration-300 ease-out"
-                      style={{ transform: isPeakLocked ? "translate(-6px, 4px)" : "translate(0px, 0px)" }}
-                    />
-                    <path
-                      d="M 6 96 L 6 114 L 26 114"
-                      className="transition-transform duration-300 ease-out"
-                      style={{ transform: isPeakLocked ? "translate(6px, -4px)" : "translate(0px, 0px)" }}
-                    />
-                    <path
-                      d="M 214 114 L 234 114 L 234 96"
-                      className="transition-transform duration-300 ease-out"
-                      style={{ transform: isPeakLocked ? "translate(-6px, -4px)" : "translate(0px, 0px)" }}
-                    />
-                  </g>
-                </svg>
-
-                <div className="relative z-[1] flex items-baseline justify-center gap-2">
-                  <span className={cn("qm-display text-[4.1rem] sm:text-[5rem] font-bold leading-none tracking-tight", TONE_TEXT[rsrpTone(focusCur)])}>
-                    <RollingNumber
-                      value={focusCur}
-                      decimals={heroDecimals}
-                      fallback="—"
-                      stiffness={210}
-                      damping={28}
-                    />
-                  </span>
-                  <span className="text-[15px] font-bold text-muted">dBm</span>
-                </div>
-              </div>
-
-              <div className="mt-2.5 flex flex-wrap items-center justify-center gap-2 text-[13px]">
-                <span className="rounded-lg bg-sunk px-2.5 py-1 font-semibold text-ink">
-                  Peak <strong className="text-berry-ink">{focusPeak ?? "—"}</strong> dBm
-                </span>
-                {peakGap != null && (
-                  <span
-                    className={cn(
-                      "inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11.5px] font-bold qm-tabular transition-colors",
-                      showNewPeakPill
-                        ? "border-jade/50 bg-jade-soft text-jade-ink shadow-[0_0_16px_-4px_var(--qm-jade)]"
-                        : isPeakLocked
-                          ? "border-jade/40 bg-jade-soft/85 text-jade-ink"
-                          : peakGap >= -4
-                            ? "border-saffron/35 bg-saffron-soft/80 text-saffron-ink"
-                            : "border-line bg-sunk text-muted"
-                    )}
-                  >
-                    {showNewPeakPill
-                      ? "NEW PEAK ▲"
-                      : isPeakLocked
-                        ? "AT PEAK ▲"
-                        : `−${Math.abs(peakGap).toFixed(1)} dB from peak`}
-                  </span>
-                )}
-                <span className="rounded-lg bg-sunk px-2.5 py-1 font-semibold text-ink">
-                  SINR <strong>{focusSinr ?? "—"}</strong>
-                  {focusPeakSinr != null ? <span className="text-muted"> / {focusPeakSinr}</span> : null} dB
-                </span>
-              </div>
-
-              <div
-                className={cn(
-                  "mt-3 inline-flex items-center gap-1.5 rounded-full px-3.5 py-1 text-[13px] font-bold",
-                  trend === "up"
-                    ? "bg-jade-soft text-jade-ink"
-                    : trend === "down"
-                      ? "bg-crimson-soft text-crimson-ink"
-                      : "bg-sunk text-ink-2"
-                )}
-              >
-                {trend === "up" ? (
-                  <ArrowUpRight className="h-4 w-4" />
-                ) : trend === "down" ? (
-                  <ArrowDownRight className="h-4 w-4" />
-                ) : (
-                  <ArrowRight className="h-4 w-4" />
-                )}
-                {trend === "up"
-                  ? `Getting stronger (+${Math.abs(delta)} dB)`
-                  : trend === "down"
-                    ? `Dropping (${delta} dB)`
-                    : "Holding steady"}
-              </div>
-            </div>
-
-            <div className="flex flex-col items-center pt-1 border-t border-line/70">
-              <div className="relative mt-2 w-full flex justify-center">
-                <AimGauge score={focusScore} best={focusBest} />
-                <div className="absolute inset-x-0 bottom-0 flex flex-col items-center">
-                  <div className={cn("qm-display text-[2.2rem] font-semibold leading-none qm-tabular", TONE_TEXT[scoreTone])}>
-                    {focusCur == null ? "—" : focusScore}
-                  </div>
-                </div>
-              </div>
-              <div className="mt-1 text-[11.5px] font-semibold text-muted qm-tabular">
-                Score / 100 {focusBest > 0 ? `· Best ${focusBest}` : ""} · {align?.activeChains ?? rsrp.filter((v) => v != null).length}/4 RX awake
-              </div>
-            </div>
-          </div>
-
-          <div className="lg:col-span-7 min-w-0 p-5 sm:p-6 flex flex-col justify-between">
-            <div>
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div>
-                  <h3 className="qm-display text-[1.12rem] font-semibold text-ink">
-                    {focus === "all" ? "4-Antenna Average Trace" : `${focusTitle} Live Trace`}
-                  </h3>
-                  <p className="text-[12.5px] text-muted">
-                    400 ms real-time history (~36 s) · keys <span className="font-mono">0–4</span> switch target, <span className="font-mono">R</span> resets peak, <span className="font-mono">M</span> cycles audio
-                  </p>
-                </div>
-              </div>
-              <div className="mt-4">
-                <Trace points={focusTrace} peak={focusPeak} />
-              </div>
-            </div>
-
-            {/* Live RF Link & PHY Strip */}
-            <div>
-              <div className="mt-4 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 text-[11.5px] qm-tabular">
-                <div className="qm-subcard p-2">
-                  <div className="text-[10px] font-semibold uppercase text-muted">Serving Cell</div>
-                  <div className="mt-0.5 font-bold text-ink truncate">
-                    {align?.servingBand || "—"} · PCI {align?.servingPci ?? "—"}
-                  </div>
-                  <div className="text-[10.5px] text-muted truncate">
-                    {align?.servingRat || "—"} · {align?.rrcState || "—"}
-                  </div>
-                </div>
-                <div className="qm-subcard p-2">
-                  <div className="text-[10px] font-semibold uppercase text-muted">CA &amp; TA</div>
-                  <div className="mt-0.5 font-bold text-ink">
-                    {align?.caCount ?? 0} CC · {align?.caTotalMhz ?? 0}M
-                  </div>
-                  <div className="text-[10.5px] text-muted">
-                    TA {align?.taMeters != null ? `${align.taMeters} m` : "—"}
-                  </div>
-                </div>
-                {align?.ssbBeamId != null && (
-                  <div className="qm-subcard p-2">
-                    <div className="text-[10px] font-semibold uppercase text-muted">SSB Beam</div>
-                    <div className="mt-0.5 font-mono font-bold text-ink">{align.ssbBeamId}</div>
-                    <div className="text-[10px] text-muted">SSB index</div>
-                  </div>
-                )}
-                {align?.nr5gPathlossDb != null && (
-                  <div className="qm-subcard p-2">
-                    <div className="text-[10px] font-semibold uppercase text-muted">NR Pathloss</div>
-                    <div className="mt-0.5 font-bold text-ink">{align.nr5gPathlossDb} dB</div>
-                    <div className="text-[10px] text-muted">RF attenuation</div>
-                  </div>
-                )}
-                {(align?.nr5gMcs != null || align?.nr5gRi != null || align?.nr5gCqi != null) && (
-                  <div className="qm-subcard p-2">
-                    <div className="text-[10px] font-semibold uppercase text-muted">NR CSI</div>
-                    <div className="mt-0.5 font-mono font-bold text-ink">
-                      {align?.nr5gMcs ?? "—"} / {align?.nr5gRi ?? "—"} / {align?.nr5gCqi ?? "—"}
-                    </div>
-                    <div className="text-[10px] text-muted">MCS / RI / CQI</div>
-                  </div>
-                )}
-                {align?.nr5gTxPwr && (
-                  <div className="qm-subcard p-2">
-                    <div className="text-[10px] font-semibold uppercase text-muted">NR TX Power</div>
-                    <div className="mt-0.5 font-mono font-bold text-ink truncate">{align.nr5gTxPwr}</div>
-                    <div className="text-[10px] text-muted">dBm</div>
-                  </div>
-                )}
-              </div>
-              {align?.mimoLayers && align.mimoLayers.length > 0 && (
-                <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[11px]">
-                  <span className="font-semibold text-muted mr-1">Per-CC MIMO:</span>
-                  {align.mimoLayers.map((layer, idx) => (
-                    <Badge key={`${layer.arfcn}-${idx}`} variant={layer.dlLayers >= 4 ? "success" : "info"}>
-                      {layer.band || layer.arfcn} · {layer.dlLayers}×{layer.ulLayers}
-                    </Badge>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-      </Card>
-
-      {/* 3. Clickable Per-Antenna Cards (ordered left-to-right when mapped) */}
-      <div>
-        <div className="mb-2.5 flex flex-wrap items-baseline justify-between gap-2">
-          <h3 className="qm-display text-[1.12rem] font-semibold text-ink">
-            Each Antenna <span className="text-[12px] font-sans font-normal text-muted ml-1">(click any card to solo)</span>
-          </h3>
-          <span className="flex items-center gap-3 text-[11.5px] text-muted">
-            <span className="flex items-center gap-1.5">
-              <span className="h-2 w-3 rounded-full bg-jade" />
-              now
-            </span>
-            <span className="flex items-center gap-1.5">
-              <span className="h-[3px] w-3 bg-berry" />
-              peak hold
-            </span>
-          </span>
-        </div>
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
-          {orderedChains.map((c) => (
-            <ChainMeter
-              key={c.id}
-              id={c.id}
-              name={c.name}
-              jackLabel={normLabels[c.idx]}
-              tx={c.tx}
-              rsrp={rsrp[c.idx] ?? null}
-              peak={peakRsrp[c.idx] ?? null}
-              sinr={sinr[c.idx] ?? null}
-              peakSinr={peakSinr[c.idx] ?? null}
-              rsrq={rsrq[c.idx] ?? null}
-              focused={focus === c.idx}
-              dimmed={focus !== "all" && focus !== c.idx}
-              idx={c.idx}
-              onSelect={toggleChain}
-            />
-          ))}
         </div>
       </div>
-
-      {/* 4. 4×4 MIMO Balance & Cross-Pol Skew Meter */}
-      <Card>
-        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-          <div>
-            <h3 className="qm-display text-[1.08rem] font-semibold text-ink">4×4 MIMO Balance &amp; Cross-Pol Skew</h3>
-            <p className="text-[12px] text-muted">Keep all 4 chains within ~3–6 dB for rank-4 spatial multiplexing</p>
-          </div>
-          <Badge variant={skewTone(align?.rsrpSpread)}>
-            Spread {align?.rsrpSpread != null ? `${align.rsrpSpread} dB` : "—"}
-          </Badge>
-        </div>
-        <div className="grid gap-3 sm:grid-cols-3 text-[12.5px] qm-tabular">
-          <div className="qm-subcard p-3 flex items-center justify-between">
-            <div>
-              <div className="text-muted text-[11px] font-semibold">4-Chain Spread (max − min)</div>
-              <div className="font-bold text-ink mt-0.5">{align?.rsrpSpread != null ? `${align.rsrpSpread} dB` : "—"}</div>
-            </div>
-            <Badge variant={skewTone(align?.rsrpSpread)}>
-              {align?.rsrpSpread == null ? "—" : align.rsrpSpread <= 3 ? "Balanced" : align.rsrpSpread <= 6 ? "Fair" : "Skewed"}
-            </Badge>
-          </div>
-          <div className="qm-subcard p-3 space-y-2">
-            <div className="flex items-center justify-between">
-              <div>
-                <div className="text-muted text-[11px] font-semibold">Primary Pair (RX0 vs RX1)</div>
-                <div className="font-bold text-ink mt-0.5">{align?.pair01Skew != null ? `${align.pair01Skew} dB` : "—"}</div>
-              </div>
-              <Badge variant={skewTone(align?.pair01Skew)}>
-                {align?.pair01Skew == null ? "—" : align.pair01Skew <= 4 ? "Balanced" : "Skewed"}
-              </Badge>
-            </div>
-            {rsrp[0] != null && rsrp[1] != null && (
-              <div>
-                <div className="relative h-2.5 rounded-full bg-line overflow-hidden">
-                  <div className="absolute inset-y-0 left-1/2 w-[2px] -translate-x-1/2 bg-ink/40" />
-                  <div
-                    className={cn(
-                      "absolute top-1/2 h-3.5 w-3.5 -translate-y-1/2 -translate-x-1/2 rounded-full border-2 border-raised transition-[left] duration-300",
-                      Math.abs(rsrp[0] - rsrp[1]) <= 4 ? "bg-jade" : Math.abs(rsrp[0] - rsrp[1]) <= 7 ? "bg-saffron" : "bg-crimson"
-                    )}
-                    style={{ left: `${Math.max(8, Math.min(92, 50 + ((rsrp[1] - rsrp[0]) / 12) * 42))}%` }}
-                  />
-                </div>
-                <div className="mt-1 flex justify-between text-[10px] text-muted font-mono">
-                  <span>RX0 {rsrp[0]}</span>
-                  <span>±45°</span>
-                  <span>RX1 {rsrp[1]}</span>
-                </div>
-              </div>
-            )}
-          </div>
-          <div className="qm-subcard p-3 space-y-2">
-            <div className="flex items-center justify-between">
-              <div>
-                <div className="text-muted text-[11px] font-semibold">MIMO Pair (RX2 vs RX3)</div>
-                <div className="font-bold text-ink mt-0.5">{align?.pair23Skew != null ? `${align.pair23Skew} dB` : "—"}</div>
-              </div>
-              <Badge variant={skewTone(align?.pair23Skew)}>
-                {align?.pair23Skew == null ? "—" : align.pair23Skew <= 4 ? "Balanced" : "Skewed"}
-              </Badge>
-            </div>
-            {rsrp[2] != null && rsrp[3] != null && (
-              <div>
-                <div className="relative h-2.5 rounded-full bg-line overflow-hidden">
-                  <div className="absolute inset-y-0 left-1/2 w-[2px] -translate-x-1/2 bg-ink/40" />
-                  <div
-                    className={cn(
-                      "absolute top-1/2 h-3.5 w-3.5 -translate-y-1/2 -translate-x-1/2 rounded-full border-2 border-raised transition-[left] duration-300",
-                      Math.abs(rsrp[2] - rsrp[3]) <= 4 ? "bg-jade" : Math.abs(rsrp[2] - rsrp[3]) <= 7 ? "bg-saffron" : "bg-crimson"
-                    )}
-                    style={{ left: `${Math.max(8, Math.min(92, 50 + ((rsrp[3] - rsrp[2]) / 12) * 42))}%` }}
-                  />
-                </div>
-                <div className="mt-1 flex justify-between text-[10px] text-muted font-mono">
-                  <span>RX2 {rsrp[2]}</span>
-                  <span>±45°</span>
-                  <span>RX3 {rsrp[3]}</span>
-                </div>
-              </div>
-            )}
-          </div>
-        </div>
-      </Card>
-
-      {/* 5. Collapsible Outdoor Panel Tools (Tower Finder Map, Compass & Position Bookmarks) */}
-      <Card className="p-3.5 sm:p-4">
-        <button
-          type="button"
-          onClick={() => setShowOutdoorTools((v) => !v)}
-          className="flex w-full items-center justify-between gap-3 text-left cursor-pointer"
-        >
-          <div className="flex items-center gap-2.5">
-            <Compass className="h-4 w-4 text-ember-ink shrink-0" />
-            <div>
-              <div className="qm-display text-[1.02rem] font-semibold text-ink">
-                Outdoor Panel Compass, Tower Map &amp; Position Bookmarks
-              </div>
-              <div className="text-[12px] text-muted">
-                360° directional roof sweep, OpenCelliD tower bearing &amp; saved comparison log ({bookmarks.length} saved)
-              </div>
-            </div>
-          </div>
-          {showOutdoorTools ? <ChevronUp className="h-4 w-4 text-muted" /> : <ChevronDown className="h-4 w-4 text-muted" />}
-        </button>
-      </Card>
-
-      {showOutdoorTools && (
-        <>
+      <div id="aim-tower-body" className={showOutdoorTools ? "mt-4" : undefined}>
+        {showOutdoorTools && (
           <Suspense fallback={<Skeleton className="h-64" />}>
             <TowerFinderCard meanRsrp={summary.meanCur} meanSinr={summary.meanSinr} haptics={haptics} />
           </Suspense>
+        )}
+      </div>
+    </section>
+  );
 
-          <Card>
-            <div className="flex flex-wrap items-start justify-between gap-3 mb-3">
-              <div>
-                <h3 className="qm-display text-[1.08rem] font-semibold text-ink flex items-center gap-2">
-                  <Radio className="h-4 w-4 text-ember-ink" /> Azimuth / Mount Bookmarks
-                </h3>
-                <p className="text-[12px] text-muted">Log bearings or antenna configurations locally to compare objectively</p>
-              </div>
-              <div className="flex items-center gap-2">
-                <Button
-                  size="sm"
-                  variant={haptics ? "secondary" : "ghost"}
-                  onClick={() => setHaptics((v) => !v)}
-                >
-                  Haptics: {haptics ? "On" : "Off"}
-                </Button>
-                {bookmarks.length > 0 && (
-                  <>
-                    <Button size="sm" variant="secondary" onClick={copyBookmarksTable}>
-                      {copiedBookmarks ? <CheckCircle2 className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                      {copiedBookmarks ? "Copied" : "Copy table"}
-                    </Button>
-                    <Button size="sm" variant="ghost" onClick={clearBookmarks}>
-                      Clear all
-                    </Button>
-                  </>
-                )}
-              </div>
+  const mapper = (
+    <JackMapper
+      open={mapperOpen}
+      onClose={closeMapper}
+      rsrp={rsrp}
+      draft={draftLabels}
+      onDraft={setDraftLabels}
+      detectStep={detectStep}
+      detectMsg={detectLastMsg}
+      onStartDetect={startAutoDetect}
+      onStopDetect={() => setDetectStep(null)}
+      onRebaseline={() => setDetectBaseline([rsrp[0] ?? null, rsrp[1] ?? null, rsrp[2] ?? null, rsrp[3] ?? null])}
+      onPreset={applyPresetLabels}
+      onSave={() => {
+        onSaveAntennaLabels?.(draftLabels);
+        closeMapper();
+      }}
+      saving={busy === "align-labels"}
+    />
+  );
+
+  if (isDesktop) {
+    return (
+      <>
+        <PageHeader section="/cellular" sub="align" />
+        {handoverNote}
+        <Cols>
+          <div>
+            <AimHero r={reading} />
+            <div className="mt-6 flex flex-wrap items-center gap-3 border-t border-rule pt-5">
+              <span className="text-xs font-[550] text-ink-2">Aim</span>
+              {targetPicker}
+              <span className="text-xs text-muted">One antenna alone reads its own level, not the average.</span>
             </div>
-            <div className="flex flex-col sm:flex-row gap-2">
-              <Input
-                value={bookmarkLabel}
-                onChange={(e) => setBookmarkLabel(e.target.value)}
-                placeholder="e.g. 2x Cradlepoint TX + 2x Smooth Black RX"
-                className="min-h-11"
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") addBookmark();
-                }}
-              />
-              <Button variant="primary" className="min-h-11 px-4 shrink-0 font-semibold" onClick={addBookmark} disabled={focusCur == null}>
-                <Bookmark className="h-4 w-4" />
-                Save snapshot
-              </Button>
+            <div className="mt-5 flex flex-wrap items-center gap-2">
+              <AimActionButtons {...actions} />
             </div>
-            {bookmarks.length > 0 && (
-              <div className="mt-4 overflow-x-auto -mx-1">
-                <table className="w-full min-w-[540px] text-[12.5px] qm-tabular">
-                  <thead>
-                    <tr className="text-left text-[11px] font-bold uppercase tracking-wider text-muted border-b border-line">
-                      <th className="px-2 pb-2">Position</th>
-                      <th className="px-2 pb-2 text-right">RSRP</th>
-                      <th className="px-2 pb-2 text-right">SINR</th>
-                      <th className="px-2 pb-2 text-right">Spread</th>
-                      <th className="px-2 pb-2">Cell / Beam</th>
-                      <th className="px-2 pb-2 text-right">Time</th>
-                      <th className="px-2 pb-2 text-right" />
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-line">
-                    {bookmarks.map((b) => (
-                      <tr key={b.id} className={b.id === bestBookmarkId ? "bg-jade-soft/30" : undefined}>
-                        <td className="px-2 py-2 font-semibold text-ink">
-                          <span className="flex items-center gap-1.5">
-                            {b.label}
-                            {b.id === bestBookmarkId && <Badge variant="success">Best</Badge>}
-                          </span>
-                        </td>
-                        <td className="px-2 py-2 text-right font-bold text-ink">{b.meanRsrp ?? "—"}</td>
-                        <td className="px-2 py-2 text-right text-ink-2">{b.meanSinr ?? "—"}</td>
-                        <td className="px-2 py-2 text-right text-ink-2">{b.spread != null ? `${b.spread} dB` : "—"}</td>
-                        <td className="px-2 py-2 font-mono text-[11.5px] text-ink-2">
-                          {b.band || "?"} PCI {b.pci ?? "?"} {b.beam != null ? `· B${b.beam}` : ""}
-                        </td>
-                        <td className="px-2 py-2 text-right text-muted">{b.ts}</td>
-                        <td className="px-2 py-2 text-right">
-                          <button
-                            type="button"
-                            onClick={() => removeBookmark(b.id)}
-                            className="p-1.5 text-muted hover:text-crimson-ink cursor-pointer"
-                            aria-label={`Delete bookmark ${b.label}`}
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </Card>
-        </>
-      )}
+            <div className="mt-6 border-t border-rule pt-5">{trace}</div>
+          </div>
+          <div>
+            {antennas}
+            <div className="mt-6 border-t border-rule pt-5">{positions}</div>
+          </div>
+        </Cols>
+        <Cols>
+          {link}
+          {settings}
+        </Cols>
+        {tower}
+        {mapper}
+      </>
+    );
+  }
+
+  // Phone: the reading first, large; everything to press is below it or in the bar under the thumb.
+  return (
+    <div className="pb-[68px]">
+      <PageHeader section="/cellular" sub="align" hint="" />
+      <AimBlock r={reading} />
+      <AimScale rsrp={focusCur} peak={focusPeak} />
+      <div className="mt-3">{targetPicker}</div>
+      {handoverNote}
+      <div className="qm-section mt-5">{trace}</div>
+      <div className="qm-section">{antennas}</div>
+      <div className="qm-section">{positions}</div>
+      <div className="qm-section">{link}</div>
+      <div className="qm-section">{settings}</div>
+      {tower}
+      <AimActionBar {...actions} />
+      {mapper}
     </div>
   );
 }

@@ -29,7 +29,7 @@ test("healthy link is Online and names path and quality", () => {
   const v = linkVerdict(healthy);
   assert.equal(v.state, "online");
   assert.equal(v.headline, "Online");
-  assert.equal(v.tone, "jade");
+  assert.equal(v.tone, "good");
   assert.match(v.detail, /Strong 5G SA signal on T-Mobile, 40 ms/);
   assert.equal(v.path.value, "5G SA · n41");
   assert.match(v.path.sub, /standby/);
@@ -141,7 +141,7 @@ test("answered probes outrank a missing or disconnected bearer report", () => {
     const v = linkVerdict({ ...healthy, session });
     assert.equal(v.state, "online", session);
     assert.equal(v.headline, "Online");
-    assert.notEqual(v.session.tone, "crimson");
+    assert.notEqual(v.session.tone, "bad");
     assert.notEqual(v.session.value, "No session");
     assert.match(v.detail, /did not report a data session/);
   }
@@ -150,7 +150,7 @@ test("answered probes outrank a missing or disconnected bearer report", () => {
 test("a missing bearer report alone never says No internet", () => {
   const v = linkVerdict({ ...healthy, session: "unknown", probes: [] });
   assert.equal(v.state, "degraded");
-  assert.equal(v.tone, "saffron");
+  assert.equal(v.tone, "warn");
   assert.equal(v.headline, "Connection not confirmed");
   assert.equal(v.session.value, "Not reported");
   // one lost probe on top of a missing report is still not an outage
@@ -167,7 +167,7 @@ test("one or two failed probes are never enough for No internet", () => {
     const v = linkVerdict({ ...healthy, probes: probes(pattern) });
     assert.equal(v.state, "degraded", pattern);
     assert.equal(v.headline, "Unstable connection");
-    assert.equal(v.internet.tone, "saffron");
+    assert.equal(v.internet.tone, "warn");
     assert.equal(v.internet.value, "No reply yet");
     assert.match(v.detail, /waiting for more/);
   }

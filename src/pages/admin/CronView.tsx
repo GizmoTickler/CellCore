@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { CalendarClock } from "lucide-react";
-import { Badge, Button, Card, CardHeader, Skeleton } from "../../components/ui";
+import { Plus } from "lucide-react";
+import { Button, Callout, Card, CardHeader, DataTable, EmptyState, Input, Modal, SaveBar, Skeleton, StateWord, type Column } from "../../components/ui";
 import { useToastStore } from "../../stores/toast-store";
 import { ApiError } from "../../lib/api";
-import { LoadError, Mono, Notice, TextArea, adminSend, errText, useAdmin } from "./shared";
+import { DialogFooter, LoadError, Mono, StackField, TextArea, adminSend, errText, useAdmin } from "./shared";
 
 interface CronLine {
   line: number;
@@ -21,11 +21,49 @@ interface CronResp {
 }
 
 const EXAMPLES: [string, string][] = [
-  ["0 4 * * *", "every day at 04:00"],
-  ["*/15 * * * *", "every 15 minutes"],
-  ["30 2 * * 1-5", "02:30 on weekdays"],
-  ["0 3 1 * *", "03:00 on the 1st of each month"],
+  ["0 4 * * *", "Every day at 04:00"],
+  ["*/15 * * * *", "Every 15 minutes"],
+  ["30 2 * * 1-5", "02:30, Monday to Friday"],
+  ["0 3 1 * *", "03:00 on day 1 of each month"],
 ];
+
+const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+const two = (n: string) => n.padStart(2, "0");
+const isNum = (s: string) => /^\d+$/.test(s);
+
+/** A cron schedule in words, for the common shapes. Null when it is not one of them. */
+export function describeCron(schedule: string | null): string | null {
+  if (!schedule) return null;
+  const f = schedule.trim().split(/\s+/);
+  if (f.length !== 5) return null;
+  const [min, hour, dom, mon, dow] = f;
+  if (mon !== "*") return null;
+  const step = /^\*\/(\d+)$/;
+  if (hour === "*" && dom === "*" && dow === "*") {
+    if (min === "*") return "Every minute";
+    const m = step.exec(min);
+    if (m) return `Every ${m[1]} minutes`;
+    if (isNum(min)) return `Every hour, at ${Number(min)} minutes past`;
+    return null;
+  }
+  if (!isNum(min)) return null;
+  const h = step.exec(hour);
+  if (h && dom === "*" && dow === "*") return `Every ${h[1]} hours, at ${Number(min)} minutes past`;
+  if (!isNum(hour)) return null;
+  const at = `${two(hour)}:${two(min)}`;
+  if (dom === "*" && dow === "*") return `Every day at ${at}`;
+  if (dom === "*") {
+    if (isNum(dow) && Number(dow) <= 7) return `Every ${DAYS[Number(dow)]} at ${at}`;
+    if (dow === "1-5") return `${at}, Monday to Friday`;
+    if (dow === "0,6" || dow === "6,0" || dow === "6,7") return `${at}, Saturday and Sunday`;
+    if (/^\d(,\d)+$/.test(dow)) return `${at} on ${dow.split(",").map((d) => DAYS[Number(d)] ?? d).join(", ")}`;
+    return null;
+  }
+  if (dow === "*" && isNum(dom)) return `${at} on day ${Number(dom)} of each month`;
+  return null;
+}
+
+const SCHEDULE_RE = /^(\S+\s+){4}\S+$/;
 
 export function CronView() {
   const q = useAdmin<CronResp>("/cron");
@@ -35,6 +73,8 @@ export function CronView() {
   const [dirty, setDirty] = useState(false);
   const [problems, setProblems] = useState<CronLine[]>([]);
   const [saving, setSaving] = useState(false);
+  /** The task being edited in the dialog: a file line number, or 0 for a new one. */
+  const [edit, setEdit] = useState<{ line: number; schedule: string; command: string } | null>(null);
 
   useEffect(() => {
     if (q.data && !dirty) setText(q.data.content);
@@ -56,98 +96,182 @@ export function CronView() {
 
   const jobs = useMemo(() => (q.data?.lines ?? []).filter((l) => l.kind === "job"), [q.data]);
 
-  if (q.isLoading) return <Skeleton className="h-80" />;
-  if (q.error || !q.data) return <LoadError error={q.error} onRetry={() => q.refetch()} />;
+  if (q.isLoading) return <Skeleton className="mt-6 h-80" />;
+  if (q.error || !q.data) return <LoadError title="Couldn't load the scheduled tasks" error={q.error} onRetry={() => q.refetch()} />;
+  const d = q.data;
 
-  async function save() {
+  async function put(content: string): Promise<boolean> {
     setSaving(true);
     try {
-      const r = await adminSend<{ jobs: number }>("PUT", "/cron", { content: text });
-      toast("Crontab saved", "success", `${r.jobs} job${r.jobs === 1 ? "" : "s"} scheduled; crond reloaded.`);
+      const r = await adminSend<{ jobs: number }>("PUT", "/cron", { content });
+      toast("Scheduled tasks saved", "success", `${r.jobs} task${r.jobs === 1 ? "" : "s"} scheduled.`);
       setDirty(false);
       await qc.invalidateQueries({ queryKey: ["admin", "/cron"] });
+      return true;
     } catch (e) {
       if (e instanceof ApiError && Array.isArray(e.data?.lines)) setProblems(e.data.lines as CronLine[]);
-      toast("Not saved", "error", errText(e));
+      toast("Couldn't save the scheduled tasks", "error", errText(e));
+      return false;
     } finally {
       setSaving(false);
     }
   }
 
+  /** Rewrites one line of the saved file (or appends, or removes it) and saves. */
+  async function saveLine(line: number, replacement: string | null) {
+    const rows = d.content.replace(/\n$/, "").split("\n");
+    if (line > 0) {
+      if (replacement === null) rows.splice(line - 1, 1);
+      else rows[line - 1] = replacement;
+    } else if (replacement !== null) {
+      if (rows.length === 1 && rows[0] === "") rows.length = 0;
+      rows.push(replacement);
+    }
+    if (await put(rows.join("\n") + "\n")) setEdit(null);
+  }
+
+  const scheduleOk = edit ? SCHEDULE_RE.test(edit.schedule.trim()) : false;
+  const preview = edit ? describeCron(edit.schedule) : null;
+
+  const columns: Array<Column<CronLine>> = [
+    {
+      id: "when",
+      header: "When",
+      wrap: true,
+      cell: (j) => <span className="font-[550] text-ink">{describeCron(j.schedule) ?? "Custom schedule"}</span>,
+    },
+    { id: "schedule", header: "Schedule", num: true, priority: 2, cell: (j) => j.schedule },
+    { id: "command", header: "Command", wrap: true, priority: 2, cell: (j) => <Mono className="text-ink-2">{j.command}</Mono>, foldText: (j) => j.command },
+  ];
+
   return (
-    <div className="grid gap-5 lg:grid-cols-12">
-      <Card className="min-w-0 lg:col-span-8">
+    <>
+      <Card>
         <CardHeader
-          title="Root crontab"
-          subtitle="/etc/crontabs/root · busybox crond"
-          icon={<CalendarClock className="h-4 w-4" />}
+          title="Scheduled tasks"
+          subtitle="Commands the gateway runs by itself at set times, as root. This is the cron table of the root user."
+          meta={<StateWord tone={d.cronRunning ? "good" : "warn"}>{d.cronRunning ? "Scheduler running" : "Scheduler stopped"}</StateWord>}
           action={
-            <Badge variant={q.data.cronRunning ? "success" : "warning"} dot>
-              crond {q.data.cronRunning ? "running" : "stopped"}
-            </Badge>
+            <Button size="sm" onClick={() => setEdit({ line: 0, schedule: "0 4 * * *", command: "" })} disabled={dirty} title={dirty ? "Save or discard the text changes first." : undefined}>
+              <Plus className="h-3.5 w-3.5" aria-hidden /> Add a task
+            </Button>
           }
         />
-        <div className="space-y-3">
-          <TextArea
-            rows={12}
-            className="font-mono text-[12.5px] leading-relaxed"
-            value={text}
-            spellCheck={false}
-            placeholder={"# minute hour day month weekday command\n0 4 * * * /sbin/reboot"}
-            onChange={(e) => {
-              setText(e.target.value);
-              setDirty(true);
-            }}
-            aria-label="Crontab"
-          />
-          {problems.length > 0 && (
-            <Notice tone="danger" title="Fix these lines before saving">
-              <ul className="space-y-0.5">
-                {problems.map((p) => (
-                  <li key={p.line}>{p.line > 0 ? `Line ${p.line}: ${p.error}` : p.error}</li>
-                ))}
-              </ul>
-            </Notice>
-          )}
-          {!q.data.cronRunning && jobs.length > 0 && (
-            <Notice tone="warn">crond is not running, so these jobs will not fire. Start or enable “cron” in Services.</Notice>
-          )}
-          <div className="flex flex-wrap justify-end gap-2">
-            {dirty && (
-              <Button variant="ghost" onClick={() => setDirty(false)} disabled={saving}>
-                Discard
-              </Button>
-            )}
-            <Button variant="primary" onClick={save} disabled={!dirty || saving || problems.length > 0}>
-              {saving ? "Saving…" : "Save crontab"}
+        {!d.cronRunning && jobs.length > 0 && (
+          <Callout tone="warn" className="mb-3" title="These tasks will not run">
+            The scheduler (cron) is stopped. Start it, and turn on start at boot, under Services.
+          </Callout>
+        )}
+        <DataTable
+          caption="Scheduled tasks"
+          columns={columns}
+          rows={jobs}
+          rowKey={(j) => j.line}
+          empty={<EmptyState title="Nothing is scheduled" hint="Add a task to run a command every day, every few minutes, or on a day of the week." />}
+          rowActions={(j) => (
+            <Button variant="ghost" size="sm" disabled={dirty} aria-label={`Edit the task on line ${j.line}`} onClick={() => setEdit({ line: j.line, schedule: j.schedule ?? "", command: j.command ?? "" })}>
+              Edit
             </Button>
-          </div>
-        </div>
+          )}
+        />
       </Card>
-      <Card className="min-w-0 lg:col-span-4">
-        <CardHeader title="Scheduled now" subtitle={`${jobs.length} job${jobs.length === 1 ? "" : "s"}`} />
-        <ul className="space-y-2.5">
-          {jobs.length === 0 && <li className="text-[13px] text-muted">Nothing scheduled.</li>}
-          {jobs.map((j) => (
-            <li key={j.line} className="qm-subcard p-3">
-              <Mono className="text-ember-ink">{j.schedule}</Mono>
-              <div className="mt-1">
-                <Mono className="text-ink-2">{j.command}</Mono>
+
+      <Card>
+        <CardHeader title="Edit as text" subtitle="The whole file, for comments, variables and anything the table does not show. It is checked as you type." meta="/etc/crontabs/root" />
+        <TextArea
+          rows={10}
+          className="font-mono text-xs leading-relaxed"
+          value={text}
+          spellCheck={false}
+          autoCapitalize="off"
+          placeholder={"# minute hour day month weekday command\n0 4 * * * /sbin/reboot"}
+          onChange={(e) => {
+            setText(e.target.value);
+            setDirty(true);
+          }}
+          aria-label="Scheduled tasks file"
+          aria-invalid={problems.length > 0 || undefined}
+        />
+        {problems.length > 0 && (
+          <Callout tone="bad" className="mt-3" title="Fix these lines before saving">
+            <ul>
+              {problems.map((p) => (
+                <li key={p.line}>{p.line > 0 ? `Line ${p.line}: ${p.error}` : p.error}</li>
+              ))}
+            </ul>
+          </Callout>
+        )}
+        <div className="mt-4 text-xs text-muted">
+          <p>
+            Each line is five fields and a command: <Mono className="text-ink-2">minute hour day month weekday command</Mono>. Shortcuts such as @reboot and
+            @daily do not work on this gateway.
+          </p>
+          <dl className="mt-2 grid max-w-md grid-cols-[auto_1fr] gap-x-4 gap-y-1">
+            {EXAMPLES.map(([s, t]) => (
+              <div key={s} className="contents">
+                <dt className="qm-fig text-ink-2">{s}</dt>
+                <dd>{t}</dd>
               </div>
-            </li>
-          ))}
-        </ul>
-        <div className="mt-5 space-y-1.5 border-t border-line pt-4 text-[12px] text-muted">
-          <div className="font-semibold text-ink-2">Format</div>
-          {EXAMPLES.map(([s, t]) => (
-            <div key={s} className="flex justify-between gap-3">
-              <Mono>{s}</Mono>
-              <span>{t}</span>
-            </div>
-          ))}
-          <p className="pt-1">@reboot and @daily are not supported by this crond.</p>
+            ))}
+          </dl>
         </div>
       </Card>
-    </div>
+
+      <SaveBar open={dirty} message="The task file has unsaved changes" saving={saving} disabled={problems.length > 0} onSave={() => void put(text)} onDiscard={() => setDirty(false)} />
+
+      <Modal open={edit !== null} onClose={() => !saving && setEdit(null)} title={edit?.line ? "Edit the task" : "Add a task"}>
+        {edit && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (scheduleOk && edit.command.trim() && !saving) void saveLine(edit.line, `${edit.schedule.trim()} ${edit.command.trim()}`);
+            }}
+          >
+            <div className="space-y-4">
+              <StackField
+                label="Schedule"
+                htmlFor="adm-cron-s"
+                hint={
+                  scheduleOk ? (
+                    <>
+                      Runs: <span className="font-[550] text-ink">{preview ?? "on a custom schedule"}</span>
+                    </>
+                  ) : (
+                    "Five fields: minute, hour, day of month, month, day of week. * means every."
+                  )
+                }
+              >
+                <Input id="adm-cron-s" className="w-full font-mono" value={edit.schedule} onChange={(e) => setEdit({ ...edit, schedule: e.target.value })} spellCheck={false} autoComplete="off" autoFocus />
+              </StackField>
+              <div className="flex flex-wrap gap-1.5">
+                {EXAMPLES.map(([s, t]) => (
+                  <button key={s} type="button" className="qm-btn qm-btn-sm" onClick={() => setEdit({ ...edit, schedule: s })}>
+                    {t}
+                  </button>
+                ))}
+              </div>
+              <StackField label="Command" htmlFor="adm-cron-c" hint="Runs as root. Use full paths, for example /sbin/reboot.">
+                <Input id="adm-cron-c" className="w-full font-mono" value={edit.command} onChange={(e) => setEdit({ ...edit, command: e.target.value })} spellCheck={false} autoCapitalize="off" autoComplete="off" />
+              </StackField>
+            </div>
+            <DialogFooter className={edit.line ? "lg:justify-between" : undefined}>
+              {edit.line > 0 && (
+                <Button variant="danger" onClick={() => void saveLine(edit.line, null)} disabled={saving}>
+                  Delete the task
+                </Button>
+              )}
+              <div className="flex flex-col-reverse gap-2 lg:flex-row [&>.qm-btn]:max-lg:w-full">
+                <Button onClick={() => setEdit(null)} disabled={saving}>
+                  Cancel
+                </Button>
+                <Button type="submit" variant="primary" disabled={!scheduleOk || !edit.command.trim()} loading={saving}>
+                  {edit.line ? "Save the task" : "Add the task"}
+                </Button>
+              </div>
+            </DialogFooter>
+          </form>
+        )}
+      </Modal>
+    </>
   );
 }

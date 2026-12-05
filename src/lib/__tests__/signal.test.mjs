@@ -43,14 +43,14 @@ test("overall tier is the worse of RSRP and SINR", () => {
 });
 
 test("bars, colour and tier agree for the readings the audit cited", () => {
-  // -110 dBm: was Weak in the hero, 1 bar in the header and saffron text elsewhere.
+  // -110 dBm: was Weak in the hero, 1 bar in the header and warn text elsewhere.
   assert.equal(overallTier(-110, null), "weak");
   assert.equal(signalBars(-110, null), 1);
-  assert.equal(signalColorClass("rsrp", -110), "text-crimson-ink");
-  // -99 dBm: was Fair in the hero but jade text elsewhere.
+  assert.equal(signalColorClass("rsrp", -110), "text-bad-ink");
+  // -99 dBm: was Fair in the hero but good text elsewhere.
   assert.equal(overallTier(-99, null), "fair");
   assert.equal(signalBars(-99, null), 2);
-  assert.equal(signalColorClass("rsrp", -99), "text-saffron-ink");
+  assert.equal(signalColorClass("rsrp", -99), "text-warn-ink");
 });
 
 test("SINR and RSRQ have their own bands", () => {

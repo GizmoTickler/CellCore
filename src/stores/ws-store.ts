@@ -723,14 +723,14 @@ function startWatchdog(get: () => WsStoreState, set: (p: Partial<WsStoreState>) 
   }, 1_000);
 }
 
-export type Liveness = { live: boolean; tone: "jade" | "saffron" | "crimson"; label: string };
+export type Liveness = { live: boolean; tone: "good" | "warn" | "bad"; label: string };
 
 /** One answer to "is what I see live?" for every badge and status line. */
 export function livenessOf(status: WsStoreState["status"], stale: boolean, everConnected: boolean): Liveness {
-  if (status === "connected" && !stale) return { live: true, tone: "jade", label: "Live" };
-  if (status === "connected") return { live: false, tone: "saffron", label: "Stale · gateway not responding" };
-  if (status === "connecting") return { live: false, tone: "saffron", label: everConnected ? "Reconnecting…" : "Connecting…" };
-  return { live: false, tone: "crimson", label: "Disconnected" };
+  if (status === "connected" && !stale) return { live: true, tone: "good", label: "Live" };
+  if (status === "connected") return { live: false, tone: "warn", label: "Stale · gateway not responding" };
+  if (status === "connecting") return { live: false, tone: "warn", label: everConnected ? "Reconnecting…" : "Connecting…" };
+  return { live: false, tone: "bad", label: "Disconnected" };
 }
 
 export function useLiveness(): Liveness {

@@ -1,14 +1,15 @@
 import { useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChevronLeft, Inbox, RefreshCw, Send, SquarePen, Trash2 } from "lucide-react";
+import { ChevronLeft, Trash2 } from "lucide-react";
 import { apiFetch } from "../../lib/api";
 import { SMS_UNKNOWN_TIME, parseSmsTimestamp } from "../../lib/parsers";
 import { cn } from "../../lib/utils";
 import { useToastStore } from "../../stores/toast-store";
 import type { SmsMessage } from "../../types/cellcore";
-import { Button, Card, CopyButton, Input, Modal, Skeleton } from "../../components/ui";
-import { LoadError } from "../admin/shared";
+import { Button, Card, CopyButton, EmptyState, Input, LoadError, Modal, Skeleton, Textarea } from "../../components/ui";
 import { errMsg, useDiagSession, type HeaderFn } from "./shared";
+import { formatDate } from "../../lib/format";
+import { formatClock } from "../../lib/format";
 
 interface Thread {
   key: string;
@@ -23,21 +24,13 @@ function normPhone(p: string) {
   return p.replace(/[^\dA-Za-z]/g, "").replace(/^1(?=\d{10}$)/, "");
 }
 
-function initials(sender: string) {
-  if (/[A-Za-z]/.test(sender)) return sender.replace(/[^A-Za-z]/g, "").slice(0, 2).toUpperCase();
-  const d = sender.replace(/\D/g, "");
-  return d.slice(-2) || "#";
-}
-
 function shortWhen(when: string) {
-  // "2026-11-18 12:21:42" → "Nov 18 · 12:21"
+  // "2026-11-18 12:21:42" → "18 Nov 12:21", or just the time for today
   if (!when) return SMS_UNKNOWN_TIME;
   const m = when.match(/^(\d{4})-(\d{2})-(\d{2}) (\d{2}:\d{2})/);
   if (!m) return when;
   const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
-  const today = new Date();
-  const sameDay = d.toDateString() === today.toDateString();
-  return sameDay ? m[4] : `${d.toLocaleDateString([], { month: "short", day: "numeric" })} · ${m[4]}`;
+  return d.toDateString() === new Date().toDateString() ? m[4] : `${formatDate(d)} ${m[4]}`;
 }
 
 export function SmsView({ header }: { header: HeaderFn }) {
@@ -97,7 +90,7 @@ export function SmsView({ header }: { header: HeaderFn }) {
         method: "POST",
         body: JSON.stringify({ phone: phone.trim(), message: smsBody }),
       });
-      addSent({ phone: phone.trim(), message: smsBody, ts: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false }) });
+      addSent({ phone: phone.trim(), message: smsBody, ts: formatClock(new Date()) });
       setSmsBody("");
       await qc.invalidateQueries({ queryKey: ["sms-inbox"] });
       push("SMS sent", "success", `To ${phone.trim()}`);
@@ -137,115 +130,89 @@ export function SmsView({ header }: { header: HeaderFn }) {
     setSmsBody("");
   }
 
+  const inboxFailed = smsInboxQuery.isError && !smsInboxQuery.data;
+
   return (
     <>
       {header(
         <>
-          <Button variant="secondary" size="sm" onClick={() => smsInboxQuery.refetch()} aria-label="Refresh inbox">
-            <RefreshCw className={cn("h-3.5 w-3.5", smsInboxQuery.isFetching && "animate-spin")} />
+          <Button variant="secondary" size="sm" className="max-lg:!flex-none" onClick={() => smsInboxQuery.refetch()} loading={smsInboxQuery.isFetching}>
             Refresh
           </Button>
-          <Button variant="primary" size="sm" onClick={startNew}>
-            <SquarePen className="h-3.5 w-3.5" />
+          <Button variant="primary" size="sm" className="max-lg:!flex-none" onClick={startNew}>
             New message
           </Button>
         </>
       )}
 
-      <Card className="p-0 sm:p-0 overflow-hidden">
-        <div className="grid lg:grid-cols-12 lg:h-[640px]">
-          {/* ── Thread list ── */}
-          <aside className={cn("lg:col-span-4 lg:border-r border-line flex-col min-h-0", selected ? "hidden lg:flex" : "flex")}>
-            <div className="flex items-center justify-between gap-2 border-b border-line px-4 py-3">
-              <div>
-                <div className="qm-display text-[1.05rem] font-semibold text-ink">Conversations</div>
-                <div className="text-[11.5px] text-muted qm-tabular">
-                  {smsMessages.length} message{smsMessages.length === 1 ? "" : "s"} on the SIM
-                </div>
-              </div>
+      <Card className="!pb-0">
+        <div className="grid grid-cols-1 lg:h-[620px] lg:grid-cols-[320px_minmax(0,1fr)]">
+          {/* ── Conversations ── */}
+          <aside className={cn("min-h-0 flex-col lg:border-r lg:border-rule lg:pr-6", selected ? "hidden lg:flex" : "flex")} aria-label="Conversations">
+            <div className="qm-sec-h">
+              <h2 className="qm-eyebrow">Conversations</h2>
+              <span className="text-xs text-muted">
+                <span className="qm-fig">{smsMessages.length}</span> on the SIM
+              </span>
               {smsMessages.length > 0 && (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="text-crimson-ink"
-                  onClick={() =>
-                    setConfirm({
-                      indices: smsMessages.flatMap((m) => m.indices ?? []),
-                      title: "Clear the whole inbox?",
-                      body: `This permanently deletes all ${smsMessages.length} messages stored on the SIM / modem.`,
-                    })
-                  }
-                  disabled={busy === "sms-del"}
-                >
-                  Clear all
-                </Button>
+                <span className="qm-meta">
+                  <Button
+                    variant="ghost" destructive
+                    size="sm"
+                    onClick={() =>
+                      setConfirm({
+                        indices: smsMessages.flatMap((m) => m.indices ?? []),
+                        title: "Delete every message?",
+                        body: `This deletes all ${smsMessages.length} messages stored on the SIM and the modem.`,
+                      })
+                    }
+                    disabled={busy === "sms-del"}
+                  >
+                    Delete all…
+                  </Button>
+                </span>
               )}
             </div>
-            <div className="flex-1 overflow-y-auto min-h-0">
+            <div className="min-h-0 flex-1 overflow-y-auto border-t border-rule">
               {smsInboxQuery.isLoading && (
-                <div className="p-3 space-y-2">
+                <div className="space-y-2 py-3" aria-busy="true">
                   {[0, 1, 2].map((i) => (
-                    <Skeleton key={i} className="h-16" />
+                    <Skeleton key={i} className="h-12" />
                   ))}
                 </div>
               )}
-              {smsInboxQuery.isError && !smsInboxQuery.data && (
-                <div className="p-3">
-                  <LoadError
-                    title="Could not load SMS inbox"
-                    error={smsInboxQuery.error}
-                    onRetry={() => void smsInboxQuery.refetch()}
-                  />
-                </div>
+              {inboxFailed && <LoadError className="mt-3" title="Could not load the messages" error={smsInboxQuery.error} onRetry={() => void smsInboxQuery.refetch()} />}
+              {!smsInboxQuery.isLoading && !inboxFailed && threads.length === 0 && (
+                <EmptyState
+                  title="No messages"
+                  hint="Texts sent to this SIM appear here. Carriers often send plan and usage notices this way."
+                  action={
+                    <Button variant="secondary" size="sm" className="lg:hidden" onClick={startNew}>
+                      Write a message
+                    </Button>
+                  }
+                />
               )}
-              {!smsInboxQuery.isLoading && !smsInboxQuery.isError && threads.length === 0 && (
-                <div className="flex flex-col items-center justify-center gap-2 px-6 py-14 text-center">
-                  <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-sunk text-muted">
-                    <Inbox className="h-5 w-5" />
-                  </div>
-                  <div className="text-[14px] font-semibold text-ink">Inbox is empty</div>
-                  <p className="text-[12.5px] text-muted">Texts sent to this SIM will show up here.</p>
-                  <Button variant="tier3" size="sm" className="mt-2 lg:hidden" onClick={startNew}>
-                    <SquarePen className="h-3.5 w-3.5" />
-                    Write a message
-                  </Button>
-                </div>
-              )}
-              <ul className="p-2 space-y-0.5">
+              <ul>
                 {threads.map((t) => {
                   const lastMsg = t.messages[t.messages.length - 1];
                   const on = t.key === activeKey;
                   return (
-                    <li key={t.key}>
+                    <li key={t.key} className="border-b border-rule">
                       <button
                         type="button"
                         onClick={() => setSelected(t.key)}
-                        className={cn(
-                          "flex w-full items-center gap-3 rounded-2xl px-3 py-2.5 text-left transition cursor-pointer",
-                          on ? "bg-ember-soft" : "hover:bg-sunk"
-                        )}
+                        aria-current={on ? "true" : undefined}
+                        className={cn("relative block w-full px-3 py-2.5 text-left hover:bg-fill", on && "lg:bg-fill")}
                       >
-                        <span
-                          className={cn(
-                            "flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-[13px] font-bold qm-tabular",
-                            on ? "bg-ember text-on-ember" : "bg-sunk text-ink-2 border border-line"
-                          )}
-                        >
-                          {initials(t.sender)}
+                        {on && <span className="absolute inset-y-0 left-0 w-0.5 bg-accent max-lg:hidden" aria-hidden />}
+                        <span className="flex items-baseline justify-between gap-3">
+                          <span className="truncate font-[550] text-ink">{t.sender}</span>
+                          <span className="qm-fig shrink-0 text-xs text-muted">{shortWhen(t.last)}</span>
                         </span>
-                        <span className="min-w-0 flex-1">
-                          <span className="flex items-baseline justify-between gap-2">
-                            <span className="truncate text-[13.5px] font-semibold text-ink">{t.sender}</span>
-                            <span className="shrink-0 text-[11px] text-muted qm-tabular">{shortWhen(t.last)}</span>
-                          </span>
-                          <span className="flex items-center gap-2">
-                            <span className="truncate text-[12.5px] text-muted">{lastMsg?.text}</span>
-                            {t.messages.length > 1 && (
-                              <span className="ml-auto shrink-0 rounded-full border border-line bg-sunk px-1.5 text-[10.5px] font-semibold text-ink-2 qm-tabular">
-                                {t.messages.length}
-                              </span>
-                            )}
-                          </span>
+                        <span className="mt-0.5 flex items-baseline gap-3">
+                          <span className="truncate text-xs text-muted">{lastMsg?.text}</span>
+                          {t.messages.length > 1 && <span className="qm-fig ml-auto shrink-0 text-xs text-muted">{t.messages.length}</span>}
                         </span>
                       </button>
                     </li>
@@ -255,77 +222,79 @@ export function SmsView({ header }: { header: HeaderFn }) {
             </div>
           </aside>
 
-          {/* ── Conversation ── */}
-          <section className={cn("lg:col-span-8 flex-col min-h-0 bg-sunk/40", selected ? "flex" : "hidden lg:flex")}>
-            <div className="flex items-center gap-2 border-b border-line bg-surface px-3 sm:px-4 py-3">
-              <Button variant="ghost" size="sm" className="lg:hidden px-2" onClick={() => setSelected(null)} aria-label="Back to conversations">
-                <ChevronLeft className="h-4 w-4" />
+          {/* ── One conversation ── */}
+          <section className={cn("min-h-0 flex-col lg:pl-6", selected ? "flex" : "hidden lg:flex")} aria-label={composingNew ? "New message" : active ? `Conversation with ${active.sender}` : "Conversation"}>
+            <div className="qm-sec-h">
+              <Button variant="ghost" size="sm" className="-ml-2 lg:hidden" onClick={() => setSelected(null)}>
+                <ChevronLeft className="h-4 w-4" aria-hidden />
+                All
               </Button>
               {composingNew ? (
-                <div className="flex flex-1 items-center gap-2 min-w-0">
-                  <span className="text-[13px] font-semibold text-muted">To</span>
+                <h2 className="qm-eyebrow">New message</h2>
+              ) : active ? (
+                <>
+                  <h2 className="min-w-0 truncate font-[550] text-ink">{active.sender}</h2>
+                  <CopyButton value={active.sender} />
+                  <span className="text-xs text-muted max-sm:hidden">
+                    <span className="qm-fig">{active.messages.length}</span> received
+                    {sentHere.length ? (
+                      <>
+                        , <span className="qm-fig">{sentHere.length}</span> sent
+                      </>
+                    ) : null}
+                  </span>
+                  <span className="qm-meta">
+                    <Button
+                      variant="ghost" destructive
+                      size="sm"
+                      onClick={() =>
+                        setConfirm({
+                          indices: active.messages.flatMap((m) => m.indices),
+                          title: `Delete the conversation with ${active.sender}?`,
+                          body: `This deletes ${active.messages.length} message${active.messages.length === 1 ? "" : "s"} from the SIM and the modem.`,
+                        })
+                      }
+                    >
+                      Delete…
+                    </Button>
+                  </span>
+                </>
+              ) : (
+                <h2 className="qm-eyebrow">Conversation</h2>
+              )}
+            </div>
+
+            <div className="min-h-[240px] flex-1 overflow-y-auto border-t border-rule max-lg:max-h-[56vh]">
+              {composingNew && (
+                <div className="py-4">
+                  <label htmlFor="sms-to" className="block text-xs font-[550] text-ink-2">
+                    To
+                  </label>
                   <Input
+                    id="sms-to"
                     value={smsPhone}
                     onChange={(e) => setSmsPhone(e.target.value)}
                     placeholder="+15551234567"
                     inputMode="tel"
-                    aria-label="Recipient number"
-                    className="font-mono"
+                    className="mt-1.5 max-w-[280px] font-mono"
                     autoFocus={selected === NEW}
                   />
-                </div>
-              ) : active ? (
-                <>
-                  <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-sunk border border-line text-[12.5px] font-bold text-ink-2">
-                    {initials(active.sender)}
-                  </span>
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1">
-                      <span className="truncate text-[14px] font-semibold text-ink">{active.sender}</span>
-                      <CopyButton value={active.sender} label="" />
-                    </div>
-                    <div className="text-[11.5px] text-muted qm-tabular">
-                      {active.messages.length} received{sentHere.length ? ` · ${sentHere.length} sent this session` : ""}
-                    </div>
-                  </div>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="px-2 text-muted hover:text-crimson-ink"
-                    aria-label="Delete conversation"
-                    title="Delete conversation"
-                    onClick={() =>
-                      setConfirm({
-                        indices: active.messages.flatMap((m) => m.indices),
-                        title: `Delete conversation with ${active.sender}?`,
-                        body: `This permanently deletes ${active.messages.length} message${active.messages.length === 1 ? "" : "s"} from the SIM / modem.`,
-                      })
-                    }
-                  >
-                    <Trash2 className="h-4 w-4" />
-                  </Button>
-                </>
-              ) : null}
-            </div>
-
-            <div className="flex-1 min-h-[280px] max-h-[60vh] lg:max-h-none overflow-y-auto px-3 sm:px-5 py-4 space-y-3">
-              {composingNew && (
-                <div className="m-auto max-w-xs py-10 text-center text-[12.5px] text-muted">
-                  Enter a number above and write your message below. Replies land in Conversations.
+                  <p className="mt-2 text-xs text-muted">Include the country code. Replies appear under Conversations.</p>
                 </div>
               )}
               {active?.messages.map((m) => (
-                <div key={m.indices.join(",") || m.rawPdu || m.when} className="group flex items-end gap-1.5 max-w-[88%] sm:max-w-[75%]">
-                  <div className="rounded-[1.1rem] rounded-bl-md bg-surface border border-line px-3.5 py-2.5 shadow-[var(--qm-shadow)]">
-                    <p className="whitespace-pre-wrap break-words text-[13.5px] leading-relaxed text-ink">{m.text}</p>
-                    <div className="mt-1 flex items-center gap-2 text-[10.5px] text-muted qm-tabular">
-                      <span>{m.when}</span>
+                <article key={m.indices.join(",") || m.rawPdu || m.when} className="flex items-start gap-3 border-b border-rule py-3">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-baseline gap-x-3 text-xs text-muted">
+                      <span className="font-[550] text-ink-2">Received</span>
+                      <time className="qm-fig">{m.when}</time>
                       {m.totalParts > 1 && m.receivedParts < m.totalParts ? (
                         <span>
-                          · {m.receivedParts} of {m.totalParts} parts received
+                          {m.receivedParts} of {m.totalParts} parts arrived
                         </span>
                       ) : null}
                     </div>
+                    <p className="mt-1 max-w-prose whitespace-pre-wrap break-words text-ink">{m.text}</p>
                   </div>
                   <button
                     type="button"
@@ -333,35 +302,35 @@ export function SmsView({ header }: { header: HeaderFn }) {
                       setConfirm({
                         indices: m.indices,
                         title: "Delete this message?",
-                        body: `This permanently deletes this message from ${active.sender} on the SIM / modem.`,
+                        body: `This deletes this message from ${active.sender} from the SIM and the modem.`,
                       })
                     }
                     disabled={busy === "sms-del"}
                     aria-label="Delete message"
                     title="Delete message"
-                    className="mb-1 shrink-0 rounded-full p-1.5 text-muted opacity-60 hover:opacity-100 hover:text-crimson-ink hover:bg-crimson-soft cursor-pointer sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100"
+                    className="qm-hit grid h-7 w-7 shrink-0 place-items-center rounded-ctl text-muted hover:bg-fill hover:text-ink"
                   >
-                    <Trash2 className="h-3.5 w-3.5" />
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden />
                   </button>
-                </div>
+                </article>
               ))}
               {sentHere.map((s) => (
-                <div key={s.id} className="ml-auto max-w-[88%] sm:max-w-[75%] w-fit">
-                  <div className="rounded-[1.1rem] rounded-br-md bg-ember-soft px-3.5 py-2.5">
-                    <p className="whitespace-pre-wrap break-words text-[13.5px] leading-relaxed text-ink">{s.message}</p>
-                    <div className="mt-1 text-right text-[10.5px] text-ember-ink qm-tabular">Sent {s.ts} · this session</div>
+                <article key={s.id} className="border-b border-l-2 border-b-rule border-l-accent py-3 pl-3">
+                  <div className="flex flex-wrap items-baseline gap-x-3 text-xs text-muted">
+                    <span className="font-[550] text-ink-2">Sent</span>
+                    <time className="qm-fig">{s.ts}</time>
+                    <span>Shown until you close this page</span>
                   </div>
-                </div>
+                  <p className="mt-1 max-w-prose whitespace-pre-wrap break-words text-ink">{s.message}</p>
+                </article>
               ))}
-              {!composingNew && !active && !smsInboxQuery.isLoading && (
-                <div className="py-16 text-center text-[13px] text-muted">Pick a conversation or start a new message.</div>
-              )}
+              {!composingNew && !active && !smsInboxQuery.isLoading && <EmptyState title="No conversation open" hint="Pick one from the list, or start a new message." />}
             </div>
 
-            {/* Composer */}
-            <form onSubmit={sendSms} className="border-t border-line bg-surface p-3 sm:p-4 space-y-2">
+            {/* Compose */}
+            <form onSubmit={sendSms} className="border-t border-rule-strong py-3">
               <div className="flex items-end gap-2">
-                <textarea
+                <Textarea
                   rows={2}
                   value={smsBody}
                   onChange={(e) => setSmsBody(e.target.value)}
@@ -371,27 +340,21 @@ export function SmsView({ header }: { header: HeaderFn }) {
                       void sendSms();
                     }
                   }}
-                  placeholder={recipient ? `Text ${recipient}` : "Write a message"}
-                  aria-label="Message body"
-                  className="min-h-[44px] max-h-40 flex-1 resize-y rounded-2xl border border-line bg-raised px-3.5 py-2.5 text-[16px] sm:text-[13.5px] text-ink placeholder:text-muted/80 focus:outline-none focus:ring-4 focus:ring-ember/15 focus:border-ember"
+                  placeholder={recipient ? `Message to ${recipient}` : "Write a message"}
+                  aria-label="Message"
+                  className="max-h-40 min-h-[44px] flex-1"
                   required
                 />
-                <Button
-                  type="submit"
-                  variant="primary"
-                  className="h-11 w-11 shrink-0 rounded-2xl px-0"
-                  disabled={busy === "sms-send" || !recipient.trim() || !smsBody.trim()}
-                  aria-label="Send SMS"
-                  title="Send (Ctrl+Enter)"
-                >
-                  <Send className={cn("h-4 w-4", busy === "sms-send" && "animate-pulse")} />
+                <Button type="submit" variant="primary" disabled={!recipient.trim() || !smsBody.trim()} loading={busy === "sms-send"}>
+                  Send
                 </Button>
               </div>
-              <div className="flex flex-wrap justify-between gap-2 px-1 text-[11px] text-muted qm-tabular">
+              <div className="mt-1.5 flex flex-wrap justify-between gap-2 text-xs text-muted">
                 <span>
-                  {smsBody.length} chars · {smsSegments} {smsSegments === 1 ? "segment" : "segments"} ({smsIsUnicode ? "UCS-2" : "GSM-7"})
+                  <span className="qm-fig">{smsBody.length}</span> characters, sent as <span className="qm-fig">{smsSegments}</span> {smsSegments === 1 ? "text" : "texts"}
+                  {smsIsUnicode ? ". Emoji and accents shorten each text to 70 characters." : ""}
                 </span>
-                <span className="hidden sm:inline">Ctrl + Enter to send</span>
+                <span className="max-lg:hidden">Ctrl + Enter sends</span>
               </div>
             </form>
           </section>
@@ -399,13 +362,12 @@ export function SmsView({ header }: { header: HeaderFn }) {
       </Card>
 
       <Modal open={confirm != null} onClose={() => setConfirm(null)} title={confirm?.title ?? ""}>
-        <p>{confirm?.body} This can't be undone.</p>
-        <div className="mt-5 flex justify-end gap-2">
-          <Button variant="ghost" onClick={() => setConfirm(null)}>
-            Cancel
+        <p>{confirm?.body} It cannot be undone.</p>
+        <div className="mt-5 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+          <Button variant="secondary" onClick={() => setConfirm(null)}>
+            Keep
           </Button>
-          <Button variant="danger" onClick={() => confirm && deleteSms(confirm.indices)} disabled={busy === "sms-del"}>
-            <Trash2 className="h-3.5 w-3.5" />
+          <Button variant="danger" onClick={() => confirm && deleteSms(confirm.indices)} loading={busy === "sms-del"}>
             Delete
           </Button>
         </div>

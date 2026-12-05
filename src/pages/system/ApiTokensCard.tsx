@@ -1,12 +1,11 @@
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { KeyRound, Plus, Trash2 } from "lucide-react";
+import { Plus } from "lucide-react";
 import { apiFetch } from "../../lib/api";
-import { cn } from "../../lib/utils";
-import { Badge, Button, Card, CardHeader, CopyButton, Input, Modal, Select, Skeleton } from "../../components/ui";
+import { Badge, Button, Callout, Card, CardHeader, CopyButton, DataTable, EmptyState, Input, Modal, Select, Skeleton, type Column } from "../../components/ui";
 import { useToastStore } from "../../stores/toast-store";
-import { DataTable, EmptyRow, LoadError, Mono, Notice, Td, errText, formatAgo } from "../admin/shared";
-import { Field } from "./parts";
+import { ConfirmDialog, DialogFooter, LoadError, Mono, StackField, errText, formatAgo } from "../admin/shared";
+import { formatDate } from "../../lib/format";
 
 type Kind = "read" | "rw";
 
@@ -24,13 +23,13 @@ interface TokenInfo {
 const KINDS: Array<{ id: Kind; label: string; hint: string }> = [
   {
     id: "read",
-    label: "Read-only",
-    hint: "Reads /metrics, status, radio telemetry, dataplane, failover and VPN status. Cannot mutate state or read sensitive/admin views (events, logs, SMS, profiles, OTA, ACME, notifications, SSH access, backups, processes, netstat, audit log, IMEI/ICCID).",
+    label: "Read only",
+    hint: "Can read status, signal, traffic, failover and VPN state, and the /metrics endpoint. Cannot change anything, and cannot read logs, messages, profiles, backups, the audit log or the SIM and device numbers.",
   },
   {
     id: "rw",
-    label: "Read-write",
-    hint: "Full access, like being signed in: radio, admin tools, AT console, IMEI, firmware updates, backups and reboot. Only token management and the password change stay browser-only.",
+    label: "Read and write",
+    hint: "Everything a signed-in browser can do: radio settings, admin tools, firmware updates, backups and restart. Only managing tokens and changing the password stay browser-only.",
   },
 ];
 
@@ -45,11 +44,7 @@ const now = () => Math.floor(Date.now() / 1000);
 
 function fmtDate(secs: number | null): string {
   if (!secs) return "—";
-  return new Date(secs * 1000).toLocaleDateString([], { year: "numeric", month: "short", day: "numeric" });
-}
-
-function KindBadge({ kind }: { kind: Kind }) {
-  return kind === "rw" ? <Badge variant="danger">read-write</Badge> : <Badge variant="info">read-only</Badge>;
+  return formatDate(secs);
 }
 
 export function ApiTokensCard() {
@@ -67,7 +62,6 @@ export function ApiTokensCard() {
   const [busy, setBusy] = useState(false);
   const [created, setCreated] = useState<{ name: string; token: string } | null>(null);
   const [revoke, setRevoke] = useState<TokenInfo | null>(null);
-  const [typed, setTyped] = useState("");
 
   const nameOk = /^[A-Za-z0-9 _.-]{1,40}$/.test(name.trim());
 
@@ -89,7 +83,7 @@ export function ApiTokensCard() {
       setKind("read");
       void qc.invalidateQueries({ queryKey: ["security", "tokens"] });
     } catch (e) {
-      toast("Could not create token", "error", errText(e));
+      toast("Couldn't create the token", "error", errText(e));
     } finally {
       setBusy(false);
     }
@@ -100,189 +94,177 @@ export function ApiTokensCard() {
     setBusy(true);
     try {
       await apiFetch(`/api/v1/security/tokens/${encodeURIComponent(revoke.id)}`, { method: "DELETE" });
-      toast("Token revoked", "success", `${revoke.name} stops working immediately.`);
+      toast("Token revoked", "success", `${revoke.name} no longer works.`);
       setRevoke(null);
       void qc.invalidateQueries({ queryKey: ["security", "tokens"] });
     } catch (e) {
-      toast("Revoke failed", "error", errText(e));
+      toast("Couldn't revoke the token", "error", errText(e));
     } finally {
       setBusy(false);
     }
   }
 
   const tokens = q.data?.tokens ?? [];
+  const full = tokens.length >= 16;
+
+  const columns: Array<Column<TokenInfo>> = [
+    {
+      id: "name",
+      header: "Name",
+      cell: (t) => <span className="font-[550] text-ink">{t.name}</span>,
+    },
+    { id: "kind", header: "Access", priority: 2, foldText: (t) => (t.kind === "rw" ? "read and write" : "read only"), cell: (t) => (t.kind === "rw" ? <Badge variant="warning">Read and write</Badge> : <Badge>Read only</Badge>) },
+    {
+      id: "expires",
+      header: "Expires",
+      num: true,
+      cell: (t) => (t.expired ? <Badge variant="danger">Expired</Badge> : t.expiresAt ? fmtDate(t.expiresAt) : "Never"),
+    },
+    {
+      id: "used",
+      header: "Last used",
+      priority: 2,
+      cell: (t) => (
+        <>
+          {t.lastUsedAt ? formatAgo(now() - t.lastUsedAt) : "Never"}
+          {t.lastUsedIp && <span className="qm-fig ml-2 text-xs text-muted">{t.lastUsedIp}</span>}
+        </>
+      ),
+      foldText: (t) => (t.lastUsedAt ? `${formatAgo(now() - t.lastUsedAt)}${t.lastUsedIp ? ` from ${t.lastUsedIp}` : ""}` : "Never"),
+    },
+    { id: "created", header: "Created", num: true, priority: 3, cell: (t) => fmtDate(t.createdAt) },
+  ];
 
   return (
-    <Card className="min-w-0">
+    <Card>
       <CardHeader
         title="API tokens"
-        subtitle="Long-lived bearer tokens for scripts and monitoring"
-        icon={<KeyRound className="h-4 w-4" />}
+        subtitle={
+          <>
+            Long-lived keys for scripts and monitoring. A program sends one as <Mono className="text-ink-2">Authorization: Bearer qmt_…</Mono>
+          </>
+        }
+        meta={q.data ? `${tokens.length} of 16` : undefined}
         action={
-          <Button size="sm" variant="secondary" onClick={() => setCreateOpen(true)} disabled={tokens.length >= 16}>
-            <Plus className="h-3.5 w-3.5" /> New token
+          <Button size="sm" onClick={() => setCreateOpen(true)} disabled={full} title={full ? "The gateway keeps at most 16 tokens. Revoke one first." : undefined}>
+            <Plus className="h-3.5 w-3.5" aria-hidden /> New token
           </Button>
         }
       />
-      <p className="mb-4 text-[12.5px] text-muted">
-        Send as <Mono className="text-ink-2">Authorization: Bearer qmt_…</Mono>. Read-only tokens can
-        only read (and never secrets); read-write tokens can do anything a signed-in browser can, except manage tokens or change the password.
-      </p>
       {q.isLoading ? (
         <Skeleton className="h-24" />
       ) : q.error ? (
-        <LoadError error={q.error} onRetry={() => void q.refetch()} />
+        <LoadError title="Couldn't load the tokens" error={q.error} onRetry={() => void q.refetch()} />
       ) : (
-        <DataTable head={["Name", "Type", "Expires", "Last used", ""]}>
-          {tokens.length === 0 && <EmptyRow cols={5}>No API tokens yet.</EmptyRow>}
-          {tokens.map((t) => (
-            <tr key={t.id}>
-              <Td>
-                <div className="font-semibold text-ink">{t.name}</div>
-                <div className="text-[11px] text-muted">created {fmtDate(t.createdAt)}</div>
-              </Td>
-              <Td>
-                <KindBadge kind={t.kind} />
-              </Td>
-              <Td>{t.expired ? <Badge variant="danger">expired</Badge> : <span className="qm-tabular text-ink-2">{t.expiresAt ? fmtDate(t.expiresAt) : "never"}</span>}</Td>
-              <Td>
-                <div className="text-ink-2">{t.lastUsedAt ? formatAgo(now() - t.lastUsedAt) : "never"}</div>
-                {t.lastUsedIp && <div className="font-mono text-[11px] text-muted">{t.lastUsedIp}</div>}
-              </Td>
-              <Td className="text-right">
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  aria-label={`Revoke ${t.name}`}
-                  onClick={() => {
-                    setTyped("");
-                    setRevoke(t);
-                  }}
-                >
-                  <Trash2 className="h-3.5 w-3.5" /> Revoke
-                </Button>
-              </Td>
-            </tr>
-          ))}
-        </DataTable>
+        <DataTable
+          caption="API tokens"
+          columns={columns}
+          rows={tokens}
+          rowKey={(t) => t.id}
+          empty={<EmptyState title="No API tokens" hint="Create one to let a script or a monitoring system read this gateway without your password." />}
+          rowActions={(t) => (
+            <Button size="sm" variant="ghost" destructive aria-label={`Revoke ${t.name}`} onClick={() => setRevoke(t)}>
+              Revoke
+            </Button>
+          )}
+        />
       )}
 
       <Modal open={createOpen} onClose={() => !busy && setCreateOpen(false)} title="New API token">
-        <div className="space-y-4">
-          <Field label="Name" htmlFor="qm-tok-name" hint="Letters, digits, space, '-', '_' and '.'; at most 40.">
-            <Input id="qm-tok-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="router-monitor" autoComplete="off" />
-          </Field>
-          <div role="radiogroup" aria-label="Token type">
-            <div className="mb-1.5 text-[12.5px] font-semibold text-ink-2">Type</div>
-            <div className="grid gap-2">
-              {KINDS.map((k) => {
-                const on = kind === k.id;
-                const danger = k.id === "rw";
-                return (
-                  <button
-                    key={k.id}
-                    type="button"
-                    role="radio"
-                    aria-checked={on}
-                    onClick={() => {
-                      setKind(k.id);
-                      if (k.id === "rw" && expiry === "never") setExpiry("90");
-                    }}
-                    className={cn(
-                      "min-h-[44px] rounded-xl border px-3 py-2.5 text-left transition cursor-pointer",
-                      on ? (danger ? "border-crimson bg-crimson-soft" : "border-ember bg-ember-soft") : "border-line bg-raised hover:border-line-strong"
-                    )}
-                  >
-                    <div className={cn("text-[13px] font-semibold", on ? (danger ? "text-crimson-ink" : "text-ember-ink") : "text-ink")}>{k.label}</div>
-                    <div className="mt-0.5 text-[11.5px] leading-snug text-muted">{k.hint}</div>
-                  </button>
-                );
-              })}
-            </div>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (nameOk && !busy) void create();
+          }}
+        >
+          <div className="space-y-4">
+            <StackField label="Name" htmlFor="qm-tok-name" hint="What uses it. Letters, digits, spaces and - _ . up to 40 characters.">
+              <Input id="qm-tok-name" className="w-full" value={name} onChange={(e) => setName(e.target.value)} placeholder="router-monitor" autoComplete="off" autoFocus />
+            </StackField>
+            <fieldset>
+              <legend className="mb-1.5 text-xs font-[550] text-ink">Access</legend>
+              <div className="border-t border-rule">
+                {KINDS.map((k) => (
+                  <label key={k.id} className="flex min-h-[44px] cursor-pointer items-start gap-3 border-b border-rule py-2.5">
+                    <input
+                      type="radio"
+                      name="qm-tok-kind"
+                      className="mt-1 h-4 w-4 shrink-0 accent-[var(--color-accent)]"
+                      checked={kind === k.id}
+                      onChange={() => {
+                        setKind(k.id);
+                        if (k.id === "rw" && expiry === "never") setExpiry("90");
+                      }}
+                    />
+                    <span className="min-w-0">
+                      <span className="block font-[550] text-ink">{k.label}</span>
+                      <span className="mt-0.5 block text-xs text-muted">{k.hint}</span>
+                    </span>
+                  </label>
+                ))}
+              </div>
+            </fieldset>
+            {kind === "rw" && (
+              <Callout tone="warn" title="Treat this token like the password">
+                Whoever holds it can reconfigure the modem, install software, open the firewall, restore a backup and restart the gateway. Give it the shortest
+                expiry that works and revoke it if it may have leaked. Every change it makes is recorded in the audit log under its name.
+              </Callout>
+            )}
+            <StackField label="Expires after" htmlFor="qm-tok-exp" hint={kind === "rw" ? "A read and write token always expires." : undefined}>
+              <Select id="qm-tok-exp" value={kind === "rw" && expiry === "never" ? "90" : expiry} onChange={(e) => setExpiry(e.target.value)}>
+                {(kind === "rw" ? EXPIRY.filter((x) => x.id !== "never") : EXPIRY).map((x) => (
+                  <option key={x.id} value={x.id}>
+                    {x.label}
+                  </option>
+                ))}
+              </Select>
+            </StackField>
           </div>
-          {kind === "rw" && (
-            <Notice tone="danger" title="This is the keys to the gateway">
-              Anyone holding a read-write token can reconfigure or brick the backup WAN modem, change the IMEI, install software, open the firewall, restore
-              backups and reboot, without a password. Give it the shortest expiry that works, keep it in a secrets store, and revoke it the moment it may
-              have leaked. Every change it makes is recorded in the audit log under its name.
-            </Notice>
-          )}
-          <Field
-            label="Expires"
-            htmlFor="qm-tok-exp"
-            hint={kind === "rw" ? "Read-write tokens require an expiry (90 days default)." : undefined}
-          >
-            <Select
-              id="qm-tok-exp"
-              value={kind === "rw" && expiry === "never" ? "90" : expiry}
-              onChange={(e) => setExpiry(e.target.value)}
-            >
-              {(kind === "rw" ? EXPIRY.filter((x) => x.id !== "never") : EXPIRY).map((x) => (
-                <option key={x.id} value={x.id}>
-                  {x.label}
-                </option>
-              ))}
-            </Select>
-          </Field>
-        </div>
-        <div className="mt-5 flex flex-wrap justify-end gap-2">
-          <Button variant="secondary" onClick={() => setCreateOpen(false)} disabled={busy}>
-            Cancel
-          </Button>
-          <Button variant="primary" onClick={create} disabled={busy || !nameOk}>
-            {busy ? "Creating…" : "Create token"}
-          </Button>
-        </div>
+          <DialogFooter>
+            <Button onClick={() => setCreateOpen(false)} disabled={busy}>
+              Cancel
+            </Button>
+            <Button type="submit" variant="primary" disabled={!nameOk} loading={busy}>
+              Create token
+            </Button>
+          </DialogFooter>
+        </form>
       </Modal>
 
-      <Modal open={created !== null} onClose={() => setCreated(null)} title="Copy your new token">
+      <Modal open={created !== null} onClose={() => setCreated(null)} title="Copy the token now">
         {created && (
           <div className="space-y-3">
-            <Notice tone="warn" title="Shown once">
-              Only a hash is stored. If you lose it, revoke <b>{created.name}</b> and create another.
-            </Notice>
-            <div className="flex items-start gap-2 rounded-xl border border-line bg-sunk p-3">
-              <Mono className="min-w-0 flex-1 text-ink select-all">{created.token}</Mono>
+            <p>
+              This is the only time the token for <b>{created.name}</b> is shown. The gateway keeps a fingerprint of it, not the token itself. If you lose
+              it, revoke it and create another.
+            </p>
+            <div className="flex items-start gap-2 rounded-ctl bg-fill p-3">
+              <Mono className="min-w-0 flex-1 select-all text-ink">{created.token}</Mono>
               <CopyButton value={created.token} label="Copy" />
             </div>
-            <div className="flex justify-end">
+            <DialogFooter>
               <Button variant="primary" onClick={() => setCreated(null)}>
-                Done
+                I have copied it
               </Button>
-            </div>
+            </DialogFooter>
           </div>
         )}
       </Modal>
 
-      <Modal open={revoke !== null} onClose={() => !busy && setRevoke(null)} title="Revoke this token?">
-        {revoke && (
-          <div className="space-y-3">
-            <p>
-              Anything using <b>{revoke.name}</b> loses access immediately. This cannot be undone.
-            </p>
-            <label className="block text-[12px] font-semibold text-ink-2">
-              Type <span className="font-mono text-ink">{revoke.name}</span> to continue
-              <Input
-                autoFocus
-                className="mt-1.5 font-mono"
-                value={typed}
-                onChange={(e) => setTyped(e.target.value)}
-                autoComplete="off"
-                spellCheck={false}
-                aria-label={`Type ${revoke.name} to confirm`}
-              />
-            </label>
-            <div className="flex flex-wrap justify-end gap-2 pt-2">
-              <Button variant="secondary" onClick={() => setRevoke(null)} disabled={busy}>
-                Cancel
-              </Button>
-              <Button variant="danger" onClick={doRevoke} disabled={busy || typed.trim() !== revoke.name}>
-                {busy ? "Revoking…" : "Revoke"}
-              </Button>
-            </div>
-          </div>
-        )}
-      </Modal>
+      <ConfirmDialog
+        open={revoke !== null}
+        onClose={() => setRevoke(null)}
+        title="Revoke this token?"
+        phrase={revoke?.name}
+        confirmLabel="Revoke the token"
+        busy={busy}
+        onConfirm={() => void doRevoke()}
+      >
+        <p>
+          Anything that uses <b>{revoke?.name}</b> loses access at once. This cannot be undone; you would have to create a new token and update whatever used
+          this one.
+        </p>
+      </ConfirmDialog>
     </Card>
   );
 }

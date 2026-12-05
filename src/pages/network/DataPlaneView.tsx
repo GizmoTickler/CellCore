@@ -1,18 +1,18 @@
 import React, { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowDown, ArrowUp, Cloud, Cpu, Gauge, Network, Radio, RefreshCw, Server, ShieldCheck } from "lucide-react";
 import { apiFetch } from "../../lib/api";
 import { disruptiveFetch, isCancelled } from "../../lib/disruptive";
 import { resetAll, useDraft } from "../../lib/draft";
-import { RollingNumber, useEffectiveMotion } from "../../lib/motion";
-import { cn, formatBinaryBytes } from "../../lib/utils";
-import { Badge, Button, Card, CardHeader, Input, LiveDot, Select, Skeleton, Switch } from "../../components/ui";
+import { fmtSigned } from "../../lib/format.ts";
+import { formatBinaryBytes } from "../../lib/utils";
+import { Button, Callout, Card, CardHeader, Cols, DataTable, EmptyState, Field, Input, KV, KVGrid, LoadError, Select, Skeleton, StateWord, Switch, Tag, type Column } from "../../components/ui";
 import { FailoverWarning } from "../../components/obs";
 import { useObsStore } from "../../stores/obs-store";
 import { useToastStore } from "../../stores/toast-store";
 import { useWsStore } from "../../stores/ws-store";
-import { LoadError, Notice, errText, useGuarded } from "../admin/shared";
-import { Fact } from "./VpnParts";
+import { errText, useGuarded } from "../admin/shared";
+import { Actions, ApplyNote, ChoiceList } from "./shared";
+import { Verdict } from "./VpnParts";
 
 const KEY_STATUS = ["dataplane", "status"];
 const KEY_PROFILES = ["dataplane", "profiles"];
@@ -200,7 +200,7 @@ interface ProfilesResp {
 function linkProtLabel(p: number | null | undefined): string {
   if (p === 2) return "Raw-IP";
   if (p === 1) return "802.3";
-  return p != null ? `proto(${p})` : "--";
+  return p != null ? `proto(${p})` : "—";
 }
 
 function aggLabel(p: number | null | undefined): string {
@@ -208,29 +208,29 @@ function aggLabel(p: number | null | undefined): string {
   if (p === 8) return "QMAPv4";
   if (p === 5) return "QMAPv1";
   if (p === 0) return "None";
-  return p != null ? `agg(${p})` : "--";
+  return p != null ? `agg(${p})` : "—";
 }
 
 function verdict(s: DataplaneStatusResp["snapshot"]) {
   if (!s.qrtr.available) {
     return {
-      title: "QRTR Unavailable",
-      body: s.qrtr.error ?? "Kernel AF_QIPCRTR socket is not available in this environment.",
-      tone: "saffron" as const,
+      title: "Modem bus unavailable",
+      body: s.qrtr.error ?? "The kernel's link to the modem processor (QRTR) is not available here, so this view has nothing to read.",
+      tone: "warn" as const,
     };
   }
   if (s.mode === "native") {
     const ok = s.supervisorState === "native-connected";
     return {
-      title: ok ? "Native Connected" : s.supervisorState,
-      body: "Rust QMI + RTNETLINK directly owns cellular bearers while preserving IPA hardware offload.",
-      tone: ok ? ("jade" as const) : ("saffron" as const),
+      title: ok ? "Native, connected" : s.supervisorState,
+      body: "The gateway service runs the cellular data session itself. Hardware forwarding stays on.",
+      tone: ok ? ("good" as const) : ("warn" as const),
     };
   }
   return {
-    title: "Coexist (Live Probe)",
-    body: "Native AF_QIPCRTR QMI and RTNETLINK are observing the modem DSP and links alongside the vendor connection manager.",
-    tone: "jade" as const,
+    title: "Observing",
+    body: "The modem's own software runs the data session. The gateway service watches the modem and the network interfaces alongside it and changes nothing.",
+    tone: "good" as const,
   };
 }
 
@@ -239,126 +239,57 @@ function splitBitrate(bps: number | null | undefined): { value: number; decimals
   if (v >= 1_000_000_000) return { value: v / 1_000_000_000, decimals: 2, unit: "Gbps" };
   if (v >= 100_000_000) return { value: v / 1_000_000, decimals: 0, unit: "Mbps" };
   if (v >= 1_000_000) return { value: v / 1_000_000, decimals: 1, unit: "Mbps" };
-  if (v >= 1_000) return { value: v / 1_000, decimals: 0, unit: "Kbps" };
+  if (v >= 1_000) return { value: v / 1_000, decimals: 0, unit: "kbps" };
   return { value: Math.round(v), decimals: 0, unit: "bps" };
 }
 
-const ConduitStream = React.memo(function ConduitStream({
-  color,
-  durationSec,
-  animate,
-  label,
-}: {
-  color: string;
-  durationSec: number;
-  animate: boolean;
-  label?: React.ReactNode;
-}) {
+type Snapshot = DataplaneStatusResp["snapshot"];
+const DASH = "—";
+
+function Rate({ bps }: { bps: number | null | undefined }) {
+  const r = splitBitrate(bps);
   return (
-    <div className="flex flex-col items-center justify-center gap-1 py-1 md:py-0 min-w-0">
-      <svg
-        viewBox="0 0 120 26"
-        preserveAspectRatio="none"
-        className="h-6 w-full max-w-[180px] md:max-w-none overflow-visible"
-        aria-hidden
-      >
-        {/* Base conduit rail */}
-        <line x1="2" y1="9" x2="118" y2="9" className="stroke-line" strokeWidth="1.5" strokeLinecap="round" />
-        <line x1="2" y1="17" x2="118" y2="17" className="stroke-line" strokeWidth="1.5" strokeLinecap="round" />
+    <>
+      {r.value.toFixed(r.decimals)} <span className="qm-unit">{r.unit}</span>
+    </>
+  );
+}
 
-        {/* Glow underlay */}
-        <line
-          x1="2"
-          y1="9"
-          x2="118"
-          y2="9"
-          stroke={color}
-          strokeWidth="6"
-          strokeDasharray="10 14"
-          strokeLinecap="round"
-          opacity={animate ? "0.22" : "0.1"}
-          className={animate ? "qm-flow-dash" : undefined}
-          style={animate ? { animationDuration: `${durationSec}s` } : undefined}
-        />
-
-        {/* Forward DL light stream (left → right) */}
-        <line
-          x1="2"
-          y1="9"
-          x2="118"
-          y2="9"
-          stroke={color}
-          strokeWidth="2"
-          strokeDasharray="10 14"
-          strokeLinecap="round"
-          opacity={animate ? "0.95" : "0.35"}
-          className={animate ? "qm-flow-dash" : undefined}
-          style={animate ? { animationDuration: `${durationSec}s` } : undefined}
-        />
-
-        {/* Reverse UL light stream (right → left) */}
-        <line
-          x1="2"
-          y1="17"
-          x2="118"
-          y2="17"
-          stroke={color}
-          strokeWidth="1.6"
-          strokeDasharray="6 18"
-          strokeLinecap="round"
-          opacity={animate ? "0.75" : "0.28"}
-          className={animate ? "qm-flow-dash" : undefined}
-          style={animate ? { animationDuration: `${(durationSec * 1.18).toFixed(2)}s`, animationDirection: "reverse" } : undefined}
-        />
-
-        {/* Endpoint chevrons */}
-        <path d="M 113 6 L 118 9 L 113 12" fill="none" stroke={color} strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" opacity="0.85" />
-        <path d="M 7 14 L 2 17 L 7 20" fill="none" stroke={color} strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" opacity="0.65" />
-      </svg>
-      {label && <div className="flex flex-wrap items-center justify-center gap-x-2.5 gap-y-0.5 text-[11px] font-mono qm-tabular">{label}</div>}
+/** One stage of the path: its name, a state, a headline and a few facts. */
+function Stage({ name, state, headline, children }: { name: string; state: React.ReactNode; headline: React.ReactNode; children: React.ReactNode }) {
+  return (
+    <div className="min-w-0 border-rule py-4 first:pt-0 last:pb-0 max-lg:border-b max-lg:last:border-b-0 lg:border-l lg:py-0 lg:pl-6 lg:first:border-l-0 lg:first:pl-0">
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="qm-eyebrow">{name}</h3>
+        {state}
+      </div>
+      <div className="mt-2 truncate text-md font-semibold text-ink">{headline}</div>
+      <KVGrid flush className="mt-2">
+        {children}
+      </KVGrid>
     </div>
   );
-});
+}
 
-const PacketFlowConduit = React.memo(function PacketFlowConduit({
-  config,
-  snapshot: s,
-}: {
-  config: DataplaneStatusResp["config"];
-  snapshot: DataplaneStatusResp["snapshot"];
-}) {
+/**
+ * The path a packet takes, as three stages left to right: cellular link, modem, LAN. Only the
+ * two rate figures change at 1 Hz; nothing is animated.
+ */
+const PathSection = React.memo(function PathSection({ config, snapshot: s }: { config: DataplaneStatusResp["config"]; snapshot: Snapshot }) {
   const traffic = useWsStore((st) => st.traffic);
   const modem = useWsStore((st) => st.modem);
   const internals = useWsStore((st) => st.internals);
   const failoverActive = useObsStore((st) => Boolean(st.failover?.active));
-  const motion = useEffectiveMotion();
 
-  const managedLink =
-    s.links.find((l) => l.name === config.iface) ??
-    s.links.find((l) => /^rmnet_data\d+$/.test(l.name) && l.up) ??
-    null;
-
+  const managedLink = s.links.find((l) => l.name === config.iface) ?? s.links.find((l) => /^rmnet_data\d+$/.test(l.name) && l.up) ?? null;
   const managedAddrs = managedLink ? s.addrs.filter((a) => a.ifindex === managedLink.ifindex) : [];
   const hasLinkV4 = managedAddrs.some((a) => a.family === 2 && a.scope < 254);
   const hasLinkV6 = managedAddrs.some((a) => a.family === 10 && a.scope === 0);
 
-  const wdsV4Connected =
-    s.wdsV4.state.toLowerCase() === "connected" ||
-    s.wdsV4.pktStatus?.status?.toLowerCase() === "connected";
-  const wdsV6Connected =
-    s.wdsV6.state.toLowerCase() === "connected" ||
-    s.wdsV6.pktStatus?.status?.toLowerCase() === "connected";
-
-  const v4Usable =
-    wdsV4Connected ||
-    Boolean(s.wdsV4.runtime?.ipv4Addr) ||
-    hasLinkV4 ||
-    Boolean(modem?.bearers.some((b) => Boolean(b.ipv4)));
-  const v6Usable =
-    wdsV6Connected ||
-    Boolean(s.wdsV6.runtime?.ipv6Addr) ||
-    hasLinkV6 ||
-    Boolean(modem?.bearers.some((b) => Boolean(b.ipv6)));
+  const wdsV4Connected = s.wdsV4.state.toLowerCase() === "connected" || s.wdsV4.pktStatus?.status?.toLowerCase() === "connected";
+  const wdsV6Connected = s.wdsV6.state.toLowerCase() === "connected" || s.wdsV6.pktStatus?.status?.toLowerCase() === "connected";
+  const v4Usable = wdsV4Connected || Boolean(s.wdsV4.runtime?.ipv4Addr) || hasLinkV4 || Boolean(modem?.bearers.some((b) => Boolean(b.ipv4)));
+  const v6Usable = wdsV6Connected || Boolean(s.wdsV6.runtime?.ipv6Addr) || hasLinkV6 || Boolean(modem?.bearers.some((b) => Boolean(b.ipv6)));
 
   const linkDown =
     !s.qrtr.available ||
@@ -366,197 +297,117 @@ const PacketFlowConduit = React.memo(function PacketFlowConduit({
     (managedLink != null && !managedLink.up) ||
     (!v4Usable && !v6Usable && config.mode === "native" && s.supervisorState !== "native-connected");
 
-  const conduitColor = linkDown
-    ? "var(--qm-crimson)"
-    : failoverActive
-      ? "var(--qm-saffron)"
-      : "var(--qm-jade)";
-  const conduitTone: "crimson" | "saffron" | "jade" = linkDown
-    ? "crimson"
-    : failoverActive
-      ? "saffron"
-      : "jade";
-
-  const totalMbps = (traffic.rxBps + traffic.txBps) / 1_000_000;
-  const flowIntensity = Math.max(0, Math.min(1, Math.pow(Math.max(0, totalMbps) / 400, 0.42)));
-  const durationSec = Number((2.6 - flowIntensity * (2.6 - 0.45)).toFixed(2));
-  const animateFlow = motion !== "reduced" && !linkDown;
-
   const rat = modem?.serving?.rat || s.nasSys?.rat || "Cellular";
-  const band = modem?.serving?.band || (s.nasSys?.nr5gPsAttached ? "NR5G" : "—");
+  const band = modem?.serving?.band || (s.nasSys?.nr5gPsAttached ? "NR5G" : "");
   const caCount = modem?.carriers?.length ?? 0;
   const rsrp = modem?.serving?.rsrp ?? s.nasSignal?.nr5gRsrpDbm ?? s.nasSignal?.lteRsrpDbm ?? null;
   const sinr = modem?.serving?.sinr ?? s.nasSignal?.nr5gSnrDb ?? null;
 
-  const modeLabel = config.mode === "native" ? "Native QMI" : "Vendor";
   const ifaceLabel = config.iface || traffic.primaryIface || "rmnet_data0";
   const ipaActive = s.kernel.ipaDevPresent && s.kernel.ipacmRunning;
-  const ipaHw = s.kernel.ipaOffload.hwType ? `IPAv${s.kernel.ipaOffload.hwType}` : "IPA";
   const ipaPct = s.kernel.ipaOffload.ethHardwareOffloadPct;
 
   const lanIface = traffic.lanIface || "eth0";
-  const ethSpeed = internals?.ethSpeed?.trim() || "";
+  const lanDown = traffic.lanState?.toLowerCase() === "down";
+  // "2500Mb/s" from the driver reads as "2.5 Gb/s", the same way the LAN view and the shell show it.
+  const ethRaw = internals?.ethSpeed?.trim() || "";
+  const ethMbps = Number(ethRaw.replace(/[^0-9.]/g, ""));
+  const ethSpeed = !ethRaw ? "" : Number.isFinite(ethMbps) && ethMbps >= 1000 ? `${Math.round(ethMbps / 100) / 10} Gb/s` : Number.isFinite(ethMbps) && ethMbps > 0 ? `${ethMbps} Mb/s` : ethRaw;
   const cfRunning = Boolean(internals?.cloudflaredRunning);
   const cfHa = internals?.cloudflaredHaConnections ?? null;
 
-  const rxRate = splitBitrate(traffic.rxBps);
-  const txRate = splitBitrate(traffic.txBps);
-
   return (
-    <Card className="lg:col-span-12 qm-hud-card qm-reticle p-4 sm:p-5">
-      <div className="flex flex-wrap items-center justify-between gap-2 mb-3.5">
-        <div className="flex items-center gap-2">
-          <LiveDot tone={conduitTone} />
-          <span className="qm-eyebrow">Live Packet-Flow Conduit</span>
-        </div>
-        <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-semibold">
-          {failoverActive && (
-            <Badge variant="warning" dot>
-              Failover active
-            </Badge>
+    <Card>
+      <CardHeader
+        title="Path"
+        subtitle="From the tower to your devices, left to right."
+        meta={<StateWord tone={linkDown ? "bad" : failoverActive ? "warn" : "good"}>{linkDown ? "Link down" : failoverActive ? "Carrying failover traffic" : "Passing traffic"}</StateWord>}
+      />
+      <div className="grid lg:grid-cols-3 lg:gap-6">
+        <Stage name="Cellular link" state={<StateWord tone={linkDown ? "bad" : "good"}>{linkDown ? "Down" : "Up"}</StateWord>} headline={[rat, band, caCount > 1 ? `${caCount} carriers` : ""].filter(Boolean).join(" · ")}>
+          <KV label="Signal strength (RSRP)">{rsrp != null ? `${fmtSigned(rsrp)} dBm` : DASH}</KV>
+          <KV label="Noise margin (SINR)">{sinr != null ? `${fmtSigned(sinr)} dB` : DASH}</KV>
+        </Stage>
+        <Stage name="Modem" state={<StateWord tone={v4Usable || v6Usable ? "good" : "muted"}>{v4Usable && v6Usable ? "IPv4 and IPv6" : v4Usable ? "IPv4 only" : v6Usable ? "IPv6 only" : "No address"}</StateWord>} headline={config.mode === "native" ? "Run by the gateway service" : "Run by the modem software"}>
+          <KV label="Interface">{ifaceLabel}</KV>
+          <KV label="Hardware forwarding" text>
+            <StateWord tone={ipaActive ? "good" : "warn"}>{ipaActive ? (ipaPct != null ? `On · ${ipaPct}% of packets` : "On") : "Off"}</StateWord>
+          </KV>
+        </Stage>
+        <Stage name="LAN" state={<StateWord tone={lanDown ? "bad" : "good"}>{lanDown ? "Down" : "Up"}</StateWord>} headline={[lanIface, ethSpeed].filter(Boolean).join(" · ")}>
+          <KV label="Download now">
+            <Rate bps={traffic.rxBps} />
+          </KV>
+          <KV label="Upload now">
+            <Rate bps={traffic.txBps} />
+          </KV>
+          {(cfRunning || s.ipaIpptActive) && (
+            <KV label="Also carrying" text>
+              {[cfRunning ? `Cloudflare tunnel${cfHa != null ? `, ${cfHa} links` : ""}` : "", s.ipaIpptActive ? "IP passthrough" : ""].filter(Boolean).join(" · ")}
+            </KV>
           )}
-          <Badge variant={linkDown ? "danger" : failoverActive ? "warning" : "success"}>
-            {linkDown ? "Link down" : failoverActive ? "Carrying failover" : totalMbps >= 10 ? "High-speed flow" : "Conduit nominal"}
-          </Badge>
-        </div>
-      </div>
-
-      <div className="grid grid-cols-1 md:grid-cols-[minmax(0,1fr)_minmax(76px,0.52fr)_minmax(0,1.2fr)_minmax(108px,0.72fr)_minmax(0,1fr)] items-center gap-2.5 md:gap-3">
-        {/* Node 1: 5G RF Link */}
-        <div className="qm-subcard p-3 sm:p-3.5 space-y-1.5 min-w-0">
-          <div className="flex items-center justify-between gap-2">
-            <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-muted">
-              <Radio className="h-3.5 w-3.5 text-ember-ink shrink-0" />
-              5G RF Link
-            </span>
-            <LiveDot tone={conduitTone} className="h-1.5 w-1.5" />
-          </div>
-          <div className="qm-display text-[1.02rem] font-semibold text-ink truncate">
-            {rat} · {band}
-            {caCount > 0 ? ` · ${caCount}CA` : ""}
-          </div>
-          <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono qm-tabular text-muted">
-            <span>{rsrp != null ? `${rsrp} dBm` : "— dBm"}</span>
-            {sinr != null && <span>· SINR {sinr} dB</span>}
-          </div>
-        </div>
-
-        {/* Conduit 1: RF → Modem */}
-        <ConduitStream
-          color={conduitColor}
-          durationSec={durationSec}
-          animate={animateFlow}
-          label={
-            <span className="text-[10px] font-semibold uppercase tracking-wider text-muted">
-              {linkDown ? "No RF" : "RF ⇄ DSP"}
-            </span>
-          }
-        />
-
-        {/* Node 2: SDX75 Engine */}
-        <div className="qm-subcard p-3 sm:p-3.5 space-y-2 min-w-0 border-ember/25">
-          <div className="flex items-center justify-between gap-2">
-            <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-muted">
-              <Cpu className="h-3.5 w-3.5 text-ember-ink shrink-0" />
-              SDX75 Engine
-            </span>
-            <span className="font-mono text-[11px] font-semibold text-ink-2 truncate">{ifaceLabel}</span>
-          </div>
-          <div className="qm-display text-[1.02rem] font-semibold text-ink truncate">
-            {modeLabel}
-          </div>
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span
-              className={cn(
-                "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-bold qm-tabular",
-                v4Usable ? "bg-jade-soft text-jade-ink" : "bg-sunk text-muted border border-line"
-              )}
-              title={wdsV4Connected ? "QMI WDS IPv4 connected" : v4Usable ? "IPv4 address active" : "IPv4 inactive"}
-            >
-              <span className={cn("h-1.5 w-1.5 rounded-full", v4Usable ? "bg-jade" : "bg-muted/60")} />
-              v4
-            </span>
-            <span
-              className={cn(
-                "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-bold qm-tabular",
-                v6Usable ? "bg-jade-soft text-jade-ink" : "bg-sunk text-muted border border-line"
-              )}
-              title={wdsV6Connected ? "QMI WDS IPv6 connected" : v6Usable ? "IPv6 address active" : "IPv6 inactive"}
-            >
-              <span className={cn("h-1.5 w-1.5 rounded-full", v6Usable ? "bg-jade" : "bg-muted/60")} />
-              v6
-            </span>
-            <Badge variant={ipaActive ? "success" : "warning"} className="text-[10.5px] px-2 py-0">
-              {ipaHw}
-              {ipaActive && ipaPct != null ? ` ${ipaPct}%` : ipaActive ? " HW" : " off"}
-            </Badge>
-          </div>
-        </div>
-
-        {/* Conduit 2: Modem → LAN with live rolling throughput */}
-        <ConduitStream
-          color={conduitColor}
-          durationSec={durationSec}
-          animate={animateFlow}
-          label={
-            <>
-              <span className="inline-flex items-center gap-0.5 font-semibold text-jade-ink">
-                <ArrowDown className="h-3 w-3" />
-                <RollingNumber
-                  value={rxRate.value}
-                  decimals={rxRate.decimals}
-                  suffix={` ${rxRate.unit}`}
-                  stiffness={180}
-                  damping={26}
-                />
-              </span>
-              <span className="inline-flex items-center gap-0.5 font-semibold text-berry-ink">
-                <ArrowUp className="h-3 w-3" />
-                <RollingNumber
-                  value={txRate.value}
-                  decimals={txRate.decimals}
-                  suffix={` ${txRate.unit}`}
-                  stiffness={180}
-                  damping={26}
-                />
-              </span>
-            </>
-          }
-        />
-
-        {/* Node 3: LAN / Egress */}
-        <div className="qm-subcard p-3 sm:p-3.5 space-y-2 min-w-0">
-          <div className="flex items-center justify-between gap-2">
-            <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-muted">
-              <Network className="h-3.5 w-3.5 text-ember-ink shrink-0" />
-              LAN / Egress
-            </span>
-            <LiveDot tone={traffic.lanState?.toLowerCase() === "down" ? "crimson" : "jade"} className="h-1.5 w-1.5" />
-          </div>
-          <div className="qm-display text-[1.02rem] font-semibold text-ink truncate">
-            {lanIface}
-            {ethSpeed ? ` · ${ethSpeed}` : ""}
-          </div>
-          <div className="flex flex-wrap items-center gap-1.5">
-            {cfRunning ? (
-              <Badge variant="info" dot className="text-[10.5px] px-2 py-0">
-                <Cloud className="h-2.5 w-2.5" />
-                Cloudflared{cfHa != null ? ` · ${cfHa} HA` : ""}
-              </Badge>
-            ) : (
-              <span className="text-[11px] text-muted">Direct LAN egress</span>
-            )}
-            {s.ipaIpptActive && (
-              <Badge variant="plum" className="text-[10.5px] px-2 py-0">
-                IPPT
-              </Badge>
-            )}
-          </div>
-        </div>
+        </Stage>
       </div>
     </Card>
   );
 });
+
+const LINK_COLUMNS = (addrs: NetlinkAddr[]): Array<Column<NetlinkLink>> => [
+  {
+    id: "name",
+    header: "Interface",
+    cell: (l) => (
+      <span className="inline-flex items-center gap-2">
+        <span className="qm-fig qm-fig-cell font-semibold">{l.name}</span>
+        {l.kind && <Tag>{l.kind}</Tag>}
+      </span>
+    ),
+  },
+  { id: "state", header: "State", cell: (l) => <StateWord tone={l.up ? "good" : "muted"} hollow={!l.up}>{l.up ? (l.lowerUp ? "Up" : "Up, no carrier") : "Down"}</StateWord> },
+  { id: "mux", header: "Mux", num: true, align: "right", priority: 2, cell: (l) => l.rmnetMuxId ?? DASH },
+  { id: "mtu", header: "MTU", num: true, align: "right", priority: 2, cell: (l) => l.mtu },
+  {
+    id: "addr",
+    header: "Addresses",
+    num: true,
+    wrap: true,
+    priority: 2,
+    cell: (l) => {
+      const list = addrs.filter((a) => a.ifindex === l.ifindex && a.scope < 254);
+      return list.length ? list.map((a) => `${a.address}/${a.prefixLen}`).join(", ") : DASH;
+    },
+  },
+];
+
+type Profile = ProfilesResp["profiles"][number];
+const PROFILE_COLUMNS: Array<Column<Profile>> = [
+  { id: "index", header: "#", num: true, width: "40px", cell: (p) => p.index },
+  { id: "apn", header: "APN", cell: (p) => <span className="font-[550]">{p.apn || "(empty)"}</span> },
+  { id: "name", header: "Name", priority: 2, cell: (p) => (p.name && p.name !== p.apn ? p.name : DASH) },
+  { id: "pdp", header: "Type", align: "right", cell: (p) => (p.pdpType ? <Tag>{p.pdpType}</Tag> : DASH) },
+  { id: "auth", header: "Sign-in", align: "right", priority: 2, cell: (p) => p.auth ?? "None" },
+];
+
+const MODE_OPTIONS = [
+  {
+    id: "coexist",
+    title: "Observe (coexist)",
+    body: "The safe default. The modem's own software keeps running the connection while the gateway service watches the modem and the interfaces.",
+  },
+  {
+    id: "native",
+    title: "Native",
+    body: "The gateway service stops the modem's connection software and brings up the IPv4 and IPv6 data session itself. Hardware forwarding stays on.",
+  },
+] as const;
+
+function OnOff({ on, yes = "Running", no = "Stopped", warnWhenOff = false }: { on: boolean; yes?: string; no?: string; warnWhenOff?: boolean }) {
+  return (
+    <StateWord tone={on ? "good" : warnWhenOff ? "warn" : "muted"} hollow={!on && !warnWhenOff}>
+      {on ? yes : no}
+    </StateWord>
+  );
+}
 
 export function DataPlaneView() {
   const toast = useToastStore((s) => s.push);
@@ -637,21 +488,21 @@ export function DataPlaneView() {
     if (!q.data || nextMode === q.data.config.mode) return;
     const isNative = nextMode === "native";
     guard.run({
-      title: isNative ? "Switch to Native Rust Data Plane?" : "Return to Coexist Mode?",
+      title: isNative ? "Switch to native mode?" : "Return to observe mode?",
       body: isNative ? (
-        <div className="space-y-2 text-[13px] text-ink-2">
+        <div className="space-y-2 text-sm text-ink-2">
           <FailoverWarning action="Switching to Native mode" />
-          <p>cellcored will stop QCMAP / netmgrd and manage dual-stack QMI WDS bearers + RTNETLINK directly.</p>
-          <p>Qualcomm IPA hardware offload (ipacm / rmnet_ipa0) remains active.</p>
+          <p>The gateway service stops the modem's connection software (QCMAP and netmgrd) and runs the IPv4 and IPv6 data session itself.</p>
+          <p>Hardware forwarding (Qualcomm IPA) stays on.</p>
         </div>
       ) : (
-        <div className="space-y-2 text-[13px] text-ink-2">
+        <div className="space-y-2 text-sm text-ink-2">
           <FailoverWarning action="Switching back to Coexist mode" />
-          <p>Restores vendor QCMAP / netmgrd control and keeps Rust QRTR/QMI in read-only observation mode.</p>
+          <p>Hands the connection back to the modem's own software (QCMAP and netmgrd). The gateway service goes back to watching only.</p>
         </div>
       ),
       tone: isNative ? "danger" : "primary",
-      confirmLabel: isNative ? "Enable Native Mode" : "Switch to Coexist",
+      confirmLabel: isNative ? "Switch to native" : "Switch to observe",
       action: (confirm) =>
         disruptiveFetch(
           "data plane mode switch",
@@ -671,15 +522,14 @@ export function DataPlaneView() {
     if (!q.data || nextProfile === q.data.config.kernelTuning) return;
     const ht = nextProfile === "high-throughput";
     guard.run({
-      title: ht ? "Enable High-Throughput Kernel Profile?" : "Restore Default Kernel Profile?",
+      title: ht ? "Apply the high-throughput profile?" : "Restore the default kernel settings?",
       body: ht ? (
-        <div className="space-y-2 text-[13px] text-ink-2">
-          <p>
-            Applies fq_codel qdisc, 16 MiB TCP/socket buffers, tcp_fastopen=3, nf_conntrack_max=65536, RFS/XPS across eth0, rmnet_ipa0, and rmnet_data0, and performance CPU governor.
-          </p>
+        <div className="space-y-2 text-sm text-ink-2">
+          <p>Larger socket buffers (16 MiB), the fq_codel queue, TCP Fast Open, a bigger connection table, packet steering across the CPU cores and the performance CPU governor.</p>
+          <p>The current values are saved first, so Restore defaults puts them back.</p>
         </div>
       ) : (
-        <p className="text-[13px] text-ink-2">Restores the kernel sysctl and RPS settings captured before tuning was enabled.</p>
+        <p className="text-sm text-ink-2">Puts back the kernel settings that were saved before the profile was applied.</p>
       ),
       tone: "primary",
       confirmLabel: "Apply",
@@ -709,8 +559,15 @@ export function DataPlaneView() {
     }
   }
 
-  if (q.error) return <LoadError error={q.error} onRetry={() => void q.refetch()} />;
-  if (!q.data) return <Skeleton className="h-64 w-full" />;
+  if (q.error && !q.data) return <LoadError className="mt-6" title="Couldn't load the data path" error={q.error} onRetry={() => void q.refetch()} />;
+  if (!q.data)
+    return (
+      <div className="space-y-4 py-6" aria-busy="true">
+        <Skeleton className="h-4 w-24" />
+        <Skeleton className="h-28 w-full" />
+        <Skeleton className="h-40 w-full" />
+      </div>
+    );
 
   const { config, snapshot: s } = q.data;
   const v = verdict(s);
@@ -719,374 +576,222 @@ export function DataPlaneView() {
   const knownSvcs = modemSvcs.filter((x) => x.name !== "UNKNOWN");
   const vendorSvcs = modemSvcs.filter((x) => x.name === "UNKNOWN");
   const rmnetByName = new Map(s.links.filter((l) => /^rmnet_data\d+$/.test(l.name)).map((l) => [l.name, l]));
-  const ifaceOptions = Array.from(new Set([...rmnetByName.keys(), config.iface || "rmnet_data0", "rmnet_data0"])).sort(
-    (a, b) => a.localeCompare(b, undefined, { numeric: true }),
-  );
+  const ifaceOptions = Array.from(new Set([...rmnetByName.keys(), config.iface || "rmnet_data0", "rmnet_data0"])).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+  const bearerDirty = ifaceD.dirty || manageDnsD.dirty || v6ShareD.dirty || ipptD.dirty || ipptMacD.dirty || ipptDevD.dirty || ipptSkipNatD.dirty;
+  const htOn = k.activeTuning === "high-throughput";
 
   return (
-    <div className="grid gap-5 lg:grid-cols-12">
-      <PacketFlowConduit config={config} snapshot={s} />
+    <div>
+      <PathSection config={config} snapshot={s} />
 
-      <div className="lg:col-span-7 min-w-0 space-y-5">
-        <Card className="space-y-5">
+      <Cols>
+        <section>
           <CardHeader
-            title="Data Plane"
-            subtitle="Native Rust AF_QIPCRTR QMI + RTNETLINK supervisor"
-            icon={<Cpu className="h-4 w-4" />}
+            title="Control"
             action={
-              <Button size="sm" variant="secondary" disabled={busy !== null} onClick={() => void triggerReconnect()}>
-                <RefreshCw className={cn("h-3.5 w-3.5", busy === "reconnect" && "animate-spin")} />
-                {config.mode === "native" ? "Reconnect" : "Re-probe"}
+              <Button size="sm" variant="secondary" loading={busy === "reconnect"} disabled={busy !== null} onClick={() => void triggerReconnect()}>
+                {config.mode === "native" ? "Reconnect" : "Refresh"}
               </Button>
             }
           />
-          <div className="qm-subcard p-5 space-y-2">
-            <div className="flex items-center gap-2.5">
-              <LiveDot tone={v.tone} />
-              <span className="qm-display text-[1.9rem] font-semibold leading-none text-ink">{v.title}</span>
-            </div>
-            <p className="text-[13px] text-ink-2 max-w-prose">{v.body}</p>
-          </div>
+          <Verdict tone={v.tone} title={v.title}>
+            {v.body}
+          </Verdict>
           {s.warnings.map((w) => (
-            <Notice key={w} tone="warn">
+            <Callout key={w} tone="warn" className="mt-3">
               {w}
-            </Notice>
+            </Callout>
           ))}
-          <dl className="grid gap-3 sm:grid-cols-2">
-            <Fact label="AF_QIPCRTR bus">
-              {s.qrtr.available ? (
-                <Badge variant="success" dot>
-                  Connected (node {s.qrtr.localNode ?? 0} → modem {s.qrtr.modemNode})
-                </Badge>
-              ) : (
-                <Badge variant="warning">Unavailable</Badge>
-              )}
-            </Fact>
-            <Fact label="Modem DSP services">
-              {modemSvcs.length} services · SSR {s.qrtr.ssrCount}
-            </Fact>
-            <Fact label="NAS registration">
-              {s.nasSys ? (s.nasSys.registered ? `${s.nasSys.rat} attached` : `Not attached (${s.nasSys.rat})`) : "--"}
-            </Fact>
-            <Fact label="WDA data format">
-              {s.wdaFormat ? `${linkProtLabel(s.wdaFormat.linkProtocol)} · ${aggLabel(s.wdaFormat.dlAggProtocol)}` : "--"}
-            </Fact>
-            <Fact label="Firmware / Mode">
-              {s.deviceRev ? `${s.deviceRev}${s.operatingMode ? ` (${s.operatingMode})` : ""}` : "--"}
-            </Fact>
-            <Fact label="QMI / Netlink telemetry">
-              IND {s.indicationsReceived} · NL {s.netlinkUpdates}
-            </Fact>
-          </dl>
+          <KVGrid className="mt-4">
+            <KV label="Link to the modem processor" text>
+              <OnOff on={s.qrtr.available} yes="Connected" no="Unavailable" warnWhenOff />
+            </KV>
+            <KV label="Modem services found">{modemSvcs.length}</KV>
+            <KV label="Modem restarts seen">{s.qrtr.ssrCount}</KV>
+            <KV label="Registration" text>
+              {s.nasSys ? (s.nasSys.registered ? `${s.nasSys.rat}, attached` : `Not attached (${s.nasSys.rat})`) : DASH}
+            </KV>
+            <KV label="Packet format">{s.wdaFormat ? `${linkProtLabel(s.wdaFormat.linkProtocol)} · ${aggLabel(s.wdaFormat.dlAggProtocol)}` : DASH}</KV>
+            <KV label="Modem firmware">{s.deviceRev ?? DASH}</KV>
+            <KV label="Modem state" text>
+              {s.operatingMode ?? DASH}
+            </KV>
+            <KV label="Updates received">
+              {s.indicationsReceived.toLocaleString()} modem · {s.netlinkUpdates.toLocaleString()} kernel
+            </KV>
+          </KVGrid>
           {modemSvcs.length > 0 && (
-            <div className="flex flex-wrap gap-1.5 pt-1">
+            <div className="mt-3 flex flex-wrap items-center gap-1.5">
               {knownSvcs.map((svc) => (
-                <Badge key={`${svc.service}-${svc.port}`} variant="neutral">
-                  {svc.name} ({svc.node}:{svc.port})
-                </Badge>
+                <Tag key={`${svc.service}-${svc.port}`}>{svc.name}</Tag>
               ))}
+              {showVendorSvcs && vendorSvcs.map((svc) => <Tag key={`${svc.service}-${svc.port}`}>0x{svc.service.toString(16)}</Tag>)}
               {vendorSvcs.length > 0 && (
-                <button
-                  type="button"
-                  aria-expanded={showVendorSvcs}
-                  onClick={() => setShowVendorSvcs((v) => !v)}
-                  className="cursor-pointer rounded-full"
-                >
-                  <Badge variant="neutral">
-                    {showVendorSvcs ? "Hide vendor DSP" : `+${vendorSvcs.length} vendor DSP`}
-                  </Badge>
+                <button type="button" aria-expanded={showVendorSvcs} onClick={() => setShowVendorSvcs((x) => !x)} className="qm-link qm-hit text-xs">
+                  {showVendorSvcs ? "Hide vendor services" : `Show ${vendorSvcs.length} vendor services`}
                 </button>
               )}
-              {showVendorSvcs &&
-                vendorSvcs.map((svc) => (
-                  <Badge key={`${svc.service}-${svc.port}`} variant="neutral">
-                    0x{svc.service.toString(16)} ({svc.node}:{svc.port})
-                  </Badge>
-                ))}
             </div>
           )}
-        </Card>
+        </section>
 
-        <Card className="space-y-4">
-          <CardHeader title="RTNETLINK Interfaces" subtitle="Kernel links, MUX bindings, and addresses read directly via NETLINK_ROUTE" icon={<Network className="h-4 w-4" />} />
-          {s.links.length === 0 ? (
-            <p className="text-[13px] text-muted">No rmnet / LAN links reported.</p>
-          ) : (
-            <div className="space-y-2.5">
-              {s.links.map((link) => {
-                const linkAddrs = s.addrs.filter((a) => a.ifindex === link.ifindex && a.scope < 254);
-                return (
-                  <div key={link.ifindex} className="qm-subcard p-3.5 space-y-1.5">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono text-[13px] font-semibold text-ink">{link.name}</span>
-                        {link.kind && <Badge variant="neutral">{link.kind}</Badge>}
-                        {link.rmnetMuxId != null && <Badge variant="info">mux {link.rmnetMuxId}</Badge>}
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <Badge variant={link.up ? "success" : "neutral"} dot={link.up}>
-                          {link.up ? (link.lowerUp ? "UP · LOWER_UP" : "UP") : "DOWN"}
-                        </Badge>
-                        <span className="font-mono text-[12px] text-ink-2">MTU {link.mtu}</span>
-                      </div>
-                    </div>
-                    {linkAddrs.length > 0 && (
-                      <div className="flex flex-wrap gap-2 font-mono text-[12px] text-ink-2">
-                        {linkAddrs.map((a) => (
-                          <span key={`${a.address}/${a.prefixLen}`}>
-                            {a.address}/{a.prefixLen}
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </Card>
-      </div>
-
-      <div className="lg:col-span-5 min-w-0 space-y-5">
-        <Card className="space-y-4">
-          <CardHeader title="Control Mode & IPA Offload" subtitle="Preserve Qualcomm IPA hardware forwarding" icon={<ShieldCheck className="h-4 w-4" />} />
-          <div role="radiogroup" aria-label="Data plane control mode" className="grid gap-2.5">
-            {(
-              [
-                {
-                  id: "coexist",
-                  title: "Coexist (observe alongside vendor CM)",
-                  body: "Safe boot default: QCMAP/netmgrd keep current routing while Rust QRTR/QMI and Netlink monitor the DSP.",
-                },
-                {
-                  id: "native",
-                  title: "Native Rust (QRTR/QMI + Netlink)",
-                  body: "Stops QCMAP/netmgrd and brings up dual-stack rmnet bearers natively while keeping ipacm IPA hardware offload.",
-                },
-              ] as const
-            ).map((opt) => {
-              const on = config.mode === opt.id;
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  role="radio"
-                  aria-checked={on}
-                  onClick={() => applyMode(opt.id)}
-                  className={cn(
-                    "w-full rounded-2xl border p-3.5 text-left transition-colors cursor-pointer",
-                    on ? "border-ember bg-ember-soft" : "border-line bg-sunk hover:border-line-strong"
-                  )}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[13.5px] font-semibold text-ink">{opt.title}</span>
-                    {on && <Badge variant="info">Active</Badge>}
-                  </div>
-                  <p className="mt-1 text-[12px] text-ink-2">{opt.body}</p>
-                </button>
-              );
-            })}
-          </div>
-          <div className="flex flex-wrap gap-2 pt-1 min-w-0">
-            <Badge variant={k.ipaDevPresent ? "success" : "danger"} dot={k.ipaDevPresent}>
-              /dev/ipa {k.ipaDevPresent ? "present" : "missing"}
-            </Badge>
-            <Badge variant={k.ipacmRunning ? "success" : "warning"} dot={k.ipacmRunning}>
-              ipacm {k.ipacmRunning ? "running" : "stopped"}
-            </Badge>
-            <Badge variant={k.qcmapRunning ? "info" : "neutral"}>QCMAP {k.qcmapRunning ? "running" : "stopped"}</Badge>
-            <Badge variant={k.netmgrdRunning ? "info" : "neutral"}>netmgrd {k.netmgrdRunning ? "running" : "stopped"}</Badge>
-            <Badge variant={s.ipaCliPresent ? "success" : "neutral"}>ipa CLI {s.ipaCliPresent ? "ready" : "absent"}</Badge>
-            {s.ipaIpptActive && (
-              <Badge variant="info" dot className="max-w-full whitespace-normal break-words">
-                IPA IPPT · {s.activeIpptMac ?? config.ipptMac ?? "active"}
-              </Badge>
-            )}
-            {s.ipaV6SharingPrefix && (
-              <Badge variant="info" className="max-w-full whitespace-normal break-all">
-                IPv6 {s.ipaV6SharingPrefix}::/64
-              </Badge>
-            )}
-            {s.appliedDns.length > 0 && (
-              <Badge variant="neutral" className="max-w-full whitespace-normal break-all">
-                DNS {s.appliedDns.join(", ")}
-              </Badge>
-            )}
-          </div>
-          {(k.ipaOffload.hwType || k.ipaOffload.ethOffloadDriver) && (
-            <dl className="grid gap-3 sm:grid-cols-2 pt-1">
-              <Fact label="IPA HW / Clock">
+        <section>
+          <CardHeader title="Hardware forwarding" subtitle="The modem chip moves packets itself (Qualcomm IPA), without the CPU touching each one." />
+          <KVGrid flush>
+            <KV label="Forwarding device" text>
+              <OnOff on={k.ipaDevPresent} yes="Present" no="Missing" warnWhenOff />
+            </KV>
+            <KV label="Forwarding manager (ipacm)" text>
+              <OnOff on={k.ipacmRunning} warnWhenOff />
+            </KV>
+            <KV label="Modem connection software" text>
+              <OnOff on={k.qcmapRunning || k.netmgrdRunning} />
+            </KV>
+            {(k.ipaOffload.hwType || k.ipaOffload.clkRateMhz != null) && (
+              <KV label="Chip">
                 {k.ipaOffload.hwType ? `IPAv${k.ipaOffload.hwType}` : "IPA"}
                 {k.ipaOffload.clkRateMhz != null ? ` · ${k.ipaOffload.clkRateMhz} MHz` : ""}
-                {k.ipaOffload.nominalMbps != null && k.ipaOffload.turboMbps != null ? ` (${k.ipaOffload.nominalMbps}/${k.ipaOffload.turboMbps}M)` : ""}
-              </Fact>
-              <Fact label="Ethernet IOSS offload">
-                {k.ipaOffload.ethOffloadDriver ?? "--"}
-                {k.ipaOffload.ethHwpRxPackets != null
-                  ? ` · ${k.ipaOffload.ethHardwareOffloadPct ?? 0}% HW (${Math.max(0, k.ipaOffload.ethHwpRxPackets - (k.ipaOffload.ethExpRxPackets ?? 0))} offloaded / ${k.ipaOffload.ethExpRxPackets ?? 0} CPU)`
-                  : ""}
-              </Fact>
-            </dl>
-          )}
-          <details className="qm-subcard p-3.5 min-w-0">
-            <summary className="cursor-pointer select-none text-[12.5px] font-semibold text-ink">
-              Native Bearer &amp; Hardware IPPT Settings
-            </summary>
-            <div className="mt-3 space-y-3 min-w-0">
-              <label className="block space-y-1 min-w-0">
-                <span className="text-[11.5px] font-medium text-ink-2">Managed rmnet interface</span>
-                <Select value={ifaceDraft} onChange={(e) => setIfaceDraft(e.target.value)} aria-label="Managed rmnet interface">
-                  {ifaceOptions.map((name) => {
-                    const mux = rmnetByName.get(name)?.rmnetMuxId;
-                    return (
-                      <option key={name} value={name}>
-                        {name}
-                        {mux != null ? ` (mux ${mux})` : ""}
-                      </option>
-                    );
-                  })}
-                </Select>
-              </label>
-              <Switch
-                checked={manageDnsDraft}
-                onChange={setManageDnsDraft}
-                label="QMI DNS handoff"
-                description="Write /tmp/resolv.conf.d/resolv.conf*.auto and reload dnsmasq in Native mode"
-              />
-              <Switch
-                checked={v6ShareDraft}
-                onChange={setV6ShareDraft}
-                label="IPAv5 IPv6 prefix sharing"
-                description="Program ipa idu_ipv6_config sharing for downstream /64"
-              />
-              <Switch
-                checked={ipptDraft}
-                onChange={setIpptDraft}
-                label="Hardware IPAv5 IP Passthrough"
-                description="Program ipa ippass + /32 br-lan host route in Native mode"
-              />
-              <div className="grid gap-3 sm:grid-cols-2 min-w-0">
-                <label className="block space-y-1 min-w-0">
-                  <span className="text-[11.5px] font-medium text-ink-2">Passthrough client MAC</span>
-                  <Input
-                    value={ipptMacDraft}
-                    onChange={(e) => setIpptMacDraft(e.target.value)}
-                    placeholder="aa:bb:cc:dd:ee:ff"
-                    aria-label="Passthrough client MAC"
-                  />
-                </label>
-                <label className="block space-y-1 min-w-0">
-                  <span className="text-[11.5px] font-medium text-ink-2">Downstream port type</span>
-                  <Select value={ipptDevDraft} onChange={(e) => setIpptDevDraft(e.target.value)} aria-label="Downstream port type">
-                    <option value="eth0">eth0</option>
-                    <option value="eth1">eth1</option>
-                    <option value="usb">usb</option>
-                    <option value="any">any</option>
-                  </Select>
-                </label>
-              </div>
-              <Switch
-                checked={ipptSkipNatDraft}
-                onChange={setIpptSkipNatDraft}
-                label="Skip IPA NAT (skip_nat=1)"
-              />
-              <div className="pt-1">
-                <Button size="sm" variant="secondary" disabled={busy !== null} onClick={() => void saveBearerSettings()}>
-                  Save Bearer Settings
-                </Button>
-              </div>
-            </div>
-          </details>
-        </Card>
-
-        <Card className="space-y-4">
-          <CardHeader title="Kernel Offload & Socket Tuning" subtitle="Reversible TCP buffer, qdisc, and RPS/XPS profile" icon={<Gauge className="h-4 w-4" />} />
-          {k.tuningWarnings.length > 0 && (
-            <div className="space-y-2">
-              {k.tuningWarnings.map((w) => (
-                <Notice key={w} tone="warn">
-                  {w}
-                </Notice>
-              ))}
-            </div>
-          )}
-          <dl className="grid gap-3 sm:grid-cols-2">
-            <Fact label="TCP CC / qdisc">
-              {k.tcpCongestionControl || "--"} · {k.defaultQdisc || "--"}
-            </Fact>
-            <Fact label="rmem_max / wmem_max">
-              {k.rmemMax != null ? formatBinaryBytes(k.rmemMax, 0) : "--"} / {k.wmemMax != null ? formatBinaryBytes(k.wmemMax, 0) : "--"}
-            </Fact>
-            <Fact label="Backlog / Budget">
-              {k.netdevMaxBacklog ?? "--"} / {k.netdevBudget ?? "--"}
-            </Fact>
-            <Fact label="RPS sock flows">{k.rpsSockFlowEntries ?? "--"}</Fact>
-            <Fact label="CPU Governor / Freq">
-              {k.cpuGovernor ?? "--"}
-              {k.cpuCurFreqMhz != null && k.cpuMaxFreqMhz != null ? ` · ${k.cpuCurFreqMhz}/${k.cpuMaxFreqMhz} MHz` : ""}
-            </Fact>
-            <Fact label="Conntrack / TFO">
-              {k.conntrackCount ?? "--"}/{k.conntrackMax ?? "--"} · TFO {k.tcpFastopen ?? "--"}
-            </Fact>
-          </dl>
-          <div className="flex flex-wrap gap-2">
-            <Button
-              size="sm"
-              variant={k.activeTuning === "high-throughput" ? "secondary" : "primary"}
-              onClick={() => applyTuning("high-throughput")}
-              disabled={k.activeTuning === "high-throughput"}
-            >
-              Enable High-Throughput Profile
-            </Button>
-            {k.activeTuning === "high-throughput" && (
-              <Button size="sm" variant="ghost" onClick={() => applyTuning("default")}>
-                Restore Defaults
-              </Button>
+              </KV>
             )}
-          </div>
-          <div className="qm-subcard p-3.5 space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <Switch
-                checked={Boolean(config.sfeFastpath)}
-                disabled={busy === "sfe"}
-                onChange={(next) => void toggleSfeFastpath(next)}
-                label="Qualcomm SFE Software Fastpath (Experimental)"
-                description="Load shortcut-fe kernel fastpath modules for software-accelerated flows when IPA hardware offload misses"
-              />
-              <Badge variant={s.sfeLoaded ? "info" : "neutral"} className="shrink-0">
-                {s.sfeLoaded ? "SFE loaded" : "SFE off"}
-              </Badge>
-            </div>
-          </div>
-        </Card>
+            {k.ipaOffload.ethHwpRxPackets != null && (
+              <>
+                <KV label="Ethernet packets in hardware">{k.ipaOffload.ethHardwareOffloadPct ?? 0}%</KV>
+                <KV label="Handled by the CPU">{(k.ipaOffload.ethExpRxPackets ?? 0).toLocaleString()} packets</KV>
+              </>
+            )}
+            {s.ipaIpptActive && <KV label="Passthrough device">{s.activeIpptMac ?? config.ipptMac ?? "Active"}</KV>}
+            {s.ipaV6SharingPrefix && <KV label="IPv6 prefix shared">{s.ipaV6SharingPrefix}::/64</KV>}
+            {s.appliedDns.length > 0 && <KV label="DNS handed to the LAN">{s.appliedDns.join(", ")}</KV>}
+          </KVGrid>
+        </section>
+      </Cols>
 
-        <Card className="space-y-3">
-          <CardHeader title="3GPP Profiles (QMI WDS)" subtitle={pq.data?.source ? `Source: ${pq.data.source}` : "Carrier APN profiles read via QRTR"} icon={<Server className="h-4 w-4" />} />
-          {pq.error ? (
-            <Notice tone="warn">{errText(pq.error)}</Notice>
-          ) : !pq.data ? (
-            <Skeleton className="h-24 w-full" />
-          ) : pq.data.profiles.length === 0 ? (
-            <p className="text-[13px] text-muted">No QMI WDS profiles reported yet.</p>
-          ) : (
-            <div className="space-y-2">
-              {pq.data.profiles.map((p) => (
-                <div key={p.index} className="qm-subcard flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-[12.5px]">
-                  <div className="min-w-0">
-                    <span className="font-mono font-semibold text-ink">#{p.index}</span>{" "}
-                    <span className="font-semibold text-ink">{p.apn || "(empty)"}</span>
-                    {p.name && p.name !== p.apn && <span className="text-muted"> · {p.name}</span>}
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    {p.pdpType && <Badge variant="neutral">{p.pdpType}</Badge>}
-                    {p.auth && <Badge variant="neutral">{p.auth}</Badge>}
-                  </div>
-                </div>
-              ))}
-            </div>
+      <Card>
+        <CardHeader title="Interfaces" meta="Read from the kernel" />
+        <DataTable
+          caption="Network interfaces on the data path"
+          columns={LINK_COLUMNS(s.addrs)}
+          rows={s.links}
+          rowKey={(l) => l.ifindex}
+          empty={<EmptyState className="!py-0" title="No interfaces reported" hint="The kernel returned no cellular or LAN links." />}
+        />
+      </Card>
+
+      <Card>
+        <CardHeader title="Who runs the connection" subtitle="Changing this drops the cellular connection for a few seconds; you are asked to confirm first." />
+        <ChoiceList ariaLabel="Data plane control mode" options={MODE_OPTIONS} value={config.mode} onPick={applyMode} />
+      </Card>
+
+      <Card>
+        <CardHeader title="Native mode settings" subtitle="Used only while the gateway service runs the connection." meta={config.mode === "native" ? "In effect" : "Not in effect in observe mode"} />
+        <Field label="Cellular interface" hint="The interface the data session is bound to." htmlFor="dp-iface" edited={ifaceD.dirty}>
+          <Select id="dp-iface" value={ifaceDraft} onChange={(e) => setIfaceDraft(e.target.value)}>
+            {ifaceOptions.map((name) => {
+              const mux = rmnetByName.get(name)?.rmnetMuxId;
+              return (
+                <option key={name} value={name}>
+                  {name}
+                  {mux != null ? ` (mux ${mux})` : ""}
+                </option>
+              );
+            })}
+          </Select>
+        </Field>
+        <Field label="Use the carrier's DNS" hint="Hands the name servers the carrier assigns to the LAN's DNS service." edited={manageDnsD.dirty}>
+          <Switch checked={manageDnsDraft} onChange={setManageDnsDraft} ariaLabel="Use the carrier's DNS" />
+        </Field>
+        <Field label="Share the IPv6 prefix" hint="Gives LAN devices addresses from the carrier's IPv6 /64." edited={v6ShareD.dirty}>
+          <Switch checked={v6ShareDraft} onChange={setV6ShareDraft} ariaLabel="Share the IPv6 prefix" />
+        </Field>
+        <Field label="Hardware IP passthrough" hint="Hands the carrier's public address to one device, forwarded by the modem chip." edited={ipptD.dirty}>
+          <Switch checked={ipptDraft} onChange={setIpptDraft} ariaLabel="Hardware IP passthrough" />
+        </Field>
+        <Field label="Passthrough device" hint="Hardware (MAC) address of the device that gets the public address." htmlFor="dp-ippt-mac" edited={ipptMacD.dirty}>
+          <Input id="dp-ippt-mac" className="font-mono" value={ipptMacDraft} onChange={(e) => setIpptMacDraft(e.target.value)} placeholder="aa:bb:cc:dd:ee:ff" autoCapitalize="off" spellCheck={false} />
+        </Field>
+        <Field label="Passthrough port" hint="Where that device is connected." htmlFor="dp-ippt-dev" edited={ipptDevD.dirty}>
+          <Select id="dp-ippt-dev" value={ipptDevDraft} onChange={(e) => setIpptDevDraft(e.target.value)}>
+            <option value="eth0">eth0</option>
+            <option value="eth1">eth1</option>
+            <option value="usb">usb</option>
+            <option value="any">any</option>
+          </Select>
+        </Field>
+        <Field label="Skip address translation" hint="Passes the device's traffic without NAT. Leave on for passthrough." edited={ipptSkipNatD.dirty}>
+          <Switch checked={ipptSkipNatDraft} onChange={setIpptSkipNatDraft} ariaLabel="Skip address translation" />
+        </Field>
+        <Actions>
+          <Button variant="primary" loading={busy === "bearer"} disabled={busy !== null || !bearerDirty} onClick={() => void saveBearerSettings()}>
+            Save settings
+          </Button>
+          {bearerDirty && (
+            <Button variant="ghost" onClick={() => resetAll(ifaceD, manageDnsD, v6ShareD, ipptD, ipptMacD, ipptDevD, ipptSkipNatD)}>
+              Discard
+            </Button>
           )}
-        </Card>
-      </div>
+        </Actions>
+        <ApplyNote effect="Saved at once and used the next time native mode brings the connection up." persist="Kept across restarts." />
+      </Card>
+
+      <Card>
+        <CardHeader title="Kernel tuning" subtitle="Socket buffers, queueing and packet steering for fast links. Reversible." meta={<StateWord tone={htOn ? "info" : "muted"}>{htOn ? "High-throughput profile" : "Default profile"}</StateWord>} />
+        {k.tuningWarnings.map((w) => (
+          <Callout key={w} tone="warn" className="mb-3">
+            {w}
+          </Callout>
+        ))}
+        <KVGrid cols={2}>
+          <KV label="Congestion control">{k.tcpCongestionControl || DASH}</KV>
+          <KV label="Queue discipline">{k.defaultQdisc || DASH}</KV>
+          <KV label="Receive buffer limit">{k.rmemMax != null ? formatBinaryBytes(k.rmemMax, 0) : DASH}</KV>
+          <KV label="Send buffer limit">{k.wmemMax != null ? formatBinaryBytes(k.wmemMax, 0) : DASH}</KV>
+          <KV label="Receive backlog">{k.netdevMaxBacklog ?? DASH} packets</KV>
+          <KV label="Packets per poll">{k.netdevBudget ?? DASH}</KV>
+          <KV label="Flow steering entries">{k.rpsSockFlowEntries ?? DASH}</KV>
+          <KV label="TCP Fast Open">{k.tcpFastopen ?? DASH}</KV>
+          <KV label="Connections tracked">
+            {k.conntrackCount?.toLocaleString() ?? DASH} of {k.conntrackMax?.toLocaleString() ?? DASH}
+          </KV>
+          <KV label="CPU governor">
+            {k.cpuGovernor ?? DASH}
+            {k.cpuCurFreqMhz != null && k.cpuMaxFreqMhz != null ? ` · ${k.cpuCurFreqMhz} of ${k.cpuMaxFreqMhz} MHz` : ""}
+          </KV>
+        </KVGrid>
+        <Actions>
+          {htOn ? (
+            <Button variant="secondary" onClick={() => applyTuning("default")}>
+              Restore defaults…
+            </Button>
+          ) : (
+            <Button variant="primary" onClick={() => applyTuning("high-throughput")}>
+              Apply high-throughput profile…
+            </Button>
+          )}
+        </Actions>
+        <Field className="mt-4 border-t" label="Software fast path (experimental)" hint="Loads Qualcomm's shortcut forwarding modules for flows the hardware does not take. Changing it briefly interrupts traffic.">
+          <div className="flex items-center gap-3">
+            <Switch checked={Boolean(config.sfeFastpath)} disabled={busy === "sfe"} onChange={(next) => void toggleSfeFastpath(next)} ariaLabel="Software fast path" />
+            <span className="text-xs text-muted">{s.sfeLoaded ? "Loaded" : "Not loaded"}</span>
+          </div>
+        </Field>
+      </Card>
+
+      <Card>
+        <CardHeader title="Carrier profiles" subtitle="The connection profiles stored in the modem, read directly from it." meta={pq.data?.source ? `Source: ${pq.data.source}` : undefined} />
+        {pq.error && !pq.data ? (
+          <LoadError title="Couldn't load the carrier profiles" error={pq.error} onRetry={() => void pq.refetch()} />
+        ) : !pq.data ? (
+          <Skeleton className="h-24 w-full" />
+        ) : (
+          <DataTable
+            caption="Carrier connection profiles"
+            columns={PROFILE_COLUMNS}
+            rows={pq.data.profiles}
+            rowKey={(p) => p.index}
+            empty={<EmptyState className="!py-0" title="No profiles reported" hint="The modem has not returned its connection profiles yet." />}
+          />
+        )}
+      </Card>
       {guard.modal}
     </div>
   );

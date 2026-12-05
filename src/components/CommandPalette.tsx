@@ -1,8 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { CornerDownLeft, Search } from "lucide-react";
-import { playHudTick } from "../lib/hud-fx";
-import { usePointerGlow } from "../lib/motion";
+import { Search } from "lucide-react";
 import { NAV } from "../lib/nav";
 import { cn } from "../lib/utils";
 import { navigate } from "../stores/route-store";
@@ -91,10 +89,8 @@ function CommandPaletteDialog({
   const [q, setQ] = useState("");
   const [cursor, setCursor] = useState(0);
   const dialogRef = useRef<HTMLDivElement>(null);
-  const panelRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
-  usePointerGlow(panelRef);
 
   const entries = useMemo<Entry[]>(() => {
     const out: Entry[] = [];
@@ -138,6 +134,8 @@ function CommandPaletteDialog({
   const results = useMemo(() => rankEntries(entries, q), [entries, q]);
 
   useEffect(() => {
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
     inputRef.current?.focus();
     const raf = window.requestAnimationFrame(() => inputRef.current?.focus());
     const keepFocus = (ev: FocusEvent) => {
@@ -148,6 +146,7 @@ function CommandPaletteDialog({
     };
     document.addEventListener("focusin", keepFocus, true);
     return () => {
+      document.body.style.overflow = prevOverflow;
       window.cancelAnimationFrame(raf);
       document.removeEventListener("focusin", keepFocus, true);
     };
@@ -161,7 +160,6 @@ function CommandPaletteDialog({
 
   const choose = (e?: Entry) => {
     if (!e) return;
-    playHudTick();
     onClose();
     e.run();
   };
@@ -185,39 +183,43 @@ function CommandPaletteDialog({
   const dialog = (
     <div
       ref={dialogRef}
-      className="qm-scrim fixed inset-0 z-[80] flex items-start justify-center p-3 pt-[12vh]"
+      className="qm-scrim fixed inset-0 z-[80] flex items-start justify-center lg:p-4 lg:pt-[15vh]"
       onClick={onClose}
       role="dialog"
       aria-modal="true"
       aria-label="Search and commands"
     >
       <div
-        ref={panelRef}
-        className="qm-card qm-dialog qm-sheet w-full max-w-xl overflow-hidden p-0 shadow-[var(--qm-shadow-pop)]"
+        className="qm-sheet flex h-full w-full flex-col overflow-hidden bg-raised shadow-float lg:h-auto lg:max-h-[60vh] lg:w-[560px] lg:rounded-sheet"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center gap-3 border-b border-line px-4">
-          <Search className="h-4.5 w-4.5 text-ember-ink shrink-0" />
+        <div className="flex shrink-0 items-center gap-2.5 border-b border-rule pl-4 pr-2 pt-[env(safe-area-inset-top)]">
+          <Search className="h-4 w-4 shrink-0 text-muted" aria-hidden />
           <input
             ref={inputRef}
             autoFocus
             value={q}
             onChange={(e) => setQ(e.target.value)}
             onKeyDown={onKey}
-            placeholder="Jump to a page, setting or action…"
-            className="h-14 w-full bg-transparent text-[16px] sm:text-[15px] text-ink placeholder:text-muted focus:outline-none"
-            aria-label="Search pages, settings and actions"
+            placeholder="Search views, settings and actions"
+            className="h-12 w-full bg-transparent text-md text-ink placeholder:text-muted focus:outline-none lg:text-base"
+            aria-label="Search views, settings and actions"
             role="combobox"
             aria-expanded="true"
             aria-controls="qm-palette-list"
             aria-autocomplete="list"
             aria-activedescendant={results[cursor] ? `qm-palette-opt-${cursor}` : undefined}
           />
-          <Kbd>esc</Kbd>
+          <button type="button" onClick={onClose} className="qm-btn qm-btn-ghost qm-btn-sm lg:hidden">
+            Cancel
+          </button>
+          <span className="pr-2 max-lg:hidden">
+            <Kbd>esc</Kbd>
+          </span>
         </div>
-        <div ref={listRef} id="qm-palette-list" role="listbox" aria-label="Results" className="max-h-[52vh] overflow-y-auto p-2">
+        <div ref={listRef} id="qm-palette-list" role="listbox" aria-label="Results" className="min-h-0 flex-1 overflow-y-auto p-1.5 pb-[calc(0.375rem+env(safe-area-inset-bottom))]">
           {results.length === 0 && (
-            <div role="status" className="px-3 py-10 text-center text-[13px] text-muted">
+            <div role="status" className="px-3 py-8 text-muted">
               Nothing matches “{q}”.
             </div>
           )}
@@ -227,7 +229,7 @@ function CommandPaletteDialog({
             return (
               <React.Fragment key={e.id}>
                 {header && (
-                  <div role="presentation" className="qm-eyebrow px-3 pt-3 pb-1.5">
+                  <div role="presentation" className="qm-eyebrow px-2.5 pb-1 pt-3">
                     {header}
                   </div>
                 )}
@@ -241,42 +243,17 @@ function CommandPaletteDialog({
                   onMouseMove={() => setCursor(i)}
                   onClick={() => choose(e)}
                   className={cn(
-                    "flex w-full min-h-[44px] items-center gap-3 rounded-xl px-3 py-2.5 text-left cursor-pointer",
-                    i === cursor ? "bg-ember-soft" : "hover:bg-sunk"
+                    "relative flex h-10 w-full items-center gap-3 rounded-tag px-2.5 text-left max-lg:h-12",
+                    i === cursor && "bg-fill before:absolute before:bottom-2 before:left-0 before:top-2 before:w-0.5 before:bg-accent"
                   )}
                 >
-                  <span
-                    className={cn(
-                      "flex h-8 w-8 shrink-0 items-center justify-center rounded-lg",
-                      e.tone === "danger" ? "bg-crimson-soft text-crimson-ink" : i === cursor ? "bg-raised text-ember-ink" : "bg-sunk text-ink-2"
-                    )}
-                  >
-                    {e.icon}
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    <span className={cn("block text-[13.5px] font-semibold truncate", e.tone === "danger" ? "text-crimson-ink" : "text-ink")}>
-                      {e.label}
-                    </span>
-                    {e.hint && <span className="block text-[12px] text-muted truncate">{e.hint}</span>}
-                  </span>
-                  {i === cursor && <CornerDownLeft className="h-4 w-4 text-ember-ink shrink-0" />}
+                  <span className={cn("shrink-0", e.tone === "danger" ? "text-bad-ink" : "text-ink-2")}>{e.icon}</span>
+                  <span className={cn("shrink-0 font-[550]", e.tone === "danger" ? "text-bad-ink" : "text-ink")}>{e.label}</span>
+                  {e.hint && <span className="min-w-0 flex-1 truncate text-xs text-muted">{e.hint}</span>}
                 </button>
               </React.Fragment>
             );
           })}
-        </div>
-        <div className="flex items-center gap-3 border-t border-line bg-sunk px-4 py-2 text-[11.5px] text-muted">
-          <span className="inline-flex items-center gap-1">
-            <Kbd>↑</Kbd>
-            <Kbd>↓</Kbd> move
-          </span>
-          <span className="inline-flex items-center gap-1">
-            <Kbd>↵</Kbd> open
-          </span>
-          <span className="ml-auto inline-flex items-center gap-1">
-            <Kbd>⌘</Kbd>
-            <Kbd>K</Kbd> anywhere
-          </span>
         </div>
       </div>
     </div>

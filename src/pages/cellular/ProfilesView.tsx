@@ -1,16 +1,34 @@
-import { useState } from "react";
-import { CheckCircle2, Cpu, Layers, Pause, Pencil, Play, Plus, Search, Sparkles, Trash2 } from "lucide-react";
-import { Badge, Button, Card, CardHeader, Input, Skeleton, Switch } from "../../components/ui";
-import { cn, maskSecretId } from "../../lib/utils";
+import { useMemo, useState } from "react";
+import { Plus } from "lucide-react";
+import {
+  Button,
+  Callout,
+  Card,
+  CardHeader,
+  Cols,
+  DataTable,
+  EmptyState,
+  Input,
+  KV,
+  KVGrid,
+  PageHeader,
+  RowActions,
+  Skeleton,
+  StateWord,
+  Switch,
+  Term,
+  type Column,
+} from "../../components/ui";
+import { maskSecretId } from "../../lib/utils";
 import type { MbnProfile, QuecProfileItem } from "../../types/cellcore";
-import { ConfirmModal, EmptyState } from "./shared";
+import { ConfirmModal } from "./shared";
 import { FailoverWarning } from "../../components/obs";
 
 function isPaused(p: QuecProfileItem) {
   return String(p.paused) === "1" || p.paused === true;
 }
 
-/** Quectel MBN dates come back as YYYYMMDD(+rev) — show a readable date when it parses. */
+/** Quectel MBN dates come back as YYYYMMDD(+rev); show a readable date when it parses. */
 function mbnDate(raw: string): string {
   const m = /^(\d{4})(\d{2})(\d{2})/.exec(raw ?? "");
   if (!m) return raw;
@@ -18,6 +36,20 @@ function mbnDate(raw: string): string {
   if (Number.isNaN(d.getTime()) || Number(m[1]) < 2000) return raw;
   return d.toLocaleDateString(undefined, { year: "numeric", month: "short" });
 }
+
+/** What a profile sets beyond the APN, as one line: "TTL 65 · LTE 2:4:66". */
+function profileExtras(p: QuecProfileItem): string {
+  const parts = [
+    p.ttl && p.ttl !== "0" ? `TTL ${p.ttl}` : "",
+    p.mbn_profile ? `MBN ${p.mbn_profile}` : "",
+    p.lte_bands ? `LTE ${p.lte_bands}` : "",
+    p.sa_nr5g_bands ? `SA ${p.sa_nr5g_bands}` : "",
+    p.nsa_nr5g_bands ? `NSA ${p.nsa_nr5g_bands}` : "",
+  ].filter(Boolean);
+  return parts.join(" · ");
+}
+
+type Row = { p: QuecProfileItem; idx: number };
 
 export function ProfilesView({
   loading,
@@ -56,229 +88,207 @@ export function ProfilesView({
   const activeMbn = mbnAll.find((m) => m.activated) ?? null;
   const selectedMbn = mbnAll.find((m) => m.selected && !m.activated) ?? null;
   const others = mbnList.filter((m) => !m.activated);
+  const rows: Row[] = useMemo(() => profiles.map((p, i) => ({ p, idx: p.index ?? i })), [profiles]);
+
+  const profileColumns: Array<Column<Row>> = [
+    {
+      id: "name",
+      header: "Profile",
+      cell: ({ p }) => (
+        <span className="flex min-w-0 flex-col py-2">
+          <span className="truncate font-[550] text-ink">{p.name || "Untitled"}</span>
+          <StateWord tone={isPaused(p) ? "muted" : "good"} hollow={isPaused(p)} className="text-xs">
+            {isPaused(p) ? "Paused" : "Applies automatically"}
+          </StateWord>
+        </span>
+      ),
+    },
+    { id: "apn", header: <Term k="apn">APN</Term>, num: true, priority: 2, foldText: ({ p }) => p.apn || "—", cell: ({ p }) => p.apn || "—" },
+    {
+      id: "sim",
+      header: "SIM",
+      num: true,
+      priority: 2,
+      cell: ({ p }) => (
+        <>
+          {maskSecretId(p.iccid)}
+          {p.mobile_provider && p.mobile_provider !== "Other" && <span className="ml-2 font-sans text-xs text-muted">{p.mobile_provider}</span>}
+        </>
+      ),
+      foldText: ({ p }) => maskSecretId(p.iccid),
+    },
+    { id: "ip", header: "IP", num: true, priority: 2, cell: ({ p }) => p.pdp_type || "—" },
+    { id: "net", header: "Networks", num: true, priority: 2, cell: ({ p }) => p.network_type || "—" },
+    {
+      id: "extras",
+      header: "Also sets",
+      num: true,
+      priority: 3,
+      wrap: true,
+      cell: ({ p }) => profileExtras(p) || <span className="text-muted">—</span>,
+      foldText: ({ p }) => profileExtras(p) || "nothing else",
+    },
+  ];
+
+  const mbnColumns: Array<Column<MbnProfile>> = [
+    {
+      id: "name",
+      header: "Carrier profile",
+      wrap: true,
+      cell: (m) => (
+        <span className="font-mono text-xs font-medium text-ink">
+          {m.name}
+          {m.selected && <span className="ml-2 font-sans text-xs font-normal text-warn-ink">Selected next</span>}
+        </span>
+      ),
+    },
+    { id: "version", header: "Version", num: true, priority: 2, cell: (m) => m.version },
+    { id: "date", header: "Released", priority: 2, cell: (m) => <span className="text-ink-2">{mbnDate(m.date)}</span> },
+  ];
 
   return (
-    <div className="grid gap-5 lg:grid-cols-12">
-      {/* SIM profiles: the primary task */}
-      <Card className="lg:col-span-7 min-w-0">
+    <>
+      <PageHeader
+        section="/cellular"
+        sub="profiles"
+        actions={
+          <Button variant="primary" onClick={onNewProfile}>
+            <Plus className="h-4 w-4" aria-hidden />
+            New profile
+          </Button>
+        }
+      />
+
+      <Card>
         <CardHeader
           title="SIM profiles"
-          subtitle="When a SIM matches a profile, its APN, bands and TTL are applied automatically."
-          icon={<Layers className="h-4 w-4" />}
-          action={
-            <Button variant="primary" size="sm" onClick={onNewProfile}>
-              <Plus className="h-3.5 w-3.5" />
-              New profile
-            </Button>
-          }
+          subtitle="When the inserted SIM matches a profile, its access point, bands and TTL are applied without you doing anything."
+          meta={!loading && profiles.length > 0 ? `${profiles.length} saved` : undefined}
         />
         {loading ? (
-          <Skeleton className="h-32" />
-        ) : profiles.length === 0 ? (
-          <EmptyState icon={<Layers className="h-5 w-5" />} title="No profiles yet">
-            Create one to have the APN and bands set for you whenever this SIM is inserted.
-          </EmptyState>
+          <Skeleton className="h-28" />
         ) : (
-          <ul className="space-y-3">
-            {profiles.map((p, i) => {
-              const idx = p.index ?? i;
-              const paused = isPaused(p);
-              const chips = [
-                p.pdp_type && { k: "IP", v: p.pdp_type },
-                p.network_type && { k: "Network", v: p.network_type },
-                p.ttl && p.ttl !== "0" && { k: "TTL", v: p.ttl },
-                p.mbn_profile && { k: "MBN", v: p.mbn_profile },
-                p.lte_bands && { k: "LTE", v: p.lte_bands },
-                p.sa_nr5g_bands && { k: "SA", v: p.sa_nr5g_bands },
-                p.nsa_nr5g_bands && { k: "NSA", v: p.nsa_nr5g_bands },
-              ].filter(Boolean) as { k: string; v: string }[];
-              return (
-                <li
-                  key={`${idx}-${p.iccid}`}
-                  className={cn(
-                    "relative overflow-hidden rounded-2xl border bg-raised p-4 sm:p-5 transition",
-                    paused ? "border-line border-dashed" : "border-line"
-                  )}
-                >
-                  {!paused && <span className="absolute inset-y-0 left-0 w-1 qm-sun" aria-hidden />}
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <h4 className={cn("qm-display text-[1.25rem] font-semibold leading-tight", paused ? "text-ink-2" : "text-ink")}>
-                          {p.name || "Untitled"}
-                        </h4>
-                        <Badge variant={paused ? "warning" : "success"} dot>
-                          {paused ? "Paused" : "Applying automatically"}
-                        </Badge>
-                      </div>
-                      <div className="mt-2 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                        <span className="text-[11.5px] font-semibold text-muted">APN</span>
-                        <span className="font-mono text-[13.5px] font-semibold text-ink break-all">{p.apn || "—"}</span>
-                      </div>
-                      <div className="mt-0.5 text-[12px] text-muted">
-                        SIM <span className="font-mono">{maskSecretId(p.iccid)}</span>
-                        {p.mobile_provider && p.mobile_provider !== "Other" && <> · {p.mobile_provider}</>}
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-1">
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => onTogglePause({ ...p, index: idx })}
-                        disabled={busy === `pause-${idx}`}
-                        title={paused ? "Resume this profile" : "Pause this profile"}
-                      >
-                        {paused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
-                        <span className="hidden sm:inline">{paused ? "Resume" : "Pause"}</span>
-                      </Button>
-                      <Button variant="ghost" size="sm" onClick={() => onEditProfile(p, idx)} title="Edit profile">
-                        <Pencil className="h-3.5 w-3.5" />
-                        <span className="hidden sm:inline">Edit</span>
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => setConfirmDelete({ idx, name: p.name })}
-                        disabled={busy === `del-${idx}`}
-                        className="text-crimson-ink hover:text-crimson-ink hover:bg-crimson-soft"
-                        aria-label={`Delete profile ${p.name}`}
-                        title="Delete profile"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </Button>
-                    </div>
-                  </div>
-                  {chips.length > 0 && (
-                    <div className="mt-3.5 flex flex-wrap gap-1.5">
-                      {chips.map((c) => (
-                        <span
-                          key={c.k}
-                          className="inline-flex items-baseline gap-1.5 rounded-lg border border-line bg-sunk px-2 py-1 text-[12px]"
-                        >
-                          <span className="font-semibold text-muted">{c.k}</span>
-                          <span className="font-mono font-semibold text-ink-2 break-all">{c.v}</span>
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                </li>
-              );
-            })}
-          </ul>
+          <DataTable
+            caption="SIM profiles"
+            columns={profileColumns}
+            rows={rows}
+            rowKey={({ p, idx }) => `${idx}-${p.iccid}`}
+            empty={
+              <EmptyState
+                title="No profiles yet"
+                hint="Create one to have the access point and bands set for you whenever this SIM is in the modem."
+                action={
+                  <Button onClick={onNewProfile}>
+                    <Plus className="h-4 w-4" aria-hidden />
+                    New profile
+                  </Button>
+                }
+              />
+            }
+            rowActions={({ p, idx }) => (
+              <RowActions
+                subject={`profile ${p.name}`}
+                actions={[
+                  { label: isPaused(p) ? "Resume" : "Pause", onSelect: () => onTogglePause({ ...p, index: idx }), disabled: busy === `pause-${idx}` },
+                  { label: "Edit", onSelect: () => onEditProfile(p, idx) },
+                  { label: "Delete…", onSelect: () => setConfirmDelete({ idx, name: p.name }), danger: true, disabled: busy === `del-${idx}` },
+                ]}
+              />
+            )}
+          />
         )}
       </Card>
 
-      {/* Carrier firmware (MBN) */}
-      <Card className="lg:col-span-5 min-w-0 space-y-4">
-        <CardHeader
-          title="Carrier configuration"
-          subtitle={`Modem firmware profile (MBN) · ${mbnAll.length} available`}
-          icon={<Cpu className="h-4 w-4" />}
-        />
+      <Cols>
+        <section>
+          <CardHeader
+            title="Switch carrier configuration"
+            subtitle="Other configurations stored in the modem. Switching re-registers the modem with the network."
+            meta={`${others.length} of ${Math.max(0, mbnAll.length - (activeMbn ? 1 : 0))}`}
+          />
+          <Input
+            value={mbnQuery}
+            onChange={(e) => setMbnQuery(e.target.value)}
+            placeholder="Filter by name: TMO, ATT, VZW"
+            aria-label="Filter carrier configurations"
+            className="mb-3 lg:max-w-xs"
+            type="search"
+          />
+          {loading ? (
+            <Skeleton className="h-40" />
+          ) : (
+            <div className="max-h-[420px] overflow-y-auto">
+              <DataTable
+                caption="Carrier configurations stored in the modem"
+                columns={mbnColumns}
+                rows={others}
+                rowKey={(m) => `${m.index}-${m.name}`}
+                empty={<EmptyState title={mbnQuery ? `Nothing matches "${mbnQuery}"` : "No other carrier configurations"} hint={mbnQuery ? "Clear the filter to see the full list." : undefined} />}
+                rowActions={(m) => (
+                  <Button size="sm" disabled={busy === `mbn-${m.name}`} onClick={() => setConfirmMbn(m.name)} aria-label={`Use ${m.name}`}>
+                    Use
+                  </Button>
+                )}
+              />
+            </div>
+          )}
+        </section>
 
-        <div className="rounded-2xl qm-sun p-[1.5px]">
-          <div className="rounded-[calc(1rem-1.5px)] bg-surface p-4">
-            <div className="flex items-center justify-between gap-2">
-              <div className="qm-eyebrow">In use now</div>
-              {activeMbn && (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => setConfirmMbn(activeMbn.name)}
-                  disabled={busy === `mbn-${activeMbn.name}`}
-                  className="-my-1 -mr-2"
-                >
+        <section>
+          <CardHeader
+            title="Carrier configuration in use"
+            subtitle={
+              <>
+                The <Term k="mbn">MBN</Term> file the modem loaded for this carrier.
+              </>
+            }
+            action={
+              activeMbn && (
+                <Button size="sm" onClick={() => setConfirmMbn(activeMbn.name)} disabled={busy === `mbn-${activeMbn.name}`}>
                   Re-apply
                 </Button>
-              )}
-            </div>
-            {loading ? (
-              <Skeleton className="mt-2 h-8 w-2/3" />
-            ) : activeMbn ? (
-              <>
-                <div className="mt-1 flex flex-wrap items-center gap-2">
-                  <CheckCircle2 className="h-5 w-5 text-jade-ink shrink-0" />
-                  <span className="qm-display text-[1.45rem] font-semibold leading-tight text-ink break-all">{activeMbn.name}</span>
-                </div>
-                <div className="mt-1 text-[12px] text-muted qm-tabular">
-                  Version <span className="font-mono">{activeMbn.version}</span> · {mbnDate(activeMbn.date)} · slot {activeMbn.index}
-                </div>
-              </>
-            ) : (
-              <div className="mt-1 text-[13px] text-ink-2">No MBN reported as active.</div>
-            )}
-            {selectedMbn && (
-              <div className="mt-2">
-                <Badge variant="warning">Selected next: {selectedMbn.name}</Badge>
-              </div>
-            )}
-          </div>
-        </div>
-
-        <div className="qm-subcard p-3.5">
-          <Switch
-            label="Choose automatically from the SIM"
-            description="MBN AutoSel · the modem picks the carrier profile that matches the inserted SIM"
-            checked={mbnAutoOn}
-            onChange={onToggleAutoSel}
-            disabled={busy === "autosel"}
+              )
+            }
           />
-        </div>
-
-        <div className="space-y-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[12.5px] font-semibold text-ink-2">Switch to another carrier</span>
-            <span className="text-[11.5px] text-muted qm-tabular">{others.length} shown</span>
-          </div>
-          <div className="relative">
-            <Search className="h-3.5 w-3.5 text-muted absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <Input
-              value={mbnQuery}
-              onChange={(e) => setMbnQuery(e.target.value)}
-              placeholder="Search carriers (TMO, ATT, VZW…)"
-              className="pl-9"
-              aria-label="Search carrier profiles"
+          {loading ? (
+            <Skeleton className="h-24" />
+          ) : activeMbn ? (
+            <KVGrid flush>
+              <KV label="Name">{activeMbn.name}</KV>
+              <KV label="Version">{activeMbn.version}</KV>
+              <KV label="Released" text>
+                {mbnDate(activeMbn.date)}
+              </KV>
+              <KV label="Slot">{activeMbn.index}</KV>
+            </KVGrid>
+          ) : (
+            <EmptyState title="No carrier configuration is active" hint="Pick one from the list, or let the modem choose from the SIM." />
+          )}
+          {selectedMbn && (
+            <Callout tone="warn" className="mt-3" title={`${selectedMbn.name} is selected but not loaded yet`}>
+              It takes effect the next time the modem restarts its radio.
+            </Callout>
+          )}
+          <div className="mt-4 border-t border-rule pt-4">
+            <Switch
+              label="Choose from the SIM"
+              description="The modem loads the carrier configuration that matches the inserted SIM (MBN AutoSel)."
+              checked={mbnAutoOn}
+              onChange={onToggleAutoSel}
+              disabled={busy === "autosel" || loading}
             />
           </div>
-          <ul className="max-h-[340px] overflow-y-auto rounded-2xl border border-line divide-y divide-line bg-raised">
-            {others.map((m) => (
-              <li key={`${m.index}-${m.name}`} className="flex items-center justify-between gap-3 px-3.5 py-2.5">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-1.5">
-                    <span className="truncate text-[13px] font-semibold text-ink">{m.name}</span>
-                    {m.selected && <Badge variant="warning">Selected</Badge>}
-                  </div>
-                  <div className="text-[11.5px] text-muted qm-tabular">
-                    <span className="font-mono">{m.version}</span> · {mbnDate(m.date)}
-                  </div>
-                </div>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={busy === `mbn-${m.name}`}
-                  onClick={() => setConfirmMbn(m.name)}
-                >
-                  Use this
-                </Button>
-              </li>
-            ))}
-            {others.length === 0 && !loading && (
-              <li className="px-4 py-6 text-center text-[13px] text-muted">
-                {mbnQuery ? `No carrier matches “${mbnQuery}”.` : "No other carrier profiles."}
-              </li>
-            )}
-          </ul>
-        </div>
-      </Card>
+        </section>
+      </Cols>
 
       <ConfirmModal
         open={confirmDelete != null}
         title="Delete this profile?"
         body={
-          <>
-            <strong className="text-ink">{confirmDelete?.name || "This profile"}</strong> will be removed. The modem keeps
-            its current settings; they just won't be re-applied automatically for this SIM.
-          </>
+          <p>
+            <strong className="text-ink">{confirmDelete?.name || "This profile"}</strong> will be removed. The modem keeps its current settings; they are no
+            longer re-applied for this SIM.
+          </p>
         }
         confirmLabel="Delete profile"
         busy={confirmDelete != null && busy === `del-${confirmDelete.idx}`}
@@ -293,18 +303,15 @@ export function ProfilesView({
 
       <ConfirmModal
         open={confirmMbn != null}
-        title={activeMbn?.name === confirmMbn ? "Re-apply carrier profile?" : "Switch carrier profile?"}
+        title={activeMbn?.name === confirmMbn ? "Re-apply carrier configuration?" : "Switch carrier configuration?"}
         body={
-          <div className="space-y-2">
-            <FailoverWarning action="Switching carrier profile" />
+          <>
+            <FailoverWarning action="Switching carrier configuration" />
             <p>
-              The modem will load <strong className="text-ink">{confirmMbn}</strong> and re-register with the network.
+              The modem loads <strong className="font-mono text-ink">{confirmMbn}</strong> and re-registers with the network. Expect the cellular link to
+              drop for up to a minute.
             </p>
-            <p className="flex items-start gap-2 rounded-xl bg-saffron-soft px-3 py-2 text-saffron-ink">
-              <Sparkles className="mt-0.5 h-4 w-4 shrink-0" />
-              Expect the cellular link to drop for up to a minute.
-            </p>
-          </div>
+          </>
         }
         confirmLabel={activeMbn?.name === confirmMbn ? "Re-apply" : "Switch now"}
         tone="primary"
@@ -317,6 +324,6 @@ export function ProfilesView({
           await onSelectMbn(name);
         }}
       />
-    </div>
+    </>
   );
 }
