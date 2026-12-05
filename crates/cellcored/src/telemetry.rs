@@ -6990,7 +6990,7 @@ mod tests {
             rsrp: vec![Some(-90.0), Some(-92.0), Some(-94.0), Some(-96.0)],
             rsrq: vec![Some(-10.0), Some(-11.0), Some(-12.0), Some(-13.0)],
             sinr: vec![Some(18.0), Some(17.0), Some(16.0), Some(15.0)],
-            rat: "NR5G".into(),
+            rat: Some("NR5G".into()),
         };
 
         // RRC Idle (NOCONN) on same cell with RX2/RX3 powered down (-140 -> None) retains chains 2 & 3.
@@ -6999,7 +6999,7 @@ mod tests {
             rsrp: vec![Some(-91.0), Some(-93.0), None, None],
             rsrq: vec![Some(-10.0), Some(-11.0), None, None],
             sinr: vec![Some(17.0), Some(16.0), None, None],
-            rat: "NR5G".into(),
+            rat: Some("NR5G".into()),
         };
         stabilize_idle_mimo_chains(&mut cur, &prev_mimo, Some(&idle_same), Some(&prev_cell));
         assert_eq!(cur.rsrp, vec![Some(-91.0), Some(-93.0), Some(-94.0), Some(-96.0)]);
@@ -7010,7 +7010,7 @@ mod tests {
             rsrp: vec![Some(-91.0), Some(-93.0), None, None],
             rsrq: vec![Some(-10.0), Some(-11.0), None, None],
             sinr: vec![Some(17.0), Some(16.0), None, None],
-            rat: "NR5G".into(),
+            rat: Some("NR5G".into()),
         };
         stabilize_idle_mimo_chains(&mut cur_conn, &prev_mimo, Some(&prev_cell), Some(&prev_cell));
         assert_eq!(cur_conn.rsrp[2], None);
@@ -7022,7 +7022,7 @@ mod tests {
             rsrp: vec![Some(-91.0), Some(-93.0), None, None],
             rsrq: vec![None; 4],
             sinr: vec![None; 4],
-            rat: "NR5G".into(),
+            rat: Some("NR5G".into()),
         };
         stabilize_idle_mimo_chains(&mut cur_ho, &prev_mimo, Some(&idle_same), Some(&prev_cell));
         assert_eq!(cur_ho.rsrp[2], None);

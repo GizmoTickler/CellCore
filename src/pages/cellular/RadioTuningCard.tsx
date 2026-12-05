@@ -402,7 +402,7 @@ const ChainsSection = React.memo(function ChainsSection() {
   }));
   return (
     <section>
-      <CardHeader title="Receive chains" meta={mimo?.rat || undefined} />
+      <CardHeader title="Receive chains" meta={mimo?.rat || "—"} />
       <DataTable caption="Receive chains" columns={CHAIN_COLUMNS} rows={rows} rowKey={(r) => r.idx} />
     </section>
   );

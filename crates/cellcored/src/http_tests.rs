@@ -584,9 +584,21 @@ async fn read_tokens_get_telemetry_without_identifiers_or_client_lists() {
     let dir = web_root("readtok");
     let ctx = HttpCtx::for_tests(&dir);
     let app = ctx.app.clone();
+    let masked = crate::telemetry::store_phone_number(&app, "+15551234567".into()).await;
     {
         let mut m = app.modem.write().await;
-        m.identity.phone_number = "+15551234567".into();
+        m.identity.phone_number = masked;
+        m.serving = Some(crate::parsers::ServingCellInfo {
+            state: "NOCONN".into(),
+            rat: "NR5G-SA".into(),
+            ..Default::default()
+        });
+        m.mimo = crate::parsers::MimoSignalData {
+            rsrp: vec![Some(-90.0), Some(-94.0), None, Some(-92.0)],
+            rsrq: vec![Some(-11.0); 4],
+            sinr: vec![Some(18.0), Some(16.0), None, Some(17.0)],
+            rat: Some("NR5G".into()),
+        };
         m.operator = "Example Mobile".into();
         m.carriers = vec![crate::parsers::CarrierComponent {
             role: "PCC".into(),
@@ -601,6 +613,7 @@ async fn read_tokens_get_telemetry_without_identifiers_or_client_lists() {
     let (_, rw) = app.tokens.create("ops", crate::tokens::TokenKind::Rw, None).unwrap();
     let router = build_router(ctx);
     let (hr, hw) = (format!("Bearer {rd}"), format!("Bearer {rw}"));
+    let ctx_app = app.clone();
 
     let r = send(&router, Method::GET, "/api/v1/bootstrap", &[("authorization", &hr)], "").await;
     assert_eq!(r.status(), StatusCode::OK);
@@ -608,8 +621,13 @@ async fn read_tokens_get_telemetry_without_identifiers_or_client_lists() {
     assert!(!body.contains("15551234567"), "a monitoring token does not learn the phone number");
     assert!(body.contains("Example Mobile"));
     assert!(!body.contains("rawCommands") && !body.contains("raw_commands"), "raw AT output is not part of the snapshot");
+    // The snapshot (bootstrap, WebSocket) carries the masked number for everyone;
+    // the full number is a secret an rw token or a session reads on purpose.
     let r = send(&router, Method::GET, "/api/v1/bootstrap", &[("authorization", &hw)], "").await;
-    assert!(text(r).await.contains("+15551234567"));
+    let body = text(r).await;
+    assert!(!body.contains("15551234567") && body.contains("4567"), "{body}");
+    let r = send(&router, Method::GET, "/api/v1/modem/secrets", &[("authorization", &hw)], "").await;
+    assert_eq!(json(r).await["phoneNumber"], "+15551234567");
 
     // household inventory and logs are closed, Prometheus is open
     for p in ["/api/v1/admin/dhcp", "/api/v1/admin/network/neighbours", "/api/v1/system/logs", "/api/v1/events", "/api/v1/modem/secrets"] {
@@ -621,19 +639,25 @@ async fn read_tokens_get_telemetry_without_identifiers_or_client_lists() {
     let lan = json(r).await;
     assert_eq!(lan["arpClients"].as_array().map(Vec::len), Some(0), "{lan}");
 
-    // what anyone on the LAN sees before signing in: enough for the sign-in
-    // page, nothing that fingerprints the build or the serving cell
+    // What anyone on the LAN sees before signing in: the radio technology and
+    // one coarse tier, computed by the daemon. Nothing else: no model, operator,
+    // bands, bandwidths or per-antenna readings.
     let r = send(&router, Method::GET, "/api/v1/public/preview", &[], "").await;
     assert_eq!(r.status(), StatusCode::OK);
     let raw = text(r).await;
     let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
     let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["carrierCount", "carriers", "mimo", "model", "operator", "rat", "totalBandwidthMhz"]);
-    assert_eq!(v["carriers"][0], serde_json::json!({ "role": "PCC", "band": "n41", "bandwidthMhz": 100.0 }));
-    for leak in ["version", "pci", "arfcn", "521310", "258", "15551234567"] {
+    assert_eq!(keys, ["rat", "signalTier"], "{raw}");
+    // RSRP mean -92 (strong), SINR mean 17 (excellent): the worse, strong.
+    assert_eq!(v, serde_json::json!({ "rat": "NR5G", "signalTier": "strong" }));
+    for leak in ["version", "pci", "arfcn", "521310", "258", "15551234567", "Example", "n41", "-90", "RM551E"] {
         assert!(!raw.contains(leak), "{leak} in {raw}");
     }
+    // Not registered: nothing to report, and nothing invented.
+    ctx_app.modem.write().await.serving = None;
+    let r = send(&router, Method::GET, "/api/v1/public/preview", &[], "").await;
+    assert_eq!(json(r).await, serde_json::json!({ "rat": null, "signalTier": null }));
     let _ = fs::remove_dir_all(&dir);
 }
 

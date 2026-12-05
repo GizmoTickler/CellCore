@@ -54,7 +54,8 @@ export interface MimoSignalData {
   rsrp: (number | null)[];
   rsrq: (number | null)[];
   sinr: (number | null)[];
-  rat: string;
+  /** null when no reply named a RAT (no cell); never guessed. */
+  rat: string | null;
 }
 
 export interface CarrierComponent {

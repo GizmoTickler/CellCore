@@ -219,53 +219,49 @@ pub async fn post_logout(State(ctx): State<HttpCtx>, headers: HeaderMap) -> Resp
     resp
 }
 
-/// What the login screen may show before authentication: enough for its
-/// signal visual, and nothing that identifies the build or the serving cell
-/// (no version, PCI or ARFCN). A dedicated shape, so new snapshot fields never
-/// become public by default.
+/// What the login screen may show before authentication: the radio
+/// technology and one coarse signal tier, computed here. Nothing that
+/// identifies the unit, the subscriber or the cell (model, operator, bands,
+/// bandwidths, per-antenna readings). A dedicated shape, so new snapshot
+/// fields never become public by default.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PublicPreview<'a> {
-    model: &'a str,
-    operator: &'a str,
-    rat: &'a str,
-    carriers: Vec<PublicCarrier<'a>>,
-    carrier_count: usize,
-    total_bandwidth_mhz: f64,
-    mimo: PublicMimo<'a>,
+    rat: Option<&'a str>,
+    signal_tier: Option<&'static str>,
 }
 
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct PublicCarrier<'a> {
-    role: &'a str,
-    band: &'a str,
-    bandwidth_mhz: Option<f64>,
+/// Lower bounds, best first, as in `src/lib/signal.ts` (`SIGNAL_BANDS`).
+const RSRP_BANDS: [(&str, f64); 3] = [("excellent", -85.0), ("strong", -98.0), ("fair", -108.0)];
+const SINR_BANDS: [(&str, f64); 3] = [("excellent", 15.0), ("strong", 8.0), ("fair", 0.0)];
+const TIER_ORDER: [&str; 4] = ["excellent", "strong", "fair", "weak"];
+
+fn mean_reading(values: &[Option<f64>]) -> Option<f64> {
+    let nums: Vec<f64> = values.iter().flatten().copied().filter(|v| v.is_finite()).collect();
+    (!nums.is_empty()).then(|| (nums.iter().sum::<f64>() / nums.len() as f64 * 10.0).round() / 10.0)
 }
 
-#[derive(serde::Serialize)]
-struct PublicMimo<'a> {
-    rat: &'a str,
-    rsrp: &'a [Option<f64>],
-    rsrq: &'a [Option<f64>],
-    sinr: &'a [Option<f64>],
+fn tier_of(bands: &[(&'static str, f64); 3], v: Option<f64>) -> Option<&'static str> {
+    let v = v?;
+    Some(bands.iter().find(|(_, min)| v >= *min).map_or("weak", |(t, _)| *t))
+}
+
+/// The login screen's overall tier, the same rule as the console's
+/// `overallTier`: the worse of the RSRP tier and the SINR tier of the
+/// antenna means; RSRP alone when there is no SINR; none without RSRP.
+pub(crate) fn public_signal_tier(rsrp: &[Option<f64>], sinr: &[Option<f64>]) -> Option<&'static str> {
+    let r = tier_of(&RSRP_BANDS, mean_reading(rsrp))?;
+    let Some(s) = tier_of(&SINR_BANDS, mean_reading(sinr)) else { return Some(r) };
+    let rank = |t: &str| TIER_ORDER.iter().position(|x| *x == t).unwrap_or(3);
+    Some(if rank(r) >= rank(s) { r } else { s })
 }
 
 pub async fn get_public_preview(State(ctx): State<HttpCtx>) -> Response {
     let m = ctx.app.modem.read().await;
-    let total_mhz: f64 = m.carriers.iter().filter_map(|c| c.bandwidth_mhz).sum();
+    let registered = crate::telemetry::is_modem_registered(m.serving.as_ref());
     Json(PublicPreview {
-        model: if m.identity.model.is_empty() { "RM551E-GL" } else { &m.identity.model },
-        operator: if m.operator.is_empty() { "Cellular WAN" } else { &m.operator },
-        rat: &m.mimo.rat,
-        carriers: m
-            .carriers
-            .iter()
-            .map(|c| PublicCarrier { role: &c.role, band: &c.band, bandwidth_mhz: c.bandwidth_mhz })
-            .collect(),
-        carrier_count: m.carriers.len(),
-        total_bandwidth_mhz: total_mhz,
-        mimo: PublicMimo { rat: &m.mimo.rat, rsrp: &m.mimo.rsrp, rsrq: &m.mimo.rsrq, sinr: &m.mimo.sinr },
+        rat: m.mimo.rat.as_deref().filter(|_| registered),
+        signal_tier: if registered { public_signal_tier(&m.mimo.rsrp, &m.mimo.sinr) } else { None },
     })
     .into_response()
 }

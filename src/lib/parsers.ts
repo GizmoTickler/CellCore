@@ -399,7 +399,7 @@ export function parseMimoSignal(qrsrpResp: string, qrsrqResp: string, qsinrResp:
     rsrp: p.vals,
     rsrq: q.vals,
     sinr: s.vals,
-    rat: p.rat || q.rat || s.rat || "NR5G",
+    rat: p.rat || q.rat || s.rat || null,
   };
 }
 
