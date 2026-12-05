@@ -7,7 +7,7 @@ use std::{
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU16, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -24,8 +24,29 @@ use super::{
     service_name,
 };
 
-fn is_core_modem_service(service: u32) -> bool {
+pub(crate) fn is_core_modem_service(service: u32) -> bool {
     matches!(service, SVC_WDS | SVC_DMS | SVC_NAS | SVC_UIM | SVC_WDA)
+}
+
+/// Indications discarded because a consumer's channel was full. A consumer that sees
+/// this counter move must stop trusting indication-driven state and re-poll the modem.
+static INDICATIONS_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+pub fn indications_dropped_total() -> u64 {
+    INDICATIONS_DROPPED.load(Ordering::Relaxed)
+}
+
+/// Forward one indication without blocking the per-client reader. Returns `false`
+/// (and counts the loss) when the consumer's queue is full.
+pub(crate) fn forward_indication(ind_tx: &mpsc::Sender<QmiIndication>, ind: QmiIndication) -> bool {
+    match ind_tx.try_send(ind) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            INDICATIONS_DROPPED.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+    }
 }
 
 type PendingWaiters = Mutex<HashMap<(u16, u16), oneshot::Sender<QmiRpcResult>>>;
@@ -145,6 +166,9 @@ pub(crate) struct BusState {
     pub last_ssr_epoch: Option<u64>,
     pub modem_services: HashMap<u32, ServiceEndpoint>,
     pub all_services: Vec<ServiceEndpoint>,
+    /// Set once a modem restart has been counted, cleared when a modem service
+    /// registers again, so one restart (N x DEL_SERVER + BYE) is one SSR.
+    pub ssr_latched: bool,
 }
 
 impl BusState {
@@ -157,6 +181,7 @@ impl BusState {
             last_ssr_epoch: None,
             modem_services: HashMap::new(),
             all_services: Vec::new(),
+            ssr_latched: false,
         }
     }
 
@@ -169,6 +194,7 @@ impl BusState {
             last_ssr_epoch: None,
             modem_services: HashMap::new(),
             all_services: Vec::new(),
+            ssr_latched: false,
         }
     }
 }
@@ -214,6 +240,7 @@ pub(crate) fn apply_ctrl_pkt(
             }
             if pkt.node == st.modem_node {
                 st.modem_services.insert(pkt.service, ep.clone());
+                st.ssr_latched = false;
                 return Some(QrtrBusEvent::ServiceAdded(ep));
             }
             None
@@ -228,12 +255,22 @@ pub(crate) fn apply_ctrl_pkt(
                     .is_some_and(|e| e.port == pkt.port);
                 if was_tracked {
                     st.modem_services.remove(&pkt.service);
-                    st.ssr_count += 1;
-                    st.last_ssr_epoch = Some(now_epoch);
-                    return Some(QrtrBusEvent::Ssr {
-                        node: pkt.node,
-                        reason: format!("DEL_SERVER {} on node {}", service_name(pkt.service), pkt.node),
-                    });
+                    // One service going away is not a baseband restart. It is one only
+                    // when the last core service is gone (a restart withdraws them all).
+                    let core_left = st.modem_services.keys().any(|s| is_core_modem_service(*s));
+                    if is_core_modem_service(pkt.service) && !core_left && !st.ssr_latched {
+                        st.ssr_latched = true;
+                        st.ssr_count += 1;
+                        st.last_ssr_epoch = Some(now_epoch);
+                        return Some(QrtrBusEvent::Ssr {
+                            node: pkt.node,
+                            reason: format!(
+                                "all core QMI services withdrawn (last: DEL_SERVER {}) on node {}",
+                                service_name(pkt.service),
+                                pkt.node
+                            ),
+                        });
+                    }
                 }
                 return Some(QrtrBusEvent::ServiceRemoved {
                     service: pkt.service,
@@ -246,6 +283,11 @@ pub(crate) fn apply_ctrl_pkt(
         CMD_BYE | CMD_DEL_PROC if pkt.node == st.modem_node => {
             st.all_services.retain(|s| s.node != pkt.node);
             st.modem_services.clear();
+            if st.ssr_latched {
+                // Same restart already counted from the DEL_SERVER burst.
+                return None;
+            }
+            st.ssr_latched = true;
             st.ssr_count += 1;
             st.last_ssr_epoch = Some(now_epoch);
             let kind = if pkt.cmd == CMD_BYE { "BYE" } else { "DEL_PROC" };
@@ -622,6 +664,7 @@ impl QrtrBus {
         let inner = Arc::new(QrtrClientInner {
             ep: ep.clone(),
             tag,
+            local_port: local.sq_port,
             afd,
             next_tx_id: AtomicU16::new(1),
             pending: Mutex::new(HashMap::new()),
@@ -705,6 +748,7 @@ impl QrtrBus {
 struct QrtrClientInner {
     ep: ServiceEndpoint,
     tag: &'static str,
+    local_port: u32,
     afd: Arc<AsyncFd<OwnedFd>>,
     next_tx_id: AtomicU16,
     pending: PendingWaiters,
@@ -737,7 +781,8 @@ pub struct QrtrServiceClient {
     pub ep: ServiceEndpoint,
     #[allow(dead_code)]
     pub tag: &'static str,
-    #[allow(dead_code)]
+    /// Kernel-assigned QRTR port of this client socket (its QMI client id). Indications
+    /// carry it so a consumer can tell a live client's indication from a stale one.
     pub local_port: u32,
     inner: Arc<QrtrClientInner>,
     reader_task: tokio::task::JoinHandle<()>,
@@ -791,9 +836,10 @@ fn spawn_reader(
                                         let _ = tx.send(Ok(sdu.tlvs));
                                     }
                                 } else if sdu.ctl_flags == QMI_FLAG_INDICATION {
-                                    let _ = ind_tx.try_send(QmiIndication {
+                                    forward_indication(&ind_tx, QmiIndication {
                                         service: inner.ep.service,
                                         tag: inner.tag,
+                                        client_port: inner.local_port,
                                         msg_id: sdu.msg_id,
                                         tlvs: sdu.tlvs,
                                     });
@@ -960,7 +1006,7 @@ mod tests {
         assert_eq!(st.ssr_count, 1);
         assert_eq!(st.last_ssr_epoch, Some(200));
 
-        // After SSR, NAS comes back + DEL_SERVER on tracked NAS counts second SSR
+        // After SSR, NAS comes back alone; withdrawing the only core service is a restart.
         let nas = QrtrCtrlPkt {
             cmd: CMD_NEW_SERVER,
             service: SVC_NAS,
@@ -983,6 +1029,79 @@ mod tests {
             Some(QrtrBusEvent::Ssr { node: 0, .. })
         ));
         assert_eq!(st.ssr_count, 2);
+    }
+
+    fn ctrl(cmd: u32, service: u32, port: u32) -> QrtrCtrlPkt {
+        QrtrCtrlPkt { cmd, service, version: 1, instance: 0, node: 0, port }
+    }
+
+    #[test]
+    fn one_modem_restart_counts_one_ssr_and_single_service_bounce_counts_none() {
+        let mut st = BusState::new(2, 0);
+        for (svc, port) in [(SVC_WDS, 79), (SVC_DMS, 93), (SVC_NAS, 70), (0x10, 55)] {
+            apply_ctrl_pkt(&mut st, &ctrl(CMD_NEW_SERVER, svc, port), 100);
+        }
+
+        // A single core service bouncing is a ServiceRemoved, not a baseband restart.
+        assert_eq!(
+            apply_ctrl_pkt(&mut st, &ctrl(CMD_DEL_SERVER, SVC_NAS, 70), 110),
+            Some(QrtrBusEvent::ServiceRemoved { service: SVC_NAS, node: 0, port: 70 })
+        );
+        assert_eq!(st.ssr_count, 0);
+        assert!(matches!(
+            apply_ctrl_pkt(&mut st, &ctrl(CMD_NEW_SERVER, SVC_NAS, 71), 111),
+            Some(QrtrBusEvent::ServiceAdded(_))
+        ));
+
+        // A non-core service going away never counts either.
+        assert!(matches!(
+            apply_ctrl_pkt(&mut st, &ctrl(CMD_DEL_SERVER, 0x10, 55), 112),
+            Some(QrtrBusEvent::ServiceRemoved { service: 0x10, .. })
+        ));
+        assert_eq!(st.ssr_count, 0);
+
+        // Full restart: every core service withdrawn, then BYE. Exactly one SSR.
+        let mut ssr_events = 0;
+        for pkt in [
+            ctrl(CMD_DEL_SERVER, SVC_WDS, 79),
+            ctrl(CMD_DEL_SERVER, SVC_DMS, 93),
+            ctrl(CMD_DEL_SERVER, SVC_NAS, 71),
+            ctrl(CMD_BYE, 0, 0),
+            ctrl(CMD_DEL_PROC, 0, 0),
+        ] {
+            if matches!(apply_ctrl_pkt(&mut st, &pkt, 200), Some(QrtrBusEvent::Ssr { .. })) {
+                ssr_events += 1;
+            }
+        }
+        assert_eq!(ssr_events, 1);
+        assert_eq!(st.ssr_count, 1);
+        assert_eq!(st.last_ssr_epoch, Some(200));
+        assert!(st.modem_services.is_empty());
+
+        // Services return, then a second restart announced only by BYE counts again.
+        apply_ctrl_pkt(&mut st, &ctrl(CMD_NEW_SERVER, SVC_WDS, 80), 300);
+        assert!(matches!(
+            apply_ctrl_pkt(&mut st, &ctrl(CMD_BYE, 0, 0), 301),
+            Some(QrtrBusEvent::Ssr { .. })
+        ));
+        assert_eq!(st.ssr_count, 2);
+    }
+
+    #[tokio::test]
+    async fn full_indication_queue_counts_the_loss_instead_of_hiding_it() {
+        let (tx, mut rx) = mpsc::channel::<QmiIndication>(1);
+        let ind = || QmiIndication {
+            service: SVC_WDS,
+            tag: "WDS_V4",
+            client_port: 7,
+            msg_id: 0x0022,
+            tlvs: Vec::new(),
+        };
+        let before = indications_dropped_total();
+        assert!(forward_indication(&tx, ind()));
+        assert!(!forward_indication(&tx, ind()));
+        assert!(indications_dropped_total() > before);
+        assert_eq!(rx.recv().await.unwrap().client_port, 7);
     }
 
     #[test]

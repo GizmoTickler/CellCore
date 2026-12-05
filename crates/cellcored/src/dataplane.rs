@@ -136,6 +136,11 @@ pub struct DataplaneConfig {
     pub kernel_tuning: KernelTuningProfile,
     #[serde(default)]
     pub sfe_fastpath: bool,
+    /// Opt-in nftables software flow offload (flowtable) between `br-lan` and the
+    /// cellular interface. Off by default; never used together with IPA hardware
+    /// offload, SFE or IP Passthrough, and dropped automatically if the kernel refuses it.
+    #[serde(default)]
+    pub flow_offload: bool,
 }
 
 impl Default for DataplaneConfig {
@@ -159,6 +164,7 @@ impl Default for DataplaneConfig {
             preserve_ipa_offload: true,
             kernel_tuning: KernelTuningProfile::Default,
             sfe_fastpath: false,
+            flow_offload: false,
         }
     }
 }
@@ -277,17 +283,28 @@ pub struct DataplaneSnapshot {
     pub wds_rx_drops: Option<u32>,
     pub wds_tx_overflows: Option<u32>,
     pub wds_rx_overflows: Option<u32>,
+    /// QMI indications lost to a full queue since start (each loss forces a re-poll).
+    pub indications_dropped: u64,
+    /// Kernel link/address/route events are being received (else: periodic dumps only).
+    pub netlink_events_active: bool,
+    /// Times an external change to the managed interface forced a netlink re-apply.
+    pub netlink_drift_reapplies: u64,
+    /// The software flowtable is installed for the native bearer.
+    pub flow_offload_active: bool,
     pub warnings: Vec<String>,
 }
 
-/// Exponential backoff sequence `{5, 10, 20, 40, 60}` seconds used in `Native` mode.
+/// Backoff sequence `{1, 3, 10, 20, 40, 60}` seconds used in `Native` mode after a FAILED
+/// attempt (a clean drop reconnects in the same pass without consulting it). The first
+/// retry is short so a transient reject costs about a second, never zero: back-to-back
+/// PDN requests invite network-side throttling. The tail stays at the old 60 s cap.
 #[derive(Debug, Clone)]
 pub struct ReconnectBackoff {
     step: usize,
 }
 
 impl ReconnectBackoff {
-    pub const SCHEDULE_SECS: [u64; 5] = [5, 10, 20, 40, 60];
+    pub const SCHEDULE_SECS: [u64; 6] = [1, 3, 10, 20, 40, 60];
 
     pub fn new() -> Self {
         Self { step: 0 }
@@ -848,19 +865,58 @@ async fn send_rfc9096_deprecate_ra_on_lan(old_prefix: Ipv6Addr) -> Result<(), St
 }
 
 const LIVENESS_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Healthy cadence while the modem is the idle backup.
 const LIVENESS_PROBE_STANDBY_MS: u64 = 60_000;
-const LIVENESS_PROBE_FAILOVER_MS: u64 = 15_000;
+/// Healthy cadence while the modem is carrying the house.
+const LIVENESS_PROBE_FAILOVER_MS: u64 = 5_000;
+/// Cadence once a probe has failed, until the family recovers or is declared a zombie.
+const LIVENESS_PROBE_RETRY_MS: u64 = 5_000;
 const LIVENESS_ZOMBIE_THRESHOLD: u8 = 3;
+/// A failure streak must also last this long before the PDN is called a zombie: a
+/// reconnect can hand out a new address and kill every LAN flow, while a short radio
+/// stall (handover failure, RRC re-establishment, a tunnel) is survived by TCP
+/// retransmission. Shorter while the modem carries the house, longer in standby.
+const LIVENESS_ZOMBIE_MIN_STREAK_FAILOVER_MS: u64 = 30_000;
+const LIVENESS_ZOMBIE_MIN_STREAK_STANDBY_MS: u64 = 60_000;
 const WDS_STATS_POLL_INTERVAL_MS: u64 = 30_000;
 
 /// Pure state transition for per-family active liveness probes.
+/// `streak_ms` is how long the current failure streak has lasted (0 for its first
+/// failure) and `min_streak_ms` how long it must last before a reconnect is forced.
 /// Returns `(usable, next_failures, trigger_zombie_reconnect)`.
-pub(crate) fn evaluate_liveness_probe_outcome(prev_failures: u8, probe_ok: bool) -> (Option<bool>, u8, bool) {
+pub(crate) fn evaluate_liveness_probe_outcome(
+    prev_failures: u8,
+    probe_ok: bool,
+    streak_ms: u64,
+    min_streak_ms: u64,
+) -> (Option<bool>, u8, bool) {
     if probe_ok {
         (Some(true), 0, false)
     } else {
         let next = prev_failures.saturating_add(1);
-        (Some(false), next, next >= LIVENESS_ZOMBIE_THRESHOLD)
+        (Some(false), next, next >= LIVENESS_ZOMBIE_THRESHOLD && streak_ms >= min_streak_ms)
+    }
+}
+
+/// Minimum duration of a failure streak before the zombie verdict.
+pub(crate) fn liveness_zombie_min_streak_ms(failover_active: bool) -> u64 {
+    if failover_active {
+        LIVENESS_ZOMBIE_MIN_STREAK_FAILOVER_MS
+    } else {
+        LIVENESS_ZOMBIE_MIN_STREAK_STANDBY_MS
+    }
+}
+
+/// Interval until the next liveness probe round. A family that has already failed a
+/// probe is re-checked quickly, so recovery is seen within seconds and a dead bearer is
+/// confirmed as soon as its failure streak is long enough (`liveness_zombie_min_streak_ms`).
+pub(crate) fn liveness_probe_interval_ms(failover_active: bool, pending_failures: bool) -> u64 {
+    if pending_failures {
+        LIVENESS_PROBE_RETRY_MS
+    } else if failover_active {
+        LIVENESS_PROBE_FAILOVER_MS
+    } else {
+        LIVENESS_PROBE_STANDBY_MS
     }
 }
 
@@ -891,6 +947,21 @@ async fn tcp_connect_probe_bound(addr: SocketAddr, iface: &str, timeout: Duratio
         .is_ok_and(|res| res.is_ok())
 }
 
+/// Resolve as soon as either probe succeeds; `false` only when both have failed.
+/// A round therefore costs one probe timeout at worst, not the sum of both.
+pub(crate) async fn race_first_success<A, B>(a: A, b: B) -> bool
+where
+    A: std::future::Future<Output = bool>,
+    B: std::future::Future<Output = bool>,
+{
+    tokio::pin!(a);
+    tokio::pin!(b);
+    tokio::select! {
+        ok = &mut a => ok || b.await,
+        ok = &mut b => ok || a.await,
+    }
+}
+
 async fn probe_family_liveness(iface: &str, is_v6: bool) -> bool {
     let targets: [SocketAddr; 2] = if is_v6 {
         [
@@ -903,12 +974,22 @@ async fn probe_family_liveness(iface: &str, is_v6: bool) -> bool {
             SocketAddr::from((Ipv4Addr::new(8, 8, 8, 8), 443)),
         ]
     };
-    for addr in targets {
-        if tcp_connect_probe_bound(addr, iface, LIVENESS_PROBE_TIMEOUT).await {
-            return true;
-        }
-    }
-    false
+    race_first_success(
+        tcp_connect_probe_bound(targets[0], iface, LIVENESS_PROBE_TIMEOUT),
+        tcp_connect_probe_bound(targets[1], iface, LIVENESS_PROBE_TIMEOUT),
+    )
+    .await
+}
+
+/// Result of one background liveness round. `*_session` names the WDS session each
+/// verdict was measured against, so a verdict for a bearer that has since been
+/// replaced is never counted against its successor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LivenessResult {
+    pub v4: Option<bool>,
+    pub v6: Option<bool>,
+    pub v4_session: u64,
+    pub v6_session: u64,
 }
 
 pub(crate) fn ipv6_upper64_prefix(addr: &str) -> Option<String> {
@@ -1930,6 +2011,8 @@ pub(crate) struct AppliedCfgSig {
     ippt_vlan: u16,
     manage_dns: bool,
     ipv6_prefix_sharing: bool,
+    flow_offload: bool,
+    preserve_ipa_offload: bool,
 }
 
 impl From<&DataplaneConfig> for AppliedCfgSig {
@@ -1949,6 +2032,9 @@ impl From<&DataplaneConfig> for AppliedCfgSig {
             ippt_vlan: c.ippt_vlan,
             manage_dns: c.manage_dns,
             ipv6_prefix_sharing: c.ipv6_prefix_sharing,
+            flow_offload: c.flow_offload,
+            // Only part of the signature while flow offload is requested (it gates it).
+            preserve_ipa_offload: c.flow_offload && c.preserve_ipa_offload,
         }
     }
 }
@@ -2005,6 +2091,8 @@ struct NativeNatState {
     iface: String,
     link_mtu: u32,
     nft_table: bool,
+    /// The native table carries the software flowtable.
+    flow_offload: bool,
     fw4_forward: bool,
     ipt_nat: bool,
     ipt_forward: bool,
@@ -2033,6 +2121,9 @@ struct NativeHandles {
     v6_usable: Option<bool>,
     v4_probe_failures: u8,
     v6_probe_failures: u8,
+    /// When the current failure streak of a family began (valid while its failure count is non-zero).
+    v4_first_failure_ms: u64,
+    v6_first_failure_ms: u64,
     last_liveness_probe_ms: u64,
     last_wds_stats_ms: u64,
     wds_tx_drops: Option<u32>,
@@ -2061,6 +2152,23 @@ struct NativeHandles {
     v6_last_error: Option<String>,
     netlink_backoff: ReconnectBackoff,
     vendor_daemons_stopped: bool,
+    /// Bumped whenever a family gets a new WDS session; liveness verdicts carry the
+    /// value they were measured against so a stale verdict never hits a new bearer.
+    v4_session: u64,
+    v6_session: u64,
+    v4_zombie_pending: bool,
+    v6_zombie_pending: bool,
+    /// Interface for which fw4 rejected the persistent include (not retried until it changes).
+    fw4_include_refused_for: Option<String>,
+    /// Kernel tuning was last applied for this interface (skip re-running it on reconnects).
+    last_tuned_iface: Option<String>,
+    /// Families whose address/route an external actor removed; re-applied on the next pass.
+    force_reapply_v4: bool,
+    force_reapply_v6: bool,
+    last_drift_reapply_ms: u64,
+    /// Monotonic deadline at which a rate-limited drift must be looked at again (0 = none).
+    drift_recheck_at_ms: u64,
+    netlink_drift_reapplies: u64,
 }
 
 impl NativeHandles {
@@ -2081,6 +2189,8 @@ impl NativeHandles {
             v6_usable: None,
             v4_probe_failures: 0,
             v6_probe_failures: 0,
+            v4_first_failure_ms: 0,
+            v6_first_failure_ms: 0,
             last_liveness_probe_ms: 0,
             last_wds_stats_ms: 0,
             wds_tx_drops: None,
@@ -2109,6 +2219,17 @@ impl NativeHandles {
             v6_last_error: None,
             netlink_backoff: ReconnectBackoff::new(),
             vendor_daemons_stopped: false,
+            v4_session: 0,
+            v6_session: 0,
+            v4_zombie_pending: false,
+            v6_zombie_pending: false,
+            fw4_include_refused_for: None,
+            last_tuned_iface: None,
+            force_reapply_v4: false,
+            force_reapply_v6: false,
+            last_drift_reapply_ms: 0,
+            drift_recheck_at_ms: 0,
+            netlink_drift_reapplies: 0,
         }
     }
 
@@ -2152,24 +2273,186 @@ async fn start_mwan3() {
     }
 }
 
-pub(crate) fn fw4_chain_covers_iface(chain_text: &str, iface: &str) -> bool {
-    let quoted = format!("\"{iface}\"");
-    chain_text
-        .lines()
-        .any(|line| line.contains("oifname") && line.contains(&quoted))
+/// True when an nft interface pattern (`"rmnet_data1"`, `"rmnet_data*"`, `"rmnet*"`) matches `iface`.
+pub(crate) fn nft_ifname_pattern_matches(pattern: &str, iface: &str) -> bool {
+    match pattern.strip_suffix('*') {
+        Some(prefix) => !prefix.is_empty() && iface.starts_with(prefix),
+        None => pattern == iface,
+    }
 }
 
-pub(crate) fn build_native_nat_nft_script(
+/// Interface patterns a rule matches positively with `keyword` (`oifname` / `iifname`):
+/// a single quoted name, a wildcard, or an anonymous set (possibly wrapped over several
+/// lines). Negated matches (`oifname != ...`) are not coverage and yield nothing.
+pub(crate) fn nft_rule_ifname_patterns(rule_text: &str, keyword: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = rule_text;
+    while let Some(pos) = rest.find(keyword) {
+        let before_ok = rest[..pos]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+        let after = &rest[pos + keyword.len()..];
+        rest = after;
+        if !before_ok || !after.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let body = after.trim_start();
+        if body.starts_with("!=") {
+            continue;
+        }
+        let scope = if let Some(set) = body.strip_prefix('{') {
+            match set.find('}') {
+                Some(end) => &set[..end],
+                None => set,
+            }
+        } else if let Some(quoted) = body.strip_prefix('"') {
+            match quoted.find('"') {
+                Some(end) => &body[..end + 2],
+                None => continue,
+            }
+        } else {
+            continue;
+        };
+        let mut parts = scope.split('"');
+        // Odd-indexed pieces of a split on `"` are the quoted strings.
+        parts.next();
+        while let Some(name) = parts.next() {
+            if !name.is_empty() {
+                out.push(name.to_string());
+            }
+            parts.next();
+        }
+    }
+    out
+}
+
+/// Whether any rule in `chain_text` (as printed by `nft list chain`) matches traffic
+/// leaving through `iface`, including wildcard and set matches.
+pub(crate) fn fw4_chain_covers_iface(chain_text: &str, iface: &str) -> bool {
+    nft_rule_ifname_patterns(chain_text, "oifname")
+        .iter()
+        .any(|p| nft_ifname_pattern_matches(p, iface))
+}
+
+/// What has to change in fw4's `accept_to_wan` chain for LAN -> `iface` forwarding.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Fw4ForwardPlan {
+    /// fw4's own rules already accept forwarding to `iface`; ours is not needed.
+    pub covered_by_fw4: bool,
+    /// Our `qm_native` rule for `iface` is already in the chain.
+    pub native_present: bool,
+    /// `qm_native` rules to delete: other interface, duplicate, or redundant.
+    pub stale_handles: Vec<u64>,
+}
+
+impl Fw4ForwardPlan {
+    pub(crate) fn needs_add(&self) -> bool {
+        !self.covered_by_fw4 && !self.native_present
+    }
+
+    /// Whether the daemon is the one providing the accept rule (so it must persist it).
+    pub(crate) fn native_owned(&self) -> bool {
+        !self.covered_by_fw4
+    }
+}
+
+/// Decide, from `nft -a list chain inet fw4 accept_to_wan`, what is missing or stale.
+/// Adds nothing when the rule is already there, so repeated heals never stack duplicates.
+pub(crate) fn plan_native_fw4_forward(chain_text: &str, iface: &str) -> Fw4ForwardPlan {
+    let mut plan = Fw4ForwardPlan::default();
+    let mut native: Vec<(u64, bool)> = Vec::new();
+    for line in chain_text.lines() {
+        // Only a rule that accepts counts (fw4's "ct state invalid ... drop" guard does not).
+        let covers = fw4_chain_covers_iface(line, iface)
+            && line.split_whitespace().any(|t| t == "accept");
+        if line.contains("comment \"qm_native\"") {
+            if let Some(h) = extract_qm_native_nft_handles(line).first() {
+                native.push((*h, covers));
+            } else if covers {
+                // Listed without handles: present, but nothing we can delete by handle.
+                plan.native_present = true;
+            }
+        } else if covers {
+            plan.covered_by_fw4 = true;
+        }
+    }
+    for (handle, covers) in native {
+        if covers && !plan.covered_by_fw4 && !plan.native_present {
+            plan.native_present = true;
+        } else {
+            plan.stale_handles.push(handle);
+        }
+    }
+    plan
+}
+
+/// nft commands (one per line) that bring `accept_to_wan` in line with `plan`.
+pub(crate) fn build_native_fw4_forward_ops(plan: &Fw4ForwardPlan, iface: &str) -> Result<String, String> {
+    netlink::validate_managed_iface(iface)?;
+    let mut s = String::new();
+    for h in &plan.stale_handles {
+        s.push_str(&format!("delete rule inet fw4 accept_to_wan handle {h}\n"));
+    }
+    if plan.needs_add() {
+        s.push_str(&format!(
+            "add rule inet fw4 accept_to_wan oifname \"{iface}\" counter accept comment \"qm_native\"\n"
+        ));
+    }
+    Ok(s)
+}
+
+/// fw4 include (`/etc/nftables.d`, loaded inside `table inet fw4`) that re-creates the
+/// native forward-accept rule on every `fw4 reload`/restart, whoever triggers it.
+pub(crate) fn build_native_fw4_include(iface: &str) -> Result<String, String> {
+    netlink::validate_managed_iface(iface)?;
+    Ok(format!(
+        "# Managed by cellcored (native dataplane). Keeps LAN -> {iface} forwarding across fw4 reloads.\n\
+         chain accept_to_wan {{\n\
+         \toifname \"{iface}\" counter accept comment \"qm_native\"\n\
+         }}\n"
+    ))
+}
+
+/// How the native table is (re)built inside the single nft transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NatTableMode {
+    /// `add table` + `flush table`: rules are replaced, chains are kept.
+    Flush,
+    /// `add table` + `delete table` + `add table`: also drops objects such as a flowtable.
+    Recreate,
+}
+
+/// One atomic nft script for the native table: MSS clamp, optional masquerade and,
+/// when `flow_offload` is set, a software flowtable between `br-lan` and `iface`.
+/// Loading it replaces the previous rules in the same transaction, so there is no
+/// moment at which forwarding runs without NAT or the clamp.
+pub(crate) fn build_native_nat_nft_script_ext(
     iface: &str,
     include_masq: bool,
     link_mtu: u32,
+    flow_offload: bool,
+    mode: NatTableMode,
 ) -> Result<String, String> {
     netlink::validate_managed_iface(iface)?;
     let mtu = link_mtu.clamp(1280, 1500);
-    let mut s = "add table inet qm_native_nat\n\
-         flush table inet qm_native_nat\n\
-         add chain inet qm_native_nat forward { type filter hook forward priority mangle; policy accept; }\n"
-        .to_string();
+    let mut s = match mode {
+        NatTableMode::Flush => "add table inet qm_native_nat\n\
+             flush table inet qm_native_nat\n"
+            .to_string(),
+        NatTableMode::Recreate => "add table inet qm_native_nat\n\
+             delete table inet qm_native_nat\n\
+             add table inet qm_native_nat\n"
+            .to_string(),
+    };
+    if flow_offload {
+        s.push_str(&format!(
+            "add flowtable inet qm_native_nat qm_ft {{ hook ingress priority filter; devices = {{ \"br-lan\", \"{iface}\" }}; }}\n"
+        ));
+    }
+    s.push_str(
+        "add chain inet qm_native_nat forward { type filter hook forward priority mangle; policy accept; }\n",
+    );
     if mtu < 1500 {
         let mss4 = mtu - 40;
         let mss6 = mtu - 60;
@@ -2186,6 +2469,13 @@ pub(crate) fn build_native_nat_nft_script(
              add rule inet qm_native_nat forward iifname \"{iface}\" meta nfproto ipv6 tcp flags syn / syn,rst tcp option maxseg size > 1440 tcp option maxseg size set 1440\n"
         ));
     }
+    if flow_offload {
+        // After the clamp rules: SYNs are clamped first, only established flows are offloaded.
+        s.push_str(&format!(
+            "add rule inet qm_native_nat forward iifname \"br-lan\" oifname \"{iface}\" meta l4proto {{ tcp, udp }} ct state established flow add @qm_ft\n\
+             add rule inet qm_native_nat forward iifname \"{iface}\" oifname \"br-lan\" meta l4proto {{ tcp, udp }} ct state established flow add @qm_ft\n"
+        ));
+    }
     if include_masq {
         s.push_str(&format!(
             "add chain inet qm_native_nat postrouting {{ type nat hook postrouting priority srcnat + 10; policy accept; }}\n\
@@ -2193,6 +2483,19 @@ pub(crate) fn build_native_nat_nft_script(
         ));
     }
     Ok(s)
+}
+
+/// Why software flow offload is refused for this configuration, if it is.
+pub(crate) fn flow_offload_refusal(preserve_ipa_offload: bool, ippt: bool, sfe_loaded: bool) -> Option<&'static str> {
+    if preserve_ipa_offload {
+        Some("flow offload not applied: IPA hardware offload (preserveIpaOffload) already carries forwarded flows")
+    } else if ippt {
+        Some("flow offload not applied: not supported together with IP Passthrough (ippt)")
+    } else if sfe_loaded {
+        Some("flow offload not applied: Qualcomm SFE fastpath is loaded")
+    } else {
+        None
+    }
 }
 
 pub(crate) fn extract_qm_native_nft_handles(chain_text: &str) -> Vec<u64> {
@@ -2231,66 +2534,288 @@ pub(crate) fn ipt_rules_cover_iface(rules_text: &str, iface: &str) -> bool {
         && ipt_tcpmss_covers_dir(rules_text, "-i", iface)
 }
 
+const NFT_BIN: &str = "/usr/sbin/nft";
+const NATIVE_FW4_INCLUDE_PATH: &str = "/etc/nftables.d/30-cellcore-native-forward.nft";
+
+fn native_nat_state_is_empty(st: &NativeNatState) -> bool {
+    !(st.nft_table
+        || st.fw4_forward
+        || st.ipt_nat
+        || st.ipt_forward
+        || st.ip6t_forward
+        || st.ipt_mss_out_arg.is_some()
+        || st.ipt_mss_in_arg.is_some()
+        || st.ip6t_mss_out_arg.is_some()
+        || st.ip6t_mss_in_arg.is_some())
+}
+
+async fn nft_load(script: String) -> Result<(), String> {
+    match run(NFT_BIN, &["-f", "-"], ExecOpts::new(5, 16 * KIB).stdin(script.into_bytes())).await {
+        Ok(out) if out.ok() => Ok(()),
+        Ok(out) => Err(out.err_summary("nft")),
+        Err(e) => Err(format!("exec: {e}")),
+    }
+}
+
+/// `None` when fw4's `accept_to_wan` chain cannot be read (fw4 not loaded): nothing to plan against.
+async fn read_native_fw4_forward_plan(iface: &str) -> Option<Fw4ForwardPlan> {
+    match run(NFT_BIN, &["-a", "list", "chain", "inet", "fw4", "accept_to_wan"], ExecOpts::new(5, 32 * KIB)).await {
+        Ok(out) if out.ok() => Some(plan_native_fw4_forward(&out.stdout_str(), iface)),
+        _ => None,
+    }
+}
+
+fn remove_native_fw4_include() -> bool {
+    fs::remove_file(crate::paths::p(NATIVE_FW4_INCLUDE_PATH)).is_ok()
+}
+
+/// Keep the fw4 include that re-creates the native forward-accept rule on every fw4
+/// reload. Written only when its content changes, and only kept if `fw4 check` accepts
+/// the resulting ruleset: a refused include is removed again, and the periodic heal
+/// remains the (slower) way the rule comes back after a reload.
+async fn ensure_native_fw4_include(nh: &mut NativeHandles, iface: &str, warnings: &mut Vec<String>) -> bool {
+    let path = crate::paths::p(NATIVE_FW4_INCLUDE_PATH);
+    let Some(dir) = Path::new(&path).parent().map(Path::to_path_buf) else {
+        return false;
+    };
+    if !dir.is_dir() {
+        return false;
+    }
+    let Ok(body) = build_native_fw4_include(iface) else {
+        return false;
+    };
+    if fs::read_to_string(&path).is_ok_and(|cur| cur == body) {
+        return true;
+    }
+    if nh.fw4_include_refused_for.as_deref() == Some(iface) {
+        return false;
+    }
+    if let Err(e) = crate::state::atomic_write(Path::new(&path), body.as_bytes(), 0o644) {
+        warnings.push(format!("native fw4 include: {e}"));
+        return false;
+    }
+    let checked = match run("fw4", &["check"], ExecOpts::new(30, 64 * KIB)).await {
+        Ok(out) if out.ok() => Ok(()),
+        Ok(out) => Err(out.err_summary("fw4 check")),
+        Err(e) => Err(format!("fw4 check: {e}")),
+    };
+    match checked {
+        Ok(()) => {
+            nh.fw4_include_refused_for = None;
+            true
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&path);
+            nh.fw4_include_refused_for = Some(iface.to_string());
+            warnings.push(format!(
+                "native fw4 include not installed ({e}); the forward rule is re-added by the periodic heal after a firewall reload"
+            ));
+            false
+        }
+    }
+}
+
+/// Install (or refresh) NAT, the MSS clamp and LAN -> WAN forward acceptance for `iface`.
+///
+/// On nftables everything goes in as ONE transaction: the native table is replaced, stale
+/// `qm_native` accept rules are deleted and the current one is added, all or nothing.
+/// Nothing is torn down first, so a refresh never opens a window in which forwarding
+/// runs without masquerade or the clamp. A transaction rejected because fw4 reloaded
+/// under it is retried once against the fresh chain; after that the table and the
+/// forward rule are loaded as two transactions (still without deleting the table first).
+/// The persistent fw4 include is handled separately by `sync_native_fw4_include`.
 async fn apply_native_nat(
     nh: &mut NativeHandles,
     iface: &str,
     want_masq: bool,
     link_mtu: u32,
+    want_flow_offload: bool,
     warnings: &mut Vec<String>,
 ) {
     if let Err(e) = netlink::validate_managed_iface(iface) {
         warnings.push(format!("native NAT skipped: {e}"));
         return;
     }
-    teardown_native_nat(nh, warnings).await;
-
-    let nft_bin = "/usr/sbin/nft";
-    let ipt_bin = "/usr/sbin/iptables";
-    let ip6t_bin = "/usr/sbin/ip6tables";
     let mtu = link_mtu.clamp(1280, 1500);
+    if Path::new(&crate::paths::p(NFT_BIN)).exists() {
+        apply_native_nat_nft(nh, iface, want_masq, mtu, want_flow_offload, warnings).await;
+    } else if Path::new(&crate::paths::p("/usr/sbin/iptables")).exists() {
+        apply_native_nat_iptables(nh, iface, want_masq, mtu, warnings).await;
+    }
+}
+
+async fn apply_native_nat_nft(
+    nh: &mut NativeHandles,
+    iface: &str,
+    want_masq: bool,
+    mtu: u32,
+    want_flow_offload: bool,
+    warnings: &mut Vec<String>,
+) {
+    let prev = nh.native_nat.take();
     let mut st = NativeNatState {
         iface: iface.to_string(),
         link_mtu: mtu,
         ..Default::default()
     };
-
-    if Path::new(&crate::paths::p(nft_bin)).exists() {
-        let include_masq = if want_masq {
-            let covered = match run(nft_bin, &["list", "chain", "inet", "fw4", "srcnat"], ExecOpts::new(5, 32 * KIB)).await {
-                Ok(out) if out.ok() => fw4_chain_covers_iface(&out.stdout_str(), iface),
-                _ => false,
-            };
-            !covered
-        } else {
-            false
+    let include_masq = if want_masq {
+        let covered = match run(NFT_BIN, &["list", "chain", "inet", "fw4", "srcnat"], ExecOpts::new(5, 32 * KIB)).await {
+            Ok(out) if out.ok() => fw4_chain_covers_iface(&out.stdout_str(), iface),
+            _ => false,
         };
-        match build_native_nat_nft_script(iface, include_masq, mtu) {
-            Ok(script) => {
-                match run(nft_bin, &["-f", "-"], ExecOpts::new(5, 16 * KIB).stdin(script.into_bytes())).await {
-                    Ok(out) if out.ok() => st.nft_table = true,
-                    Ok(out) => warnings.push(format!("native NAT/MSS nft: {}", out.err_summary("nft"))),
-                    Err(e) => warnings.push(format!("native NAT/MSS nft exec: {e}")),
+        !covered
+    } else {
+        false
+    };
+    let mut plan = read_native_fw4_forward_plan(iface).await;
+    let ops_for = |plan: &Option<Fw4ForwardPlan>| {
+        plan.as_ref()
+            .and_then(|p| build_native_fw4_forward_ops(p, iface).ok())
+            .unwrap_or_default()
+    };
+    let mut fwd_ops = ops_for(&plan);
+    // A flowtable that stays as it is can be kept across a rule refresh; anything else
+    // (first load, interface change, flowtable going away) rebuilds the table in place.
+    let keep_flowtable = want_flow_offload
+        && prev.as_ref().is_some_and(|p| p.flow_offload && p.iface == iface);
+    let mode = if keep_flowtable { NatTableMode::Flush } else { NatTableMode::Recreate };
+
+    let mut fwd_done = false;
+    let mut first_err = None;
+    match build_native_nat_nft_script_ext(iface, include_masq, mtu, want_flow_offload, mode) {
+        Ok(script) => match nft_load(format!("{script}{fwd_ops}")).await {
+            Ok(()) => {
+                st.nft_table = true;
+                st.flow_offload = want_flow_offload;
+                fwd_done = true;
+            }
+            Err(e) => {
+                // The rule handles come from a listing read before the load. If fw4 reloaded
+                // in between they are gone and the kernel rejects the whole transaction:
+                // read the chain again and, if it changed, send the same transaction once more.
+                let fresh = read_native_fw4_forward_plan(iface).await;
+                let fresh_ops = ops_for(&fresh);
+                if fresh_ops != fwd_ops {
+                    plan = fresh;
+                    fwd_ops = fresh_ops;
+                    match nft_load(format!("{script}{fwd_ops}")).await {
+                        Ok(()) => {
+                            st.nft_table = true;
+                            st.flow_offload = want_flow_offload;
+                            fwd_done = true;
+                        }
+                        Err(e2) => first_err = Some(e2),
+                    }
+                } else {
+                    first_err = Some(e);
                 }
             }
-            Err(e) => warnings.push(format!("native NAT/MSS script: {e}")),
-        }
-        if let Ok(out) = run(nft_bin, &["list", "chain", "inet", "fw4", "accept_to_wan"], ExecOpts::new(5, 32 * KIB)).await
-            && out.ok()
-            && !fw4_chain_covers_iface(&out.stdout_str(), iface)
-        {
-            match run(
-                nft_bin,
-                &["add", "rule", "inet", "fw4", "accept_to_wan", "oifname", iface, "counter", "accept", "comment", "qm_native"],
-                ExecOpts::new(5, 16 * KIB),
-            )
-            .await
+        },
+        Err(e) => warnings.push(format!("native NAT/MSS script: {e}")),
+    }
+    if let Some(err) = first_err {
+        if want_flow_offload {
+            warnings.push(format!(
+                "flow offload not applied (flowtable refused: {err}); forwarding uses the standard path"
+            ));
+            if let Ok(script) =
+                build_native_nat_nft_script_ext(iface, include_masq, mtu, false, NatTableMode::Recreate)
+                && nft_load(format!("{script}{fwd_ops}")).await.is_ok()
             {
-                Ok(r) if r.ok() => st.fw4_forward = true,
-                Ok(r) => warnings.push(format!("native fw4 forward: {}", r.err_summary("nft"))),
-                Err(e) => warnings.push(format!("native fw4 forward exec: {e}")),
+                st.nft_table = true;
+                fwd_done = true;
             }
         }
-    } else if Path::new(&crate::paths::p(ipt_bin)).exists() {
+        if !st.nft_table {
+            // Step-by-step fallback: the table by itself, then the forward rule by itself.
+            // The table script replaces the old table inside its own transaction, so an
+            // existing masquerade/clamp stays in force until the new one is loaded.
+            match build_native_nat_nft_script_ext(iface, include_masq, mtu, false, NatTableMode::Recreate) {
+                Ok(script) => match nft_load(script).await {
+                    Ok(()) => st.nft_table = true,
+                    Err(e) => warnings.push(format!("native NAT/MSS nft: {e} (transaction: {err})")),
+                },
+                Err(e) => warnings.push(format!("native NAT/MSS script: {e}")),
+            }
+            plan = read_native_fw4_forward_plan(iface).await;
+            if let Some(p) = plan.as_ref() {
+                match build_native_fw4_forward_ops(p, iface) {
+                    Ok(ops) if ops.is_empty() => fwd_done = true,
+                    Ok(ops) => match nft_load(ops).await {
+                        Ok(()) => fwd_done = true,
+                        Err(e) => warnings.push(format!("native fw4 forward: {e}")),
+                    },
+                    Err(e) => warnings.push(format!("native fw4 forward: {e}")),
+                }
+            }
+        }
+    }
+
+    match plan.as_ref() {
+        Some(p) => {
+            st.fw4_forward = p.native_owned() && (fwd_done || p.native_present);
+            // Writing the include is left to `sync_native_fw4_include`, after the route.
+            if !st.fw4_forward && p.covered_by_fw4 {
+                remove_native_fw4_include();
+            }
+        }
+        // fw4 is not loaded right now: leave the include alone, the heal re-evaluates.
+        None => st.fw4_forward = prev.as_ref().is_some_and(|p| p.fw4_forward && p.iface == iface),
+    }
+
+    nh.native_nat = if native_nat_state_is_empty(&st) { prev } else { Some(st) };
+}
+
+/// Bring the persistent fw4 include in line with the applied forward rule. Kept out of
+/// `apply_native_nat` because that runs before the default route is installed and
+/// `fw4 check` renders and validates the whole ruleset (seconds, 30 s if fw4 hangs):
+/// callers run this once the bearer is already forwarding.
+async fn sync_native_fw4_include(nh: &mut NativeHandles, warnings: &mut Vec<String>) {
+    let Some(iface) = nh
+        .native_nat
+        .as_ref()
+        .filter(|st| st.fw4_forward)
+        .map(|st| st.iface.clone())
+    else {
+        return;
+    };
+    ensure_native_fw4_include(nh, &iface, warnings).await;
+}
+
+async fn apply_native_nat_iptables(
+    nh: &mut NativeHandles,
+    iface: &str,
+    want_masq: bool,
+    mtu: u32,
+    warnings: &mut Vec<String>,
+) {
+    let ipt_bin = "/usr/sbin/iptables";
+    let ip6t_bin = "/usr/sbin/ip6tables";
+    // Rules are only removed when they would be wrong (other interface or MTU). Otherwise
+    // what is already installed stays in place and only missing rules are appended.
+    let reusable = nh
+        .native_nat
+        .as_ref()
+        .is_some_and(|p| p.iface == iface && p.link_mtu == mtu && !p.nft_table);
+    if !reusable {
+        teardown_native_nat(nh, warnings).await;
+    }
+    let mut st = nh.native_nat.take().unwrap_or_else(|| NativeNatState {
+        iface: iface.to_string(),
+        link_mtu: mtu,
+        ..Default::default()
+    });
+    if !want_masq && st.ipt_nat {
+        let _ = run(
+            ipt_bin,
+            &["-t", "nat", "-D", "POSTROUTING", "-o", iface, "-m", "comment", "--comment", "qm_native", "-j", "MASQUERADE"],
+            ExecOpts::new(5, 16 * KIB),
+        )
+        .await;
+        st.ipt_nat = false;
+    }
+
+    {
         if want_masq
             && let Ok(out) = run(ipt_bin, &["-t", "nat", "-S", "POSTROUTING"], ExecOpts::new(5, 32 * KIB)).await
             && out.ok()
@@ -2454,16 +2979,7 @@ async fn apply_native_nat(
         }
     }
 
-    if st.nft_table
-        || st.fw4_forward
-        || st.ipt_nat
-        || st.ipt_forward
-        || st.ip6t_forward
-        || st.ipt_mss_out_arg.is_some()
-        || st.ipt_mss_in_arg.is_some()
-        || st.ip6t_mss_out_arg.is_some()
-        || st.ip6t_mss_in_arg.is_some()
-    {
+    if !native_nat_state_is_empty(&st) {
         nh.native_nat = Some(st);
     }
 }
@@ -2493,7 +3009,7 @@ async fn teardown_native_nat(nh: &mut NativeHandles, warnings: &mut Vec<String>)
     let nft_bin = "/usr/sbin/nft";
     let ipt_bin = "/usr/sbin/iptables";
     let ip6t_bin = "/usr/sbin/ip6tables";
-    if st.nft_table {
+    if st.nft_table || st.flow_offload {
         let _ = run(nft_bin, &["delete", "table", "inet", "qm_native_nat"], ExecOpts::new(5, 16 * KIB)).await;
     }
     if st.fw4_forward {
@@ -2586,8 +3102,12 @@ pub(crate) fn extract_qm_native_ipt_delete_args(rules_text: &str) -> Vec<Vec<Str
 
 /// Remove any orphaned `qm_native` nftables / iptables / ip6tables rules left behind
 /// by a previous crash before re-applying or restoring vendor mode (all non-blocking).
-pub(crate) async fn cleanup_orphaned_native_firewall_rules(warnings: &mut Vec<String>) {
+pub(crate) async fn cleanup_orphaned_native_firewall_rules(warnings: &mut Vec<String>, leaving_native: bool) {
     let nft_bin = "/usr/sbin/nft";
+    if leaving_native {
+        // Native mode is being left: fw4 must stop re-creating the forward rule on reload.
+        remove_native_fw4_include();
+    }
     let ipt_bin = "/usr/sbin/iptables";
     let ip6t_bin = "/usr/sbin/ip6tables";
 
@@ -2634,26 +3154,64 @@ pub(crate) async fn cleanup_orphaned_native_firewall_rules(warnings: &mut Vec<St
     }
 }
 
+/// Put back whatever part of the native firewall state is missing, and nothing else:
+/// a lost forward-accept rule (fw4 reload) is re-added by itself, without touching the
+/// NAT/MSS table; the table is only reloaded when it is gone or the MTU changed.
 async fn heal_native_firewall_if_needed(
     nh: &mut NativeHandles,
     iface: &str,
     want_masq: bool,
     link_mtu: u32,
+    want_flow_offload: bool,
     warnings: &mut Vec<String>,
 ) -> bool {
-    let nft_bin = "/usr/sbin/nft";
     let ipt_bin = "/usr/sbin/iptables";
     let ip6t_bin = "/usr/sbin/ip6tables";
-    let missing = if Path::new(&crate::paths::p(nft_bin)).exists() {
-        let table_missing = run(nft_bin, &["list", "table", "inet", "qm_native_nat"], ExecOpts::new(5, 16 * KIB))
+    let mtu_changed = nh
+        .native_nat
+        .as_ref()
+        .is_some_and(|st| st.link_mtu != link_mtu.clamp(1280, 1500));
+    if Path::new(&crate::paths::p(NFT_BIN)).exists() {
+        let table_missing = run(NFT_BIN, &["list", "table", "inet", "qm_native_nat"], ExecOpts::new(5, 16 * KIB))
             .await
             .is_ok_and(|o| !o.ok());
-        let fwd_missing = match run(nft_bin, &["list", "chain", "inet", "fw4", "accept_to_wan"], ExecOpts::new(5, 32 * KIB)).await {
-            Ok(o) if o.ok() => !fw4_chain_covers_iface(&o.stdout_str(), iface),
-            _ => false,
+        if table_missing || mtu_changed {
+            apply_native_nat(nh, iface, want_masq, link_mtu, want_flow_offload, warnings).await;
+            sync_native_fw4_include(nh, warnings).await;
+            return true;
+        }
+        let Some(plan) = read_native_fw4_forward_plan(iface).await else {
+            return false;
         };
-        table_missing || fwd_missing
-    } else if Path::new(&crate::paths::p(ipt_bin)).exists() {
+        let ops = match build_native_fw4_forward_ops(&plan, iface) {
+            Ok(ops) => ops,
+            Err(e) => {
+                warnings.push(format!("native fw4 forward: {e}"));
+                return false;
+            }
+        };
+        let mut healed = false;
+        let mut owned = plan.native_owned() && plan.native_present;
+        if !ops.is_empty() {
+            match nft_load(ops).await {
+                Ok(()) => {
+                    healed = true;
+                    owned = plan.native_owned();
+                }
+                Err(e) => warnings.push(format!("native fw4 forward: {e}")),
+            }
+        }
+        if owned {
+            ensure_native_fw4_include(nh, iface, warnings).await;
+        } else if plan.covered_by_fw4 {
+            remove_native_fw4_include();
+        }
+        if let Some(st) = nh.native_nat.as_mut() {
+            st.fw4_forward = owned;
+        }
+        return healed;
+    }
+    let missing = if Path::new(&crate::paths::p(ipt_bin)).exists() {
         let fwd_missing = match run(ipt_bin, &["-t", "filter", "-S", "zone_wan_dest_accept"], ExecOpts::new(5, 32 * KIB)).await {
             Ok(o) if o.ok() => !ipt_oif_covers_iface(&o.stdout_str(), iface),
             _ => false,
@@ -2682,12 +3240,9 @@ async fn heal_native_firewall_if_needed(
     } else {
         false
     };
-    let mtu_changed = nh
-        .native_nat
-        .as_ref()
-        .is_some_and(|st| st.link_mtu != link_mtu.clamp(1280, 1500));
     if missing || mtu_changed {
-        apply_native_nat(nh, iface, want_masq, link_mtu, warnings).await;
+        // The iptables path appends only the rules that are absent.
+        apply_native_nat(nh, iface, want_masq, link_mtu, want_flow_offload, warnings).await;
     }
     missing || mtu_changed
 }
@@ -2844,13 +3399,26 @@ async fn teardown_ipa_and_routes(
     }
 }
 
+/// Whether a refresh of the native firewall state replaces it in place (one nft
+/// transaction) so that it must not be torn down first. Only the nftables path does;
+/// the iptables rules are added one by one and are removed before a re-apply.
+fn native_nat_refresh_is_atomic() -> bool {
+    Path::new(&crate::paths::p(NFT_BIN)).exists()
+}
+
+/// Undo IPA, host-route and (optionally) DNS state of the last apply. `keep_nat` leaves
+/// NAT, MSS clamp and the forward-accept rule in place: used when the bearer stays up
+/// and the same pass re-applies them, so LAN traffic never sees a window without them.
 async fn teardown_ipa_and_dns(
     nh: &mut NativeHandles,
     cfg: &DataplaneConfig,
     restore_dns: bool,
+    keep_nat: bool,
     warnings: &mut Vec<String>,
 ) {
-    teardown_native_nat(nh, warnings).await;
+    if !keep_nat {
+        teardown_native_nat(nh, warnings).await;
+    }
 
     let prev = nh
         .last_applied_sig
@@ -2868,7 +3436,14 @@ async fn teardown_ipa_and_dns(
     }
 }
 
-async fn teardown_native_handles(state: &AppState, nh: &mut NativeHandles, cfg: &DataplaneConfig) {
+/// `remove_fw4_include`: false only when native mode restarts the bearer on the same
+/// interface, where the validated include is still correct and is kept.
+async fn teardown_native_handles(
+    state: &AppState,
+    nh: &mut NativeHandles,
+    cfg: &DataplaneConfig,
+    remove_fw4_include: bool,
+) {
     NATIVE_CONNECTED_SINCE.store(0, Ordering::Release);
     NATIVE_WDS_V4_CONNECTED.store(false, Ordering::Release);
     NATIVE_WDS_V6_CONNECTED.store(false, Ordering::Release);
@@ -2897,8 +3472,17 @@ async fn teardown_native_handles(state: &AppState, nh: &mut NativeHandles, cfg: 
         .unwrap_or(cfg.route_table);
 
     let mut warnings = Vec::new();
-    teardown_ipa_and_dns(nh, cfg, true, &mut warnings).await;
-    cleanup_orphaned_native_firewall_rules(&mut warnings).await;
+    teardown_ipa_and_dns(nh, cfg, true, false, &mut warnings).await;
+    cleanup_orphaned_native_firewall_rules(&mut warnings, remove_fw4_include).await;
+    if remove_fw4_include {
+        nh.fw4_include_refused_for = None;
+    }
+    nh.last_tuned_iface = None;
+    nh.v4_zombie_pending = false;
+    nh.v6_zombie_pending = false;
+    nh.force_reapply_v4 = false;
+    nh.force_reapply_v6 = false;
+    nh.drift_recheck_at_ms = 0;
 
     if let (Some(cli), Some(hdl)) = (&nh.v4_client, nh.v4_handle.take()) {
         let _ = wds::stop_network_interface(cli.as_ref(), hdl).await;
@@ -2950,22 +3534,13 @@ async fn teardown_native_handles(state: &AppState, nh: &mut NativeHandles, cfg: 
 }
 
 async fn refresh_netlink_into(snap: &mut DataplaneSnapshot, managed_iface: &str) {
-    let iface = managed_iface.to_string();
-    let res = tokio::task::spawn_blocking(move || {
-        let links = netlink::list_links()?;
-        let addrs = netlink::list_addrs()?;
-        let routes = netlink::list_routes(None)?;
-        Ok::<_, String>(parse_link_addr_route_filter(links, addrs, routes, &iface))
-    })
-    .await;
-    match res {
-        Ok(Ok((links, addrs, routes))) => {
+    match dump_netlink_filtered(managed_iface).await {
+        Ok((links, addrs, routes)) => {
             snap.links = links;
             snap.addrs = addrs;
             snap.routes = routes;
         }
-        Ok(Err(e)) => snap.warnings.push(format!("netlink probe: {e}")),
-        Err(e) => snap.warnings.push(format!("netlink task: {e}")),
+        Err(e) => snap.warnings.push(format!("netlink probe: {e}")),
     }
 }
 
@@ -3023,6 +3598,8 @@ async fn ensure_probe_client(
     None
 }
 
+/// Read-only QMI telemetry for the snapshot. Each service has its own client socket,
+/// so the five groups run concurrently: a pass costs the slowest group, not their sum.
 async fn probe_readonly_qmi(
     bus: &Arc<QrtrBus>,
     ind_tx: &mpsc::Sender<QmiIndication>,
@@ -3031,118 +3608,170 @@ async fn probe_readonly_qmi(
     cfg: &DataplaneConfig,
 ) {
     let wait = Duration::from_secs(2);
-    if let Some(dms_c) = ensure_probe_client(&mut ph.dms, bus, SVC_DMS, "DMS", ind_tx, wait).await {
-        if ph.device_rev.is_none() {
-            match dms::get_device_rev_id(dms_c.as_ref()).await {
-                Ok(rev) => ph.device_rev = Some(rev),
-                Err(ref e) if is_transport_err(e) => ph.dms = None,
-                Err(_) => {}
-            }
-        }
-        snap.device_rev = ph.device_rev.clone();
-        if ph.dms.is_some() {
-            match dms::get_operating_mode(dms_c.as_ref()).await {
-                Ok(om) => snap.operating_mode = Some(om.as_str().to_string()),
-                Err(ref e) if is_transport_err(e) => ph.dms = None,
-                Err(_) => {}
-            }
-        }
-    }
-    if let Some(uim_c) = ensure_probe_client(&mut ph.uim, bus, SVC_UIM, "UIM", ind_tx, wait).await {
-        match uim::get_card_status(uim_c.as_ref()).await {
-            Ok(cs) => snap.uim = Some(cs),
-            Err(ref e) if is_transport_err(e) => ph.uim = None,
-            Err(_) => {}
-        }
-    }
-    let nas_was_none = ph.nas.as_ref().filter(|c| c.is_alive()).is_none();
-    if let Some(nas_c) = ensure_probe_client(&mut ph.nas, bus, SVC_NAS, "NAS", ind_tx, wait).await {
-        if nas_was_none || !ph.nas_ind_registered {
-            let _ = nas::register_sys_info_ind(nas_c.as_ref()).await;
-            ph.nas_ind_registered = true;
-        }
-        match nas::get_sys_info(nas_c.as_ref()).await {
-            Ok(sys) => snap.nas_sys = Some(sys),
-            Err(ref e) if is_transport_err(e) => {
-                ph.nas = None;
-                ph.nas_ind_registered = false;
-            }
-            Err(_) => {}
-        }
-        if ph.nas.is_some() {
-            if let Ok(sig) = nas::get_signal_info(nas_c.as_ref()).await {
-                snap.nas_signal = Some(sig);
-            }
-            if let Ok(bands) = nas::get_rf_band_info(nas_c.as_ref()).await {
-                snap.nas_bands = bands;
-            }
-        }
-    }
+    let ProbeHandles {
+        dms: ph_dms,
+        uim: ph_uim,
+        nas: ph_nas,
+        wda: ph_wda,
+        wds_probe: ph_wds,
+        nas_ind_registered,
+        device_rev,
+        wda_format,
+        wda_ep,
+        profiles,
+        profiles_source,
+        profiles_fetched_at,
+    } = ph;
     let want_ep = (cfg.ep_type, cfg.ep_iface_id);
-    if (ph.wda_format.is_none() || ph.wda_ep != Some(want_ep))
-        && let Some(wda_c) = ensure_probe_client(&mut ph.wda, bus, SVC_WDA, "WDA", ind_tx, wait).await
-    {
-        match wda::get_data_format(wda_c.as_ref(), Some(want_ep)).await {
-            Ok(fmt) => {
-                ph.wda_format = Some(fmt);
-                ph.wda_ep = Some(want_ep);
+    let need_profiles = *profiles_fetched_at == 0 || now_secs().saturating_sub(*profiles_fetched_at) >= 600;
+    let need_coexist_wds = cfg.mode == DataplaneMode::Coexist;
+
+    let dms_fut = async {
+        let mut have_client = false;
+        let mut operating_mode = None;
+        if let Some(dms_c) = ensure_probe_client(ph_dms, bus, SVC_DMS, "DMS", ind_tx, wait).await {
+            have_client = true;
+            if device_rev.is_none() {
+                match dms::get_device_rev_id(dms_c.as_ref()).await {
+                    Ok(rev) => *device_rev = Some(rev),
+                    Err(ref e) if is_transport_err(e) => *ph_dms = None,
+                    Err(_) => {}
+                }
             }
-            Err(ref e) if is_transport_err(e) => ph.wda = None,
-            Err(_) => {}
+            if ph_dms.is_some() {
+                match dms::get_operating_mode(dms_c.as_ref()).await {
+                    Ok(om) => operating_mode = Some(om.as_str().to_string()),
+                    Err(ref e) if is_transport_err(e) => *ph_dms = None,
+                    Err(_) => {}
+                }
+            }
         }
+        (have_client, operating_mode)
+    };
+    let uim_fut = async {
+        let mut card = None;
+        if let Some(uim_c) = ensure_probe_client(ph_uim, bus, SVC_UIM, "UIM", ind_tx, wait).await {
+            match uim::get_card_status(uim_c.as_ref()).await {
+                Ok(cs) => card = Some(cs),
+                Err(ref e) if is_transport_err(e) => *ph_uim = None,
+                Err(_) => {}
+            }
+        }
+        card
+    };
+    let nas_fut = async {
+        let mut sys_info = None;
+        let mut signal = None;
+        let mut bands = None;
+        let nas_was_none = ph_nas.as_ref().filter(|c| c.is_alive()).is_none();
+        if let Some(nas_c) = ensure_probe_client(ph_nas, bus, SVC_NAS, "NAS", ind_tx, wait).await {
+            if nas_was_none || !*nas_ind_registered {
+                let _ = nas::register_sys_info_ind(nas_c.as_ref()).await;
+                *nas_ind_registered = true;
+            }
+            match nas::get_sys_info(nas_c.as_ref()).await {
+                Ok(sys) => sys_info = Some(sys),
+                Err(ref e) if is_transport_err(e) => {
+                    *ph_nas = None;
+                    *nas_ind_registered = false;
+                }
+                Err(_) => {}
+            }
+            if ph_nas.is_some() {
+                signal = nas::get_signal_info(nas_c.as_ref()).await.ok();
+                bands = nas::get_rf_band_info(nas_c.as_ref()).await.ok();
+            }
+        }
+        (sys_info, signal, bands)
+    };
+    let wda_fut = async {
+        if (wda_format.is_none() || *wda_ep != Some(want_ep))
+            && let Some(wda_c) = ensure_probe_client(ph_wda, bus, SVC_WDA, "WDA", ind_tx, wait).await
+        {
+            match wda::get_data_format(wda_c.as_ref(), Some(want_ep)).await {
+                Ok(fmt) => {
+                    *wda_format = Some(fmt);
+                    *wda_ep = Some(want_ep);
+                }
+                Err(ref e) if is_transport_err(e) => *ph_wda = None,
+                Err(_) => {}
+            }
+        }
+    };
+    let wds_fut = async {
+        let mut pkt_status = None;
+        let mut runtime = None;
+        if (need_profiles || need_coexist_wds)
+            && let Some(wds_c) = ensure_probe_client(ph_wds, bus, SVC_WDS, "WDS_PROBE", ind_tx, wait).await
+        {
+            if need_coexist_wds {
+                match wds::get_pkt_srvc_status(wds_c.as_ref()).await {
+                    Ok(st) => pkt_status = Some(st),
+                    Err(ref e) if is_transport_err(e) => *ph_wds = None,
+                    Err(_) => {}
+                }
+                if ph_wds.is_some() {
+                    runtime = wds::get_runtime_settings(wds_c.as_ref()).await.ok();
+                }
+            }
+            if need_profiles && ph_wds.is_some() {
+                match wds::list_profiles(wds_c.as_ref()).await {
+                    Ok(p) => {
+                        *profiles = p;
+                        *profiles_source = Some("qmi-wds".into());
+                        *profiles_fetched_at = now_secs();
+                    }
+                    Err(ref e) if is_transport_err(e) => {
+                        *ph_wds = None;
+                        *profiles_source = Some(format!("unavailable: {e}"));
+                    }
+                    Err(e) => {
+                        *profiles_source = Some(format!("unavailable: {e}"));
+                        *profiles_fetched_at = now_secs();
+                    }
+                }
+            }
+        }
+        (pkt_status, runtime)
+    };
+
+    let ((dms_client, operating_mode), card, (sys_info, signal, bands), (), (pkt_status, runtime)) =
+        tokio::join!(dms_fut, uim_fut, nas_fut, wda_fut, wds_fut);
+
+    if dms_client {
+        snap.device_rev = ph.device_rev.clone();
+    }
+    if operating_mode.is_some() {
+        snap.operating_mode = operating_mode;
+    }
+    if card.is_some() {
+        snap.uim = card;
+    }
+    if sys_info.is_some() {
+        snap.nas_sys = sys_info;
+    }
+    if signal.is_some() {
+        snap.nas_signal = signal;
+    }
+    if let Some(bands) = bands {
+        snap.nas_bands = bands;
     }
     snap.wda_format = ph.wda_format.clone();
-
-    let need_profiles =
-        ph.profiles_fetched_at == 0 || now_secs().saturating_sub(ph.profiles_fetched_at) >= 600;
-    let need_coexist_wds = cfg.mode == DataplaneMode::Coexist;
-    if (need_profiles || need_coexist_wds)
-        && let Some(wds_c) = ensure_probe_client(&mut ph.wds_probe, bus, SVC_WDS, "WDS_PROBE", ind_tx, wait).await
-    {
-        if need_coexist_wds {
-            match wds::get_pkt_srvc_status(wds_c.as_ref()).await {
-                Ok(st) => {
-                    snap.wds_v4.pkt_status = Some(st);
-                    snap.wds_v4.state = if matches!(
-                        snap.wds_v4.pkt_status.as_ref().map(|s| s.status),
-                        Some(PktConnStatus::Connected)
-                    ) {
-                        "connected"
-                    } else {
-                        "observed"
-                    };
-                }
-                Err(ref e) if is_transport_err(e) => ph.wds_probe = None,
-                Err(_) => {}
-            }
-            if ph.wds_probe.is_some()
-                && let Ok(rt) = wds::get_runtime_settings(wds_c.as_ref()).await
-            {
-                if rt.ipv4_addr.is_some() {
-                    snap.wds_v4.runtime = Some(rt.clone());
-                }
-                if rt.ipv6_addr.is_some() {
-                    snap.wds_v6.runtime = Some(rt);
-                    snap.wds_v6.state = "observed";
-                }
-            }
+    if let Some(st) = pkt_status {
+        snap.wds_v4.state = if st.status == PktConnStatus::Connected {
+            "connected"
+        } else {
+            "observed"
+        };
+        snap.wds_v4.pkt_status = Some(st);
+    }
+    if let Some(rt) = runtime {
+        if rt.ipv4_addr.is_some() {
+            snap.wds_v4.runtime = Some(rt.clone());
         }
-        if need_profiles && ph.wds_probe.is_some() {
-            match wds::list_profiles(wds_c.as_ref()).await {
-                Ok(p) => {
-                    ph.profiles = p;
-                    ph.profiles_source = Some("qmi-wds".into());
-                    ph.profiles_fetched_at = now_secs();
-                }
-                Err(ref e) if is_transport_err(e) => {
-                    ph.wds_probe = None;
-                    ph.profiles_source = Some(format!("unavailable: {e}"));
-                }
-                Err(e) => {
-                    ph.profiles_source = Some(format!("unavailable: {e}"));
-                    ph.profiles_fetched_at = now_secs();
-                }
-            }
+        if rt.ipv6_addr.is_some() {
+            snap.wds_v6.runtime = Some(rt);
+            snap.wds_v6.state = "observed";
         }
     }
     snap.profiles = ph.profiles.clone();
@@ -3342,7 +3971,8 @@ pub(crate) fn bus_event_should_wake(ev: &QrtrBusEvent, need_services: bool) -> b
     match ev {
         QrtrBusEvent::Ssr { .. } => true,
         QrtrBusEvent::ServiceAdded(_) => need_services,
-        QrtrBusEvent::ServiceRemoved { .. } => false,
+        // A core service going away (without a full SSR) invalidates its clients: re-poll now.
+        QrtrBusEvent::ServiceRemoved { service, .. } => qmi::qrtr::is_core_modem_service(*service),
     }
 }
 
@@ -3600,7 +4230,7 @@ pub async fn restore_from_persisted_state() -> Result<Vec<String>, String> {
     NATIVE_CONNECTED_SINCE.store(0, Ordering::Release);
 
     if st.native_active {
-        cleanup_orphaned_native_firewall_rules(&mut warnings).await;
+        cleanup_orphaned_native_firewall_rules(&mut warnings, true).await;
         actions.push("Cleaned native nft/iptables/ip6tables rules".into());
 
         if let Some(ref iface) = st.iface {
@@ -3757,6 +4387,9 @@ fn handle_modem_ssr(
         }),
     );
     ph.clear_on_ssr();
+    nh.last_tuned_iface = None;
+    nh.v4_zombie_pending = false;
+    nh.v6_zombie_pending = false;
     nh.v4_client = None;
     nh.v6_client = None;
     nh.v4_handle = None;
@@ -3910,7 +4543,12 @@ async fn apply_qmi_indication(
             if let Ok(ps) = wds::parse_pkt_srvc_status_tlvs(&ind.tlvs)
                 && (ps.reconfig_required || ps.status == PktConnStatus::Disconnected)
             {
-                if ind.tag == "WDS_V4" {
+                // An indication from a client that has since been replaced says nothing
+                // about the current session and must not tear it down.
+                let stale = |cur: &Option<Arc<QrtrServiceClient>>| {
+                    cur.as_ref().is_some_and(|c| c.local_port != ind.client_port)
+                };
+                if ind.tag == "WDS_V4" && !stale(&nh.v4_client) {
                     nh.v4_client = None;
                     nh.v4_handle = None;
                     nh.last_v4_ip = None;
@@ -3926,7 +4564,7 @@ async fn apply_qmi_indication(
                         NATIVE_CONNECTED_SINCE.store(0, Ordering::Release);
                         None
                     });
-                } else if ind.tag == "WDS_V6" {
+                } else if ind.tag == "WDS_V6" && !stale(&nh.v6_client) {
                     nh.v6_client = None;
                     nh.v6_handle = None;
                     nh.last_v6_ip = None;
@@ -3970,11 +4608,330 @@ async fn apply_qmi_indication(
     should_wake
 }
 
+/// Whether the opt-in flowtable should be installed for this configuration; says why not.
+fn effective_flow_offload(cfg: &DataplaneConfig, warnings: &mut Vec<String>) -> bool {
+    if !cfg.flow_offload {
+        return false;
+    }
+    match flow_offload_refusal(cfg.preserve_ipa_offload, cfg.ippt, is_sfe_loaded()) {
+        Some(why) => {
+            warnings.push(why.to_string());
+            false
+        }
+        None => true,
+    }
+}
+
+/// What an external actor broke on the managed interface: which families have to be
+/// re-applied, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NetlinkDrift {
+    pub reason: String,
+    pub v4: bool,
+    pub v6: bool,
+}
+
+/// Compare a kernel dump with what the daemon installed. The link being gone or down
+/// affects every expected family; a missing address or default route only its own.
+pub(crate) fn native_netlink_drift(
+    links: &[NetlinkLink],
+    addrs: &[NetlinkAddr],
+    routes: &[NetlinkRoute],
+    iface: &str,
+    table: u32,
+    expect_v4: Option<&str>,
+    expect_v6: Option<&str>,
+) -> Option<NetlinkDrift> {
+    if expect_v4.is_none() && expect_v6.is_none() {
+        return None;
+    }
+    let whole_link = |reason: String| NetlinkDrift {
+        reason,
+        v4: expect_v4.is_some(),
+        v6: expect_v6.is_some(),
+    };
+    let Some(link) = links.iter().find(|l| l.name == iface) else {
+        return Some(whole_link(format!("{iface} disappeared")));
+    };
+    if !link.up {
+        return Some(whole_link(format!("{iface} was set down")));
+    }
+    let has_default = |family: i32| {
+        routes.iter().any(|r| {
+            i32::from(r.family) == family && r.dst_len == 0 && r.oif == Some(link.ifindex) && r.table == table
+        })
+    };
+    let mut reasons: Vec<String> = Vec::new();
+    let mut v4 = false;
+    let mut v6 = false;
+    if let Some(want) = expect_v4.and_then(|s| s.parse::<Ipv4Addr>().ok()) {
+        let present = addrs.iter().any(|a| {
+            a.ifindex == link.ifindex
+                && i32::from(a.family) == libc::AF_INET
+                && a.address.parse::<Ipv4Addr>().is_ok_and(|ip| ip == want)
+        });
+        if !present {
+            v4 = true;
+            reasons.push(format!("IPv4 address {want} missing on {iface}"));
+        } else if !has_default(libc::AF_INET) {
+            v4 = true;
+            reasons.push(format!("IPv4 default route via {iface} missing"));
+        }
+    }
+    if let Some(want) = expect_v6.and_then(|s| s.parse::<Ipv6Addr>().ok()) {
+        let present = addrs.iter().any(|a| {
+            a.ifindex == link.ifindex
+                && i32::from(a.family) == libc::AF_INET6
+                && a.address.parse::<Ipv6Addr>().is_ok_and(|ip| ip == want)
+        });
+        if !present {
+            v6 = true;
+            reasons.push(format!("IPv6 address {want} missing on {iface}"));
+        } else if !has_default(libc::AF_INET6) {
+            v6 = true;
+            reasons.push(format!("IPv6 default route via {iface} missing"));
+        }
+    }
+    if reasons.is_empty() {
+        return None;
+    }
+    Some(NetlinkDrift {
+        reason: reasons.join("; "),
+        v4,
+        v6,
+    })
+}
+
+const DRIFT_REAPPLY_MIN_INTERVAL_MS: u64 = 15_000;
+
+/// Outcome of a drift check against a fresh kernel dump.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DriftCheck {
+    /// The kernel matches what was applied.
+    Clean,
+    /// Drift found and a re-apply of the affected families is now pending.
+    Reapply(String),
+    /// Drift found inside the rate limit: `drift_recheck_at_ms` says when to look again.
+    Deferred,
+}
+
+/// Compare a fresh kernel dump with what the daemon applied and flag the families that
+/// have to be re-applied (see `rate_limit_drift`).
+fn native_drift_needs_reapply(
+    nh: &mut NativeHandles,
+    links: &[NetlinkLink],
+    addrs: &[NetlinkAddr],
+    routes: &[NetlinkRoute],
+    now_ms: u64,
+) -> DriftCheck {
+    let drift = match (nh.last_applied_sig.as_ref(), nh.last_resolved_iface.as_deref()) {
+        (Some(sig), Some(iface)) => {
+            let expect_v4 = nh
+                .last_v4_ip
+                .as_deref()
+                .filter(|_| nh.v4_client.is_some() && NATIVE_WDS_V4_CONNECTED.load(Ordering::Acquire));
+            let expect_v6 = nh
+                .last_v6_ip
+                .as_deref()
+                .filter(|_| nh.v6_client.is_some() && NATIVE_WDS_V6_CONNECTED.load(Ordering::Acquire));
+            native_netlink_drift(links, addrs, routes, iface, sig.route_table, expect_v4, expect_v6)
+        }
+        _ => None,
+    };
+    rate_limit_drift(nh, drift, now_ms)
+}
+
+/// Turn a detected drift into a pending re-apply of the affected families. Re-applies
+/// are rate-limited so a fight with another actor cannot spin; a drift seen inside the
+/// limit is not dropped but re-checked when the limit expires (`nh.drift_recheck_at_ms`,
+/// served by the supervisor's wait loop).
+fn rate_limit_drift(nh: &mut NativeHandles, drift: Option<NetlinkDrift>, now_ms: u64) -> DriftCheck {
+    nh.drift_recheck_at_ms = 0;
+    let Some(drift) = drift else {
+        return DriftCheck::Clean;
+    };
+    if nh.last_drift_reapply_ms != 0
+        && now_ms.saturating_sub(nh.last_drift_reapply_ms) < DRIFT_REAPPLY_MIN_INTERVAL_MS
+    {
+        nh.drift_recheck_at_ms = nh.last_drift_reapply_ms + DRIFT_REAPPLY_MIN_INTERVAL_MS;
+        return DriftCheck::Deferred;
+    }
+    // Never 0: that value means "no re-apply yet".
+    nh.last_drift_reapply_ms = now_ms.max(1);
+    nh.force_reapply_v4 |= drift.v4;
+    nh.force_reapply_v6 |= drift.v6;
+    nh.netlink_drift_reapplies += 1;
+    DriftCheck::Reapply(drift.reason)
+}
+
+async fn dump_netlink_filtered(
+    managed_iface: &str,
+) -> Result<(Vec<NetlinkLink>, Vec<NetlinkAddr>, Vec<NetlinkRoute>), String> {
+    let iface = managed_iface.to_string();
+    tokio::task::spawn_blocking(move || {
+        let links = netlink::list_links()?;
+        let addrs = netlink::list_addrs()?;
+        let routes = netlink::list_routes(None)?;
+        Ok::<_, String>(parse_link_addr_route_filter(links, addrs, routes, &iface))
+    })
+    .await
+    .map_err(|e| format!("netlink task: {e}"))?
+}
+
+/// Time until a rate-limited drift has to be checked again, or `None` when none is pending.
+pub(crate) fn drift_recheck_due_in(recheck_at_ms: u64, now_ms: u64) -> Option<Duration> {
+    (recheck_at_ms != 0).then(|| Duration::from_millis(recheck_at_ms.saturating_sub(now_ms)))
+}
+
+/// Time until the next liveness round, or `None` while nothing is connected.
+fn liveness_probe_due_in(nh: &NativeHandles, now_ms: u64) -> Option<Duration> {
+    let connected_since = NATIVE_CONNECTED_SINCE.load(Ordering::Acquire);
+    if connected_since == 0 || !is_wds_connected() {
+        return None;
+    }
+    // 3 s after connect so routes and IPv6 DAD settle before the first probe.
+    let settled = connected_since.saturating_add(3_000);
+    let pending = nh.v4_probe_failures > 0 || nh.v6_probe_failures > 0;
+    let interval = liveness_probe_interval_ms(crate::obs::failover::is_active(), pending);
+    let due = if nh.last_liveness_probe_ms == 0 {
+        settled
+    } else {
+        settled.max(nh.last_liveness_probe_ms.saturating_add(interval))
+    };
+    Some(Duration::from_millis(due.saturating_sub(now_ms)))
+}
+
+/// Run one liveness round in its own task; the supervisor stays free to handle
+/// indications and bus events while the connects are pending.
+fn spawn_liveness_probe(nh: &NativeHandles, iface: String, tx: mpsc::Sender<LivenessResult>) {
+    let check_v4 = nh.v4_client.is_some() && NATIVE_WDS_V4_CONNECTED.load(Ordering::Acquire);
+    let check_v6 = nh.v6_client.is_some() && NATIVE_WDS_V6_CONNECTED.load(Ordering::Acquire);
+    let (v4_session, v6_session) = (nh.v4_session, nh.v6_session);
+    tokio::spawn(async move {
+        let (v4, v6) = tokio::join!(
+            async {
+                if check_v4 {
+                    Some(probe_family_liveness(&iface, false).await)
+                } else {
+                    None
+                }
+            },
+            async {
+                if check_v6 {
+                    Some(probe_family_liveness(&iface, true).await)
+                } else {
+                    None
+                }
+            },
+        );
+        let _ = tx
+            .send(LivenessResult {
+                v4,
+                v6,
+                v4_session,
+                v6_session,
+            })
+            .await;
+    });
+}
+
+/// A verdict counts only for the session it was measured on, while that session is still up.
+pub(crate) fn liveness_verdict_applies(
+    verdict: Option<bool>,
+    measured_session: u64,
+    current_session: u64,
+    client_present: bool,
+) -> Option<bool> {
+    verdict.filter(|_| client_present && measured_session == current_session)
+}
+
+/// Fold a liveness round into supervisor state. Verdicts for a session that has been
+/// replaced since the round started are ignored. Returns true when a family crossed
+/// the zombie threshold and the supervisor must run a pass to reconnect it.
+fn fold_liveness_result(nh: &mut NativeHandles, res: &LivenessResult, now_ms: u64, failover_active: bool) -> bool {
+    let v4 = liveness_verdict_applies(res.v4, res.v4_session, nh.v4_session, nh.v4_client.is_some());
+    let v6 = liveness_verdict_applies(res.v6, res.v6_session, nh.v6_session, nh.v6_client.is_some());
+    fold_liveness_verdicts(nh, v4, v6, now_ms, failover_active)
+}
+
+/// Apply per-family verdicts that are known to belong to the current sessions. A family
+/// is flagged a zombie only when it has failed `LIVENESS_ZOMBIE_THRESHOLD` rounds in a
+/// row AND that streak has lasted `liveness_zombie_min_streak_ms`.
+fn fold_liveness_verdicts(
+    nh: &mut NativeHandles,
+    v4: Option<bool>,
+    v6: Option<bool>,
+    now_ms: u64,
+    failover_active: bool,
+) -> bool {
+    let mut zombie = false;
+    let min_streak = liveness_zombie_min_streak_ms(failover_active);
+    if let Some(ok) = v4 {
+        if !ok && nh.v4_probe_failures == 0 {
+            nh.v4_first_failure_ms = now_ms;
+        }
+        let streak = now_ms.saturating_sub(nh.v4_first_failure_ms);
+        let (usable, fails, trigger) = evaluate_liveness_probe_outcome(nh.v4_probe_failures, ok, streak, min_streak);
+        nh.v4_usable = usable;
+        nh.v4_probe_failures = fails;
+        set_wds_family_usable(false, usable);
+        if trigger {
+            nh.v4_zombie_pending = true;
+            zombie = true;
+        }
+    }
+    if let Some(ok) = v6 {
+        if !ok && nh.v6_probe_failures == 0 {
+            nh.v6_first_failure_ms = now_ms;
+        }
+        let streak = now_ms.saturating_sub(nh.v6_first_failure_ms);
+        let (usable, fails, trigger) = evaluate_liveness_probe_outcome(nh.v6_probe_failures, ok, streak, min_streak);
+        nh.v6_usable = usable;
+        nh.v6_probe_failures = fails;
+        set_wds_family_usable(true, usable);
+        if trigger {
+            nh.v6_zombie_pending = true;
+            zombie = true;
+        }
+    }
+    zombie
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
     h.supervisor_running.store(true, Ordering::Release);
     let _run_guard = SupervisorRunGuard(Arc::clone(&h));
 
-    let (ind_tx, mut ind_rx) = mpsc::channel::<QmiIndication>(64);
+    let (ind_tx, mut ind_rx) = mpsc::channel::<QmiIndication>(256);
+    let (live_tx, mut live_rx) = mpsc::channel::<LivenessResult>(4);
+    let mut live_inflight = false;
+    let mut last_ind_drops = qmi::qrtr::indications_dropped_total();
+    let mut last_nl_dump: Option<(u64, String)> = None;
+    let mut idle_procs: Option<[bool; 3]> = None;
+    // Kernel link/address/route events wake the loop; periodic dumps stay as the slow safety net.
+    let nl_wake = Arc::new(Notify::new());
+    let _nl_monitor = {
+        let w = Arc::clone(&nl_wake);
+        match netlink::spawn_event_monitor(move || w.notify_one()).await {
+            Ok(task) => {
+                state.push_daemon_log("dataplane: subscribed to kernel link/address/route events");
+                Some(AbortOnDrop(task))
+            }
+            Err(e) => {
+                state.push_daemon_log(format!(
+                    "dataplane: kernel netlink events unavailable ({e}); using periodic dumps only"
+                ));
+                None
+            }
+        }
+    };
     let mut bus: Option<Arc<QrtrBus>> = None;
     let mut bus_rx: Option<tokio::sync::broadcast::Receiver<QrtrBusEvent>> = None;
     let mut nh = NativeHandles::new();
@@ -4034,8 +4991,11 @@ async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                     snap.ipa_cli_present = Path::new(&crate::paths::p("/usr/bin/ipa")).exists();
                     snap.sfe_loaded = is_sfe_loaded();
                     let tw = h.tuning_warnings.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    snap.kernel = collect_kernel_telemetry_async(cfg.kernel_tuning, tw, Some(cfg.iface.clone()), None).await;
+                    let pre_scanned = if loop_tick % 4 == 1 { None } else { idle_procs };
+                    snap.kernel = collect_kernel_telemetry_async(cfg.kernel_tuning, tw, Some(cfg.iface.clone()), pre_scanned).await;
+                    idle_procs = Some([snap.kernel.ipacm_running, snap.kernel.qcmap_running, snap.kernel.netmgrd_running]);
                     refresh_netlink_into(&mut snap, &cfg.iface).await;
+                    snap.netlink_events_active = netlink::event_monitor_active();
                     *h.snapshot.write().await = snap;
                     tokio::select! {
                         _ = tokio::time::sleep(Duration::from_secs(15)) => continue,
@@ -4088,11 +5048,26 @@ async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
             });
         }
 
+        let ind_drops_at_start = qmi::qrtr::indications_dropped_total();
+        if ind_drops_at_start != last_ind_drops {
+            // This pass re-polls every WDS/NAS state, which is the resync for what was lost.
+            state.push_daemon_log(format!(
+                "dataplane: {} QMI indication(s) were dropped on a full queue; state re-polled from the modem",
+                ind_drops_at_start.saturating_sub(last_ind_drops)
+            ));
+            last_ind_drops = ind_drops_at_start;
+        }
+
         let mut next_sleep = Duration::from_secs(15);
         match cfg.mode {
             DataplaneMode::Coexist => {
+                // Vendor daemons rarely change: rescan /proc every 4th tick, reuse in between.
+                if loop_tick % 4 != 1 {
+                    cached_tick_procs = idle_procs;
+                }
                 native_tick = 0;
                 flushed_unregistered = false;
+                let native_was_running = !need_orphan_fw_cleanup;
                 need_orphan_fw_cleanup = true;
                 NATIVE_CONNECTED_SINCE.store(0, Ordering::Release);
                 NATIVE_WDS_V4_CONNECTED.store(false, Ordering::Release);
@@ -4103,12 +5078,18 @@ async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                 nh.v6_usable = None;
                 nh.v4_probe_failures = 0;
                 nh.v6_probe_failures = 0;
+                nh.v4_zombie_pending = false;
+                nh.v6_zombie_pending = false;
                 nh.wds_tx_drops = None;
                 nh.wds_rx_drops = None;
                 nh.wds_tx_overflows = None;
                 nh.wds_rx_overflows = None;
                 if nh.has_native_state() {
-                    teardown_native_handles(&state, &mut nh, &cfg).await;
+                    teardown_native_handles(&state, &mut nh, &cfg, true).await;
+                } else if native_was_running {
+                    // Native mode was active but had no bearer left to tear down (e.g. a bearer
+                    // restart that kept the include): fw4 must not keep re-creating the rule.
+                    remove_native_fw4_include();
                 }
                 if nh.vendor_daemons_stopped {
                     start_vendor_cm_daemons().await;
@@ -4127,7 +5108,8 @@ async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                 native_tick = native_tick.wrapping_add(1);
                 if need_orphan_fw_cleanup {
                     // Clean up any orphaned iptables/nft rules left across a crash-restart before re-applying.
-                    cleanup_orphaned_native_firewall_rules(&mut snap.warnings).await;
+                    // The fw4 include is kept: native mode is (re)starting, not being left.
+                    cleanup_orphaned_native_firewall_rules(&mut snap.warnings, false).await;
                     need_orphan_fw_cleanup = false;
                 }
 
@@ -4137,7 +5119,10 @@ async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                         "dataplane: bearer config changed (profile={}, ip_family={:?}, iface={}); restarting native bearer",
                         cfg.profile_index, cfg.ip_family, cfg.iface
                     ));
-                    teardown_native_handles(&state, &mut nh, &cfg).await;
+                    // Still native: the fw4 include stays unless the interface is changing,
+                    // so the restarted bearer does not have to re-validate it.
+                    let iface_changing = nh.last_applied_sig.as_ref().is_none_or(|s| s.iface != cfg.iface);
+                    teardown_native_handles(&state, &mut nh, &cfg, iface_changing).await;
                 } else {
                     if !cfg.ip_family.wants_v4() && (nh.v4_client.is_some() || nh.last_v4_ip.is_some()) {
                         if let (Some(cli), Some(hdl)) = (&nh.v4_client, nh.v4_handle.take()) {
@@ -4284,6 +5269,105 @@ async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                     let flush_if = nh.last_resolved_iface.clone().unwrap_or_else(|| cfg.iface.clone());
                     let flush_tbl = nh.last_applied_sig.as_ref().map(|s| s.route_table).unwrap_or(cfg.route_table);
 
+                    // 0a. A client whose socket has died can never answer again and would
+                    //     otherwise block its family forever: treat it as a dropped bearer.
+                    if nh.v4_client.as_ref().is_some_and(|c| !c.is_alive()) {
+                        nh.v4_client = None;
+                        nh.v4_handle = None;
+                        nh.last_v4_ip = None;
+                        nh.v4_zombie_pending = false;
+                        NATIVE_WDS_V4_CONNECTED.store(false, Ordering::Release);
+                        snap.wds_v4.state = "disconnected";
+                        let prev_sig = nh.last_applied_sig.clone().unwrap_or_else(|| AppliedCfgSig::from(&cfg));
+                        teardown_ipa_and_routes(&mut nh, &flush_if, &prev_sig, true, false, &mut snap.warnings).await;
+                        flush_rmnet_stale_family(flush_if.clone(), flush_tbl, Some(libc::AF_INET as u8)).await;
+                    }
+                    if nh.v6_client.as_ref().is_some_and(|c| !c.is_alive()) {
+                        nh.v6_client = None;
+                        nh.v6_handle = None;
+                        nh.last_v6_ip = None;
+                        nh.last_v6_key = None;
+                        nh.v6_zombie_pending = false;
+                        NATIVE_WDS_V6_CONNECTED.store(false, Ordering::Release);
+                        snap.wds_v6.state = "disconnected";
+                        let prev_sig = nh.last_applied_sig.clone().unwrap_or_else(|| AppliedCfgSig::from(&cfg));
+                        teardown_ipa_and_routes(&mut nh, &flush_if, &prev_sig, false, true, &mut snap.warnings).await;
+                        flush_rmnet_stale_family(flush_if.clone(), flush_tbl, Some(libc::AF_INET6 as u8)).await;
+                    }
+
+                    // 0b. Zombie PDN flagged by the background liveness probe: stop that family's
+                    //     session here so step 2 below starts a fresh one in the same pass.
+                    if std::mem::take(&mut nh.v4_zombie_pending) && nh.v4_client.is_some() {
+                        let fails = nh.v4_probe_failures;
+                        state.push_daemon_log(format!(
+                            "dataplane: zombie IPv4 PDN detected on {flush_if} ({fails} consecutive probe failures); triggering surgical IPv4 WDS reconnect"
+                        ));
+                        crate::obs::emit(
+                            crate::obs::EventKind::BearerChange,
+                            crate::obs::Severity::Warning,
+                            format!("Zombie IPv4 PDN detected on {flush_if}; reconnecting IPv4 bearer"),
+                            serde_json::json!({
+                                "family": "v4",
+                                "iface": flush_if,
+                                "reason": "zombie_pdn",
+                                "failures": fails,
+                            }),
+                        );
+                        if let (Some(cli), Some(hdl)) = (&nh.v4_client, nh.v4_handle.take()) {
+                            let _ = wds::stop_network_interface(cli.as_ref(), hdl).await;
+                        }
+                        nh.v4_client = None;
+                        nh.last_v4_ip = None;
+                        nh.v4_backoff.reset();
+                        nh.v4_next_retry_ms = 0;
+                        nh.v4_last_error = Some("zombie PDN probe failure".into());
+                        nh.v4_usable = None;
+                        nh.v4_probe_failures = 0;
+                        set_wds_family_usable(false, None);
+                        NATIVE_WDS_V4_CONNECTED.store(false, Ordering::Release);
+                        // Verify the replacement bearer soon instead of a full standby interval later.
+                        nh.last_liveness_probe_ms =
+                            crate::state::mono_ms().saturating_sub(LIVENESS_PROBE_STANDBY_MS - LIVENESS_PROBE_RETRY_MS);
+                        let prev_sig = nh.last_applied_sig.clone().unwrap_or_else(|| AppliedCfgSig::from(&cfg));
+                        teardown_ipa_and_routes(&mut nh, &flush_if, &prev_sig, true, false, &mut snap.warnings).await;
+                        flush_rmnet_stale_family(flush_if.clone(), flush_tbl, Some(libc::AF_INET as u8)).await;
+                    }
+                    if std::mem::take(&mut nh.v6_zombie_pending) && nh.v6_client.is_some() {
+                        let fails = nh.v6_probe_failures;
+                        state.push_daemon_log(format!(
+                            "dataplane: zombie IPv6 PDN detected on {flush_if} ({fails} consecutive probe failures); triggering surgical IPv6 WDS reconnect"
+                        ));
+                        crate::obs::emit(
+                            crate::obs::EventKind::BearerChange,
+                            crate::obs::Severity::Warning,
+                            format!("Zombie IPv6 PDN detected on {flush_if}; reconnecting IPv6 bearer"),
+                            serde_json::json!({
+                                "family": "v6",
+                                "iface": flush_if,
+                                "reason": "zombie_pdn",
+                                "failures": fails,
+                            }),
+                        );
+                        if let (Some(cli), Some(hdl)) = (&nh.v6_client, nh.v6_handle.take()) {
+                            let _ = wds::stop_network_interface(cli.as_ref(), hdl).await;
+                        }
+                        nh.v6_client = None;
+                        nh.last_v6_ip = None;
+                        nh.last_v6_key = None;
+                        nh.v6_backoff.reset();
+                        nh.v6_next_retry_ms = 0;
+                        nh.v6_last_error = Some("zombie PDN probe failure".into());
+                        nh.v6_usable = None;
+                        nh.v6_probe_failures = 0;
+                        set_wds_family_usable(true, None);
+                        NATIVE_WDS_V6_CONNECTED.store(false, Ordering::Release);
+                        nh.last_liveness_probe_ms =
+                            crate::state::mono_ms().saturating_sub(LIVENESS_PROBE_STANDBY_MS - LIVENESS_PROBE_RETRY_MS);
+                        let prev_sig = nh.last_applied_sig.clone().unwrap_or_else(|| AppliedCfgSig::from(&cfg));
+                        teardown_ipa_and_routes(&mut nh, &flush_if, &prev_sig, false, true, &mut snap.warnings).await;
+                        flush_rmnet_stale_family(flush_if.clone(), flush_tbl, Some(libc::AF_INET6 as u8)).await;
+                    }
+
                     // 1. Poll existing live WDS clients; immediately strip stale netlink state on disconnect.
                     if cfg.ip_family.wants_v4()
                         && let Some(cli) = nh.v4_client.clone().filter(|c| c.is_alive())
@@ -4427,7 +5511,11 @@ async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                     let mut v6_snap_tmp = snap.wds_v6.clone();
                     let mut v4_warns = Vec::new();
                     let mut v6_warns = Vec::new();
-                    let (v4_start_res, v6_start_res) = tokio::join!(
+                    // A start attempt can take up to 30 s. Keep emptying the indication queue
+                    // meanwhile so nothing is lost; the indications are applied right after.
+                    let mut deferred_inds: Vec<QmiIndication> = Vec::new();
+                    let (v4_start_res, v6_start_res) = {
+                        let starts = async { tokio::join!(
                         async {
                             if start_v4 {
                                 Some(
@@ -4464,7 +5552,16 @@ async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                                 None
                             }
                         },
-                    );
+                    ) };
+                        tokio::pin!(starts);
+                        loop {
+                            tokio::select! {
+                                biased;
+                                res = &mut starts => break res,
+                                Some(ind) = ind_rx.recv(), if deferred_inds.len() < 1024 => deferred_inds.push(ind),
+                            }
+                        }
+                    };
                     let after_ms = crate::state::mono_ms();
                     snap.warnings.extend(v4_warns);
                     snap.warnings.extend(v6_warns);
@@ -4474,6 +5571,7 @@ async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                             snap.wds_v4 = v4_snap_tmp;
                             match res {
                                 Ok((c, hdl, rt)) => {
+                                    nh.v4_session = nh.v4_session.wrapping_add(1);
                                     nh.v4_client = Some(c);
                                     nh.v4_handle = Some(hdl);
                                     nh.v4_backoff.reset();
@@ -4507,6 +5605,7 @@ async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                             snap.wds_v6 = v6_snap_tmp;
                             match res {
                                 Ok((c, hdl, rt)) => {
+                                    nh.v6_session = nh.v6_session.wrapping_add(1);
                                     nh.v6_client = Some(c);
                                     nh.v6_handle = Some(hdl);
                                     nh.v6_backoff.reset();
@@ -4535,6 +5634,29 @@ async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                         }
                     }
 
+                    if !deferred_inds.is_empty() {
+                        let mut wake_again = false;
+                        for ind in deferred_inds {
+                            wake_again |= apply_qmi_indication(&h, &mut nh, &cfg, ind).await;
+                        }
+                        {
+                            let stored = h.snapshot.read().await;
+                            snap.indications_received = stored.indications_received;
+                            snap.last_indication = stored.last_indication.clone();
+                        }
+                        // A session that dropped while the other family was starting is gone:
+                        // do not configure the kernel for it.
+                        if nh.v4_client.is_none() && v4_rt.take().is_some() {
+                            snap.wds_v4.state = "disconnected";
+                        }
+                        if nh.v6_client.is_none() && v6_rt.take().is_some() {
+                            snap.wds_v6.state = "disconnected";
+                        }
+                        if wake_again {
+                            h.wake.notify_one();
+                        }
+                    }
+
                     NATIVE_WDS_V4_CONNECTED.store(v4_rt.is_some(), Ordering::Release);
                     NATIVE_WDS_V6_CONNECTED.store(v6_rt.is_some(), Ordering::Release);
                     if v4_rt.is_none() && v6_rt.is_none() && cfg.manage_dns && nh.saved_resolv.is_some() {
@@ -4552,11 +5674,22 @@ async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                     );
                     let mtu_changed = desired_mtu != nh.last_link_mtu;
                     let cfg_changed = nh.last_applied_sig.as_ref() != Some(&cur_sig);
-                    let apply_v4 = cfg_changed || v4_changed;
-                    let apply_v6 = cfg_changed || v6_changed;
+                    // Drift re-applies only the family whose address/route went missing.
+                    let force_v4 = std::mem::take(&mut nh.force_reapply_v4);
+                    let force_v6 = std::mem::take(&mut nh.force_reapply_v6);
+                    let apply_v4 = cfg_changed || v4_changed || (force_v4 && v4_rt.is_some());
+                    let apply_v6 = cfg_changed || v6_changed || (force_v6 && v6_rt.is_some());
+                    let has_v4 = v4_rt.as_ref().and_then(|r| r.ipv4_addr.as_ref()).is_some();
+                    let has_v6 = v6_rt.as_ref().and_then(|r| r.ipv6_addr.as_ref()).is_some();
+                    // Keep the `forward` MSS clamp chain active even when `cfg.ippt == true`
+                    // (only omit `postrouting masquerade` when `cfg.ippt && cfg.ippt_skip_nat`).
+                    let want_masq = has_v4 && !(cfg.ippt && cfg.ippt_skip_nat);
                     if (apply_v4 || apply_v6 || mtu_changed) && (v4_rt.is_some() || v6_rt.is_some()) {
                         if cfg_changed && nh.last_applied_sig.is_some() {
-                            teardown_ipa_and_dns(&mut nh, &cfg, !cfg.manage_dns, &mut snap.warnings).await;
+                            // The bearer stays up and NAT is re-applied below in one transaction
+                            // (new masquerade/flowtable setting included): do not remove it first.
+                            let keep_nat = (has_v4 || has_v6) && native_nat_refresh_is_atomic();
+                            teardown_ipa_and_dns(&mut nh, &cfg, !cfg.manage_dns, keep_nat, &mut snap.warnings).await;
                         } else if (apply_v4 || apply_v6)
                             && let Some(prev) = nh.last_applied_sig.as_ref().cloned()
                         {
@@ -4570,6 +5703,33 @@ async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                                 &mut snap.warnings,
                             )
                             .await;
+                        }
+                        // Firewall first: masquerade, the MSS clamp and the forward-accept rule are
+                        // in place before the default route makes the bearer reachable from the LAN.
+                        let want_flow = effective_flow_offload(&cfg, &mut snap.warnings);
+                        let mut nat_applied = false;
+                        if has_v4 || has_v6 {
+                            let (pre_if, pre_mux) = (cfg.iface.clone(), cfg.mux_id);
+                            let pre_resolved = tokio::task::spawn_blocking(move || {
+                                netlink::list_links().ok().and_then(|links| {
+                                    netlink::resolve_rmnet_link(&links, &pre_if, pre_mux).map(|l| l.name.clone())
+                                })
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            if let Some(pre_iface) = pre_resolved {
+                                apply_native_nat(
+                                    &mut nh,
+                                    &pre_iface,
+                                    want_masq,
+                                    desired_mtu,
+                                    want_flow,
+                                    &mut snap.warnings,
+                                )
+                                .await;
+                                nat_applied = true;
+                            }
                         }
                         match apply_native_netlink(
                             &cfg,
@@ -4645,7 +5805,11 @@ async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                                 )
                                 .await;
 
-                                if cfg.kernel_tuning == KernelTuningProfile::HighThroughput {
+                                // Tuning is per interface, not per bearer: a reconnect on the same
+                                // interface keeps it (the 60 s drift check re-applies anything lost).
+                                if cfg.kernel_tuning != KernelTuningProfile::HighThroughput {
+                                    nh.last_tuned_iface = None;
+                                } else if nh.last_tuned_iface.as_deref() != Some(resolved_iface.as_str()) {
                                     let tune_if = resolved_iface.clone();
                                     let warns = tokio::task::spawn_blocking(move || {
                                         apply_kernel_tuning(KernelTuningProfile::HighThroughput, Some(&tune_if))
@@ -4653,6 +5817,7 @@ async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                                     .await
                                     .unwrap_or_default();
                                     *h.tuning_warnings.lock().unwrap_or_else(|e| e.into_inner()) = warns;
+                                    nh.last_tuned_iface = Some(resolved_iface.clone());
                                 }
 
                                 if apply_v4
@@ -4719,21 +5884,29 @@ async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                                     }
                                 }
 
-                                let has_v4 = v4_rt.as_ref().and_then(|r| r.ipv4_addr.as_ref()).is_some();
-                                let has_v6 = v6_rt.as_ref().and_then(|r| r.ipv6_addr.as_ref()).is_some();
-                                // Keep the `forward` MSS clamp chain active even when `cfg.ippt == true`
-                                // (only omit `postrouting masquerade` when `cfg.ippt && cfg.ippt_skip_nat`).
-                                let want_masq = has_v4 && !(cfg.ippt && cfg.ippt_skip_nat);
-                                if has_v4 || has_v6 {
+                                // Normally done above, before the route. Repeat only if it could not
+                                // run there (link not resolvable yet), the kernel resolved a
+                                // different interface/MTU, or the first attempt failed.
+                                if (has_v4 || has_v6)
+                                    && (!nat_applied
+                                        || nh.native_nat.as_ref().is_none_or(|st| {
+                                            st.iface != resolved_iface
+                                                || st.link_mtu != applied.link_mtu.clamp(1280, 1500)
+                                        }))
+                                {
                                     apply_native_nat(
                                         &mut nh,
                                         &resolved_iface,
                                         want_masq,
                                         applied.link_mtu,
+                                        want_flow,
                                         &mut snap.warnings,
                                     )
                                     .await;
                                 }
+                                // The bearer forwards now; only here is the fw4 include written
+                                // and validated (`fw4 check` can take seconds).
+                                sync_native_fw4_include(&mut nh, &mut snap.warnings).await;
                                 persist_native_handoff_state(&nh, &cfg, true);
                                 nh.netlink_backoff.reset();
                             }
@@ -4750,14 +5923,14 @@ async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                         if (forced_heal || native_tick.is_multiple_of(4))
                             && let Some(active_iface) = nh.last_resolved_iface.clone()
                         {
-                            let has_v4 = v4_rt.as_ref().and_then(|r| r.ipv4_addr.as_ref()).is_some();
-                            let want_masq = has_v4 && !(cfg.ippt && cfg.ippt_skip_nat);
                             let last_mtu = nh.last_link_mtu;
+                            let want_flow = effective_flow_offload(&cfg, &mut snap.warnings);
                             if heal_native_firewall_if_needed(
                                 &mut nh,
                                 &active_iface,
                                 want_masq,
                                 last_mtu,
+                                want_flow,
                                 &mut snap.warnings,
                             )
                             .await
@@ -4805,164 +5978,8 @@ async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                         nh.wds_rx_overflows = None;
                     }
 
-                    // 4. Per-family active data-plane liveness probe ("Zombie PDN" detection).
-                    // Wait 3 s after fresh connect so routes & IPv6 DAD settle before the
-                    // initial probe runs, preventing a transient 60 s false-down window.
-                    let probe_now_ms = crate::state::mono_ms();
-                    let connected_since_ms = NATIVE_CONNECTED_SINCE.load(Ordering::Acquire);
-                    let initial_settled = connected_since_ms > 0
-                        && probe_now_ms.saturating_sub(connected_since_ms) >= 3_000;
-                    let probe_interval_ms = if crate::obs::failover::is_active() {
-                        LIVENESS_PROBE_FAILOVER_MS
-                    } else {
-                        LIVENESS_PROBE_STANDBY_MS
-                    };
-                    let mut zombie_reconnected = false;
-                    if (v4_rt.is_some() || v6_rt.is_some())
-                        && initial_settled
-                        && !crate::speedtest::is_self_traffic_active()
-                        && (nh.last_liveness_probe_ms == 0
-                            || probe_now_ms.saturating_sub(nh.last_liveness_probe_ms) >= probe_interval_ms)
-                    {
-                        nh.last_liveness_probe_ms = probe_now_ms;
-                        let probe_iface = nh.last_resolved_iface.clone().unwrap_or_else(|| cfg.iface.clone());
-                        let check_v4 = v4_rt.is_some();
-                        let check_v6 = v6_rt.is_some();
-                        let (v4_ok, v6_ok) = tokio::join!(
-                            async {
-                                if check_v4 {
-                                    Some(probe_family_liveness(&probe_iface, false).await)
-                                } else {
-                                    None
-                                }
-                            },
-                            async {
-                                if check_v6 {
-                                    Some(probe_family_liveness(&probe_iface, true).await)
-                                } else {
-                                    None
-                                }
-                            },
-                        );
-
-                        if let Some(ok) = v4_ok {
-                            let (usable, fails, trigger) =
-                                evaluate_liveness_probe_outcome(nh.v4_probe_failures, ok);
-                            nh.v4_usable = usable;
-                            nh.v4_probe_failures = fails;
-                            set_wds_family_usable(false, usable);
-                            if trigger {
-                                state.push_daemon_log(format!(
-                                    "dataplane: zombie IPv4 PDN detected on {probe_iface} ({fails} consecutive probe failures); triggering surgical IPv4 WDS reconnect"
-                                ));
-                                crate::obs::emit(
-                                    crate::obs::EventKind::BearerChange,
-                                    crate::obs::Severity::Warning,
-                                    format!("Zombie IPv4 PDN detected on {probe_iface}; reconnecting IPv4 bearer"),
-                                    serde_json::json!({
-                                        "family": "v4",
-                                        "iface": probe_iface,
-                                        "reason": "zombie_pdn",
-                                        "failures": fails,
-                                    }),
-                                );
-                                if let (Some(cli), Some(hdl)) = (&nh.v4_client, nh.v4_handle.take()) {
-                                    let _ = wds::stop_network_interface(cli.as_ref(), hdl).await;
-                                }
-                                nh.v4_client = None;
-                                nh.last_v4_ip = None;
-                                nh.v4_backoff.reset();
-                                nh.v4_next_retry_ms = 0;
-                                nh.v4_last_error = Some("zombie PDN probe failure".into());
-                                nh.v4_usable = None;
-                                nh.v4_probe_failures = 0;
-                                set_wds_family_usable(false, None);
-                                NATIVE_WDS_V4_CONNECTED.store(false, Ordering::Release);
-                                snap.wds_v4.state = "reconnecting";
-                                v4_rt = None;
-                                let prev_sig = nh
-                                    .last_applied_sig
-                                    .clone()
-                                    .unwrap_or_else(|| AppliedCfgSig::from(&cfg));
-                                teardown_ipa_and_routes(
-                                    &mut nh,
-                                    &flush_if,
-                                    &prev_sig,
-                                    true,
-                                    false,
-                                    &mut snap.warnings,
-                                )
-                                .await;
-                                flush_rmnet_stale_family(
-                                    flush_if.clone(),
-                                    flush_tbl,
-                                    Some(libc::AF_INET as u8),
-                                )
-                                .await;
-                                zombie_reconnected = true;
-                            }
-                        }
-
-                        if let Some(ok) = v6_ok {
-                            let (usable, fails, trigger) =
-                                evaluate_liveness_probe_outcome(nh.v6_probe_failures, ok);
-                            nh.v6_usable = usable;
-                            nh.v6_probe_failures = fails;
-                            set_wds_family_usable(true, usable);
-                            if trigger {
-                                state.push_daemon_log(format!(
-                                    "dataplane: zombie IPv6 PDN detected on {probe_iface} ({fails} consecutive probe failures); triggering surgical IPv6 WDS reconnect"
-                                ));
-                                crate::obs::emit(
-                                    crate::obs::EventKind::BearerChange,
-                                    crate::obs::Severity::Warning,
-                                    format!("Zombie IPv6 PDN detected on {probe_iface}; reconnecting IPv6 bearer"),
-                                    serde_json::json!({
-                                        "family": "v6",
-                                        "iface": probe_iface,
-                                        "reason": "zombie_pdn",
-                                        "failures": fails,
-                                    }),
-                                );
-                                if let (Some(cli), Some(hdl)) = (&nh.v6_client, nh.v6_handle.take()) {
-                                    let _ = wds::stop_network_interface(cli.as_ref(), hdl).await;
-                                }
-                                nh.v6_client = None;
-                                nh.last_v6_ip = None;
-                                nh.last_v6_key = None;
-                                nh.v6_backoff.reset();
-                                nh.v6_next_retry_ms = 0;
-                                nh.v6_last_error = Some("zombie PDN probe failure".into());
-                                nh.v6_usable = None;
-                                nh.v6_probe_failures = 0;
-                                set_wds_family_usable(true, None);
-                                NATIVE_WDS_V6_CONNECTED.store(false, Ordering::Release);
-                                snap.wds_v6.state = "reconnecting";
-                                v6_rt = None;
-                                let prev_sig = nh
-                                    .last_applied_sig
-                                    .clone()
-                                    .unwrap_or_else(|| AppliedCfgSig::from(&cfg));
-                                teardown_ipa_and_routes(
-                                    &mut nh,
-                                    &flush_if,
-                                    &prev_sig,
-                                    false,
-                                    true,
-                                    &mut snap.warnings,
-                                )
-                                .await;
-                                flush_rmnet_stale_family(
-                                    flush_if.clone(),
-                                    flush_tbl,
-                                    Some(libc::AF_INET6 as u8),
-                                )
-                                .await;
-                                zombie_reconnected = true;
-                            }
-                        }
-                    }
-
+                    // 4. Zombie-PDN detection runs off this loop: the wait below schedules a
+                    //    background probe round and step 0b acts on its verdict.
                     let (healthy, sleep_dur, sup_state) = evaluate_native_bearer_health(
                         v4_rt.is_some(),
                         v6_rt.is_some(),
@@ -4981,11 +5998,7 @@ async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                     } else if v4_rt.is_none() && v6_rt.is_none() {
                         NATIVE_CONNECTED_SINCE.store(0, Ordering::Release);
                     }
-                    next_sleep = if zombie_reconnected {
-                        Duration::from_secs(1)
-                    } else {
-                        sleep_dur
-                    };
+                    next_sleep = sleep_dur;
                     snap.supervisor_state = sup_state;
                 }
             }
@@ -5039,10 +6052,56 @@ async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
         snap.wds_rx_overflows = nh.wds_rx_overflows;
         let tw = h.tuning_warnings.lock().unwrap_or_else(|e| e.into_inner()).clone();
         snap.kernel = collect_kernel_telemetry_async(cfg.kernel_tuning, tw, Some(active_iface), cached_tick_procs).await;
+        idle_procs = Some([snap.kernel.ipacm_running, snap.kernel.qcmap_running, snap.kernel.netmgrd_running]);
         if cfg.preserve_ipa_offload && !snap.kernel.ipa_dev_present {
             snap.warnings.push("/dev/ipa device not present".into());
         }
-        refresh_netlink_into(&mut snap, &cfg.iface).await;
+        // Full dumps are the safety net. While the kernel reports changes as events, dump
+        // only when something changed, and otherwise once every 4th pass (~60 s).
+        let nl_events = netlink::event_monitor_active();
+        let nl_gen = netlink::event_generation();
+        let dump_current = last_nl_dump
+            .as_ref()
+            .is_some_and(|(g, iface)| *g == nl_gen && *iface == cfg.iface);
+        if !nl_events || !dump_current || loop_tick.is_multiple_of(4) {
+            refresh_netlink_into(&mut snap, &cfg.iface).await;
+            last_nl_dump = Some((nl_gen, cfg.iface.clone()));
+            if cfg.mode == DataplaneMode::Native {
+                match native_drift_needs_reapply(
+                    &mut nh,
+                    &snap.links,
+                    &snap.addrs,
+                    &snap.routes,
+                    crate::state::mono_ms(),
+                ) {
+                    DriftCheck::Reapply(reason) => {
+                        state.push_daemon_log(format!(
+                            "dataplane: {reason}; re-applying native link configuration"
+                        ));
+                        h.wake.notify_one();
+                    }
+                    // Not repaired yet: this dump must not count as current.
+                    DriftCheck::Deferred => last_nl_dump = None,
+                    DriftCheck::Clean => {}
+                }
+            } else {
+                nh.drift_recheck_at_ms = 0;
+            }
+        } else {
+            let stored = h.snapshot.read().await;
+            snap.links = stored.links.clone();
+            snap.addrs = stored.addrs.clone();
+            snap.routes = stored.routes.clone();
+        }
+        snap.netlink_events_active = nl_events;
+        snap.netlink_drift_reapplies = nh.netlink_drift_reapplies;
+        snap.flow_offload_active = nh.native_nat.as_ref().is_some_and(|st| st.flow_offload);
+        let ind_drops_now = qmi::qrtr::indications_dropped_total();
+        snap.indications_dropped = ind_drops_now;
+        if ind_drops_now != ind_drops_at_start {
+            // Lost while this pass was already past its polls: run another one straight away.
+            h.wake.notify_one();
+        }
         snap.qrtr = qrtr_telemetry_from(b.snapshot());
         let need_services = snap.qrtr.services.is_empty();
         *h.snapshot.write().await = snap;
@@ -5053,9 +6112,95 @@ async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
 
         let sleep_deadline = tokio::time::Instant::now() + next_sleep;
         loop {
+            let probe_wait = if cfg.mode == DataplaneMode::Native && !live_inflight {
+                liveness_probe_due_in(&nh, crate::state::mono_ms())
+            } else {
+                None
+            };
+            let drift_wait = if cfg.mode == DataplaneMode::Native {
+                drift_recheck_due_in(nh.drift_recheck_at_ms, crate::state::mono_ms())
+            } else {
+                None
+            };
             tokio::select! {
                 _ = tokio::time::sleep_until(sleep_deadline) => break,
                 _ = h.wake.notified() => break,
+                _ = async {
+                    match probe_wait {
+                        Some(d) => tokio::time::sleep(d).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    nh.last_liveness_probe_ms = crate::state::mono_ms();
+                    // Our own speed test saturates the bearer; a probe then says nothing.
+                    if !crate::speedtest::is_self_traffic_active() {
+                        let probe_iface = nh.last_resolved_iface.clone().unwrap_or_else(|| cfg.iface.clone());
+                        spawn_liveness_probe(&nh, probe_iface, live_tx.clone());
+                        live_inflight = true;
+                    }
+                }
+                Some(res) = live_rx.recv() => {
+                    live_inflight = false;
+                    let zombie = fold_liveness_result(
+                        &mut nh,
+                        &res,
+                        crate::state::mono_ms(),
+                        crate::obs::failover::is_active(),
+                    );
+                    {
+                        let mut stored = h.snapshot.write().await;
+                        stored.v4_usable = nh.v4_usable;
+                        stored.v6_usable = nh.v6_usable;
+                        stored.v4_probe_failures = nh.v4_probe_failures;
+                        stored.v6_probe_failures = nh.v6_probe_failures;
+                    }
+                    if zombie {
+                        break;
+                    }
+                }
+                kernel_event = async {
+                    tokio::select! {
+                        _ = nl_wake.notified() => true,
+                        // A drift that was rate-limited is looked at again when the limit expires.
+                        _ = async {
+                            match drift_wait {
+                                Some(d) => tokio::time::sleep(d).await,
+                                None => std::future::pending().await,
+                            }
+                        } => false,
+                    }
+                } => {
+                    if kernel_event {
+                        // Let a burst (address + routes of one change) settle, then look once.
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
+                    nh.drift_recheck_at_ms = 0;
+                    let nl_gen = netlink::event_generation();
+                    if let Ok((links, addrs, routes)) = dump_netlink_filtered(&cfg.iface).await {
+                        last_nl_dump = Some((nl_gen, cfg.iface.clone()));
+                        let drift = if cfg.mode == DataplaneMode::Native {
+                            native_drift_needs_reapply(&mut nh, &links, &addrs, &routes, crate::state::mono_ms())
+                        } else {
+                            DriftCheck::Clean
+                        };
+                        if drift == DriftCheck::Deferred {
+                            last_nl_dump = None;
+                        }
+                        {
+                            let mut stored = h.snapshot.write().await;
+                            stored.links = links;
+                            stored.addrs = addrs;
+                            stored.routes = routes;
+                            stored.netlink_drift_reapplies = nh.netlink_drift_reapplies;
+                        }
+                        if let DriftCheck::Reapply(reason) = drift {
+                            state.push_daemon_log(format!(
+                                "dataplane: {reason}; re-applying native link configuration"
+                            ));
+                            break;
+                        }
+                    }
+                }
                 Some(ind) = ind_rx.recv() => {
                     // Process first indication immediately (so WDS PDN drop strips stale rmnet state in <1 ms).
                     // Routine informational NAS_SYS_INFO_IND updates where registration state did not change
@@ -5107,7 +6252,7 @@ async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
         || nh.mwan3_stopped;
     if was_native {
         state.push_daemon_log("dataplane: tearing down native mode cleanly on shutdown");
-        teardown_native_handles(&state, &mut nh, &cfg).await;
+        teardown_native_handles(&state, &mut nh, &cfg, true).await;
         let iface_opt = Some(cfg.iface.clone());
         let _ = tokio::task::spawn_blocking(move || {
             apply_kernel_tuning(KernelTuningProfile::Default, iface_opt.as_deref())
@@ -5128,12 +6273,19 @@ async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
 
 // ── REST Handlers ───────────────────────────────────────────────────────────
 
+/// A supervisor pass normally lands every 15 s; a start attempt can stretch one to ~30 s.
+const STATUS_KERNEL_CACHE_MAX_AGE_SECS: u64 = 45;
+
 async fn get_status() -> Response {
     let h = hub();
     let cfg = h.config.read().await.clone();
     let mut snap = h.snapshot.read().await.clone();
-    let tw = h.tuning_warnings.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    snap.kernel = collect_kernel_telemetry_async(cfg.kernel_tuning, tw, Some(cfg.iface.clone()), None).await;
+    // The supervisor refreshes kernel telemetry every pass; serve that copy. Recompute
+    // (sysfs/procfs reads plus a /proc walk) only when no recent pass has produced one.
+    if now_secs().saturating_sub(snap.updated_at) > STATUS_KERNEL_CACHE_MAX_AGE_SECS {
+        let tw = h.tuning_warnings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        snap.kernel = collect_kernel_telemetry_async(cfg.kernel_tuning, tw, Some(cfg.iface.clone()), None).await;
+    }
     snap.ipa_cli_present = Path::new(&crate::paths::p("/usr/bin/ipa")).exists();
     snap.sfe_loaded = is_sfe_loaded();
     Json(serde_json::json!({
@@ -5276,6 +6428,8 @@ pub struct ConfigReq {
     #[serde(default)]
     pub sfe_fastpath: Option<bool>,
     #[serde(default)]
+    pub flow_offload: Option<bool>,
+    #[serde(default)]
     pub confirm: Option<String>,
 }
 
@@ -5383,6 +6537,9 @@ async fn post_config(
     }
     if let Some(sfe) = req.sfe_fastpath {
         next.sfe_fastpath = sfe;
+    }
+    if let Some(fo) = req.flow_offload {
+        next.flow_offload = fo;
     }
 
     if next.mode == DataplaneMode::Native && next.ippt && next.ippt_mac.is_none() {
@@ -5524,7 +6681,9 @@ mod tests {
     #[test]
     fn reconnect_backoff_follows_exact_schedule() {
         let mut b = ReconnectBackoff::new();
-        assert_eq!(b.next_delay(), Duration::from_secs(5));
+        // First retry is short but never zero; the tail keeps the 60 s cap.
+        assert_eq!(b.next_delay(), Duration::from_secs(1));
+        assert_eq!(b.next_delay(), Duration::from_secs(3));
         assert_eq!(b.next_delay(), Duration::from_secs(10));
         assert_eq!(b.next_delay(), Duration::from_secs(20));
         assert_eq!(b.next_delay(), Duration::from_secs(40));
@@ -5532,7 +6691,7 @@ mod tests {
         assert_eq!(b.next_delay(), Duration::from_secs(60));
         b.reset();
         assert_eq!(b.current_step(), 0);
-        assert_eq!(b.next_delay(), Duration::from_secs(5));
+        assert_eq!(b.next_delay(), Duration::from_secs(1));
     }
 
     #[test]
@@ -5785,8 +6944,15 @@ mod tests {
         };
         assert!(bus_event_should_wake(&added, true));
         assert!(!bus_event_should_wake(&added, false));
-        assert!(!bus_event_should_wake(&removed, true));
-        assert!(!bus_event_should_wake(&removed, false));
+        // Losing a core service invalidates its clients: the supervisor must re-poll.
+        assert!(bus_event_should_wake(&removed, true));
+        assert!(bus_event_should_wake(&removed, false));
+        let removed_other = QrtrBusEvent::ServiceRemoved {
+            service: 0xE3,
+            node: 0,
+            port: 80,
+        };
+        assert!(!bus_event_should_wake(&removed_other, false));
         assert!(bus_event_should_wake(&ssr, true));
         assert!(bus_event_should_wake(&ssr, false));
     }
@@ -5888,7 +7054,7 @@ mod tests {
         assert!(fw4_chain_covers_iface(fw4_set, "rmnet_data1"));
         assert!(!fw4_chain_covers_iface("chain srcnat {\n\t}\n", "rmnet_data1"));
 
-        let script = build_native_nat_nft_script("rmnet_data1", true, 1500).unwrap();
+        let script = build_native_nat_nft_script_ext("rmnet_data1", true, 1500, false, NatTableMode::Flush).unwrap();
         assert!(script.contains("table inet qm_native_nat"));
         assert!(script.contains("oifname \"rmnet_data1\" meta nfproto ipv4 masquerade"));
         assert!(script.contains("oifname \"rmnet_data1\" tcp flags syn / syn,rst tcp option maxseg size set rt mtu"));
@@ -5896,16 +7062,16 @@ mod tests {
         assert!(script.contains("iifname \"rmnet_data1\" meta nfproto ipv6 tcp flags syn / syn,rst tcp option maxseg size > 1440 tcp option maxseg size set 1440"));
 
         // IPPT with skip_nat=true + T-Mobile 1428 MTU: keeps symmetric v4/v6 MSS clamping active with `> {mss}` guard so smaller VPN SYNs are never clamped upward!
-        let ippt_mss = build_native_nat_nft_script("rmnet_data1", false, 1428).unwrap();
+        let ippt_mss = build_native_nat_nft_script_ext("rmnet_data1", false, 1428, false, NatTableMode::Flush).unwrap();
         assert!(!ippt_mss.contains("masquerade"));
         assert!(ippt_mss.contains("oifname \"rmnet_data1\" meta nfproto ipv4 tcp flags syn / syn,rst tcp option maxseg size > 1388 tcp option maxseg size set 1388"));
         assert!(ippt_mss.contains("iifname \"rmnet_data1\" meta nfproto ipv4 tcp flags syn / syn,rst tcp option maxseg size > 1388 tcp option maxseg size set 1388"));
         assert!(ippt_mss.contains("oifname \"rmnet_data1\" meta nfproto ipv6 tcp flags syn / syn,rst tcp option maxseg size > 1368 tcp option maxseg size set 1368"));
         assert!(ippt_mss.contains("iifname \"rmnet_data1\" meta nfproto ipv6 tcp flags syn / syn,rst tcp option maxseg size > 1368 tcp option maxseg size set 1368"));
 
-        assert!(build_native_nat_nft_script("eth0", true, 1500).is_err());
-        assert!(build_native_nat_nft_script("br-lan", true, 1500).is_err());
-        assert!(build_native_nat_nft_script("rmnet_data0\nflush ruleset", true, 1500).is_err());
+        assert!(build_native_nat_nft_script_ext("eth0", true, 1500, false, NatTableMode::Flush).is_err());
+        assert!(build_native_nat_nft_script_ext("br-lan", true, 1500, false, NatTableMode::Flush).is_err());
+        assert!(build_native_nat_nft_script_ext("rmnet_data0\nflush ruleset", true, 1500, false, NatTableMode::Flush).is_err());
 
         // Dual-stack WDS MTU `.min()` across reported non-zero mtu4/mtu6
         assert_eq!(resolve_dual_stack_link_mtu(Some(1428), Some(1440)), 1428);
@@ -6269,6 +7435,7 @@ mod tests {
                 msg_id: nas::NAS_SYS_INFO_IND,
                 tlvs: vec![(0x01, vec![i as u8])],
                 tag: "NAS",
+                client_port: 7,
             })
             .await
             .unwrap();
@@ -6321,12 +7488,618 @@ mod tests {
     }
 
     #[test]
-    fn zombie_pdn_liveness_probe_triggers_after_three_consecutive_failures() {
-        assert_eq!(evaluate_liveness_probe_outcome(0, true), (Some(true), 0, false));
-        assert_eq!(evaluate_liveness_probe_outcome(0, false), (Some(false), 1, false));
-        assert_eq!(evaluate_liveness_probe_outcome(1, false), (Some(false), 2, false));
-        assert_eq!(evaluate_liveness_probe_outcome(2, false), (Some(false), 3, true));
+    fn zombie_pdn_needs_three_consecutive_failures_and_a_minimum_streak() {
+        assert_eq!(evaluate_liveness_probe_outcome(0, true, 0, 30_000), (Some(true), 0, false));
+        assert_eq!(evaluate_liveness_probe_outcome(0, false, 0, 30_000), (Some(false), 1, false));
+        assert_eq!(evaluate_liveness_probe_outcome(1, false, 5_000, 30_000), (Some(false), 2, false));
+        // Three failures inside a short stall are not a zombie yet; the same count over a
+        // long enough streak is.
+        assert_eq!(evaluate_liveness_probe_outcome(2, false, 10_000, 30_000), (Some(false), 3, false));
+        assert_eq!(evaluate_liveness_probe_outcome(6, false, 30_000, 30_000), (Some(false), 7, true));
+        assert_eq!(evaluate_liveness_probe_outcome(2, false, 60_000, 30_000), (Some(false), 3, true));
+        assert_eq!(evaluate_liveness_probe_outcome(254, false, 0, 30_000), (Some(false), 255, false));
+        assert_eq!(evaluate_liveness_probe_outcome(255, false, 30_000, 30_000), (Some(false), 255, true));
         // A passing probe resets failure streak cleanly.
-        assert_eq!(evaluate_liveness_probe_outcome(2, true), (Some(true), 0, false));
+        assert_eq!(evaluate_liveness_probe_outcome(2, true, 10_000, 30_000), (Some(true), 0, false));
     }
+    #[test]
+    fn fw4_coverage_understands_wildcards_sets_and_negation() {
+        assert!(nft_ifname_pattern_matches("rmnet_data*", "rmnet_data1"));
+        assert!(nft_ifname_pattern_matches("rmnet*", "rmnet_data1"));
+        assert!(!nft_ifname_pattern_matches("rmnet_data1*", "rmnet_data0"));
+        assert!(!nft_ifname_pattern_matches("*", "rmnet_data1"));
+        assert!(!nft_ifname_pattern_matches("rmnet_data1", "rmnet_data10"));
+
+        let wildcard = "chain srcnat {\n\t\toifname \"rmnet_data*\" jump srcnat_wan\n\t}\n";
+        assert!(fw4_chain_covers_iface(wildcard, "rmnet_data1"));
+        assert!(!fw4_chain_covers_iface(wildcard, "wwan0"));
+        let wrapped_set = "chain srcnat {\n\t\toifname { \"eth1\",\n\t\t\t\"rmnet_data1\" } jump srcnat_wan\n\t}\n";
+        assert!(fw4_chain_covers_iface(wrapped_set, "rmnet_data1"));
+        let negated = "chain srcnat {\n\t\toifname != \"rmnet_data1\" jump srcnat_lan\n\t}\n";
+        assert!(!fw4_chain_covers_iface(negated, "rmnet_data1"));
+        // An inbound match on the same name is not coverage of the outbound direction.
+        let inbound = "chain x {\n\t\tiifname \"rmnet_data1\" accept\n\t}\n";
+        assert!(!fw4_chain_covers_iface(inbound, "rmnet_data1"));
+        assert_eq!(
+            nft_rule_ifname_patterns("iifname \"br-lan\" oifname { \"a\", \"b*\" } accept", "oifname"),
+            vec!["a".to_string(), "b*".to_string()]
+        );
+    }
+
+    #[test]
+    fn fw4_forward_plan_adds_only_what_is_missing_and_drops_stale_rules() {
+        let chain = |body: &str| format!("table inet fw4 {{\n\tchain accept_to_wan {{\n{body}\t}}\n}}\n");
+
+        // Nothing for the iface yet: add ours.
+        let p = plan_native_fw4_forward(&chain("\t\toifname \"eth1\" counter accept # handle 9\n"), "rmnet_data1");
+        assert!(p.needs_add() && p.native_owned() && p.stale_handles.is_empty());
+        assert_eq!(
+            build_native_fw4_forward_ops(&p, "rmnet_data1").unwrap(),
+            "add rule inet fw4 accept_to_wan oifname \"rmnet_data1\" counter accept comment \"qm_native\"\n"
+        );
+
+        // Ours is already there: a heal must not stack a duplicate.
+        let present = chain("\t\toifname \"rmnet_data1\" counter accept comment \"qm_native\" # handle 77\n");
+        let p = plan_native_fw4_forward(&present, "rmnet_data1");
+        assert!(!p.needs_add() && p.native_present && p.stale_handles.is_empty());
+        assert_eq!(build_native_fw4_forward_ops(&p, "rmnet_data1").unwrap(), "");
+
+        // Interface changed: the old accept goes, the new one is added, duplicates collapse.
+        let moved = chain(concat!(
+            "\t\toifname \"rmnet_data0\" counter accept comment \"qm_native\" # handle 41\n",
+            "\t\toifname \"rmnet_data1\" counter accept comment \"qm_native\" # handle 42\n",
+            "\t\toifname \"rmnet_data1\" counter accept comment \"qm_native\" # handle 43\n",
+        ));
+        let p = plan_native_fw4_forward(&moved, "rmnet_data1");
+        assert!(p.native_present && !p.needs_add());
+        assert_eq!(p.stale_handles, vec![41, 43]);
+        assert_eq!(
+            build_native_fw4_forward_ops(&p, "rmnet_data1").unwrap(),
+            "delete rule inet fw4 accept_to_wan handle 41\ndelete rule inet fw4 accept_to_wan handle 43\n"
+        );
+
+        // fw4 itself accepts the iface (wildcard): ours is redundant and is removed.
+        let covered = chain(concat!(
+            "\t\toifname \"rmnet_data*\" counter accept comment \"!fw4: accept wan IPv4/IPv6 traffic\" # handle 5\n",
+            "\t\toifname \"rmnet_data1\" counter accept comment \"qm_native\" # handle 60\n",
+        ));
+        let p = plan_native_fw4_forward(&covered, "rmnet_data1");
+        assert!(p.covered_by_fw4 && !p.native_owned() && !p.needs_add());
+        assert_eq!(p.stale_handles, vec![60]);
+
+        // fw4's NAT-leak guard matches the iface but drops: that is not coverage.
+        let guard_only = chain(
+            "\t\tmeta nfproto ipv4 oifname \"rmnet_data1\" ct state invalid counter drop comment \"!fw4: Prevent NAT leakage\" # handle 4\n",
+        );
+        assert!(plan_native_fw4_forward(&guard_only, "rmnet_data1").needs_add());
+
+        let include = build_native_fw4_include("rmnet_data1").unwrap();
+        assert!(include.contains("chain accept_to_wan {\n\toifname \"rmnet_data1\" counter accept comment \"qm_native\"\n}\n"));
+        assert!(build_native_fw4_include("eth0").is_err());
+        assert!(build_native_fw4_forward_ops(&Fw4ForwardPlan::default(), "br-lan; flush ruleset").is_err());
+    }
+
+    #[test]
+    fn native_nft_script_replaces_the_table_atomically_and_gates_flow_offload() {
+        let plain = build_native_nat_nft_script_ext("rmnet_data1", true, 1428, false, NatTableMode::Recreate).unwrap();
+        assert!(plain.starts_with(
+            "add table inet qm_native_nat\ndelete table inet qm_native_nat\nadd table inet qm_native_nat\n"
+        ));
+        assert!(!plain.contains("flowtable") && !plain.contains("flow add"));
+        assert!(plain.contains("masquerade"));
+
+        let ft = build_native_nat_nft_script_ext("rmnet_data1", true, 1428, true, NatTableMode::Flush).unwrap();
+        assert!(ft.starts_with("add table inet qm_native_nat\nflush table inet qm_native_nat\n"));
+        assert!(ft.contains(
+            "add flowtable inet qm_native_nat qm_ft { hook ingress priority filter; devices = { \"br-lan\", \"rmnet_data1\" }; }"
+        ));
+        // SYNs must hit the MSS clamp before a flow can be offloaded.
+        let clamp = ft.find("maxseg size set 1388").unwrap();
+        let offload = ft.find("flow add @qm_ft").unwrap();
+        assert!(clamp < offload);
+        assert!(ft.contains("ct state established flow add @qm_ft"));
+        assert!(build_native_nat_nft_script_ext("eth0", true, 1500, true, NatTableMode::Recreate).is_err());
+
+        assert!(flow_offload_refusal(true, false, false).unwrap().contains("IPA"));
+        assert!(flow_offload_refusal(false, true, false).unwrap().contains("Passthrough"));
+        assert!(flow_offload_refusal(false, false, true).unwrap().contains("SFE"));
+        assert!(flow_offload_refusal(false, false, false).is_none());
+
+        // Off by default, and a change re-applies the firewall.
+        let mut cfg = DataplaneConfig::default();
+        assert!(!cfg.flow_offload);
+        let base = AppliedCfgSig::from(&cfg);
+        cfg.flow_offload = true;
+        assert_ne!(base, AppliedCfgSig::from(&cfg));
+        assert!(!bearer_restart_needed(Some(&base), &AppliedCfgSig::from(&cfg)));
+        let mut warns = Vec::new();
+        assert!(!effective_flow_offload(&cfg, &mut warns), "IPA offload is preserved by default");
+        assert_eq!(warns.len(), 1);
+    }
+
+    fn fake_nft(sbx: &crate::paths::TestSandbox, fail_on: &str) {
+        let root = sbx.root.display();
+        sbx.write_exec(
+            "/usr/sbin/nft",
+            &format!(
+                "#!/bin/sh\nR={root}\nif [ \"$1\" = \"-f\" ]; then\n  body=$(cat)\n  printf 'LOAD\\n%s\\nEND\\n' \"$body\" >> $R/nft.log\n  case \"$body\" in *{fail_on}*) echo refused >&2; exit 1;; esac\n  exit 0\nfi\necho \"CMD $*\" >> $R/nft.log\ncase \"$*\" in\n  \"list chain inet fw4 srcnat\") cat $R/srcnat.txt 2>/dev/null; exit 0;;\n  \"-a list chain inet fw4 accept_to_wan\") cat $R/accept.txt 2>/dev/null || exit 1;;\n  \"list table inet qm_native_nat\") [ -f $R/table_present ] || exit 1;;\nesac\nexit 0\n"
+            ),
+        );
+    }
+
+    fn nft_loads(sbx: &crate::paths::TestSandbox) -> Vec<String> {
+        let log = fs::read_to_string(sbx.root.join("nft.log")).unwrap_or_default();
+        log.split("LOAD\n")
+            .skip(1)
+            .map(|chunk| chunk.split("END\n").next().unwrap_or("").to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn native_nat_is_one_transaction_and_heal_adds_only_the_missing_rule() {
+        let sbx = crate::paths::TestSandbox::new("dp_nat_atomic");
+        fake_nft(&sbx, "@@never@@");
+        fs::create_dir_all(sbx.root.join("etc/nftables.d")).unwrap();
+        let fw4_log = sbx.root.join("fw4.log");
+        sbx.write_exec("/bin/fw4", &format!("#!/bin/sh\necho \"$*\" >> {}\nexit 0\n", fw4_log.display()));
+        let accept = |body: &str| {
+            sbx.write(
+                "accept.txt",
+                format!("table inet fw4 {{\n\tchain accept_to_wan {{\n{body}\t}}\n}}\n"),
+            );
+        };
+        let own = "\t\toifname \"eth1\" counter accept # handle 9\n";
+        accept(&format!(
+            "{own}\t\toifname \"rmnet_data0\" counter accept comment \"qm_native\" # handle 41\n"
+        ));
+        let include = sbx.root.join("etc/nftables.d/30-cellcore-native-forward.nft");
+
+        crate::paths::TEST_ENV
+            .scope(sbx.env(), async {
+                let mut nh = NativeHandles::new();
+                let mut warns = Vec::new();
+                apply_native_nat(&mut nh, "rmnet_data1", true, 1428, false, &mut warns).await;
+                assert!(warns.is_empty(), "{warns:?}");
+                // Nothing slow before the route: the include is written and checked afterwards.
+                assert!(!include.exists() && !fw4_log.exists());
+                sync_native_fw4_include(&mut nh, &mut warns).await;
+
+                let loads = nft_loads(&sbx);
+                assert_eq!(loads.len(), 1, "table and forward rule must go in as one transaction");
+                let tx = &loads[0];
+                assert!(tx.contains("add table inet qm_native_nat"));
+                assert!(tx.contains("oifname \"rmnet_data1\" meta nfproto ipv4 masquerade"));
+                assert!(tx.contains("maxseg size set 1388"));
+                assert!(tx.contains("delete rule inet fw4 accept_to_wan handle 41"));
+                assert!(tx.contains(
+                    "add rule inet fw4 accept_to_wan oifname \"rmnet_data1\" counter accept comment \"qm_native\""
+                ));
+                let log = fs::read_to_string(sbx.root.join("nft.log")).unwrap();
+                assert!(!log.contains("CMD delete"), "nothing may be torn down before the reload: {log}");
+
+                let st = nh.native_nat.clone().unwrap();
+                assert!(st.nft_table && st.fw4_forward && !st.flow_offload);
+                assert_eq!(fs::read_to_string(&include).unwrap(), build_native_fw4_include("rmnet_data1").unwrap());
+                assert_eq!(fs::read_to_string(&fw4_log).unwrap(), "check\n");
+
+                // Refresh with the rule in place: still one transaction, no duplicate rule,
+                // and an unchanged include is neither rewritten nor re-validated.
+                accept(&format!(
+                    "{own}\t\toifname \"rmnet_data1\" counter accept comment \"qm_native\" # handle 50\n"
+                ));
+                apply_native_nat(&mut nh, "rmnet_data1", true, 1428, false, &mut warns).await;
+                sync_native_fw4_include(&mut nh, &mut warns).await;
+                let loads = nft_loads(&sbx);
+                assert_eq!(loads.len(), 2);
+                assert!(loads[1].contains("add table inet qm_native_nat"));
+                assert!(!loads[1].contains("fw4"));
+                assert_eq!(fs::read_to_string(&fw4_log).unwrap(), "check\n");
+
+                // fw4 reload wiped the accept rule; the NAT table is intact.
+                sbx.write("table_present", "");
+                accept(own);
+                assert!(heal_native_firewall_if_needed(&mut nh, "rmnet_data1", true, 1428, false, &mut warns).await);
+                let loads = nft_loads(&sbx);
+                assert_eq!(loads.len(), 3);
+                assert_eq!(
+                    loads[2].trim(),
+                    "add rule inet fw4 accept_to_wan oifname \"rmnet_data1\" counter accept comment \"qm_native\"",
+                    "heal must not rebuild the NAT/MSS table when only the forward rule is missing"
+                );
+
+                // Everything in place: heal is a no-op.
+                accept(&format!(
+                    "{own}\t\toifname \"rmnet_data1\" counter accept comment \"qm_native\" # handle 51\n"
+                ));
+                assert!(!heal_native_firewall_if_needed(&mut nh, "rmnet_data1", true, 1428, false, &mut warns).await);
+                assert_eq!(nft_loads(&sbx).len(), 3);
+
+                // Table gone (firewall restart flushed the ruleset): reload it in one piece.
+                fs::remove_file(sbx.root.join("table_present")).unwrap();
+                assert!(heal_native_firewall_if_needed(&mut nh, "rmnet_data1", true, 1428, false, &mut warns).await);
+                assert!(nft_loads(&sbx)[3].contains("add table inet qm_native_nat"));
+                assert!(warns.is_empty(), "{warns:?}");
+
+                // A bearer drop keeps the include; leaving native mode removes it.
+                teardown_native_nat(&mut nh, &mut warns).await;
+                assert!(include.exists());
+                cleanup_orphaned_native_firewall_rules(&mut warns, false).await;
+                assert!(include.exists());
+                cleanup_orphaned_native_firewall_rules(&mut warns, true).await;
+                assert!(!include.exists());
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn rejected_fw4_include_is_removed_and_refused_flowtable_falls_back() {
+        let sbx = crate::paths::TestSandbox::new("dp_nat_fallback");
+        fake_nft(&sbx, "flowtable");
+        fs::create_dir_all(sbx.root.join("etc/nftables.d")).unwrap();
+        let fw4_log = sbx.root.join("fw4.log");
+        sbx.write_exec(
+            "/bin/fw4",
+            &format!("#!/bin/sh\necho \"$*\" >> {}\necho 'syntax error' >&2\nexit 1\n", fw4_log.display()),
+        );
+        sbx.write("accept.txt", "table inet fw4 {\n\tchain accept_to_wan {\n\t}\n}\n");
+        let include = sbx.root.join("etc/nftables.d/30-cellcore-native-forward.nft");
+
+        crate::paths::TEST_ENV
+            .scope(sbx.env(), async {
+                let mut nh = NativeHandles::new();
+                let mut warns = Vec::new();
+                apply_native_nat(&mut nh, "rmnet_data1", true, 1500, true, &mut warns).await;
+                sync_native_fw4_include(&mut nh, &mut warns).await;
+
+                // The kernel refused the flowtable: same transaction again without it.
+                let loads = nft_loads(&sbx);
+                assert_eq!(loads.len(), 2);
+                assert!(loads[0].contains("add flowtable"));
+                assert!(!loads[1].contains("flowtable") && !loads[1].contains("flow add"));
+                assert!(loads[1].contains("masquerade"));
+                assert!(loads[1].contains("add rule inet fw4 accept_to_wan oifname \"rmnet_data1\""));
+                let st = nh.native_nat.clone().unwrap();
+                assert!(st.nft_table && st.fw4_forward && !st.flow_offload);
+                assert!(warns.iter().any(|w| w.contains("flow offload not applied")), "{warns:?}");
+
+                // fw4 rejected the include: it must not stay on disk, and is not retried.
+                assert!(!include.exists());
+                assert!(warns.iter().any(|w| w.contains("native fw4 include not installed")), "{warns:?}");
+                assert_eq!(fs::read_to_string(&fw4_log).unwrap(), "check\n");
+                warns.clear();
+                apply_native_nat(&mut nh, "rmnet_data1", true, 1500, false, &mut warns).await;
+                sync_native_fw4_include(&mut nh, &mut warns).await;
+                assert!(!include.exists());
+                assert_eq!(fs::read_to_string(&fw4_log).unwrap(), "check\n");
+                assert!(warns.is_empty(), "{warns:?}");
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn stale_rule_handle_is_retried_and_fallback_never_deletes_the_table_first() {
+        // 1. fw4 reloads between the chain listing and the load: handle 41 is gone, the
+        //    kernel rejects the transaction. The chain is read again and the same single
+        //    transaction is sent once more, without the stale delete.
+        let sbx = crate::paths::TestSandbox::new("dp_nat_stale_handle");
+        let root = sbx.root.display().to_string();
+        sbx.write_exec(
+            "/usr/sbin/nft",
+            &format!(
+                "#!/bin/sh\nR={root}\nif [ \"$1\" = \"-f\" ]; then\n  body=$(cat)\n  printf 'LOAD\\n%s\\nEND\\n' \"$body\" >> $R/nft.log\n  case \"$body\" in *\"handle 41\"*) echo 'No such file or directory' >&2; exit 1;; esac\n  exit 0\nfi\necho \"CMD $*\" >> $R/nft.log\ncase \"$*\" in\n  \"-a list chain inet fw4 accept_to_wan\") if [ -f $R/listed ]; then cat $R/accept2.txt; else : > $R/listed; cat $R/accept.txt; fi;;\nesac\nexit 0\n"
+            ),
+        );
+        sbx.write(
+            "accept.txt",
+            "table inet fw4 {\n\tchain accept_to_wan {\n\t\toifname \"rmnet_data0\" counter accept comment \"qm_native\" # handle 41\n\t}\n}\n",
+        );
+        sbx.write("accept2.txt", "table inet fw4 {\n\tchain accept_to_wan {\n\t}\n}\n");
+        crate::paths::TEST_ENV
+            .scope(sbx.env(), async {
+                let mut nh = NativeHandles::new();
+                let mut warns = Vec::new();
+                apply_native_nat(&mut nh, "rmnet_data1", true, 1428, false, &mut warns).await;
+                assert!(warns.is_empty(), "{warns:?}");
+                let loads = nft_loads(&sbx);
+                assert_eq!(loads.len(), 2, "one rejected transaction, one retry");
+                assert!(loads[0].contains("delete rule inet fw4 accept_to_wan handle 41"));
+                assert!(loads[1].contains("add table inet qm_native_nat"));
+                assert!(loads[1].contains("masquerade"));
+                assert!(!loads[1].contains("handle 41"));
+                assert!(loads[1].contains("add rule inet fw4 accept_to_wan oifname \"rmnet_data1\""));
+                let log = fs::read_to_string(sbx.root.join("nft.log")).unwrap();
+                assert!(!log.contains("CMD delete"), "{log}");
+                let st = nh.native_nat.clone().unwrap();
+                assert!(st.nft_table && st.fw4_forward);
+            })
+            .await;
+
+        // 2. The combined transaction keeps failing: table and forward rule go in as two
+        //    loads, and the old table is replaced inside its own transaction instead of
+        //    being deleted up front.
+        let sbx = crate::paths::TestSandbox::new("dp_nat_split_fallback");
+        fake_nft(&sbx, "qm_native_nat*accept_to_wan");
+        sbx.write("accept.txt", "table inet fw4 {\n\tchain accept_to_wan {\n\t}\n}\n");
+        crate::paths::TEST_ENV
+            .scope(sbx.env(), async {
+                let mut nh = NativeHandles::new();
+                let mut warns = Vec::new();
+                apply_native_nat(&mut nh, "rmnet_data1", true, 1428, false, &mut warns).await;
+                assert!(warns.is_empty(), "{warns:?}");
+                let loads = nft_loads(&sbx);
+                assert_eq!(loads.len(), 3, "rejected transaction, table alone, forward rule alone: {loads:?}");
+                assert!(loads[1].contains("add table inet qm_native_nat\ndelete table inet qm_native_nat\nadd table"));
+                assert!(loads[1].contains("masquerade") && !loads[1].contains("fw4"));
+                assert_eq!(
+                    loads[2].trim(),
+                    "add rule inet fw4 accept_to_wan oifname \"rmnet_data1\" counter accept comment \"qm_native\""
+                );
+                let log = fs::read_to_string(sbx.root.join("nft.log")).unwrap();
+                assert!(!log.contains("CMD delete"), "no standalone table delete: {log}");
+                let st = nh.native_nat.clone().unwrap();
+                assert!(st.nft_table && st.fw4_forward);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn config_change_keeps_nat_in_place_for_the_atomic_refresh() {
+        let sbx = crate::paths::TestSandbox::new("dp_cfg_keep_nat");
+        fake_nft(&sbx, "@@never@@");
+        sbx.write(
+            "accept.txt",
+            "table inet fw4 {\n\tchain accept_to_wan {\n\t\toifname \"rmnet_data1\" counter accept comment \"qm_native\" # handle 50\n\t}\n}\n",
+        );
+        crate::paths::TEST_ENV
+            .scope(sbx.env(), async {
+                assert!(native_nat_refresh_is_atomic());
+                let cfg = DataplaneConfig::default();
+                let mut nh = NativeHandles::new();
+                let mut warns = Vec::new();
+                apply_native_nat(&mut nh, "rmnet_data1", true, 1428, false, &mut warns).await;
+                nh.last_applied_sig = Some(AppliedCfgSig::from(&cfg));
+                nh.last_resolved_iface = Some("rmnet_data1".into());
+
+                // Reconfiguration with the bearer up (ippt, manageDns, flowOffload, ...).
+                teardown_ipa_and_dns(&mut nh, &cfg, false, true, &mut warns).await;
+                let log = fs::read_to_string(sbx.root.join("nft.log")).unwrap();
+                assert!(!log.contains("CMD delete"), "NAT and forward rule must stay until replaced: {log}");
+                assert!(nh.native_nat.is_some());
+                assert!(nh.last_applied_sig.is_none());
+                // The re-apply (masquerade no longer wanted) replaces the table in one transaction.
+                apply_native_nat(&mut nh, "rmnet_data1", false, 1428, false, &mut warns).await;
+                let loads = nft_loads(&sbx);
+                assert_eq!(loads.len(), 2);
+                assert!(loads[1].contains("delete table inet qm_native_nat\nadd table inet qm_native_nat"));
+                assert!(!loads[1].contains("masquerade"));
+                assert!(!fs::read_to_string(sbx.root.join("nft.log")).unwrap().contains("CMD delete"));
+
+                // Leaving native mode / losing the bearer really removes it.
+                teardown_ipa_and_dns(&mut nh, &cfg, false, false, &mut warns).await;
+                let log = fs::read_to_string(sbx.root.join("nft.log")).unwrap();
+                assert!(log.contains("CMD delete table inet qm_native_nat"), "{log}");
+                assert!(log.contains("CMD delete rule inet fw4 accept_to_wan handle 50"), "{log}");
+                assert!(nh.native_nat.is_none());
+                assert!(warns.is_empty(), "{warns:?}");
+            })
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn liveness_races_both_targets_and_rechecks_failures_quickly() {
+        let slow_fail = || async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            false
+        };
+        let fast_ok = || async {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            true
+        };
+        let t0 = tokio::time::Instant::now();
+        assert!(race_first_success(slow_fail(), fast_ok()).await);
+        assert!(race_first_success(fast_ok(), slow_fail()).await);
+        assert!(t0.elapsed() < Duration::from_millis(200), "a live target must not wait for the dead one");
+
+        // Both dead: one timeout, not two back to back.
+        let t1 = tokio::time::Instant::now();
+        assert!(!race_first_success(slow_fail(), slow_fail()).await);
+        assert!(t1.elapsed() < Duration::from_secs(4));
+
+        assert_eq!(liveness_probe_interval_ms(false, false), 60_000);
+        assert_eq!(liveness_probe_interval_ms(true, false), 5_000);
+        assert_eq!(liveness_probe_interval_ms(false, true), 5_000);
+
+        // Verdicts from a replaced or dropped session are ignored.
+        assert_eq!(liveness_verdict_applies(Some(false), 3, 3, true), Some(false));
+        assert_eq!(liveness_verdict_applies(Some(false), 2, 3, true), None);
+        assert_eq!(liveness_verdict_applies(Some(false), 3, 3, false), None);
+        assert_eq!(liveness_verdict_applies(None, 3, 3, true), None);
+
+        let mut nh = NativeHandles::new();
+        let stale = LivenessResult {
+            v4: Some(false),
+            v6: Some(false),
+            v4_session: 9,
+            v6_session: 9,
+        };
+        assert!(!fold_liveness_result(&mut nh, &stale, 1_000, true));
+        assert_eq!((nh.v4_probe_failures, nh.v6_probe_failures), (0, 0));
+        assert!(!nh.v4_zombie_pending && !nh.v6_zombie_pending);
+    }
+
+    #[test]
+    fn short_outage_is_not_a_zombie_but_a_sustained_one_is() {
+        let (fail, ok) = (Some(false), Some(true));
+
+        // Modem carrying the house: probes fail at T+3, +8, +13 s (3 s timeout, 5 s retry
+        // cadence). A 15 s radio stall produces three failures and must not reconnect.
+        let mut nh = NativeHandles::new();
+        let t0 = 500_000u64;
+        for at in [3_000u64, 8_000, 13_000] {
+            assert!(!fold_liveness_verdicts(&mut nh, fail, None, t0 + at, true), "failure at {at} ms");
+        }
+        assert_eq!(nh.v4_probe_failures, 3);
+        assert_eq!(nh.v4_usable, Some(false));
+        assert!(!nh.v4_zombie_pending, "a 15 s outage must not tear the bearer down");
+        // The link recovers: the streak is forgotten.
+        assert!(!fold_liveness_verdicts(&mut nh, ok, None, t0 + 18_000, true));
+        assert_eq!((nh.v4_probe_failures, nh.v4_usable), (0, Some(true)));
+
+        // A new outage that lasts: no verdict before the streak spans 30 s, one after.
+        let t1 = t0 + 100_000;
+        let mut at = 3_000u64;
+        while at < 33_000 {
+            assert!(!fold_liveness_verdicts(&mut nh, fail, None, t1 + at, true), "failure at {at} ms");
+            at += 5_000;
+        }
+        assert!(!nh.v4_zombie_pending);
+        assert!(fold_liveness_verdicts(&mut nh, fail, None, t1 + 33_000, true));
+        assert!(nh.v4_zombie_pending && !nh.v6_zombie_pending);
+
+        // Standby needs a 60 s streak; IPv6 is tracked on its own clock.
+        let mut nh = NativeHandles::new();
+        assert!(!fold_liveness_verdicts(&mut nh, ok, fail, t0 + 3_000, false));
+        let mut at = 8_000u64;
+        while at < 63_000 {
+            assert!(!fold_liveness_verdicts(&mut nh, ok, fail, t0 + at, false), "standby failure at {at} ms");
+            at += 5_000;
+        }
+        assert!(fold_liveness_verdicts(&mut nh, ok, fail, t0 + 63_000, false));
+        assert!(nh.v6_zombie_pending && !nh.v4_zombie_pending);
+        assert_eq!(nh.v4_probe_failures, 0);
+        assert_eq!(liveness_zombie_min_streak_ms(true), 30_000);
+        assert_eq!(liveness_zombie_min_streak_ms(false), 60_000);
+        set_wds_family_usable(false, None);
+        set_wds_family_usable(true, None);
+    }
+
+    #[test]
+    fn netlink_drift_detects_external_changes_to_the_managed_interface() {
+        let link = |up: bool| NetlinkLink {
+            ifindex: 7,
+            name: "rmnet_data1".into(),
+            up,
+            lower_up: up,
+            mtu: 1428,
+            kind: Some("rmnet".into()),
+            rmnet_mux_id: Some(2),
+            master_index: None,
+        };
+        let addr = |family: i32, address: &str, plen: u8| NetlinkAddr {
+            ifindex: 7,
+            family: family as u8,
+            address: address.into(),
+            prefix_len: plen,
+            scope: 0,
+        };
+        let default = |family: i32, table: u32| NetlinkRoute {
+            family: family as u8,
+            dst: if family == libc::AF_INET { "0.0.0.0/0".into() } else { "::/0".into() },
+            dst_len: 0,
+            gateway: None,
+            oif: Some(7),
+            table,
+            priority: None,
+        };
+        let table = netlink::TABLE_MAIN;
+        let links = vec![link(true)];
+        let addrs = vec![
+            addr(libc::AF_INET, "100.64.10.20", 29),
+            addr(libc::AF_INET6, "2607:fb90:1234:5678::1", 64),
+        ];
+        let routes = vec![default(libc::AF_INET, table), default(libc::AF_INET6, table)];
+        let v4 = Some("100.64.10.20");
+        // Same address in a different textual form must still match.
+        let v6 = Some("2607:fb90:1234:5678:0:0:0:1");
+
+        let drift = |links: &[NetlinkLink], addrs: &[NetlinkAddr], routes: &[NetlinkRoute]| {
+            native_netlink_drift(links, addrs, routes, "rmnet_data1", table, v4, v6)
+        };
+        assert_eq!(drift(&links, &addrs, &routes), None);
+        // Nothing is expected for a family that is not connected.
+        assert_eq!(native_netlink_drift(&links, &[], &[], "rmnet_data1", table, None, None), None);
+        assert_eq!(native_netlink_drift(&[], &[], &[], "rmnet_data1", table, None, None), None);
+
+        // The link itself: every connected family is affected.
+        let d = drift(&[], &addrs, &routes).unwrap();
+        assert!(d.reason.contains("disappeared") && d.v4 && d.v6);
+        let d = drift(&[link(false)], &addrs, &routes).unwrap();
+        assert!(d.reason.contains("set down") && d.v4 && d.v6);
+        let d = native_netlink_drift(&[link(false)], &addrs, &routes, "rmnet_data1", table, v4, None).unwrap();
+        assert!(d.v4 && !d.v6);
+
+        // An address or route: only its own family is re-applied.
+        let d = drift(&links, &addrs[1..], &routes).unwrap();
+        assert!(d.reason.contains("IPv4 address") && d.v4 && !d.v6);
+        let d = drift(&links, &addrs, &routes[1..]).unwrap();
+        assert!(d.reason.contains("IPv4 default route") && d.v4 && !d.v6);
+        let d = drift(&links, &addrs, &routes[..1]).unwrap();
+        assert!(d.reason.contains("IPv6 default route") && !d.v4 && d.v6);
+        let d = drift(&links, &addrs[..1], &routes).unwrap();
+        assert!(d.reason.contains("IPv6 address") && !d.v4 && d.v6);
+        let d = drift(&links, &addrs, &[]).unwrap();
+        assert!(d.v4 && d.v6 && d.reason.contains("IPv4 default route") && d.reason.contains("IPv6 default route"));
+        // A default route in another table does not count.
+        let wrong_table = vec![default(libc::AF_INET, 100), default(libc::AF_INET6, table)];
+        let d = drift(&links, &addrs, &wrong_table).unwrap();
+        assert!(d.v4 && !d.v6);
+
+        let mut nh = NativeHandles::new();
+        assert_eq!(native_drift_needs_reapply(&mut nh, &[], &[], &[], 1_000), DriftCheck::Clean, "nothing applied yet");
+        assert_eq!(drift_recheck_due_in(0, 5_000), None);
+        assert_eq!(drift_recheck_due_in(20_000, 5_000), Some(Duration::from_millis(15_000)));
+        assert_eq!(drift_recheck_due_in(20_000, 25_000), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn rate_limited_netlink_drift_is_deferred_and_repaired_per_family() {
+        let v4_route = || {
+            Some(NetlinkDrift {
+                reason: "IPv4 default route via rmnet_data1 missing".into(),
+                v4: true,
+                v6: false,
+            })
+        };
+        let mut nh = NativeHandles::new();
+        let t0 = 1_000_000u64;
+        assert_eq!(rate_limit_drift(&mut nh, None, t0), DriftCheck::Clean);
+
+        // First removal of the IPv4 default route: repaired at once, IPv4 only.
+        let check = rate_limit_drift(&mut nh, v4_route(), t0);
+        assert!(matches!(check, DriftCheck::Reapply(ref r) if r.contains("IPv4 default route")), "{check:?}");
+        assert!(nh.force_reapply_v4 && !nh.force_reapply_v6, "the healthy family must be left alone");
+        assert_eq!((nh.netlink_drift_reapplies, nh.drift_recheck_at_ms), (1, 0));
+        nh.force_reapply_v4 = false;
+
+        // Removed again 4 s later: inside the rate limit, so deferred, not dropped.
+        assert_eq!(rate_limit_drift(&mut nh, v4_route(), t0 + 4_000), DriftCheck::Deferred);
+        assert!(!nh.force_reapply_v4 && !nh.force_reapply_v6);
+        assert_eq!(nh.netlink_drift_reapplies, 1);
+        assert_eq!(nh.drift_recheck_at_ms, t0 + DRIFT_REAPPLY_MIN_INTERVAL_MS);
+        assert_eq!(
+            drift_recheck_due_in(nh.drift_recheck_at_ms, t0 + 4_000),
+            Some(Duration::from_millis(11_000)),
+            "the wait loop must wake when the limit expires"
+        );
+
+        // At that deadline the drift is still there: it is repaired now.
+        let check = rate_limit_drift(&mut nh, v4_route(), t0 + DRIFT_REAPPLY_MIN_INTERVAL_MS);
+        assert!(matches!(check, DriftCheck::Reapply(_)), "{check:?}");
+        assert!(nh.force_reapply_v4 && !nh.force_reapply_v6);
+        assert_eq!((nh.netlink_drift_reapplies, nh.drift_recheck_at_ms), (2, 0));
+
+        // A deferred drift that healed by itself clears the deadline.
+        nh.force_reapply_v4 = false;
+        let v6_addr = Some(NetlinkDrift {
+            reason: "IPv6 address missing".into(),
+            v4: false,
+            v6: true,
+        });
+        assert_eq!(rate_limit_drift(&mut nh, v6_addr, t0 + 16_000), DriftCheck::Deferred);
+        assert_ne!(nh.drift_recheck_at_ms, 0);
+        assert_eq!(rate_limit_drift(&mut nh, None, t0 + 17_000), DriftCheck::Clean);
+        assert_eq!(nh.drift_recheck_at_ms, 0);
+        assert!(!nh.force_reapply_v4 && !nh.force_reapply_v6);
+    }
+
 }

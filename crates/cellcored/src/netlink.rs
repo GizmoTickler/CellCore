@@ -5,7 +5,10 @@ use std::{
     io, mem,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
 };
 
 use serde::Serialize;
@@ -26,6 +29,8 @@ const NLM_F_REPLACE_BIT: u16 = 0x0100;
 const NLM_F_EXCL_BIT: u16 = 0x0200;
 const NLM_F_CREATE_BIT: u16 = 0x0400;
 const NLM_F_DUMP_BITS: u16 = NLM_F_REQUEST_BIT | NLM_F_ROOT_BIT | NLM_F_MATCH_BIT;
+/// Set by the kernel on dump parts when the table changed while it was being dumped.
+const NLM_F_DUMP_INTR_BIT: u16 = 0x0010;
 const NLA_F_NESTED_BIT: u16 = 0x8000;
 
 const RTM_NEWLINK_OP: u16 = 16;
@@ -366,6 +371,7 @@ fn send_recv_netlink_once(
     raw_fd: libc::c_int,
     buf: &mut [u8],
     req: &[u8],
+    interrupted: &mut bool,
 ) -> Result<NlFrames, (bool /* transport_broken */, NlErrno)> {
     let mut sa: libc::sockaddr_nl = unsafe { mem::zeroed() };
     sa.nl_family = libc::AF_NETLINK as libc::sa_family_t;
@@ -386,6 +392,7 @@ fn send_recv_netlink_once(
 
     let hdr_len = mem::size_of::<NlMsgHdr>();
     let mut frames = Vec::new();
+    *interrupted = false;
     loop {
         let n = unsafe {
             libc::recv(
@@ -417,6 +424,9 @@ fn send_recv_netlink_once(
             }
             if (nlmsg_flags & NLM_F_MULTI_BIT) != 0 {
                 saw_multi = true;
+            }
+            if (nlmsg_flags & NLM_F_DUMP_INTR_BIT) != 0 {
+                *interrupted = true;
             }
             let payload = &slice[hdr_len..nlmsg_len];
             match nlmsg_type {
@@ -458,20 +468,32 @@ fn send_recv_netlink_errno(req: &[u8]) -> Result<NlFrames, NlErrno> {
     if pool.buf.len() < NL_RECV_BUF_LEN {
         pool.buf.resize(NL_RECV_BUF_LEN, 0);
     }
-    for attempt in 0..2 {
+    // A dump the kernel flags as interrupted (table changed underneath it) can be
+    // missing or repeating entries: redo it, and only settle for the last attempt.
+    let mut intr_retries = 0;
+    let mut attempt = 0;
+    loop {
         let reopened = pool.fd.is_none();
         if reopened {
             let fd = open_netlink_route().map_err(|e| (None, e))?;
             pool.fd = Some(fd);
         }
         let raw_fd = pool.fd.as_ref().expect("netlink fd initialized").as_raw_fd();
-        match send_recv_netlink_once(raw_fd, &mut pool.buf, req) {
-            Ok(frames) => return Ok(frames),
+        let mut interrupted = false;
+        match send_recv_netlink_once(raw_fd, &mut pool.buf, req, &mut interrupted) {
+            Ok(frames) => {
+                if interrupted && intr_retries < 2 {
+                    intr_retries += 1;
+                    continue;
+                }
+                return Ok(frames);
+            }
             Err((true, err)) => {
                 // Socket may be stale/broken (EBADF, ENOBUFS, partial stream); drop and
                 // transparently recreate once if this came from a reused socket.
                 pool.fd = None;
                 if attempt == 0 && !reopened {
+                    attempt += 1;
                     continue;
                 }
                 return Err(err);
@@ -479,7 +501,6 @@ fn send_recv_netlink_errno(req: &[u8]) -> Result<NlFrames, NlErrno> {
             Err((false, err)) => return Err(err),
         }
     }
-    unreachable!()
 }
 
 pub(crate) fn parse_link_payload(payload: &[u8]) -> Option<NetlinkLink> {
@@ -858,10 +879,270 @@ pub fn detect_active_rmnet_wan(links: &[NetlinkLink], addrs: &[NetlinkAddr]) -> 
 }
 
 /// Live kernel netlink check for an active cellular WAN bearer (`rmnet_data*` UP+LOWER_UP + routable IP).
+///
+/// While the event monitor is running the answer is reused until the kernel reports a
+/// link/address/route change (or it is `ACTIVE_WAN_CACHE_MAX_AGE_MS` old), so the several
+/// per-second callers share one pair of dumps. Without the monitor every call dumps.
 pub fn detect_active_rmnet_wan_live() -> Option<String> {
+    let monitored = EVENT_MONITOR_ACTIVE.load(Ordering::Acquire);
+    let generation = event_generation();
+    let now = crate::state::mono_ms();
+    if monitored {
+        let cache = ACTIVE_WAN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_gen, at, ref val)) = *cache
+            && cached_gen == generation
+            && now.saturating_sub(at) < ACTIVE_WAN_CACHE_MAX_AGE_MS
+        {
+            return val.clone();
+        }
+    }
     let links = list_links().ok()?;
     let addrs = list_addrs().ok()?;
-    detect_active_rmnet_wan(&links, &addrs)
+    let val = detect_active_rmnet_wan(&links, &addrs);
+    if monitored {
+        *ACTIVE_WAN_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((generation, now, val.clone()));
+    }
+    val
+}
+
+// ── kernel event subscription ───────────────────────────────────────────────
+
+const RTMGRP_LINK_BIT: u32 = 0x0001;
+const RTMGRP_IPV4_IFADDR_BIT: u32 = 0x0010;
+const RTMGRP_IPV4_ROUTE_BIT: u32 = 0x0040;
+const RTMGRP_IPV6_IFADDR_BIT: u32 = 0x0100;
+const RTMGRP_IPV6_ROUTE_BIT: u32 = 0x0400;
+const EVENT_GROUPS: u32 = RTMGRP_LINK_BIT
+    | RTMGRP_IPV4_IFADDR_BIT
+    | RTMGRP_IPV4_ROUTE_BIT
+    | RTMGRP_IPV6_IFADDR_BIT
+    | RTMGRP_IPV6_ROUTE_BIT;
+const ACTIVE_WAN_CACHE_MAX_AGE_MS: u64 = 15_000;
+
+static EVENT_MONITOR_ACTIVE: AtomicBool = AtomicBool::new(false);
+static EVENT_GENERATION: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_WAN_CACHE: Mutex<Option<(u64, u64, Option<String>)>> = Mutex::new(None);
+
+/// True while the kernel event subscription is delivering link/address/route changes.
+/// When false, callers must fall back to periodic dumps.
+pub fn event_monitor_active() -> bool {
+    EVENT_MONITOR_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Bumped for every link/address/route change the kernel reports (any interface).
+pub fn event_generation() -> u64 {
+    EVENT_GENERATION.load(Ordering::Acquire)
+}
+
+pub fn is_cellular_iface_name(name: &str) -> bool {
+    name.starts_with("rmnet_data") || name.starts_with("wwan")
+}
+
+/// One kernel notification from the `RTMGRP_*` multicast groups.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetlinkEvent {
+    Link { ifindex: i32, name: String, deleted: bool },
+    Addr { ifindex: i32, deleted: bool },
+    Route { oif: Option<i32>, deleted: bool },
+    /// The socket buffer overflowed (`ENOBUFS`): events were lost, state must be re-dumped.
+    Overflow,
+}
+
+/// Decode one datagram read from the event socket.
+pub(crate) fn parse_event_datagram(mut slice: &[u8]) -> Vec<NetlinkEvent> {
+    let hdr_len = mem::size_of::<NlMsgHdr>();
+    let mut out = Vec::new();
+    while slice.len() >= hdr_len {
+        let nlmsg_len = u32::from_ne_bytes([slice[0], slice[1], slice[2], slice[3]]) as usize;
+        let nlmsg_type = u16::from_ne_bytes([slice[4], slice[5]]);
+        if nlmsg_len < hdr_len || nlmsg_len > slice.len() {
+            break;
+        }
+        let payload = &slice[hdr_len..nlmsg_len];
+        match nlmsg_type {
+            RTM_NEWLINK_OP | RTM_DELLINK_OP => {
+                if let Some(l) = parse_link_payload(payload) {
+                    out.push(NetlinkEvent::Link {
+                        ifindex: l.ifindex,
+                        name: l.name,
+                        deleted: nlmsg_type == RTM_DELLINK_OP,
+                    });
+                }
+            }
+            RTM_NEWADDR_OP | RTM_DELADDR_OP if payload.len() >= mem::size_of::<IfAddrMsg>() => {
+                out.push(NetlinkEvent::Addr {
+                    ifindex: i32::from_ne_bytes([payload[4], payload[5], payload[6], payload[7]]),
+                    deleted: nlmsg_type == RTM_DELADDR_OP,
+                });
+            }
+            RTM_NEWROUTE_OP | RTM_DELROUTE_OP if payload.len() >= mem::size_of::<RtMsg>() => {
+                let oif = parse_attrs(&payload[mem::size_of::<RtMsg>()..])
+                    .into_iter()
+                    .find(|(t, v)| *t == RTA_OIF_ATTR && v.len() >= 4)
+                    .map(|(_, v)| i32::from_ne_bytes([v[0], v[1], v[2], v[3]]));
+                out.push(NetlinkEvent::Route {
+                    oif,
+                    deleted: nlmsg_type == RTM_DELROUTE_OP,
+                });
+            }
+            _ => {}
+        }
+        let step = align4(nlmsg_len);
+        if step >= slice.len() {
+            break;
+        }
+        slice = &slice[step..];
+    }
+    out
+}
+
+/// Tracks which ifindexes are cellular data interfaces so address/route events
+/// (which carry only an ifindex) can be attributed.
+#[derive(Debug, Default)]
+pub(crate) struct CellularIfaceTracker {
+    ifindexes: std::collections::HashSet<i32>,
+}
+
+impl CellularIfaceTracker {
+    pub(crate) fn seed(&mut self, links: &[NetlinkLink]) {
+        self.ifindexes = links
+            .iter()
+            .filter(|l| is_cellular_iface_name(&l.name))
+            .map(|l| l.ifindex)
+            .collect();
+    }
+
+    /// Apply `ev` and report whether it concerns a cellular data interface.
+    pub(crate) fn observe(&mut self, ev: &NetlinkEvent) -> bool {
+        match ev {
+            NetlinkEvent::Link { ifindex, name, deleted } => {
+                let cellular = is_cellular_iface_name(name);
+                let known = self.ifindexes.contains(ifindex);
+                if *deleted || !cellular {
+                    // A rename away from a cellular name also drops it.
+                    self.ifindexes.remove(ifindex);
+                } else {
+                    self.ifindexes.insert(*ifindex);
+                }
+                cellular || known
+            }
+            NetlinkEvent::Addr { ifindex, .. } => self.ifindexes.contains(ifindex),
+            NetlinkEvent::Route { oif, .. } => oif.is_some_and(|i| self.ifindexes.contains(&i)),
+            NetlinkEvent::Overflow => true,
+        }
+    }
+}
+
+fn open_netlink_event_socket() -> Result<OwnedFd, String> {
+    let raw = unsafe {
+        libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_RAW | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            libc::NETLINK_ROUTE,
+        )
+    };
+    if raw < 0 {
+        return Err(format!("socket(AF_NETLINK events): {}", io::Error::last_os_error()));
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let mut sa: libc::sockaddr_nl = unsafe { mem::zeroed() };
+    sa.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+    sa.nl_groups = EVENT_GROUPS;
+    let rc = unsafe {
+        libc::bind(
+            fd.as_raw_fd(),
+            &sa as *const libc::sockaddr_nl as *const libc::sockaddr,
+            mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(format!("bind(AF_NETLINK events): {}", io::Error::last_os_error()));
+    }
+    Ok(fd)
+}
+
+struct EventMonitorGuard;
+
+impl Drop for EventMonitorGuard {
+    fn drop(&mut self) {
+        EVENT_MONITOR_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+/// Subscribe to kernel link/address/route notifications and call `on_cellular_change`
+/// whenever one concerns a cellular data interface (or events were lost).
+///
+/// Returns once the subscription is live. If the socket cannot be opened, or later
+/// fails, `event_monitor_active()` is false and callers keep their polling fallback.
+pub async fn spawn_event_monitor<F>(on_cellular_change: F) -> Result<tokio::task::JoinHandle<()>, String>
+where
+    F: Fn() + Send + 'static,
+{
+    let fd = open_netlink_event_socket()?;
+    // SAFETY: `fd` is an open, non-blocking netlink socket that the AsyncFd owns from here on.
+    let afd = unsafe { tokio::io::unix::AsyncFd::register(fd) }
+        .map_err(|e| format!("AsyncFd(netlink events): {e}"))?;
+    // Subscribe first, then seed: a link created in between is seen as an event.
+    let mut tracker = CellularIfaceTracker::default();
+    if let Ok(Ok(links)) = tokio::task::spawn_blocking(list_links).await {
+        tracker.seed(&links);
+    }
+    EVENT_MONITOR_ACTIVE.store(true, Ordering::Release);
+    // Owned by the task's future, so the flag clears on exit, abort or runtime shutdown.
+    let guard = EventMonitorGuard;
+    Ok(tokio::spawn(async move {
+        let _guard = guard;
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            let Ok(mut ready) = afd.readable().await else {
+                return;
+            };
+            let mut relevant = false;
+            let mut any = false;
+            loop {
+                let n = unsafe {
+                    libc::recv(
+                        afd.get_ref().as_raw_fd(),
+                        buf.as_mut_ptr() as *mut libc::c_void,
+                        buf.len(),
+                        0,
+                    )
+                };
+                if n < 0 {
+                    let e = io::Error::last_os_error();
+                    match e.raw_os_error() {
+                        Some(libc::EAGAIN) => {
+                            ready.clear_ready();
+                            break;
+                        }
+                        Some(libc::EINTR) => continue,
+                        Some(libc::ENOBUFS) => {
+                            any = true;
+                            relevant |= tracker.observe(&NetlinkEvent::Overflow);
+                            if let Ok(Ok(links)) = tokio::task::spawn_blocking(list_links).await {
+                                tracker.seed(&links);
+                            }
+                            continue;
+                        }
+                        _ => return,
+                    }
+                }
+                if n == 0 {
+                    return;
+                }
+                for ev in parse_event_datagram(&buf[..n as usize]) {
+                    any = true;
+                    relevant |= tracker.observe(&ev);
+                }
+            }
+            if any {
+                EVENT_GENERATION.fetch_add(1, Ordering::AcqRel);
+            }
+            if relevant {
+                on_cellular_change();
+            }
+        }
+    }))
 }
 
 pub fn set_link_up(iface: &str, ifindex: i32, up: bool) -> Result<(), String> {
@@ -1474,5 +1755,101 @@ mod tests {
         assert_eq!(u16::from_ne_bytes([m6[4], m6[5]]), RTM_DELROUTE_OP);
         assert!(del_default_routes("br-lan", 5, TABLE_MAIN).is_err());
         assert!(del_default_routes("rmnet_data0", 17, TABLE_WARP).is_err());
+    }
+
+    fn nl_frame(nlmsg_type: u16, payload: &[u8]) -> Vec<u8> {
+        NlBuilder::new(nlmsg_type, 0, 0, payload).finish()
+    }
+
+    fn link_payload(ifindex: i32, name: &str) -> Vec<u8> {
+        let mut link = vec![0u8; mem::size_of::<IfInfoMsg>()];
+        link[4..8].copy_from_slice(&ifindex.to_ne_bytes());
+        let mut n = name.as_bytes().to_vec();
+        n.push(0);
+        push_raw_attr(&mut link, IFLA_IFNAME_ATTR, &n);
+        link
+    }
+
+    #[test]
+    fn decodes_event_datagrams_and_attributes_them_to_cellular_ifaces() {
+        let mut addr = vec![0u8; mem::size_of::<IfAddrMsg>()];
+        addr[0] = libc::AF_INET as u8;
+        addr[4..8].copy_from_slice(&17i32.to_ne_bytes());
+        push_raw_attr(&mut addr, IFA_LOCAL_ATTR, &[10, 0, 0, 2]);
+
+        let mut rt = vec![0u8; mem::size_of::<RtMsg>()];
+        rt[0] = libc::AF_INET as u8;
+        rt[7] = RTN_UNICAST_VAL;
+        push_raw_attr(&mut rt, RTA_OIF_ATTR, &17i32.to_ne_bytes());
+
+        let mut lan_rt = vec![0u8; mem::size_of::<RtMsg>()];
+        lan_rt[0] = libc::AF_INET as u8;
+        push_raw_attr(&mut lan_rt, RTA_OIF_ATTR, &3i32.to_ne_bytes());
+
+        // Several messages in one datagram, as the kernel batches them.
+        let mut dgram = nl_frame(RTM_NEWLINK_OP, &link_payload(17, "rmnet_data1"));
+        dgram.extend(nl_frame(RTM_DELADDR_OP, &addr));
+        dgram.extend(nl_frame(RTM_DELROUTE_OP, &rt));
+        dgram.extend(nl_frame(RTM_NEWROUTE_OP, &lan_rt));
+        dgram.extend(nl_frame(RTM_NEWLINK_OP, &link_payload(3, "br-lan")));
+        let evs = parse_event_datagram(&dgram);
+        assert_eq!(
+            evs,
+            vec![
+                NetlinkEvent::Link { ifindex: 17, name: "rmnet_data1".into(), deleted: false },
+                NetlinkEvent::Addr { ifindex: 17, deleted: true },
+                NetlinkEvent::Route { oif: Some(17), deleted: true },
+                NetlinkEvent::Route { oif: Some(3), deleted: false },
+                NetlinkEvent::Link { ifindex: 3, name: "br-lan".into(), deleted: false },
+            ]
+        );
+
+        let mut t = CellularIfaceTracker::default();
+        let relevant: Vec<bool> = evs.iter().map(|e| t.observe(e)).collect();
+        assert_eq!(relevant, vec![true, true, true, false, false]);
+
+        // Seeded from a dump: address loss on a known cellular iface is relevant at once.
+        let mut seeded = CellularIfaceTracker::default();
+        seeded.seed(&[NetlinkLink {
+            ifindex: 17,
+            name: "rmnet_data1".into(),
+            up: true,
+            lower_up: true,
+            mtu: 1500,
+            kind: Some("rmnet".into()),
+            rmnet_mux_id: Some(1),
+            master_index: None,
+        }]);
+        assert!(seeded.observe(&NetlinkEvent::Addr { ifindex: 17, deleted: true }));
+        assert!(!seeded.observe(&NetlinkEvent::Addr { ifindex: 3, deleted: true }));
+        // After the link is deleted its ifindex is forgotten.
+        assert!(seeded.observe(&NetlinkEvent::Link { ifindex: 17, name: "rmnet_data1".into(), deleted: true }));
+        assert!(!seeded.observe(&NetlinkEvent::Addr { ifindex: 17, deleted: false }));
+        assert!(seeded.observe(&NetlinkEvent::Overflow));
+
+        // Truncated trailing message is ignored, not misparsed.
+        let mut cut = nl_frame(RTM_NEWLINK_OP, &link_payload(17, "rmnet_data1"));
+        cut.extend_from_slice(&[40, 0, 0, 0, 20, 0]);
+        assert_eq!(parse_event_datagram(&cut).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn event_monitor_reports_live_kernel_link_changes_when_netlink_is_available() {
+        // Runs against the host kernel; a sandbox without AF_NETLINK simply has no monitor,
+        // which is the documented fallback (callers keep polling).
+        let hits = std::sync::Arc::new(AtomicU64::new(0));
+        let h2 = std::sync::Arc::clone(&hits);
+        let Ok(task) = spawn_event_monitor(move || {
+            h2.fetch_add(1, Ordering::Relaxed);
+        })
+        .await
+        else {
+            assert!(!event_monitor_active());
+            return;
+        };
+        assert!(event_monitor_active());
+        task.abort();
+        let _ = task.await;
+        assert!(!event_monitor_active(), "aborting the monitor must restore the polling fallback");
     }
 }

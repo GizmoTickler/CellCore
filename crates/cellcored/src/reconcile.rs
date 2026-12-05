@@ -158,6 +158,9 @@ pub fn run_boot_reconcile(enforce_uhttpd_loopback: bool) -> ReconcileReport {
         "nf_conntrack_udp_timeout_stream",
         &mut actions,
     );
+    // tcp_be_liberal stays 1 on purpose: with IPA hardware offload most segments of an
+    // offloaded flow never pass conntrack, so strict TCP window tracking would see the
+    // few that do as out-of-window, mark the flow invalid and drop it.
     for (p, v, lbl) in [
         (
             "/proc/sys/net/netfilter/nf_conntrack_tcp_be_liberal",
@@ -192,6 +195,12 @@ pub fn run_boot_reconcile(enforce_uhttpd_loopback: bool) -> ReconcileReport {
         ("/proc/sys/net/ipv6/conf/all/accept_redirects", "0", "ipv6.accept_redirects"),
     ] {
         set_sysctl_if_different(p, v, lbl, &mut actions);
+    }
+    // Hardened sysctls the owner opted into (Security > apply sysctls): sysctls do not
+    // survive a reboot, so they are put back here.
+    let pinned = crate::hardening::reapply_pinned_hardened_sysctls();
+    if !pinned.is_empty() {
+        actions.push(format!("Re-applied hardened sysctls: {}", pinned.join(", ")));
     }
     let conntrack_max = fs::read_to_string(crate::paths::p("/proc/sys/net/netfilter/nf_conntrack_max"))
         .ok()
@@ -1203,14 +1212,27 @@ mod tests {
     fn vendor_script_invocation_enforces_explicit_timeout() {
         let env = crate::paths::TestSandbox::new("reconcile-timeout");
         let hung = env.write_exec("/etc/init.d/hung-vendor.init", "#!/bin/sh\nexec sleep 30\n");
-        let t0 = std::time::Instant::now();
-        let res = run_vendor_script_timeout(
-            &hung.to_string_lossy(),
-            &["stop"],
-            Duration::from_millis(200),
-        );
+        // Another test thread can fork while this script's write descriptor is still open;
+        // until that child execs, starting the script fails with ETXTBSY. That is a
+        // property of the parallel test process, not of the timeout under test: start again.
+        let mut attempts = 0;
+        let (t0, res) = loop {
+            let t0 = std::time::Instant::now();
+            let res = run_vendor_script_timeout(
+                &hung.to_string_lossy(),
+                &["stop"],
+                Duration::from_millis(200),
+            );
+            attempts += 1;
+            if attempts < 100 && matches!(&res, Err(e) if e.contains("Text file busy")) {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            break (t0, res);
+        };
         assert!(res.is_err());
-        assert!(res.unwrap_err().contains("timed out"));
+        let err = res.unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
         assert!(t0.elapsed() < Duration::from_secs(3));
     }
 }

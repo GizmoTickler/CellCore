@@ -88,7 +88,7 @@ same sample again.
 ### Optional: the failover hint
 
 On its own the modem treats itself as "carrying failover traffic" once rmnet
-throughput stays above a baseline (default 2 Mbit/s for 60 s, released after
+throughput stays above a baseline (default 2 Mbit/s for 20 s, released after
 5 min below half of it). Route10 can make this exact by sending a hint. A
 fresh hint (within 180 s) always wins over the throughput guess:
 
@@ -113,7 +113,7 @@ cycling and SIM switching. In the web UI / API, QSCAN, OTA upgrades, speedtests,
 band/mode/cell locks, MBN changes, raw AT commands (`/api/v1/modem/at`), LAN
 subnet changes (`/api/v1/network/lan`), dataplane reconfiguration/reconnect
 (`/api/v1/dataplane/config`, `/api/v1/dataplane/reconnect`), and reboots require
-explicit confirmation (`X-QM-Force: 1`).
+explicit confirmation (`"force": true` in the JSON body, or `?force=true`).
 **Route10's own `wan-restart` / `modem-reset` / `reboot` are never gated.**
 They are logged as events and always run.
 
