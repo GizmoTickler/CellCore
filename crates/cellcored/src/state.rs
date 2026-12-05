@@ -43,6 +43,7 @@ pub struct ModemIdentity {
     pub masked_imei: String,
     pub masked_iccid: String,
     pub masked_imsi: String,
+    /// Masked like IMEI/ICCID/IMSI; the full number is in `ModemSecrets`.
     pub phone_number: String,
     pub sim_slot: i32,
     pub cfun: i32,
@@ -55,6 +56,9 @@ pub struct ModemSecrets {
     pub iccid: String,
     pub imsi: String,
     pub previous_imei: Option<String>,
+    /// The SIM's subscriber number (`AT+CNUM`). The snapshot, WebSocket and
+    /// bootstrap carry only its masked form (`DeviceIdentity::phone_number`).
+    pub phone_number: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

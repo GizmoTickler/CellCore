@@ -552,6 +552,7 @@ pub async fn get_modem_secrets(State(ctx): State<HttpCtx>) -> Response {
         "imei": sec.imei,
         "iccid": sec.iccid,
         "imsi": sec.imsi,
+        "phoneNumber": sec.phone_number,
         "previousImei": sec.previous_imei,
     }))
     .into_response()
@@ -6058,11 +6059,12 @@ qcmap_lan.@profile[3].ippt_mac_addr='02:00:5e:10:00:01'\n";
             sec.iccid = fake_iccid.into();
             sec.imsi = fake_imsi.into();
             sec.previous_imei = Some("356938035643800".into());
+            sec.phone_number = fake_phone.into();
         }
         {
             let mut m = ctx.app.modem.write().await;
             m.identity.masked_imei = "356938...3809".into();
-            m.identity.phone_number = fake_phone.into();
+            m.identity.phone_number = crate::parsers::mask_secret_id(fake_phone);
             m.serving = Some(crate::parsers::ServingCellInfo {
                 state: "NOCONN".into(),
                 rat: "NR5G-SA".into(),

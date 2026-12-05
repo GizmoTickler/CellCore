@@ -448,6 +448,14 @@ pub(crate) fn modem_answered(raw_map: &BTreeMap<String, String>, channel_failed:
     !raw_map.is_empty() || !channel_failed
 }
 
+/// Keep the subscriber number with the other SIM secrets and return the
+/// masked form the snapshot (and so the WebSocket) carries.
+pub(crate) async fn store_phone_number(state: &AppState, number: String) -> String {
+    let masked = if number.is_empty() { String::new() } else { mask_secret_id(&number) };
+    state.secrets.write().await.phone_number = number;
+    masked
+}
+
 pub(crate) fn static_identity_due(incomplete: bool, tried_ms: u64, now_ms: u64) -> bool {
     incomplete && (tried_ms == 0 || now_ms.saturating_sub(tried_ms) >= STATIC_IDENTITY_RETRY_MS)
 }
@@ -3487,9 +3495,9 @@ pub(crate) async fn refresh_modem_snapshot_tiered(
             modem.identity.rel = rel;
         }
         let cnum = crate::parsers::parse_cnum_number(&get_resp("CNUM"));
-        modem.identity.phone_number = cnum;
+        modem.identity.phone_number = store_phone_number(state, cnum).await;
     } else if let Some(cnum) = extra_cnum {
-        modem.identity.phone_number = cnum;
+        modem.identity.phone_number = store_phone_number(state, cnum).await;
     }
 
     if native_mode {
@@ -7962,6 +7970,22 @@ mod tests {
         assert!(!static_identity_due(true, 5_000, 6_000));
         assert!(!static_identity_due(true, 5_000, 5_000 + STATIC_IDENTITY_RETRY_MS - 1));
         assert!(static_identity_due(true, 5_000, 5_000 + STATIC_IDENTITY_RETRY_MS));
+    }
+
+    #[tokio::test]
+    async fn the_phone_number_is_masked_in_the_snapshot_and_kept_with_the_sim_secrets() {
+        let dir = std::env::temp_dir().join(format!("qm-phone-{}", std::process::id()));
+        let auth = crate::auth::AuthStore::new(dir.join("sessions"));
+        let app = AppState::for_tests(dir.clone(), auth);
+        let shown = store_phone_number(&app, "+15551234567".into()).await;
+        assert_eq!(shown, "••••••••4567");
+        assert_eq!(app.secrets.read().await.phone_number, "+15551234567");
+        let mut m = crate::state::ModemSnapshot::default();
+        m.identity.phone_number = shown;
+        let ws = serde_json::to_string(&rf_snapshot_frame(&m)).unwrap();
+        assert!(!ws.contains("5551234567") && ws.contains("4567"), "{ws}");
+        assert_eq!(store_phone_number(&app, String::new()).await, "", "no number: nothing shown");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
