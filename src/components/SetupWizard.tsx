@@ -155,7 +155,7 @@ export default function SetupWizard({ onClose }: { onClose: () => void }) {
             <Button variant="secondary" onClick={() => setStep(1)}>
               Keep the current password
             </Button>
-            <Button type="submit" variant="primary" disabled={saving}>
+            <Button type="submit" variant="primary" disabled={saving || !current || problems.length > 0}>
               {saving ? "Changing…" : "Change password"}
             </Button>
           </div>

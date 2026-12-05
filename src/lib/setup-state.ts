@@ -32,7 +32,9 @@ export const markSetupDismissed = () => write(DISMISSED_KEY);
 export function passwordProblems(next: string, confirm: string, current: string): string[] {
   const out: string[] = [];
   if (next.length < 8) out.push("Use at least 8 characters.");
-  if (next && confirm && next !== confirm) out.push("The two entries do not match.");
+  // An empty confirmation is a mismatch too: this password is also the SSH root password, and a
+  // single unconfirmed typo locks the owner out.
+  if (next && next !== confirm) out.push(confirm ? "The two entries do not match." : "Enter the new password a second time.");
   if (next && current && next === current) out.push("The new password is the same as the current one.");
   return out;
 }

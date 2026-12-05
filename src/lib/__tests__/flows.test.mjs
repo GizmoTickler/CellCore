@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { DEFAULT_LIMITS, advanceReconnect, startReconnect } from "../reconnect-policy.ts";
-import { KEEP_WINDOW_S, revertTarget, sameBandSettings, secondsLeft } from "../keep-or-revert.ts";
+import { KEEP_WINDOW_S, REVERT_SLACK_S, decodePending, encodePending, revertPhase, revertTarget, sameBandSettings, secondsLeft } from "../keep-or-revert.ts";
 import { passwordProblems } from "../setup-state.ts";
 
 test("reconnect: waits while the gateway still answers, then sees it go down and come back", () => {
@@ -70,5 +70,44 @@ test("password rules", () => {
   assert.deepEqual(passwordProblems("longenough1", "longenough1", "old-password"), []);
   assert.equal(passwordProblems("short", "short", "old").length, 1);
   assert.ok(passwordProblems("longenough1", "longenough2", "old").some((m) => m.includes("match")));
+  // an empty confirmation must block the change: this is also the SSH root password
+  assert.equal(passwordProblems("longenough1", "", "old").length, 1);
+  assert.match(passwordProblems("longenough1", "", "old")[0], /second time/);
+  assert.deepEqual(passwordProblems("", "", ""), ["Use at least 8 characters."]);
   assert.ok(passwordProblems("same-password", "same-password", "same-password").some((m) => m.includes("same")));
+});
+
+test("keep-or-revert: the automatic restore fires at the deadline, never long after it", () => {
+  const W = KEEP_WINDOW_S * 1000;
+  const S = REVERT_SLACK_S * 1000;
+  assert.equal(revertPhase(0, 0), "counting");
+  assert.equal(revertPhase(0, W - 1), "counting");
+  assert.equal(revertPhase(0, W), "due");
+  assert.equal(revertPhase(0, W + S), "due");
+  // a phone that was locked, a closed lid, a reload minutes later: ask, do not act
+  assert.equal(revertPhase(0, W + S + 1), "missed");
+  assert.equal(revertPhase(0, W + 3_600_000), "missed");
+  // a clock that jumped far backwards cannot be trusted
+  assert.equal(revertPhase(10 * W, 0), "missed");
+  // small skew is tolerated
+  assert.equal(revertPhase(1_000, 0), "counting");
+});
+
+test("keep-or-revert: a pending confirmation survives a reload only when it is complete", () => {
+  const pending = {
+    startedAt: 1_800_000_000_000,
+    previous: { lteBands: ["2", "66"], nsaNr5gBands: [], nr5gBands: ["41"], modePref: "AUTO", nr5gDisableMode: 0 },
+  };
+  assert.deepEqual(decodePending(encodePending(pending)), pending);
+  assert.equal(decodePending(null), null);
+  assert.equal(decodePending(""), null);
+  assert.equal(decodePending("{not json"), null);
+  assert.equal(decodePending("null"), null);
+  assert.equal(decodePending(JSON.stringify({ ...pending, startedAt: "soon" })), null);
+  assert.equal(decodePending(JSON.stringify({ startedAt: 1 })), null);
+  // a partial target could strand the modem: refuse it
+  assert.equal(decodePending(JSON.stringify({ ...pending, previous: { ...pending.previous, modePref: "" } })), null);
+  assert.equal(decodePending(JSON.stringify({ ...pending, previous: { ...pending.previous, nr5gDisableMode: undefined } })), null);
+  assert.equal(decodePending(JSON.stringify({ ...pending, previous: { ...pending.previous, lteBands: [], nr5gBands: [] } })), null);
+  assert.equal(decodePending(JSON.stringify({ ...pending, previous: { ...pending.previous, lteBands: [2, 66] } })), null);
 });

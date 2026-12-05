@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiFetch } from "../lib/api";
 import { disruptiveFetch, isCancelled } from "../lib/disruptive";
 import { revertTarget, sameBandSettings, type BandSettings } from "../lib/keep-or-revert.ts";
-import { KeepOrRevert } from "../components/KeepOrRevert";
+import { useRevertStore } from "../stores/revert-store";
 import { describeChannel } from "../lib/rf";
 import { cn } from "../lib/utils";
 import { useWsStore } from "../stores/ws-store";
@@ -26,6 +26,12 @@ import { ProfilesView } from "./cellular/ProfilesView";
 import { BandsView, type BandGroup, type BandGroupId } from "./cellular/BandsView";
 import { LockView } from "./cellular/LockView";
 import { ScanView, type QscanEntry } from "./cellular/ScanView";
+
+// The keep-or-revert dialog is rendered by the app shell from its own chunk. It is fetched as soon
+// as this page loads, and a band change waits for it, because the change itself can cut the
+// connection to the gateway and the dialog must not depend on the network afterwards.
+const loadKeepOrRevert = () => import("../components/KeepOrRevert");
+void loadKeepOrRevert().catch(() => {});
 
 const RadioTuningCard = lazy(() => import("./cellular/RadioTuningCard").then((m) => ({ default: m.RadioTuningCard })));
 const AlignView = lazy(() => import("./cellular/AlignView").then((m) => ({ default: m.AlignView })));
@@ -322,7 +328,6 @@ export function CellularPage() {
   const { nrPci, nrArfcn, nrScs, nrBand, ltePci, lteEarfcn } = lockForm;
   const setLockForm = lockForm.set;
   const [confirmLink, setConfirmLink] = useState<null | "bands" | "nr" | "lte">(null);
-  const [bandRevert, setBandRevert] = useState<{ startedAt: number; previous: BandSettings } | null>(null);
 
   const hydrateBootstrap = useWsStore((s) => s.hydrateBootstrap);
 
@@ -422,6 +427,16 @@ export function CellularPage() {
   const [selNsa, setSelNsa, nsaD] = useDraft(bandsQuery.data ? bandsQuery.data.nsaNr5gBands ?? NO_BANDS : null, NO_BANDS);
   const modeChanged = modeQuery.data?.modePref != null && modeQuery.data.modePref !== modePref;
   const resetBandDrafts = () => [modeD, nrD, lteD, saD, nsaD].forEach((x) => x.reset());
+  // The keep-or-revert dialog lives in the app shell (it must survive leaving this view); when it
+  // restores the previous settings, drafts made against the reverted state are dropped here.
+  const restored = useRevertStore((s) => s.restored);
+  const seenRestored = useRef(restored);
+  useEffect(() => {
+    if (seenRestored.current === restored) return;
+    seenRestored.current = restored;
+    [modeD, nrD, lteD, saD, nsaD].forEach((x) => x.reset());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [restored]);
   const sched0 = cellLockQuery.data?.schedule;
   const [schedStart, setSchedStart, schedStartD] = useDraft(sched0?.startTime || null, "08:00");
   const [schedEnd, setSchedEnd, schedEndD] = useDraft(sched0?.endTime || null, "22:00");
@@ -629,6 +644,7 @@ export function CellularPage() {
     const next: BandSettings = { lteBands: selLte, nsaNr5gBands: selNsa, nr5gBands: selSa, modePref, nr5gDisableMode: Number(nrDisable) };
     setBusy("apply-bands");
     try {
+      if (previous && !sameBandSettings(previous, next)) await loadKeepOrRevert();
       // One request: the daemon validates bands and mode together, writes them
       // in an order that never strands the modem without a usable band, and on
       // failure reports what was applied and what it rolled back.
@@ -653,7 +669,7 @@ export function CellularPage() {
       resetBandDrafts();
       void hydrateBootstrap();
       if (previous && !sameBandSettings(previous, next)) {
-        setBandRevert({ startedAt: Date.now(), previous });
+        useRevertStore.getState().begin(previous);
       } else {
         notify("ok", "Network mode and bands applied");
       }
@@ -661,24 +677,6 @@ export function CellularPage() {
       if (!isCancelled(e)) notify("err", e instanceof Error ? e.message : "Failed applying band locks");
     } finally {
       setBusy(null);
-    }
-  }
-
-  async function revertBands(automatic: boolean) {
-    const target = bandRevert?.previous;
-    if (!target) return;
-    try {
-      // Restoring the previous settings is the safe direction: no second confirmation.
-      await disruptiveFetch("restore previous bands", "/api/v1/cellular/bands", { method: "POST", body: JSON.stringify(target) }, { confirmed: true });
-      await qc.invalidateQueries({ queryKey: ["cellular-bands"] });
-      await qc.invalidateQueries({ queryKey: ["cellular-mode"] });
-      resetBandDrafts();
-      void hydrateBootstrap();
-      pushToast(automatic ? "Previous bands restored" : "Reverted", "info", automatic ? "The change was not confirmed in time." : "The previous band and mode settings are active again.");
-    } catch (e) {
-      notify("err", e instanceof Error ? `Could not restore the previous settings: ${e.message}` : "Could not restore the previous settings");
-    } finally {
-      setBandRevert(null);
     }
   }
 
@@ -981,15 +979,6 @@ export function CellularPage() {
                     ? [["network mode", modeQuery]]
                     : []
         }
-      />
-      <KeepOrRevert
-        startedAt={bandRevert?.startedAt ?? null}
-        what="band and network mode settings"
-        onKeep={() => {
-          setBandRevert(null);
-          notify("ok", "Network mode and bands kept");
-        }}
-        onRevert={revertBands}
       />
 
       {tab === "profiles" && !failedWithoutData(profilesQuery) && (
