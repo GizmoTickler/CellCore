@@ -29,21 +29,29 @@ The response carries `pendingRevert` (or `null` when nothing was written):
     "windowSecs": 90, "remainingSecs": 90,
     "startedAt": 1796400000, "deadlineAt": 1796400090,
     "radio": { "previous": { "lteBands": ["2","4","66"], "nsaNr5gBands": ["41"], "nr5gBands": ["41","71"], "modePref": "AUTO", "nr5gDisableMode": 0 },
-               "applied":  { "lteBands": ["66"], "nsaNr5gBands": ["41"], "nr5gBands": ["41","71"], "modePref": "AUTO", "nr5gDisableMode": 0 } },
-    "cellLock": null, "attempts": 0 } }
+               "applied":  { "lteBands": ["66"], "nsaNr5gBands": ["41"], "nr5gBands": ["41","71"], "modePref": "AUTO", "nr5gDisableMode": 0 },
+               "partial": false },
+    "cellLock": null, "attempts": 0, "lastError": "" } }
 ```
+
+While the window runs, `attempts` is 0 and `remainingSecs` counts down to the
+revert. Once a revert has been refused by the modem, `attempts` is above 0,
+`lastError` says why, and `remainingSecs` counts down to the next attempt:
+the UI should then say "restoring the previous setting, next try in N s"
+instead of showing a keep-or-revert countdown. Keep and cancel still work.
 
 ### Keeping or cancelling
 
 | Route | Effect |
 |---|---|
 | `GET /api/v1/cellular/revert` | `{ pendingRevert, lastRevert, defaultConfirmSecs }` |
-| `POST /api/v1/cellular/revert/confirm` | keep the change; `confirmed` is `false` when nothing was pending |
+| `POST /api/v1/cellular/revert/confirm` | keep the change; `confirmed` is `false` when nothing was pending. A confirm that arrives while the timeout revert is already writing waits for it and answers `confirmed: false` with `lastRevert.outcome: "reverted"` |
 | `POST /api/v1/cellular/revert/cancel` | put the previous setting back now; 502 with `pendingRevert` still set when the modem refused (the daemon keeps trying) |
 
 `lastRevert` is `{ id, outcome, reason, at, detail }` with `outcome` one of
-`confirmed`, `reverted`, `superseded`, `failed` and `reason` one of `confirm`,
-`cancel`, `timeout`.
+`confirmed`, `reverted`, `superseded` and `reason` one of `confirm`,
+`cancel`, `timeout`. (There is no `failed` outcome: a revert that fails stays
+in `pendingRevert` and is retried.)
 
 The same object is in `GET /api/v1/bootstrap` (`pendingRevert`) and is pushed
 on the WebSocket as a frame with `"channel": "radio_revert"` whenever it
@@ -61,12 +69,25 @@ in its initial burst.
 - If the radio no longer holds what the trial applied (changed from the AT
   console, by a profile, by the scheduler), the revert leaves it alone and
   records `superseded`.
-- A revert the modem refuses is tried 4 times, 20 s apart, then
-  recorded as `failed` with a critical `radio_reverted` event.
-- The trial is stored in `/etc/cellcore/pending-revert.json` before the
-  response is sent. After a daemon restart or a reboot the countdown
-  continues from the stored deadline, with at least 20 s left so the page can
-  come back; with no usable wall clock the whole window runs again.
+- A revert the modem refuses or does not answer is never given up. It is
+  tried again after 20 s, 20 s, 20 s, then 40 s, 80 s, 160 s and every 5 min
+  from there on, until it succeeds, is superseded, or the change is kept or
+  cancelled. The record stays on flash throughout, and a daemon restart
+  starts again with the quick attempts. After the fourth failure a critical
+  `radio_reverted` event (`stillTrying: true`) is emitted, once.
+- A step of a revert that failed is sent again in full on the next attempt
+  (`partial: true` on that part of the trial): for a cell lock that includes
+  `save_ctrl` and the settings file even when the lock itself is already back.
+- The trial is written to `/etc/cellcore/pending-revert.json` **before the
+  first modem write** of the change, marked `partial`. If the daemon dies
+  between two writes, the next start finds the record and puts the previous
+  setting back, whatever in-between state the modem is in. The record is
+  removed if the change is refused and rolled back, and replaced by the
+  final one (`partial: false`) when the change succeeds, before the response
+  is sent.
+- After a daemon restart or a reboot the countdown continues from the stored
+  deadline, with at least 20 s left so the page can come back; with no usable
+  wall clock the whole window runs again.
 - Every revert emits a `radio_reverted` event (notified by default).
 
 API tokens: `read` tokens may `GET /api/v1/cellular/revert`; confirm and
@@ -90,6 +111,15 @@ next start is in safe mode:
 A daemon in safe mode is an ordinary running daemon: it holds the device lock
 and answers on the IPC socket, so the CLI tools work through it exactly as
 usual. The breaker never waits or backs off while holding the lock.
+
+On a gateway configured for the native data plane, safe mode behaves as a
+vendor-mode gateway for as long as it lasts, whatever
+`/etc/cellcore/dataplane.json` says: `r10-modem-ctl status` reports the WAN
+from the vendor connection manager, `r10-modem-ctl reconnect` / `modem-reset`
+and the link watchdog bring the WAN up through `ubus`, and bearers and WAN
+uptime come from the modem. `GET /api/v1/dataplane/status` shows
+`supervisorState: "safe-mode"`. A data-plane configuration saved in safe mode
+is stored and takes effect at the next normal start.
 
 | Route | |
 |---|---|

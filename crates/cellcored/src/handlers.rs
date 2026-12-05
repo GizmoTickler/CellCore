@@ -1395,6 +1395,8 @@ pub async fn post_bands(State(ctx): State<HttpCtx>, Json(body): Json<BandLockReq
     let known_different = cur.is_some();
     let steps = plan_radio_steps_from(cur.as_ref(), Some(&lists), mode.as_deref(), body.nr5g_disable_mode);
     let writes = steps.into_iter().map(|s| crate::radio::PlannedWrite::radio(s, known_different)).collect();
+    let what: &[&str] = if mode.is_some() || body.nr5g_disable_mode.is_some() { &["bands", "mode"] } else { &["bands"] };
+    let prepared = prepare_radio_trial(&ctx.app, window, what, pre.as_ref(), &target).await;
     match run_radio_change(&ctx, "Band lock", pre.as_ref(), Some(&target), writes).await {
         Ok(applied) => {
             if pre.is_some() || mode.is_some() {
@@ -1402,10 +1404,13 @@ pub async fn post_bands(State(ctx): State<HttpCtx>, Json(body): Json<BandLockReq
             } else {
                 forget_radio_mode(&ctx.app);
             }
-            let pending = arm_radio_trial(&ctx.app, window, if mode.is_some() || body.nr5g_disable_mode.is_some() { &["bands", "mode"] } else { &["bands"] }, pre.as_ref(), &target, !applied.is_empty()).await;
+            let pending = arm_radio_trial(&ctx.app, window, what, pre.as_ref(), &target, !applied.is_empty(), prepared).await;
             Json(serde_json::json!({ "status": "success", "applied": applied, "pendingRevert": pending })).into_response()
         }
         Err(resp) => {
+            if prepared {
+                crate::revert::abandon(&ctx.app).await;
+            }
             forget_radio_mode(&ctx.app);
             *resp
         }
@@ -1592,6 +1597,10 @@ pub async fn post_mode(State(ctx): State<HttpCtx>, Json(body): Json<ModeMutateRe
             "The current network mode could not be read back in a form that can be restored afterwards. Nothing was changed; apply without a confirm window",
         );
     }
+    let prepared = match target.as_ref() {
+        Some(t) => prepare_radio_trial(&ctx.app, window, &["mode"], pre.as_ref(), t).await,
+        None => false,
+    };
     let result = run_radio_change(&ctx, "Network settings", pre.as_ref(), target.as_ref(), writes).await;
     let mut pending = serde_json::Value::Null;
     // (No borrow of `result` across the await: a `Response` is not `Sync`.)
@@ -1599,9 +1608,14 @@ pub async fn post_mode(State(ctx): State<HttpCtx>, Json(body): Json<ModeMutateRe
     match (radio_written, target) {
         (Some(radio_written), Some(t)) => {
             note_mode(&ctx.app, t.mode.clone(), t.disable);
-            pending = arm_radio_trial(&ctx.app, window, &["mode"], pre.as_ref(), &t, radio_written).await;
+            pending = arm_radio_trial(&ctx.app, window, &["mode"], pre.as_ref(), &t, radio_written, prepared).await;
         }
-        (None, Some(_)) => forget_radio_mode(&ctx.app),
+        (None, Some(_)) => {
+            if prepared {
+                crate::revert::abandon(&ctx.app).await;
+            }
+            forget_radio_mode(&ctx.app);
+        }
         _ => {}
     }
     if result.is_ok() && body.sim_slot.is_some() {
@@ -1611,6 +1625,28 @@ pub async fn post_mode(State(ctx): State<HttpCtx>, Json(body): Json<ModeMutateRe
     match result {
         Ok(applied) => Json(serde_json::json!({ "status": "success", "applied": applied, "pendingRevert": pending })).into_response(),
         Err(resp) => *resp,
+    }
+}
+
+/// Before the first write of a radio change that asked for a confirm
+/// window: put the trial on flash, so a daemon that dies between two of the
+/// writes still reverts at its next start. Returns whether a record was
+/// written (and so has to be replaced by [`arm_radio_trial`] or withdrawn).
+async fn prepare_radio_trial(app: &AppState, window: Option<u32>, what: &[&str], pre: Option<&RadioConfig>, target: &RadioConfig) -> bool {
+    let (Some(secs), Some(pre)) = (window, pre) else {
+        return false;
+    };
+    if pre.same(target) {
+        return false;
+    }
+    let trial = crate::revert::Trial::new(pre.into(), target.into());
+    match crate::revert::prepare(app, what, secs, Some(trial), None).await {
+        Ok(()) => true,
+        Err(e) => {
+            // The in-memory countdown still protects the change once applied.
+            app.push_daemon_log(format!("Pending revert could not be stored before the change ({e}); it is not protected against a daemon restart"));
+            false
+        }
     }
 }
 
@@ -1624,15 +1660,19 @@ async fn arm_radio_trial(
     pre: Option<&RadioConfig>,
     target: &RadioConfig,
     written: bool,
+    prepared: bool,
 ) -> serde_json::Value {
     let (Some(secs), Some(pre)) = (window, pre) else {
         return crate::revert::pending_value(app);
     };
     if !written || pre.same(target) {
         // Nothing changed on the modem: nothing to keep or revert.
+        if prepared {
+            crate::revert::abandon(app).await;
+        }
         return crate::revert::pending_value(app);
     }
-    let trial = crate::revert::Trial { previous: pre.into(), applied: target.into() };
+    let trial = crate::revert::Trial::new(pre.into(), target.into());
     match crate::revert::arm(app, what, secs, Some(trial), None).await {
         Ok(v) => v,
         Err(e) => {
@@ -1718,6 +1758,8 @@ pub enum SetupState {
     Complete,
 }
 
+/// The marker as it is on flash. Start-up and the setup routes only: the
+/// request path reads [`setup_required`].
 pub fn setup_state() -> SetupState {
     match std::fs::read_to_string(crate::paths::p(SETUP_STATE_PATH)) {
         Ok(raw) => match serde_json::from_str::<serde_json::Value>(&raw).ok().and_then(|v| v["state"].as_str().map(str::to_string)) {
@@ -1729,9 +1771,33 @@ pub fn setup_state() -> SetupState {
     }
 }
 
+/// `setupRequired` as the daemon last settled or wrote it: 0 = not settled
+/// yet (read the file), 1 = required, 2 = complete. The marker changes only
+/// at start and through the two setup routes, so `/api/v1/auth/status` (the
+/// route the UI polls) and the bootstrap never touch flash for it.
+static SETUP_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+const SETUP_CACHE_REQUIRED: u8 = 1;
+const SETUP_CACHE_COMPLETE: u8 = 2;
+
+fn note_setup_required(required: bool) {
+    // Unit tests run many sandboxes in one process; the marker of one must
+    // not answer for another, so there the file stays the source.
+    if cfg!(not(test)) {
+        SETUP_CACHE.store(if required { SETUP_CACHE_REQUIRED } else { SETUP_CACHE_COMPLETE }, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn setup_required_from(cache: u8, read_marker: impl FnOnce() -> SetupState) -> bool {
+    match cache {
+        SETUP_CACHE_REQUIRED => true,
+        SETUP_CACHE_COMPLETE => false,
+        _ => read_marker() != SetupState::Complete,
+    }
+}
+
 /// True until the first-run steps are completed.
 pub fn setup_required() -> bool {
-    setup_state() != SetupState::Complete
+    setup_required_from(SETUP_CACHE.load(std::sync::atomic::Ordering::Acquire), setup_state)
 }
 
 /// Files a daemon that has run before leaves on flash (its own state, the
@@ -1756,6 +1822,12 @@ fn write_setup_marker(state: &str, how: &str) -> Result<(), String> {
 /// fresh install does, and keeps owing it across restarts until the guide
 /// is finished or dismissed. Returns whether setup is required.
 pub fn settle_setup_marker_at_start() -> bool {
+    let required = settle_setup_marker();
+    note_setup_required(required);
+    required
+}
+
+fn settle_setup_marker() -> bool {
     match setup_state() {
         SetupState::Complete => false,
         SetupState::Pending => true,
@@ -1781,6 +1853,7 @@ pub async fn post_setup_complete(State(ctx): State<HttpCtx>, body: Option<Json<S
         if let Err(e) = crate::paths::spawn_blocking(move || write_setup_marker("complete", how)).await.unwrap_or_else(|e| Err(e.to_string())) {
             return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not record that setup is complete: {e}"));
         }
+        note_setup_required(false);
         ctx.app.push_daemon_log(format!("First-run setup marked complete ({how})"));
     }
     Json(serde_json::json!({ "status": "success", "setupRequired": false })).into_response()
@@ -1789,7 +1862,10 @@ pub async fn post_setup_complete(State(ctx): State<HttpCtx>, body: Option<Json<S
 /// DELETE /api/v1/system/setup/complete: show the first-run guide again.
 pub async fn delete_setup_complete(State(ctx): State<HttpCtx>) -> Response {
     match crate::paths::spawn_blocking(|| write_setup_marker("pending", "re-armed")).await.unwrap_or_else(|e| Err(e.to_string())) {
-        Ok(()) => ctx.app.push_daemon_log("First-run setup guide re-armed"),
+        Ok(()) => {
+            note_setup_required(true);
+            ctx.app.push_daemon_log("First-run setup guide re-armed");
+        }
         Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not re-arm the setup guide: {e}")),
     }
     Json(serde_json::json!({ "status": "success", "setupRequired": true })).into_response()
@@ -1877,20 +1953,44 @@ pub struct CellLockReq {
 
 /// After a cell-lock change that asked for a confirm window: record the
 /// locks it replaced. Returns the `pendingRevert` value for the response.
-async fn arm_cell_lock_trial(app: &AppState, window: Option<u32>, before: crate::revert::CellLockSnapshot) -> serde_json::Value {
+async fn arm_cell_lock_trial(app: &AppState, window: Option<u32>, before: crate::revert::CellLockSnapshot, prepared: bool) -> serde_json::Value {
     let Some(secs) = window else {
         return crate::revert::pending_value(app);
     };
     let after = crate::revert::CellLockSnapshot::read(app).await;
     if after == before {
+        if prepared {
+            crate::revert::abandon(app).await;
+        }
         return crate::revert::pending_value(app);
     }
-    let trial = crate::revert::Trial { previous: before, applied: after };
+    let trial = crate::revert::Trial::new(before, after);
     match crate::revert::arm(app, &["cellLock"], secs, None, Some(trial)).await {
         Ok(v) => v,
         Err(e) => {
             app.push_daemon_log(format!("Pending revert could not be stored ({e}); it will not survive a daemon restart"));
             crate::revert::pending_value(app)
+        }
+    }
+}
+
+/// Before the lock or unlock command of a change that asked for a confirm
+/// window: put the trial on flash (see [`prepare_radio_trial`]). `intended`
+/// is what the settings will hold if the change goes through.
+async fn prepare_cell_lock_trial(
+    app: &AppState,
+    window: Option<u32>,
+    before: &crate::revert::CellLockSnapshot,
+    intended: crate::revert::CellLockSnapshot,
+) -> bool {
+    let Some(secs) = window else {
+        return false;
+    };
+    match crate::revert::prepare(app, &["cellLock"], secs, None, Some(crate::revert::Trial::new(before.clone(), intended))).await {
+        Ok(()) => true,
+        Err(e) => {
+            app.push_daemon_log(format!("Pending revert could not be stored before the change ({e}); it is not protected against a daemon restart"));
+            false
         }
     }
 }
@@ -1988,6 +2088,7 @@ pub async fn post_cell_lock(State(ctx): State<HttpCtx>, Json(body): Json<CellLoc
         return err_resp(StatusCode::CONFLICT, e);
     }
     let before = crate::revert::CellLockSnapshot::read(&ctx.app).await;
+    let prepared;
     match body.rat.as_deref() {
         Some("nr5g") => {
             let (Some(pci), Some(arfcn), Some(scs), Some(band)) = (body.pci, body.arfcn, body.scs, body.band) else {
@@ -1998,10 +2099,22 @@ pub async fn post_cell_lock(State(ctx): State<HttpCtx>, Json(body): Json<CellLoc
             }
             let params = format!("{pci},{arfcn},{scs},{band}");
             let cmd = format!("AT+QNWLOCK=\"common/5g\",{params}");
-            match ctx.app.smd.exec(cmd, Priority::Interactive, Duration::from_secs(10)).await {
-                Ok(r) if r.ok => {}
-                Ok(r) => return err_resp(StatusCode::UNPROCESSABLE_ENTITY, format!("Modem rejected the 5G cell lock: {}", r.body.trim())),
-                Err(e) => return err_resp(StatusCode::BAD_GATEWAY, e),
+            let intended = crate::revert::CellLockSnapshot {
+                nr5g: params.clone(),
+                nr5g_persist: body.persist.unwrap_or(before.nr5g_persist),
+                ..before.clone()
+            };
+            prepared = prepare_cell_lock_trial(&ctx.app, window, &before, intended).await;
+            let refused = match ctx.app.smd.exec(cmd, Priority::Interactive, Duration::from_secs(10)).await {
+                Ok(r) if r.ok => None,
+                Ok(r) => Some(err_resp(StatusCode::UNPROCESSABLE_ENTITY, format!("Modem rejected the 5G cell lock: {}", r.body.trim()))),
+                Err(e) => Some(err_resp(StatusCode::BAD_GATEWAY, e)),
+            };
+            if let Some(resp) = refused {
+                if prepared {
+                    crate::revert::abandon(&ctx.app).await;
+                }
+                return resp;
             }
             let mut s = ctx.app.settings.write().await;
             s.cell_lock_nr5g = params;
@@ -2024,10 +2137,22 @@ pub async fn post_cell_lock(State(ctx): State<HttpCtx>, Json(body): Json<CellLoc
             }
             let params = format!("1,{arfcn},{pci}");
             let cmd = format!("AT+QNWLOCK=\"common/4g\",{params}");
-            match ctx.app.smd.exec(cmd, Priority::Interactive, Duration::from_secs(10)).await {
-                Ok(r) if r.ok => {}
-                Ok(r) => return err_resp(StatusCode::UNPROCESSABLE_ENTITY, format!("Modem rejected the LTE cell lock: {}", r.body.trim())),
-                Err(e) => return err_resp(StatusCode::BAD_GATEWAY, e),
+            let intended = crate::revert::CellLockSnapshot {
+                lte: params.clone(),
+                lte_persist: body.persist.unwrap_or(before.lte_persist),
+                ..before.clone()
+            };
+            prepared = prepare_cell_lock_trial(&ctx.app, window, &before, intended).await;
+            let refused = match ctx.app.smd.exec(cmd, Priority::Interactive, Duration::from_secs(10)).await {
+                Ok(r) if r.ok => None,
+                Ok(r) => Some(err_resp(StatusCode::UNPROCESSABLE_ENTITY, format!("Modem rejected the LTE cell lock: {}", r.body.trim()))),
+                Err(e) => Some(err_resp(StatusCode::BAD_GATEWAY, e)),
+            };
+            if let Some(resp) = refused {
+                if prepared {
+                    crate::revert::abandon(&ctx.app).await;
+                }
+                return resp;
             }
             let mut s = ctx.app.settings.write().await;
             s.cell_lock_lte = params;
@@ -2046,7 +2171,7 @@ pub async fn post_cell_lock(State(ctx): State<HttpCtx>, Json(body): Json<CellLoc
     crate::telemetry::clear_cell_lock_bypass_state(&ctx.app);
     // The lock is on the modem from here on: the trial covers every outcome
     // below, including a save step that fails.
-    let pending = arm_cell_lock_trial(&ctx.app, window, before).await;
+    let pending = arm_cell_lock_trial(&ctx.app, window, before, prepared).await;
 
     // Keep the lock across modem reboots (save_ctrl), then the daemon's own
     // record of it. The lock itself is already applied: a failure in either
@@ -2135,6 +2260,15 @@ pub async fn delete_cell_lock(State(ctx): State<HttpCtx>, Query(q): Query<RatQue
         return err_resp(StatusCode::CONFLICT, e);
     }
     let before = crate::revert::CellLockSnapshot::read(&ctx.app).await;
+    let mut intended = before.clone();
+    for (rat, _) in rats {
+        if *rat == "lte" {
+            intended.lte.clear();
+        } else {
+            intended.nr5g.clear();
+        }
+    }
+    let prepared = intended != before && prepare_cell_lock_trial(&ctx.app, window, &before, intended).await;
     for (rat, label) in rats {
         let key = if *rat == "lte" { "common/4g" } else { "common/5g" };
         let read_cmd = format!("AT+QNWLOCK=\"{key}\"");
@@ -2187,7 +2321,7 @@ pub async fn delete_cell_lock(State(ctx): State<HttpCtx>, Query(q): Query<RatQue
             crate::telemetry::clear_cell_lock_bypass_state(&ctx.app);
         }
     }
-    let pending = arm_cell_lock_trial(&ctx.app, window, before).await;
+    let pending = arm_cell_lock_trial(&ctx.app, window, before, prepared).await;
     let s_snap = ctx.app.settings.read().await.clone();
     let saved = crate::state::save_json_atomic_async(SETTINGS_JSON_PATH, s_snap, 0o600).await;
     if !transport.is_empty() || !rejected.is_empty() {
@@ -4691,6 +4825,17 @@ pub async fn post_change_password(
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn setup_required_is_answered_from_memory_once_settled() {
+        let no_file = || -> SetupState { panic!("the marker file must not be read on the request path") };
+        assert!(setup_required_from(SETUP_CACHE_REQUIRED, no_file));
+        assert!(!setup_required_from(SETUP_CACHE_COMPLETE, no_file));
+        // before the daemon has settled the marker the file decides
+        assert!(setup_required_from(0, || SetupState::Unknown));
+        assert!(setup_required_from(0, || SetupState::Pending));
+        assert!(!setup_required_from(0, || SetupState::Complete));
+    }
 
     #[test]
     fn data_usage_post_without_quota_keeps_it() {

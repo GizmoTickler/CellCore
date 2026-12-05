@@ -119,6 +119,98 @@ pub struct CommandStat {
     pub max_us: u64,
 }
 
+/// Commands whose first argument is a quoted sub-command name
+/// (`AT+QENG="servingcell"`), not data: the selector is part of the key.
+const SELECTOR_COMMANDS: &[&str] = &["+QENG", "+QNWCFG", "+QCFG", "+QNWPREFCFG", "+QNWLOCK", "+QMBNCFG"];
+
+/// Key of one AT line in the per-command table: the command names and
+/// forms, with every argument value dropped. `AT+CPIN="1234"` is
+/// `AT+CPIN=…`, `AT+CFUN?` stays, `AT+QNWPREFCFG="lte_band",2:66` is
+/// `AT+QNWPREFCFG="lte_band",…`. A line that is not an AT command (an SMS
+/// body after a prompt, say) is counted under [`PER_COMMAND_OTHER`].
+pub(crate) fn stat_key(line: &str) -> String {
+    let line = line.trim();
+    let Some(body) = line.get(..2).filter(|p| p.eq_ignore_ascii_case("AT")).map(|_| &line[2..]) else {
+        return PER_COMMAND_OTHER.to_string();
+    };
+    // Split on ';' outside quotes: each part of a compound line is its own command.
+    let mut parts: Vec<&str> = Vec::new();
+    let (mut start, mut quoted) = (0, false);
+    for (i, c) in body.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            ';' if !quoted => {
+                parts.push(&body[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&body[start..]);
+    let mut key = String::from("AT");
+    for (n, part) in parts.iter().enumerate() {
+        if n > 0 {
+            key.push(';');
+        }
+        stat_key_part(part.trim(), &mut key);
+        if key.len() >= PER_COMMAND_KEY_LEN {
+            break;
+        }
+    }
+    if key.len() > PER_COMMAND_KEY_LEN {
+        let mut end = PER_COMMAND_KEY_LEN;
+        while !key.is_char_boundary(end) {
+            end -= 1;
+        }
+        key.truncate(end);
+    }
+    key
+}
+
+fn stat_key_part(part: &str, key: &mut String) {
+    // The command name: letters and the prefix characters, nothing else
+    // (digits after a name are data: `D5551234`, `E0`, `S0=1`).
+    let name_len = part.find(|c: char| !(c.is_ascii_alphabetic() || matches!(c, '+' | '&' | '^' | '$' | '#' | '%' | '*' | '_'))).unwrap_or(part.len());
+    // `+QCFG`, `+C5GREG`: digits inside an extended command name belong to it.
+    let name_len = if part.starts_with(['+', '^', '$', '#', '%', '*']) {
+        part.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '^' | '$' | '#' | '%' | '*' | '_'))).unwrap_or(part.len())
+    } else {
+        name_len
+    };
+    let (name, rest) = part.split_at(name_len);
+    // One row per command whatever case the console user typed it in.
+    key.push_str(&name.to_ascii_uppercase());
+    match rest.as_bytes().first() {
+        None => {}
+        Some(b'?') if rest.len() == 1 => key.push('?'),
+        Some(b'=') if rest == "=?" => key.push_str("=?"),
+        Some(b'=') => {
+            key.push('=');
+            let args = &rest[1..];
+            let selector = SELECTOR_COMMANDS
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(name))
+                .then(|| args.strip_prefix('"'))
+                .flatten()
+                .and_then(|a| a.find('"').map(|end| (&a[..end], &a[end + 1..])))
+                .filter(|(sel, _)| !sel.is_empty() && sel.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'/')));
+            match selector {
+                Some((sel, after)) => {
+                    key.push('"');
+                    key.push_str(sel);
+                    key.push('"');
+                    if !after.is_empty() {
+                        key.push_str(",…");
+                    }
+                }
+                None if args.is_empty() => {}
+                None => key.push('…'),
+            }
+        }
+        Some(_) => key.push('…'),
+    }
+}
+
 impl SmdStats {
     /// Record one completed command's round trip (request written to final
     /// result code received), in microseconds.
@@ -131,13 +223,12 @@ impl SmdStats {
         self.last_latency_us.store(us, AtomicOrdering::Relaxed);
     }
 
-    /// Record one command line in the per-command table.
+    /// Record one command line in the per-command table. Rows are keyed by
+    /// [`stat_key`], never by the line itself: console lines carry SIM PINs
+    /// and APN passwords, and this table is printed by `cellctl metrics --at`.
     pub fn observe_command(&self, command: &str, us: u64, ok: bool) {
-        let mut end = command.len().min(PER_COMMAND_KEY_LEN);
-        while !command.is_char_boundary(end) {
-            end -= 1;
-        }
-        let key = &command[..end];
+        let key = stat_key(command);
+        let key = key.as_str();
         let mut table = self.per_command.lock().unwrap_or_else(|e| e.into_inner());
         let idx = match table.iter().position(|c| c.command == key) {
             Some(i) => i,
@@ -1320,7 +1411,10 @@ impl Port {
             unsafe { libc::close(fd) };
         });
         if let Err(e) = spawned {
+            // The reader sleeps in poll with no timeout: the flag alone
+            // would never be seen. Wake it so it exits and closes its fd.
             stop.store(true, AtomicOrdering::Relaxed);
+            stop_fd.signal();
             unsafe { libc::close(fd) };
             return Err(format!("Failed to spawn smd-tx thread: {e}"));
         }
@@ -3726,7 +3820,7 @@ mod tests {
         assert_eq!((rows[1].count, rows[1].failed), (1, 1));
         // Console users can send anything: the table never grows past its cap.
         for i in 0..500 {
-            st.observe_command(&format!("AT+QCFG=\"x\",{i}"), 100, true);
+            st.observe_command(&format!("AT+QCFG=\"x{i}\""), 100, true);
         }
         let rows = st.per_command_snapshot();
         assert!(rows.len() <= PER_COMMAND_MAX + 1, "{}", rows.len());
@@ -3734,6 +3828,40 @@ mod tests {
         assert!(rows.iter().any(|r| r.command == PER_COMMAND_OTHER));
         // Long lines are keyed by a prefix, cut on a character boundary.
         st.observe_command(&"é".repeat(100), 1, true);
+        st.observe_command(&format!("AT+QENG=\"servingcell\";{}", "+QCFG=\"é\";".repeat(30)), 1, true);
+    }
+
+    #[test]
+    fn per_command_keys_never_hold_argument_values() {
+        for (line, key) in [
+            ("AT+CFUN?", "AT+CFUN?"),
+            ("AT+QCAINFO", "AT+QCAINFO"),
+            ("AT+CGDCONT=?", "AT+CGDCONT=?"),
+            ("AT+QENG=\"servingcell\"", "AT+QENG=\"servingcell\""),
+            ("at+qnwprefcfg=\"lte_band\",2:66", "AT+QNWPREFCFG=\"lte_band\",…"),
+            ("AT+QNWLOCK=\"common/4g\",1,66786,371", "AT+QNWLOCK=\"common/4g\",…"),
+            ("AT+CPIN=\"1234\"", "AT+CPIN=…"),
+            ("AT+CPIN=1234", "AT+CPIN=…"),
+            ("AT+CLCK=\"SC\",1,\"1234\"", "AT+CLCK=…"),
+            ("AT+QICSGP=1,1,\"apn\",\"user\",\"hunter2\"", "AT+QICSGP=…"),
+            ("AT+CGDCONT=1,\"IPV4V6\",\"secret.apn\"", "AT+CGDCONT=…"),
+            ("ATD5551234;", "ATD…;"),
+            ("ATE0", "ATE…"),
+            ("AT+CSQ;+CPIN=\"1234\";+C5GREG?", "AT+CSQ;+CPIN=…;+C5GREG?"),
+            // a selector that is not a plain word is data
+            ("AT+QCFG=\"my secret\",1", "AT+QCFG=…"),
+            // a ';' inside quotes does not start a new command
+            ("AT+CPIN=\"12;34\"", "AT+CPIN=…"),
+            ("1234 sms body", "(other)"),
+            ("", "(other)"),
+        ] {
+            assert_eq!(stat_key(line), key, "{line}");
+        }
+        let st = SmdStats::default();
+        for line in ["AT+CPIN=\"4321\"", "AT+CLCK=\"SC\",1,\"4321\"", "AT+QICSGP=1,1,\"a\",\"u\",\"pw4321\""] {
+            st.observe_command(line, 10, true);
+        }
+        assert!(st.per_command_snapshot().iter().all(|r| !r.command.contains("4321")));
     }
 
     #[tokio::test]

@@ -676,7 +676,9 @@ pub struct NativeBearerOverlay {
 pub async fn native_bearer_overlay() -> Option<NativeBearerOverlay> {
     let h = hub();
     let cfg = h.config.read().await.clone();
-    if cfg.mode != DataplaneMode::Native {
+    if !native_is_driven(cfg.mode == DataplaneMode::Native, h.supervisor_running.load(Ordering::Acquire)) {
+        // Not native, or native only on paper (safe mode): the bearers the
+        // modem reports are the real ones.
         return None;
     }
     let snap = h.snapshot.read().await;
@@ -702,35 +704,73 @@ pub async fn native_bearer_overlay() -> Option<NativeBearerOverlay> {
 }
 
 /// Queue a full native bearer reconnect if `Native` mode is active.
+///
+/// `false` when nothing will act on the request: the configuration is not
+/// native, or no supervisor is running (safe mode, shutdown). The caller
+/// then takes the vendor path (`ubus call network.interface.wan up`).
 pub async fn trigger_native_reconnect_if_active() -> bool {
-    let h = hub();
-    if h.config.read().await.mode == DataplaneMode::Native {
-        *h.reconnect_queue.lock().unwrap_or_else(|e| e.into_inner()) = Some("all".into());
-        h.wake.notify_one();
-        return true;
+    trigger_native_reconnect_on(&hub()).await
+}
+
+async fn trigger_native_reconnect_on(h: &DataplaneHub) -> bool {
+    let native = h.config.read().await.mode == DataplaneMode::Native;
+    if !native_is_driven(native, h.supervisor_running.load(Ordering::Acquire)) {
+        return false;
     }
-    false
+    *h.reconnect_queue.lock().unwrap_or_else(|e| e.into_inner()) = Some("all".into());
+    h.wake.notify_one();
+    true
+}
+
+/// The native data plane exists only while its supervisor runs. A native
+/// *configuration* with no supervisor (safe mode hands the data path back to
+/// the vendor connection manager) must not be treated as native by WAN
+/// status, recovery or reconnect.
+fn native_is_driven(config_native: bool, supervisor_running: bool) -> bool {
+    config_native && supervisor_running
+}
+
+/// What [`NATIVE_MODE_ACTIVE`] starts as when the hub is first touched
+/// (which may be a status read, long before or entirely without
+/// [`start`]): never native in safe mode.
+fn native_flag_at_init(config_native: bool, safe_mode: bool) -> bool {
+    config_native && !safe_mode
+}
+
+/// A configuration change to `Native` takes effect through the supervisor;
+/// with none running it is only stored, for the next normal start.
+fn mark_native_configured(h: &DataplaneHub) {
+    if h.supervisor_running.load(Ordering::Acquire) {
+        NATIVE_MODE_ACTIVE.store(true, Ordering::Relaxed);
+    }
+}
+
+fn new_hub(cfg: DataplaneConfig) -> DataplaneHub {
+    let snap = DataplaneSnapshot {
+        mode: cfg.mode,
+        supervisor_state: if crate::safemode::active() { "safe-mode".into() } else { "initializing".into() },
+        ..Default::default()
+    };
+    DataplaneHub {
+        config: RwLock::new(cfg),
+        snapshot: RwLock::new(snap),
+        wake: Notify::new(),
+        tuning_warnings: Mutex::new(Vec::new()),
+        reconnect_queue: Mutex::new(None),
+        shutdown_requested: AtomicBool::new(false),
+        supervisor_running: AtomicBool::new(false),
+        done_notify: Notify::new(),
+    }
 }
 
 fn hub() -> Arc<DataplaneHub> {
     HUB.get_or_init(|| {
         let cfg = load_config();
-        NATIVE_MODE_ACTIVE.store(cfg.mode == DataplaneMode::Native, Ordering::Relaxed);
-        let snap = DataplaneSnapshot {
-            mode: cfg.mode,
-            supervisor_state: "initializing".into(),
-            ..Default::default()
-        };
-        Arc::new(DataplaneHub {
-            config: RwLock::new(cfg),
-            snapshot: RwLock::new(snap),
-            wake: Notify::new(),
-            tuning_warnings: Mutex::new(Vec::new()),
-            reconnect_queue: Mutex::new(None),
-            shutdown_requested: AtomicBool::new(false),
-            supervisor_running: AtomicBool::new(false),
-            done_notify: Notify::new(),
-        })
+        NATIVE_MODE_ACTIVE.store(
+            native_flag_at_init(cfg.mode == DataplaneMode::Native, crate::safemode::active()),
+            Ordering::Relaxed,
+        );
+        Arc::new(new_hub(cfg))
     })
     .clone()
 }
@@ -6520,7 +6560,7 @@ pub async fn apply_config_from_backup(app: &AppState, mut next: DataplaneConfig)
     }
     *h.config.write().await = next.clone();
     if next.mode == DataplaneMode::Native {
-        NATIVE_MODE_ACTIVE.store(true, Ordering::Relaxed);
+        mark_native_configured(&h);
     }
     h.wake.notify_one();
     app.push_daemon_log(format!(
@@ -6742,7 +6782,7 @@ async fn post_config(
     };
     *h.config.write().await = next.clone();
     if next.mode == DataplaneMode::Native {
-        NATIVE_MODE_ACTIVE.store(true, Ordering::Relaxed);
+        mark_native_configured(&h);
     }
     h.wake.notify_one();
 
@@ -6830,6 +6870,34 @@ async fn post_reconnect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_native_config_without_a_supervisor_is_not_native_mode() {
+        // Safe mode: the hub is created by the first status read, with the
+        // config file still saying native. The flag must stay off.
+        assert!(!native_flag_at_init(true, true));
+        assert!(native_flag_at_init(true, false));
+        assert!(!native_flag_at_init(false, false));
+        assert!(!native_is_driven(true, false));
+        assert!(native_is_driven(true, true));
+        assert!(!native_is_driven(false, true));
+    }
+
+    #[tokio::test]
+    async fn reconnect_is_not_queued_when_no_supervisor_would_consume_it() {
+        let h = new_hub(DataplaneConfig { mode: DataplaneMode::Native, ..Default::default() });
+        // native on paper only (safe mode): the caller must take the ubus path
+        assert!(!trigger_native_reconnect_on(&h).await);
+        assert!(h.reconnect_queue.lock().unwrap().is_none(), "nothing is left queued for nobody");
+        // a running supervisor takes it
+        h.supervisor_running.store(true, Ordering::Release);
+        assert!(trigger_native_reconnect_on(&h).await);
+        assert_eq!(h.reconnect_queue.lock().unwrap().as_deref(), Some("all"));
+        // a legacy configuration never does
+        let legacy = new_hub(DataplaneConfig::default());
+        legacy.supervisor_running.store(true, Ordering::Release);
+        assert_eq!(legacy.config.read().await.mode == DataplaneMode::Native, trigger_native_reconnect_on(&legacy).await);
+    }
     use axum::{body::Body, extract::ConnectInfo, http::{Method, Request, header}};
     use std::net::SocketAddr;
     use tower::ServiceExt;

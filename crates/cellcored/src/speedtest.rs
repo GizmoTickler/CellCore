@@ -42,6 +42,53 @@ const SELF_TRAFFIC_SETTLE_MS: u64 = 10_000;
 static LAST_SPEEDTEST_END_MONO_MS: AtomicU64 = AtomicU64::new(0);
 static SPEEDTEST_RUNNING: AtomicBool = AtomicBool::new(false);
 static NEXT_SPEEDTEST_RUN_ID: AtomicU64 = AtomicU64::new(1);
+/// Held by `cellctl bench speedtest` for its whole run. A real speed test
+/// and the loopback benchmark exclude each other (and the benchmark excludes
+/// itself): each sets its own flag first and then looks at the other's, so
+/// when both start at once at least one of them backs out.
+static BENCH_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// One side of the mutual exclusion: set `mine`, then look at `theirs`.
+/// `false` (with `mine` cleared again) when the other side is running.
+fn claim_against(mine: &AtomicBool, theirs: &AtomicBool) -> bool {
+    mine.store(true, Ordering::SeqCst);
+    if theirs.load(Ordering::SeqCst) {
+        mine.store(false, Ordering::SeqCst);
+        return false;
+    }
+    true
+}
+
+/// Tests that start a real speed test or the loopback benchmark share the
+/// process-wide flags above: they take this lock so that they exclude each
+/// other the way the daemon makes the real things exclude each other.
+#[cfg(test)]
+pub(crate) static TEST_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct BenchClaim;
+
+/// The benchmark's side: refuses a second benchmark, then a real test.
+fn claim_bench(bench: &AtomicBool, real: &AtomicBool) -> Result<(), String> {
+    if bench.swap(true, Ordering::SeqCst) {
+        return Err("a throughput benchmark is already running".into());
+    }
+    if !claim_against(bench, real) {
+        return Err("a speed test is running".into());
+    }
+    Ok(())
+}
+
+impl BenchClaim {
+    fn take() -> Result<BenchClaim, String> {
+        claim_bench(&BENCH_RUNNING, &SPEEDTEST_RUNNING).map(|()| BenchClaim)
+    }
+}
+
+impl Drop for BenchClaim {
+    fn drop(&mut self) {
+        BENCH_RUNNING.store(false, Ordering::SeqCst);
+    }
+}
 
 /// Lock-free check returning true while CellCore's own speedtest is running (or
 /// within `SELF_TRAFFIC_SETTLE_MS` after it finished) so the failover throughput
@@ -815,9 +862,13 @@ async fn start_native_speedtest(
     }
     let run_id = NEXT_SPEEDTEST_RUN_ID.fetch_add(1, Ordering::Relaxed);
     let (cancel_tx, cancel_rx) = watch::channel(false);
+    if !claim_against(&SPEEDTEST_RUNNING, &BENCH_RUNNING) {
+        // The loopback benchmark saturates the runtime workers: a result
+        // taken now would be wrong.
+        return Err("A throughput benchmark (cellctl bench speedtest) is running; try again in a few seconds".into());
+    }
     *pid_guard = Some(run_id);
     *state.speedtest_cancel.lock().await = Some(cancel_tx);
-    SPEEDTEST_RUNNING.store(true, Ordering::Release);
     drop(pid_guard);
 
     let hist_path = crate::paths::p(SPEEDTEST_HISTORY_PATH);
@@ -1325,12 +1376,11 @@ async fn bench_loopback_serve(mut sock: TcpStream) {
 /// Loopback has no radio and no NIC, and the stand-in server runs on the same
 /// cores, so the rate is a floor for what the workers themselves can carry;
 /// `cpu_ms_per_gbit` (process CPU, both ends) is the figure to compare
-/// between builds. Refused while a real speed test is running.
+/// between builds. Refused while a real speed test or another benchmark is
+/// running, and a real speed test is refused while this runs.
 pub async fn bench_loopback() -> Result<String, String> {
     use std::fmt::Write;
-    if SPEEDTEST_RUNNING.load(Ordering::Acquire) {
-        return Err("a speed test is running".into());
-    }
+    let _claim = BenchClaim::take()?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|e| format!("bind: {e}"))?;
@@ -1445,6 +1495,36 @@ fn round2(n: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_speed_test_and_the_loopback_benchmark_exclude_each_other() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (real, bench) = (AtomicBool::new(false), AtomicBool::new(false));
+        // the benchmark runs: a real test is refused and leaves no claim behind
+        assert!(super::claim_against(&bench, &real));
+        assert!(!super::claim_against(&real, &bench));
+        assert!(!real.load(Ordering::SeqCst));
+        assert!(bench.load(Ordering::SeqCst));
+        // the benchmark ended: the real test starts, and now the benchmark is refused
+        bench.store(false, Ordering::SeqCst);
+        assert!(super::claim_against(&real, &bench));
+        assert!(!super::claim_against(&bench, &real));
+        assert!(!bench.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn two_loopback_benchmarks_cannot_overlap() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (real, bench) = (AtomicBool::new(false), AtomicBool::new(false));
+        assert_eq!(super::claim_bench(&bench, &real), Ok(()));
+        assert_eq!(super::claim_bench(&bench, &real).err().as_deref(), Some("a throughput benchmark is already running"));
+        assert!(bench.load(Ordering::SeqCst), "the refused second run does not release the first one's claim");
+        // refused because of a real test: no claim is left behind
+        bench.store(false, Ordering::SeqCst);
+        real.store(true, Ordering::SeqCst);
+        assert_eq!(super::claim_bench(&bench, &real).err().as_deref(), Some("a speed test is running"));
+        assert!(!bench.load(Ordering::SeqCst));
+    }
+
     use super::*;
     use tokio::net::TcpListener;
 
@@ -1513,6 +1593,7 @@ mod tests {
 
     #[tokio::test]
     async fn native_speedtest_runs_end_to_end_against_local_http_server() {
+        let _serial = TEST_SERIAL.lock().await;
         let env = crate::paths::TestSandbox::new("speedtest-native");
         let auth = crate::auth::AuthStore::new(env.root.join("sessions"));
         let app = AppState::for_tests(env.root.clone(), auth);
@@ -1621,6 +1702,7 @@ mod tests {
 
     #[tokio::test]
     async fn stop_and_restart_run_id_prevents_stale_finish_from_clobbering_new_run() {
+        let _serial = TEST_SERIAL.lock().await;
         let env = crate::paths::TestSandbox::new("speedtest-run-id-guard");
         let auth = crate::auth::AuthStore::new(env.root.join("sessions"));
         let app = AppState::for_tests(env.root.clone(), auth);
@@ -1753,6 +1835,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn loopback_bench_moves_data_through_both_workers() {
+        let _serial = TEST_SERIAL.lock().await;
         let out = bench_loopback().await.unwrap();
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines.len(), 4, "{out}");
