@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { linkVerdict, type LinkVerdict } from "./link-verdict.ts";
+import { linkVerdict, sessionState, type LinkVerdict } from "./link-verdict.ts";
 import { useObsStore } from "../stores/obs-store";
 import { useWsStore } from "../stores/ws-store";
 
@@ -15,8 +15,7 @@ export function useLinkVerdict(): LinkVerdict {
   const serving = useWsStore((s) => s.modem?.serving ?? null);
   const operator = useWsStore((s) => s.modem?.operator ?? null);
   const pccBand = useWsStore((s) => s.modem?.carriers?.find((c) => c.role === "PCC")?.band ?? null);
-  const bearerStatus = useWsStore((s) => s.modem?.bearers?.[0]?.status ?? null);
-  const bearerHasAddress = useWsStore((s) => Boolean(s.modem?.bearers?.[0]?.ipv4 || s.modem?.bearers?.[0]?.ipv6));
+  const session = useWsStore((s) => sessionState(s.modem?.bearers));
   const cfun = useWsStore((s) => s.modem?.identity?.cfun ?? null);
   const probes = useWsStore((s) => s.pingHistory);
   const probeHost = useWsStore((s) => s.ping?.host || null);
@@ -40,8 +39,7 @@ export function useLinkVerdict(): LinkVerdict {
       rat: serving?.rat ?? null,
       operator,
       band: pccBand ?? serving?.band ?? null,
-      bearerStatus,
-      bearerHasAddress,
+      session,
       cfun,
       rsrp: serving?.rsrp ?? null,
       sinr: serving?.sinr ?? null,
@@ -50,5 +48,5 @@ export function useLinkVerdict(): LinkVerdict {
       now: Math.max(clock, probes.length ? probes[probes.length - 1].ts : 0),
       failoverActive,
     });
-  }, [wsStatus, stale, everConnected, hydrated, serving, operator, pccBand, bearerStatus, bearerHasAddress, cfun, probes, probeHost, clock, failoverActive]);
+  }, [wsStatus, stale, everConnected, hydrated, serving, operator, pccBand, session, cfun, probes, probeHost, clock, failoverActive]);
 }

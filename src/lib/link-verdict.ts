@@ -20,6 +20,25 @@ export type LinkState =
   | "console-connecting"
   | "console-down";
 
+/**
+ * "up": some bearer is connected or holds an address. "down": bearers are listed and none is.
+ * "unknown": no bearer list at all (a timed-out modem query produces an empty list), which is
+ * not evidence of anything.
+ */
+export type SessionState = "up" | "down" | "unknown";
+
+export interface BearerLike {
+  status?: string | null;
+  ipv4?: string | null;
+  ipv6?: string | null;
+}
+
+/** The data session can sit on any context, not only the first one in the list. */
+export function sessionState(bearers: readonly BearerLike[] | null | undefined): SessionState {
+  if (!bearers || bearers.length === 0) return "unknown";
+  return bearers.some((b) => (b.status ?? "").toUpperCase() === "CONNECTED" || Boolean(b.ipv4) || Boolean(b.ipv6)) ? "up" : "down";
+}
+
 export type VerdictTone = "jade" | "saffron" | "crimson" | "muted";
 
 export interface ProbeSample {
@@ -39,8 +58,8 @@ export interface LinkVerdictInput {
   rat: string | null;
   operator: string | null;
   band: string | null;
-  bearerStatus: string | null;
-  bearerHasAddress: boolean;
+  /** What the modem reports about its data bearers, over all of them (see `sessionState`). */
+  session: SessionState;
   cfun: number | null;
   rsrp: number | null;
   sinr: number | null;
@@ -115,16 +134,15 @@ export function summarizeProbes(probes: readonly ProbeSample[], now: number): Pr
   };
 }
 
-function isAttachedBearer(status: string | null, hasAddress: boolean): boolean {
-  return (status ?? "").toUpperCase() === "CONNECTED" || hasAddress;
-}
-
 export function linkVerdict(input: LinkVerdictInput): LinkVerdict {
   const tier = overallTier(input.rsrp, input.sinr);
   const probe = summarizeProbes(input.probes, input.now);
   const rat = ratLabel(input.rat);
   const operator = input.operator?.trim() || null;
-  const attached = isAttachedBearer(input.bearerStatus, input.bearerHasAddress);
+  const attached = input.session === "up";
+  // Replies to recent probes prove the link carries traffic, whatever the bearer list says.
+  const probesOk = probe.count > 0 && probe.failStreak === 0;
+  const probesDown = probe.failStreak >= PROBE_DOWN_STREAK;
   const consoleLive = input.wsStatus === "connected" && !input.stale;
 
   const signal: LinkVerdict["signal"] =
@@ -141,18 +159,25 @@ export function linkVerdict(input: LinkVerdictInput): LinkVerdict {
     ? { value: "Not registered", sub: "Data session", tone: "muted" }
     : attached
       ? { value: "Connected", sub: "Data session", tone: "jade" }
-      : { value: "No session", sub: "Data session", tone: "crimson" };
+      : input.session === "unknown"
+        ? { value: "Not reported", sub: "Data session", tone: "muted" }
+        : probesOk
+          ? { value: "Unconfirmed", sub: "Data session", tone: "muted" }
+          : { value: "No session", sub: "Data session", tone: "crimson" };
 
   const internet: LinkVerdict["internet"] =
     probe.count === 0
       ? { value: "Not measured", sub: input.probeHost ? `Probe to ${input.probeHost}` : "Internet probe", tone: "muted" }
-      : probe.failStreak >= Math.min(PROBE_DOWN_STREAK, probe.count)
+      : probesDown
         ? { value: "No reply", sub: `${probe.lossPct}% loss${input.probeHost ? ` · ${input.probeHost}` : ""}`, tone: "crimson" }
-        : {
-            value: probe.latencyMs != null ? `${probe.latencyMs} ms` : "No reply",
-            sub: `${probe.lossPct}% loss${input.probeHost ? ` · ${input.probeHost}` : ""}`,
-            tone: (probe.lossPct ?? 0) >= LOSS_DEGRADED_PCT || (probe.latencyMs ?? 0) >= LATENCY_DEGRADED_MS ? "saffron" : "jade",
-          };
+        : probe.latencyMs == null
+          ? // Only one or two samples so far and none answered: too little to call the link down.
+            { value: "No reply yet", sub: `${probe.count} probe${probe.count === 1 ? "" : "s"}${input.probeHost ? ` · ${input.probeHost}` : ""}`, tone: "saffron" }
+          : {
+              value: `${probe.latencyMs} ms`,
+              sub: `${probe.lossPct}% loss${input.probeHost ? ` · ${input.probeHost}` : ""}`,
+              tone: (probe.lossPct ?? 0) >= LOSS_DEGRADED_PCT || probe.latencyMs >= LATENCY_DEGRADED_MS ? "saffron" : "jade",
+            };
 
   const path: LinkVerdict["path"] = !input.hasServing
     ? { value: "No cell", sub: "Path", tone: "muted" }
@@ -232,29 +257,56 @@ export function linkVerdict(input: LinkVerdictInput): LinkVerdict {
     };
   }
 
-  if (!attached) {
-    return {
-      ...base,
-      state: "offline",
-      tone: "crimson",
-      live: true,
-      headline: "No internet",
-      detail: `Registered${on} but there is no data session. Check the APN profile and that the SIM plan is active.`,
-    };
-  }
-
-  if (probe.count > 0 && probe.failStreak >= Math.min(PROBE_DOWN_STREAK, probe.count)) {
-    return {
-      ...base,
-      state: "offline",
-      tone: "crimson",
-      live: true,
-      headline: "No internet",
-      detail: `The data session is up but the last ${probe.failStreak} probe${probe.failStreak === 1 ? "" : "s"}${input.probeHost ? ` to ${input.probeHost}` : ""} got no reply.`,
-    };
-  }
-
   const tierWords = tier ? `${TIER_LABEL[tier]} ${rat} signal${on}` : `${rat}${on}`;
+
+  if (probesDown) {
+    const to = input.probeHost ? ` to ${input.probeHost}` : "";
+    return {
+      ...base,
+      state: "offline",
+      tone: "crimson",
+      live: true,
+      headline: "No internet",
+      detail: attached
+        ? `The data session is up but the last ${probe.failStreak} probes${to} got no reply.`
+        : `The last ${probe.failStreak} probes${to} got no reply${input.session === "down" ? " and the modem reports no data session" : ""}.`,
+    };
+  }
+
+  // Without a reported session the link is only called down when nothing contradicts it: probes
+  // that are being answered right now outrank the bearer list.
+  if (!attached && !probesOk) {
+    if (input.session === "down") {
+      return {
+        ...base,
+        state: "offline",
+        tone: "crimson",
+        live: true,
+        headline: "No internet",
+        detail: `Registered${on} but there is no data session. Check the APN profile and that the SIM plan is active.`,
+      };
+    }
+    return {
+      ...base,
+      state: "degraded",
+      tone: "saffron",
+      live: true,
+      headline: "Connection not confirmed",
+      detail: `Registered${on}, but the modem did not report its data session${probe.count === 0 ? " and no internet probe has answered yet" : " and the latest probe got no reply"}.`,
+    };
+  }
+
+  if (probe.count > 0 && probe.failStreak === probe.count) {
+    // Fewer than PROBE_DOWN_STREAK samples, all lost: not enough to call the link down.
+    return {
+      ...base,
+      state: "degraded",
+      tone: "saffron",
+      live: true,
+      headline: "Unstable connection",
+      detail: `The last ${probe.count === 1 ? "probe" : `${probe.count} probes`}${input.probeHost ? ` to ${input.probeHost}` : ""} got no reply; waiting for more before calling the link down. ${tierWords}.`,
+    };
+  }
 
   if (probe.lossPct != null && probe.lossPct >= LOSS_DEGRADED_PCT) {
     return {
@@ -296,6 +348,8 @@ export function linkVerdict(input: LinkVerdictInput): LinkVerdict {
     detail:
       probe.count === 0
         ? `${tierWords}. The data session is up; the internet probe has not reported yet.`
-        : `${tierWords}${probe.latencyMs != null ? `, ${probe.latencyMs} ms to the internet` : ""}.`,
+        : `${tierWords}${probe.latencyMs != null ? `, ${probe.latencyMs} ms to the internet` : ""}.${
+            attached ? "" : " Probes are being answered, although the modem did not report a data session."
+          }`,
   };
 }

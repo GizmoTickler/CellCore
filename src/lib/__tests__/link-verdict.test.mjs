@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { linkVerdict, ratLabel, summarizeProbes } from "../link-verdict.ts";
+import { linkVerdict, ratLabel, sessionState, summarizeProbes } from "../link-verdict.ts";
 
 const NOW = 1_800_000_000_000;
 const probes = (pattern, latency = 40) =>
@@ -15,8 +15,7 @@ const healthy = {
   rat: "NR5G-SA",
   operator: "T-Mobile",
   band: "n41",
-  bearerStatus: "CONNECTED",
-  bearerHasAddress: true,
+  session: "up",
   cfun: 1,
   rsrp: -88,
   sinr: 14,
@@ -39,7 +38,7 @@ test("healthy link is Online and names path and quality", () => {
 });
 
 test("strong cell without a data session is No internet, not a signal verdict", () => {
-  const v = linkVerdict({ ...healthy, rsrp: -75, sinr: 25, bearerStatus: "DISCONNECTED", bearerHasAddress: false, probes: [] });
+  const v = linkVerdict({ ...healthy, rsrp: -75, sinr: 25, session: "down", probes: [] });
   assert.equal(v.state, "offline");
   assert.equal(v.headline, "No internet");
   assert.match(v.detail, /no data session/);
@@ -126,4 +125,53 @@ test("ratLabel never invents 5G", () => {
   assert.equal(ratLabel("LTE"), "LTE");
   assert.equal(ratLabel("NR5G-SA"), "5G SA");
   assert.equal(ratLabel("NR5G-NSA"), "5G NSA");
+});
+
+test("the data session is looked for on every bearer, not only the first", () => {
+  assert.equal(sessionState(undefined), "unknown");
+  assert.equal(sessionState([]), "unknown");
+  assert.equal(sessionState([{ status: "DISCONNECTED" }]), "down");
+  assert.equal(sessionState([{ status: "DISCONNECTED" }, { status: "connected" }]), "up");
+  assert.equal(sessionState([{ status: "DISCONNECTED" }, { status: "", ipv4: "10.0.0.2" }]), "up");
+  assert.equal(sessionState([{ status: null, ipv6: "2607::1" }]), "up");
+});
+
+test("answered probes outrank a missing or disconnected bearer report", () => {
+  for (const session of ["unknown", "down"]) {
+    const v = linkVerdict({ ...healthy, session });
+    assert.equal(v.state, "online", session);
+    assert.equal(v.headline, "Online");
+    assert.notEqual(v.session.tone, "crimson");
+    assert.notEqual(v.session.value, "No session");
+    assert.match(v.detail, /did not report a data session/);
+  }
+});
+
+test("a missing bearer report alone never says No internet", () => {
+  const v = linkVerdict({ ...healthy, session: "unknown", probes: [] });
+  assert.equal(v.state, "degraded");
+  assert.equal(v.tone, "saffron");
+  assert.equal(v.headline, "Connection not confirmed");
+  assert.equal(v.session.value, "Not reported");
+  // one lost probe on top of a missing report is still not an outage
+  const w = linkVerdict({ ...healthy, session: "unknown", probes: probes("1110") });
+  assert.equal(w.state, "degraded");
+  // three in a row is
+  const x = linkVerdict({ ...healthy, session: "unknown", probes: probes("1000") });
+  assert.equal(x.state, "offline");
+  assert.doesNotMatch(x.detail, /data session is up/);
+});
+
+test("one or two failed probes are never enough for No internet", () => {
+  for (const pattern of ["0", "00"]) {
+    const v = linkVerdict({ ...healthy, probes: probes(pattern) });
+    assert.equal(v.state, "degraded", pattern);
+    assert.equal(v.headline, "Unstable connection");
+    assert.equal(v.internet.tone, "saffron");
+    assert.equal(v.internet.value, "No reply yet");
+    assert.match(v.detail, /waiting for more/);
+  }
+  const three = linkVerdict({ ...healthy, probes: probes("000") });
+  assert.equal(three.state, "offline");
+  assert.equal(three.internet.value, "No reply");
 });
