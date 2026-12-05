@@ -59,6 +59,15 @@ export interface SecretsData {
   previousImei?: string | null;
 }
 
+/** The phrases the daemon requires before it starts a CellCore install (admin/opkg.rs). */
+export const OTA_UPGRADE_PHRASE = "UPGRADE";
+export const OTA_DOWNGRADE_PHRASE = "DOWNGRADE";
+
+/** The phrase the daemon requires before it writes firmware to a slot (firmware_ab.rs). */
+export function flashPhrase(targetSlot: string, overrides: boolean): string {
+  return `FLASH ${targetSlot}${overrides ? " WITH OVERRIDES" : ""}`;
+}
+
 export type OtaState = "upToDate" | "updateAvailable" | "feedOlder" | "unknown";
 
 export interface OtaUpgradeStatus {
@@ -269,16 +278,16 @@ export function useSystemController(tab: SysTab) {
             void hydrateBootstrap();
             void qc.invalidateQueries({ queryKey: ["sys-internals"] });
             void qc.invalidateQueries({ queryKey: ["firmware-ab-staged"] });
-            pushToast(`Modem booted cleanly on Slot ${pending.targetSlot}!`, "success");
+            pushToast(`The modem started on slot ${pending.targetSlot}`, "success");
           } else {
-            notify("ok", `A/B flash complete — rebooting into Slot ${pending.targetSlot}…`);
+            notify("ok", `Firmware written. Restarting into slot ${pending.targetSlot}`);
           }
         } else {
-          notify("ok", j.dryRun ? "A/B firmware dry-run passed cleanly" : "A/B firmware flash completed cleanly");
+          notify("ok", j.dryRun ? "Firmware check passed. Nothing was written" : "Firmware written");
         }
       } else if (j.ok === false) {
         setAbPendingFlashReboot(null);
-        notify("err", j.error || "A/B firmware flash failed");
+        notify("err", j.error || "Writing the firmware failed");
       }
     }
   }, [firmwareAbQuery.data, abPolling, abPendingFlashReboot, hydrateBootstrap, qc, pushToast]);
@@ -301,7 +310,7 @@ export function useSystemController(tab: SysTab) {
       void hydrateBootstrap();
       void qc.invalidateQueries({ queryKey: ["sys-internals"] });
       void qc.invalidateQueries({ queryKey: ["firmware-ab-staged"] });
-      pushToast(`Modem booted cleanly on Slot ${pending.targetSlot}!`, "success");
+      pushToast(`The modem started on slot ${pending.targetSlot}`, "success");
     } else if (firmwareAbQuery.failureCount > 0 || firmwareAbQuery.isError) {
       const pending = abPendingFlashReboot;
       setAbPendingFlashReboot(null);
@@ -340,7 +349,7 @@ export function useSystemController(tab: SysTab) {
       void hydrateBootstrap();
       void qc.invalidateQueries({ queryKey: ["sys-internals"] });
       void qc.invalidateQueries({ queryKey: ["firmware-ab-staged"] });
-      pushToast(`Modem booted cleanly on Slot ${abRebootWatch.targetSlot}!`, "success");
+      pushToast(`The modem started on slot ${abRebootWatch.targetSlot}`, "success");
     }
   }, [abRebootWatch, firmwareAbQuery.data?.activeSlot, hydrateBootstrap, qc, pushToast]);
 
@@ -378,7 +387,7 @@ export function useSystemController(tab: SysTab) {
       if (revealAfter) setRevealSecrets(true);
       return s;
     } catch (e) {
-      notify("err", e instanceof Error ? e.message : "Failed loading identifiers");
+      notify("err", e instanceof Error ? e.message : "Could not load the identifiers");
       return null;
     } finally {
       setBusy(null);
@@ -409,7 +418,7 @@ export function useSystemController(tab: SysTab) {
     e.preventDefault();
     const clean = newImeiInput.trim();
     if (!validateImeiLuhn(clean)) {
-      notify("err", "IMEI must be a valid 15-digit Luhn checksum number");
+      notify("err", "The IMEI must be 15 digits with a valid check digit");
       return;
     }
     if (!imeiPasswordInput) {
@@ -458,7 +467,7 @@ export function useSystemController(tab: SysTab) {
       await qc.invalidateQueries({ queryKey: ["sys-internals"] });
       notify("ok", `USB bench gadget ${enabled ? "bound" : "unbound"}`);
     } catch (e) {
-      notify("err", e instanceof Error ? e.message : "USB gadget toggle failed");
+      notify("err", e instanceof Error ? e.message : "Could not change the USB setting");
     } finally {
       setBusy(null);
     }
@@ -475,7 +484,7 @@ export function useSystemController(tab: SysTab) {
       await qc.invalidateQueries({ queryKey: ["sys-internals"] });
       notify("ok", `RRC / 4CA Keep-Alive ${enabled ? "enabled" : "disabled"}`);
     } catch (e) {
-      notify("err", e instanceof Error ? e.message : "Keep-alive toggle failed");
+      notify("err", e instanceof Error ? e.message : "Could not change keep-alive");
     } finally {
       setBusy(null);
     }
@@ -490,7 +499,7 @@ export function useSystemController(tab: SysTab) {
       });
       if (res.report) setReconcileOutput(res.report);
       await qc.invalidateQueries({ queryKey: ["sys-internals"] });
-      notify("ok", "Boot & policy reconciler completed");
+      notify("ok", "Start-up settings re-applied");
     } catch (e) {
       notify("err", e instanceof Error ? e.message : "Reconcile failed");
     } finally {
@@ -534,7 +543,7 @@ export function useSystemController(tab: SysTab) {
       rebDaysD.reset();
       notify("ok", `Scheduled reboot ${enabled ? "enabled" : "disabled"}`);
     } catch (e) {
-      notify("err", e instanceof Error ? e.message : "Failed saving schedule");
+      notify("err", e instanceof Error ? e.message : "Could not save the schedule");
     } finally {
       setBusy(null);
     }
@@ -555,7 +564,7 @@ export function useSystemController(tab: SysTab) {
       setSmtpPassword("");
       await qc.invalidateQueries({ queryKey: ["sys-maintenance"] });
       recipientD.reset();
-      notify("ok", "SMTP credentials saved cleanly");
+      notify("ok", "Email sign-in saved");
     } catch (err) {
       notify("err", err instanceof Error ? err.message : "SMTP error");
     } finally {
@@ -586,12 +595,12 @@ export function useSystemController(tab: SysTab) {
       const revoked = typeof res.revokedTokens === "number" ? res.revokedTokens : 0;
       if (revoked > 0) {
         pushToast(
-          "OpenWrt root password updated cleanly",
+          "Password changed",
           "success",
           `Revoked ${revoked} API token${revoked === 1 ? "" : "s"}.`
         );
       } else {
-        notify("ok", "OpenWrt root password updated cleanly");
+        notify("ok", "Password changed");
       }
     } catch (err) {
       notify("err", err instanceof Error ? err.message : "Password update failed");
@@ -618,24 +627,33 @@ export function useSystemController(tab: SysTab) {
     }
   }
 
-  /** Starts the detached installer for exactly `version`; the daemon refuses downgrades. */
-  async function upgradePackage(version: string) {
+  /**
+   * Starts the detached installer for exactly `version`. The daemon wants a typed phrase:
+   * UPGRADE for a newer version, DOWNGRADE (with `allowDowngrade`) for an older one. OtaView's
+   * dialog has the operator type that phrase before this runs.
+   */
+  async function upgradePackage(version: string, downgrade = false) {
     setBusy("ota-upgrade");
     try {
       // OtaView's confirm dialog shows the failover warning.
       await disruptiveFetch(
-        "OTA upgrade",
+        downgrade ? "OTA downgrade" : "OTA upgrade",
         "/api/v1/system/ota",
-        // The server requires the typed phrase; the dialog the user just
-        // accepted is the confirmation it stands for.
-        { method: "POST", body: JSON.stringify({ action: "upgrade", version, confirm: "UPGRADE" }) },
+        {
+          method: "POST",
+          body: JSON.stringify(
+            downgrade
+              ? { action: "upgrade", version, confirm: OTA_DOWNGRADE_PHRASE, allowDowngrade: true }
+              : { action: "upgrade", version, confirm: OTA_UPGRADE_PHRASE }
+          ),
+        },
         { confirmed: true }
       );
       setOtaWatch({ target: version });
       notify("ok", `Installing ${version}`);
       await qc.invalidateQueries({ queryKey: ["pkg-info"] });
     } catch (e) {
-      if (!isCancelled(e)) notify("err", e instanceof Error ? e.message : "Upgrade failed");
+      if (!isCancelled(e)) notify("err", e instanceof Error ? e.message : downgrade ? "Downgrade failed" : "Upgrade failed");
     } finally {
       setBusy(null);
     }
@@ -674,11 +692,11 @@ export function useSystemController(tab: SysTab) {
 
   async function uploadFirmwareAb(file: File) {
     if (!file.name.toLowerCase().endsWith(".zip")) {
-      notify("err", "Please select a stock Quectel firmware .zip archive");
+      notify("err", "Choose a Quectel firmware .zip file");
       return;
     }
     if (file.size <= 0) {
-      notify("err", "Selected firmware archive is empty");
+      notify("err", "That firmware file is empty");
       return;
     }
     setAbUploading(true);
@@ -742,13 +760,12 @@ export function useSystemController(tab: SysTab) {
           allowNoManifest: abAllowNoManifest,
         });
       }
-      const hasOverrides =
-        abScope === "full" || abAllowProjectMismatch || abAllowNoManifest || !abVerifyReadback;
+      const hasOverrides = abHasOverrides;
       const confirmation = dryRun
         ? {}
         : {
             sha256: inspected?.packageSha256,
-            confirm: `FLASH ${inspected?.plan.targetSlot ?? ""}${hasOverrides ? " WITH OVERRIDES" : ""}`,
+            confirm: flashPhrase(inspected?.plan.targetSlot ?? "", hasOverrides),
           };
       const payload = {
         ...confirmation,
@@ -786,9 +803,9 @@ export function useSystemController(tab: SysTab) {
       }
       setAbPolling(true);
       await qc.invalidateQueries({ queryKey: ["firmware-ab"] });
-      notify("ok", dryRun ? "Started A/B firmware dry-run" : "Started inactive-slot A/B firmware flash");
+      notify("ok", dryRun ? "Checking the firmware. Nothing is written" : "Writing firmware to the spare slot");
     } catch (e) {
-      if (!isCancelled(e)) notify("err", e instanceof Error ? e.message : "Failed starting A/B flash");
+      if (!isCancelled(e)) notify("err", e instanceof Error ? e.message : "Could not start writing the firmware");
     } finally {
       setBusy(null);
     }
@@ -816,7 +833,7 @@ export function useSystemController(tab: SysTab) {
         });
       }
       await qc.invalidateQueries({ queryKey: ["firmware-ab"] });
-      notify("ok", reboot ? `Switching to slot ${slot} and rebooting…` : `Next boot slot set to ${slot}`);
+      notify("ok", reboot ? `Switching to slot ${slot} and restarting` : `Next boot slot set to ${slot}`);
     } catch (e) {
       if (!isCancelled(e)) notify("err", e instanceof Error ? e.message : "Slot switch failed");
     } finally {
@@ -829,7 +846,7 @@ export function useSystemController(tab: SysTab) {
     try {
       await confirmFirmwareAbSlot();
       await qc.invalidateQueries({ queryKey: ["firmware-ab"] });
-      notify("ok", "Current boot slot confirmed as successful");
+      notify("ok", "This slot is marked as good");
     } catch (e) {
       notify("err", e instanceof Error ? e.message : "Slot confirmation failed");
     } finally {
@@ -845,6 +862,9 @@ export function useSystemController(tab: SysTab) {
       abInspectKey.allowProjectMismatch === abAllowProjectMismatch &&
       abInspectKey.allowNoManifest === abAllowNoManifest
   );
+
+  /** A safety check is off: the daemon then asks for the longer flash phrase. */
+  const abHasOverrides = abScope === "full" || abAllowProjectMismatch || abAllowNoManifest || !abVerifyReadback;
 
   const useFahrenheit = settings?.temperatureUnit === "fahrenheit";
   const fmtTemp = (c: number) => (useFahrenheit ? `${Math.round(((c * 9) / 5 + 32) * 10) / 10} °F` : `${c} °C`);
@@ -930,6 +950,7 @@ export function useSystemController(tab: SysTab) {
     abInspect,
     setAbInspect,
     abInspectCurrent,
+    abHasOverrides,
     abUploading,
     abUploadProgress,
     uploadFirmwareAb,

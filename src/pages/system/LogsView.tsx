@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowDownToLine, FileText, RefreshCw, Search, X } from "lucide-react";
+import { ArrowDownToLine, RefreshCw, Search, X } from "lucide-react";
 import { cn } from "../../lib/utils";
-import { Button, Card, CopyButton, Input, LiveDot, SegmentedTabs, Select, Skeleton, Switch } from "../../components/ui";
+import { Button, CopyButton, EmptyState, Input, LoadError, Select, Skeleton, Switch, Tabs } from "../../components/ui";
 import type { SystemController } from "./useSystemController";
 
 type Level = "error" | "warn" | "info" | "debug" | "other";
@@ -57,18 +57,20 @@ function parseLine(raw: string, n: number): LogLine {
   return { n, raw, ts, level: levelText ? (LEVEL_MAP[levelText] ?? "other") : "other", levelText, source: null, msg: rest };
 }
 
-/** "Wed Nov 18 08:18:18 2026" or ISO → "08:18:18" for narrow screens. */
+/** "Wed Nov 18 08:18:18 2026" or ISO, shortened to "08:18:18". The full stamp is the title. */
 function shortTs(ts: string): string {
   const m = /(\d{2}:\d{2}:\d{2})/.exec(ts);
   return m ? m[1] : ts;
 }
 
-const LEVEL_STYLE: Record<Level, { pill: string; row: string; label: string }> = {
-  error: { pill: "bg-crimson-soft text-crimson-ink", row: "bg-crimson/[0.06]", label: "Errors" },
-  warn: { pill: "bg-saffron-soft text-saffron-ink", row: "bg-saffron/[0.06]", label: "Warnings" },
-  info: { pill: "bg-ember-soft text-ember-ink", row: "", label: "Info" },
-  debug: { pill: "bg-sunk text-muted", row: "", label: "Debug" },
-  other: { pill: "bg-sunk text-muted", row: "", label: "Other" },
+const LEVEL_NAME: Record<Level, string> = { error: "Errors", warn: "Warnings", info: "Info", debug: "Debug", other: "Other" };
+/** Three-letter level tag; the colour repeats what the letters say. */
+const LEVEL_TAG: Record<Level, { code: string; ink: string }> = {
+  error: { code: "ERR", ink: "text-bad-ink" },
+  warn: { code: "WRN", ink: "text-warn-ink" },
+  info: { code: "INF", ink: "text-muted" },
+  debug: { code: "DBG", ink: "text-muted" },
+  other: { code: "···", ink: "text-muted" },
 };
 
 function Highlight({ text, term }: { text: string; term: string }) {
@@ -86,7 +88,7 @@ function Highlight({ text, term }: { text: string; term: string }) {
     }
     if (j > i) out.push(text.slice(i, j));
     out.push(
-      <mark key={k++} className="rounded-[3px] bg-saffron/35 px-0.5 text-ink">
+      <mark key={k++} className="rounded-[2px] bg-accent-soft text-ink">
         {text.slice(j, j + needle.length)}
       </mark>
     );
@@ -110,7 +112,7 @@ export function LogsView({ ctl }: { ctl: SystemController }) {
   }, [lines]);
   const shown = level === "all" ? lines : lines.filter((l) => l.level === level);
 
-  // Only auto-scroll on Live updates when user is within ~40px of the bottom.
+  // Follow new lines only while the reader is within ~40 px of the bottom.
   useEffect(() => {
     const el = scroller.current;
     if (!el) return;
@@ -122,165 +124,128 @@ export function LogsView({ ctl }: { ctl: SystemController }) {
   const onLogScroll = () => {
     const el = scroller.current;
     if (!el) return;
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    stickToBottomRef.current = distanceFromBottom <= 40;
+    stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 40;
   };
 
-  const levelOptions = [
-    { id: "all" as const, label: "All", badge: lines.length },
-    ...(["error", "warn", "info", "debug"] as const)
-      .filter((lv) => counts[lv] > 0 || lv === "error" || lv === "warn")
-      .map((lv) => ({ id: lv, label: LEVEL_STYLE[lv].label, badge: counts[lv] })),
-  ];
-
   return (
-    <Card className="p-0 sm:p-0 overflow-hidden">
-      {/* Toolbar */}
-      <div className="space-y-3 p-4 sm:p-5 border-b border-line">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-ember-soft text-ember-ink">
-              <FileText className="h-4 w-4" />
-            </div>
-            <SegmentedTabs
-              value={ctl.logSource}
-              onChange={ctl.setLogSource}
-              options={[
-                { id: "system", label: "System (logread)" },
-                { id: "quecmanager", label: "cellcored" },
-              ]}
-            />
-          </div>
-          <div className="flex items-center gap-3">
-            <div className="flex items-center gap-2">
-              {ctl.logAutoRefresh && <LiveDot tone="jade" />}
-              <Switch label="Live" checked={ctl.logAutoRefresh} onChange={ctl.setLogAutoRefresh} />
-            </div>
-          </div>
-        </div>
+    <section aria-label="Logs">
+      <Tabs
+        ariaLabel="Log source"
+        value={ctl.logSource}
+        onChange={ctl.setLogSource}
+        options={[
+          { id: "system", label: "System" },
+          { id: "quecmanager", label: "CellCore service" },
+        ]}
+      />
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="relative flex-1 basis-full sm:basis-auto min-w-[180px]">
-            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted" />
-            <Input
-              value={ctl.logSearch}
-              onChange={(e) => ctl.setLogSearch(e.target.value)}
-              placeholder="Search logs…"
-              aria-label="Search logs"
-              className="pl-9 pr-9 font-mono text-[12.5px]"
-            />
-            {ctl.logSearch && (
-              <button
-                type="button"
-                onClick={() => ctl.setLogSearch("")}
-                aria-label="Clear search"
-                className="absolute right-2 top-1/2 -translate-y-1/2 rounded-full p-1 text-muted hover:bg-sunk hover:text-ink cursor-pointer"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            )}
-          </div>
-          <div className="flex items-center gap-2">
-          <Select value={ctl.logLines} onChange={(e) => ctl.setLogLines(e.target.value)} className="w-[118px]" aria-label="Lines to fetch">
-            <option value="50">Last 50</option>
-            <option value="100">Last 100</option>
-            <option value="250">Last 250</option>
-          </Select>
-          <Button variant="secondary" className="h-10 w-10 px-0" onClick={() => q.refetch()} aria-label="Refresh logs" title="Refresh">
-            <RefreshCw className={cn("h-4 w-4", q.isFetching && "animate-spin")} />
-          </Button>
-          </div>
+      <div className="flex flex-wrap items-center gap-2 py-3">
+        <div className="relative min-w-[180px] flex-1 basis-full sm:basis-0">
+          <Search className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted" aria-hidden />
+          <Input value={ctl.logSearch} onChange={(e) => ctl.setLogSearch(e.target.value)} placeholder="Filter by text" aria-label="Filter log lines by text" className="pl-8 pr-9 font-mono" spellCheck={false} />
+          {ctl.logSearch && (
+            <button type="button" onClick={() => ctl.setLogSearch("")} aria-label="Clear the filter" className="qm-iconbtn qm-hit absolute right-1 top-1/2 !h-7 !w-7 -translate-y-1/2">
+              <X className="h-3.5 w-3.5" aria-hidden />
+            </button>
+          )}
         </div>
-
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="-mx-1 max-w-full overflow-x-auto px-1">
-            <SegmentedTabs value={level} onChange={setLevel} options={levelOptions} className="flex-nowrap" />
-          </div>
-          <div className="flex items-center gap-1 text-[12px] text-muted">
-            <span className="qm-tabular">
-              {shown.length} of {lines.length} lines
-            </span>
-            <CopyButton value={shown.map((l) => l.raw).join("\n")} label="Copy" />
-          </div>
-        </div>
+        <Select value={level} onChange={(e) => setLevel(e.target.value as "all" | Level)} className="!w-auto min-w-[9.5rem] flex-1 sm:flex-none" aria-label="Level">
+          <option value="all">All levels ({lines.length})</option>
+          {(["error", "warn", "info", "debug"] as const).map((lv) => (
+            <option key={lv} value={lv}>
+              {LEVEL_NAME[lv]} ({counts[lv]})
+            </option>
+          ))}
+        </Select>
+        <Select value={ctl.logLines} onChange={(e) => ctl.setLogLines(e.target.value)} className="!w-auto min-w-[7.5rem] flex-1 sm:flex-none" aria-label="Lines to fetch">
+          <option value="50">Last 50</option>
+          <option value="100">Last 100</option>
+          <option value="250">Last 250</option>
+        </Select>
+        <Button iconOnly onClick={() => q.refetch()} aria-label="Refresh the log" title="Refresh">
+          <RefreshCw className={cn("h-4 w-4", q.isFetching && "animate-spin")} aria-hidden />
+        </Button>
+        <label className="qm-touch ml-auto inline-flex items-center gap-2 text-xs text-ink-2">
+          Follow
+          <Switch checked={ctl.logAutoRefresh} onChange={ctl.setLogAutoRefresh} ariaLabel="Follow: refresh every 5 seconds" />
+        </label>
       </div>
 
-      {/* Viewer */}
-      <div
-        ref={scroller}
-        onScroll={onLogScroll}
-        className="relative max-h-[62vh] min-h-[240px] overflow-auto bg-sunk font-mono text-[12px] leading-[1.55]"
-        role="log"
-        aria-live="off"
-      >
-        {q.isLoading ? (
-          <div className="space-y-2 p-4">
-            {Array.from({ length: 8 }).map((_, i) => (
-              <Skeleton key={i} className="h-4 rounded-md" />
-            ))}
-          </div>
-        ) : q.isError ? (
-          <div className="p-6 text-center font-sans text-[13px] text-crimson-ink">
-            {q.error instanceof Error ? q.error.message : "Could not load logs."}
-          </div>
-        ) : shown.length === 0 ? (
-          <div className="p-8 text-center font-sans text-[13px] text-muted">
-            {lines.length === 0 ? "No matching log entries." : `No ${LEVEL_STYLE[level as Level].label.toLowerCase()} in these lines.`}
-          </div>
-        ) : (
-          <ol className="py-1.5">
-            {shown.map((l) => (
-              <li
-                key={l.n}
-                className={cn(
-                  "grid grid-cols-[2.6rem_minmax(0,1fr)] gap-x-2 px-2 sm:px-3 py-[3px] hover:bg-ember/[0.05]",
-                  LEVEL_STYLE[l.level].row
-                )}
-              >
-                <span className="select-none pt-px text-right text-[11px] text-muted qm-tabular">{l.n}</span>
-                <div className="min-w-0 break-words [overflow-wrap:anywhere]">
-                  {l.ts && (
-                    <span className="mr-2 text-muted" title={l.ts}>
-                      <span className="hidden sm:inline">{l.ts}</span>
-                      <span className="sm:hidden">{shortTs(l.ts)}</span>
-                    </span>
-                  )}
-                  {l.levelText && (
-                    <span
-                      className={cn(
-                        "mr-2 inline-block rounded px-1.5 text-[10.5px] font-semibold uppercase leading-[1.5]",
-                        LEVEL_STYLE[l.level].pill
-                      )}
-                    >
-                      {l.levelText}
-                    </span>
-                  )}
-                  {l.source && <span className="mr-1.5 font-semibold text-berry-ink">{l.source}</span>}
-                  <span className={cn(l.level === "error" ? "text-crimson-ink" : l.level === "debug" ? "text-muted" : "text-ink")}>
-                    <Highlight text={l.msg} term={ctl.logSearch} />
-                  </span>
-                </div>
-              </li>
-            ))}
-          </ol>
-        )}
-      </div>
-
-      <div className="flex flex-wrap items-center justify-between gap-2 px-4 sm:px-5 py-2.5 text-[11.5px] text-muted">
-        <span>
-          {ctl.logSource === "system" ? "OpenWrt logread ring buffer" : "cellcored in-memory log"} · IMEI and ICCID are redacted
-        </span>
-        <button
-          type="button"
-          onClick={() => {
-            stickToBottomRef.current = true;
-            scroller.current?.scrollTo({ top: scroller.current.scrollHeight, behavior: "smooth" });
-          }}
-          className="inline-flex items-center gap-1 rounded-full px-2 py-1 font-semibold hover:bg-sunk hover:text-ink cursor-pointer"
+      {q.isError && raw === undefined ? (
+        <LoadError title="Couldn't load the log" error={q.error} onRetry={() => void q.refetch()} />
+      ) : (
+        <div
+          ref={scroller}
+          onScroll={onLogScroll}
+          className="qm-raw max-h-[62vh] min-h-[240px] overflow-auto !px-0 !py-1.5"
+          role="log"
+          aria-live="off"
+          aria-label={ctl.logSource === "system" ? "System log" : "CellCore service log"}
+          tabIndex={0}
         >
-          <ArrowDownToLine className="h-3.5 w-3.5" /> Newest
-        </button>
+          {q.isLoading ? (
+            <div className="space-y-2 px-3 py-2">
+              {Array.from({ length: 8 }).map((_, i) => (
+                <Skeleton key={i} className="h-3.5 bg-rule" />
+              ))}
+            </div>
+          ) : shown.length === 0 ? (
+            <EmptyState
+              className="px-3 font-sans"
+              title={lines.length === 0 ? (ctl.logSearch ? "No lines match the filter" : "The log is empty") : `No ${LEVEL_NAME[level as Level].toLowerCase()} in these lines`}
+              hint={lines.length === 0 && ctl.logSearch ? "Clear the filter or fetch more lines." : undefined}
+            />
+          ) : (
+            <ol>
+              {shown.map((l) => (
+                <li key={l.n} className="grid grid-cols-[2.25rem_minmax(0,1fr)] gap-x-2 px-3 py-px sm:grid-cols-[2.5rem_minmax(0,1fr)]">
+                  <span className="select-none text-right text-muted" aria-hidden>
+                    {l.n}
+                  </span>
+                  <div className="min-w-0">
+                    {l.ts && (
+                      <time className="mr-2 text-muted" title={l.ts}>
+                        {shortTs(l.ts)}
+                      </time>
+                    )}
+                    {l.levelText && (
+                      <span className={cn("mr-2 font-semibold", LEVEL_TAG[l.level].ink)} title={l.levelText}>
+                        {LEVEL_TAG[l.level].code}
+                      </span>
+                    )}
+                    {l.source && <span className="mr-2 text-ink">{l.source}</span>}
+                    <span className={l.level === "error" ? "text-bad-ink" : l.level === "warn" ? "text-ink" : undefined}>
+                      <Highlight text={l.msg} term={ctl.logSearch} />
+                    </span>
+                  </div>
+                </li>
+              ))}
+            </ol>
+          )}
+        </div>
+      )}
+
+      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 pt-2 text-xs text-muted">
+        <span>
+          <span className="qm-fig">
+            {shown.length} of {lines.length}
+          </span>{" "}
+          lines · {ctl.logSource === "system" ? "the OpenWrt system log" : "the CellCore service's own log"} · device and SIM numbers are removed
+        </span>
+        <span className="flex items-center gap-1">
+          <CopyButton value={shown.map((l) => l.raw).join("\n")} label="Copy" />
+          <button
+            type="button"
+            onClick={() => {
+              stickToBottomRef.current = true;
+              scroller.current?.scrollTo({ top: scroller.current.scrollHeight });
+            }}
+            className="qm-hit inline-flex items-center gap-1 rounded-[3px] px-1 py-0.5 text-2xs font-medium text-muted hover:bg-fill hover:text-ink"
+          >
+            <ArrowDownToLine className="h-3.5 w-3.5" aria-hidden /> Newest
+          </button>
+        </span>
       </div>
-    </Card>
+    </section>
   );
 }

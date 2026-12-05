@@ -1,32 +1,29 @@
 import { useEffect, useState } from "react";
-import { Check, Compass, KeyRound, Radio } from "lucide-react";
+import { Check } from "lucide-react";
 import { ApiError, apiFetch } from "../lib/api";
 import { ratLabel } from "../lib/link-verdict.ts";
 import { markSetupDismissed, markSetupDone, passwordProblems, setupDismissed, setupDone } from "../lib/setup-state.ts";
-import { TIER_LABEL, overallTier } from "../lib/signal.ts";
+import { TIER_LABEL, TIER_TONE, overallTier } from "../lib/signal.ts";
 import { useLinkVerdict } from "../lib/use-link-verdict";
 import { cn } from "../lib/utils";
 import { hrefFor } from "../stores/route-store";
 import { useToastStore } from "../stores/toast-store";
 import { useUiStore } from "../stores/ui-store";
 import { useWsStore } from "../stores/ws-store";
-import { Button, Input, Modal } from "./ui";
+import { Button, Callout, KV, KVGrid, Modal, StateWord, type Tone } from "./ui";
+import { SecretInput, StackField } from "../pages/admin/shared";
 
 const STEPS = [
-  { id: "password", label: "Password", icon: KeyRound },
-  { id: "sim", label: "SIM & APN", icon: Radio },
-  { id: "aim", label: "Antenna", icon: Compass },
+  { id: "password", label: "Password" },
+  { id: "sim", label: "SIM and connection" },
+  { id: "aim", label: "Antenna" },
 ] as const;
 
-function Row({ label, value, ok }: { label: string; value: string; ok: boolean | null }) {
+function Check3({ label, value, tone }: { label: string; value: string; tone: Tone }) {
   return (
-    <div className="flex items-center justify-between gap-3 py-2.5">
-      <dt className="text-[13px] text-ink-2">{label}</dt>
-      <dd className={cn("flex items-center gap-1.5 text-[13px] font-semibold qm-tabular text-right", ok === false ? "text-crimson-ink" : "text-ink")}>
-        {ok === true && <Check className="h-3.5 w-3.5 text-jade-ink" aria-hidden />}
-        {value}
-      </dd>
-    </div>
+    <KV label={label} text>
+      <StateWord tone={tone}>{value}</StateWord>
+    </KV>
   );
 }
 
@@ -93,133 +90,156 @@ export default function SetupWizard({ onClose }: { onClose: () => void }) {
 
   const sessionOk = verdict.session.tone === "jade";
   const registered = verdict.path.value !== "No cell";
+  const pwReady = Boolean(current) && problems.length === 0;
+
+  const footer = (primary: React.ReactNode) => (
+    <div className="mt-6 flex flex-wrap items-center gap-2 border-t border-rule pt-4">
+      <Button variant="ghost" onClick={finish} title="Close the guide. You can open it again from System, Preferences.">
+        Skip the guide
+      </Button>
+      <span className="ml-auto flex flex-wrap gap-2">
+        {step > 0 && <Button onClick={() => setStep(step - 1)}>Back</Button>}
+        {primary}
+      </span>
+    </div>
+  );
 
   return (
-    <Modal open onClose={onClose} title="Setup guide">
-      <ol className="flex items-center gap-2" aria-label="Steps">
-        {STEPS.map((s, i) => {
-          const Icon = s.icon;
-          return (
-            <li key={s.id} className="flex-1" aria-current={i === step ? "step" : undefined}>
-              <button
-                type="button"
-                onClick={() => setStep(i)}
-                className={cn(
-                  "qm-touch flex w-full items-center justify-center gap-1.5 rounded-full border px-2 py-1.5 text-[12px] font-bold transition-colors cursor-pointer",
-                  i === step ? "border-ember bg-ember-soft text-ember-ink" : i < step ? "border-line text-jade-ink" : "border-line text-muted"
-                )}
-              >
-                {i < step ? <Check className="h-3.5 w-3.5" aria-hidden /> : <Icon className="h-3.5 w-3.5" aria-hidden />}
-                <span>
-                  <span className="qm-sr-only">Step {i + 1} of {STEPS.length}: </span>
-                  {s.label}
+    <Modal open onClose={onClose} title="Setup guide" size="lg">
+      <ol className="flex border-b border-rule" aria-label="Steps">
+        {STEPS.map((s, i) => (
+          <li key={s.id} className="min-w-0 flex-1" aria-current={i === step ? "step" : undefined}>
+            <button
+              type="button"
+              onClick={() => setStep(i)}
+              className={cn(
+                "-mb-px flex min-h-[44px] w-full items-center gap-2 border-b-2 px-1 pb-2 pt-1 text-left",
+                i === step ? "border-accent font-[550] text-ink" : "border-transparent text-muted hover:text-ink"
+              )}
+            >
+              <span className={cn("qm-fig grid h-5 w-5 shrink-0 place-items-center rounded-[3px] border text-2xs", i < step ? "border-rule-strong text-good-ink" : i === step ? "border-ink bg-ink text-paper" : "border-rule-strong")} aria-hidden>
+                {i < step ? <Check className="h-3 w-3" /> : i + 1}
+              </span>
+              <span className="min-w-0 truncate">
+                <span className="qm-sr-only">
+                  Step {i + 1} of {STEPS.length}
+                  {i < step ? ", done" : ""}:{" "}
                 </span>
-              </button>
-            </li>
-          );
-        })}
+                {s.label}
+              </span>
+            </button>
+          </li>
+        ))}
       </ol>
 
       {step === 0 && (
-        <form onSubmit={savePassword} className="mt-5 space-y-3.5">
-          <p>
-            The console and SSH share one administrator password (the gateway&apos;s <span className="font-mono text-[12.5px]">root</span> account). If it is
-            still the one the gateway shipped with, change it now.
+        <form onSubmit={savePassword} className="mt-5">
+          <h3 className="font-semibold text-ink">Set your own password</h3>
+          <p className="mt-1 max-w-prose text-xs text-muted">
+            One password protects this console and SSH (the gateway&apos;s <span className="qm-fig">root</span> account). If it is still the one the gateway
+            shipped with, anyone on the network can sign in. Change it now.
           </p>
           {pwChanged && (
-            <p role="status" className="rounded-xl bg-jade-soft px-3.5 py-2.5 text-[13px] font-medium text-jade-ink">
-              Password changed in this session.
-            </p>
+            <Callout tone="good" role="status" className="mt-3" title="The password was changed in this session" />
           )}
-          <label className="block">
-            <span className="mb-1 block text-[12.5px] font-semibold text-ink-2">Current password</span>
-            <Input type="password" autoComplete="current-password" value={current} onChange={(e) => setCurrent(e.target.value)} />
-          </label>
-          <label className="block">
-            <span className="mb-1 block text-[12.5px] font-semibold text-ink-2">New password</span>
-            <Input type="password" autoComplete="new-password" value={next} onChange={(e) => setNext(e.target.value)} aria-describedby="qm-setup-pw-rules" />
-          </label>
-          <label className="block">
-            <span className="mb-1 block text-[12.5px] font-semibold text-ink-2">New password again</span>
-            <Input type="password" autoComplete="new-password" value={confirm} onChange={(e) => setConfirm(e.target.value)} />
-          </label>
-          <p id="qm-setup-pw-rules" className="text-[12px] text-muted">
-            At least 8 characters. Changing it signs out other sessions and revokes all API tokens.
-          </p>
-          {(pwError || (next && problems.length > 0)) && (
-            <p role="alert" className="rounded-xl bg-crimson-soft px-3.5 py-2.5 text-[13px] font-medium text-crimson-ink">
-              {pwError || problems[0]}
-            </p>
-          )}
-          <div className="flex flex-wrap justify-end gap-2 pt-1">
-            <Button variant="secondary" onClick={() => setStep(1)}>
-              Keep the current password
-            </Button>
-            <Button type="submit" variant="primary" disabled={saving || !current || problems.length > 0}>
-              {saving ? "Changing…" : "Change password"}
-            </Button>
+          <div className="mt-4 max-w-sm space-y-4">
+            <StackField label="Current password" htmlFor="qm-setup-cur">
+              <SecretInput id="qm-setup-cur" className="w-full" autoComplete="current-password" value={current} onChange={(e) => setCurrent(e.target.value)} />
+            </StackField>
+            <StackField label="New password" htmlFor="qm-setup-new" hint="At least 8 characters.">
+              <SecretInput id="qm-setup-new" className="w-full" autoComplete="new-password" value={next} onChange={(e) => setNext(e.target.value)} />
+            </StackField>
+            <StackField label="New password again" htmlFor="qm-setup-again" error={pwError || (next && confirm && problems.length > 0 ? problems[0] : undefined)}>
+              <SecretInput id="qm-setup-again" className="w-full" autoComplete="new-password" value={confirm} onChange={(e) => setConfirm(e.target.value)} />
+            </StackField>
           </div>
+          <p className="mt-3 max-w-prose text-xs text-muted">Changing it signs out every other browser and cancels all API tokens.</p>
+          {footer(
+            <>
+              <Button onClick={() => setStep(1)}>Keep the current password</Button>
+              <Button type="submit" variant="primary" disabled={!pwReady} loading={saving}>
+                Change and continue
+              </Button>
+            </>
+          )}
         </form>
       )}
 
       {step === 1 && (
-        <div className="mt-5 space-y-3.5">
-          <p>Check that the gateway sees the SIM and has a data session. These are live readings from the modem.</p>
+        <div className="mt-5">
+          <h3 className="font-semibold text-ink">Check the SIM and the connection</h3>
+          <p className="mt-1 max-w-prose text-xs text-muted">Live readings from the modem. All five should be green before you rely on the gateway.</p>
           {!hydrated ? (
-            <p role="status" className="text-muted">
+            <p role="status" className="mt-4 text-muted">
               Waiting for the first report from the modem…
             </p>
           ) : (
-            <dl className="divide-y divide-line rounded-2xl border border-line px-3.5">
-              <Row label="SIM card" value={iccid ? `Detected (${iccid})` : "Not detected"} ok={iccid ? true : false} />
-              <Row label="Network" value={registered ? [operator, ratLabel(serving?.rat)].filter(Boolean).join(" · ") : "Not registered"} ok={registered ? true : false} />
-              <Row label="APN in use" value={apn || "None"} ok={apn ? true : null} />
-              <Row label="Data session" value={verdict.session.value} ok={sessionOk ? true : false} />
-              <Row label="Internet" value={verdict.internet.value} ok={verdict.internet.tone === "jade" ? true : verdict.internet.tone === "crimson" ? false : null} />
-            </dl>
+            <KVGrid className="mt-3 border-t border-rule">
+              <Check3 label="SIM card" value={iccid ? `Found, ${iccid}` : "Not found"} tone={iccid ? "good" : "bad"} />
+              <Check3 label="Network" value={registered ? [operator, ratLabel(serving?.rat)].filter(Boolean).join(", ") || "Registered" : "Not registered"} tone={registered ? "good" : "bad"} />
+              <Check3 label="Access point (APN)" value={apn || "None"} tone={apn ? "good" : "muted"} />
+              <Check3 label="Data session" value={verdict.session.value} tone={sessionOk ? "good" : "bad"} />
+              <Check3 label="Internet" value={verdict.internet.value} tone={verdict.internet.tone === "jade" ? "good" : verdict.internet.tone === "crimson" ? "bad" : "muted"} />
+            </KVGrid>
           )}
           {hydrated && !sessionOk && (
-            <p className="rounded-xl bg-saffron-soft px-3.5 py-2.5 text-[13px] text-saffron-ink">
+            <Callout
+              tone="warn"
+              className="mt-3"
+              title={!iccid ? "No SIM was found" : !registered ? "The modem has not joined a network" : "Joined the network, but no data session"}
+              action={
+                iccid && registered ? (
+                  <Button size="sm" onClick={() => leaveTo(hrefFor("/cellular", "profiles"))}>
+                    Set the APN
+                  </Button>
+                ) : undefined
+              }
+            >
               {!iccid
-                ? "No SIM was found. Power the gateway off, reseat the SIM and try again."
+                ? "Power the gateway off, take the SIM out and put it back in, then start again."
                 : !registered
-                  ? "The SIM is present but the modem has not registered. Check the antennas and that the plan is active."
-                  : "The modem is registered but has no data session. This is usually the APN: set the one your carrier gave you."}
-            </p>
+                  ? "Check that the antennas are attached and that the plan on the SIM is active."
+                  : "This is usually the APN, the access point name of your carrier. Set the one your carrier gave you."}
+            </Callout>
           )}
-          <div className="flex flex-wrap justify-end gap-2 pt-1">
-            <Button variant="secondary" onClick={() => leaveTo(hrefFor("/cellular", "profiles"))}>
-              Change SIM or APN settings
-            </Button>
+          {footer(
             <Button variant="primary" onClick={() => setStep(2)}>
-              {sessionOk ? "Looks right, continue" : "Continue anyway"}
+              {sessionOk || !hydrated ? "Continue" : "Continue anyway"}
             </Button>
-          </div>
+          )}
         </div>
       )}
 
       {step === 2 && (
-        <div className="mt-5 space-y-3.5">
-          <p>
-            Optional. If the gateway has external or directional antennas, Antenna Aim shows the signal live with a peak hold while you turn them, so you
-            can stop at the best position.
+        <div className="mt-5">
+          <h3 className="font-semibold text-ink">Aim the antenna</h3>
+          <p className="mt-1 max-w-prose text-xs text-muted">
+            Optional, for external or directional antennas. Antenna aim shows the signal live and remembers the best reading while you turn the antenna, so
+            you know where to stop.
           </p>
-          <div className="rounded-2xl border border-line bg-sunk px-4 py-3.5" role="status">
-            <div className="qm-eyebrow">Signal right now</div>
-            <div className="mt-1 text-[1.5rem] font-bold text-ink qm-tabular">{serving?.rsrp != null ? `${serving.rsrp} dBm` : "No reading"}</div>
-            <div className="text-[12.5px] text-muted qm-tabular">
-              {tier ? `${TIER_LABEL[tier]} signal` : "The modem reports no signal"}
-              {serving?.sinr != null ? ` · SINR ${serving.sinr} dB` : ""}
+          <div className="mt-4 border-t border-rule pt-3" role="status">
+            <div className="text-xs text-muted">Signal now (RSRP)</div>
+            <div className="mt-1 flex flex-wrap items-baseline gap-x-3 gap-y-1">
+              <span className="qm-fig qm-fig-lg text-ink">
+                {serving?.rsrp != null ? serving.rsrp : "—"}
+                {serving?.rsrp != null && <span className="qm-unit"> dBm</span>}
+              </span>
+              <StateWord tone={tier ? TIER_TONE[tier] : "muted"}>{tier ? TIER_LABEL[tier] : "No signal"}</StateWord>
+              {serving?.sinr != null && (
+                <span className="text-xs text-muted">
+                  Quality (SINR) <span className="qm-fig text-ink-2">{serving.sinr} dB</span>
+                </span>
+              )}
             </div>
           </div>
-          <div className="flex flex-wrap justify-end gap-2 pt-1">
-            <Button variant="secondary" onClick={() => leaveTo(hrefFor("/cellular", "align"))}>
-              Open Antenna Aim
-            </Button>
-            <Button variant="primary" onClick={finish}>
-              Finish
-            </Button>
-          </div>
+          {footer(
+            <>
+              <Button onClick={() => leaveTo(hrefFor("/cellular", "align"))}>Open antenna aim</Button>
+              <Button variant="primary" onClick={finish}>
+                Finish
+              </Button>
+            </>
+          )}
         </div>
       )}
     </Modal>

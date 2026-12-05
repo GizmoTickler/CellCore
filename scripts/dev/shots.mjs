@@ -21,7 +21,13 @@
  *   --full             capture the whole scrollable page instead of the first viewport
  *   --wait <ms>        settle time after load (default 1600; live frames arrive every second)
  *   --no-build         reuse the existing dist/
+ *   --dist <dir>       serve a build from another directory (with --no-build), e.g. one made by
+ *                      `npx vite build --outDir <dir>` so parallel work does not share dist/
  *   --scenario <name>  fixture scenario for every route
+ *   --do <steps>       act on the page before the shot, steps separated by ";":
+ *                      "click:Text" (first visible button, tab, link or switch whose text or
+ *                      aria-label contains Text), "type:Text" (into the focused field), "wait:ms"
+ *   --tag <name>       appended to the file name, to keep shots taken with --do apart
  *   --chromium <path>  browser binary (default /usr/bin/chromium, or $CHROMIUM)
  *
  * File names: <route>-<size>-<theme>.png, e.g. status-phone-dark.png, cellular-signal-desktop-light.png.
@@ -42,7 +48,7 @@ const opt = (name, fallback) => {
   const i = argv.indexOf(`--${name}`);
   return i >= 0 ? argv[i + 1] : fallback;
 };
-const VALUE_OPTS = new Set(["out", "sizes", "themes", "wait", "scenario", "chromium"]);
+const VALUE_OPTS = new Set(["out", "sizes", "themes", "wait", "scenario", "chromium", "dist", "do", "tag"]);
 const routesArg = argv.filter((a, i) => !a.startsWith("--") && !(i > 0 && argv[i - 1].startsWith("--") && VALUE_OPTS.has(argv[i - 1].slice(2))));
 
 const SIZES = {
@@ -76,7 +82,7 @@ if (!flag("no-build")) {
   if (build.status !== 0) process.exit(build.status ?? 1);
 }
 
-const { server, log } = createMockServer({ dist: join(ROOT, "dist") });
+const { server, log } = createMockServer({ dist: resolve(opt("dist", join(ROOT, "dist"))) });
 await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
 const base = `http://127.0.0.1:${server.address().port}`;
 
@@ -124,7 +130,7 @@ let failed = false;
 for (const entry of routes) {
   const [route, scn] = entry.split("@");
   const scenario = scn || opt("scenario", "online");
-  const name = (route === "/" ? "status" : route.replace(/^\//, "").replace(/\//g, "-")) + (scn ? `-${scn}` : "");
+  const name = (route === "/" ? "status" : route.replace(/^\//, "").replace(/\//g, "-")) + (scn ? `-${scn}` : "") + (opt("tag", "") ? `-${opt("tag", "")}` : "");
   for (const size of sizes) {
     for (const theme of themes) {
       const { targetId } = await cdp("Target.createTarget", { url: "about:blank" });
@@ -147,6 +153,19 @@ for (const entry of routes) {
       await cdp("Page.navigate", { url: `${base}/?theme=${theme}&auth=${auth}&scenario=${scenario}#${route}` }, sessionId);
       await sleep(settle);
       await cdp("Runtime.evaluate", { expression: "document.fonts.ready.then(() => 1)", awaitPromise: true }, sessionId);
+      for (const step of (opt("do", "") || "").split(";").map((x) => x.trim()).filter(Boolean)) {
+        const [verb, ...restParts] = step.split(":");
+        const arg = restParts.join(":");
+        if (verb === "click") {
+          const r = await cdp("Runtime.evaluate", { returnByValue: true, expression: `(() => { const want = ${JSON.stringify(arg)}.toLowerCase(); const els = [...document.querySelectorAll('button, [role=tab], [role=radio], [role=menuitem], a, summary, label')].filter((e) => e.getClientRects().length && !e.disabled); const text = (e) => ((e.getAttribute('aria-label') || '') + ' ' + e.textContent).trim().toLowerCase(); const hit = els.find((e) => text(e) === want) || els.find((e) => text(e).includes(want)); if (!hit) return false; hit.scrollIntoView({ block: 'center' }); hit.click(); return true; })()` }, sessionId);
+          if (!r.result?.value) errors.push(`--do: nothing to click for "${arg}"`);
+        } else if (verb === "type") {
+          await cdp("Input.insertText", { text: arg }, sessionId);
+        } else if (verb === "wait") {
+          await sleep(Number(arg) || 300);
+        }
+        await sleep(350);
+      }
       // A page wider than the viewport scrolls sideways on a phone (and pushes fixed bars off screen).
       const wide = await cdp("Runtime.evaluate", { returnByValue: true, expression: `(() => { const w = ${s.width}; const sw = document.documentElement.scrollWidth; if (sw <= w) return ""; const bad = [...document.querySelectorAll("body *")].filter((e) => e.getBoundingClientRect().right > w + 1 && getComputedStyle(e).position !== "fixed").slice(0, 3).map((e) => e.tagName.toLowerCase() + "." + String(e.className).split(" ").slice(0, 2).join(".")); return "page is " + sw + "px wide in a " + w + "px viewport: " + bad.join(", "); })()` }, sessionId);
       if (wide.result?.value) errors.push(wide.result.value);

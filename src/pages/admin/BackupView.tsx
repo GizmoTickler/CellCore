@@ -1,14 +1,18 @@
 import { useReconnectStore } from "../../stores/reconnect-store";
 import { useRef, useState } from "react";
-import { Archive, Download, ExternalLink, Power, Upload } from "lucide-react";
+import { Download, ExternalLink } from "lucide-react";
 import { ApiError } from "../../lib/api";
 import { disruptiveFetch, isCancelled } from "../../lib/disruptive";
 import { FailoverWarning } from "../../components/obs";
 import { useAuthStore } from "../../stores/auth-store";
 import { formatBytes } from "../../lib/utils";
-import { Button, Card, CardHeader, Modal, Skeleton } from "../../components/ui";
+import { Button, Callout, CardHeader, Cols, Modal, Skeleton } from "../../components/ui";
+import { Step, Steps } from "../system/parts";
 import { useToastStore } from "../../stores/toast-store";
-import { ADMIN, LoadError, Mono, Notice, errText, useAdmin, useGuarded } from "./shared";
+import { ADMIN, ConfirmDialog, DialogFooter, FilePick, LoadError, Mono, errText, useAdmin } from "./shared";
+
+/** The phrase the gateway asks for before it replaces /etc. */
+const RESTORE_PHRASE = "RESTORE";
 
 interface Inspect {
   entries: number;
@@ -48,7 +52,8 @@ export function BackupView() {
     luciProxyEnabled?: boolean;
   }>("/backup");
   const toast = useToastStore((s) => s.push);
-  const guard = useGuarded();
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [restoring, setRestoring] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
   const [downloading, setDownloading] = useState(false);
   const [file, setFile] = useState<File | null>(null);
@@ -73,7 +78,7 @@ export function BackupView() {
       window.setTimeout(() => URL.revokeObjectURL(url), 5000);
       toast("Backup downloaded", "success", `${name} · ${formatBytes(blob.size, 1)}`);
     } catch (e) {
-      toast("Backup failed", "error", errText(e));
+      toast("Couldn't make the backup", "error", errText(e));
     } finally {
       setDownloading(false);
     }
@@ -84,52 +89,38 @@ export function BackupView() {
     setInspect(null);
     if (!f) return;
     if (f.size > 32 * 1024 * 1024) {
-      toast("File too large", "error", "Backups are well under 32 MiB.");
+      toast("That file is too large", "error", "A backup is smaller than 32 MB.");
+      setFile(null);
       return;
     }
     setChecking(true);
     try {
       setInspect(await postArchive<Inspect>("/backup/inspect", f));
     } catch (e) {
-      toast("Not a usable backup", "error", errText(e));
+      toast("That file is not a usable backup", "error", errText(e));
       setFile(null);
     } finally {
       setChecking(false);
     }
   }
 
-  const restore = () => {
+  async function restore() {
     if (!file || !inspect) return;
-    guard.run({
-      title: "Restore this backup?",
-      body: (
-        <>
-          <p>
-            {inspect.entries} entries from <b>{file.name}</b> are written over /etc. This replaces the root password, SSH keys, firewall, network, QCMAP and CellCore
-            settings with the archived copies. Nothing is merged and there is no undo, so download a fresh backup first if unsure.
-          </p>
-          {inspect.sensitive.length > 0 && (
-            <p className="text-crimson-ink text-[12.5px]">
-              Includes: <Mono>{inspect.sensitive.slice(0, 8).join(", ")}</Mono>
-              {inspect.sensitive.length > 8 ? ` and ${inspect.sensitive.length - 8} more` : ""}
-            </p>
-          )}
-          <p>The gateway needs a reboot afterwards.</p>
-        </>
-      ),
-      confirmLabel: "Restore",
-      action: (confirm) => {
-        const qs = confirm ? `?confirm=${encodeURIComponent(confirm)}` : "";
-        return postArchive(`/backup/restore${qs}`, file);
-      },
-      onDone: () => {
-        setFile(null);
-        setInspect(null);
-        if (fileRef.current) fileRef.current.value = "";
-        setRebootAsk(true);
-      },
-    });
-  };
+    setRestoring(true);
+    try {
+      await postArchive(`/backup/restore?confirm=${encodeURIComponent(RESTORE_PHRASE)}`, file);
+      setConfirmOpen(false);
+      setFile(null);
+      setInspect(null);
+      if (fileRef.current) fileRef.current.value = "";
+      setRebootAsk(true);
+    } catch (e) {
+      setConfirmOpen(false);
+      toast("Couldn't restore the backup", "error", errText(e));
+    } finally {
+      setRestoring(false);
+    }
+  }
 
   async function reboot() {
     setRebooting(true);
@@ -141,110 +132,130 @@ export function BackupView() {
       });
       setRebootAsk(false);
     } catch (e) {
-      if (!isCancelled(e)) toast("Reboot failed", "error", errText(e));
+      if (!isCancelled(e)) toast("Couldn't restart the gateway", "error", errText(e));
     } finally {
       setRebooting(false);
     }
   }
 
   return (
-    <div className="space-y-5">
-      <div className="grid gap-5 lg:grid-cols-12">
-        <Card className="min-w-0 lg:col-span-6">
-          <CardHeader title="Download a backup" subtitle="Standard OpenWrt sysupgrade -b archive" icon={<Archive className="h-4 w-4" />} />
-          <p className="mb-4 text-[13px] text-ink-2">
-            Contains changed files under /etc, including the password hash, SSH keys and Wi-Fi/VPN secrets. Store it somewhere private.
+    <section className="qm-section" aria-labelledby="cc-sys-backup">
+      <CardHeader
+        title={<span id="cc-sys-backup">Whole system</span>}
+        subtitle="Everything the gateway's operating system (OpenWrt) keeps across upgrades: network, firewall, DHCP, the password and SSH keys, and the CellCore settings above. Take one before flashing firmware, or to clone a gateway."
+      />
+      <Cols ratio="even" first>
+        <div>
+          <h3 className="mb-1 font-semibold text-ink">Save to a file</h3>
+          <p className="max-w-prose text-xs text-muted">
+            Downloads a .tar.gz archive of the changed files under /etc. It contains the password hash, SSH keys and VPN secrets, so store it somewhere
+            private.
           </p>
-          <Button variant="primary" onClick={download} disabled={downloading}>
-            <Download className="h-4 w-4" />
-            {downloading ? "Preparing…" : "Download backup"}
+          <Button className="mt-3" variant="primary" onClick={download} loading={downloading}>
+            {!downloading && <Download className="h-4 w-4" aria-hidden />}
+            {downloading ? "Preparing…" : "Download the backup"}
           </Button>
-          <details className="mt-4">
-            <summary className="cursor-pointer text-[12.5px] font-semibold text-ink-2">What is included{q.data ? ` (${q.data.count} files)` : ""}</summary>
+          <details className="mt-4 border-t border-rule pt-2">
+            <summary className="qm-hit cursor-pointer text-xs font-[550] text-ink-2">
+              What is in it{q.data ? <span className="qm-fig ml-1.5 text-muted">{q.data.count} files</span> : ""}
+            </summary>
             {q.isLoading ? (
               <Skeleton className="mt-2 h-24" />
             ) : q.error ? (
-              <LoadError error={q.error} />
+              <LoadError title="Couldn't load the file list" error={q.error} onRetry={() => void q.refetch()} />
             ) : (
-              <ul className="mt-2 max-h-64 overflow-auto">
-                {q.data?.files.map((f) => (
-                  <li key={f}>
-                    <Mono className="text-muted">{f}</Mono>
-                  </li>
-                ))}
+              <ul className="qm-raw mt-2 max-h-64 overflow-auto" tabIndex={0}>
+                {q.data?.files.map((f) => <li key={f}>{f}</li>)}
               </ul>
             )}
           </details>
-        </Card>
+        </div>
 
-        <Card className="min-w-0 lg:col-span-6">
-          <CardHeader title="Restore a backup" subtitle="Replaces /etc from an archive, then reboot" icon={<Upload className="h-4 w-4" />} />
-          <div className="space-y-3">
-            <input
-              ref={fileRef}
-              type="file"
-              accept=".tar.gz,.tgz,application/gzip"
-              className="block w-full text-[13px] text-ink-2 file:mr-3 file:cursor-pointer file:rounded-full file:border file:border-line file:bg-raised file:px-3 file:py-1.5 file:text-[12.5px] file:font-semibold file:text-ink"
-              onChange={(e) => void choose(e.target.files?.[0] ?? null)}
-              aria-label="Backup archive"
-            />
-            {checking && <p className="text-[12.5px] text-muted">Checking archive…</p>}
-            {inspect && (
-              <Notice tone={inspect.sensitive.length ? "warn" : "info"} title={`${inspect.entries} entries, ${formatBytes(inspect.bytes, 1)}`}>
-                Paths are all under etc/. {inspect.sensitive.length > 0 && <>It overwrites {inspect.sensitive.length} sensitive files (passwords, SSH, firewall, network/QCMAP).</>}
-              </Notice>
-            )}
-            <Notice tone="info">
-              Sysupgrade image flashing is disabled here. For R02A02+ dual-slot modems, use Zero-USB A/B firmware flashing under{" "}
-              <a href="#/system/ota" className="font-semibold text-ember-ink underline underline-offset-2 hover:opacity-80">
-                System › Updates
-              </a>
-              .
-            </Notice>
-            <div className="flex justify-end">
-              <Button variant="danger" onClick={restore} disabled={!inspect || guard.busy}>
-                Restore…
+        <div>
+          <h3 className="mb-3 font-semibold text-ink">Restore from a file</h3>
+          <Steps label="Restore a system backup">
+            <Step n={1} title="Choose the backup archive" state={inspect ? "done" : "current"} hint="A .tar.gz file made by this page or by sysupgrade -b. The gateway checks it before anything is written.">
+              <FilePick inputRef={fileRef} accept=".tar.gz,.tgz,application/gzip" label="Choose a file" fileName={file?.name} busy={checking} onFile={(f) => void choose(f)} />
+              {inspect && (
+                <p className="mt-2 text-xs text-muted">
+                  <span className="qm-fig text-ink-2">{inspect.entries}</span> files, <span className="qm-fig text-ink-2">{formatBytes(inspect.bytes, 1)}</span>, all under /etc.
+                  {inspect.sensitive.length > 0 && (
+                    <>
+                      {" "}
+                      <span className="qm-fig text-ink-2">{inspect.sensitive.length}</span> of them are sensitive (password, SSH keys, firewall, network).
+                    </>
+                  )}
+                </p>
+              )}
+            </Step>
+            <Step n={2} title="Restore, then restart" state={inspect ? "current" : "todo"} hint="Replaces the files under /etc with the archived copies. Nothing is merged and there is no undo. The settings take effect after a restart.">
+              <Button variant="danger" onClick={() => setConfirmOpen(true)} disabled={!inspect || !file}>
+                Restore this backup…
               </Button>
-            </div>
-          </div>
-        </Card>
-      </div>
+            </Step>
+          </Steps>
+          <p className="mt-4 border-t border-rule pt-3 text-xs text-muted">
+            This page does not flash system images. To change the modem firmware use{" "}
+            <a href="#/system/ota" className="qm-link">
+              System, Updates
+            </a>
+            .
+          </p>
+        </div>
+      </Cols>
 
       {q.data?.luciAvailable === true ? (
-        <Card>
-          <CardHeader title="Legacy LuCI" subtitle="Escape hatch for anything not covered here" />
-          <p className="mb-3 text-[13px] text-ink-2">LuCI still runs behind CellCore. It has its own login and shows the same configuration files.</p>
-          <a
-            href="/cgi-bin/luci"
-            target="_blank"
-            rel="noopener"
-            className="inline-flex h-9 items-center gap-1.5 rounded-full border border-line bg-raised px-4 text-[13px] font-semibold text-ink hover:border-line-strong"
-          >
-            Open legacy LuCI <ExternalLink className="h-3.5 w-3.5" />
+        <div className="mt-6 flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-rule pt-3">
+          <p className="min-w-0 flex-1 text-xs text-muted">
+            <span className="font-[550] text-ink-2">LuCI, the older OpenWrt console,</span> still runs behind CellCore for anything not covered here. It has
+            its own sign-in and edits the same configuration files.
+          </p>
+          <a href="/cgi-bin/luci" target="_blank" rel="noopener" className="qm-btn qm-btn-sm">
+            Open LuCI <ExternalLink className="h-3.5 w-3.5" aria-hidden />
           </a>
-        </Card>
+        </div>
       ) : q.data?.luciInstalled && !q.data?.luciProxyEnabled ? (
-        <Notice tone="info">
-          Legacy LuCI is installed, but the same-origin proxy is disabled by default for origin isolation (set{" "}
-          <Mono>CELLCORE_ENABLE_LUCI_PROXY=1</Mono> to opt in).
-        </Notice>
-      ) : q.data ? (
-        <Notice tone="info">LuCI is not installed on this gateway; CellCore manages the system directly.</Notice>
+        <p className="mt-6 border-t border-rule pt-3 text-xs text-muted">
+          LuCI, the older OpenWrt console, is installed but not reachable through CellCore. To allow it, start the service with <Mono>CELLCORE_ENABLE_LUCI_PROXY=1</Mono>.
+        </p>
       ) : null}
 
-      <Modal open={rebootAsk} onClose={() => !rebooting && setRebootAsk(false)} title="Backup restored. Reboot now?">
-        <FailoverWarning action="Rebooting" />
-        <p className="mt-3">Most restored settings only take effect after a reboot. The cellular link drops for about a minute.</p>
-        <div className="mt-5 flex justify-end gap-2">
-          <Button variant="secondary" onClick={() => setRebootAsk(false)} disabled={rebooting}>
+      <ConfirmDialog
+        open={confirmOpen}
+        onClose={() => setConfirmOpen(false)}
+        title="Restore this backup?"
+        phrase={RESTORE_PHRASE}
+        confirmLabel="Restore the backup"
+        busy={restoring}
+        onConfirm={() => void restore()}
+      >
+        <p>
+          {inspect?.entries} files from <b className="break-all">{file?.name}</b> are written over /etc. This replaces the password, the SSH keys, and the firewall,
+          network and CellCore settings with the archived copies. It cannot be undone.
+        </p>
+        {inspect && inspect.sensitive.length > 0 && (
+          <p className="text-xs text-ink-2">
+            Sensitive files in it: <Mono>{inspect.sensitive.slice(0, 8).join(", ")}</Mono>
+            {inspect.sensitive.length > 8 ? ` and ${inspect.sensitive.length - 8} more` : ""}
+          </p>
+        )}
+        <Callout tone="warn" title="You may be signed out">
+          If the archive holds a different password, sign in with that one after the restart.
+        </Callout>
+      </ConfirmDialog>
+
+      <Modal open={rebootAsk} onClose={() => !rebooting && setRebootAsk(false)} title="Backup restored. Restart now?">
+        <FailoverWarning action="Restarting" />
+        <p className="mt-3">Most restored settings take effect only after a restart. The cellular link is down for about a minute.</p>
+        <DialogFooter>
+          <Button onClick={() => setRebootAsk(false)} disabled={rebooting}>
             Later
           </Button>
-          <Button variant="danger" onClick={reboot} disabled={rebooting}>
-            <Power className="h-4 w-4" /> {rebooting ? "Rebooting…" : "Reboot now"}
+          <Button variant="danger" onClick={reboot} loading={rebooting}>
+            Restart now
           </Button>
-        </div>
+        </DialogFooter>
       </Modal>
-      {guard.modal}
-    </div>
+    </section>
   );
 }

@@ -1,12 +1,12 @@
 import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Download, Info, Package, RefreshCw, Search, Trash2 } from "lucide-react";
-import { cn, formatBinaryBytes } from "../../lib/utils";
-import { Badge, Button, Card, CardHeader, Input, Meter, Modal, SegmentedTabs, Skeleton } from "../../components/ui";
+import { RefreshCw } from "lucide-react";
+import { formatBinaryBytes } from "../../lib/utils";
+import { Badge, Button, Callout, Card, CardHeader, Cols, DataTable, EmptyState, Input, KV, KVGrid, Meter, Modal, SaveBar, Skeleton, StateWord, Tabs, type Column } from "../../components/ui";
 import { useToastStore } from "../../stores/toast-store";
 import { ApiError, apiFetch } from "../../lib/api";
 import { disruptiveFetch, isCancelled } from "../../lib/disruptive";
-import { ADMIN, DataTable, EmptyRow, LoadError, Mono, Notice, Pre, Td, TextArea, adminSend, errText, formatAgo, useAdmin, useGuarded } from "./shared";
+import { ADMIN, LoadError, Mono, Pre, TextArea, adminSend, errText, formatAgo, useAdmin, useGuarded } from "./shared";
 
 type Guard = "none" | "protected" | "blocked";
 interface Installed {
@@ -54,6 +54,23 @@ interface SelfUpgradeStatusResp {
   log: string[];
 }
 
+const INFO_LABEL: Record<string, string> = {
+  Version: "Version",
+  Status: "Status",
+  Depends: "Needs",
+  Size: "Download size",
+  Description: "About",
+  Section: "Category",
+  "Installed-Time": "Installed",
+};
+
+const PHASE: Record<string, string> = {
+  succeeded: "Installed",
+  rolled_back: "Went back to the previous version",
+  failed: "Failed",
+};
+const phaseWord = (p: string) => PHASE[p] ?? (p ? p[0].toUpperCase() + p.slice(1).replace(/_/g, " ") : "");
+
 function InfoModal({ name, onClose }: { name: string | null; onClose: () => void }) {
   const q = useQuery({
     queryKey: ["admin", "software-info", name],
@@ -63,20 +80,22 @@ function InfoModal({ name, onClose }: { name: string | null; onClose: () => void
   return (
     <Modal open={!!name} onClose={onClose} title={name ?? ""}>
       {q.isLoading && <Skeleton className="h-40" />}
-      {q.error && <p className="text-crimson-ink">{errText(q.error)}</p>}
+      {q.error && <LoadError title="Couldn't load the package details" error={q.error} onRetry={() => void q.refetch()} />}
       {q.data?.stanzas.map((s, i) => (
-        <dl key={i} className={cn("grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-[12.5px]", i > 0 && "mt-4 border-t border-line pt-4")}>
+        <dl key={i} className={i > 0 ? "mt-4 grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1.5 border-t border-rule pt-4 text-xs" : "grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1.5 text-xs"}>
           {Object.entries(s)
-            .filter(([k]) => ["Version", "Status", "Depends", "Size", "Description", "Section", "Installed-Time"].includes(k))
+            .filter(([k]) => k in INFO_LABEL)
             .map(([k, v]) => (
               <div key={k} className="contents">
-                <dt className="font-semibold text-muted">{k}</dt>
-                <dd className="min-w-0 break-words text-ink-2">{k === "Installed-Time" ? new Date(Number(v) * 1000).toLocaleString() : v}</dd>
+                <dt className="text-muted">{INFO_LABEL[k]}</dt>
+                <dd className={k === "Description" ? "min-w-0 break-words text-ink-2" : "qm-fig min-w-0 break-words text-ink-2"}>
+                  {k === "Installed-Time" ? new Date(Number(v) * 1000).toLocaleString() : k === "Size" ? formatBinaryBytes(Number(v), 1) : v}
+                </dd>
               </div>
             ))}
         </dl>
       ))}
-      {q.data && q.data.stanzas.length === 0 && <p className="text-muted">No details from opkg (update the package lists?).</p>}
+      {q.data && q.data.stanzas.length === 0 && <p className="text-muted">The package manager has no details. Refresh the package lists and try again.</p>}
     </Modal>
   );
 }
@@ -94,65 +113,61 @@ function FeedsPanel() {
   }, [q.data, dirty]);
 
   if (q.isLoading) return <Skeleton className="h-48" />;
-  if (q.error || !q.data) return <LoadError error={q.error} onRetry={() => q.refetch()} />;
+  if (q.error || !q.data) return <LoadError title="Couldn't load the sources" error={q.error} onRetry={() => q.refetch()} />;
 
   async function save() {
     setSaving(true);
     try {
       await adminSend("PUT", "/software/feeds", { content: text });
-      toast("Custom feeds saved", "success", "Update lists to fetch metadata from edited feeds.");
+      toast("Sources saved", "success", "Refresh the package lists to read the new sources.");
       setDirty(false);
       await qc.invalidateQueries({ queryKey: ["admin", "/software/feeds"] });
     } catch (e) {
-      toast("Feeds not saved", "error", errText(e));
+      toast("Couldn't save the sources", "error", errText(e));
     } finally {
       setSaving(false);
     }
   }
 
   return (
-    <div className="space-y-4">
-      <div className="space-y-2">
-        <div className="text-[12.5px] font-semibold text-ink">
-          Custom feeds (<Mono>{q.data.customPath}</Mono>)
-        </div>
-        <TextArea
-          rows={8}
-          className="font-mono text-[12.5px] leading-relaxed"
-          value={text}
-          spellCheck={false}
-          placeholder={"# src/gz feed_name https://example.com/packages"}
-          onChange={(e) => {
-            setText(e.target.value);
-            setDirty(true);
-          }}
-          aria-label="Custom opkg feeds"
-        />
-        <div className="flex flex-wrap justify-end gap-2">
-          {dirty && (
-            <Button
-              variant="ghost"
-              disabled={saving}
-              onClick={() => {
-                setText(q.data?.custom ?? "");
-                setDirty(false);
-              }}
-            >
-              Discard
-            </Button>
-          )}
-          <Button variant="primary" onClick={() => void save()} disabled={saving}>
-            {saving ? "Saving…" : "Save custom feeds"}
-          </Button>
-        </div>
-      </div>
-      <details className="qm-subcard p-3">
-        <summary className="cursor-pointer text-[12.5px] font-semibold text-ink">
-          Distribution feeds (<Mono>{q.data.distPath}</Mono> · read-only)
+    <>
+      <label htmlFor="adm-feeds" className="block text-xs font-[550] text-ink">
+        Your own sources <Mono className="ml-1 font-normal text-muted">{q.data.customPath}</Mono>
+      </label>
+      <TextArea
+        id="adm-feeds"
+        rows={6}
+        className="mt-1.5 font-mono text-xs leading-relaxed"
+        value={text}
+        spellCheck={false}
+        autoCapitalize="off"
+        placeholder={"# src/gz name https://example.com/packages"}
+        onChange={(e) => {
+          setText(e.target.value);
+          setDirty(true);
+        }}
+        aria-describedby="adm-feeds-h"
+      />
+      <p id="adm-feeds-h" className="qm-field-hint !max-w-none">
+        One source per line: src/gz, a short name, then the address of the package folder.
+      </p>
+      <details className="mt-4 border-t border-rule pt-2">
+        <summary className="qm-hit cursor-pointer text-xs font-[550] text-ink-2">
+          Built-in sources, shown only <Mono className="ml-1 font-normal text-muted">{q.data.distPath}</Mono>
         </summary>
         <Pre className="mt-2">{q.data.dist || "(empty)"}</Pre>
       </details>
-    </div>
+      <SaveBar
+        open={dirty}
+        message="The sources have unsaved changes"
+        saving={saving}
+        onSave={() => void save()}
+        onDiscard={() => {
+          setText(q.data?.custom ?? "");
+          setDirty(false);
+        }}
+      />
+    </>
   );
 }
 
@@ -216,8 +231,8 @@ export function SoftwareView() {
   }, [q.data, term]);
   const installedSet = useMemo(() => new Set((q.data?.installed ?? []).map((p) => p.name)), [q.data]);
 
-  if (q.isLoading) return <Skeleton className="h-96" />;
-  if (q.error || !q.data) return <LoadError error={q.error} onRetry={() => q.refetch()} />;
+  if (q.isLoading) return <Skeleton className="mt-6 h-96" />;
+  if (q.error || !q.data) return <LoadError title="Couldn't load the installed software" error={q.error} onRetry={() => q.refetch()} />;
   const d = q.data;
   const space = d.space;
   const usedPct = space ? 100 - (space.freeKb / Math.max(1, space.totalKb)) * 100 : 0;
@@ -231,12 +246,9 @@ export function SoftwareView() {
     try {
       const fresh = await apiFetch<UpdateCheckResp>(`${ADMIN}/software/update-check?refresh=1`);
       qc.setQueryData(["admin", "/software/update-check"], fresh);
-      toast(
-        fresh.updateAvailable ? `Update ready: ${fresh.availableVersion}` : "CellCore is up to date",
-        "success"
-      );
+      toast(fresh.updateAvailable ? `Version ${fresh.availableVersion} is available` : "CellCore is up to date", "success");
     } catch (e) {
-      toast("Update check failed", "error", errText(e));
+      toast("Couldn't check for updates", "error", errText(e));
     } finally {
       setCheckingUpdate(false);
     }
@@ -244,21 +256,30 @@ export function SoftwareView() {
 
   const startSelfUpgrade = () => {
     const ucData = uc.data;
+    const has = ucData?.updateAvailable;
     guard.run({
-      title: "Upgrade CellCore?",
+      title: has ? `Install CellCore ${ucData?.availableVersion}?` : "Install CellCore again?",
       body: (
         <>
           <p>
-            Downloads and upgrades <b className="font-mono">{ucData?.package ?? "sdxpinn-cellcore"}</b>
-            {ucData?.availableVersion ? ` to ${ucData.availableVersion}` : ""}.
+            The gateway downloads the package <b className="qm-fig">{ucData?.package ?? "sdxpinn-cellcore"}</b>
+            {ucData?.availableVersion ? (
+              <>
+                {" "}
+                version <b className="qm-fig">{ucData.availableVersion}</b>
+              </>
+            ) : null}{" "}
+            and installs it over <span className="qm-fig">{ucData?.installedVersion ?? "the current version"}</span>.
           </p>
-          <p className="text-[12.5px] text-muted">
-            The daemon restarts briefly (under a detached supervisor) and automatically rolls back to the previous binary and UI if health verification fails within 45 s.
-          </p>
+          <ol className="list-decimal space-y-1 pl-5 text-xs text-ink-2">
+            <li>This console disconnects for up to a minute while the service restarts. The cellular link stays up.</li>
+            <li>If the new version does not pass its health check within 45 s, the gateway puts the previous version back by itself.</li>
+            <li>Progress is shown on this page; reload once it says Installed.</li>
+          </ol>
         </>
       ),
-      confirmLabel: "Start upgrade",
-      tone: "danger",
+      confirmLabel: has ? "Install the update" : "Install again",
+      tone: "primary",
       action: async (confirm) => {
         try {
           return await disruptiveFetch<{ status: string; targetVersion?: string }>(
@@ -270,13 +291,13 @@ export function SoftwareView() {
             }
           );
         } catch (e) {
-          if (isCancelled(e)) throw new Error("Upgrade cancelled during active WAN failover");
+          if (isCancelled(e)) throw new Error("Cancelled, because the internet is running on this modem right now.");
           throw e;
         }
       },
       onDone: () => {
         setUpgradeWatch(true);
-        toast("CellCore upgrade started", "success", "Tracking progress across daemon restart…");
+        toast("Installing the update", "success", "This page keeps following it while the service restarts.");
       },
     });
   };
@@ -286,7 +307,7 @@ export function SoftwareView() {
     try {
       setResults(await apiFetch(`${ADMIN}/software/available?q=${encodeURIComponent(term.trim())}`));
     } catch (e) {
-      toast("Search failed", "error", errText(e));
+      toast("Couldn't search the packages", "error", errText(e));
     } finally {
       setSearching(false);
     }
@@ -296,11 +317,11 @@ export function SoftwareView() {
     setUpdating(true);
     try {
       const r = await adminSend<{ log: string }>("POST", "/software/update");
-      setLog({ title: "Package lists updated", text: r.log });
+      setLog({ title: "Package lists refreshed", text: r.log });
       await refresh();
     } catch (e) {
       const text = e instanceof ApiError && typeof e.data?.log === "string" ? (e.data.log as string) : errText(e);
-      setLog({ title: "Update failed", text });
+      setLog({ title: "Couldn't refresh the package lists", text });
     } finally {
       setUpdating(false);
     }
@@ -318,9 +339,10 @@ export function SoftwareView() {
       body: (
         <>
           <p>
-            opkg downloads <b className="font-mono">{p.name}</b> {p.version} and its dependencies onto the overlay ({space ? formatBinaryBytes(space.freeKb * 1024, 0) : "?"} free).
+            Downloads <b className="qm-fig">{p.name}</b> <span className="qm-fig">{p.version}</span> and everything it needs. <span className="qm-fig">{space ? formatBinaryBytes(space.freeKb * 1024, 0) : "An unknown amount"}</span> of
+            storage is free.
           </p>
-          <p className="text-muted text-[12.5px]">New packages can add services or change config files. Packages from the OpenWrt feeds are not built for this QSDK kernel, so kernel modules (kmod-*) may not load.</p>
+          <p className="text-xs text-muted">A package can add background services or change settings files. Packages from the general OpenWrt sources are not built for this modem's kernel, so kernel modules (kmod-*) may not load.</p>
         </>
       ),
       confirmLabel: "Install",
@@ -335,10 +357,12 @@ export function SoftwareView() {
       body: (
         <>
           <p>
-            opkg removes <b className="font-mono">{p.name}</b>. Its files and unchanged config go with it.
+            <b className="qm-fig">{p.name}</b> is uninstalled, with its files and any settings you have not changed.
           </p>
           {p.guard === "protected" && (
-            <p className="text-crimson-ink">CellCore or the platform depends on this package. Removing it can break this UI, networking or SSH, and there is no undo from here.</p>
+            <Callout tone="warn" title="CellCore or the modem software needs this package">
+              Removing it can break this console, the network or SSH, and it cannot be undone from here.
+            </Callout>
           )}
         </>
       ),
@@ -352,222 +376,254 @@ export function SoftwareView() {
   const freeBytes = ucData?.overlayFreeBytes ?? (space ? space.freeKb * 1024 : null);
   const minBytes = ucData?.minOverlayBytes ?? 15 * 1024 * 1024;
   const spaceEnough = freeBytes === null || freeBytes >= minBytes;
+  const showUpgrade = activeUpgrade && activeUpgrade.phase !== "idle";
+  const upgradeDone = activeUpgrade?.phase === "succeeded";
+  const upgradeBad = Boolean(activeUpgrade?.rolledBack || activeUpgrade?.error);
+
+  const installedCols: Array<Column<Installed>> = [
+    {
+      id: "name",
+      header: "Package",
+      wrap: true,
+      cell: (p) => (
+        <span className="inline-flex flex-wrap items-center gap-2">
+          <span className="qm-fig text-ink">{p.name}</span>
+          {p.guard === "protected" && <Badge variant="warning">Needed</Badge>}
+          {p.guard === "blocked" && <Badge variant="info">CellCore</Badge>}
+        </span>
+      ),
+    },
+    { id: "version", header: "Version", num: true, priority: 2, cell: (p) => p.version },
+  ];
+  const availCols: Array<Column<Avail>> = [
+    {
+      id: "name",
+      header: "Package",
+      wrap: true,
+      cell: (p) => (
+        <>
+          <span className="qm-fig text-ink">{p.name}</span>
+          {p.description && <span className="block max-w-[min(60vw,560px)] truncate text-xs text-muted">{p.description}</span>}
+        </>
+      ),
+    },
+    { id: "version", header: "Version", num: true, priority: 2, cell: (p) => p.version },
+  ];
 
   return (
-    <div className="space-y-5">
-      <Card>
-        <CardHeader
-          title="CellCore Update"
-          subtitle={`Package ${ucData?.package ?? "sdxpinn-cellcore"} · auto-rollback watchdog on 45s verify failure`}
-          icon={<Download className="h-4 w-4" />}
-          action={
-            <div className="flex flex-wrap items-center gap-2">
-              <Button variant="secondary" size="sm" onClick={() => void checkUpdates()} disabled={checkingUpdate || upgradeWatch}>
-                <RefreshCw className={cn("h-3.5 w-3.5", checkingUpdate && "animate-spin")} />
-                {checkingUpdate ? "Checking…" : "Check for updates"}
-              </Button>
-              {activeUpgrade?.phase === "succeeded" ? (
-                <Button variant="primary" size="sm" onClick={() => window.location.reload()}>
-                  Reload UI
-                </Button>
-              ) : (
-                <Button
-                  variant={ucData?.updateAvailable ? "primary" : "secondary"}
-                  size="sm"
-                  onClick={startSelfUpgrade}
-                  disabled={guard.busy || upgradeWatch || !spaceEnough}
-                >
-                  {upgradeWatch
-                    ? "Upgrading…"
-                    : ucData?.updateAvailable
-                      ? `Upgrade to ${ucData.availableVersion}`
-                      : "Reinstall / Upgrade"}
-                </Button>
-              )}
-            </div>
-          }
-        />
-        <div className="grid gap-3 sm:grid-cols-3 text-[13px]">
-          <div className="qm-subcard p-3">
-            <div className="text-[11px] font-semibold text-muted">Installed version</div>
-            <div className="mt-1 font-mono text-[14px] font-bold text-ink">{ucData?.installedVersion ?? "—"}</div>
-          </div>
-          <div className="qm-subcard p-3">
-            <div className="text-[11px] font-semibold text-muted">Feed latest</div>
-            <div className="mt-1 flex items-center gap-2">
-              <span className="font-mono text-[14px] font-bold text-ink">{ucData?.availableVersion ?? "Run Check"}</span>
-              {ucData?.updateAvailable && <Badge variant="success">Update available</Badge>}
-            </div>
-          </div>
-          <div className="qm-subcard p-3">
-            <div className="text-[11px] font-semibold text-muted">Overlay check (min {formatBinaryBytes(minBytes, 0)})</div>
-            <div className="mt-1 flex items-center gap-2">
-              <span className={cn("font-mono text-[13px] font-semibold", spaceEnough ? "text-jade-ink" : "text-crimson-ink")}>
-                {freeBytes != null ? `${formatBinaryBytes(freeBytes, 1)} free` : "—"}
-              </span>
-              {!spaceEnough && <Badge variant="danger">Too low</Badge>}
-            </div>
-          </div>
-        </div>
-        {ucData?.warning && <p className="mt-2.5 text-[12px] text-saffron-ink">{ucData.warning}</p>}
-        {(activeUpgrade && activeUpgrade.phase !== "idle") && (
-          <div className="mt-3 rounded-2xl border border-line bg-sunk p-3 space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-2 text-[12.5px]">
-              <span className="flex items-center gap-2 font-semibold text-ink">
-                Phase:
-                <Badge variant={activeUpgrade.phase === "succeeded" ? "success" : activeUpgrade.rolledBack ? "danger" : "info"}>
-                  {activeUpgrade.phase}
-                </Badge>
-                {upgradeReconnecting && <span className="text-saffron-ink">Waiting for daemon restart…</span>}
-              </span>
-              {activeUpgrade.targetVersion && (
-                <Mono className="text-muted">
-                  {activeUpgrade.fromVersion ?? "?"} → {activeUpgrade.targetVersion}
-                </Mono>
-              )}
-            </div>
-            {activeUpgrade.error && <p className="text-[12px] text-crimson-ink">{activeUpgrade.error}</p>}
-            {upgradeStatus?.log && upgradeStatus.log.length > 0 && (
-              <pre className="max-h-40 overflow-y-auto rounded-xl border border-line bg-raised p-2.5 font-mono text-[11px] text-ink-2 whitespace-pre-wrap">
-                {upgradeStatus.log.join("\n")}
-              </pre>
-            )}
-          </div>
-        )}
-      </Card>
-
-      <div className="grid gap-5 lg:grid-cols-12">
-        <Card className="min-w-0 lg:col-span-5">
-          <CardHeader title="Overlay space" subtitle="Where packages are installed" icon={<Package className="h-4 w-4" />} />
-          {space ? (
-            <div className="space-y-2">
-              <div className="flex items-baseline justify-between">
-                <span className="qm-display text-[1.75rem] font-semibold text-ink">{formatBinaryBytes(space.freeKb * 1024, 1)}</span>
-                <span className="text-[12px] text-muted">free of {formatBinaryBytes(space.totalKb * 1024, 0)}</span>
-              </div>
-              <Meter pct={usedPct} tone={usedPct > 85 ? "crimson" : usedPct > 70 ? "saffron" : "jade"} />
-            </div>
-          ) : (
-            <p className="text-muted">Unknown</p>
-          )}
-        </Card>
-        <Card className="min-w-0 lg:col-span-7">
+    <>
+      <Cols first>
+        <Card>
           <CardHeader
-            title="Package lists"
-            subtitle={`Last updated ${formatAgo(d.listsAgeSecs)}. Lists live in RAM and are lost on reboot.`}
+            title="CellCore"
+            subtitle="This console and its service, as a package. The same update is offered under System, Updates."
             action={
-              <Button variant="secondary" size="sm" onClick={updateLists} disabled={updating}>
-                <RefreshCw className={cn("h-3.5 w-3.5", updating && "animate-spin")} />
-                {updating ? "Updating…" : "Update lists"}
+              <Button size="sm" variant="ghost" onClick={() => void checkUpdates()} loading={checkingUpdate} disabled={upgradeWatch}>
+                {!checkingUpdate && <RefreshCw className="h-3.5 w-3.5" aria-hidden />}
+                {checkingUpdate ? "Checking…" : "Check for updates"}
               </Button>
             }
           />
-          <p className="text-[12.5px] text-muted">
-            {d.installed.length} packages installed. CellCore depends on {d.quecmanagerDepends.join(", ") || "—"}; those are marked Protected.
-          </p>
-        </Card>
-      </div>
-
-      <Card>
-        <div className="mb-4 flex flex-wrap items-center gap-3">
-          <SegmentedTabs
-            value={tab}
-            onChange={setTab}
-            options={[
-              { id: "installed", label: "Installed", badge: d.installed.length },
-              { id: "available", label: "Available" },
-              { id: "feeds", label: "Feeds" },
-            ]}
-          />
-          {tab !== "feeds" && (
-            <form
-              className="relative flex min-w-0 flex-1 basis-56 gap-2"
-              onSubmit={(e) => {
-                e.preventDefault();
-                if (tab === "available" && term.trim().length >= 2) void search();
-              }}
-            >
-              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted" />
-              <Input className="pl-9" placeholder={tab === "installed" ? "Filter installed packages" : "Search the feeds (2+ characters)"} value={term} onChange={(e) => setTerm(e.target.value)} aria-label="Search packages" />
-              {tab === "available" && (
-                <Button type="submit" variant="secondary" disabled={term.trim().length < 2 || searching}>
-                  {searching ? "…" : "Search"}
-                </Button>
-              )}
-            </form>
+          <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+            <span className="qm-fig qm-fig-lg text-ink">{ucData?.installedVersion ?? "—"}</span>
+            {ucData?.updateAvailable ? (
+              <StateWord tone="warn">Version {ucData.availableVersion} is available</StateWord>
+            ) : ucData?.availableVersion ? (
+              <StateWord tone="good">Up to date</StateWord>
+            ) : (
+              <StateWord tone="muted">Not checked yet</StateWord>
+            )}
+          </div>
+          {ucData?.warning && <p className="mt-2 text-xs text-warn-ink">{ucData.warning}</p>}
+          {!spaceEnough && (
+            <Callout tone="bad" className="mt-3" title="Not enough free storage to update">
+              <span className="qm-fig">{freeBytes != null ? formatBinaryBytes(freeBytes, 1) : "—"}</span> is free and an update needs <span className="qm-fig">{formatBinaryBytes(minBytes, 0)}</span>. Remove a package you do not
+              need.
+            </Callout>
           )}
-        </div>
+          <div className="mt-3 flex flex-wrap gap-2">
+            {upgradeDone ? (
+              <Button variant="primary" onClick={() => window.location.reload()}>
+                Reload this console
+              </Button>
+            ) : (
+              <Button variant={ucData?.updateAvailable ? "primary" : "secondary"} onClick={startSelfUpgrade} disabled={guard.busy || !spaceEnough} loading={upgradeWatch}>
+                {upgradeWatch ? "Installing…" : ucData?.updateAvailable ? `Install ${ucData.availableVersion}…` : "Install again…"}
+              </Button>
+            )}
+          </div>
+          {showUpgrade && (
+            <div className="mt-4 space-y-2" aria-live="polite">
+              <Callout
+                tone={upgradeDone ? "good" : upgradeBad ? "bad" : "info"}
+                role="status"
+                title={
+                  <>
+                    {phaseWord(activeUpgrade.phase)}
+                    {activeUpgrade.targetVersion && (
+                      <span className="qm-fig ml-2 font-normal text-ink-2">
+                        {activeUpgrade.fromVersion ?? "?"} to {activeUpgrade.targetVersion}
+                      </span>
+                    )}
+                  </>
+                }
+              >
+                {activeUpgrade.error
+                  ? activeUpgrade.error
+                  : upgradeReconnecting
+                    ? "The service is restarting. This page reconnects by itself."
+                    : upgradeDone
+                      ? "Reload this console to use the new version."
+                      : activeUpgrade.rolledBack
+                        ? "The new version did not pass its health check, so the previous one is running again."
+                        : "Keep this page open."}
+              </Callout>
+              {upgradeStatus?.log && upgradeStatus.log.length > 0 && <Pre className="max-h-40">{upgradeStatus.log.join("\n")}</Pre>}
+            </div>
+          )}
+        </Card>
+
+        <Card>
+          <CardHeader title="Storage for packages" />
+          {space ? (
+            <>
+              <div className="flex items-baseline justify-between gap-3">
+                <span>
+                  <span className="qm-fig qm-fig-lg text-ink">{formatBinaryBytes(space.freeKb * 1024, 1)}</span> <span className="text-xs text-muted">free</span>
+                </span>
+                <span className="text-xs text-muted">
+                  of <span className="qm-fig">{formatBinaryBytes(space.totalKb * 1024, 0)}</span>
+                </span>
+              </div>
+              <Meter className="mt-2" pct={usedPct} tone={usedPct > 85 ? "bad" : usedPct > 70 ? "warn" : "accent"} label="Package storage in use" />
+            </>
+          ) : (
+            <p className="text-muted">The gateway did not report its free storage.</p>
+          )}
+          <KVGrid className="mt-3 border-t border-rule">
+            <KV label="Installed packages">{d.installed.length}</KV>
+            <KV label="Package lists" text>
+              {d.listsAgeSecs == null ? <StateWord tone="warn">Not downloaded</StateWord> : `Refreshed ${formatAgo(d.listsAgeSecs)}`}
+            </KV>
+          </KVGrid>
+          <p className="mt-2 text-xs text-muted">The lists say which packages and versions exist. They are kept in memory, so they are gone after a restart.</p>
+          <Button className="mt-3" size="sm" onClick={updateLists} loading={updating}>
+            {!updating && <RefreshCw className="h-3.5 w-3.5" aria-hidden />}
+            {updating ? "Refreshing…" : "Refresh the package lists"}
+          </Button>
+        </Card>
+      </Cols>
+
+      <Tabs
+        className="mt-2"
+        ariaLabel="Packages"
+        value={tab}
+        onChange={setTab}
+        options={[
+          { id: "installed", label: "Installed", badge: d.installed.length },
+          { id: "available", label: "Available" },
+          { id: "feeds", label: "Sources" },
+        ]}
+      />
+      <Card role="tabpanel">
+        {tab !== "feeds" && (
+          <form
+            className="mb-3 flex gap-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (tab === "available" && term.trim().length >= 2) void search();
+            }}
+          >
+            <Input
+              type="search"
+              className="min-w-0 flex-1 sm:!max-w-sm"
+              placeholder={tab === "installed" ? "Filter by name" : "Search by name or description"}
+              value={term}
+              onChange={(e) => setTerm(e.target.value)}
+              aria-label={tab === "installed" ? "Filter installed packages" : "Search available packages"}
+            />
+            {tab === "available" && (
+              <Button type="submit" disabled={term.trim().length < 2} loading={searching}>
+                Search
+              </Button>
+            )}
+          </form>
+        )}
 
         {tab === "feeds" ? (
           <FeedsPanel />
         ) : tab === "installed" ? (
-          <DataTable head={["Package", "Version", ""]}>
-            {installed.length === 0 && <EmptyRow cols={3}>No packages match.</EmptyRow>}
-            {installed.slice(0, 400).map((p) => (
-              <tr key={p.name}>
-                <Td>
-                  <span className="font-mono text-[12.5px] text-ink">{p.name}</span>{" "}
-                  {p.guard === "protected" && <Badge variant="warning">Protected</Badge>}
-                  {p.guard === "blocked" && <Badge variant="plum">CellCore</Badge>}
-                </Td>
-                <Td mono className="text-muted">
-                  {p.version}
-                </Td>
-                <Td>
-                  <div className="flex justify-end">
-                    <Button variant="ghost" size="sm" className="px-2" aria-label={`Details for ${p.name}`} onClick={() => setInfo(p.name)}>
-                      <Info className="h-3.5 w-3.5" />
-                    </Button>
-                    <Button variant="ghost" size="sm" className="px-2 text-crimson-ink" aria-label={`Remove ${p.name}`} disabled={p.guard === "blocked"} onClick={() => remove(p)}>
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </Button>
-                  </div>
-                </Td>
-              </tr>
-            ))}
-          </DataTable>
+          <>
+            <p className="mb-2 text-xs text-muted">
+              Packages marked <b className="font-[550] text-ink-2">Needed</b> are required by CellCore or the modem software; removing one asks you to type its name.
+            </p>
+            <DataTable
+              dense
+              caption="Installed packages"
+              columns={installedCols}
+              rows={installed.slice(0, 400)}
+              rowKey={(p) => p.name}
+              empty={<EmptyState title="No installed package matches" hint="Clear the filter to see all of them." />}
+              rowActions={(p) => (
+                <span className="inline-flex justify-end gap-1">
+                  <Button variant="ghost" size="sm" aria-label={`Details of ${p.name}`} onClick={() => setInfo(p.name)}>
+                    Details
+                  </Button>
+                  <Button variant="ghost" size="sm" aria-label={`Remove ${p.name}`} disabled={p.guard === "blocked"} title={p.guard === "blocked" ? "CellCore cannot remove itself." : undefined} onClick={() => remove(p)}>
+                    Remove
+                  </Button>
+                </span>
+              )}
+              footer={installed.length > 400 ? `Showing 400 of ${installed.length}. Filter to see the rest.` : undefined}
+            />
+          </>
         ) : (
           <>
-            {d.listsAgeSecs == null && <Notice tone="warn" className="mb-3">Package lists are not downloaded yet. Use “Update lists” first.</Notice>}
-            <DataTable head={["Package", "Version", ""]}>
-              {!results && <EmptyRow cols={3}>Search the feeds by name or description.</EmptyRow>}
-              {results && results.results.length === 0 && <EmptyRow cols={3}>Nothing found.</EmptyRow>}
-              {results?.results.map((p) => (
-                <tr key={p.name}>
-                  <Td className="max-w-[min(60vw,560px)]">
-                    <span className="font-mono text-[12.5px] text-ink">{p.name}</span>
-                    {p.description && <span className="block truncate text-[12px] text-muted">{p.description}</span>}
-                  </Td>
-                  <Td mono className="text-muted">
-                    {p.version}
-                  </Td>
-                  <Td>
-                    <div className="flex justify-end">
-                      {installedSet.has(p.name) ? (
-                        <Badge variant="success">Installed</Badge>
-                      ) : (
-                        <Button variant="tier3" size="sm" onClick={() => install(p)}>
-                          <Download className="h-3.5 w-3.5" /> Install
-                        </Button>
-                      )}
-                    </div>
-                  </Td>
-                </tr>
-              ))}
-            </DataTable>
-            {results && results.total > results.results.length && <p className="mt-3 text-[12px] text-muted">Showing {results.results.length} of {results.total}; refine the search.</p>}
+            {d.listsAgeSecs == null && (
+              <Callout
+                tone="warn"
+                className="mb-3"
+                title="The package lists are not downloaded yet"
+                action={
+                  <Button size="sm" onClick={updateLists} loading={updating}>
+                    Refresh
+                  </Button>
+                }
+              >
+                Searching finds nothing until they are.
+              </Callout>
+            )}
+            {!results ? (
+              <EmptyState title="Search for a package" hint="Type at least 2 characters of a name or a description, then Search." />
+            ) : (
+              <DataTable
+                caption="Available packages"
+                columns={availCols}
+                rows={results.results}
+                rowKey={(p) => p.name}
+                empty={<EmptyState title="Nothing found" hint="Try a shorter word, or refresh the package lists." />}
+                rowActions={(p) =>
+                  installedSet.has(p.name) ? (
+                    <Badge variant="success">Installed</Badge>
+                  ) : (
+                    <Button size="sm" aria-label={`Install ${p.name}`} onClick={() => install(p)}>
+                      Install
+                    </Button>
+                  )
+                }
+                footer={results.total > results.results.length ? `Showing ${results.results.length} of ${results.total}. Narrow the search to see the rest.` : undefined}
+              />
+            )}
           </>
         )}
       </Card>
 
       <InfoModal name={info} onClose={() => setInfo(null)} />
-      <Modal open={!!log} onClose={() => setLog(null)} title={log?.title ?? ""}>
+      <Modal open={!!log} onClose={() => setLog(null)} title={log?.title ?? ""} size="lg">
+        <p className="mb-2 text-xs text-muted">What the package manager (opkg) reported:</p>
         <Pre>{log?.text || "(no output)"}</Pre>
-        <p className="mt-2 text-[12px] text-muted">
-          <Mono>opkg</Mono> output
-        </p>
       </Modal>
       {guard.modal}
-    </div>
+    </>
   );
 }

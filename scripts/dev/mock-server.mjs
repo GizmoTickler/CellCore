@@ -38,6 +38,7 @@ import { fileURLToPath } from "node:url";
 import { bootstrap, liveFrames, coreRoutes } from "./fixtures/core.mjs";
 import { viewRoutes } from "./fixtures/views.mjs";
 import { netdiagRoutes, netdiagOverrides } from "./fixtures/netdiag.mjs";
+import { sysadminRoutes, sysadminOverrides, SYSADMIN_SCENARIOS } from "./fixtures/system-admin.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, "../..");
@@ -55,7 +56,7 @@ const MIME = {
   ".txt": "text/plain; charset=utf-8",
 };
 
-export const SCENARIOS = ["online", "degraded", "offline", "noservice", "radio-off", "failover", "empty", "stale", "down", "login-error", "speedtest"];
+export const SCENARIOS = ["online", "degraded", "offline", "noservice", "radio-off", "failover", "empty", "stale", "down", "login-error", "speedtest", ...SYSADMIN_SCENARIOS];
 
 function cookies(req) {
   const out = {};
@@ -145,7 +146,8 @@ function wsAccept(req, socket) {
 
 export function createMockServer({ dist = join(ROOT, "dist"), quiet = true } = {}) {
   const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
-  const routes = { ...viewRoutes, ...netdiagRoutes, ...coreRoutes, ...netdiagOverrides };
+  const routes = { ...viewRoutes, ...netdiagRoutes, ...sysadminRoutes, ...coreRoutes, ...netdiagOverrides };
+  Object.assign(routes, sysadminOverrides({ ...routes }));
   const log = { requests: [], unmocked: new Set() };
 
   const server = http.createServer(async (req, res) => {

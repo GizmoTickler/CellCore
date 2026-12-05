@@ -1,53 +1,68 @@
 import React from "react";
+import { Check } from "lucide-react";
 import { cn } from "../../lib/utils";
+import type { Tone } from "../../components/ui";
 
-/** Form label + control + optional hint, with consistent rhythm. */
-export function Field({
-  label,
-  htmlFor,
+/**
+ * One step of a multi-step flow (flash firmware, restore a backup): a number, what the step is
+ * for, and its controls. `state` shows where the operator is: done steps get a check, the steps
+ * that cannot be used yet are dimmed.
+ */
+export function Step({
+  n,
+  title,
   hint,
-  aside,
+  state = "current",
   children,
   className,
 }: {
-  label: string;
-  htmlFor?: string;
+  n: number;
+  title: React.ReactNode;
   hint?: React.ReactNode;
-  aside?: React.ReactNode;
-  children: React.ReactNode;
+  state?: "done" | "current" | "todo";
+  children?: React.ReactNode;
   className?: string;
 }) {
   return (
-    <div className={cn("min-w-0", className)}>
-      <div className="mb-1.5 flex items-center justify-between gap-2">
-        <label htmlFor={htmlFor} className="text-[12.5px] font-semibold text-ink-2">
-          {label}
-        </label>
-        {aside}
+    <li className={cn("grid grid-cols-[28px_minmax(0,1fr)] gap-x-3 border-t border-rule py-4 first:border-t-0 first:pt-0 last:pb-0", className)} aria-current={state === "current" ? "step" : undefined}>
+      <span
+        aria-hidden
+        className={cn(
+          "qm-fig mt-px grid h-6 w-6 place-items-center rounded-[3px] border text-xs",
+          state === "done" ? "border-rule-strong text-good-ink" : state === "current" ? "border-ink bg-ink text-paper" : "border-rule-strong text-muted"
+        )}
+      >
+        {state === "done" ? <Check className="h-3.5 w-3.5" /> : n}
+      </span>
+      <div className="min-w-0">
+        <h3 className={cn("font-semibold leading-6", state === "todo" ? "text-ink-2" : "text-ink")}>
+          <span className="qm-sr-only">Step {n}: </span>
+          {title}
+          {state === "done" && <span className="qm-sr-only"> (done)</span>}
+        </h3>
+        {hint && <p className="mt-0.5 max-w-prose text-xs text-muted">{hint}</p>}
+        {children && <div className="mt-3">{children}</div>}
       </div>
-      {children}
-      {hint && <p className="mt-1.5 text-[11.5px] text-muted leading-snug">{hint}</p>}
-    </div>
+    </li>
   );
 }
 
-/** Small tone dot + text, used for inline verdicts. */
-export function Verdict({
-  tone,
-  children,
-  className,
-}: {
-  tone: "jade" | "saffron" | "crimson" | "ember" | "muted";
-  children: React.ReactNode;
-  className?: string;
-}) {
-  const dot = { jade: "bg-jade", saffron: "bg-saffron", crimson: "bg-crimson", ember: "bg-ember", muted: "bg-muted" }[tone];
+export function Steps({ children, className, label }: { children: React.ReactNode; className?: string; label: string }) {
   return (
-    <span className={cn("inline-flex items-center gap-2", className)}>
-      <span className={cn("h-2 w-2 shrink-0 rounded-full", dot)} />
+    <ol aria-label={label} className={className}>
       {children}
-    </span>
+    </ol>
   );
+}
+
+/** "just now", "5 min ago", "3 h ago", "2 d ago" from unix seconds. */
+export function relativeTime(unixSecs: number | null | undefined, nowMs: number): string {
+  if (!unixSecs) return "never";
+  const d = Math.max(0, Math.round(nowMs / 1000 - unixSecs));
+  if (d < 45) return "just now";
+  if (d < 3600) return `${Math.round(d / 60)} min ago`;
+  if (d < 86400) return `${Math.round(d / 3600)} h ago`;
+  return `${Math.round(d / 86400)} d ago`;
 }
 
 /* ───────────────────────── Heat scale ───────────────────────── */
@@ -64,33 +79,20 @@ export function heatPct(celsius: number): number {
   return clamp01((celsius - HEAT_MIN) / (HEAT_MAX - HEAT_MIN)) * 100;
 }
 
-/** cool (jade) → saffron at 60 °C → crimson at 85 °C, mixed from theme tokens. */
-export function heatColor(celsius: number): string {
-  if (celsius <= 60) {
-    const p = clamp01((celsius - 30) / 30) * 100;
-    return `color-mix(in oklab, var(--qm-saffron) ${p.toFixed(0)}%, var(--qm-jade))`;
-  }
-  const p = clamp01((celsius - 60) / 25) * 100;
-  return `color-mix(in oklab, var(--qm-crimson) ${p.toFixed(0)}%, var(--qm-saffron))`;
+export function heatTone(celsius: number | null): Tone {
+  if (celsius == null) return "muted";
+  return celsius >= HEAT_HOT ? "bad" : celsius >= HEAT_WARM ? "warn" : "good";
 }
 
-export const HEAT_GRADIENT =
-  "linear-gradient(90deg, var(--qm-jade) 0%, var(--qm-jade) 13%, var(--qm-saffron) 53%, var(--qm-crimson) 87%, var(--qm-crimson) 100%)";
-
-export function heatVerdict(celsius: number | null): {
-  label: string;
-  note: string;
-  tone: "jade" | "saffron" | "crimson" | "muted";
-  ink: string;
-} {
-  if (celsius == null) return { label: "No sensors", note: "Waiting for thermal data from the modem.", tone: "muted", ink: "text-muted" };
-  if (celsius >= HEAT_HOT)
-    return { label: "Running hot", note: "Close to thermal throttling. Check airflow and enclosure.", tone: "crimson", ink: "text-crimson-ink" };
-  if (celsius >= HEAT_WARM)
-    return { label: "Running warm", note: "Within limits, but above the comfortable range.", tone: "saffron", ink: "text-saffron-ink" };
-  return { label: "Running cool", note: "Every die is well below throttling.", tone: "jade", ink: "text-jade-ink" };
+/** The word that goes with a temperature. */
+export function heatWord(celsius: number | null): string {
+  if (celsius == null) return "No reading";
+  return celsius >= HEAT_HOT ? "Hot" : celsius >= HEAT_WARM ? "Warm" : "Normal";
 }
 
-export function heatInk(celsius: number): string {
-  return celsius >= HEAT_HOT ? "text-crimson-ink" : celsius >= HEAT_WARM ? "text-saffron-ink" : "text-jade-ink";
+export function heatVerdict(celsius: number | null): { label: string; note: string; tone: Tone } {
+  if (celsius == null) return { label: "No sensors", note: "Waiting for thermal data from the modem.", tone: "muted" };
+  if (celsius >= HEAT_HOT) return { label: "Running hot", note: "Close to thermal throttling. Check airflow and the enclosure.", tone: "bad" };
+  if (celsius >= HEAT_WARM) return { label: "Running warm", note: "Within limits, but above the comfortable range.", tone: "warn" };
+  return { label: "Running cool", note: "Every sensor is well below the throttling point.", tone: "good" };
 }

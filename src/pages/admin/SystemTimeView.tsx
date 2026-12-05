@@ -1,11 +1,9 @@
 import { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { Clock, Server } from "lucide-react";
 import { formatDuration } from "../../lib/utils";
-import { Badge, Button, Card, CardHeader, Input, Select, Skeleton, Switch } from "../../components/ui";
+import { Callout, Card, CardHeader, Cols, Field, Input, KV, KVGrid, SaveBar, Select, Skeleton, StateWord, Switch } from "../../components/ui";
 import { useToastStore } from "../../stores/toast-store";
-import { Field, Verdict } from "../system/parts";
-import { LoadError, Notice, TextArea, adminSend, errText, useAdmin } from "./shared";
+import { LoadError, TextArea, adminSend, errText, useAdmin } from "./shared";
 
 interface SystemResp {
   hostname: string;
@@ -38,8 +36,8 @@ export function SystemTimeView() {
     }
   }, [q.data, dirty]);
 
-  if (q.isLoading) return <Skeleton className="h-80" />;
-  if (q.error || !q.data) return <LoadError error={q.error} onRetry={() => q.refetch()} />;
+  if (q.isLoading) return <Skeleton className="mt-6 h-80" />;
+  if (q.error || !q.data) return <LoadError title="Couldn't load the time and name settings" error={q.error} onRetry={() => q.refetch()} />;
   const d = q.data;
   const touch = <T,>(f: (v: T) => void) => (v: T) => {
     setDirty(true);
@@ -56,85 +54,85 @@ export function SystemTimeView() {
         ntpServer: ntpServe,
         ntpServers: servers.split(/[\s,]+/).filter(Boolean),
       });
-      toast("System settings saved", "success", "Hostname and timezone apply now; NTP restarts if it changed.");
+      toast("Settings saved", "success", "The name and time zone apply now. Time sync restarts if it changed.");
       setDirty(false);
       await qc.invalidateQueries({ queryKey: ["admin", "/system"] });
     } catch (e) {
-      toast("Could not save", "error", errText(e));
+      toast("Couldn't save the settings", "error", errText(e));
     } finally {
       setSaving(false);
     }
   }
 
-  const ntpTone = !d.ntp.enabled ? "muted" : d.time.ntpdRunning ? "jade" : "saffron";
+  const hostBad = !/^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/.test(hostname.trim());
+  const syncTone = !d.ntp.enabled ? "muted" : d.time.ntpdRunning ? "good" : "warn";
+  const syncWord = !d.ntp.enabled ? "Off" : d.time.ntpdRunning ? "Running" : `Stopped${d.time.ntpdExitCode != null ? `, exit code ${d.time.ntpdExitCode}` : ""}`;
   return (
-    <div className="grid gap-5 lg:grid-cols-12">
-      <Card className="min-w-0 lg:col-span-7">
-        <CardHeader title="Identity and clock" subtitle="Stored in /etc/config/system" icon={<Server className="h-4 w-4" />} />
-        <div className="space-y-4">
-          <Field label="Hostname" htmlFor="adm-host" hint="Letters, digits and hyphens. Shown in logs and on the LAN.">
-            <Input id="adm-host" value={hostname} onChange={(e) => touch(setHostname)(e.target.value)} autoComplete="off" />
-          </Field>
-          <Field label="Timezone" htmlFor="adm-tz" hint={zone ? `POSIX rule: ${zone === d.zonename ? d.timezone : "set on save"}` : undefined}>
-            <Select id="adm-tz" value={zone} onChange={(e) => touch(setZone)(e.target.value)}>
-              {(zones.data?.zones ?? [d.zonename]).map((z) => (
-                <option key={z} value={z}>
-                  {z}
-                </option>
-              ))}
-            </Select>
-          </Field>
-          <Switch label="Sync time with NTP" description="Runs the busybox ntpd client" checked={ntpOn} onChange={touch(setNtpOn)} />
-          <Field label="NTP servers" htmlFor="adm-ntp" hint="One per line, host names or IP addresses (up to 8).">
-            <TextArea id="adm-ntp" rows={4} className="font-mono" value={servers} onChange={(e) => touch(setServers)(e.target.value)} spellCheck={false} />
-          </Field>
-          <Switch label="Serve time to the LAN" description="Lets LAN clients use this gateway as their NTP server" checked={ntpServe} onChange={touch(setNtpServe)} />
-          <div className="flex flex-wrap justify-end gap-2 pt-1">
-            {dirty && (
-              <Button variant="ghost" onClick={() => setDirty(false)} disabled={saving}>
-                Discard
-              </Button>
-            )}
-            <Button variant="primary" onClick={save} disabled={!dirty || saving}>
-              {saving ? "Saving…" : "Save"}
-            </Button>
+    <>
+      <Cols first>
+        <Card>
+          <CardHeader title="Name and time zone" />
+          <div className="border-t border-rule">
+            <Field label="Gateway name" htmlFor="adm-host" hint="The host name: shown in logs and to devices on the local network. Letters, digits and hyphens." edited={hostname !== d.hostname} error={hostBad ? "Use letters, digits and hyphens, starting and ending with a letter or digit." : undefined}>
+              <Input id="adm-host" className="font-mono" value={hostname} onChange={(e) => touch(setHostname)(e.target.value)} autoComplete="off" autoCapitalize="off" spellCheck={false} aria-invalid={hostBad || undefined} />
+            </Field>
+            <Field label="Time zone" htmlFor="adm-tz" hint="Used for log times and for scheduled tasks." edited={zone !== d.zonename}>
+              <Select id="adm-tz" value={zone} onChange={(e) => touch(setZone)(e.target.value)}>
+                {(zones.data?.zones ?? [d.zonename]).map((z) => (
+                  <option key={z} value={z}>
+                    {z}
+                  </option>
+                ))}
+              </Select>
+            </Field>
           </div>
-        </div>
-      </Card>
+          <CardHeader className="mt-6" title="Time sync" subtitle="Keeps the clock right by asking time servers on the internet (NTP)." />
+          <div className="border-t border-rule">
+            <Field label="Sync the clock" hint="Off: the clock follows the cellular network's time only." edited={ntpOn !== d.ntp.enabled}>
+              <Switch checked={ntpOn} onChange={touch(setNtpOn)} ariaLabel="Sync the clock" />
+            </Field>
+            <Field label="Time servers" htmlFor="adm-ntp" hint="One per line, a name or an address. Up to 8." edited={servers !== d.ntp.servers.join("\n")}>
+              <TextArea id="adm-ntp" rows={4} className="max-w-sm font-mono text-xs" value={servers} onChange={(e) => touch(setServers)(e.target.value)} spellCheck={false} autoCapitalize="off" disabled={!ntpOn} />
+            </Field>
+            <Field label="Give the time to local devices" hint="Devices on the local network can then use this gateway as their time server." edited={ntpServe !== d.ntp.server}>
+              <Switch checked={ntpServe} onChange={touch(setNtpServe)} ariaLabel="Give the time to local devices" />
+            </Field>
+          </div>
+        </Card>
 
-      <Card className="min-w-0 lg:col-span-5">
-        <CardHeader title="Time sync" subtitle="Live from the gateway" icon={<Clock className="h-4 w-4" />} />
-        <div className="space-y-4">
-          <div>
-            <div className="qm-display text-[1.6rem] font-semibold text-ink qm-tabular">{d.time.local || "—"}</div>
-            <div className="text-[12px] text-muted">Up {formatDuration(d.time.uptime)}</div>
-          </div>
-          <div className="space-y-2 text-[13px]">
-            <Verdict tone={ntpTone}>
-              {!d.ntp.enabled
-                ? "NTP sync is off"
-                : d.time.ntpdRunning
-                  ? "ntpd is running"
-                  : `ntpd is not running${d.time.ntpdExitCode != null ? ` (exit ${d.time.ntpdExitCode})` : ""}`}
-            </Verdict>
-            <Verdict tone={d.time.stratumSeen ? "jade" : "muted"}>
-              {d.time.stratumSeen ? "A time server has answered since boot" : "No NTP answer recorded since boot"}
-            </Verdict>
-          </div>
+        <Card>
+          <CardHeader title="Clock now" meta="Refreshes every 15 s" />
+          <div className="qm-fig qm-fig-lg text-ink">{d.time.local || "—"}</div>
+          <KVGrid className="mt-3 border-t border-rule">
+            <KV label="Time zone">{d.zonename}</KV>
+            <KV label="Zone rule">{d.timezone || "—"}</KV>
+            <KV label="Running for">{formatDuration(d.time.uptime)}</KV>
+            <KV label="Time sync" text>
+              <StateWord tone={syncTone}>{syncWord}</StateWord>
+            </KV>
+            <KV label="Server answered" text>
+              <StateWord tone={d.time.stratumSeen ? "good" : "muted"}>{d.time.stratumSeen ? "Yes, since start-up" : "Not since start-up"}</StateWord>
+            </KV>
+            <KV label="Time servers" className="!items-start">
+              <span className="block text-right">
+                {d.ntp.servers.length
+                  ? d.ntp.servers.map((s) => (
+                      <span key={s} className="block break-all">
+                        {s}
+                      </span>
+                    ))
+                  : "None"}
+              </span>
+            </KV>
+          </KVGrid>
           {d.ntp.enabled && !d.time.ntpdRunning && (
-            <Notice tone="warn" title="Clock is not being disciplined by NTP">
-              The clock still follows the cellular network time, but ntpd exited. Check the server names, or restart sysntpd from Services.
-            </Notice>
+            <Callout tone="warn" className="mt-3" title="Time sync has stopped">
+              The clock still follows the cellular network's time. Check the server names, or restart the sysntpd service under Services.
+            </Callout>
           )}
-          <div className="flex flex-wrap gap-1.5">
-            {d.ntp.servers.map((s) => (
-              <Badge key={s} variant="neutral">
-                {s}
-              </Badge>
-            ))}
-          </div>
-        </div>
-      </Card>
-    </div>
+        </Card>
+      </Cols>
+      <SaveBar open={dirty} message="Unsaved changes" saving={saving} disabled={hostBad} onSave={save} onDiscard={() => setDirty(false)} />
+    </>
   );
 }

@@ -1,125 +1,87 @@
-import React, { useState } from "react";
-import { Check, Circle, Eye, EyeOff, Lock, ShieldCheck } from "lucide-react";
+import { Check, Minus } from "lucide-react";
 import { cn } from "../../lib/utils";
-import { Button, Card, CardHeader, Input, Switch } from "../../components/ui";
-import { Notice } from "../admin/shared";
+import { Button, Callout, Cols, Field, Switch } from "../../components/ui";
+import { SecretInput } from "../admin/shared";
 import type { SystemController } from "./useSystemController";
-import { Field } from "./parts";
 import { AcmeCertCard } from "./AcmeCertCard";
 import { ApiTokensCard } from "./ApiTokensCard";
 import { AuditLogCard } from "./AuditLogCard";
 import { SecurityPostureCard } from "./SecurityPostureCard";
 
-function PasswordInput({
-  id,
-  value,
-  onChange,
-  autoComplete,
-  show,
-}: {
-  id: string;
-  value: string;
-  onChange: (v: string) => void;
-  autoComplete: string;
-  show: boolean;
-}) {
-  return (
-    <Input
-      id={id}
-      type={show ? "text" : "password"}
-      value={value}
-      onChange={(e) => onChange(e.target.value)}
-      autoComplete={autoComplete}
-      required
-    />
-  );
-}
-
 function Rule({ ok, children }: { ok: boolean; children: React.ReactNode }) {
   return (
-    <li className={cn("flex items-center gap-2 text-[12.5px]", ok ? "text-jade-ink" : "text-muted")}>
-      {ok ? <Check className="h-3.5 w-3.5" /> : <Circle className="h-3 w-3" />}
+    <li className={cn("flex items-center gap-2 text-xs", ok ? "text-good-ink" : "text-muted")}>
+      {ok ? <Check className="h-3.5 w-3.5" aria-hidden /> : <Minus className="h-3.5 w-3.5" aria-hidden />}
       {children}
+      <span className="qm-sr-only">{ok ? " (met)" : " (not met yet)"}</span>
     </li>
   );
 }
 
 export function SecurityView({ ctl }: { ctl: SystemController }) {
-  const [show, setShow] = useState(false);
   const s = ctl.settings;
   const longEnough = ctl.newPassword.length >= 8;
   const matches = ctl.newPassword.length > 0 && ctl.newPassword === ctl.confirmPassword;
 
   return (
-    <div className="space-y-5">
-      <div className="grid gap-5 lg:grid-cols-12">
-        <Card className="lg:col-span-7 min-w-0">
-          <CardHeader
-            title="Administrator password"
-            subtitle="Updates the OpenWrt root credentials in /etc/shadow"
-            icon={<Lock className="h-4 w-4" />}
-            action={
-              <Button variant="ghost" size="sm" onClick={() => setShow((v) => !v)} aria-pressed={show}>
-                {show ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-                {show ? "Hide" : "Show"}
-              </Button>
-            }
-          />
-          <form onSubmit={ctl.handlePasswordChange} className="space-y-4 max-w-md">
-            <Field label="Current password" htmlFor="qm-pw-old">
-              <PasswordInput id="qm-pw-old" value={ctl.oldPassword} onChange={ctl.setOldPassword} autoComplete="current-password" show={show} />
-            </Field>
-            <div className="h-px bg-line" />
-            <Field label="New password" htmlFor="qm-pw-new">
-              <PasswordInput id="qm-pw-new" value={ctl.newPassword} onChange={ctl.setNewPassword} autoComplete="new-password" show={show} />
-            </Field>
-            <Field label="Confirm new password" htmlFor="qm-pw-confirm">
-              <PasswordInput
-                id="qm-pw-confirm"
-                value={ctl.confirmPassword}
-                onChange={ctl.setConfirmPassword}
-                autoComplete="new-password"
-                show={show}
-              />
-            </Field>
-            <ul className="space-y-1">
-              <Rule ok={longEnough}>At least 8 characters</Rule>
-              <Rule ok={matches}>Both entries match</Rule>
-            </ul>
-            <Notice tone="warn" title="Invalidates sessions and API tokens">
-              Changing the root password invalidates other browser sessions and revokes <strong>all</strong> API tokens (including Prometheus and automation
-              tokens).
-            </Notice>
-            <div className="flex flex-wrap items-center gap-3 pt-1">
-              <Button type="submit" variant="primary" disabled={ctl.busy === "pw"}>
-                {ctl.busy === "pw" ? "Updating…" : "Update password"}
-              </Button>
-            </div>
-          </form>
-        </Card>
-
-        <div className="lg:col-span-5 min-w-0 space-y-5">
-          <Card>
-            <CardHeader
-              title="Connection security"
-              subtitle="Saved to /etc/cellcore/settings.json"
-              icon={<ShieldCheck className="h-4 w-4" />}
-            />
-            <Switch
-              label="Redirect HTTP to HTTPS"
-              description="Plain-HTTP requests to the console are sent to the encrypted address"
-              checked={Boolean(s?.httpsRedirect ?? true)}
-              onChange={(v) => ctl.updateSettings({ httpsRedirect: v })}
-              disabled={ctl.busy === "settings"}
-            />
-          </Card>
-
-        </div>
-      </div>
+    <>
       <SecurityPostureCard />
+
+      <Cols>
+        <section aria-labelledby="qm-sec-pw">
+          <div className="qm-sec-h">
+            <h2 id="qm-sec-pw" className="qm-eyebrow">
+              Password
+            </h2>
+          </div>
+          <p className="max-w-prose text-xs text-muted">One password signs in to this console and to the gateway's root account over SSH.</p>
+          <form onSubmit={ctl.handlePasswordChange} className="mt-2">
+            <div className="border-t border-rule">
+              <Field label="Current password" htmlFor="qm-pw-old">
+                <SecretInput id="qm-pw-old" value={ctl.oldPassword} onChange={(e) => ctl.setOldPassword(e.target.value)} autoComplete="current-password" required />
+              </Field>
+              <Field label="New password" htmlFor="qm-pw-new">
+                <SecretInput id="qm-pw-new" value={ctl.newPassword} onChange={(e) => ctl.setNewPassword(e.target.value)} autoComplete="new-password" required />
+              </Field>
+              <Field label="New password again" htmlFor="qm-pw-confirm">
+                <SecretInput id="qm-pw-confirm" value={ctl.confirmPassword} onChange={(e) => ctl.setConfirmPassword(e.target.value)} autoComplete="new-password" required />
+                <ul className="mt-2 space-y-1">
+                  <Rule ok={longEnough}>At least 8 characters</Rule>
+                  <Rule ok={matches}>Both entries match</Rule>
+                </ul>
+              </Field>
+            </div>
+            <Callout tone="warn" className="mt-4" title="Signs out every other browser and cancels all API tokens">
+              Anything that uses a token, such as a monitoring scraper or a home automation hub, needs a new one afterwards.
+            </Callout>
+            <Button type="submit" variant="primary" className="mt-4" loading={ctl.busy === "pw"} disabled={!longEnough || !matches || !ctl.oldPassword}>
+              {ctl.busy === "pw" ? "Changing…" : "Change password"}
+            </Button>
+          </form>
+        </section>
+
+        <section aria-labelledby="qm-sec-conn">
+          <div className="qm-sec-h">
+            <h2 id="qm-sec-conn" className="qm-eyebrow">
+              Connection
+            </h2>
+          </div>
+          <Switch
+            label="Always use HTTPS"
+            description="A browser that opens the console over plain HTTP is sent to the encrypted address."
+            checked={Boolean(s?.httpsRedirect ?? true)}
+            onChange={(v) => ctl.updateSettings({ httpsRedirect: v })}
+            disabled={ctl.busy === "settings"}
+          />
+          <p className="mt-4 max-w-prose text-xs text-muted">
+            Until a trusted certificate is installed below, the browser warns about the gateway's self-signed certificate. The connection is still encrypted.
+          </p>
+        </section>
+      </Cols>
+
       <AcmeCertCard />
       <ApiTokensCard />
       <AuditLogCard />
-    </div>
+    </>
   );
 }
