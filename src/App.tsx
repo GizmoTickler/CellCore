@@ -5,6 +5,7 @@ import { ApiError, apiFetch } from "@/lib/api";
 import { importWithReload, installPreloadErrorHandler } from "@/lib/chunk-reload.ts";
 import { registerServiceWorker } from "@/lib/sw-register";
 import { useAuthStore } from "@/stores/auth-store";
+import { useGatewayStore } from "@/stores/gateway-store";
 import { useObsStore } from "@/stores/obs-store";
 import { useRouteStore } from "@/stores/route-store";
 import { useWsStore } from "@/stores/ws-store";
@@ -76,6 +77,7 @@ function RouterView() {
         if (!active) return;
         setUnreachable(null);
         const ok = Boolean(res?.authenticated || res?.state === "valid");
+        if (ok) useGatewayStore.getState().ingest(res);
         setAuthenticated(ok, res?.csrfToken ?? null);
         if (!ok && useRouteStore.getState().section !== "/login") {
           window.location.hash = "#/login";

@@ -7,7 +7,7 @@ import { useWsStore } from "../../stores/ws-store";
 import { useObsStore } from "../../stores/obs-store";
 import { useToastStore } from "../../stores/toast-store";
 import type { PingPoint } from "../../types/cellcore";
-import { Button, Card, CardHeader, Field, Input, QueryErrors, SegmentedTabs, StatTile, StateWord, Switch } from "../../components/ui";
+import { Button, Card, CardHeader, Field, Input, LoadError, QueryErrors, SegmentedTabs, Skeleton, StatTile, StateWord, Switch } from "../../components/ui";
 import { LineChart, type ChartMarker } from "../../components/Charts";
 import { eventLabel } from "../../components/obs";
 import { DASH, errMsg, type HeaderFn, type Tone } from "./shared";
@@ -160,6 +160,7 @@ export function LatencyView({ header }: { header: HeaderFn }) {
   }
 
   const last = pingHistory[pingHistory.length - 1];
+  const answered = Boolean(last && last.ok && Number.isFinite(last.latency));
   const now = rttMeta(last);
   const strip = pingHistory.slice(-60);
   const stripLost = strip.filter((p) => !p.ok).length;
@@ -171,9 +172,11 @@ export function LatencyView({ header }: { header: HeaderFn }) {
   return (
     <>
       {header(
-        <StateWord tone={probeOn ? "good" : "muted"} hollow={!probeOn}>
-          {probeOn ? "Probe on" : "Probe paused"}
-        </StateWord>
+        cfg ? (
+          <StateWord tone={probeOn ? "good" : "muted"} hollow={!probeOn}>
+            {probeOn ? "Probe on" : "Probe paused"}
+          </StateWord>
+        ) : null
       )}
 
       <Card>
@@ -185,10 +188,10 @@ export function LatencyView({ header }: { header: HeaderFn }) {
             </div>
             <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
               <span className="flex items-baseline gap-1.5">
-                <span className={cn("qm-fig qm-fig-xl", !(last && last.ok && Number.isFinite(last.latency)) && "text-muted")}>
-                  {last && last.ok && Number.isFinite(last.latency) ? Math.round(last.latency) : DASH}
+                <span className={cn("qm-fig qm-fig-xl", !answered && "text-muted")}>
+                  {answered ? Math.round(last.latency) : DASH}
                 </span>
-                <span className="qm-unit">ms</span>
+                {answered && <span className="qm-unit">ms</span>}
               </span>
               <StateWord tone={now.tone} hollow={!last}>
                 {now.label}
@@ -203,8 +206,8 @@ export function LatencyView({ header }: { header: HeaderFn }) {
                 "Waiting for the first reply."
               ) : (
                 "Turn the probe on to measure latency."
-              )}{" "}
-              One ping every {cfg?.interval ?? 5} s.
+              )}
+              {cfg && <> One ping every {cfg.interval} s.</>}
             </p>
           </div>
           <SegmentedTabs
@@ -259,6 +262,17 @@ export function LatencyView({ header }: { header: HeaderFn }) {
       {/* ── Settings ── */}
       <Card>
         <CardHeader title="Probe settings" />
+        {!cfg ? (
+          latencyQuery.isError ? (
+            <LoadError title="Couldn't load the probe settings" error={latencyQuery.error} onRetry={() => void latencyQuery.refetch()} />
+          ) : (
+            <div className="space-y-3" aria-busy="true" aria-label="Loading">
+              <Skeleton className="h-9 w-full" />
+              <Skeleton className="h-9 w-full" />
+            </div>
+          )
+        ) : (
+        <>
         <Field label="Measure latency" hint="Sends one small ping at a time. Uses a few megabytes a month." >
           <Switch ariaLabel="Measure latency" checked={probeOn} onChange={(v) => updateLatencyCfg({ enabled: v })} disabled={busy} />
         </Field>
@@ -282,6 +296,8 @@ export function LatencyView({ header }: { header: HeaderFn }) {
         >
           <Switch ariaLabel="Keep extra carriers active" checked={Boolean(cfg?.keepAlive)} onChange={(v) => updateLatencyCfg({ keepAlive: v })} disabled={busy} />
         </Field>
+        </>
+        )}
       </Card>
     </>
   );

@@ -1,14 +1,14 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Check } from "lucide-react";
 import { ApiError, apiFetch } from "../lib/api";
 import { ratLabel } from "../lib/link-verdict.ts";
-import { markSetupDismissed, markSetupDone, passwordProblems, setupDismissed, setupDone } from "../lib/setup-state.ts";
+import { passwordProblems } from "../lib/setup-state.ts";
 import { TIER_LABEL, TIER_TONE, overallTier } from "../lib/signal.ts";
 import { useLinkVerdict } from "../lib/use-link-verdict";
 import { cn } from "../lib/utils";
 import { hrefFor } from "../stores/route-store";
+import { useGatewayStore } from "../stores/gateway-store";
 import { useToastStore } from "../stores/toast-store";
-import { useUiStore } from "../stores/ui-store";
 import { useWsStore } from "../stores/ws-store";
 import { Button, Callout, KV, KVGrid, Modal, StateWord, type Tone } from "./ui";
 import { SecretInput, StackField } from "../pages/admin/shared";
@@ -54,14 +54,21 @@ export default function SetupWizard({ onClose }: { onClose: () => void }) {
   const serving = useWsStore((s) => s.modem?.serving ?? null);
   const tier = overallTier(serving?.rsrp, serving?.sinr);
 
-  function finish() {
-    markSetupDone();
+  /**
+   * Ends the guide. While the gateway still marks setup as required, it is told whether the guide
+   * was finished or skipped, so it is not offered again on any browser.
+   */
+  function end(finished: boolean) {
+    if (useGatewayStore.getState().setupRequired !== false) void useGatewayStore.getState().completeSetup(finished);
     onClose();
   }
 
+  function finish() {
+    end(true);
+  }
+
   function leaveTo(href: string) {
-    markSetupDone();
-    onClose();
+    end(true);
     window.location.hash = href;
   }
 
@@ -94,7 +101,7 @@ export default function SetupWizard({ onClose }: { onClose: () => void }) {
 
   const footer = (primary: React.ReactNode) => (
     <div className="mt-6 flex flex-wrap items-center gap-2 border-t border-rule pt-4">
-      <Button variant="ghost" onClick={finish} title="Close the guide. You can open it again from System, Preferences.">
+      <Button variant="ghost" onClick={() => end(false)} title="Close the guide. You can open it again from System, Preferences.">
         Skip the guide
       </Button>
       <span className="ml-auto flex flex-wrap gap-2">
@@ -105,7 +112,7 @@ export default function SetupWizard({ onClose }: { onClose: () => void }) {
   );
 
   return (
-    <Modal open onClose={onClose} title="Setup guide" size="lg">
+    <Modal open onClose={() => end(false)} title="Setup guide" size="lg">
       <ol className="flex border-b border-rule" aria-label="Steps">
         {STEPS.map((s, i) => (
           <li key={s.id} className="min-w-0 flex-1" aria-current={i === step ? "step" : undefined}>
@@ -243,54 +250,5 @@ export default function SetupWizard({ onClose }: { onClose: () => void }) {
         </div>
       )}
     </Modal>
-  );
-}
-
-/**
- * A one-time, dismissible pointer to the guide for a browser that has not seen it. It never blocks
- * the console. If the gateway says setup is required (a field newer daemons may add), the guide
- * opens directly instead.
- */
-export function SetupPrompt() {
-  const openSetup = useUiStore((s) => s.openSetup);
-  const setupOpen = useUiStore((s) => s.setupOpen);
-  const required = useWsStore((s) => Boolean((s.settings as { setupRequired?: boolean } | null)?.setupRequired));
-  const [hidden, setHidden] = useState(() => setupDone() || setupDismissed());
-
-  useEffect(() => {
-    if (required && !setupDone()) openSetup();
-  }, [required, openSetup]);
-
-  useEffect(() => {
-    if (setupOpen) setHidden(true);
-  }, [setupOpen]);
-
-  if (hidden || setupOpen) return null;
-  return (
-    <aside
-      aria-label="Setup guide"
-      className="qm-callout qm-pop fixed inset-x-3 bottom-[calc(var(--qm-tabbar-h)+env(safe-area-inset-bottom)+12px)] z-40 mx-auto max-w-md flex-wrap !items-center lg:inset-x-auto lg:bottom-5 lg:right-5 lg:mx-0"
-      data-tone="info"
-    >
-      <div className="min-w-0 flex-1">
-        <div className="font-[550] text-ink">New gateway?</div>
-        <div className="text-xs text-ink-2">A three-step guide covers the password, SIM and APN, and antenna aiming.</div>
-      </div>
-      <div className="flex gap-2">
-        <Button
-          variant="ghost"
-          size="sm"
-          onClick={() => {
-            markSetupDismissed();
-            setHidden(true);
-          }}
-        >
-          Not now
-        </Button>
-        <Button variant="primary" size="sm" onClick={openSetup}>
-          Start
-        </Button>
-      </div>
-    </aside>
   );
 }

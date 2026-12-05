@@ -97,6 +97,8 @@ function ItemRow({ item, checked, onToggle }: { item: ItemPreview; checked: bool
 export function ConfigBackupView() {
   const toast = useToastStore((s) => s.push);
   const [confirmOpen, setConfirmOpen] = useState(false);
+  /** A phrase the gateway asked for that differs from the one this view shows (HTTP 428). */
+  const [serverAsk, setServerAsk] = useState<{ phrase: string; message: string } | null>(null);
   const [applying, setApplying] = useState(false);
   const failoverLive = useFailoverActive();
   const fileRef = useRef<HTMLInputElement>(null);
@@ -171,20 +173,27 @@ export function ConfigBackupView() {
   const chosenRadio = chosen.filter((i) => i.radio);
   const blocked = failoverLive || Boolean(preview?.failoverActive);
 
-  async function apply() {
+  /** `confirm` is the phrase as the owner typed it; the gateway checks it. */
+  async function apply(confirm: string) {
     if (!bundle || chosen.length === 0) return;
     setApplying(true);
     try {
       const res = await apiFetch<{ status: string; results: ItemResult[] }>(`${BASE}/apply`, {
         method: "POST",
-        body: JSON.stringify({ bundle: bundle.json, items: chosen.map((i) => i.id), confirm: RESTORE_PHRASE }),
+        body: JSON.stringify({ bundle: bundle.json, items: chosen.map((i) => i.id), confirm }),
       });
       setConfirmOpen(false);
+      setServerAsk(null);
       setResults(res.results);
       const failed = res.results.filter((r) => !r.ok).length;
       toast(failed ? "Restore finished, with errors" : "Settings restored", failed ? "error" : "success", failed ? `${failed} of ${res.results.length} items could not be restored. See the list.` : undefined);
       reset();
     } catch (e) {
+      if (e instanceof ApiError && e.status === 428 && typeof e.data?.confirm === "string") {
+        // The gateway wants a different phrase than this view knows: ask for it, typed.
+        setServerAsk({ phrase: e.data.confirm, message: e.message });
+        return;
+      }
       setConfirmOpen(false);
       toast("Couldn't restore the settings", "error", errText(e));
     } finally {
@@ -296,12 +305,16 @@ export function ConfigBackupView() {
 
       <ConfirmDialog
         open={confirmOpen}
-        onClose={() => setConfirmOpen(false)}
+        onClose={() => {
+          setConfirmOpen(false);
+          setServerAsk(null);
+        }}
         title="Restore these settings?"
-        phrase={RESTORE_PHRASE}
+        phrase={serverAsk?.phrase ?? RESTORE_PHRASE}
+        phraseReason={serverAsk?.message}
         confirmLabel={`Restore ${chosen.length} item${chosen.length === 1 ? "" : "s"}`}
         busy={applying}
-        onConfirm={() => void apply()}
+        onConfirm={(typed) => void apply(typed)}
       >
         <p>
           {chosen.length} item{chosen.length === 1 ? "" : "s"} from <b className="break-all">{bundle?.name}</b> replace the current settings. This cannot be undone.

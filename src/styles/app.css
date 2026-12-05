@@ -1153,6 +1153,48 @@
       bottom: 0;
     }
   }
+  /* The action bar slot (keep-or-revert): fixed under the main column; on phones above the tab
+     bar. It outranks the save bar, which steps aside while it is up. */
+  .qm-actionbar {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: calc(var(--qm-tabbar-h) + env(safe-area-inset-bottom));
+    z-index: 35;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-height: 60px;
+    padding: 10px var(--qm-gutter);
+    border-top: 1px solid var(--qm-rule-strong);
+  }
+  @media (min-width: 1024px) {
+    .qm-actionbar {
+      left: 232px;
+    }
+  }
+  @media (max-width: 639.98px) {
+    .qm-actionbar {
+      flex-wrap: wrap;
+      padding: 10px 16px;
+    }
+    .qm-actionbar > :last-child {
+      flex: 1 1 100%;
+    }
+    .qm-actionbar > :last-child > .qm-btn {
+      flex: 1 1 0;
+    }
+  }
+  html[data-actionbar] #main {
+    padding-bottom: calc(var(--qm-tabbar-h) + env(safe-area-inset-bottom) + 136px);
+  }
+  html[data-actionbar] .qm-savebar {
+    display: none;
+  }
+  html[data-kb] .qm-actionbar {
+    bottom: 0;
+  }
+
   /* The phone tab bar leaves while the on-screen keyboard is open. */
   html[data-kb] .qm-tabbar {
     display: none;

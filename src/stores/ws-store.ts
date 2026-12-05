@@ -4,6 +4,8 @@ import { createHydrateGate } from "../lib/hydrate-gate.ts";
 import { pickActiveRmnetInterfaces } from "../lib/parsers";
 import { HIDDEN_PAUSE_AFTER_MS, mayPauseWhenHidden, wakeAction } from "../lib/visibility-policy.ts";
 import { useAuthStore } from "./auth-store";
+import { useGatewayStore } from "./gateway-store";
+import { useRevertStore } from "./revert-store";
 import { useObsStore } from "./obs-store";
 import type { FailoverStatus, ObsEvent } from "../types/obs";
 import type {
@@ -401,7 +403,16 @@ export const useWsStore = create<WsStoreState>((set, get) => ({
           if (get().stale || get().lastFrameAt == null || now - (get().lastFrameAt ?? 0) > 1_000) {
             set({ lastFrameAt: now, stale: false });
           }
-          useObsStore.getState().pushEvent(msg.event as ObsEvent);
+          const ev = msg.event as ObsEvent;
+          useObsStore.getState().pushEvent(ev);
+          if (ev?.type === "safe_mode") useGatewayStore.getState().markSafeModeStarted();
+          return;
+        }
+
+        if (ch === "radio_revert") {
+          // The radio change on trial (or its end). Also sent in the initial burst while one is
+          // pending, so the keep-or-revert bar comes back after a reconnect or a daemon restart.
+          useRevertStore.getState().ingest(msg, now);
           return;
         }
 
@@ -559,6 +570,9 @@ const hydrateGate = createHydrateGate(async (speculative) => {
         alerts: Array.isArray(boot.alerts) ? boot.alerts : state.alerts,
       };
     });
+    // Gateway-wide state the bootstrap carries: the first-run marker, safe mode, a change on trial.
+    useGatewayStore.getState().ingest(boot);
+    if (boot && "pendingRevert" in boot) useRevertStore.getState().ingest({ pendingRevert: boot.pendingRevert });
     return true;
   } catch {
     if (!speculative) set({ hydrated: true });

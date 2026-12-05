@@ -243,7 +243,9 @@ function Val({ v, unit, signed = false }: { v: number | string | null | undefine
 /* ───────── Live sections: each subscribes to the store slice it draws ───────── */
 
 const ServingCellSection = React.memo(function ServingCellSection({ phy }: { phy: PhyDiagnostics | undefined }) {
-  const serving = useWsStore((s) => s.modem?.serving ?? null);
+  const reported = useWsStore((s) => s.modem?.serving ?? null);
+  // A serving record without a band ("-") is the modem's placeholder while it searches: no cell to describe.
+  const serving = reported?.band && reported.band !== "-" ? reported : null;
   const operator = useWsStore((s) => s.modem?.operator ?? "");
   const stale = useWsStore((s) => s.stale);
   return (
@@ -402,7 +404,8 @@ const ChainsSection = React.memo(function ChainsSection() {
   }));
   return (
     <section>
-      <CardHeader title="Receive chains" meta={mimo?.rat || undefined} />
+      {/* The daemon names a RAT even when no chain has a reading; only a measured one is labelled. */}
+      <CardHeader title="Receive chains" meta={mimo?.rsrp?.some((v) => v != null) ? mimo.rat || undefined : undefined} />
       <DataTable caption="Receive chains" columns={CHAIN_COLUMNS} rows={rows} rowKey={(r) => r.idx} />
     </section>
   );
@@ -438,6 +441,7 @@ export function RadioTuningCard() {
 
   const saved = q.data?.tuning;
   const phy = q.data?.phy;
+  const hasCell = useWsStore((s) => Boolean(s.modem?.serving?.band && s.modem.serving.band !== "-"));
   const dsp = dspQ.data?.dsp;
 
   // Drafts: 15s polling/refetches never clobber edits in progress.
@@ -633,7 +637,8 @@ export function RadioTuningCard() {
         }
       />
 
-      {phy?.airSecurity?.nullCipherAlert && (
+      {/* Before attach (no served cell) a null cipher is the normal pre-security state, not an alarm. */}
+      {phy?.airSecurity?.nullCipherAlert && hasCell && (
         <Callout tone="bad" className="mt-4" title="The radio link is not encrypted">
           The connection is up with a null cipher ({phy.airSecurity.cipherName}). Check that the serving cell and its PCI are the ones you expect.
         </Callout>
@@ -651,6 +656,18 @@ export function RadioTuningCard() {
           <Cols>
             <section>
               <CardHeader title="Physical layer" subtitle="What the 5G link is doing right now." />
+              {/* With no served cell whatever the modem still reports here is left over from the last
+                  link or an attach attempt (seen on staging: "1,22,7,0,3" as TX power, MCS, pathloss). */}
+              {!hasCell ? (
+                <>
+                  <EmptyState title="No link" hint="These readings describe the link to a serving cell. There is none right now." />
+                  <KVGrid cols={2} flush>
+                <KV label="Fast path (SFE)" text>
+                  {phy.sfeEnabled == null ? "—" : phy.sfeEnabled ? "On" : "Off"}
+                </KV>
+                  </KVGrid>
+                </>
+              ) : (
               <KVGrid cols={2} flush>
                 <KV label="UL TX power (PUSCH)">{txDetail ? <Val v={txDetail.puschDbm} unit="dBm" signed /> : <Val v={phy.nr5gTxPwr} />}</KV>
                 <KV label="UL TX power max">
@@ -704,6 +721,7 @@ export function RadioTuningCard() {
                   {phy.sfeEnabled == null ? "—" : phy.sfeEnabled ? "On" : "Off"}
                 </KV>
               </KVGrid>
+              )}
             </section>
             <ChainsSection />
           </Cols>

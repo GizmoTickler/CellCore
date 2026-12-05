@@ -15,6 +15,7 @@ export type LinkState =
   | "offline"
   | "no-service"
   | "radio-off"
+  | "modem-silent"
   | "checking"
   | "console-stale"
   | "console-connecting"
@@ -54,6 +55,11 @@ export interface LinkVerdictInput {
   everConnected: boolean;
   /** True once the first bootstrap or telemetry frame arrived. */
   hydrated: boolean;
+  /**
+   * false: the modem gave no reply at all to the last poll (every command timed out), so the
+   * radio fields say nothing about the network. null/true: it answered, or nothing is known yet.
+   */
+  modemAnswering?: boolean | null;
   hasServing: boolean;
   rat: string | null;
   operator: string | null;
@@ -232,6 +238,20 @@ export function linkVerdict(input: LinkVerdictInput): LinkVerdict {
       live: true,
       headline: "Checking the link…",
       detail: "Waiting for the first radio report from the modem.",
+    };
+  }
+
+  if (input.modemAnswering === false) {
+    return {
+      ...base,
+      signal: { value: "No reading", sub: "Signal", tone: "muted", tier: null },
+      session: { value: "Unknown", sub: "Data session", tone: "muted" },
+      path: { value: "Unknown", sub: "Path", tone: "muted" },
+      state: "modem-silent",
+      tone: "bad",
+      live: true,
+      headline: "Modem not answering",
+      detail: "The modem stopped answering the gateway's commands, so whether it has a network is unknown. CellCore keeps retrying; if this lasts, restart the gateway from the account menu.",
     };
   }
 

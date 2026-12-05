@@ -1,17 +1,18 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronDown, ChevronLeft, ChevronRight, Compass, Copy, Ellipsis, FileDown, Gauge, LogOut, Moon, Palette, Power, RefreshCw, Search, Sun, SunMoon, Terminal, User, Zap } from "lucide-react";
-import { apiFetch, confirmFirmwareAbSlot, getFirmwareAbStatus } from "../lib/api";
+import { ApiError, apiFetch, confirmFirmwareAbSlot, getFirmwareAbStatus } from "../lib/api";
 import { nextThemeMode } from "../lib/appearance.ts";
 import { importWithReload, isVersionSkew } from "../lib/chunk-reload.ts";
 import { disruptiveFetch, isCancelled } from "../lib/disruptive";
 import { fmtSigned } from "../lib/format.ts";
 import { ratLabel, type LinkState, type VerdictTone } from "../lib/link-verdict.ts";
 import { NAV, sectionFor, subFor } from "../lib/nav";
-import { setupDismissed, setupDone } from "../lib/setup-state.ts";
+import { safeModeReason, shouldOpenSetup } from "../lib/setup-state.ts";
 import { useLinkVerdict } from "../lib/use-link-verdict";
 import { cn, copyToClipboard, formatBitrate, formatBytes, formatDuration, formatLinkSpeed } from "../lib/utils";
 import { useAuthStore } from "../stores/auth-store";
+import { useGatewayStore } from "../stores/gateway-store";
 import { useObsStore } from "../stores/obs-store";
 import { useReconnectStore } from "../stores/reconnect-store";
 import { hrefFor, useRouteStore, type Section } from "../stores/route-store";
@@ -27,7 +28,6 @@ import { APP_VERSION, BrandMark, Button, Figure, Kbd, Menu, Modal, SegmentedTabs
 
 const CommandPalette = lazy(importWithReload(() => import("./CommandPalette").then((m) => ({ default: m.CommandPalette }))));
 const SetupWizard = lazy(importWithReload(() => import("./SetupWizard")));
-const SetupPrompt = lazy(importWithReload(() => import("./SetupWizard").then((m) => ({ default: m.SetupPrompt }))));
 
 export type NavRoute = AppRoute;
 
@@ -39,6 +39,7 @@ const STATE_WORD: Record<LinkState, string> = {
   offline: "Offline",
   "no-service": "No service",
   "radio-off": "Radio off",
+  "modem-silent": "Modem silent",
   checking: "Checking",
   "console-stale": "Stale",
   "console-connecting": "Connecting",
@@ -154,6 +155,8 @@ const Banners = React.memo(function Banners() {
   const versionSkew = isVersionSkew(APP_VERSION, daemonVersion);
   const [confirmingSlot, setConfirmingSlot] = useState(false);
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
+  const safeMode = useGatewayStore((s) => s.safeMode);
+  const [exitSafeOpen, setExitSafeOpen] = useState(false);
 
   const abQuery = useQuery<FirmwareAbStatus>({
     queryKey: ["firmware-ab"],
@@ -198,6 +201,23 @@ const Banners = React.memo(function Banners() {
   }
 
   const items: BannerItem[] = [];
+  // First among equals: the sort below is stable, and nothing outranks a daemon in safe mode.
+  if (safeMode?.active) {
+    items.push({
+      key: "safe-mode",
+      tone: "bad",
+      text: (
+        <>
+          Safe mode. <span className="font-normal text-ink-2">{safeModeReason(safeMode)}</span>
+        </>
+      ),
+      action: (
+        <button type="button" className="qm-btn qm-btn-link" onClick={() => setExitSafeOpen(true)}>
+          Exit safe mode
+        </button>
+      ),
+    });
+  }
   if (cellLockBypassed) {
     items.push({
       key: "bypass",
@@ -273,10 +293,13 @@ const Banners = React.memo(function Banners() {
       ),
     });
   }
-  if (items.length === 0) return null;
+  const exitDialog = <SafeModeExitDialog open={exitSafeOpen} onClose={() => setExitSafeOpen(false)} />;
+  if (items.length === 0) return exitDialog;
   items.sort((a, b) => BANNER_RANK[a.tone] - BANNER_RANK[b.tone]);
   const top = items[0];
   return (
+    <>
+    {exitDialog}
     <div
       role={top.tone === "bad" ? "alert" : "status"}
       className={cn(
@@ -289,18 +312,80 @@ const Banners = React.memo(function Banners() {
       {items.length > 1 && <span className="shrink-0 text-muted">+{items.length - 1} more</span>}
       <span className="shrink-0">{top.action}</span>
     </div>
+    </>
   );
 });
 
-/** Loads the setup reminder (and with it the guide's chunk) only for a browser that still needs it. */
-function SetupPromptGate() {
+/**
+ * Leaving safe mode restarts the daemon normally (POST /api/v1/system/safe-mode/exit). The console
+ * drops for a few seconds; the reconnect overlay follows the restart and reloads the page.
+ */
+function SafeModeExitDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const toast = useToastStore((s) => s.push);
+  const [busy, setBusy] = useState(false);
+  async function exit() {
+    setBusy(true);
+    try {
+      await apiFetch("/api/v1/system/safe-mode/exit", { method: "POST", body: "{}" });
+      onClose();
+      useReconnectStore.getState().begin({
+        title: "Restarting CellCore",
+        detail: "CellCore restarts normally, with the data plane, WARP and certificate renewal. This console reconnects in a few seconds.",
+      });
+    } catch (e) {
+      onClose();
+      if (e instanceof ApiError && e.status === 409) {
+        toast("Not in safe mode", "info", "CellCore already runs normally.");
+        void useWsStore.getState().hydrateBootstrap();
+      } else {
+        toast("Couldn't leave safe mode", "error", e instanceof Error ? e.message : undefined);
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <Modal open={open} onClose={() => !busy && onClose()} title="Restart CellCore normally?">
+      <p>
+        CellCore restarts with everything safe mode paused: the native data plane, the WARP supervisor, certificate renewal and the firmware slot check. This
+        console disconnects for a few seconds; the cellular link stays up.
+      </p>
+      <p className="mt-3 text-xs text-ink-2">
+        If whatever made it stop is still there, it stops again and comes back in safe mode after the same number of failures. The logs under System show what
+        happened.
+      </p>
+      <div className="mt-5 flex flex-col-reverse gap-2 lg:flex-row lg:justify-end [&>.qm-btn]:max-lg:w-full">
+        <Button variant="secondary" onClick={onClose} disabled={busy}>
+          Stay in safe mode
+        </Button>
+        <Button variant="primary" onClick={() => void exit()} loading={busy}>
+          Restart normally
+        </Button>
+      </div>
+    </Modal>
+  );
+}
+
+/**
+ * Opens the first-run guide by itself while the gateway marks setup as required (its marker on
+ * flash, so every browser sees the same thing). Once per page load: closing it tells the gateway
+ * it was skipped, and it stays reachable from Preferences and the command palette.
+ */
+function SetupGate() {
   // Only once the gateway has answered: a guide offered over a console that cannot reach the
   // gateway is noise.
-  const hydrated = useWsStore((s) => s.hydrated && s.status === "connected");
-  const required = useWsStore((s) => Boolean((s.settings as { setupRequired?: boolean } | null)?.setupRequired));
-  const [pending] = useState(() => !setupDone() && !setupDismissed());
-  if (!hydrated) return null;
-  return pending || (required && !setupDone()) ? <SetupPrompt /> : null;
+  const ready = useWsStore((s) => s.hydrated && s.status === "connected");
+  const required = useGatewayStore((s) => s.setupRequired);
+  const open = useUiStore((s) => s.setupOpen);
+  const openSetup = useUiStore((s) => s.openSetup);
+  const handled = useRef(false);
+  useEffect(() => {
+    if (open) handled.current = true;
+    if (!shouldOpenSetup({ required, ready, open, handled: handled.current })) return;
+    handled.current = true;
+    openSetup();
+  }, [required, ready, open, openSetup]);
+  return null;
 }
 
 /* ───────── Rail (desktop) ───────── */
@@ -789,7 +874,7 @@ export function AppShell({ route, children }: { route: NavRoute; onNavigate?: (r
       <Suspense fallback={null}>
         {paletteLoaded && <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} actions={actions} />}
         {setupOpen && <SetupWizard onClose={closeSetup} />}
-        <SetupPromptGate />
+        <SetupGate />
       </Suspense>
 
       <Modal open={rebootModal} onClose={() => setRebootModal(false)} title="Restart the gateway?">

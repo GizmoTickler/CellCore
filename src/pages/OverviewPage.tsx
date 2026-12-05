@@ -47,6 +47,7 @@ const STATE_WORD: Record<LinkState, string> = {
   offline: "Offline",
   "no-service": "No service",
   "radio-off": "Radio off",
+  "modem-silent": "Modem silent",
   checking: "Checking",
   "console-stale": "Not updating",
   "console-connecting": "Connecting",
@@ -59,6 +60,7 @@ const RECOVERY: Partial<Record<LinkState, { label: string; section: Section; sub
   offline: { label: "Open health checks", section: "/diagnostics", sub: "health" },
   "no-service": { label: "Scan for cells", section: "/cellular", sub: "scan" },
   "radio-off": { label: "Open radio settings", section: "/cellular", sub: "tuning" },
+  "modem-silent": { label: "Open the service log", section: "/system", sub: "logs" },
 };
 
 function SectionLink({ section, sub, children }: { section: Section; sub: string; children: React.ReactNode }) {

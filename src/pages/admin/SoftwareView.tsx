@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { useReconnectStore } from "../../stores/reconnect-store";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { RefreshCw } from "lucide-react";
 import { formatBinaryBytes } from "../../lib/utils";
@@ -186,7 +187,6 @@ export function SoftwareView() {
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [upgradeWatch, setUpgradeWatch] = useState(false);
   const [upgradeStatus, setUpgradeStatus] = useState<SelfUpgradeStatusResp | null>(null);
-  const [upgradeReconnecting, setUpgradeReconnecting] = useState(false);
   const [log, setLog] = useState<{ title: string; text: string } | null>(null);
   const [info, setInfo] = useState<string | null>(null);
 
@@ -205,7 +205,6 @@ export function SoftwareView() {
           skipAuthRedirect: true,
         });
         if (!alive) return;
-        setUpgradeReconnecting(false);
         setUpgradeStatus(res);
         if (!res.state.active && (res.state.phase === "succeeded" || res.state.phase === "rolled_back")) {
           setUpgradeWatch(false);
@@ -213,13 +212,22 @@ export function SoftwareView() {
           void qc.invalidateQueries({ queryKey: ["admin", "/software/update-check"] });
         }
       } catch {
-        if (alive) setUpgradeReconnecting(true);
+        // CellCore is restarting into the new version: the shared reconnect overlay (the one a
+        // plain reboot uses) waits for it, reloads when it answers, and says so if it does not.
+        if (!alive) return;
+        alive = false;
+        window.clearInterval(id);
+        useReconnectStore.getState().begin({
+          title: "Updating CellCore",
+          detail: "CellCore is restarting into the new version. This console reloads when it answers again; if the new version fails its health check, the previous one is put back.",
+          alreadyDown: true,
+        });
       }
     };
-    void poll();
     const id = window.setInterval(() => {
       void poll();
     }, 2000);
+    void poll();
     return () => {
       alive = false;
       window.clearInterval(id);
@@ -471,9 +479,7 @@ export function SoftwareView() {
               >
                 {activeUpgrade.error
                   ? activeUpgrade.error
-                  : upgradeReconnecting
-                    ? "The service is restarting. This page reconnects by itself."
-                    : upgradeDone
+                  : upgradeDone
                       ? "Reload this console to use the new version."
                       : activeUpgrade.rolledBack
                         ? "The new version did not pass its health check, so the previous one is running again."

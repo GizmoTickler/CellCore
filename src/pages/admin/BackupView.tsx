@@ -53,6 +53,8 @@ export function BackupView() {
   }>("/backup");
   const toast = useToastStore((s) => s.push);
   const [confirmOpen, setConfirmOpen] = useState(false);
+  /** A phrase the gateway asked for that differs from the one this view shows (HTTP 428). */
+  const [serverAsk, setServerAsk] = useState<{ phrase: string; message: string } | null>(null);
   const [restoring, setRestoring] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
   const [downloading, setDownloading] = useState(false);
@@ -104,17 +106,24 @@ export function BackupView() {
     }
   }
 
-  async function restore() {
+  /** `confirm` is the phrase as the owner typed it; the gateway checks it. */
+  async function restore(confirm: string) {
     if (!file || !inspect) return;
     setRestoring(true);
     try {
-      await postArchive(`/backup/restore?confirm=${encodeURIComponent(RESTORE_PHRASE)}`, file);
+      await postArchive(`/backup/restore?confirm=${encodeURIComponent(confirm)}`, file);
       setConfirmOpen(false);
+      setServerAsk(null);
       setFile(null);
       setInspect(null);
       if (fileRef.current) fileRef.current.value = "";
       setRebootAsk(true);
     } catch (e) {
+      if (e instanceof ApiError && e.status === 428 && typeof e.data?.confirm === "string") {
+        // The gateway wants a different phrase than this view knows: ask for it, typed.
+        setServerAsk({ phrase: e.data.confirm, message: e.message });
+        return;
+      }
       setConfirmOpen(false);
       toast("Couldn't restore the backup", "error", errText(e));
     } finally {
@@ -222,12 +231,16 @@ export function BackupView() {
 
       <ConfirmDialog
         open={confirmOpen}
-        onClose={() => setConfirmOpen(false)}
+        onClose={() => {
+          setConfirmOpen(false);
+          setServerAsk(null);
+        }}
         title="Restore this backup?"
-        phrase={RESTORE_PHRASE}
+        phrase={serverAsk?.phrase ?? RESTORE_PHRASE}
+        phraseReason={serverAsk?.message}
         confirmLabel="Restore the backup"
         busy={restoring}
-        onConfirm={() => void restore()}
+        onConfirm={(typed) => void restore(typed)}
       >
         <p>
           {inspect?.entries} files from <b className="break-all">{file?.name}</b> are written over /etc. This replaces the password, the SSH keys, and the firewall,

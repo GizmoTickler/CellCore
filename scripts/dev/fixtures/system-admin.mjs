@@ -93,6 +93,25 @@ function posture(ctx) {
     { id: "wan_in", title: "Nothing from the carrier side reaches the gateway", status: "pass", detail: "Inbound traffic on rmnet_data0 is dropped." },
     { id: "adb", title: "USB debugging (ADB) is off", status: "pass", detail: "The debug bridge is not part of the USB composition." },
     { id: "tokens", title: "No API token is older than a year", status: "pass", detail: "2 tokens, the oldest is 41 days old." },
+    { id: "usb", title: "USB port", status: "warn", detail: "The USB port offers a network (RNDIS) and a serial console to any computer plugged in.", fixAction: "lock_usb" },
+    ctx.scenario === "rsa-cert"
+      ? {
+          id: "tls_key",
+          title: "TLS certificate key (ECDSA P-384)",
+          status: "warn",
+          detail: "The served certificate has an RSA-2048 key (acme): slower sign-in and page loads on this CPU. Issue an ECDSA P-384 certificate through ACME (System > Certificates) or remove the RSA pair",
+          fixAction: null,
+        }
+      : { id: "tls_key", title: "TLS certificate key (ECDSA P-384)", status: "pass", detail: "ECDSA P-384 (self-signed)", fixAction: null },
+    ctx.scenario === "rsa-cert"
+      ? {
+          id: "root_hash",
+          title: "Root password hash (sha512-crypt)",
+          status: "warn",
+          detail: "root password is stored as md5-crypt ($1$) (not $6$): it is re-hashed as sha512-crypt the next time you sign in to the web UI, or change it in System > Security",
+          fixAction: null,
+        }
+      : { id: "root_hash", title: "Root password hash (sha512-crypt)", status: "pass", detail: "root password is stored as sha512-crypt ($6$)", fixAction: null },
   ];
   const list = empty(ctx) ? checks.map((c) => ({ ...c, status: "pass", fixAction: null })) : checks;
   const passed = list.filter((c) => c.status === "pass").length;
@@ -100,15 +119,19 @@ function posture(ctx) {
 }
 
 function acme(ctx) {
-  const issued = ctx.scenario === "update";
+  const issued = ctx.scenario === "update" || ctx.scenario === "rsa-cert";
+  const rsa = ctx.scenario === "rsa-cert";
   return {
     status: "success",
     cert: issued
-      ? { source: "acme", path: "/etc/cellcore/tls/fullchain.pem", subject: "CN=gateway.example.net", issuer: "Let's Encrypt R11", sans: ["gateway.example.net", "gw.example.net"], notBefore: "2026-10-28", notAfter: "2027-01-26", daysRemaining: 53 }
-      : { source: "self-signed", path: "/etc/cellcore/tls/cert.pem", subject: "CN=cellcore.lan", issuer: "CN=cellcore.lan", sans: ["cellcore.lan", "192.168.225.1"], notBefore: "2026-03-02", notAfter: "2036-02-28", daysRemaining: 3373 },
+      ? { source: "acme", path: "/etc/cellcore/tls/fullchain.pem", subject: "CN=gateway.example.net", issuer: rsa ? "Let's Encrypt R10" : "Google Trust Services WE1", sans: ["gateway.example.net", "gw.example.net"], notBefore: "2026-10-28", notAfter: "2027-01-26", daysRemaining: 53, keyType: rsa ? "RSA-2048" : "ECDSA P-384" }
+      : { source: "self-signed", path: "/etc/cellcore/tls/cert.pem", subject: "CN=cellcore.lan", issuer: "CN=cellcore.lan", sans: ["cellcore.lan", "192.168.225.1"], notBefore: "2026-03-02", notAfter: "2036-02-28", daysRemaining: 3373, keyType: "ECDSA P-384" },
     config: {
       enabled: issued,
-      issuer: "letsencrypt",
+      // A fresh configuration: Google Trust Services, P-384, EAB still to be entered.
+      issuer: rsa ? "letsencrypt" : "google",
+      keyType: "p384",
+      requiresEab: !rsa,
       customDirectoryUrl: "",
       email: empty(ctx) ? "" : "admin@example.net",
       domains: empty(ctx) ? [] : ["gateway.example.net"],

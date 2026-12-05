@@ -109,6 +109,15 @@ missing is `NO_DATA` (an em dash), never `0` or `N/A`.
 - **Layers**: `Modal`, `Sheet`, `Menu`, `Term`, toasts. Destructive actions confirm in a `Modal`
   that says plainly what happens (downtime, data loss); the ones that cannot be undone also ask
   for a typed word.
+- **Action bar** (`.qm-actionbar`): the keep-or-revert bar for a radio change on trial
+  (`BandRevertHost`), fixed under the main column and above the phone tab bar, `warn-soft` while it
+  counts down, `bad-soft` while the daemon retries a refused revert. The countdown and the revert run
+  in the daemon (docs/SAFETY.md); the bar only mirrors `pendingRevert`. While it is up the save bar
+  steps aside.
+- **Banner**: one line under the top bar, the most serious first. Safe mode outranks everything and
+  cannot be dismissed; its action restarts the daemon behind a confirm dialog.
+- **Typed phrases**: a `ConfirmDialog` with `phrase` hands the caller what was typed, and the caller
+  sends that, never a constant. A 428 that names a different phrase reopens the dialog with it.
 - **Charts**: `LineChart` (axis ticks on 1/2/5 steps, at most two series, the second dashed,
   event markers labelled above the plot) and `BarChart` (neutral bars, the current one in ink,
   `annotate` labels the peak). No legends that need colour to read.

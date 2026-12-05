@@ -13,6 +13,10 @@ export interface AuthStateResponse {
   version?: string;
   message?: string;
   error?: string;
+  /** Signed-in answers only: the first-run guide is due. */
+  setupRequired?: boolean;
+  /** Signed-in answers only: the daemon runs in safe mode. */
+  safeMode?: boolean;
 }
 
 export type AppRoute = "/" | "/cellular" | "/network" | "/diagnostics" | "/system" | "/admin" | "/login";
@@ -120,6 +124,8 @@ export interface TempSensor {
 
 export interface ModemSnapshot {
   updatedAt: number;
+  /** Whether the modem answered the last poll; null/absent before the first one. */
+  answering?: boolean | null;
   operator: string;
   serving: ServingCellInfo | null;
   carriers: CarrierComponent[];
@@ -512,6 +518,12 @@ export interface BootstrapPayload {
   settings: DaemonSettings;
   antennaAlign: AntennaAlignState;
   alerts: Array<{ type: string; message: string; timestamp: string }>;
+  /** The radio change on trial (docs/SAFETY.md); null when none. Absent on older daemons. */
+  pendingRevert?: unknown;
+  /** The first-run guide is due (the gateway's marker on flash). */
+  setupRequired?: boolean;
+  /** `{ active, abnormalExits, threshold, windowSecs, heldForUpgrade }`. */
+  safeMode?: unknown;
 }
 
 export interface WsStoreState {

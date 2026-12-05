@@ -1,162 +1,136 @@
 import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { KEEP_WINDOW_S, revertPhase, secondsLeft, type RevertPhase } from "../lib/keep-or-revert.ts";
+import { formatCountdown, secondsLeft, trialDeadlineMs, trialPhase, trialSubject } from "../lib/radio-trial.ts";
 import { useLinkVerdict } from "../lib/use-link-verdict";
 import { cn } from "../lib/utils";
 import { useRevertStore } from "../stores/revert-store";
-import { useToastStore } from "../stores/toast-store";
 import { useWsStore } from "../stores/ws-store";
-import { FailoverWarning } from "./obs";
-import { Button, LiveDot, Meter, Modal } from "./ui";
+import { Button } from "./ui";
 
 /**
- * Shown right after a change that can cut the link. Counts down; "Keep" confirms the change,
- * "Revert" (or letting the time run out) restores the previous settings. The live link verdict is
- * shown so the decision is made on what the modem is doing now.
+ * The keep-or-revert bar (DESIGN.md, the action bar slot). Shown while the daemon holds a radio
+ * change on trial: it counts down to the revert, Keep confirms the change and Revert now puts
+ * the previous settings back. The countdown and the revert run in the daemon, so closing the page
+ * changes nothing; the bar comes back from the bootstrap and the `radio_revert` frame.
  *
- * The automatic restore only fires at the deadline. When the deadline was missed (the tab was
- * suspended, closed or reloaded) nothing is done unattended: the dialog asks. A restore that
- * failed keeps the dialog open with the error and a retry.
+ * Mounted once in the signed-in app, outside the routed views, so it stays whatever view is open.
  */
-export function KeepOrRevert({
-  startedAt,
-  what,
-  status,
-  error,
-  onKeep,
-  onRevert,
-}: {
-  /** When the change was applied (ms); null hides the dialog. */
-  startedAt: number | null;
-  /** What changed, as a noun phrase: "band and network mode settings". */
-  what: string;
-  status: "idle" | "reverting" | "failed";
-  error: string | null;
-  onKeep: () => void;
-  /** Restores the previous settings; `automatic` is true when the countdown ran out. */
-  onRevert: (automatic: boolean) => void;
-}) {
+export function BandRevertHost() {
+  const qc = useQueryClient();
+  const pending = useRevertStore((s) => s.pending);
+  const receivedAt = useRevertStore((s) => s.receivedAt);
+  const action = useRevertStore((s) => s.action);
+  const error = useRevertStore((s) => s.error);
+  const restored = useRevertStore((s) => s.restored);
   const verdict = useLinkVerdict();
-  const [left, setLeft] = useState(KEEP_WINDOW_S);
-  const [phase, setPhase] = useState<RevertPhase>("counting");
-  /** The automatic restore is attempted once per pending change; afterwards only buttons act. */
-  const autoFired = useRef(false);
-  const revertRef = useRef(onRevert);
-  revertRef.current = onRevert;
+  const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
-    if (startedAt == null) return;
-    autoFired.current = false;
-    const tick = () => {
-      const now = Date.now();
-      const next = revertPhase(startedAt, now);
-      setPhase(next);
-      setLeft(secondsLeft(startedAt, now));
-      if (next === "due" && !autoFired.current) {
-        autoFired.current = true;
-        revertRef.current(true);
-      } else if (next === "missed") {
-        // Too late to act unattended; from here on only the owner decides.
-        autoFired.current = true;
-      }
-    };
+    if (!pending) return;
+    const tick = () => setNow(Date.now());
     tick();
     const id = window.setInterval(tick, 500);
-    // A resumed tab re-evaluates at once instead of at the next (possibly throttled) tick.
     document.addEventListener("visibilitychange", tick);
     return () => {
       window.clearInterval(id);
       document.removeEventListener("visibilitychange", tick);
     };
-  }, [startedAt]);
+  }, [pending]);
 
-  if (startedAt == null) return null;
+  // Tell the page an action bar is up: main gets room under its content and the save bar steps aside.
+  useEffect(() => {
+    if (!pending) return;
+    document.documentElement.setAttribute("data-actionbar", "");
+    return () => document.documentElement.removeAttribute("data-actionbar");
+  }, [pending]);
 
-  const reverting = status === "reverting";
-  const failed = status === "failed";
-  const asking = failed || (phase === "missed" && !reverting);
-
-  return (
-    <Modal open onClose={() => undefined} title={failed ? "The previous settings were not restored" : asking ? "Keep or restore?" : "Keep these settings?"} zIndexClass="z-[85]">
-      {failed ? (
-        <p role="alert">
-          Restoring the previous {what} failed{error ? `: ${error}` : "."} The new settings are still active. Try again, or keep them.
-        </p>
-      ) : asking ? (
-        <p>
-          The time to confirm the new {what} ran out while this page was not running (the tab was closed, reloaded or asleep), so nothing was restored
-          automatically. The new settings are still active. Keep them, or restore the previous ones now.
-        </p>
-      ) : reverting ? (
-        <p role="status">Restoring the previous {what}…</p>
-      ) : (
-        <p>
-          The new {what} are applied. Check that the connection came back, then keep them. If you do nothing, the previous settings are restored in{" "}
-          <strong className="qm-fig text-ink">{left} s</strong>.
-        </p>
-      )}
-      <div className="mt-4 flex items-center gap-2.5 rounded-ctl bg-fill px-3 py-2.5" role="status" aria-live="polite">
-        <LiveDot tone={verdict.tone} />
-        <div className="min-w-0">
-          <div className={cn("font-semibold", verdict.tone === "bad" ? "text-bad-ink" : verdict.tone === "warn" ? "text-warn-ink" : "text-ink")}>{verdict.headline}</div>
-          <div className="truncate text-xs text-muted">{[verdict.path.value, verdict.signal.sub].filter(Boolean).join(" · ")}</div>
-        </div>
-      </div>
-      {asking ? (
-        <div className="mt-3">
-          <FailoverWarning action="Restoring the previous settings" />
-        </div>
-      ) : (
-        <Meter className="mt-3" thin pct={(left / KEEP_WINDOW_S) * 100} tone="accent" />
-      )}
-      <div className="mt-5 flex flex-wrap justify-end gap-2">
-        <Button variant="secondary" onClick={() => onRevert(false)} disabled={reverting}>
-          {reverting ? "Restoring…" : failed ? "Retry restore" : asking ? "Restore previous" : "Revert"}
-        </Button>
-        <Button variant="primary" onClick={onKeep} disabled={reverting}>
-          Keep{asking ? " new settings" : ""}
-        </Button>
-      </div>
-    </Modal>
-  );
-}
-
-/**
- * Mounted once in the signed-in app, outside the routed views: the confirmation for a band or
- * network mode change stays on screen whatever view is open, and comes back after a reload.
- */
-export function BandRevertHost() {
-  const qc = useQueryClient();
-  const pending = useRevertStore((s) => s.pending);
-  const status = useRevertStore((s) => s.status);
-  const error = useRevertStore((s) => s.error);
-  const pushToast = useToastStore((s) => s.push);
-
-  const revert = async (automatic: boolean) => {
-    const ok = await useRevertStore.getState().revert();
-    if (!ok) return;
+  // Once a trial ends with the previous settings back, the radio views reload what they show.
+  const seen = useRef(restored);
+  useEffect(() => {
+    if (seen.current === restored) return;
+    seen.current = restored;
     void qc.invalidateQueries({ queryKey: ["cellular-bands"] });
     void qc.invalidateQueries({ queryKey: ["cellular-mode"] });
+    void qc.invalidateQueries({ queryKey: ["cell-lock-state"] });
     void useWsStore.getState().hydrateBootstrap();
-    pushToast(
-      automatic ? "Previous bands restored" : "Reverted",
-      "info",
-      automatic ? "The change was not confirmed in time." : "The previous band and mode settings are active again."
-    );
-  };
+  }, [restored, qc]);
+
+  // At the deadline the daemon reverts; ask it how that went instead of waiting for the frame.
+  const left = pending ? secondsLeft(trialDeadlineMs(pending, receivedAt), now) : 0;
+  const phase = pending ? trialPhase(pending, left) : "counting";
+  const askedAtDue = useRef<string | null>(null);
+  useEffect(() => {
+    if (!pending || phase === "counting") return;
+    const key = `${pending.id}:${pending.attempts}:${phase}`;
+    if (askedAtDue.current === key) return;
+    askedAtDue.current = key;
+    const t = window.setTimeout(() => void useRevertStore.getState().refresh(), phase === "due" ? 3_000 : 1_000);
+    return () => window.clearTimeout(t);
+  }, [pending, phase]);
+  // While retrying, re-read once the next attempt should have run.
+  useEffect(() => {
+    if (!pending || phase !== "retrying" || left > 0) return;
+    const t = window.setTimeout(() => void useRevertStore.getState().refresh(), 2_500);
+    return () => window.clearTimeout(t);
+  }, [pending, phase, left]);
 
   if (!pending) return null;
+
+  const what = trialSubject(pending.what);
+  const busy = action !== "idle";
+  const pct = pending.windowSecs > 0 ? Math.min(100, (left / pending.windowSecs) * 100) : 0;
+  const retrying = phase === "retrying";
+
   return (
-    <KeepOrRevert
-      startedAt={pending.startedAt}
-      what="band and network mode settings"
-      status={status}
-      error={error}
-      onKeep={() => {
-        useRevertStore.getState().keep();
-        pushToast("Network mode and bands kept", "success");
-      }}
-      onRevert={(automatic) => void revert(automatic)}
-    />
+    <div className={cn("qm-actionbar", retrying ? "bg-bad-soft" : "bg-warn-soft")} role="region" aria-label="Keep or revert the radio change">
+      {/* Announced once when the bar appears; the countdown itself is not read out every second. */}
+      <span className="qm-sr-only" role="alert">
+        {retrying ? `The previous ${what} could not be restored yet. The gateway keeps trying.` : `Keep the new ${what}? They are reverted automatically unless you keep them.`}
+      </span>
+      <div className="min-w-0 flex-1">
+        <div className="flex items-baseline gap-x-2">
+          <span className="qm-dot shrink-0 -translate-y-px" data-tone={retrying ? "bad" : "warn"} aria-hidden />
+          {phase === "counting" ? (
+            <span className="min-w-0 font-[550] text-ink">
+              Keep these {what}? <span className="font-normal text-ink-2">Reverting in</span> <span className="qm-fig whitespace-nowrap text-ink">{formatCountdown(left)}</span>
+            </span>
+          ) : phase === "due" ? (
+            <span className="min-w-0 font-[550] text-ink">Restoring the previous {what}…</span>
+          ) : (
+            <span className="min-w-0 font-[550] text-ink">
+              Restoring the previous {what}. <span className="font-normal text-ink-2">Next try in</span> <span className="qm-fig whitespace-nowrap text-ink">{formatCountdown(left)}</span>
+            </span>
+          )}
+        </div>
+        <div className={cn("mt-0.5 text-xs text-muted", !error && "truncate")} aria-live="polite">
+          {error ? (
+            <span className="text-bad-ink">{error}</span>
+          ) : retrying ? (
+            <>
+              The modem refused {pending.attempts === 1 ? "once" : `${pending.attempts} times`}
+              {pending.lastError ? `: ${pending.lastError}` : ""}. The gateway keeps trying.
+            </>
+          ) : (
+            <>
+              Now: {verdict.headline}
+              {verdict.path.value ? ` · ${verdict.path.value}` : ""}
+            </>
+          )}
+        </div>
+        {phase === "counting" && (
+          <div className="mt-1.5 h-0.5 max-w-80 rounded-mark bg-fill" aria-hidden>
+            <div className="h-full rounded-mark bg-warn" style={{ width: `${pct}%` }} />
+          </div>
+        )}
+      </div>
+      <div className="flex shrink-0 gap-2">
+        <Button variant="secondary" onClick={() => void useRevertStore.getState().revert()} disabled={busy || phase === "due"} loading={action === "reverting"}>
+          {retrying ? "Try again now" : "Revert now"}
+        </Button>
+        <Button variant="primary" onClick={() => void useRevertStore.getState().keep()} disabled={busy} loading={action === "keeping"}>
+          {retrying ? "Keep new settings" : "Keep"}
+        </Button>
+      </div>
+    </div>
   );
 }

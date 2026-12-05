@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { RefreshCw } from "lucide-react";
 import { apiFetch } from "../lib/api";
 import { useToastStore } from "../stores/toast-store";
+import { useWsStore } from "../stores/ws-store";
 import { navigate, useRouteStore, useSubRoute } from "../stores/route-store";
 import type { DataUsageState } from "../types/cellcore";
 import { Button, PageHeader, QueryErrors, Skeleton } from "../components/ui";
@@ -63,6 +64,11 @@ export function NetworkPage() {
   }
 
   const net: NetMutator = { busy, mutate: mutateNetwork };
+  const wsUsage = useWsStore((s) => s.dataUsage);
+  const lanFailed = lanQuery.isError && lanQuery.data === undefined;
+  const usageFailed = usageQuery.isError && usageQuery.data === undefined;
+  // The live usage counters also arrive over the WebSocket; with those the view still has data.
+  const usageFallback = usageFailed && wsUsage != null;
   const d = lanQuery.data;
   const fetching = tab === "usage" ? usageQuery.isFetching : lanQuery.isFetching;
   const standaloneTab = tab === "warp" || tab === "tailscale" || tab === "dataplane";
@@ -86,9 +92,11 @@ export function NetworkPage() {
         className="mt-4"
         queries={tab === "usage" ? [["data usage", usageQuery]] : tab === "lan" || tab === "policy" ? [["LAN settings", lanQuery]] : []}
       />
-      {tab === "lan" && <LanView d={d} loading={lanQuery.isLoading} net={net} />}
-      {tab === "policy" && <PolicyView d={d} net={net} />}
-      {tab === "usage" && <UsageView usage={usageQuery.data ?? null} loading={usageQuery.isLoading} />}
+      {/* A view whose data failed to load shows only the error and its Retry: drawn over no data
+          its fields would show defaults (TTL 65, DNS 1.1.1.1) as if the gateway had them. */}
+      {tab === "lan" && !lanFailed && <LanView d={d} loading={lanQuery.isLoading} net={net} />}
+      {tab === "policy" && !lanFailed && <PolicyView d={d} net={net} />}
+      {tab === "usage" && (usageFallback || !usageFailed) && <UsageView usage={usageQuery.data ?? null} loading={usageQuery.isLoading} />}
       {tab === "dataplane" && (
         <Suspense fallback={<ViewSkeleton />}>
           <DataPlaneView />

@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  ApiError,
   apiFetch,
   confirmFirmwareAbSlot,
   getFirmwareAbStaged,
@@ -11,6 +12,7 @@ import {
 import { disruptiveFetch, isCancelled } from "../../lib/disruptive";
 import { useWsStore } from "../../stores/ws-store";
 import { useToastStore } from "../../stores/toast-store";
+import { useReconnectStore } from "../../stores/reconnect-store";
 import { useDraft } from "../../lib/draft";
 
 const DEFAULT_REB_DAYS = ["sunday"];
@@ -140,6 +142,16 @@ export function useSystemController(tab: SysTab) {
   const [imeiApplyNow, setImeiApplyNow] = useState(true);
 
   const [busy, setBusy] = useState<string | null>(null);
+  /**
+   * The daemon asked for a typed phrase this view did not expect (HTTP 428 with `confirm`): the
+   * owner types it in a dialog and the action runs again with what was typed. Never auto-filled.
+   */
+  const [phraseAsk, setPhraseAsk] = useState<PhraseAsk | null>(null);
+  function askForPhrase(e: unknown, title: string, confirmLabel: string, run: (typed: string) => void): boolean {
+    if (!(e instanceof ApiError) || e.status !== 428 || typeof e.data?.confirm !== "string") return false;
+    setPhraseAsk({ title, phrase: e.data.confirm, message: e.message, confirmLabel, run });
+    return true;
+  }
 
   const [logSource, setLogSource] = useState<"quecmanager" | "system">("system");
   const [logLines, setLogLines] = useState("100");
@@ -228,6 +240,40 @@ export function useSystemController(tab: SysTab) {
   }, [pkgInfoQuery.data, otaWatch, pushToast]);
 
   const abRebootInFlight = abRebootWatch != null && !abRebootWatch.arrived;
+
+  // An install restarts CellCore underneath this page. Once the status poll finds it gone, the
+  // shared reconnect overlay takes over (the same one a plain reboot uses): it waits, reloads
+  // when CellCore answers again, and says so if it does not.
+  const otaHandedOff = useRef<string | null>(null);
+  useEffect(() => {
+    if (!otaWatch) {
+      otaHandedOff.current = null;
+      return;
+    }
+    if (otaHandedOff.current === otaWatch.target) return;
+    if (pkgInfoQuery.failureCount > 0 || pkgInfoQuery.isError) {
+      otaHandedOff.current = otaWatch.target;
+      useReconnectStore.getState().begin({
+        title: `Installing CellCore ${otaWatch.target}`,
+        detail: "CellCore is restarting into the new version. This console reloads when it answers again; if the new version does not stay healthy, the previous one is put back.",
+        alreadyDown: true,
+      });
+    }
+  }, [otaWatch, pkgInfoQuery.failureCount, pkgInfoQuery.isError]);
+
+  // A slot switch or a flash that reboots: the gateway goes down for one to two minutes.
+  const abHandedOff = useRef<number | null>(null);
+  useEffect(() => {
+    if (!abRebootWatch || abRebootWatch.arrived || abHandedOff.current === abRebootWatch.startedAt) return;
+    abHandedOff.current = abRebootWatch.startedAt;
+    const slot = abRebootWatch.targetSlot === "_a" ? "A" : abRebootWatch.targetSlot === "_b" ? "B" : abRebootWatch.targetSlot;
+    useReconnectStore.getState().begin({
+      title: `Restarting into slot ${slot}`,
+      detail: "The modem restarts on the other firmware slot. The cellular link and this console go down, usually for one to two minutes. After it is back, keep the slot once the link looks right.",
+      limits: { timeoutMs: 600_000 },
+      alreadyDown: abRebootWatch.seenDown,
+    });
+  }, [abRebootWatch]);
 
   const firmwareAbQuery = useQuery<FirmwareAbStatus>({
     queryKey: ["firmware-ab"],
@@ -629,10 +675,10 @@ export function useSystemController(tab: SysTab) {
 
   /**
    * Starts the detached installer for exactly `version`. The daemon wants a typed phrase:
-   * UPGRADE for a newer version, DOWNGRADE (with `allowDowngrade`) for an older one. OtaView's
-   * dialog has the operator type that phrase before this runs.
+   * UPGRADE for a newer version, DOWNGRADE (with `allowDowngrade`) for an older one. `confirm` is
+   * what the operator typed in OtaView's dialog, sent as typed.
    */
-  async function upgradePackage(version: string, downgrade = false) {
+  async function upgradePackage(version: string, downgrade: boolean, confirm: string) {
     setBusy("ota-upgrade");
     try {
       // OtaView's confirm dialog shows the failover warning.
@@ -643,8 +689,8 @@ export function useSystemController(tab: SysTab) {
           method: "POST",
           body: JSON.stringify(
             downgrade
-              ? { action: "upgrade", version, confirm: OTA_DOWNGRADE_PHRASE, allowDowngrade: true }
-              : { action: "upgrade", version, confirm: OTA_UPGRADE_PHRASE }
+              ? { action: "upgrade", version, confirm, allowDowngrade: true }
+              : { action: "upgrade", version, confirm }
           ),
         },
         { confirmed: true }
@@ -653,6 +699,7 @@ export function useSystemController(tab: SysTab) {
       notify("ok", `Installing ${version}`);
       await qc.invalidateQueries({ queryKey: ["pkg-info"] });
     } catch (e) {
+      if (askForPhrase(e, downgrade ? `Go back to CellCore ${version}?` : `Install CellCore ${version}?`, `Install ${version}`, (typed) => void upgradePackage(version, downgrade, typed))) return;
       if (!isCancelled(e)) notify("err", e instanceof Error ? e.message : downgrade ? "Downgrade failed" : "Upgrade failed");
     } finally {
       setBusy(null);
@@ -739,7 +786,8 @@ export function useSystemController(tab: SysTab) {
     }
   }
 
-  async function startAbFlash(dryRun: boolean) {
+  /** `confirm` is the phrase the operator typed in OtaView's flash dialog (unused for a dry run). */
+  async function startAbFlash(dryRun: boolean, confirm = "") {
     const trimmed = abPath.trim();
     if (!trimmed) {
       notify("err", "Enter a firmware package path first");
@@ -760,12 +808,11 @@ export function useSystemController(tab: SysTab) {
           allowNoManifest: abAllowNoManifest,
         });
       }
-      const hasOverrides = abHasOverrides;
       const confirmation = dryRun
         ? {}
         : {
             sha256: inspected?.packageSha256,
-            confirm: flashPhrase(inspected?.plan.targetSlot ?? "", hasOverrides),
+            confirm,
           };
       const payload = {
         ...confirmation,
@@ -805,17 +852,19 @@ export function useSystemController(tab: SysTab) {
       await qc.invalidateQueries({ queryKey: ["firmware-ab"] });
       notify("ok", dryRun ? "Checking the firmware. Nothing is written" : "Writing firmware to the spare slot");
     } catch (e) {
+      if (askForPhrase(e, "Flash the spare slot?", "Flash", (typed) => void startAbFlash(false, typed))) return;
       if (!isCancelled(e)) notify("err", e instanceof Error ? e.message : "Could not start writing the firmware");
     } finally {
       setBusy(null);
     }
   }
 
-  async function switchAbSlot(slot: FirmwareAbSlot, reboot: boolean, force?: boolean) {
+  /** `confirm` is the phrase typed for a forced switch; a plain switch needs none from the daemon. */
+  async function switchAbSlot(slot: FirmwareAbSlot, reboot: boolean, force?: boolean, confirm?: string) {
     setBusy("ab-switch");
     const fromSlot: FirmwareAbSlot = firmwareAbQuery.data?.activeSlot ?? (slot === "_a" ? "_b" : "_a");
     try {
-      const body = force ? { slot, reboot, force: true, confirm: `FORCE SWITCH ${slot}` } : { slot, reboot };
+      const body = force ? { slot, reboot, force: true, confirm } : { slot, reboot };
       await disruptiveFetch(
         `Switch boot slot to ${slot}`,
         "/api/v1/system/firmware-ab/switch",
@@ -835,6 +884,7 @@ export function useSystemController(tab: SysTab) {
       await qc.invalidateQueries({ queryKey: ["firmware-ab"] });
       notify("ok", reboot ? `Switching to slot ${slot} and restarting` : `Next boot slot set to ${slot}`);
     } catch (e) {
+      if (askForPhrase(e, `Force the switch to slot ${slot}?`, "Switch slots", (typed) => void switchAbSlot(slot, reboot, true, typed))) return;
       if (!isCancelled(e)) notify("err", e instanceof Error ? e.message : "Slot switch failed");
     } finally {
       setBusy(null);
@@ -876,6 +926,8 @@ export function useSystemController(tab: SysTab) {
     tab,
     settings,
     busy,
+    phraseAsk,
+    setPhraseAsk,
     // identity
     revealSecrets,
     secretsData,
@@ -973,3 +1025,12 @@ export function useSystemController(tab: SysTab) {
 }
 
 export type SystemController = ReturnType<typeof useSystemController>;
+
+/** A typed phrase the daemon asked for (HTTP 428), and the action to run with what was typed. */
+export interface PhraseAsk {
+  title: string;
+  phrase: string;
+  message: string;
+  confirmLabel: string;
+  run: (typed: string) => void;
+}
