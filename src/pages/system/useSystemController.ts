@@ -24,7 +24,7 @@ import type {
   SystemInternals,
 } from "../../types/cellcore";
 
-export const SYS_TABS = ["hardware", "internals", "logs", "alerts", "ota", "backup", "security"] as const;
+export const SYS_TABS = ["hardware", "internals", "logs", "alerts", "ota", "backup", "security", "prefs"] as const;
 export type SysTab = (typeof SYS_TABS)[number];
 
 export type ThermalSubsystem = "CPU Cluster" | "Baseband & DSP" | "RF Transceiver" | "PHY & Chassis";

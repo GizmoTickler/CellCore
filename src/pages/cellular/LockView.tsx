@@ -268,7 +268,7 @@ export function LockView({
         {/* Primary task: pin a cell */}
         <div className="lg:col-span-8 min-w-0 space-y-5">
           {/* Serving cell shortcut */}
-          <Card className="qm-grain overflow-hidden">
+          <Card className="overflow-hidden">
             <div className="relative z-[1] flex flex-wrap items-center justify-between gap-4">
               <div className="flex min-w-0 items-center gap-3.5">
                 <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl qm-sun text-on-ember">

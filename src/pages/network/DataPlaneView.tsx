@@ -1,11 +1,11 @@
-import React, { useId, useState } from "react";
+import React, { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowDown, ArrowUp, Cloud, Cpu, Gauge, Network, Radio, RefreshCw, Server, ShieldCheck } from "lucide-react";
 import { apiFetch } from "../../lib/api";
 import { disruptiveFetch, isCancelled } from "../../lib/disruptive";
 import { resetAll, useDraft } from "../../lib/draft";
 import { RollingNumber, useEffectiveMotion } from "../../lib/motion";
-import { cn, formatBytes } from "../../lib/utils";
+import { cn, formatBinaryBytes } from "../../lib/utils";
 import { Badge, Button, Card, CardHeader, Input, LiveDot, Select, Skeleton, Switch } from "../../components/ui";
 import { FailoverWarning } from "../../components/obs";
 import { useObsStore } from "../../stores/obs-store";
@@ -254,7 +254,6 @@ const ConduitStream = React.memo(function ConduitStream({
   animate: boolean;
   label?: React.ReactNode;
 }) {
-  const gid = useId().replace(/:/g, "");
   return (
     <div className="flex flex-col items-center justify-center gap-1 py-1 md:py-0 min-w-0">
       <svg
@@ -263,11 +262,6 @@ const ConduitStream = React.memo(function ConduitStream({
         className="h-6 w-full max-w-[180px] md:max-w-none overflow-visible"
         aria-hidden
       >
-        <defs>
-          <filter id={`conduit-glow-${gid}`} x="-15%" y="-80%" width="130%" height="260%">
-            <feGaussianBlur stdDeviation="2.2" />
-          </filter>
-        </defs>
         {/* Base conduit rail */}
         <line x1="2" y1="9" x2="118" y2="9" className="stroke-line" strokeWidth="1.5" strokeLinecap="round" />
         <line x1="2" y1="17" x2="118" y2="17" className="stroke-line" strokeWidth="1.5" strokeLinecap="round" />
@@ -279,11 +273,10 @@ const ConduitStream = React.memo(function ConduitStream({
           x2="118"
           y2="9"
           stroke={color}
-          strokeWidth="3"
+          strokeWidth="6"
           strokeDasharray="10 14"
           strokeLinecap="round"
-          opacity={animate ? "0.42" : "0.18"}
-          filter={`url(#conduit-glow-${gid})`}
+          opacity={animate ? "0.22" : "0.1"}
           className={animate ? "qm-flow-dash" : undefined}
           style={animate ? { animationDuration: `${durationSec}s` } : undefined}
         />
@@ -1022,7 +1015,7 @@ export function DataPlaneView() {
               {k.tcpCongestionControl || "--"} · {k.defaultQdisc || "--"}
             </Fact>
             <Fact label="rmem_max / wmem_max">
-              {k.rmemMax != null ? formatBytes(k.rmemMax, 0) : "--"} / {k.wmemMax != null ? formatBytes(k.wmemMax, 0) : "--"}
+              {k.rmemMax != null ? formatBinaryBytes(k.rmemMax, 0) : "--"} / {k.wmemMax != null ? formatBinaryBytes(k.wmemMax, 0) : "--"}
             </Fact>
             <Fact label="Backlog / Budget">
               {k.netdevMaxBacklog ?? "--"} / {k.netdevBudget ?? "--"}

@@ -255,7 +255,7 @@ export function HealthView({ header }: { header: HeaderFn }) {
       )}
 
       {/* ── Verdict ── */}
-      <Card className="qm-grain overflow-hidden p-0 sm:p-0">
+      <Card className="overflow-hidden p-0 sm:p-0">
         <div className="relative z-[1] grid lg:grid-cols-12">
           <div className="lg:col-span-7 p-5 sm:p-7 space-y-5 min-w-0">
             {healthFailed ? (

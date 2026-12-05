@@ -3,13 +3,15 @@ import { RefreshCw } from "lucide-react";
 import { cn } from "../lib/utils";
 import { useSubRoute } from "../stores/route-store";
 import { useLiveness } from "../stores/ws-store";
-import { Button, LiveDot, PageHeader, Skeleton } from "../components/ui";
+import { Button, LiveDot, PageHeader, QueryErrors, Skeleton } from "../components/ui";
 import { SYS_TABS, type SysTab, useSystemController } from "./system/useSystemController";
 import { InternalsView } from "./system/InternalsView";
 import { LogsView } from "./system/LogsView";
 import { MaintenanceView } from "./system/MaintenanceView";
 import { ConfigBackupView } from "./system/ConfigBackupView";
+import { PreferencesView } from "./system/PreferencesView";
 
+const SystemBackupView = lazy(() => import("./admin/BackupView").then((m) => ({ default: m.BackupView })));
 const HardwareView = lazy(() => import("./system/HardwareView").then((m) => ({ default: m.HardwareView })));
 const OtaView = lazy(() => import("./system/OtaView").then((m) => ({ default: m.OtaView })));
 const SecurityView = lazy(() => import("./system/SecurityView").then((m) => ({ default: m.SecurityView })));
@@ -41,6 +43,23 @@ export function SystemPage() {
   return (
     <div className="space-y-6">
       <PageHeader section="/system" sub={tab} onSubChange={(id) => setTab(id as SysTab)} actions={actions} />
+      <QueryErrors
+        queries={
+          tab === "internals"
+            ? // Internals also arrive over the live connection; a failed REST call is only an
+              // error when there is nothing at all to show.
+              ctl.internals
+              ? []
+              : [["service internals", ctl.internalsQuery]]
+            : tab === "logs"
+              ? [["logs", ctl.logsQuery]]
+              : tab === "alerts"
+                ? [["alert and schedule settings", ctl.maintQuery]]
+                : tab === "ota"
+                  ? [["installed version", ctl.pkgInfoQuery], ["firmware slots", ctl.firmwareAbQuery]]
+                  : []
+        }
+      />
       <div key={tab} className="qm-rise">
         {tab === "hardware" && (
           <Suspense fallback={<Skeleton className="h-64" />}>
@@ -55,7 +74,26 @@ export function SystemPage() {
             <OtaView ctl={ctl} />
           </Suspense>
         )}
-        {tab === "backup" && <ConfigBackupView />}
+        {tab === "backup" && (
+          <div className="space-y-8">
+            <ConfigBackupView />
+            <section aria-labelledby="qm-sys-backup" className="space-y-4">
+              <div>
+                <h2 id="qm-sys-backup" className="qm-display text-[1.25rem] font-semibold text-ink">
+                  Whole-system backup (OpenWrt)
+                </h2>
+                <p className="mt-1 text-[13px] text-muted max-w-2xl">
+                  Everything OpenWrt keeps across upgrades: network, firewall, DHCP, SSH keys and the CellCore settings above. Use this before
+                  flashing firmware or to clone a gateway.
+                </p>
+              </div>
+              <Suspense fallback={<Skeleton className="h-64" />}>
+                <SystemBackupView />
+              </Suspense>
+            </section>
+          </div>
+        )}
+        {tab === "prefs" && <PreferencesView ctl={ctl} />}
         {tab === "security" && (
           <Suspense fallback={<Skeleton className="h-64" />}>
             <SecurityView ctl={ctl} />

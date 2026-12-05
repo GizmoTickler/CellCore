@@ -1,60 +1,16 @@
 import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Check, Copy, X } from "lucide-react";
-import { playHudNav, playHudTick, triggerHaptic } from "../lib/hud-fx";
+import { AlertTriangle, Check, Copy, RefreshCw, X } from "lucide-react";
+import { playHudNav } from "../lib/hud-fx";
+import { TIER_LABEL, overallTier, signalBars } from "../lib/signal.ts";
+import { GLOSSARY, type GlossaryKey } from "../lib/glossary.ts";
 import { RollingNumber, usePointerGlow, useSpringPill, useSpringRef } from "../lib/motion";
 import { cn, copyToClipboard } from "../lib/utils";
 import { sectionFor, subFor } from "../lib/nav";
 import { hrefFor, type Section } from "../stores/route-store";
 import { useToastStore } from "../stores/toast-store";
 
-export const APP_VERSION = typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "1.0.0";
-
-/* ───────────────────────── Brand ───────────────────────── */
-
-export function BrandMark({ className }: { className?: string }) {
-  return (
-    <div
-      className={cn(
-        "relative flex h-9 w-9 shrink-0 items-center justify-center rounded-[0.8rem] qm-sun text-on-ember shadow-[0_8px_20px_-8px_var(--qm-ember)]",
-        className
-      )}
-    >
-      <svg viewBox="0 0 24 24" className="h-[1.35rem] w-[1.35rem]" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round">
-        {/* Outer cellular hexagon */}
-        <polygon points="12,2.2 20.5,7.1 20.5,16.9 12,21.8 3.5,16.9 3.5,7.1" strokeWidth="1.9" />
-        {/* 3-sector RF spokes */}
-        <path d="M12 12V3.2M12 12l7.6 4.4M12 12l-7.6 4.4" strokeWidth="1.25" opacity=".45" />
-        {/* Concentric 3-sector RF wave arcs */}
-        <path d="M8.8 9.2a4.6 4.6 0 0 1 6.4 0" strokeWidth="1.75" opacity=".9" />
-        <path d="M16.4 10.6a4.6 4.6 0 0 1-2.8 5.6" strokeWidth="1.75" opacity=".9" />
-        <path d="M10.4 16.2a4.6 4.6 0 0 1-2.8-5.6" strokeWidth="1.75" opacity=".9" />
-        {/* Solid RF core + vertex nodes */}
-        <circle cx="12" cy="12" r="2.3" fill="currentColor" stroke="none" />
-        <circle cx="12" cy="2.4" r="1.25" fill="currentColor" stroke="none" />
-        <circle cx="20.3" cy="16.8" r="1.25" fill="currentColor" stroke="none" />
-        <circle cx="3.7" cy="16.8" r="1.25" fill="currentColor" stroke="none" />
-      </svg>
-    </div>
-  );
-}
-
-export function BrandLogo({ compact = false, subtitle }: { compact?: boolean; subtitle?: string }) {
-  return (
-    <div className="flex items-center gap-2.5 select-none min-w-0">
-      <BrandMark />
-      {!compact && (
-        <div className="leading-tight min-w-0">
-          <div className="flex items-baseline gap-1.5">
-            <span className="qm-display text-[1.05rem] font-semibold text-ink">CellCore</span>
-            <span className="text-[10px] font-bold text-ember-ink qm-tabular">{APP_VERSION}</span>
-          </div>
-          {subtitle && <div className="text-[11px] text-muted truncate max-w-[200px]">{subtitle}</div>}
-        </div>
-      )}
-    </div>
-  );
-}
+export { APP_VERSION, BrandLogo, BrandMark } from "./brand";
 
 /* ───────────────────────── Layout ───────────────────────── */
 
@@ -128,8 +84,14 @@ export function PageHeader({
     [sub, sec.route]
   );
 
+  // Keep the active chip in view without animating the page: an instant, horizontal-only scroll
+  // of the chip row itself (scrollIntoView would also move the document on some browsers).
   useEffect(() => {
-    activeChipRef.current?.scrollIntoView?.({ inline: "center", block: "nearest", behavior: "smooth" });
+    const chip = activeChipRef.current;
+    const row = chip?.closest<HTMLElement>(".qm-subchips");
+    if (!chip || !row) return;
+    const target = chip.offsetLeft - (row.clientWidth - chip.offsetWidth) / 2;
+    row.scrollLeft = Math.max(0, target);
   }, [section, active?.id]);
 
   return (
@@ -140,7 +102,7 @@ export function PageHeader({
             <span className="h-1.5 w-1.5 rounded-full qm-sun" />
             {sec.label}
           </div>
-          <h1 className="qm-display mt-1.5 text-[2rem] sm:text-[2.4rem] font-semibold leading-[1.05] text-ink">
+          <h1 data-route-heading tabIndex={-1} className="qm-display mt-1.5 text-[2rem] sm:text-[2.4rem] font-semibold leading-[1.05] text-ink">
             {title ?? active?.label ?? sec.label}
           </h1>
           <p className="mt-1.5 text-[13.5px] text-ink-2/80 max-w-xl">{hint ?? active?.hint ?? sec.hint}</p>
@@ -148,7 +110,7 @@ export function PageHeader({
         {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
       </div>
       {sec.subs.length > 0 && (
-        <nav className="qm-subchips -mx-4 px-4 overflow-x-auto" aria-label={`${sec.label} sections`}>
+        <nav className="qm-subchips qm-fade-x relative -mx-4 px-4 overflow-x-auto" aria-label={`${sec.label} sections`}>
           <div ref={subNavRef} className="relative flex gap-1.5 w-max py-0.5">
             <span
               ref={pillRef}
@@ -173,7 +135,7 @@ export function PageHeader({
                     }
                   }}
                   className={cn(
-                    "relative z-[1] rounded-full border px-3.5 py-1.5 text-[12.5px] font-semibold whitespace-nowrap transition-colors",
+                    "qm-touch relative z-[1] inline-flex items-center rounded-full border px-3.5 py-1.5 text-[12.5px] font-semibold whitespace-nowrap transition-colors",
                     on
                       ? pillReady
                         ? "border-transparent text-ink"
@@ -282,20 +244,14 @@ export function Button({
   disabled,
   ...rest
 }: React.ButtonHTMLAttributes<HTMLButtonElement> & { variant?: ButtonVariant; size?: ButtonSize }) {
-  const handleClick = (e: React.MouseEvent<HTMLButtonElement>) => {
-    if (!disabled) {
-      playHudTick();
-      triggerHaptic(6);
-    }
-    onClick?.(e);
-  };
   return (
     <button
       type={type}
       disabled={disabled}
-      onClick={handleClick}
+      onClick={onClick}
       className={cn(
-        "qm-spring-press inline-flex items-center justify-center gap-1.5 font-semibold transition-all cursor-pointer select-none disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap",
+        "qm-btn qm-spring-press inline-flex items-center justify-center gap-1.5 font-semibold transition-colors cursor-pointer select-none disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap",
+        size === "lg" && "qm-btn-lg",
         BTN[variant],
         BTN_SIZE[size],
         className
@@ -397,7 +353,7 @@ export function Input({ className, ...rest }: React.InputHTMLAttributes<HTMLInpu
   return (
     <input
       className={cn(
-        "w-full h-10 rounded-xl border border-line bg-raised px-3.5 text-[16px] sm:text-[13px] text-ink placeholder:text-muted/80 focus:outline-none focus:ring-4 focus:ring-ember/15 focus:border-ember transition",
+        "qm-field w-full h-10 rounded-xl border border-line bg-raised px-3.5 text-[16px] sm:text-[13px] text-ink placeholder:text-muted focus:outline-none focus:ring-4 focus:ring-ember/15 focus:border-ember transition-colors",
         className
       )}
       {...rest}
@@ -409,7 +365,7 @@ export function Select({ className, children, ...rest }: React.SelectHTMLAttribu
   return (
     <select
       className={cn(
-        "w-full h-10 rounded-xl border border-line bg-raised px-3 text-[16px] sm:text-[13px] text-ink focus:outline-none focus:ring-4 focus:ring-ember/15 focus:border-ember transition cursor-pointer",
+        "qm-field w-full h-10 rounded-xl border border-line bg-raised px-3 text-[16px] sm:text-[13px] text-ink focus:outline-none focus:ring-4 focus:ring-ember/15 focus:border-ember transition-colors cursor-pointer",
         className
       )}
       {...rest}
@@ -462,7 +418,7 @@ export function SegmentedTabs<T extends string>({
               }
             }}
             className={cn(
-              "inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[12.5px] font-semibold transition-all cursor-pointer whitespace-nowrap",
+              "qm-touch inline-flex items-center justify-center gap-1.5 rounded-full px-3 py-1 text-[12.5px] font-semibold transition-colors cursor-pointer whitespace-nowrap",
               active ? "bg-raised text-ink shadow-[0_2px_8px_-3px_rgba(0,0,0,0.3)]" : "text-muted hover:text-ink"
             )}
           >
@@ -516,13 +472,16 @@ export function Switch({
         disabled={disabled}
         onClick={() => !disabled && onChange(!checked)}
         className={cn(
-          "relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed",
-          checked ? "bg-ember" : "bg-line-strong"
+          "qm-hit relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed",
+          checked ? "border-transparent bg-ember" : "border-line-strong bg-sunk"
         )}
       >
+        {/* On: thumb in the on-accent colour. Off: an outlined track with a strong thumb, so the
+            state reads without relying on a faint grey-on-grey fill. */}
         <span
           className={cn(
-            "inline-block h-[1.1rem] w-[1.1rem] rounded-full bg-white shadow transition-transform",
+            "inline-block h-[1.1rem] w-[1.1rem] rounded-full shadow transition-transform",
+            checked ? "bg-on-ember" : "bg-muted",
             checked ? "translate-x-[1.4rem]" : "translate-x-[0.2rem]"
           )}
         />
@@ -547,7 +506,7 @@ export function CopyButton({ value, label, className }: { value: string; label?:
       title={copied ? "Copied" : `Copy ${label ?? "value"}`}
       aria-label={copied ? "Copied" : `Copy ${label ?? "value"}`}
       className={cn(
-        "inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[11px] font-semibold text-muted hover:text-ember-ink hover:bg-ember-soft transition cursor-pointer shrink-0",
+        "qm-hit inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[11px] font-semibold text-muted hover:text-ember-ink hover:bg-ember-soft transition-colors cursor-pointer shrink-0",
         className
       )}
     >
@@ -565,21 +524,34 @@ export function Skeleton({ className }: { className?: string }) {
 
 export type SignalQuality = { label: string; tone: "jade" | "ember" | "saffron" | "crimson" | "muted"; badge: BadgeVariant };
 
+/** Overall link quality as a labelled badge. Thresholds come from lib/signal.ts (worse of RSRP and SINR). */
 export function signalQuality(rsrp: number | null | undefined, sinr?: number | null): SignalQuality {
-  if (rsrp == null) return { label: "No signal", tone: "muted", badge: "neutral" };
-  if (rsrp >= -85 && (sinr == null || sinr >= 15)) return { label: "Excellent", tone: "jade", badge: "success" };
-  if (rsrp >= -98 && (sinr == null || sinr >= 8)) return { label: "Strong", tone: "jade", badge: "success" };
-  if (rsrp >= -108) return { label: "Fair", tone: "saffron", badge: "warning" };
-  return { label: "Weak", tone: "crimson", badge: "danger" };
+  const tier = overallTier(rsrp, sinr);
+  if (tier == null) return { label: "No signal", tone: "muted", badge: "neutral" };
+  if (tier === "weak") return { label: TIER_LABEL[tier], tone: "crimson", badge: "danger" };
+  if (tier === "fair") return { label: TIER_LABEL[tier], tone: "saffron", badge: "warning" };
+  return { label: TIER_LABEL[tier], tone: "jade", badge: "success" };
+}
+
+/** Four-bar signal glyph for headers. Bars follow the shared tier table. */
+export function SignalBars({ rsrp, sinr, className }: { rsrp: number | null | undefined; sinr?: number | null; className?: string }) {
+  const level = signalBars(rsrp, sinr);
+  const q = signalQuality(rsrp, sinr);
+  return (
+    <span className={cn("inline-flex items-end gap-[2px] h-3.5", className)} role="img" aria-label={level === 0 ? "No signal" : `Signal ${q.label.toLowerCase()}, ${level} of 4 bars`}>
+      {[1, 2, 3, 4].map((b) => (
+        <span key={b} className={cn("w-[3px] rounded-full", b <= level ? "qm-sun" : "bg-line-strong")} style={{ height: `${25 + b * 18.75}%` }} />
+      ))}
+    </span>
+  );
 }
 
 /**
- * Futuristic Glass Multi-Ring Telemetry Core:
- * - Outer 260° RSRP plasma arc + bloom + glowing orb knob driven via `useSpringRef`
- * - Optional translucent peak-hold reticle tick on the outer ring
- * - Middle concentric SINR energy ring (`r = 64`, -5..30 dB) driven via `useSpringRef`
- * - Inner frosted translucent glass core ring (`r = 52`) with subtle `.qm-beacon-pulse`
- * - Hero `RollingNumber` readout for smooth 60/120fps dBm gliding
+ * Signal dial: outer 260° arc for RSRP, inner ring for SINR, optional peak-hold tick, and the
+ * reading in the centre. Both arcs are driven through refs by a spring, so React does not
+ * re-render per frame. The glow under each arc is a wider translucent stroke, not an SVG blur
+ * filter (a filter re-rasterises on every spring frame). Exposed to assistive tech as one image
+ * with a text alternative.
  */
 export function SignalDial({
   value,
@@ -758,8 +730,17 @@ export function SignalDial({
   const beaconOpacity = Math.min(0.45, 0.16 + (Math.min(100, Math.max(0, activityPct)) / 100) * 0.28);
 
   return (
-    <div className="relative" style={{ width: size, height: size * 0.86 }}>
-      <svg viewBox="0 0 200 172" className="w-full h-full overflow-visible">
+    <div
+      className="relative"
+      style={{ width: size, height: size * 0.86 }}
+      role="img"
+      aria-label={
+        shown == null
+          ? "Signal strength: no reading"
+          : `Signal strength ${shown} ${unit.split(" ")[0]}${sinr != null ? `, SINR ${sinr} dB` : ""}, ${signalQuality(shown, sinr).label.toLowerCase()}`
+      }
+    >
+      <svg viewBox="0 0 200 172" className="w-full h-full overflow-visible" aria-hidden focusable="false">
         <defs>
           <linearGradient id={`dial-${gid}`} x1="0" y1="1" x2="1" y2="0">
             <stop offset="0%" style={{ stopColor: "var(--qm-dial-a)" }} />
@@ -767,20 +748,13 @@ export function SignalDial({
             <stop offset="100%" style={{ stopColor: "var(--qm-dial-c)" }} />
           </linearGradient>
           <linearGradient id={`sinr-${gid}`} x1="0" y1="1" x2="1" y2="0">
-            <stop offset="0%" stopColor={onDark ? "#67e8f9" : "#06b6d4"} />
-            <stop offset="55%" stopColor={onDark ? "#34d399" : "#22d3ee"} />
-            <stop offset="100%" stopColor={onDark ? "#a7f3d0" : "#34d399"} />
+            <stop offset="0%" style={{ stopColor: "var(--qm-dial-b)" }} />
+            <stop offset="100%" style={{ stopColor: "var(--qm-dial-c)" }} />
           </linearGradient>
           <radialGradient id={`core-${gid}`} cx="50%" cy="35%" r="65%">
-            <stop offset="0%" stopColor={onDark ? "rgba(255,255,255,0.16)" : "rgba(255,255,255,0.14)"} />
-            <stop offset="100%" stopColor={onDark ? "rgba(255,255,255,0.02)" : "rgba(15,23,42,0.03)"} />
+            <stop offset="0%" style={{ stopColor: "var(--qm-raised)", stopOpacity: 0.6 }} />
+            <stop offset="100%" style={{ stopColor: "var(--qm-sunk)", stopOpacity: 0.4 }} />
           </radialGradient>
-          <filter id={`glow-${gid}`} x="-50%" y="-50%" width="200%" height="200%">
-            <feGaussianBlur stdDeviation="4.2" />
-          </filter>
-          <filter id={`sinr-glow-${gid}`} x="-50%" y="-50%" width="200%" height="200%">
-            <feGaussianBlur stdDeviation="2.8" />
-          </filter>
         </defs>
 
         {/* Inner frosted translucent glass core ring */}
@@ -820,12 +794,11 @@ export function SignalDial({
             d={sinrFullArc}
             fill="none"
             stroke={`url(#sinr-${gid})`}
-            strokeWidth="5.5"
+            strokeWidth="9"
             strokeLinecap="round"
             strokeDasharray={`${sinrLen} ${sinrLen}`}
             strokeDashoffset={initGeomRef.current.sinrOffset}
-            opacity="0.48"
-            filter={`url(#sinr-glow-${gid})`}
+            opacity="0.16"
           />
           <path
             ref={sinrArcRef}
@@ -856,12 +829,11 @@ export function SignalDial({
             d={outerFullArc}
             fill="none"
             stroke={`url(#dial-${gid})`}
-            strokeWidth="13"
+            strokeWidth="20"
             strokeLinecap="round"
             strokeDasharray={`${outerLen} ${outerLen}`}
             strokeDashoffset={initGeomRef.current.rsrpOffset}
-            opacity=".55"
-            filter={`url(#glow-${gid})`}
+            opacity=".16"
           />
           <path
             ref={rsrpArcRef}
@@ -879,23 +851,21 @@ export function SignalDial({
             cy={initGeomRef.current.ky}
             r="11.5"
             style={{ fill: "var(--qm-dial-b)" }}
-            opacity=".34"
-            filter={`url(#sinr-glow-${gid})`}
+            opacity=".22"
           />
           <circle
             ref={knobRef}
             cx={initGeomRef.current.kx}
             cy={initGeomRef.current.ky}
             r="7.8"
-            fill="#fff"
-            style={{ stroke: "var(--qm-dial-b)" }}
+            style={{ fill: "var(--qm-surface)", stroke: "var(--qm-dial-b)" }}
             strokeWidth="3"
           />
         </g>
 
         {peakReticle}
       </svg>
-      <div className="absolute inset-0 flex flex-col items-center justify-center pt-7 text-center pointer-events-none">
+      <div aria-hidden className="absolute inset-0 flex flex-col items-center justify-center pt-7 text-center pointer-events-none">
         <div className={cn("qm-display font-semibold leading-none", onDark ? "text-on-ember" : "text-ink")} style={{ fontSize: size * 0.215 }}>
           <RollingNumber value={shown} decimals={0} fallback="—" />
         </div>
@@ -1009,7 +979,7 @@ export function Modal({
   if (!open) return null;
   const dialog = (
     <div
-      className={cn("fixed inset-0 flex items-end sm:items-center justify-center bg-stone-950/45 p-3 sm:p-4 backdrop-blur-sm", zIndexClass)}
+      className={cn("qm-scrim fixed inset-0 flex items-end sm:items-center justify-center p-3 sm:p-4", zIndexClass)}
       onClick={onClose}
       role="dialog"
       aria-modal="true"
@@ -1018,7 +988,7 @@ export function Modal({
       <div
         ref={dialogRef}
         tabIndex={-1}
-        className="qm-card qm-dialog qm-page-enter w-full max-w-md max-h-[90vh] overflow-y-auto px-6 pt-6 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:p-6 shadow-[var(--qm-shadow-pop)] focus:outline-none"
+        className="qm-card qm-dialog qm-sheet w-full max-w-md max-h-[90vh] overflow-y-auto px-6 pt-6 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:p-6 shadow-[var(--qm-shadow-pop)] focus:outline-none"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-start justify-between gap-2">
@@ -1027,7 +997,7 @@ export function Modal({
             type="button"
             onClick={onClose}
             aria-label="Close dialog"
-            className="rounded-full p-1.5 text-muted hover:text-ink hover:bg-sunk cursor-pointer"
+            className="qm-touch inline-flex items-center justify-center rounded-full p-1.5 text-muted hover:text-ink hover:bg-sunk cursor-pointer"
           >
             <X className="h-4 w-4" />
           </button>
@@ -1039,43 +1009,217 @@ export function Modal({
   return typeof document !== "undefined" ? createPortal(dialog, document.body) : dialog;
 }
 
+/**
+ * Toasts. The two live regions are always in the DOM (a region inserted together with its first
+ * message is not announced reliably): errors go to an assertive `alert` region, everything else
+ * to a polite `status` region. Hover or keyboard focus pauses the dismiss timer.
+ */
 export function ToastViewport() {
   const toasts = useToastStore((s) => s.toasts);
   const dismiss = useToastStore((s) => s.dismiss);
   const pause = useToastStore((s) => s.pause);
   const resume = useToastStore((s) => s.resume);
-  if (toasts.length === 0) return null;
-  return (
-    <div className="fixed bottom-[calc(4.75rem+env(safe-area-inset-bottom))] lg:bottom-5 right-0 lg:right-5 z-[70] flex flex-col gap-2 max-w-sm w-full pointer-events-none px-4 lg:px-0">
-      {toasts.map((t) => (
-        <div
-          key={t.id}
-          role="status"
-          onMouseEnter={() => pause(t.id)}
-          onMouseLeave={() => resume(t.id)}
-          className="pointer-events-auto qm-card qm-rise pl-4 pr-2.5 py-3 flex items-start justify-between gap-3 text-[13px] shadow-[var(--qm-shadow-pop)]"
-        >
-          <span
-            className={cn(
-              "mt-1.5 h-2 w-2 shrink-0 rounded-full",
-              t.tone === "success" ? "bg-jade" : t.tone === "error" ? "bg-crimson" : "bg-ember"
-            )}
-          />
-          <div className="min-w-0 flex-1">
-            <div className="font-semibold text-ink">{t.title}</div>
-            {t.description && <div className="text-[12px] text-muted mt-0.5">{t.description}</div>}
+  const render = (list: typeof toasts) =>
+    list.map((t) => (
+      <div
+        key={t.id}
+        onMouseEnter={() => pause(t.id)}
+        onMouseLeave={() => resume(t.id)}
+        onFocus={() => pause(t.id)}
+        onBlur={() => resume(t.id)}
+        className="pointer-events-auto qm-card qm-dialog qm-rise pl-4 pr-2.5 py-3 flex items-start justify-between gap-3 text-[13px] shadow-[var(--qm-shadow-pop)]"
+      >
+        <span
+          aria-hidden
+          className={cn("mt-1.5 h-2 w-2 shrink-0 rounded-full", t.tone === "success" ? "bg-jade" : t.tone === "error" ? "bg-crimson" : "bg-ember")}
+        />
+        <div className="min-w-0 flex-1">
+          <div className="font-semibold text-ink">
+            <span className="qm-sr-only">{t.tone === "error" ? "Error: " : t.tone === "success" ? "Done: " : ""}</span>
+            {t.title}
           </div>
-          <button
-            type="button"
-            onClick={() => dismiss(t.id)}
-            aria-label="Dismiss notification"
-            className="rounded-full p-1 text-muted hover:text-ink hover:bg-sunk cursor-pointer shrink-0"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
+          {t.description && <div className="text-[12px] text-ink-2 mt-0.5 break-words">{t.description}</div>}
         </div>
-      ))}
+        <button
+          type="button"
+          onClick={() => dismiss(t.id)}
+          aria-label="Dismiss notification"
+          className="qm-touch inline-flex items-center justify-center rounded-full p-1 text-muted hover:text-ink hover:bg-sunk cursor-pointer shrink-0"
+        >
+          <X className="h-3.5 w-3.5" />
+        </button>
+      </div>
+    ));
+  return (
+    <div className="fixed bottom-[calc(4.75rem+env(safe-area-inset-bottom))] lg:bottom-5 right-0 lg:right-5 z-[95] max-w-sm w-full pointer-events-none px-4 lg:px-0">
+      <div role="alert" aria-live="assertive" className="flex flex-col gap-2">
+        {render(toasts.filter((t) => t.tone === "error"))}
+      </div>
+      <div role="status" aria-live="polite" className="mt-2 flex flex-col gap-2 empty:mt-0">
+        {render(toasts.filter((t) => t.tone !== "error"))}
+      </div>
     </div>
+  );
+}
+
+/* ───────────────────────── Data states ───────────────────────── */
+
+/** Inline "this did not load" state for a card or a whole view, with a retry. */
+export function LoadError({
+  title = "Couldn't load this",
+  error,
+  onRetry,
+  className,
+}: {
+  title?: string;
+  error?: unknown;
+  onRetry?: () => void;
+  className?: string;
+}) {
+  const detail = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  return (
+    <div role="alert" className={cn("flex flex-wrap items-center gap-3 rounded-2xl border border-crimson/35 bg-crimson-soft px-4 py-3 text-[13px] text-crimson-ink", className)}>
+      <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden />
+      <div className="min-w-0 flex-1">
+        <div className="font-semibold">{title}</div>
+        {detail && <div className="mt-0.5 text-[12px] break-words opacity-90">{detail}</div>}
+      </div>
+      {onRetry && (
+        <Button variant="secondary" size="sm" onClick={onRetry}>
+          <RefreshCw className="h-3.5 w-3.5" aria-hidden /> Retry
+        </Button>
+      )}
+    </div>
+  );
+}
+
+/** Empty state: what is missing and, when there is one, what to do about it. */
+export function EmptyState({ title, hint, action, className }: { title: string; hint?: React.ReactNode; action?: React.ReactNode; className?: string }) {
+  return (
+    <div className={cn("rounded-2xl border border-dashed border-line-strong px-4 py-6 text-center", className)}>
+      <div className="text-[13.5px] font-semibold text-ink">{title}</div>
+      {hint && <div className="mx-auto mt-1 max-w-md text-[12.5px] text-muted">{hint}</div>}
+      {action && <div className="mt-3 flex justify-center">{action}</div>}
+    </div>
+  );
+}
+
+/**
+ * "Type WORD to continue" for actions that cannot be undone. The caller disables its confirm
+ * button until `onMatch(true)`; the field clears itself each time it is mounted.
+ */
+export function TypedConfirm({ word, onMatch, className }: { word: string; onMatch: (ok: boolean) => void; className?: string }) {
+  const [typed, setTyped] = useState("");
+  const cb = useRef(onMatch);
+  cb.current = onMatch;
+  useEffect(() => {
+    cb.current(typed.trim().toLowerCase() === word.toLowerCase());
+  }, [typed, word]);
+  useEffect(() => () => cb.current(false), []);
+  return (
+    <label className={cn("block text-[12px] font-semibold text-ink-2", className)}>
+      Type <span className="font-mono text-ink">{word}</span> to continue
+      <Input
+        className="mt-1.5 font-mono"
+        value={typed}
+        onChange={(e) => setTyped(e.target.value)}
+        autoComplete="off"
+        autoCapitalize="off"
+        spellCheck={false}
+        aria-label={`Type ${word} to confirm`}
+      />
+    </label>
+  );
+}
+
+type QueryLike = { data: unknown; isError: boolean; error: unknown; refetch: () => unknown };
+
+/**
+ * One inline error with Retry for every query in the list that failed and has nothing to show.
+ * A background refresh that fails while data is on screen stays quiet (the data is kept).
+ */
+export function QueryErrors({ queries, className }: { queries: readonly (readonly [label: string, query: QueryLike])[]; className?: string }) {
+  const failed = queries.filter(([, q]) => q.isError && q.data === undefined);
+  if (failed.length === 0) return null;
+  return (
+    <LoadError
+      className={className}
+      title={`Couldn't load ${failed.map(([label]) => label).join(", ")}`}
+      error={failed[0][1].error}
+      onRetry={() => failed.forEach(([, q]) => void q.refetch())}
+    />
+  );
+}
+
+/**
+ * Renders one of loading, error (with retry) or content for a query. Data already on screen is
+ * kept when a background refresh fails; the error state is for a view that has nothing to show.
+ */
+export function QueryBoundary<T>({
+  query,
+  title,
+  skeleton,
+  children,
+}: {
+  query: { data: T | undefined; isLoading: boolean; isError: boolean; error: unknown; refetch: () => unknown };
+  title?: string;
+  skeleton?: React.ReactNode;
+  children: (data: T) => React.ReactNode;
+}) {
+  if (query.data !== undefined) return <>{children(query.data)}</>;
+  if (query.isError) return <LoadError title={title} error={query.error} onRetry={() => void query.refetch()} />;
+  if (query.isLoading) return <>{skeleton ?? <Skeleton className="h-40" />}</>;
+  return null;
+}
+
+/* ───────────────────────── Glossary ───────────────────────── */
+
+/**
+ * A radio term with its plain-language explanation. The label stays as written; activating it
+ * (click, tap, Enter or Space) opens a short explanation, Escape or a click elsewhere closes it.
+ */
+export function Term({ k, children }: { k: GlossaryKey; children?: React.ReactNode }) {
+  const [open, setOpen] = useState(false);
+  const id = useId();
+  const ref = useRef<HTMLSpanElement>(null);
+  const entry = GLOSSARY[k];
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: PointerEvent) => {
+      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("pointerdown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+  return (
+    <span ref={ref} className="relative inline-block">
+      <button
+        type="button"
+        className="qm-term cursor-help text-inherit font-[inherit]"
+        aria-expanded={open}
+        aria-describedby={open ? id : undefined}
+        onClick={() => setOpen((v) => !v)}
+      >
+        {children ?? entry.term}
+      </button>
+      {open && (
+        <span
+          id={id}
+          role="tooltip"
+          className="qm-card qm-dialog absolute left-0 top-full z-40 mt-1.5 block w-64 max-w-[80vw] p-3 text-left text-[12.5px] font-normal normal-case tracking-normal leading-snug text-ink-2 shadow-[var(--qm-shadow-pop)]"
+        >
+          <span className="block font-semibold text-ink">{entry.name}</span>
+          <span className="mt-1 block">{entry.text}</span>
+        </span>
+      )}
+    </span>
   );
 }
 
@@ -1099,7 +1243,7 @@ export function Sparkline({
   const pts = values.map((v) => (v == null || !Number.isFinite(v) ? null : v));
   const nums = pts.filter((v): v is number => v != null);
   if (nums.length < 2) {
-    return <div className={cn("rounded-lg bg-line/40", className)} style={{ height }} />;
+    return <div aria-hidden className={cn("rounded-lg bg-line/40", className)} style={{ height }} />;
   }
   const w = 200;
   const min = Math.min(...nums);
@@ -1120,7 +1264,7 @@ export function Sparkline({
   const f = first as [number, number] | null;
   const l = last as [number, number] | null;
   return (
-    <svg viewBox={`0 0 ${w} ${height}`} preserveAspectRatio="none" className={cn("w-full overflow-visible", className)} style={{ height }}>
+    <svg aria-hidden focusable="false" viewBox={`0 0 ${w} ${height}`} preserveAspectRatio="none" className={cn("w-full overflow-visible", className)} style={{ height }}>
       <defs>
         <linearGradient id={`spk-${gid}`} x1="0" y1="0" x2="0" y2="1">
           <stop offset="0%" style={{ stopColor: color, stopOpacity: 0.28 }} />

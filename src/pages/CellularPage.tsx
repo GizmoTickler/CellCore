@@ -2,6 +2,8 @@ import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from "rea
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiFetch } from "../lib/api";
 import { disruptiveFetch, isCancelled } from "../lib/disruptive";
+import { revertTarget, sameBandSettings, type BandSettings } from "../lib/keep-or-revert.ts";
+import { useRevertStore } from "../stores/revert-store";
 import { describeChannel } from "../lib/rf";
 import { cn } from "../lib/utils";
 import { useWsStore } from "../stores/ws-store";
@@ -15,7 +17,7 @@ import type {
   NeighborCellInfo,
   QuecProfileItem,
 } from "../types/cellcore";
-import { Button, Input, LiveDot, Modal, PageHeader, Select, Skeleton, signalQuality } from "../components/ui";
+import { Button, Input, LiveDot, Modal, PageHeader, QueryErrors, Select, Skeleton, signalQuality } from "../components/ui";
 import { ConfirmModal, Field, TONE_TEXT, rsrpTone } from "./cellular/shared";
 import { FailoverWarning } from "../components/obs";
 import { useDraft } from "../lib/draft";
@@ -24,6 +26,12 @@ import { ProfilesView } from "./cellular/ProfilesView";
 import { BandsView, type BandGroup, type BandGroupId } from "./cellular/BandsView";
 import { LockView } from "./cellular/LockView";
 import { ScanView, type QscanEntry } from "./cellular/ScanView";
+
+// The keep-or-revert dialog is rendered by the app shell from its own chunk. It is fetched as soon
+// as this page loads, and a band change waits for it, because the change itself can cut the
+// connection to the gateway and the dialog must not depend on the network afterwards.
+const loadKeepOrRevert = () => import("../components/KeepOrRevert");
+void loadKeepOrRevert().catch(() => {});
 
 const RadioTuningCard = lazy(() => import("./cellular/RadioTuningCard").then((m) => ({ default: m.RadioTuningCard })));
 const AlignView = lazy(() => import("./cellular/AlignView").then((m) => ({ default: m.AlignView })));
@@ -301,6 +309,11 @@ const AlignTab = React.memo(function AlignTab({
   );
 });
 
+/** A failed first load: there is nothing true to show, so the view is replaced by the error. */
+function failedWithoutData(q: { isError: boolean; data: unknown }): boolean {
+  return q.isError && q.data === undefined;
+}
+
 export function CellularPage() {
   const qc = useQueryClient();
   const [tab, setTab] = useSubRoute<CellTab>("/cellular", CELL_TABS, "profiles");
@@ -414,6 +427,16 @@ export function CellularPage() {
   const [selNsa, setSelNsa, nsaD] = useDraft(bandsQuery.data ? bandsQuery.data.nsaNr5gBands ?? NO_BANDS : null, NO_BANDS);
   const modeChanged = modeQuery.data?.modePref != null && modeQuery.data.modePref !== modePref;
   const resetBandDrafts = () => [modeD, nrD, lteD, saD, nsaD].forEach((x) => x.reset());
+  // The keep-or-revert dialog lives in the app shell (it must survive leaving this view); when it
+  // restores the previous settings, drafts made against the reverted state are dropped here.
+  const restored = useRevertStore((s) => s.restored);
+  const seenRestored = useRef(restored);
+  useEffect(() => {
+    if (seenRestored.current === restored) return;
+    seenRestored.current = restored;
+    [modeD, nrD, lteD, saD, nsaD].forEach((x) => x.reset());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [restored]);
   const sched0 = cellLockQuery.data?.schedule;
   const [schedStart, setSchedStart, schedStartD] = useDraft(sched0?.startTime || null, "08:00");
   const [schedEnd, setSchedEnd, schedEndD] = useDraft(sched0?.endTime || null, "22:00");
@@ -615,8 +638,13 @@ export function CellularPage() {
       notify("err", `Select at least one band for ${empty.join(", ")}: an empty list would leave the modem without a usable band`);
       return;
     }
+    // What to go back to if the new settings cut the link: the values the gateway reported
+    // before this change. Unknown previous state means no automatic revert is offered.
+    const previous = revertTarget(bandsQuery.data, modeQuery.data);
+    const next: BandSettings = { lteBands: selLte, nsaNr5gBands: selNsa, nr5gBands: selSa, modePref, nr5gDisableMode: Number(nrDisable) };
     setBusy("apply-bands");
     try {
+      if (previous && !sameBandSettings(previous, next)) await loadKeepOrRevert();
       // One request: the daemon validates bands and mode together, writes them
       // in an order that never strands the modem without a usable band, and on
       // failure reports what was applied and what it rolled back.
@@ -640,7 +668,11 @@ export function CellularPage() {
       await qc.invalidateQueries({ queryKey: ["cellular-mode"] });
       resetBandDrafts();
       void hydrateBootstrap();
-      notify("ok", "Network mode and bands applied");
+      if (previous && !sameBandSettings(previous, next)) {
+        useRevertStore.getState().begin(previous);
+      } else {
+        notify("ok", "Network mode and bands applied");
+      }
     } catch (e) {
       if (!isCancelled(e)) notify("err", e instanceof Error ? e.message : "Failed applying band locks");
     } finally {
@@ -933,7 +965,23 @@ export function CellularPage() {
     <div className="space-y-6">
       <PageHeader section="/cellular" sub={tab} onSubChange={(id) => setTab(id as CellTab)} actions={<ServingChip />} />
 
-      {tab === "profiles" && (
+      <QueryErrors
+        queries={
+          tab === "profiles"
+            ? [["SIM profiles", profilesQuery]]
+            : tab === "bands"
+              ? [["band settings", bandsQuery], ["network mode", modeQuery]]
+              : tab === "lock"
+                ? [["cell lock state", cellLockQuery]]
+                : tab === "scan"
+                  ? [["scan results", scanQuery]]
+                  : tab === "tuning"
+                    ? [["network mode", modeQuery]]
+                    : []
+        }
+      />
+
+      {tab === "profiles" && !failedWithoutData(profilesQuery) && (
         <ProfilesView
           loading={profilesQuery.isLoading}
           profiles={profilesQuery.data?.profiles ?? []}
@@ -960,7 +1008,7 @@ export function CellularPage() {
         />
       )}
 
-      {tab === "bands" && (
+      {tab === "bands" && !failedWithoutData(bandsQuery) && !failedWithoutData(modeQuery) && (
         <BandsTab
           loading={bandsQuery.isLoading}
           groups={bandGroups}
@@ -984,7 +1032,7 @@ export function CellularPage() {
         </Suspense>
       )}
 
-      {tab === "lock" && (
+      {tab === "lock" && !failedWithoutData(cellLockQuery) && (
         <LockTab
           loading={cellLockQuery.isLoading}
           status={activeLocks}

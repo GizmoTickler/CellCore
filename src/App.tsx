@@ -1,71 +1,95 @@
-import { Suspense, lazy, useEffect } from "react";
-import { QueryCache, QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { AppShell } from "@/components/AppShell";
-import { Skeleton, ToastViewport } from "@/components/ui";
+import { Suspense, lazy, useCallback, useEffect, useState } from "react";
+import { ErrorBoundary } from "@/boot/ErrorBoundary";
+import { GatewayUnreachable, LoginSkeleton, ShellSkeleton } from "@/boot/screens";
 import { ApiError, apiFetch } from "@/lib/api";
-import { useToastStore } from "@/stores/toast-store";
-import { LoginPage } from "@/pages/LoginPage";
-
-import { OverviewPage } from "@/pages/OverviewPage";
+import { importWithReload, installPreloadErrorHandler } from "@/lib/chunk-reload.ts";
+import { registerServiceWorker } from "@/lib/sw-register";
 import { useAuthStore } from "@/stores/auth-store";
+import { useObsStore } from "@/stores/obs-store";
 import { useRouteStore } from "@/stores/route-store";
 import { useWsStore } from "@/stores/ws-store";
 import type { AuthStateResponse } from "@/types/cellcore";
 
-const CellularPage = lazy(() => import("@/pages/CellularPage").then((m) => ({ default: m.CellularPage })));
-const DiagnosticsPage = lazy(() => import("@/pages/DiagnosticsPage").then((m) => ({ default: m.DiagnosticsPage })));
-const NetworkPage = lazy(() => import("@/pages/NetworkPage").then((m) => ({ default: m.NetworkPage })));
-const SystemPage = lazy(() => import("@/pages/SystemPage").then((m) => ({ default: m.SystemPage })));
-const AdminPage = lazy(() => import("@/pages/AdminPage").then((m) => ({ default: m.AdminPage })));
-
 /**
- * A view whose data never arrived must say so instead of spinning or rendering blanks. Every
- * query that fails before it ever had data raises one error toast (per query, at most every
- * 30 s); views add their own inline error state. Failed background refreshes of data already
- * on screen stay quiet (the stale indicator covers those), and 401 is handled by the login flow.
+ * Boot. The entry bundle holds only what both paths need (React, the stores, this file); the
+ * sign-in page and the signed-in console are separate chunks. Everything the first screen needs
+ * starts at once, before the session check has answered:
+ *
+ *   returning visitor:  auth/status ∥ console chunk ∥ /bootstrap (speculative)
+ *   new visitor:        auth/status ∥ sign-in chunk
+ *
+ * The hint is only a guess about which chunk to warm; the session check alone decides what renders.
  */
-const lastErrorToast = new Map<string, number>();
-const queryCache = new QueryCache({
-  onError: (error, query) => {
-    if (query.state.data !== undefined) return;
-    if (error instanceof ApiError && error.status === 401) return;
-    const now = Date.now();
-    if (now - (lastErrorToast.get(query.queryHash) ?? 0) < 30_000) return;
-    lastErrorToast.set(query.queryHash, now);
-    useToastStore.getState().push("Couldn't load data", "error", error instanceof Error ? error.message : undefined);
-  },
-});
+const SESSION_HINT_KEY = "qm-session-hint";
 
-const queryClient = new QueryClient({
-  queryCache,
-  defaultOptions: {
-    queries: {
-      retry: 1,
-      refetchOnWindowFocus: false,
-    },
-  },
-});
+const loadConsole = importWithReload(() => import("@/AuthedApp"));
+const loadLogin = importWithReload(() => import("@/pages/LoginPage"));
+const AuthedApp = lazy(loadConsole);
+const LoginPage = lazy(() => loadLogin().then((m) => ({ default: m.LoginPage })));
+
+function readHint(): boolean {
+  try {
+    return localStorage.getItem(SESSION_HINT_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function writeHint(on: boolean) {
+  try {
+    if (on) localStorage.setItem(SESSION_HINT_KEY, "1");
+    else localStorage.removeItem(SESSION_HINT_KEY);
+  } catch {
+    // private mode: the next visit simply warms the sign-in chunk first
+  }
+}
+
+const expectSession = readHint() && useRouteStore.getState().section !== "/login";
+if (expectSession) {
+  void loadConsole().catch(() => {});
+  // The Status view is its own chunk; fetch it alongside the console instead of after it.
+  if (useRouteStore.getState().section === "/") void import("@/pages/OverviewPage").catch(() => {});
+  void useWsStore.getState().hydrateBootstrap({ speculative: true });
+} else {
+  void loadLogin().catch(() => {});
+}
+installPreloadErrorHandler();
+registerServiceWorker();
 
 function RouterView() {
-  const { authenticated, checking, setAuthenticated } = useAuthStore();
+  const authenticated = useAuthStore((s) => s.authenticated);
+  const checking = useAuthStore((s) => s.checking);
+  const setAuthenticated = useAuthStore((s) => s.setAuthenticated);
   const hydrateBootstrap = useWsStore((s) => s.hydrateBootstrap);
   const connectWs = useWsStore((s) => s.connect);
   const disconnectWs = useWsStore((s) => s.disconnect);
   const route = useRouteStore((s) => s.section);
+  // Counts session checks that got no answer at all (gateway restarting or unreachable).
+  const [unreachable, setUnreachable] = useState<number | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const retry = useCallback(() => setAttempt((n) => n + 1), []);
 
   useEffect(() => {
     let active = true;
     apiFetch<AuthStateResponse>("/api/v1/auth/status", { skipAuthRedirect: true })
       .then((res) => {
         if (!active) return;
+        setUnreachable(null);
         const ok = Boolean(res?.authenticated || res?.state === "valid");
         setAuthenticated(ok, res?.csrfToken ?? null);
         if (!ok && useRouteStore.getState().section !== "/login") {
           window.location.hash = "#/login";
         }
       })
-      .catch(() => {
+      .catch((err: unknown) => {
         if (!active) return;
+        // No HTTP answer (network error) or the gateway's services are still starting (5xx):
+        // that is "unreachable", not "signed out". Stay put and retry.
+        if (!(err instanceof ApiError) || err.status >= 500) {
+          setUnreachable((n) => (n == null ? 0 : n + 1));
+          return;
+        }
+        setUnreachable(null);
         setAuthenticated(false);
         if (useRouteStore.getState().section !== "/login") {
           window.location.hash = "#/login";
@@ -74,11 +98,12 @@ function RouterView() {
     return () => {
       active = false;
     };
-  }, [setAuthenticated]);
+  }, [setAuthenticated, attempt]);
 
   useEffect(() => {
     if (authenticated) {
       void hydrateBootstrap();
+      void useObsStore.getState().load();
       connectWs();
     } else {
       disconnectWs();
@@ -87,6 +112,10 @@ function RouterView() {
       disconnectWs();
     };
   }, [authenticated, hydrateBootstrap, connectWs, disconnectWs]);
+
+  useEffect(() => {
+    if (!checking) writeHint(authenticated);
+  }, [authenticated, checking]);
 
   useEffect(() => {
     if (authenticated && route === "/login") {
@@ -98,39 +127,34 @@ function RouterView() {
     window.scrollTo({ top: 0 });
   }, [route]);
 
+  if (unreachable != null && !authenticated) {
+    return <GatewayUnreachable attempt={unreachable} onRetry={retry} />;
+  }
+
   if (checking) {
-    return (
-      <div className="min-h-screen flex flex-col items-center justify-center gap-3 text-[13px] text-muted">
-        <span className="h-10 w-10 rounded-2xl qm-sun animate-pulse" />
-        Warming up…
-      </div>
-    );
+    return expectSession ? <ShellSkeleton /> : <LoginSkeleton />;
   }
 
   if (!authenticated || route === "/login") {
-    return <LoginPage />;
+    return (
+      <Suspense fallback={<LoginSkeleton />}>
+        <LoginPage />
+      </Suspense>
+    );
   }
 
   return (
-    <AppShell route={route}>
-      <Suspense fallback={<Skeleton className="h-[60vh]" />}>
-        {route === "/" && <OverviewPage />}
-        {route === "/cellular" && <CellularPage />}
-        {route === "/network" && <NetworkPage />}
-        {route === "/diagnostics" && <DiagnosticsPage />}
-        {route === "/system" && <SystemPage />}
-        {route === "/admin" && <AdminPage />}
-      </Suspense>
-    </AppShell>
+    <Suspense fallback={<ShellSkeleton />}>
+      <AuthedApp />
+    </Suspense>
   );
 }
 
 export function App() {
   return (
-    <QueryClientProvider client={queryClient}>
+    <ErrorBoundary scope="page">
       <RouterView />
-      <ToastViewport />
-    </QueryClientProvider>
+    </ErrorBoundary>
   );
 }
 

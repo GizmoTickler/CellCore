@@ -65,7 +65,7 @@ function PassportCard({ ctl }: { ctl: SystemController }) {
       <div className="grid lg:grid-cols-[minmax(0,300px)_minmax(0,1fr)]">
         {/* Cover */}
         <div
-          className="qm-grain relative flex flex-col justify-between gap-6 p-5 sm:p-6 border-b lg:border-b-0 lg:border-r border-line"
+          className="relative flex flex-col justify-between gap-6 p-5 sm:p-6 border-b lg:border-b-0 lg:border-r border-line"
           style={{ background: "var(--qm-sun-soft)" }}
         >
           <div className="relative z-[1]">

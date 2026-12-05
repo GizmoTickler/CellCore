@@ -1,7 +1,7 @@
 import { useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Search, Zap } from "lucide-react";
-import { formatBytes } from "../../lib/utils";
+import { formatBinaryBytes } from "../../lib/utils";
 import { Badge, Button, Card, Input, Meter, Select, Skeleton, StatTile, Switch } from "../../components/ui";
 import { DataTable, EmptyRow, LoadError, Mono, Td, adminSend, useAdmin, useGuarded } from "./shared";
 
@@ -77,7 +77,7 @@ export function ProcessesView() {
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <StatTile label="Load (1/5/15 min)" value={d.load.join(" · ") || "—"} sub={`${d.cpus} CPU cores`} />
         <StatTile label="CPU in use" value={`${Math.min(100, cpuSum).toFixed(0)}%`} sub="of all cores, last 0.5 s" tone={cpuSum > 80 ? "amber" : "neutral"} />
-        <StatTile label="Memory used" value={`${usedPct.toFixed(0)}%`} sub={`${formatBytes(d.memAvailableKb * 1024, 0)} available`} tone={usedPct > 85 ? "amber" : "neutral"} />
+        <StatTile label="Memory used" value={`${usedPct.toFixed(0)}%`} sub={`${formatBinaryBytes(d.memAvailableKb * 1024, 0)} available`} tone={usedPct > 85 ? "amber" : "neutral"} />
         <StatTile label="Processes" value={String(d.processes.filter((p) => !p.kernel).length)} sub={`${d.processes.filter((p) => p.kernel).length} kernel threads`} />
       </div>
       <Card>
@@ -111,7 +111,7 @@ export function ProcessesView() {
                   {p.cpu.toFixed(1)}%
                 </div>
               </Td>
-              <Td num>{formatBytes(p.rssKb * 1024, 1)}</Td>
+              <Td num>{formatBinaryBytes(p.rssKb * 1024, 1)}</Td>
               <Td>
                 <Button variant="ghost" size="sm" className="px-2" disabled={p.guard === "blocked"} aria-label={`Signal ${p.name}`} title={p.guard === "blocked" ? "Protected" : "Send a signal"} onClick={() => signal(p)}>
                   <Zap className="h-3.5 w-3.5" />

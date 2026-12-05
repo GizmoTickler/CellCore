@@ -185,15 +185,15 @@ function CommandPaletteDialog({
   const dialog = (
     <div
       ref={dialogRef}
-      className="fixed inset-0 z-[80] flex items-start justify-center bg-stone-950/40 backdrop-blur-sm p-3 pt-[12vh]"
+      className="qm-scrim fixed inset-0 z-[80] flex items-start justify-center p-3 pt-[12vh]"
       onClick={onClose}
       role="dialog"
       aria-modal="true"
-      aria-label="Command palette"
+      aria-label="Search and commands"
     >
       <div
         ref={panelRef}
-        className="qm-card qm-hud-card qm-page-enter w-full max-w-xl overflow-hidden p-0 backdrop-blur-xl shadow-[var(--qm-shadow-pop)]"
+        className="qm-card qm-dialog qm-sheet w-full max-w-xl overflow-hidden p-0 shadow-[var(--qm-shadow-pop)]"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center gap-3 border-b border-line px-4">
@@ -206,25 +206,42 @@ function CommandPaletteDialog({
             onKeyDown={onKey}
             placeholder="Jump to a page, setting or action…"
             className="h-14 w-full bg-transparent text-[16px] sm:text-[15px] text-ink placeholder:text-muted focus:outline-none"
-            aria-label="Search commands"
+            aria-label="Search pages, settings and actions"
+            role="combobox"
+            aria-expanded="true"
+            aria-controls="qm-palette-list"
+            aria-autocomplete="list"
+            aria-activedescendant={results[cursor] ? `qm-palette-opt-${cursor}` : undefined}
           />
           <Kbd>esc</Kbd>
         </div>
-        <div ref={listRef} className="max-h-[52vh] overflow-y-auto p-2">
-          {results.length === 0 && <div className="px-3 py-10 text-center text-[13px] text-muted">Nothing matches “{q}”.</div>}
+        <div ref={listRef} id="qm-palette-list" role="listbox" aria-label="Results" className="max-h-[52vh] overflow-y-auto p-2">
+          {results.length === 0 && (
+            <div role="status" className="px-3 py-10 text-center text-[13px] text-muted">
+              Nothing matches “{q}”.
+            </div>
+          )}
           {results.map((e, i) => {
             const header = e.group !== lastGroup ? e.group : null;
             lastGroup = e.group;
             return (
               <React.Fragment key={e.id}>
-                {header && <div className="qm-eyebrow px-3 pt-3 pb-1.5">{header}</div>}
+                {header && (
+                  <div role="presentation" className="qm-eyebrow px-3 pt-3 pb-1.5">
+                    {header}
+                  </div>
+                )}
                 <button
                   type="button"
+                  role="option"
+                  id={`qm-palette-opt-${i}`}
+                  aria-selected={i === cursor}
+                  tabIndex={-1}
                   data-idx={i}
                   onMouseMove={() => setCursor(i)}
                   onClick={() => choose(e)}
                   className={cn(
-                    "flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left cursor-pointer",
+                    "flex w-full min-h-[44px] items-center gap-3 rounded-xl px-3 py-2.5 text-left cursor-pointer",
                     i === cursor ? "bg-ember-soft" : "hover:bg-sunk"
                   )}
                 >

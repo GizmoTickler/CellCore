@@ -11,9 +11,8 @@ import { MwanView } from "./admin/MwanView";
 import { NetStatusView } from "./admin/NetStatusView";
 import { DhcpView } from "./admin/DhcpView";
 import { ToolsView } from "./admin/ToolsView";
-import { BackupView } from "./admin/BackupView";
 
-const ADMIN_TABS = ["system", "access", "services", "cron", "processes", "software", "firewall", "mwan3", "status", "dhcp", "tools", "backup"] as const;
+const ADMIN_TABS = ["system", "access", "services", "cron", "processes", "software", "firewall", "mwan3", "status", "dhcp", "tools"] as const;
 type AdminTab = (typeof ADMIN_TABS)[number];
 
 export function AdminPage() {
@@ -33,7 +32,6 @@ export function AdminPage() {
         {tab === "status" && <NetStatusView />}
         {tab === "dhcp" && <DhcpView />}
         {tab === "tools" && <ToolsView />}
-        {tab === "backup" && <BackupView />}
       </div>
     </div>
   );

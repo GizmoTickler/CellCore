@@ -4,11 +4,12 @@ import { ArrowDown, ArrowUp, BarChart3, CalendarDays, Save, Trash2 } from "lucid
 import { apiFetch } from "../../lib/api";
 import { useDraft } from "../../lib/draft";
 import { cn, formatBytes } from "../../lib/utils";
+import { gbToBytes, quotaBytesToGbField } from "../../lib/format.ts";
 import { useWsStore } from "../../stores/ws-store";
 import { useToastStore } from "../../stores/toast-store";
 import type { DataUsageState } from "../../types/cellcore";
 import type { UsageCycle } from "../../types/obs";
-import { Badge, Button, Card, CardHeader, Input, Meter, Modal, SegmentedTabs, Switch } from "../../components/ui";
+import { Badge, Button, Card, CardHeader, Input, Meter, Modal, QueryErrors, SegmentedTabs, Switch, TypedConfirm } from "../../components/ui";
 import { ApplyNote, BigValue, FieldLabel, splitUnit } from "./shared";
 
 type Range = "14" | "30";
@@ -79,6 +80,7 @@ export function UsageView({ usage: queryUsage, loading }: { usage: DataUsageStat
   const [range, setRange] = useState<Range>("14");
   const [picked, setPicked] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [resetTyped, setResetTyped] = useState(false);
 
   // Merge fresh REST daily/monthly/policy data with live 1 Hz WebSocket summary counters.
   const usage = useMemo<DataUsageState | null>(() => {
@@ -105,10 +107,10 @@ export function UsageView({ usage: queryUsage, loading }: { usage: DataUsageStat
     ""
   );
   const [cycleDayInput, setCycleDayInput, cycleDayD] = useDraft(usage ? String(usage.billingCycleDay || 1) : null, "1");
-  const [quotaGiBInput, setQuotaGiBInput, quotaD] = useDraft(
-    usage?.quotaBytes && usage.quotaBytes > 0 ? String(Math.round(usage.quotaBytes / (1024 * 1024 * 1024))) : null,
-    ""
-  );
+  // Plans are sold in decimal GB. A cap saved by an older version as whole GiB is shown as the
+  // number the owner typed and stored as real GB on the next save.
+  const quotaField = quotaBytesToGbField(usage?.quotaBytes);
+  const [quotaGiBInput, setQuotaGiBInput, quotaD] = useDraft(quotaField.gb != null ? String(quotaField.gb) : null, "");
 
   const stats = useMemo(() => {
     const daily = usage?.daily ?? [];
@@ -166,7 +168,7 @@ export function UsageView({ usage: queryUsage, loading }: { usage: DataUsageStat
     try {
       const day = Math.min(31, Math.max(1, Number(cycleDayInput) || 1));
       const gib = quotaGiBInput.trim() ? Number(quotaGiBInput) : 0;
-      const quotaBytes = Number.isFinite(gib) && gib > 0 ? Math.round(gib * 1024 * 1024 * 1024) : null;
+      const quotaBytes = Number.isFinite(gib) && gib > 0 ? gbToBytes(gib) : null;
       const res = await apiFetch<{ dataUsage?: DataUsageState }>("/api/v1/network/data-usage", {
         method: "POST",
         body: JSON.stringify({ billingCycleDay: day, quotaBytes }),
@@ -222,9 +224,10 @@ export function UsageView({ usage: queryUsage, loading }: { usage: DataUsageStat
 
   return (
     <div className="space-y-6">
+      <QueryErrors queries={[["billing cycle totals", cycleQuery]]} />
       <div className="grid gap-5 lg:grid-cols-12">
         {/* Hero: this month's total, split into download / upload. */}
-        <Card className="lg:col-span-8 min-w-0 relative overflow-hidden qm-grain">
+        <Card className="lg:col-span-8 min-w-0 relative overflow-hidden">
           <div className="relative space-y-5">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
@@ -481,10 +484,15 @@ export function UsageView({ usage: queryUsage, loading }: { usage: DataUsageStat
               <Input id="cycle-day" type="number" min={1} max={31} value={cycleDayInput} onChange={(e) => setCycleDayInput(e.target.value)} className="qm-tabular" />
             </div>
             <div>
-              <FieldLabel htmlFor="quota" term="GiB">Cap per cycle</FieldLabel>
+              <FieldLabel htmlFor="quota" term="GB">Cap per cycle</FieldLabel>
               <Input id="quota" type="number" min={0} value={quotaGiBInput} onChange={(e) => setQuotaGiBInput(e.target.value)} placeholder="0 = no cap" className="qm-tabular" />
             </div>
           </div>
+          {quotaField.legacyBinary && !quotaD.dirty && (
+            <p className="text-[12px] text-muted">
+              This cap was stored in binary units ({formatBytes(usage?.quotaBytes ?? 0)}). Save the plan once to store it as exactly {quotaField.gb} GB.
+            </p>
+          )}
           {cycleDayNum >= 29 && (
             <p className="text-[12px] text-muted">In shorter months the cycle renews on the last day of the month.</p>
           )}
@@ -536,11 +544,12 @@ export function UsageView({ usage: queryUsage, loading }: { usage: DataUsageStat
           This permanently deletes every daily and monthly total stored on the gateway. Counting starts again from zero; your plan
           settings are kept. It can't be undone.
         </p>
+        {confirmReset && <TypedConfirm className="mt-4" word="clear" onMatch={setResetTyped} />}
         <div className="mt-5 flex flex-wrap justify-end gap-2">
           <Button variant="ghost" onClick={() => setConfirmReset(false)}>
             Keep history
           </Button>
-          <Button variant="danger" onClick={resetDataUsage} disabled={busy === "usage-reset"}>
+          <Button variant="danger" onClick={resetDataUsage} disabled={busy === "usage-reset" || !resetTyped}>
             <Trash2 className="h-3.5 w-3.5" />
             Clear history
           </Button>

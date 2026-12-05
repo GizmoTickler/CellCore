@@ -6,7 +6,7 @@ import { cn } from "../lib/utils";
 import { useToastStore } from "../stores/toast-store";
 import { navigate, useRouteStore, useSubRoute } from "../stores/route-store";
 import type { DataUsageState } from "../types/cellcore";
-import { Button, PageHeader, Skeleton } from "../components/ui";
+import { Button, PageHeader, QueryErrors, Skeleton } from "../components/ui";
 import type { NetMutator, NetworkLanResponse } from "./network/shared";
 import { LanView } from "./network/LanView";
 import { PolicyView } from "./network/PolicyView";
@@ -89,6 +89,9 @@ export function NetworkPage() {
         }
       />
 
+      <QueryErrors
+        queries={tab === "usage" ? [["data usage", usageQuery]] : tab === "lan" || tab === "policy" ? [["LAN settings", lanQuery]] : []}
+      />
       {tab === "lan" && <LanView d={d} loading={lanQuery.isLoading} net={net} />}
       {tab === "policy" && <PolicyView d={d} net={net} />}
       {tab === "usage" && <UsageView usage={usageQuery.data ?? null} loading={usageQuery.isLoading} />}

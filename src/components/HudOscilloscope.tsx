@@ -1,5 +1,14 @@
 import React, { useEffect, useRef } from "react";
 import { useEffectiveMotion } from "../lib/motion";
+import {
+  MIN_FRAME_MS,
+  alignStart,
+  easeOutCubic,
+  lerpInto,
+  sanitizeSeries,
+  seriesScale,
+  transitionProgress,
+} from "../lib/osc-transition.ts";
 import { cn } from "../lib/utils";
 
 export interface HudOscilloscopeProps {
@@ -69,12 +78,27 @@ function rgba(c: Rgb, a: number): string {
  * Computes Fritsch-Carlson monotone cubic tangents so throughput waveforms
  * stay silky smooth without dipping below zero or overshooting bursts.
  */
+interface CurveScratch {
+  dx: Float64Array;
+  slopes: Float64Array;
+  m: Float64Array;
+}
+
+function ensureScratch(scratch: CurveScratch, n: number): void {
+  if (scratch.m.length < n) {
+    scratch.dx = new Float64Array(n);
+    scratch.slopes = new Float64Array(n);
+    scratch.m = new Float64Array(n);
+  }
+}
+
 function traceMonotoneCurve(
   ctx: CanvasRenderingContext2D,
   xs: number[],
   ys: number[],
+  n: number,
+  scratch: CurveScratch,
 ): void {
-  const n = xs.length;
   if (n === 0) return;
   ctx.moveTo(xs[0], ys[0]);
   if (n === 1) return;
@@ -83,15 +107,14 @@ function traceMonotoneCurve(
     return;
   }
 
-  const dx = new Float64Array(n - 1);
-  const slopes = new Float64Array(n - 1);
+  ensureScratch(scratch, n);
+  const { dx, slopes, m } = scratch;
   for (let i = 0; i < n - 1; i++) {
     const d = xs[i + 1] - xs[i] || 1;
     dx[i] = d;
     slopes[i] = (ys[i + 1] - ys[i]) / d;
   }
 
-  const m = new Float64Array(n);
   m[0] = slopes[0];
   m[n - 1] = slopes[n - 2];
   for (let i = 1; i < n - 1; i++) {
@@ -127,6 +150,16 @@ function traceMonotoneCurve(
   }
 }
 
+/**
+ * Throughput waveform. Draws only when something changed:
+ * - a new sample starts one short eased transition (about 280 ms, capped near 30 fps), then the
+ *   loop stops until the next sample;
+ * - nothing is drawn while the tab is hidden or the canvas is scrolled out of view; the latest
+ *   data is drawn once when it comes back;
+ * - reduced motion draws each sample once with no transition.
+ * The breathing halo at the leading edge is a DOM element animated on the compositor
+ * (transform/opacity), not a canvas redraw.
+ */
 export const HudOscilloscope = React.memo(function HudOscilloscope({
   values,
   color,
@@ -137,45 +170,59 @@ export const HudOscilloscope = React.memo(function HudOscilloscope({
   const motion = useEffectiveMotion();
   const wrapRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const haloRef = useRef<HTMLSpanElement>(null);
 
   const stateRef = useRef<{
-    target: number[];
+    from: number[];
+    to: number[];
     display: number[];
-    targetMax: number;
+    fromMax: number;
+    toMax: number;
     displayMax: number;
+    startedAt: number;
     width: number;
     height: number;
     dpr: number;
     strokeRgb: Rgb;
     gridColor: string;
+    gradient: CanvasGradient | null;
+    xs: number[];
+    ys: number[];
+    scratch: CurveScratch;
     motion: "full" | "balanced" | "reduced";
     rafId: number | null;
-    lastFrameTime: number;
     lastDrawTime: number;
+    visible: boolean;
+    dirty: boolean;
   }>({
-    target: [],
+    from: [],
+    to: [],
     display: [],
-    targetMax: 1,
+    fromMax: 1,
+    toMax: 1,
     displayMax: 1,
+    startedAt: 0,
     width: 0,
     height,
     dpr: 1,
     strokeRgb: FALLBACK_RGB,
     gridColor: "rgba(148, 198, 255, 0.14)",
+    gradient: null,
+    xs: [],
+    ys: [],
+    scratch: { dx: new Float64Array(0), slopes: new Float64Array(0), m: new Float64Array(0) },
     motion,
     rafId: null,
-    lastFrameTime: 0,
     lastDrawTime: 0,
+    visible: true,
+    dirty: false,
   });
 
-  const drawRef = useRef<(now: number) => void>(() => {});
-  const startLoopRef = useRef<() => void>(() => {});
+  const requestRef = useRef<(animate: boolean) => void>(() => {});
 
-  // Keep refs updated for motion & height
   stateRef.current.motion = motion;
   stateRef.current.height = height;
 
-  // Core setup: ResizeObserver, MutationObserver (skin/dark), visibilitychange, and draw/RAF loop
   useEffect(() => {
     const wrap = wrapRef.current;
     const canvas = canvasRef.current;
@@ -183,34 +230,33 @@ export const HudOscilloscope = React.memo(function HudOscilloscope({
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
     const s = stateRef.current;
+    const nowMs = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
 
     const refreshColors = () => {
-      const resolvedStroke = resolveCssColor(color);
-      s.strokeRgb = parseRgb(resolvedStroke);
-      const lineCss = resolveCssColor("var(--qm-line)");
-      const lineRgb = parseRgb(lineCss);
-      s.gridColor = rgba(lineRgb, 0.35);
+      s.strokeRgb = parseRgb(resolveCssColor(color));
+      s.gridColor = rgba(parseRgb(resolveCssColor("var(--qm-line)")), 0.35);
+      s.gradient = null;
     };
 
     const resizeCanvas = () => {
       const rect = wrap.getBoundingClientRect();
       const w = Math.max(0, Math.round(rect.width));
       const h = Math.max(1, Math.round(rect.height || s.height));
-      const dpr = Math.min(3, typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1);
+      const dpr = Math.min(2, typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1);
       s.width = w;
       s.height = h;
       s.dpr = dpr;
+      s.gradient = null;
       if (w > 0 && h > 0) {
         canvas.width = Math.round(w * dpr);
         canvas.height = Math.round(h * dpr);
       }
     };
 
-    const draw = (now: number) => {
+    const draw = () => {
       const { width: w, height: h, dpr, display, displayMax, strokeRgb, gridColor } = s;
       if (w <= 0 || h <= 0) return;
 
-      ctx.save();
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, w, h);
 
@@ -220,9 +266,9 @@ export const HudOscilloscope = React.memo(function HudOscilloscope({
       const plotW = Math.max(1, w - padR);
       const plotH = Math.max(1, h - padT - padB);
 
-      // Subtle 2-hairline horizontal grid
       ctx.strokeStyle = gridColor;
       ctx.lineWidth = 1;
+      ctx.shadowBlur = 0;
       ctx.beginPath();
       const y1 = Math.round(padT + plotH * 0.33) + 0.5;
       const y2 = Math.round(padT + plotH * 0.67) + 0.5;
@@ -232,239 +278,203 @@ export const HudOscilloscope = React.memo(function HudOscilloscope({
       ctx.lineTo(w, y2);
       ctx.stroke();
 
+      const halo = haloRef.current;
       const n = display.length;
       if (n < 2) {
-        ctx.restore();
+        if (halo) halo.style.opacity = "0";
         return;
       }
 
       const maxScale = Math.max(1e-4, displayMax);
       const stepX = plotW / (n - 1);
-      const xs: number[] = new Array(n);
-      const ys: number[] = new Array(n);
+      const xs = s.xs;
+      const ys = s.ys;
+      if (xs.length < n) {
+        xs.length = n;
+        ys.length = n;
+      }
       for (let i = 0; i < n; i++) {
         xs[i] = i * stepX;
         const norm = Math.max(0, Math.min(1, display[i] / maxScale));
         ys[i] = padT + (1 - norm) * plotH;
       }
 
-      // Vertical gradient wash beneath the waveform
-      const grad = ctx.createLinearGradient(0, padT, 0, padT + plotH + padB);
-      grad.addColorStop(0, rgba(strokeRgb, 0.28));
-      grad.addColorStop(0.75, rgba(strokeRgb, 0.06));
-      grad.addColorStop(1, rgba(strokeRgb, 0));
+      if (!s.gradient) {
+        const grad = ctx.createLinearGradient(0, padT, 0, padT + plotH + padB);
+        grad.addColorStop(0, rgba(strokeRgb, 0.28));
+        grad.addColorStop(0.75, rgba(strokeRgb, 0.06));
+        grad.addColorStop(1, rgba(strokeRgb, 0));
+        s.gradient = grad;
+      }
 
       ctx.beginPath();
-      traceMonotoneCurve(ctx, xs, ys);
+      traceMonotoneCurve(ctx, xs, ys, n, s.scratch);
       ctx.lineTo(xs[n - 1], h);
       ctx.lineTo(xs[0], h);
       ctx.closePath();
-      ctx.fillStyle = grad;
+      ctx.fillStyle = s.gradient;
       ctx.fill();
 
-      // Luminous waveform stroke
-      ctx.save();
-      ctx.beginPath();
-      traceMonotoneCurve(ctx, xs, ys);
-      ctx.strokeStyle = rgba(strokeRgb, 0.96);
-      ctx.lineWidth = 2;
       ctx.lineCap = "round";
       ctx.lineJoin = "round";
-      if (s.motion === "full") {
-        ctx.shadowColor = rgba(strokeRgb, 0.65);
-        ctx.shadowBlur = 8;
-      }
+      // Glow as a wide, faint under-stroke: no canvas shadowBlur (CPU-rasterised every frame).
+      ctx.beginPath();
+      traceMonotoneCurve(ctx, xs, ys, n, s.scratch);
+      ctx.strokeStyle = rgba(strokeRgb, 0.16);
+      ctx.lineWidth = 6;
       ctx.stroke();
-      ctx.restore();
+      ctx.strokeStyle = rgba(strokeRgb, 0.96);
+      ctx.lineWidth = 2;
+      ctx.stroke();
 
-      // Leading-edge live beam dot at rightmost sample
       const tipX = xs[n - 1];
       const tipY = ys[n - 1];
-      const breath = s.motion === "full" ? 0.5 + 0.5 * Math.sin(now * 0.0032) : 0.35;
-      const haloR = 4.8 + breath * 2.4;
-      const haloAlpha = s.motion === "full" ? 0.34 - breath * 0.16 : 0.22;
-
-      ctx.beginPath();
-      ctx.arc(tipX, tipY, haloR, 0, Math.PI * 2);
-      ctx.fillStyle = rgba(strokeRgb, haloAlpha);
-      ctx.fill();
-
-      ctx.save();
-      if (s.motion === "full") {
-        ctx.shadowColor = rgba(strokeRgb, 0.85);
-        ctx.shadowBlur = 7;
-      }
       ctx.beginPath();
       ctx.arc(tipX, tipY, 2.75, 0, Math.PI * 2);
       ctx.fillStyle = rgba(strokeRgb, 1);
       ctx.fill();
-      ctx.restore();
-
       ctx.beginPath();
       ctx.arc(tipX, tipY, 1.1, 0, Math.PI * 2);
       ctx.fillStyle = "rgba(255, 255, 255, 0.9)";
       ctx.fill();
 
-      ctx.restore();
+      if (halo) {
+        halo.style.opacity = "1";
+        halo.style.transform = `translate3d(${(tipX - 7).toFixed(1)}px, ${(tipY - 7).toFixed(1)}px, 0)`;
+        halo.style.color = rgba(strokeRgb, 1);
+      }
     };
 
     const cancelLoop = () => {
-      if (s.rafId !== null && typeof window !== "undefined") {
+      if (s.rafId !== null) {
         window.cancelAnimationFrame(s.rafId);
         s.rafId = null;
       }
-      s.lastFrameTime = 0;
+    };
+
+    const settle = () => {
+      s.display = s.to.slice();
+      s.displayMax = s.toMax;
+      s.startedAt = 0;
     };
 
     const tick = (now: number) => {
-      if (typeof document !== "undefined" && document.hidden) {
-        cancelLoop();
+      s.rafId = null;
+      if (document.hidden || !s.visible) {
+        s.dirty = true;
         return;
       }
-
-      // Throttle to ~30 fps in balanced mode
-      if (s.motion === "balanced" && s.lastDrawTime > 0 && now - s.lastDrawTime < 32) {
+      if (s.lastDrawTime > 0 && now - s.lastDrawTime < MIN_FRAME_MS) {
         s.rafId = window.requestAnimationFrame(tick);
         return;
       }
-
-      const dt = s.lastFrameTime > 0 ? Math.min(0.05, Math.max(0.001, (now - s.lastFrameTime) / 1000)) : 1 / 60;
-      s.lastFrameTime = now;
+      const t = transitionProgress(s.startedAt, now);
+      if (t >= 1) {
+        settle();
+        s.lastDrawTime = 0;
+        draw();
+        return; // transition finished: the loop sleeps until the next sample
+      }
+      const k = easeOutCubic(t);
+      lerpInto(s.display, s.from, s.to, k);
+      s.displayMax = s.fromMax + (s.toMax - s.fromMax) * k;
       s.lastDrawTime = now;
-
-      const valAlpha = 1 - Math.exp(-10 * dt);
-      const scaleAlpha = 1 - Math.exp(-6 * dt);
-      const eps = Math.max(1e-4, s.targetMax * 0.0015);
-      let settled = true;
-
-      for (let i = 0; i < s.target.length; i++) {
-        const diff = s.target[i] - s.display[i];
-        if (Math.abs(diff) > eps) {
-          s.display[i] += diff * valAlpha;
-          settled = false;
-        } else {
-          s.display[i] = s.target[i];
-        }
-      }
-
-      const maxDiff = s.targetMax - s.displayMax;
-      if (Math.abs(maxDiff) > eps) {
-        s.displayMax += maxDiff * scaleAlpha;
-        settled = false;
-      } else {
-        s.displayMax = s.targetMax;
-      }
-
-      draw(now);
-
-      // Keep RAF alive while converging, or for the gentle leading-edge halo breath in "full" mode
-      if (!settled || (s.motion === "full" && s.display.length >= 2)) {
-        s.rafId = window.requestAnimationFrame(tick);
-      } else {
-        s.rafId = null;
-        s.lastFrameTime = 0;
-      }
+      draw();
+      s.rafId = window.requestAnimationFrame(tick);
     };
 
-    const startLoop = () => {
-      if (typeof document !== "undefined" && document.hidden) {
+    /** Draw the current target; with `animate`, ease into it first. */
+    const request = (animate: boolean) => {
+      if (document.hidden || !s.visible) {
         cancelLoop();
+        settle();
+        s.dirty = true;
         return;
       }
-      if (s.motion === "reduced") {
+      if (!animate || s.motion === "reduced") {
         cancelLoop();
-        s.display = s.target.slice();
-        s.displayMax = s.targetMax;
-        draw(typeof performance !== "undefined" ? performance.now() : 0);
+        settle();
+        s.dirty = false;
+        draw();
         return;
       }
-      if (s.rafId === null && typeof window !== "undefined") {
-        s.lastFrameTime = 0;
-        s.rafId = window.requestAnimationFrame(tick);
-      }
+      s.dirty = false;
+      s.startedAt = nowMs();
+      if (s.rafId === null) s.rafId = window.requestAnimationFrame(tick);
     };
 
-    drawRef.current = draw;
-    startLoopRef.current = startLoop;
+    const redrawIfDirty = () => {
+      if (!document.hidden && s.visible && s.dirty) request(false);
+    };
+
+    requestRef.current = request;
 
     refreshColors();
     resizeCanvas();
-    startLoop();
+    request(false);
 
     let ro: ResizeObserver | null = null;
     if (typeof ResizeObserver !== "undefined") {
       ro = new ResizeObserver(() => {
         resizeCanvas();
-        draw(typeof performance !== "undefined" ? performance.now() : 0);
+        request(false);
       });
       ro.observe(wrap);
     }
 
+    let io: IntersectionObserver | null = null;
+    if (typeof IntersectionObserver !== "undefined") {
+      io = new IntersectionObserver((entries) => {
+        const entry = entries[entries.length - 1];
+        s.visible = entry ? entry.isIntersecting : true;
+        if (!s.visible) cancelLoop();
+        else redrawIfDirty();
+      });
+      io.observe(wrap);
+    }
+
     let mo: MutationObserver | null = null;
-    if (typeof MutationObserver !== "undefined" && typeof document !== "undefined") {
+    if (typeof MutationObserver !== "undefined") {
       mo = new MutationObserver(() => {
         refreshColors();
-        draw(typeof performance !== "undefined" ? performance.now() : 0);
+        request(false);
       });
-      mo.observe(document.documentElement, {
-        attributes: true,
-        attributeFilter: ["data-skin", "class"],
-      });
+      mo.observe(document.documentElement, { attributes: true, attributeFilter: ["data-skin", "class"] });
     }
 
     const onVisibilityChange = () => {
-      if (document.hidden) {
-        cancelLoop();
-      } else {
-        s.display = s.target.slice();
-        s.displayMax = s.targetMax;
-        draw(typeof performance !== "undefined" ? performance.now() : 0);
-        startLoop();
-      }
+      if (document.hidden) cancelLoop();
+      else redrawIfDirty();
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
 
     return () => {
       cancelLoop();
       ro?.disconnect();
+      io?.disconnect();
       mo?.disconnect();
       document.removeEventListener("visibilitychange", onVisibilityChange);
+      requestRef.current = () => {};
     };
   }, [color, height, motion]);
 
-  // Feed incoming 1 Hz data samples into the interpolation target buffer
+  // Each new sample (about 1 Hz) starts one bounded transition from what is on screen.
   useEffect(() => {
     const s = stateRef.current;
-    const clean = values.map((v) => (Number.isFinite(v) && v >= 0 ? v : 0));
-    let peak = 0;
-    for (let i = 0; i < clean.length; i++) {
-      if (clean[i] > peak) peak = clean[i];
+    const next = sanitizeSeries(values);
+    const first = s.display.length === 0;
+    s.from = alignStart(s.display, next);
+    s.fromMax = s.displayMax;
+    s.to = next;
+    s.toMax = seriesScale(next);
+    if (first) {
+      s.display = next.slice();
+      s.displayMax = s.toMax;
+      s.fromMax = s.toMax;
+    } else {
+      s.display = s.from.slice();
     }
-    const nextMax = Math.max(1e-3, peak * 1.12);
-
-    s.target = clean;
-    s.targetMax = nextMax;
-
-    if (s.motion === "reduced" || s.display.length === 0) {
-      s.display = clean.slice();
-      s.displayMax = nextMax;
-    } else if (clean.length === s.display.length + 1) {
-      s.display = [...s.display, s.display[s.display.length - 1] ?? clean[clean.length - 1]];
-    } else if (clean.length !== s.display.length) {
-      // Smoothly resample previous display buffer onto new length
-      const prev = s.display;
-      const nextDisplay = new Array<number>(clean.length);
-      for (let i = 0; i < clean.length; i++) {
-        const idx = clean.length <= 1 ? 0 : (i / (clean.length - 1)) * (prev.length - 1);
-        const lo = Math.floor(idx);
-        const hi = Math.min(prev.length - 1, lo + 1);
-        const f = idx - lo;
-        nextDisplay[i] = prev[lo] * (1 - f) + prev[hi] * f;
-      }
-      s.display = nextDisplay;
-    }
-
-    startLoopRef.current();
+    requestRef.current(!first);
   }, [values]);
 
   return (
@@ -473,8 +483,9 @@ export const HudOscilloscope = React.memo(function HudOscilloscope({
         ref={canvasRef}
         className="block h-full w-full"
         role="img"
-        aria-label={label ?? "Live telemetry oscilloscope"}
+        aria-label={label ?? "Live telemetry waveform"}
       />
+      <span ref={haloRef} aria-hidden className="qm-osc-halo" style={{ opacity: 0 }} />
     </div>
   );
 });

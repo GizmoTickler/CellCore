@@ -1,23 +1,18 @@
 import React from "react";
 import { Button, Modal } from "../../components/ui";
+import { TIER_LABEL, metricTone, signalPercent, tierOf } from "../../lib/signal.ts";
 import { cn } from "../../lib/utils";
 
 export type Tone = "jade" | "saffron" | "crimson" | "ember" | "muted";
 
-/** RSRP → semantic tone. Same thresholds as `signalQuality`, without SINR. */
+/** RSRP alone → tone and word, from the shared threshold table (lib/signal.ts). */
 export function rsrpTone(v: number | null | undefined): Tone {
-  if (v == null) return "muted";
-  if (v >= -98) return "jade";
-  if (v >= -108) return "saffron";
-  return "crimson";
+  return metricTone("rsrp", v);
 }
 
 export function rsrpWord(v: number | null | undefined): string {
-  if (v == null) return "No reading";
-  if (v >= -85) return "Excellent";
-  if (v >= -98) return "Strong";
-  if (v >= -108) return "Fair";
-  return "Weak";
+  const tier = tierOf("rsrp", v);
+  return tier ? TIER_LABEL[tier] : "No reading";
 }
 
 export const TONE_BG: Record<Tone, string> = {
@@ -44,10 +39,9 @@ export const TONE_SOFT: Record<Tone, string> = {
   muted: "bg-sunk",
 };
 
-/** RSRP mapped to 0–100 on a −130…−70 dBm scale. */
+/** RSRP on the shared display range, 0-100. */
 export function rsrpPct(v: number | null | undefined): number {
-  if (v == null) return 0;
-  return Math.max(3, Math.min(100, ((v + 130) / 60) * 100));
+  return signalPercent("rsrp", v, 3);
 }
 
 /** A compact horizontal signal bar with an optional reference tick. */

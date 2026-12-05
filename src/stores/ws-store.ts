@@ -1,6 +1,8 @@
 import { create } from "zustand";
 import { apiFetch } from "../lib/api";
+import { createHydrateGate } from "../lib/hydrate-gate.ts";
 import { pickActiveRmnetInterfaces } from "../lib/parsers";
+import { HIDDEN_PAUSE_AFTER_MS, mayPauseWhenHidden, wakeAction } from "../lib/visibility-policy.ts";
 import { useAuthStore } from "./auth-store";
 import { useObsStore } from "./obs-store";
 import type { FailoverStatus, ObsEvent } from "../types/obs";
@@ -36,13 +38,30 @@ const INITIAL_SPEEDTEST: SpeedtestLiveState = {
 
 let socket: WebSocket | null = null;
 let reconnectTimer: number | null = null;
-let hydrating = false;
 let lastHydrateAt = 0;
 let watchdog: number | null = null;
 let everOpened = false;
 let consecutiveFailures = 0;
 let wakeVisibilityHandler: (() => void) | null = null;
 let wakeOnlineHandler: (() => void) | null = null;
+let pageHideHandler: (() => void) | null = null;
+let pageShowHandler: (() => void) | null = null;
+let hiddenPauseTimer: number | null = null;
+let telemetryHolds = 0;
+
+/**
+ * Keep the telemetry socket open while the tab is hidden (Antenna Aim with voice guidance, a
+ * tracked reboot or update). Returns the release function.
+ */
+export function holdTelemetry(): () => void {
+  telemetryHolds += 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    telemetryHolds = Math.max(0, telemetryHolds - 1);
+  };
+}
 
 const SIGNAL_BUCKET_MS = 60_000;
 const SIGNAL_HISTORY_CAP = 180;
@@ -94,7 +113,8 @@ function normalizePing(raw: Partial<PingPoint>, fallbackTs = Date.now()): PingPo
   return {
     timestamp: String(raw.timestamp ?? new Date(fallbackTs).toISOString()),
     ts: typeof raw.ts === "number" ? raw.ts : Date.parse(String(raw.timestamp ?? "")) || fallbackTs,
-    host: String(raw.host ?? "8.8.8.8"),
+    // An unknown target stays empty; the UI must not name a host the gateway did not report.
+    host: raw.host ? String(raw.host) : "",
     latency: Number(raw.latency ?? 0),
     packetLoss: loss,
     packet_loss: loss,
@@ -159,7 +179,9 @@ export const useWsStore = create<WsStoreState>((set, get) => ({
   status: "disconnected",
   lastFrameAt: null,
   stale: false,
-  version: "4.0.0",
+  // Unknown until the gateway reports it; never a made-up number.
+  version: "",
+  paused: false,
   modem: null,
   signalHistory: { rsrp: [], sinr: [] },
   rsrqHistory: [],
@@ -224,54 +246,10 @@ export const useWsStore = create<WsStoreState>((set, get) => ({
     }
   },
 
-  hydrateBootstrap: async () => {
-    if (hydrating) return;
-    hydrating = true;
-    try {
-      const boot = await apiFetch<BootstrapPayload>("/api/v1/bootstrap");
-      lastHydrateAt = Date.now();
-      set((state) => {
-        const pings = Array.isArray(boot.pingHistory)
-          ? boot.pingHistory.map((p) => normalizePing(p)).slice(-180)
-          : state.pingHistory;
-        const ifaces = Array.isArray(boot.traffic?.interfaces) ? boot.traffic.interfaces : [];
-        const hist = Array.isArray(boot.traffic?.history) ? boot.traffic.history : state.traffic.history;
-        return {
-          hydrated: true,
-          version: boot.version || state.version,
-          modem: boot.modem ?? state.modem,
-          signalHistory: boot.signalHistory ?? state.signalHistory,
-          rsrqHistory: boot.rsrqHistory ?? state.rsrqHistory,
-          traffic: buildTrafficState(
-            ifaces,
-            hist,
-            state.traffic,
-            boot.traffic?.primaryIface,
-            boot.traffic?.lanIface
-          ),
-          dataUsage: boot.dataUsage ?? state.dataUsage,
-          usageSummary: boot.dataUsage?.usageSummary ?? state.usageSummary,
-          pingHistory: pings,
-          ping: pings[pings.length - 1] ?? state.ping,
-          memory: boot.memory ?? state.memory,
-          deviceUptime: normalizeUptime(boot.deviceUptime) ?? state.deviceUptime,
-          sessionUptime: normalizeUptime(boot.sessionUptime) ?? state.sessionUptime,
-          internals: boot.internals ?? state.internals,
-          settings: boot.settings ?? state.settings,
-          speedtest: boot.speedtest ?? state.speedtest,
-          speedtestHistory: Array.isArray(boot.speedtestHistory)
-            ? boot.speedtestHistory
-            : state.speedtestHistory,
-          antennaAlign: boot.antennaAlign ?? state.antennaAlign,
-          alerts: Array.isArray(boot.alerts) ? boot.alerts : state.alerts,
-        };
-      });
-    } catch {
-      set({ hydrated: true });
-    } finally {
-      hydrating = false;
-    }
-  },
+  // A speculative call runs in parallel with the session check at boot. The gate makes a real
+  // call that arrives meanwhile wait for it and, if it failed, run its own request, so a failed
+  // speculative attempt can never leave the signed-in console un-hydrated.
+  hydrateBootstrap: (opts) => hydrateGate(Boolean(opts?.speculative)),
 
   connect: () => {
     if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
@@ -286,7 +264,7 @@ export const useWsStore = create<WsStoreState>((set, get) => ({
     const host = window.location.host;
     // Authenticate via the HttpOnly SameSite=Strict qm_session cookie instead of leaking tokens into WS URLs.
     const url = `${proto}//${host}/api/v1/ws`;
-    set({ status: "connecting" });
+    set({ status: "connecting", paused: false });
     startWatchdog(get, set);
     attachWakeListeners(get, set);
 
@@ -517,6 +495,7 @@ export const useWsStore = create<WsStoreState>((set, get) => ({
     everOpened = false;
     consecutiveFailures = 0;
     detachWakeListeners();
+    clearHiddenPause();
     if (watchdog != null) {
       window.clearInterval(watchdog);
       watchdog = null;
@@ -530,11 +509,107 @@ export const useWsStore = create<WsStoreState>((set, get) => ({
       socket = null;
       ws.close();
     }
-    set({ status: "disconnected", stale: false });
+    set({ status: "disconnected", stale: false, paused: false });
   },
 }));
 
+/**
+ * One bootstrap request. Resolves true when the store was hydrated from the answer. For a
+ * speculative call a failure (a 401 is an ordinary "not signed in") must not redirect or mark
+ * the store as hydrated; a real call always ends hydrated so the console never waits forever.
+ */
+const hydrateGate = createHydrateGate(async (speculative) => {
+  const set = useWsStore.setState;
+  try {
+    const boot = await apiFetch<BootstrapPayload>("/api/v1/bootstrap", speculative ? { skipAuthRedirect: true } : undefined);
+    lastHydrateAt = Date.now();
+    set((state) => {
+      const pings = Array.isArray(boot.pingHistory)
+        ? boot.pingHistory.map((p) => normalizePing(p)).slice(-180)
+        : state.pingHistory;
+      const ifaces = Array.isArray(boot.traffic?.interfaces) ? boot.traffic.interfaces : [];
+      const hist = Array.isArray(boot.traffic?.history) ? boot.traffic.history : state.traffic.history;
+      return {
+        hydrated: true,
+        version: boot.version || state.version,
+        modem: boot.modem ?? state.modem,
+        signalHistory: boot.signalHistory ?? state.signalHistory,
+        rsrqHistory: boot.rsrqHistory ?? state.rsrqHistory,
+        traffic: buildTrafficState(
+          ifaces,
+          hist,
+          state.traffic,
+          boot.traffic?.primaryIface,
+          boot.traffic?.lanIface
+        ),
+        dataUsage: boot.dataUsage ?? state.dataUsage,
+        usageSummary: boot.dataUsage?.usageSummary ?? state.usageSummary,
+        pingHistory: pings,
+        ping: pings[pings.length - 1] ?? state.ping,
+        memory: boot.memory ?? state.memory,
+        deviceUptime: normalizeUptime(boot.deviceUptime) ?? state.deviceUptime,
+        sessionUptime: normalizeUptime(boot.sessionUptime) ?? state.sessionUptime,
+        internals: boot.internals ?? state.internals,
+        settings: boot.settings ?? state.settings,
+        speedtest: boot.speedtest ?? state.speedtest,
+        speedtestHistory: Array.isArray(boot.speedtestHistory)
+          ? boot.speedtestHistory
+          : state.speedtestHistory,
+        antennaAlign: boot.antennaAlign ?? state.antennaAlign,
+        alerts: Array.isArray(boot.alerts) ? boot.alerts : state.alerts,
+      };
+    });
+    return true;
+  } catch {
+    if (!speculative) set({ hydrated: true });
+    return false;
+  }
+});
+
+function clearHiddenPause() {
+  if (hiddenPauseTimer != null) {
+    window.clearTimeout(hiddenPauseTimer);
+    hiddenPauseTimer = null;
+  }
+}
+
+/**
+ * Close the socket because nobody is looking. Unlike `disconnect` this keeps the wake listeners,
+ * so the next visibility or pageshow event resumes the stream. The socket is detached before it is
+ * closed, so its close handler does not count a failure or schedule a retry.
+ */
+function pauseSocket(get: () => WsStoreState, set: (p: Partial<WsStoreState>) => void) {
+  clearHiddenPause();
+  if (reconnectTimer != null) {
+    window.clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  if (watchdog != null) {
+    window.clearInterval(watchdog);
+    watchdog = null;
+  }
+  if (socket) {
+    const ws = socket;
+    socket = null;
+    try {
+      ws.close();
+    } catch {
+      /* ignore */
+    }
+  }
+  if (!get().paused) set({ status: "disconnected", stale: false, paused: true });
+}
+
+function backgroundWork(s: WsStoreState) {
+  return {
+    speedtestRunning: Boolean(s.speedtest?.running),
+    alignActive: telemetryHolds > 0,
+    gatewayActionPending: false,
+  };
+}
+
 function handleWake(get: () => WsStoreState, set: (p: Partial<WsStoreState>) => void) {
+  clearHiddenPause();
   if (!useAuthStore.getState().authenticated) return;
   if (reconnectTimer != null) {
     window.clearTimeout(reconnectTimer);
@@ -543,24 +618,32 @@ function handleWake(get: () => WsStoreState, set: (p: Partial<WsStoreState>) => 
 
   const s = get();
   const frameAge = s.lastFrameAt != null ? Date.now() - s.lastFrameAt : Infinity;
+  const action = wakeAction({
+    socketOpen: socket != null && socket.readyState === WebSocket.OPEN,
+    socketConnecting: socket != null && socket.readyState === WebSocket.CONNECTING,
+    stale: s.stale,
+    frameAgeMs: frameAge,
+    staleAfterMs: STALE_AFTER_MS,
+  });
+  // A stream that delivered a frame moments ago is current: no refetch of the whole bootstrap.
+  if (action === "none") return;
 
-  if (!socket || socket.readyState === WebSocket.CLOSED || socket.readyState === WebSocket.CLOSING) {
-    consecutiveFailures = 0;
-    s.connect();
-  } else if (socket.readyState === WebSocket.OPEN && (s.stale || frameAge > STALE_AFTER_MS)) {
-    const dead = socket;
-    socket = null;
-    try {
-      dead.close();
-    } catch {
-      /* ignore */
+  if (action === "reconnect" || action === "redial") {
+    if (socket) {
+      const dead = socket;
+      socket = null;
+      try {
+        dead.close();
+      } catch {
+        /* ignore */
+      }
     }
     consecutiveFailures = 0;
     set({ status: "disconnected" });
     s.connect();
   }
 
-  // Pull fresh telemetry + observability immediately so mobile Safari wakes in <1 s.
+  // Pull fresh telemetry and observability right away so a phone waking up is current in under a second.
   void s.hydrateBootstrap();
   void useObsStore.getState().load();
 }
@@ -570,13 +653,33 @@ function attachWakeListeners(get: () => WsStoreState, set: (p: Partial<WsStoreSt
   wakeVisibilityHandler = () => {
     if (document.visibilityState === "visible") {
       handleWake(get, set);
+      return;
     }
+    // Hidden: after a grace period stop streaming to a tab nobody is looking at.
+    clearHiddenPause();
+    const check = () => {
+      hiddenPauseTimer = null;
+      if (document.visibilityState !== "hidden") return;
+      if (mayPauseWhenHidden(backgroundWork(get()))) pauseSocket(get, set);
+      // Background work (a running speed test, Antenna Aim) keeps the stream; look again later.
+      else hiddenPauseTimer = window.setTimeout(check, HIDDEN_PAUSE_AFTER_MS);
+    };
+    hiddenPauseTimer = window.setTimeout(check, HIDDEN_PAUSE_AFTER_MS);
   };
   wakeOnlineHandler = () => {
-    handleWake(get, set);
+    if (document.visibilityState === "visible") handleWake(get, set);
+  };
+  // Entering the back/forward cache with an open socket makes the page ineligible for it.
+  pageHideHandler = () => {
+    if (mayPauseWhenHidden(backgroundWork(get()))) pauseSocket(get, set);
+  };
+  pageShowHandler = () => {
+    if (document.visibilityState === "visible") handleWake(get, set);
   };
   document.addEventListener("visibilitychange", wakeVisibilityHandler);
   window.addEventListener("online", wakeOnlineHandler);
+  window.addEventListener("pagehide", pageHideHandler);
+  window.addEventListener("pageshow", pageShowHandler);
 }
 
 function detachWakeListeners() {
@@ -587,6 +690,14 @@ function detachWakeListeners() {
   if (wakeOnlineHandler) {
     window.removeEventListener("online", wakeOnlineHandler);
     wakeOnlineHandler = null;
+  }
+  if (pageHideHandler) {
+    window.removeEventListener("pagehide", pageHideHandler);
+    pageHideHandler = null;
+  }
+  if (pageShowHandler) {
+    window.removeEventListener("pageshow", pageShowHandler);
+    pageShowHandler = null;
   }
 }
 
