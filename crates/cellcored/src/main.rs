@@ -1,6 +1,7 @@
 mod acme;
 mod admin;
 mod appbackup;
+mod at_recovery;
 mod atguard;
 mod audit;
 mod auth;
@@ -490,6 +491,7 @@ async fn async_main() {
     revert::spawn(state.clone());
     hardening::spawn_dropbear_boot_watchdog(state.clone());
     spawn_background_tasks(state.clone(), rf_refresh_rx);
+    at_recovery::spawn(state.clone());
     spawn_liveness_watchdog(&state);
     ipc::spawn_ipc_server(state.clone(), enforce_uhttpd_loopback);
 

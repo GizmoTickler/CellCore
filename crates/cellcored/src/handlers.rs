@@ -4016,7 +4016,16 @@ pub async fn get_health(State(ctx): State<HttpCtx>) -> Response {
     let reg_ok = matches!(c5greg.stat, Some(1) | Some(5)) || matches!(cereg.stat, Some(1) | Some(5));
     let reg_detail = if c5greg.stat.is_some() { c5greg.label } else { cereg.label };
 
+    let at_channel = crate::at_recovery::status_json(
+        ctx.app.smd.stats(),
+        crate::state::mono_ms(),
+        crate::safemode::active(),
+        crate::obs::failover::is_active(),
+    );
+    let (at_ok, at_detail) = crate::at_recovery::health_check(&at_channel);
+
     let checks = vec![
+        serde_json::json!({ "label": "AT Command Channel", "ok": at_ok, "detail": at_detail }),
         serde_json::json!({ "label": "SIM Card Status", "ok": cpin, "detail": if cpin { "CPIN READY" } else { "Check SIM" } }),
         serde_json::json!({ "label": "5G NR Registration", "ok": reg_ok, "detail": reg_detail }),
         serde_json::json!({ "label": wwan_label, "ok": wwan_up, "detail": if wwan_up { "Data Bearer UP" } else { "Disconnected" } }),
@@ -4026,7 +4035,8 @@ pub async fn get_health(State(ctx): State<HttpCtx>) -> Response {
         .iter()
         .filter(|c| c.get("ok").and_then(|x| x.as_bool()) == Some(true))
         .count();
-    Json(serde_json::json!({ "checks": checks, "passed": passed, "total": 4 })).into_response()
+    let total = checks.len();
+    Json(serde_json::json!({ "checks": checks, "passed": passed, "total": total, "atChannel": at_channel })).into_response()
 }
 
 fn is_secret_diag_key(key: &str) -> bool {

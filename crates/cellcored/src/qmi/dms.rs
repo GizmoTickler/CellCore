@@ -11,7 +11,6 @@ use super::{
 
 pub const DMS_GET_DEVICE_REV_ID: u16 = 0x0023;
 pub const DMS_GET_OPERATING_MODE: u16 = 0x002D;
-#[allow(dead_code)]
 pub const DMS_SET_OPERATING_MODE: u16 = 0x002E;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,7 +80,6 @@ pub async fn get_operating_mode(client: &dyn QmiClient) -> Result<OperatingMode,
     Ok(OperatingMode::from_raw(raw))
 }
 
-#[allow(dead_code)]
 pub async fn set_operating_mode(client: &dyn QmiClient, mode: u8) -> Result<(), QmiError> {
     let mut w = TlvWriter::new();
     w.push_u8(0x01, mode);

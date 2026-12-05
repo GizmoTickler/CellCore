@@ -85,6 +85,16 @@ pub struct SmdStats {
     /// Successful opens of the AT device (1 after the first). Capability
     /// probes cached "for this connection" are keyed on it.
     pub port_opens: AtomicU64,
+    /// Wedge tracking that, unlike the per-fd counters in the actor, survives
+    /// a reopen (see `at_recovery`). `mono_ms()` of the first failure (a
+    /// timeout, a broken or unopenable port) since the modem last answered
+    /// anything; 0 while it answers.
+    pub silent_since_ms: AtomicU64,
+    /// `mono_ms()` of the most recent such failure.
+    pub last_failure_ms: AtomicU64,
+    /// Reopen cycles (port dropped as wedged or broken, or an open that
+    /// failed) since the modem last answered.
+    pub failed_cycles: AtomicU64,
     /// Non-cumulative per-bucket counts for completed commands.
     pub latency_buckets: [AtomicU64; LATENCY_BUCKETS_US.len()],
     pub latency_count: AtomicU64,
@@ -256,6 +266,28 @@ impl SmdStats {
         let mut rows = self.per_command.lock().unwrap_or_else(|e| e.into_inner()).clone();
         rows.sort_by_key(|r| std::cmp::Reverse(r.total_us));
         rows
+    }
+
+    /// The modem answered (a final result code, or a resync probe): the
+    /// channel is not wedged, whatever happened before.
+    pub(crate) fn note_answered(&self) {
+        self.silent_since_ms.store(0, AtomicOrdering::Relaxed);
+        self.failed_cycles.store(0, AtomicOrdering::Relaxed);
+    }
+
+    /// A command went unanswered, or the port could not be used.
+    pub(crate) fn note_failure(&self) {
+        let now = crate::state::mono_ms().max(1);
+        let _ = self
+            .silent_since_ms
+            .compare_exchange(0, now, AtomicOrdering::Relaxed, AtomicOrdering::Relaxed);
+        self.last_failure_ms.store(now, AtomicOrdering::Relaxed);
+    }
+
+    /// The port was given up (or could not be opened) while silent.
+    pub(crate) fn note_failed_cycle(&self) {
+        self.note_failure();
+        self.failed_cycles.fetch_add(1, AtomicOrdering::Relaxed);
     }
 
     fn dequeued(&self) {
@@ -1610,7 +1642,19 @@ impl Actor {
         if self.port.is_some() {
             return Ok(());
         }
-        let res = (self.opener)().and_then(Port::start);
+        let reopening_after_failure = self.stats.silent_since_ms.load(AtomicOrdering::Relaxed) != 0;
+        let res = (self.opener)()
+            .inspect(|&fd| {
+                if reopening_after_failure {
+                    // Drop whatever the previous, wedged fd left queued in the
+                    // driver in either direction. Best effort: a channel that
+                    // is not a tty answers ENOTTY, which changes nothing.
+                    unsafe {
+                        libc::tcflush(fd, libc::TCIOFLUSH);
+                    }
+                }
+            })
+            .and_then(Port::start);
         match res {
             Ok(p) => {
                 self.port = Some(p);
@@ -1633,6 +1677,7 @@ impl Actor {
             }
             Err(e) => {
                 self.healthy.store(false, AtomicOrdering::Relaxed);
+                self.stats.note_failed_cycle();
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 Err(e)
             }
@@ -1673,6 +1718,7 @@ impl Actor {
             let probe_answered = self.probe_sent.take().is_some();
             if probe_answered {
                 self.sync_gen += 1;
+                self.stats.note_answered();
             }
             if probe_answered || self.unresponsive {
                 self.healthy.store(true, AtomicOrdering::Relaxed);
@@ -1705,6 +1751,7 @@ impl Actor {
         self.consecutive_resync_failures = 0;
         self.consecutive_timeouts = 0;
         self.healthy.store(false, AtomicOrdering::Relaxed);
+        self.stats.note_failed_cycle();
         format!("Broken SMD stream: {err}")
     }
 
@@ -2009,6 +2056,7 @@ impl Actor {
         let st = &self.stats;
         match res {
             Ok(r) => {
+                st.note_answered();
                 st.commands_total.fetch_add(1, AtomicOrdering::Relaxed);
                 st.observe_latency_us(self.last_latency_us);
                 if !r.ok {
@@ -2025,6 +2073,16 @@ impl Actor {
                 } else {
                     &st.broken
                 };
+                // Silence is a command the modem was sent and did not answer,
+                // or a port that broke or would not open. Not a command that
+                // waited out its budget in the queue behind a long one, one a
+                // higher priority displaced, or a stray `>` prompt.
+                let not_silence = e.starts_with("AT command preempted")
+                    || e.ends_with("before it reached the modem")
+                    || e == "Unexpected prompt";
+                if !not_silence {
+                    st.note_failure();
+                }
                 counter.fetch_add(1, AtomicOrdering::Relaxed);
             }
         }
@@ -3584,6 +3642,11 @@ mod tests {
                 .await;
         }
         assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // The wedge is remembered beyond the dropped fd (at_recovery reads it).
+        let st = client.stats();
+        let silent_since = st.silent_since_ms.load(AtomicOrdering::Relaxed);
+        assert_ne!(silent_since, 0, "silence starts at the first unanswered command");
+        assert_eq!(st.failed_cycles.load(AtomicOrdering::Relaxed), 1);
 
         // Next call reopens onto port 2 and succeeds cleanly!
         let recovered = client
@@ -3593,6 +3656,44 @@ mod tests {
         assert!(recovered.ok);
         assert!(recovered.body.contains("+CFUN: 1"));
         assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 2);
+        // An answer ends the silence.
+        assert_eq!(st.silent_since_ms.load(AtomicOrdering::Relaxed), 0);
+        assert_eq!(st.failed_cycles.load(AtomicOrdering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn silence_is_counted_across_reopens_until_the_modem_answers() {
+        // A port that cannot be opened at all, then one that swallows
+        // everything: neither resets the silence the way a reopen resets the
+        // per-fd counters.
+        use std::io::Read;
+        use std::os::unix::io::IntoRawFd;
+        use std::os::unix::net::UnixStream;
+        let (a, mut b) = UnixStream::pair().unwrap();
+        let _t = std::thread::spawn(move || {
+            let mut buf = [0u8; 256];
+            while let Ok(n) = b.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+        let fds = std::sync::Mutex::new(VecDeque::from([Err("ENOENT".to_string()), Ok(a.into_raw_fd())]));
+        let client = SmdClient::spawn_with_opener(Box::new(move || {
+            fds.lock().unwrap().pop_front().unwrap_or_else(|| Err("no more fds".into()))
+        }));
+        let st = client.stats();
+        assert!(client.exec("AT", Priority::Interactive, Duration::from_millis(50)).await.is_err());
+        let first = st.silent_since_ms.load(AtomicOrdering::Relaxed);
+        assert_ne!(first, 0);
+        assert_eq!(st.failed_cycles.load(AtomicOrdering::Relaxed), 1);
+        for _ in 0..(MAX_CONSECUTIVE_RESYNC_FAILURES + 1) {
+            let _ = client.exec("AT", Priority::Interactive, Duration::from_millis(40)).await;
+        }
+        assert_eq!(st.port_opens.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(st.silent_since_ms.load(AtomicOrdering::Relaxed), first, "a reopen does not end the silence");
+        assert!(st.failed_cycles.load(AtomicOrdering::Relaxed) >= 2);
+        assert!(st.last_failure_ms.load(AtomicOrdering::Relaxed) >= first);
     }
 
     #[test]
