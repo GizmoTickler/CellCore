@@ -1,0 +1,157 @@
+{
+  "bearers": [
+    {
+      "apn": "",
+      "cid": 1,
+      "iface": "rmnet_data1",
+      "ipType": "IPV4V6",
+      "ipv4": "192.0.0.2",
+      "ipv4Dns1": "192.0.0.30",
+      "ipv4Dns2": null,
+      "ipv4Gateway": "192.0.0.1",
+      "ipv6": "2001:db8:168d:e450:792f:47fc:422d:ad6c",
+      "ipv6Dns1": "fd00:976a::9",
+      "ipv6Dns2": "fd00:976a::10",
+      "ipv6Gateway": "2001:db8:168d:e450:f8ac:ead5:61d6:85d",
+      "ipv6PrefixLength": 64,
+      "status": "CONNECTED"
+    }
+  ],
+  "carriers": [
+    {
+      "arfcn": 501390,
+      "band": "n41",
+      "bandwidthCode": 12,
+      "bandwidthMhz": 100.0,
+      "dlMimoLayers": 2,
+      "pcellState": null,
+      "pci": 589,
+      "role": "PCC",
+      "ulArfcn": null,
+      "ulBandwidthMhz": null,
+      "ulConfigured": true,
+      "ulMimoLayers": 2
+    },
+    {
+      "arfcn": 426530,
+      "band": "n66",
+      "bandwidthCode": 0,
+      "bandwidthMhz": 5.0,
+      "dlMimoLayers": 2,
+      "pcellState": 1,
+      "pci": 654,
+      "role": "SCC",
+      "ulArfcn": 346500,
+      "ulBandwidthMhz": 5.0,
+      "ulConfigured": true,
+      "ulMimoLayers": 1
+    },
+    {
+      "arfcn": 393410,
+      "band": "n25",
+      "bandwidthCode": 0,
+      "bandwidthMhz": 5.0,
+      "dlMimoLayers": 2,
+      "pcellState": 1,
+      "pci": 654,
+      "role": "SCC",
+      "ulArfcn": null,
+      "ulBandwidthMhz": null,
+      "ulConfigured": false,
+      "ulMimoLayers": 0
+    },
+    {
+      "arfcn": 521310,
+      "band": "n41",
+      "bandwidthCode": 11,
+      "bandwidthMhz": 90.0,
+      "dlMimoLayers": 2,
+      "pcellState": 1,
+      "pci": 589,
+      "role": "SCC",
+      "ulArfcn": null,
+      "ulBandwidthMhz": null,
+      "ulConfigured": false,
+      "ulMimoLayers": 0
+    }
+  ],
+  "internals": {
+    "autosleep": "off",
+    "bootSlot": "_a",
+    "cloudflaredHaConnections": 4,
+    "cloudflaredPresent": true,
+    "cloudflaredRunning": true,
+    "cloudflaredUp": true,
+    "conntrackCount": 287,
+    "conntrackHashsize": 16384,
+    "conntrackMax": 65536,
+    "ethSpeed": "2500Mb/s",
+    "keepAliveEnabled": false,
+    "lastReconcile": {
+      "actions": [
+        "Set nf_conntrack_helper=0 (was 1)",
+        "Set nf_conntrack_udp_timeout_stream=180 (was 60)",
+        "Set nf_conntrack_tcp_timeout_established=7200 (was 7440)"
+      ],
+      "autosleep": "off",
+      "conntrackHashsize": 16384,
+      "conntrackMax": 65536,
+      "pcieAspm": "default [performance] powersave powersupersave",
+      "timestamp": 1795643531,
+      "usbUdc": "a600000.dwc3",
+      "warnings": []
+    },
+    "mwan3Running": false,
+    "pcieAspm": "default [performance] powersave powersupersave",
+    "usbAdbPresent": false,
+    "usbController": "a600000.dwc3",
+    "usbUdc": "a600000.dwc3",
+    "usrdataAvailBytes": 227057664,
+    "usrdataTotalBytes": 276996096,
+    "usrdataUsedBytes": 49938432
+  },
+  "mimo": {
+    "rat": "NR5G",
+    "rsrp": [
+      -81.0,
+      -74.0,
+      -77.0,
+      -71.0
+    ],
+    "rsrq": [
+      -10.0,
+      -10.0,
+      -10.0,
+      -10.0
+    ],
+    "sinr": [
+      22.0,
+      22.0,
+      11.0,
+      11.0
+    ]
+  },
+  "operator": "T-Mobile",
+  "serving": {
+    "arfcn": 501390,
+    "band": "n41",
+    "cellId": "1A2B3C04E",
+    "dlBandwidthMhz": 100.0,
+    "duplexMode": "TDD",
+    "mcc": "310",
+    "mnc": "260",
+    "pci": 589,
+    "rat": "NR5G-SA",
+    "raw": "+QENG: \"servingcell\",\"NOCONN\",\"NR5G-SA\",\"TDD\",310,260,1A2B3C04E,589,00A1F0,501390,41,16,-75,-10,22,1,-",
+    "rsrp": -75.0,
+    "rsrq": -10.0,
+    "scsKhz": 30,
+    "sinr": 22.0,
+    "srxlev": null,
+    "state": "NOCONN",
+    "tac": "00A1F0",
+    "txPower": 19.0,
+    "ulBandwidthMhz": 100.0
+  },
+  "version": "2.1.1"
+}

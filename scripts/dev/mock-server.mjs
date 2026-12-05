@@ -1,0 +1,256 @@
+#!/usr/bin/env node
+/**
+ * Dev-only mock gateway. Serves the built console (`dist/`) and answers the daemon's HTTP API
+ * and telemetry WebSocket from fixtures, so every view can be looked at without a modem.
+ * Nothing here ships in the package.
+ *
+ *   npm run build && node scripts/dev/mock-server.mjs [--port 4173] [--dist dist]
+ *   open http://127.0.0.1:4173/
+ *
+ * Query parameters on the document URL (applied before the app boots, then stripped):
+ *
+ *   ?theme=light|dark|black|auto    appearance (auto follows the OS setting)
+ *   ?auth=0|1                       signed out / signed in (default 1)
+ *   ?scenario=<name>                which link state the fixtures describe (default "online")
+ *   ?setup=0                        show the first-run setup prompt
+ *
+ *   e.g. http://127.0.0.1:4173/?theme=dark&scenario=degraded#/cellular/signal
+ *
+ * Scenarios: online, degraded (weak signal, lossy probes), offline (probes get no reply),
+ * noservice, radio-off, failover (carrying failover traffic, 78 % of plan used), empty (fresh
+ * gateway: no history, events, messages or speed tests), stale (socket opens, no frames),
+ * down (session check answers 503), login-error (every sign-in attempt is refused).
+ *
+ * Signing in on the mock accepts any password except "wrong".
+ *
+ * Fixtures: `fixtures/modem-status.json` is a capture from a production gateway with the
+ * addresses and cell identity replaced. `fixtures/core.mjs` builds the bootstrap payload and the
+ * live frames around it; `fixtures/views.mjs` holds one entry per remaining GET endpoint. A GET
+ * that no fixture answers returns 404 and is listed at /__mock/log, so a view that still needs a
+ * fixture is easy to find. Writes (POST/PUT/DELETE) answer `{ "status": "success" }` unless a
+ * fixture says otherwise.
+ */
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import http from "node:http";
+import { dirname, extname, join, normalize, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { bootstrap, liveFrames, coreRoutes } from "./fixtures/core.mjs";
+import { viewRoutes } from "./fixtures/views.mjs";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const ROOT = resolve(HERE, "../..");
+
+const MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json",
+  ".webmanifest": "application/manifest+json",
+  ".woff2": "font/woff2",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+  ".txt": "text/plain; charset=utf-8",
+};
+
+export const SCENARIOS = ["online", "degraded", "offline", "noservice", "radio-off", "failover", "empty", "stale", "down", "login-error"];
+
+function cookies(req) {
+  const out = {};
+  for (const part of String(req.headers.cookie ?? "").split(";")) {
+    const i = part.indexOf("=");
+    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return out;
+}
+
+function json(res, status, body, headers = {}) {
+  res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", ...headers });
+  res.end(JSON.stringify(body));
+}
+
+function readBody(req) {
+  return new Promise((done) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const text = Buffer.concat(chunks).toString("utf8");
+      try {
+        done(JSON.parse(text));
+      } catch {
+        done({});
+      }
+    });
+  });
+}
+
+/** The inline script the document gets when the URL carries mock parameters. */
+function seedScript(params) {
+  const lines = [];
+  const theme = params.get("theme");
+  if (theme) {
+    lines.push(`localStorage.removeItem("qm-theme-v32");`);
+    if (theme === "auto") lines.push(`localStorage.removeItem("qm-theme-mode");localStorage.setItem("qm-skin","default");`);
+    else if (theme === "black") lines.push(`localStorage.setItem("qm-theme-mode","dark");localStorage.setItem("qm-skin","black");`);
+    else lines.push(`localStorage.setItem("qm-theme-mode",${JSON.stringify(theme)});localStorage.setItem("qm-skin","default");`);
+  }
+  const auth = params.get("auth") ?? "1";
+  lines.push(`document.cookie="mock_auth=${auth === "0" ? "0" : "1"};path=/";`);
+  lines.push(auth === "0" ? `localStorage.removeItem("qm-session-hint");` : `localStorage.setItem("qm-session-hint","1");`);
+  lines.push(`document.cookie="mock_scenario=${encodeURIComponent(params.get("scenario") ?? "online")};path=/";`);
+  lines.push(
+    params.get("setup") === "0"
+      ? `localStorage.removeItem("qm-setup-done");localStorage.removeItem("qm-setup-dismissed");`
+      : `localStorage.setItem("qm-setup-done","1");`
+  );
+  lines.push(`history.replaceState(null,"",location.pathname+location.hash);`);
+  return `<script>try{${lines.join("")}}catch(e){}</script>`;
+}
+
+/** Minimal RFC 6455 server side: text frames out, close/ping in. Enough for the console. */
+function wsAccept(req, socket) {
+  const key = req.headers["sec-websocket-key"];
+  const accept = createHash("sha1").update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+  socket.write(
+    ["HTTP/1.1 101 Switching Protocols", "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Accept: ${accept}`, "", ""].join("\r\n")
+  );
+  const send = (obj) => {
+    if (socket.destroyed) return;
+    const payload = Buffer.from(JSON.stringify(obj), "utf8");
+    let head;
+    if (payload.length < 126) head = Buffer.from([0x81, payload.length]);
+    else if (payload.length < 65536) {
+      head = Buffer.alloc(4);
+      head[0] = 0x81;
+      head[1] = 126;
+      head.writeUInt16BE(payload.length, 2);
+    } else {
+      head = Buffer.alloc(10);
+      head[0] = 0x81;
+      head[1] = 127;
+      head.writeBigUInt64BE(BigInt(payload.length), 2);
+    }
+    socket.write(Buffer.concat([head, payload]));
+  };
+  socket.on("data", (buf) => {
+    const op = buf[0] & 0x0f;
+    if (op === 0x8) socket.end(Buffer.from([0x88, 0x00]));
+    else if (op === 0x9) socket.write(Buffer.from([0x8a, 0x00]));
+  });
+  socket.on("error", () => socket.destroy());
+  return send;
+}
+
+export function createMockServer({ dist = join(ROOT, "dist"), quiet = true } = {}) {
+  const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
+  const routes = { ...viewRoutes, ...coreRoutes };
+  const log = { requests: [], unmocked: new Set() };
+
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url, "http://mock");
+    const path = url.pathname;
+    const ck = cookies(req);
+    const scenario = SCENARIOS.includes(ck.mock_scenario) ? ck.mock_scenario : "online";
+    const authed = ck.mock_auth !== "0";
+    const ctx = { scenario, version: pkg.version, url, now: Date.now() };
+
+    if (path === "/__mock/log") {
+      return json(res, 200, { unmocked: [...log.unmocked].sort(), requests: log.requests.slice(-400) });
+    }
+
+    if (path.startsWith("/api/")) {
+      log.requests.push(`${req.method} ${path}`);
+      if (!quiet) console.log(req.method, path);
+
+      if (path === "/api/v1/auth/status") {
+        if (scenario === "down") return json(res, 503, { error: "cellcored is starting" });
+        return json(res, 200, authed ? { authenticated: true, state: "valid", csrfToken: "mock-csrf", version: pkg.version } : { authenticated: false, state: "invalid" });
+      }
+      if (path === "/api/v1/auth/login" && req.method === "POST") {
+        const body = await readBody(req);
+        if (scenario === "login-error" || body.password === "wrong") {
+          return json(res, 401, { status: "failed", error: "Wrong password. 4 attempts left before a 5 minute lockout." });
+        }
+        return json(res, 200, { status: "success", csrfToken: "mock-csrf" }, { "set-cookie": "mock_auth=1; Path=/" });
+      }
+      if (path === "/api/v1/auth/logout") {
+        return json(res, 200, { status: "success" }, { "set-cookie": "mock_auth=0; Path=/" });
+      }
+      if (path === "/api/v1/public/preview") {
+        const b = bootstrap(ctx);
+        return json(res, 200, { operator: b.modem.operator, rat: b.modem.serving?.rat ?? null, signalTier: scenario === "degraded" ? "weak" : b.modem.serving ? "strong" : null });
+      }
+      if (!authed) return json(res, 401, { error: "Not signed in" });
+      if (path === "/api/v1/bootstrap") return json(res, 200, bootstrap(ctx));
+
+      const handler = routes[`${req.method} ${path}`] ?? (req.method === "GET" ? routes[path] : undefined);
+      if (handler !== undefined) {
+        const body = req.method === "GET" ? null : await readBody(req);
+        const out = typeof handler === "function" ? await handler({ ...ctx, body }) : handler;
+        if (out && typeof out === "object" && "__status" in out) {
+          const { __status, ...rest } = out;
+          return json(res, __status, rest);
+        }
+        return json(res, 200, out);
+      }
+      if (req.method === "GET") {
+        log.unmocked.add(path);
+        return json(res, 404, { error: `No fixture for ${path} (scripts/dev/fixtures/views.mjs)` });
+      }
+      await readBody(req);
+      return json(res, 200, { status: "success", ok: true });
+    }
+
+    // Static files, with the document as the fallback for unknown paths.
+    let file = normalize(join(dist, path === "/" ? "index.html" : path));
+    if (!file.startsWith(dist) || !existsSync(file) || !statSync(file).isFile()) {
+      if (extname(path)) {
+        res.writeHead(404);
+        return res.end("not found");
+      }
+      file = join(dist, "index.html");
+    }
+    if (file.endsWith("index.html")) {
+      let html = readFileSync(file, "utf8");
+      if ([...url.searchParams.keys()].length) html = html.replace(/<script[^>]*theme-init/, (m) => seedScript(url.searchParams) + m);
+      res.writeHead(200, { "content-type": MIME[".html"], "cache-control": "no-store" });
+      return res.end(html);
+    }
+    res.writeHead(200, { "content-type": MIME[extname(file)] ?? "application/octet-stream", "cache-control": "no-store" });
+    res.end(readFileSync(file));
+  });
+
+  server.on("upgrade", (req, socket) => {
+    const ck = cookies(req);
+    if (!req.url.startsWith("/api/v1/ws") || ck.mock_auth === "0") return socket.destroy();
+    const scenario = SCENARIOS.includes(ck.mock_scenario) ? ck.mock_scenario : "online";
+    const send = wsAccept(req, socket);
+    if (scenario === "stale") return;
+    let tick = 0;
+    const push = () => {
+      for (const frame of liveFrames({ scenario, version: pkg.version, now: Date.now() }, tick)) send(frame);
+      tick += 1;
+    };
+    push();
+    const timer = setInterval(push, 1000);
+    socket.on("close", () => clearInterval(timer));
+  });
+
+  return { server, log };
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const arg = (name, fallback) => {
+    const i = process.argv.indexOf(`--${name}`);
+    return i > 0 ? process.argv[i + 1] : fallback;
+  };
+  const port = Number(arg("port", "4173"));
+  const dist = resolve(arg("dist", join(ROOT, "dist")));
+  if (!existsSync(join(dist, "index.html"))) {
+    console.error(`No build at ${dist}. Run "npm run build" first.`);
+    process.exit(1);
+  }
+  const { server } = createMockServer({ dist, quiet: !process.argv.includes("--verbose") });
+  server.listen(port, "127.0.0.1", () => console.log(`Mock gateway on http://127.0.0.1:${port}/  (unmocked endpoints: /__mock/log)`));
+}
