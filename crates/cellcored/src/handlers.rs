@@ -4003,6 +4003,27 @@ pub async fn delete_data_usage(State(ctx): State<HttpCtx>) -> Response {
     Json(serde_json::json!({ "status": "success", "dataUsage": snap })).into_response()
 }
 
+/// The health check's registration row: `(ok, detail)`.
+///
+/// `+C5GREG`/`+CEREG` keep answering "registered" for a while after the modem
+/// has lost every cell (the NAS state lingers until its timers run out), so a
+/// registered stat alone is not trusted: when the modem's last poll reports no
+/// serving cell (`revert::no_serving_cell`, the same test the keep guard's
+/// `link_down` uses) the row says searching and fails.
+pub(crate) fn registration_row(
+    c5greg: crate::parsers::RegStateInfo,
+    cereg: crate::parsers::RegStateInfo,
+    no_serving_cell: bool,
+) -> (bool, String) {
+    let registered = |s: Option<i32>| matches!(s, Some(1) | Some(5));
+    let reg_ok = registered(c5greg.stat) || registered(cereg.stat);
+    if reg_ok && no_serving_cell {
+        return (false, "Searching (no serving cell)".into());
+    }
+    let detail = if c5greg.stat.is_some() { c5greg.label } else { cereg.label };
+    (reg_ok, detail)
+}
+
 pub async fn get_health(State(ctx): State<HttpCtx>) -> Response {
     let native_mode = crate::dataplane::is_native_mode();
     let mut cmds = vec![
@@ -4035,8 +4056,8 @@ pub async fn get_health(State(ctx): State<HttpCtx>) -> Response {
     };
     let wwan_label = if native_mode { "Native WWAN Session" } else { "QMAP WWAN Session" };
     let icmp_ok = icmp_ping_once("8.8.8.8", 9001).await.is_ok();
-    let reg_ok = matches!(c5greg.stat, Some(1) | Some(5)) || matches!(cereg.stat, Some(1) | Some(5));
-    let reg_detail = if c5greg.stat.is_some() { c5greg.label } else { cereg.label };
+    let no_cell = crate::revert::no_serving_cell(&*ctx.app.modem.read().await);
+    let (reg_ok, reg_detail) = registration_row(c5greg, cereg, no_cell);
 
     let at_channel = crate::at_recovery::status_json(
         ctx.app.smd.stats(),
@@ -4854,6 +4875,48 @@ pub async fn post_change_password(
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn registration_row_fails_while_the_modem_has_no_serving_cell() {
+        use crate::parsers::parse_reg_state;
+        let home5g = || parse_reg_state("+C5GREG: 2,1,\"1A2B\",\"0123ABCD\",11");
+        let home4g = || parse_reg_state("+CEREG: 2,1,\"1A2B\",\"0123ABCD\",7");
+        let none = || parse_reg_state("");
+
+        // The production case: the band trial left the modem with no serving
+        // cell, but +C5GREG still answered "registered (home)".
+        let mut snap = crate::state::ModemSnapshot { answering: Some(true), ..Default::default() };
+        let no_cell = crate::revert::no_serving_cell(&snap);
+        assert!(no_cell);
+        assert_eq!(crate::revert::link_down_reason(&snap), Some("no serving cell"), "same verdict as the keep guard");
+        assert_eq!(registration_row(home5g(), home4g(), no_cell), (false, "Searching (no serving cell)".into()));
+        assert_eq!(registration_row(none(), home4g(), no_cell), (false, "Searching (no serving cell)".into()));
+        // A serving cell with no band (e.g. "-") is still no serving cell.
+        snap.serving = Some(crate::parsers::ServingCellInfo { rat: "NR5G-SA".into(), band: "-".into(), ..Default::default() });
+        assert!(crate::revert::no_serving_cell(&snap));
+
+        // With a serving cell the modem's own stat stands.
+        snap.serving = Some(crate::parsers::ServingCellInfo { rat: "NR5G-SA".into(), band: "n41".into(), ..Default::default() });
+        let no_cell = crate::revert::no_serving_cell(&snap);
+        assert!(!no_cell);
+        assert_eq!(registration_row(home5g(), none(), no_cell), (true, "Registered (Home)".into()));
+        assert_eq!(registration_row(none(), home4g(), no_cell), (true, "Registered (Home)".into()));
+        assert_eq!(
+            registration_row(parse_reg_state("+C5GREG: 2,2"), none(), no_cell),
+            (false, "Searching".into())
+        );
+
+        // A silent modem says nothing about the radio: the stat stands.
+        let silent = crate::state::ModemSnapshot { answering: Some(false), ..Default::default() };
+        assert!(!crate::revert::no_serving_cell(&silent));
+        assert_eq!(registration_row(home5g(), none(), false), (true, "Registered (Home)".into()));
+
+        // Not registered stays not registered, with the modem's own label.
+        assert_eq!(
+            registration_row(parse_reg_state("+C5GREG: 2,0"), none(), true),
+            (false, "Not Registered".into())
+        );
+    }
 
     #[test]
     fn setup_required_is_answered_from_memory_once_settled() {

@@ -411,12 +411,7 @@ pub fn link_down_reason(m: &crate::state::ModemSnapshot) -> Option<&'static str>
     if m.answering != Some(true) {
         return None;
     }
-    let serving = m.serving.as_ref().is_some_and(|s| {
-        let rat = s.rat.trim();
-        let band = s.band.trim();
-        !rat.is_empty() && !rat.eq_ignore_ascii_case("UNKNOWN") && !band.is_empty() && band != "-"
-    });
-    if !serving {
+    if no_serving_cell(m) {
         return Some("no serving cell");
     }
     let session_down = !m.bearers.is_empty()
@@ -424,6 +419,19 @@ pub fn link_down_reason(m: &crate::state::ModemSnapshot) -> Option<&'static str>
             b.status.eq_ignore_ascii_case("CONNECTED") || b.ipv4.is_some() || b.ipv6.is_some()
         });
     session_down.then_some("no data session")
+}
+
+/// Whether a modem that answered its last poll reports no serving cell (no
+/// RAT, or no band). `false` when the modem is silent: then nothing is known.
+/// The one test of "no serving cell" shared by the keep guard above and the
+/// health check's registration row, so the two never disagree.
+pub fn no_serving_cell(m: &crate::state::ModemSnapshot) -> bool {
+    m.answering == Some(true)
+        && !m.serving.as_ref().is_some_and(|s| {
+            let rat = s.rat.trim();
+            let band = s.band.trim();
+            !rat.is_empty() && !rat.eq_ignore_ascii_case("UNKNOWN") && !band.is_empty() && band != "-"
+        })
 }
 
 /// Whether a radio change is on trial.
