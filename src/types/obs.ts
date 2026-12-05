@@ -29,7 +29,8 @@ export type EventType =
   | "sar_backoff"
   | "air_cipher_null"
   | "modem_ssr"
-  | "cell_lock_bypassed";
+  | "cell_lock_bypassed"
+  | "login_throttled";
 
 export interface ObsEvent {
   id: number;

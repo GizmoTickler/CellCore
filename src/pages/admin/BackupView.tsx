@@ -17,10 +17,9 @@ interface Inspect {
 }
 
 function authHeaders(): Headers {
-  const { token, csrfToken } = useAuthStore.getState();
+  const { csrfToken } = useAuthStore.getState();
   const h = new Headers();
   h.set("X-QM-CSRF", csrfToken || "1");
-  if (token && /^[0-9a-fA-F]{16,64}$/.test(token)) h.set("Authorization", `Bearer ${token}`);
   return h;
 }
 

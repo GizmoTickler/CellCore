@@ -24,9 +24,29 @@ pub const MAX_SESSIONS: usize = 64;
 pub const MAX_RATE_LIMIT_PEERS: usize = 256;
 const RATE_WINDOW_SECS: u64 = 60;
 const RATE_MAX_FAILS: u32 = 5;
+/// First lockout once a peer exceeds the window; doubles per repeat.
+const LOCKOUT_BASE_SECS: u64 = 60;
+const LOCKOUT_MAX_SECS: u64 = 1800;
+/// A peer's backoff level is forgotten after this long without attempts.
+const LOCKOUT_MEMORY_SECS: u64 = 3600;
+/// Password checks allowed across all peers that have not logged in
+/// recently: a burst, then one more every `GLOBAL_REFILL_SECS`.
+const GLOBAL_BURST: u32 = 30;
+const GLOBAL_REFILL_SECS: u64 = 10;
+/// Peers with a successful login in this period keep their own per-peer
+/// budget when the global one is exhausted (the owner is not locked out by
+/// someone else's guessing). The list is kept on flash, so it holds across
+/// daemon restarts, upgrades and reboots.
+const TRUSTED_PEER_SECS: u64 = 30 * 86_400;
+const MAX_TRUSTED_PEERS: usize = 16;
+/// A known peer's entry on flash is rewritten at most this often.
+const KNOWN_PEER_RESAVE_SECS: u64 = 86_400;
+/// Where the known-good login addresses are kept.
+pub const KNOWN_PEERS_FILE: &str = "/etc/cellcore/known-peers.json";
+const KNOWN_PEERS_FILE_MAX: u64 = 16 * 1024;
 /// sha-crypt cost grows with len(password)^2; real passwords are far shorter.
 pub const MAX_PASSWORD_LEN: usize = 256;
-/// At most this many password hashes are computed at once (2-core SoC).
+/// At most this many password hashes are computed at once (half the cores).
 pub const MAX_CONCURRENT_VERIFY: usize = 2;
 const VERIFY_SLOT_WAIT: Duration = Duration::from_secs(10);
 
@@ -44,19 +64,248 @@ pub struct SessionRecord {
     pub last_persisted_mono: Instant,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 struct RateEntry {
     window_start: Instant,
-    failures: u32,
+    attempts: u32,
+    /// Number of lockouts so far; the next one lasts `LOCKOUT_BASE_SECS << level`.
+    level: u32,
+    locked_until: Option<Instant>,
+    last_seen: Instant,
+}
+
+impl RateEntry {
+    fn new(now: Instant) -> Self {
+        Self { window_start: now, attempts: 0, level: 0, locked_until: None, last_seen: now }
+    }
+
+    /// Nothing left to remember: not locked, window over, backoff forgotten.
+    fn is_spent(&self, now: Instant) -> bool {
+        if self.locked_until.is_some_and(|t| t > now) {
+            return false;
+        }
+        let idle = now.saturating_duration_since(self.last_seen);
+        if self.level > 0 {
+            idle > Duration::from_secs(LOCKOUT_MEMORY_SECS)
+        } else {
+            idle > Duration::from_secs(RATE_WINDOW_SECS)
+        }
+    }
+
+    fn admit(&mut self, now: Instant) -> Result<(), Throttled> {
+        if let Some(until) = self.locked_until {
+            if until > now {
+                return Err(Throttled::peer(until.saturating_duration_since(now), false));
+            }
+            self.locked_until = None;
+            self.window_start = now;
+            self.attempts = 0;
+        }
+        if self.level > 0 && now.saturating_duration_since(self.last_seen) > Duration::from_secs(LOCKOUT_MEMORY_SECS) {
+            self.level = 0;
+        }
+        if now.saturating_duration_since(self.window_start) > Duration::from_secs(RATE_WINDOW_SECS) {
+            self.window_start = now;
+            self.attempts = 0;
+        }
+        if self.attempts >= RATE_MAX_FAILS {
+            let secs = LOCKOUT_BASE_SECS.saturating_mul(1u64 << self.level.min(16)).min(LOCKOUT_MAX_SECS);
+            self.level = (self.level + 1).min(16);
+            self.locked_until = Some(now + Duration::from_secs(secs));
+            self.last_seen = now;
+            return Err(Throttled::peer(Duration::from_secs(secs), true));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThrottleScope {
+    /// This peer (or the shared bucket for peers beyond the table) is locked out.
+    Peer,
+    /// The budget shared by all peers without a recent successful login is used up.
+    Global,
+}
+
+/// Why a password check was refused before any hashing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Throttled {
+    pub scope: ThrottleScope,
+    pub retry_after_secs: u64,
+    /// True on the attempt that started this lockout (alert once, not per attempt).
+    pub first: bool,
+}
+
+impl Throttled {
+    fn peer(wait: Duration, first: bool) -> Self {
+        Self { scope: ThrottleScope::Peer, retry_after_secs: wait.as_secs().max(1), first }
+    }
+}
+
+/// Root-password attempt limiter. Three layers, all checked before hashing:
+/// a per-peer window with exponential lockout, one shared bucket for peers
+/// that do not fit the bounded table (a live entry is never evicted to make
+/// room, so cycling source addresses cannot reset a counter), and a global
+/// budget for every peer without a recent successful login.
+#[derive(Debug)]
+struct LoginThrottle {
+    peers: HashMap<IpAddr, RateEntry>,
+    overflow: RateEntry,
+    global_tokens: u32,
+    global_refilled: Instant,
+    global_exhausted: bool,
+    trusted: Vec<KnownPeer>,
+}
+
+/// An address the correct password was entered from.
+#[derive(Debug, Clone, Copy)]
+struct KnownPeer {
+    ip: IpAddr,
+    expires: Instant,
+    /// Wall-clock second of the login last written to flash.
+    seen: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct KnownPeerRecord {
+    ip: IpAddr,
+    seen: u64,
+}
+
+/// Entries of the known-peers file that are still within the trust period.
+/// A missing, oversized or damaged file is an empty list. When either clock
+/// reading is not a real date the age cannot be judged and the entry is kept
+/// for one period from now.
+fn load_known_peers(path: &Path, now: Instant, wall: u64) -> Vec<KnownPeer> {
+    let small = fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= KNOWN_PEERS_FILE_MAX);
+    let records: Vec<KnownPeerRecord> = small
+        .then(|| fs::read(path).ok())
+        .flatten()
+        .and_then(|raw| serde_json::from_slice(&raw).ok())
+        .unwrap_or_default();
+    let min = crate::state::MIN_VALID_WALL_CLOCK_SECS;
+    let mut out: Vec<KnownPeer> = Vec::new();
+    for r in records {
+        let left = if wall >= min && r.seen >= min {
+            TRUSTED_PEER_SECS.saturating_sub(wall.saturating_sub(r.seen))
+        } else {
+            TRUSTED_PEER_SECS
+        };
+        if left > 0 && out.len() < MAX_TRUSTED_PEERS && !out.iter().any(|k| k.ip == r.ip) {
+            out.push(KnownPeer { ip: r.ip, expires: now + Duration::from_secs(left), seen: r.seen });
+        }
+    }
+    out
+}
+
+impl LoginThrottle {
+    fn new(now: Instant) -> Self {
+        Self {
+            peers: HashMap::new(),
+            overflow: RateEntry::new(now),
+            global_tokens: GLOBAL_BURST,
+            global_refilled: now,
+            global_exhausted: false,
+            trusted: Vec::new(),
+        }
+    }
+
+    fn refill(&mut self, now: Instant) {
+        let step = Duration::from_secs(GLOBAL_REFILL_SECS);
+        let n = (now.saturating_duration_since(self.global_refilled).as_secs() / GLOBAL_REFILL_SECS) as u32;
+        if n > 0 {
+            self.global_tokens = self.global_tokens.saturating_add(n).min(GLOBAL_BURST);
+            self.global_refilled += step * n;
+            if self.global_tokens == GLOBAL_BURST {
+                self.global_refilled = now;
+            }
+        }
+    }
+
+    fn is_trusted(&mut self, ip: IpAddr, now: Instant) -> bool {
+        self.trusted.retain(|k| k.expires > now);
+        self.trusted.iter().any(|k| k.ip == ip)
+    }
+
+    /// `authenticated`: the request already carries a valid credential (a
+    /// password re-check inside a session). Like a known-good address it is
+    /// held to the per-peer limit only.
+    fn begin(&mut self, ip: IpAddr, now: Instant, authenticated: bool) -> Result<(), Throttled> {
+        let existing = self.peers.get(&ip).copied();
+        if existing.is_none() && self.peers.len() >= MAX_RATE_LIMIT_PEERS {
+            self.peers.retain(|_, e| !e.is_spent(now));
+        }
+        let tracked = existing.is_some() || self.peers.len() < MAX_RATE_LIMIT_PEERS;
+        let mut entry = match existing {
+            Some(e) => e,
+            None if tracked => RateEntry::new(now),
+            None => self.overflow,
+        };
+        let verdict = entry.admit(now);
+        if verdict.is_ok() && !authenticated && !self.is_trusted(ip, now) {
+            self.refill(now);
+            if self.global_tokens == 0 {
+                // Refused attempts leave no entry behind: the table can only
+                // fill with attempts that were actually admitted.
+                let first = !self.global_exhausted;
+                self.global_exhausted = true;
+                let wait = (self.global_refilled + Duration::from_secs(GLOBAL_REFILL_SECS)).saturating_duration_since(now);
+                return Err(Throttled { scope: ThrottleScope::Global, retry_after_secs: wait.as_secs().max(1), first });
+            }
+            self.global_tokens -= 1;
+            if self.global_tokens > GLOBAL_BURST / 2 {
+                self.global_exhausted = false;
+            }
+        }
+        if verdict.is_ok() {
+            entry.attempts += 1;
+            entry.last_seen = now;
+        }
+        if tracked {
+            self.peers.insert(ip, entry);
+        } else {
+            self.overflow = entry;
+        }
+        verdict
+    }
+
+    /// Returns the list to write to flash when it changed enough to be worth
+    /// a write: a new address, or one whose stored login is a day old.
+    fn succeeded(&mut self, ip: IpAddr, now: Instant, wall: u64, authenticated: bool) -> Option<Vec<KnownPeerRecord>> {
+        self.peers.remove(&ip);
+        let known = self.is_trusted(ip, now);
+        if !known && !authenticated {
+            // the attempt that just succeeded does not count against others
+            self.global_tokens = (self.global_tokens + 1).min(GLOBAL_BURST);
+        }
+        let stored = self.trusted.iter().find(|k| k.ip == ip).map(|k| k.seen);
+        let save = stored.is_none_or(|seen| seen > wall || wall - seen >= KNOWN_PEER_RESAVE_SECS);
+        self.trusted.retain(|k| k.ip != ip);
+        if self.trusted.len() >= MAX_TRUSTED_PEERS {
+            self.trusted.remove(0);
+        }
+        self.trusted.push(KnownPeer {
+            ip,
+            expires: now + Duration::from_secs(TRUSTED_PEER_SECS),
+            seen: if save { wall } else { stored.unwrap_or(wall) },
+        });
+        save.then(|| self.trusted.iter().map(|k| KnownPeerRecord { ip: k.ip, seen: k.seen }).collect())
+    }
+
+    fn prune(&mut self, now: Instant) {
+        self.peers.retain(|_, e| !e.is_spent(now));
+    }
 }
 
 #[derive(Clone)]
 pub struct AuthStore {
     session_dir: PathBuf,
     sessions: Arc<Mutex<HashMap<String, SessionRecord>>>,
-    rate_limits: Arc<Mutex<HashMap<IpAddr, RateEntry>>>,
+    throttle: Arc<std::sync::Mutex<LoginThrottle>>,
     verify_slots: Arc<Semaphore>,
     revocations: Arc<watch::Sender<u64>>,
+    /// Flash file the known-good login addresses are kept in, if any.
+    known_peers: Option<Arc<PathBuf>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -130,10 +379,22 @@ impl AuthStore {
         Self {
             session_dir: dir,
             sessions: Arc::new(Mutex::new(loaded)),
-            rate_limits: Arc::new(Mutex::new(HashMap::new())),
+            throttle: Arc::new(std::sync::Mutex::new(LoginThrottle::new(Instant::now()))),
             verify_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_VERIFY)),
             revocations: Arc::new(watch::channel(0u64).0),
+            known_peers: None,
         }
+    }
+
+    /// Keep the known-good login addresses in `path` and load what is there.
+    /// Without this the list lives in memory only, and after every restart
+    /// the owner's address is a stranger to the global login budget again.
+    pub fn with_known_peers(mut self, path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        let loaded = load_known_peers(&path, Instant::now(), now_secs());
+        self.throttle.lock().unwrap_or_else(|e| e.into_inner()).trusted = loaded;
+        self.known_peers = Some(Arc::new(path));
+        self
     }
 
     /// Bumped whenever sessions are revoked; long-lived connections
@@ -146,47 +407,28 @@ impl AuthStore {
         self.revocations.send_modify(|g| *g = g.wrapping_add(1));
     }
 
-    /// Atomically check the per-IP limit and count this attempt *before* any
+    /// Atomically check every limit and count this attempt *before* any
     /// expensive work, so parallel requests cannot all slip under the limit.
-    /// Returns false when the caller must be rejected. A successful login
-    /// clears the counter via `clear_failures`.
-    pub async fn begin_attempt(&self, ip: IpAddr) -> bool {
-        let mut map = self.rate_limits.lock().await;
-        let now = Instant::now();
-        let win = Duration::from_secs(RATE_WINDOW_SECS);
-        if !map.contains_key(&ip) && map.len() >= MAX_RATE_LIMIT_PEERS {
-            map.retain(|_, v| now.saturating_duration_since(v.window_start) <= win);
-            while map.len() >= MAX_RATE_LIMIT_PEERS {
-                let Some(oldest_ip) = map
-                    .iter()
-                    .min_by_key(|(_, v)| v.window_start)
-                    .map(|(k, _)| *k)
-                else {
-                    break;
-                };
-                map.remove(&oldest_ip);
-            }
-        }
-        let entry = map.entry(ip).or_insert(RateEntry {
-            window_start: now,
-            failures: 0,
-        });
-        if now.saturating_duration_since(entry.window_start) > win {
-            entry.window_start = now;
-            entry.failures = 0;
-        }
-        if entry.failures >= RATE_MAX_FAILS {
-            return false;
-        }
-        entry.failures += 1;
-        true
+    /// `Err` means the caller must be rejected without hashing. A successful
+    /// check is reported with [`AuthStore::attempt_succeeded`].
+    /// `authenticated` is true when the request already carries a valid
+    /// session or token; such a re-check does not draw on the budget shared
+    /// by unknown addresses.
+    pub fn begin_attempt(&self, ip: IpAddr, authenticated: bool) -> Result<(), Throttled> {
+        self.throttle.lock().unwrap_or_else(|e| e.into_inner()).begin(ip, Instant::now(), authenticated)
+    }
+
+    #[cfg(test)]
+    fn begin_attempt_at(&self, ip: IpAddr, now: Instant) -> Result<(), Throttled> {
+        self.throttle.lock().unwrap_or_else(|e| e.into_inner()).begin(ip, now, false)
     }
 
     /// Verify a password against the root shadow entry with a length cap and
     /// a bound on concurrent hash computations.
-    pub async fn verify_password_bounded<F>(&self, plain: &str, verify: F) -> Result<bool, VerifyError>
+    pub async fn verify_password_bounded<F, T>(&self, plain: &str, verify: F) -> Result<T, VerifyError>
     where
-        F: FnOnce(String) -> bool + Send + 'static,
+        F: FnOnce(String) -> T + Send + 'static,
+        T: Default + Send + 'static,
     {
         if plain.len() > MAX_PASSWORD_LEN {
             return Err(VerifyError::TooLong);
@@ -201,7 +443,7 @@ impl AuthStore {
             verify(pw)
         })
         .await
-        .unwrap_or(false);
+        .unwrap_or_default();
         Ok(res)
     }
 
@@ -210,8 +452,25 @@ impl AuthStore {
         let _ = fs::set_permissions(&self.session_dir, fs::Permissions::from_mode(0o700));
     }
 
-    pub async fn clear_failures(&self, ip: IpAddr) {
-        self.rate_limits.lock().await.remove(&ip);
+    /// The password was correct: forget this peer's failures and remember it
+    /// as known-good for the global budget (on flash when a file is set; the
+    /// write happens off the async workers).
+    pub fn attempt_succeeded(&self, ip: IpAddr, authenticated: bool) {
+        let changed = self
+            .throttle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .succeeded(ip, Instant::now(), now_secs(), authenticated);
+        let (Some(records), Some(path)) = (changed, self.known_peers.clone()) else { return };
+        let write = move || {
+            if let Ok(json) = serde_json::to_vec(&records) {
+                let _ = crate::state::atomic_write(&path, &json, 0o600);
+            }
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => drop(rt.spawn_blocking(write)),
+            Err(_) => write(),
+        }
     }
 
     pub async fn create_session(&self) -> Result<SessionRecord, String> {
@@ -339,8 +598,7 @@ impl AuthStore {
             self.notify_revoked();
         }
 
-        let mut rates = self.rate_limits.lock().await;
-        rates.retain(|_, v| now_mono.saturating_duration_since(v.window_start) <= Duration::from_secs(RATE_WINDOW_SECS));
+        self.throttle.lock().unwrap_or_else(|e| e.into_inner()).prune(now_mono);
     }
 
     fn session_path(&self, token: &str) -> PathBuf {
@@ -411,15 +669,9 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
-pub fn verify_shadow_password(plain: &str, user: &str) -> bool {
-    verify_shadow_password_in_file(plain, user, Path::new(&crate::paths::p("/etc/shadow")))
-}
-
-pub fn verify_shadow_password_in_file(plain: &str, user: &str, shadow_path: &Path) -> bool {
-    let Ok(contents) = fs::read_to_string(shadow_path) else {
-        return false;
-    };
-    let Some(stored_hash) = contents.lines().find_map(|line| {
+fn shadow_hash_in_file(user: &str, shadow_path: &Path) -> Option<String> {
+    let contents = fs::read_to_string(shadow_path).ok()?;
+    contents.lines().find_map(|line| {
         let mut parts = line.split(':');
         let name = parts.next()?;
         let hash = parts.next()?;
@@ -428,10 +680,224 @@ pub fn verify_shadow_password_in_file(plain: &str, user: &str, shadow_path: &Pat
         } else {
             None
         }
-    }) else {
+    })
+}
+
+pub fn verify_shadow_password_in_file(plain: &str, user: &str, shadow_path: &Path) -> bool {
+    let Some(stored_hash) = shadow_hash_in_file(user, shadow_path) else {
         return false;
     };
     verify_crypt_hash(plain, &stored_hash)
+}
+
+/// How a stored crypt(3) hash is protected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HashScheme {
+    /// `$1$` md5-crypt: verifiable, but far too cheap to guess against.
+    Md5,
+    /// `$5$` sha256-crypt.
+    Sha256,
+    /// `$6$` sha512-crypt: what this daemon writes.
+    Sha512,
+    /// Empty, `*` or `!`: password login disabled.
+    Locked,
+    /// Anything else (e.g. `$y$` yescrypt): cannot be verified here.
+    Unsupported,
+}
+
+impl HashScheme {
+    pub fn of(stored_hash: &str) -> Self {
+        if stored_hash.is_empty() || stored_hash.starts_with('*') || stored_hash.starts_with('!') {
+            HashScheme::Locked
+        } else if stored_hash.starts_with("$1$") {
+            HashScheme::Md5
+        } else if stored_hash.starts_with("$5$") {
+            HashScheme::Sha256
+        } else if stored_hash.starts_with("$6$") {
+            HashScheme::Sha512
+        } else {
+            HashScheme::Unsupported
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HashScheme::Md5 => "md5-crypt",
+            HashScheme::Sha256 => "sha256-crypt",
+            HashScheme::Sha512 => "sha512-crypt",
+            HashScheme::Locked => "locked",
+            HashScheme::Unsupported => "unsupported",
+        }
+    }
+}
+
+/// Result of a password check that may also strengthen the stored hash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PasswordCheck {
+    #[default]
+    Wrong,
+    Ok,
+    /// Correct, and the weak stored hash was replaced by sha512-crypt.
+    OkUpgraded(HashScheme),
+    /// The stored hash uses a scheme this daemon cannot verify.
+    Unsupported,
+}
+
+impl PasswordCheck {
+    pub fn is_ok(self) -> bool {
+        matches!(self, PasswordCheck::Ok | PasswordCheck::OkUpgraded(_))
+    }
+}
+
+pub fn check_shadow_password(plain: &str, user: &str) -> PasswordCheck {
+    check_shadow_password_in_file(plain, user, Path::new(&crate::paths::p("/etc/shadow")))
+}
+
+/// Verify `plain` and, when it is correct but stored as md5-crypt or
+/// sha256-crypt, rewrite the entry as sha512-crypt of the same password
+/// (the only moment the daemon holds the plaintext). A failed rewrite never
+/// fails the login.
+pub fn check_shadow_password_in_file(plain: &str, user: &str, shadow_path: &Path) -> PasswordCheck {
+    let Some(stored) = shadow_hash_in_file(user, shadow_path) else {
+        return PasswordCheck::Wrong;
+    };
+    let scheme = HashScheme::of(&stored);
+    if scheme == HashScheme::Unsupported {
+        return PasswordCheck::Unsupported;
+    }
+    if !verify_crypt_hash(plain, &stored) {
+        return PasswordCheck::Wrong;
+    }
+    if !matches!(scheme, HashScheme::Md5 | HashScheme::Sha256) {
+        return PasswordCheck::Ok;
+    }
+    let upgraded = random_crypt_salt(16)
+        .map(|salt| sha512_crypt(plain.as_bytes(), &salt, None))
+        .and_then(|new_hash| replace_shadow_hash(user, Some(&stored), &new_hash, false, shadow_path));
+    match upgraded {
+        Ok(()) => PasswordCheck::OkUpgraded(scheme),
+        Err(_) => PasswordCheck::Ok,
+    }
+}
+
+/// Replace `user`'s hash field. With `expect_old`, the entry is only touched
+/// while it still holds that hash (no lost update against a concurrent
+/// password change). `stamp_change` updates the last-changed day.
+fn replace_shadow_hash(
+    user: &str,
+    expect_old: Option<&str>,
+    new_hash: &str,
+    stamp_change: bool,
+    shadow_path: &Path,
+) -> Result<(), String> {
+    let orig = fs::read_to_string(shadow_path).map_err(|e| format!("Read shadow failed: {e}"))?;
+    let days_since_epoch = now_secs() / 86_400;
+    let mut found = false;
+    let mut new_lines = Vec::new();
+    for line in orig.lines() {
+        let cols: Vec<&str> = line.split(':').collect();
+        if cols.first().copied() == Some(user) && cols.len() >= 2 {
+            if expect_old.is_some_and(|old| cols[1].trim() != old) {
+                return Err("Shadow entry changed concurrently".into());
+            }
+            found = true;
+            let mut updated: Vec<String> = cols.iter().map(|s| (*s).to_string()).collect();
+            updated[1] = new_hash.to_string();
+            if stamp_change && updated.len() >= 3 && !updated[2].is_empty() {
+                updated[2] = days_since_epoch.to_string();
+            }
+            new_lines.push(updated.join(":"));
+        } else {
+            new_lines.push(line.to_string());
+        }
+    }
+    if !found {
+        return Err("User entry not found in /etc/shadow".into());
+    }
+    let out = format!("{}\n", new_lines.join("\n"));
+    // 0600 from creation, fsync'd file + directory: a power cut leaves either
+    // the old or the new shadow, never an empty one.
+    crate::state::atomic_write(shadow_path, out.as_bytes(), 0o600)
+        .map_err(|e| format!("Replace shadow failed: {e}"))
+}
+
+/// Set to `0`, `off`, `false` or `no` to start without `PR_SET_NO_NEW_PRIVS`.
+pub const NO_NEW_PRIVS_ENV: &str = "CELLCORE_NO_NEW_PRIVS";
+/// If this file exists the daemon starts without `PR_SET_NO_NEW_PRIVS`. It is
+/// the field recovery switch: `touch` it over SSH and restart the service; it
+/// survives an upgrade of the package and of the init script.
+pub const NO_NEW_PRIVS_OFF_FILE: &str = "/etc/cellcore/no-new-privs.off";
+
+/// What happened to `PR_SET_NO_NEW_PRIVS` at start-up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoNewPrivs {
+    Set,
+    /// Not attempted; the operator switched it off (by the named means).
+    SwitchedOff(&'static str),
+    /// The kernel refused (errno).
+    Refused(i32),
+}
+
+impl NoNewPrivs {
+    pub fn log_line(self) -> String {
+        match self {
+            NoNewPrivs::Set => format!(
+                "no_new_privs set for the daemon and the programs it runs (switch off: {NO_NEW_PRIVS_OFF_FILE} or {NO_NEW_PRIVS_ENV}=0)"
+            ),
+            NoNewPrivs::SwitchedOff(by) => format!("no_new_privs NOT set: switched off by {by}"),
+            NoNewPrivs::Refused(errno) => format!("no_new_privs NOT set: the kernel refused it (errno {errno})"),
+        }
+    }
+}
+
+static NO_NEW_PRIVS_OUTCOME: std::sync::OnceLock<NoNewPrivs> = std::sync::OnceLock::new();
+
+/// The operator's off switch, if either one is in use.
+fn no_new_privs_switched_off(env: Option<&std::ffi::OsStr>, off_file: &Path) -> Option<&'static str> {
+    let env_off = env
+        .and_then(|v| v.to_str())
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+    if env_off {
+        Some("the CELLCORE_NO_NEW_PRIVS environment variable")
+    } else if off_file.exists() {
+        Some("the no-new-privs.off file")
+    } else {
+        None
+    }
+}
+
+/// Ask the kernel never to grant this process (or anything it spawns) more
+/// privileges through set-uid/set-gid bits or file capabilities. The daemon
+/// already runs as root with the capabilities it needs, so nothing it does is
+/// affected; a compromised child can no longer use a set-uid binary as a
+/// stepping stone. The flag is inherited by every program the daemon runs
+/// (package manager, firmware and OTA installers) and cannot be cleared, so
+/// there is an off switch (`NO_NEW_PRIVS_ENV`, `NO_NEW_PRIVS_OFF_FILE`) and
+/// the outcome is kept for the daemon log (`no_new_privs_outcome`). Call
+/// before any thread is created (the flag is per-thread and inherited).
+pub fn apply_no_new_privs() -> NoNewPrivs {
+    let env = std::env::var_os(NO_NEW_PRIVS_ENV);
+    let outcome = match no_new_privs_switched_off(env.as_deref(), Path::new(&crate::paths::p(NO_NEW_PRIVS_OFF_FILE))) {
+        Some(by) => NoNewPrivs::SwitchedOff(by),
+        None => {
+            // SAFETY: prctl(PR_SET_NO_NEW_PRIVS) takes integer arguments only.
+            let rc = unsafe {
+                libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong)
+            };
+            if rc == 0 {
+                NoNewPrivs::Set
+            } else {
+                NoNewPrivs::Refused(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
+            }
+        }
+    };
+    let _ = NO_NEW_PRIVS_OUTCOME.set(outcome);
+    outcome
+}
+
+/// The start-up outcome, once `apply_no_new_privs` has run.
+pub fn no_new_privs_outcome() -> Option<NoNewPrivs> {
+    NO_NEW_PRIVS_OUTCOME.get().copied()
 }
 
 pub fn update_shadow_password(user: &str, old_plain: &str, new_plain: &str) -> Result<(), String> {
@@ -458,33 +924,7 @@ pub fn update_shadow_password_in_file(
     }
     let salt = random_crypt_salt(16)?;
     let new_hash = sha512_crypt(new_plain.as_bytes(), &salt, None);
-
-    let orig = fs::read_to_string(shadow_path).map_err(|e| format!("Read shadow failed: {e}"))?;
-    let days_since_epoch = now_secs() / 86_400;
-    let mut found = false;
-    let mut new_lines = Vec::new();
-    for line in orig.lines() {
-        let cols: Vec<&str> = line.split(':').collect();
-        if cols.first().copied() == Some(user) && cols.len() >= 2 {
-            found = true;
-            let mut updated: Vec<String> = cols.iter().map(|s| (*s).to_string()).collect();
-            updated[1] = new_hash.clone();
-            if updated.len() >= 3 && !updated[2].is_empty() {
-                updated[2] = days_since_epoch.to_string();
-            }
-            new_lines.push(updated.join(":"));
-        } else {
-            new_lines.push(line.to_string());
-        }
-    }
-    if !found {
-        return Err("User entry not found in /etc/shadow".into());
-    }
-    let out = format!("{}\n", new_lines.join("\n"));
-    // 0600 from creation, fsync'd file + directory: a power cut leaves either
-    // the old or the new shadow, never an empty one.
-    crate::state::atomic_write(shadow_path, out.as_bytes(), 0o600)
-        .map_err(|e| format!("Replace shadow failed: {e}"))
+    replace_shadow_hash(user, None, &new_hash, true, shadow_path)
 }
 
 pub fn verify_crypt_hash(plain: &str, stored_hash: &str) -> bool {
@@ -854,7 +1294,7 @@ mod tests {
         let mut handles = Vec::new();
         for _ in 0..40 {
             let st = store.clone();
-            handles.push(tokio::spawn(async move { st.begin_attempt(ip).await }));
+            handles.push(tokio::spawn(async move { st.begin_attempt(ip, false).is_ok() }));
         }
         let mut allowed = 0;
         for h in handles {
@@ -863,8 +1303,241 @@ mod tests {
             }
         }
         assert_eq!(allowed, RATE_MAX_FAILS as usize);
-        store.clear_failures(ip).await;
-        assert!(store.begin_attempt(ip).await);
+        store.attempt_succeeded(ip, false);
+        assert!(store.begin_attempt(ip, false).is_ok());
+    }
+
+    fn ip_n(i: usize) -> IpAddr {
+        IpAddr::from([10, 99, ((i >> 8) & 0xff) as u8, (i & 0xff) as u8])
+    }
+
+    #[test]
+    fn rotating_source_addresses_cannot_reset_or_exceed_the_budget() {
+        let store = AuthStore::new(std::env::temp_dir().join("qm-auth-rot-none"));
+        let t0 = Instant::now();
+        // 400 addresses, 5 guesses each, all within one second: only the
+        // global burst is ever hashed.
+        let mut admitted = 0;
+        for round in 0..5 {
+            for i in 0..400 {
+                if store.begin_attempt_at(ip_n(i), t0 + Duration::from_millis(round)).is_ok() {
+                    admitted += 1;
+                }
+            }
+        }
+        assert_eq!(admitted, GLOBAL_BURST as usize);
+        // the table never grows past its cap and no live entry was evicted
+        let g = store.throttle.lock().unwrap();
+        assert!(g.peers.len() <= MAX_RATE_LIMIT_PEERS);
+        assert!(g.peers.contains_key(&ip_n(0)), "first peer's counter must survive the rotation");
+        drop(g);
+        // an hour of sustained guessing from fresh addresses yields the refill rate, not more
+        let mut later = 0;
+        for s in 1..=3600u64 {
+            if store.begin_attempt_at(ip_n(1000 + s as usize), t0 + Duration::from_secs(s)).is_ok() {
+                later += 1;
+            }
+        }
+        assert_eq!(later as u64, 3600 / GLOBAL_REFILL_SECS);
+        let e = store.begin_attempt_at(ip_n(5000), t0 + Duration::from_secs(3601)).unwrap_err();
+        assert_eq!(e.scope, ThrottleScope::Global);
+        assert!(!e.first, "the global alert fires once per exhaustion, not per attempt");
+    }
+
+    #[test]
+    fn peers_beyond_the_table_share_one_bucket() {
+        let mut t = LoginThrottle::new(Instant::now());
+        let t0 = Instant::now();
+        for i in 0..MAX_RATE_LIMIT_PEERS {
+            t.global_tokens = GLOBAL_BURST;
+            t.begin(ip_n(i), t0, false).unwrap();
+        }
+        assert_eq!(t.peers.len(), MAX_RATE_LIMIT_PEERS);
+        let mut ok = 0;
+        for i in 0..50 {
+            t.global_tokens = GLOBAL_BURST;
+            if t.begin(ip_n(10_000 + i), t0, false).is_ok() {
+                ok += 1;
+            }
+        }
+        assert_eq!(ok, RATE_MAX_FAILS as usize, "untracked peers get one shared per-peer allowance");
+        assert_eq!(t.peers.len(), MAX_RATE_LIMIT_PEERS);
+    }
+
+    #[test]
+    fn lockout_grows_exponentially_and_is_forgotten_after_quiet_time() {
+        let store = AuthStore::new(std::env::temp_dir().join("qm-auth-backoff-none"));
+        let ip: IpAddr = "192.0.2.9".parse().unwrap();
+        // keep the global budget out of the picture
+        store.attempt_succeeded(ip, false);
+        let mut now = Instant::now();
+        let mut waits = Vec::new();
+        for _ in 0..7 {
+            for _ in 0..RATE_MAX_FAILS {
+                store.begin_attempt_at(ip, now).unwrap();
+            }
+            let e = store.begin_attempt_at(ip, now).unwrap_err();
+            assert_eq!(e.scope, ThrottleScope::Peer);
+            assert!(e.first);
+            let again = store.begin_attempt_at(ip, now + Duration::from_secs(1)).unwrap_err();
+            assert!(!again.first);
+            waits.push(e.retry_after_secs);
+            now += Duration::from_secs(e.retry_after_secs + 1);
+        }
+        assert_eq!(waits, vec![60, 120, 240, 480, 960, 1800, 1800]);
+        // quiet for longer than the memory: back to the first step
+        now += Duration::from_secs(LOCKOUT_MEMORY_SECS + 1);
+        for _ in 0..RATE_MAX_FAILS {
+            store.begin_attempt_at(ip, now).unwrap();
+        }
+        assert_eq!(store.begin_attempt_at(ip, now).unwrap_err().retry_after_secs, 60);
+    }
+
+    #[test]
+    fn a_known_good_peer_still_logs_in_while_the_global_budget_is_exhausted() {
+        let store = AuthStore::new(std::env::temp_dir().join("qm-auth-trusted-none"));
+        let owner: IpAddr = "192.168.224.50".parse().unwrap();
+        let t0 = Instant::now();
+        store.begin_attempt_at(owner, t0).unwrap();
+        store.attempt_succeeded(owner, false);
+        for i in 0..200 {
+            let _ = store.begin_attempt_at(ip_n(i), t0);
+        }
+        let stranger = store.begin_attempt_at(ip_n(900), t0).unwrap_err();
+        assert_eq!(stranger.scope, ThrottleScope::Global);
+        assert!(store.begin_attempt_at(owner, t0).is_ok(), "owner must not be locked out by others");
+        // ...but the owner's address is still held to the per-peer limit
+        for _ in 1..RATE_MAX_FAILS {
+            store.begin_attempt_at(owner, t0).unwrap();
+        }
+        assert_eq!(store.begin_attempt_at(owner, t0).unwrap_err().scope, ThrottleScope::Peer);
+    }
+
+    /// After a restart (a new store reading the same file) the owner's address
+    /// is still known, so an exhausted global budget does not refuse a correct
+    /// password. Without the file the same owner is throttled.
+    #[test]
+    fn the_owner_is_still_known_after_a_restart() {
+        let dir = std::env::temp_dir().join(format!("qm-auth-known-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("known-peers.json");
+        let owner: IpAddr = "192.168.224.50".parse().unwrap();
+        let exhaust = |store: &AuthStore, t0: Instant| {
+            for i in 0..200 {
+                let _ = store.begin_attempt_at(ip_n(i), t0);
+            }
+            assert_eq!(store.begin_attempt_at(ip_n(900), t0).unwrap_err().scope, ThrottleScope::Global);
+        };
+
+        let first = AuthStore::new(dir.join("sessions")).with_known_peers(&file);
+        first.begin_attempt_at(owner, Instant::now()).unwrap();
+        first.attempt_succeeded(owner, false);
+        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        // a second login the same day does not rewrite flash
+        let written = fs::metadata(&file).unwrap().modified().unwrap();
+        fs::write(&file, fs::read(&file).unwrap()).unwrap();
+        let marker = fs::metadata(&file).unwrap().modified().unwrap();
+        first.attempt_succeeded(owner, false);
+        assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), marker);
+        assert!(marker >= written);
+        drop(first);
+
+        let restarted = AuthStore::new(dir.join("sessions")).with_known_peers(&file);
+        let t0 = Instant::now();
+        exhaust(&restarted, t0);
+        assert!(restarted.begin_attempt_at(owner, t0).is_ok(), "the owner's first login after a restart");
+
+        // no file: the same owner is a stranger again
+        let forgetful = AuthStore::new(dir.join("sessions"));
+        exhaust(&forgetful, t0);
+        assert_eq!(forgetful.begin_attempt_at(owner, t0).unwrap_err().scope, ThrottleScope::Global);
+
+        // an entry past the trust period is dropped; a damaged file is an empty list
+        let wall = now_secs();
+        let old = serde_json::json!([
+            { "ip": "192.168.224.50", "seen": wall - TRUSTED_PEER_SECS - 5 },
+            { "ip": "192.168.224.51", "seen": wall - 3600 },
+        ]);
+        fs::write(&file, old.to_string()).unwrap();
+        let aged = load_known_peers(&file, t0, wall);
+        assert_eq!(aged.iter().map(|k| k.ip.to_string()).collect::<Vec<_>>(), vec!["192.168.224.51"]);
+        assert!(aged[0].expires < t0 + Duration::from_secs(TRUSTED_PEER_SECS));
+        fs::write(&file, b"{not json").unwrap();
+        assert!(load_known_peers(&file, t0, wall).is_empty());
+        let many: Vec<_> = (0..100).map(|i| serde_json::json!({ "ip": ip_n(i).to_string(), "seen": wall })).collect();
+        fs::write(&file, serde_json::Value::from(many).to_string()).unwrap();
+        assert_eq!(load_known_peers(&file, t0, wall).len(), MAX_TRUSTED_PEERS);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A password re-check inside a valid session (password change, IMEI
+    /// edit) is not refused because strangers used up the global budget.
+    #[test]
+    fn an_authenticated_recheck_ignores_the_global_budget() {
+        let store = AuthStore::new(std::env::temp_dir().join("qm-auth-recheck-none"));
+        let t0 = Instant::now();
+        for i in 0..200 {
+            let _ = store.begin_attempt_at(ip_n(i), t0);
+        }
+        let owner: IpAddr = "192.168.224.60".parse().unwrap();
+        assert_eq!(store.begin_attempt_at(owner, t0).unwrap_err().scope, ThrottleScope::Global);
+        for _ in 0..RATE_MAX_FAILS {
+            store.begin_attempt(owner, true).unwrap();
+        }
+        assert_eq!(store.begin_attempt(owner, true).unwrap_err().scope, ThrottleScope::Peer, "still limited per address");
+    }
+
+    #[test]
+    fn no_new_privs_has_an_off_switch_and_reports_its_outcome() {
+        use std::ffi::OsStr;
+        let dir = std::env::temp_dir().join(format!("qm-nnp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let off = dir.join("no-new-privs.off");
+        assert_eq!(no_new_privs_switched_off(None, &off), None);
+        for on in ["1", "", "yes", "on"] {
+            assert_eq!(no_new_privs_switched_off(Some(OsStr::new(on)), &off), None, "{on:?}");
+        }
+        for v in ["0", "off", "OFF", " false ", "no"] {
+            assert!(no_new_privs_switched_off(Some(OsStr::new(v)), &off).is_some_and(|by| by.contains("environment")), "{v:?}");
+        }
+        fs::write(&off, b"").unwrap();
+        assert!(no_new_privs_switched_off(None, &off).is_some_and(|by| by.contains("file")));
+        assert!(no_new_privs_switched_off(Some(OsStr::new("1")), &off).is_some(), "the file wins over an explicit on");
+
+        assert!(NoNewPrivs::Set.log_line().contains(NO_NEW_PRIVS_OFF_FILE));
+        assert!(NoNewPrivs::SwitchedOff("the no-new-privs.off file").log_line().contains("NOT set"));
+        assert!(NoNewPrivs::Refused(22).log_line().contains("errno 22"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn weak_hashes_are_upgraded_on_a_correct_password_only() {
+        let dir = std::env::temp_dir().join(format!("qm-shadow-up-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let shadow = dir.join("shadow");
+        for (weak, scheme) in [
+            (md5_crypt(b"OldPassw0rd", "ab12cd34"), HashScheme::Md5),
+            (sha256_crypt(b"OldPassw0rd", "salty123", None), HashScheme::Sha256),
+        ] {
+            fs::write(&shadow, format!("root:{weak}:19000:0:99999:7:::\ndaemon:*:0:0:99999:7:::\n")).unwrap();
+            assert_eq!(check_shadow_password_in_file("nope", "root", &shadow), PasswordCheck::Wrong);
+            assert!(fs::read_to_string(&shadow).unwrap().contains(&weak), "a wrong password changes nothing");
+            assert_eq!(check_shadow_password_in_file("OldPassw0rd", "root", &shadow), PasswordCheck::OkUpgraded(scheme));
+            let text = fs::read_to_string(&shadow).unwrap();
+            assert!(text.starts_with("root:$6$"), "{text}");
+            assert!(text.contains(":19000:0:99999:7:::"), "last-changed day is kept: {text}");
+            assert!(text.contains("daemon:*:0:0:99999:7:::"));
+            assert_eq!(check_shadow_password_in_file("OldPassw0rd", "root", &shadow), PasswordCheck::Ok);
+        }
+        fs::write(&shadow, "root:$y$j9T$abcdefgh$0123456789abcdefghijklmnopqrstuvwxyzABCDEFG:19000::::::\n").unwrap();
+        assert_eq!(check_shadow_password_in_file("x", "root", &shadow), PasswordCheck::Unsupported);
+        assert_eq!(HashScheme::of("!"), HashScheme::Locked);
+        fs::write(&shadow, "root:!:19000::::::\n").unwrap();
+        assert_eq!(check_shadow_password_in_file("x", "root", &shadow), PasswordCheck::Wrong);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -932,7 +1605,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_and_rate_limit_caps_evict_oldest_monotonic_entries() {
+    async fn session_cap_evicts_oldest_and_throttle_table_is_bounded() {
         let dir = std::env::temp_dir().join(format!("qm-auth-caps-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let store = AuthStore::new(&dir);
@@ -958,12 +1631,11 @@ mod tests {
         assert!(store.validate_token(&first.token, false).await.is_some());
         assert!(store.validate_token(&extra.token, false).await.is_some());
 
-        // Cap rate_limits at MAX_RATE_LIMIT_PEERS (256).
+        // The throttle table is capped at MAX_RATE_LIMIT_PEERS (256).
         for i in 0..(MAX_RATE_LIMIT_PEERS + 20) {
-            let peer = IpAddr::from([10, 99, ((i >> 8) & 0xff) as u8, (i & 0xff) as u8]);
-            let _ = store.begin_attempt(peer).await;
+            let _ = store.begin_attempt(ip_n(i), false);
         }
-        assert!(store.rate_limits.lock().await.len() <= MAX_RATE_LIMIT_PEERS);
+        assert!(store.throttle.lock().unwrap().peers.len() <= MAX_RATE_LIMIT_PEERS);
         let _ = fs::remove_dir_all(&dir);
     }
 

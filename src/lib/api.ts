@@ -27,13 +27,10 @@ export async function apiFetch<T = unknown>(
   options: RequestInit & { skipAuthRedirect?: boolean } = {}
 ): Promise<T> {
   const { skipAuthRedirect, headers: extraHeaders, ...rest } = options;
-  const { token, csrfToken } = useAuthStore.getState();
+  const { csrfToken } = useAuthStore.getState();
 
   const headers = new Headers(extraHeaders);
   headers.set("X-QM-CSRF", csrfToken || "1");
-  if (token && /^[0-9a-fA-F]{16,64}$/.test(token)) {
-    headers.set("Authorization", `Bearer ${token}`);
-  }
   if (rest.body && typeof rest.body === "string" && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
@@ -133,16 +130,13 @@ export function uploadFirmwareAbZip(
 ): Promise<FirmwareUploadResponse> {
   return new Promise<FirmwareUploadResponse>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    const { token, csrfToken } = useAuthStore.getState();
+    const { csrfToken } = useAuthStore.getState();
 
     xhr.open("POST", "/api/v1/system/firmware-ab/upload", true);
     xhr.withCredentials = true;
     xhr.setRequestHeader("Content-Type", "application/octet-stream");
     xhr.setRequestHeader("X-Firmware-Filename", normalizeFirmwareUploadFilename(file.name));
     xhr.setRequestHeader("X-QM-CSRF", csrfToken || "1");
-    if (token && /^[0-9a-fA-F]{16,64}$/.test(token)) {
-      xhr.setRequestHeader("Authorization", `Bearer ${token}`);
-    }
 
     xhr.upload.onprogress = (ev) => {
       const total = ev.lengthComputable && ev.total > 0 ? ev.total : file.size;

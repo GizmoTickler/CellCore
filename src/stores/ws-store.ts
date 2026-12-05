@@ -494,8 +494,8 @@ export const useWsStore = create<WsStoreState>((set, get) => ({
                   window.location.hash = "#/login";
                 }
               } else {
-                if (res?.csrfToken || res?.token) {
-                  useAuthStore.getState().setAuthenticated(true, res.token ?? null, res.csrfToken ?? null);
+                if (res?.csrfToken) {
+                  useAuthStore.getState().setAuthenticated(true, res.csrfToken);
                 }
                 scheduleReconnect();
               }

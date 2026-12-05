@@ -32,7 +32,6 @@ use tokio::{
 };
 use tokio_rustls::TlsAcceptor;
 use tower::Service;
-use tower_http::services::{ServeDir, ServeFile};
 
 use crate::{handlers, state::AppState};
 
@@ -127,6 +126,7 @@ pub async fn serve_http_and_https(
     });
 
     let router = build_router(ctx.clone());
+    drop(ctx);
 
     let limits = ConnLimits::default();
     let slots = Arc::new(ConnTracker::new(limits));
@@ -143,13 +143,22 @@ pub async fn serve_http_and_https(
         let r = router.clone();
         let tls_ref = Arc::clone(&tls_cfg);
         let slots = Arc::clone(&slots);
+        let hs_slots = Arc::clone(&slots);
         tokio::spawn(accept_loop(listener, slots, move |stream, peer, permit| {
             let srv = r.clone();
             let tls_ref = Arc::clone(&tls_ref);
+            let hs_slots = Arc::clone(&hs_slots);
             async move {
                 let _permit = permit;
+                // Handshake crypto is the only CPU an unauthenticated client
+                // can make the daemon spend: bound how many run at once.
+                let Some(hs) = hs_slots.handshake_permit(peer.ip()).await else {
+                    return;
+                };
                 let acceptor = TlsAcceptor::from(Arc::clone(&*tls_ref.read().await));
-                if let Ok(Ok(tls_stream)) = tokio::time::timeout(limits.handshake, acceptor.accept(stream)).await {
+                let accepted = tokio::time::timeout(limits.handshake, acceptor.accept(stream)).await;
+                drop(hs);
+                if let Ok(Ok(tls_stream)) = accepted {
                     let is_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
                     serve_connection_with(tls_stream, srv, peer, limits, is_h2).await;
                 }
@@ -157,33 +166,21 @@ pub async fn serve_http_and_https(
         }));
     }
 
-    let redirect_router = {
-        let fb = Arc::clone(&fallback_host);
-        Router::new()
-            .route("/.well-known/acme-challenge/{token}", get(acme_http01_handler))
-            .fallback(move |req: Request| {
-                let fb = Arc::clone(&fb);
-                async move { http_redirect_handler(req, &fb).await }
-            })
-    };
+    // Cleartext port: the ACME HTTP-01 challenge and a redirect to HTTPS,
+    // nothing else. The API (login included) is never served without TLS,
+    // whatever the `httpsRedirect` setting or a restored config says; with
+    // the setting off the port answers 404 instead of redirecting.
+    let redirect_router = cleartext_router(Arc::clone(&fallback_host), Arc::clone(&state.https_redirect_cached));
 
     for addr in http_addrs {
         let listener = bind_tcp_freebind(addr)?;
-        let redir_flag = Arc::clone(&state.https_redirect_cached);
         let r_redir = redirect_router.clone();
-        let srv_fallback = router.clone();
         let slots = Arc::clone(&slots);
         tokio::spawn(accept_loop(listener, slots, move |stream, peer, permit| {
-            let redir_flag = Arc::clone(&redir_flag);
             let r_redir = r_redir.clone();
-            let r_fb = srv_fallback.clone();
             async move {
                 let _permit = permit;
-                if redir_flag.load(std::sync::atomic::Ordering::Acquire) {
-                    serve_connection_with(stream, r_redir, peer, limits, false).await;
-                } else {
-                    serve_connection_with(stream, r_fb, peer, limits, false).await;
-                }
+                serve_connection_with(stream, r_redir, peer, limits, false).await;
             }
         }));
     }
@@ -215,6 +212,12 @@ pub struct ConnLimits {
     pub h2_idle_timeout: Duration,
     /// Maximum concurrent HTTP/2 streams per connection.
     pub h2_max_concurrent_streams: u32,
+    /// New connections one client IP may open: a burst, refilled per second.
+    pub new_conn_burst: u32,
+    pub new_conn_per_sec: u32,
+    /// TLS handshakes in progress across all clients, and per client IP.
+    pub max_handshakes: usize,
+    pub max_handshakes_per_ip: usize,
 }
 
 impl Default for ConnLimits {
@@ -224,20 +227,80 @@ impl Default for ConnLimits {
             max_per_ip: 32,
             reserved: 24,
             light_client: 4,
-            handshake: Duration::from_secs(10),
+            handshake: Duration::from_secs(5),
             header_read: Duration::from_secs(15),
             h2_keep_alive_interval: Duration::from_secs(20),
             h2_keep_alive_timeout: Duration::from_secs(10),
             h2_idle_timeout: Duration::from_secs(60),
             h2_max_concurrent_streams: 64,
+            new_conn_burst: 40,
+            new_conn_per_sec: 10,
+            max_handshakes: 8,
+            max_handshakes_per_ip: 2,
         }
     }
 }
 
-/// Global + per-IP connection accounting with reserved slots for light clients.
+/// Clients tracked by the new-connection rate limiter. A client whose bucket
+/// has refilled is forgotten; one that is still paying is never evicted, and
+/// clients beyond the table share a single bucket.
+const CONN_RATE_PEERS: usize = 512;
+
+#[derive(Clone, Copy)]
+struct ConnBucket {
+    /// Thousandths of a connection.
+    milli: u64,
+    at: std::time::Instant,
+}
+
+struct ConnRate {
+    peers: std::collections::HashMap<std::net::IpAddr, ConnBucket>,
+    overflow: ConnBucket,
+}
+
+impl ConnRate {
+    fn new(burst: u32, now: std::time::Instant) -> Self {
+        Self {
+            peers: std::collections::HashMap::new(),
+            overflow: ConnBucket { milli: u64::from(burst) * 1000, at: now },
+        }
+    }
+
+    fn take(&mut self, ip: std::net::IpAddr, l: &ConnLimits, now: std::time::Instant) -> bool {
+        let cap = u64::from(l.new_conn_burst) * 1000;
+        let refill = |b: &mut ConnBucket| {
+            let ms = now.saturating_duration_since(b.at).as_millis() as u64;
+            b.milli = b.milli.saturating_add(ms.saturating_mul(u64::from(l.new_conn_per_sec))).min(cap);
+            b.at = now;
+        };
+        if !self.peers.contains_key(&ip) && self.peers.len() >= CONN_RATE_PEERS {
+            self.peers.retain(|_, b| {
+                refill(b);
+                b.milli < cap
+            });
+        }
+        let bucket = if self.peers.contains_key(&ip) || self.peers.len() < CONN_RATE_PEERS {
+            self.peers.entry(ip).or_insert(ConnBucket { milli: cap, at: now })
+        } else {
+            &mut self.overflow
+        };
+        refill(bucket);
+        if bucket.milli < 1000 {
+            return false;
+        }
+        bucket.milli -= 1000;
+        true
+    }
+}
+
+/// Global + per-IP connection accounting with reserved slots for light
+/// clients, a per-IP new-connection rate, and the TLS handshake gate.
 pub struct ConnTracker {
     limits: ConnLimits,
     inner: std::sync::Mutex<(usize, std::collections::HashMap<std::net::IpAddr, usize>)>,
+    rate: std::sync::Mutex<ConnRate>,
+    hs_global: Arc<tokio::sync::Semaphore>,
+    hs_per_ip: std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, Arc<tokio::sync::Semaphore>>>,
 }
 
 pub struct ConnGuard {
@@ -258,22 +321,59 @@ impl Drop for ConnGuard {
     }
 }
 
+/// Held while one TLS handshake runs.
+pub struct HandshakePermit {
+    tracker: Arc<ConnTracker>,
+    ip: std::net::IpAddr,
+    permits: Option<(tokio::sync::OwnedSemaphorePermit, tokio::sync::OwnedSemaphorePermit)>,
+}
+
+impl Drop for HandshakePermit {
+    fn drop(&mut self) {
+        self.permits = None;
+        let mut g = self.tracker.hs_per_ip.lock().unwrap_or_else(|e| e.into_inner());
+        // Only the table still holds it and nobody is queued: forget the client.
+        if g.get(&self.ip).is_some_and(|s| Arc::strong_count(s) == 1) {
+            g.remove(&self.ip);
+        }
+    }
+}
+
 impl ConnTracker {
     pub fn new(limits: ConnLimits) -> Self {
         Self {
             limits,
             inner: std::sync::Mutex::new((0, std::collections::HashMap::new())),
+            rate: std::sync::Mutex::new(ConnRate::new(limits.new_conn_burst, std::time::Instant::now())),
+            hs_global: Arc::new(tokio::sync::Semaphore::new(limits.max_handshakes.max(1))),
+            hs_per_ip: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
     pub fn try_admit(self: &Arc<Self>, ip: std::net::IpAddr) -> Option<ConnGuard> {
+        self.try_admit_at(ip, std::time::Instant::now())
+    }
+
+    fn try_admit_at(self: &Arc<Self>, ip: std::net::IpAddr, now: std::time::Instant) -> Option<ConnGuard> {
         let l = self.limits;
+        {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mine = g.1.get(&ip).copied().unwrap_or(0);
+            if g.0 >= l.max_conns || mine >= l.max_per_ip {
+                return None;
+            }
+            if g.0 >= l.max_conns.saturating_sub(l.reserved) && mine >= l.light_client {
+                return None;
+            }
+        }
+        // Churn limit: checked only for connections that would otherwise be
+        // admitted, so refused ones cost the client nothing extra.
+        if !self.rate.lock().unwrap_or_else(|e| e.into_inner()).take(ip, &l, now) {
+            return None;
+        }
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mine = g.1.get(&ip).copied().unwrap_or(0);
         if g.0 >= l.max_conns || mine >= l.max_per_ip {
-            return None;
-        }
-        if g.0 >= l.max_conns.saturating_sub(l.reserved) && mine >= l.light_client {
             return None;
         }
         g.0 += 1;
@@ -283,11 +383,58 @@ impl ConnTracker {
             ip,
         })
     }
+
+    /// Wait (bounded by the handshake deadline) for a handshake slot: first
+    /// this client's own, then a global one, so a client that stalls its
+    /// handshakes only queues behind itself. `None`: give up on the connection.
+    pub async fn handshake_permit(self: &Arc<Self>, ip: std::net::IpAddr) -> Option<HandshakePermit> {
+        let per_ip = {
+            let mut g = self.hs_per_ip.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(
+                g.entry(ip)
+                    .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(self.limits.max_handshakes_per_ip.max(1)))),
+            )
+        };
+        // From here on the guard owns the table entry's cleanup.
+        let mut permit = HandshakePermit { tracker: Arc::clone(self), ip, permits: None };
+        let global = Arc::clone(&self.hs_global);
+        let both = async move {
+            let mine = per_ip.acquire_owned().await.ok()?;
+            let all = global.acquire_owned().await.ok()?;
+            Some((mine, all))
+        };
+        let got = tokio::time::timeout(self.limits.handshake, both).await.ok().flatten()?;
+        permit.permits = Some(got);
+        Some(permit)
+    }
 }
 
-/// Accept connections under the global/per-IP caps (refused connections are
-/// closed at once) and back off on accept errors such as EMFILE instead of
-/// spinning.
+/// Detect a peer that vanished without closing (suspended laptop, pulled
+/// cable): probe after 30 s idle, give up after three unanswered probes.
+fn set_tcp_keepalive(stream: &tokio::net::TcpStream) {
+    use std::os::fd::AsRawFd;
+    let fd = stream.as_raw_fd();
+    let set = |level: libc::c_int, opt: libc::c_int, val: libc::c_int| {
+        // SAFETY: fd is a live socket owned by `stream`; the option value is a c_int.
+        unsafe {
+            libc::setsockopt(
+                fd,
+                level,
+                opt,
+                &val as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    };
+    set(libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1);
+    set(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, 30);
+    set(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 10);
+    set(libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 3);
+}
+
+/// Accept connections under the global/per-IP caps and the per-IP rate
+/// (refused connections are closed at once) and back off on accept errors
+/// such as EMFILE instead of spinning.
 pub async fn accept_loop<F, Fut>(listener: TcpListener, slots: Arc<ConnTracker>, handle: F)
 where
     F: Fn(tokio::net::TcpStream, SocketAddr, ConnGuard) -> Fut,
@@ -296,9 +443,10 @@ where
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
-                let _ = stream.set_nodelay(true);
                 match slots.try_admit(peer.ip()) {
                     Some(guard) => {
+                        let _ = stream.set_nodelay(true);
+                        set_tcp_keepalive(&stream);
                         tokio::spawn(handle(stream, peer, guard));
                     }
                     None => drop(stream),
@@ -468,6 +616,28 @@ pub(crate) fn sanitize_redirect_host(raw: Option<&str>, fallback_host: &str) -> 
     h.to_string()
 }
 
+/// Everything the cleartext port serves.
+fn cleartext_router(fallback_host: Arc<String>, redirect: Arc<std::sync::atomic::AtomicBool>) -> Router {
+    Router::new()
+        .route("/.well-known/acme-challenge/{token}", get(acme_http01_handler))
+        .fallback(move |req: Request| {
+            let fb = Arc::clone(&fallback_host);
+            let redirect = Arc::clone(&redirect);
+            async move {
+                if redirect.load(std::sync::atomic::Ordering::Acquire) {
+                    http_redirect_handler(req, &fb).await
+                } else {
+                    (
+                        StatusCode::NOT_FOUND,
+                        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                        "CellCore is served over HTTPS only.\n",
+                    )
+                        .into_response()
+                }
+            }
+        })
+}
+
 async fn http_redirect_handler(req: Request, fallback_host: &str) -> Response {
     let raw_host = req
         .headers()
@@ -494,12 +664,7 @@ async fn http_redirect_handler(req: Request, fallback_host: &str) -> Response {
 }
 
 pub(crate) fn build_router(ctx: HttpCtx) -> Router {
-    let www = &ctx.app.www_dir;
-    let index_file = if www.join("index.html").exists() {
-        www.join("index.html")
-    } else {
-        www.join("login.html")
-    };
+    let statics = Arc::new(StaticCache::new(ctx.app.www_dir.clone()));
 
     let protected = Router::new()
         .route("/api/v1/bootstrap", get(handlers::get_bootstrap))
@@ -595,20 +760,14 @@ pub(crate) fn build_router(ctx: HttpCtx) -> Router {
         // throttled QM login is the single front door to the root password.
         .route_layer(middleware::from_fn_with_state(ctx.clone(), proxy_auth_middleware));
 
-    let static_svc = tower::ServiceBuilder::new()
-        .layer(middleware::from_fn(static_path_guard))
-        .service(
-            ServeDir::new(www)
-                .precompressed_br()
-                .precompressed_gzip()
-                .not_found_service(ServeFile::new(index_file)),
-        );
-
     Router::new()
         .merge(public)
         .merge(protected)
         .merge(proxy_routes)
-        .fallback_service(static_svc)
+        .fallback(move |req: Request| {
+            let statics = Arc::clone(&statics);
+            async move { static_handler(statics, req).await }
+        })
         .layer(
             tower_http::compression::CompressionLayer::new()
                 .compress_when(ApiCompressionPredicate::default()),
@@ -656,23 +815,54 @@ impl tower_http::compression::predicate::Predicate for ApiCompressionPredicate {
     }
 }
 
+/// `connect-src` for the app: this origin only. Besides `'self'` the exact
+/// `wss://<host>` of the request is listed, because older WebKit builds do
+/// not let `'self'` cover the WebSocket scheme. Never a scheme wildcard.
+fn app_csp(host: Option<&str>) -> HeaderValue {
+    const HEAD: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://server.arcgisonline.com https://services.arcgisonline.com; font-src 'self' data:; connect-src 'self'";
+    const TAIL: &str = "; object-src 'none'; base-uri 'self'; frame-ancestors 'self'";
+    let host = host.filter(|h| {
+        !h.is_empty()
+            && h.len() <= 260
+            && h.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
+    });
+    match host.and_then(|h| HeaderValue::from_str(&format!("{HEAD} wss://{h}{TAIL}")).ok()) {
+        Some(v) => v,
+        None => HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://server.arcgisonline.com https://services.arcgisonline.com; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'",
+        ),
+    }
+}
+
 async fn security_headers_middleware(State(ctx): State<HttpCtx>, req: Request, next: Next) -> Response {
     ctx.app
         .hb_http_ms
         .store(crate::state::mono_ms(), std::sync::atomic::Ordering::Release);
-    let (is_luci, is_assets, is_luci_static) = {
+    let (is_luci, is_luci_static) = {
         let p = req.uri().path();
         (
             p.starts_with("/cgi-bin/luci") || p.starts_with("/luci-static/"),
-            p.starts_with("/assets/"),
             p.starts_with("/luci-static/"),
         )
+    };
+    let csp = if is_luci {
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+        )
+    } else {
+        let host = req
+            .headers()
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .or_else(|| req.uri().authority().map(|a| a.as_str()));
+        app_csp(host)
     };
     let hsts = ctx
         .app
         .https_redirect_cached
         .load(std::sync::atomic::Ordering::Acquire);
     let mut resp = next.run(req).await;
+    let static_hit = resp.extensions().get::<StaticHit>().is_some();
     let headers = resp.headers_mut();
     headers.insert(
         HeaderName::from_static("x-content-type-options"),
@@ -680,11 +870,13 @@ async fn security_headers_middleware(State(ctx): State<HttpCtx>, req: Request, n
     );
     headers.insert(
         HeaderName::from_static("x-frame-options"),
-        HeaderValue::from_static("SAMEORIGIN"),
+        HeaderValue::from_static(if is_luci { "DENY" } else { "SAMEORIGIN" }),
     );
+    // With the opt-in LuCI proxy the auth-status guard needs to see where a
+    // same-origin request came from, so same-origin requests carry a Referer.
     headers.insert(
         HeaderName::from_static("referrer-policy"),
-        HeaderValue::from_static("no-referrer"),
+        HeaderValue::from_static(if is_luci || luci_proxy_enabled() { "same-origin" } else { "no-referrer" }),
     );
     headers.insert(
         HeaderName::from_static("permissions-policy"),
@@ -694,41 +886,17 @@ async fn security_headers_middleware(State(ctx): State<HttpCtx>, req: Request, n
         HeaderName::from_static("cross-origin-opener-policy"),
         HeaderValue::from_static("same-origin"),
     );
-    if is_luci {
-        headers.insert(
-            HeaderName::from_static("x-frame-options"),
-            HeaderValue::from_static("DENY"),
-        );
-        headers.insert(
-            HeaderName::from_static("referrer-policy"),
-            HeaderValue::from_static("same-origin"),
-        );
-        headers.insert(
-            HeaderName::from_static("content-security-policy"),
-            HeaderValue::from_static(
-                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
-            ),
-        );
-    } else {
-        headers.insert(
-            HeaderName::from_static("content-security-policy"),
-            HeaderValue::from_static(
-                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://server.arcgisonline.com https://services.arcgisonline.com; font-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'",
-            ),
-        );
-    }
+    headers.insert(HeaderName::from_static("content-security-policy"), csp);
     if hsts {
         headers.insert(
             HeaderName::from_static("strict-transport-security"),
             HeaderValue::from_static("max-age=31536000; includeSubDomains"),
         );
     }
-    if is_assets {
-        headers.insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("public, max-age=31536000, immutable"),
-        );
-    } else if !is_luci_static {
+    // Only a real static hit chooses its own caching (immutable for hashed
+    // assets, revalidate-by-ETag for the shell). Everything else, including
+    // every error and every API response, is never stored.
+    if !static_hit && !is_luci_static {
         headers.insert(
             header::CACHE_CONTROL,
             HeaderValue::from_static("no-store, no-cache, must-revalidate"),
@@ -737,30 +905,11 @@ async fn security_headers_middleware(State(ctx): State<HttpCtx>, req: Request, n
     resp
 }
 
+/// The session token from the `qm_session` cookie. The cookie is the only
+/// place a session lives: `Authorization: Bearer` is for API tokens (`qmt_`)
+/// alone, so a script can never hold or replay a session credential.
 pub fn extract_session_token(headers: &axum::http::HeaderMap) -> Option<String> {
-    if let Some(auth_val) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
-        let t = auth_val.trim();
-        let tok = t
-            .strip_prefix("Bearer ")
-            .or_else(|| t.strip_prefix("bearer "))
-            .unwrap_or(t)
-            .trim();
-        if crate::auth::is_valid_token_syntax(tok) {
-            return Some(tok.to_string());
-        }
-    }
-    if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
-        for part in cookie_hdr.split(';') {
-            let trimmed = part.trim();
-            if let Some(val) = trimmed.strip_prefix("qm_session=") {
-                let tok = val.trim();
-                if crate::auth::is_valid_token_syntax(tok) {
-                    return Some(tok.to_string());
-                }
-            }
-        }
-    }
-    None
+    qm_cookie_token(headers)
 }
 
 /// Who made an authenticated request; inserted into the request extensions
@@ -835,23 +984,16 @@ async fn auth_middleware(State(ctx): State<HttpCtx>, mut req: Request, next: Nex
         return next.run(req).await;
     }
 
-    let ws_query_tok = if req.uri().path() == "/api/v1/ws" {
-        ws_query_token(req.uri())
-    } else {
-        None
-    };
-
-    let Some(token) = extract_session_token(req.headers()).or(ws_query_tok) else {
+    let Some(token) = extract_session_token(req.headers()) else {
         return json_err(StatusCode::UNAUTHORIZED, "Unauthorized");
     };
     let Some(session) = ctx.app.auth.validate_token(&token, true).await else {
         return json_err(StatusCode::UNAUTHORIZED, "Session expired");
     };
 
-    // CSRF on state-changing requests unless the session token itself was
-    // sent in the Authorization header (which a cross-site page cannot set).
-    let header_borne = bearer_value(req.headers()).is_some_and(|b| b == token);
-    if is_mutating(req.method()) && !header_borne {
+    // A session is always cookie-borne, so every state-changing request
+    // must prove it comes from our own page.
+    if is_mutating(req.method()) {
         let csrf = req
             .headers()
             .get("x-qm-csrf")
@@ -940,21 +1082,22 @@ async fn audit_middleware(State(ctx): State<HttpCtx>, req: Request, next: Next) 
     resp
 }
 
-fn ws_query_token(uri: &Uri) -> Option<String> {
-    uri.query().and_then(|q| {
-        q.split('&').find_map(|kv| {
-            let (k, v) = kv.split_once('=')?;
-            if k == "token" && crate::auth::is_valid_token_syntax(v) {
-                Some(v.to_string())
-            } else {
-                None
-            }
-        })
-    })
-}
-
 const WS_MAX_MESSAGE_SIZE: usize = 64 * 1024;
 const WS_MAX_FRAME_SIZE: usize = 64 * 1024;
+
+/// True when the request's `Origin` header names this very origin (the
+/// `Host`, or the HTTP/2 `:authority`). Unlike [`same_origin_for`] a missing
+/// Origin fails: every browser sends one on a WebSocket upgrade.
+fn origin_is_this_host(headers: &axum::http::HeaderMap, uri_authority: Option<&str>) -> bool {
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()).or(uri_authority) else {
+        return false;
+    };
+    headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .and_then(authority_of)
+        .is_some_and(|a| a.eq_ignore_ascii_case(host))
+}
 
 async fn ws_upgrade_handler(
     State(ctx): State<HttpCtx>,
@@ -962,7 +1105,17 @@ async fn ws_upgrade_handler(
     uri: Uri,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let token = extract_session_token(&headers).or_else(|| ws_query_token(&uri)).unwrap_or_default();
+    // WebSockets are outside CORS and carry no CSRF header; SameSite=Strict
+    // does not separate ports or sibling hosts. Only our own origin may
+    // open the stream with the session cookie.
+    if !origin_is_this_host(&headers, uri.authority().map(|a| a.as_str())) {
+        return json_err(StatusCode::FORBIDDEN, "Cross-origin WebSocket refused");
+    }
+    // auth_middleware has already validated this cookie; the URL is never a
+    // credential carrier.
+    let Some(token) = extract_session_token(&headers) else {
+        return json_err(StatusCode::UNAUTHORIZED, "Unauthorized");
+    };
     ws.max_message_size(WS_MAX_MESSAGE_SIZE)
         .max_frame_size(WS_MAX_FRAME_SIZE)
         .on_upgrade(move |socket| handle_ws_socket(ctx.app, socket, token))
@@ -976,9 +1129,48 @@ async fn ws_session_alive(state: &AppState, token: &str) -> bool {
 
 const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
 const WS_PONG_TIMEOUT: Duration = Duration::from_secs(90);
+/// One frame must be accepted by the peer's TCP window within this. A client
+/// that stopped reading is dropped instead of pinning the task and its
+/// connection slot.
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+/// Close code: the session ended (the SPA re-checks auth at once).
+const WS_CLOSE_SESSION_ENDED: u16 = 4401;
+/// Close code "try again later": the client fell behind the broadcast ring
+/// and missed frames; it reconnects and re-hydrates from bootstrap.
+const WS_CLOSE_LAGGED: u16 = 1013;
 
-async fn handle_ws_socket(state: AppState, mut socket: WebSocket, token: String) {
-    let mut rx = state.ws_tx.subscribe();
+/// Send with a deadline. False: the socket is dead or stalled.
+async fn ws_send<S>(socket: &mut S, msg: Message) -> bool
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    use futures_util::SinkExt;
+    matches!(tokio::time::timeout(WS_SEND_TIMEOUT, socket.send(msg)).await, Ok(Ok(())))
+}
+
+async fn ws_close<S>(socket: &mut S, code: u16, reason: &'static str)
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    let frame = axum::extract::ws::CloseFrame { code, reason: reason.into() };
+    let _ = ws_send(socket, Message::Close(Some(frame))).await;
+}
+
+async fn handle_ws_socket(state: AppState, socket: WebSocket, token: String) {
+    let rx = state.ws_tx.subscribe();
+    ws_pump(state, socket, token, rx).await;
+}
+
+/// The per-connection loop, generic over the socket so tests can drive it
+/// with an in-memory sink/stream.
+async fn ws_pump<S>(
+    state: AppState,
+    mut socket: S,
+    token: String,
+    mut rx: tokio::sync::broadcast::Receiver<axum::extract::ws::Utf8Bytes>,
+) where
+    S: futures_util::Sink<Message> + futures_util::Stream<Item = Result<Message, axum::Error>> + Unpin,
+{
     let mut revoked = state.auth.subscribe_revocations();
     let mut expiry_check = tokio::time::interval(Duration::from_secs(60));
     expiry_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -986,13 +1178,13 @@ async fn handle_ws_socket(state: AppState, mut socket: WebSocket, token: String)
     let mut ping_check = tokio::time::interval(WS_PING_INTERVAL);
     ping_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ping_check.tick().await;
-    let mut last_pong = std::time::Instant::now();
+    let mut last_pong = tokio::time::Instant::now();
 
     // Immediate initial burst from cached state (RF snapshot, traffic,
     // vitals, last ping), and a wake-up of the RF loop so a fresh snapshot
     // follows at once instead of at the end of its idle sleep.
     for frame in crate::telemetry::ws_initial_frames(&state).await {
-        if socket.send(Message::Text(frame)).await.is_err() {
+        if !ws_send(&mut socket, Message::Text(frame)).await {
             return;
         }
     }
@@ -1001,40 +1193,45 @@ async fn handle_ws_socket(state: AppState, mut socket: WebSocket, token: String)
         tokio::select! {
             _ = revoked.changed() => {
                 if !ws_session_alive(&state, &token).await {
-                    let _ = socket.send(Message::Close(None)).await;
+                    ws_close(&mut socket, WS_CLOSE_SESSION_ENDED, "session ended").await;
                     break;
                 }
             }
             _ = expiry_check.tick() => {
                 if !ws_session_alive(&state, &token).await {
-                    let _ = socket.send(Message::Close(None)).await;
+                    ws_close(&mut socket, WS_CLOSE_SESSION_ENDED, "session ended").await;
                     break;
                 }
             }
             _ = ping_check.tick() => {
                 if last_pong.elapsed() >= WS_PONG_TIMEOUT {
-                    let _ = socket.send(Message::Close(None)).await;
+                    ws_close(&mut socket, 1001, "no pong").await;
                     break;
                 }
-                if socket.send(Message::Ping(axum::body::Bytes::new())).await.is_err() {
+                if !ws_send(&mut socket, Message::Ping(axum::body::Bytes::new())).await {
                     break;
                 }
             }
             msg = rx.recv() => {
                 match msg {
                     Ok(txt) => {
-                        if socket.send(Message::Text(txt)).await.is_err() {
+                        if !ws_send(&mut socket, Message::Text(txt)).await {
                             break;
                         }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        // State-change frames were lost; a client that keeps
+                        // going would show stale state until its next reload.
+                        ws_close(&mut socket, WS_CLOSE_LAGGED, "lagged").await;
+                        break;
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
             inbound = socket.next() => {
                 match inbound {
                     Some(Ok(Message::Text(txt))) => {
-                        last_pong = std::time::Instant::now();
+                        last_pong = tokio::time::Instant::now();
                         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt)
                             && v.get("action").and_then(|a| a.as_str()) == Some("set_fast_rf")
                         {
@@ -1057,11 +1254,13 @@ async fn handle_ws_socket(state: AppState, mut socket: WebSocket, token: String)
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
-                        last_pong = std::time::Instant::now();
-                        let _ = socket.send(Message::Pong(payload)).await;
+                        last_pong = tokio::time::Instant::now();
+                        if !ws_send(&mut socket, Message::Pong(payload)).await {
+                            break;
+                        }
                     }
                     Some(Ok(Message::Pong(_))) | Some(Ok(Message::Binary(_))) => {
-                        last_pong = std::time::Instant::now();
+                        last_pong = tokio::time::Instant::now();
                     }
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                 }
@@ -1133,18 +1332,522 @@ const STATIC_MAX_PATH: usize = 1024;
 /// NAME_MAX: no file on the device can have a longer path component.
 const STATIC_MAX_SEGMENT: usize = 255;
 
-async fn static_path_guard(req: Request, next: Next) -> Response {
-    let path = req.uri().path();
+/// Path checks for the static service. `Err` is the response to send.
+#[allow(clippy::result_large_err)]
+fn static_path_check(path: &str) -> Result<Vec<String>, Response> {
     if path.len() > STATIC_MAX_PATH {
-        return StatusCode::URI_TOO_LONG.into_response();
+        return Err(StatusCode::URI_TOO_LONG.into_response());
     }
     if !static_path_allowed(path) {
-        return StatusCode::NOT_FOUND.into_response();
+        return Err(StatusCode::NOT_FOUND.into_response());
     }
-    if safe_path_segments(path).is_some_and(|segs| segs.iter().any(|s| s.len() > STATIC_MAX_SEGMENT)) {
-        return StatusCode::NOT_FOUND.into_response();
+    match safe_path_segments(path) {
+        Some(segs) if segs.iter().all(|s| s.len() <= STATIC_MAX_SEGMENT) => Ok(segs),
+        _ => Err(StatusCode::NOT_FOUND.into_response()),
     }
-    next.run(req).await
+}
+
+// ---------------------------------------------------------------------------
+// Static files: the UI's small, precompressed asset set served from memory
+// ---------------------------------------------------------------------------
+
+/// Response marker: a real static file was served, so the caching headers it
+/// carries are kept (see `security_headers_middleware`).
+#[derive(Clone, Copy)]
+struct StaticHit;
+
+/// RAM the cached bodies may use. The shipped UI is ~1 MiB of precompressed
+/// variants plus fonts; anything beyond the budget is read from disk per request.
+const STATIC_CACHE_MAX_BYTES: usize = 6 * 1024 * 1024;
+const STATIC_CACHE_MAX_FILES: usize = 2048;
+/// Largest single file read into memory (to cache and hash it). The web root
+/// is shared with the rest of the system, so anything larger that turns up
+/// there is never read whole: it gets a validator from its size and mtime and
+/// is streamed from disk in `STATIC_STREAM_CHUNK` pieces.
+const STATIC_FILE_MAX_IN_RAM: u64 = 4 * 1024 * 1024;
+const STATIC_STREAM_CHUNK: u64 = 64 * 1024;
+const STATIC_MAX_DEPTH: usize = 6;
+/// An uncompressed body this small is kept in RAM even when a precompressed
+/// variant exists (clients that send no Accept-Encoding are rare).
+const STATIC_INLINE_IDENTITY_MAX: u64 = 32 * 1024;
+/// Text files shipped without a precompressed sibling are gzipped once at
+/// load instead of on every request.
+const STATIC_GZIP_AT_LOAD_MIN: u64 = 256;
+const STATIC_GZIP_AT_LOAD_MAX: u64 = 512 * 1024;
+/// How often the directory is re-checked for a UI upgrade (metadata only).
+const STATIC_RECHECK: Duration = Duration::from_secs(5);
+/// A request for the app shell waits for a re-check when the last one is older
+/// than this, so the shell and the hashed chunks it names come from one build.
+const STATIC_SHELL_RECHECK: Duration = Duration::from_secs(1);
+/// A miss under /assets/ re-checks at once (a new build's chunk requested
+/// right after an upgrade), but not more often than this.
+const STATIC_MISS_RECHECK_MIN: Duration = Duration::from_secs(2);
+/// Client-side routes that answer with the app shell when requested as a
+/// path. The SPA itself uses hash routing; these cover typed or bookmarked
+/// URLs. Every other unknown path is a real 404.
+const SPA_ROUTES: &[&str] = &["login", "overview", "cellular", "network", "diagnostics", "system", "admin"];
+
+struct StaticVariant {
+    etag: HeaderValue,
+    len: u64,
+    /// `None`: over the RAM budget (or a large uncompressed twin); streamed from `path`.
+    body: Option<axum::body::Bytes>,
+    path: PathBuf,
+    /// mtime (s, ns) at the scan; a streamed file must still match it.
+    stamp: (i64, i64),
+}
+
+struct StaticFile {
+    content_type: &'static str,
+    identity: StaticVariant,
+    br: Option<StaticVariant>,
+    gzip: Option<StaticVariant>,
+}
+
+#[derive(Default)]
+struct StaticSet {
+    files: std::collections::HashMap<String, Arc<StaticFile>>,
+    fingerprint: [u8; 32],
+}
+
+impl StaticSet {
+    fn index(&self) -> Option<&Arc<StaticFile>> {
+        self.files.get("index.html").or_else(|| self.files.get("login.html"))
+    }
+}
+
+pub(crate) struct StaticCache {
+    www: PathBuf,
+    set: std::sync::RwLock<Arc<StaticSet>>,
+    /// mono_ms at which the last completed directory check started.
+    checked_ms: std::sync::atomic::AtomicU64,
+    /// A background check is queued or running.
+    bg_check: std::sync::atomic::AtomicBool,
+    reload: tokio::sync::Mutex<()>,
+    #[cfg(test)]
+    listings: std::sync::atomic::AtomicU64,
+}
+
+fn static_content_type(name: &str) -> &'static str {
+    match name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).as_deref() {
+        Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("js" | "mjs") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json" | "map") => "application/json",
+        Some("webmanifest") => "application/manifest+json",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("avif") => "image/avif",
+        Some("ico") => "image/x-icon",
+        Some("woff2") => "font/woff2",
+        Some("woff") => "font/woff",
+        Some("ttf") => "font/ttf",
+        Some("txt") => "text/plain; charset=utf-8",
+        Some("xml") => "application/xml",
+        Some("wasm") => "application/wasm",
+        _ => "application/octet-stream",
+    }
+}
+
+fn static_is_text(content_type: &str) -> bool {
+    content_type.starts_with("text/")
+        || matches!(content_type, "application/json" | "application/manifest+json" | "image/svg+xml" | "application/xml")
+}
+
+/// (relative path, absolute path, size, mtime s, mtime ns), sorted by path.
+type StaticEntry = (String, PathBuf, u64, i64, i64);
+type StaticListing = Vec<StaticEntry>;
+
+/// Top-level names under the web root that are never served from here: the
+/// raw CGI sources and LuCI's own tree (served by the proxy).
+fn static_excluded_top(name: &str) -> bool {
+    name.eq_ignore_ascii_case("cgi-bin") || name == "luci-static"
+}
+
+/// Metadata only; no file is opened. Symbolic links are followed only to a
+/// regular file that is itself servable from inside the web root: a link out
+/// of the root (into /tmp, /data, a device node) is not listed, and linked
+/// directories are not walked.
+fn list_static_files(www: &Path) -> StaticListing {
+    use std::os::unix::fs::MetadataExt;
+    let mut out = Vec::new();
+    let Ok(root) = fs::canonicalize(www) else { return out };
+    let mut stack = vec![(root.clone(), String::new(), 0usize)];
+    while let Some((dir, rel, depth)) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for ent in rd.flatten() {
+            let Ok(name) = ent.file_name().into_string() else { continue };
+            if name.starts_with('.') || (depth == 0 && static_excluded_top(&name)) {
+                continue;
+            }
+            let mut path = ent.path();
+            let Ok(mut meta) = fs::symlink_metadata(&path) else { continue };
+            if meta.file_type().is_symlink() {
+                let Ok(target) = fs::canonicalize(&path) else { continue };
+                let Ok(inside) = target.strip_prefix(&root) else { continue };
+                let mut parts = inside.components().map(|c| c.as_os_str().to_string_lossy());
+                let servable = match parts.next() {
+                    Some(first) => !static_excluded_top(&first) && !first.starts_with('.') && parts.all(|p| !p.starts_with('.')),
+                    None => false,
+                };
+                match fs::symlink_metadata(&target) {
+                    Ok(m) if servable && m.is_file() => {
+                        meta = m;
+                        path = target;
+                    }
+                    _ => continue,
+                }
+            }
+            let rel_path = if rel.is_empty() { name } else { format!("{rel}/{name}") };
+            if meta.is_dir() {
+                if depth + 1 < STATIC_MAX_DEPTH {
+                    stack.push((path, rel_path, depth + 1));
+                }
+            } else if meta.is_file() && out.len() < STATIC_CACHE_MAX_FILES {
+                out.push((rel_path, path, meta.size(), meta.mtime(), meta.mtime_nsec()));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn static_fingerprint(listing: &StaticListing) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for (rel, _, size, s, ns) in listing {
+        h.update(rel.as_bytes());
+        h.update([0]);
+        h.update(size.to_le_bytes());
+        h.update(s.to_le_bytes());
+        h.update(ns.to_le_bytes());
+    }
+    h.finalize().into()
+}
+
+/// Strong validator: a hash of exactly the bytes this variant sends.
+fn static_etag(bytes: &[u8]) -> HeaderValue {
+    use sha2::{Digest, Sha256};
+    let d = Sha256::digest(bytes);
+    HeaderValue::from_str(&format!("\"{}\"", hex::encode(&d[..12]))).unwrap_or_else(|_| HeaderValue::from_static("\"0\""))
+}
+
+/// Validator for a file that is not read at load: its size and mtime.
+fn static_meta_etag(size: u64, mtime_s: i64, mtime_ns: i64) -> HeaderValue {
+    HeaderValue::from_str(&format!("\"m{size:x}-{mtime_s:x}-{mtime_ns:x}\""))
+        .unwrap_or_else(|_| HeaderValue::from_static("\"0\""))
+}
+
+/// The file's bytes, only if it still has the size the scan saw. Never reads
+/// more than `size + 1` bytes, whatever the file has grown to since.
+fn read_static_exact(path: &Path, size: u64) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let mut bytes = Vec::with_capacity(size as usize);
+    fs::File::open(path)?.take(size + 1).read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 == size).then_some(bytes))
+}
+
+fn load_static_set(listing: StaticListing, fingerprint: [u8; 32]) -> StaticSet {
+    use std::io::Write;
+    let by_rel: std::collections::HashMap<&str, &StaticEntry> = listing.iter().map(|e| (e.0.as_str(), e)).collect();
+    let mut budget = STATIC_CACHE_MAX_BYTES as u64;
+    // Only a file that will be kept in RAM is read (and hashed for its
+    // validator); every other one is described by its metadata alone.
+    let mut load = |entry: &StaticEntry, keep: bool| -> Option<StaticVariant> {
+        let (_, path, size, mtime_s, mtime_ns) = entry;
+        let stamp = (*mtime_s, *mtime_ns);
+        if keep
+            && *size <= STATIC_FILE_MAX_IN_RAM
+            && *size <= budget
+            && let Some(bytes) = read_static_exact(path, *size).ok()?
+        {
+            budget -= *size;
+            return Some(StaticVariant {
+                etag: static_etag(&bytes),
+                len: *size,
+                body: Some(axum::body::Bytes::from(bytes)),
+                path: path.clone(),
+                stamp,
+            });
+        }
+        Some(StaticVariant {
+            etag: static_meta_etag(*size, *mtime_s, *mtime_ns),
+            len: *size,
+            body: None,
+            path: path.clone(),
+            stamp,
+        })
+    };
+    let mut files = std::collections::HashMap::new();
+    for entry in &listing {
+        let (rel, _, size, ..) = entry;
+        // A precompressed sibling is a variant of its base file, not a file.
+        if let Some(base) = rel.strip_suffix(".br").or_else(|| rel.strip_suffix(".gz"))
+            && by_rel.contains_key(base)
+        {
+            continue;
+        }
+        let content_type = static_content_type(rel);
+        let br = by_rel.get(format!("{rel}.br").as_str()).and_then(|p| load(p, true));
+        let mut gzip = by_rel.get(format!("{rel}.gz").as_str()).and_then(|p| load(p, true));
+        let has_encoded = br.is_some() || gzip.is_some();
+        let Some(identity) = load(entry, !has_encoded || *size <= STATIC_INLINE_IDENTITY_MAX) else {
+            continue;
+        };
+        if !has_encoded
+            && static_is_text(content_type)
+            && (STATIC_GZIP_AT_LOAD_MIN..=STATIC_GZIP_AT_LOAD_MAX).contains(size)
+            && let Some(raw) = identity.body.as_ref()
+        {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+            if enc.write_all(raw).is_ok()
+                && let Ok(gz) = enc.finish()
+                && gz.len() < raw.len()
+            {
+                gzip = Some(StaticVariant {
+                    etag: static_etag(&gz),
+                    len: gz.len() as u64,
+                    body: Some(axum::body::Bytes::from(gz)),
+                    path: PathBuf::new(),
+                    stamp: (0, 0),
+                });
+            }
+        }
+        files.insert(rel.clone(), Arc::new(StaticFile { content_type, identity, br, gzip }));
+    }
+    StaticSet { files, fingerprint }
+}
+
+impl StaticCache {
+    pub(crate) fn new(www: PathBuf) -> Self {
+        let started = crate::state::mono_ms();
+        let listing = list_static_files(&www);
+        let fp = static_fingerprint(&listing);
+        Self {
+            www,
+            set: std::sync::RwLock::new(Arc::new(load_static_set(listing, fp))),
+            checked_ms: std::sync::atomic::AtomicU64::new(started),
+            bg_check: std::sync::atomic::AtomicBool::new(false),
+            reload: tokio::sync::Mutex::new(()),
+            #[cfg(test)]
+            listings: std::sync::atomic::AtomicU64::new(1),
+        }
+    }
+
+    fn current(&self) -> Arc<StaticSet> {
+        Arc::clone(&self.set.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn check_age(&self) -> Duration {
+        match self.checked_ms.load(std::sync::atomic::Ordering::Acquire) {
+            // mono_ms() is never 0: no completed check on record.
+            0 => Duration::MAX,
+            at => Duration::from_millis(crate::state::mono_ms().saturating_sub(at)),
+        }
+    }
+
+    /// Test seam: make the last check look arbitrarily old.
+    #[cfg(test)]
+    fn forget_last_check(&self) {
+        self.checked_ms.store(0, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Re-list the directory and, if anything changed, swap in a freshly
+    /// loaded set. One at a time; the old set keeps serving meanwhile, so a
+    /// tab sees one consistent build. A caller that waited behind another
+    /// check does not repeat it: the listing runs only when the last
+    /// completed one started at least `min_age` ago, so a burst of requests
+    /// costs one walk of the directory.
+    async fn recheck(&self, min_age: Duration) {
+        let _one = self.reload.lock().await;
+        if self.check_age() < min_age {
+            return;
+        }
+        let started = crate::state::mono_ms();
+        #[cfg(test)]
+        self.listings.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let www = self.www.clone();
+        let have = self.current().fingerprint;
+        let fresh = crate::paths::spawn_blocking(move || {
+            let listing = list_static_files(&www);
+            let fp = static_fingerprint(&listing);
+            (fp != have).then(|| load_static_set(listing, fp))
+        })
+        .await;
+        if let Ok(Some(set)) = fresh {
+            *self.set.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(set);
+        }
+        // Stamped with the start time and only once the result is in place:
+        // whoever waited on the lock sees a fresh check and the new set.
+        self.checked_ms.store(started, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Start one background check unless one is already queued or running.
+    fn recheck_in_background(self: &Arc<Self>) {
+        use std::sync::atomic::Ordering;
+        if self.bg_check.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return;
+        }
+        let bg = Arc::clone(self);
+        tokio::spawn(async move {
+            bg.recheck(STATIC_RECHECK).await;
+            bg.bg_check.store(false, Ordering::Release);
+        });
+    }
+}
+
+/// Body for a variant that is not held in memory: the file is streamed in
+/// bounded chunks. `None` when it is no longer the file the scan described
+/// (it must not go out under the old validator and length).
+async fn static_disk_body(variant: &StaticVariant) -> Option<Body> {
+    use std::os::unix::fs::MetadataExt;
+    use tokio::io::AsyncReadExt;
+    let file = tokio::fs::File::open(&variant.path).await.ok()?;
+    let meta = file.metadata().await.ok()?;
+    if !meta.is_file() || meta.len() != variant.len || (meta.mtime(), meta.mtime_nsec()) != variant.stamp {
+        return None;
+    }
+    let stream = futures_util::stream::try_unfold((file, variant.len), |(mut file, left)| async move {
+        if left == 0 {
+            return Ok(None);
+        }
+        let mut buf = vec![0u8; left.min(STATIC_STREAM_CHUNK) as usize];
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "static file shrank while being sent"));
+        }
+        buf.truncate(n);
+        Ok::<_, std::io::Error>(Some((axum::body::Bytes::from(buf), (file, left - n as u64))))
+    });
+    Some(Body::from_stream(stream))
+}
+
+/// True when `Accept-Encoding` lists `enc` (or `*`) with a non-zero weight.
+fn accepts_encoding(headers: &axum::http::HeaderMap, enc: &str) -> bool {
+    headers
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|item| {
+            let mut parts = item.split(';');
+            let name = parts.next().unwrap_or("").trim();
+            let refused = parts.any(|p| {
+                p.trim()
+                    .strip_prefix("q=")
+                    .and_then(|q| q.trim().parse::<f32>().ok())
+                    .is_some_and(|q| q <= 0.0)
+            });
+            (name.eq_ignore_ascii_case(enc) || name == "*") && !refused
+        })
+}
+
+fn etag_matches(headers: &axum::http::HeaderMap, etag: &HeaderValue) -> bool {
+    let Ok(mine) = etag.to_str() else { return false };
+    headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .any(|c| c == "*" || c.strip_prefix("W/").unwrap_or(c) == mine)
+}
+
+async fn serve_static_file(file: &StaticFile, immutable: bool, method: &Method, req_headers: &axum::http::HeaderMap) -> Response {
+    let (variant, encoding) = match (&file.br, &file.gzip) {
+        (Some(v), _) if accepts_encoding(req_headers, "br") => (v, Some("br")),
+        (_, Some(v)) if accepts_encoding(req_headers, "gzip") => (v, Some("gzip")),
+        _ => (&file.identity, None),
+    };
+    let mut resp = if etag_matches(req_headers, &variant.etag) {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        let mut r = if *method == Method::HEAD {
+            Response::new(Body::empty())
+        } else {
+            match &variant.body {
+                Some(b) => Response::new(Body::from(b.clone())),
+                None => match static_disk_body(variant).await {
+                    Some(body) => Response::new(body),
+                    None => return static_not_found_plain(),
+                },
+            }
+        };
+        let h = r.headers_mut();
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static(file.content_type));
+        h.insert(header::CONTENT_LENGTH, HeaderValue::from(variant.len));
+        if let Some(enc) = encoding {
+            h.insert(header::CONTENT_ENCODING, HeaderValue::from_static(enc));
+        }
+        r
+    };
+    let h = resp.headers_mut();
+    h.insert(header::ETAG, variant.etag.clone());
+    if file.br.is_some() || file.gzip.is_some() {
+        h.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+    }
+    h.insert(
+        header::CACHE_CONTROL,
+        // Hashed build output never changes under its name; the shell and the
+        // few unhashed files are revalidated (cheap 304 by ETag) on every use.
+        HeaderValue::from_static(if immutable { "public, max-age=31536000, immutable" } else { "no-cache" }),
+    );
+    resp.extensions_mut().insert(StaticHit);
+    resp
+}
+
+fn static_not_found_plain() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        "Not found\n",
+    )
+        .into_response()
+}
+
+/// Router fallback: static files from the in-memory set, the app shell for
+/// `/` and the known client routes, and a real (non-HTML) 404 for the rest.
+async fn static_handler(cache: Arc<StaticCache>, req: Request) -> Response {
+    let path = req.uri().path();
+    let segs = match static_path_check(path) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    // An unknown API path answers in the API's own error shape.
+    if segs.first().is_some_and(|s| s == "api") {
+        return json_err(StatusCode::NOT_FOUND, "Not found");
+    }
+    if !matches!(*req.method(), Method::GET | Method::HEAD) {
+        return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET, HEAD")]).into_response();
+    }
+    let rel = segs.iter().filter(|s| !s.is_empty()).map(String::as_str).collect::<Vec<_>>().join("/");
+    let in_assets = segs.first().is_some_and(|s| s == "assets");
+
+    let shell = rel.is_empty() || (segs.len() == 1 && SPA_ROUTES.contains(&rel.as_str()));
+    let known = !rel.is_empty() && cache.current().files.contains_key(&rel);
+    let age = cache.check_age();
+    if shell && !known && age >= STATIC_SHELL_RECHECK {
+        // The shell names hashed chunks: answer from the build that is on
+        // disk now, not from one an upgrade has just replaced.
+        cache.recheck(STATIC_SHELL_RECHECK).await;
+    } else if in_assets && !known && age >= STATIC_MISS_RECHECK_MIN {
+        // A new build's chunk requested right after an upgrade.
+        cache.recheck(STATIC_MISS_RECHECK_MIN).await;
+    } else if age >= STATIC_RECHECK {
+        cache.recheck_in_background();
+    }
+    let set = cache.current();
+
+    if let Some(file) = (!rel.is_empty()).then(|| set.files.get(&rel)).flatten() {
+        return serve_static_file(file, in_assets, req.method(), req.headers()).await;
+    }
+    match set.index() {
+        Some(index) if shell => serve_static_file(index, false, req.method(), req.headers()).await,
+        _ => static_not_found_plain(),
+    }
 }
 
 /// Proxied /ubus JSON-RPC bodies are read up to this (after QM auth).
@@ -1238,22 +1941,40 @@ pub fn luci_proxy_enabled() -> bool {
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
-/// Block requests to `/api/v1/auth/status` originating from proxied LuCI pages
-/// so even when `CELLCORE_ENABLE_LUCI_PROXY=1` is opted in, LuCI-origin scripts
-/// cannot harvest the CellCore CSRF token.
+/// Keep proxied LuCI pages away from `/api/v1/auth/status` (it returns the
+/// CSRF token). Only relevant with `CELLCORE_ENABLE_LUCI_PROXY=1`:
+///
+/// * a Referer under the LuCI paths is refused (always);
+/// * while the proxy is enabled, a browser request (`Sec-Fetch-Site` present)
+///   must be `same-origin` and must carry a Referer, so stripping the Referer
+///   no longer slips through.
+///
+/// This narrows the gap; it cannot close it. A script running in a proxied
+/// LuCI page shares the origin and can forge a same-origin Referer, so the
+/// proxy stays off by default and enabling it means trusting LuCI's pages.
 async fn auth_status_origin_guard(req: Request, next: Next) -> Response {
-    if let Some(referer) = req.headers().get(header::REFERER).and_then(|v| v.to_str().ok()) {
+    let refuse = || {
+        (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "status": "error",
+                "error": "LuCI origin may not access CellCore auth status"
+            })),
+        )
+            .into_response()
+    };
+    let referer = req.headers().get(header::REFERER).and_then(|v| v.to_str().ok());
+    if let Some(referer) = referer {
         let lower = referer.to_ascii_lowercase();
         if lower.contains("/cgi-bin/luci") || lower.contains("/luci-static/") {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({
-                    "status": "error",
-                    "error": "LuCI origin may not access CellCore auth status"
-                })),
-            )
-                .into_response();
+            return refuse();
         }
+    }
+    if luci_proxy_enabled()
+        && let Some(site) = req.headers().get("sec-fetch-site").and_then(|v| v.to_str().ok())
+        && (site != "same-origin" || referer.is_none())
+    {
+        return refuse();
     }
     next.run(req).await
 }
@@ -1858,7 +2579,7 @@ fn load_tls_config(cert_path: &Path, key_path: &Path) -> Result<rustls::ServerCo
     // (ServerConfig::with_single_cert only checks algorithm compatibility, not key equality).
     let provider = rustls::crypto::CryptoProvider::get_default()
         .cloned()
-        .unwrap_or_else(|| Arc::new(rustls_rustcrypto::provider()));
+        .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
     let signing_key = provider
         .key_provider
         .load_private_key(key.clone_key())
@@ -1910,6 +2631,14 @@ fn load_tls_config(cert_path: &Path, key_path: &Path) -> Result<rustls::ServerCo
         .with_single_cert(certs, key)
         .map_err(|e| format!("rustls config error: {e}"))?;
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    // Stateless resumption for TLS 1.2 and 1.3 with one process-wide,
+    // self-rotating ticket key, so a certificate hot-reload does not
+    // invalidate the tickets clients already hold. Without it the default
+    // in-memory session cache still provides resumption.
+    static TICKETER: std::sync::OnceLock<Option<Arc<dyn rustls::server::ProducesTickets>>> = std::sync::OnceLock::new();
+    if let Some(t) = TICKETER.get_or_init(|| rustls::crypto::ring::Ticketer::new().ok()) {
+        cfg.ticketer = Arc::clone(t);
+    }
     Ok(cfg)
 }
 
@@ -1976,6 +2705,10 @@ fn bind_tcp_freebind(addr: SocketAddr) -> Result<TcpListener, String> {
     let _ = std_listener.set_nonblocking(true);
     TcpListener::from_std(std_listener).map_err(|e| format!("tokio listener {addr}: {e}"))
 }
+
+#[cfg(test)]
+#[path = "http_tests.rs"]
+mod contract_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2080,7 +2813,7 @@ mod tests {
 
     #[test]
     fn ensure_tls_pair_generates_valid_ecdsa_self_signed_cert() {
-        let _ = rustls_rustcrypto::provider().install_default();
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let dir = std::env::temp_dir().join(format!("cc-tls-gen-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -2558,7 +3291,7 @@ mod tests {
 
     #[test]
     fn mismatched_acme_key_and_cert_falls_back_to_self_signed() {
-        let _ = rustls_rustcrypto::provider().install_default();
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let dir = std::env::temp_dir().join(format!("cc-tls-mismatch-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("acme")).unwrap();

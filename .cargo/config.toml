@@ -7,3 +7,12 @@ rustflags = [
   "-C", "target-feature=+aes,+sha2,+crc,+lse",
   "-C", "relocation-model=pie",
 ]
+
+# ring (the TLS crypto provider) compiles a little C and assembly for the
+# target. clang cross-compiles it without a musl gcc toolchain; the only host
+# packages needed are clang and llvm (for llvm-ar): `apt-get install clang llvm`.
+# An explicit CC_/AR_/CFLAGS_ in the environment still wins over these.
+[env]
+CC_aarch64_unknown_linux_musl = "clang"
+AR_aarch64_unknown_linux_musl = "llvm-ar"
+CFLAGS_aarch64_unknown_linux_musl = "--target=aarch64-unknown-linux-musl"

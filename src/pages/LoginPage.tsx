@@ -26,7 +26,9 @@ export function LoginPage({ onSuccess }: { onSuccess?: () => void }) {
   const rfPreview = useQuery({
     queryKey: ["public-rf-preview"],
     queryFn: () => apiFetch<PublicPreviewResponse>("/api/v1/public/preview", { skipAuthRedirect: true }),
-    refetchInterval: 5000,
+    // a glance at the link while signing in, not a live feed: slow poll, none in a background tab
+    refetchInterval: 15000,
+    refetchIntervalInBackground: false,
     retry: 1,
   });
 
@@ -69,7 +71,7 @@ export function LoginPage({ onSuccess }: { onSuccess?: () => void }) {
       });
       if (res?.status === "success" || res?.state === "success") {
         playHudSuccess();
-        setAuthenticated(true, res.token, res.csrfToken ?? null);
+        setAuthenticated(true, res.csrfToken ?? null);
         onSuccess?.();
       } else {
         setError(res?.error || res?.message || "Invalid administrator password");
@@ -132,7 +134,7 @@ export function LoginPage({ onSuccess }: { onSuccess?: () => void }) {
             <div className="flex flex-wrap w-full max-w-lg gap-1.5" aria-label="Aggregated carriers">
               {summary.carriers.map((c, idx) => (
                 <div
-                  key={`${c.arfcn}-${idx}`}
+                  key={`${c.role}-${c.band}-${idx}`}
                   style={{ flexGrow: Math.max(c.bandwidthMhz ?? 10, 12), flexBasis: "58px" }}
                   className={cn(
                     "min-w-[58px] rounded-xl px-2.5 py-1.5 whitespace-nowrap overflow-hidden",

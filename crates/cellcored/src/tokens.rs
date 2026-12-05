@@ -5,19 +5,26 @@
 //! (32..64 plain hex), so the auth middleware picks exactly one path.
 //! Only `sha256(token)` is stored; the plaintext is returned once on creation.
 //!
-//! * `read` (monitoring): every GET/HEAD route a session can read, minus the
-//!   secret-revealing reads in [`READ_DENY`] (audit log, IMEI/ICCID/IMSI
-//!   secrets, the OpenWrt backup archive with /etc/shadow, SMS bodies, the
-//!   root crontab, the config export with SIM identifiers). No mutations and
-//!   no WebSocket.
-//! * `rw` (full ops): everything a browser session can do, including admin,
-//!   OTA, reboot, radio, IMEI edit and the AT console (dangerous lines still
-//!   need `confirm:true`; typed confirmations and the failover gate's
-//!   `force:true` apply exactly as for a browser).
+//! Both types are default-deny: a route a token may use is listed here, and
+//! a route nobody classified is refused (and fails the route-scan test).
 //!
-//! Exactly two things stay browser-session-only for every token, in a hard
-//! list no other table can override: token management and the root
-//! password change ([`is_session_only`]).
+//! * `read` (monitoring): only the GET routes in [`READ_ALLOW`] — status,
+//!   telemetry, metrics. No identifiers, no household inventory (LAN
+//!   clients, DHCP leases), no logs, no secrets, no mutations, no WebSocket.
+//! * `rw` (operations): every GET a session can make except the
+//!   session-only ones, plus the mutations in [`RW_MUTATE`] — radio,
+//!   network, firewall, services, reboot, VPN control, the AT console for
+//!   non-dangerous lines. Typed confirmations and the failover gate's
+//!   `force:true` apply exactly as for a browser.
+//!
+//! Everything that controls credentials or runs code as root stays with an
+//! interactive login session for every token ([`SESSION_ONLY`] and
+//! [`SESSION_ONLY_MUTATE`]): the root password, token management, SSH
+//! access, crontab, rc.local, package feeds/installs, firmware and OTA
+//! installs, the /etc backup archive and its restore, the IMEI edit (a
+//! password prompt), hardening, and Tailscale login/settings (Tailscale
+//! SSH). A leaked token therefore cannot turn into root or outlive its
+//! revocation.
 //!
 //! Tokens stored by earlier builds with `scopes` are migrated on load, failing
 //! closed: any recognised legacy scope becomes `read`. Read-write access is
@@ -54,26 +61,184 @@ const FAIL_MAX: u32 = 10;
 /// last-used is flushed to volatile tmpfs at most every 5 minutes (never `/etc` on normal reads).
 const LAST_USED_TMP_PERSIST_SECS: u64 = 300;
 
-/// Browser-session-only for every token type. Hard list: checked before
-/// anything else and never relaxed by the type rules below.
-const SESSION_ONLY_EXACT: &[&str] = &["/api/v1/system/password"];
-const SESSION_ONLY_PREFIX: &[&str] = &["/api/v1/security/tokens"];
+/// Browser-session-only for every token type and every method (the route
+/// itself or anything below it). Checked before anything else and never
+/// relaxed by the type rules below.
+pub const SESSION_ONLY: &[&str] = &[
+    "/api/v1/system/password",
+    "/api/v1/security/tokens",
+    // root SSH: dropbear settings and authorized keys
+    "/api/v1/admin/access",
+    // the /etc archive (holds /etc/shadow and the token store) and its restore
+    "/api/v1/admin/backup",
+];
 
-/// The WebSocket authenticates with a session (query token) and is
-/// re-validated against the session store; it is not offered to tokens.
+/// Routes whose mutations are session-only (their GET, where one exists, is
+/// classified by the read lists like any other). Each of these runs code as
+/// root, installs software, or handles the root password.
+pub const SESSION_ONLY_MUTATE: &[&str] = &[
+    "/api/v1/auth/logout",
+    "/api/v1/modem/imei",
+    "/api/v1/admin/cron",
+    "/api/v1/admin/services/rc-local",
+    "/api/v1/admin/software/feeds",
+    "/api/v1/admin/software/install",
+    "/api/v1/admin/software/remove",
+    "/api/v1/admin/software/self-upgrade",
+    "/api/v1/system/ota",
+    "/api/v1/system/firmware-ab/upload",
+    "/api/v1/system/firmware-ab/inspect",
+    "/api/v1/system/firmware-ab/flash",
+    "/api/v1/system/firmware-ab/switch",
+    "/api/v1/system/firmware-ab/confirm",
+    "/api/v1/security/harden",
+    "/api/v1/vpn/packages",
+    "/api/v1/vpn/warp/install",
+    "/api/v1/vpn/cloudflared/install",
+    // Tailscale SSH can be switched on here, and login picks the tailnet
+    "/api/v1/vpn/tailscale/login",
+    "/api/v1/vpn/tailscale/settings",
+];
+
+/// The WebSocket authenticates with the session cookie and is re-validated
+/// against the session store; it is not offered to tokens.
 const NO_TOKEN_TRANSPORT: &[&str] = &["/api/v1/ws"];
 
-/// Secret-revealing or privileged reads a `read` token may not make.
-/// Keeps Prometheus (`/api/v1/metrics`), bootstrap/status, failover, cellular
-/// telemetry, tower-finder, dataplane and VPN status routes open for monitoring.
+/// Every mutation an `rw` token may make (matched route templates).
+pub const RW_MUTATE: &[&str] = &[
+    "/api/v1/modem/refresh",
+    "/api/v1/modem/at",
+    "/api/v1/cellular/profiles",
+    "/api/v1/cellular/profiles/pause",
+    "/api/v1/cellular/mbn",
+    "/api/v1/cellular/bands",
+    "/api/v1/cellular/mode",
+    "/api/v1/cellular/cell-lock",
+    "/api/v1/cellular/scan",
+    "/api/v1/cellular/align",
+    "/api/v1/cellular/tower-finder",
+    "/api/v1/cellular/tower-finder/lookup",
+    "/api/v1/cellular/tuning",
+    "/api/v1/network/lan",
+    "/api/v1/network/data-usage",
+    "/api/v1/network/data-usage/alerts",
+    "/api/v1/diagnostics/linkwatch",
+    "/api/v1/diagnostics/quecwatch",
+    "/api/v1/diagnostics/latency",
+    "/api/v1/speedtest/start",
+    "/api/v1/speedtest/stop",
+    "/api/v1/speedtest/history",
+    "/api/v1/sms",
+    "/api/v1/system/usb-gadget",
+    "/api/v1/system/reconcile",
+    "/api/v1/system/maintenance",
+    "/api/v1/system/reboot",
+    "/api/v1/system/settings",
+    "/api/v1/system/acme",
+    "/api/v1/system/acme/issue",
+    "/api/v1/system/config-backup/preview",
+    "/api/v1/system/config-backup/apply",
+    "/api/v1/failover/config",
+    "/api/v1/notify",
+    "/api/v1/notify/test",
+    "/api/v1/dataplane/config",
+    "/api/v1/dataplane/reconnect",
+    "/api/v1/admin/system",
+    "/api/v1/admin/services/action",
+    "/api/v1/admin/cron/validate",
+    "/api/v1/admin/processes/signal",
+    "/api/v1/admin/software/update",
+    "/api/v1/admin/firewall/zone",
+    "/api/v1/admin/firewall/forwarding",
+    "/api/v1/admin/firewall/redirect",
+    "/api/v1/admin/firewall/rule",
+    "/api/v1/admin/firewall/confirm",
+    "/api/v1/admin/firewall/revert",
+    "/api/v1/admin/network/interfaces/action",
+    "/api/v1/admin/network/static-route",
+    "/api/v1/admin/dhcp/host",
+    "/api/v1/admin/dhcp/domain",
+    "/api/v1/admin/dhcp/dnsmasq",
+    "/api/v1/admin/diag/run",
+    "/api/v1/admin/diag/jobs/{id}",
+    "/api/v1/vpn/warp/register",
+    "/api/v1/vpn/warp/license",
+    "/api/v1/vpn/warp/teams",
+    "/api/v1/vpn/warp/connection",
+    "/api/v1/vpn/warp/policy",
+    "/api/v1/vpn/warp/remove",
+    "/api/v1/vpn/tailscale/service",
+    "/api/v1/vpn/tailscale/logout",
+    "/api/v1/vpn/cloudflared/config",
+    "/api/v1/vpn/cloudflared/service",
+    "/api/v1/vpn/cloudflared/remove",
+];
+
+/// Every GET a `read` token may make: status and telemetry for monitoring
+/// (Prometheus `/api/v1/metrics`, bootstrap, failover, cellular, dataplane
+/// and VPN status). Two shared payloads are redacted for read tokens by
+/// their handlers: bootstrap masks the phone number, network/lan omits the
+/// LAN client list.
+pub const READ_ALLOW: &[&str] = &[
+    "/api/v1/metrics",
+    "/api/v1/bootstrap",
+    "/api/v1/overview/pulse",
+    "/api/v1/failover",
+    "/api/v1/cellular/bands",
+    "/api/v1/cellular/mode",
+    "/api/v1/cellular/cell-lock",
+    "/api/v1/cellular/scan",
+    "/api/v1/cellular/align",
+    "/api/v1/cellular/tower-finder",
+    "/api/v1/cellular/tuning",
+    "/api/v1/cellular/dsp",
+    "/api/v1/network/lan",
+    "/api/v1/network/data-usage",
+    "/api/v1/network/data-usage/cycle",
+    "/api/v1/diagnostics/health",
+    "/api/v1/diagnostics/linkwatch",
+    "/api/v1/diagnostics/quecwatch",
+    "/api/v1/diagnostics/latency",
+    "/api/v1/speedtest/servers",
+    "/api/v1/speedtest/history",
+    "/api/v1/system/internals",
+    "/api/v1/system/firmware-ab",
+    "/api/v1/system/firmware-ab/staged",
+    "/api/v1/system/settings",
+    "/api/v1/system/config-backup/export",
+    "/api/v1/modem/at/classify",
+    "/api/v1/dataplane/status",
+    "/api/v1/vpn/warp",
+    "/api/v1/vpn/warp/account",
+    "/api/v1/vpn/tailscale",
+    "/api/v1/vpn/cloudflared",
+    "/api/v1/vpn/packages",
+    "/api/v1/admin/system",
+    "/api/v1/admin/system/timezones",
+    "/api/v1/admin/services",
+    "/api/v1/admin/software",
+    "/api/v1/admin/software/available",
+    "/api/v1/admin/software/info",
+    "/api/v1/admin/software/update-check",
+    "/api/v1/admin/firewall",
+    "/api/v1/admin/mwan3",
+    "/api/v1/admin/network/interfaces",
+    "/api/v1/admin/network/routes",
+    "/api/v1/admin/network/static-routes",
+];
+
+/// GETs deliberately closed to `read` tokens: secrets, identifiers, logs,
+/// household inventory, other callers' job output. Listed (not just absent
+/// from [`READ_ALLOW`]) so the route-scan test can tell "decided" from
+/// "forgotten".
 pub const READ_DENY: &[&str] = &[
     "/api/v1/audit",
     "/api/v1/modem/secrets",
-    "/api/v1/admin/backup",
-    "/api/v1/admin/backup/download",
     "/api/v1/admin/processes",
     "/api/v1/admin/network/connections",
     "/api/v1/admin/network/neighbours",
+    "/api/v1/admin/dhcp",
+    "/api/v1/admin/diag/jobs/{id}",
     "/api/v1/dataplane/profiles",
     "/api/v1/sms",
     "/api/v1/events",
@@ -82,7 +247,6 @@ pub const READ_DENY: &[&str] = &[
     "/api/v1/admin/services/rc-local",
     "/api/v1/admin/software/feeds",
     "/api/v1/admin/software/self-upgrade",
-    "/api/v1/admin/access",
     "/api/v1/system/ota",
     "/api/v1/system/logs",
     "/api/v1/system/maintenance",
@@ -96,18 +260,17 @@ pub const READ_DENY: &[&str] = &[
 const EXPORT_ROUTE: &str = "/api/v1/system/config-backup/export";
 
 pub fn is_session_only(route: &str) -> bool {
-    SESSION_ONLY_EXACT.contains(&route)
-        || SESSION_ONLY_PREFIX
-            .iter()
-            .any(|p| route == *p || route.strip_prefix(p).is_some_and(|rest| rest.starts_with('/')))
+    SESSION_ONLY
+        .iter()
+        .any(|p| route == *p || route.strip_prefix(p).is_some_and(|rest| rest.starts_with('/')))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TokenKind {
-    /// Monitoring: GET only, minus [`READ_DENY`].
+    /// Monitoring: the GETs in [`READ_ALLOW`], nothing else.
     Read,
-    /// Full operations: everything a session can do except the session-only pair.
+    /// Operations: reads plus the mutations in [`RW_MUTATE`].
     Rw,
 }
 
@@ -171,24 +334,34 @@ fn query_flag(query: Option<&str>, key: &str) -> bool {
 }
 
 /// Whether a token of `kind` may call `method route` (route = matched template).
+/// Default deny: an unlisted route is refused for both types.
 pub fn token_may_access(kind: TokenKind, method: &Method, route: &str, query: Option<&str>) -> Result<(), &'static str> {
     if is_session_only(route) {
-        return Err("Token management and the password change require an interactive login session");
+        return Err("This route requires an interactive login session (credentials and root access are not available to API tokens)");
     }
     if NO_TOKEN_TRANSPORT.contains(&route) {
         return Err("The WebSocket needs a login session; poll the REST API instead");
     }
+    let reading = *method == Method::GET || *method == Method::HEAD;
     match kind {
-        TokenKind::Rw => Ok(()),
+        TokenKind::Rw => {
+            if reading || RW_MUTATE.contains(&route) {
+                Ok(())
+            } else if SESSION_ONLY_MUTATE.contains(&route) {
+                Err("This change requires an interactive login session (it controls credentials or runs code as root)")
+            } else {
+                Err("This route is not available to API tokens")
+            }
+        }
         TokenKind::Read => {
-            if *method != Method::GET && *method != Method::HEAD {
+            if !reading {
                 return Err("Read-only token: changes need a read-write token");
             }
-            if READ_DENY
-                .iter()
-                .any(|p| route == *p || route.strip_prefix(p).is_some_and(|rest| rest.starts_with('/')))
-            {
-                return Err("Read-only tokens cannot read secrets (audit log, identifiers, backups, SMS, crontab)");
+            if READ_DENY.contains(&route) {
+                return Err("Read-only tokens can read status and telemetry only (no secrets, identifiers, logs or client lists)");
+            }
+            if !READ_ALLOW.contains(&route) {
+                return Err("This route is not available to read-only tokens");
             }
             if route == EXPORT_ROUTE && query_flag(query, "identifiers") {
                 return Err("Read-only tokens cannot export SIM identifiers");
@@ -727,19 +900,16 @@ mod tests {
         assert!(token_may_access(r, &post, "/api/v1/cellular/bands", None).is_err());
         assert!(token_may_access(r, &del, "/api/v1/cellular/cell-lock", None).is_err());
         assert!(token_may_access(r, &put, "/api/v1/admin/cron", None).is_err());
-        // A/B firmware status is readable; all POST endpoints are strictly forbidden for read tokens.
+        // A/B firmware status is readable; installing firmware needs a login session.
         assert!(token_may_access(r, &get, "/api/v1/system/firmware-ab", None).is_ok());
         assert!(token_may_access(r, &get, "/api/v1/system/firmware-ab/staged", None).is_ok());
-        for ep in [
-            "/api/v1/system/firmware-ab/inspect",
-            "/api/v1/system/firmware-ab/upload",
-            "/api/v1/system/firmware-ab/flash",
-            "/api/v1/system/firmware-ab/switch",
-            "/api/v1/system/firmware-ab/confirm",
-        ] {
-            assert!(token_may_access(r, &post, ep, None).is_err(), "read token must not POST {ep}");
-            assert!(token_may_access(w, &post, ep, None).is_ok(), "rw token may POST {ep}");
+        for p in READ_ALLOW {
+            assert!(token_may_access(r, &get, p, None).is_ok(), "{p}");
+            assert!(!READ_DENY.contains(p), "{p} is both allowed and denied");
         }
+        // default deny: a GET nobody classified is closed to read tokens
+        assert!(token_may_access(r, &get, "/api/v1/brand/new", None).is_err());
+        assert!(token_may_access(r, &get, "/api/v1/admin/dhcp", None).is_err());
         for p in READ_DENY {
             assert!(token_may_access(r, &get, p, None).is_err(), "{p}");
             assert!(token_may_access(w, &get, p, None).is_ok(), "rw reads {p}");
@@ -757,19 +927,30 @@ mod tests {
         assert!(token_may_access(r, &get, EXPORT_ROUTE, Some("identifiers=no&identifiers=1")).is_err());
         assert!(token_may_access(r, &get, EXPORT_ROUTE, Some("%69dentifiers=1")).is_err());
         assert!(token_may_access(w, &get, EXPORT_ROUTE, Some("identifiers=1")).is_ok());
-        // rw: everything a session can do
+        // rw: day-to-day operations
         for (m, p) in [
             (&post, "/api/v1/modem/at"),
-            (&post, "/api/v1/modem/imei"),
-            (&put, "/api/v1/admin/cron"),
-            (&post, "/api/v1/admin/software/install"),
-            (&post, "/api/v1/admin/access/keys"),
-            (&post, "/api/v1/admin/backup/restore"),
+            (&post, "/api/v1/cellular/bands"),
+            (&post, "/api/v1/admin/firewall/rule"),
             (&post, "/api/v1/system/config-backup/apply"),
-            (&post, "/api/v1/system/ota"),
             (&post, "/api/v1/system/reboot"),
+            (&get, "/api/v1/admin/cron"),
         ] {
             assert!(token_may_access(w, m, p, None).is_ok(), "{m} {p}");
+        }
+        // ...but nothing that hands out root or credentials, and nothing unlisted
+        for p in SESSION_ONLY_MUTATE {
+            for k in [r, w] {
+                for m in [&post, &put, &del] {
+                    assert!(token_may_access(k, m, p, None).is_err(), "{k:?} {m} {p}");
+                }
+            }
+            assert!(!RW_MUTATE.contains(p), "{p} is both rw and session-only");
+        }
+        for (m, p) in [(&post, "/api/v1/brand/new"), (&post, "/api/v1/admin/access/keys"), (&post, "/api/v1/admin/backup/restore"), (&get, "/api/v1/admin/backup"), (&get, "/api/v1/admin/access")] {
+            for k in [r, w] {
+                assert!(token_may_access(k, m, p, None).is_err(), "{k:?} {m} {p}");
+            }
         }
         // the hard session-only pair, for both types and every method
         for k in [r, w] {

@@ -103,14 +103,21 @@ pub fn in_window(now: u16, start: u16, end: u16) -> bool {
     }
 }
 
+/// Dedupe map and rolling-hour send window for one class of events.
 #[derive(Debug, Default)]
-pub struct Gate {
+struct Bucket {
     last_sent: HashMap<String, u64>,
     window: VecDeque<u64>,
-    /// Dedicated dedupe & rolling-hour rate-limit bucket for `EventKind::SmsReceived`
-    /// so an external SMS flood can never starve critical WAN/failover alerts.
-    sms_last_sent: HashMap<String, u64>,
-    sms_window: VecDeque<u64>,
+}
+
+#[derive(Debug, Default)]
+pub struct Gate {
+    /// Everything the device itself raises (WAN, failover, modem, system).
+    device: Bucket,
+    /// `EventKind::SmsReceived`: anyone who knows the number can send SMS.
+    sms: Bucket,
+    /// `EventKind::LoginThrottled`: anyone on the LAN can fail a login.
+    login: Bucket,
 }
 
 impl Gate {
@@ -129,10 +136,13 @@ impl Gate {
         {
             return Err(Suppress::Quiet);
         }
-        let (last_sent, window) = if kind == EventKind::SmsReceived {
-            (&mut self.sms_last_sent, &mut self.sms_window)
-        } else {
-            (&mut self.last_sent, &mut self.window)
+        // Events an outside party can cause at will are deduped and
+        // rate-limited apart from the device's own, so a flood of them can
+        // never use up the budget WAN/failover/modem alerts are sent from.
+        let Bucket { last_sent, window } = match kind {
+            EventKind::SmsReceived => &mut self.sms,
+            EventKind::LoginThrottled => &mut self.login,
+            _ => &mut self.device,
         };
         let key = format!("{}|{title}", kind.as_str());
         if cfg.dedupe_secs > 0
@@ -331,9 +341,15 @@ pub fn curl_quote(s: &str) -> String {
 }
 
 /// The complete curl request as a config read from stdin (`curl -q -K -`).
-pub fn curl_config(url: &str, headers: &[(String, String)], body: &str) -> String {
+/// `pin` is a `host:port:addr[,addr]` entry for curl's `resolve` option: curl
+/// then connects to exactly the addresses that passed the SSRF check instead
+/// of resolving the name a second time.
+pub fn curl_config(url: &str, headers: &[(String, String)], body: &str, pin: Option<&str>) -> String {
     let mut cfg = String::from("silent\nshow-error\nfail\nproto = \"=http,https\"\nmax-time = 12\nconnect-timeout = 6\nrequest = \"POST\"\n");
     cfg.push_str(&format!("url = {}\n", curl_quote(url)));
+    if let Some(pin) = pin {
+        cfg.push_str(&format!("resolve = {}\n", curl_quote(pin)));
+    }
     cfg.push_str("header = \"Content-Type: application/json\"\n");
     for (k, v) in headers {
         cfg.push_str(&format!("header = {}\n", curl_quote(&format!("{k}: {v}"))));
@@ -358,34 +374,58 @@ pub fn check_resolved_webhook_ips(ips: &[std::net::IpAddr]) -> Result<(), String
     Ok(())
 }
 
-async fn check_dns_ssrf(url: &str) -> Result<(), String> {
+/// curl `resolve` entry for a vetted set of addresses (IPv6 in brackets).
+pub fn resolve_pin(host: &str, port: u16, ips: &[std::net::IpAddr]) -> String {
+    let addrs: Vec<String> = ips
+        .iter()
+        .take(4)
+        .map(|ip| match ip {
+            std::net::IpAddr::V4(v4) => v4.to_string(),
+            std::net::IpAddr::V6(v6) => format!("[{v6}]"),
+        })
+        .collect();
+    format!("{host}:{port}:{}", addrs.join(","))
+}
+
+/// Resolve the webhook host once, refuse blocked addresses, and return the
+/// pin that makes curl use those same addresses. Checking one lookup and
+/// letting curl do another would let a rebinding name answer "public" here
+/// and "127.0.0.1" there. A name that does not resolve is refused: nothing
+/// unchecked is ever handed to curl. IP literals were vetted by
+/// `validate_url` and need no pin.
+async fn vet_and_pin(url: &str) -> Result<Option<String>, String> {
     let Some((host, port)) = super::config::extract_url_host_port(url) else {
-        return Ok(());
+        return Err("Webhook URL has no host".into());
     };
-    if host.parse::<std::net::IpAddr>().is_ok() {
-        return Ok(());
+    if host.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>().is_ok() {
+        return Ok(None);
     }
-    if let Ok(Ok(addrs)) = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        tokio::net::lookup_host((host.as_str(), port)),
-    )
-    .await
-    {
-        let ips: Vec<std::net::IpAddr> = addrs.map(|sa| sa.ip()).collect();
-        check_resolved_webhook_ips(&ips)?;
+    let addrs = tokio::time::timeout(std::time::Duration::from_secs(3), tokio::net::lookup_host((host.as_str(), port)))
+        .await
+        .map_err(|_| format!("Webhook host {host} did not resolve in time"))?
+        .map_err(|_| format!("Webhook host {host} did not resolve"))?;
+    let mut ips: Vec<std::net::IpAddr> = Vec::new();
+    for ip in addrs.map(|sa| sa.ip()) {
+        if !ips.contains(&ip) {
+            ips.push(ip);
+        }
     }
-    Ok(())
+    if ips.is_empty() {
+        return Err(format!("Webhook host {host} did not resolve"));
+    }
+    check_resolved_webhook_ips(&ips)?;
+    Ok(Some(resolve_pin(&host, port, &ips)))
 }
 
 async fn curl_post(url: &str, headers: &[(String, String)], body: &str) -> Result<(), String> {
     // Re-validate at send time: the stored config may predate a validator.
     let url = super::config::validate_url(url)?;
-    check_dns_ssrf(&url).await?;
+    let pin = vet_and_pin(&url).await?;
     for (k, v) in headers {
         super::config::validate_header_name(k)?;
         super::config::validate_header_value(v)?;
     }
-    let cfg = curl_config(&url, headers, body);
+    let cfg = curl_config(&url, headers, body, pin.as_deref());
     let out = run("curl", &["-q", "-K", "-"], ExecOpts::new(SINK_TIMEOUT_SECS, 16 * KIB).stdin(cfg.into_bytes())).await?;
     if out.ok() { Ok(()) } else { Err(out.err_summary("curl")) }
 }
@@ -745,7 +785,7 @@ mod tests {
         for i in 0..(DEDUPE_MAP_CAP as u64 * 3) {
             let _ = g.decide(&c, EventKind::FailoverStart, Severity::Warning, &format!("t{i}"), i, 0);
         }
-        assert!(g.last_sent.len() <= DEDUPE_MAP_CAP);
+        assert!(g.device.last_sent.len() <= DEDUPE_MAP_CAP);
     }
 
     fn notice() -> Notice {
@@ -762,14 +802,16 @@ mod tests {
     #[test]
     fn curl_config_cannot_be_escaped() {
         let body = webhook_body(&notice(), WebhookFormat::Json, "mgw", "4.1.1");
-        let cfg = curl_config("https://h/x", &[("X-Token".into(), "abc".into())], &body);
+        let cfg = curl_config("https://h/x", &[("X-Token".into(), "abc".into())], &body, Some("h:443:93.184.216.34"));
         // every line is a known directive; the JSON body stays on one quoted line
         for line in cfg.lines() {
             let ok = ["silent", "show-error", "fail"].contains(&line)
-                || ["proto = ", "max-time = ", "connect-timeout = ", "request = ", "url = ", "header = ", "data-raw = "].iter().any(|p| line.starts_with(p));
+                || ["proto = ", "max-time = ", "connect-timeout = ", "request = ", "url = ", "resolve = ", "header = ", "data-raw = "].iter().any(|p| line.starts_with(p));
             assert!(ok, "unexpected line {line:?}");
         }
         assert_eq!(cfg.lines().filter(|l| l.starts_with("data-raw")).count(), 1);
+        assert!(cfg.contains("resolve = \"h:443:93.184.216.34\"\n"), "{cfg}");
+        assert!(!curl_config("https://192.0.2.1/x", &[], "{}", None).contains("resolve"));
         assert!(cfg.contains(r#"\"title\":\"Carrying \\\"failover\\\" traffic → now\""#), "{cfg}");
         let evil = curl_quote("a\"\nurl = \"file:///etc/shadow");
         assert!(!evil.contains('\n'));
@@ -868,6 +910,44 @@ mod tests {
         );
     }
 
+    /// Lockouts cost an unauthenticated LAN client six requests each. However
+    /// many addresses it uses, they collapse into one notification per dedupe
+    /// window and never touch the budget the device's own alerts use.
+    #[test]
+    fn login_lockouts_cannot_starve_device_alerts() {
+        let mut g = Gate::default();
+        let c = cfg(); // rate_per_hour = 3, dedupe 900 s
+        let title = crate::handlers::LOGIN_THROTTLED_PEER_TITLE;
+        let mut sent = 0;
+        for i in 0..20u64 {
+            // 20 lockouts from 20 addresses inside ten minutes
+            if g.decide(&c, EventKind::LoginThrottled, Severity::Warning, title, i * 30, 600).is_ok() {
+                sent += 1;
+            }
+        }
+        assert_eq!(sent, 1, "one notification for the whole burst");
+        for (kind, sev, what) in [
+            (EventKind::FailoverStart, Severity::Warning, "failover"),
+            (EventKind::RegistrationLost, Severity::Critical, "reg lost"),
+            (EventKind::ModemSsr, Severity::Critical, "ssr"),
+        ] {
+            assert_eq!(g.decide(&c, kind, sev, what, 601, 600), Ok(()), "{what}");
+        }
+
+        // Even with dedupe off and a different title each time, the lockouts
+        // only ever spend their own hourly budget.
+        let mut g = Gate::default();
+        let mut c = cfg();
+        c.dedupe_secs = 0;
+        let sent = (0..20u64)
+            .filter(|i| g.decide(&c, EventKind::LoginThrottled, Severity::Warning, &format!("lockout {i}"), i * 30, 600).is_ok())
+            .count();
+        assert_eq!(sent, c.rate_per_hour as usize);
+        for i in 0..c.rate_per_hour as u64 {
+            assert_eq!(g.decide(&c, EventKind::FailoverStart, Severity::Warning, &format!("failover {i}"), 700 + i, 600), Ok(()));
+        }
+    }
+
     #[test]
     fn sms_watermark_prevents_replaying_old_messages_after_burst_exceeds_seen_cap() {
         let mut seen = VecDeque::new();
@@ -895,6 +975,27 @@ mod tests {
         let next_poll = vec![old.clone(), newest.clone()];
         let replayed = sms_new_with_watermark(&mut seen, &mut init, &mut wm, &next_poll);
         assert_eq!(replayed, vec![1], "only the genuinely new message should be reported");
+    }
+
+    #[test]
+    fn the_vetted_addresses_are_the_ones_curl_connects_to() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        let v4 = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+        let v6 = IpAddr::V6("2606:2800:220:1::1".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(resolve_pin("hooks.example.com", 443, &[v4]), "hooks.example.com:443:93.184.216.34");
+        assert_eq!(resolve_pin("hooks.example.com", 8443, &[v4, v6]), "hooks.example.com:8443:93.184.216.34,[2606:2800:220:1::1]");
+    }
+
+    #[tokio::test]
+    async fn webhook_names_are_vetted_and_fail_closed() {
+        // an IP literal needs no lookup and no pin
+        assert_eq!(vet_and_pin("https://93.184.216.34/hook").await, Ok(None));
+        // a name that resolves to loopback is refused, not handed to curl
+        let e = vet_and_pin("https://localhost/hook").await.unwrap_err();
+        assert!(e.contains("blocked address"), "{e}");
+        // a name that does not resolve is refused as well (RFC 6761 .invalid)
+        let e = vet_and_pin("https://no-such-host.invalid/hook").await.unwrap_err();
+        assert!(e.contains("did not resolve"), "{e}");
     }
 
     #[test]

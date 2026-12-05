@@ -168,16 +168,24 @@ mod tests {
         assert_eq!(s, StatusCode::OK);
         let (s, _) = send(&t, Method::POST, "/api/v1/modem/refresh", &[("authorization", &bearer)], "", PEER).await;
         assert_eq!(s, StatusCode::OK);
-        // rw reaches the AT console (no modem in tests -> 502); dangerous lines still need confirm
+        // rw reaches the AT console (no modem in tests -> 502); dangerous lines
+        // (they can take the modem off the air or rewrite its identity) need a login session
         let (s, _) = send(&t, Method::POST, "/api/v1/modem/at", &[("authorization", &bearer)], r#"{"command":"AT+CSQ"}"#, PEER).await;
         assert_eq!(s, StatusCode::BAD_GATEWAY);
         let (s, v) = send(&t, Method::POST, "/api/v1/modem/at", &[("authorization", &bearer)], r#"{"command":"AT+CFUN=0"}"#, PEER).await;
-        assert_eq!(s, StatusCode::PRECONDITION_REQUIRED, "{v}");
+        assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
         let (s, _) = send(&t, Method::POST, "/api/v1/modem/at", &[("authorization", &bearer)], r#"{"command":"AT+CFUN=0","confirm":true}"#, PEER).await;
-        assert_eq!(s, StatusCode::BAD_GATEWAY, "confirmed dangerous command reaches the modem queue");
-        // the two session-only flows are refused even for rw
+        assert_eq!(s, StatusCode::FORBIDDEN, "confirm does not turn a token into a session");
+        // the session-only flows are refused even for rw
         for (m, p) in [
             (Method::POST, "/api/v1/system/password"),
+            (Method::POST, "/api/v1/modem/imei"),
+            (Method::PUT, "/api/v1/admin/cron"),
+            (Method::POST, "/api/v1/admin/software/install"),
+            (Method::POST, "/api/v1/admin/access/keys"),
+            (Method::GET, "/api/v1/admin/backup"),
+            (Method::POST, "/api/v1/system/ota"),
+            (Method::POST, "/api/v1/vpn/tailscale/settings"),
             (Method::GET, "/api/v1/security/tokens"),
             (Method::POST, "/api/v1/security/tokens"),
         ] {
@@ -258,27 +266,52 @@ mod tests {
 
     #[tokio::test]
     async fn every_declared_route_follows_the_token_type_rules() {
-        use crate::tokens::{READ_DENY, is_session_only, token_may_access};
+        use crate::tokens::{READ_ALLOW, READ_DENY, RW_MUTATE, SESSION_ONLY, SESSION_ONLY_MUTATE, is_session_only, token_may_access};
         let routes = declared_routes();
         assert!(routes.len() > 80, "route scan found only {}", routes.len());
         for must in ["/api/v1/metrics", "/api/v1/notify", "/api/v1/failover/config", "/api/v1/admin/cron", "/api/v1/admin/software/install", "/api/v1/modem/at", "/api/v1/system/config-backup/apply", "/api/v1/security/tokens/{id}", "/api/v1/system/password", "/api/v1/vpn/warp", "/api/v1/vpn/warp/teams", "/api/v1/vpn/warp/policy", "/api/v1/vpn/tailscale/settings", "/api/v1/vpn/packages"] {
             assert!(routes.iter().any(|(_, p)| p == must), "scan missed {must}");
         }
-        for p in READ_DENY {
-            assert!(routes.iter().any(|(m, rp)| *m == Method::GET && rp == p), "denylisted {p} is not a real GET route");
+        let is_get = |p: &str| routes.iter().any(|(m, rp)| *m == Method::GET && rp == p);
+        let is_mut = |p: &str| routes.iter().any(|(m, rp)| *m != Method::GET && rp == p);
+        // the policy tables name real routes only (a typo would silently deny or, worse, mislead)
+        for p in READ_ALLOW.iter().chain(READ_DENY) {
+            assert!(is_get(p), "{p} is listed for read tokens but is not a real GET route");
+        }
+        for p in RW_MUTATE.iter().chain(SESSION_ONLY_MUTATE) {
+            assert!(is_mut(p), "{p} is listed as a mutation but no such route exists");
+        }
+        for p in SESSION_ONLY {
+            assert!(routes.iter().any(|(_, rp)| rp == p || rp.starts_with(&format!("{p}/"))), "session-only {p} matches no route");
         }
         let public = ["/api/v1/auth/status", "/api/v1/auth/login", "/api/v1/public/preview"];
         let protected: Vec<&(Method, String)> = routes.iter().filter(|(_, p)| !public.contains(&p.as_str())).collect();
 
-        // decisions for every declared route
+        // every declared route is classified exactly once, and the decision follows the class
+        let mut unclassified = Vec::new();
         for (m, p) in &protected {
+            let s = p.as_str();
             let get = *m == Method::GET;
-            let hard = is_session_only(p) || p == "/api/v1/ws";
+            let hard = is_session_only(p) || s == "/api/v1/ws";
+            let classes = if get {
+                [hard, READ_ALLOW.contains(&s), READ_DENY.contains(&s)].iter().filter(|x| **x).count()
+            } else {
+                [hard, RW_MUTATE.contains(&s), SESSION_ONLY_MUTATE.contains(&s)].iter().filter(|x| **x).count()
+            };
+            if classes != 1 {
+                unclassified.push(format!("{m} {p} ({classes} classes)"));
+            }
             let rw = token_may_access(TokenKind::Rw, m, p, None).is_ok();
             let read = token_may_access(TokenKind::Read, m, p, None).is_ok();
-            assert_eq!(rw, !hard, "rw {m} {p}");
-            assert_eq!(read, get && !hard && !READ_DENY.contains(&p.as_str()), "read {m} {p}");
+            assert_eq!(rw, !hard && (get || RW_MUTATE.contains(&s)), "rw {m} {p}");
+            assert_eq!(read, get && !hard && READ_ALLOW.contains(&s), "read {m} {p}");
         }
+        assert!(unclassified.is_empty(), "routes without exactly one token class:\n{}", unclassified.join("\n"));
+        // a route nobody listed is refused for both types
+        for k in [TokenKind::Read, TokenKind::Rw] {
+            assert!(token_may_access(k, &Method::POST, "/api/v1/some/new/route", None).is_err());
+        }
+        assert!(token_may_access(TokenKind::Read, &Method::GET, "/api/v1/some/new/route", None).is_err());
 
         // and through the real router where it has no side effects: every
         // mutation with a read token, every denylisted GET with a read token,
@@ -290,12 +323,12 @@ mod tests {
         let mut checked = 0;
         for (m, p) in &protected {
             let uri = p.replace("{id}", "0123456789abcdef");
-            if *m != Method::GET || READ_DENY.contains(&p.as_str()) || p == "/api/v1/ws" {
+            if *m != Method::GET || !READ_ALLOW.contains(&p.as_str()) {
                 let (s, v) = send(&t, m.clone(), &uri, &[("authorization", &hr)], "{}", PEER).await;
                 assert_eq!(s, StatusCode::FORBIDDEN, "read token reached {m} {p}: {v}");
                 checked += 1;
             }
-            if is_session_only(p) {
+            if is_session_only(p) || p == "/api/v1/ws" || (*m != Method::GET && !RW_MUTATE.contains(&p.as_str())) {
                 let (s, v) = send(&t, m.clone(), &uri, &[("authorization", &hw)], "{}", PEER).await;
                 assert_eq!(s, StatusCode::FORBIDDEN, "rw token reached {m} {p}: {v}");
                 checked += 1;
@@ -380,12 +413,16 @@ mod tests {
         let bad = format!("Bearer qmt_{}_{}", "0".repeat(16), "0".repeat(64));
         let sc = format!("qm_session={}", sess.token);
         assert_eq!(send(&t, Method::GET, "/api/v1/bootstrap", &[("authorization", &bad), ("cookie", &sc)], "", PEER).await.0, StatusCode::UNAUTHORIZED);
-        // session bearer in the Authorization header keeps working (and, being
-        // header-borne, needs no CSRF); with only a cookie it needs CSRF
+        // a session lives in the HttpOnly cookie only: the same value in the
+        // Authorization header or the query string is not a credential
         let sb = format!("Bearer {}", sess.token);
-        assert_eq!(send(&t, Method::GET, "/api/v1/bootstrap", &[("authorization", &sb)], "", PEER).await.0, StatusCode::OK);
+        assert_eq!(send(&t, Method::GET, "/api/v1/bootstrap", &[("authorization", &sb)], "", PEER).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(send(&t, Method::GET, &format!("/api/v1/bootstrap?token={}", sess.token), &[], "", PEER).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(send(&t, Method::GET, "/api/v1/bootstrap", &[("cookie", &sc)], "", PEER).await.0, StatusCode::OK);
         let at = r#"{"command":"AT+CSQ"}"#;
-        assert_eq!(send(&t, Method::POST, "/api/v1/modem/at", &[("authorization", &sb)], at, PEER).await.0, StatusCode::BAD_GATEWAY);
+        assert_eq!(send(&t, Method::POST, "/api/v1/modem/at", &[("authorization", &sb)], at, PEER).await.0, StatusCode::UNAUTHORIZED);
+        // every mutation from a session needs the CSRF header, and the right one
+        assert_eq!(send(&t, Method::POST, "/api/v1/modem/at", &[("cookie", &sc), ("x-qm-csrf", "0000")], at, PEER).await.0, StatusCode::FORBIDDEN);
         assert_eq!(send(&t, Method::POST, "/api/v1/modem/at", &[("cookie", &sc)], at, PEER).await.0, StatusCode::FORBIDDEN);
         // garbage in Authorization does not exempt a cookie session from CSRF
         assert_eq!(send(&t, Method::POST, "/api/v1/modem/at", &[("cookie", &sc), ("authorization", "Bearer nope")], at, PEER).await.0, StatusCode::FORBIDDEN);
@@ -421,16 +458,17 @@ mod tests {
     async fn audit_redacts_secret_bodies_end_to_end() {
         let t = setup("redact");
         let sess = t.auth.create_session().await.unwrap();
-        let sb = format!("Bearer {}", sess.token);
+        let sc = format!("qm_session={}", sess.token);
+        let hdr = [("cookie", sc.as_str()), ("x-qm-csrf", sess.csrf_token.as_str())];
         let body = r#"{"currentPassword":"Sup3rSecret!","newPassword":"An0therSecret!"}"#;
-        let _ = send(&t, Method::POST, "/api/v1/system/password", &[("authorization", &sb)], body, PEER).await;
+        let _ = send(&t, Method::POST, "/api/v1/system/password", &hdr, body, PEER).await;
         let imei = r#"{"imei":"356938035643809","password":"Sup3rSecret!","applyNow":false}"#;
-        let _ = send(&t, Method::POST, "/api/v1/modem/imei", &[("authorization", &sb)], imei, PEER).await;
+        let _ = send(&t, Method::POST, "/api/v1/modem/imei", &hdr, imei, PEER).await;
         let smtp = r#"{"smtpSender":"a@example.com","smtpPassword":"gmail-app-pass","smtpRecipient":"b@example.com"}"#;
         // a malformed body (unknown shape) still gets logged redacted; no fs side effect when the handler rejects it
-        let _ = send(&t, Method::POST, "/api/v1/modem/at", &[("authorization", &sb)], &format!("{{\"command\":\"AT+EGMR=1,7,\\\"356938035643809\\\"\",\"x\":{smtp}}}"), PEER).await;
+        let _ = send(&t, Method::POST, "/api/v1/modem/at", &hdr, &format!("{{\"command\":\"AT+EGMR=1,7,\\\"356938035643809\\\"\",\"x\":{smtp}}}"), PEER).await;
         // dangerous AT from a session: 428 without confirm; the log keeps names/class, not arguments
-        let (s, v) = send(&t, Method::POST, "/api/v1/modem/at", &[("authorization", &sb)], r#"{"command":"AT+CPIN=\"4321\";+CFUN=0"}"#, PEER).await;
+        let (s, v) = send(&t, Method::POST, "/api/v1/modem/at", &hdr, r#"{"command":"AT+CPIN=\"4321\";+CFUN=0"}"#, PEER).await;
         assert_eq!(s, StatusCode::PRECONDITION_REQUIRED, "{v}");
         assert_eq!(v["classification"]["class"], "dangerous");
         let all = serde_json::to_string(&t.app.audit.query(&Default::default())).unwrap();

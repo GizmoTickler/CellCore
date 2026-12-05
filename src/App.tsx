@@ -59,7 +59,7 @@ function RouterView() {
       .then((res) => {
         if (!active) return;
         const ok = Boolean(res?.authenticated || res?.state === "valid");
-        setAuthenticated(ok, undefined, res?.csrfToken ?? null);
+        setAuthenticated(ok, res?.csrfToken ?? null);
         if (!ok && useRouteStore.getState().section !== "/login") {
           window.location.hash = "#/login";
         }

@@ -42,10 +42,12 @@ pub enum EventKind {
     AirCipherNull,
     ModemSsr,
     CellLockBypassed,
+    /// Root-password attempts were locked out (one peer, or the global budget).
+    LoginThrottled,
 }
 
 impl EventKind {
-    pub const ALL: [EventKind; 27] = [
+    pub const ALL: [EventKind; 28] = [
         EventKind::Handover,
         EventKind::BandChange,
         EventKind::RatChange,
@@ -73,6 +75,7 @@ impl EventKind {
         EventKind::AirCipherNull,
         EventKind::ModemSsr,
         EventKind::CellLockBypassed,
+        EventKind::LoginThrottled,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -104,6 +107,7 @@ impl EventKind {
             EventKind::AirCipherNull => "air_cipher_null",
             EventKind::ModemSsr => "modem_ssr",
             EventKind::CellLockBypassed => "cell_lock_bypassed",
+            EventKind::LoginThrottled => "login_throttled",
         }
     }
 
@@ -132,6 +136,7 @@ impl EventKind {
                 | EventKind::AirCipherNull
                 | EventKind::ModemSsr
                 | EventKind::CellLockBypassed
+                | EventKind::LoginThrottled
         )
     }
 }

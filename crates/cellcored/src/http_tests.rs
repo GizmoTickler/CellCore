@@ -1,0 +1,818 @@
+//! Contract tests for the HTTP front door: static serving and caching, the
+//! cleartext port, session/CSRF/WebSocket rules, login throttling and
+//! auditing, connection admission, and what read tokens and anonymous
+//! callers may see.
+
+use super::*;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const PEER: [u8; 4] = [192, 168, 224, 50];
+
+fn fresh_dir(tag: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!("qm-http-{tag}-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("assets")).unwrap();
+    dir
+}
+
+const SHELL: &str = "<!doctype html><html><head><title>CellCore</title><script type=\"module\" src=\"/assets/index-AAAA1111.js\"></script></head><body><div id=\"root\"></div><!-- padding so the shell is worth compressing: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx --></body></html>";
+const JS: &str = "export const answer = 42;\n";
+
+/// A web root as the release ships it: the shell, one hashed asset with a
+/// precompressed brotli twin, a tiny unhashed file, and a CGI directory
+/// that must never be served.
+fn web_root(tag: &str) -> PathBuf {
+    let dir = fresh_dir(tag);
+    fs::write(dir.join("index.html"), SHELL).unwrap();
+    fs::write(dir.join("assets/index-AAAA1111.js"), JS).unwrap();
+    fs::write(dir.join("assets/index-AAAA1111.js.br"), b"\x8b\x0c\x80fake-brotli-bytes\x03").unwrap();
+    fs::write(dir.join("favicon.svg"), "<svg xmlns=\"http://www.w3.org/2000/svg\"/>").unwrap();
+    fs::create_dir_all(dir.join("cgi-bin")).unwrap();
+    fs::write(dir.join("cgi-bin/secret.sh"), "#!/bin/sh\n").unwrap();
+    dir
+}
+
+async fn send(router: &Router, method: Method, uri: &str, headers: &[(&str, &str)], body: &str) -> Response {
+    send_from(router, PEER, method, uri, headers, body).await
+}
+
+async fn send_from(router: &Router, peer: [u8; 4], method: Method, uri: &str, headers: &[(&str, &str)], body: &str) -> Response {
+    let mut b = axum::http::Request::builder().method(method).uri(uri).header(header::HOST, "192.168.224.1");
+    for (k, v) in headers {
+        b = b.header(*k, *v);
+    }
+    if !body.is_empty() {
+        b = b.header(header::CONTENT_TYPE, "application/json");
+    }
+    let mut req = b.body(Body::from(body.to_string())).unwrap();
+    req.extensions_mut().insert(ConnectInfo(SocketAddr::from((peer, 40000))));
+    tower::ServiceExt::oneshot(router.clone(), req).await.unwrap()
+}
+
+fn hdr<'a>(r: &'a Response, name: &str) -> &'a str {
+    r.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or("")
+}
+
+async fn text(r: Response) -> String {
+    String::from_utf8_lossy(&axum::body::to_bytes(r.into_body(), 1 << 22).await.unwrap()).into_owned()
+}
+
+async fn json(r: Response) -> serde_json::Value {
+    serde_json::from_str(&text(r).await).unwrap_or(serde_json::Value::Null)
+}
+
+// ---------- static serving ----------
+
+#[tokio::test]
+async fn shell_is_revalidated_and_spa_routes_answer_200() {
+    let dir = web_root("shell");
+    let router = build_router(HttpCtx::for_tests(&dir));
+
+    let r = send(&router, Method::GET, "/", &[], "").await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(hdr(&r, "cache-control"), "no-cache", "the shell is cached but revalidated, never no-store");
+    assert_eq!(hdr(&r, "content-type"), "text/html; charset=utf-8");
+    assert!(hdr(&r, "content-encoding").is_empty());
+    let etag = hdr(&r, "etag").to_string();
+    assert!(etag.starts_with('"') && etag.len() > 10, "{etag}");
+    assert_eq!(text(r).await, SHELL);
+
+    // a deep link is the same shell with 200, not a 404 page
+    for uri in ["/login", "/overview", "/cellular", "/admin", "/index.html"] {
+        let r = send(&router, Method::GET, uri, &[], "").await;
+        assert_eq!(r.status(), StatusCode::OK, "{uri}");
+        assert_eq!(hdr(&r, "etag"), etag, "{uri}");
+    }
+
+    // revalidation costs no body
+    let r = send(&router, Method::GET, "/", &[("if-none-match", &etag)], "").await;
+    assert_eq!(r.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(hdr(&r, "etag"), etag);
+    assert!(text(r).await.is_empty());
+    let r = send(&router, Method::GET, "/", &[("if-none-match", "\"something-else\"")], "").await;
+    assert_eq!(r.status(), StatusCode::OK);
+
+    // compressed once at load, with its own validator
+    let r = send(&router, Method::GET, "/", &[("accept-encoding", "gzip, deflate")], "").await;
+    assert_eq!(hdr(&r, "content-encoding"), "gzip");
+    assert_eq!(hdr(&r, "vary"), "accept-encoding");
+    let gz_etag = hdr(&r, "etag").to_string();
+    assert_ne!(gz_etag, etag, "a strong ETag names one representation");
+    let gz = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+    let mut plain = String::new();
+    std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(&gz[..]), &mut plain).unwrap();
+    assert_eq!(plain, SHELL);
+    let r = send(&router, Method::GET, "/", &[("accept-encoding", "gzip"), ("if-none-match", &gz_etag)], "").await;
+    assert_eq!(r.status(), StatusCode::NOT_MODIFIED);
+    // "gzip;q=0" is a refusal
+    let r = send(&router, Method::GET, "/", &[("accept-encoding", "gzip;q=0")], "").await;
+    assert!(hdr(&r, "content-encoding").is_empty());
+
+    // HEAD: headers only
+    let r = send(&router, Method::HEAD, "/", &[], "").await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(hdr(&r, "content-length"), SHELL.len().to_string());
+    assert!(text(r).await.is_empty());
+
+    // the page's security headers ride along
+    let r = send(&router, Method::GET, "/", &[], "").await;
+    let csp = hdr(&r, "content-security-policy");
+    assert!(csp.contains("connect-src 'self' wss://192.168.224.1"), "{csp}");
+    assert!(!csp.contains("wss:;") && !csp.contains("wss: ") && !csp.contains("ws:"), "no scheme-wide WebSocket source: {csp}");
+    assert_eq!(hdr(&r, "x-content-type-options"), "nosniff");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn hashed_assets_are_immutable_and_a_missing_one_is_a_real_404() {
+    let dir = web_root("assets");
+    let router = build_router(HttpCtx::for_tests(&dir));
+
+    let r = send(&router, Method::GET, "/assets/index-AAAA1111.js", &[], "").await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(hdr(&r, "cache-control"), "public, max-age=31536000, immutable");
+    assert!(hdr(&r, "content-type").contains("javascript"), "{}", hdr(&r, "content-type"));
+    assert_eq!(hdr(&r, "vary"), "accept-encoding");
+    assert_eq!(text(r).await, JS);
+
+    // the precompressed twin is served as-is, never recompressed
+    let r = send(&router, Method::GET, "/assets/index-AAAA1111.js", &[("accept-encoding", "gzip, br")], "").await;
+    assert_eq!(hdr(&r, "content-encoding"), "br");
+    assert_eq!(hdr(&r, "cache-control"), "public, max-age=31536000, immutable");
+    let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+    assert_eq!(&body[..], b"\x8b\x0c\x80fake-brotli-bytes\x03");
+    // ...and is not a URL of its own
+    let r = send(&router, Method::GET, "/assets/index-AAAA1111.js.br", &[], "").await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+    // A chunk from a previous build: 404, not the HTML shell, and not cacheable.
+    // (A 200 text/html here is what a browser would execute as a module and
+    // keep for a year.)
+    for uri in ["/assets/index-OLD00000.js", "/assets/", "/assets/nope/x.css", "/missing.png", "/login/extra"] {
+        let r = send(&router, Method::GET, uri, &[], "").await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{uri}");
+        assert!(hdr(&r, "cache-control").starts_with("no-store"), "{uri}");
+        assert!(!hdr(&r, "content-type").contains("html"), "{uri}");
+        assert!(hdr(&r, "etag").is_empty(), "{uri}");
+        assert!(!text(r).await.contains("<html"), "{uri}");
+    }
+
+    // unhashed files are revalidated
+    let r = send(&router, Method::GET, "/favicon.svg", &[], "").await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(hdr(&r, "cache-control"), "no-cache");
+
+    // never the CGI tree, never a write
+    assert_ne!(send(&router, Method::GET, "/cgi-bin/secret.sh", &[], "").await.status(), StatusCode::OK);
+    assert_eq!(send(&router, Method::POST, "/assets/index-AAAA1111.js", &[], "").await.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+    // an unknown API path answers as the API does
+    let r = send(&router, Method::GET, "/api/v1/no/such/thing", &[], "").await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    assert!(hdr(&r, "content-type").contains("json"));
+    assert!(hdr(&r, "cache-control").starts_with("no-store"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_new_build_replaces_the_cached_one() {
+    let dir = web_root("rebuild");
+    let cache = Arc::new(StaticCache::new(dir.clone()));
+    let before = cache.current();
+    assert!(before.files.contains_key("assets/index-AAAA1111.js"));
+    assert!(!before.files.contains_key("cgi-bin/secret.sh"));
+    assert!(!before.files.contains_key("assets/index-AAAA1111.js.br"), "twins are variants, not files");
+    let old_etag = before.index().unwrap().identity.etag.clone();
+
+    // nothing changed: the same set stays in place
+    cache.recheck(Duration::ZERO).await;
+    assert!(Arc::ptr_eq(&before, &cache.current()));
+
+    // an upgrade swaps the hashed chunk and the shell
+    fs::remove_file(dir.join("assets/index-AAAA1111.js")).unwrap();
+    fs::remove_file(dir.join("assets/index-AAAA1111.js.br")).unwrap();
+    fs::write(dir.join("assets/index-BBBB2222.js"), "export const answer = 43;\n").unwrap();
+    fs::write(dir.join("index.html"), SHELL.replace("AAAA1111", "BBBB2222")).unwrap();
+    cache.recheck(Duration::ZERO).await;
+    let after = cache.current();
+    assert!(after.files.contains_key("assets/index-BBBB2222.js"));
+    assert!(!after.files.contains_key("assets/index-AAAA1111.js"));
+    assert_ne!(after.index().unwrap().identity.etag, old_etag, "a changed shell gets a new validator");
+    // a tab that loaded the old shell still holds a consistent old set
+    assert!(before.files.contains_key("assets/index-AAAA1111.js"));
+
+    // the packaged layout names the shell login.html
+    fs::write(dir.join("login.html"), SHELL).unwrap();
+    fs::remove_file(dir.join("index.html")).unwrap();
+    cache.recheck(Duration::ZERO).await;
+    assert!(cache.current().index().is_some());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The web root is shared with the rest of the system. A large file that
+/// turns up there is never read into memory, and a link out of the root (or
+/// into the CGI tree) is not served at all.
+#[tokio::test]
+async fn large_files_are_streamed_and_links_out_of_the_root_are_ignored() {
+    let dir = web_root("bigfile");
+    let outside = fresh_dir("bigfile-outside");
+    fs::write(outside.join("shadow"), "root:$6$secret\n").unwrap();
+    std::os::unix::fs::symlink(outside.join("shadow"), dir.join("leak.txt")).unwrap();
+    std::os::unix::fs::symlink(&outside, dir.join("assets/outside")).unwrap();
+    std::os::unix::fs::symlink(dir.join("cgi-bin/secret.sh"), dir.join("cgi.txt")).unwrap();
+    std::os::unix::fs::symlink("/dev/zero", dir.join("zero.bin")).unwrap();
+    // a link that stays inside the root is an ordinary file
+    std::os::unix::fs::symlink(dir.join("favicon.svg"), dir.join("icon.svg")).unwrap();
+    // sparse: 1 GiB apparent size, no blocks. Reading it whole would be obvious.
+    let big_len: u64 = 1 << 30;
+    fs::File::create(dir.join("speedtest.bin")).unwrap().set_len(big_len).unwrap();
+    // above the per-file cap but small enough to fetch in a test
+    let mid_len = STATIC_FILE_MAX_IN_RAM + 12345;
+    let mid: Vec<u8> = (0..mid_len).map(|i| (i % 251) as u8).collect();
+    fs::write(dir.join("assets/blob-CCCC3333.bin"), &mid).unwrap();
+
+    let cache = Arc::new(StaticCache::new(dir.clone()));
+    let set = cache.current();
+    for gone in ["leak.txt", "assets/outside/shadow", "cgi.txt", "zero.bin"] {
+        assert!(!set.files.contains_key(gone), "{gone} must not be listed");
+    }
+    assert!(set.files.get("icon.svg").is_some_and(|f| f.identity.body.is_some()));
+    let big = &set.files["speedtest.bin"].identity;
+    assert!(big.body.is_none(), "never held in memory");
+    assert_eq!(big.len, big_len);
+    assert!(big.etag.to_str().unwrap().starts_with("\"m"), "validator from metadata, not from the bytes");
+    let held: u64 = set
+        .files
+        .values()
+        .flat_map(|f| [Some(&f.identity), f.br.as_ref(), f.gzip.as_ref()])
+        .flatten()
+        .filter_map(|v| v.body.as_ref().map(|b| b.len() as u64))
+        .sum();
+    assert!(held <= STATIC_CACHE_MAX_BYTES as u64);
+
+    let get = |uri: &'static str, method: Method| {
+        let cache = Arc::clone(&cache);
+        async move {
+            let req = axum::http::Request::builder().method(method).uri(uri).body(Body::empty()).unwrap();
+            static_handler(cache, req).await
+        }
+    };
+    assert_eq!(get("/leak.txt", Method::GET).await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(get("/assets/outside/shadow", Method::GET).await.status(), StatusCode::NOT_FOUND);
+
+    // HEAD and a conditional GET of the huge file touch no data at all
+    let r = get("/speedtest.bin", Method::HEAD).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(hdr(&r, "content-length"), big_len.to_string());
+    let etag = hdr(&r, "etag").to_string();
+    let req = axum::http::Request::builder()
+        .uri("/speedtest.bin")
+        .header(header::IF_NONE_MATCH, &etag)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(static_handler(Arc::clone(&cache), req).await.status(), StatusCode::NOT_MODIFIED);
+    // a GET hands back a stream: the first frame is one bounded chunk
+    let r = get("/speedtest.bin", Method::GET).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let mut body = r.into_body().into_data_stream();
+    let first = futures_util::StreamExt::next(&mut body).await.unwrap().unwrap();
+    assert!(!first.is_empty() && first.len() as u64 <= STATIC_STREAM_CHUNK);
+    drop(body);
+
+    // the streamed file arrives complete and unchanged
+    let r = get("/assets/blob-CCCC3333.bin", Method::GET).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(hdr(&r, "content-length"), mid_len.to_string());
+    let got = axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap();
+    assert!(got[..] == mid[..]);
+
+    // replaced since the scan: not sent under the old validator and length
+    fs::write(dir.join("assets/blob-CCCC3333.bin"), &mid[..mid.len() - 1]).unwrap();
+    assert_eq!(get("/assets/blob-CCCC3333.bin", Method::GET).await.status(), StatusCode::NOT_FOUND);
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&outside);
+}
+
+/// A page load right after an in-place upgrade gets the new shell, so the
+/// chunks it names exist; and a burst of requests costs one directory walk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_shell_follows_an_upgrade_and_bursts_share_one_check() {
+    use std::sync::atomic::Ordering;
+    let dir = web_root("shell-upgrade");
+    let cache = Arc::new(StaticCache::new(dir.clone()));
+    let get = |uri: &'static str| {
+        let cache = Arc::clone(&cache);
+        async move {
+            let req = axum::http::Request::builder().uri(uri).body(Body::empty()).unwrap();
+            static_handler(cache, req).await
+        }
+    };
+    assert!(text(get("/").await).await.contains("AAAA1111"));
+
+    fs::remove_file(dir.join("assets/index-AAAA1111.js")).unwrap();
+    fs::remove_file(dir.join("assets/index-AAAA1111.js.br")).unwrap();
+    fs::write(dir.join("assets/index-BBBB2222.js"), "export const answer = 43;\n").unwrap();
+    fs::write(dir.join("index.html"), SHELL.replace("AAAA1111", "BBBB2222")).unwrap();
+    cache.forget_last_check();
+    let shell = text(get("/").await).await;
+    assert!(shell.contains("BBBB2222") && !shell.contains("AAAA1111"), "first load after the upgrade is the new shell");
+    assert_eq!(get("/assets/index-BBBB2222.js").await.status(), StatusCode::OK);
+    assert_eq!(get("/assets/index-AAAA1111.js").await.status(), StatusCode::NOT_FOUND);
+
+    // 64 concurrent misses on a stale cache: one listing between them
+    cache.forget_last_check();
+    let before = cache.listings.load(Ordering::Relaxed);
+    let mut burst = tokio::task::JoinSet::new();
+    for _ in 0..64 {
+        let cache = Arc::clone(&cache);
+        burst.spawn(async move {
+            let req = axum::http::Request::builder().uri("/assets/nope-DDDD4444.js").body(Body::empty()).unwrap();
+            static_handler(cache, req).await.status()
+        });
+    }
+    while let Some(status) = burst.join_next().await {
+        assert_eq!(status.unwrap(), StatusCode::NOT_FOUND);
+    }
+    assert_eq!(cache.listings.load(Ordering::Relaxed) - before, 1);
+
+    // the same for a burst of asset hits, which only schedule a background check
+    cache.forget_last_check();
+    let before = cache.listings.load(Ordering::Relaxed);
+    for _ in 0..32 {
+        assert_eq!(get("/assets/index-BBBB2222.js").await.status(), StatusCode::OK);
+    }
+    for _ in 0..200 {
+        if !cache.bg_check.load(Ordering::Acquire) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(cache.listings.load(Ordering::Relaxed) - before, 1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn encoding_and_validator_negotiation() {
+    let h = |k: header::HeaderName, v: &'static str| {
+        let mut m = axum::http::HeaderMap::new();
+        m.insert(k, HeaderValue::from_static(v));
+        m
+    };
+    assert!(accepts_encoding(&h(header::ACCEPT_ENCODING, "gzip, deflate, br"), "br"));
+    assert!(accepts_encoding(&h(header::ACCEPT_ENCODING, "BR;q=0.8"), "br"));
+    assert!(!accepts_encoding(&h(header::ACCEPT_ENCODING, "br;q=0, gzip"), "br"));
+    assert!(!accepts_encoding(&h(header::ACCEPT_ENCODING, "brotli"), "br"));
+    assert!(!accepts_encoding(&axum::http::HeaderMap::new(), "gzip"));
+    let tag = static_etag(b"abc");
+    let tag_s = tag.to_str().unwrap().to_string();
+    assert_eq!(tag, static_etag(b"abc"));
+    assert_ne!(tag, static_etag(b"abd"));
+    let leaked: &'static str = Box::leak(format!("\"zzz\", W/{tag_s}").into_boxed_str());
+    assert!(etag_matches(&h(header::IF_NONE_MATCH, leaked), &tag));
+    assert!(etag_matches(&h(header::IF_NONE_MATCH, "*"), &tag));
+    assert!(!etag_matches(&h(header::IF_NONE_MATCH, "\"zzz\""), &tag));
+}
+
+// ---------- cleartext port ----------
+
+#[tokio::test]
+async fn the_cleartext_port_never_serves_the_app() {
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let router = cleartext_router(Arc::new("192.168.224.1".to_string()), Arc::clone(&flag));
+    let login = r#"{"password":"hunter2"}"#;
+
+    for (m, uri, body) in [
+        (Method::GET, "/", ""),
+        (Method::GET, "/api/v1/bootstrap", ""),
+        (Method::POST, "/api/v1/auth/login", login),
+        (Method::GET, "/api/v1/public/preview", ""),
+    ] {
+        let r = send(&router, m.clone(), uri, &[], body).await;
+        assert_eq!(r.status(), StatusCode::PERMANENT_REDIRECT, "{m} {uri}");
+        assert_eq!(hdr(&r, "location"), format!("https://192.168.224.1{uri}"));
+    }
+
+    // redirect switched off: still nothing but a pointer to HTTPS
+    flag.store(false, std::sync::atomic::Ordering::Release);
+    for (m, uri, body) in [
+        (Method::GET, "/", ""),
+        (Method::GET, "/api/v1/bootstrap", ""),
+        (Method::POST, "/api/v1/auth/login", login),
+        (Method::GET, "/api/v1/public/preview", ""),
+        (Method::GET, "/assets/index-AAAA1111.js", ""),
+    ] {
+        let r = send(&router, m.clone(), uri, &[], body).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{m} {uri}");
+        assert!(hdr(&r, "set-cookie").is_empty());
+        assert_eq!(text(r).await, "CellCore is served over HTTPS only.\n");
+    }
+    // the ACME HTTP-01 route exists in both modes (no challenge pending -> its own 404)
+    let r = send(&router, Method::GET, "/.well-known/acme-challenge/abc", &[], "").await;
+    assert_ne!(r.status(), StatusCode::PERMANENT_REDIRECT);
+    assert_ne!(text(r).await, "CellCore is served over HTTPS only.\n");
+}
+
+// ---------- sessions, login, tokens ----------
+
+#[tokio::test]
+async fn login_sets_a_script_proof_cookie_and_is_audited_and_throttled() {
+    let env = crate::paths::TestSandbox::new("http-login");
+    let hash = crate::auth::sha512_crypt(b"Corr3ct-Horse", "saltsalt12345678", Some(1000));
+    env.write("/etc/shadow", format!("root:{hash}:20000:0:99999:7:::\n"));
+    let ctx = HttpCtx::for_tests(&env.root);
+    let app = ctx.app.clone();
+    let router = build_router(ctx);
+
+    crate::paths::TEST_ENV
+        .scope(env.env(), async {
+            let bad = r#"{"password":"wrong"}"#;
+            let good = r#"{"password":"Corr3ct-Horse"}"#;
+
+            let r = send(&router, Method::POST, "/api/v1/auth/login", &[], bad).await;
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+            assert!(hdr(&r, "set-cookie").is_empty());
+            let (failed, _) = app.audit.auth_failures();
+            assert!(failed.iter().any(|f| f.peer == "192.168.224.50" && f.count == 1), "a failed login is recorded: {failed:?}");
+
+            let r = send(&router, Method::POST, "/api/v1/auth/login", &[], good).await;
+            assert_eq!(r.status(), StatusCode::OK);
+            let cookie = hdr(&r, "set-cookie").to_string();
+            for attr in ["HttpOnly", "SameSite=Strict", "Secure", "Path=/"] {
+                assert!(cookie.split("; ").any(|a| a == attr), "{attr} missing: {cookie}");
+            }
+            let token = cookie.strip_prefix("qm_session=").and_then(|c| c.split(';').next()).unwrap().to_string();
+            let raw = text(r).await;
+            assert!(!raw.contains(&token), "the session token is never readable by script");
+            let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert!(v.get("token").is_none(), "{v}");
+            let csrf = v["csrfToken"].as_str().unwrap().to_string();
+            let logins = serde_json::to_string(&app.audit.query(&Default::default())).unwrap();
+            assert!(logins.contains("\"summary\":\"login\"") && logins.contains("/api/v1/auth/login"), "{logins}");
+            assert!(!logins.contains(&token) && !logins.contains("Corr3ct-Horse"));
+
+            // the cookie is the session; a change needs the CSRF header that only our own page knows
+            let c = format!("qm_session={token}");
+            assert_eq!(send(&router, Method::GET, "/api/v1/bootstrap", &[("cookie", &c)], "").await.status(), StatusCode::OK);
+            assert_eq!(send(&router, Method::POST, "/api/v1/modem/refresh", &[("cookie", &c)], "").await.status(), StatusCode::FORBIDDEN);
+            assert_eq!(send(&router, Method::POST, "/api/v1/modem/refresh", &[("cookie", &c), ("x-qm-csrf", "1")], "").await.status(), StatusCode::FORBIDDEN);
+            assert_eq!(send(&router, Method::POST, "/api/v1/modem/refresh", &[("cookie", &c), ("x-qm-csrf", &csrf)], "").await.status(), StatusCode::OK);
+            // logout ends it, and is in the audit log
+            assert_eq!(send(&router, Method::POST, "/api/v1/auth/logout", &[("cookie", &c), ("x-qm-csrf", &csrf)], "").await.status(), StatusCode::OK);
+            assert_eq!(send(&router, Method::GET, "/api/v1/bootstrap", &[("cookie", &c)], "").await.status(), StatusCode::UNAUTHORIZED);
+            assert!(serde_json::to_string(&app.audit.query(&Default::default())).unwrap().contains("/api/v1/auth/logout"));
+
+            // guessing from one address locks that address out, with a Retry-After,
+            // and the right password does not get through during the lockout
+            let attacker = [192, 168, 224, 77];
+            let mut seen = Vec::new();
+            let mut retry = 0u64;
+            for _ in 0..8 {
+                let r = send_from(&router, attacker, Method::POST, "/api/v1/auth/login", &[], bad).await;
+                if r.status() == StatusCode::TOO_MANY_REQUESTS {
+                    retry = hdr(&r, "retry-after").parse().unwrap();
+                }
+                seen.push(r.status());
+            }
+            assert_eq!(seen[0], StatusCode::UNAUTHORIZED);
+            assert_eq!(seen[7], StatusCode::TOO_MANY_REQUESTS, "{seen:?}");
+            assert!((1..=1800).contains(&retry), "{retry}");
+            let r = send_from(&router, attacker, Method::POST, "/api/v1/auth/login", &[], good).await;
+            assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+            // the owner, on another address that has logged in before, is not affected
+            let r = send(&router, Method::POST, "/api/v1/auth/login", &[], good).await;
+            assert_eq!(r.status(), StatusCode::OK);
+            // the same throttle guards the other password prompts
+            let r = send_from(
+                &router,
+                attacker,
+                Method::POST,
+                "/api/v1/system/password",
+                &[("cookie", &format!("qm_session={}", app.auth.create_session().await.unwrap().token)), ("x-qm-csrf", "bad")],
+                r#"{"currentPassword":"x","newPassword":"y"}"#,
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "CSRF is checked before the password prompt is reachable");
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn read_tokens_get_telemetry_without_identifiers_or_client_lists() {
+    let dir = web_root("readtok");
+    let ctx = HttpCtx::for_tests(&dir);
+    let app = ctx.app.clone();
+    {
+        let mut m = app.modem.write().await;
+        m.identity.phone_number = "+15551234567".into();
+        m.operator = "Example Mobile".into();
+        m.carriers = vec![crate::parsers::CarrierComponent {
+            role: "PCC".into(),
+            arfcn: 521_310,
+            band: "n41".into(),
+            pci: Some(258),
+            bandwidth_mhz: Some(100.0),
+            ..Default::default()
+        }];
+    }
+    let (_, rd) = app.tokens.create("mon", crate::tokens::TokenKind::Read, None).unwrap();
+    let (_, rw) = app.tokens.create("ops", crate::tokens::TokenKind::Rw, None).unwrap();
+    let router = build_router(ctx);
+    let (hr, hw) = (format!("Bearer {rd}"), format!("Bearer {rw}"));
+
+    let r = send(&router, Method::GET, "/api/v1/bootstrap", &[("authorization", &hr)], "").await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let body = text(r).await;
+    assert!(!body.contains("15551234567"), "a monitoring token does not learn the phone number");
+    assert!(body.contains("Example Mobile"));
+    assert!(!body.contains("rawCommands") && !body.contains("raw_commands"), "raw AT output is not part of the snapshot");
+    let r = send(&router, Method::GET, "/api/v1/bootstrap", &[("authorization", &hw)], "").await;
+    assert!(text(r).await.contains("+15551234567"));
+
+    // household inventory and logs are closed, Prometheus is open
+    for p in ["/api/v1/admin/dhcp", "/api/v1/admin/network/neighbours", "/api/v1/system/logs", "/api/v1/events", "/api/v1/modem/secrets"] {
+        assert_eq!(send(&router, Method::GET, p, &[("authorization", &hr)], "").await.status(), StatusCode::FORBIDDEN, "{p}");
+    }
+    assert_eq!(send(&router, Method::GET, "/api/v1/metrics", &[("authorization", &hr)], "").await.status(), StatusCode::OK);
+    let r = send(&router, Method::GET, "/api/v1/network/lan", &[("authorization", &hr)], "").await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let lan = json(r).await;
+    assert_eq!(lan["arpClients"].as_array().map(Vec::len), Some(0), "{lan}");
+
+    // what anyone on the LAN sees before signing in: enough for the sign-in
+    // page, nothing that fingerprints the build or the serving cell
+    let r = send(&router, Method::GET, "/api/v1/public/preview", &[], "").await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let raw = text(r).await;
+    let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["carrierCount", "carriers", "mimo", "model", "operator", "rat", "totalBandwidthMhz"]);
+    assert_eq!(v["carriers"][0], serde_json::json!({ "role": "PCC", "band": "n41", "bandwidthMhz": 100.0 }));
+    for leak in ["version", "pci", "arfcn", "521310", "258", "15551234567"] {
+        assert!(!raw.contains(leak), "{leak} in {raw}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn auth_status_is_closed_to_the_luci_origin() {
+    let dir = web_root("status");
+    let router = build_router(HttpCtx::for_tests(&dir));
+    let r = send(&router, Method::GET, "/api/v1/auth/status", &[("referer", "https://192.168.224.1/cgi-bin/luci/admin")], "").await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    let r = send(&router, Method::GET, "/api/v1/auth/status", &[("referer", "https://192.168.224.1/"), ("sec-fetch-site", "same-origin")], "").await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(hdr(&r, "cache-control").starts_with("no-store"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ---------- WebSocket ----------
+
+async fn ws_upgrade_status(addr: SocketAddr, path: &str, extra: &str) -> u16 {
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{extra}\r\n"
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = [0u8; 12];
+    tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut buf)).await.unwrap().unwrap();
+    std::str::from_utf8(&buf[9..12]).unwrap().parse().unwrap()
+}
+
+#[tokio::test]
+async fn websocket_needs_our_own_origin_and_the_session_cookie() {
+    let dir = web_root("ws");
+    let ctx = HttpCtx::for_tests(&dir);
+    let sess = ctx.app.auth.create_session().await.unwrap();
+    let router = build_router(ctx);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await;
+    });
+    let cookie = format!("Cookie: qm_session={}\r\n", sess.token);
+    let own = format!("Origin: https://{addr}\r\n");
+
+    assert_eq!(ws_upgrade_status(addr, "/api/v1/ws", &format!("{own}{cookie}")).await, 101);
+    // another site in the same browser (the cookie rides along on a WebSocket)
+    assert_eq!(ws_upgrade_status(addr, "/api/v1/ws", &format!("Origin: https://evil.example\r\n{cookie}")).await, 403);
+    // the same host on another port is another origin
+    assert_eq!(ws_upgrade_status(addr, "/api/v1/ws", &format!("Origin: https://127.0.0.1:1\r\n{cookie}")).await, 403);
+    // browsers always send Origin on an upgrade
+    assert_eq!(ws_upgrade_status(addr, "/api/v1/ws", &cookie).await, 403);
+    // no cookie: the URL is not a place for credentials, and neither is Authorization
+    assert_eq!(ws_upgrade_status(addr, &format!("/api/v1/ws?token={}", sess.token), &own).await, 401);
+    assert_eq!(ws_upgrade_status(addr, "/api/v1/ws", &format!("{own}Authorization: Bearer {}\r\n", sess.token)).await, 401);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// An in-memory socket: what the pump sends is recorded; `stalled` models a
+/// peer whose TCP window never opens.
+struct FakeWs {
+    inbound: tokio::sync::mpsc::UnboundedReceiver<Message>,
+    sent: Arc<std::sync::Mutex<Vec<Message>>>,
+    stalled: bool,
+}
+
+impl futures_util::Stream for FakeWs {
+    type Item = Result<Message, axum::Error>;
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.inbound.poll_recv(cx).map(|m| m.map(Ok))
+    }
+}
+
+impl futures_util::Sink<Message> for FakeWs {
+    type Error = axum::Error;
+    fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        if self.stalled { Poll::Pending } else { Poll::Ready(Ok(())) }
+    }
+    fn start_send(self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+        self.sent.lock().unwrap().push(item);
+        Ok(())
+    }
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+    fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+type Sent = Arc<std::sync::Mutex<Vec<Message>>>;
+
+fn fake_ws(stalled: bool) -> (FakeWs, tokio::sync::mpsc::UnboundedSender<Message>, Sent) {
+    let (tx, inbound) = tokio::sync::mpsc::unbounded_channel();
+    let sent: Sent = Default::default();
+    (FakeWs { inbound, sent: Arc::clone(&sent), stalled }, tx, sent)
+}
+
+fn close_code(sent: &Sent) -> Option<u16> {
+    sent.lock().unwrap().iter().rev().find_map(|m| match m {
+        Message::Close(Some(f)) => Some(f.code),
+        _ => None,
+    })
+}
+
+#[tokio::test]
+async fn a_client_that_fell_behind_is_told_to_resync() {
+    let dir = fresh_dir("ws-lag");
+    let ctx = HttpCtx::for_tests(&dir);
+    let sess = ctx.app.auth.create_session().await.unwrap();
+    let (tx, rx) = tokio::sync::broadcast::channel::<axum::extract::ws::Utf8Bytes>(2);
+    for i in 0..5 {
+        tx.send(format!("{{\"n\":{i}}}").into()).unwrap();
+    }
+    let (ws, _keep, sent) = fake_ws(false);
+    tokio::time::timeout(Duration::from_secs(5), ws_pump(ctx.app.clone(), ws, sess.token.clone(), rx))
+        .await
+        .expect("the pump ends instead of silently skipping frames");
+    assert_eq!(close_code(&sent), Some(1013));
+    assert!(
+        !sent.lock().unwrap().iter().any(|m| matches!(m, Message::Text(_))),
+        "nothing after the gap is delivered as if it were contiguous"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn frames_flow_and_a_revoked_session_closes_the_stream() {
+    let dir = fresh_dir("ws-revoke");
+    let ctx = HttpCtx::for_tests(&dir);
+    let app = ctx.app.clone();
+    let sess = app.auth.create_session().await.unwrap();
+    let (tx, rx) = tokio::sync::broadcast::channel::<axum::extract::ws::Utf8Bytes>(16);
+    let (ws, _keep, sent) = fake_ws(false);
+    let pump = tokio::spawn(ws_pump(app.clone(), ws, sess.token.clone(), rx));
+    tx.send("{\"channel\":\"x\"}".into()).unwrap();
+    for _ in 0..200 {
+        if !sent.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(matches!(sent.lock().unwrap().first(), Some(Message::Text(t)) if t.as_str() == "{\"channel\":\"x\"}"));
+    app.auth.revoke_session(&sess.token).await;
+    tokio::time::timeout(Duration::from_secs(5), pump).await.expect("closed on logout").unwrap();
+    assert_eq!(close_code(&sent), Some(4401));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_that_stops_reading_is_dropped_after_the_send_timeout() {
+    let dir = fresh_dir("ws-stall");
+    let ctx = HttpCtx::for_tests(&dir);
+    let sess = ctx.app.auth.create_session().await.unwrap();
+    let (tx, rx) = tokio::sync::broadcast::channel::<axum::extract::ws::Utf8Bytes>(16);
+    tx.send("{\"n\":1}".into()).unwrap();
+    let (ws, _keep, sent) = fake_ws(true);
+    let t0 = tokio::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(3600), ws_pump(ctx.app.clone(), ws, sess.token.clone(), rx))
+        .await
+        .expect("a stalled peer does not pin the task");
+    let took = t0.elapsed();
+    assert!(took >= WS_SEND_TIMEOUT && took < WS_SEND_TIMEOUT + Duration::from_secs(2), "{took:?}");
+    assert!(sent.lock().unwrap().is_empty());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_peer_is_closed_when_pongs_stop() {
+    let dir = fresh_dir("ws-pong");
+    let ctx = HttpCtx::for_tests(&dir);
+    let sess = ctx.app.auth.create_session().await.unwrap();
+    let (_tx, rx) = tokio::sync::broadcast::channel::<axum::extract::ws::Utf8Bytes>(16);
+    let (ws, _keep, sent) = fake_ws(false);
+    let t0 = tokio::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(3600), ws_pump(ctx.app.clone(), ws, sess.token.clone(), rx))
+        .await
+        .expect("closed");
+    assert!(t0.elapsed() >= WS_PONG_TIMEOUT && t0.elapsed() <= WS_PONG_TIMEOUT + WS_PING_INTERVAL);
+    assert_eq!(close_code(&sent), Some(1001));
+    assert!(sent.lock().unwrap().iter().filter(|m| matches!(m, Message::Ping(_))).count() >= 2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn websocket_origin_rule() {
+    let mk = |host: &'static str, origin: Option<&'static str>| {
+        let mut h = axum::http::HeaderMap::new();
+        h.insert(header::HOST, HeaderValue::from_static(host));
+        if let Some(o) = origin {
+            h.insert(header::ORIGIN, HeaderValue::from_static(o));
+        }
+        h
+    };
+    assert!(origin_is_this_host(&mk("192.168.224.1", Some("https://192.168.224.1")), None));
+    assert!(origin_is_this_host(&mk("Modem.LAN", Some("https://modem.lan")), None));
+    assert!(!origin_is_this_host(&mk("192.168.224.1", Some("https://192.168.224.1:8443")), None));
+    assert!(!origin_is_this_host(&mk("192.168.224.1", Some("https://192.168.224.1.evil.example")), None));
+    assert!(!origin_is_this_host(&mk("192.168.224.1", Some("null")), None));
+    assert!(!origin_is_this_host(&mk("192.168.224.1", None), None));
+    // HTTP/2 has no Host header; the :authority stands in
+    let mut h2 = axum::http::HeaderMap::new();
+    h2.insert(header::ORIGIN, HeaderValue::from_static("https://192.168.224.1"));
+    assert!(origin_is_this_host(&h2, Some("192.168.224.1")));
+    assert!(!origin_is_this_host(&h2, None));
+}
+
+// ---------- connection admission ----------
+
+#[test]
+fn new_connections_are_rate_limited_per_address() {
+    let limits = ConnLimits { max_conns: 1000, max_per_ip: 1000, reserved: 0, light_client: 1000, new_conn_burst: 5, new_conn_per_sec: 2, ..ConnLimits::default() };
+    let t = Arc::new(ConnTracker::new(limits));
+    let churner: std::net::IpAddr = "192.168.224.50".parse().unwrap();
+    let owner: std::net::IpAddr = "192.168.224.10".parse().unwrap();
+    let t0 = std::time::Instant::now();
+    // open-and-close as fast as possible: the burst, then nothing
+    let admitted = (0..50).filter(|_| t.try_admit_at(churner, t0).is_some()).count();
+    assert_eq!(admitted, 5);
+    // someone else is unaffected
+    assert!(t.try_admit_at(owner, t0).is_some());
+    // it refills at the configured rate and never beyond the burst
+    assert_eq!((0..50).filter(|_| t.try_admit_at(churner, t0 + Duration::from_secs(1)).is_some()).count(), 2);
+    assert_eq!((0..50).filter(|_| t.try_admit_at(churner, t0 + Duration::from_secs(3600)).is_some()).count(), 5);
+
+    // more addresses than the table holds share one bucket instead of evicting anyone
+    let mut rate = ConnRate::new(limits.new_conn_burst, t0);
+    for i in 0..CONN_RATE_PEERS as u32 {
+        let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000 + i));
+        assert!(rate.take(ip, &limits, t0));
+    }
+    let extra = |i: u32| std::net::IpAddr::V4(std::net::Ipv4Addr::from(0x0b00_0000 + i));
+    assert_eq!((0..50).filter(|i| rate.take(extra(*i), &limits, t0)).count(), 5, "spoofed extras drain the shared bucket only");
+    assert_eq!(rate.peers.len(), CONN_RATE_PEERS);
+    let known = std::net::IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000));
+    assert!(rate.take(known, &limits, t0), "a tracked client keeps its own allowance");
+}
+
+#[tokio::test(start_paused = true)]
+async fn tls_handshakes_are_bounded_globally_and_per_address() {
+    let limits = ConnLimits { max_handshakes: 3, max_handshakes_per_ip: 2, handshake: Duration::from_secs(5), ..ConnLimits::default() };
+    let t = Arc::new(ConnTracker::new(limits));
+    let a: std::net::IpAddr = "192.168.224.50".parse().unwrap();
+    let b: std::net::IpAddr = "192.168.224.51".parse().unwrap();
+    let c: std::net::IpAddr = "192.168.224.52".parse().unwrap();
+
+    let a1 = t.handshake_permit(a).await.expect("first");
+    let _a2 = t.handshake_permit(a).await.expect("second");
+    // a third stalled handshake from the same address waits behind its own and gives up
+    let t0 = tokio::time::Instant::now();
+    assert!(t.handshake_permit(a).await.is_none());
+    assert!(t0.elapsed() >= limits.handshake);
+    // it did not take a global slot while waiting: another client still gets in
+    let _b1 = t.handshake_permit(b).await.expect("other client");
+    // now all three global slots are busy
+    assert!(t.handshake_permit(c).await.is_none());
+    // finishing one frees a slot straight away
+    drop(a1);
+    let _c1 = t.handshake_permit(c).await.expect("slot released");
+    // per-address bookkeeping does not grow without bound
+    assert!(t.hs_per_ip.lock().unwrap().len() <= 3);
+    drop((_a2, _b1, _c1));
+    assert!(t.hs_per_ip.lock().unwrap().is_empty());
+}

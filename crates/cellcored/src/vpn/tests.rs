@@ -177,7 +177,8 @@ struct Env {
     dir: PathBuf,
     router: axum::Router,
     app: AppState,
-    bearer: String,
+    /// (cookie header, CSRF token) of a logged-in session
+    session: (String, String),
     _g: tokio::sync::MutexGuard<'static, ()>,
 }
 
@@ -248,12 +249,19 @@ async fn setup(tag: &str) -> Env {
     let app = AppState::for_tests(dir.join("www"), auth.clone());
     let ctx = HttpCtx { app: app.clone(), proxy: Client::builder(TokioExecutor::new()).build_http(), enforce_uhttpd_loopback: true };
     let sess = auth.create_session().await.unwrap();
-    Env { router: build_router(ctx), app, bearer: format!("Bearer {}", sess.token), dir, _g: g }
+    Env { router: build_router(ctx), app, session: (format!("qm_session={}", sess.token), sess.csrf_token.clone()), dir, _g: g }
 }
 
 impl Env {
     async fn call_as(&self, auth: &str, method: Method, uri: &str, body: &str) -> (StatusCode, serde_json::Value) {
-        let mut b = Request::builder().method(method).uri(uri).header(header::HOST, "192.168.224.1").header("authorization", auth);
+        self.send(&[("authorization", auth)], method, uri, body).await
+    }
+
+    async fn send(&self, headers: &[(&str, &str)], method: Method, uri: &str, body: &str) -> (StatusCode, serde_json::Value) {
+        let mut b = Request::builder().method(method).uri(uri).header(header::HOST, "192.168.224.1");
+        for (k, v) in headers {
+            b = b.header(*k, *v);
+        }
         if !body.is_empty() {
             b = b.header(header::CONTENT_TYPE, "application/json").header(header::CONTENT_LENGTH, body.len());
         }
@@ -266,8 +274,8 @@ impl Env {
     }
 
     async fn call(&self, method: Method, uri: &str, body: &str) -> (StatusCode, serde_json::Value) {
-        let b = self.bearer.clone();
-        self.call_as(&b, method, uri, body).await
+        let (cookie, csrf) = &self.session;
+        self.send(&[("cookie", cookie), ("x-qm-csrf", csrf)], method, uri, body).await
     }
 
     fn read(&self, rel: &str) -> String {
@@ -915,7 +923,8 @@ async fn optional_json_vpn_routes_reject_malformed_unknown_and_wrong_content_typ
                 .method(Method::POST)
                 .uri(path)
                 .header(header::HOST, "192.168.224.1")
-                .header("authorization", &e.bearer)
+                .header("cookie", &e.session.0)
+                .header("x-qm-csrf", &e.session.1)
                 .header(header::CONTENT_TYPE, ct)
                 .body(Body::from(raw.to_string()))
                 .unwrap();
