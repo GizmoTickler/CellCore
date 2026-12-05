@@ -344,17 +344,23 @@ async fn run_obs_loop(state: AppState) {
         let now_m = mono_ms();
 
         // 1 s: byte deltas + failover state machine
-        let (iface, rx, tx, bps) = {
+        let (iface, rx, tx, bps, pps) = {
             let tr = state.traffic.read().await;
             let p = tr.interfaces.iter().find(|i| i.name == tr.primary_iface);
             match p {
-                Some(p) => (p.name.clone(), p.rx.bytes_total, p.tx.bytes_total, p.rx.bps.saturating_add(p.tx.bps)),
-                None => (String::new(), 0, 0, 0),
+                Some(p) => (
+                    p.name.clone(),
+                    p.rx.bytes_total,
+                    p.tx.bytes_total,
+                    p.rx.bps.saturating_add(p.tx.bps),
+                    p.rx.packets_per_sec.saturating_add(p.tx.packets_per_sec),
+                ),
+                None => (String::new(), 0, 0, 0, 0),
             }
         };
         let (drx, dtx) = if iface.is_empty() { (0, 0) } else { usage_probe.observe(&iface, rx, tx) };
         let st_active = crate::speedtest::is_self_traffic_active();
-        failover::on_tick_with_self_traffic(now, bps, drx.saturating_add(dtx), st_active);
+        failover::on_tick_with_activity(now, bps, pps, drx.saturating_add(dtx), st_active);
         usage_cycle::on_bytes(drx, dtx, failover::is_active() || st_active);
 
         if tick.is_multiple_of(15) {

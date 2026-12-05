@@ -88,9 +88,27 @@ same sample again.
 ### Optional: the failover hint
 
 On its own the modem treats itself as "carrying failover traffic" once rmnet
-throughput stays above a baseline (default 2 Mbit/s for 20 s, released after
-5 min below half of it). Route10 can make this exact by sending a hint. A
-fresh hint (within 180 s) always wins over the throughput guess:
+traffic stays busy for 20 s, and goes back to standby after 5 min of quiet.
+Two signals count as busy (10 s averages of rx+tx):
+
+- throughput at or above a baseline (default 2 Mbit/s; quiet below half);
+- light traffic: at least 50 packets/s together with at least 64 kbit/s
+  (`activityPps`, `activityMinBps`; quiet below 25 packets/s; 0 packets/s
+  turns this signal off).
+
+The packet thresholds sit above what Route10 itself sends on a standby link:
+the upload autorate pings a reflector every 0.2 s (about 10 packets/s, 7 kbit/s
+with the replies), mwan3 pings each track target every 5 s, and HTTP health
+checks add short bursts. With the modem's own pings and DNS that is about
+10-20 packets/s and under 20 kbit/s. **These thresholds are reasoned from the
+probe schedules, not measured. Confirm them on a unit with SIM service before
+relying on them:** read `avgPps`/`avgBps` from `GET /api/v1/failover` on a
+standby link with Route10's probes running, then again during a light-traffic
+failover, and adjust `activityPps` if needed
+(`POST /api/v1/failover/config`).
+
+Route10 can make this exact by sending a hint. A fresh hint (within 180 s)
+always wins over the traffic guess:
 
 ```sh
 # e.g. at the end of each 60 s RF poll, when Route10 knows which role it is in
