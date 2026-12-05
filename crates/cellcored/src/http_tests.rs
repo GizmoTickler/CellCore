@@ -869,6 +869,13 @@ fn new_connections_are_rate_limited_per_address() {
     assert!(rate.take(known, &limits, t0), "a tracked client keeps its own allowance");
 }
 
+#[test]
+fn handshake_crypto_cannot_take_more_than_the_tokio_workers() {
+    let d = ConnLimits::default();
+    assert!(d.max_handshakes <= crate::TOKIO_WORKERS, "{} > {}", d.max_handshakes, crate::TOKIO_WORKERS);
+    assert!(d.max_handshakes_per_ip < d.max_handshakes, "one client must not take every handshake slot");
+}
+
 #[tokio::test(start_paused = true)]
 async fn tls_handshakes_are_bounded_globally_and_per_address() {
     let limits = ConnLimits { max_handshakes: 3, max_handshakes_per_ip: 2, handshake: Duration::from_secs(5), ..ConnLimits::default() };

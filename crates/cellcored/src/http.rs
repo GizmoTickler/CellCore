@@ -215,6 +215,17 @@ pub struct ConnLimits {
     pub new_conn_burst: u32,
     pub new_conn_per_sec: u32,
     /// TLS handshakes in progress across all clients, and per client IP.
+    ///
+    /// The default is 2 overall and 1 per IP. Handshake crypto runs on the
+    /// same 2 tokio workers (`main.rs`) as LinkWatch, failover and IPC. One
+    /// handshake costs about 5 ms of CPU on the A55: a P-384 ECDSA signature
+    /// measured 4.6 ms (`openssl speed ecdsap384` on the staging modem), plus
+    /// about 0.3 ms of X25519. With at most 2 in progress, handshake crypto
+    /// can hold both workers for at most about 5 ms at a time, well inside
+    /// the 1 s control ticks. One slot per IP means one client (or a client
+    /// stalling its handshake until the 5 s timeout) cannot take both slots,
+    /// so a second client can still reach the console. A browser's parallel
+    /// connections just queue for a few ms each.
     pub max_handshakes: usize,
     pub max_handshakes_per_ip: usize,
 }
@@ -234,8 +245,8 @@ impl Default for ConnLimits {
             h2_max_concurrent_streams: 64,
             new_conn_burst: 40,
             new_conn_per_sec: 10,
-            max_handshakes: 8,
-            max_handshakes_per_ip: 2,
+            max_handshakes: 2,
+            max_handshakes_per_ip: 1,
         }
     }
 }

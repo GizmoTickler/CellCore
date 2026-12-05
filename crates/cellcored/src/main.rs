@@ -232,6 +232,10 @@ fn single_instance_guard(
     Ok(lock)
 }
 
+/// Tokio worker threads. The HTTP handshake limit (`http::ConnLimits`) is
+/// sized against this.
+pub const TOKIO_WORKERS: usize = 2;
+
 fn main() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
@@ -321,7 +325,7 @@ fn main() {
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+        .worker_threads(TOKIO_WORKERS)
         .enable_all()
         .build()
         .expect("Failed to create tokio runtime");
