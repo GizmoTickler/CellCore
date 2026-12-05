@@ -98,6 +98,11 @@ pub struct ModemSnapshot {
     pub updated_at: u64,
     #[serde(skip)]
     pub updated_mono_ms: u64,
+    /// Whether the modem answered the last telemetry poll. `None` before the
+    /// first poll; `Some(false)` when every command timed out or the port
+    /// broke, so the radio fields say nothing about the network.
+    #[serde(default)]
+    pub answering: Option<bool>,
     pub operator: String,
     pub serving: Option<ServingCellInfo>,
     pub carriers: Vec<CarrierComponent>,

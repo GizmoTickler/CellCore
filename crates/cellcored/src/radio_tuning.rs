@@ -768,9 +768,37 @@ pub(crate) fn parse_nr5g_tx_pwr(body: &str) -> Option<String> {
     if let Some(d) = parse_nr5g_tx_pwr_detail(body) {
         return Some(format!("{} / {} dBm (HPUE +{} dB)", d.pusch_dbm, d.max_dbm, d.headroom_db));
     }
+    // A numeric list that did not validate above (no uplink: max 0) is not a
+    // reading; shown as is it read as "1,22,7,0,3". Free text is passed on.
     extract_keyed_tail(body, "nr5g_tx_pwr")
         .map(|s| s.trim_matches('"').trim().to_string())
-        .filter(|s| !s.is_empty() && s != "-32768")
+        .filter(|s| !s.is_empty() && s != "-32768" && !s.contains(','))
+}
+
+/// With no registered cell there is no link for the per-link readings to
+/// describe: whatever CSI, MCS, rank, pathloss, transmit power or BLER the
+/// modem still reports is left over (or from an attach attempt), and a null
+/// cipher before the security mode command is the normal pre-attach state,
+/// not an alarm. Measured neighbour beams and the RRC state stay.
+pub(crate) fn scrub_phy_without_cell(phy: &mut PhyDiagnostics, registered: bool) {
+    if registered {
+        return;
+    }
+    phy.nr5g_csi = None;
+    phy.lte_csi = None;
+    phy.nr5g_mimo_layers = None;
+    phy.nr5g_active_rank = None;
+    phy.nr5g_tx_pwr = None;
+    phy.nr5g_tx_pwr_detail = None;
+    phy.nr5g_pathloss_db = None;
+    phy.nr5g_dl_mcs = None;
+    phy.nr5g_ul_mcs = None;
+    phy.nr5g_dl_bler = None;
+    phy.nr5g_ul_bler = None;
+    phy.lte_dl_bler = None;
+    if let Some(sec) = phy.air_security.as_mut() {
+        sec.null_cipher_alert = false;
+    }
 }
 
 /// Parse `+QNWCFG: "nr5g_pathloss",1,114` -> `114 dB`.
@@ -1432,6 +1460,7 @@ pub async fn poll_phy_telemetry(app: &crate::state::AppState) -> Result<PhyDiagn
         body(14),
         body(15),
     );
+    scrub_phy_without_cell(&mut phy, is_registered);
     if should_retain_idle_qos_ambr(poll_connected_only, is_registered, prev_ctx.as_ref(), &cur_ctx) {
         if phy.qos_bearers.is_empty() {
             phy.qos_bearers = prev_qos;
@@ -1473,6 +1502,11 @@ pub async fn read_tuning_snapshot(app: &crate::state::AppState) -> Result<(Radio
         }
     }
     let (tuning, mut phy) = parse_snapshot(&bodies);
+    let registered = {
+        let m = app.modem.read().await;
+        m.identity.cfun == 1 && crate::telemetry::is_modem_registered(m.serving.as_ref())
+    };
+    scrub_phy_without_cell(&mut phy, registered);
     if native_mode {
         phy.sfe_enabled = Some(crate::dataplane::is_sfe_loaded());
     } else if phy.sfe_enabled.is_some() {
@@ -1938,6 +1972,23 @@ mod tests {
         let connected = RrcStateInfo { rat: "NR5G".into(), state_code: 2, state_name: "Connected".into() };
         assert!(parse_used_algo(r#"+QNWCFG: "used_algo",1,12,0,0"#, Some(&connected)).unwrap().null_cipher_alert);
         assert!(!parse_used_algo(r#"+QNWCFG: "used_algo",1,12,2,2"#, Some(&connected)).unwrap().null_cipher_alert);
+
+        // Not registered (seen on an RM551E-GL whose SIM has no service: RRC CONNECTED during an
+        // attach attempt, NEA0 before security, leftover CSI/MCS): no alarm, no link readings.
+        let mut unreg = phy.clone();
+        unreg.air_security = parse_used_algo(r#"+QNWCFG: "used_algo",1,12,0,0"#, Some(&connected));
+        unreg.nr5g_pathloss_db = Some(114);
+        scrub_phy_without_cell(&mut unreg, false);
+        assert!(!unreg.air_security.as_ref().unwrap().null_cipher_alert);
+        assert_eq!(unreg.air_security.as_ref().unwrap().cipher_id, 0, "what the modem reports stays visible");
+        assert_eq!((unreg.nr5g_csi, unreg.nr5g_dl_mcs.is_some(), unreg.nr5g_pathloss_db, unreg.nr5g_active_rank), (None, false, None, None));
+        assert_eq!(unreg.ssb_beams.len(), phy.ssb_beams.len(), "measured beams stay");
+        let mut reg = phy.clone();
+        scrub_phy_without_cell(&mut reg, true);
+        assert_eq!(reg, phy, "registered: untouched");
+        // An unvalidated numeric list is not shown as a transmit power.
+        assert_eq!(parse_nr5g_tx_pwr(r#"+QNWCFG: "nr5g_tx_pwr",1,22,7,0,3"#), None);
+        assert!(parse_nr5g_tx_pwr(r#"+QNWCFG: "nr5g_tx_pwr",1,24,18,26,0"#).is_some());
         assert_eq!(phy.c_rnti, Some(47956));
         assert_eq!(phy.overheat_ind, None);
         assert_eq!(phy.sfe_enabled, Some(false));
@@ -2174,6 +2225,7 @@ mod tests {
         assert_eq!(v["tuning"]["nrCaEnabled"], true);
         assert_eq!(v["tuning"]["simSlot"], 1);
         assert_eq!(v["phy"]["sfeEnabled"], false);
-        assert_eq!(v["phy"]["nr5gPathlossDb"], 114);
+        // The test modem serves no cell, so the per-link readings are scrubbed (scrub_phy_without_cell).
+        assert_eq!(v["phy"]["nr5gPathlossDb"], serde_json::Value::Null);
     }
 }

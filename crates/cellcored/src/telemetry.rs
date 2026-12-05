@@ -435,6 +435,19 @@ fn signal_commands() -> Vec<(String, Duration)> {
 /// Without the bound an unparsable reply kept every poll on the full tier.
 const STATIC_IDENTITY_RETRY_MS: u64 = 10 * 60 * 1000;
 
+/// An AT error that means the channel gave nothing back at all (as opposed
+/// to an ERROR reply, or an item pre-empted by higher-priority work).
+pub(crate) fn at_error_means_silent(err: &str) -> bool {
+    err.contains("timed out") || err.starts_with("Broken SMD stream") || err.starts_with("Failed to open")
+}
+
+/// Whether the modem answered a telemetry poll: some command got a reply
+/// (OK or ERROR), or nothing failed for want of one (a fully pre-empted
+/// poll says nothing either way, so it does not count as silence).
+pub(crate) fn modem_answered(raw_map: &BTreeMap<String, String>, channel_failed: bool) -> bool {
+    !raw_map.is_empty() || !channel_failed
+}
+
 pub(crate) fn static_identity_due(incomplete: bool, tried_ms: u64, now_ms: u64) -> bool {
     incomplete && (tried_ms == 0 || now_ms.saturating_sub(tried_ms) >= STATIC_IDENTITY_RETRY_MS)
 }
@@ -3027,8 +3040,15 @@ pub(crate) async fn refresh_modem_snapshot_tiered(
     let mut raw_map: BTreeMap<String, String> = BTreeMap::new();
     // Slow-tier commands of a full poll that got no reply at all.
     let mut unanswered_slow: Vec<&'static str> = Vec::new();
+    // Whether some item failed because the channel itself gave nothing back
+    // (timeout, broken port). With no reply at all that means the modem is
+    // not answering, which is not the same as "no network".
+    let mut channel_failed = false;
     let mut one_line = OneLineOutcome::Answered;
     for (name, res) in cmd_names.into_iter().zip(results) {
+        if let Err(e) = &res {
+            channel_failed |= at_error_means_silent(e);
+        }
         if name == CMD_FAST_COMPOUND || name == CMD_FAST_NOSIG {
             one_line = classify_one_line_reply(&res);
             if one_line == OneLineOutcome::Answered
@@ -3269,7 +3289,11 @@ pub(crate) async fn refresh_modem_snapshot_tiered(
         }
     }
 
-    let operator = if !qspn.is_empty() {
+    let answering = modem_answered(&raw_map, channel_failed);
+    let operator = if !answering {
+        // Nothing is known about the network: say nothing rather than "Searching".
+        String::new()
+    } else if !qspn.is_empty() {
         qspn
     } else if serving.as_ref().is_some_and(|s| s.mcc == "310" && s.mnc == "260") {
         "T-Mobile".into()
@@ -3365,7 +3389,7 @@ pub(crate) async fn refresh_modem_snapshot_tiered(
             if !imsi_val.is_empty() {
                 sec.imsi = imsi_val;
             }
-            extra_cnum = Some(parse_scalar_at_value(r_cnum, "+CNUM:"));
+            extra_cnum = Some(crate::parsers::parse_cnum_number(r_cnum));
         }
     } else if need_sim_identity {
         let mut sec = state.secrets.write().await;
@@ -3380,7 +3404,7 @@ pub(crate) async fn refresh_modem_snapshot_tiered(
         if !imsi_val.is_empty() {
             sec.imsi = imsi_val;
         }
-        extra_cnum = Some(parse_scalar_at_value(&get_resp("CNUM"), "+CNUM:"));
+        extra_cnum = Some(crate::parsers::parse_cnum_number(&get_resp("CNUM")));
     }
 
     let phy_tx_pwr = {
@@ -3420,6 +3444,7 @@ pub(crate) async fn refresh_modem_snapshot_tiered(
         );
         merge_nr5g_mimo_layers(&mut carriers, &mimo_info);
     }
+    modem.answering = Some(answering);
     modem.operator = operator;
     modem.serving = serving;
     modem.carriers = carriers;
@@ -3461,7 +3486,7 @@ pub(crate) async fn refresh_modem_snapshot_tiered(
         if rel != "N/A" {
             modem.identity.rel = rel;
         }
-        let cnum = parse_scalar_at_value(&get_resp("CNUM"), "+CNUM:");
+        let cnum = crate::parsers::parse_cnum_number(&get_resp("CNUM"));
         modem.identity.phone_number = cnum;
     } else if let Some(cnum) = extra_cnum {
         modem.identity.phone_number = cnum;
@@ -7937,6 +7962,38 @@ mod tests {
         assert!(!static_identity_due(true, 5_000, 6_000));
         assert!(!static_identity_due(true, 5_000, 5_000 + STATIC_IDENTITY_RETRY_MS - 1));
         assert!(static_identity_due(true, 5_000, 5_000 + STATIC_IDENTITY_RETRY_MS));
+    }
+
+    #[test]
+    fn a_poll_with_no_reply_at_all_means_the_modem_is_not_answering() {
+        // The errors a dead channel produces (smd.rs), against those that are not silence.
+        for e in [
+            "AT command timed out (AT+CGMM)",
+            "AT command timed out (AT+QENG=\"servingcell\"): AT channel did not resync; command not sent",
+            "AT command timed out (ATI) waiting for the AT channel",
+            "Broken SMD stream: EOF",
+            "Failed to open /dev/smd11: No such device",
+        ] {
+            assert!(at_error_means_silent(e), "{e}");
+        }
+        assert!(!at_error_means_silent("AT command preempted by priority request (AT+QSCAN)"));
+
+        let mut raw = BTreeMap::new();
+        assert!(!modem_answered(&raw, true), "nothing came back and the channel timed out");
+        assert!(modem_answered(&raw, false), "a fully pre-empted poll is not silence");
+        // An ERROR is an answer (no SIM, no cell): the modem is talking.
+        raw.insert("AT+QENG=\"servingcell\"".to_string(), "+CME ERROR: 10".to_string());
+        assert!(modem_answered(&raw, true));
+    }
+
+    #[test]
+    fn the_snapshot_says_whether_the_modem_answered() {
+        let mut m = crate::state::ModemSnapshot::default();
+        let v = serde_json::to_value(rf_snapshot_frame(&m)).unwrap();
+        assert_eq!(v["modem"]["answering"], serde_json::Value::Null, "unknown before the first poll");
+        m.answering = Some(false);
+        let v = serde_json::to_value(rf_snapshot_frame(&m)).unwrap();
+        assert_eq!(v["modem"]["answering"], false);
     }
 
     #[test]

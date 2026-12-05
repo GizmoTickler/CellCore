@@ -283,6 +283,17 @@ pub fn parse_scalar_at_value(resp: &str, prefix: &str) -> String {
     String::new()
 }
 
+/// The subscriber number from `AT+CNUM`: `+CNUM: [<alpha>],<number>,<type>`,
+/// the first line that carries a number. Empty when the SIM stores none.
+pub fn parse_cnum_number(resp: &str) -> String {
+    clean_at_lines(resp)
+        .iter()
+        .filter_map(|line| line.strip_prefix("+CNUM:"))
+        .map(|rest| split_csv_fields(rest.trim()))
+        .find_map(|f| f.get(1).map(|n| unquote(Some(n))).filter(|n| !n.is_empty()))
+        .unwrap_or_default()
+}
+
 pub fn decode_nr_bw_mhz(code: Option<i32>, arfcn: Option<i64>, from_qeng: bool) -> Option<f64> {
     let c = code?;
     let is_fr1 = arfcn.is_some_and(|a| a > 0 && a < 2_054_166);
@@ -1695,6 +1706,18 @@ pub fn mask_secret_id(val: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cnum_gives_the_number_field_only() {
+        // RM551E-GL with an empty alpha tag: the number is the second field, not the tail.
+        assert_eq!(parse_cnum_number("+CNUM: \"\",\"+15551234567\",145\nOK"), "+15551234567");
+        assert_eq!(parse_cnum_number("AT+CNUM\r\n+CNUM: ,\"15551234567\",129\r\n\r\nOK"), "15551234567");
+        assert_eq!(parse_cnum_number("+CNUM: \"Line 1\",\"15551234567\",129"), "15551234567");
+        // The first line that has a number wins.
+        assert_eq!(parse_cnum_number("+CNUM: \"\",\"\",129\n+CNUM: \"\",\"15550000000\",129"), "15550000000");
+        assert_eq!(parse_cnum_number("OK"), "");
+        assert_eq!(parse_cnum_number("+CME ERROR: 10"), "");
+    }
 
     #[test]
     fn parses_live_sdx75_responses() {
