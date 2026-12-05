@@ -76,6 +76,9 @@ pub struct FakeState {
     pub lock4g: Option<String>,
     pub lock5g: Option<String>,
     pub save_ctrl: Option<String>,
+    /// Answer `AT+QNWLOCK="common/4g"` reads with the lock state (off by
+    /// default: an empty `OK`, which callers treat as "not known unlocked").
+    pub report_locks: bool,
     /// Every command received, in order.
     pub log: Vec<String>,
     /// Every configuration write received (accepted or not), in order.
@@ -133,6 +136,7 @@ impl FakeState {
             lock4g: None,
             lock5g: None,
             save_ctrl: None,
+            report_locks: false,
             log: Vec::new(),
             writes: Vec::new(),
             snapshots: Vec::new(),
@@ -198,6 +202,15 @@ impl FakeState {
             let f: Vec<String> = rest.split(',').map(|s| s.trim().trim_matches('"').to_string()).collect();
             self.cgdcont = (f.first().cloned().unwrap_or_default(), f.get(1).cloned().unwrap_or_default());
             return String::new();
+        }
+        if self.report_locks && up.starts_with("AT+QNWLOCK=") && !up.contains(',') {
+            let key = quoted_key(cmd).unwrap_or_default();
+            let v = match key.as_str() {
+                "common/4g" => self.lock4g.clone(),
+                "common/5g" => self.lock5g.clone(),
+                _ => None,
+            };
+            return format!("+QNWLOCK: \"{key}\",{}", v.as_deref().unwrap_or("0"));
         }
         if up.starts_with("AT+QNWLOCK=") && up.contains(',') {
             let key = quoted_key(cmd).unwrap_or_default();

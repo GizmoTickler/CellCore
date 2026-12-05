@@ -44,10 +44,15 @@ pub enum EventKind {
     CellLockBypassed,
     /// Root-password attempts were locked out (one peer, or the global budget).
     LoginThrottled,
+    /// A band / mode / cell-lock change on trial was put back by the daemon
+    /// (not kept in time, or cancelled), or could not be put back.
+    RadioReverted,
+    /// The daemon started in safe mode after repeated abnormal exits.
+    SafeMode,
 }
 
 impl EventKind {
-    pub const ALL: [EventKind; 28] = [
+    pub const ALL: [EventKind; 30] = [
         EventKind::Handover,
         EventKind::BandChange,
         EventKind::RatChange,
@@ -76,6 +81,8 @@ impl EventKind {
         EventKind::ModemSsr,
         EventKind::CellLockBypassed,
         EventKind::LoginThrottled,
+        EventKind::RadioReverted,
+        EventKind::SafeMode,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -108,6 +115,8 @@ impl EventKind {
             EventKind::ModemSsr => "modem_ssr",
             EventKind::CellLockBypassed => "cell_lock_bypassed",
             EventKind::LoginThrottled => "login_throttled",
+            EventKind::RadioReverted => "radio_reverted",
+            EventKind::SafeMode => "safe_mode",
         }
     }
 
@@ -137,6 +146,8 @@ impl EventKind {
                 | EventKind::ModemSsr
                 | EventKind::CellLockBypassed
                 | EventKind::LoginThrottled
+                | EventKind::RadioReverted
+                | EventKind::SafeMode
         )
     }
 }

@@ -993,6 +993,84 @@ pub fn check_tls_and_https(cert: &crate::acme::ActiveCertInfo, https_redirect: b
     (tls_check, https_check)
 }
 
+/// Key type of the certificate being served. RSA is the one to move away
+/// from: on this CPU an RSA-2048 handshake measured about 25 ms against under
+/// 10 ms for ECDSA, and CellCore issues P-384 itself.
+pub fn check_tls_key(kind: crate::http::CertKeyKind, source: &str) -> SecurityCheck {
+    use crate::http::CertKeyKind as K;
+    let (status, detail, fix_action) = match kind {
+        K::EcP384 => ("pass", format!("{} ({source})", kind.label()), None),
+        K::EcP256 | K::Ed25519 => (
+            "pass",
+            format!("{} ({source}); certificates CellCore creates from now on are ECDSA P-384", kind.label()),
+            None,
+        ),
+        K::Rsa(_) => (
+            "warn",
+            format!(
+                "The served certificate has an {} key ({source}): slower sign-in and page loads on this CPU. \
+                 Issue an ECDSA P-384 certificate through ACME (System > Certificates) or remove the RSA pair",
+                kind.label()
+            ),
+            None,
+        ),
+        K::EcOther | K::Unknown => (
+            "warn",
+            format!("Could not confirm the key type of the served certificate ({source}); expected ECDSA P-384"),
+            None,
+        ),
+    };
+    SecurityCheck {
+        id: "tls_key".into(),
+        title: "TLS certificate key (ECDSA P-384)".into(),
+        status: status.into(),
+        detail,
+        fix_action,
+    }
+}
+
+/// How the root password is stored. `stored` is the hash field of the root
+/// entry in /etc/shadow, `None` when there is no readable entry.
+pub fn check_root_hash(stored: Option<&str>) -> SecurityCheck {
+    use crate::auth::HashScheme as H;
+    let (status, detail) = match stored {
+        None => ("warn", "No root entry could be read from /etc/shadow".to_string()),
+        Some("") => ("fail", "root has no password: set one in System > Security".to_string()),
+        Some(h) => match H::of(h) {
+            H::Sha512 => ("pass", "root password is stored as sha512-crypt ($6$)".to_string()),
+            H::Locked => ("pass", "root password login is disabled (locked entry); sign-in is by SSH key only".to_string()),
+            scheme @ (H::Md5 | H::Sha256) => (
+                "warn",
+                format!(
+                    "root password is stored as {} (not $6$): it is re-hashed as sha512-crypt the next time you sign in to the web UI, or change it in System > Security",
+                    scheme.as_str()
+                ),
+            ),
+            H::Unsupported => (
+                "warn",
+                "root password uses a hash scheme CellCore cannot verify (not $6$): web sign-in will not work until it is set again with `passwd`".to_string(),
+            ),
+        },
+    };
+    SecurityCheck {
+        id: "root_hash".into(),
+        title: "Root password hash (sha512-crypt)".into(),
+        status: status.into(),
+        detail,
+        fix_action: None,
+    }
+}
+
+/// The two checks above, read from the device (blocking file reads).
+fn check_tls_key_and_root_hash(cert: &crate::acme::ActiveCertInfo) -> [SecurityCheck; 2] {
+    let kind = if cert.path.is_empty() {
+        crate::http::CertKeyKind::Unknown
+    } else {
+        crate::http::cert_key_kind_pem_file(std::path::Path::new(&cert.path))
+    };
+    [check_tls_key(kind, &cert.source), check_root_hash(crate::auth::root_shadow_hash().as_deref())]
+}
+
 fn check_air_cipher(phy: &crate::radio_tuning::PhyDiagnostics) -> SecurityCheck {
     match phy.air_security.as_ref() {
         Some(sec) if sec.null_cipher_alert => SecurityCheck {
@@ -1041,8 +1119,14 @@ pub async fn run_security_audit(app: &AppState) -> SecurityAuditReport {
     let (tls_check, https_check) = check_tls_and_https(&cert, https_redirect);
     let air_check = check_air_cipher(&phy);
 
+    let cert_for_key = cert.clone();
+    let key_and_hash = tokio::task::spawn_blocking(move || check_tls_key_and_root_hash(&cert_for_key)).await;
+
     let mut checks = blocking_checks;
     checks.push(tls_check);
+    if let Ok(two) = key_and_hash {
+        checks.extend(two);
+    }
     checks.push(https_check);
     checks.push(air_check);
 
@@ -1377,6 +1461,7 @@ pub fn run_cli(args: &[String]) -> i32 {
             let cert = rt.block_on(crate::acme::inspect_active_cert());
             let settings = crate::state::load_settings_from_uci_and_disk();
             let (tls_c, https_c) = check_tls_and_https(&cert, settings.https_redirect);
+            let [key_c, hash_c] = check_tls_key_and_root_hash(&cert);
             let checks = vec![
                 check_dropbear_lan_only(),
                 check_dropbear_key_only(),
@@ -1385,6 +1470,8 @@ pub fn run_cli(args: &[String]) -> i32 {
                 check_kernel_sysctls(),
                 check_file_permissions(),
                 tls_c,
+                key_c,
+                hash_c,
                 https_c,
             ];
             let total = checks.len();
@@ -1432,6 +1519,29 @@ pub fn run_cli(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rsa_certificates_and_weak_root_hashes_are_flagged() {
+        use crate::http::CertKeyKind as K;
+        assert_eq!(check_tls_key(K::EcP384, "acme").status, "pass");
+        assert_eq!(check_tls_key(K::EcP256, "self-signed").status, "pass");
+        let rsa = check_tls_key(K::Rsa(2048), "acme");
+        assert_eq!((rsa.id.as_str(), rsa.status.as_str()), ("tls_key", "warn"));
+        assert!(rsa.detail.contains("RSA-2048") && rsa.detail.contains("P-384"), "{}", rsa.detail);
+        assert_eq!(check_tls_key(K::Unknown, "uhttpd").status, "warn");
+
+        let sha512 = crate::auth::sha512_crypt(b"pw", "saltsalt", Some(1000));
+        assert_eq!(check_root_hash(Some(&sha512)).status, "pass");
+        for weak in ["$1$ab12cd34$abcdefghijklmnopqrstuv", "$5$salt$abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ", "$y$j9T$abc$def"] {
+            let c = check_root_hash(Some(weak));
+            assert_eq!((c.id.as_str(), c.status.as_str()), ("root_hash", "warn"), "{weak}");
+            assert!(c.detail.contains("$6$"), "{}", c.detail);
+            assert!(!c.detail.contains(weak), "the hash itself is never shown");
+        }
+        assert_eq!(check_root_hash(Some("!")).status, "pass");
+        assert_eq!(check_root_hash(Some("")).status, "fail");
+        assert_eq!(check_root_hash(None).status, "warn");
+    }
     use crate::paths::TestSandbox;
 
     #[test]

@@ -683,6 +683,13 @@ fn shadow_hash_in_file(user: &str, shadow_path: &Path) -> Option<String> {
     })
 }
 
+/// The stored root hash field of `/etc/shadow` (`None`: no root entry or the
+/// file cannot be read). For the security audit; never logged.
+pub fn root_shadow_hash() -> Option<String> {
+    shadow_hash_in_file("root", Path::new(&crate::paths::p("/etc/shadow")))
+}
+
+#[cfg(test)]
 pub fn verify_shadow_password_in_file(plain: &str, user: &str, shadow_path: &Path) -> bool {
     let Some(stored_hash) = shadow_hash_in_file(user, shadow_path) else {
         return false;
@@ -780,9 +787,19 @@ pub fn check_shadow_password_in_file(plain: &str, user: &str, shadow_path: &Path
     }
 }
 
+/// Serialises every read-modify-write of the shadow file in this process
+/// (the hash upgrade at login and the password change run on different
+/// blocking threads). Each writer re-reads the file and compares the entry
+/// it verified against while holding it, so neither can replace the other's
+/// result with a line built from a stale read. It does not cover another
+/// program rewriting the file (`passwd` over SSH); the comparison inside the
+/// lock narrows that window to the single rename.
+static SHADOW_RMW: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Replace `user`'s hash field. With `expect_old`, the entry is only touched
 /// while it still holds that hash (no lost update against a concurrent
-/// password change). `stamp_change` updates the last-changed day.
+/// password change). `stamp_change` updates the last-changed day. The read,
+/// the comparison and the write happen under `SHADOW_RMW`.
 fn replace_shadow_hash(
     user: &str,
     expect_old: Option<&str>,
@@ -790,6 +807,9 @@ fn replace_shadow_hash(
     stamp_change: bool,
     shadow_path: &Path,
 ) -> Result<(), String> {
+    let _rmw = SHADOW_RMW.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(test)]
+    shadow_rmw_test_pause();
     let orig = fs::read_to_string(shadow_path).map_err(|e| format!("Read shadow failed: {e}"))?;
     let days_since_epoch = now_secs() / 86_400;
     let mut found = false;
@@ -798,7 +818,7 @@ fn replace_shadow_hash(
         let cols: Vec<&str> = line.split(':').collect();
         if cols.first().copied() == Some(user) && cols.len() >= 2 {
             if expect_old.is_some_and(|old| cols[1].trim() != old) {
-                return Err("Shadow entry changed concurrently".into());
+                return Err(SHADOW_CHANGED.into());
             }
             found = true;
             let mut updated: Vec<String> = cols.iter().map(|s| (*s).to_string()).collect();
@@ -910,9 +930,14 @@ pub fn update_shadow_password_in_file(
     new_plain: &str,
     shadow_path: &Path,
 ) -> Result<(), String> {
-    if old_plain.len() > MAX_PASSWORD_LEN || !verify_shadow_password_in_file(old_plain, user, shadow_path) {
+    // The hash the current password was checked against; the replacement
+    // below only goes ahead while the entry still holds it.
+    let verified = shadow_hash_in_file(user, shadow_path).filter(|stored| {
+        old_plain.len() <= MAX_PASSWORD_LEN && !stored.is_empty() && verify_crypt_hash(old_plain, stored)
+    });
+    let Some(verified) = verified else {
         return Err("Current password is incorrect".into());
-    }
+    };
     if new_plain.len() < 8 {
         return Err("New password must be at least 8 characters".into());
     }
@@ -924,7 +949,32 @@ pub fn update_shadow_password_in_file(
     }
     let salt = random_crypt_salt(16)?;
     let new_hash = sha512_crypt(new_plain.as_bytes(), &salt, None);
-    replace_shadow_hash(user, None, &new_hash, true, shadow_path)
+    match replace_shadow_hash(user, Some(&verified), &new_hash, true, shadow_path) {
+        // The hash-upgrade at a concurrent login re-wrote the entry for the
+        // same password: check again against what is there now, once.
+        Err(e) if e == SHADOW_CHANGED => {
+            let now = shadow_hash_in_file(user, shadow_path)
+                .filter(|stored| verify_crypt_hash(old_plain, stored))
+                .ok_or_else(|| "The password was changed by someone else just now; sign in again".to_string())?;
+            replace_shadow_hash(user, Some(&now), &new_hash, true, shadow_path)
+                .map_err(|e| if e == SHADOW_CHANGED { "The password was changed by someone else just now; sign in again".to_string() } else { e })
+        }
+        other => other,
+    }
+}
+
+const SHADOW_CHANGED: &str = "Shadow entry changed concurrently";
+
+/// Test seam: lets a test hold a writer inside the lock, between taking it
+/// and reading the file.
+#[cfg(test)]
+static SHADOW_RMW_TEST_PAUSE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+fn shadow_rmw_test_pause() {
+    let ms = SHADOW_RMW_TEST_PAUSE_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if ms > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
 }
 
 pub fn verify_crypt_hash(plain: &str, stored_hash: &str) -> bool {
@@ -1568,6 +1618,64 @@ mod tests {
             assert_eq!(h.await.unwrap(), Ok(true));
         }
         assert!(peak.load(std::sync::atomic::Ordering::SeqCst) <= MAX_CONCURRENT_VERIFY);
+    }
+
+    #[test]
+    fn concurrent_hash_upgrade_and_password_change_never_lose_the_change() {
+        // A login that upgrades the md5 hash and a password change race on
+        // the same entry. Whatever the interleaving, the changed password
+        // must be the one left in the file, and the file must stay whole.
+        let dir = std::env::temp_dir().join(format!("qm-shadow-race-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for round in 0..6u64 {
+            let shadow = dir.join(format!("shadow-{round}"));
+            let weak = md5_crypt(b"OldPassw0rd", "ab12cd34");
+            fs::write(&shadow, format!("root:{weak}:19000:0:99999:7:::\ndaemon:*:0:0:99999:7:::\n")).unwrap();
+            let (s1, s2) = (shadow.clone(), shadow.clone());
+            let gate = Arc::new(std::sync::Barrier::new(2));
+            let (g1, g2) = (Arc::clone(&gate), Arc::clone(&gate));
+            let login = std::thread::spawn(move || {
+                g1.wait();
+                if round % 2 == 1 {
+                    std::thread::sleep(Duration::from_millis(round));
+                }
+                check_shadow_password_in_file("OldPassw0rd", "root", &s1)
+            });
+            let change = std::thread::spawn(move || {
+                g2.wait();
+                if round % 2 == 0 {
+                    std::thread::sleep(Duration::from_millis(round));
+                }
+                update_shadow_password_in_file("root", "OldPassw0rd", "NewPassw0rd!", &s2)
+            });
+            let login = login.join().unwrap();
+            change.join().unwrap().expect("the password change must go through");
+            // The login raced the change: it saw the old password (correct) or the new one (wrong).
+            assert!(matches!(login, PasswordCheck::Ok | PasswordCheck::OkUpgraded(_) | PasswordCheck::Wrong), "{login:?}");
+            assert!(verify_shadow_password_in_file("NewPassw0rd!", "root", &shadow), "round {round}: change was clobbered");
+            assert!(!verify_shadow_password_in_file("OldPassw0rd", "root", &shadow));
+            let text = fs::read_to_string(&shadow).unwrap();
+            assert!(text.contains("daemon:*:0:0:99999:7:::") && text.lines().count() == 2, "{text}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_change_verified_against_a_replaced_hash_is_refused() {
+        // The entry is replaced by another password between the check of the
+        // current password and the write: compare-inside-the-lock refuses.
+        let dir = std::env::temp_dir().join(format!("qm-shadow-cas-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let shadow = dir.join("shadow");
+        let old = sha512_crypt(b"OldPassw0rd", "abcdefgh", None);
+        let other = sha512_crypt(b"SomeoneElse1", "hgfedcba", None);
+        fs::write(&shadow, format!("root:{other}:19000:0:99999:7:::\n")).unwrap();
+        let e = replace_shadow_hash("root", Some(&old), "$6$x$y", true, &shadow).unwrap_err();
+        assert_eq!(e, SHADOW_CHANGED);
+        assert!(fs::read_to_string(&shadow).unwrap().contains(&other));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

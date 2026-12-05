@@ -15,13 +15,7 @@ all-features = true
 version = 2
 yanked = "deny"
 unmaintained = "workspace"
-ignore = [
-    # Unmaintained, not vulnerable: rustls-pemfile 2.x is a thin wrapper over
-    # the PEM parser in rustls-pki-types, which is what replaces it. Its three
-    # call sites are in the TLS setup in http.rs; remove this entry when they
-    # move to rustls_pki_types::pem::PemObject.
-    { id = "RUSTSEC-2025-0134", reason = "thin wrapper over rustls-pki-types; replaced together with the TLS setup in http.rs" },
-]
+ignore = []
 
 [licenses]
 version = 2
@@ -42,10 +36,9 @@ multiple-versions = "allow"
 wildcards = "deny"
 allow-wildcard-paths = true
 deny = [
-    # TLS and crypto come from the RustCrypto stack through rustls. A second,
-    # C-based stack must be a deliberate change (it needs a C cross toolchain
-    # for aarch64-musl; see the marked step in .github/workflows/ci-release.yml),
-    # not something a transitive dependency brings in unnoticed.
+    # TLS and crypto come from ring through rustls (docs/TLS.md has the
+    # provider decision). A second stack must be a deliberate change, not
+    # something a transitive dependency brings in unnoticed.
     { crate = "openssl-sys", reason = "no OpenSSL in the static musl binary" },
     { crate = "native-tls", reason = "TLS goes through rustls only" },
 ]

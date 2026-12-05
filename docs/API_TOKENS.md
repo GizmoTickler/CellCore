@@ -28,6 +28,10 @@ package state. No VPN read ever returns a key, token, license or auth key, and t
 The two session-only exceptions (token management and the password change) are a hard list in
 `tokens.rs` (`is_session_only`) and cannot be overridden by any other rule.
 
+Keep-or-revert (`docs/SAFETY.md`): `read` tokens may read `/api/v1/cellular/revert` and `/api/v1/system/safe-mode`;
+confirming or cancelling a radio change on trial and leaving safe mode need `rw`. The first-run marker
+(`/api/v1/system/setup/complete`) is session-only.
+
 Safety interlocks apply to `rw` tokens exactly as to a browser, as payload fields:
 
 - dangerous AT lines need `"confirm": true`;

@@ -11,7 +11,7 @@ use std::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -375,6 +375,43 @@ static BASELINE_ETHTOOL_FEATURES: OnceLock<Mutex<HashMap<String, EthtoolGroFeatu
     OnceLock::new();
 /// Monotonic milliseconds (`crate::state::mono_ms()`) when the native bearer connected (`0` = disconnected).
 static NATIVE_CONNECTED_SINCE: AtomicU64 = AtomicU64::new(0);
+/// `mono_ms()` of the supervisor's last kernel telemetry collection (0 = never).
+static KERNEL_TELEMETRY_AT_MS: AtomicU64 = AtomicU64::new(0);
+/// `mono_ms()` of the last dataplane status request (0 = never).
+static STATUS_REQUEST_AT_MS: AtomicU64 = AtomicU64::new(0);
+
+/// A status request, WebSocket client or metrics scrape this recent means
+/// someone is looking at what the supervisor collects for display.
+const DATAPLANE_WATCH_WINDOW_MS: u64 = 5 * 60 * 1000;
+/// Unwatched, the display-only collections run on every Nth supervisor pass
+/// (about once a minute) instead of on every pass.
+const IDLE_COLLECT_EVERY: u64 = 4;
+/// Native mode looks for late-started vendor connection managers on every
+/// pass for this many passes (about two minutes: they start late in boot),
+/// then on every `IDLE_COLLECT_EVERY`th.
+const NATIVE_PROC_SCAN_EAGER_TICKS: u64 = 8;
+
+fn dataplane_watched(state: &AppState) -> bool {
+    let last_status = STATUS_REQUEST_AT_MS.load(Ordering::Relaxed);
+    state.ws_tx.receiver_count() > 0
+        || crate::obs::metrics::scraped_within(DATAPLANE_WATCH_WINDOW_MS)
+        || (last_status != 0
+            && crate::state::mono_ms().saturating_sub(last_status) < DATAPLANE_WATCH_WINDOW_MS)
+}
+
+/// Whether this pass walks `/proc` for the vendor daemons in native mode.
+pub(crate) fn native_proc_scan_due(native_tick: u64, have_cached: bool) -> bool {
+    !have_cached
+        || native_tick <= NATIVE_PROC_SCAN_EAGER_TICKS
+        || native_tick % IDLE_COLLECT_EVERY == 1
+}
+
+/// Whether this pass re-reads the kernel tuning/offload telemetry (about 50
+/// sysfs and procfs files). Nothing acts on it: it is shown on the dataplane
+/// page, so an unwatched daemon refreshes it once a minute.
+pub(crate) fn kernel_telemetry_due(loop_tick: u64, watched: bool, have_previous: bool) -> bool {
+    watched || !have_previous || loop_tick % IDLE_COLLECT_EVERY == 1
+}
 static NATIVE_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static NATIVE_WDS_V4_CONNECTED: AtomicBool = AtomicBool::new(false);
 static NATIVE_WDS_V6_CONNECTED: AtomicBool = AtomicBool::new(false);
@@ -639,7 +676,9 @@ pub struct NativeBearerOverlay {
 pub async fn native_bearer_overlay() -> Option<NativeBearerOverlay> {
     let h = hub();
     let cfg = h.config.read().await.clone();
-    if cfg.mode != DataplaneMode::Native {
+    if !native_is_driven(cfg.mode == DataplaneMode::Native, h.supervisor_running.load(Ordering::Acquire)) {
+        // Not native, or native only on paper (safe mode): the bearers the
+        // modem reports are the real ones.
         return None;
     }
     let snap = h.snapshot.read().await;
@@ -665,35 +704,73 @@ pub async fn native_bearer_overlay() -> Option<NativeBearerOverlay> {
 }
 
 /// Queue a full native bearer reconnect if `Native` mode is active.
+///
+/// `false` when nothing will act on the request: the configuration is not
+/// native, or no supervisor is running (safe mode, shutdown). The caller
+/// then takes the vendor path (`ubus call network.interface.wan up`).
 pub async fn trigger_native_reconnect_if_active() -> bool {
-    let h = hub();
-    if h.config.read().await.mode == DataplaneMode::Native {
-        *h.reconnect_queue.lock().unwrap_or_else(|e| e.into_inner()) = Some("all".into());
-        h.wake.notify_one();
-        return true;
+    trigger_native_reconnect_on(&hub()).await
+}
+
+async fn trigger_native_reconnect_on(h: &DataplaneHub) -> bool {
+    let native = h.config.read().await.mode == DataplaneMode::Native;
+    if !native_is_driven(native, h.supervisor_running.load(Ordering::Acquire)) {
+        return false;
     }
-    false
+    *h.reconnect_queue.lock().unwrap_or_else(|e| e.into_inner()) = Some("all".into());
+    h.wake.notify_one();
+    true
+}
+
+/// The native data plane exists only while its supervisor runs. A native
+/// *configuration* with no supervisor (safe mode hands the data path back to
+/// the vendor connection manager) must not be treated as native by WAN
+/// status, recovery or reconnect.
+fn native_is_driven(config_native: bool, supervisor_running: bool) -> bool {
+    config_native && supervisor_running
+}
+
+/// What [`NATIVE_MODE_ACTIVE`] starts as when the hub is first touched
+/// (which may be a status read, long before or entirely without
+/// [`start`]): never native in safe mode.
+fn native_flag_at_init(config_native: bool, safe_mode: bool) -> bool {
+    config_native && !safe_mode
+}
+
+/// A configuration change to `Native` takes effect through the supervisor;
+/// with none running it is only stored, for the next normal start.
+fn mark_native_configured(h: &DataplaneHub) {
+    if h.supervisor_running.load(Ordering::Acquire) {
+        NATIVE_MODE_ACTIVE.store(true, Ordering::Relaxed);
+    }
+}
+
+fn new_hub(cfg: DataplaneConfig) -> DataplaneHub {
+    let snap = DataplaneSnapshot {
+        mode: cfg.mode,
+        supervisor_state: if crate::safemode::active() { "safe-mode".into() } else { "initializing".into() },
+        ..Default::default()
+    };
+    DataplaneHub {
+        config: RwLock::new(cfg),
+        snapshot: RwLock::new(snap),
+        wake: Notify::new(),
+        tuning_warnings: Mutex::new(Vec::new()),
+        reconnect_queue: Mutex::new(None),
+        shutdown_requested: AtomicBool::new(false),
+        supervisor_running: AtomicBool::new(false),
+        done_notify: Notify::new(),
+    }
 }
 
 fn hub() -> Arc<DataplaneHub> {
     HUB.get_or_init(|| {
         let cfg = load_config();
-        NATIVE_MODE_ACTIVE.store(cfg.mode == DataplaneMode::Native, Ordering::Relaxed);
-        let snap = DataplaneSnapshot {
-            mode: cfg.mode,
-            supervisor_state: "initializing".into(),
-            ..Default::default()
-        };
-        Arc::new(DataplaneHub {
-            config: RwLock::new(cfg),
-            snapshot: RwLock::new(snap),
-            wake: Notify::new(),
-            tuning_warnings: Mutex::new(Vec::new()),
-            reconnect_queue: Mutex::new(None),
-            shutdown_requested: AtomicBool::new(false),
-            supervisor_running: AtomicBool::new(false),
-            done_notify: Notify::new(),
-        })
+        NATIVE_MODE_ACTIVE.store(
+            native_flag_at_init(cfg.mode == DataplaneMode::Native, crate::safemode::active()),
+            Ordering::Relaxed,
+        );
+        Arc::new(new_hub(cfg))
     })
     .clone()
 }
@@ -1248,40 +1325,124 @@ async fn run_ipa_cli(args: &[String]) -> Result<bool, String> {
     }
 }
 
+/// A small sysfs / procfs value, trimmed. One `read` call for anything that
+/// fits the scalar buffer (`fs::read_to_string` needs a second one to see
+/// EOF); longer values fall back to reading the whole file.
 fn read_trimmed(rel: &str) -> Option<String> {
-    fs::read_to_string(crate::paths::p(rel))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    let path = crate::paths::p(rel);
+    let raw = match crate::parsers::read_sysfs_scalar(Path::new(&path)) {
+        Some(s) if s.len() < crate::parsers::SYSFS_SCALAR_MAX => s,
+        Some(_) => fs::read_to_string(&path).ok()?,
+        None => return None,
+    };
+    let t = raw.trim();
+    (!t.is_empty()).then(|| t.to_string())
 }
 
 fn read_u64_sys(rel: &str) -> Option<u64> {
     read_trimmed(rel).and_then(|s| s.parse::<u64>().ok())
 }
 
-fn proc_comms_present(targets: &[&str]) -> Vec<bool> {
-    let mut found = vec![false; targets.len()];
-    let proc_dir = crate::paths::p("/proc");
-    let Ok(rd) = fs::read_dir(&proc_dir) else {
-        return found;
-    };
-    for ent in rd.flatten() {
-        let name = ent.file_name();
-        let Some(ns) = name.to_str() else { continue };
-        if !ns.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        let Ok(comm) = fs::read_to_string(ent.path().join("comm")) else {
-            continue;
+fn comm_matches(comm: &str, target: &str) -> bool {
+    let c = comm.trim();
+    c == target || (target.len() > 15 && c == &target[..15])
+}
+
+fn read_comm(pid: u32) -> Option<String> {
+    // `comm` is at most 16 bytes: one read.
+    crate::parsers::read_sysfs_scalar(std::path::Path::new(&crate::paths::p(&format!("/proc/{pid}/comm"))))
+}
+
+/// How often the vendor daemons are looked for with a walk of all of `/proc`.
+const COMM_FULL_RESCAN: Duration = Duration::from_secs(300);
+
+/// Remembers where the processes it was asked about were found, and up to
+/// which PID `/proc` has been examined. PIDs are allocated in increasing
+/// order, so between two full walks only the PIDs handed out since need a
+/// look (a walk is one read per process, about 250 on the modem).
+#[derive(Debug, Default)]
+pub(crate) struct CommScan {
+    targets: Vec<String>,
+    pids: Vec<Option<u32>>,
+    scanned_to: Option<u32>,
+    full_at: Option<Instant>,
+}
+
+impl CommScan {
+    pub(crate) const fn new() -> Self {
+        Self { targets: Vec::new(), pids: Vec::new(), scanned_to: None, full_at: None }
+    }
+
+    pub(crate) fn present(&mut self, targets: &[&str], now: Instant) -> Vec<bool> {
+        // Read before looking: a process created meanwhile is seen next time.
+        let newest = crate::telemetry::newest_pid();
+        let same_targets = self.targets.len() == targets.len()
+            && self.targets.iter().zip(targets).all(|(a, b)| a == b);
+        // A process that was there and is gone may have been one of several.
+        let all_alive = self.pids.iter().zip(targets).all(|(pid, t)| {
+            pid.is_none_or(|pid| read_comm(pid).is_some_and(|c| comm_matches(&c, t)))
+        });
+        let window = match (self.scanned_to, newest, self.full_at) {
+            (Some(from), Some(to), Some(at))
+                if same_targets
+                    && all_alive
+                    && now.saturating_duration_since(at) < COMM_FULL_RESCAN =>
+            {
+                Some((from, to))
+            }
+            _ => None,
         };
-        let c = comm.trim();
-        for (idx, &t) in targets.iter().enumerate() {
-            if c == t || (t.len() > 15 && c == &t[..15]) {
-                found[idx] = true;
+        match window {
+            Some((from, to)) if from == to => {}
+            Some((from, to)) => {
+                // A few PIDs below the last one examined are looked at
+                // again: `comm` changes at `exec`, after the PID exists.
+                let from = from.saturating_sub(crate::telemetry::PROC_RECHECK_BELOW);
+                self.scan(targets, |pid| crate::telemetry::pid_in_window(pid, from, to));
+            }
+            None => {
+                self.targets = targets.iter().map(|t| (*t).to_string()).collect();
+                self.pids = vec![None; targets.len()];
+                self.full_at = Some(now);
+                self.scan(targets, |_| true);
+            }
+        }
+        self.scanned_to = newest;
+        self.pids.iter().map(Option::is_some).collect()
+    }
+
+    fn scan(&mut self, targets: &[&str], wanted: impl Fn(u32) -> bool) {
+        let Ok(rd) = fs::read_dir(crate::paths::p("/proc")) else {
+            return;
+        };
+        for ent in rd.flatten() {
+            let name = ent.file_name();
+            let Some(pid) = name.to_str().and_then(|n| n.parse::<u32>().ok()) else {
+                continue;
+            };
+            if !wanted(pid) {
+                continue;
+            }
+            let Some(comm) = read_comm(pid) else {
+                continue;
+            };
+            for (idx, t) in targets.iter().enumerate() {
+                if self.pids[idx].is_none() && comm_matches(&comm, t) {
+                    self.pids[idx] = Some(pid);
+                }
             }
         }
     }
-    found
+}
+
+static VENDOR_COMM_SCAN: Mutex<CommScan> = Mutex::new(CommScan::new());
+
+/// Whether a process with each of these names is running.
+fn proc_comms_present(targets: &[&str]) -> Vec<bool> {
+    VENDOR_COMM_SCAN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .present(targets, Instant::now())
 }
 
 const HIGH_THROUGHPUT_SYSCTLS: &[(&str, &str)] = &[
@@ -5189,11 +5350,17 @@ async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                 }
 
                 NATIVE_MODE_ACTIVE.store(true, Ordering::Release);
-                let scanned_procs = crate::paths::spawn_blocking(|| {
-                    proc_comms_present(&["ipacm", "QCMAP_ConnectionManager", "netmgrd"])
-                })
-                .await
-                .unwrap_or_else(|_| vec![false, false, false]);
+                // The /proc walk (one read per process) only looks for vendor
+                // daemons that started behind our back: every pass while they
+                // may still be starting, once a minute after that.
+                let scanned_procs = match idle_procs {
+                    Some(cached) if !native_proc_scan_due(native_tick, true) => cached.to_vec(),
+                    _ => crate::paths::spawn_blocking(|| {
+                        proc_comms_present(&["ipacm", "QCMAP_ConnectionManager", "netmgrd"])
+                    })
+                    .await
+                    .unwrap_or_else(|_| vec![false, false, false]),
+                };
                 let (need_vendor_stop, late_vendor) =
                     should_re_stop_vendor_cm(nh.vendor_daemons_stopped, scanned_procs[1], scanned_procs[2]);
                 if need_vendor_stop {
@@ -6051,7 +6218,28 @@ async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
         snap.wds_tx_overflows = nh.wds_tx_overflows;
         snap.wds_rx_overflows = nh.wds_rx_overflows;
         let tw = h.tuning_warnings.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        snap.kernel = collect_kernel_telemetry_async(cfg.kernel_tuning, tw, Some(active_iface), cached_tick_procs).await;
+        let have_kernel = KERNEL_TELEMETRY_AT_MS.load(Ordering::Relaxed) != 0;
+        // Without the process flags of this pass the collection would walk
+        // /proc itself, so it runs then as well.
+        if cached_tick_procs.is_none()
+            || kernel_telemetry_due(loop_tick, dataplane_watched(&state), have_kernel)
+        {
+            snap.kernel =
+                collect_kernel_telemetry_async(cfg.kernel_tuning, tw, Some(active_iface), cached_tick_procs).await;
+            KERNEL_TELEMETRY_AT_MS.store(crate::state::mono_ms().max(1), Ordering::Relaxed);
+        } else {
+            // Nobody is looking: keep the last collection, with this pass's
+            // process flags and tuning warnings.
+            let mut kernel = h.snapshot.read().await.kernel.clone();
+            if let Some(p) = cached_tick_procs {
+                kernel.ipacm_running = p[0];
+                kernel.qcmap_running = p[1];
+                kernel.netmgrd_running = p[2];
+            }
+            kernel.active_tuning = cfg.kernel_tuning;
+            kernel.tuning_warnings = tw;
+            snap.kernel = kernel;
+        }
         idle_procs = Some([snap.kernel.ipacm_running, snap.kernel.qcmap_running, snap.kernel.netmgrd_running]);
         if cfg.preserve_ipa_offload && !snap.kernel.ipa_dev_present {
             snap.warnings.push("/dev/ipa device not present".into());
@@ -6273,16 +6461,24 @@ async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
 
 // ── REST Handlers ───────────────────────────────────────────────────────────
 
-/// A supervisor pass normally lands every 15 s; a start attempt can stretch one to ~30 s.
+/// A watched supervisor refreshes kernel telemetry every pass (15 s; a start
+/// attempt can stretch one to ~30 s). Older than this, the request collects it.
 const STATUS_KERNEL_CACHE_MAX_AGE_SECS: u64 = 45;
 
 async fn get_status() -> Response {
     let h = hub();
     let cfg = h.config.read().await.clone();
     let mut snap = h.snapshot.read().await.clone();
-    // The supervisor refreshes kernel telemetry every pass; serve that copy. Recompute
-    // (sysfs/procfs reads plus a /proc walk) only when no recent pass has produced one.
-    if now_secs().saturating_sub(snap.updated_at) > STATUS_KERNEL_CACHE_MAX_AGE_SECS {
+    // The supervisor refreshes kernel telemetry every pass while someone is
+    // looking (this request counts); serve that copy. Recompute (sysfs/procfs
+    // reads plus a /proc walk) only when the last collection is too old: the
+    // first request after an idle stretch, or a stalled supervisor.
+    let now_mono = crate::state::mono_ms();
+    STATUS_REQUEST_AT_MS.store(now_mono.max(1), Ordering::Relaxed);
+    let kernel_at = KERNEL_TELEMETRY_AT_MS.load(Ordering::Relaxed);
+    let kernel_stale = kernel_at == 0
+        || now_mono.saturating_sub(kernel_at) > STATUS_KERNEL_CACHE_MAX_AGE_SECS * 1000;
+    if kernel_stale || now_secs().saturating_sub(snap.updated_at) > STATUS_KERNEL_CACHE_MAX_AGE_SECS {
         let tw = h.tuning_warnings.lock().unwrap_or_else(|e| e.into_inner()).clone();
         snap.kernel = collect_kernel_telemetry_async(cfg.kernel_tuning, tw, Some(cfg.iface.clone()), None).await;
     }
@@ -6364,7 +6560,7 @@ pub async fn apply_config_from_backup(app: &AppState, mut next: DataplaneConfig)
     }
     *h.config.write().await = next.clone();
     if next.mode == DataplaneMode::Native {
-        NATIVE_MODE_ACTIVE.store(true, Ordering::Relaxed);
+        mark_native_configured(&h);
     }
     h.wake.notify_one();
     app.push_daemon_log(format!(
@@ -6586,7 +6782,7 @@ async fn post_config(
     };
     *h.config.write().await = next.clone();
     if next.mode == DataplaneMode::Native {
-        NATIVE_MODE_ACTIVE.store(true, Ordering::Relaxed);
+        mark_native_configured(&h);
     }
     h.wake.notify_one();
 
@@ -6674,6 +6870,34 @@ async fn post_reconnect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_native_config_without_a_supervisor_is_not_native_mode() {
+        // Safe mode: the hub is created by the first status read, with the
+        // config file still saying native. The flag must stay off.
+        assert!(!native_flag_at_init(true, true));
+        assert!(native_flag_at_init(true, false));
+        assert!(!native_flag_at_init(false, false));
+        assert!(!native_is_driven(true, false));
+        assert!(native_is_driven(true, true));
+        assert!(!native_is_driven(false, true));
+    }
+
+    #[tokio::test]
+    async fn reconnect_is_not_queued_when_no_supervisor_would_consume_it() {
+        let h = new_hub(DataplaneConfig { mode: DataplaneMode::Native, ..Default::default() });
+        // native on paper only (safe mode): the caller must take the ubus path
+        assert!(!trigger_native_reconnect_on(&h).await);
+        assert!(h.reconnect_queue.lock().unwrap().is_none(), "nothing is left queued for nobody");
+        // a running supervisor takes it
+        h.supervisor_running.store(true, Ordering::Release);
+        assert!(trigger_native_reconnect_on(&h).await);
+        assert_eq!(h.reconnect_queue.lock().unwrap().as_deref(), Some("all"));
+        // a legacy configuration never does
+        let legacy = new_hub(DataplaneConfig::default());
+        legacy.supervisor_running.store(true, Ordering::Release);
+        assert_eq!(legacy.config.read().await.mode == DataplaneMode::Native, trigger_native_reconnect_on(&legacy).await);
+    }
     use axum::{body::Body, extract::ConnectInfo, http::{Method, Request, header}};
     use std::net::SocketAddr;
     use tower::ServiceExt;
@@ -8102,4 +8326,69 @@ mod tests {
         assert!(!nh.force_reapply_v4 && !nh.force_reapply_v6);
     }
 
+    #[test]
+    fn native_proc_walk_is_eager_after_start_then_once_a_minute() {
+        // Nothing cached: always walk.
+        assert!(native_proc_scan_due(100, false));
+        // The first passes (late-starting vendor daemons) all walk.
+        for tick in 1..=NATIVE_PROC_SCAN_EAGER_TICKS {
+            assert!(native_proc_scan_due(tick, true), "tick {tick}");
+        }
+        // Afterwards one pass in four.
+        let later: Vec<u64> = (9..=20).filter(|t| native_proc_scan_due(*t, true)).collect();
+        assert_eq!(later, vec![9, 13, 17]);
+    }
+
+    #[test]
+    fn kernel_telemetry_is_collected_every_pass_only_while_watched() {
+        assert!((1..=12).all(|t| kernel_telemetry_due(t, true, true)));
+        assert!(kernel_telemetry_due(2, false, false));
+        let idle: Vec<u64> = (1..=12).filter(|t| kernel_telemetry_due(*t, false, true)).collect();
+        assert_eq!(idle, vec![1, 5, 9]);
+    }
+
+    #[test]
+    fn vendor_daemons_are_looked_for_among_new_pids_between_full_walks() {
+        let sbx = crate::paths::TestSandbox::new("comm-scan-window");
+        let targets = ["ipacm", "QCMAP_ConnectionManager", "netmgrd"];
+        sbx.write("/proc/1/comm", "procd\n");
+        sbx.write("/proc/900/comm", "netmgrd\n");
+        sbx.write("/proc/loadavg", "0.00 0.00 0.00 1/200 1000\n");
+        let t0 = Instant::now();
+        let mut scan = CommScan::new();
+        assert_eq!(scan.present(&targets, t0), [false, false, true]);
+
+        // Nothing was started since: no walk. (An entry at an old PID that a
+        // walk would have found shows there was none.)
+        sbx.write("/proc/50/comm", "ipacm\n");
+        assert_eq!(scan.present(&targets, t0 + Duration::from_secs(15)), [false, false, true]);
+
+        // Started since, with the 15-character kernel name: found.
+        sbx.write("/proc/1004/comm", "QCMAP_Connectio\n");
+        sbx.write("/proc/loadavg", "0.00 0.00 0.00 1/201 1004\n");
+        assert_eq!(scan.present(&targets, t0 + Duration::from_secs(30)), [false, true, true]);
+
+        // A known process that went away: everything is walked again, which
+        // also finds the old-PID one.
+        std::fs::remove_dir_all(sbx.root.join("proc/900")).unwrap();
+        assert_eq!(scan.present(&targets, t0 + Duration::from_secs(45)), [true, true, false]);
+
+        // The full walk also returns on its period.
+        sbx.write("/proc/60/comm", "netmgrd\n");
+        assert_eq!(scan.present(&targets, t0 + Duration::from_secs(60)), [true, true, false]);
+        assert_eq!(
+            scan.present(&targets, t0 + Duration::from_secs(45) + COMM_FULL_RESCAN),
+            [true, true, true]
+        );
+
+        // Other names asked for, or no /proc/loadavg: a full walk each time.
+        assert_eq!(scan.present(&["procd"], t0), [true]);
+        std::fs::remove_file(sbx.root.join("proc/loadavg")).unwrap();
+        sbx.write("/proc/61/comm", "ipacm\n");
+        std::fs::remove_dir_all(sbx.root.join("proc/50")).unwrap();
+        let mut scan = CommScan::new();
+        assert_eq!(scan.present(&targets, t0), [true, true, true]);
+        std::fs::remove_dir_all(sbx.root.join("proc/61")).unwrap();
+        assert_eq!(scan.present(&targets, t0), [false, true, true]);
+    }
 }

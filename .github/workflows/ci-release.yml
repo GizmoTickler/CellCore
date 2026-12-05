@@ -30,16 +30,19 @@ jobs:
           rustc --version
           cargo --version
 
-      # ------------------------------------------------------------------
-      # C CROSS TOOLCHAIN FOR THE TLS PROVIDER GOES HERE.
-      # The daemon links with the self-contained rust-lld (.cargo/config.toml)
-      # and needs no C compiler today. If the TLS provider is changed to one
-      # with C/assembly sources (ring, aws-lc-rs), install the
-      # aarch64-unknown-linux-musl C cross compiler in this step and export
-      # CC_aarch64_unknown_linux_musl / AR_aarch64_unknown_linux_musl (and
-      # CFLAGS_aarch64_unknown_linux_musl if needed) through $GITHUB_ENV so
-      # the clippy, test and build steps below see them.
-      # ------------------------------------------------------------------
+      # ring (the TLS crypto provider) compiles C and assembly for the target.
+      # clang cross-compiles it for aarch64-unknown-linux-musl with no musl gcc
+      # toolchain and no libc headers; llvm provides llvm-ar. The CC_/AR_/CFLAGS_
+      # variables for the target come from .cargo/config.toml, so the same
+      # `cargo build` line works here and on a developer machine. The host
+      # build of ring (clippy, test) uses the runner's own cc.
+      - name: Install the C toolchain for ring (clang, llvm-ar)
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm
+          clang --version
+          llvm-ar --version
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings

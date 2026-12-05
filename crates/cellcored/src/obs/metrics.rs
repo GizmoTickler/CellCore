@@ -146,9 +146,18 @@ pub fn scraped_within(window_ms: u64) -> bool {
 
 /// Snapshot everything a scrape needs (read locks only).
 pub async fn gather(state: &AppState) -> MetricsInput {
+    gather_as(state, true).await
+}
+
+/// `scrape`: whether this read counts as a metrics scrape (it then keeps the
+/// dashboard pollers at their watched cadence). The in-daemon benchmark reads
+/// without counting.
+pub async fn gather_as(state: &AppState, scrape: bool) -> MetricsInput {
     let now = crate::auth::now_secs();
     let mono_now_ms = crate::state::mono_ms();
-    LAST_SCRAPE_MONO_MS.store(mono_now_ms, Ordering::Relaxed);
+    if scrape {
+        LAST_SCRAPE_MONO_MS.store(mono_now_ms, Ordering::Relaxed);
+    }
     let modem = state.modem.read().await.clone();
     let (rx_bps, tx_bps, interfaces) = {
         let tr = state.traffic.read().await;

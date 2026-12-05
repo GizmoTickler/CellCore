@@ -42,6 +42,53 @@ const SELF_TRAFFIC_SETTLE_MS: u64 = 10_000;
 static LAST_SPEEDTEST_END_MONO_MS: AtomicU64 = AtomicU64::new(0);
 static SPEEDTEST_RUNNING: AtomicBool = AtomicBool::new(false);
 static NEXT_SPEEDTEST_RUN_ID: AtomicU64 = AtomicU64::new(1);
+/// Held by `cellctl bench speedtest` for its whole run. A real speed test
+/// and the loopback benchmark exclude each other (and the benchmark excludes
+/// itself): each sets its own flag first and then looks at the other's, so
+/// when both start at once at least one of them backs out.
+static BENCH_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// One side of the mutual exclusion: set `mine`, then look at `theirs`.
+/// `false` (with `mine` cleared again) when the other side is running.
+fn claim_against(mine: &AtomicBool, theirs: &AtomicBool) -> bool {
+    mine.store(true, Ordering::SeqCst);
+    if theirs.load(Ordering::SeqCst) {
+        mine.store(false, Ordering::SeqCst);
+        return false;
+    }
+    true
+}
+
+/// Tests that start a real speed test or the loopback benchmark share the
+/// process-wide flags above: they take this lock so that they exclude each
+/// other the way the daemon makes the real things exclude each other.
+#[cfg(test)]
+pub(crate) static TEST_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct BenchClaim;
+
+/// The benchmark's side: refuses a second benchmark, then a real test.
+fn claim_bench(bench: &AtomicBool, real: &AtomicBool) -> Result<(), String> {
+    if bench.swap(true, Ordering::SeqCst) {
+        return Err("a throughput benchmark is already running".into());
+    }
+    if !claim_against(bench, real) {
+        return Err("a speed test is running".into());
+    }
+    Ok(())
+}
+
+impl BenchClaim {
+    fn take() -> Result<BenchClaim, String> {
+        claim_bench(&BENCH_RUNNING, &SPEEDTEST_RUNNING).map(|()| BenchClaim)
+    }
+}
+
+impl Drop for BenchClaim {
+    fn drop(&mut self) {
+        BENCH_RUNNING.store(false, Ordering::SeqCst);
+    }
+}
 
 /// Lock-free check returning true while CellCore's own speedtest is running (or
 /// within `SELF_TRAFFIC_SETTLE_MS` after it finished) so the failover throughput
@@ -815,9 +862,13 @@ async fn start_native_speedtest(
     }
     let run_id = NEXT_SPEEDTEST_RUN_ID.fetch_add(1, Ordering::Relaxed);
     let (cancel_tx, cancel_rx) = watch::channel(false);
+    if !claim_against(&SPEEDTEST_RUNNING, &BENCH_RUNNING) {
+        // The loopback benchmark saturates the runtime workers: a result
+        // taken now would be wrong.
+        return Err("A throughput benchmark (cellctl bench speedtest) is running; try again in a few seconds".into());
+    }
     *pid_guard = Some(run_id);
     *state.speedtest_cancel.lock().await = Some(cancel_tx);
-    SPEEDTEST_RUNNING.store(true, Ordering::Release);
     drop(pid_guard);
 
     let hist_path = crate::paths::p(SPEEDTEST_HISTORY_PATH);
@@ -1258,6 +1309,138 @@ async fn run_native_transfer_phase(
     Ok((steady_mbps, final_iqm))
 }
 
+// ---------------------------------------------------------------------------
+// Loopback benchmark of the transfer loops (`cellctl bench speedtest`)
+// ---------------------------------------------------------------------------
+
+const BENCH_LOOPBACK_PHASE: Duration = Duration::from_millis(1500);
+const BENCH_LOOPBACK_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+/// CPU time used by the whole process so far.
+fn process_cpu_time() -> Duration {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `ts` is a valid, writable timespec for the duration of the call.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) };
+    if rc != 0 {
+        return Duration::ZERO;
+    }
+    Duration::new(ts.tv_sec.max(0) as u64, ts.tv_nsec.clamp(0, 999_999_999) as u32)
+}
+
+/// A minimal stand-in for the measurement server: `GET /__down` answers with
+/// a fixed-length body, `POST /__up` reads the announced body and acknowledges.
+async fn bench_loopback_serve(mut sock: TcpStream) {
+    let chunk = vec![0x5au8; 256 * 1024];
+    let mut sink = vec![0u8; 256 * 1024];
+    while let Ok((hdr, rest)) = read_http_headers(&mut sock).await {
+        let first = hdr.lines().next().unwrap_or("");
+        if first.starts_with("GET /__down") {
+            let head =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {BENCH_LOOPBACK_BODY_BYTES}\r\nConnection: keep-alive\r\n\r\n");
+            if sock.write_all(head.as_bytes()).await.is_err() {
+                return;
+            }
+            let mut rem = BENCH_LOOPBACK_BODY_BYTES;
+            while rem > 0 {
+                let take = rem.min(chunk.len());
+                if sock.write_all(&chunk[..take]).await.is_err() {
+                    return;
+                }
+                rem -= take;
+            }
+        } else if first.starts_with("POST /__up") {
+            let mut rem = parse_content_length(&hdr).unwrap_or(0).saturating_sub(rest.len());
+            while rem > 0 {
+                let take = rem.min(sink.len());
+                match sock.read(&mut sink[..take]).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => rem -= n,
+                }
+            }
+            if sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok")
+                .await
+                .is_err()
+            {
+                return;
+            }
+        } else {
+            return;
+        }
+    }
+}
+
+/// Run the real download and upload workers against a server on 127.0.0.1
+/// inside this process and report what the loops can move and what it costs.
+///
+/// Loopback has no radio and no NIC, and the stand-in server runs on the same
+/// cores, so the rate is a floor for what the workers themselves can carry;
+/// `cpu_ms_per_gbit` (process CPU, both ends) is the figure to compare
+/// between builds. Refused while a real speed test or another benchmark is
+/// running, and a real speed test is refused while this runs.
+pub async fn bench_loopback() -> Result<String, String> {
+    use std::fmt::Write;
+    let _claim = BenchClaim::take()?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("bind: {e}"))?;
+    let addr = listener.local_addr().map_err(|e| format!("local_addr: {e}"))?;
+    let server = tokio::spawn(async move {
+        let mut conns = JoinSet::new();
+        while let Ok((sock, _)) = listener.accept().await {
+            let _ = sock.set_nodelay(true);
+            conns.spawn(bench_loopback_serve(sock));
+        }
+    });
+    let payload: Arc<[u8]> = vec![0xa5u8; NATIVE_UL_PAYLOAD_BYTES].into();
+    let mut out = String::new();
+    for (name, upload, streams) in [
+        ("speedtest_loopback_dl", false, 1usize),
+        ("speedtest_loopback_dl", false, NATIVE_DL_STREAMS),
+        ("speedtest_loopback_ul", true, 1),
+        ("speedtest_loopback_ul", true, NATIVE_UL_STREAMS),
+    ] {
+        let bytes = Arc::new(AtomicU64::new(0));
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let mut workers = JoinSet::new();
+        let cpu0 = process_cpu_time();
+        let t0 = Instant::now();
+        for i in 0..streams {
+            let (bytes, stop_rx) = (bytes.clone(), stop_rx.clone());
+            if upload {
+                workers.spawn(native_ul_worker(
+                    addr,
+                    "127.0.0.1".into(),
+                    i as u64,
+                    None,
+                    payload.clone(),
+                    bytes,
+                    stop_rx,
+                ));
+            } else {
+                workers.spawn(native_dl_worker(addr, "127.0.0.1".into(), i as u64, None, bytes, stop_rx));
+            }
+        }
+        tokio::time::sleep(BENCH_LOOPBACK_PHASE).await;
+        let moved = bytes.load(Ordering::Relaxed);
+        let elapsed = t0.elapsed();
+        let cpu = process_cpu_time().saturating_sub(cpu0);
+        let _ = stop_tx.send(true);
+        while workers.join_next().await.is_some() {}
+        let gbit = moved as f64 * 8.0 / 1e9;
+        let _ = writeln!(
+            out,
+            "{name} streams={streams} secs={:.2} mbit_per_s={:.0} cpu_ms={} cpu_ms_per_gbit={:.0}",
+            elapsed.as_secs_f64(),
+            gbit * 1000.0 / elapsed.as_secs_f64().max(1e-9),
+            cpu.as_millis(),
+            if gbit > 0.0 { cpu.as_secs_f64() * 1000.0 / gbit } else { 0.0 },
+        );
+    }
+    server.abort();
+    Ok(out)
+}
+
 pub async fn stop_speedtest(state: &AppState) -> Result<(), String> {
     {
         let mut pid_guard = state.speedtest_pid.lock().await;
@@ -1312,6 +1495,36 @@ fn round2(n: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_speed_test_and_the_loopback_benchmark_exclude_each_other() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (real, bench) = (AtomicBool::new(false), AtomicBool::new(false));
+        // the benchmark runs: a real test is refused and leaves no claim behind
+        assert!(super::claim_against(&bench, &real));
+        assert!(!super::claim_against(&real, &bench));
+        assert!(!real.load(Ordering::SeqCst));
+        assert!(bench.load(Ordering::SeqCst));
+        // the benchmark ended: the real test starts, and now the benchmark is refused
+        bench.store(false, Ordering::SeqCst);
+        assert!(super::claim_against(&real, &bench));
+        assert!(!super::claim_against(&bench, &real));
+        assert!(!bench.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn two_loopback_benchmarks_cannot_overlap() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (real, bench) = (AtomicBool::new(false), AtomicBool::new(false));
+        assert_eq!(super::claim_bench(&bench, &real), Ok(()));
+        assert_eq!(super::claim_bench(&bench, &real).err().as_deref(), Some("a throughput benchmark is already running"));
+        assert!(bench.load(Ordering::SeqCst), "the refused second run does not release the first one's claim");
+        // refused because of a real test: no claim is left behind
+        bench.store(false, Ordering::SeqCst);
+        real.store(true, Ordering::SeqCst);
+        assert_eq!(super::claim_bench(&bench, &real).err().as_deref(), Some("a speed test is running"));
+        assert!(!bench.load(Ordering::SeqCst));
+    }
+
     use super::*;
     use tokio::net::TcpListener;
 
@@ -1380,6 +1593,7 @@ mod tests {
 
     #[tokio::test]
     async fn native_speedtest_runs_end_to_end_against_local_http_server() {
+        let _serial = TEST_SERIAL.lock().await;
         let env = crate::paths::TestSandbox::new("speedtest-native");
         let auth = crate::auth::AuthStore::new(env.root.join("sessions"));
         let app = AppState::for_tests(env.root.clone(), auth);
@@ -1488,6 +1702,7 @@ mod tests {
 
     #[tokio::test]
     async fn stop_and_restart_run_id_prevents_stale_finish_from_clobbering_new_run() {
+        let _serial = TEST_SERIAL.lock().await;
         let env = crate::paths::TestSandbox::new("speedtest-run-id-guard");
         let auth = crate::auth::AuthStore::new(env.root.join("sessions"));
         let app = AppState::for_tests(env.root.clone(), auth);
@@ -1618,4 +1833,21 @@ mod tests {
         assert!(!discard_unsupported(&std::io::Error::from_raw_os_error(libc::ECONNRESET)));
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn loopback_bench_moves_data_through_both_workers() {
+        let _serial = TEST_SERIAL.lock().await;
+        let out = bench_loopback().await.unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 4, "{out}");
+        for (line, prefix) in lines.iter().zip([
+            "speedtest_loopback_dl streams=1 ",
+            "speedtest_loopback_dl streams=8 ",
+            "speedtest_loopback_ul streams=1 ",
+            "speedtest_loopback_ul streams=6 ",
+        ]) {
+            assert!(line.starts_with(prefix), "{line}");
+            let rate: f64 = line.split("mbit_per_s=").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+            assert!(rate > 50.0, "{line}");
+        }
+    }
 }
