@@ -93,19 +93,25 @@ Two signals count as busy (10 s averages of rx+tx):
 
 - throughput at or above a baseline (default 2 Mbit/s; quiet below half);
 - light traffic: at least 50 packets/s together with at least 64 kbit/s
-  (`activityPps`, `activityMinBps`; quiet below 25 packets/s; 0 packets/s
-  turns this signal off).
+  (`activityPps`, `activityMinBps`; quiet below 25 packets/s or below
+  32 kbit/s; 0 packets/s turns this signal off).
 
 The packet thresholds sit above what Route10 itself sends on a standby link:
 the upload autorate pings a reflector every 0.2 s (about 10 packets/s, 7 kbit/s
 with the replies), mwan3 pings each track target every 5 s, and HTTP health
 checks add short bursts. With the modem's own pings and DNS that is about
-10-20 packets/s and under 20 kbit/s. **These thresholds are reasoned from the
-probe schedules, not measured. Confirm them on a unit with SIM service before
-relying on them:** read `avgPps`/`avgBps` from `GET /api/v1/failover` on a
-standby link with Route10's probes running, then again during a light-traffic
-failover, and adjust `activityPps` if needed
-(`POST /api/v1/failover/config`).
+10-20 packets/s and under 20 kbit/s.
+
+Measured on the production RM551E-GL (3.0.0, T-Mobile n41 SA, Route10 probes
+running, 2026-12-05, 5 min): `avgPps` 21-25 and `avgBps` 22.8-26.4 kbit/s
+(the detector reads `rmnet_ipa0`, which also carries the IMS PDN; `rmnet_data1`
+alone was 16-20 packets/s and 12-15 kbit/s). That is under the 50 packets/s +
+64 kbit/s floor by about 2x, so standby never starts an episode. The packet
+rate does touch half of `activityPps`, which is why quiet also counts below
+half the byte floor: by packet rate alone an episode could stay open after the
+failover traffic ended. A light-traffic failover has not been measured; read
+`avgPps`/`avgBps` from `GET /api/v1/failover` during one and adjust
+`activityPps` if needed (`POST /api/v1/failover/config`).
 
 Route10 can make this exact by sending a hint. A fresh hint (within 180 s)
 always wins over the traffic guess:

@@ -169,7 +169,8 @@ pub struct EpisodeSummary {
 /// * throughput: average rx+tx >= `baseline_bps` (quiet below half of it);
 /// * activity, for light traffic far below the baseline: average rx+tx
 ///   packet rate >= `activity_pps` *and* average >= `activity_min_bps`
-///   (quiet when the packet rate is below half of `activity_pps`).
+///   (quiet when the packet rate is below half of `activity_pps` or the
+///   average below half of `activity_min_bps`).
 ///
 /// Why 50 packets/s and 64 kbit/s: on standby the cellular link still carries
 /// Route10's own probes. Its upload autorate pings one of six reflectors every
@@ -219,7 +220,13 @@ impl ThroughputDetector {
         let busy_packets = cfg.activity_pps > 0
             && self.avg_pps >= cfg.activity_pps
             && self.avg_bps >= cfg.activity_min_bps;
-        let quiet_packets = cfg.activity_pps == 0 || self.avg_pps < cfg.activity_pps / 2;
+        // Busy needs both the packet rate and the byte floor, so either one
+        // under half its threshold is quiet. By packet rate alone, measured
+        // standby (21-25 packets/s) touched half of the default 50 and held
+        // an episode open indefinitely; its ~25 kbit/s is well under 32.
+        let quiet_packets = cfg.activity_pps == 0
+            || self.avg_pps < cfg.activity_pps / 2
+            || self.avg_bps < cfg.activity_min_bps / 2;
         if self.avg_bps >= base || busy_packets {
             self.above_since.get_or_insert(mono_now);
             self.below_since = None;
@@ -1023,6 +1030,43 @@ mod tests {
         }
         let ended = ended.expect("never released");
         assert!(ended >= c.release_secs && ended <= c.release_secs + AVG_WINDOW as u64, "released after {ended}s");
+    }
+
+    /// Standby as measured on the production RM551E-GL (3.0.0, T-Mobile,
+    /// Route10 probes running, 2026-12-05): the 10 s average on rmnet_ipa0
+    /// sat at 21-25 packets/s and 23-26 kbit/s. A burst once a minute lifts
+    /// the average to exactly half of `activityPps` (25), which is not
+    /// "quiet" by packet rate; the byte rate is far under half the floor.
+    #[test]
+    fn an_episode_releases_on_measured_standby_traffic_that_touches_half_the_packet_rate() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let c = FailoverConfig::default();
+        assert_eq!(c.activity_pps / 2, 25);
+        let mut d = ThroughputDetector::default();
+        // Light failover traffic: 90 packets/s, 250 kbit/s.
+        let mut t = 0;
+        while !d.active {
+            d.tick_with_packets(at(t), 250_000, 90, &c);
+            t += 1;
+            assert!(t < 60, "light traffic was never detected");
+        }
+        // Back to standby: 21 packets/s plus 40 more once a minute, 25 kbit/s.
+        let quiet_from = t;
+        let mut released = None;
+        for s in 0..(c.release_secs * 3) {
+            let pps = if s % 60 == 0 { 61 } else { 21 };
+            if !d.tick_with_packets(at(quiet_from + s), 25_000, pps, &c) {
+                released = Some(s);
+                break;
+            }
+        }
+        let released = released.expect("never released on standby traffic");
+        assert!(
+            released <= c.release_secs + AVG_WINDOW as u64,
+            "released after {released}s (release_secs {})",
+            c.release_secs
+        );
     }
 
     #[test]
