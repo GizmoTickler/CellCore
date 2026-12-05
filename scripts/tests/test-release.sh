@@ -102,10 +102,42 @@ if [ "$(rl_channel_branch staging)" = "staging" ] && [ "$(rl_channel_branch prod
 refuses "unknown channel" rl_feed_url nightly
 
 echo "index readers"
-if [ "$(rl_index_version "$ROOT/feed/Packages")" = "$(sed -n '/^Package: sdxpinn-cellcore$/,/^$/s/^Version: //p' "$ROOT/feed/Packages")" ]; then ok "version of sdxpinn-cellcore in the real index"; else bad "version of sdxpinn-cellcore in the real index"; fi
-real_ipk="$(sed -n '/^Package: sdxpinn-cellcore$/,/^$/s/^Filename: //p' "$ROOT/feed/Packages")"
+if [ "$(rl_index_version "$ROOT/feed/Packages")" = "$(sed -n '/^Package: sdxpinn-cellcore$/,/^$/s/^Version: //p' "$ROOT/feed/Packages" | sort -V | tail -n 1)" ]; then ok "version of sdxpinn-cellcore in the real index"; else bad "version of sdxpinn-cellcore in the real index"; fi
+real_ipk="$(sed -n '/^Package: sdxpinn-cellcore$/,/^$/s/^Filename: //p' "$ROOT/feed/Packages" | head -n 1)"
+printf 'Package: sdxpinn-cellcore\nVersion: 2.1.1-1\nFilename: a.ipk\n\nPackage: other\nVersion: 9.9.9\n\nPackage: sdxpinn-cellcore\nVersion: 3.0.0-1\nFilename: b.ipk\n' > "$WORK/two.Packages"
+if [ "$(rl_index_version "$WORK/two.Packages")" = "3.0.0-1" ] && [ "$(rl_index_versions "$WORK/two.Packages" | tr '\n' ' ')" = "3.0.0-1 2.1.1-1 " ]; then
+  ok "an index with the current and the previous release: newest first, in any stanza order"
+else
+  bad "an index with the current and the previous release: newest first, in any stanza order"
+fi
 if [ "$(rl_index_sha256 "$ROOT/feed/Packages" "$real_ipk")" = "$(rl_sha256 "$ROOT/feed/$real_ipk")" ]; then ok "the real index records the hash of the committed ipk"; else bad "the real index records the hash of the committed ipk"; fi
 if [ -z "$(rl_index_sha256 "$ROOT/feed/Packages" "nope.ipk")" ]; then ok "no hash for a file the index does not list"; else bad "no hash for a file the index does not list"; fi
+
+echo "signing tool"
+mkdir -p "$WORK/u/scripts/feed" "$WORK/u/feed" "$WORK/nousign"
+cp "$ROOT/feed/PROVENANCE.md" "$WORK/u/feed/"
+cp "$ROOT/scripts/feed/usign_x64" "$WORK/u/scripts/feed/usign_x64"
+if [ "$(rl_provenance_usign_sha "$ROOT")" = "$RL_USIGN_X64_SHA" ]; then ok "PROVENANCE.md pins the hash release-lib.sh records"; else bad "PROVENANCE.md pins the hash release-lib.sh records"; fi
+# No system usign on PATH for these (a PATH with only the coreutils it needs).
+nopath="$WORK/nousign"
+for t in awk sha256sum readlink uname sed head; do ln -sf "$(command -v "$t")" "$nopath/$t"; done
+if got="$(PATH="$nopath" RL_UNAME_S=Linux RL_UNAME_M=x86_64 rl_resolve_usign "$WORK/u" 2>/dev/null)" && [ "$got" = "$WORK/u/scripts/feed/usign_x64" ]; then
+  ok "the checked-in usign is used when its hash matches PROVENANCE.md"
+else
+  bad "the checked-in usign is used when its hash matches PROVENANCE.md"
+fi
+printf 'x' >> "$WORK/u/scripts/feed/usign_x64"
+refuses "a modified checked-in usign is refused" env PATH="$nopath" RL_UNAME_S=Linux RL_UNAME_M=x86_64 bash -c ". '$ROOT/scripts/lib/release-lib.sh'; rl_resolve_usign '$WORK/u'"
+cp "$ROOT/scripts/feed/usign_x64" "$WORK/u/scripts/feed/usign_x64"
+sed -i 's/^| SHA-256 | `961a/| SHA-256 | `0000/' "$WORK/u/feed/PROVENANCE.md"
+refuses "a pin in PROVENANCE.md that differs is refused" env PATH="$nopath" RL_UNAME_S=Linux RL_UNAME_M=x86_64 bash -c ". '$ROOT/scripts/lib/release-lib.sh'; rl_resolve_usign '$WORK/u'"
+rm "$WORK/u/feed/PROVENANCE.md"
+refuses "no PROVENANCE.md pin, no checked-in usign" env PATH="$nopath" RL_UNAME_S=Linux RL_UNAME_M=x86_64 bash -c ". '$ROOT/scripts/lib/release-lib.sh'; rl_resolve_usign '$WORK/u'"
+cp "$ROOT/feed/PROVENANCE.md" "$WORK/u/feed/"
+refuses "not on another platform" env PATH="$nopath" RL_UNAME_S=Darwin RL_UNAME_M=arm64 bash -c ". '$ROOT/scripts/lib/release-lib.sh'; rl_resolve_usign '$WORK/u'"
+mkdir -p "$WORK/sysbin"
+printf '#!/bin/sh\nexit 0\n' > "$WORK/sysbin/usign"; chmod +x "$WORK/sysbin/usign"
+if [ "$(PATH="$WORK/sysbin:$nopath" rl_resolve_usign "$WORK/u" 2>/dev/null)" = "$WORK/sysbin/usign" ]; then ok "a system usign is preferred"; else bad "a system usign is preferred"; fi
 
 echo "publish wait"
 mkdir -p "$WORK/local" "$WORK/remote"
@@ -176,6 +208,8 @@ refuses "does not accept unknown host keys" grep -q 'accept-new' "$REL"
 passes "requires known host keys" grep -q 'StrictHostKeyChecking=yes' "$REL"
 passes "cargo runs with --locked" bash -c "! grep -E '^ *cargo (test|clippy|build)' '$REL' | grep -v -- '--locked'"
 passes "installs frontend deps from the lockfile" grep -q '^  npm ci$' "$REL"
+passes "runs the frontend tests" grep -q '^  npm test$' "$REL"
+passes "keeps the previous release in the signed index" grep -q -- '--keep-previous "\$RL_PKG"' "$REL"
 passes "audits dependencies" bash -c "grep -q 'cargo deny' '$REL' && grep -q 'npm audit' '$REL'"
 refuses "never rewrites CONTROL/control" grep -q 'sed -i' "$REL"
 # Signing happens on the scratch copy, and the checkout's feed/ is replaced

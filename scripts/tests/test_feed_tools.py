@@ -146,6 +146,81 @@ class FeedTools(unittest.TestCase):
             self.assertEqual(gzip.decompress(fh.read()), index)
         self.assertFalse(os.path.exists(os.path.join(feed, "Packages.sig")), "signing is a separate step")
 
+    def _release(self, feed, version, epoch):
+        pkg = os.path.join(self.dir, "pkg-%s-%s" % (version, epoch))
+        make_pkg(pkg, version)
+        out = os.path.join(self.dir, "out-%s-%s" % (version, epoch))
+        res = run(BUILD_IPK, pkg, "--out", out, env={"SOURCE_DATE_EPOCH": epoch})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        ipk = os.path.join(out, "demo-pkg_%s_sdxpinn.ipk" % version)
+        res = run(BUILD_FEED, "--prune-missing", "--keep-previous", "demo-pkg", feed, ipk)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        with open(os.path.join(feed, "Packages"), "rb") as fh:
+            index = fh.read().decode()
+        versions = [l.split(": ", 1)[1] for l in index.splitlines() if l.startswith("Version: ")]
+        return index, versions, res.stdout
+
+    def test_feed_keeps_exactly_the_previous_version_for_rollback(self):
+        feed = os.path.join(self.dir, "feed")
+        os.makedirs(feed)
+        other = "Package: other\nVersion: 9\nFilename: other_9_all.ipk\nDescription: stays\n"
+        with open(os.path.join(feed, "other_9_all.ipk"), "wb") as fh:
+            fh.write(b"other")
+        with open(os.path.join(feed, "Packages"), "w") as fh:
+            fh.write(other)
+        files = lambda: sorted(f for f in os.listdir(feed) if f.startswith("demo-pkg_"))
+
+        _, versions, _ = self._release(feed, "2.1.1-1", "1600000000")
+        self.assertEqual(versions, ["9", "2.1.1-1"])
+        index, versions, out = self._release(feed, "3.0.0-1", "1700000000")
+        self.assertEqual(versions, ["9", "3.0.0-1", "2.1.1-1"], "new first, N-1 kept after it")
+        self.assertIn("kept previous `demo-pkg` 2.1.1-1", out)
+        self.assertEqual(files(), ["demo-pkg_2.1.1-1_sdxpinn.ipk", "demo-pkg_3.0.0-1_sdxpinn.ipk"])
+        self.assertIn(other, index, "other stanzas untouched")
+        # every Filename in the index has its ipk, with the recorded hash
+        for stanza in index.split("\n\n"):
+            fn = [l[10:] for l in stanza.splitlines() if l.startswith("Filename: ")]
+            sha = [l[11:] for l in stanza.splitlines() if l.startswith("SHA256sum: ")]
+            if fn and sha:
+                with open(os.path.join(feed, fn[0]), "rb") as fh:
+                    self.assertEqual(hashlib.sha256(fh.read()).hexdigest(), sha[0], fn[0])
+
+        # a rebuild of the same version keeps the same N-1
+        _, versions, _ = self._release(feed, "3.0.0-1", "1700000001")
+        self.assertEqual(versions, ["9", "3.0.0-1", "2.1.1-1"])
+        # the next release drops N-2: only the current and previous remain
+        _, versions, _ = self._release(feed, "3.0.1-1", "1800000000")
+        self.assertEqual(versions, ["9", "3.0.1-1", "3.0.0-1"])
+        self.assertEqual(files(), ["demo-pkg_3.0.0-1_sdxpinn.ipk", "demo-pkg_3.0.1-1_sdxpinn.ipk"])
+        with open(os.path.join(feed, "Packages.gz"), "rb") as fh, open(os.path.join(feed, "Packages"), "rb") as fi:
+            self.assertEqual(gzip.decompress(fh.read()), fi.read())
+
+    def test_previous_version_is_not_kept_without_its_ipk_or_the_flag(self):
+        feed = os.path.join(self.dir, "feed")
+        os.makedirs(feed)
+        with open(os.path.join(feed, "Packages"), "w") as fh:
+            fh.write("Package: demo-pkg\nVersion: 1.0.0-1\nFilename: demo-pkg_1.0.0-1_sdxpinn.ipk\nDescription: x\n")
+        ipk = self.build(os.path.join(self.dir, "out"))
+        res = run(BUILD_FEED, "--keep-previous", "demo-pkg", feed, ipk)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("not in the feed", res.stderr)
+        with open(os.path.join(feed, "Packages")) as fh:
+            self.assertEqual(fh.read().count("Package: demo-pkg"), 1)
+
+    def test_version_comparison_matches_opkg(self):
+        sys.path.insert(0, FEED_TOOLS)
+        try:
+            import build_feed  # noqa: E402
+        finally:
+            sys.path.pop(0)
+        cmp = build_feed.compare_versions
+        self.assertGreater(cmp("3.0.0-1", "2.1.1-1"), 0)
+        self.assertGreater(cmp("2.10.0-1", "2.9.9-1"), 0)
+        self.assertGreater(cmp("3.0.0-2", "3.0.0-1"), 0)
+        self.assertLess(cmp("3.0.0~rc1-1", "3.0.0-1"), 0)
+        self.assertGreater(cmp("1:1.0-1", "9.9-1"), 0)
+        self.assertEqual(cmp("1.0-1", "1.0-1"), 0)
+
     def test_feed_update_refuses_unsafe_ipk_names(self):
         feed = os.path.join(self.dir, "feed")
         os.makedirs(feed)

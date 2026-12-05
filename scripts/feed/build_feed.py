@@ -2,6 +2,7 @@
 """Update an opkg feed directory in place with freshly built .ipk files.
 
 Usage: build_feed.py <feed-dir> [<ipk> ...] [--remove-package NAME ...]
+                     [--keep-previous NAME ...]
                      [--summary DIFF_FILE] [--export DIR]
                      [--changes FILE] [--bumps FILE]
 
@@ -15,6 +16,13 @@ by its filename):
   * the ipk is copied into <feed-dir>;
   * superseded ipks (other *.ipk in <feed-dir> whose control Package: matches
     a rebuilt package) are deleted;
+  * with --keep-previous NAME, the newest older version of NAME already in the
+    index (N-1) is kept: its stanza stays, byte-for-byte, right after the new
+    one, and its ipk stays in the feed, so a signed index always offers the
+    release before the current one for a verified rollback. Anything older
+    (N-2 and before) is dropped. A rebuild of the same version keeps the N-1
+    that was already there. The N-1 stanza is kept only when its ipk is
+    present in <feed-dir>;
   * Packages.gz is rewritten deterministically (no mtime, no filename).
 
 --remove-package NAME drops that package's stanza from the index and deletes its
@@ -106,6 +114,61 @@ def read_control(path):
     if "control" not in inner:
         raise ValueError("no control file in control.tar.gz")
     return inner["control"].decode("utf-8", "surrogateescape").replace("\r\n", "\n")
+
+
+# ------------------------------------------------------- version comparison
+
+def _order(c):
+    if c == "~":
+        return -1
+    if c.isdigit():
+        return 0
+    if c.isalpha():
+        return ord(c)
+    return ord(c) + 256
+
+
+def _verrevcmp(a, b):
+    """opkg/dpkg comparison of one version part."""
+    i = j = 0
+    while i < len(a) or j < len(b):
+        first_diff = 0
+        while (i < len(a) and not a[i].isdigit()) or (j < len(b) and not b[j].isdigit()):
+            ac = _order(a[i]) if i < len(a) else 0
+            bc = _order(b[j]) if j < len(b) else 0
+            if ac != bc:
+                return ac - bc
+            i += 1
+            j += 1
+        while i < len(a) and a[i] == "0":
+            i += 1
+        while j < len(b) and b[j] == "0":
+            j += 1
+        while i < len(a) and a[i].isdigit() and j < len(b) and b[j].isdigit():
+            if not first_diff:
+                first_diff = ord(a[i]) - ord(b[j])
+            i += 1
+            j += 1
+        if i < len(a) and a[i].isdigit():
+            return 1
+        if j < len(b) and b[j].isdigit():
+            return -1
+        if first_diff:
+            return first_diff
+    return 0
+
+
+def compare_versions(a, b):
+    """<0, 0, >0 like opkg: [epoch:]upstream[-revision]."""
+    def split(v):
+        epoch, _, rest = v.rpartition(":") if ":" in v else ("0", "", v)
+        up, _, rev = rest.rpartition("-") if "-" in rest else (rest, "", "")
+        return int(epoch or "0"), up, rev
+    ea, ua, ra = split(a)
+    eb, ub, rb = split(b)
+    if ea != eb:
+        return ea - eb
+    return _verrevcmp(ua, ub) or _verrevcmp(ra, rb)
 
 
 # ------------------------------------------------------------- field parsing
@@ -215,6 +278,8 @@ def main():
     ap.add_argument("ipks", nargs="*")
     ap.add_argument("--remove-package", action="append", default=[], metavar="NAME",
                     help="drop this package's stanza and ipk(s) from the feed")
+    ap.add_argument("--keep-previous", action="append", default=[], metavar="NAME",
+                    help="keep the previous version (N-1) of this package in the index")
     ap.add_argument("--prune-missing", action="store_true",
                     help="drop index stanzas whose Filename .ipk is missing from feed_dir")
     ap.add_argument("--changes", help="write one line per action here")
@@ -254,6 +319,27 @@ def main():
 
     # 2. Replace / append stanzas.
     chunks = split_index(old_data)
+    keep_prev = set(args.keep_previous)
+    # N-1 per kept package: the newest stanza already in the index whose
+    # version differs from the new one and whose ipk is present.
+    previous = {}  # Package -> (version, chunk, filename)
+    for name, chunk in chunks:
+        if name is None or name not in new or name not in keep_prev:
+            continue
+        f = parse_fields(chunk.decode("utf-8", "surrogateescape"))
+        ver = field_value(f, "Version")
+        fn = field_value(f, "Filename")
+        if not ver or compare_versions(ver, new[name]["version"]) == 0:
+            continue
+        if compare_versions(ver, new[name]["version"]) > 0:
+            warn("%s: the index has %s, newer than the new %s; not kept as the previous version"
+                 % (name, ver, new[name]["version"]))
+            continue
+        if not fn or not SAFE_NAME.match(fn) or not os.path.exists(os.path.join(feed, fn)):
+            warn("%s %s: ipk %s is not in the feed; not kept as the previous version" % (name, ver, fn))
+            continue
+        if name not in previous or compare_versions(ver, previous[name][0]) > 0:
+            previous[name] = (ver, chunk, fn)
     replaced, added, dropped_dups = [], [], []
     done = set()
     result = []
@@ -286,6 +372,9 @@ def main():
             trailing = DEFAULT_SEP
         result.append((name, stanza + trailing))
         replaced.append((name, old_version, info["version"], info["file"]))
+        if name in previous:
+            body, _ = _trailing(previous[name][1])
+            result.append((name, body + trailing))
 
     missing = [p for p in new if p not in done]
     if missing:
@@ -308,6 +397,7 @@ def main():
 
     # 3. Copy the ipks in and remove the superseded ones.
     new_files = set(i["file"] for i in new.values())
+    new_files.update(fn for _, _, fn in previous.values())
     for info in new.values():
         dst = os.path.join(feed, info["file"])
         if os.path.abspath(dst) != os.path.abspath(info["path"]):
@@ -388,6 +478,8 @@ def main():
             rows.append("added %s %s" % (pkg, nv))
         for pkg, ver in dropped:
             rows.append("removed %s %s" % (pkg, ver or "?"))
+        for pkg, (ver, _chunk, _fn) in previous.items():
+            rows.append("kept %s %s (previous)" % (pkg, ver))
         with open(args.changes, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("".join(r + "\n" for r in sorted(rows)))
 
@@ -401,8 +493,10 @@ def main():
         print("- removed `%s` %s from the index" % (pkg, ver or "?"))
     for fn in removed:
         print("- removed superseded `%s`" % fn)
+    for pkg, (ver, _chunk, fn) in sorted(previous.items()):
+        print("- kept previous `%s` %s (`%s`) for rollback" % (pkg, ver, fn))
     for pkg in dropped_dups:
-        print("- dropped duplicate index stanza for `%s`" % pkg)
+        print("- dropped older index stanza for `%s`" % pkg)
     if not changed:
         print("- Packages is unchanged")
     return 0
