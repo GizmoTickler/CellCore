@@ -90,8 +90,8 @@ export function BackupView() {
     setFile(f);
     setInspect(null);
     if (!f) return;
-    if (f.size > 32 * 1024 * 1024) {
-      toast("That file is too large", "error", "A backup is smaller than 32 MB.");
+    if (f.size > 4 * 1024 * 1024) {
+      toast("That file is too large", "error", "A backup of this gateway is smaller than 4 MB.");
       setFile(null);
       return;
     }
