@@ -508,19 +508,27 @@ export function CellularPage() {
   async function selectMbn(name: string) {
     setBusy(`mbn-${name}`);
     try {
-      await disruptiveFetch(
+      const res = await disruptiveFetch<Record<string, unknown>>(
         "MBN change",
         "/api/v1/cellular/mbn",
         {
           method: "POST",
-          body: JSON.stringify({ action: "select", profileName: name }),
+          // On trial: the gateway restarts the modem to load it, and puts the previous one back unless it is kept.
+          body: JSON.stringify(withTrial({ action: "select", profileName: name })),
         },
         { confirmed: true }
       );
+      ingestRadioChange(res);
       await qc.invalidateQueries({ queryKey: ["cellular-profiles"] });
-      notify("ok", `Carrier profile ${name} activated`);
+      if (useRevertStore.getState().pending) {
+        pushToast(`Loading ${name} on trial`, "info", "The modem restarts to load it. Keep it from the bar at the bottom once the link is back; otherwise the previous one is put back.");
+      } else {
+        notify("ok", `Carrier profile ${name} is already in use`);
+      }
     } catch (e) {
-      if (!isCancelled(e)) notify("err", e instanceof Error ? e.message : "Failed to select MBN");
+      if (e instanceof ApiError && e.data) ingestRadioChange(e.data);
+      void qc.invalidateQueries({ queryKey: ["cellular-profiles"] });
+      radioFailed(e, "Failed to select MBN");
     } finally {
       setBusy(null);
     }

@@ -236,7 +236,10 @@ where
     }))
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+/// A set of tuning fields to write. Also the record of a tuning trial
+/// ([`crate::revert::Pending::tuning`]): there it is stored in canonical form
+/// (see [`canonical_map`]), `null` for fields the change does not touch.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RadioTuningPatch {
     pub lte_ca_enabled: Option<bool>,
@@ -294,10 +297,33 @@ pub struct RadioTuningHttpPatch {
     #[serde(default)]
     #[allow(dead_code)]
     pub force: Option<bool>,
+    /// Keep-or-revert: apply on trial and put every changed field back unless
+    /// POST /api/v1/cellular/revert/confirm arrives within this many seconds
+    /// (counted from when the link is back after the radio cycle). Not with
+    /// `simSlot` or `sarBackoffLockZero`.
+    #[serde(default)]
+    pub confirm_seconds: Option<u32>,
+    /// `true`: the same with the default window (90 s).
+    #[serde(default)]
+    pub commit_confirm: Option<bool>,
+    /// With a window: cycle the radio (`AT+CFUN=0/1`) after the writes, so
+    /// settings that only apply after a radio cycle are in effect, and judged,
+    /// during the window. Default `true`.
+    #[serde(default)]
+    pub radio_cycle: Option<bool>,
+}
+
+/// The trial part of a tuning request: window and radio cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TrialAsk {
+    window: Option<u32>,
+    radio_cycle: bool,
 }
 
 impl RadioTuningHttpPatch {
-    fn split(self) -> Result<(RadioTuningPatch, Option<bool>), String> {
+    fn split(self) -> Result<(RadioTuningPatch, Option<bool>, TrialAsk), String> {
+        let window = crate::revert::requested_window(self.confirm_seconds, self.commit_confirm)?;
+        let ask = TrialAsk { window, radio_cycle: self.radio_cycle.unwrap_or(true) };
         let a3_off = match self.event_a3_offset {
             Some(v) => Some(validate_event_a3_offset(i32::from(v))?),
             None => None,
@@ -327,6 +353,7 @@ impl RadioTuningHttpPatch {
                 sim_slot: self.sim_slot,
             },
             self.sar_backoff_lock_zero,
+            ask,
         ))
     }
 }
@@ -1547,6 +1574,13 @@ pub struct TuningQuery {
 
 const TUNING_CACHE_TTL: Duration = Duration::from_secs(20);
 
+/// Which fields a keep-or-revert trial covers (`covered`) and which it
+/// refuses (`notCovered`), for the console to say so next to the fields.
+fn trial_coverage() -> serde_json::Value {
+    let covered: Vec<&str> = TRIAL_FIELDS.iter().map(|(l, _)| *l).collect();
+    serde_json::json!({ "covered": covered, "notCovered": TRIAL_NOT_COVERED })
+}
+
 pub async fn get_tuning(State(ctx): State<HttpCtx>, Query(q): Query<TuningQuery>) -> Response {
     let force_refresh = q.refresh.unwrap_or(0) != 0;
     if !force_refresh
@@ -1558,6 +1592,7 @@ pub async fn get_tuning(State(ctx): State<HttpCtx>, Query(q): Query<TuningQuery>
             "tuning": tuning,
             "phy": phy,
             "cached": true,
+            "trial": trial_coverage(),
         }))
         .into_response();
     }
@@ -1570,6 +1605,7 @@ pub async fn get_tuning(State(ctx): State<HttpCtx>, Query(q): Query<TuningQuery>
         "tuning": tuning,
         "phy": phy,
         "cached": false,
+        "trial": trial_coverage(),
     }))
     .into_response()
 }
@@ -1581,62 +1617,37 @@ pub async fn apply_tuning_patch(
     apply_tuning_patch_ext(app, req, None).await
 }
 
-async fn apply_tuning_patch_ext(
-    app: &crate::state::AppState,
-    req: RadioTuningPatch,
-    sar_backoff_lock_zero: Option<bool>,
-) -> Result<Vec<String>, (StatusCode, String, Vec<String>)> {
-    if req.is_empty() && sar_backoff_lock_zero != Some(true) {
-        return Err((StatusCode::BAD_REQUEST, "No radio tuning fields specified".into(), Vec::new()));
-    }
-    let norm_rat_order = match req.rat_acq_order.as_deref() {
-        Some(s) => match validate_rat_acq_order(s) {
-            Ok(v) => Some(v),
-            Err(e) => return Err((StatusCode::BAD_REQUEST, e, Vec::new())),
-        },
-        None => None,
-    };
-    let lte_prio_val = match req.lte_band_priority.as_deref() {
-        Some(list) => match validate_band_priority(list, "lteBandPriority") {
-            Ok(v) => Some(v),
-            Err(e) => return Err((StatusCode::BAD_REQUEST, e, Vec::new())),
-        },
-        None => None,
-    };
-    let nr_prio_val = match req.nr5g_band_priority.as_deref() {
-        Some(list) => match validate_band_priority(list, "nr5gBandPriority") {
-            Ok(v) => Some(v),
-            Err(e) => return Err((StatusCode::BAD_REQUEST, e, Vec::new())),
-        },
-        None => None,
-    };
-    let pref_freq_val = match req.nr5g_pref_freq_list.as_deref() {
-        Some(list) => match validate_arfcn_list(list, "nr5gPrefFreqList") {
-            Ok(v) => Some(v),
-            Err(e) => return Err((StatusCode::BAD_REQUEST, e, Vec::new())),
-        },
-        None => None,
-    };
-    let earfcn_lock_val = match req.nr5g_earfcn_lock.as_deref() {
-        Some(list) => match validate_arfcn_list(list, "nr5gEarfcnLock") {
-            Ok(v) => Some(v),
-            Err(e) => return Err((StatusCode::BAD_REQUEST, e, Vec::new())),
-        },
-        None => None,
-    };
-    if let Some(off) = req.event_a3_offset
-        && let Err(e) = validate_event_a3_offset(i32::from(off))
-    {
-        return Err((StatusCode::BAD_REQUEST, e, Vec::new()));
+/// The validated, modem-ready forms of a patch's list and order fields.
+struct ValidatedPatch {
+    rat_order: Option<String>,
+    lte_prio: Option<String>,
+    nr_prio: Option<String>,
+    pref_freq: Option<String>,
+    earfcn_lock: Option<String>,
+}
+
+/// Check every field of a patch before anything is written.
+fn validate_patch(req: &RadioTuningPatch) -> Result<ValidatedPatch, String> {
+    let rat_order = req.rat_acq_order.as_deref().map(validate_rat_acq_order).transpose()?;
+    let lte_prio = req.lte_band_priority.as_deref().map(|l| validate_band_priority(l, "lteBandPriority")).transpose()?;
+    let nr_prio = req.nr5g_band_priority.as_deref().map(|l| validate_band_priority(l, "nr5gBandPriority")).transpose()?;
+    let pref_freq = req.nr5g_pref_freq_list.as_deref().map(|l| validate_arfcn_list(l, "nr5gPrefFreqList")).transpose()?;
+    let earfcn_lock = req.nr5g_earfcn_lock.as_deref().map(|l| validate_arfcn_list(l, "nr5gEarfcnLock")).transpose()?;
+    if let Some(off) = req.event_a3_offset {
+        validate_event_a3_offset(i32::from(off))?;
     }
     if let Some(slot) = req.sim_slot
         && !(1..=2).contains(&slot)
     {
-        return Err((StatusCode::BAD_REQUEST, "simSlot must be 1 or 2".into(), Vec::new()));
+        return Err("simSlot must be 1 or 2".into());
     }
+    Ok(ValidatedPatch { rat_order, lte_prio, nr_prio, pref_freq, earfcn_lock })
+}
 
-    let _radio = crate::radio::lock(app).await;
-
+/// The AT writes for a validated patch, as (label, command). A field written
+/// as a pair with another (`nr5g_ul_256qam`, `event_a3_offset`) keeps the
+/// modem's current value of the side the patch does not set.
+async fn tuning_writes(app: &crate::state::AppState, req: &RadioTuningPatch, v: ValidatedPatch) -> Vec<(String, String)> {
     // `nr5g_ul_256qam` takes both FR1 and FR2 flags; read first when only one side is set.
     let ul256_pair = match (req.nr_ul256qam_fr1, req.nr_ul256qam_fr2) {
         (Some(fr1), Some(fr2)) => Some((fr1, fr2)),
@@ -1710,7 +1721,7 @@ async fn apply_tuning_patch_ext(
     if let Some(on) = req.nrdc_enabled {
         push_write("nrdcEnabled", format!(r#"AT+QNWPREFCFG="nrdc_mode",{}"#, u8::from(on)));
     }
-    if let Some(order) = norm_rat_order {
+    if let Some(order) = v.rat_order {
         push_write("ratAcqOrder", format!(r#"AT+QNWPREFCFG="rat_acq_order",{order}"#));
     }
     if let Some(on) = req.lte_cdrx_enabled {
@@ -1729,16 +1740,16 @@ async fn apply_tuning_patch_ext(
     if let Some(on) = req.overheat_ind_enabled {
         push_write("overheatIndEnabled", format!(r#"AT+QNWCFG="overheat_ind",{}"#, u8::from(on)));
     }
-    if let Some(val) = lte_prio_val {
+    if let Some(val) = v.lte_prio {
         push_write("lteBandPriority", format!(r#"AT+QNWCFG="lte_band_priority",{val}"#));
     }
-    if let Some(val) = nr_prio_val {
+    if let Some(val) = v.nr_prio {
         push_write("nr5gBandPriority", format!(r#"AT+QNWCFG="nr5g_band_priority",{val}"#));
     }
-    if let Some(val) = pref_freq_val {
+    if let Some(val) = v.pref_freq {
         push_write("nr5gPrefFreqList", format!(r#"AT+QNWCFG="nr5g_pref_freq_list",{val}"#));
     }
-    if let Some(val) = earfcn_lock_val {
+    if let Some(val) = v.earfcn_lock {
         push_write("nr5gEarfcnLock", format!(r#"AT+QNWCFG="nr5g_earfcn_lock",{val}"#));
     }
     if let Some((en, off)) = a3_pair {
@@ -1750,7 +1761,15 @@ async fn apply_tuning_patch_ext(
     if let Some(slot) = req.sim_slot {
         push_write("simSlot", format!("AT+QUIMSLOT={slot}"));
     }
+    writes
+}
 
+/// Send the writes in order; stops at the first one the modem refuses.
+/// `Err` carries the labels written before it.
+async fn exec_tuning_writes(
+    app: &crate::state::AppState,
+    writes: Vec<(String, String)>,
+) -> Result<Vec<String>, (StatusCode, String, Vec<String>)> {
     let mut applied = Vec::new();
     for (label, cmd) in writes {
         match app.smd.exec(&cmd, Priority::Interactive, WRITE_TIMEOUT).await {
@@ -1796,6 +1815,22 @@ async fn apply_tuning_patch_ext(
             }
         }
     }
+    Ok(applied)
+}
+
+async fn apply_tuning_patch_ext(
+    app: &crate::state::AppState,
+    req: RadioTuningPatch,
+    sar_backoff_lock_zero: Option<bool>,
+) -> Result<Vec<String>, (StatusCode, String, Vec<String>)> {
+    if req.is_empty() && sar_backoff_lock_zero != Some(true) {
+        return Err((StatusCode::BAD_REQUEST, "No radio tuning fields specified".into(), Vec::new()));
+    }
+    let validated = validate_patch(&req).map_err(|e| (StatusCode::BAD_REQUEST, e, Vec::new()))?;
+
+    let _radio = crate::radio::lock(app).await;
+    let writes = tuning_writes(app, &req, validated).await;
+    let mut applied = exec_tuning_writes(app, writes).await?;
 
     if sar_backoff_lock_zero == Some(true) {
         match crate::qmi::dsp::set_sar_rf_state(0).await {
@@ -1845,14 +1880,412 @@ async fn apply_tuning_patch_ext(
     Ok(applied)
 }
 
+// ─────────────── Keep-or-revert for tuning ───────────────
+
+/// The tuning fields a trial covers, each with the [`READ_CMDS`] entry that
+/// reads it back. Every one has an exact inverse (write the previous value)
+/// and a read-back path.
+const TRIAL_FIELDS: &[(&str, usize)] = &[
+    ("lteCaEnabled", 0),
+    ("nrCaEnabled", 1),
+    ("lte4mimoEnabled", 2),
+    ("nr4mimoEnabled", 3),
+    ("nrUl256qamFr1", 4),
+    ("nrUl256qamFr2", 4),
+    ("dssEnabled", 5),
+    ("nrdcEnabled", 6),
+    ("ratAcqOrder", 7),
+    ("lteCdrxEnabled", 8),
+    ("nrCdrxEnabled", 9),
+    ("rrcInactiveEnabled", 10),
+    ("dataCentric", 11),
+    ("lteBandPriority", 12),
+    ("nr5gBandPriority", 13),
+    ("overheatIndEnabled", 19),
+    ("nr5gPrefFreqList", 29),
+    ("nr5gEarfcnLock", 30),
+    ("eventA3Enabled", 31),
+    ("eventA3Offset", 31),
+];
+
+/// Request fields a trial does not cover. `simSlot` has an inverse on paper,
+/// but a switch re-reads the SIM and re-applies that SIM's profile (APN,
+/// bands, MBN), which the inverse would not undo; `sarBackoffLockZero` sets a
+/// QMI SAR state the daemon cannot read back as configured.
+pub const TRIAL_NOT_COVERED: &[&str] = &["simSlot", "sarBackoffLockZero"];
+
+/// Fields written as one AT command: a trial records and restores both halves.
+const PAIRS: &[(&str, &str)] = &[("nrUl256qamFr1", "nrUl256qamFr2"), ("eventA3Enabled", "eventA3Offset")];
+
+type FieldMap = serde_json::Map<String, serde_json::Value>;
+
+fn read_index(label: &str) -> Option<usize> {
+    TRIAL_FIELDS.iter().find(|(l, _)| *l == label).map(|(_, i)| *i)
+}
+
+/// The fields a patch sets, by request name.
+fn patch_map(p: &RadioTuningPatch) -> FieldMap {
+    match serde_json::to_value(p) {
+        Ok(serde_json::Value::Object(m)) => m.into_iter().filter(|(_, v)| !v.is_null()).collect(),
+        _ => FieldMap::new(),
+    }
+}
+
+fn map_patch(m: &FieldMap) -> RadioTuningPatch {
+    serde_json::from_value(serde_json::Value::Object(m.clone())).unwrap_or_default()
+}
+
+/// `"2,501390:30:521310:30"` / `"0"` (as validated for the modem) to
+/// `["501390:30", "521310:30"]` / `[]` (as the read-back parser reports it).
+fn arfcn_pairs(validated: &str) -> Vec<String> {
+    let Some((_, rest)) = validated.split_once(',') else {
+        return Vec::new();
+    };
+    let parts: Vec<&str> = rest.split(':').collect();
+    parts.chunks(2).filter(|c| c.len() == 2).map(|c| format!("{}:{}", c[0], c[1])).collect()
+}
+
+/// The fields of a request in the form the read-back reports them, so a
+/// trial can compare what it asked for with what the modem holds.
+pub(crate) fn canonical_map(p: &RadioTuningPatch) -> Result<FieldMap, String> {
+    let mut out = patch_map(p);
+    if let Some(v) = p.rat_acq_order.as_deref() {
+        out.insert("ratAcqOrder".into(), validate_rat_acq_order(v)?.into());
+    }
+    for (key, list) in [("lteBandPriority", &p.lte_band_priority), ("nr5gBandPriority", &p.nr5g_band_priority)] {
+        if let Some(list) = list {
+            let v = validate_band_priority(list, key)?;
+            let bands: Vec<String> = v.split(':').filter(|b| *b != "0").map(str::to_string).collect();
+            out.insert(key.into(), bands.into());
+        }
+    }
+    for (key, list) in [("nr5gPrefFreqList", &p.nr5g_pref_freq_list), ("nr5gEarfcnLock", &p.nr5g_earfcn_lock)] {
+        if let Some(list) = list {
+            out.insert(key.into(), arfcn_pairs(&validate_arfcn_list(list, key)?).into());
+        }
+    }
+    Ok(out)
+}
+
+/// The modem's values of `labels` (request names), canonical. A field whose
+/// read failed or did not parse is absent.
+pub(crate) async fn read_tuning_fields(app: &crate::state::AppState, labels: &[String]) -> FieldMap {
+    let mut idx: Vec<usize> = labels.iter().filter_map(|l| read_index(l)).collect();
+    idx.sort_unstable();
+    idx.dedup();
+    let cmds = idx.iter().map(|&i| (READ_CMDS[i].to_string(), READ_TIMEOUT)).collect();
+    let Ok(results) = app.smd.exec_batch(cmds, Priority::Interactive).await else {
+        return FieldMap::new();
+    };
+    let mut bodies: Vec<Option<String>> = vec![None; READ_CMDS.len()];
+    for (&i, r) in idx.iter().zip(results) {
+        if let Ok(r) = r
+            && r.ok
+        {
+            bodies[i] = Some(r.body);
+        }
+    }
+    let (state, _) = parse_snapshot(&bodies);
+    let Ok(serde_json::Value::Object(json)) = serde_json::to_value(&state) else {
+        return FieldMap::new();
+    };
+    let mut out = FieldMap::new();
+    for l in labels {
+        let Some(i) = read_index(l) else { continue };
+        if bodies[i].is_none() {
+            continue;
+        }
+        match json.get(l.as_str()) {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::String(v)) if l == "ratAcqOrder" => {
+                out.insert(l.clone(), validate_rat_acq_order(v).unwrap_or_else(|_| v.to_ascii_uppercase()).into());
+            }
+            Some(v) => {
+                out.insert(l.clone(), v.clone());
+            }
+        }
+    }
+    out
+}
+
+/// The fields a trial of `requested` sets: the request, plus the other half
+/// of a paired field as the modem holds it now (as the write would keep it),
+/// and `eventA3Enabled: true` with an offset alone (the write enables it).
+fn trial_fields(requested: &FieldMap, current: &FieldMap) -> Result<FieldMap, String> {
+    let mut m = requested.clone();
+    if m.contains_key("eventA3Offset") && !m.contains_key("eventA3Enabled") {
+        m.insert("eventA3Enabled".into(), true.into());
+    }
+    for (a, b) in PAIRS {
+        for (have, want) in [(a, b), (b, a)] {
+            if m.contains_key(*have) && !m.contains_key(*want) {
+                let v = current.get(*want).ok_or_else(|| format!("the current value of {want} could not be read"))?;
+                m.insert((*want).to_string(), v.clone());
+            }
+        }
+    }
+    Ok(m)
+}
+
+/// Cycle the radio (`AT+CFUN=0`, then `AT+CFUN=1`, retried) so settings that
+/// apply only after a radio cycle take effect. `Err`: the cycle did not
+/// happen as asked (the radio is left on whenever the modem lets it).
+pub(crate) async fn radio_cycle(app: &crate::state::AppState) -> Result<(), String> {
+    let off = app.smd.exec("AT+CFUN=0", Priority::Interactive, Duration::from_secs(10)).await;
+    #[cfg(not(test))]
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let mut last = String::new();
+    for _ in 0..3 {
+        match app.smd.exec("AT+CFUN=1", Priority::Interactive, Duration::from_secs(12)).await {
+            Ok(r) if r.ok => {
+                return match off {
+                    Ok(r) if r.ok => Ok(()),
+                    Ok(r) => Err(format!("AT+CFUN=0 refused: {}", r.body.trim())),
+                    Err(e) => Err(format!("AT+CFUN=0: {e}")),
+                };
+            }
+            Ok(r) => last = format!("AT+CFUN=1 refused: {}", r.body.trim()),
+            Err(e) => last = format!("AT+CFUN=1: {e}"),
+        }
+        #[cfg(not(test))]
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    Err(last)
+}
+
+/// Put the previous tuning back: every field of the trial that still holds
+/// what the trial applied (or that the trial could not verify, or all of
+/// them for a `partial` trial), then a radio cycle when the change had one.
+/// A field someone changed since is left alone.
+pub(crate) async fn revert_tuning(
+    app: &crate::state::AppState,
+    trial: &crate::revert::Trial<RadioTuningPatch>,
+    unverified: &[String],
+    cycle: bool,
+) -> crate::revert::Reverted {
+    use crate::revert::Reverted;
+    let prev = patch_map(&trial.previous);
+    let applied = patch_map(&trial.applied);
+    let keys: Vec<String> = prev.keys().cloned().collect();
+    let cur = read_tuning_fields(app, &keys).await;
+    let mut restore = FieldMap::new();
+    let mut superseded: Vec<String> = Vec::new();
+    for (k, pv) in &prev {
+        let forced = trial.partial || unverified.iter().any(|u| u == k);
+        match cur.get(k) {
+            Some(c) if c == pv && !forced => {}
+            Some(c) if !forced && Some(c) != applied.get(k) => superseded.push(k.clone()),
+            _ => {
+                restore.insert(k.clone(), pv.clone());
+            }
+        }
+    }
+    // A pair is written as one command: send both halves, keeping a half that
+    // someone else changed at its new value.
+    for (a, b) in PAIRS {
+        for (have, other) in [(a, b), (b, a)] {
+            if restore.contains_key(*have) && !restore.contains_key(*other) {
+                let v = if superseded.iter().any(|s| s == other) { cur.get(*other) } else { prev.get(*other) };
+                if let Some(v) = v {
+                    restore.insert((*other).to_string(), v.clone());
+                }
+            }
+        }
+    }
+    if restore.is_empty() {
+        return if !superseded.is_empty() && superseded.len() == prev.len() {
+            Reverted::Superseded(format!("{} changed again since the trial began", superseded.join(", ")))
+        } else {
+            Reverted::Done(Vec::new())
+        };
+    }
+    let patch = map_patch(&restore);
+    let writes = match validate_patch(&patch) {
+        Ok(v) => tuning_writes(app, &patch, v).await,
+        Err(e) => return Reverted::Failed(format!("the previous tuning is not valid to write: {e}")),
+    };
+    let done = match exec_tuning_writes(app, writes).await {
+        Ok(d) => d,
+        Err((_, e, _)) => return Reverted::Failed(format!("restoring the tuning failed: {e}")),
+    };
+    *app.tuning_cache.write().await = None;
+    if cycle && let Err(e) = radio_cycle(app).await {
+        return Reverted::Failed(format!("the previous tuning is written, but the radio cycle failed: {e}"));
+    }
+    if !superseded.is_empty() {
+        app.push_daemon_log(format!("Tuning revert left {} alone (changed again since the trial began)", superseded.join(", ")));
+    }
+    Reverted::Done(done)
+}
+
+fn conflict(msg: impl Into<String>) -> Response {
+    crate::admin::fail(StatusCode::CONFLICT, msg)
+}
+
+/// A tuning change on trial: snapshot of every field it sets, write-ahead
+/// record, the writes (rolled back if one is refused), an optional radio
+/// cycle, a read-back of every field, then the trial. With the radio cycle
+/// the keep window starts once the link is back (stage `settling`).
+async fn apply_tuning_trial(app: &crate::state::AppState, req: RadioTuningPatch, secs: u32, cycle: bool) -> Response {
+    use crate::revert::{Parts, Reverted, Stage, Trial, TrialKind};
+    if req.is_empty() {
+        return bad("No radio tuning fields specified");
+    }
+    if req.sim_slot.is_some() {
+        return bad("simSlot cannot be applied on trial (a SIM switch re-applies that SIM's profile, which a revert would not undo). Send it on its own, without confirmSeconds / commitConfirm");
+    }
+    if let Err(e) = validate_patch(&req) {
+        return bad(e);
+    }
+    let requested = match canonical_map(&req) {
+        Ok(m) => m,
+        Err(e) => return bad(e),
+    };
+    let radio = crate::radio::lock(app).await;
+    if let Err(e) = crate::revert::refuse_while_pending(app, Some(secs), TrialKind::Tuning) {
+        return conflict(e);
+    }
+    let mut labels: Vec<String> = requested.keys().cloned().collect();
+    for (a, b) in PAIRS {
+        for k in [a, b] {
+            if !labels.iter().any(|l| l == k) {
+                labels.push((*k).to_string());
+            }
+        }
+    }
+    let current = read_tuning_fields(app, &labels).await;
+    let not_saved = |what: String| {
+        bad_gateway(
+            format!("{what}, so it could not be restored afterwards. Nothing was changed; try again, or apply without a confirm window"),
+            Vec::new(),
+        )
+    };
+    let applied = match trial_fields(&requested, &current) {
+        Ok(m) => m,
+        Err(e) => return not_saved(e),
+    };
+    let mut previous = FieldMap::new();
+    for k in applied.keys() {
+        match current.get(k) {
+            Some(v) => {
+                previous.insert(k.clone(), v.clone());
+            }
+            None => return not_saved(format!("The current value of {k} could not be read")),
+        }
+    }
+    let keys: Vec<String> = applied.keys().cloned().collect();
+    let applied_patch = map_patch(&applied);
+    let validated = match validate_patch(&applied_patch) {
+        Ok(v) => v,
+        Err(e) => return bad(e),
+    };
+    if keys.iter().all(|k| previous.get(k) == applied.get(k)) {
+        // Nothing would change: no trial, no radio cycle.
+        return Json(serde_json::json!({
+            "status": "ok",
+            "applied": [],
+            "unchanged": true,
+            "pendingRevert": crate::revert::pending_value(app),
+        }))
+        .into_response();
+    }
+    let trial = Trial::new(map_patch(&previous), applied_patch.clone());
+    let parts = |trial: Trial<RadioTuningPatch>, unverified: Vec<String>, verify_note: String| Parts {
+        tuning: Some(trial),
+        radio_cycle: cycle,
+        unverified,
+        verify_note,
+        ..Default::default()
+    };
+    let prepared = match crate::revert::prepare(app, &["tuning"], secs, parts(trial.clone(), Vec::new(), String::new())).await {
+        Ok(()) => true,
+        Err(e) => {
+            app.push_daemon_log(format!("Pending revert could not be stored before the tuning change ({e}); it is not protected against a daemon restart"));
+            false
+        }
+    };
+    let writes = tuning_writes(app, &applied_patch, validated).await;
+    let written = match exec_tuning_writes(app, writes).await {
+        Ok(w) => w,
+        Err((_, msg, done)) => {
+            // Put back whatever was written before the refusal.
+            let back = Trial { partial: true, ..trial.clone() };
+            let rollback = revert_tuning(app, &back, &[], false).await;
+            *app.tuning_cache.write().await = None;
+            let (error, pending) = match rollback {
+                Reverted::Failed(e) => {
+                    // Not restored yet: leave it to the countdown, which keeps trying.
+                    let pending = crate::revert::arm(app, &["tuning"], secs, parts(back, Vec::new(), String::new()), Stage::Window)
+                        .await
+                        .unwrap_or_else(|_| crate::revert::pending_value(app));
+                    (format!("{msg}; restoring the fields written before it failed ({e}), the gateway keeps trying"), pending)
+                }
+                _ => {
+                    if prepared {
+                        crate::revert::abandon(app).await;
+                    }
+                    (format!("{msg}; the fields written before it were put back"), crate::revert::pending_value(app))
+                }
+            };
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({ "status": "error", "error": error, "applied": done, "pendingRevert": pending })),
+            )
+                .into_response();
+        }
+    };
+    let cycle_error = if cycle { radio_cycle(app).await.err() } else { None };
+    let readback = read_tuning_fields(app, &keys).await;
+    let unverified: Vec<String> = keys.iter().filter(|k| readback.get(*k) != applied.get(*k)).cloned().collect();
+    let mut notes = Vec::new();
+    if !unverified.is_empty() {
+        notes.push(format!("read back differently or not at all: {}", unverified.join(", ")));
+    }
+    if let Some(e) = cycle_error.as_ref() {
+        notes.push(format!("the radio cycle failed ({e})"));
+    }
+    let note = notes.join("; ");
+    *app.tuning_cache.write().await = None;
+    let stage = if cycle { Stage::Settling } else { Stage::Window };
+    let pending = match crate::revert::arm(app, &["tuning"], secs, parts(trial, unverified.clone(), note.clone()), stage).await {
+        Ok(v) => v,
+        Err(e) => {
+            app.push_daemon_log(format!("Pending revert could not be stored ({e}); it will not survive a daemon restart"));
+            crate::revert::pending_value(app)
+        }
+    };
+    drop(radio);
+    let summary = written.join(", ");
+    app.push_daemon_log(format!("cellular: radio tuning updated on trial ({summary}){}", if note.is_empty() { String::new() } else { format!("; {note}") }));
+    app.audit.event("cellular", "tuning", format!("{summary} on trial ({secs}s window{})", if cycle { ", radio cycle" } else { "" }));
+    Json(serde_json::json!({
+        "status": "ok",
+        "applied": written,
+        "unverified": unverified,
+        "radioCycled": cycle && cycle_error.is_none(),
+        "pendingRevert": pending,
+        "note": if note.is_empty() { serde_json::Value::Null } else { note.into() },
+    }))
+    .into_response()
+}
+
 pub async fn post_tuning(
     State(ctx): State<HttpCtx>,
     Json(req): Json<RadioTuningHttpPatch>,
 ) -> Response {
-    let (patch, sar_lock_zero) = match req.split() {
+    let (patch, sar_lock_zero, ask) = match req.split() {
         Ok(v) => v,
         Err(msg) => return bad(msg),
     };
+    if let Some(secs) = ask.window {
+        if sar_lock_zero == Some(true) {
+            return bad("sarBackoffLockZero cannot be applied on trial. Send it on its own, without confirmSeconds / commitConfirm");
+        }
+        return apply_tuning_trial(&ctx.app, patch, secs, ask.radio_cycle).await;
+    }
+    if let Err(e) = crate::revert::refuse_while_pending(&ctx.app, None, crate::revert::TrialKind::Tuning) {
+        return conflict(e);
+    }
     match apply_tuning_patch_ext(&ctx.app, patch, sar_lock_zero).await {
         Ok(applied) => Json(serde_json::json!({
             "status": "ok",

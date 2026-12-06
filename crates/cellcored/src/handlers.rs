@@ -716,25 +716,133 @@ pub struct MbnActionReq {
     action: String,
     profile_name: Option<String>,
     enabled: Option<bool>,
+    /// Keep-or-revert (see [`crate::mbn_trial`]): apply, restart the modem to
+    /// load the change, and put the previous configuration back unless POST
+    /// /api/v1/cellular/revert/confirm arrives within this many seconds of
+    /// the link coming back.
+    #[serde(default)]
+    confirm_seconds: Option<u32>,
+    /// `true`: the same with the default window (90 s).
+    #[serde(default)]
+    commit_confirm: Option<bool>,
 }
 
 pub async fn post_mbn(State(ctx): State<HttpCtx>, Json(body): Json<MbnActionReq>) -> Response {
-    let cmd = match body.action.as_str() {
-        "autosel" => format!("AT+QMBNCFG=\"AutoSel\",{}", if body.enabled.unwrap_or(false) { 1 } else { 0 }),
+    use crate::mbn_trial::MbnAction;
+    let action = match body.action.as_str() {
+        "autosel" => MbnAction::AutoSel(body.enabled.unwrap_or(false)),
         "select" => {
-            let Some(name) = body.profile_name.filter(|s| !s.is_empty() && !s.contains('"')) else {
+            let Some(name) = body.profile_name.filter(|s| !s.is_empty() && !s.contains(['"', '\n', '\r'])) else {
                 return err_resp(StatusCode::BAD_REQUEST, "Invalid MBN profile name");
             };
-            format!("AT+QMBNCFG=\"Select\",\"{name}\"")
+            MbnAction::Select(name)
         }
-        "deactivate" => "AT+QMBNCFG=\"Deactivate\"".to_string(),
+        "deactivate" => MbnAction::Deactivate,
         _ => return err_resp(StatusCode::BAD_REQUEST, "Unsupported MBN action"),
     };
-    match ctx.app.smd.exec(cmd, Priority::Interactive, Duration::from_secs(8)).await {
+    let window = match crate::revert::requested_window(body.confirm_seconds, body.commit_confirm) {
+        Ok(w) => w,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+    };
+    if let Some(secs) = window {
+        return post_mbn_trial(&ctx.app, action, secs).await;
+    }
+    if let Err(e) = crate::revert::refuse_while_pending(&ctx.app, None, crate::revert::TrialKind::Mbn) {
+        return err_resp(StatusCode::CONFLICT, e);
+    }
+    match ctx.app.smd.exec(action.command(), Priority::Interactive, Duration::from_secs(8)).await {
         Ok(r) if r.ok => Json(serde_json::json!({ "status": "success", "response": r.body })).into_response(),
         Ok(r) => err_resp(StatusCode::BAD_REQUEST, r.body),
         Err(e) => err_resp(StatusCode::BAD_GATEWAY, e),
     }
+}
+
+/// An MBN change on trial: snapshot, write-ahead record, the command, the
+/// trial (stage `restarting`), then the modem restart that loads it. The keep
+/// window starts once the modem is back and the link has had its chance.
+async fn post_mbn_trial(app: &AppState, action: crate::mbn_trial::MbnAction, secs: u32) -> Response {
+    use crate::revert::{Parts, Stage, Trial, TrialKind};
+    let radio = crate::radio::lock(app).await;
+    if let Err(e) = crate::revert::refuse_while_pending(app, Some(secs), TrialKind::Mbn) {
+        return err_resp(StatusCode::CONFLICT, e);
+    }
+    let before = match crate::mbn_trial::read(app).await {
+        Ok(b) => b,
+        Err(e) => {
+            return err_resp(
+                StatusCode::BAD_GATEWAY,
+                format!("The current carrier configuration could not be read ({e}), so it could not be restored afterwards. Nothing was changed; try again, or apply without a confirm window"),
+            );
+        }
+    };
+    let target = action.target(&before);
+    // Already in effect: nothing to load, nothing to judge.
+    if target.same_setting(&before) && (target.auto_sel || target.selected == before.activated) {
+        return Json(serde_json::json!({
+            "status": "success",
+            "unchanged": true,
+            "pendingRevert": crate::revert::pending_value(app),
+        }))
+        .into_response();
+    }
+    let parts = || Parts { mbn: Some(Trial::new(before.clone(), target.clone())), ..Default::default() };
+    let prepared = match crate::revert::prepare(app, &["mbn"], secs, parts()).await {
+        Ok(()) => true,
+        Err(e) => {
+            app.push_daemon_log(format!("Pending revert could not be stored before the MBN change ({e}); it is not protected against a daemon restart"));
+            false
+        }
+    };
+    let cmd = action.command();
+    let reply = match app.smd.exec(cmd.clone(), Priority::Interactive, Duration::from_secs(8)).await {
+        Ok(r) if r.ok => r.body,
+        Ok(r) => {
+            if prepared {
+                crate::revert::abandon(app).await;
+            }
+            return err_resp(StatusCode::BAD_REQUEST, format!("The modem refused {cmd}: {}. Nothing was changed", r.body.trim()));
+        }
+        Err(e) => {
+            // The reply was lost: the command may have taken effect. Keep it
+            // on trial (without a restart) so the countdown puts the previous
+            // selection back unless it is kept.
+            let mut p = parts();
+            if let Some(t) = p.mbn.as_mut() {
+                t.partial = true;
+            }
+            let pending = crate::revert::arm(app, &["mbn"], secs, p, Stage::Window).await.unwrap_or_else(|_| crate::revert::pending_value(app));
+            let mut v = serde_json::json!({ "status": "error", "error": format!("{cmd} was not confirmed by the modem: {e}") });
+            v["pendingRevert"] = pending;
+            return (StatusCode::BAD_GATEWAY, Json(v)).into_response();
+        }
+    };
+    let pending = match crate::revert::arm(app, &["mbn"], secs, parts(), Stage::Restarting).await {
+        Ok(v) => v,
+        Err(e) => {
+            app.push_daemon_log(format!("Pending revert could not be stored ({e}); it will not survive a daemon restart"));
+            crate::revert::pending_value(app)
+        }
+    };
+    app.audit.event("cellular", "mbn", format!("{cmd} on trial ({secs}s window), modem restart"));
+    let restarted = crate::mbn_trial::restart_modem(app).await;
+    drop(radio);
+    if let Err(e) = restarted {
+        app.push_daemon_log(format!("MBN change on trial: the modem could not be restarted to load it ({e}); putting the previous selection back"));
+        crate::revert::revert_now(app, "restartFailed").await;
+        let mut v = crate::revert::status_json(app);
+        v["status"] = serde_json::json!("error");
+        v["error"] = serde_json::json!(format!(
+            "The modem could not be restarted to load the new carrier configuration ({e}); the previous selection was put back"
+        ));
+        return (StatusCode::BAD_GATEWAY, Json(v)).into_response();
+    }
+    Json(serde_json::json!({
+        "status": "success",
+        "response": reply,
+        "restarting": true,
+        "pendingRevert": pending,
+    }))
+    .into_response()
 }
 
 pub async fn get_bands(State(ctx): State<HttpCtx>) -> Response {
@@ -1369,7 +1477,7 @@ pub async fn post_bands(State(ctx): State<HttpCtx>, Json(body): Json<BandLockReq
     };
     // One radio change at a time, from the read to the last write (and repair).
     let _radio = crate::radio::lock(&ctx.app).await;
-    if let Err(e) = crate::revert::refuse_while_pending(&ctx.app, window) {
+    if let Err(e) = crate::revert::refuse_while_pending(&ctx.app, window, crate::revert::TrialKind::Radio) {
         return err_resp(StatusCode::CONFLICT, e);
     }
     let (cur, pre, (fb_mode, fb_disable)) = radio_before_write(&ctx).await;
@@ -1520,7 +1628,7 @@ pub async fn post_mode(State(ctx): State<HttpCtx>, Json(body): Json<ModeMutateRe
     };
     // One radio change at a time, from the read to the last write (and repair).
     let _radio = crate::radio::lock(&ctx.app).await;
-    if mode_change && let Err(e) = crate::revert::refuse_while_pending(&ctx.app, window) {
+    if mode_change && let Err(e) = crate::revert::refuse_while_pending(&ctx.app, window, crate::revert::TrialKind::Radio) {
         return err_resp(StatusCode::CONFLICT, e);
     }
     if mode_change {
@@ -1637,7 +1745,7 @@ async fn prepare_radio_trial(app: &AppState, window: Option<u32>, what: &[&str],
         return false;
     }
     let trial = crate::revert::Trial::new(pre.into(), target.into());
-    match crate::revert::prepare(app, what, secs, Some(trial), None).await {
+    match crate::revert::prepare(app, what, secs, crate::revert::Parts::radio(trial)).await {
         Ok(()) => true,
         Err(e) => {
             // The in-memory countdown still protects the change once applied.
@@ -1670,7 +1778,7 @@ async fn arm_radio_trial(
         return crate::revert::pending_value(app);
     }
     let trial = crate::revert::Trial::new(pre.into(), target.into());
-    match crate::revert::arm(app, what, secs, Some(trial), None).await {
+    match crate::revert::arm(app, what, secs, crate::revert::Parts::radio(trial), crate::revert::Stage::Window).await {
         Ok(v) => v,
         Err(e) => {
             app.push_daemon_log(format!("Pending revert could not be stored ({e}); it will not survive a daemon restart"));
@@ -1696,8 +1804,16 @@ pub async fn post_radio_revert_confirm(
     let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
     let force = body.get("force").and_then(|f| f.as_bool()) == Some(true)
         || crate::obs::failover::query_force(query.as_deref());
+    if crate::revert::stage(&ctx.app) == Some(crate::revert::Stage::Reverting) {
+        return reverting_conflict(&ctx.app);
+    }
     if !force && crate::revert::is_pending(&ctx.app) {
-        let reason = crate::revert::link_down_reason(&*ctx.app.modem.read().await);
+        // Before the window a restarted modem has not shown a working link yet.
+        let reason = match crate::revert::stage(&ctx.app) {
+            Some(crate::revert::Stage::Restarting) => Some("the modem is restarting"),
+            Some(crate::revert::Stage::Settling) => Some("waiting for the link after the restart"),
+            _ => crate::revert::link_down_reason(&*ctx.app.modem.read().await),
+        };
         if let Some(reason) = reason {
             let mut v = crate::revert::status_json(&ctx.app);
             v["status"] = serde_json::json!("error");
@@ -1709,11 +1825,25 @@ pub async fn post_radio_revert_confirm(
             return (StatusCode::CONFLICT, Json(v)).into_response();
         }
     }
-    let confirmed = crate::revert::confirm(&ctx.app).await.is_some();
+    let confirmed = match crate::revert::confirm(&ctx.app).await {
+        crate::revert::Confirmed::Kept => true,
+        crate::revert::Confirmed::Nothing => false,
+        crate::revert::Confirmed::Reverting => return reverting_conflict(&ctx.app),
+    };
     let mut v = crate::revert::status_json(&ctx.app);
     v["status"] = serde_json::json!("success");
     v["confirmed"] = serde_json::json!(confirmed);
     Json(v).into_response()
+}
+
+/// Keep refused: the previous setting is already being restored (the modem
+/// restarts to load it).
+fn reverting_conflict(app: &AppState) -> Response {
+    let mut v = crate::revert::status_json(app);
+    v["status"] = serde_json::json!("error");
+    v["code"] = serde_json::json!("reverting");
+    v["error"] = serde_json::json!("The previous setting is being restored and the modem is restarting to load it; there is nothing left to keep");
+    (StatusCode::CONFLICT, Json(v)).into_response()
 }
 
 /// POST /api/v1/cellular/revert/cancel: put the previous setting back now.
@@ -1723,6 +1853,13 @@ pub async fn post_radio_revert_cancel(State(ctx): State<HttpCtx>) -> Response {
         refresh_modem_snapshot(&ctx.app, Priority::Interactive, false).await;
     }
     let mut v = crate::revert::status_json(&ctx.app);
+    if crate::revert::stage(&ctx.app) == Some(crate::revert::Stage::Reverting) {
+        // The previous MBN is selected again and the modem is restarting to load it.
+        v["status"] = serde_json::json!("success");
+        v["reverted"] = serde_json::json!(false);
+        v["restoring"] = serde_json::json!(true);
+        return Json(v).into_response();
+    }
     let failed = v["pendingRevert"].is_object();
     v["status"] = serde_json::json!(if failed { "error" } else { "success" });
     v["reverted"] = serde_json::json!(reverted && !failed);
@@ -1984,7 +2121,7 @@ async fn arm_cell_lock_trial(app: &AppState, window: Option<u32>, before: crate:
         return crate::revert::pending_value(app);
     }
     let trial = crate::revert::Trial::new(before, after);
-    match crate::revert::arm(app, &["cellLock"], secs, None, Some(trial)).await {
+    match crate::revert::arm(app, &["cellLock"], secs, crate::revert::Parts::cell_lock(trial), crate::revert::Stage::Window).await {
         Ok(v) => v,
         Err(e) => {
             app.push_daemon_log(format!("Pending revert could not be stored ({e}); it will not survive a daemon restart"));
@@ -2005,7 +2142,7 @@ async fn prepare_cell_lock_trial(
     let Some(secs) = window else {
         return false;
     };
-    match crate::revert::prepare(app, &["cellLock"], secs, None, Some(crate::revert::Trial::new(before.clone(), intended))).await {
+    match crate::revert::prepare(app, &["cellLock"], secs, crate::revert::Parts::cell_lock(crate::revert::Trial::new(before.clone(), intended))).await {
         Ok(()) => true,
         Err(e) => {
             app.push_daemon_log(format!("Pending revert could not be stored before the change ({e}); it is not protected against a daemon restart"));
@@ -2103,7 +2240,7 @@ pub async fn post_cell_lock(State(ctx): State<HttpCtx>, Json(body): Json<CellLoc
     };
     // A cell lock changes the radio: one radio change at a time.
     let _radio = crate::radio::lock(&ctx.app).await;
-    if let Err(e) = crate::revert::refuse_while_pending(&ctx.app, window) {
+    if let Err(e) = crate::revert::refuse_while_pending(&ctx.app, window, crate::revert::TrialKind::CellLock) {
         return err_resp(StatusCode::CONFLICT, e);
     }
     let before = crate::revert::CellLockSnapshot::read(&ctx.app).await;
@@ -2275,7 +2412,7 @@ pub async fn delete_cell_lock(State(ctx): State<HttpCtx>, Query(q): Query<RatQue
     };
     // Unlocking changes the radio: one radio change at a time.
     let _radio = crate::radio::lock(&ctx.app).await;
-    if let Err(e) = crate::revert::refuse_while_pending(&ctx.app, window) {
+    if let Err(e) = crate::revert::refuse_while_pending(&ctx.app, window, crate::revert::TrialKind::CellLock) {
         return err_resp(StatusCode::CONFLICT, e);
     }
     let before = crate::revert::CellLockSnapshot::read(&ctx.app).await;
@@ -5300,6 +5437,8 @@ Settings for eth0:
                         action: "deactivate".into(),
                         profile_name: None,
                         enabled: None,
+                        confirm_seconds: None,
+                        commit_confirm: None,
                     }),
                 )
                 .await;

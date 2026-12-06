@@ -18,6 +18,13 @@ import {
   keepBody,
   keepRefusedLinkDown,
   linkDownKeepText,
+  keepRefusedReverting,
+  phaseWaits,
+  waitingText,
+  unverifiedText,
+  tuningTrialSplit,
+  withTuningTrial,
+  TUNING_TRIAL_NOT_COVERED,
 } from "../radio-trial.ts";
 import { mergeSafeMode, readSafeMode, readSetupRequired, safeModeReason, setupCompleteBody, shouldOpenSetup } from "../setup-state.ts";
 import { eabProblems, isRsaKey, normalizeKeyType } from "../acme-form.ts";
@@ -158,6 +165,67 @@ test("revert: Keep while the link is down is refused once, then sent with force"
   assert.deepEqual(JSON.parse(keepBody(false)), {});
   assert.deepEqual(JSON.parse(keepBody(true)), { force: true });
   assert.match(linkDownKeepText("no data session", "bands"), /link is down \(no data session\)\. Keeping these bands would keep it down/);
+});
+
+test("revert: MBN and tuning trials parse with their stage; an unknown stage reads as the window", () => {
+  const mbn = parsePending({
+    ...PENDING,
+    what: ["mbn"],
+    stage: "restarting",
+    mbn: { previous: { autoSel: false, selected: "A", activated: "A" }, applied: { autoSel: false, selected: "B", activated: "A" }, partial: false },
+  });
+  assert.equal(mbn.stage, "restarting");
+  assert.equal(mbn.mbn.previous.activated, "A");
+  assert.equal(trialSubject(mbn.what), "carrier configuration");
+  assert.equal(trialPhase(mbn, 90), "restarting");
+  const tuning = parsePending({ ...PENDING, what: ["tuning"], stage: "settling", radioCycle: true, unverified: ["nrBandPrio", 3], verifyNote: "" });
+  assert.equal(tuning.radioCycle, true);
+  assert.deepEqual(tuning.unverified, ["nrBandPrio"]);
+  assert.equal(trialSubject(tuning.what), "radio tuning settings");
+  assert.equal(trialPhase(tuning, 90), "settling");
+  assert.equal(trialPhase({ ...tuning, stage: "reverting", attempts: 2 }, 0), "reverting", "reverting wins over retrying");
+  const old = parsePending({ ...PENDING, stage: "bogus" });
+  assert.equal(old.stage, "window");
+  assert.equal(old.mbn, null);
+  assert.deepEqual(old.unverified, []);
+  assert.equal(trialPhase(old, 10), "counting");
+});
+
+test("revert: waiting phases say what they wait for and never count down to a revert", () => {
+  assert.equal(phaseWaits("restarting"), true);
+  assert.equal(phaseWaits("settling"), true);
+  assert.equal(phaseWaits("reverting"), true);
+  assert.equal(phaseWaits("counting"), false);
+  assert.equal(phaseWaits("retrying"), false);
+  assert.match(waitingText("restarting", "carrier configuration", 240).title, /Restarting the modem/);
+  assert.match(waitingText("restarting", "carrier configuration", 240).detail, /4:00/);
+  assert.match(waitingText("settling", "radio tuning settings", 65).detail, /1:05/);
+  assert.match(waitingText("reverting", "carrier configuration", 30).title, /Restoring the previous carrier configuration/);
+});
+
+test("revert: unverified settings are named, the daemon's note wins", () => {
+  const p = parsePending({ ...PENDING, unverified: ["ratAcqOrder", "nrBandPrio"] });
+  assert.equal(unverifiedText(p), "Not verified: ratAcqOrder, nrBandPrio. A revert puts these back too.");
+  assert.equal(unverifiedText({ ...p, verifyNote: "the modem loaded A instead of B" }), "The modem loaded A instead of B. A revert puts these back too.");
+  assert.equal(unverifiedText(parsePending(PENDING)), "");
+});
+
+test("revert: a tuning patch splits into what a trial covers; the SIM slot and SAR override are not", () => {
+  assert.deepEqual(TUNING_TRIAL_NOT_COVERED, ["simSlot", "sarBackoffLockZero"]);
+  assert.deepEqual(tuningTrialSplit(["ratAcqOrder", "simSlot"]), { onTrial: ["ratAcqOrder"], notCovered: ["simSlot"] });
+  assert.deepEqual(tuningTrialSplit(["nrBandPrio"], ["nrBandPrio"]), { onTrial: [], notCovered: ["nrBandPrio"] }, "the daemon's list wins");
+  assert.deepEqual(withTuningTrial({ ratAcqOrder: "NR5G" }), { ratAcqOrder: "NR5G", commitConfirm: true, radioCycle: true });
+  assert.equal(withTuningTrial({}, false).radioCycle, false);
+});
+
+test("revert: Keep while the previous setting is being restored is told apart", () => {
+  assert.equal(keepRefusedReverting(409, { code: "reverting" }), true);
+  assert.equal(keepRefusedReverting(409, { code: "link_down" }), false);
+  assert.equal(keepRefusedReverting(200, { code: "reverting" }), false);
+  assert.equal(keepRefusedLinkDown(409, { code: "reverting" }), null);
+  const failed = outcomeText({ id: "x", outcome: "reverted", reason: "restartFailed", detail: "", at: 0 }, "carrier configuration");
+  assert.equal(failed.title, "Not applied");
+  assert.match(failed.detail, /could not be restarted/);
 });
 
 test("setup: the gateway's marker decides, once per page load, after the console is live", () => {

@@ -1,6 +1,16 @@
 import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { formatCountdown, linkDownKeepText, secondsLeft, trialDeadlineMs, trialPhase, trialSubject } from "../lib/radio-trial.ts";
+import {
+  formatCountdown,
+  linkDownKeepText,
+  phaseWaits,
+  secondsLeft,
+  trialDeadlineMs,
+  trialPhase,
+  trialSubject,
+  unverifiedText,
+  waitingText,
+} from "../lib/radio-trial.ts";
 import { useLinkVerdict } from "../lib/use-link-verdict";
 import { cn } from "../lib/utils";
 import { useRevertStore } from "../stores/revert-store";
@@ -53,6 +63,8 @@ export function BandRevertHost() {
     void qc.invalidateQueries({ queryKey: ["cellular-bands"] });
     void qc.invalidateQueries({ queryKey: ["cellular-mode"] });
     void qc.invalidateQueries({ queryKey: ["cell-lock-state"] });
+    void qc.invalidateQueries({ queryKey: ["cellular-tuning"] });
+    void qc.invalidateQueries({ queryKey: ["cellular-profiles"] });
     void useWsStore.getState().hydrateBootstrap();
   }, [restored, qc]);
 
@@ -61,7 +73,7 @@ export function BandRevertHost() {
   const phase = pending ? trialPhase(pending, left) : "counting";
   const askedAtDue = useRef<string | null>(null);
   useEffect(() => {
-    if (!pending || phase === "counting") return;
+    if (!pending || phase === "counting" || phaseWaits(phase)) return;
     const key = `${pending.id}:${pending.attempts}:${phase}`;
     if (askedAtDue.current === key) return;
     askedAtDue.current = key;
@@ -74,6 +86,13 @@ export function BandRevertHost() {
     const t = window.setTimeout(() => void useRevertStore.getState().refresh(), 2_500);
     return () => window.clearTimeout(t);
   }, [pending, phase, left]);
+  // While the modem restarts or the link settles the WebSocket may be gone (the page reaches the
+  // gateway over the link): ask every few seconds instead of waiting for the frame.
+  useEffect(() => {
+    if (!pending || !phaseWaits(phase)) return;
+    const t = window.setInterval(() => void useRevertStore.getState().refresh(), 5_000);
+    return () => window.clearInterval(t);
+  }, [pending, phase]);
 
   if (!pending) return null;
 
@@ -81,17 +100,25 @@ export function BandRevertHost() {
   const busy = action !== "idle";
   const pct = pending.windowSecs > 0 ? Math.min(100, (left / pending.windowSecs) * 100) : 0;
   const retrying = phase === "retrying";
+  const waiting = phaseWaits(phase) ? waitingText(phase, what, left) : null;
+  const unverified = unverifiedText(pending);
 
   return (
     <div className={cn("qm-actionbar", retrying ? "bg-bad-soft" : "bg-warn-soft")} role="region" aria-label="Keep or revert the radio change">
       {/* Announced once when the bar appears; the countdown itself is not read out every second. */}
       <span className="qm-sr-only" role="alert">
-        {retrying ? `The previous ${what} could not be restored yet. The gateway keeps trying.` : `Keep the new ${what}? They are reverted automatically unless you keep them.`}
+        {retrying
+          ? `The previous ${what} could not be restored yet. The gateway keeps trying.`
+          : waiting
+            ? waiting.title
+            : `Keep the new ${what}? They are reverted automatically unless you keep them.`}
       </span>
       <div className="min-w-0 flex-1">
         <div className="flex items-baseline gap-x-2">
           <span className="qm-dot shrink-0 -translate-y-px" data-tone={retrying ? "bad" : "warn"} aria-hidden />
-          {phase === "counting" ? (
+          {waiting ? (
+            <span className="min-w-0 font-[550] text-ink">{waiting.title}</span>
+          ) : phase === "counting" ? (
             <span className="min-w-0 font-[550] text-ink">
               Keep these {what}? <span className="font-normal text-ink-2">Reverting in</span> <span className="qm-fig whitespace-nowrap text-ink">{formatCountdown(left)}</span>
             </span>
@@ -113,6 +140,10 @@ export function BandRevertHost() {
               The modem refused {pending.attempts === 1 ? "once" : `${pending.attempts} times`}
               {pending.lastError ? `: ${pending.lastError}` : ""}. The gateway keeps trying.
             </>
+          ) : waiting ? (
+            <>{waiting.detail}</>
+          ) : unverified ? (
+            <span className="text-warn-ink">{unverified}</span>
           ) : (
             <>
               Now: {verdict.headline}
@@ -127,13 +158,18 @@ export function BandRevertHost() {
         )}
       </div>
       <div className="flex shrink-0 gap-2">
-        <Button variant="secondary" onClick={() => void useRevertStore.getState().revert()} disabled={busy || phase === "due"} loading={action === "reverting"}>
+        <Button
+          variant="secondary"
+          onClick={() => void useRevertStore.getState().revert()}
+          disabled={busy || phase === "due" || phase === "reverting"}
+          loading={action === "reverting"}
+        >
           {retrying ? "Try again now" : "Revert now"}
         </Button>
         <Button
           variant={keepBlocked ? "danger" : "primary"}
           onClick={() => void useRevertStore.getState().keep(Boolean(keepBlocked))}
-          disabled={busy}
+          disabled={busy || phase === "reverting"}
           loading={action === "keeping"}
         >
           {keepBlocked ? "Keep anyway" : retrying ? "Keep new settings" : "Keep"}
