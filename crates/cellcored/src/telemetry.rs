@@ -783,6 +783,26 @@ pub(crate) fn clear_cell_lock_bypass_state(state: &AppState) {
     persist_cell_lock_bypass_state(false, CellLockBypassReason::None);
 }
 
+/// Record that a saved lock is missing on the modem: the same state as a
+/// temporary bypass (nothing to clear on the modem, it is already unlocked),
+/// so the dead-man's re-probe restores it once the target cell is visible.
+async fn mark_cell_lock_lost(state: &AppState) {
+    state.cell_lock_bypassed.store(true, Ordering::Release);
+    state
+        .cell_lock_bypass_reason
+        .store(CellLockBypassReason::Lost.to_u8(), Ordering::Release);
+    persist_cell_lock_bypass_state(true, CellLockBypassReason::Lost);
+    let msg = "The modem no longer holds the saved cell lock (cleared while the daemon was not running); it will be restored once the target cell is visible";
+    state.push_daemon_log(msg);
+    push_alert(state, "cell_lock_deadman", msg).await;
+    crate::obs::emit(
+        crate::obs::EventKind::CellLockBypassed,
+        crate::obs::Severity::Warning,
+        "Saved cell lock missing on the modem",
+        serde_json::json!({ "bypassed": true, "reason": msg, "kind": CellLockBypassReason::Lost.as_str() }),
+    );
+}
+
 struct RecoveryGuard(Arc<AtomicBool>);
 
 impl RecoveryGuard {
@@ -950,6 +970,60 @@ pub(crate) struct CellLockDeadmanTracker {
     pub last_reprobe: Option<Instant>,
     pub reprobe_stage: u8,
     pub trial_relock_inflight: Arc<AtomicBool>,
+    /// Whether the modem was checked for the saved lock since the daemon
+    /// started (see [`check_saved_cell_lock_present`]).
+    pub startup_checked: bool,
+    pub startup_attempts: u8,
+    /// Re-probe on the next tick instead of after the backoff.
+    pub reprobe_now: bool,
+}
+
+impl CellLockDeadmanTracker {
+    /// Back to the idle state; the once-per-start lock check stays done.
+    fn reset(&mut self) {
+        let startup_checked = self.startup_checked;
+        *self = Self::default();
+        self.startup_checked = startup_checked;
+    }
+}
+
+/// How many ticks the startup check may find the modem unreadable before
+/// it gives up (it never guesses).
+const STARTUP_LOCK_CHECK_ATTEMPTS: u8 = 10;
+
+/// Whether the modem still holds every saved persistent cell lock.
+/// `Some(false)`: a saved persistent lock reads as unlocked. `None`: the
+/// modem did not give a readable answer (not answering yet, an error such as
+/// `+CME ERROR: 906`, or no `+QNWLOCK:` line), so nothing is concluded.
+async fn check_saved_cell_lock_present(state: &AppState, cfg: &crate::state::DaemonSettings) -> Option<bool> {
+    if state.modem.read().await.answering != Some(true) {
+        return None;
+    }
+    let mut keys = Vec::new();
+    if !cfg.cell_lock_nr5g.is_empty() && cfg.cell_lock_nr5g_persist {
+        keys.push("common/5g");
+    }
+    if !cfg.cell_lock_lte.is_empty() && cfg.cell_lock_lte_persist {
+        keys.push("common/4g");
+    }
+    for key in keys {
+        let r = state
+            .smd
+            .exec(format!("AT+QNWLOCK=\"{key}\""), Priority::Background, Duration::from_secs(5))
+            .await
+            .ok()
+            .filter(|r| r.ok)?;
+        let has_line = r.body.lines().any(|l| {
+            l.trim().get(..9).is_some_and(|p| p.eq_ignore_ascii_case("+QNWLOCK:")) && l.contains(key)
+        });
+        if !has_line {
+            return None;
+        }
+        if crate::handlers::qnwlock_is_unlocked(&r.body, key) {
+            return Some(false);
+        }
+    }
+    Some(true)
 }
 
 impl CellLockDeadmanTracker {
@@ -1276,7 +1350,7 @@ pub(crate) async fn tick_cell_lock_deadman(
     let cfg = state.settings.read().await.clone();
     let has_lock = !cfg.cell_lock_nr5g.is_empty() || !cfg.cell_lock_lte.is_empty();
     if !has_lock {
-        *tracker = CellLockDeadmanTracker::default();
+        tracker.reset();
         if state.cell_lock_bypassed.load(Ordering::Acquire) {
             clear_cell_lock_bypass_state(state);
         }
@@ -1287,6 +1361,37 @@ pub(crate) async fn tick_cell_lock_deadman(
         let m = state.modem.read().await;
         (m.identity.cfun, m.serving.clone())
     };
+
+    // Once after the daemon starts: a saved persistent lock the modem no
+    // longer holds is treated as bypassed, so the re-probe below puts it
+    // back. A bypass record lives in tmpfs, so a reboot during a bypass used
+    // to leave the lock off for good (seen on the production modem, 3.0.1).
+    // A lock schedule decides on its own when the lock is on.
+    if !tracker.startup_checked {
+        if state.cell_lock_bypassed.load(Ordering::Acquire) || cfg.cell_lock_sched_enabled {
+            tracker.startup_checked = true;
+        } else {
+            match check_saved_cell_lock_present(state, &cfg).await {
+                Some(true) => tracker.startup_checked = true,
+                Some(false) => {
+                    tracker.startup_checked = true;
+                    mark_cell_lock_lost(state).await;
+                    tracker.unregistered_since = None;
+                    tracker.bypassed_since = Some(now);
+                    tracker.last_reprobe = None;
+                    tracker.reprobe_stage = 0;
+                    tracker.reprobe_now = true;
+                    return;
+                }
+                None => {
+                    tracker.startup_attempts = tracker.startup_attempts.saturating_add(1);
+                    if tracker.startup_attempts >= STARTUP_LOCK_CHECK_ATTEMPTS {
+                        tracker.startup_checked = true;
+                    }
+                }
+            }
+        }
+    }
 
     if !state.cell_lock_bypassed.load(Ordering::Acquire) {
         tracker.bypassed_since = None;
@@ -1341,7 +1446,7 @@ pub(crate) async fn tick_cell_lock_deadman(
         }
         let _guard = crate::radio::lock_bounded(state, Duration::from_secs(6)).await;
         restore_cell_lock_from_settings(state, &cfg).await;
-        *tracker = CellLockDeadmanTracker::default();
+        tracker.reset();
         return;
     }
     if crate::obs::failover::is_active() || tracker.trial_relock_inflight.load(Ordering::Acquire) {
@@ -1352,9 +1457,10 @@ pub(crate) async fn tick_cell_lock_deadman(
     let anchor = tracker
         .last_reprobe
         .unwrap_or_else(|| *tracker.bypassed_since.get_or_insert(now));
-    if now.saturating_duration_since(anchor) < wait_dur {
+    if !tracker.reprobe_now && now.saturating_duration_since(anchor) < wait_dur {
         return;
     }
+    tracker.reprobe_now = false;
     tracker.last_reprobe = Some(now);
 
     let (want_nr_pci, want_lte_pci) = target_cell_lock_pcis(&cfg);
@@ -1389,7 +1495,7 @@ pub(crate) async fn tick_cell_lock_deadman(
     if visible {
         let _guard = crate::radio::lock_bounded(state, Duration::from_secs(6)).await;
         restore_cell_lock_from_settings(state, &cfg).await;
-        *tracker = CellLockDeadmanTracker::default();
+        tracker.reset();
         return;
     }
 
@@ -1397,7 +1503,7 @@ pub(crate) async fn tick_cell_lock_deadman(
     if tracker.reprobe_stage >= 2 {
         if trial_attach_wait.is_zero() {
             if run_trial_cell_lock_restore(state.clone(), cfg, Duration::ZERO).await {
-                *tracker = CellLockDeadmanTracker::default();
+                tracker.reset();
                 return;
             }
         } else if tracker
@@ -6465,6 +6571,126 @@ mod tests {
                 assert!(!app.cell_lock_bypassed.load(Ordering::Acquire));
                 assert_eq!(modem.with(|s| s.lock5g.as_deref().unwrap_or("0").to_string()), "589,521310,30,41");
                 assert_eq!(modem.with(|s| s.save_ctrl.as_deref().unwrap_or("0,0").to_string()), "0,1");
+            })
+            .await;
+    }
+
+    /// Startup: a saved persistent lock the modem no longer holds (a reboot
+    /// lost the tmpfs bypass record) is restored once the target cell is seen.
+    async fn lost_lock_app(
+        sbx: &crate::paths::TestSandbox,
+        modem: &crate::fakeat::FakeModem,
+        sched: bool,
+    ) -> AppState {
+        let auth = crate::auth::AuthStore::new(sbx.root.join("sessions"));
+        let app = AppState::for_tests_with_smd(sbx.root.clone(), auth, modem.client());
+        {
+            let mut s = app.settings.write().await;
+            s.cell_lock_deadman_enabled = true;
+            s.cell_lock_deadman_secs = 180;
+            s.cell_lock_nr5g = "589,501390,30,41".into();
+            s.cell_lock_nr5g_persist = true;
+            s.cell_lock_sched_enabled = sched;
+        }
+        {
+            let mut m = app.modem.write().await;
+            m.answering = Some(true);
+            m.identity.cfun = 1;
+            m.serving = Some(ServingCellInfo {
+                state: "NOCONN".into(),
+                rat: "NR5G-SA".into(),
+                pci: Some(589),
+                ..Default::default()
+            });
+        }
+        app
+    }
+
+    #[tokio::test]
+    async fn saved_lock_missing_on_modem_at_startup_is_restored() {
+        let sbx = crate::paths::TestSandbox::new("lost-lock-restore");
+        let modem = crate::fakeat::FakeModem::new(crate::fakeat::Radio::new("2:66", "41", "41", "AUTO", 0));
+        modem.with(|s| s.report_locks = true);
+        crate::paths::TEST_ENV
+            .scope(sbx.env(), async {
+                let app = lost_lock_app(&sbx, &modem, false).await;
+                let mut tracker = CellLockDeadmanTracker::default();
+                let t0 = Instant::now();
+                tick_cell_lock_deadman(&app, &mut tracker, t0, Duration::ZERO).await;
+                assert!(app.cell_lock_bypassed.load(Ordering::Acquire));
+                assert_eq!(
+                    CellLockBypassReason::from_u8(app.cell_lock_bypass_reason.load(Ordering::Acquire)),
+                    CellLockBypassReason::Lost
+                );
+                // Next tick re-probes at once (no 15 min wait): PCI 589 is serving.
+                tick_cell_lock_deadman(&app, &mut tracker, t0 + Duration::from_secs(5), Duration::ZERO).await;
+                assert!(!app.cell_lock_bypassed.load(Ordering::Acquire));
+                assert_eq!(modem.with(|s| s.lock5g.clone()).as_deref(), Some("589,501390,30,41"));
+                assert_eq!(modem.with(|s| s.save_ctrl.clone()).as_deref(), Some("0,1"));
+                // Checked once only.
+                let reads = modem.with(|s| s.log.iter().filter(|c| c.as_str() == "AT+QNWLOCK=\"common/5g\"").count());
+                tick_cell_lock_deadman(&app, &mut tracker, t0 + Duration::from_secs(10), Duration::ZERO).await;
+                assert_eq!(modem.with(|s| s.log.iter().filter(|c| c.as_str() == "AT+QNWLOCK=\"common/5g\"").count()), reads);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn saved_lock_present_on_modem_at_startup_is_left_alone() {
+        let sbx = crate::paths::TestSandbox::new("lost-lock-present");
+        let modem = crate::fakeat::FakeModem::new(crate::fakeat::Radio::new("2:66", "41", "41", "AUTO", 0));
+        modem.with(|s| {
+            s.report_locks = true;
+            s.lock5g = Some("589,501390,30,41".into());
+        });
+        crate::paths::TEST_ENV
+            .scope(sbx.env(), async {
+                let app = lost_lock_app(&sbx, &modem, false).await;
+                let mut tracker = CellLockDeadmanTracker::default();
+                tick_cell_lock_deadman(&app, &mut tracker, Instant::now(), Duration::ZERO).await;
+                assert!(tracker.startup_checked);
+                assert!(!app.cell_lock_bypassed.load(Ordering::Acquire));
+                assert!(modem.with(|s| s.writes.is_empty()), "{:?}", modem.with(|s| s.writes.clone()));
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn unreadable_lock_at_startup_is_never_taken_as_unlocked() {
+        let sbx = crate::paths::TestSandbox::new("lost-lock-unreadable");
+        let modem = crate::fakeat::FakeModem::new(crate::fakeat::Radio::new("2:66", "41", "41", "AUTO", 0));
+        modem.with(|s| s.report_locks = true);
+        modem.fail_exact("AT+QNWLOCK=\"common/5g\"", crate::fakeat::Fail::Cme(906), None);
+        crate::paths::TEST_ENV
+            .scope(sbx.env(), async {
+                let app = lost_lock_app(&sbx, &modem, false).await;
+                let mut tracker = CellLockDeadmanTracker::default();
+                let t0 = Instant::now();
+                for i in 0..u64::from(STARTUP_LOCK_CHECK_ATTEMPTS) + 3 {
+                    tick_cell_lock_deadman(&app, &mut tracker, t0 + Duration::from_secs(5 * i), Duration::ZERO).await;
+                }
+                assert!(tracker.startup_checked, "gives up after the bounded attempts");
+                assert!(!app.cell_lock_bypassed.load(Ordering::Acquire));
+                assert!(modem.with(|s| s.writes.is_empty()), "{:?}", modem.with(|s| s.writes.clone()));
+                let reads = modem.with(|s| s.log.iter().filter(|c| c.as_str() == "AT+QNWLOCK=\"common/5g\"").count());
+                assert_eq!(reads, usize::from(STARTUP_LOCK_CHECK_ATTEMPTS));
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn lock_schedule_skips_the_startup_lock_check() {
+        let sbx = crate::paths::TestSandbox::new("lost-lock-sched");
+        let modem = crate::fakeat::FakeModem::new(crate::fakeat::Radio::new("2:66", "41", "41", "AUTO", 0));
+        modem.with(|s| s.report_locks = true);
+        crate::paths::TEST_ENV
+            .scope(sbx.env(), async {
+                let app = lost_lock_app(&sbx, &modem, true).await;
+                let mut tracker = CellLockDeadmanTracker::default();
+                tick_cell_lock_deadman(&app, &mut tracker, Instant::now(), Duration::ZERO).await;
+                assert!(tracker.startup_checked);
+                assert!(!app.cell_lock_bypassed.load(Ordering::Acquire));
+                assert!(modem.with(|s| s.log.iter().all(|c| !c.starts_with("AT+QNWLOCK"))));
             })
             .await;
     }

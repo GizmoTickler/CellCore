@@ -191,7 +191,15 @@ const Banners = React.memo(function Banners() {
   const trialBootActive = abQuery.data?.trialBootActive === true;
   const activeSlotLabel = abQuery.data?.activeSlot ? abQuery.data.activeSlot.replace(/^_/, "").toUpperCase() : "active";
   const cellLockBypassed = modemBypassed || Boolean(pulseQuery.data?.cellLock?.bypassed);
-  const bypassReason = pulseQuery.data?.cellLock?.bypassReason?.trim() || "";
+  const bypassReasonRaw = pulseQuery.data?.cellLock?.bypassReason?.trim() || "";
+  const bypassReason =
+    bypassReasonRaw === "none"
+      ? ""
+      : ({
+          deadman: "no registration on the locked cell",
+          link_watch: "the cellular link stopped passing traffic",
+          lost: "the modem lost the saved lock while CellCore was not running; it is re-applied once the cell is visible",
+        } as Record<string, string>)[bypassReasonRaw] ?? bypassReasonRaw;
 
   async function handleConfirmSlot() {
     if (confirmingSlot) return;

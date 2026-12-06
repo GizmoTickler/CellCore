@@ -68,6 +68,10 @@ pub enum CellLockBypassReason {
     None,
     Deadman,
     LinkWatch,
+    /// The modem no longer held a saved persistent lock when the daemon
+    /// started (a reboot after a temporary bypass, whose record lives in
+    /// tmpfs, or anything else that cleared it).
+    Lost,
 }
 
 impl CellLockBypassReason {
@@ -76,6 +80,7 @@ impl CellLockBypassReason {
             Self::None => 0,
             Self::Deadman => 1,
             Self::LinkWatch => 2,
+            Self::Lost => 3,
         }
     }
 
@@ -83,6 +88,7 @@ impl CellLockBypassReason {
         match v {
             1 => Self::Deadman,
             2 => Self::LinkWatch,
+            3 => Self::Lost,
             _ => Self::None,
         }
     }
@@ -92,6 +98,7 @@ impl CellLockBypassReason {
             Self::None => "none",
             Self::Deadman => "deadman",
             Self::LinkWatch => "link_watch",
+            Self::Lost => "lost",
         }
     }
 }

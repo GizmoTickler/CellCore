@@ -1,5 +1,9 @@
 # Changelog
 
+## 3.0.2 — A saved cell lock survives a reboot during a bypass
+
+- **A lost cell lock is put back (`telemetry.rs`):** when the dead-man's switch or LinkWatch lifts a cell lock for a while, it clears the lock on the modem and keeps its own record of the bypass in tmpfs. A reboot in that window lost the record, so the saved lock was never re-applied (seen on the production modem: the saved n41 lock was missing, and the primary cell was not the 100 MHz carrier). Once after the daemon starts, CellCore now reads `AT+QNWLOCK` for every saved, persistent lock. If the modem reports that RAT unlocked, the lock is marked as lifted (reason `lost`) and re-probed at once instead of after 15 minutes, so the usual restore puts it back as soon as the target cell is visible. A reply it cannot read (such as `+CME ERROR: 906`) is never taken as "unlocked"; it retries for 10 ticks, then stops. The check is skipped while a lock schedule is enabled.
+
 ## 3.0.1 — Keep-or-revert for carrier configuration and radio tuning
 
 - **MBN changes on trial (`mbn_trial.rs`, `handlers.rs`, `revert.rs`):** `POST /api/v1/cellular/mbn` accepts `commitConfirm` / `confirmSeconds`. The daemon snapshots AutoSel and the selected and loaded profiles, writes the trial to flash before the first write, sends the command and restarts the modem (QMI DMS) to load it. The keep countdown starts only once the modem answers again and the link is up on a fresh snapshot (or after 120 s). If it is not kept, the previously loaded profile is selected again and the modem restarts once more to load it; what the modem actually loaded is checked and reported. The console's carrier-configuration switch uses this by default. The SIM-profile sync does not select an MBN while one is on trial.
