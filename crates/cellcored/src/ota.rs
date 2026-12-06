@@ -35,6 +35,9 @@ use crate::{
 
 pub const FEED_NAME: &str = "CellCore-repo";
 pub const OPKG_CONF: &str = "/etc/opkg.conf";
+/// opkg also parses every `*.conf` here, even with `-f` (unless
+/// `OPKG_CONF_DIR` points elsewhere): customfeeds/distfeeds and arch.conf.
+pub const OPKG_CONF_DIR: &str = "/etc/opkg";
 pub const CUSTOM_FEEDS: &str = "/etc/opkg/customfeeds.conf";
 pub const FEED_CONF_TMP: &str = "/tmp/cellcore/opkg-feed.conf";
 pub const CHECK_STATE_PATH: &str = "/tmp/cellcore/ota-check.json";
@@ -342,8 +345,37 @@ pub fn build_feed_conf(opkg_conf: &str, custom_feeds: &str, feed: &str) -> Resul
     })
 }
 
+/// `arch` lines from every `*.conf` in `dir`, in the order opkg reads them
+/// (glob order). The OTA install runs with an empty `OPKG_CONF_DIR` so that
+/// opkg does not also load the system feeds; arch.conf (`arch all`, ...)
+/// lives in that directory, so its arch lines are carried over here.
+fn conf_dir_arch_lines(dir: &Path) -> String {
+    let mut files: Vec<_> = fs::read_dir(dir)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.extension().is_some_and(|x| x == "conf") && p.is_file())
+                .collect()
+        })
+        .unwrap_or_default();
+    files.sort();
+    let mut out = String::new();
+    for f in files {
+        for line in fs::read_to_string(&f).unwrap_or_default().lines().map(str::trim) {
+            if line.split_whitespace().next() == Some("arch") {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
 fn load_feed_conf() -> Result<FeedConf, String> {
-    let base = fs::read_to_string(crate::paths::p(OPKG_CONF)).map_err(|e| format!("read {OPKG_CONF}: {e}"))?;
+    let mut base = fs::read_to_string(crate::paths::p(OPKG_CONF)).map_err(|e| format!("read {OPKG_CONF}: {e}"))?;
+    if !base.ends_with('\n') {
+        base.push('\n');
+    }
+    base.push_str(&conf_dir_arch_lines(Path::new(&crate::paths::p(OPKG_CONF_DIR))));
     let custom = fs::read_to_string(crate::paths::p(CUSTOM_FEEDS)).unwrap_or_default();
     let fc = build_feed_conf(&base, &custom, FEED_NAME)?;
     let _ = fs::create_dir_all(&fc.lists_dir);
@@ -1169,8 +1201,14 @@ if [ "$dl_ok" -eq 1 ] && [ -f "$ipk_path" ]; then
     echo "[$(date)] verified SHA-256 ($actual_sha); snapshotting current install and running opkg install $ipk_path"
     snapshot_current
     install_attempted=1
-    opkg -f "$feed_conf" install $force "$ipk_path" </dev/null
+    # opkg parses /etc/opkg/*.conf even with -f: point it at an empty
+    # directory so only the private feed conf applies (no duplicate
+    # CellCore-repo src, no system feeds). The conf carries arch.conf's lines.
+    conf_dir="$root/tmp/cellcore-ota-confd.$$"
+    mkdir -p "$conf_dir"
+    OPKG_CONF_DIR="$conf_dir" opkg -f "$feed_conf" install $force "$ipk_path" </dev/null
     rc=$?
+    rmdir "$conf_dir" 2>/dev/null
     if [ "$rc" -ne 0 ]; then
       echo "[$(date)] feed-only opkg install exited $rc; retrying verified local ipk with system dependency resolution"
       opkg install $force "$ipk_path" </dev/null
@@ -1699,6 +1737,24 @@ mod tests {
         assert!(!run_version_matches("2.1.2-1", "2.1.1"));
         assert!(!run_version_matches("2.1.1-1", ""));
         assert!(!run_version_matches("", "2.1.1"));
+    }
+
+    #[test]
+    fn conf_dir_arch_lines_reads_only_arch_from_conf_files_in_glob_order() {
+        let dir = std::env::temp_dir().join(format!("cc-confd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub.conf")).unwrap();
+        fs::write(dir.join("arch.conf"), "arch all 1\narch noarch 1\n  arch sdxpinn 2\n").unwrap();
+        fs::write(dir.join("customfeeds.conf"), "src/gz CellCore-repo https://feed.example/cc\n").unwrap();
+        fs::write(dir.join("distfeeds.conf"), "src/gz openwrt_base https://x\n# arch commented 9\n").unwrap();
+        fs::write(dir.join("zz.conf"), "arch aarch64_generic 20\n").unwrap();
+        fs::write(dir.join("arch.conf.bak"), "arch stale 1\n").unwrap();
+        assert_eq!(
+            conf_dir_arch_lines(&dir),
+            "arch all 1\narch noarch 1\narch sdxpinn 2\narch aarch64_generic 20\n"
+        );
+        assert_eq!(conf_dir_arch_lines(&dir.join("missing")), "");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -2272,6 +2328,7 @@ mod tests {
     const FAKE_OPKG: &str = r##"#!/bin/sh
 st="$FAKE_STATE"; root="$st/.."
 echo "opkg $*" >> "$st/opkg.log"
+[ -n "$OPKG_CONF_DIR" ] && echo "conf_dir $OPKG_CONF_DIR" >> "$st/opkg.log"
 [ "$1" = "-f" ] && shift 2
 bump_pid() { echo $(( $(cat "$st/pid") + 1 )) > "$st/pid"; }
 # put <package version> <daemon version>: unpack, record, postinst restart.
@@ -2473,6 +2530,8 @@ echo "ok=1 version=$run pid=$(cat "$st/pid") wan_up=$wan iface=rmnet_data0"
         assert_eq!(t.read("etc/cellcore-rescue/cellcore.version").trim(), "3.1.0-1");
         let opkg = t.read("state/opkg.log");
         assert!(opkg.contains(&format!("opkg -f {}/feed.conf install {}/tmp/", t.dir.display(), t.dir.display())), "{opkg}");
+        // The feed-only install never loads /etc/opkg/*.conf (duplicate src).
+        assert!(opkg.contains(&format!("conf_dir {}/tmp/cellcore-ota-confd.", t.dir.display())), "{opkg}");
         assert!(!opkg.contains("--force-downgrade"), "{opkg}");
         assert!(!opkg.contains("upgrade"), "{opkg}");
     }

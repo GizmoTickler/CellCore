@@ -248,7 +248,10 @@ const RF_PERIOD_SPEEDTEST: Duration = Duration::from_secs(5);
 /// How often the slow tier (CFUN, MIMO layers, bearer addresses, timing
 /// advance, SIM slot) is polled with a client attached / with none. A change
 /// of serving cell, RAT, PLMN or carrier set triggers it at once.
-const RF_SLOW_TIER_WATCHED: Duration = Duration::from_secs(15);
+/// Watched used 15 s until 3.0.1; measured on the SIM unit that put the AT
+/// rate with a viewer at ~116/min. A serving-cell/RAT/PLMN/carrier change
+/// still forces a full poll at once, so the slow tier can wait as long as idle.
+const RF_SLOW_TIER_WATCHED: Duration = Duration::from_secs(30);
 const RF_SLOW_TIER_IDLE: Duration = Duration::from_secs(30);
 /// Minimum spacing between two snapshot refreshes started by the RF loop
 /// (a WebSocket reconnect storm, or a loop tick right after an interactive
@@ -7588,10 +7591,11 @@ mod tests {
         assert_eq!(next_rf_tier(true, false, Some(at(0)), at(1), true), RfTier::Full);
         assert_eq!(next_rf_tier(false, true, Some(at(0)), at(1), true), RfTier::Full);
         assert_eq!(next_rf_tier(false, false, None, at(1), true), RfTier::Full);
-        // With a viewer: fast every tick, slow tier every 15 s.
+        // With a viewer: fast every tick, slow tier every 30 s.
         assert_eq!(next_rf_tier(false, false, Some(at(0)), at(1), true), RfTier::Fast);
-        assert_eq!(next_rf_tier(false, false, Some(at(0)), at(14), true), RfTier::Fast);
-        assert_eq!(next_rf_tier(false, false, Some(at(0)), at(15), true), RfTier::Full);
+        assert_eq!(next_rf_tier(false, false, Some(at(0)), at(15), true), RfTier::Fast);
+        assert_eq!(next_rf_tier(false, false, Some(at(0)), at(29), true), RfTier::Fast);
+        assert_eq!(next_rf_tier(false, false, Some(at(0)), at(30), true), RfTier::Full);
         // Idle (15 s ticks): every other tick is full.
         assert_eq!(next_rf_tier(false, false, Some(at(0)), at(15), false), RfTier::Fast);
         assert_eq!(next_rf_tier(false, false, Some(at(0)), at(30), false), RfTier::Full);
