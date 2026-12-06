@@ -1,7 +1,9 @@
 import React, { useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { RefreshCw } from "lucide-react";
-import { apiFetch } from "../../lib/api";
+import { ApiError, apiFetch } from "../../lib/api";
+import { TUNING_TRIAL_NOT_COVERED, radioChangeError, tuningTrialSplit, withTuningTrial } from "../../lib/radio-trial.ts";
+import { ingestRadioChange, useRevertStore } from "../../stores/revert-store";
 import { disruptiveFetch, isCancelled } from "../../lib/disruptive";
 import { resetAll, useDraft } from "../../lib/draft";
 import { fmtSigned } from "../../lib/format.ts";
@@ -147,6 +149,8 @@ interface TuningResp {
   status: string;
   tuning: RadioTuningState;
   phy: PhyDiagnostics;
+  /** Which fields a keep-or-revert trial covers (daemon 3.0.1 and later). */
+  trial?: { covered: string[]; notCovered: string[] };
 }
 
 interface TmdDeviceInfo {
@@ -453,6 +457,9 @@ export function RadioTuningCard() {
   const [a3OffsetText, setA3OffsetText, a3OffsetD] = useDraft(saved ? (saved.eventA3Offset != null ? String(saved.eventA3Offset) : "") : null, "");
   const [busy, setBusy] = useState(false);
   const [confirmSimSwitch, setConfirmSimSwitch] = useState(false);
+  // Keep-or-revert: cycle the radio after applying so the change is in effect (and judged) during the window.
+  const [radioCycle, setRadioCycle] = useState(true);
+  const trialPending = useRevertStore((s) => s.pending != null);
 
   function resetDraft() {
     resetAll(draftD, ltePrioD, nrPrioD, prefFreqD, earfcnLockD, a3OffsetD);
@@ -531,25 +538,43 @@ export function RadioTuningCard() {
   const changeCount = Object.keys(patch).length;
   const dirty = changeCount > 0;
   const simSlotChanged = patch.simSlot !== undefined;
+  // What keep-or-revert covers, as the daemon lists it. A SIM switch is applied without a trial and on its own.
+  const split = tuningTrialSplit(Object.keys(patch), q.data?.trial?.notCovered ?? TUNING_TRIAL_NOT_COVERED);
+  const mixedUncovered = split.notCovered.length > 0 && split.onTrial.length > 0;
 
   async function executeApply(confirmed = false) {
-    if (!dirty || hasInvalidArfcn) return;
+    if (!dirty || hasInvalidArfcn || mixedUncovered) return;
     setBusy(true);
     try {
-      const res = await disruptiveFetch<{ note?: string }>(
-        simSlotChanged ? "SIM slot switch & radio tuning" : "radio tuning",
+      const onTrial = split.notCovered.length === 0;
+      const res = await disruptiveFetch<{ note?: string; unverified?: string[] }>(
+        simSlotChanged ? "SIM slot switch" : "radio tuning",
         "/api/v1/cellular/tuning",
         {
           method: "POST",
-          body: JSON.stringify(patch),
+          body: JSON.stringify(onTrial ? withTuningTrial(patch, radioCycle) : patch),
         },
         confirmed ? { confirmed: true } : {}
       );
-      toast("Radio tuning applied", "success", res.note);
+      ingestRadioChange(res);
+      if (onTrial && useRevertStore.getState().pending) {
+        toast("Radio tuning applied on trial", "info", "Keep it from the bar at the bottom once the link looks right; otherwise it is put back by itself.");
+      } else {
+        toast("Radio tuning applied", "success", res.note);
+      }
       await qc.invalidateQueries({ queryKey: KEY });
       resetDraft();
     } catch (e) {
-      if (!isCancelled(e)) toast("Radio tuning failed", "error", errText(e));
+      if (isCancelled(e)) return;
+      if (e instanceof ApiError) {
+        const r = radioChangeError(e.status, e.message, e.data);
+        if (r.kind === "trial-pending") void useRevertStore.getState().refresh();
+        if (e.data) ingestRadioChange(e.data);
+        toast(r.kind === "other" ? "Radio tuning failed" : r.title, "error", r.detail);
+      } else {
+        toast("Radio tuning failed", "error", errText(e));
+      }
+      void qc.invalidateQueries({ queryKey: KEY });
     } finally {
       setBusy(false);
     }
@@ -842,6 +867,20 @@ export function RadioTuningCard() {
               subtitle="Modem switches for experts. Some take effect only after the modem reconnects or restarts."
               meta={dirty ? <span className="text-accent">{changeCount} edited</span> : "Matches the modem"}
             />
+            <Callout tone="info" className="mt-3" title="Applied on trial">
+              Every switch, the search order, band priorities, channel lists and the handover offset are applied on trial: the gateway reads each one back,
+              and puts the previous values back by itself unless you keep the change. Not covered: the active SIM slot (applied on its own, at once) and the
+              transmit power backoff override.
+              <div className="mt-3">
+                <Switch
+                  label="Restart the radio to test it now"
+                  description="Cycles the radio after applying (the link drops for a few seconds), so settings that only apply after a reconnect are in effect while you decide. The countdown starts once the link is back."
+                  checked={radioCycle}
+                  onChange={setRadioCycle}
+                  disabled={busy}
+                />
+              </div>
+            </Callout>
 
             {caSwitches.length > 0 && <h3 className="mt-4 border-b border-rule-strong pb-2 font-[550] text-ink">Aggregation and MIMO</h3>}
             {caSwitches.map(switchRow)}
@@ -939,15 +978,21 @@ export function RadioTuningCard() {
             detail={
               hasInvalidArfcn
                 ? "Fix the channel list marked above before applying."
-                : simSlotChanged
-                  ? "Switching the SIM slot drops the connection and registers on the other SIM."
-                  : "Some switches take effect after the modem reconnects."
+                : mixedUncovered
+                  ? "The SIM slot switch is not covered by keep-or-revert: apply it on its own, then the rest on trial."
+                  : trialPending
+                    ? "Another change is on trial: keep or revert it first."
+                    : simSlotChanged
+                      ? "Switching the SIM slot drops the connection and registers on the other SIM. Not covered by keep-or-revert."
+                      : radioCycle
+                        ? "Applied on trial with a radio restart; the countdown starts once the link is back."
+                        : "Applied on trial; some switches only take effect at the next reconnect, possibly after the countdown."
             }
             onSave={handleApplyClick}
             onDiscard={resetDraft}
             saving={busy}
-            disabled={hasInvalidArfcn}
-            saveLabel={simSlotChanged ? `Switch to SIM ${draft.simSlot} and apply` : "Apply tuning"}
+            disabled={hasInvalidArfcn || mixedUncovered || trialPending}
+            saveLabel={simSlotChanged ? `Switch to SIM ${draft.simSlot}` : "Apply on trial"}
           />
         </>
       )}
@@ -960,7 +1005,7 @@ export function RadioTuningCard() {
             <FailoverWarning action="Switching SIM slots" />
             <p>
               Changing the SIM slot (<code className="font-mono">AT+QUIMSLOT</code>) drops the cellular session and registers on the other SIM. Make sure a
-              working SIM is in slot {draft?.simSlot}.
+              working SIM is in slot {draft?.simSlot}. This is not covered by keep-or-revert: nothing switches back by itself.
             </p>
           </>
         }

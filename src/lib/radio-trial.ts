@@ -1,5 +1,5 @@
 /**
- * Keep-or-revert for radio changes (bands, network mode, cell lock), as the daemon runs it
+ * Keep-or-revert for radio changes (bands, network mode, cell lock, MBN, radio tuning), as the daemon runs it
  * (docs/SAFETY.md): a change sent with `commitConfirm` is applied on trial, the daemon counts down
  * and puts the previous setting back unless the change is kept. The browser only shows the
  * countdown and sends keep (confirm) or revert (cancel); nothing here restores anything itself.
@@ -28,14 +28,35 @@ export interface Trial<T> {
   partial?: boolean;
 }
 
+/** The MBN state a carrier-configuration trial records ("" = none). */
+export interface MbnSnapshot {
+  autoSel: boolean;
+  selected: string;
+  activated: string;
+}
+
+/**
+ * Where a trial stands in the daemon. MBN and tuning trials are judged only once in effect:
+ * `restarting` (the modem restarts to load an MBN), then `settling` (the link gets its chance after
+ * the restart or radio cycle), then `window` (the keep countdown). `reverting`: an MBN revert
+ * restarted the modem and waits for it.
+ */
+export type TrialStage = "window" | "restarting" | "settling" | "reverting";
+
+const STAGES: TrialStage[] = ["window", "restarting", "settling", "reverting"];
+
 /** A change on trial, as `pendingRevert` in the REST answers, the bootstrap and the `radio_revert` frame. */
 export interface PendingRevert {
   id: string;
-  /** "bands", "mode", "cellLock". */
+  /** "bands", "mode", "cellLock", "mbn", "tuning". */
   what: string[];
   windowSecs: number;
-  /** Seconds to the revert (attempts 0) or to the next revert attempt (attempts above 0). */
+  /**
+   * Seconds to the revert (stage `window`, attempts 0), to the next revert attempt (attempts above
+   * 0), or the most the daemon still waits for the modem or the link (other stages).
+   */
   remainingSecs: number | null;
+  stage: TrialStage;
   /** Unix seconds. */
   startedAt: number;
   deadlineAt: number;
@@ -44,6 +65,14 @@ export interface PendingRevert {
   lastError: string;
   radio: Trial<RadioSnapshot> | null;
   cellLock: Trial<CellLockSnapshot> | null;
+  mbn: Trial<MbnSnapshot> | null;
+  /** Tuning fields by request name; `previous` holds exactly the fields `applied` sets. */
+  tuning: Trial<Record<string, unknown>> | null;
+  /** The tuning change was applied with a radio cycle (and its revert cycles too). */
+  radioCycle: boolean;
+  /** What could not be verified after applying: tuning field names, or "mbn". Always restored by a revert. */
+  unverified: string[];
+  verifyNote: string;
 }
 
 export type RevertOutcome = "confirmed" | "reverted" | "superseded" | "failed";
@@ -52,7 +81,7 @@ export type RevertOutcome = "confirmed" | "reverted" | "superseded" | "failed";
 export interface LastRevert {
   id: string;
   outcome: RevertOutcome;
-  /** "confirm", "cancel" or "timeout". */
+  /** "confirm", "cancel", "timeout" or "restartFailed". */
   reason: string;
   /** Unix seconds. */
   at: number;
@@ -81,6 +110,8 @@ export function parsePending(v: unknown): PendingRevert | null {
   const remainingSecs = num(o.remainingSecs);
   // Without an id there is nothing to keep or cancel; without either clock there is no countdown.
   if (!id || (deadlineAt == null && remainingSecs == null)) return null;
+  const stage = STAGES.includes(o.stage as TrialStage) ? (o.stage as TrialStage) : "window";
+  const strings = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
   return {
     id,
     what: Array.isArray(o.what) ? o.what.filter((x): x is string => typeof x === "string") : [],
@@ -92,6 +123,12 @@ export function parsePending(v: unknown): PendingRevert | null {
     lastError: str(o.lastError),
     radio: (obj(o.radio) as Trial<RadioSnapshot> | null) ?? null,
     cellLock: (obj(o.cellLock) as Trial<CellLockSnapshot> | null) ?? null,
+    stage,
+    mbn: (obj(o.mbn) as Trial<MbnSnapshot> | null) ?? null,
+    tuning: (obj(o.tuning) as Trial<Record<string, unknown>> | null) ?? null,
+    radioCycle: o.radioCycle === true,
+    unverified: strings(o.unverified),
+    verifyNote: str(o.verifyNote),
   };
 }
 
@@ -137,15 +174,26 @@ export function secondsLeft(deadlineMs: number, nowMs: number): number {
 
 /**
  * Where a trial stands:
+ * - `restarting`: the modem restarts to load the change; the countdown has not started.
+ * - `settling`: the modem is back (or the radio was cycled); waiting for the link before the countdown.
  * - `counting`: the window runs; keep or revert.
  * - `due`: the window is over and the daemon is putting the previous setting back now.
  * - `retrying`: the modem refused the revert; the daemon tries again (countdown to the next try).
+ * - `reverting`: the previous configuration is selected again and the modem restarts to load it.
  */
-export type TrialPhase = "counting" | "due" | "retrying";
+export type TrialPhase = "restarting" | "settling" | "counting" | "due" | "retrying" | "reverting";
 
 export function trialPhase(p: PendingRevert, left: number): TrialPhase {
+  if (p.stage === "reverting") return "reverting";
+  if (p.stage === "restarting") return "restarting";
+  if (p.stage === "settling") return "settling";
   if (p.attempts > 0) return "retrying";
   return left > 0 ? "counting" : "due";
+}
+
+/** Whether a phase is waiting on the modem or the link rather than counting down to a revert. */
+export function phaseWaits(phase: TrialPhase): boolean {
+  return phase === "restarting" || phase === "settling" || phase === "reverting";
 }
 
 /** "1:42", "0:05": the countdown as the keep-or-revert bar shows it. */
@@ -156,6 +204,8 @@ export function formatCountdown(secs: number): string {
 
 /** What is on trial, as a noun phrase: "band and network mode settings", "cell lock". */
 export function trialSubject(what: string[]): string {
+  if (what.includes("mbn")) return "carrier configuration";
+  if (what.includes("tuning")) return "radio tuning settings";
   const bands = what.includes("bands");
   const mode = what.includes("mode");
   const lock = what.includes("cellLock");
@@ -184,6 +234,8 @@ export function outcomeText(last: LastRevert, subject = "radio settings"): { tit
     case "confirmed":
       return { title: "Change kept", detail: `The new ${subject} stay.`, tone: "good" };
     case "reverted":
+      if (last.reason === "restartFailed")
+        return { title: "Not applied", detail: `The modem could not be restarted to load the new ${subject}, so the previous selection was put back.`, tone: "warn" };
       return last.reason === "timeout"
         ? { title: "Previous settings restored", detail: `The change was not kept in time, so the previous ${subject} were put back.`, tone: "warn" }
         : { title: "Reverted", detail: `The previous ${subject} are active again.`, tone: "info" };
@@ -249,6 +301,59 @@ export function keepBody(force: boolean): string {
 /** The bar's warning once Keep was refused for a down link. */
 export function linkDownKeepText(reason: string, subject = "radio settings"): string {
   return `The cellular link is down (${reason}). Keeping these ${subject} would keep it down; let them revert unless you are sure.`;
+}
+
+/** Keep refused because the previous setting is already being restored (409 `code: reverting`). */
+export function keepRefusedReverting(status: number, data?: Record<string, unknown>): boolean {
+  return status === 409 && data?.code === "reverting";
+}
+
+/**
+ * The bar's line for a trial that waits on the modem or the link. `left` is the most the daemon
+ * still waits, in seconds.
+ */
+export function waitingText(phase: TrialPhase, subject: string, left: number): { title: string; detail: string } {
+  const most = formatCountdown(left);
+  switch (phase) {
+    case "restarting":
+      return {
+        title: `Restarting the modem to load the new ${subject}…`,
+        detail: `The keep countdown starts once the modem is back and the link has had its chance (waiting up to ${most}).`,
+      };
+    case "settling":
+      return {
+        title: `Waiting for the link with the new ${subject}…`,
+        detail: `The keep countdown starts when the link is up, or in ${most} at the latest.`,
+      };
+    default:
+      return {
+        title: `Restoring the previous ${subject}…`,
+        detail: `The modem is restarting to load it (waiting up to ${most}).`,
+      };
+  }
+}
+
+/** What a trial could not verify, in words (empty when everything was verified). */
+export function unverifiedText(p: PendingRevert): string {
+  if (p.unverified.length === 0) return "";
+  const what = p.verifyNote || `not verified: ${p.unverified.join(", ")}`;
+  return `${what[0].toUpperCase()}${what.slice(1)}. A revert puts these back too.`;
+}
+
+/**
+ * Tuning fields a trial covers. The daemon lists them in `GET /api/v1/cellular/tuning` (`trial`);
+ * this is the fallback for an older answer without that list.
+ */
+export const TUNING_TRIAL_NOT_COVERED = ["simSlot", "sarBackoffLockZero"];
+
+/** Splits a tuning patch into what a trial covers and what it cannot (applied without one). */
+export function tuningTrialSplit(patchKeys: string[], notCovered: string[] = TUNING_TRIAL_NOT_COVERED): { onTrial: string[]; notCovered: string[] } {
+  return { onTrial: patchKeys.filter((k) => !notCovered.includes(k)), notCovered: patchKeys.filter((k) => notCovered.includes(k)) };
+}
+
+/** The body of a tuning change on trial; `radioCycle` (default on) puts it in effect during the window. */
+export function withTuningTrial<T extends object>(body: T, radioCycle = true): T & { commitConfirm: true; radioCycle: boolean } {
+  return { ...body, commitConfirm: true, radioCycle };
 }
 
 /** What a refused revert (cancel, HTTP 502) means: the daemon keeps trying by itself. */

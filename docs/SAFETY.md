@@ -16,6 +16,8 @@ daemon, not in the browser, so it also works when the page is gone.
 | `POST /api/v1/cellular/mode` | same; applies to `modePref` / `nr5gDisableMode` (not to SIM slot or APN) |
 | `POST /api/v1/cellular/cell-lock` (with `rat`) | same |
 | `DELETE /api/v1/cellular/cell-lock` | `?commitConfirm=true` or `?confirmSeconds=N` |
+| `POST /api/v1/cellular/mbn` (`select`, `deactivate`, `autosel`) | same; see [MBN and tuning trials](#mbn-and-tuning-trials) |
+| `POST /api/v1/cellular/tuning` | same, plus `"radioCycle": true|false` (default `true`); see below |
 
 `confirmSeconds` wins over `commitConfirm`; `0` means no window. Without
 either field the change is permanent at once, as before.
@@ -50,7 +52,7 @@ instead of showing a keep-or-revert countdown. Keep and cancel still work.
 
 `lastRevert` is `{ id, outcome, reason, at, detail }` with `outcome` one of
 `confirmed`, `reverted`, `superseded` and `reason` one of `confirm`,
-`cancel`, `timeout`. (There is no `failed` outcome: a revert that fails stays
+`cancel`, `timeout`, `restartFailed`. (There is no `failed` outcome: a revert that fails stays
 in `pendingRevert` and is retried.)
 
 The same object is in `GET /api/v1/bootstrap` (`pendingRevert`) and is pushed
@@ -89,6 +91,85 @@ in its initial burst.
   deadline, with at least 20 s left so the page can come back; with no usable
   wall clock the whole window runs again.
 - Every revert emits a `radio_reverted` event (notified by default).
+
+### MBN and tuning trials
+
+An MBN change and a radio tuning change can be put on trial the same way. Each
+is a trial on its own: while one is pending, any other radio change (on trial
+or not) is refused with 409, and an MBN or tuning change is refused while a
+band or cell-lock trial is pending. `what` is `["mbn"]` or `["tuning"]`, the
+trial is in `mbn` or `tuning` (`{ previous, applied, partial }`), and the
+pending record carries three more fields:
+
+- `stage`: `window` (the keep countdown runs), `restarting` (the modem is
+  restarting to load the change), `settling` (waiting for the link after the
+  restart or radio cycle), `reverting` (the previous MBN is selected again and
+  the modem restarts to load it). Only in `window` does `remainingSecs` count
+  down to a revert; in the other stages it is the most the daemon still waits.
+- `unverified`: the fields that did not read back as written, and
+  `verifyNote`: the same in words (or, for an MBN, what the modem loaded
+  instead). A revert restores these too.
+- `radioCycle`: whether the tuning change cycled the radio.
+
+**Stages.** The keep countdown never starts while the modem is down. An MBN
+trial is armed in `restarting`; it moves to `settling` once the modem answers
+AT again (at least 20 s after the restart, at most 240 s; past that the
+window starts anyway, so a modem that never comes back is reverted). It moves
+to `window` once a fresh telemetry snapshot taken after the modem came back
+reports the link up, or after 120 s. A tuning trial with `radioCycle` is
+armed in `settling`; without it, straight in `window`. A daemon restart
+starts a non-window stage again from that moment.
+
+**Keep during a wait.** `POST /revert/confirm` in `restarting` or `settling`
+answers 409 `code: "link_down"` (reason "the modem is restarting" or
+"waiting for the link after the restart") and keeps the change only with
+`force`. In `reverting` it answers 409 `code: "reverting"`; nothing can be
+kept, the previous configuration is already being loaded. Cancel in
+`reverting` answers 200 with `restoring: true`.
+
+**MBN.** The daemon reads `AT+QMBNCFG="List"` and `"AutoSel"` before the
+first write (the snapshot: AutoSel, selected profile, loaded profile), writes
+the record, sends the command and restarts the modem (QMI DMS offline then
+reset, the same path as the AT wedge recovery). A request that changes
+nothing (`unchanged: true`) restarts nothing and arms no trial. If the
+restart fails the change is reverted at once (`reason: "restartFailed"`,
+HTTP 502). After the restart the loaded profile is compared with the request;
+a mismatch is reported in `unverified` / `verifyNote`, not hidden.
+
+The inverse is "select the profile that was *loaded* before", never "undo the
+command": AutoSel back to its previous value, then `Select` of the previously
+loaded profile (or `Deactivate` when none was loaded), then a second restart
+only when what the modem has loaded now differs. That restart runs in stage
+`reverting`; once the modem answers again the revert is complete (`reverted`)
+even if it loaded something else, which is then reported in a critical
+`radio_reverted` event instead of restarting the modem again in a loop. While
+an MBN trial is pending the SIM-profile sync does not select an MBN.
+
+**Tuning.** Covered fields (listed in `GET /api/v1/cellular/tuning` under
+`trial.covered`): the CA, 4x4 MIMO, UL 256QAM (FR1 and FR2 as one pair), DSS,
+NR-DC, C-DRX, RRC inactive and overheat-indication switches, `dataCentric`,
+`ratAcqOrder`, the LTE and NR band priorities, the NR preferred-frequency
+list, the NR EARFCN lock and event A3 (enabled and offset as one pair). The
+daemon reads every covered field before writing (both halves of a pair),
+writes them, reads them back, and with `radioCycle` cycles the radio
+(`AT+CFUN=0`, `AT+CFUN=1`) so settings that apply at a reconnect are in effect
+while the person decides. A write the modem refuses rolls back the fields
+already written, and no trial is armed. A revert writes each previous value
+again and leaves alone any field someone changed since (`superseded` if all
+were).
+
+Not covered (`trial.notCovered`), and why:
+
+- `simSlot`: a slot switch re-reads the SIM and re-applies that SIM's profile
+  (APN, bands, MBN); switching back would not undo that. It is applied at
+  once, on its own; the console refuses to mix it with fields on trial.
+- `sarBackoffLockZero`: a QMI SAR state the daemon cannot read back, so it
+  could neither verify nor restore it. A request on trial that contains it is
+  refused with 400.
+
+The MBN AutoSel switch in the console is applied without a trial (it only
+takes effect at the next restart); the API accepts it on trial, which then
+restarts the modem like a `select`.
 
 API tokens: `read` tokens may `GET /api/v1/cellular/revert`; confirm and
 cancel need `rw`.

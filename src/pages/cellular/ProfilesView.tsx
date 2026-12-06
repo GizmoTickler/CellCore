@@ -272,7 +272,7 @@ export function ProfilesView({
           <div className="mt-4 border-t border-rule pt-4">
             <Switch
               label="Choose from the SIM"
-              description="The modem loads the carrier configuration that matches the inserted SIM (MBN AutoSel)."
+              description="The modem loads the carrier configuration that matches the inserted SIM (MBN AutoSel). Takes effect at the next modem restart; not covered by keep-or-revert."
               checked={mbnAutoOn}
               onChange={onToggleAutoSel}
               disabled={busy === "autosel" || loading}
@@ -308,8 +308,12 @@ export function ProfilesView({
           <>
             <FailoverWarning action="Switching carrier configuration" />
             <p>
-              The modem loads <strong className="font-mono text-ink">{confirmMbn}</strong> and re-registers with the network. Expect the cellular link to
-              drop for up to a minute.
+              The gateway restarts the modem to load <strong className="font-mono text-ink">{confirmMbn}</strong>, and it re-registers with the network.
+              Expect the cellular link to drop for a minute or two.
+            </p>
+            <p className="mt-2">
+              This is applied on trial: once the modem is back and the link has had a fair chance, keep it from the bar at the bottom. If you do not, the
+              previous carrier configuration is selected again and the modem restarts once more to load it.
             </p>
           </>
         }

@@ -6,6 +6,7 @@ import {
   endedTrial,
   keepBody,
   keepRefusedLinkDown,
+  keepRefusedReverting,
   outcomeText,
   parsePending,
   parseStatus,
@@ -100,7 +101,11 @@ export const useRevertStore = create<RevertState>((set, get) => ({
       }
     } catch (e) {
       const blocked = e instanceof ApiError ? keepRefusedLinkDown(e.status, e.data) : null;
-      if (blocked) {
+      if (e instanceof ApiError && keepRefusedReverting(e.status, e.data)) {
+        // The previous setting is already being restored; the bar shows that from the payload.
+        if (e.data) get().ingest(e.data);
+        set({ error: "The previous setting is already being restored; there is nothing left to keep." });
+      } else if (blocked) {
         // Nothing was kept; the bar asks again, and a second Keep is forced.
         if (e instanceof ApiError && e.data) get().ingest(e.data);
         set({ keepBlocked: blocked });
