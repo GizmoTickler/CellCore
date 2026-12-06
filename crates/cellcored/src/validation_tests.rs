@@ -2319,6 +2319,18 @@ async fn mbn_change_on_trial_restarts_the_modem_and_is_kept_once_the_link_is_bac
     let (s, v) = post(&t, "/api/v1/cellular/revert/confirm", Value::Null).await;
     assert_eq!((s, v["reason"].clone()), (StatusCode::CONFLICT, json!("waiting for the link after the restart")), "{v}");
 
+    // Registered again but no data session reported yet (the bearer list is
+    // empty right after a restart): still settling.
+    {
+        let mut snap = t.app.modem.write().await;
+        snap.answering = Some(true);
+        snap.serving = Some(crate::parsers::ServingCellInfo { rat: "NR5G-SA".into(), band: "n41".into(), ..Default::default() });
+        snap.bearers.clear();
+        snap.updated_mono_ms = crate::state::mono_ms();
+    }
+    tick(&t).await;
+    assert_eq!(revert_status(&t).await["pendingRevert"]["stage"], "settling", "a serving cell without a data session is not a link that is up");
+
     // A fresh report with the link up: the keep window starts now, at its full length.
     report_link_up(&t).await;
     tick(&t).await;

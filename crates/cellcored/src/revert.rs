@@ -891,9 +891,15 @@ pub async fn revert_now(app: &AppState, reason: &'static str) -> Option<serde_js
 }
 
 /// Whether a fresh link report (taken after `since_mono_ms`) shows a serving
-/// cell and, if bearers are reported, one connected.
+/// cell and a connected data session. A bearer must be reported: right after
+/// a restart the modem registers well before its data session comes up, and
+/// the bearer list is empty until then (seen on the production modem, 3.0.1),
+/// so "no bearers yet" is not a link that is up.
 pub fn link_up_since(m: &crate::state::ModemSnapshot, since_mono_ms: u64) -> bool {
-    m.answering == Some(true) && m.updated_mono_ms >= since_mono_ms && !no_serving_cell(m) && link_down_reason(m).is_none()
+    m.answering == Some(true)
+        && m.updated_mono_ms >= since_mono_ms
+        && !no_serving_cell(m)
+        && m.bearers.iter().any(|b| b.status.eq_ignore_ascii_case("CONNECTED") || b.ipv4.is_some() || b.ipv6.is_some())
 }
 
 /// The stage of the pending trial (`None`: nothing pending).
