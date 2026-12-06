@@ -1676,9 +1676,15 @@ async fn tuning_writes(app: &crate::state::AppState, req: &RadioTuningPatch, v: 
         (None, None) => None,
     };
 
-    // `event_a3_offset` takes both enable and offset; preserve the unset side when needed.
+    // `event_a3_offset` is one setting with two parts. The firmware takes
+    // `1,<offset>` to enable (and store the offset) and only `0` to disable
+    // (keeping the stored offset); `0,<offset>` is refused with ERROR. So a
+    // disabled state with a specific offset is written as `1,<offset>` then
+    // `0`, and a plain disable as `0`.
+    let a3_explicit_off = req.event_a3_offset.is_some();
     let a3_pair = match (req.event_a3_enabled, req.event_a3_offset) {
         (Some(en), Some(off)) => Some((en, off)),
+        (Some(false), None) => Some((false, 0)),
         (Some(en), None) => {
             let cur_off = app
                 .smd
@@ -1753,10 +1759,12 @@ async fn tuning_writes(app: &crate::state::AppState, req: &RadioTuningPatch, v: 
         push_write("nr5gEarfcnLock", format!(r#"AT+QNWCFG="nr5g_earfcn_lock",{val}"#));
     }
     if let Some((en, off)) = a3_pair {
-        push_write(
-            "eventA3Offset",
-            format!(r#"AT+QNWCFG="event_a3_offset",{},{off}"#, u8::from(en)),
-        );
+        if en || a3_explicit_off {
+            push_write("eventA3Offset", format!(r#"AT+QNWCFG="event_a3_offset",1,{off}"#));
+        }
+        if !en {
+            push_write("eventA3Offset", r#"AT+QNWCFG="event_a3_offset",0"#.to_string());
+        }
     }
     if let Some(slot) = req.sim_slot {
         push_write("simSlot", format!("AT+QUIMSLOT={slot}"));

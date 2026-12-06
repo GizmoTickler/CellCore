@@ -2529,6 +2529,31 @@ async fn mbn_and_tuning_trials_survive_a_daemon_restart_in_every_stage() {
 }
 
 #[tokio::test]
+async fn tuning_trial_reverts_event_a3_to_disabled_with_its_offset() {
+    // Found on the QA modem (3.0.1-1): the firmware refuses
+    // `event_a3_offset,0,<offset>`, so a revert to "disabled, offset 5" must
+    // be written as `1,5` then `0`. The fake modem refuses the same way.
+    let (t, m, _sbx) = setup_modem("tuning-a3-off", Radio::new("2:66", "41", "41", "AUTO", 0)).await;
+    m.with(|st| st.cfg.insert("event_a3_offset".into(), "0,5".into()));
+    let (s, v) = post(&t, "/api/v1/cellular/tuning", json!({ "eventA3Enabled": true, "eventA3Offset": 6, "commitConfirm": true, "radioCycle": false })).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(m.with(|st| st.cfg["event_a3_offset"].clone()), "1,6");
+    report_link_down(&t).await;
+    crate::revert::expire_for_test(&t.app);
+    tick(&t).await;
+    let v = revert_status(&t).await;
+    assert_eq!((v["pendingRevert"].clone(), v["lastRevert"]["outcome"].clone()), (Value::Null, json!("reverted")), "{v}");
+    assert_eq!(m.with(|st| st.cfg["event_a3_offset"].clone()), "0,5");
+
+    // A plain disable (no offset) is the bare `,0` and keeps the offset.
+    let (s, v) = post(&t, "/api/v1/cellular/tuning", json!({ "eventA3Enabled": true, "eventA3Offset": 8 })).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = post(&t, "/api/v1/cellular/tuning", json!({ "eventA3Enabled": false })).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(m.with(|st| st.cfg["event_a3_offset"].clone()), "0,8");
+}
+
+#[tokio::test]
 async fn tuning_change_on_trial_is_read_back_kept_or_reverted_field_by_field() {
     let (t, m, sbx) = setup_modem("tuning-trial", Radio::new("2:66", "41", "41", "AUTO", 0)).await;
     let pending_file = sbx.root().join("etc/cellcore/pending-revert.json");

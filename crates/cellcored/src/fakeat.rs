@@ -269,6 +269,23 @@ impl FakeState {
         if cmd.starts_with("AT+QMBNCFG=") {
             return None;
         }
+        // RM551E-GL firmware (verified on the QA modem, 3.0.1): `,0` disables
+        // Event A3 and keeps the stored offset; `,0,<offset>` is refused; an
+        // offset is only written together with `1` (enable).
+        if let Some(v) = cmd.strip_prefix(r#"AT+QNWCFG="event_a3_offset","#) {
+            let key = "event_a3_offset".to_string();
+            let cur_off = self.cfg.get(&key).and_then(|c| c.split(',').nth(1).map(str::to_string)).unwrap_or_else(|| "5".into());
+            let v = v.trim();
+            let next = match v.split(',').collect::<Vec<_>>().as_slice() {
+                ["0"] => format!("0,{cur_off}"),
+                ["1", off] => format!("1,{off}"),
+                _ => return None,
+            };
+            if !self.sticky.contains(&key) {
+                self.cfg.insert(key, next);
+            }
+            return Some(String::new());
+        }
         if let Some(v) = cmd.strip_prefix("AT+CFUN=") {
             self.cfun.push(v.trim().to_string());
             return Some(String::new());
