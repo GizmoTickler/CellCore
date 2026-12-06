@@ -656,7 +656,14 @@ async fn sync_active_iccid_profile(state: &AppState, mono_now: u64) {
     };
     // MBN select / APN rewrite: not in the middle of a radio change.
     let _radio = crate::radio::lock(state).await;
-    if !prof.mbn_profile.is_empty()
+    // An MBN change on trial restarts the modem, which re-reads the SIM and
+    // lands here: selecting the profile's MBN now would decide the trial.
+    let mbn_trial = crate::revert::mbn_on_trial(state);
+    if mbn_trial && !prof.mbn_profile.is_empty() {
+        state.push_daemon_log(format!("QuecProfiles: MBN {} not selected while a carrier configuration change is on trial", prof.mbn_profile));
+    }
+    if !mbn_trial
+        && !prof.mbn_profile.is_empty()
         && !prof.mbn_profile.contains(['"', '\n', '\r'])
         && let Ok(mbn_res) = state.smd.exec("AT+QMBNCFG=\"List\"", Priority::Background, Duration::from_secs(4)).await
     {

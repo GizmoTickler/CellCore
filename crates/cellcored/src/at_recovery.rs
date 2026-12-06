@@ -185,7 +185,7 @@ where
 
 /// Reset the modem over QMI DMS: offline, then reset. The modem only accepts
 /// "reset" from "offline".
-async fn qmi_modem_reset() -> Result<(), String> {
+pub(crate) async fn qmi_modem_reset() -> Result<(), String> {
     use crate::qmi::{SVC_DMS, dms, qrtr};
     let bus = qrtr::shared_bus().map_err(|e| format!("QRTR bus: {e}"))?;
     // DMS sends no indications we asked for; keep the receiver alive anyway.

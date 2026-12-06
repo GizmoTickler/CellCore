@@ -31,6 +31,23 @@
 //! A revert the modem refuses is never given up: it is retried (see
 //! [`retry_delay_secs`]) until it succeeds, is superseded, or the user keeps
 //! or cancels the change. The record stays on flash the whole time.
+//!
+//! MBN and radio-tuning changes use the same trial (`what` "mbn" / "tuning"),
+//! with two differences. They can only be judged once they are in effect,
+//! which needs a restart: a modem restart for an MBN change
+//! ([`crate::mbn_trial`]), a radio cycle (`AT+CFUN=0/1`) for tuning. So such
+//! a trial goes through [`Stage`]s before its window: `restarting` (waiting
+//! for the modem to answer AT again, at most [`MODEM_BACK_TIMEOUT_SECS`]),
+//! then `settling` (waiting for a fresh link report with a serving cell and a
+//! data session, at most [`SETTLE_SECS`]); only then does the keep window
+//! start to count. Keeping is refused (409 `link_down`) unless forced while a
+//! trial is still restarting or settling. Undoing an MBN change needs its own
+//! restart: the revert re-selects the profile that was loaded before, restarts
+//! the modem and finishes in stage `reverting` once the modem answers again.
+//! What could not be verified (a tuning field that reads back differently, an
+//! MBN the modem did not load) is listed in `unverified` and is always put
+//! back by a revert. These trials do not join others: while one is pending
+//! every other radio, MBN or tuning change is refused.
 
 use std::time::Duration;
 
@@ -38,8 +55,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     handlers::{RadioConfig, plan_radio_steps_from},
+    mbn_trial::{MbnRevert, MbnSnapshot},
     obs::{EventKind, Severity},
     radio::{PlannedWrite, RadioIo, SmdRadio},
+    radio_tuning::RadioTuningPatch,
     smd::Priority,
     state::{AppState, mono_ms},
 };
@@ -57,6 +76,84 @@ pub const RESTART_GRACE_SECS: u32 = 20;
 const REVERT_QUICK_ATTEMPTS: u32 = 4;
 const REVERT_RETRY_SECS: u64 = 20;
 const REVERT_RETRY_MAX_SECS: u64 = 300;
+/// Longest wait for the modem to answer AT again after a restart a trial
+/// asked for. Past it the trial reverts (or, while reverting, counts a failed
+/// attempt and tries again).
+pub const MODEM_BACK_TIMEOUT_SECS: u64 = 240;
+/// The modem is not asked whether it is back before this long after the
+/// restart: right after the reset request it may still answer from before.
+pub const RESTART_MIN_SECS: u64 = 20;
+/// Longest wait, once the modem answers, for a link report with a serving
+/// cell and a data session before the keep window starts anyway.
+pub const SETTLE_SECS: u64 = 120;
+/// How often the restarting / settling / reverting stages look again.
+const STAGE_POLL_SECS: u64 = 3;
+
+/// Where a trial stands before and after its keep window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum Stage {
+    /// The keep window counts down (`remainingSecs`) to the revert.
+    #[default]
+    Window,
+    /// The modem is restarting to load the change; no countdown yet.
+    /// `remainingSecs` is the time left to wait for it.
+    Restarting,
+    /// The modem answers again; waiting for the link before the window starts.
+    /// `remainingSecs` is the most this still waits.
+    Settling,
+    /// A revert that needed a modem restart is waiting for the modem to come
+    /// back and confirm the previous setting.
+    Reverting,
+}
+
+/// Which change a request makes, for the one-trial-at-a-time rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrialKind {
+    /// Bands or network mode.
+    Radio,
+    CellLock,
+    Mbn,
+    Tuning,
+}
+
+/// The parts of one change on trial.
+#[derive(Debug, Clone, Default)]
+pub struct Parts {
+    pub radio: Option<Trial<RadioSnapshot>>,
+    pub cell_lock: Option<Trial<CellLockSnapshot>>,
+    pub mbn: Option<Trial<MbnSnapshot>>,
+    pub tuning: Option<Trial<RadioTuningPatch>>,
+    /// Tuning: the change was applied with a radio cycle, and so is the revert.
+    pub radio_cycle: bool,
+    /// What could not be verified, and why.
+    pub unverified: Vec<String>,
+    pub verify_note: String,
+}
+
+impl Parts {
+    pub fn radio(t: Trial<RadioSnapshot>) -> Self {
+        Parts { radio: Some(t), ..Default::default() }
+    }
+    pub fn cell_lock(t: Trial<CellLockSnapshot>) -> Self {
+        Parts { cell_lock: Some(t), ..Default::default() }
+    }
+    fn partial(mut self) -> Self {
+        if let Some(t) = self.radio.as_mut() {
+            t.partial = true;
+        }
+        if let Some(t) = self.cell_lock.as_mut() {
+            t.partial = true;
+        }
+        if let Some(t) = self.mbn.as_mut() {
+            t.partial = true;
+        }
+        if let Some(t) = self.tuning.as_mut() {
+            t.partial = true;
+        }
+        self
+    }
+}
 
 /// Delay before the next attempt, after `attempts` failed ones:
 /// 20, 20, 20, 40, 80, 160, 300, 300, ... seconds.
@@ -157,6 +254,22 @@ pub struct Pending {
     pub deadline_at: u64,
     pub radio: Option<Trial<RadioSnapshot>>,
     pub cell_lock: Option<Trial<CellLockSnapshot>>,
+    /// MBN selection / AutoSel (`what` "mbn"); applied with a modem restart.
+    pub mbn: Option<Trial<MbnSnapshot>>,
+    /// Radio tuning fields (`what` "tuning"), as POST /api/v1/cellular/tuning
+    /// names them; `previous` holds exactly the fields `applied` sets.
+    pub tuning: Option<Trial<RadioTuningPatch>>,
+    /// The tuning change was applied with a radio cycle; its revert cycles too.
+    pub radio_cycle: bool,
+    pub stage: Stage,
+    /// What could not be verified after the change was applied: tuning field
+    /// names whose read-back differs (or failed), or "mbn". Always restored
+    /// by a revert, whatever the modem reads by then.
+    pub unverified: Vec<String>,
+    /// The same in words (empty when everything was verified).
+    pub verify_note: String,
+    /// Why a revert in stage `reverting` was started ("cancel", "timeout").
+    pub revert_reason: String,
     /// Reverts tried so far by this daemon (the modem refused or could not
     /// be reached). Above 0 the window is over and `remainingSecs` counts
     /// down to the next attempt.
@@ -166,6 +279,39 @@ pub struct Pending {
     /// Monotonic deadline of this process; not stored.
     #[serde(skip)]
     deadline_mono_ms: u64,
+    /// Restarting / reverting: do not ask the modem before this (not stored).
+    #[serde(skip)]
+    not_before_mono_ms: u64,
+    /// Settling: a link report counts only from this moment on (not stored).
+    #[serde(skip)]
+    back_mono_ms: u64,
+}
+
+impl Pending {
+    fn kinds(&self) -> impl Iterator<Item = TrialKind> {
+        [
+            self.radio.as_ref().map(|_| TrialKind::Radio),
+            self.cell_lock.as_ref().map(|_| TrialKind::CellLock),
+            self.mbn.as_ref().map(|_| TrialKind::Mbn),
+            self.tuning.as_ref().map(|_| TrialKind::Tuning),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    /// Put the trial in `stage`, with that stage's clock.
+    fn enter(&mut self, stage: Stage, (now_wall, now_mono): (u64, u64)) {
+        self.stage = stage;
+        let secs = match stage {
+            Stage::Window => u64::from(self.window_secs),
+            Stage::Restarting | Stage::Reverting => MODEM_BACK_TIMEOUT_SECS,
+            Stage::Settling => SETTLE_SECS,
+        };
+        self.deadline_at = now_wall + secs;
+        self.deadline_mono_ms = now_mono + secs * 1000;
+        self.not_before_mono_ms = if matches!(stage, Stage::Restarting | Stage::Reverting) { now_mono + RESTART_MIN_SECS * 1000 } else { now_mono };
+        self.back_mono_ms = now_mono;
+    }
 }
 
 /// How the last pending change ended.
@@ -207,10 +353,23 @@ pub fn requested_window(confirm_seconds: Option<u32>, commit_confirm: Option<boo
 
 /// A radio change that does not ask for a window is refused while another
 /// one is waiting to be kept: it would silently decide the pending question.
-pub fn refuse_while_pending(app: &AppState, window: Option<u32>) -> Result<(), String> {
-    if window.is_none() && with_state(app, |s| s.pending.is_some()) {
+/// A change with a window joins the pending trial only when both are band /
+/// mode / cell-lock changes; MBN and tuning trials stand alone (each needs
+/// its own restart to be judged).
+pub fn refuse_while_pending(app: &AppState, window: Option<u32>, kind: TrialKind) -> Result<(), String> {
+    let Some(kinds) = with_state(app, |s| s.pending.as_ref().map(|p| p.kinds().collect::<Vec<_>>())) else {
+        return Ok(());
+    };
+    if window.is_none() {
         return Err(
             "A radio change is waiting to be kept or reverted. Confirm or cancel it first (POST /api/v1/cellular/revert/confirm or /cancel)"
+                .into(),
+        );
+    }
+    let joinable = |k: &TrialKind| matches!(k, TrialKind::Radio | TrialKind::CellLock);
+    if !joinable(&kind) || !kinds.iter().all(joinable) {
+        return Err(
+            "Another change is on trial. Keep or revert it first (POST /api/v1/cellular/revert/confirm or /cancel): MBN and tuning trials do not combine with other changes"
                 .into(),
         );
     }
@@ -293,35 +452,32 @@ fn push_what(list: &mut Vec<String>, what: &str) {
 /// Merge a newly applied change into the pending one (or start one). The
 /// previous setting of a pending change is never replaced: a second change
 /// inside the window still reverts to where the first one started.
-fn merge(
-    existing: Option<Pending>,
-    what: &[&str],
-    window_secs: u32,
-    radio: Option<Trial<RadioSnapshot>>,
-    cell_lock: Option<Trial<CellLockSnapshot>>,
-    (now_wall, now_mono): (u64, u64),
-    id: String,
-) -> Pending {
+fn merge(existing: Option<Pending>, what: &[&str], window_secs: u32, parts: Parts, (now_wall, now_mono): (u64, u64), id: String) -> Pending {
+    fn join<T>(old: Option<Trial<T>>, new: Option<Trial<T>>) -> Option<Trial<T>> {
+        match (old, new) {
+            (Some(old), Some(t)) => Some(Trial { previous: old.previous, applied: t.applied, partial: t.partial }),
+            (old, None) => old,
+            (None, t) => t,
+        }
+    }
     let mut p = existing.unwrap_or_else(|| Pending { id, started_at: now_wall, ..Default::default() });
     for w in what {
         push_what(&mut p.what, w);
     }
     p.window_secs = window_secs;
-    p.deadline_at = now_wall + u64::from(window_secs);
-    p.deadline_mono_ms = now_mono + u64::from(window_secs) * 1000;
+    p.enter(Stage::Window, (now_wall, now_mono));
     p.attempts = 0;
     p.last_error.clear();
-    if let Some(t) = radio {
-        p.radio = Some(match p.radio.take() {
-            Some(old) => Trial { previous: old.previous, applied: t.applied, partial: t.partial },
-            None => t,
-        });
+    p.radio = join(p.radio.take(), parts.radio);
+    p.cell_lock = join(p.cell_lock.take(), parts.cell_lock);
+    p.mbn = join(p.mbn.take(), parts.mbn);
+    p.tuning = join(p.tuning.take(), parts.tuning);
+    p.radio_cycle |= parts.radio_cycle;
+    for u in parts.unverified {
+        push_what(&mut p.unverified, &u);
     }
-    if let Some(t) = cell_lock {
-        p.cell_lock = Some(match p.cell_lock.take() {
-            Some(old) => Trial { previous: old.previous, applied: t.applied, partial: t.partial },
-            None => t,
-        });
+    if !parts.verify_note.is_empty() {
+        p.verify_note = parts.verify_note;
     }
     p
 }
@@ -331,24 +487,10 @@ fn merge(
 /// `partial` and is not yet the pending change in memory (no dialog, no
 /// countdown): it only matters if the daemon does not live to call [`arm`]
 /// or [`abandon`], in which case the next start reverts it.
-pub async fn prepare(
-    app: &AppState,
-    what: &[&str],
-    window_secs: u32,
-    radio: Option<Trial<RadioSnapshot>>,
-    cell_lock: Option<Trial<CellLockSnapshot>>,
-) -> Result<(), String> {
+pub async fn prepare(app: &AppState, what: &[&str], window_secs: u32, parts: Parts) -> Result<(), String> {
     let id = crate::auth::random_hex(6).unwrap_or_else(|_| format!("{:x}", mono_ms()));
     let existing = with_state(app, |s| s.pending.clone());
-    let record = merge(
-        existing,
-        what,
-        window_secs,
-        radio.map(|t| Trial { partial: true, ..t }),
-        cell_lock.map(|t| Trial { partial: true, ..t }),
-        (crate::auth::now_secs(), mono_ms()),
-        id,
-    );
+    let record = merge(existing, what, window_secs, parts.partial(), (crate::auth::now_secs(), mono_ms()), id);
     persist_async(Some(record)).await
 }
 
@@ -367,24 +509,31 @@ pub async fn abandon(app: &AppState) {
 /// `Err`: the record could not be stored;
 /// the caller reports it (the change is applied but not protected across a
 /// restart; the in-memory countdown still runs).
-pub async fn arm(
-    app: &AppState,
-    what: &[&str],
-    window_secs: u32,
-    radio: Option<Trial<RadioSnapshot>>,
-    cell_lock: Option<Trial<CellLockSnapshot>>,
-) -> Result<serde_json::Value, String> {
+///
+/// `stage`: [`Stage::Window`] starts the countdown now; a change that still
+/// has to restart the modem ([`Stage::Restarting`]) or wait for the link
+/// after a radio cycle ([`Stage::Settling`]) starts it later (see [`tick`]).
+pub async fn arm(app: &AppState, what: &[&str], window_secs: u32, parts: Parts, stage: Stage) -> Result<serde_json::Value, String> {
     let id = crate::auth::random_hex(6).unwrap_or_else(|_| format!("{:x}", mono_ms()));
     let (pending, wake) = with_state(app, |s| {
-        let p = merge(s.pending.take(), what, window_secs, radio, cell_lock, (crate::auth::now_secs(), mono_ms()), id);
+        let clock = (crate::auth::now_secs(), mono_ms());
+        let mut p = merge(s.pending.take(), what, window_secs, parts, clock, id);
+        p.enter(stage, clock);
         s.pending = Some(p.clone());
         (p, s.wake.clone())
     });
     wake.notify_one();
-    app.push_daemon_log(format!(
-        "Radio change ({}) applied on trial: reverts in {window_secs}s unless kept",
-        pending.what.join(", ")
-    ));
+    app.push_daemon_log(match stage {
+        Stage::Window => format!("Radio change ({}) applied on trial: reverts in {window_secs}s unless kept", pending.what.join(", ")),
+        Stage::Restarting => format!(
+            "Radio change ({}) applied on trial: the modem restarts to load it; the {window_secs}s keep window starts once it is back",
+            pending.what.join(", ")
+        ),
+        _ => format!(
+            "Radio change ({}) applied on trial: the {window_secs}s keep window starts once the link is back (at most {SETTLE_SECS}s)",
+            pending.what.join(", ")
+        ),
+    });
     let stored = persist_async(Some(pending.clone())).await;
     broadcast(app);
     stored.map(|()| pending_json(&pending))
@@ -439,20 +588,35 @@ pub fn is_pending(app: &AppState) -> bool {
     with_state(app, |s| s.pending.is_some())
 }
 
-/// Keep the pending change. `None`: nothing was pending.
+/// Keep the pending change.
 ///
 /// Takes the radio lock, as a revert does: a confirm that arrives while the
 /// timeout revert is already writing waits for it and then answers with
 /// what really happened (`None`, and `lastRevert` says "reverted"), instead
 /// of reporting "kept" for a change that is being undone.
-pub async fn confirm(app: &AppState) -> Option<serde_json::Value> {
+pub async fn confirm(app: &AppState) -> Confirmed {
     let _radio = crate::radio::lock(app).await;
-    let p = with_state(app, |s| s.pending.clone())?;
+    let Some(p) = with_state(app, |s| s.pending.clone()) else {
+        return Confirmed::Nothing;
+    };
+    if p.stage == Stage::Reverting {
+        return Confirmed::Reverting;
+    }
     finish(app, &p.id, "confirmed", "confirm", format!("kept {}", p.what.join(", ")));
     let _ = persist_async(None).await;
     app.push_daemon_log(format!("Radio change ({}) kept", p.what.join(", ")));
     broadcast(app);
-    Some(status_json(app))
+    Confirmed::Kept
+}
+
+/// What a keep did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Confirmed {
+    Kept,
+    /// Nothing was pending (it ended before the keep arrived).
+    Nothing,
+    /// The trial is already being reverted (stage `reverting`): nothing kept.
+    Reverting,
 }
 
 /// Outcome of putting one pending change back.
@@ -566,14 +730,47 @@ async fn revert_cell_lock(app: &AppState, trial: &Trial<CellLockSnapshot>) -> Re
     }
 }
 
-/// Put the pending change back now. `reason` is "cancel" (the user asked) or
-/// "timeout" (the window ended). Returns the new status, or `None` when
-/// nothing was pending.
+fn static_reason(reason: &str) -> &'static str {
+    match reason {
+        "cancel" => "cancel",
+        "restartFailed" => "restartFailed",
+        _ => "timeout",
+    }
+}
+
+/// Change the pending trial `id` (if it is still the pending one) and store
+/// the result. Returns the updated trial.
+async fn update_pending(app: &AppState, id: &str, f: impl FnOnce(&mut Pending)) -> Option<Pending> {
+    let (cur, wake) = with_state(app, |s| {
+        s.pending.as_mut().filter(|cur| cur.id == id).map(|cur| {
+            f(cur);
+            (cur.clone(), s.wake.clone())
+        })
+    })?;
+    wake.notify_one();
+    if let Err(e) = persist_async(Some(cur.clone())).await {
+        app.push_daemon_log(format!("Pending revert record could not be updated: {e}"));
+    }
+    broadcast(app);
+    Some(cur)
+}
+
+/// Put the pending change back now. `reason` is "cancel" (the user asked),
+/// "timeout" (the window ended) or "restartFailed" (the modem restart that
+/// was to load the change could not be requested). Returns the new status,
+/// or `None` when nothing was pending.
+///
+/// An MBN revert that needs a modem restart does not finish here: the trial
+/// moves to [`Stage::Reverting`] and [`tick`] finishes it once the modem
+/// answers again. A call while a trial is in that stage changes nothing.
 pub async fn revert_now(app: &AppState, reason: &'static str) -> Option<serde_json::Value> {
     // One radio change at a time, from the read to the last write.
     let _radio = crate::radio::lock(app).await;
     let p = with_state(app, |s| s.pending.clone())?;
-    let (mut radio_failed, mut lock_failed) = (false, false);
+    if p.stage == Stage::Reverting {
+        return Some(status_json(app));
+    }
+    let (mut radio_failed, mut lock_failed, mut mbn_failed, mut tuning_failed) = (false, false, false, false);
     let mut results: Vec<Reverted> = Vec::new();
     if let Some(t) = p.radio.as_ref() {
         let io = SmdRadio { app };
@@ -585,6 +782,36 @@ pub async fn revert_now(app: &AppState, reason: &'static str) -> Option<serde_js
     if let Some(t) = p.cell_lock.as_ref() {
         let r = revert_cell_lock(app, t).await;
         lock_failed = matches!(r, Reverted::Failed(_));
+        results.push(r);
+    }
+    if let Some(t) = p.tuning.as_ref() {
+        let r = crate::radio_tuning::revert_tuning(app, t, &p.unverified, p.radio_cycle).await;
+        tuning_failed = matches!(r, Reverted::Failed(_));
+        results.push(r);
+    }
+    if let Some(t) = p.mbn.as_ref() {
+        // An MBN the modem did not load as asked is ours to undo whatever it reads now.
+        let t = if p.unverified.iter().any(|u| u == "mbn") { Trial { partial: true, ..t.clone() } } else { t.clone() };
+        let r = match crate::mbn_trial::revert_send(app, &t).await {
+            MbnRevert::Restarting(sent) => {
+                app.push_daemon_log(format!(
+                    "Radio change ({}) {}: previous carrier configuration selected again ({}); the modem restarts to load it",
+                    p.what.join(", "),
+                    if reason == "cancel" { "cancelled" } else { "was not kept in time" },
+                    sent.join("; ")
+                ));
+                update_pending(app, &p.id, |cur| {
+                    cur.enter(Stage::Reverting, (crate::auth::now_secs(), mono_ms()));
+                    cur.revert_reason = reason.to_string();
+                })
+                .await;
+                return Some(status_json(app));
+            }
+            MbnRevert::Done(sent) => Reverted::Done(sent),
+            MbnRevert::Superseded(e) => Reverted::Superseded(e),
+            MbnRevert::Failed(e) => Reverted::Failed(e),
+        };
+        mbn_failed = matches!(r, Reverted::Failed(_));
         results.push(r);
     }
     let failed: Vec<String> = results.iter().filter_map(|r| if let Reverted::Failed(e) = r { Some(e.clone()) } else { None }).collect();
@@ -608,6 +835,13 @@ pub async fn revert_now(app: &AppState, reason: &'static str) -> Option<serde_js
                 if let Some(t) = cur.cell_lock.as_mut() {
                     t.partial |= lock_failed;
                 }
+                if let Some(t) = cur.mbn.as_mut() {
+                    t.partial |= mbn_failed;
+                }
+                if let Some(t) = cur.tuning.as_mut() {
+                    t.partial |= tuning_failed;
+                }
+                cur.stage = Stage::Window;
                 cur.deadline_mono_ms = mono_ms() + delay * 1000;
                 cur.deadline_at = crate::auth::now_secs() + delay;
                 (cur.clone(), s.wake.clone())
@@ -638,7 +872,11 @@ pub async fn revert_now(app: &AppState, reason: &'static str) -> Option<serde_js
         let _ = persist_async(None).await;
         app.push_daemon_log(format!(
             "Radio change ({what}) {}: {detail}",
-            if reason == "cancel" { "cancelled" } else { "was not kept in time" }
+            match reason {
+                "cancel" => "cancelled",
+                "restartFailed" => "undone (the modem could not be restarted to load it)",
+                _ => "was not kept in time",
+            }
         ));
         crate::obs::emit(
             EventKind::RadioReverted,
@@ -650,6 +888,148 @@ pub async fn revert_now(app: &AppState, reason: &'static str) -> Option<serde_js
     }
     broadcast(app);
     Some(status_json(app))
+}
+
+/// Whether a fresh link report (taken after `since_mono_ms`) shows a serving
+/// cell and, if bearers are reported, one connected.
+pub fn link_up_since(m: &crate::state::ModemSnapshot, since_mono_ms: u64) -> bool {
+    m.answering == Some(true) && m.updated_mono_ms >= since_mono_ms && !no_serving_cell(m) && link_down_reason(m).is_none()
+}
+
+/// The stage of the pending trial (`None`: nothing pending).
+pub fn stage(app: &AppState) -> Option<Stage> {
+    with_state(app, |s| s.pending.as_ref().map(|p| p.stage))
+}
+
+/// Whether an MBN change is on trial (the SIM profile sync leaves the MBN
+/// alone meanwhile).
+pub fn mbn_on_trial(app: &AppState) -> bool {
+    with_state(app, |s| s.pending.as_ref().is_some_and(|p| p.mbn.is_some()))
+}
+
+/// Restarting: once the modem answers, record what it loaded and wait for
+/// the link. If it stays silent past [`MODEM_BACK_TIMEOUT_SECS`], revert
+/// (the revert keeps trying until the modem answers).
+async fn advance_restarting(app: &AppState, p: &Pending, due: bool) {
+    let read = {
+        let _radio = crate::radio::lock(app).await;
+        if stage(app) != Some(Stage::Restarting) {
+            return;
+        }
+        crate::mbn_trial::read(app).await
+    };
+    match read {
+        Ok(observed) => {
+            let note = p.mbn.as_ref().and_then(|t| crate::mbn_trial::unverified_after_restart(&t.applied, &observed));
+            let cur = update_pending(app, &p.id, |cur| {
+                if let Some(t) = cur.mbn.as_mut() {
+                    t.applied.activated = observed.activated.clone();
+                }
+                if let Some(n) = note.as_ref() {
+                    push_what(&mut cur.unverified, "mbn");
+                    cur.verify_note = n.clone();
+                }
+                cur.enter(Stage::Settling, (crate::auth::now_secs(), mono_ms()));
+            })
+            .await;
+            if cur.is_some() {
+                app.push_daemon_log(format!(
+                    "Radio change ({}) on trial: the modem is back ({}){}; waiting for the link before the keep window starts",
+                    p.what.join(", "),
+                    observed.describe(),
+                    note.map(|n| format!(", not verified: {n}")).unwrap_or_default()
+                ));
+            }
+        }
+        Err(e) if due => {
+            app.push_daemon_log(format!(
+                "Radio change ({}) on trial: the modem did not answer within {MODEM_BACK_TIMEOUT_SECS}s of the restart ({e}); reverting",
+                p.what.join(", ")
+            ));
+            revert_now(app, "timeout").await;
+        }
+        Err(_) => {}
+    }
+}
+
+/// Settling: start the keep window once a fresh link report shows the link
+/// up, or after [`SETTLE_SECS`] whatever it shows.
+async fn advance_settling(app: &AppState, p: &Pending, due: bool) {
+    let up = link_up_since(&*app.modem.read().await, p.back_mono_ms);
+    if !up && !due {
+        return;
+    }
+    let window = p.window_secs;
+    if update_pending(app, &p.id, |cur| {
+        if cur.stage == Stage::Settling {
+            cur.enter(Stage::Window, (crate::auth::now_secs(), mono_ms()));
+        }
+    })
+    .await
+    .is_some()
+    {
+        app.push_daemon_log(format!(
+            "Radio change ({}) on trial: {}; reverts in {window}s unless kept",
+            p.what.join(", "),
+            if up { "the link is up" } else { "the link is not up yet" }
+        ));
+    }
+}
+
+/// Reverting: once the modem answers after the revert's restart, check that
+/// it loaded the previous configuration and finish. Silent past
+/// [`MODEM_BACK_TIMEOUT_SECS`]: a failed attempt, tried again later.
+async fn advance_reverting(app: &AppState, p: &Pending, due: bool) {
+    let _radio = crate::radio::lock(app).await;
+    if stage(app) != Some(Stage::Reverting) {
+        return;
+    }
+    let reason = static_reason(&p.revert_reason);
+    let what = p.what.join(", ");
+    match crate::mbn_trial::read(app).await {
+        Ok(observed) => {
+            let prev = p.mbn.as_ref().map(|t| t.previous.clone()).unwrap_or_default();
+            let mismatch = observed.activated != prev.activated;
+            let detail = if mismatch {
+                format!(
+                    "the previous carrier configuration ({}) was selected again and the modem restarted, but it loaded {}",
+                    if prev.activated.is_empty() { "none" } else { &prev.activated },
+                    if observed.activated.is_empty() { "none" } else { &observed.activated }
+                )
+            } else {
+                format!("restored the previous {what} ({})", observed.describe())
+            };
+            finish(app, &p.id, "reverted", reason, detail.clone());
+            let _ = persist_async(None).await;
+            app.push_daemon_log(format!("Radio change ({what}) reverted: {detail}"));
+            crate::obs::emit(
+                EventKind::RadioReverted,
+                if mismatch { Severity::Critical } else { Severity::Warning },
+                if mismatch { "Carrier configuration reverted, but not the one expected" } else { "Radio change reverted" },
+                serde_json::json!({ "what": p.what, "reason": reason, "outcome": "reverted", "detail": detail, "windowSecs": p.window_secs, "verified": !mismatch }),
+            );
+            app.wake_rf_loop();
+            broadcast(app);
+        }
+        Err(e) if due => {
+            let attempts = p.attempts + 1;
+            let delay = retry_delay_secs(attempts);
+            let detail = format!("the modem did not answer within {MODEM_BACK_TIMEOUT_SECS}s of the restart ({e})");
+            update_pending(app, &p.id, |cur| {
+                cur.attempts = attempts;
+                cur.last_error = detail.clone();
+                if let Some(t) = cur.mbn.as_mut() {
+                    t.partial = true;
+                }
+                cur.stage = Stage::Window;
+                cur.deadline_mono_ms = mono_ms() + delay * 1000;
+                cur.deadline_at = crate::auth::now_secs() + delay;
+            })
+            .await;
+            app.push_daemon_log(format!("Reverting the radio change ({what}) failed (attempt {attempts}): {detail}; trying again in {delay}s"));
+        }
+        Err(_) => {}
+    }
 }
 
 /// Time left for a pending change found on disk at start. A restart must
@@ -677,19 +1057,35 @@ pub fn load_persisted(app: &AppState) -> bool {
         let _ = std::fs::remove_file(&path);
         return false;
     };
-    if p.id.is_empty() || (p.radio.is_none() && p.cell_lock.is_none()) {
+    if p.id.is_empty() || p.kinds().next().is_none() {
         let _ = std::fs::remove_file(&path);
         return false;
     }
     // A new daemon gets a fresh set of quick attempts.
     p.attempts = 0;
-    let left = remaining_after_restart(&p, crate::auth::now_secs());
-    p.deadline_mono_ms = mono_ms() + u64::from(left) * 1000;
-    p.deadline_at = crate::auth::now_secs() + u64::from(left);
-    app.push_daemon_log(format!(
-        "Radio change ({}) from before the restart is still on trial: reverts in {left}s unless kept",
-        p.what.join(", ")
-    ));
+    let now = (crate::auth::now_secs(), mono_ms());
+    match p.stage {
+        Stage::Window => {
+            let left = remaining_after_restart(&p, now.0);
+            p.deadline_mono_ms = now.1 + u64::from(left) * 1000;
+            p.deadline_at = now.0 + u64::from(left);
+            app.push_daemon_log(format!(
+                "Radio change ({}) from before the restart is still on trial: reverts in {left}s unless kept",
+                p.what.join(", ")
+            ));
+        }
+        stage => {
+            // The stage starts over: whatever restarted (the daemon, or the
+            // whole unit with the modem), the modem is asked again at once and
+            // the link gets its full chance before the window counts.
+            p.enter(stage, now);
+            p.not_before_mono_ms = now.1;
+            app.push_daemon_log(format!(
+                "Radio change ({}) from before the restart is still on trial ({stage:?}): waiting for the modem and the link before the keep window",
+                p.what.join(", ")
+            ));
+        }
+    }
     let wake = with_state(app, |s| {
         s.pending = Some(p);
         s.wake.clone()
@@ -698,12 +1094,24 @@ pub fn load_persisted(app: &AppState) -> bool {
     true
 }
 
-/// Test seam: the window of the pending change has run out.
+/// Test seam: the window (or the wait of the current stage) of the pending
+/// change has run out.
 #[cfg(test)]
 pub fn expire_for_test(app: &AppState) {
     with_state(app, |s| {
         if let Some(p) = s.pending.as_mut() {
             p.deadline_mono_ms = 0;
+            p.not_before_mono_ms = 0;
+        }
+    });
+}
+
+/// Test seam: the restart has had its minimum time; the modem may be asked.
+#[cfg(test)]
+pub fn restart_wait_over_for_test(app: &AppState) {
+    with_state(app, |s| {
+        if let Some(p) = s.pending.as_mut() {
+            p.not_before_mono_ms = 0;
         }
     });
 }
@@ -724,15 +1132,44 @@ impl RevertState {
     }
 }
 
-/// How long until the pending change is due (`None`: nothing pending).
-fn due_in(app: &AppState) -> Option<Duration> {
-    with_state(app, |s| s.pending.as_ref().map(|p| Duration::from_millis(p.deadline_mono_ms.saturating_sub(mono_ms()))))
+/// How long until the countdown task should look again (`None`: nothing
+/// pending, wait for a wake-up).
+fn next_look(app: &AppState) -> Option<Duration> {
+    let now = mono_ms();
+    with_state(app, |s| {
+        s.pending.as_ref().map(|p| {
+            let to_deadline = p.deadline_mono_ms.saturating_sub(now);
+            let ms = match p.stage {
+                Stage::Window => to_deadline,
+                Stage::Settling => to_deadline.min(STAGE_POLL_SECS * 1000),
+                Stage::Restarting | Stage::Reverting => {
+                    let wait = p.not_before_mono_ms.saturating_sub(now);
+                    if wait > 0 { wait.min(to_deadline) } else { to_deadline.min(STAGE_POLL_SECS * 1000) }
+                }
+            };
+            Duration::from_millis(ms)
+        })
+    })
 }
 
-/// One pass of the countdown: revert if the pending change is due.
+/// One pass of the countdown: revert a trial whose window is over, and move
+/// a trial that waits for the modem or the link on to its next stage.
 pub async fn tick(app: &AppState) {
-    if due_in(app).is_some_and(|d| d.is_zero()) {
-        revert_now(app, "timeout").await;
+    let now = mono_ms();
+    let Some(p) = with_state(app, |s| s.pending.clone()) else {
+        return;
+    };
+    let due = p.deadline_mono_ms <= now;
+    let may_ask = p.not_before_mono_ms <= now;
+    match p.stage {
+        Stage::Window if due => {
+            revert_now(app, "timeout").await;
+        }
+        Stage::Window => {}
+        Stage::Restarting if may_ask => advance_restarting(app, &p, due).await,
+        Stage::Settling => advance_settling(app, &p, due).await,
+        Stage::Reverting if may_ask => advance_reverting(app, &p, due).await,
+        Stage::Restarting | Stage::Reverting => {}
     }
 }
 
@@ -743,12 +1180,12 @@ pub fn spawn(app: AppState) {
         let _ = tokio::task::spawn_blocking(move || load_persisted(&boot)).await;
         let wake = with_state(&app, |s| s.wake.clone());
         loop {
-            match due_in(&app) {
+            match next_look(&app) {
                 None => wake.notified().await,
                 Some(d) if d.is_zero() => tick(&app).await,
                 Some(d) => {
                     tokio::select! {
-                        _ = tokio::time::sleep(d) => {}
+                        _ = tokio::time::sleep(d) => tick(&app).await,
                         _ = wake.notified() => {}
                     }
                 }
@@ -786,23 +1223,18 @@ mod tests {
 
     #[test]
     fn a_second_change_in_the_window_keeps_the_first_previous_setting() {
-        let first = merge(
-            None,
-            &["bands"],
-            90,
-            Some(Trial::new(snap("2:66", "AUTO"), snap("66", "AUTO"))),
-            None,
-            (2_000_000_000, 1_000),
-            "a".into(),
-        );
+        let first = merge(None, &["bands"], 90, Parts::radio(Trial::new(snap("2:66", "AUTO"), snap("66", "AUTO"))), (2_000_000_000, 1_000), "a".into());
         assert_eq!(first.deadline_at, 2_000_000_090);
         assert_eq!(first.deadline_mono_ms, 91_000);
         let second = merge(
             Some(first.clone()),
             &["mode", "bands"],
             60,
-            Some(Trial::new(snap("66", "AUTO"), snap("66", "LTE"))),
-            Some(Trial::new(CellLockSnapshot::default(), CellLockSnapshot { lte: "1,66786,371".into(), ..Default::default() })),
+            Parts {
+                radio: Some(Trial::new(snap("66", "AUTO"), snap("66", "LTE"))),
+                cell_lock: Some(Trial::new(CellLockSnapshot::default(), CellLockSnapshot { lte: "1,66786,371".into(), ..Default::default() })),
+                ..Default::default()
+            },
             (2_000_000_030, 31_000),
             "b".into(),
         );

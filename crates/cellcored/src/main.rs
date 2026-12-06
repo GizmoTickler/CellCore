@@ -11,6 +11,7 @@ mod firmware_ab;
 mod handlers;
 mod hardening;
 mod http;
+mod mbn_trial;
 mod ipc;
 mod netlink;
 mod obs;

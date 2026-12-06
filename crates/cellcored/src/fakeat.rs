@@ -79,6 +79,19 @@ pub struct FakeState {
     /// Answer `AT+QNWLOCK="common/4g"` reads with the lock state (off by
     /// default: an empty `OK`, which callers treat as "not known unlocked").
     pub report_locks: bool,
+    /// MBN profiles as `AT+QMBNCFG="List"` reports them: (name, selected,
+    /// activated). A selection takes effect at the next modem restart.
+    pub mbns: Vec<(String, bool, bool)>,
+    pub mbn_autosel: bool,
+    /// Modem restarts requested (the test seam of [`crate::mbn_trial::restart_modem`]).
+    pub restarts: u32,
+    /// `AT+QNWCFG` / extra `AT+QNWPREFCFG` settings, key -> value tail as
+    /// written (e.g. `"disable_lte_ca"` -> `"0"`).
+    pub cfg: std::collections::BTreeMap<String, String>,
+    /// `AT+CFUN` writes, in order ("0", "1").
+    pub cfun: Vec<String>,
+    /// Settings whose writes the modem answers `OK` to but does not apply.
+    pub sticky: Vec<String>,
     /// Every command received, in order.
     pub log: Vec<String>,
     /// Every configuration write received (accepted or not), in order.
@@ -100,8 +113,14 @@ pub fn is_write(cmd: &str) -> bool {
         || up.starts_with("AT+QUIMSLOT=")
         || up.starts_with("AT+CGDCONT=")
         || (up.starts_with("AT+QNWLOCK=") && up.contains(','))
-        || (up.starts_with("AT+QMBNCFG=") && up.contains(','))
+        || (up.starts_with("AT+QMBNCFG=") && (up.contains(',') || up.contains("DEACTIVATE")))
+        || (up.starts_with("AT+QNWCFG=") && up.contains(','))
+        || up.starts_with("AT+CFUN=")
 }
+
+/// The command [`crate::mbn_trial::restart_modem`] sends to this fake in
+/// test builds instead of the QMI DMS reset.
+pub const RESTART_CMD: &str = "AT+CELLCORE_TEST_MODEM_RESTART";
 
 fn quoted_key(cmd: &str) -> Option<String> {
     let start = cmd.find('"')? + 1;
@@ -137,6 +156,16 @@ impl FakeState {
             lock5g: None,
             save_ctrl: None,
             report_locks: false,
+            mbns: vec![
+                ("Commercial-TMO".into(), true, true),
+                ("ROW_Generic_3GPP".into(), false, false),
+                ("Commercial-ATT".into(), false, false),
+            ],
+            mbn_autosel: false,
+            restarts: 0,
+            cfg: default_cfg(),
+            cfun: Vec::new(),
+            sticky: Vec::new(),
             log: Vec::new(),
             writes: Vec::new(),
             snapshots: Vec::new(),
@@ -153,6 +182,107 @@ impl FakeState {
             *n -= 1;
         }
         Some(r.fail.clone())
+    }
+
+    /// The MBN profile that is selected (empty: none).
+    pub fn mbn_selected(&self) -> String {
+        self.mbns.iter().find(|m| m.1).map(|m| m.0.clone()).unwrap_or_default()
+    }
+
+    /// The MBN profile the modem loaded (empty: none).
+    pub fn mbn_activated(&self) -> String {
+        self.mbns.iter().find(|m| m.2).map(|m| m.0.clone()).unwrap_or_default()
+    }
+
+    /// A modem restart: the selected MBN is the one loaded from now on.
+    pub fn restart(&mut self) {
+        self.restarts += 1;
+        for m in &mut self.mbns {
+            m.2 = m.1;
+        }
+    }
+
+    fn answer_mbn(&mut self, cmd: &str) -> Option<String> {
+        let rest = cmd.strip_prefix("AT+QMBNCFG=")?;
+        let up = rest.to_ascii_uppercase();
+        if up == "\"LIST\"" {
+            let lines: Vec<String> = self
+                .mbns
+                .iter()
+                .enumerate()
+                .map(|(i, (n, sel, act))| format!("+QMBNCFG: \"List\",{i},{},{},\"{n}\",0x0A01,20260101", u8::from(*sel), u8::from(*act)))
+                .collect();
+            return Some(lines.join("\r\n"));
+        }
+        if up == "\"AUTOSEL\"" {
+            return Some(format!("+QMBNCFG: \"AutoSel\",{}", u8::from(self.mbn_autosel)));
+        }
+        if let Some(v) = up.strip_prefix("\"AUTOSEL\",") {
+            self.mbn_autosel = v.trim() == "1";
+            return Some(String::new());
+        }
+        if up.starts_with("\"SELECT\",") {
+            let name = rest.split_once(',').map(|(_, n)| n.trim().trim_matches('"').to_string()).unwrap_or_default();
+            if !self.mbns.iter().any(|m| m.0 == name) {
+                return None;
+            }
+            for m in &mut self.mbns {
+                m.1 = m.0 == name;
+            }
+            return Some(String::new());
+        }
+        if up.starts_with("\"DEACTIVATE\"") {
+            for m in &mut self.mbns {
+                m.1 = false;
+            }
+            return Some(String::new());
+        }
+        Some(String::new())
+    }
+
+    /// `AT+QNWCFG` and the `AT+QNWPREFCFG` keys that are not band/mode.
+    fn answer_cfg(&mut self, cmd: &str, prefix: &str, reply: &str) -> Option<String> {
+        let rest = cmd.strip_prefix(prefix)?;
+        let key = quoted_key(rest)?;
+        if rest.contains(',') {
+            if !self.sticky.contains(&key) {
+                self.cfg.insert(key, after_key(cmd));
+            }
+            return Some(String::new());
+        }
+        Some(match self.cfg.get(&key) {
+            Some(v) => format!("{reply}: \"{key}\",{v}"),
+            None => String::new(),
+        })
+    }
+
+    /// The reply body for `cmd` (without the final result), applying writes.
+    /// `None`: the command is refused (`ERROR`).
+    fn answer_checked(&mut self, cmd: &str) -> Option<String> {
+        if cmd == RESTART_CMD {
+            self.restart();
+            return Some(String::new());
+        }
+        if let Some(r) = self.answer_mbn(cmd) {
+            return Some(r);
+        }
+        if cmd.starts_with("AT+QMBNCFG=") {
+            return None;
+        }
+        if let Some(v) = cmd.strip_prefix("AT+CFUN=") {
+            self.cfun.push(v.trim().to_string());
+            return Some(String::new());
+        }
+        if let Some(r) = self.answer_cfg(cmd, "AT+QNWCFG=", "+QNWCFG") {
+            return Some(r);
+        }
+        if let Some(k) = quoted_key(cmd)
+            && cmd.starts_with("AT+QNWPREFCFG=")
+            && matches!(k.as_str(), "nrdc_mode" | "rat_acq_order" | "ue_usage_setting")
+        {
+            return self.answer_cfg(cmd, "AT+QNWPREFCFG=", "+QNWPREFCFG");
+        }
+        Some(self.answer(cmd))
     }
 
     /// The reply body for `cmd` (without the final result), applying writes.
@@ -228,6 +358,33 @@ impl FakeState {
     }
 }
 
+/// Radio tuning as a modem fresh from the factory reports it.
+fn default_cfg() -> std::collections::BTreeMap<String, String> {
+    [
+        ("disable_lte_ca", "0"),
+        ("disable_nr_ca", "0"),
+        ("dis_4mimo_enable", "0"),
+        ("nr5g_4mimo_enable", "1"),
+        ("nr5g_ul_256qam", "1,1"),
+        ("dss_enable", "1"),
+        ("nrdc_mode", "0"),
+        ("rat_acq_order", "NR5G:LTE:WCDMA"),
+        ("lte_cdrx", "1,1"),
+        ("nr5g_cdrx", "1"),
+        ("rrc_inactive", "1"),
+        ("ue_usage_setting", "1"),
+        ("overheat_ind", "1"),
+        ("lte_band_priority", "0"),
+        ("nr5g_band_priority", "0"),
+        ("nr5g_pref_freq_list", "0"),
+        ("nr5g_earfcn_lock", "0"),
+        ("event_a3_offset", "1,6"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect()
+}
+
 fn socketpair() -> Result<(RawFd, RawFd), String> {
     let mut fds = [0 as RawFd; 2];
     let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr()) };
@@ -273,21 +430,21 @@ fn serve(fd: RawFd, state: Arc<Mutex<FakeState>>) {
                 match st.rule_for(&cmd) {
                     Some(Fail::Drop) => (None, 0),
                     Some(Fail::ApplyDrop) => {
-                        st.answer(&cmd);
+                        st.answer_checked(&cmd);
                         (None, 0)
                     }
                     Some(Fail::Error) => (Some("\r\nERROR\r\n".to_string()), 0),
                     Some(Fail::Cme(n)) => (Some(format!("\r\n+CME ERROR: {n}\r\n")), 0),
                     Some(Fail::ApplyError) => {
-                        st.answer(&cmd);
+                        st.answer_checked(&cmd);
                         (Some("\r\nERROR\r\n".to_string()), 0)
                     }
                     Some(Fail::ApplyCme(n)) => {
-                        st.answer(&cmd);
+                        st.answer_checked(&cmd);
                         (Some(format!("\r\n+CME ERROR: {n}\r\n")), 0)
                     }
-                    Some(Fail::Delay(ms)) => (Some(ok(st.answer(&cmd))), ms),
-                    None => (Some(ok(st.answer(&cmd))), 0),
+                    Some(Fail::Delay(ms)) => (Some(st.answer_checked(&cmd).map(ok).unwrap_or_else(|| "\r\nERROR\r\n".into())), ms),
+                    None => (Some(st.answer_checked(&cmd).map(ok).unwrap_or_else(|| "\r\nERROR\r\n".into())), 0),
                 }
             };
             if delay > 0 {
