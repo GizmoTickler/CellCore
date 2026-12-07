@@ -29,6 +29,23 @@ Description: wgcf is an unofficial, cross-platform CLI for Cloudflare Warp
 
 
 Package: sdxpinn-cellcore
+Version: 3.1.0-1
+Architecture: sdxpinn
+Maintainer: GizmoTickler <gizmotickler@users.noreply.github.com>
+Source: github.com/GizmoTickler/CellCore
+License: GPL-3.0-only
+Depends: libc, uci, ubus, uhttpd, msmtp, ca-bundle, ca-certificates
+Conflicts: sdxpinn-quecmanager, sdxpinn-quecmanager-beta, sdxpinn-console-menu
+Replaces: sdxpinn-quecmanager-beta, sdxpinn-quecmanager, sdxpinn-patch, socat-at-bridge, sdxpinn-console-menu
+Provides: sdxpinn-quecmanager-beta
+MD5Sum: 5b277977ecd2b8774c7f065a13b72f7e
+SHA256sum: cf69669dc26d55c58c371d586c8ef783cb59bef2e06bad73063c4922f7071a5f
+Size: 5765492
+Filename: sdxpinn-cellcore_3.1.0-1_sdxpinn.ipk
+Description: CellCore — static Rust cellular gateway daemon (cellcored) and React 19 UI with native QRTR/QMI data plane for Quectel RM55x SDX75 modems
+
+
+Package: sdxpinn-cellcore
 Version: 3.0.2-1
 Architecture: sdxpinn
 Maintainer: GizmoTickler <gizmotickler@users.noreply.github.com>
@@ -42,23 +59,6 @@ MD5Sum: 70c27e85ab3a6777cdc24ebead3a7a7f
 SHA256sum: 3684cbf349c4305228e0e7262ccc9c27ab2c52ed2e89a8b3193ef7ae9a6e86bf
 Size: 5737447
 Filename: sdxpinn-cellcore_3.0.2-1_sdxpinn.ipk
-Description: CellCore — static Rust cellular gateway daemon (cellcored) and React 19 UI with native QRTR/QMI data plane for Quectel RM55x SDX75 modems
-
-
-Package: sdxpinn-cellcore
-Version: 3.0.1-3
-Architecture: sdxpinn
-Maintainer: GizmoTickler <gizmotickler@users.noreply.github.com>
-Source: github.com/GizmoTickler/CellCore
-License: GPL-3.0-only
-Depends: libc, uci, ubus, uhttpd, msmtp, ca-bundle, ca-certificates
-Conflicts: sdxpinn-quecmanager, sdxpinn-quecmanager-beta, sdxpinn-console-menu
-Replaces: sdxpinn-quecmanager-beta, sdxpinn-quecmanager, sdxpinn-patch, socat-at-bridge, sdxpinn-console-menu
-Provides: sdxpinn-quecmanager-beta
-MD5Sum: 3a5672a68148f2dc21fbfd91361fb332
-SHA256sum: 393d0ea4fb98c917575ad4791ac79c3c3aca058f09b184e5c3fb911e86a24ef3
-Size: 5734594
-Filename: sdxpinn-cellcore_3.0.1-3_sdxpinn.ipk
 Description: CellCore — static Rust cellular gateway daemon (cellcored) and React 19 UI with native QRTR/QMI data plane for Quectel RM55x SDX75 modems
 
 
