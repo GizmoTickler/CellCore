@@ -4513,19 +4513,10 @@ pub async fn post_latency(State(ctx): State<HttpCtx>, Json(body): Json<LatencyCf
     Json(serde_json::json!({ "status": "success" })).into_response()
 }
 
-#[derive(Deserialize, Default)]
-pub struct SpeedtestServersQuery {
-    #[serde(default)]
-    refresh: Option<String>,
-}
-
-/// The nearest Ookla servers (`?refresh=1` skips the 10-minute cache).
-pub async fn get_speedtest_servers(Query(q): Query<SpeedtestServersQuery>) -> Response {
-    let refresh = matches!(q.refresh.as_deref(), Some("1" | "true"));
-    match crate::speedtest::ookla_servers(refresh).await {
-        Ok(servers) => Json(serde_json::json!({ "status": "success", "servers": servers })).into_response(),
-        Err(e) => err_resp(StatusCode::BAD_GATEWAY, e),
-    }
+/// Neither engine has a server list (Cloudflare is anycast; M-Lab picks the
+/// nearest machine per run).
+pub async fn get_speedtest_servers() -> Response {
+    Json(serde_json::json!({ "status": "success", "servers": [] })).into_response()
 }
 
 #[derive(Deserialize, Default)]
@@ -4561,11 +4552,11 @@ pub async fn post_speedtest_start(
             Err(e) => return err_resp(StatusCode::BAD_REQUEST, format!("Invalid JSON body: {e}")),
         }
     };
-    let (engine, server_id) = match crate::speedtest::parse_start(req.engine.as_deref(), req.server_id) {
+    let engine = match crate::speedtest::parse_start(req.engine.as_deref(), req.server_id) {
         Ok(v) => v,
         Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
     };
-    match start_speedtest(ctx.app.clone(), engine, server_id).await {
+    match start_speedtest(ctx.app.clone(), engine).await {
         Ok(()) => Json(serde_json::json!({ "status": "started" })).into_response(),
         Err(e) => err_resp(StatusCode::CONFLICT, e),
     }

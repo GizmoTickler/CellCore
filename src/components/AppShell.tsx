@@ -582,7 +582,7 @@ export function AppShell({ route, children }: { route: NavRoute; onNavigate?: (r
         id: "speedtest",
         label: "Run a speedtest",
         hint: "Throughput and loaded latency grade",
-        keywords: "speed test bandwidth cloudflare ookla bufferbloat",
+        keywords: "speed test bandwidth cloudflare mlab m-lab ndt bufferbloat",
         icon: <Gauge className="h-4 w-4" />,
         run: () => {
           window.location.hash = hrefFor("/diagnostics", "speedtest");

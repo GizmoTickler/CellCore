@@ -1627,7 +1627,7 @@ async fn speedtest_start_rejects_malformed_unknown_and_wrong_content_type_withou
         send_raw(Some("application/json"), br#"{"engine":"speedtest-cli"}"#.to_vec()).await,
         StatusCode::BAD_REQUEST
     );
-    // A server number only means something for Ookla.
+    // No engine takes a server number.
     assert_eq!(
         send_raw(Some("application/json"), br#"{"engine":"cloudflare","serverId":5}"#.to_vec()).await,
         StatusCode::BAD_REQUEST

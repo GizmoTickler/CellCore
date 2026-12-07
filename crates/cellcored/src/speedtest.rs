@@ -23,8 +23,7 @@ use crate::{
     },
 };
 
-mod ookla;
-pub use ookla::{OoklaServer, format_servers as format_ookla_servers, nearby_servers as ookla_servers};
+mod mlab;
 
 pub const SPEEDTEST_HISTORY_PATH: &str = "/etc/cellcore/speedtest_history.json";
 
@@ -244,51 +243,51 @@ async fn finish_speedtest_slot(state: &AppState, run_id: u64) -> bool {
 pub enum Engine {
     /// Cloudflare's edge (`speed.cloudflare.com`); recorded as `native`.
     Cloudflare,
-    /// The nearest (or a chosen) Ookla Speedtest server.
-    Ookla,
+    /// The nearest M-Lab (Measurement Lab) NDT7 server.
+    Mlab,
 }
 
 impl Engine {
-    /// `auto`, `native`, `cloudflare` or nothing: Cloudflare; `ookla`: Ookla.
+    /// `auto`, `native`, `cloudflare` or nothing: Cloudflare; `mlab` (`m-lab`, `ndt7`): M-Lab.
     pub fn parse(s: Option<&str>) -> Result<Self, String> {
         match s.map(str::trim).unwrap_or("") {
             "" | "auto" | "native" | "cloudflare" => Ok(Self::Cloudflare),
-            "ookla" => Ok(Self::Ookla),
-            other => Err(format!("Unsupported speedtest engine {other:?} (use \"cloudflare\" or \"ookla\")")),
+            "mlab" | "m-lab" | "ndt7" => Ok(Self::Mlab),
+            "ookla" => Err("Ookla is no longer offered: its terms do not allow it on a modem (use \"cloudflare\" or \"mlab\")".into()),
+            other => Err(format!("Unsupported speedtest engine {other:?} (use \"cloudflare\" or \"mlab\")")),
         }
     }
 }
 
-/// Check a start request (HTTP and `cellctl`): a positive server number,
-/// for Ookla only.
-pub fn parse_start(engine: Option<&str>, server_id: Option<i64>) -> Result<(Engine, Option<i64>), String> {
-    if server_id.is_some_and(|id| id <= 0) {
-        return Err("serverId must be a positive server number".into());
-    }
+/// Check a start request (HTTP and `cellctl`). Neither engine takes a
+/// server number (Cloudflare is anycast, M-Lab picks the nearest machine).
+pub fn parse_start(engine: Option<&str>, server_id: Option<i64>) -> Result<Engine, String> {
     let engine = Engine::parse(engine)?;
-    if server_id.is_some() && engine != Engine::Ookla {
-        return Err("serverId applies to the ookla engine only".into());
+    if server_id.is_some() {
+        return Err("serverId is not supported: the server is chosen automatically".into());
     }
-    Ok((engine, server_id))
+    Ok(engine)
 }
 
 /// What one run measures against.
 enum RunPlan {
     Cloudflare { host: String, port: u16 },
-    /// `servers`: the list to choose from (fetched from Ookla when `None`).
-    Ookla { server_id: Option<i64>, servers: Option<Vec<OoklaServer>> },
+    /// `targets`: the machines to use (from M-Lab's locate service when `None`).
+    Mlab { targets: Option<Vec<mlab::Target>> },
 }
 
 /// The wire protocol the transfer streams and latency probes speak.
 enum Proto {
     Cloudflare { host: String, meas_id: u64, probe_path: ProbePath },
-    Ookla,
+    /// One WebSocket per direction (the NDT7 design); latency comes from
+    /// the server's TCP_INFO (download) and ours (upload).
+    Mlab(Arc<mlab::Session>),
 }
 
-pub async fn start_speedtest(state: AppState, engine: Engine, server_id: Option<i64>) -> Result<(), String> {
+pub async fn start_speedtest(state: AppState, engine: Engine) -> Result<(), String> {
     let plan = match engine {
         Engine::Cloudflare => RunPlan::Cloudflare { host: NATIVE_DEFAULT_HOST.to_string(), port: NATIVE_DEFAULT_PORT },
-        Engine::Ookla => RunPlan::Ookla { server_id, servers: None },
+        Engine::Mlab => RunPlan::Mlab { targets: None },
     };
     start_run(state, plan, None).await
 }
@@ -668,6 +667,29 @@ fn read_tcp_bytes_acked(_fd: std::os::fd::RawFd) -> Option<u64> {
     None
 }
 
+/// Smoothed RTT of a socket, in µs (TCP_INFO `tcpi_rtt`).
+#[cfg(target_os = "linux")]
+fn read_tcp_rtt_us(fd: std::os::fd::RawFd) -> Option<u32> {
+    let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::tcp_info>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_INFO,
+            (&mut info as *mut libc::tcp_info).cast::<libc::c_void>(),
+            &mut len,
+        )
+    };
+    let needed = std::mem::offset_of!(libc::tcp_info, tcpi_rtt) + std::mem::size_of::<u32>();
+    (rc == 0 && (len as usize) >= needed).then_some(info.tcpi_rtt)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_tcp_rtt_us(_fd: std::os::fd::RawFd) -> Option<u32> {
+    None
+}
+
 pub fn compute_probe_loss_pct(sent: u64, failed: u64) -> Option<f64> {
     if sent == 0 {
         return None;
@@ -918,6 +940,9 @@ async fn start_run(state: AppState, plan: RunPlan, custom_durations: Option<Nati
     if pid_guard.is_some() {
         return Err("Speedtest is already running".into());
     }
+    if matches!(plan, RunPlan::Mlab { .. }) {
+        mlab::claim_daily_slot()?;
+    }
     let run_id = NEXT_SPEEDTEST_RUN_ID.fetch_add(1, Ordering::Relaxed);
     let (cancel_tx, cancel_rx) = watch::channel(false);
     if !claim_against(&SPEEDTEST_RUNNING, &BENCH_RUNNING) {
@@ -930,7 +955,7 @@ async fn start_run(state: AppState, plan: RunPlan, custom_durations: Option<Nati
     drop(pid_guard);
 
     let hist_path = crate::paths::p(SPEEDTEST_HISTORY_PATH);
-    let durs = custom_durations.unwrap_or_default();
+    let custom = custom_durations;
 
     {
         let mut live = state.speedtest_live.write().await;
@@ -946,10 +971,10 @@ async fn start_run(state: AppState, plan: RunPlan, custom_durations: Option<Nati
                 live.server_name = Some("Cloudflare Edge (Native Rust)".into());
                 live.isp = Some("Cloudflare Anycast".into());
             }
-            RunPlan::Ookla { .. } => {
-                live.engine = Some("ookla".into());
+            RunPlan::Mlab { .. } => {
+                live.engine = Some("mlab".into());
                 live.phase = "servers".into();
-                live.server_name = Some("Ookla Speedtest".into());
+                live.server_name = Some("M-Lab".into());
             }
         }
         broadcast_speedtest(&state, &live);
@@ -957,10 +982,10 @@ async fn start_run(state: AppState, plan: RunPlan, custom_durations: Option<Nati
 
     tokio::spawn(async move {
         let res = match plan {
-            RunPlan::Cloudflare { host, port } => run_native_pipeline(&state, &host, port, &hist_path, durs, cancel_rx).await,
-            RunPlan::Ookla { server_id, servers } => {
-                ookla::run_pipeline(&state, servers, server_id, &hist_path, durs, cancel_rx).await
+            RunPlan::Cloudflare { host, port } => {
+                run_native_pipeline(&state, &host, port, &hist_path, custom.unwrap_or_default(), cancel_rx).await
             }
+            RunPlan::Mlab { targets } => mlab::run_pipeline(&state, targets, &hist_path, custom, cancel_rx).await,
         };
         let still_owner = finish_speedtest_slot(&state, run_id).await;
         if still_owner && let Err(msg) = res {
@@ -1305,17 +1330,23 @@ async fn run_native_transfer_phase(
             (Proto::Cloudflare { host, meas_id, .. }, Some(payload)) => {
                 workers.spawn(native_ul_worker(addr, host.clone(), *meas_id, dev, payload, b, rx));
             }
-            (Proto::Ookla, None) => {
-                workers.spawn(ookla::dl_worker(addr, dev, b, rx));
+            (Proto::Mlab(session), None) => {
+                let samples = Arc::clone(&rtt_samples);
+                workers.spawn(mlab::dl_worker(Arc::clone(session), addr, dev, b, samples, rx));
             }
-            (Proto::Ookla, Some(payload)) => {
-                workers.spawn(ookla::ul_worker(addr, dev, payload, b, rx));
+            (Proto::Mlab(session), Some(_)) => {
+                let samples = Arc::clone(&rtt_samples);
+                workers.spawn(mlab::ul_worker(Arc::clone(session), addr, dev, b, samples, rx));
             }
+        }
+        if matches!(proto, Proto::Mlab(_)) {
+            break;
         }
     }
     let samples = Arc::clone(&rtt_samples);
     match proto {
-        Proto::Cloudflare { host, meas_id, probe_path } => workers.spawn(native_loaded_ping_worker(
+        Proto::Cloudflare { host, meas_id, probe_path } => {
+            workers.spawn(native_loaded_ping_worker(
             addr,
             host.clone(),
             *meas_id,
@@ -1325,15 +1356,11 @@ async fn run_native_transfer_phase(
             probes_sent,
             probes_failed,
             phase_stop_rx,
-        )),
-        Proto::Ookla => workers.spawn(ookla::loaded_ping_worker(
-            addr,
-            bypass_dev,
-            samples,
-            probes_sent,
-            probes_failed,
-            phase_stop_rx,
-        )),
+            ));
+        }
+        Proto::Mlab(_) => {
+            drop((samples, probes_sent, probes_failed, phase_stop_rx, bypass_dev));
+        }
     };
 
     let start = Instant::now();
@@ -1401,6 +1428,12 @@ async fn run_native_transfer_phase(
         }
 
         if elapsed >= total_dur {
+            break;
+        }
+        // NDT7 servers end the test themselves; stop with them so the idle
+        // tail does not dilute the rate.
+        while workers.try_join_next().is_some() {}
+        if workers.is_empty() {
             break;
         }
     }

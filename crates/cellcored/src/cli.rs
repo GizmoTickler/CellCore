@@ -620,7 +620,7 @@ pub fn run_cellctl(args: &[String]) -> i32 {
         "security" => crate::hardening::run_cli(&args[1..]),
         "dataplane-restore" => crate::dataplane::run_dataplane_restore_cli(),
         _ => {
-            eprintln!("Usage: cellctl <status|metrics [--at]|at <CMD>|reconcile|dataplane-restore|verify [--expect-wan 0|1] [--expect-version V] [--timeout SECS]|upgrade [--check | --yes [--allow-downgrade] [--version V]]|acme <status|config|issue|reset>|security <audit|harden>|overlay <status|pivot|remount-rw|revert>|firmware-flash <status|inspect|flash|switch|rollback|confirm>|speedtest [cloudflare|ookla] [--server ID] [--json]|speedtest servers [--refresh]|speedtest stop|lan>");
+            eprintln!("Usage: cellctl <status|metrics [--at]|at <CMD>|reconcile|dataplane-restore|verify [--expect-wan 0|1] [--expect-version V] [--timeout SECS]|upgrade [--check | --yes [--allow-downgrade] [--version V]]|acme <status|config|issue|reset>|security <audit|harden>|overlay <status|pivot|remount-rw|revert>|firmware-flash <status|inspect|flash|switch|rollback|confirm>|speedtest [cloudflare|mlab] [--json]|speedtest stop|lan>");
             2
         }
     }
@@ -629,11 +629,12 @@ pub fn run_cellctl(args: &[String]) -> i32 {
 /// Send one read-only request to the running daemon and print its output.
 /// Nothing goes to stdout on failure (a caller writing a `.prom` file must
 /// not get an error string as exposition text).
-const SPEEDTEST_USAGE: &str = "Usage: cellctl speedtest [cloudflare|ookla] [--server ID] [--json]
-       cellctl speedtest servers [--refresh]   nearby Ookla servers
+const SPEEDTEST_USAGE: &str = "Usage: cellctl speedtest [cloudflare|mlab] [--json]
        cellctl speedtest stop
 Runs the daemon's built-in speed test (the console's Speed test page) and prints the result.
---server picks an Ookla server by number (implies ookla); Ctrl-C stops the run.";
+cloudflare (default): Cloudflare's edge, eight connections. mlab: the nearest M-Lab NDT7
+server, one connection per direction; M-Lab publishes each test's results, including your
+public IP address, and allows 40 tests a day. Ctrl-C stops the run.";
 
 /// A whole run can take ~30 s; give up (and stop it) well after that.
 const SPEEDTEST_CLI_DEADLINE: Duration = Duration::from_secs(180);
@@ -644,27 +645,18 @@ extern "C" fn speedtest_on_sigint(_: libc::c_int) {
     SPEEDTEST_INTERRUPTED.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// Parsed `cellctl speedtest` run arguments: (engine, server, json).
-fn parse_speedtest_args(args: &[String]) -> Result<(Option<String>, Option<i64>, bool), String> {
+/// Parsed `cellctl speedtest` run arguments: (engine, json).
+fn parse_speedtest_args(args: &[String]) -> Result<(Option<String>, bool), String> {
     let mut engine: Option<String> = None;
-    let mut server_id = None;
     let mut json = false;
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
+    for a in args {
         match a.as_str() {
-            "cloudflare" | "ookla" if engine.is_none() => engine = Some(a.clone()),
-            "--server" => match it.next().and_then(|v| v.parse::<i64>().ok()).filter(|id| *id > 0) {
-                Some(id) => server_id = Some(id),
-                None => return Err("--server needs a positive server number".into()),
-            },
+            "cloudflare" | "mlab" if engine.is_none() => engine = Some(a.clone()),
             "--json" => json = true,
             other => return Err(format!("unexpected argument {other:?}")),
         }
     }
-    if server_id.is_some() && engine.is_none() {
-        engine = Some("ookla".into());
-    }
-    Ok((engine, server_id, json))
+    Ok((engine, json))
 }
 
 /// Daemon-relayed text (partly from remote servers) with control
@@ -684,9 +676,12 @@ fn speedtest_phase_line(phase: &str, live: &serde_json::Value) -> Option<String>
     };
     Some(match phase {
         "starting" => "starting…".into(),
-        "servers" => "choosing the nearest Ookla server…".into(),
+        "servers" => "finding the nearest M-Lab server…".into(),
         "ping" => format!("server: {}; measuring latency…", clean(&server())),
-        "download" => "measuring download…".into(),
+        "download" => match live["serverLocation"].as_str().filter(|l| !l.is_empty()) {
+            Some(_) if live["engine"] == "mlab" => format!("server: {}; measuring download…", clean(&server())),
+            _ => "measuring download…".into(),
+        },
         "upload" => "measuring upload…".into(),
         _ => return None,
     })
@@ -724,28 +719,17 @@ fn speedtest_cmd(args: &[String]) -> i32 {
             println!("{SPEEDTEST_USAGE}");
             return 0;
         }
-        Some("servers") => {
-            let refresh = match args.get(1).map(String::as_str) {
-                None => false,
-                Some("--refresh") => true,
-                Some(_) => {
-                    eprintln!("{SPEEDTEST_USAGE}");
-                    return 2;
-                }
-            };
-            return print_ipc_output(&IpcRequest::SpeedtestServers { refresh }, IPC_STATUS_TIMEOUT);
-        }
         Some("stop") => return print_ipc_output(&IpcRequest::SpeedtestStop, IPC_QUICK_TIMEOUT),
         _ => {}
     }
-    let (engine, server_id, json) = match parse_speedtest_args(args) {
+    let (engine, json) = match parse_speedtest_args(args) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("cellctl speedtest: {e}\n{SPEEDTEST_USAGE}");
             return 2;
         }
     };
-    match call_daemon_sync_timeout(&IpcRequest::SpeedtestStart { engine, server_id }, IPC_ACTION_TIMEOUT) {
+    match call_daemon_sync_timeout(&IpcRequest::SpeedtestStart { engine, server_id: None }, IPC_ACTION_TIMEOUT) {
         Ok(r) if r.ok => {}
         Ok(r) => return err_line(&format!("error=request_failed {}", r.error.unwrap_or_default())),
         Err(e) => return err_line(&format!("error=daemon_unavailable {e}")),
@@ -998,13 +982,10 @@ mod tests {
     #[test]
     fn speedtest_cli_arguments() {
         let a = |v: &[&str]| parse_speedtest_args(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-        assert_eq!(a(&[]), Ok((None, None, false)));
-        assert_eq!(a(&["ookla"]), Ok((Some("ookla".into()), None, false)));
-        assert_eq!(a(&["cloudflare", "--json"]), Ok((Some("cloudflare".into()), None, true)));
-        // --server implies Ookla; the daemon refuses it with Cloudflare.
-        assert_eq!(a(&["--server", "1834"]), Ok((Some("ookla".into()), Some(1834), false)));
-        assert_eq!(a(&["cloudflare", "--server", "1834"]), Ok((Some("cloudflare".into()), Some(1834), false)));
-        for bad in [&["--server"][..], &["--server", "x"], &["--server", "0"], &["fast"], &["ookla", "ookla"]] {
+        assert_eq!(a(&[]), Ok((None, false)));
+        assert_eq!(a(&["mlab"]), Ok((Some("mlab".into()), false)));
+        assert_eq!(a(&["cloudflare", "--json"]), Ok((Some("cloudflare".into()), true)));
+        for bad in [&["--server", "1"][..], &["ookla"], &["fast"], &["mlab", "mlab"], &["servers"]] {
             assert!(a(bad).is_err(), "{bad:?}");
         }
     }
@@ -1012,14 +993,14 @@ mod tests {
     #[test]
     fn speedtest_cli_result_lines() {
         let live = serde_json::json!({
-            "phase": "complete", "engine": "ookla", "serverName": "T-Mobile", "serverLocation": "Elgin, IL",
+            "phase": "complete", "engine": "mlab", "serverName": "M-Lab", "serverLocation": "Columbus, US",
             "downloadMbps": 1021.84, "uploadMbps": 152.72, "pingMs": 32.99, "jitterMs": 4.37,
             "dlLatencyIqm": 202.47, "ulLatencyIqm": null, "packetLoss": 0.0, "bufferbloatGrade": "F",
             "externalIp": null
         });
         assert_eq!(
             format_speedtest_result(&live),
-            "engine=ookla\nserver=T-Mobile\nserver_location=Elgin, IL\ndownload_mbps=1021.84\nupload_mbps=152.72\nping_ms=32.99\njitter_ms=4.37\ndownload_latency_ms=202.47\npacket_loss_pct=0\nbufferbloat=F\n"
+            "engine=mlab\nserver=M-Lab\nserver_location=Columbus, US\ndownload_mbps=1021.84\nupload_mbps=152.72\nping_ms=32.99\njitter_ms=4.37\ndownload_latency_ms=202.47\npacket_loss_pct=0\nbufferbloat=F\n"
         );
         let evil = serde_json::json!({ "serverName": "A\u{1b}[31m\nengine=fake" });
         assert_eq!(format_speedtest_result(&evil), "server=A[31mengine=fake\n");
@@ -1027,7 +1008,7 @@ mod tests {
         assert_eq!(format_speedtest_result(&cf), "engine=cloudflare\ndownload_mbps=900\n");
         assert_eq!(
             speedtest_phase_line("ping", &live).as_deref(),
-            Some("server: T-Mobile (Elgin, IL); measuring latency…")
+            Some("server: M-Lab (Columbus, US); measuring latency…")
         );
         assert_eq!(speedtest_phase_line("complete", &live), None);
     }

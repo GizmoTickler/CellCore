@@ -154,7 +154,7 @@ None of the third-party `.ipk` archives below are installed automatically by `sd
 ### `ookla-speedtest` (v1.2.0) — **Removed from feed & repo history**
 
 - Former filename: `ookla-speedtest_1.2.0_aarch64_cortex-a53.ipk` (1,075,696 bytes, SHA-256 `ebe16686e6cf4e0753679d0bbb6e7010e37df61d58690a22c0f421002dfdda82`).
-- Reason for removal: Proprietary Ookla EULA binary statically linked against outdated mbed TLS 3.1.0. CellCore ships a built-in Rust speed test engine that measures against Cloudflare or Ookla Speedtest servers (3.1.0: the Ookla server protocol is spoken natively), and `cellctl speedtest` runs that engine; nothing runs `/usr/bin/speedtest` any more.
+- Reason for removal: Proprietary Ookla EULA binary statically linked against outdated mbed TLS 3.1.0. CellCore ships a built-in Rust speed test engine that measures against Cloudflare or M-Lab (NDT7), and `cellctl speedtest` runs that engine; nothing runs `/usr/bin/speedtest`. Ookla is not used: the official CLI's EULA forbids use on a router or modem, and Ookla's terms of use rule out third-party clients (the 3.1.0 native Ookla engine was removed in 3.1.1).
 
 ### `kmod-wireguard` (v1) — **Removed in v1.8.0**
 

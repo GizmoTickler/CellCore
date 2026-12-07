@@ -163,9 +163,10 @@ dependencies = [
 
 [[package]]
 name = "cellcored"
-version = "3.1.0"
+version = "3.1.1"
 dependencies = [
  "axum",
+ "bytes",
  "ed25519-dalek",
  "flate2",
  "futures-util",
@@ -181,6 +182,7 @@ dependencies = [
  "sha2 0.10.9",
  "tokio",
  "tokio-rustls",
+ "tokio-tungstenite",
  "tower",
  "tower-http",
 ]

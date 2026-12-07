@@ -247,11 +247,6 @@ pub enum IpcRequest {
     /// `GET /api/v1/speedtest/history`).
     SpeedtestStatus,
     SpeedtestStop,
-    /// The nearby Ookla servers, one per line.
-    SpeedtestServers {
-        #[serde(default)]
-        refresh: bool,
-    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -507,7 +502,7 @@ pub(crate) async fn dispatch_ipc(
         },
         IpcRequest::SpeedtestStart { engine, server_id } => {
             let started = match crate::speedtest::parse_start(engine.as_deref(), server_id) {
-                Ok((engine, server_id)) => crate::speedtest::start_speedtest(state.clone(), engine, server_id).await,
+                Ok(engine) => crate::speedtest::start_speedtest(state.clone(), engine).await,
                 Err(e) => Err(e),
             };
             match started {
@@ -530,14 +525,6 @@ pub(crate) async fn dispatch_ipc(
             let _ = crate::speedtest::stop_speedtest(&state).await;
             IpcResponse { ok: true, output: "stopped\n".into(), error: None }
         }
-        IpcRequest::SpeedtestServers { refresh } => match crate::speedtest::ookla_servers(refresh).await {
-            Ok(list) => IpcResponse {
-                ok: true,
-                output: crate::speedtest::format_ookla_servers(&list),
-                error: None,
-            },
-            Err(e) => IpcResponse { ok: false, output: String::new(), error: Some(e) },
-        },
         IpcRequest::BenchSpeedtest => match crate::speedtest::bench_loopback().await {
             Ok(output) => IpcResponse { ok: true, output, error: None },
             Err(e) => IpcResponse { ok: false, output: String::new(), error: Some(e) },
@@ -1191,8 +1178,8 @@ lte_rsrq_db=\nnr_band=n41\nnr_rsrp_dbm=-101\nnr_sinr_db=9\nnr_rsrq_db=-11\n"
                 };
                 for (req, want) in [
                     (start(Some("fast"), None), "Unsupported speedtest engine"),
-                    (start(Some("cloudflare"), Some(5)), "ookla engine only"),
-                    (start(Some("ookla"), Some(-1)), "positive server number"),
+                    (start(Some("cloudflare"), Some(5)), "serverId is not supported"),
+                    (start(Some("ookla"), None), "no longer offered"),
                 ] {
                     let r = dispatch_ipc(app.clone(), req, false).await;
                     assert!(!r.ok && r.error.as_deref().unwrap_or("").contains(want), "{r:?}");
@@ -1217,8 +1204,8 @@ lte_rsrq_db=\nnr_band=n41\nnr_rsrp_dbm=-101\nnr_sinr_db=9\nnr_rsrq_db=-11\n"
         ));
         assert_eq!(serde_json::to_string(&IpcRequest::BenchSpeedtest).unwrap(), r#"{"op":"bench-speedtest"}"#);
         assert!(matches!(
-            serde_json::from_str::<IpcRequest>(r#"{"op":"speedtest-start","engine":"ookla","server_id":7}"#).unwrap(),
-            IpcRequest::SpeedtestStart { engine: Some(ref e), server_id: Some(7) } if e == "ookla"
+            serde_json::from_str::<IpcRequest>(r#"{"op":"speedtest-start","engine":"mlab"}"#).unwrap(),
+            IpcRequest::SpeedtestStart { engine: Some(ref e), server_id: None } if e == "mlab"
         ));
         assert!(matches!(
             serde_json::from_str::<IpcRequest>(r#"{"op":"speedtest-start"}"#).unwrap(),

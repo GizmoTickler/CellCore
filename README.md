@@ -130,4 +130,4 @@ cellctl upgrade --yes --allow-downgrade          # only way to install an older 
 
 ## License & Acknowledgments
 
-Released under the [GNU General Public License v3.0](LICENSE) (`GPL-3.0-only`). Clean-room Rust + TypeScript implementation inspired by concepts from `QuecManager-JS` (Copyright 2024 Russel Yasol, MIT License) and the SDX75 OpenWrt modem community.
+Released under the [GNU General Public License v3.0](LICENSE) (`GPL-3.0-only`). What the speed test shares with third parties is described in [PRIVACY.md](PRIVACY.md). Clean-room Rust + TypeScript implementation inspired by concepts from `QuecManager-JS` (Copyright 2024 Russel Yasol, MIT License) and the SDX75 OpenWrt modem community.
