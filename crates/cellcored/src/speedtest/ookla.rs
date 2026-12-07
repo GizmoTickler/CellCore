@@ -67,6 +67,12 @@ pub struct OoklaServer {
 
 static SERVER_CACHE: Mutex<Option<(Instant, Vec<OoklaServer>)>> = Mutex::new(None);
 
+/// Remote text made safe to show: control characters (escape sequences,
+/// newlines) dropped, trimmed, at most `max` characters.
+pub(crate) fn printable(s: &str, max: usize) -> String {
+    s.chars().filter(|c| !c.is_control()).collect::<String>().trim().chars().take(max).collect()
+}
+
 fn valid_host_port(hp: &str) -> bool {
     let Some((host, port)) = hp.rsplit_once(':') else {
         return false;
@@ -83,7 +89,7 @@ pub fn parse_server_list(body: &[u8]) -> Result<Vec<OoklaServer>, String> {
     let v: serde_json::Value =
         serde_json::from_slice(body).map_err(|e| format!("the Ookla server list is not JSON: {e}"))?;
     let arr = v.as_array().ok_or("the Ookla server list is not a JSON array")?;
-    let text = |s: &serde_json::Value, k: &str| s[k].as_str().unwrap_or("").trim().chars().take(80).collect::<String>();
+    let text = |s: &serde_json::Value, k: &str| printable(s[k].as_str().unwrap_or(""), 80);
     let mut out = Vec::new();
     for s in arr {
         let id = match &s["id"] {
@@ -194,7 +200,7 @@ async fn ping(stream: &mut TcpStream) -> Result<f64, String> {
     let t = Instant::now();
     let r = command(stream, &format!("PING {}", crate::auth::now_secs() * 1000), Duration::from_secs(3)).await?;
     if !r.starts_with("PONG") {
-        return Err(format!("unexpected answer to PING: {r:.40}"));
+        return Err(format!("unexpected answer to PING: {}", printable(&r, 40)));
     }
     Ok(round2(t.elapsed().as_secs_f64() * 1000.0))
 }
@@ -204,7 +210,7 @@ async fn open(addr: SocketAddr, dev: Option<&str>, notsent_lowat: Option<i32>) -
     let mut s = connect_native_socket(addr, dev, notsent_lowat).await?;
     let hello = command(&mut s, "HI", LINE_TIMEOUT).await?;
     if !hello.starts_with("HELLO") {
-        return Err(format!("not an Ookla server (answered {hello:.40})"));
+        return Err(format!("not an Ookla server (answered {})", printable(&hello, 40)));
     }
     Ok(s)
 }
@@ -644,6 +650,10 @@ mod tests {
         assert_eq!(list[0].distance_km, Some(22.0));
         assert_eq!(list[1].id, 7);
         assert_eq!(list[1].distance_km, Some(309.5));
+        let evil = br#"[{"id":"9","host":"d.example:8080","sponsor":"Evil\u001b[2J\nengine=fake","name":"X\r"}]"#;
+        let list = parse_server_list(evil).unwrap();
+        assert_eq!(list[0].sponsor, "Evil[2Jengine=fake");
+        assert_eq!(list[0].name, "X");
         assert!(parse_server_list(b"{}").is_err());
         assert!(parse_server_list(b"<html>").is_err());
     }

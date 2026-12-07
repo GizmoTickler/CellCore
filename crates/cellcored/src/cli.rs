@@ -667,6 +667,12 @@ fn parse_speedtest_args(args: &[String]) -> Result<(Option<String>, Option<i64>,
     Ok((engine, server_id, json))
 }
 
+/// Daemon-relayed text (partly from remote servers) with control
+/// characters dropped, so it cannot move the terminal or add output lines.
+fn clean(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
 /// One progress line for a phase of a running test (stderr).
 fn speedtest_phase_line(phase: &str, live: &serde_json::Value) -> Option<String> {
     let server = || {
@@ -679,7 +685,7 @@ fn speedtest_phase_line(phase: &str, live: &serde_json::Value) -> Option<String>
     Some(match phase {
         "starting" => "starting…".into(),
         "servers" => "choosing the nearest Ookla server…".into(),
-        "ping" => format!("server: {}; measuring latency…", server()),
+        "ping" => format!("server: {}; measuring latency…", clean(&server())),
         "download" => "measuring download…".into(),
         "upload" => "measuring upload…".into(),
         _ => return None,
@@ -691,7 +697,7 @@ fn speedtest_phase_line(phase: &str, live: &serde_json::Value) -> Option<String>
 fn format_speedtest_result(live: &serde_json::Value) -> String {
     let mut out = String::new();
     let mut line = |k: &str, v: Option<String>| {
-        if let Some(v) = v.filter(|v| !v.is_empty()) {
+        if let Some(v) = v.map(|v| clean(&v)).filter(|v| !v.is_empty()) {
             out.push_str(&format!("{k}={v}\n"));
         }
     };
@@ -784,7 +790,7 @@ fn speedtest_cmd(args: &[String]) -> i32 {
                 if json {
                     out(&format!("{live}\n"));
                 }
-                return err_line(&format!("error=speedtest_{phase} {}", live["error"].as_str().unwrap_or("")));
+                return err_line(&format!("error=speedtest_{} {}", clean(&phase), clean(live["error"].as_str().unwrap_or(""))));
             }
             _ => {}
         }
@@ -1015,6 +1021,8 @@ mod tests {
             format_speedtest_result(&live),
             "engine=ookla\nserver=T-Mobile\nserver_location=Elgin, IL\ndownload_mbps=1021.84\nupload_mbps=152.72\nping_ms=32.99\njitter_ms=4.37\ndownload_latency_ms=202.47\npacket_loss_pct=0\nbufferbloat=F\n"
         );
+        let evil = serde_json::json!({ "serverName": "A\u{1b}[31m\nengine=fake" });
+        assert_eq!(format_speedtest_result(&evil), "server=A[31mengine=fake\n");
         let cf = serde_json::json!({ "engine": "native", "downloadMbps": 900.0 });
         assert_eq!(format_speedtest_result(&cf), "engine=cloudflare\ndownload_mbps=900\n");
         assert_eq!(
