@@ -4513,14 +4513,24 @@ pub async fn post_latency(State(ctx): State<HttpCtx>, Json(body): Json<LatencyCf
     Json(serde_json::json!({ "status": "success" })).into_response()
 }
 
-pub async fn get_speedtest_servers() -> Response {
-    Json(serde_json::json!({ "status": "success", "servers": [] })).into_response()
+#[derive(Deserialize, Default)]
+pub struct SpeedtestServersQuery {
+    #[serde(default)]
+    refresh: Option<String>,
+}
+
+/// The nearest Ookla servers (`?refresh=1` skips the 10-minute cache).
+pub async fn get_speedtest_servers(Query(q): Query<SpeedtestServersQuery>) -> Response {
+    let refresh = matches!(q.refresh.as_deref(), Some("1" | "true"));
+    match crate::speedtest::ookla_servers(refresh).await {
+        Ok(servers) => Json(serde_json::json!({ "status": "success", "servers": servers })).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_GATEWAY, e),
+    }
 }
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpeedtestStartReq {
-    #[allow(dead_code)]
     server_id: Option<i64>,
     engine: Option<String>,
 }
@@ -4554,15 +4564,14 @@ pub async fn post_speedtest_start(
     if req.server_id.is_some_and(|id| id <= 0) {
         return err_resp(StatusCode::BAD_REQUEST, "serverId must be a positive server number");
     }
-    if let Some(other) = req.engine.as_deref().map(str::trim).filter(|s| !s.is_empty())
-        && !matches!(other, "auto" | "native")
-    {
-        return err_resp(
-            StatusCode::BAD_REQUEST,
-            format!("Unsupported speedtest engine {other:?} (CellCore uses the built-in native engine)"),
-        );
+    let engine = match crate::speedtest::Engine::parse(req.engine.as_deref()) {
+        Ok(e) => e,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+    };
+    if req.server_id.is_some() && engine != crate::speedtest::Engine::Ookla {
+        return err_resp(StatusCode::BAD_REQUEST, "serverId applies to the ookla engine only");
     }
-    match start_speedtest(ctx.app.clone()).await {
+    match start_speedtest(ctx.app.clone(), engine, req.server_id).await {
         Ok(()) => Json(serde_json::json!({ "status": "started" })).into_response(),
         Err(e) => err_resp(StatusCode::CONFLICT, e),
     }

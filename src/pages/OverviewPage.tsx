@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Check, RefreshCw } from "lucide-react";
 import { apiFetch } from "../lib/api";
 import { disruptiveFetch, isCancelled } from "../lib/disruptive";
+import { speedtestStartBody } from "../lib/speedtest-pref";
 import { bitrateParts, fmtSigned } from "../lib/format.ts";
 import { ratLabel, type LinkState } from "../lib/link-verdict.ts";
 import { getBandMetadata } from "../lib/parsers";
@@ -286,7 +287,7 @@ const ThroughputSection = React.memo(function ThroughputSection() {
   async function startSpeedtest() {
     setBusy(true);
     try {
-      await disruptiveFetch("speedtest", "/api/v1/speedtest/start", { method: "POST", body: JSON.stringify({}) });
+      await disruptiveFetch("speedtest", "/api/v1/speedtest/start", { method: "POST", body: speedtestStartBody() });
       resetSpeedtest();
     } catch (e) {
       if (!isCancelled(e)) toast("Speedtest failed to start", "error", e instanceof Error ? e.message : undefined);

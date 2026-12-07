@@ -1624,7 +1624,12 @@ async fn speedtest_start_rejects_malformed_unknown_and_wrong_content_type_withou
         StatusCode::BAD_REQUEST
     );
     assert_eq!(
-        send_raw(Some("application/json"), br#"{"engine":"ookla"}"#.to_vec()).await,
+        send_raw(Some("application/json"), br#"{"engine":"speedtest-cli"}"#.to_vec()).await,
+        StatusCode::BAD_REQUEST
+    );
+    // A server number only means something for Ookla.
+    assert_eq!(
+        send_raw(Some("application/json"), br#"{"engine":"cloudflare","serverId":5}"#.to_vec()).await,
         StatusCode::BAD_REQUEST
     );
     assert!(!marker.exists(), "invalid POST /api/v1/speedtest/start must never spawn speedtest");

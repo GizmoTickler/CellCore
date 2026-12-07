@@ -7,9 +7,77 @@ import { cn } from "../../lib/utils";
 import { useWsStore } from "../../stores/ws-store";
 import { useToastStore } from "../../stores/toast-store";
 import type { SpeedtestRun } from "../../types/cellcore";
-import { Button, Callout, Card, CardHeader, Cols, DataTable, EmptyState, Fact, Facts, KV, KVGrid, Meter, Modal, StateWord, Tag, Term, type Column } from "../../components/ui";
+import { Button, Callout, Card, CardHeader, Cols, DataTable, EmptyState, Fact, Facts, KV, KVGrid, Meter, Modal, SegmentedTabs, Select, StateWord, Tag, Term, type Column } from "../../components/ui";
+import { loadSpeedtestPref, saveSpeedtestPref, speedtestStartBody, type SpeedtestEngine, type SpeedtestPref } from "../../lib/speedtest-pref";
 import { LegendSwatch, LineChart, type ChartMarker } from "../../components/Charts";
 import { DASH, errMsg, fmtMbps, gradeMeta, median, whenParts, type HeaderFn } from "./shared";
+
+interface OoklaServer {
+  id: number;
+  host: string;
+  name: string;
+  sponsor: string;
+  country: string;
+  distanceKm: number | null;
+}
+
+const ENGINES: Array<{ id: SpeedtestEngine; label: string }> = [
+  { id: "cloudflare", label: "Cloudflare" },
+  { id: "ookla", label: "Ookla" },
+];
+
+/** Engine choice, and for Ookla the server: nearest by latency, or one from the nearby list. */
+function EnginePicker({ pref, onChange, disabled }: { pref: SpeedtestPref; onChange: (p: SpeedtestPref) => void; disabled: boolean }) {
+  const [servers, setServers] = useState<OoklaServer[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const ookla = pref.engine === "ookla";
+
+  useEffect(() => {
+    if (!ookla || servers) return;
+    let live = true;
+    apiFetch<{ servers: OoklaServer[] }>("/api/v1/speedtest/servers")
+      .then((r) => {
+        if (live) {
+          setServers(r.servers ?? []);
+          setError(null);
+        }
+      })
+      .catch((e) => live && setError(errMsg(e, "Couldn't load the Ookla server list")));
+    return () => {
+      live = false;
+    };
+  }, [ookla, servers]);
+
+  const known = pref.serverId == null || (servers ?? []).some((s) => s.id === pref.serverId);
+  return (
+    <div className="mt-5 flex flex-wrap items-center gap-x-3 gap-y-2">
+      <SegmentedTabs
+        ariaLabel="Speed test servers"
+        options={ENGINES}
+        value={pref.engine}
+        onChange={(engine) => !disabled && onChange({ engine, serverId: engine === "ookla" ? pref.serverId : null })}
+      />
+      {ookla && (
+        <Select
+          aria-label="Ookla server"
+          className="w-auto min-w-0 max-w-full flex-1 basis-56"
+          disabled={disabled || (!servers && !error)}
+          value={pref.serverId == null ? "" : String(pref.serverId)}
+          onChange={(e) => onChange({ engine: "ookla", serverId: e.target.value ? Number(e.target.value) : null })}
+        >
+          <option value="">Nearest (lowest latency)</option>
+          {!known && pref.serverId != null && <option value={String(pref.serverId)}>Server {pref.serverId}</option>}
+          {(servers ?? []).map((s) => (
+            <option key={s.id} value={String(s.id)}>
+              {[s.sponsor || `Server ${s.id}`, s.name, s.distanceKm != null ? `${Math.round(s.distanceKm)} km` : ""].filter(Boolean).join(" · ")}
+            </option>
+          ))}
+        </Select>
+      )}
+      {ookla && error && <p className="basis-full text-xs text-muted">{error}</p>}
+    </div>
+  );
+}
 
 const STEPS = [
   { id: "ping", label: "Latency" },
@@ -124,6 +192,11 @@ export function SpeedtestView({ header }: { header: HeaderFn }) {
   const push = useToastStore((s) => s.push);
   const [busy, setBusy] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
+  const [pref, setPref] = useState<SpeedtestPref>(loadSpeedtestPref);
+  const choosePref = (p: SpeedtestPref) => {
+    setPref(p);
+    saveSpeedtestPref(p);
+  };
 
   const speedtest = useWsStore((s) => s.speedtest);
   const speedtestHistory = useWsStore((s) => s.speedtestHistory);
@@ -139,7 +212,7 @@ export function SpeedtestView({ header }: { header: HeaderFn }) {
     try {
       await disruptiveFetch("speedtest", "/api/v1/speedtest/start", {
         method: "POST",
-        body: "{}",
+        body: speedtestStartBody(pref),
       });
       resetSpeedtest();
     } catch (e) {
@@ -209,7 +282,9 @@ export function SpeedtestView({ header }: { header: HeaderFn }) {
   const statusWord = running
     ? speedtest.phase === "starting"
       ? "Connecting"
-      : speedtest.phase === "ping"
+      : speedtest.phase === "servers"
+        ? "Choosing a server"
+        : speedtest.phase === "ping"
         ? "Measuring latency"
         : speedtest.phase === "download"
           ? "Measuring download"
@@ -378,7 +453,9 @@ export function SpeedtestView({ header }: { header: HeaderFn }) {
             </Fact>
           </Facts>
 
-          <div className="mt-5 flex flex-wrap items-center gap-x-4 gap-y-2">
+          <EnginePicker pref={pref} onChange={choosePref} disabled={running || busy === "speedtest"} />
+
+          <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-2">
             {running ? (
               <Button size="lg" variant="secondary" className="max-sm:w-full" onClick={stopSpeedtestRun} loading={busy === "speedtest-stop"}>
                 Stop test
@@ -388,7 +465,9 @@ export function SpeedtestView({ header }: { header: HeaderFn }) {
                 Run speed test
               </Button>
             )}
-            <p className="min-w-0 flex-1 basis-60 text-xs text-muted">Each run fills the link for several seconds and counts against your data plan. Measured against Cloudflare over eight parallel connections.</p>
+            <p className="min-w-0 flex-1 basis-60 text-xs text-muted">Each run fills the link for several seconds and counts against your data plan. {pref.engine === "ookla"
+                ? "Measured against an Ookla Speedtest server over eight parallel connections, by CellCore itself (no Ookla app)."
+                : "Measured against Cloudflare over eight parallel connections."}</p>
           </div>
         </section>
 

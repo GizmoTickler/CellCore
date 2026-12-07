@@ -343,7 +343,7 @@ export interface SpeedtestRun {
 
 export interface SpeedtestLiveState {
   running: boolean;
-  phase: "idle" | "starting" | "ping" | "download" | "upload" | "complete" | "stopped" | "error";
+  phase: "idle" | "starting" | "servers" | "ping" | "download" | "upload" | "complete" | "stopped" | "error";
   progress: number;
   pingMs: number | null;
   jitterMs: number | null;

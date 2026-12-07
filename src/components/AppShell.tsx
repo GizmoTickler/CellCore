@@ -5,6 +5,7 @@ import { ApiError, apiFetch, confirmFirmwareAbSlot, getFirmwareAbStatus } from "
 import { nextThemeMode } from "../lib/appearance.ts";
 import { importWithReload, isVersionSkew, reloadOnceForSkew } from "../lib/chunk-reload.ts";
 import { disruptiveFetch, isCancelled } from "../lib/disruptive";
+import { speedtestStartBody } from "../lib/speedtest-pref";
 import { fmtSigned } from "../lib/format.ts";
 import { ratLabel, type LinkState, type VerdictTone } from "../lib/link-verdict.ts";
 import { NAV, sectionFor, subFor } from "../lib/nav";
@@ -581,11 +582,11 @@ export function AppShell({ route, children }: { route: NavRoute; onNavigate?: (r
         id: "speedtest",
         label: "Run a speedtest",
         hint: "Throughput and loaded latency grade",
-        keywords: "speed test bandwidth cloudflare bufferbloat",
+        keywords: "speed test bandwidth cloudflare ookla bufferbloat",
         icon: <Gauge className="h-4 w-4" />,
         run: () => {
           window.location.hash = hrefFor("/diagnostics", "speedtest");
-          disruptiveFetch("speedtest", "/api/v1/speedtest/start", { method: "POST", body: "{}" })
+          disruptiveFetch("speedtest", "/api/v1/speedtest/start", { method: "POST", body: speedtestStartBody() })
             .then(() => toast("Speedtest started", "success"))
             .catch((e) => {
               if (!isCancelled(e)) toast("Speedtest failed to start", "error", e instanceof Error ? e.message : undefined);

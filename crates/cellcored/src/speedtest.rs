@@ -23,6 +23,9 @@ use crate::{
     },
 };
 
+mod ookla;
+pub use ookla::{OoklaServer, nearby_servers as ookla_servers};
+
 pub const SPEEDTEST_HISTORY_PATH: &str = "/etc/cellcore/speedtest_history.json";
 
 const NATIVE_DEFAULT_HOST: &str = "speed.cloudflare.com";
@@ -236,8 +239,45 @@ async fn finish_speedtest_slot(state: &AppState, run_id: u64) -> bool {
     true
 }
 
-pub async fn start_speedtest(state: AppState) -> Result<(), String> {
-    start_native_speedtest(state, NATIVE_DEFAULT_HOST.to_string(), NATIVE_DEFAULT_PORT, None).await
+/// Which servers a speed test measures against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Engine {
+    /// Cloudflare's edge (`speed.cloudflare.com`); recorded as `native`.
+    Cloudflare,
+    /// The nearest (or a chosen) Ookla Speedtest server.
+    Ookla,
+}
+
+impl Engine {
+    /// `auto`, `native`, `cloudflare` or nothing: Cloudflare; `ookla`: Ookla.
+    pub fn parse(s: Option<&str>) -> Result<Self, String> {
+        match s.map(str::trim).unwrap_or("") {
+            "" | "auto" | "native" | "cloudflare" => Ok(Self::Cloudflare),
+            "ookla" => Ok(Self::Ookla),
+            other => Err(format!("Unsupported speedtest engine {other:?} (use \"cloudflare\" or \"ookla\")")),
+        }
+    }
+}
+
+/// What one run measures against.
+enum RunPlan {
+    Cloudflare { host: String, port: u16 },
+    /// `servers`: the list to choose from (fetched from Ookla when `None`).
+    Ookla { server_id: Option<i64>, servers: Option<Vec<OoklaServer>> },
+}
+
+/// The wire protocol the transfer streams and latency probes speak.
+enum Proto {
+    Cloudflare { host: String, meas_id: u64, probe_path: ProbePath },
+    Ookla,
+}
+
+pub async fn start_speedtest(state: AppState, engine: Engine, server_id: Option<i64>) -> Result<(), String> {
+    let plan = match engine {
+        Engine::Cloudflare => RunPlan::Cloudflare { host: NATIVE_DEFAULT_HOST.to_string(), port: NATIVE_DEFAULT_PORT },
+        Engine::Ookla => RunPlan::Ookla { server_id, servers: None },
+    };
+    start_run(state, plan, None).await
 }
 
 // ---------------------------------------------------------------------------
@@ -850,12 +890,17 @@ impl Default for NativePhaseDurations {
     }
 }
 
+#[cfg(test)]
 async fn start_native_speedtest(
     state: AppState,
     host: String,
     port: u16,
     custom_durations: Option<NativePhaseDurations>,
 ) -> Result<(), String> {
+    start_run(state, RunPlan::Cloudflare { host, port }, custom_durations).await
+}
+
+async fn start_run(state: AppState, plan: RunPlan, custom_durations: Option<NativePhaseDurations>) -> Result<(), String> {
     let mut pid_guard = state.speedtest_pid.lock().await;
     if pid_guard.is_some() {
         return Err("Speedtest is already running".into());
@@ -880,16 +925,30 @@ async fn start_native_speedtest(
             running: true,
             phase: "starting".into(),
             progress: 4,
-            engine: Some("native".into()),
-            server_name: Some("Cloudflare Edge (Native Rust)".into()),
-            isp: Some("Cloudflare Anycast".into()),
             ..Default::default()
         };
+        match &plan {
+            RunPlan::Cloudflare { .. } => {
+                live.engine = Some("native".into());
+                live.server_name = Some("Cloudflare Edge (Native Rust)".into());
+                live.isp = Some("Cloudflare Anycast".into());
+            }
+            RunPlan::Ookla { .. } => {
+                live.engine = Some("ookla".into());
+                live.phase = "servers".into();
+                live.server_name = Some("Ookla Speedtest".into());
+            }
+        }
         broadcast_speedtest(&state, &live);
     }
 
     tokio::spawn(async move {
-        let res = run_native_pipeline(&state, &host, port, &hist_path, durs, cancel_rx).await;
+        let res = match plan {
+            RunPlan::Cloudflare { host, port } => run_native_pipeline(&state, &host, port, &hist_path, durs, cancel_rx).await,
+            RunPlan::Ookla { server_id, servers } => {
+                ookla::run_pipeline(&state, servers, server_id, &hist_path, durs, cancel_rx).await
+            }
+        };
         let still_owner = finish_speedtest_slot(&state, run_id).await;
         if still_owner && let Err(msg) = res {
             let mut live = state.speedtest_live.write().await;
@@ -1042,13 +1101,12 @@ async fn run_native_pipeline(
     let idle_jitter = compute_jitter(&idle_rtts);
 
     // --- Phase 2: Multi-Stream Download + Loaded Latency ---
+    let proto = Proto::Cloudflare { host: host.to_string(), meas_id, probe_path };
     let (dl_mbps, dl_iqm) = run_native_transfer_phase(
         state,
         addr,
-        host,
-        meas_id,
+        &proto,
         bypass_dev.clone(),
-        probe_path,
         "download",
         20,
         40,
@@ -1070,10 +1128,8 @@ async fn run_native_pipeline(
     let (ul_mbps, ul_iqm) = run_native_transfer_phase(
         state,
         addr,
-        host,
-        meas_id,
+        &proto,
         bypass_dev,
-        probe_path,
         "upload",
         60,
         38,
@@ -1089,13 +1145,52 @@ async fn run_native_pipeline(
     }
 
     // --- Phase 4: Finalize & Persist ---
-    let grade = compute_bufferbloat_grade(idle_ping, dl_iqm, ul_iqm);
-    let packet_loss = compute_probe_loss_pct(
-        probes_sent.load(Ordering::Relaxed),
-        probes_failed.load(Ordering::Relaxed),
-    );
-    let server_name = Some("Cloudflare Edge (Native Rust)".to_string());
-    let server_loc = colo.map(|c| format!("PoP {c}")).or_else(|| Some("Anycast Edge".into()));
+    record_run(
+        state,
+        hist_path,
+        RunSummary {
+            engine: "native",
+            idle_ping,
+            idle_jitter,
+            dl_mbps,
+            ul_mbps,
+            dl_iqm,
+            ul_iqm,
+            probes_sent: probes_sent.load(Ordering::Relaxed),
+            probes_failed: probes_failed.load(Ordering::Relaxed),
+            isp: Some("Cloudflare Anycast".into()),
+            server_id: None,
+            server_name: Some("Cloudflare Edge (Native Rust)".to_string()),
+            server_location: colo.map(|c| format!("PoP {c}")).or_else(|| Some("Anycast Edge".into())),
+            external_ip: ext_ip,
+        },
+    )
+    .await;
+    Ok(())
+}
+
+/// A finished run's figures.
+struct RunSummary {
+    engine: &'static str,
+    idle_ping: Option<f64>,
+    idle_jitter: Option<f64>,
+    dl_mbps: f64,
+    ul_mbps: f64,
+    dl_iqm: Option<f64>,
+    ul_iqm: Option<f64>,
+    probes_sent: u64,
+    probes_failed: u64,
+    isp: Option<String>,
+    server_id: Option<i64>,
+    server_name: Option<String>,
+    server_location: Option<String>,
+    external_ip: Option<String>,
+}
+
+/// Publish the result to the live state and prepend it to the saved history.
+async fn record_run(state: &AppState, hist_path: &str, r: RunSummary) {
+    let grade = compute_bufferbloat_grade(r.idle_ping, r.dl_iqm, r.ul_iqm);
+    let packet_loss = compute_probe_loss_pct(r.probes_sent, r.probes_failed);
     let ts = now_secs();
 
     {
@@ -1103,18 +1198,19 @@ async fn run_native_pipeline(
         live.running = false;
         live.phase = "complete".into();
         live.progress = 100;
-        live.ping_ms = idle_ping;
-        live.jitter_ms = idle_jitter;
-        live.download_mbps = Some(dl_mbps);
-        live.upload_mbps = Some(ul_mbps);
-        live.dl_latency_iqm = dl_iqm;
-        live.ul_latency_iqm = ul_iqm;
+        live.ping_ms = r.idle_ping;
+        live.jitter_ms = r.idle_jitter;
+        live.download_mbps = Some(r.dl_mbps);
+        live.upload_mbps = Some(r.ul_mbps);
+        live.dl_latency_iqm = r.dl_iqm;
+        live.ul_latency_iqm = r.ul_iqm;
         live.bufferbloat_grade = Some(grade.clone());
         live.packet_loss = packet_loss;
-        live.server_name = server_name.clone();
-        live.server_location = server_loc.clone();
-        live.external_ip = ext_ip.clone();
-        live.engine = Some("native".into());
+        live.server_name = r.server_name.clone();
+        live.server_location = r.server_location.clone();
+        live.external_ip = r.external_ip.clone();
+        live.isp = r.isp.clone();
+        live.engine = Some(r.engine.into());
         broadcast_speedtest(state, &live);
     }
 
@@ -1127,21 +1223,21 @@ async fn run_native_pipeline(
         id: format!("st-{ts}"),
         timestamp: format_now_hms(),
         ts,
-        download_mbps: dl_mbps,
-        upload_mbps: ul_mbps,
-        ping_ms: idle_ping.unwrap_or(0.0),
-        jitter_ms: idle_jitter.unwrap_or(0.0),
+        download_mbps: r.dl_mbps,
+        upload_mbps: r.ul_mbps,
+        ping_ms: r.idle_ping.unwrap_or(0.0),
+        jitter_ms: r.idle_jitter.unwrap_or(0.0),
         packet_loss,
-        dl_latency_iqm: dl_iqm,
-        ul_latency_iqm: ul_iqm,
+        dl_latency_iqm: r.dl_iqm,
+        ul_latency_iqm: r.ul_iqm,
         bufferbloat_grade: grade,
-        isp: Some("Cloudflare Anycast".into()),
-        server_id: None,
-        server_name,
-        server_location: server_loc,
-        external_ip: ext_ip,
+        isp: r.isp,
+        server_id: r.server_id,
+        server_name: r.server_name,
+        server_location: r.server_location,
+        external_ip: r.external_ip,
         result_url: None,
-        engine: Some("native".into()),
+        engine: Some(r.engine.into()),
         rf,
     };
 
@@ -1152,17 +1248,14 @@ async fn run_native_pipeline(
         hist.clone()
     };
     let _ = save_json_atomic_async(hist_path, hist_snap, 0o600).await;
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn run_native_transfer_phase(
     state: &AppState,
     addr: SocketAddr,
-    host: &str,
-    meas_id: u64,
+    proto: &Proto,
     bypass_dev: Option<String>,
-    probe_path: ProbePath,
     phase: &str,
     prog_base: u8,
     prog_span: u8,
@@ -1190,26 +1283,45 @@ async fn run_native_transfer_phase(
     for _ in 0..streams {
         let b = Arc::clone(&bytes_total);
         let rx = phase_stop_rx.clone();
-        let h = host.to_string();
         let dev = bypass_dev.clone();
-        if phase == "download" {
-            workers.spawn(native_dl_worker(addr, h, meas_id, dev, b, rx));
-        } else {
-            let payload = Arc::clone(ul_payload.as_ref().expect("upload payload initialized"));
-            workers.spawn(native_ul_worker(addr, h, meas_id, dev, payload, b, rx));
+        let payload = ul_payload.as_ref().map(Arc::clone);
+        match (proto, payload) {
+            (Proto::Cloudflare { host, meas_id, .. }, None) => {
+                workers.spawn(native_dl_worker(addr, host.clone(), *meas_id, dev, b, rx));
+            }
+            (Proto::Cloudflare { host, meas_id, .. }, Some(payload)) => {
+                workers.spawn(native_ul_worker(addr, host.clone(), *meas_id, dev, payload, b, rx));
+            }
+            (Proto::Ookla, None) => {
+                workers.spawn(ookla::dl_worker(addr, dev, b, rx));
+            }
+            (Proto::Ookla, Some(payload)) => {
+                workers.spawn(ookla::ul_worker(addr, dev, payload, b, rx));
+            }
         }
     }
-    workers.spawn(native_loaded_ping_worker(
-        addr,
-        host.to_string(),
-        meas_id,
-        bypass_dev,
-        probe_path,
-        Arc::clone(&rtt_samples),
-        probes_sent,
-        probes_failed,
-        phase_stop_rx,
-    ));
+    let samples = Arc::clone(&rtt_samples);
+    match proto {
+        Proto::Cloudflare { host, meas_id, probe_path } => workers.spawn(native_loaded_ping_worker(
+            addr,
+            host.clone(),
+            *meas_id,
+            bypass_dev,
+            *probe_path,
+            samples,
+            probes_sent,
+            probes_failed,
+            phase_stop_rx,
+        )),
+        Proto::Ookla => workers.spawn(ookla::loaded_ping_worker(
+            addr,
+            bypass_dev,
+            samples,
+            probes_sent,
+            probes_failed,
+            phase_stop_rx,
+        )),
+    };
 
     let start = Instant::now();
     let total_dur = Duration::from_secs(duration_secs.max(1));
