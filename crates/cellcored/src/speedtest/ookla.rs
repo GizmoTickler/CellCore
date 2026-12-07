@@ -146,6 +146,16 @@ pub async fn nearby_servers(refresh: bool) -> Result<Vec<OoklaServer>, String> {
     Ok(list)
 }
 
+/// One server per line: number, sponsor, city and distance (`cellctl`).
+pub fn format_servers(list: &[OoklaServer]) -> String {
+    let mut out = String::new();
+    for s in list {
+        let km = s.distance_km.map(|d| format!(" ({} km)", d.round())).unwrap_or_default();
+        out.push_str(&format!("{:>7}  {} · {}{km}\n", s.id, s.sponsor, s.name));
+    }
+    out
+}
+
 // ── protocol ───────────────────────────────────────────────────────────────
 
 async fn read_line(stream: &mut TcpStream, timeout: Duration) -> Result<String, String> {

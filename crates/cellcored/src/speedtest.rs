@@ -24,7 +24,7 @@ use crate::{
 };
 
 mod ookla;
-pub use ookla::{OoklaServer, nearby_servers as ookla_servers};
+pub use ookla::{OoklaServer, format_servers as format_ookla_servers, nearby_servers as ookla_servers};
 
 pub const SPEEDTEST_HISTORY_PATH: &str = "/etc/cellcore/speedtest_history.json";
 
@@ -257,6 +257,19 @@ impl Engine {
             other => Err(format!("Unsupported speedtest engine {other:?} (use \"cloudflare\" or \"ookla\")")),
         }
     }
+}
+
+/// Check a start request (HTTP and `cellctl`): a positive server number,
+/// for Ookla only.
+pub fn parse_start(engine: Option<&str>, server_id: Option<i64>) -> Result<(Engine, Option<i64>), String> {
+    if server_id.is_some_and(|id| id <= 0) {
+        return Err("serverId must be a positive server number".into());
+    }
+    let engine = Engine::parse(engine)?;
+    if server_id.is_some() && engine != Engine::Ookla {
+        return Err("serverId applies to the ookla engine only".into());
+    }
+    Ok((engine, server_id))
 }
 
 /// What one run measures against.

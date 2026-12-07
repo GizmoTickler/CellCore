@@ -235,6 +235,23 @@ pub enum IpcRequest {
     /// 127.0.0.1 inside the daemon (`cellctl bench speedtest`): about six
     /// seconds of loopback traffic, nothing on the WAN.
     BenchSpeedtest,
+    /// Start a speed test (`cellctl speedtest`); same engines and checks as
+    /// `POST /api/v1/speedtest/start`.
+    SpeedtestStart {
+        #[serde(default)]
+        engine: Option<String>,
+        #[serde(default)]
+        server_id: Option<i64>,
+    },
+    /// The live speed test state as JSON (the `live` object of
+    /// `GET /api/v1/speedtest/history`).
+    SpeedtestStatus,
+    SpeedtestStop,
+    /// The nearby Ookla servers, one per line.
+    SpeedtestServers {
+        #[serde(default)]
+        refresh: bool,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -487,6 +504,39 @@ pub(crate) async fn dispatch_ipc(
             ok: true,
             output: crate::telemetry::bench_serialisation(&state, iters.unwrap_or(200)).await,
             error: None,
+        },
+        IpcRequest::SpeedtestStart { engine, server_id } => {
+            let started = match crate::speedtest::parse_start(engine.as_deref(), server_id) {
+                Ok((engine, server_id)) => crate::speedtest::start_speedtest(state.clone(), engine, server_id).await,
+                Err(e) => Err(e),
+            };
+            match started {
+                Ok(()) => {
+                    state.audit.event("ipc", "speedtest/start", "Speed test started from cellctl");
+                    IpcResponse { ok: true, output: "started\n".into(), error: None }
+                }
+                Err(e) => IpcResponse { ok: false, output: String::new(), error: Some(e) },
+            }
+        }
+        IpcRequest::SpeedtestStatus => {
+            let live = state.speedtest_live.read().await.clone();
+            IpcResponse {
+                ok: true,
+                output: serde_json::to_string(&live).unwrap_or_default(),
+                error: None,
+            }
+        }
+        IpcRequest::SpeedtestStop => {
+            let _ = crate::speedtest::stop_speedtest(&state).await;
+            IpcResponse { ok: true, output: "stopped\n".into(), error: None }
+        }
+        IpcRequest::SpeedtestServers { refresh } => match crate::speedtest::ookla_servers(refresh).await {
+            Ok(list) => IpcResponse {
+                ok: true,
+                output: crate::speedtest::format_ookla_servers(&list),
+                error: None,
+            },
+            Err(e) => IpcResponse { ok: false, output: String::new(), error: Some(e) },
         },
         IpcRequest::BenchSpeedtest => match crate::speedtest::bench_loopback().await {
             Ok(output) => IpcResponse { ok: true, output, error: None },
@@ -1127,6 +1177,36 @@ lte_rsrq_db=\nnr_band=n41\nnr_rsrp_dbm=-101\nnr_sinr_db=9\nnr_rsrq_db=-11\n"
         assert!(nsa_out.contains("nr_band=n41\n"), "{nsa_out}");
     }
 
+    #[tokio::test]
+    async fn speedtest_ops_check_requests_and_report_the_live_state() {
+        let _serial = crate::speedtest::TEST_SERIAL.lock().await;
+        let env = crate::paths::TestSandbox::new("ipc-speedtest");
+        let auth = crate::auth::AuthStore::new(env.root.join("sessions"));
+        let app = AppState::for_tests(env.root.clone(), auth);
+        crate::paths::TEST_ENV
+            .scope(env.env(), async {
+                let start = |engine: Option<&str>, server_id| IpcRequest::SpeedtestStart {
+                    engine: engine.map(str::to_string),
+                    server_id,
+                };
+                for (req, want) in [
+                    (start(Some("fast"), None), "Unsupported speedtest engine"),
+                    (start(Some("cloudflare"), Some(5)), "ookla engine only"),
+                    (start(Some("ookla"), Some(-1)), "positive server number"),
+                ] {
+                    let r = dispatch_ipc(app.clone(), req, false).await;
+                    assert!(!r.ok && r.error.as_deref().unwrap_or("").contains(want), "{r:?}");
+                }
+                assert!(app.speedtest_pid.lock().await.is_none());
+                let r = dispatch_ipc(app.clone(), IpcRequest::SpeedtestStatus, false).await;
+                assert!(r.ok);
+                let v: serde_json::Value = serde_json::from_str(&r.output).unwrap();
+                assert_eq!(v["phase"], "idle");
+                assert!(dispatch_ipc(app.clone(), IpcRequest::SpeedtestStop, false).await.ok);
+            })
+            .await;
+    }
+
     #[test]
     fn metrics_and_role_ops_wire_names() {
         assert_eq!(serde_json::to_string(&IpcRequest::Metrics).unwrap(), r#"{"op":"metrics"}"#);
@@ -1136,6 +1216,16 @@ lte_rsrq_db=\nnr_band=n41\nnr_rsrp_dbm=-101\nnr_sinr_db=9\nnr_rsrq_db=-11\n"
             IpcRequest::Bench { iters: None }
         ));
         assert_eq!(serde_json::to_string(&IpcRequest::BenchSpeedtest).unwrap(), r#"{"op":"bench-speedtest"}"#);
+        assert!(matches!(
+            serde_json::from_str::<IpcRequest>(r#"{"op":"speedtest-start","engine":"ookla","server_id":7}"#).unwrap(),
+            IpcRequest::SpeedtestStart { engine: Some(ref e), server_id: Some(7) } if e == "ookla"
+        ));
+        assert!(matches!(
+            serde_json::from_str::<IpcRequest>(r#"{"op":"speedtest-start"}"#).unwrap(),
+            IpcRequest::SpeedtestStart { engine: None, server_id: None }
+        ));
+        assert_eq!(serde_json::to_string(&IpcRequest::SpeedtestStatus).unwrap(), r#"{"op":"speedtest-status"}"#);
+        assert_eq!(serde_json::to_string(&IpcRequest::SpeedtestStop).unwrap(), r#"{"op":"speedtest-stop"}"#);
         let r: IpcRequest = serde_json::from_str(r#"{"op":"role","role":"active"}"#).unwrap();
         assert!(matches!(r, IpcRequest::Role { ref role } if role == "active"));
         // existing ops keep their names

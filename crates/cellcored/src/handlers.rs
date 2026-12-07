@@ -4561,17 +4561,11 @@ pub async fn post_speedtest_start(
             Err(e) => return err_resp(StatusCode::BAD_REQUEST, format!("Invalid JSON body: {e}")),
         }
     };
-    if req.server_id.is_some_and(|id| id <= 0) {
-        return err_resp(StatusCode::BAD_REQUEST, "serverId must be a positive server number");
-    }
-    let engine = match crate::speedtest::Engine::parse(req.engine.as_deref()) {
-        Ok(e) => e,
+    let (engine, server_id) = match crate::speedtest::parse_start(req.engine.as_deref(), req.server_id) {
+        Ok(v) => v,
         Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
     };
-    if req.server_id.is_some() && engine != crate::speedtest::Engine::Ookla {
-        return err_resp(StatusCode::BAD_REQUEST, "serverId applies to the ookla engine only");
-    }
-    match start_speedtest(ctx.app.clone(), engine, req.server_id).await {
+    match start_speedtest(ctx.app.clone(), engine, server_id).await {
         Ok(()) => Json(serde_json::json!({ "status": "started" })).into_response(),
         Err(e) => err_resp(StatusCode::CONFLICT, e),
     }
