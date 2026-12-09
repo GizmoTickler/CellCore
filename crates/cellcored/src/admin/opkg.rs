@@ -387,7 +387,7 @@ pub async fn get_software() -> Response {
         "installed": installed,
         "space": overlay_space(),
         "listsAgeSecs": lists_age_secs(),
-        "quecmanagerDepends": deps,
+        "cellcoreDepends": deps,
     }))
 }
 

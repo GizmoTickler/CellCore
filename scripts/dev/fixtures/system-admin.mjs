@@ -345,7 +345,7 @@ export const sysadminRoutes = {
     installed: PACKAGES.map(([name, version, guard]) => ({ name, version: name === "sdxpinn-cellcore" ? `${ctx.version}-1` : version, guard })),
     space: { totalKb: 186_368, freeKb: ctx.scenario === "degraded" ? 9_100 : 71_420 },
     listsAgeSecs: empty(ctx) ? null : 5 * 3600,
-    quecmanagerDepends: ["dnsmasq", "firewall4", "mwan3", "nftables-json"],
+    cellcoreDepends: ["dnsmasq", "firewall4", "mwan3", "nftables-json"],
   }),
   [`${A}/software/update-check`]: (ctx) => {
     const upd = ctx.scenario === "update" || ctx.scenario === "installing";

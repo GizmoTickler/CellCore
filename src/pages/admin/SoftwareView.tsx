@@ -20,7 +20,7 @@ interface SoftwareResp {
   installed: Installed[];
   space: { totalKb: number; freeKb: number } | null;
   listsAgeSecs: number | null;
-  quecmanagerDepends: string[];
+  cellcoreDepends: string[];
 }
 interface Avail {
   name: string;

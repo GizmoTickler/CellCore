@@ -16,9 +16,7 @@ crates/cellcored/src/http.rs                    test that the old CGI paths are 
 crates/cellcored/src/appbackup.rs               config bundle format id and file name
 crates/cellcored/src/obs/notify.rs              webhook source / Loki job label read by alert rules
 crates/cellcored/src/vpn/warp.rs                fallback WARP device name
-crates/cellcored/src/admin/opkg.rs              API field quecmanagerDepends
 crates/cellcored/src/handlers.rs                log source id used by the UI
-src/pages/admin/SoftwareView.tsx                reads quecmanagerDepends
 src/pages/system/LogsView.tsx                   log source id
 src/pages/system/useSystemController.ts         log source id
 
