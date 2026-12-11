@@ -8,6 +8,7 @@ import {
 import { formatBytes, formatMbps, NO_DATA } from "@/lib/format";
 import { QueryErrorBanner } from "@/components/ui";
 import { MetricTile, ScrollTableWrap, StatusPill, StudioCard, StudioSplit } from "@/components/shell/OrbitalPrimitives";
+import { ingestRadioChange } from "@/stores/revert-store";
 import { useToastStore } from "@/stores/toast-store";
 import { DataplaneInspectorSheet, type DataplaneSheetMode } from "./dataplane/DataplaneInspectorSheet";
 import { FirewallDhcpSheet, type FirewallDhcpTab } from "./dataplane/FirewallDhcpSheet";
@@ -41,6 +42,8 @@ export function DataplaneEdgePage() {
   const phy = phyQ.data;
   const fo = rec(foQ.data);
   const lan = rec(lanQ.data);
+  const lanIp = rec(lan.lanIp);
+  const foCfg = rec(fo.config);
   const usage = rec(usageQ.data);
   const usageSum = rec(usage.usageSummary);
 
@@ -175,7 +178,14 @@ export function DataplaneEdgePage() {
             <button
               type="button"
               disabled={busy === "mbn"}
-              onClick={() => void runAction("mbn", () => applyCellularMbn({ autoSelect: true }), "MBN auto-select requested", [["cellular-profiles"]])}
+              onClick={() =>
+                void runAction(
+                  "mbn",
+                  async () => ingestRadioChange(await applyCellularMbn({ action: "autosel", enabled: true, commitConfirm: true })),
+                  "MBN auto-select trial started",
+                  [["cellular-profiles"]]
+                )
+              }
               className="og-btn og-btn-sm"
             >
               Auto MBN
@@ -206,15 +216,16 @@ export function DataplaneEdgePage() {
                 </tr>
               ) : (
                 cellProfiles.map((p, i) => {
-                  const id = String(p.id ?? p.cid ?? p.index ?? i);
-                  const paused = Boolean(p.paused);
+                  const idx = Number(p.index ?? i);
+                  const id = String(p.index ?? p.id ?? i);
+                  const paused = p.paused === "1" || p.paused === true;
                   return (
                     <tr key={id} className="hover:bg-fill/40">
                       <td className="tabular font-mono px-3 py-2 text-ink">
-                        #{str(String(p.cid ?? p.index ?? i + 1))} · SIM {str(String(p.simSlot ?? p.slot ?? 1))}
+                        #{idx + 1} · {str(p.name, "Profile")}
                       </td>
                       <td className="font-mono px-3 py-2 text-ink">{str(p.apn, "(default)")}</td>
-                      <td className="font-mono px-3 py-2 text-ink-2">{str(p.pdpType ?? p.ipType, "IPV4V6")}</td>
+                      <td className="font-mono px-3 py-2 text-ink-2">{str(p.pdp_type ?? p.pdpType ?? p.ipType, "IPV4V6")}</td>
                       <td className="px-3 py-2"><StatusPill tone={paused ? "warn" : "good"}>{paused ? "Paused" : "Active"}</StatusPill></td>
                       <td className="px-3 py-2 text-right">
                         <div className="inline-flex items-center gap-1">
@@ -222,7 +233,7 @@ export function DataplaneEdgePage() {
                             type="button"
                             disabled={busy === `pause-${id}`}
                             onClick={() =>
-                              void runAction(`pause-${id}`, () => setProfilePause({ id, cid: p.cid ?? p.index, paused: !paused }), paused ? "Profile resumed" : "Profile paused", [["cellular-profiles"]])
+                              void runAction(`pause-${id}`, () => setProfilePause({ index: idx, paused: !paused }), paused ? "Profile resumed" : "Profile paused", [["cellular-profiles"]])
                             }
                             className="og-btn og-btn-ghost og-btn-sm"
                           >
@@ -256,14 +267,14 @@ export function DataplaneEdgePage() {
       >
         <QueryErrorBanner title="LAN config unavailable" error={lanQ.error} onRetry={() => void lanQ.refetch()} className="mb-3" />
         <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-          <MetricTile label="LAN Gateway" value={str(lan.ipaddr ?? lan.ip)} mono />
+          <MetricTile label="LAN Gateway" value={str(lanIp.gatewayIp ?? lan.ipaddr ?? lan.ip)} hint={str(lanIp.netmask, "")} mono />
           <MetricTile
-            label="IP Passthrough"
-            value={dpCfg.ippt || lan.ippt ? "Enabled" : "Routed"}
+            label="Dataplane / IPPT"
+            value={`${str(dpCfg.mode, "coexist").toUpperCase()} · ${dpCfg.ippt ? "IPPT" : "Routed"}`}
             hint={str(dpSnap.activeIpptMac ?? dpCfg.ipptMac, "Standard NAT")}
-            tone={dpCfg.ippt || lan.ippt ? "accent" : "neutral"}
+            tone={dpCfg.ippt ? "accent" : "neutral"}
           />
-          <MetricTile label="DMZ Host" value={str(lan.dmzIp ?? lan.dmzHost, "Off")} mono />
+          <MetricTile label="DMZ Host" value={str(dpCfg.dmzIp ?? lan.dmzIp, "Off")} mono />
           <MetricTile
             label="Cycle Usage"
             value={formatBytes((num(usageSum.monthRx) ?? 0) + (num(usageSum.monthTx) ?? 0))}
@@ -302,10 +313,17 @@ export function DataplaneEdgePage() {
             <button
               type="button"
               disabled={busy === "failover"}
-              onClick={() => void runAction("failover", () => saveFailoverConfig({ enabled: !Boolean(fo.enabled ?? true) }), "Failover policy updated", [["failover"]])}
+              onClick={() =>
+                void runAction(
+                  "failover",
+                  () => saveFailoverConfig({ throughputDetect: !(foCfg.throughputDetect !== false) }),
+                  "Failover throughput detector updated",
+                  [["failover"], ["failover-status"]]
+                )
+              }
               className="og-btn og-btn-sm"
             >
-              {fo.enabled === false ? "Enable Failover Guard" : "Toggle Failover Guard"}
+              {foCfg.throughputDetect === false ? "Enable Throughput Detect" : "Disable Throughput Detect"}
             </button>
           </div>
         </div>
@@ -336,7 +354,7 @@ export function DataplaneEdgePage() {
   return (
     <div className="space-y-4">
       <StudioSplit main={mainCol} inspector={inspectorCol} />
-      <DataplaneInspectorSheet open={sheet != null} mode={sheet?.mode ?? "lan"} profile={sheet?.profile ?? null} lanData={lan} usageData={usage} onClose={() => setSheet(null)} />
+      <DataplaneInspectorSheet open={sheet != null} mode={sheet?.mode ?? "lan"} profile={sheet?.profile ?? null} dpConfig={dpCfg} lanData={lan} usageData={usage} onClose={() => setSheet(null)} />
       <FirewallDhcpSheet open={edgeSheet != null} initialTab={edgeSheet ?? "firewall"} onClose={() => setEdgeSheet(null)} />
     </div>
   );

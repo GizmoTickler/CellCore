@@ -20,6 +20,7 @@ import {
   type AtClassification,
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
+import { loadSpeedtestPref, saveSpeedtestPref, type SpeedtestEngine } from "@/lib/speedtest-pref";
 import { useToastStore } from "@/stores/toast-store";
 import { useWsStore } from "@/stores/ws-store";
 import { QueryErrorBanner } from "@/components/ui";
@@ -60,7 +61,7 @@ export function ConsolePillTray({
   const [logMode, setLogMode] = useState<"events" | "syslog">("events");
   const eventsQ = useQuery({
     queryKey: ["tray-events"],
-    queryFn: () => getEvents<{ events?: Array<{ ts?: number; kind?: string; summary?: string }> }>("?limit=30"),
+    queryFn: () => getEvents<{ events?: Array<{ ts?: number; type?: string; kind?: string; title?: string; summary?: string }> }>("?limit=30"),
     enabled: open && activeTab === "events" && logMode === "events",
   });
   const logsQ = useQuery({
@@ -70,15 +71,20 @@ export function ConsolePillTray({
   });
 
   // Speedtest state
-  const [engine, setEngine] = useState<"cloudflare" | "mlab">("cloudflare");
+  const [engine, setEngine] = useState<SpeedtestEngine>(() => loadSpeedtestPref().engine);
+  const [serverId, setServerId] = useState<string>("");
   const serversQ = useQuery({
     queryKey: ["tray-speedtest-servers"],
-    queryFn: () => getSpeedtestServers<{ servers?: Array<{ id?: string; name?: string; city?: string }> }>(),
+    queryFn: () => getSpeedtestServers<{ servers?: Array<{ id?: number | string; engine?: string; name?: string; location?: string }> }>(),
     enabled: open && activeTab === "speedtest",
   });
   const historyQ = useQuery({
     queryKey: ["tray-speedtest-history"],
-    queryFn: () => getSpeedtestHistory<{ history?: Array<{ id?: string; engine?: string; downloadMbps?: number; uploadMbps?: number; pingMs?: number; grade?: string }> }>(),
+    queryFn: () =>
+      getSpeedtestHistory<{
+        runs?: Array<{ id?: string; engine?: string; downloadMbps?: number; uploadMbps?: number; pingMs?: number; bufferbloatGrade?: string }>;
+        history?: Array<{ id?: string; engine?: string; downloadMbps?: number; uploadMbps?: number; pingMs?: number; bufferbloatGrade?: string; grade?: string }>;
+      }>(),
     enabled: open && activeTab === "speedtest",
   });
 
@@ -91,12 +97,12 @@ export function ConsolePillTray({
 
   const linkwatchQ = useQuery({
     queryKey: ["tray-linkwatch"],
-    queryFn: () => getLinkwatch<{ enabled?: boolean; status?: string; host?: string }>(),
+    queryFn: () => getLinkwatch<{ enabled?: boolean; status?: string; pingTarget?: string }>(),
     enabled: open && activeTab === "diag",
   });
   const latencyQ = useQuery({
     queryKey: ["tray-latency"],
-    queryFn: () => getLatency<{ keepalive?: boolean; target?: string }>(),
+    queryFn: () => getLatency<{ keepAlive?: boolean; keepalive?: boolean; host?: string }>(),
     enabled: open && activeTab === "diag",
   });
 
@@ -151,7 +157,7 @@ export function ConsolePillTray({
     setDiagOutput("");
     setDiagRunning(true);
     try {
-      const res = await startDiagJob({ tool: diagTool, target: diagTarget.trim() || "1.1.1.1", count: 4 });
+      const res = await startDiagJob({ tool: diagTool, host: diagTarget.trim() || "1.1.1.1", count: 4 });
       const id = String(res.id ?? res.jobId ?? "");
       if (id) setDiagJobId(id);
       else setDiagRunning(false);
@@ -276,8 +282,8 @@ export function ConsolePillTray({
                   <div className="space-y-1 font-mono text-[11px]">
                     {(eventsQ.data?.events ?? []).slice(0, 12).map((ev, i) => (
                       <div key={i} className="flex items-center gap-2 rounded bg-paper/60 px-2 py-1">
-                        <span className="text-accent-ink">[{ev.kind ?? "event"}]</span>
-                        <span className="truncate text-ink-2">{ev.summary ?? JSON.stringify(ev)}</span>
+                        <span className="text-accent-ink">[{ev.type ?? ev.kind ?? "event"}]</span>
+                        <span className="truncate text-ink-2">{ev.title ?? ev.summary ?? JSON.stringify(ev)}</span>
                       </div>
                     ))}
                   </div>
@@ -292,19 +298,44 @@ export function ConsolePillTray({
             {activeTab === "speedtest" && (
               <div className="space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <select
                       aria-label="Speedtest engine"
                       value={engine}
-                      onChange={(e) => setEngine(e.target.value as "cloudflare" | "mlab")}
+                      onChange={(e) => {
+                        const next = e.target.value as SpeedtestEngine;
+                        setEngine(next);
+                        setServerId("");
+                        saveSpeedtestPref({ engine: next });
+                      }}
                       className="og-input !w-auto"
                     >
                       <option value="cloudflare">Cloudflare HTTPS :443</option>
                       <option value="mlab">M-Lab NDT7 (40/day cap)</option>
                     </select>
+                    <select
+                      aria-label="Speedtest server"
+                      value={serverId}
+                      onChange={(e) => setServerId(e.target.value)}
+                      className="og-input !w-auto font-mono text-xs"
+                    >
+                      <option value="">Auto nearest server</option>
+                      {(serversQ.data?.servers ?? [])
+                        .filter((sv) => !sv.engine || sv.engine === engine)
+                        .map((sv) => (
+                          <option key={String(sv.id)} value={String(sv.id)}>
+                            {sv.name ?? "Edge"} {sv.location ? `(${sv.location})` : ""}
+                          </option>
+                        ))}
+                    </select>
                     <button
                       type="button"
-                      onClick={() => void startSpeedtest({ engine }).catch((e) => pushToast("Speedtest error", "error", String(e)))}
+                      onClick={() =>
+                        void startSpeedtest({
+                          engine,
+                          ...(serverId ? { serverId: Number(serverId) } : {}),
+                        }).catch((e) => pushToast("Speedtest error", "error", String(e)))
+                      }
                       className="og-btn og-btn-primary og-btn-sm"
                     >
                       <Play className="h-3.5 w-3.5" aria-hidden /> Start
@@ -331,20 +362,18 @@ export function ConsolePillTray({
                   </div>
                 )}
                 <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-                  {(historyQ.data?.history ?? []).slice(0, 4).map((h, i) => (
-                    <div key={h.id ?? i} className="tabular flex items-center justify-between rounded-lg border border-rule bg-paper/60 px-2.5 py-1.5">
-                      <span className="font-medium text-ink">{h.engine ?? "cloudflare"}</span>
-                      <span className="font-mono text-ink-2">
-                        ↓{h.downloadMbps?.toFixed(1) ?? "—"} ↑{h.uploadMbps?.toFixed(1) ?? "—"} Mbps · {h.grade ?? "—"}
-                      </span>
-                    </div>
-                  ))}
+                  {(historyQ.data?.runs ?? historyQ.data?.history ?? []).slice(0, 4).map((h, i) => {
+                    const grade = h.bufferbloatGrade ?? (typeof (h as { grade?: string }).grade === "string" ? (h as { grade?: string }).grade : "—");
+                    return (
+                      <div key={h.id ?? i} className="tabular flex items-center justify-between rounded-lg border border-rule bg-paper/60 px-2.5 py-1.5">
+                        <span className="font-medium text-ink">{h.engine ?? "cloudflare"}</span>
+                        <span className="font-mono text-ink-2">
+                          ↓{h.downloadMbps?.toFixed(1) ?? "—"} ↑{h.uploadMbps?.toFixed(1) ?? "—"} Mbps · {grade}
+                        </span>
+                      </div>
+                    );
+                  })}
                 </div>
-                {serversQ.data?.servers && serversQ.data.servers.length > 0 && (
-                  <div className="text-[11px] text-muted">
-                    Available servers: {serversQ.data.servers.length}
-                  </div>
-                )}
               </div>
             )}
 
@@ -378,14 +407,15 @@ export function ConsolePillTray({
                   )}
                   <button
                     type="button"
-                    onClick={() =>
-                      void saveLatencyConfig({ keepalive: !latencyQ.data?.keepalive })
+                    onClick={() => {
+                      const cur = Boolean(latencyQ.data?.keepAlive ?? latencyQ.data?.keepalive);
+                      void saveLatencyConfig({ keepAlive: !cur })
                         .then(() => latencyQ.refetch())
-                        .catch((e) => pushToast("Keepalive update failed", "error", String(e)))
-                    }
+                        .catch((e) => pushToast("Keepalive update failed", "error", String(e)));
+                    }}
                     className="og-btn og-btn-sm"
                   >
-                    Keepalive: {latencyQ.data?.keepalive ? "ON" : "OFF"}
+                    Keepalive: {latencyQ.data?.keepAlive ?? latencyQ.data?.keepalive ? "ON" : "OFF"}
                   </button>
                   <StatusPill tone={linkwatchQ.data?.enabled ? "good" : "neutral"}>
                     LinkWatch: {linkwatchQ.data?.enabled ? linkwatchQ.data.status ?? "Armed" : "Idle"}

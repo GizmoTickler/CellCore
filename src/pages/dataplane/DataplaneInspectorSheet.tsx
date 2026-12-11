@@ -1,38 +1,23 @@
 import { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
-  applyCellularMbn,
-  deleteCellularProfile,
-  resetDataUsage,
-  saveCellularProfile,
-  saveDataUsage,
-  saveDataUsageAlerts,
-  saveNetworkLan,
+  applyCellularMbn, deleteCellularProfile, resetDataUsage, saveCellularProfile, saveDataplaneConfig,
+  saveDataUsage, saveDataUsageAlerts, saveNetworkLan,
 } from "@/lib/api";
 import { gbToBytes, quotaBytesToGbField } from "@/lib/format";
 import { InspectorSheet } from "@/components/ui";
 import { InlineConfirmBox } from "@/components/shell/OrbitalPrimitives";
+import { ingestRadioChange } from "@/stores/revert-store";
 import { useToastStore } from "@/stores/toast-store";
 
 export type DataplaneSheetMode = "profile" | "lan" | "usage";
 
 type Rec = Record<string, unknown>;
+const rec = (v: unknown): Rec => (v && typeof v === "object" ? (v as Rec) : {});
 const s = (v: unknown, fb = ""): string => (typeof v === "string" ? v : v != null ? String(v) : fb);
 
-export function DataplaneInspectorSheet({
-  open,
-  mode,
-  profile,
-  lanData,
-  usageData,
-  onClose,
-}: {
-  open: boolean;
-  mode: DataplaneSheetMode;
-  profile: Rec | null;
-  lanData: Rec;
-  usageData: Rec;
-  onClose: () => void;
+export function DataplaneInspectorSheet({ open, mode, profile, dpConfig, lanData, usageData, onClose }: {
+  open: boolean; mode: DataplaneSheetMode; profile: Rec | null; dpConfig: Rec; lanData: Rec; usageData: Rec; onClose: () => void;
 }) {
   const qc = useQueryClient();
   const push = useToastStore((st) => st.push);
@@ -40,28 +25,43 @@ export function DataplaneInspectorSheet({
   const [confirmReset, setConfirmReset] = useState(false);
   const [confirmPhrase, setConfirmPhrase] = useState("");
 
-  // Profile fields
-  const [cid, setCid] = useState("1");
+  // ICCID / APN ProfileInput fields
+  const [profName, setProfName] = useState("");
+  const [profIccid, setProfIccid] = useState("");
   const [apn, setApn] = useState("");
   const [pdpType, setPdpType] = useState("IPV4V6");
-  const [auth, setAuth] = useState("none");
-  const [username, setUsername] = useState("");
-  const [password, setPassword] = useState("");
+  const [netType, setNetType] = useState("AUTO");
+  const [profTtl, setProfTtl] = useState("0");
   const [mbnName, setMbnName] = useState("");
 
-  // LAN / IPPT / DMZ fields
-  const [lanIp, setLanIp] = useState("");
-  const [lanMask, setLanMask] = useState("255.255.255.0");
+  // Native / Coexist DataplaneConfig fields
+  const [dpMode, setDpMode] = useState<"coexist" | "native">("coexist");
+  const [dpIface, setDpIface] = useState("rmnet_data1");
+  const [dpProfileIdx, setDpProfileIdx] = useState("1");
+  const [dpFamily, setDpFamily] = useState("ipv4v6");
+  const [preserveIpa, setPreserveIpa] = useState(true);
+  const [ipv6Share, setIpv6Share] = useState(true);
+  const [manageDns, setManageDns] = useState(true);
+  const [flowOffload, setFlowOffload] = useState(false);
   const [ippt, setIppt] = useState(false);
   const [ipptMac, setIpptMac] = useState("");
+  const [ipptDevType, setIpptDevType] = useState("eth0");
+  const [ipptVlan, setIpptVlan] = useState("0");
+  const [ipptSkipNat, setIpptSkipNat] = useState(true);
   const [dmzIp, setDmzIp] = useState("");
-  const [dhcpStart, setDhcpStart] = useState("100");
-  const [dhcpLimit, setDhcpLimit] = useState("150");
+
+  // NetworkMutateReq (TTL / MTU / DNS / 2.5GbE link speed) fields
+  const [mtuEnabled, setMtuEnabled] = useState(false);
+  const [mtuVal, setMtuVal] = useState("1500");
+  const [ttlEnabled, setTtlEnabled] = useState(false);
+  const [ttlVal, setTtlVal] = useState("65");
+  const [customDns, setCustomDns] = useState("");
+  const [ethLimit, setEthLimit] = useState("auto");
 
   // Data usage fields
   const [cycleDay, setCycleDay] = useState("1");
   const [quotaGb, setQuotaGb] = useState("");
-  const [warnPct, setWarnPct] = useState("80");
+  const [standbyMb, setStandbyMb] = useState("50");
   const [alertsEnabled, setAlertsEnabled] = useState(true);
 
   useEffect(() => {
@@ -69,29 +69,49 @@ export function DataplaneInspectorSheet({
     setConfirmReset(false);
     setConfirmPhrase("");
     if (mode === "profile") {
-      setCid(s(profile?.cid ?? profile?.index, "1"));
+      setProfName(s(profile?.name, ""));
+      setProfIccid(s(profile?.iccid, ""));
       setApn(s(profile?.apn));
-      setPdpType(s(profile?.pdpType ?? profile?.ipType, "IPV4V6"));
-      setAuth(s(profile?.auth, "none"));
-      setUsername(s(profile?.username));
-      setPassword("");
-      setMbnName(s(profile?.mbn));
+      setPdpType(s(profile?.pdp_type ?? profile?.pdpType ?? profile?.ipType, "IPV4V6"));
+      setNetType(s(profile?.network_type ?? profile?.networkType, "AUTO"));
+      setProfTtl(s(profile?.ttl, "0"));
+      setMbnName(s(profile?.mbn_profile ?? profile?.mbnProfile ?? profile?.mbn));
     } else if (mode === "lan") {
-      setLanIp(s(lanData.ipaddr ?? lanData.ip, "192.168.225.1"));
-      setLanMask(s(lanData.netmask, "255.255.255.0"));
-      setIppt(Boolean(lanData.ippt));
-      setIpptMac(s(lanData.ipptMac));
-      setDmzIp(s(lanData.dmzIp ?? lanData.dmzHost));
-      setDhcpStart(s(lanData.dhcpStart, "100"));
-      setDhcpLimit(s(lanData.dhcpLimit, "150"));
+      setDpMode(dpConfig.mode === "native" ? "native" : "coexist");
+      setDpIface(s(dpConfig.iface, "rmnet_data1"));
+      setDpProfileIdx(s(dpConfig.profileIndex, "1"));
+      setDpFamily(s(dpConfig.ipFamily, "ipv4v6"));
+      setPreserveIpa(dpConfig.preserveIpaOffload !== false);
+      setIpv6Share(dpConfig.ipv6PrefixSharing !== false);
+      setManageDns(dpConfig.manageDns !== false);
+      setFlowOffload(Boolean(dpConfig.flowOffload));
+      setIppt(Boolean(dpConfig.ippt));
+      setIpptMac(s(dpConfig.ipptMac));
+      setIpptDevType(s(dpConfig.ipptDevType, "eth0"));
+      setIpptVlan(s(dpConfig.ipptVlan, "0"));
+      setIpptSkipNat(dpConfig.ipptSkipNat !== false);
+      setDmzIp(s(dpConfig.dmzIp));
+
+      const mtuObj = rec(lanData.mtu);
+      const ttlObj = rec(lanData.ttl);
+      const ethObj = rec(lanData.ethLink);
+      const dnsObj = rec(lanData.dns);
+      setMtuEnabled(Boolean(mtuObj.enabled));
+      setMtuVal(s(mtuObj.value, "1500"));
+      setTtlEnabled(Boolean(ttlObj.enabled));
+      setTtlVal(s(ttlObj.ttl, "65"));
+      setEthLimit(s(ethObj.currentLimit, "auto") || "auto");
+      setCustomDns(Array.isArray(dnsObj.custom) ? dnsObj.custom.map(String).join(", ") : "");
     } else if (mode === "usage") {
       setCycleDay(s(usageData.billingCycleDay, "1"));
       const q = quotaBytesToGbField(typeof usageData.quotaBytes === "number" ? usageData.quotaBytes : null);
       setQuotaGb(q.gb != null ? String(q.gb) : "");
-      setWarnPct(s(usageData.alertThresholdPct ?? usageData.warnPct, "80"));
-      setAlertsEnabled(usageData.alertsEnabled !== false);
+      const alerts = rec(usageData.alerts);
+      setAlertsEnabled(alerts.thresholdsEnabled !== false);
+      const floorBytes = typeof alerts.standbyFloorBytes === "number" ? alerts.standbyFloorBytes : 0;
+      setStandbyMb(floorBytes > 0 ? String(Math.round(floorBytes / (1024 * 1024))) : "0");
     }
-  }, [open, mode, profile, lanData, usageData]);
+  }, [open, mode, profile, dpConfig, lanData, usageData]);
 
   const run = async (fn: () => Promise<unknown>, okMsg: string, keys: string[][], closeAfter = true) => {
     setBusy(true);
@@ -107,66 +127,47 @@ export function DataplaneInspectorSheet({
     }
   };
 
-  const title =
-    mode === "profile"
-      ? profile
-        ? `Edit APN Profile #${cid}`
-        : "Add APN Profile"
-      : mode === "lan"
-        ? "LAN, IP Passthrough & DMZ"
-        : "Data Usage & Quota Alerts";
+  const title = mode === "profile" ? (profile ? `Edit Profile (${s(profile.name, "APN")})` : "Add SIM / APN Profile") : mode === "lan" ? "Dataplane, IP Passthrough, DMZ & LAN Policy" : "Data Usage & Quota Alerts";
 
   return (
-    <InspectorSheet open={open} onClose={onClose} title={title} subtitle="Changes apply directly to the CellCore daemon">
+    <InspectorSheet open={open} onClose={onClose} title={title} subtitle="Changes apply directly to the CellCore daemon" widthClass="md:w-[540px] lg:w-[600px]">
       {mode === "profile" && (
         <div className="space-y-3">
           <div className="grid grid-cols-2 gap-2.5">
-            <label className="space-y-1 text-xs">
-              <span className="text-muted">Context ID (CID)</span>
-              <input value={cid} onChange={(e) => setCid(e.target.value)} className="og-input font-mono tabular" />
-            </label>
+            <label className="space-y-1 text-xs"><span className="text-muted">Profile Name</span><input value={profName} onChange={(e) => setProfName(e.target.value)} placeholder="T-Mobile 5G" className="og-input" /></label>
+            <label className="space-y-1 text-xs"><span className="text-muted">SIM ICCID (or * wildcard)</span><input value={profIccid} onChange={(e) => setProfIccid(e.target.value)} placeholder="*" className="og-input font-mono" /></label>
+          </div>
+          <div className="grid grid-cols-2 gap-2.5">
+            <label className="space-y-1 text-xs"><span className="text-muted">APN</span><input value={apn} onChange={(e) => setApn(e.target.value)} placeholder="fast.t-mobile.com" className="og-input font-mono" /></label>
             <label className="space-y-1 text-xs">
               <span className="text-muted">PDP Type</span>
               <select value={pdpType} onChange={(e) => setPdpType(e.target.value)} className="og-input font-mono">
-                <option value="IPV4V6">IPV4V6</option>
-                <option value="IP">IP (IPv4)</option>
-                <option value="IPV6">IPV6</option>
+                <option value="IPV4V6">IPV4V6</option><option value="IPV4">IPV4</option><option value="IPV6">IPV6</option>
               </select>
             </label>
           </div>
-          <label className="block space-y-1 text-xs">
-            <span className="text-muted">APN</span>
-            <input value={apn} onChange={(e) => setApn(e.target.value)} placeholder="fast.t-mobile.com" className="og-input font-mono" />
-          </label>
-          <div className="grid grid-cols-3 gap-2">
+          <div className="grid grid-cols-2 gap-2.5">
             <label className="space-y-1 text-xs">
-              <span className="text-muted">Auth</span>
-              <select value={auth} onChange={(e) => setAuth(e.target.value)} className="og-input">
-                <option value="none">None</option>
-                <option value="pap">PAP</option>
-                <option value="chap">CHAP</option>
+              <span className="text-muted">Preferred RAT</span>
+              <select value={netType} onChange={(e) => setNetType(e.target.value)} className="og-input font-mono">
+                <option value="AUTO">AUTO</option>
+                <option value="LTE:NR5G">LTE + 5G</option>
+                <option value="NR5G">5G Only</option>
+                <option value="LTE">LTE Only</option>
               </select>
             </label>
             <label className="space-y-1 text-xs">
-              <span className="text-muted">Username</span>
-              <input value={username} onChange={(e) => setUsername(e.target.value)} className="og-input" />
-            </label>
-            <label className="space-y-1 text-xs">
-              <span className="text-muted">Password</span>
-              <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} className="og-input" />
+              <span className="text-muted">Packet TTL Override (0 = off)</span>
+              <input value={profTtl} onChange={(e) => setProfTtl(e.target.value)} className="og-input font-mono tabular" />
             </label>
           </div>
           <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
-            {profile ? (
+            {profile && profile.index != null ? (
               <button
                 type="button"
                 disabled={busy}
                 onClick={() =>
-                  void run(
-                    () => deleteCellularProfile({ id: profile.id ?? cid, cid: Number(cid) || 1 }),
-                    "APN profile deleted",
-                    [["cellular-profiles"], ["dataplane-profiles"]]
-                  )
+                  void run(() => deleteCellularProfile(Number(profile.index)), "APN profile deleted", [["cellular-profiles"], ["dataplane-profiles"]])
                 }
                 className="og-btn og-btn-danger og-btn-sm"
               >
@@ -177,17 +178,19 @@ export function DataplaneInspectorSheet({
             )}
             <button
               type="button"
-              disabled={busy}
+              disabled={busy || !apn.trim()}
               onClick={() =>
                 void run(
                   () =>
                     saveCellularProfile({
-                      cid: Number(cid) || 1,
+                      ...(profile?.index != null ? { index: Number(profile.index) } : {}),
+                      name: profName.trim() || apn.trim(),
+                      iccid: profIccid.trim() || "*",
                       apn: apn.trim(),
                       pdpType,
-                      auth,
-                      username: username.trim() || undefined,
-                      password: password || undefined,
+                      networkType: netType,
+                      ttl: profTtl.trim() || "0",
+                      mbnProfile: mbnName.trim(),
                     }),
                   "APN profile saved",
                   [["cellular-profiles"], ["dataplane-profiles"]]
@@ -195,23 +198,23 @@ export function DataplaneInspectorSheet({
               }
               className="og-btn og-btn-primary og-btn-sm"
             >
-              {busy ? "Saving…" : "Save APN"}
+              {busy ? "Saving…" : "Save APN Profile"}
             </button>
           </div>
           <div className="space-y-2 border-t border-rule pt-3">
-            <div className="text-xs font-semibold text-ink">Carrier MBN Override</div>
+            <div className="text-xs font-semibold text-ink">Carrier MBN Override (Keep-or-Revert Trial)</div>
             <div className="flex gap-2">
-              <input
-                value={mbnName}
-                onChange={(e) => setMbnName(e.target.value)}
-                placeholder="ROW_Commercial or TMO_USA"
-                className="og-input font-mono"
-              />
+              <input value={mbnName} onChange={(e) => setMbnName(e.target.value)} placeholder="ROW_Commercial or TMO_USA" className="og-input font-mono" />
               <button
                 type="button"
                 disabled={busy || !mbnName.trim()}
                 onClick={() =>
-                  void run(() => applyCellularMbn({ mbn: mbnName.trim() }), "MBN profile applied", [["cellular-profiles"]])
+                  void run(
+                    async () => ingestRadioChange(await applyCellularMbn({ action: "select", profileName: mbnName.trim(), commitConfirm: true })),
+                    "MBN trial started",
+                    [["cellular-profiles"]],
+                    false
+                  )
                 }
                 className="og-btn og-btn-sm shrink-0"
               >
@@ -223,70 +226,169 @@ export function DataplaneInspectorSheet({
       )}
 
       {mode === "lan" && (
-        <div className="space-y-3">
-          <div className="grid grid-cols-2 gap-2.5">
-            <label className="space-y-1 text-xs">
-              <span className="text-muted">LAN IPv4</span>
-              <input value={lanIp} onChange={(e) => setLanIp(e.target.value)} className="og-input font-mono" />
+        <div className="space-y-4">
+          <div className="space-y-2.5 rounded-xl border border-rule bg-fill/40 p-3">
+            <div className="text-xs font-semibold text-ink">QMI / IPAv5.5 Dataplane, IP Passthrough &amp; DMZ</div>
+            <div className="grid grid-cols-2 gap-2">
+              <label className="space-y-1 text-xs">
+                <span className="text-muted">Dataplane Mode</span>
+                <select value={dpMode} onChange={(e) => setDpMode(e.target.value as "coexist" | "native")} className="og-input font-mono">
+                  <option value="coexist">coexist (QCMAP + IPA)</option>
+                  <option value="native">native (Rust QMI + Netlink)</option>
+                </select>
+              </label>
+              <label className="space-y-1 text-xs">
+                <span className="text-muted">RMNET Interface</span>
+                <input value={dpIface} onChange={(e) => setDpIface(e.target.value)} className="og-input font-mono" />
+              </label>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <label className="space-y-1 text-xs">
+                <span className="text-muted">WDS Profile Index (1–24)</span>
+                <input value={dpProfileIdx} onChange={(e) => setDpProfileIdx(e.target.value)} className="og-input font-mono tabular" />
+              </label>
+              <label className="space-y-1 text-xs">
+                <span className="text-muted">IP Family</span>
+                <select value={dpFamily} onChange={(e) => setDpFamily(e.target.value)} className="og-input font-mono">
+                  <option value="ipv4v6">ipv4v6</option>
+                  <option value="ipv4">ipv4</option>
+                  <option value="ipv6">ipv6</option>
+                </select>
+              </label>
+            </div>
+            <div className="grid grid-cols-2 gap-2 text-xs text-ink">
+              <label className="flex items-center gap-2"><input type="checkbox" checked={preserveIpa} onChange={(e) => setPreserveIpa(e.target.checked)} />Preserve IPAv5.5 Offload</label>
+              <label className="flex items-center gap-2"><input type="checkbox" checked={ipv6Share} onChange={(e) => setIpv6Share(e.target.checked)} />IPv6 /64 SLAAC Sharing</label>
+              <label className="flex items-center gap-2"><input type="checkbox" checked={manageDns} onChange={(e) => setManageDns(e.target.checked)} />Sync Bearer DNS</label>
+              <label className="flex items-center gap-2"><input type="checkbox" checked={flowOffload} onChange={(e) => setFlowOffload(e.target.checked)} />nft Flowtable (non-IPA)</label>
+            </div>
+            <label className="flex items-center gap-2 pt-1 text-xs font-medium text-ink">
+              <input type="checkbox" checked={ippt} onChange={(e) => setIppt(e.target.checked)} />
+              Enable Hardware IP Passthrough (IPPT)
             </label>
-            <label className="space-y-1 text-xs">
-              <span className="text-muted">Netmask</span>
-              <input value={lanMask} onChange={(e) => setLanMask(e.target.value)} className="og-input font-mono" />
-            </label>
-          </div>
-          <div className="grid grid-cols-2 gap-2.5">
-            <label className="space-y-1 text-xs">
-              <span className="text-muted">DHCP Start</span>
-              <input value={dhcpStart} onChange={(e) => setDhcpStart(e.target.value)} className="og-input font-mono tabular" />
-            </label>
-            <label className="space-y-1 text-xs">
-              <span className="text-muted">DHCP Limit</span>
-              <input value={dhcpLimit} onChange={(e) => setDhcpLimit(e.target.value)} className="og-input font-mono tabular" />
-            </label>
-          </div>
-          <label className="flex items-center gap-2 text-xs text-ink">
-            <input type="checkbox" checked={ippt} onChange={(e) => setIppt(e.target.checked)} />
-            Enable Hardware IP Passthrough (IPPT)
-          </label>
-          {ippt && (
+            {ippt && (
+              <div className="grid grid-cols-3 gap-2">
+                <label className="col-span-2 space-y-1 text-xs">
+                  <span className="text-muted">Downstream Router MAC</span>
+                  <input value={ipptMac} onChange={(e) => setIpptMac(e.target.value)} placeholder="aa:bb:cc:dd:ee:ff" className="og-input font-mono" />
+                </label>
+                <label className="space-y-1 text-xs">
+                  <span className="text-muted">Dev / VLAN</span>
+                  <div className="flex gap-1">
+                    <select value={ipptDevType} onChange={(e) => setIpptDevType(e.target.value)} className="og-input font-mono px-1.5">
+                      <option value="eth0">eth0</option>
+                      <option value="eth1">eth1</option>
+                      <option value="any">any</option>
+                    </select>
+                    <input value={ipptVlan} onChange={(e) => setIpptVlan(e.target.value)} placeholder="0" className="og-input w-14 font-mono tabular" />
+                  </div>
+                </label>
+                <label className="col-span-3 flex items-center gap-2 text-xs text-ink-2">
+                  <input type="checkbox" checked={ipptSkipNat} onChange={(e) => setIpptSkipNat(e.target.checked)} />
+                  Bypass masquerade NAT (keep symmetric v4/v6 TCP MSS clamp)
+                </label>
+              </div>
+            )}
             <label className="block space-y-1 text-xs">
-              <span className="text-muted">Passthrough Client MAC</span>
-              <input
-                value={ipptMac}
-                onChange={(e) => setIpptMac(e.target.value)}
-                placeholder="aa:bb:cc:dd:ee:ff"
-                className="og-input font-mono"
-              />
+              <span className="text-muted">Native Routed DMZ Host IPv4 (empty disables)</span>
+              <input value={dmzIp} onChange={(e) => setDmzIp(e.target.value)} placeholder="192.168.224.2" className="og-input font-mono" />
             </label>
-          )}
-          <label className="block space-y-1 text-xs">
-            <span className="text-muted">DMZ Host IP (leave empty to disable)</span>
-            <input value={dmzIp} onChange={(e) => setDmzIp(e.target.value)} placeholder="192.168.225.2" className="og-input font-mono" />
-          </label>
-          <div className="flex justify-end pt-2">
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() =>
-                void run(
-                  () =>
-                    saveNetworkLan({
-                      ipaddr: lanIp.trim(),
-                      netmask: lanMask.trim(),
-                      dhcpStart: Number(dhcpStart) || 100,
-                      dhcpLimit: Number(dhcpLimit) || 150,
-                      ippt,
-                      ipptMac: ipptMac.trim() || null,
-                      dmzIp: dmzIp.trim() || null,
-                    }),
-                  "LAN configuration saved",
-                  [["network-lan"], ["dataplane-status"]]
-                )
-              }
-              className="og-btn og-btn-primary og-btn-sm"
-            >
-              {busy ? "Saving…" : "Save LAN / IPPT"}
-            </button>
+            <div className="flex justify-end">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() =>
+                  void run(
+                    () =>
+                      saveDataplaneConfig({
+                        mode: dpMode,
+                        iface: dpIface.trim() || "rmnet_data1",
+                        profileIndex: Math.max(1, Math.min(24, Number(dpProfileIdx) || 1)),
+                        ipFamily: dpFamily,
+                        preserveIpaOffload: preserveIpa,
+                        ipv6PrefixSharing: ipv6Share,
+                        manageDns,
+                        flowOffload,
+                        ippt,
+                        ipptMac: ipptMac.trim(),
+                        ipptDevType,
+                        ipptVlan: Math.max(0, Math.min(4094, Number(ipptVlan) || 0)),
+                        ipptSkipNat,
+                        dmzIp: dmzIp.trim(),
+                      }),
+                    "Dataplane configuration saved",
+                    [["dataplane-status"], ["network-lan"]],
+                    false
+                  )
+                }
+                className="og-btn og-btn-primary og-btn-sm"
+              >
+                {busy ? "Applying…" : "Apply Dataplane & IPPT"}
+              </button>
+            </div>
+          </div>
+
+          <div className="space-y-2.5 rounded-xl border border-rule p-3">
+            <div className="text-xs font-semibold text-ink">Edge LAN Policy (MTU, TTL/HL, DHCP DNS &amp; 2.5GbE Link)</div>
+            <div className="grid grid-cols-2 gap-2">
+              <div className="flex items-center gap-1.5">
+                <input type="checkbox" checked={mtuEnabled} onChange={(e) => setMtuEnabled(e.target.checked)} aria-label="Enable WAN MTU override" />
+                <input value={mtuVal} onChange={(e) => setMtuVal(e.target.value)} placeholder="1500" className="og-input font-mono tabular" />
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void run(() => saveNetworkLan({ action: "mtu", enabled: mtuEnabled, mtu: Number(mtuVal) || 1500 }), "MTU policy saved", [["network-lan"]], false)}
+                  className="og-btn og-btn-sm shrink-0"
+                >
+                  MTU
+                </button>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <input type="checkbox" checked={ttlEnabled} onChange={(e) => setTtlEnabled(e.target.checked)} aria-label="Enable TTL/HL override" />
+                <input value={ttlVal} onChange={(e) => setTtlVal(e.target.value)} placeholder="65" className="og-input font-mono tabular" />
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    const v = Math.max(1, Math.min(255, Number(ttlVal) || 65));
+                    void run(() => saveNetworkLan({ action: "ttl", enabled: ttlEnabled, ttl: v, hl: v }), "TTL/HL saved", [["network-lan"]], false);
+                  }}
+                  className="og-btn og-btn-sm shrink-0"
+                >
+                  TTL
+                </button>
+              </div>
+            </div>
+            <div className="flex gap-1.5">
+              <input value={customDns} onChange={(e) => setCustomDns(e.target.value)} placeholder="DHCP Option 6 DNS (e.g. 10.53.53.53, 1.1.1.1)" className="og-input font-mono" />
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  const servers = customDns.split(",").map((x) => x.trim()).filter(Boolean);
+                  void run(() => saveNetworkLan({ action: "dns", enabled: servers.length > 0, servers }), "LAN DNS updated", [["network-lan"]], false);
+                }}
+                className="og-btn og-btn-sm shrink-0"
+              >
+                Save DNS
+              </button>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <select value={ethLimit} onChange={(e) => setEthLimit(e.target.value)} className="og-input font-mono">
+                <option value="auto">2.5GbE Auto-Negotiate</option>
+                <option value="2500">2500baseT Full</option>
+                <option value="1000">1000baseT Full</option>
+                <option value="100">100baseTX Full</option>
+              </select>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void run(() => saveNetworkLan({ action: "eth_limit", limit: ethLimit }), "Ethernet link cap updated", [["network-lan"]], false)}
+                className="og-btn og-btn-sm shrink-0"
+              >
+                Apply Link Speed
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -294,14 +396,8 @@ export function DataplaneInspectorSheet({
       {mode === "usage" && (
         <div className="space-y-3">
           <div className="grid grid-cols-2 gap-2.5">
-            <label className="space-y-1 text-xs">
-              <span className="text-muted">Billing Cycle Day (1-28)</span>
-              <input value={cycleDay} onChange={(e) => setCycleDay(e.target.value)} className="og-input font-mono tabular" />
-            </label>
-            <label className="space-y-1 text-xs">
-              <span className="text-muted">Monthly Quota (GB)</span>
-              <input value={quotaGb} onChange={(e) => setQuotaGb(e.target.value)} placeholder="Unlimited" className="og-input font-mono tabular" />
-            </label>
+            <label className="space-y-1 text-xs"><span className="text-muted">Billing Cycle Day (1–28)</span><input value={cycleDay} onChange={(e) => setCycleDay(e.target.value)} className="og-input font-mono tabular" /></label>
+            <label className="space-y-1 text-xs"><span className="text-muted">Monthly Quota (GB)</span><input value={quotaGb} onChange={(e) => setQuotaGb(e.target.value)} placeholder="Unlimited" className="og-input font-mono tabular" /></label>
           </div>
           <div className="flex justify-end">
             <button
@@ -315,7 +411,7 @@ export function DataplaneInspectorSheet({
                       quotaBytes: quotaGb.trim() ? gbToBytes(Number(quotaGb)) : null,
                     }),
                   "Data usage plan saved",
-                  [["data-usage"]],
+                  [["data-usage"], ["data-usage-cycle"]],
                   false
                 )
               }
@@ -327,19 +423,23 @@ export function DataplaneInspectorSheet({
           <div className="space-y-2 border-t border-rule pt-3">
             <label className="flex items-center gap-2 text-xs text-ink">
               <input type="checkbox" checked={alertsEnabled} onChange={(e) => setAlertsEnabled(e.target.checked)} />
-              Enable Quota Threshold Alerts
+              Enable 50 / 80 / 95 / 100% Quota Threshold Alerts
             </label>
             <div className="flex items-end gap-2">
               <label className="flex-1 space-y-1 text-xs">
-                <span className="text-muted">Warn Threshold (%)</span>
-                <input value={warnPct} onChange={(e) => setWarnPct(e.target.value)} className="og-input font-mono tabular" />
+                <span className="text-muted">Standby Leak Alert Floor (MiB/day, 0 = off)</span>
+                <input value={standbyMb} onChange={(e) => setStandbyMb(e.target.value)} className="og-input font-mono tabular" />
               </label>
               <button
                 type="button"
                 disabled={busy}
                 onClick={() =>
                   void run(
-                    () => saveDataUsageAlerts({ enabled: alertsEnabled, thresholdPct: Number(warnPct) || 80 }),
+                    () =>
+                      saveDataUsageAlerts({
+                        thresholdsEnabled: alertsEnabled,
+                        standbyFloorBytes: Math.max(0, Math.round((Number(standbyMb) || 0) * 1024 * 1024)),
+                      }),
                     "Usage alerts updated",
                     [["data-usage"]],
                     false
@@ -361,12 +461,10 @@ export function DataplaneInspectorSheet({
                 phrase="RESET-USAGE"
                 value={confirmPhrase}
                 onChange={setConfirmPhrase}
-                label="Clear accumulated RX/TX usage history?"
+                label="Clear accumulated daily & monthly RX/TX usage history?"
                 busy={busy}
                 onCancel={() => setConfirmReset(false)}
-                onConfirm={() =>
-                  void run(() => resetDataUsage({ confirm: true }), "Usage counters cleared", [["data-usage"]])
-                }
+                onConfirm={() => void run(() => resetDataUsage(), "Usage counters cleared", [["data-usage"], ["data-usage-cycle"]])}
               />
             )}
           </div>

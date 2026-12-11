@@ -13,7 +13,7 @@ import { useRevertStore } from "@/stores/revert-store";
 import { useToastStore } from "@/stores/toast-store";
 
 interface FirewallPending {
-  pendingRevert?: { remainingSecs?: number; deadlineMs?: number } | null;
+  pending?: { token?: string; secondsLeft?: number; summary?: string } | null;
 }
 
 /**
@@ -48,7 +48,7 @@ export function CommitConfirmBanner() {
     retry: false,
   });
 
-  const fwPending = fwQ.data?.pendingRevert ?? null;
+  const fwPending = fwQ.data?.pending ?? null;
   const abUnblessed = Boolean(abQ.data?.trialBootActive);
 
   const hasAny = Boolean(radioPending || fwPending || abUnblessed);
@@ -84,11 +84,12 @@ export function CommitConfirmBanner() {
   }
 
   async function onKeepFirewall() {
+    if (!fwPending?.token) return;
     setBusyKey("fw-keep");
     try {
-      await confirmFirewall();
+      await confirmFirewall(fwPending.token);
       await qc.invalidateQueries({ queryKey: ["banner-firewall"] });
-      await qc.invalidateQueries({ queryKey: ["admin-firewall"] });
+      await qc.invalidateQueries({ queryKey: ["admin-fw"] });
       pushToast("Firewall changes committed", "success");
     } catch (e) {
       pushToast("Could not confirm firewall", "error", e instanceof Error ? e.message : String(e));
@@ -98,11 +99,12 @@ export function CommitConfirmBanner() {
   }
 
   async function onRevertFirewall() {
+    if (!fwPending?.token) return;
     setBusyKey("fw-revert");
     try {
-      await revertFirewall();
+      await revertFirewall(fwPending.token);
       await qc.invalidateQueries({ queryKey: ["banner-firewall"] });
-      await qc.invalidateQueries({ queryKey: ["admin-firewall"] });
+      await qc.invalidateQueries({ queryKey: ["admin-fw"] });
       pushToast("Firewall changes reverted", "info");
     } catch (e) {
       pushToast("Could not revert firewall", "error", e instanceof Error ? e.message : String(e));
@@ -167,9 +169,11 @@ export function CommitConfirmBanner() {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 font-medium">
             <AlertTriangle className="h-4 w-4 shrink-0 text-warn" aria-hidden />
-            <span className="text-ink">Firewall Trial active — auto-rollback armed</span>
-            {typeof fwPending.remainingSecs === "number" && (
-              <span className="tabular font-mono text-warn-ink">({fwPending.remainingSecs}s)</span>
+            <span className="text-ink">
+              Firewall Trial active{fwPending.summary ? ` (${fwPending.summary})` : " — auto-rollback armed"}
+            </span>
+            {typeof fwPending.secondsLeft === "number" && (
+              <span className="tabular font-mono text-warn-ink">({fwPending.secondsLeft}s)</span>
             )}
           </div>
           <div className="flex items-center gap-1.5">

@@ -7,7 +7,7 @@ import {
 } from "@/lib/api";
 import { NO_DATA } from "@/lib/format";
 import { InspectorSheet, QueryErrorBanner } from "@/components/ui";
-import { InlineConfirmBox, StatusPill } from "@/components/shell/OrbitalPrimitives";
+import { StatusPill } from "@/components/shell/OrbitalPrimitives";
 import { useToastStore } from "@/stores/toast-store";
 
 export type TunnelMode = "tailscale" | "cloudflared" | "warp";
@@ -24,8 +24,6 @@ export function TunnelInspectorSheet({
   const qc = useQueryClient();
   const push = useToastStore((st) => st.push);
   const [busy, setBusy] = useState<string | null>(null);
-  const [confirmRemove, setConfirmRemove] = useState(false);
-  const [confirmPhrase, setConfirmPhrase] = useState("");
 
   const [tsAuthKey, setTsAuthKey] = useState("");
   const [tsHostname, setTsHostname] = useState("");
@@ -54,8 +52,6 @@ export function TunnelInspectorSheet({
 
   useEffect(() => {
     if (!open) return;
-    setConfirmRemove(false);
-    setConfirmPhrase("");
     if (mode === "tailscale") {
       const cfg = rec(tailscale.settings);
       setTsHostname(s(cfg.hostname));
@@ -79,7 +75,7 @@ export function TunnelInspectorSheet({
       setWarpMode(s(pol.mode, "off"));
       setWarpMtu(s(ifc.mtu, "1280"));
       setWarpKeepalive(s(ifc.keepalive, "25"));
-      setWarpEndpoint(s(ifc.endpointOverride));
+      setWarpEndpoint(s(ifc.endpoint ?? ifc.endpointOverride));
       setWarpLicenseKey("");
       setWarpTeam("");
       setWarpTeamToken("");
@@ -187,7 +183,21 @@ export function TunnelInspectorSheet({
               <button
                 type="button"
                 disabled={busy === "cf-save"}
-                onClick={() => void act("cf-save", () => saveCloudflaredConfig({ ...(cfToken.trim() ? { token: cfToken.trim() } : {}), protocol: cfProtocol, edgeIpVersion: cfEdgeIp, loopbackIp: cfLoopback.trim() || null, autostart: cfAutostart }), "Cloudflared config saved", [["vpn-cloudflared"]])}
+                onClick={() =>
+                  void act(
+                    "cf-save",
+                    () =>
+                      saveCloudflaredConfig({
+                        ...(cfToken.trim() ? { tunnelToken: cfToken.trim() } : {}),
+                        protocol: cfProtocol,
+                        edgeIpVersion: cfEdgeIp,
+                        loopbackIp: cfLoopback.trim(),
+                        autostart: cfAutostart,
+                      }),
+                    "Cloudflared config saved",
+                    [["vpn-cloudflared"]]
+                  )
+                }
                 className="og-btn og-btn-primary og-btn-sm"
               >
                 Save Config
@@ -197,11 +207,14 @@ export function TunnelInspectorSheet({
 
           {cloudflared.installed ? (
             <div className="border-t border-rule pt-3">
-              {!confirmRemove ? (
-                <button type="button" onClick={() => setConfirmRemove(true)} className="og-btn og-btn-danger og-btn-sm">Remove cloudflared</button>
-              ) : (
-                <InlineConfirmBox phrase="REMOVE-CLOUDFLARED" value={confirmPhrase} onChange={setConfirmPhrase} label="Uninstall cloudflared binary and service?" busy={busy === "cf-rm"} onCancel={() => setConfirmRemove(false)} onConfirm={() => void act("cf-rm", () => removeCloudflared({}), "Cloudflared removed", [["vpn-cloudflared"]])} />
-              )}
+              <button
+                type="button"
+                disabled={busy === "cf-rm"}
+                onClick={() => void act("cf-rm", () => removeCloudflared({ deleteBinary: false }), "Cloudflared removed", [["vpn-cloudflared"]])}
+                className="og-btn og-btn-danger og-btn-sm"
+              >
+                Remove cloudflared
+              </button>
             </div>
           ) : null}
         </div>
@@ -224,11 +237,31 @@ export function TunnelInspectorSheet({
               <label className="space-y-1 text-xs"><span className="text-muted">Keepalive (s)</span><input value={warpKeepalive} onChange={(e) => setWarpKeepalive(e.target.value)} className="og-input font-mono tabular" /></label>
             </div>
             <label className="block space-y-1 text-xs"><span className="text-muted">Endpoint Override</span><input value={warpEndpoint} onChange={(e) => setWarpEndpoint(e.target.value)} placeholder="engage.cloudflareclient.com:2408" className="og-input font-mono" /></label>
-            <div className="flex justify-end">
+            <div className="flex flex-wrap justify-end gap-1.5">
+              <button
+                type="button"
+                disabled={busy === "w-if"}
+                onClick={() =>
+                  void act(
+                    "w-if",
+                    () =>
+                      installWarp({
+                        mtu: Number(warpMtu) || 1280,
+                        keepalive: Number(warpKeepalive) || 25,
+                        endpoint: warpEndpoint.trim(),
+                      }),
+                    "WARP WireGuard interface updated",
+                    [["vpn-warp"]]
+                  )
+                }
+                className="og-btn og-btn-sm"
+              >
+                Apply MTU &amp; Endpoint
+              </button>
               <button
                 type="button"
                 disabled={busy === "w-pol"}
-                onClick={() => void act("w-pol", () => saveWarpPolicy({ mode: warpMode, mtu: Number(warpMtu) || 1280, keepalive: Number(warpKeepalive) || 25, endpointOverride: warpEndpoint.trim() || null }), "WARP policy saved", [["vpn-warp"]])}
+                onClick={() => void act("w-pol", () => saveWarpPolicy({ mode: warpMode }), "WARP routing policy saved", [["vpn-warp"]])}
                 className="og-btn og-btn-primary og-btn-sm"
               >
                 Save Policy
@@ -245,16 +278,19 @@ export function TunnelInspectorSheet({
             <div className="grid grid-cols-3 gap-1.5">
               <input value={warpTeam} onChange={(e) => setWarpTeam(e.target.value)} placeholder="Team org" className="og-input font-mono" />
               <input type="password" value={warpTeamToken} onChange={(e) => setWarpTeamToken(e.target.value)} placeholder="JWT / token" className="og-input font-mono" />
-              <button type="button" disabled={busy === "w-team" || !warpTeam.trim()} onClick={() => void act("w-team", () => setWarpTeams({ team: warpTeam.trim(), token: warpTeamToken.trim() }), "Zero Trust enrolled", [["vpn-warp"], ["vpn-warp-account"]])} className="og-btn og-btn-sm">Enroll Team</button>
+              <button type="button" disabled={busy === "w-team" || !warpTeam.trim()} onClick={() => void act("w-team", () => setWarpTeams({ team: warpTeam.trim(), ...(warpTeamToken.trim() ? { teamToken: warpTeamToken.trim() } : {}) }), "Zero Trust enrolled", [["vpn-warp"], ["vpn-warp-account"]])} className="og-btn og-btn-sm">Enroll Team</button>
             </div>
           </div>
 
           <div className="border-t border-rule pt-3">
-            {!confirmRemove ? (
-              <button type="button" onClick={() => setConfirmRemove(true)} className="og-btn og-btn-danger og-btn-sm">Remove WARP Interface</button>
-            ) : (
-              <InlineConfirmBox phrase="REMOVE-WARP" value={confirmPhrase} onChange={setConfirmPhrase} label="Tear down WARP WireGuard interface and routes?" busy={busy === "w-rm"} onCancel={() => setConfirmRemove(false)} onConfirm={() => void act("w-rm", () => removeWarp({}), "WARP removed", [["vpn-warp"]])} />
-            )}
+            <button
+              type="button"
+              disabled={busy === "w-rm"}
+              onClick={() => void act("w-rm", () => removeWarp({}), "WARP removed", [["vpn-warp"]])}
+              className="og-btn og-btn-danger og-btn-sm"
+            >
+              Remove WARP Interface
+            </button>
           </div>
         </div>
       )}

@@ -33,7 +33,7 @@
   --og-surface: rgba(255, 255, 255, 0.86);
   --og-surface-solid: #ffffff;
   --og-surface-subtle: #e9eef6;
-  --og-glass: rgba(255, 255, 255, 0.78);
+  --og-glass: rgba(255, 255, 255, 0.92);
   --og-border: rgba(15, 23, 42, 0.12);
   --og-border-strong: rgba(15, 23, 42, 0.24);
   --og-ink: #0b1120;
@@ -70,7 +70,7 @@
   --og-surface: rgba(15, 20, 31, 0.88);
   --og-surface-solid: #101521;
   --og-surface-subtle: #161d2d;
-  --og-glass: rgba(12, 16, 26, 0.78);
+  --og-glass: rgba(11, 15, 24, 0.93);
   --og-border: rgba(148, 163, 184, 0.16);
   --og-border-strong: rgba(148, 163, 184, 0.30);
   --og-ink: #f1f5f9;
@@ -100,6 +100,8 @@
 }
 
 /* 21:1 Rooftop Sunlight High-Contrast Mode for /aim */
+:root[data-sunlight="1"],
+:root.dark[data-sunlight="1"],
 [data-sunlight="1"] {
   color-scheme: light;
   --og-bg: #ffffff;
@@ -205,8 +207,8 @@
 .og-glass {
   background: var(--og-glass);
   border: 1px solid var(--og-border);
-  backdrop-filter: blur(14px) saturate(140%);
-  -webkit-backdrop-filter: blur(14px) saturate(140%);
+  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
   box-shadow: var(--og-shadow);
 }
 

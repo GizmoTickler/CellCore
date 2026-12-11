@@ -16,11 +16,12 @@ export class ApiError extends Error {
 export type ApiRequestOptions = RequestInit & {
   skipAuthRedirect?: boolean;
   skipTotpPrompt?: boolean;
+  skipConfirmPrompt?: boolean;
   totpCode?: string;
 };
 
 async function executeFetch<T>(path: string, options: ApiRequestOptions): Promise<T> {
-  const { skipAuthRedirect, skipTotpPrompt, totpCode, headers: extraHeaders, ...rest } = options;
+  const { skipAuthRedirect, skipTotpPrompt, skipConfirmPrompt, totpCode, headers: extraHeaders, ...rest } = options;
   const { csrfToken } = useAuthStore.getState();
 
   const headers = new Headers(extraHeaders);
@@ -68,6 +69,33 @@ async function executeFetch<T>(path: string, options: ApiRequestOptions): Promis
       const code = await useTotpStore.getState().requestCode(path, typeof data.message === "string" ? data.message : undefined);
       if (code) {
         return executeFetch<T>(path, { ...options, totpCode: code, skipTotpPrompt: true });
+      }
+    }
+
+    if (res.status === 428 && typeof data?.confirm === "string" && data.confirm.length > 0 && !skipConfirmPrompt) {
+      const phrase = await useTotpStore.getState().requestConfirmPhrase(path, data.confirm, msg);
+      if (phrase) {
+        if (typeof rest.body === "string") {
+          let nextBody: Record<string, unknown> = {};
+          try {
+            const parsedBody = JSON.parse(rest.body) as unknown;
+            if (parsedBody && typeof parsedBody === "object" && !Array.isArray(parsedBody)) {
+              nextBody = parsedBody as Record<string, unknown>;
+            }
+          } catch {
+            // default empty object
+          }
+          return executeFetch<T>(path, {
+            ...options,
+            body: JSON.stringify({ ...nextBody, confirm: phrase }),
+            skipConfirmPrompt: true,
+          });
+        }
+        const sep = path.includes("?") ? "&" : "?";
+        return executeFetch<T>(`${path}${sep}confirm=${encodeURIComponent(phrase)}`, {
+          ...options,
+          skipConfirmPrompt: true,
+        });
       }
     }
 

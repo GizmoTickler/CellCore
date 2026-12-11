@@ -124,8 +124,8 @@ export const signalAdminProcess = (body: Record<string, unknown>) => apiPostJson
 export const getAdminSoftware = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/admin/software");
 export const getAdminSoftwareAvailable = <T = Record<string, unknown>>(params = "") =>
   apiFetch<T>(`/api/v1/admin/software/available${params}`);
-export const getAdminSoftwareInfo = <T = Record<string, unknown>>(pkg: string) =>
-  apiFetch<T>(`/api/v1/admin/software/info?package=${encodeURIComponent(pkg)}`);
+export const getAdminSoftwareInfo = <T = Record<string, unknown>>(name: string) =>
+  apiFetch<T>(`/api/v1/admin/software/info?name=${encodeURIComponent(name)}`);
 export const getAdminSoftwareFeeds = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/admin/software/feeds");
 export const saveAdminSoftwareFeeds = (body: Record<string, unknown>) => apiPutJson<Record<string, unknown>>("/api/v1/admin/software/feeds", body);
 export const updateAdminSoftwareLists = () => apiPostJson<Record<string, unknown>>("/api/v1/admin/software/update", {});

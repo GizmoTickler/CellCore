@@ -84,6 +84,7 @@ pub(crate) struct AppliedCfgSig {
     pub(super) ipv6_prefix_sharing: bool,
     pub(super) flow_offload: bool,
     pub(super) preserve_ipa_offload: bool,
+    pub(super) dmz_ip: Option<String>,
 }
 
 impl From<&DataplaneConfig> for AppliedCfgSig {
@@ -106,6 +107,7 @@ impl From<&DataplaneConfig> for AppliedCfgSig {
             flow_offload: c.flow_offload,
             // Only part of the signature while flow offload is requested (it gates it).
             preserve_ipa_offload: c.flow_offload && c.preserve_ipa_offload,
+            dmz_ip: c.dmz_ip.clone(),
         }
     }
 }
@@ -290,6 +292,8 @@ pub struct ConfigReq {
     #[serde(default)]
     pub flow_offload: Option<bool>,
     #[serde(default)]
+    pub dmz_ip: Option<String>,
+    #[serde(default)]
     pub confirm: Option<String>,
 }
 
@@ -400,6 +404,18 @@ pub(super) async fn post_config(
     }
     if let Some(fo) = req.flow_offload {
         next.flow_offload = fo;
+    }
+    if let Some(ref dmz) = req.dmz_ip {
+        let trimmed = dmz.trim();
+        if trimmed.is_empty() {
+            next.dmz_ip = None;
+        } else {
+            let ip = match trimmed.parse::<std::net::Ipv4Addr>() {
+                Ok(ip) if !ip.is_unspecified() && !ip.is_broadcast() && !ip.is_loopback() && !ip.is_multicast() => ip,
+                _ => return bad(format!("invalid dmzIp {trimmed:?} (expected unicast IPv4 host address)")),
+            };
+            next.dmz_ip = Some(ip.to_string());
+        }
     }
 
     if next.mode == DataplaneMode::Native && next.ippt && next.ippt_mac.is_none() {

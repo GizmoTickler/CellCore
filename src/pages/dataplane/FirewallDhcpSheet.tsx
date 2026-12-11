@@ -46,7 +46,8 @@ export function FirewallDhcpSheet({ open, initialTab, onClose }: { open: boolean
   const [hostIp, setHostIp] = useState("");
   const [domName, setDomName] = useState("");
   const [domIp, setDomIp] = useState("");
-  const [dnsForwarders, setDnsForwarders] = useState("");
+  const [dnsDomain, setDnsDomain] = useState("lan");
+  const [dnsLocal, setDnsLocal] = useState("/lan/");
   const [routeTarget, setRouteTarget] = useState("");
   const [routeGw, setRouteGw] = useState("");
   const [routeIface, setRouteIface] = useState("lan");
@@ -57,6 +58,14 @@ export function FirewallDhcpSheet({ open, initialTab, onClose }: { open: boolean
 
   const fwQ = useQuery({ queryKey: ["admin-fw"], queryFn: () => getFirewall<Rec>(), enabled: open && tab === "firewall" });
   const dhcpQ = useQuery({ queryKey: ["admin-dhcp"], queryFn: () => getDhcp<Rec>(), enabled: open && tab === "dhcp" });
+
+  useEffect(() => {
+    const dm = arr(dhcpQ.data?.dnsmasq)[0];
+    if (dm) {
+      setDnsDomain(s(dm.domain, "lan"));
+      setDnsLocal(s(dm.local, "/lan/"));
+    }
+  }, [dhcpQ.data]);
   const ifQ = useQuery({ queryKey: ["admin-ifaces"], queryFn: () => getNetInterfaces<Rec>(), enabled: open && tab === "net" });
   const rtQ = useQuery({ queryKey: ["admin-routes"], queryFn: () => getNetRoutes<Rec>(), enabled: open && tab === "net" });
   const srQ = useQuery({ queryKey: ["admin-sroutes"], queryFn: () => getNetStaticRoutes<Rec>(), enabled: open && tab === "net" });
@@ -101,7 +110,26 @@ export function FirewallDhcpSheet({ open, initialTab, onClose }: { open: boolean
                       <td className="font-mono px-2.5 py-1.5 text-ink">{s(z.name)}</td>
                       <td className="font-mono px-2.5 py-1.5 text-ink-2">{s(z.input)} / {s(z.output)} / {s(z.forward)}</td>
                       <td className="px-2.5 py-1.5 text-right">
-                        <button type="button" disabled={busy} onClick={() => void act(() => saveFirewallZone({ ...z, masq: !Boolean(z.masq) }), `Zone ${s(z.name)} updated`, ["admin-fw"])} className="og-btn og-btn-sm">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            void act(
+                              () =>
+                                saveFirewallZone({
+                                  id: s(z.id, ""),
+                                  input: s(z.input, "ACCEPT"),
+                                  output: s(z.output, "ACCEPT"),
+                                  forward: s(z.forward, "REJECT"),
+                                  masq: !Boolean(z.masq),
+                                  mtuFix: Boolean(z.mtuFix ?? z.mtu_fix),
+                                }),
+                              `Zone ${s(z.name)} updated`,
+                              ["admin-fw", "banner-firewall"]
+                            )
+                          }
+                          className="og-btn og-btn-sm"
+                        >
                           {z.masq ? "On" : "Off"}
                         </button>
                       </td>
@@ -133,14 +161,35 @@ export function FirewallDhcpSheet({ open, initialTab, onClose }: { open: boolean
               <button
                 type="button"
                 disabled={busy || !redDport.trim() || !redDestIp.trim()}
-                onClick={() => void act(() => saveFirewallRedirect({ name: redName.trim() || `fwd-${redDport}`, src: "wan", dest: "lan", proto: "tcp udp", src_dport: redDport.trim(), dest_ip: redDestIp.trim(), dest_port: redDport.trim(), enabled: true }), "Port forward added", ["admin-fw"])}
+                onClick={() =>
+                  void act(
+                    () =>
+                      saveFirewallRedirect({
+                        name: redName.trim() || `fwd-${redDport.trim()}`,
+                        src: "wan",
+                        dest: "lan",
+                        proto: "tcp udp",
+                        srcDport: redDport.trim(),
+                        destIp: redDestIp.trim(),
+                        destPort: redDport.trim(),
+                        enabled: true,
+                      }),
+                    "Port forward added",
+                    ["admin-fw"]
+                  )
+                }
                 className="og-btn og-btn-primary og-btn-sm"
               >
                 Add
               </button>
             </div>
             {arr(fwQ.data?.redirects).map((r) => (
-              <RowItem key={s(r.id)} busy={busy} label={`${s(r.name)} :${s(r.src_dport)} -> ${s(r.dest_ip)}:${s(r.dest_port)}`} onDelete={() => void act(() => deleteFirewallRedirect({ id: r.id }), "Port forward removed", ["admin-fw"])} />
+              <RowItem
+                key={s(r.id)}
+                busy={busy}
+                label={`${s(r.name)} :${s(r.srcDport ?? r.src_dport)} -> ${s(r.destIp ?? r.dest_ip)}:${s(r.destPort ?? r.dest_port)}`}
+                onDelete={() => void act(() => deleteFirewallRedirect({ id: r.id }), "Port forward removed", ["admin-fw"])}
+              />
             ))}
           </div>
 
@@ -152,7 +201,21 @@ export function FirewallDhcpSheet({ open, initialTab, onClose }: { open: boolean
               <button
                 type="button"
                 disabled={busy || !ruleName.trim()}
-                onClick={() => void act(() => saveFirewallRule({ name: ruleName.trim(), src: "wan", proto: "tcp", dest_port: rulePort.trim() || undefined, target: "ACCEPT", enabled: true }), "Traffic rule added", ["admin-fw"])}
+                onClick={() =>
+                  void act(
+                    () =>
+                      saveFirewallRule({
+                        name: ruleName.trim(),
+                        src: "wan",
+                        proto: "tcp",
+                        destPort: rulePort.trim() || "",
+                        target: "ACCEPT",
+                        enabled: true,
+                      }),
+                    "Traffic rule added",
+                    ["admin-fw"]
+                  )
+                }
                 className="og-btn og-btn-primary og-btn-sm"
               >
                 Add Rule
@@ -177,7 +240,20 @@ export function FirewallDhcpSheet({ open, initialTab, onClose }: { open: boolean
               <button
                 type="button"
                 disabled={busy || !hostMac.trim() || !hostIp.trim()}
-                onClick={() => void act(() => saveDhcpHost({ name: hostName.trim(), macs: [hostMac.trim()], ip: hostIp.trim(), dns: true }), "Static lease saved", ["admin-dhcp"])}
+                onClick={() =>
+                  void act(
+                    () =>
+                      saveDhcpHost({
+                        name: hostName.trim(),
+                        mac: hostMac.trim(),
+                        ip: hostIp.trim(),
+                        leasetime: "12h",
+                        dns: true,
+                      }),
+                    "Static lease saved",
+                    ["admin-dhcp"]
+                  )
+                }
                 className="og-btn og-btn-primary og-btn-sm"
               >
                 Add
@@ -208,14 +284,28 @@ export function FirewallDhcpSheet({ open, initialTab, onClose }: { open: boolean
           </div>
 
           <div className="space-y-1.5 border-t border-rule pt-3">
-            <h3 className="text-xs font-semibold uppercase tracking-[0.04em] text-muted">Dnsmasq Upstream Forwarders</h3>
-            <div className="flex gap-1.5">
-              <input value={dnsForwarders} onChange={(e) => setDnsForwarders(e.target.value)} placeholder="1.1.1.1, 8.8.8.8" className="og-input font-mono" />
+            <h3 className="text-xs font-semibold uppercase tracking-[0.04em] text-muted">Dnsmasq Local Domain</h3>
+            <div className="grid grid-cols-3 gap-1.5">
+              <input value={dnsDomain} onChange={(e) => setDnsDomain(e.target.value)} placeholder="lan" className="og-input font-mono" />
+              <input value={dnsLocal} onChange={(e) => setDnsLocal(e.target.value)} placeholder="/lan/" className="og-input font-mono" />
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => void act(() => saveDhcpDnsmasq({ servers: dnsForwarders.split(",").map((x) => x.trim()).filter(Boolean) }), "Dnsmasq updated", ["admin-dhcp"])}
-                className="og-btn og-btn-primary og-btn-sm shrink-0"
+                onClick={() => {
+                  const dm = arr(dhcpQ.data?.dnsmasq)[0];
+                  void act(
+                    () =>
+                      saveDhcpDnsmasq({
+                        id: s(dm?.id, "cfg01411c"),
+                        domain: dnsDomain.trim() || "lan",
+                        local: dnsLocal.trim() || "/lan/",
+                        flags: (dm?.flags as Record<string, boolean> | undefined) ?? {},
+                      }),
+                    "Dnsmasq updated",
+                    ["admin-dhcp"]
+                  );
+                }}
+                className="og-btn og-btn-primary og-btn-sm"
               >
                 Save
               </button>
@@ -243,7 +333,13 @@ export function FirewallDhcpSheet({ open, initialTab, onClose }: { open: boolean
                 <button
                   type="button"
                   disabled={busy}
-                  onClick={() => void act(() => runNetInterfaceAction({ interface: ifc.name, action: ifc.up ? "down" : "up" }), `Interface ${s(ifc.name)} toggled`, ["admin-ifaces"])}
+                  onClick={() =>
+                    void act(
+                      () => runNetInterfaceAction({ name: s(ifc.name, ""), action: ifc.up ? "down" : "up" }),
+                      `Interface ${s(ifc.name)} toggled`,
+                      ["admin-ifaces"]
+                    )
+                  }
                   className="og-btn og-btn-sm"
                 >
                   {ifc.up ? "Down" : "Up"}

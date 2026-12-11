@@ -138,11 +138,11 @@ export function OrbitalShell({ route, children }: { route: Section; children: Re
             <button
               type="button"
               onClick={() => setPaletteOpen(true)}
-              aria-label="Open command palette ⌘K"
-              className="og-btn og-btn-sm font-mono text-[11px] text-muted"
+              aria-label="Run intent or AT… ⌘K (Open command palette)"
+              className="og-btn og-btn-sm gap-2 text-xs text-muted"
             >
-              <Command className="h-3.5 w-3.5" aria-hidden />
-              <span aria-hidden="true">⌘K</span>
+              <span>Run intent or AT…</span>
+              <kbd className="rounded border border-rule bg-fill px-1.5 py-0.5 font-mono text-[10px] text-ink-2">⌘K</kbd>
             </button>
             <StatusPill tone={wsConnected ? "accent" : "bad"} dot mono>
               {rat}{caCount > 1 ? ` · ${caCount}CA` : ""}
@@ -184,7 +184,7 @@ export function OrbitalShell({ route, children }: { route: Section; children: Re
         </div>
 
         {/* Safe Mode Notice */}
-        {safeMode && (
+        {safeMode?.active && (
           <div className="mx-auto mt-2 flex max-w-[1600px] items-center justify-between gap-2 rounded-xl border border-bad/40 bg-bad-soft px-4 py-2 text-xs text-bad-ink">
             <span className="flex items-center gap-2 font-medium">
               <ShieldAlert className="h-4 w-4 shrink-0" aria-hidden />
@@ -194,7 +194,10 @@ export function OrbitalShell({ route, children }: { route: Section; children: Re
               type="button"
               onClick={() =>
                 void exitSafeMode()
-                  .then(() => pushToast("Exited safe mode", "success"))
+                  .then((res) => {
+                    useGatewayStore.getState().ingest({ safeMode: { ...safeMode, active: false }, ...res });
+                    pushToast("Exited safe mode", "success");
+                  })
                   .catch((e) => pushToast("Could not exit safe mode", "error", String(e)))
               }
               className="og-btn og-btn-sm"

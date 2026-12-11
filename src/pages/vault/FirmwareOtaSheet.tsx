@@ -52,7 +52,7 @@ export function FirmwareOtaSheet({
   const [selectedPath, setSelectedPath] = useState("");
   const [scope, setScope] = useState<FirmwareAbScope>("rootfs");
   const [inspectReport, setInspectReport] = useState<FirmwareAbInspectReport | null>(null);
-  const [confirmKind, setConfirmKind] = useState<"flash" | "switch" | null>(null);
+  const [confirmSwitch, setConfirmSwitch] = useState(false);
   const [confirmPhrase, setConfirmPhrase] = useState("");
 
   // OTA / Packages state
@@ -64,7 +64,7 @@ export function FirmwareOtaSheet({
   useEffect(() => {
     if (open) {
       setTab(initialTab);
-      setConfirmKind(null);
+      setConfirmSwitch(false);
       setConfirmPhrase("");
     }
   }, [open, initialTab]);
@@ -161,7 +161,7 @@ export function FirmwareOtaSheet({
                   Confirm Slot
                 </button>
               )}
-              <button type="button" onClick={() => setConfirmKind("switch")} className="og-btn og-btn-sm">
+              <button type="button" onClick={() => setConfirmSwitch(true)} className="og-btn og-btn-sm">
                 Switch Slot
               </button>
             </div>
@@ -216,8 +216,22 @@ export function FirmwareOtaSheet({
               </button>
               <button
                 type="button"
-                disabled={busy != null || !selectedPath}
-                onClick={() => setConfirmKind("flash")}
+                disabled={busy != null || !selectedPath || !inspectReport}
+                onClick={() =>
+                  void act(
+                    "flash",
+                    () =>
+                      flashFirmwareAb({
+                        path: selectedPath,
+                        scope,
+                        preserveCellcore: true,
+                        verifyReadback: true,
+                        sha256: inspectReport?.packageSha256,
+                      }),
+                    "A/B flash started",
+                    [["firmware-ab"]]
+                  )
+                }
                 className="og-btn og-btn-danger og-btn-sm"
               >
                 Flash Inactive Slot
@@ -241,40 +255,21 @@ export function FirmwareOtaSheet({
             </div>
           )}
 
-          {confirmKind === "flash" && (
-            <InlineConfirmBox
-              phrase="FLASH-INACTIVE"
-              value={confirmPhrase}
-              onChange={setConfirmPhrase}
-              label={`Flash ${selectedPath} (${scope}) to inactive slot?`}
-              busy={busy === "flash"}
-              onCancel={() => setConfirmKind(null)}
-              onConfirm={() =>
-                void act(
-                  "flash",
-                  () => flashFirmwareAb({ path: selectedPath, scope, preserveCellcore: true, verifyReadback: true }),
-                  "A/B flash started",
-                  [["firmware-ab"]]
-                ).then(() => setConfirmKind(null))
-              }
-            />
-          )}
-
-          {confirmKind === "switch" && (
+          {confirmSwitch && (
             <InlineConfirmBox
               phrase="SWITCH-SLOT"
               value={confirmPhrase}
               onChange={setConfirmPhrase}
               label={`Switch boot bank to ${ab?.inactiveSlot ?? "inactive"} and reboot?`}
               busy={busy === "switch"}
-              onCancel={() => setConfirmKind(null)}
+              onCancel={() => setConfirmSwitch(false)}
               onConfirm={() =>
                 void act(
                   "switch",
                   () => switchFirmwareAb({ slot: ab?.inactiveSlot ?? undefined, reboot: true }),
                   "Slot switch initiated",
                   [["firmware-ab"]]
-                ).then(() => setConfirmKind(null))
+                ).then(() => setConfirmSwitch(false))
               }
             />
           )}
@@ -379,7 +374,7 @@ export function FirmwareOtaSheet({
                   <button
                     type="button"
                     disabled={busy != null}
-                    onClick={() => void act(`inst-${name}`, () => installAdminPackage({ package: name }), `Installing ${name}`, [["admin-sw"]])}
+                    onClick={() => void act(`inst-${name}`, () => installAdminPackage({ name }), `Installing ${name}`, [["admin-sw"]])}
                     className="og-btn og-btn-sm"
                   >
                     Install
@@ -405,7 +400,7 @@ export function FirmwareOtaSheet({
                     <button
                       type="button"
                       disabled={busy != null}
-                      onClick={() => void act(`rm-${name}`, () => removeAdminPackage({ package: name }), `Removed ${name}`, [["admin-sw"]])}
+                      onClick={() => void act(`rm-${name}`, () => removeAdminPackage({ name }), `Removed ${name}`, [["admin-sw"]])}
                       className="og-btn og-btn-ghost og-btn-sm text-bad-ink"
                     >
                       Remove

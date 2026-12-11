@@ -1,18 +1,20 @@
 #!/usr/bin/env node
 /**
- * Mechanical bidirectional API <-> UI parity & Orbital Glass Studio v2 quality gate.
+ * Mechanical bidirectional API <-> UI parity, transitive import-DAG reachability,
+ * and Orbital Glass Studio v2 quality gate.
  *
  * Fails closed (exit 1) if:
- * 1. Any backend `/api/v1/*` route in `crates/cellcored/src/` lacks a typed caller in `src/lib/api/*.ts`.
+ * 1. Any backend `(HTTP_METHOD, /api/v1/*)` tuple in `crates/cellcored/src/` lacks a typed caller in `src/lib/api/*.ts`.
  * 2. Any exported API function in `src/lib/api/*.ts` (excluding `client.ts` primitives) has 0 live UI call sites.
- * 3. Any file under `src/` calls `fetch("/api/` outside `src/lib/api/client.ts`.
- * 4. Any file under `src/` uses `window.confirm`, `window.prompt`, `window.alert`, or imports/defines a centered `Modal`/`ConfirmDialog`.
- * 5. Any file under `src/` contains legacy `--qm-` CSS variables or mockup placeholder text (`Lorem ipsum`, `TBD`, `TODO: wire`).
- * 6. Any `.ts`, `.tsx`, or `.css` file under `src/` exceeds 500 LOC.
- * 7. `dist/` (when present) contains any `.map` file.
+ * 3. Any `.ts` / `.tsx` file under `src/` (excluding `__tests__` and `vite-env.d.ts`) is unreachable from `src/main.tsx`.
+ * 4. Any file under `src/` calls `fetch("/api/` outside `src/lib/api/client.ts`.
+ * 5. Any file under `src/` uses `window.confirm`, `window.prompt`, `window.alert`, or imports/defines a centered `Modal`/`ConfirmDialog`.
+ * 6. Any file under `src/` contains legacy `--qm-` CSS variables or mockup placeholder text (`Lorem ipsum`, `TBD`, `TODO: wire`).
+ * 7. Any `.ts`, `.tsx`, or `.css` file under `src/` exceeds 500 LOC.
+ * 8. `dist/` (when present) contains any `.map` file or exceeds the 400 KiB `.br` flash budget.
  */
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = resolve(fileURLToPath(import.meta.url), "../..");
@@ -23,7 +25,7 @@ const DIST = join(ROOT, "dist");
 
 const MAX_LOC = 500;
 // Legacy compatibility alias in router.rs (linkwatch is canonical)
-const ROUTE_ALIASES = new Set(["/api/v1/diagnostics/quecwatch"]);
+const ROUTE_ALIASES = new Set(["GET /api/v1/diagnostics/quecwatch", "POST /api/v1/diagnostics/quecwatch"]);
 
 function walk(dir, filter) {
   const out = [];
@@ -36,59 +38,170 @@ function walk(dir, filter) {
   return out;
 }
 
-function extractBackendRoutes() {
-  const routes = new Set();
+function normalizeRoutePath(p) {
+  return p.replace(/\{[^}]+\}/g, "{param}");
+}
+
+function extractBalancedCallArgs(src, openParenIdx) {
+  let depth = 0;
+  let inStr = null;
+  for (let i = openParenIdx; i < src.length; i++) {
+    const ch = src[i];
+    if (inStr) {
+      if (ch === "\\") i++;
+      else if (ch === inStr) inStr = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      inStr = ch;
+      continue;
+    }
+    if (ch === "(") depth++;
+    else if (ch === ")") {
+      depth--;
+      if (depth === 0) return src.slice(openParenIdx + 1, i);
+    }
+  }
+  return "";
+}
+
+function extractBackendRouteTuples() {
+  const tuples = new Set();
   const files = walk(RUST_SRC, (p) => p.endsWith(".rs") && !p.endsWith("tests.rs"));
   for (const file of files) {
     const txt = readFileSync(file, "utf8");
-    // Strip #[cfg(test)] tail so unit test dummy routes are excluded
     const mainTxt = txt.split("#[cfg(test)]")[0];
     const isAdmin = file.endsWith("admin/mod.rs");
-    const re = /\.route\(\s*(?:&r\("([^"]+)"\)|"([^"]+)")/g;
+    const re = /\.route\s*\(/g;
     let m;
     while ((m = re.exec(mainTxt))) {
-      const p = m[1] ? (isAdmin ? `/api/v1/admin${m[1]}` : m[1]) : m[2];
-      if (p.startsWith("/api/v1/")) routes.add(p);
+      const openIdx = mainTxt.indexOf("(", m.index);
+      const args = extractBalancedCallArgs(mainTxt, openIdx);
+      const pm = /^\s*(?:&r\(\s*"([^"]+)"\s*\)|"([^"]+)")\s*,\s*([\s\S]+)$/.exec(args);
+      if (!pm) continue;
+      const rawPath = pm[1] ? (isAdmin ? `/api/v1/admin${pm[1]}` : pm[1]) : pm[2];
+      if (!rawPath.startsWith("/api/v1/")) continue;
+      const normPath = normalizeRoutePath(rawPath);
+      const chain = pm[3];
+      const methRe = /(?:\.|^|\s)(get|post|put|delete|patch)\s*\(/g;
+      let mm;
+      while ((mm = methRe.exec(chain))) {
+        tuples.add(`${mm[1].toUpperCase()} ${normPath}`);
+      }
     }
   }
-  return routes;
+  return tuples;
 }
 
-function extractApiRoutesAndExports() {
-  const wiredRoutes = new Set();
+function extractApiTuplesAndExports() {
+  const wiredTuples = new Set();
   const exportsList = [];
   const apiFiles = walk(API_DIR, (p) => p.endsWith(".ts") && !p.endsWith("index.ts"));
+
+  const helperMethodMap = {
+    apiFetch: "GET",
+    apiFetchText: "GET",
+    apiFetchBlob: "GET",
+    openApiEventSource: "GET",
+    openApiWebSocket: "GET",
+    apiPostJson: "POST",
+    apiPutJson: "PUT",
+    apiDeleteJson: "DELETE",
+  };
+
   for (const file of apiFiles) {
     const txt = readFileSync(file, "utf8");
     const rel = relative(ROOT, file);
-    const routeRe = /["'`](\/api\/v1\/[^"'`?]+)(?:\?[^"'`]*)?["'`]/g;
+
+    const callRe = /\b(apiFetch|apiFetchText|apiFetchBlob|openApiEventSource|openApiWebSocket|apiPostJson|apiPutJson|apiDeleteJson)(?:<[^(`"']*?>)?\s*\(/g;
     let m;
-    while ((m = routeRe.exec(txt))) {
-      // Normalize template interpolations like ${encodeURIComponent(id)} -> {id}
-      const normalized = m[1]
-        .replace(/\$\{encodeURIComponent\([^)]+\)\}/g, "{id}")
-        .replace(/\$\{[^}]+\}$/, "");
-      wiredRoutes.add(normalized);
+    while ((m = callRe.exec(txt))) {
+      const helper = m[1];
+      const openIdx = txt.indexOf("(", m.index + helper.length);
+      const args = extractBalancedCallArgs(txt, openIdx);
+      let method = helperMethodMap[helper] || "GET";
+      const explicitMeth = /method\s*:\s*["'](GET|POST|PUT|DELETE|PATCH)["']/i.exec(args);
+      if (explicitMeth) method = explicitMeth[1].toUpperCase();
+      const urlRe = /["'`](\/api\/v1\/[^"'`?]+)(?:\?[^"'`]*)?["'`]/g;
+      let um;
+      while ((um = urlRe.exec(args))) {
+        const cleaned = um[1]
+          .replace(/\/\$\{encodeURIComponent\([\s\S]*?\)\}/g, "/{param}")
+          .replace(/\$\{[^}]+\}$/, "");
+        wiredTuples.add(`${method} ${normalizeRoutePath(cleaned)}`);
+      }
     }
+
+    const xhrRe = /\.open\(\s*["'](GET|POST|PUT|DELETE)["']\s*,\s*["'](\/api\/v1\/[^"'?]+)["']/g;
+    while ((m = xhrRe.exec(txt))) {
+      wiredTuples.add(`${m[1].toUpperCase()} ${normalizeRoutePath(m[2])}`);
+    }
+
     if (file.endsWith("client.ts")) continue;
     const expRe = /^export\s+(?:async\s+)?(?:function|const)\s+([A-Za-z0-9_]+)/gm;
     while ((m = expRe.exec(txt))) {
       exportsList.push({ name: m[1], file: rel });
     }
   }
-  return { wiredRoutes, exportsList };
+  return { wiredTuples, exportsList };
+}
+
+function resolveImport(fromFile, spec) {
+  let base;
+  if (spec.startsWith("@/")) base = join(SRC, spec.slice(2));
+  else if (spec.startsWith(".")) base = resolve(dirname(fromFile), spec);
+  else return null;
+
+  const candidates = [
+    base,
+    `${base}.ts`,
+    `${base}.tsx`,
+    `${base}.css`,
+    join(base, "index.ts"),
+    join(base, "index.tsx"),
+  ];
+  for (const c of candidates) {
+    if (existsSync(c) && statSync(c).isFile()) return c;
+  }
+  return null;
+}
+
+function computeReachableFromMain() {
+  const entry = join(SRC, "main.tsx");
+  const visited = new Set();
+  const queue = [entry];
+  const staticRe = /(?:import|export)\s+(?:[\s\S]*?\s+from\s+)?["']([^"']+)["']/g;
+  const dynRe = /\bimport\s*\(\s*["']([^"']+)["']\s*\)/g;
+
+  while (queue.length > 0) {
+    const cur = queue.shift();
+    if (!cur || visited.has(cur) || !existsSync(cur)) continue;
+    visited.add(cur);
+    if (cur.endsWith(".css")) continue;
+    const txt = readFileSync(cur, "utf8");
+    let m;
+    while ((m = staticRe.exec(txt))) {
+      const target = resolveImport(cur, m[1]);
+      if (target && !visited.has(target)) queue.push(target);
+    }
+    while ((m = dynRe.exec(txt))) {
+      const target = resolveImport(cur, m[1]);
+      if (target && !visited.has(target)) queue.push(target);
+    }
+  }
+  return visited;
 }
 
 const failures = [];
 
-// 1. Backend routes -> src/lib/api/*.ts
-const backendRoutes = extractBackendRoutes();
-const { wiredRoutes, exportsList } = extractApiRoutesAndExports();
+// 1. Backend `(METHOD, PATH)` tuples -> `src/lib/api/*.ts`
+const backendTuples = extractBackendRouteTuples();
+const { wiredTuples, exportsList } = extractApiTuplesAndExports();
 
-for (const route of [...backendRoutes].sort()) {
-  if (ROUTE_ALIASES.has(route)) continue;
-  if (!wiredRoutes.has(route)) {
-    failures.push(`Unwired backend route (missing from src/lib/api/*.ts): ${route}`);
+for (const tuple of [...backendTuples].sort()) {
+  if (ROUTE_ALIASES.has(tuple)) continue;
+  if (!wiredTuples.has(tuple)) {
+    failures.push(`Unwired backend (METHOD, PATH) tuple (missing from src/lib/api/*.ts): ${tuple}`);
   }
 }
 
@@ -110,7 +223,16 @@ for (const exp of exportsList) {
   }
 }
 
-// 3-6. Per-file static checks
+// 3. Transitive import-DAG reachability from src/main.tsx
+const reachable = computeReachableFromMain();
+for (const file of srcFiles) {
+  if (file.endsWith(".d.ts")) continue;
+  if (!reachable.has(file)) {
+    failures.push(`Unmounted orphan file (unreachable from src/main.tsx): ${relative(ROOT, file)}`);
+  }
+}
+
+// 4-7. Per-file static checks
 for (const file of srcFiles) {
   const rel = relative(ROOT, file);
   const text = readFileSync(file, "utf8");
@@ -141,7 +263,7 @@ for (const file of srcFiles) {
   }
 }
 
-// 7. dist/ checks (when built)
+// 8. dist/ checks (when built)
 if (existsSync(DIST)) {
   const distFiles = walk(DIST);
   for (const f of distFiles) {
@@ -164,5 +286,5 @@ if (failures.length > 0) {
 }
 
 console.log(
-  `audit-parity OK: ${backendRoutes.size} backend routes wired, ${exportsList.length} API exports live, ${srcFiles.length} src files <= ${MAX_LOC} LOC, 0 modals, 0 --qm-* tokens.`
+  `audit-parity OK: ${backendTuples.size - ROUTE_ALIASES.size} (METHOD, PATH) tuples wired, ${exportsList.length} API exports live, ${srcFiles.length} reachable src files <= ${MAX_LOC} LOC, 0 orphans, 0 modals, 0 --qm-* tokens.`
 );

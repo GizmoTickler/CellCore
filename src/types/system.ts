@@ -357,10 +357,13 @@ export interface FirmwareAbFlashRequest {
   reboot?: boolean;
   allowProjectMismatch?: boolean;
   allowNoManifest?: boolean;
+  sha256?: string;
+  confirm?: string;
 }
 
 export interface FirmwareAbSwitchRequest {
   slot?: FirmwareAbSlot;
   reboot?: boolean;
   force?: boolean;
+  confirm?: string;
 }

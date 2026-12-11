@@ -61,8 +61,8 @@ export const saveFirewallRedirect = (body: Record<string, unknown>) => apiPostJs
 export const deleteFirewallRedirect = (body: Record<string, unknown>) => apiDeleteJson<Record<string, unknown>>("/api/v1/admin/firewall/redirect", body);
 export const saveFirewallRule = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/admin/firewall/rule", body);
 export const deleteFirewallRule = (body: Record<string, unknown>) => apiDeleteJson<Record<string, unknown>>("/api/v1/admin/firewall/rule", body);
-export const confirmFirewall = () => apiPostJson<Record<string, unknown>>("/api/v1/admin/firewall/confirm", {});
-export const revertFirewall = () => apiPostJson<Record<string, unknown>>("/api/v1/admin/firewall/revert", {});
+export const confirmFirewall = (token: string) => apiPostJson<Record<string, unknown>>("/api/v1/admin/firewall/confirm", { token });
+export const revertFirewall = (token: string) => apiPostJson<Record<string, unknown>>("/api/v1/admin/firewall/revert", { token });
 
 export const getMwan3 = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/admin/mwan3");
 export const getNetInterfaces = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/admin/network/interfaces");

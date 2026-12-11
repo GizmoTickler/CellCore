@@ -31,7 +31,8 @@ export async function classifyAtCommand(command: string): Promise<AtClassificati
 
 export const getCellularProfiles = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/cellular/profiles");
 export const saveCellularProfile = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/cellular/profiles", body);
-export const deleteCellularProfile = (body: Record<string, unknown>) => apiDeleteJson<Record<string, unknown>>("/api/v1/cellular/profiles", body);
+export const deleteCellularProfile = (index: number) =>
+  apiDeleteJson<Record<string, unknown>>(`/api/v1/cellular/profiles?index=${encodeURIComponent(String(index))}`);
 export const setProfilePause = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/cellular/profiles/pause", body);
 export const applyCellularMbn = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/cellular/mbn", body);
 
@@ -42,7 +43,14 @@ export const applyCellularMode = (body: Record<string, unknown>) => apiPostJson<
 
 export const getCellLock = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/cellular/cell-lock");
 export const applyCellLock = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/cellular/cell-lock", body);
-export const clearCellLock = (body?: Record<string, unknown>) => apiDeleteJson<Record<string, unknown>>("/api/v1/cellular/cell-lock", body);
+export const clearCellLock = (params: { rat?: string; confirmSeconds?: number; commitConfirm?: boolean } = {}) => {
+  const qs = new URLSearchParams();
+  if (params.rat) qs.set("rat", params.rat);
+  if (params.confirmSeconds != null) qs.set("confirmSeconds", String(params.confirmSeconds));
+  if (params.commitConfirm != null) qs.set("commitConfirm", String(params.commitConfirm));
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return apiDeleteJson<Record<string, unknown>>(`/api/v1/cellular/cell-lock${suffix}`);
+};
 
 export const getRadioRevert = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/cellular/revert");
 export const confirmRadioRevert = (body: Record<string, unknown> = {}) => apiPostJson<Record<string, unknown>>("/api/v1/cellular/revert/confirm", body);

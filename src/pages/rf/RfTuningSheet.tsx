@@ -44,9 +44,10 @@ interface BandsResp {
 interface ModeResp {
   modePref?: string;
   nr5gDisableMode?: number;
+  simSlot?: number;
 }
 interface TuningResp {
-  tuning?: Record<string, boolean | null | undefined>;
+  tuning?: Record<string, unknown>;
   phy?: {
     nr5gCsi?: { mcs: number; ri: number; cqi: number; pmi: number } | null;
     qosBearers?: Array<{ cid: number; apn: string; qfi: number; fiveQi: number; priorityLabel: string }>;
@@ -61,18 +62,8 @@ interface DspResp {
 const LTE_POOL = ["2", "4", "5", "12", "13", "14", "25", "30", "41", "48", "66", "71"];
 const NR_POOL = ["2", "5", "12", "25", "41", "48", "66", "71", "77"];
 
-export function RfTuningSheet({
-  open,
-  onClose,
-  activeTab,
-  onSelectTab,
-  prefill,
-}: {
-  open: boolean;
-  onClose: () => void;
-  activeTab: TuningTab;
-  onSelectTab: (tab: TuningTab) => void;
-  prefill: LockPrefill | null;
+export function RfTuningSheet({ open, onClose, activeTab, onSelectTab, prefill }: {
+  open: boolean; onClose: () => void; activeTab: TuningTab; onSelectTab: (tab: TuningTab) => void; prefill: LockPrefill | null;
 }) {
   const qc = useQueryClient();
   const [busy, setBusy] = useState<string | null>(null);
@@ -87,6 +78,8 @@ export function RfTuningSheet({
   const [selSa, setSelSa] = useState<string[]>([]);
   const [modePref, setModePref] = useState("AUTO");
   const [nrDisable, setNrDisable] = useState("0");
+  const [simSlot, setSimSlot] = useState("1");
+  const [nrArfcnList, setNrArfcnList] = useState("");
 
   useEffect(() => {
     if (!prefill) return;
@@ -115,7 +108,13 @@ export function RfTuningSheet({
   useEffect(() => {
     if (modeQ.data?.modePref) setModePref(modeQ.data.modePref);
     if (modeQ.data?.nr5gDisableMode != null) setNrDisable(String(modeQ.data.nr5gDisableMode));
+    if (modeQ.data?.simSlot != null) setSimSlot(String(modeQ.data.simSlot));
   }, [modeQ.data]);
+
+  useEffect(() => {
+    const locks = tuningQ.data?.tuning?.nr5gEarfcnLock;
+    if (Array.isArray(locks)) setNrArfcnList(locks.map(String).join(", "));
+  }, [tuningQ.data]);
 
   async function runMut(key: string, fn: () => Promise<void>, errLabel: string) {
     setBusy(key);
@@ -169,16 +168,7 @@ export function RfTuningSheet({
         </div>
 
         {sheetErr && (
-          <QueryErrorBanner
-            title="RF query error"
-            error={sheetErr}
-            onRetry={() => {
-              void lockQ.refetch();
-              void bandsQ.refetch();
-              void modeQ.refetch();
-              void tuningQ.refetch();
-            }}
-          />
+          <QueryErrorBanner title="RF query error" error={sheetErr} onRetry={() => { void lockQ.refetch(); void bandsQ.refetch(); void modeQ.refetch(); void tuningQ.refetch(); }} />
         )}
 
         {activeTab === "lock" && (
@@ -280,6 +270,37 @@ export function RfTuningSheet({
               </button>
             </div>
 
+            <div className="space-y-1.5 border-t border-rule pt-3">
+              <div className="text-xs font-semibold text-ink">NR-ARFCN Frequency-Only Lock (Multi-PCI Handover Safe)</div>
+              <div className="flex gap-1.5">
+                <input
+                  value={nrArfcnList}
+                  onChange={(e) => setNrArfcnList(e.target.value)}
+                  placeholder="e.g. 520110, 636576 (empty clears)"
+                  className="og-input font-mono text-xs"
+                />
+                <button
+                  type="button"
+                  disabled={busy !== null}
+                  onClick={() =>
+                    void runMut(
+                      "arfcn-lock",
+                      async () => {
+                        const list = nrArfcnList.split(",").map((x) => x.trim()).filter(Boolean);
+                        ingestRadioChange(await applyRadioTuning(withTrial({ nr5gEarfcnLock: list })));
+                        void qc.invalidateQueries({ queryKey: ["cellular-tuning"] });
+                        useToastStore.getState().push(list.length ? "NR-ARFCN frequency lock trial started" : "NR-ARFCN frequency lock cleared", "success");
+                      },
+                      "NR-ARFCN lock failed"
+                    )
+                  }
+                  className="og-btn og-btn-sm shrink-0"
+                >
+                  Apply Freq
+                </button>
+              </div>
+            </div>
+
             <div className="rounded-xl border border-rule bg-raised/60 p-3 font-mono text-[11px] text-ink-2">
               <div>NR5G: {lockQ.data?.nr5gRaw || "Unlocked"}</div>
               <div className="mt-1">LTE: {lockQ.data?.lteRaw || "Unlocked"}</div>
@@ -290,7 +311,7 @@ export function RfTuningSheet({
 
         {activeTab === "bands" && (
           <div className="space-y-3">
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-3 gap-2">
               <label className="space-y-1 text-xs">
                 <span className="text-muted">Network Mode</span>
                 <select value={modePref} onChange={(e) => setModePref(e.target.value)} className="og-input">
@@ -307,6 +328,33 @@ export function RfTuningSheet({
                   <option value="1">NSA Only</option>
                   <option value="2">SA Only</option>
                 </select>
+              </label>
+              <label className="space-y-1 text-xs">
+                <span className="text-muted">Active SIM</span>
+                <div className="flex gap-1">
+                  {(["1", "2"] as const).map((sl) => (
+                    <button
+                      key={sl}
+                      type="button"
+                      disabled={busy !== null}
+                      onClick={() =>
+                        void runMut(
+                          `sim-${sl}`,
+                          async () => {
+                            await applyCellularMode({ simSlot: Number(sl) });
+                            setSimSlot(sl);
+                            void qc.invalidateQueries({ queryKey: ["cellular-mode"] });
+                            useToastStore.getState().push(`Switched to SIM ${sl}`, "success");
+                          },
+                          "SIM switch failed"
+                        )
+                      }
+                      className={`og-btn og-btn-sm flex-1 font-mono ${simSlot === sl ? "og-btn-primary" : ""}`}
+                    >
+                      #{sl}
+                    </button>
+                  ))}
+                </div>
               </label>
             </div>
 

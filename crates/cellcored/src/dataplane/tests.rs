@@ -276,6 +276,8 @@ use super::*;
                     r#"{"ipptMac":"ff:ff:ff:ff:ff:ff"}"#,
                     r#"{"ipptMac":"01:00:5e:00:00:01"}"#,
                     r#"{"ipptDevType":"wlan9"}"#,
+                    r#"{"dmzIp":"not-an-ip"}"#,
+                    r#"{"dmzIp":"127.0.0.1"}"#,
                     r#"{"mode":"native","confirm":"NATIVE","ippt":true}"#,
                 ] {
                     let (s, _) = call_router(&router, &rw, Method::POST, "/api/v1/dataplane/config", Some("application/json"), bad_json).await;
@@ -287,12 +289,13 @@ use super::*;
                     Method::POST,
                     "/api/v1/dataplane/config",
                     Some("application/json"),
-                    r#"{"ipptMac":"AA:BB:CC:DD:EE:FF","ipptDevType":"ETH1"}"#,
+                    r#"{"ipptMac":"AA:BB:CC:DD:EE:FF","ipptDevType":"ETH1","dmzIp":"192.168.224.2"}"#,
                 )
                 .await;
                 assert_eq!(s, StatusCode::OK, "{v}");
                 assert_eq!(v["config"]["ipptMac"], "aa:bb:cc:dd:ee:ff");
                 assert_eq!(v["config"]["ipptDevType"], "eth1");
+                assert_eq!(v["config"]["dmzIp"], "192.168.224.2");
                 assert!(v["snapshot"]["ipaCliPresent"].is_boolean());
                 assert!(v["snapshot"]["appliedDns"].is_array());
 

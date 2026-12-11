@@ -30,8 +30,6 @@ export function AdminOsSheets({ open, mode, onClose }: { open: boolean; mode: Ad
   const [diagPreview, setDiagPreview] = useState("");
   const [backupFile, setBackupFile] = useState<File | null>(null);
   const [backupPreview, setBackupPreview] = useState<Rec | null>(null);
-  const [confirmRestore, setConfirmRestore] = useState(false);
-  const [restorePhrase, setRestorePhrase] = useState("");
   const [confirmReboot, setConfirmReboot] = useState(false);
   const [rebootPhrase, setRebootPhrase] = useState("");
   const [schedReboot, setSchedReboot] = useState(false);
@@ -39,6 +37,7 @@ export function AdminOsSheets({ open, mode, onClose }: { open: boolean; mode: Ad
   const [tempUnit, setTempUnit] = useState("celsius");
   const [hostname, setHostname] = useState("");
   const [timezone, setTimezone] = useState("UTC");
+  const [ntpEnabled, setNtpEnabled] = useState(true);
   const [sshKey, setSshKey] = useState("");
   const [rcLocal, setRcLocal] = useState("");
   const [cronText, setCronText] = useState("");
@@ -61,7 +60,6 @@ export function AdminOsSheets({ open, mode, onClose }: { open: boolean; mode: Ad
   useEffect(() => {
     if (!open) return;
     setConfirmReboot(false);
-    setConfirmRestore(false);
     if (maintQ.data) {
       setSchedReboot(Boolean(maintQ.data.scheduledRebootEnabled));
       setSchedTime(s(maintQ.data.scheduledRebootTime, "04:00"));
@@ -70,6 +68,7 @@ export function AdminOsSheets({ open, mode, onClose }: { open: boolean; mode: Ad
     if (sysQ.data) {
       setHostname(s(sysQ.data.hostname));
       setTimezone(s(sysQ.data.zonename ?? sysQ.data.timezone, "UTC"));
+      setNtpEnabled(sysQ.data.ntpEnabled !== false);
     }
     if (rcQ.data && typeof rcQ.data.content === "string") setRcLocal(rcQ.data.content);
     if (cronQ.data && typeof cronQ.data.content === "string") setCronText(cronQ.data.content);
@@ -211,12 +210,19 @@ export function AdminOsSheets({ open, mode, onClose }: { open: boolean; mode: Ad
               >
                 Inspect Archive
               </button>
-              <button type="button" disabled={!backupFile} onClick={() => setConfirmRestore(true)} className="og-btn og-btn-danger og-btn-sm">Restore Backup</button>
+              <button
+                type="button"
+                disabled={busy != null || !backupFile}
+                onClick={() => {
+                  if (!backupFile) return;
+                  void act("rest-bak", () => restoreAdminBackup(backupFile, { "Content-Type": "application/octet-stream" }), "Backup restored", [["admin-backup"]]);
+                }}
+                className="og-btn og-btn-danger og-btn-sm"
+              >
+                Restore Backup
+              </button>
             </div>
             {backupPreview && <pre className="max-h-36 overflow-auto rounded bg-fill/60 p-2 font-mono text-[11px]">{JSON.stringify(backupPreview, null, 2).slice(0, 1200)}</pre>}
-            {confirmRestore && backupFile && (
-              <InlineConfirmBox phrase="RESTORE-BACKUP" value={restorePhrase} onChange={setRestorePhrase} label={`Restore ${backupFile.name} onto this appliance?`} busy={busy === "rest-bak"} onCancel={() => setConfirmRestore(false)} onConfirm={() => void act("rest-bak", () => restoreAdminBackup(backupFile, { "Content-Type": "application/octet-stream" }), "Backup restored", [["admin-backup"]]).then(() => setConfirmRestore(false))} />
-            )}
           </div>
         </div>
       )}
@@ -226,7 +232,7 @@ export function AdminOsSheets({ open, mode, onClose }: { open: boolean; mode: Ad
           <QueryErrorBanner title="Internals unavailable" error={intQ.error ?? maintQ.error} onRetry={() => void intQ.refetch()} />
           <div className="flex flex-wrap gap-2">
             <button type="button" disabled={busy != null} onClick={() => void act("rec", () => runReconcile(), "System reconcile completed", [["sys-internals"]])} className="og-btn og-btn-sm">Run Reconcile</button>
-            <button type="button" disabled={busy != null} onClick={() => void act("usb", () => setUsbGadget({ mode: s(intQ.data?.usbUdc) ? "keep" : "default" }), "USB gadget state verified", [["sys-internals"]])} className="og-btn og-btn-sm">Verify USB/ADB</button>
+            <button type="button" disabled={busy != null} onClick={() => void act("usb", () => setUsbGadget({ enabled: !Boolean(intQ.data?.usbAdbPresent) }), "USB gadget toggled", [["sys-internals"]])} className="og-btn og-btn-sm">{intQ.data?.usbAdbPresent ? "Disable USB/ADB" : "Enable USB/ADB"}</button>
             <button type="button" disabled={busy != null} onClick={() => void act("setup-ok", () => completeSetup(), "Setup marked complete", [["sys-safemode"]])} className="og-btn og-btn-sm">Complete Setup</button>
             <button type="button" disabled={busy != null} onClick={() => void act("setup-rst", () => resetSetup(), "Setup marker reset", [["sys-safemode"]])} className="og-btn og-btn-sm">Reset Setup</button>
           </div>
@@ -272,7 +278,29 @@ export function AdminOsSheets({ open, mode, onClose }: { open: boolean; mode: Ad
                 <option value={timezone}>{timezone}</option>
                 {arr(tzQ.data?.timezones).slice(0, 60).map((t, i) => <option key={i} value={s(t.name ?? t)}>{s(t.name ?? t)}</option>)}
               </select>
-              <button type="button" disabled={busy != null} onClick={() => void act("ow-sys", () => saveAdminSystem({ hostname: hostname.trim(), zonename: timezone }), "System settings saved", [["ow-sys"]])} className="og-btn og-btn-primary og-btn-sm">Save Hostname &amp; Timezone</button>
+              <label className="flex items-center gap-2 text-xs text-ink"><input type="checkbox" checked={ntpEnabled} onChange={(e) => setNtpEnabled(e.target.checked)} />Enable NTP Client</label>
+              <button
+                type="button"
+                disabled={busy != null}
+                onClick={() =>
+                  void act(
+                    "ow-sys",
+                    () =>
+                      saveAdminSystem({
+                        hostname: hostname.trim(),
+                        zonename: timezone,
+                        ntpEnabled,
+                        ntpServer: Boolean(sysQ.data?.ntpServer),
+                        ntpServers: Array.isArray(sysQ.data?.ntpServers) ? sysQ.data.ntpServers : [],
+                      }),
+                    "System settings saved",
+                    [["ow-sys"]]
+                  )
+                }
+                className="og-btn og-btn-primary og-btn-sm"
+              >
+                Save Hostname &amp; Timezone
+              </button>
             </div>
           )}
 
@@ -290,9 +318,9 @@ export function AdminOsSheets({ open, mode, onClose }: { open: boolean; mode: Ad
                 <button type="button" disabled={busy != null || !sshKey.trim()} onClick={() => void act("ssh-add", () => addAdminSshKey({ key: sshKey.trim() }), "SSH key added", [["ow-acc"]]).then(() => setSshKey(""))} className="og-btn og-btn-primary og-btn-sm shrink-0">Add Key</button>
               </div>
               {arr(accQ.data?.keys).map((k) => (
-                <div key={s(k.line)} className="flex items-center justify-between rounded-lg border border-rule px-2.5 py-1.5 text-xs">
+                <div key={s(k.fingerprint || k.line)} className="flex items-center justify-between rounded-lg border border-rule px-2.5 py-1.5 text-xs">
                   <span className="truncate font-mono">{s(k.comment || k.fingerprint)}</span>
-                  <button type="button" disabled={busy != null} onClick={() => void act(`ssh-del-${s(k.line)}`, () => deleteAdminSshKey({ line: k.line }), "SSH key deleted", [["ow-acc"]])} className="og-btn og-btn-ghost og-btn-sm text-bad-ink"><Trash2 className="h-3.5 w-3.5" /></button>
+                  <button type="button" disabled={busy != null} onClick={() => void act(`ssh-del-${s(k.fingerprint)}`, () => deleteAdminSshKey({ fingerprint: s(k.fingerprint) }), "SSH key deleted", [["ow-acc"]])} className="og-btn og-btn-ghost og-btn-sm text-bad-ink"><Trash2 className="h-3.5 w-3.5" /></button>
                 </div>
               ))}
             </div>
@@ -305,7 +333,7 @@ export function AdminOsSheets({ open, mode, onClose }: { open: boolean; mode: Ad
                 {arr(svcQ.data?.services).slice(0, 25).map((sv) => (
                   <div key={s(sv.name)} className="flex items-center justify-between rounded-lg border border-rule px-2.5 py-1.5 text-xs">
                     <span className="font-mono text-ink">{s(sv.name)}</span>
-                    <button type="button" disabled={busy != null} onClick={() => void act(`svc-${s(sv.name)}`, () => runAdminServiceAction({ service: sv.name, action: "restart" }), `Restarted ${s(sv.name)}`, [["ow-svc"]])} className="og-btn og-btn-sm">Restart</button>
+                    <button type="button" disabled={busy != null} onClick={() => void act(`svc-${s(sv.name)}`, () => runAdminServiceAction({ name: s(sv.name), action: "restart" }), `Restarted ${s(sv.name)}`, [["ow-svc"]])} className="og-btn og-btn-sm">Restart</button>
                   </div>
                 ))}
               </div>
@@ -335,7 +363,7 @@ export function AdminOsSheets({ open, mode, onClose }: { open: boolean; mode: Ad
                 {arr(procQ.data?.processes).slice(0, 30).map((p) => (
                   <div key={s(p.pid)} className="flex items-center justify-between gap-2 rounded-lg border border-rule px-2.5 py-1.5 text-xs">
                     <span className="truncate font-mono"><span className="tabular text-muted">{s(p.pid)}</span> {s(p.command ?? p.name)}</span>
-                    <button type="button" disabled={busy != null} onClick={() => void act(`sig-${s(p.pid)}`, () => signalAdminProcess({ pid: p.pid, signal: "TERM" }), `Sent SIGTERM to ${s(p.pid)}`, [["ow-proc"]])} className="og-btn og-btn-danger og-btn-sm shrink-0">TERM</button>
+                    <button type="button" disabled={busy != null} onClick={() => void act(`sig-${s(p.pid)}`, () => signalAdminProcess({ pid: Number(p.pid), signal: "TERM", starttime: Number(p.starttime ?? 0) }), `Sent SIGTERM to ${s(p.pid)}`, [["ow-proc"]])} className="og-btn og-btn-danger og-btn-sm shrink-0">TERM</button>
                   </div>
                 ))}
               </div>
