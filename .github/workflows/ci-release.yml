@@ -104,6 +104,9 @@ jobs:
       - name: Build
         run: npm run build
 
+      - name: Parity & Orbital Glass v2 Gate
+        run: node scripts/audit-parity.mjs
+
       - name: Upload frontend dist
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

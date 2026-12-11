@@ -68,15 +68,12 @@ const chromium = opt("chromium", process.env.CHROMIUM || "/usr/bin/chromium");
 
 function allRoutes() {
   const src = readFileSync(join(ROOT, "src/lib/nav.ts"), "utf8");
-  const out = ["/"];
-  let section = "";
+  const out = [];
   for (const line of src.split("\n")) {
-    const sec = line.match(/^\s*route:\s*"(\/[a-z]*)"/);
-    if (sec) section = sec[1];
-    const sub = line.match(/\{\s*id:\s*"([a-z0-9-]+)"/);
-    if (sub && section && section !== "/") out.push(`${section}/${sub[1]}`);
+    const sec = line.match(/^\s*route:\s*"(\/[a-z0-9-]*)"/);
+    if (sec) out.push(sec[1]);
   }
-  return [...new Set(out)];
+  return [...new Set(out.length ? out : ["/", "/radio", "/aim", "/network", "/tunnels", "/appliance"])];
 }
 
 let routes = routesArg.length ? routesArg : ["/", "/login"];

@@ -100,7 +100,7 @@ function seedScript(params) {
   }
   const auth = params.get("auth") ?? "1";
   lines.push(`document.cookie="mock_auth=${auth === "0" ? "0" : "1"};path=/";`);
-  lines.push(auth === "0" ? `localStorage.removeItem("qm-session-hint");` : `localStorage.setItem("qm-session-hint","1");`);
+  lines.push(auth === "0" ? `localStorage.removeItem("cellcore-session-hint");localStorage.removeItem("qm-session-hint");` : `localStorage.setItem("cellcore-session-hint","1");localStorage.setItem("qm-session-hint","1");`);
   lines.push(`document.cookie="mock_scenario=${encodeURIComponent(params.get("scenario") ?? "online")};path=/";`);
   lines.push(`history.replaceState(null,"",location.pathname+location.hash);`);
   return `<script>try{${lines.join("")}}catch(e){}</script>`;
@@ -183,6 +183,65 @@ export function createMockServer({ dist = join(ROOT, "dist"), quiet = true } = {
       }
       if (!authed) return json(res, 401, { error: "Not signed in" });
       if (path === "/api/v1/bootstrap") return json(res, 200, { ...bootstrap(ctx), ...safetyBootstrap(safety, ctx) });
+      if (path === "/api/v1/dataplane/phy-capacity") {
+        return json(res, 200, {
+          updatedAtMs: Date.now(),
+          dlPhyCeilingMbps: scenario === "degraded" ? 84.5 : 642.8,
+          ulPhyCeilingMbps: scenario === "degraded" ? 14.2 : 98.4,
+          preCongestionSignal: scenario === "degraded" ? "ul_power_limited" : "none",
+          rrcCampPosture: scenario === "offline" ? "offline" : "active_5g_sa",
+          ulPowerHeadroomDb: scenario === "degraded" ? 1.4 : 11.2,
+          hwOffloadMode: "ipav5",
+          hwOffloadPct: 98.6,
+          activeCarriers: 3,
+          totalBwMhz: 160,
+          mimoRank: 4,
+          dlMcs: 24,
+          ulMcs: 18,
+          dlBlerPct: 1.2,
+          sinrDb: scenario === "degraded" ? 2.5 : 19.4,
+        });
+      }
+      if (path === "/api/v1/dataplane/phy-capacity/stream") {
+        res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
+        const payload = JSON.stringify({
+          updatedAtMs: Date.now(),
+          dlPhyCeilingMbps: 642.8,
+          ulPhyCeilingMbps: 98.4,
+          preCongestionSignal: "none",
+          rrcCampPosture: "active_5g_sa",
+          ulPowerHeadroomDb: 11.2,
+          hwOffloadMode: "ipav5",
+          hwOffloadPct: 98.6,
+          activeCarriers: 3,
+          totalBwMhz: 160,
+          mimoRank: 4,
+          dlMcs: 24,
+          ulMcs: 18,
+          dlBlerPct: 1.2,
+          sinrDb: 19.4,
+        });
+        res.write(`data: ${payload}\n\n`);
+        const hb = setInterval(() => {
+          if (!res.writableEnded) res.write(`: heartbeat\n\n`);
+        }, 5000);
+        hb.unref?.();
+        req.on("close", () => clearInterval(hb));
+        return;
+      }
+      if (path === "/api/v1/auth/totp/status") {
+        return json(res, 200, { enabled: false, pending: false, algorithm: "SHA1", digits: 6, periodSecs: 30, recoveryRemaining: 0, enrolledAt: null, elevated: false });
+      }
+      if (path === "/api/v1/diagnostics/linkwatch") {
+        return json(res, 200, { enabled: true, status: "healthy", host: "1.1.1.1", intervalSecs: 30 });
+      }
+      if (path === "/api/v1/speedtest/servers") {
+        return json(res, 200, { servers: [] });
+      }
+      if (path === "/api/v1/metrics") {
+        res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+        return res.end("# HELP cellcore_up 1\ncellcore_up 1\n");
+      }
 
       const handler = routes[`${req.method} ${path}`] ?? (req.method === "GET" ? routes[path] : undefined);
       if (handler !== undefined) {

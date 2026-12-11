@@ -19,7 +19,13 @@ export function createHydrateGate(run: (speculative: boolean) => Promise<boolean
       // itself only speculative.
       if (ok || speculative || !current.speculative) return;
     }
-    const mine = { speculative, done: run(speculative).catch(() => false) };
+    const mine = {
+      speculative,
+      done: run(speculative).catch((err) => {
+        if (!speculative) console.warn("[hydrate-gate] bootstrap run rejected", err);
+        return false;
+      }),
+    };
     inFlight = mine;
     try {
       await mine.done;

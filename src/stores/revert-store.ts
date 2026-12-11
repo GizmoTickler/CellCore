@@ -1,10 +1,9 @@
 import { create } from "zustand";
-import { ApiError, apiFetch } from "../lib/api";
+import { ApiError, cancelRadioRevert, confirmRadioRevert, getRadioRevert } from "@/lib/api";
 import {
   DEFAULT_CONFIRM_SECS,
   REVERT_REFUSED_TEXT,
   endedTrial,
-  keepBody,
   keepRefusedLinkDown,
   keepRefusedReverting,
   outcomeText,
@@ -39,7 +38,7 @@ interface RevertState {
   restored: number;
   /** Takes any payload that may carry `pendingRevert` / `lastRevert` / `defaultConfirmSecs`. */
   ingest: (payload: unknown, receivedAt?: number) => void;
-  /** Re-reads GET /api/v1/cellular/revert. */
+  /** Re-reads the cellular revert status from the daemon. */
   refresh: () => Promise<void>;
   /** `force` keeps the change although the link is down (after `keepBlocked` was shown). */
   keep: (force?: boolean) => Promise<void>;
@@ -81,9 +80,10 @@ export const useRevertStore = create<RevertState>((set, get) => ({
 
   refresh: async () => {
     try {
-      get().ingest(await apiFetch("/api/v1/cellular/revert"));
-    } catch {
+      get().ingest(await getRadioRevert());
+    } catch (err) {
       // The bootstrap and the WebSocket frame carry the same state; the next one fixes this.
+      console.warn("[revert] failed to refresh revert status", err);
     }
   },
 
@@ -91,7 +91,10 @@ export const useRevertStore = create<RevertState>((set, get) => ({
     if (get().action !== "idle") return;
     set({ action: "keeping", error: null });
     try {
-      const res = await apiFetch<{ confirmed?: boolean; lastRevert?: unknown }>("/api/v1/cellular/revert/confirm", { method: "POST", body: keepBody(force) });
+      const res = (await confirmRadioRevert(force ? { force: true } : {})) as {
+        confirmed?: boolean;
+        lastRevert?: unknown;
+      };
       set({ keepBlocked: null });
       get().ingest(res);
       if (res.confirmed === false && !get().pending) {
@@ -121,7 +124,7 @@ export const useRevertStore = create<RevertState>((set, get) => ({
     if (get().action !== "idle") return;
     set({ action: "reverting", error: null, keepBlocked: null });
     try {
-      get().ingest(await apiFetch("/api/v1/cellular/revert/cancel", { method: "POST", body: "{}" }));
+      get().ingest(await cancelRadioRevert({}));
     } catch (e) {
       if (e instanceof ApiError && e.status === 502) {
         // The modem refused; the trial stays pending and the daemon retries by itself.

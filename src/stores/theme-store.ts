@@ -85,7 +85,7 @@ function defaultMotion(): MotionQuality {
 
 function syncThemeColorMeta() {
   if (typeof document === "undefined" || typeof window === "undefined") return;
-  const paper = window.getComputedStyle(document.documentElement).getPropertyValue("--qm-paper").trim();
+  const paper = window.getComputedStyle(document.documentElement).getPropertyValue("--og-bg").trim();
   if (!paper) return;
   let meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
   if (!meta) {

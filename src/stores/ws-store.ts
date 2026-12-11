@@ -1,43 +1,18 @@
 import { create } from "zustand";
-import { apiFetch } from "../lib/api";
-import { createHydrateGate } from "../lib/hydrate-gate.ts";
-import { pickActiveRmnetInterfaces } from "../lib/parsers";
-import { mergeModemFrame, replaceEqualDeep } from "../lib/structural-share.ts";
-import { HIDDEN_PAUSE_AFTER_MS, mayPauseWhenHidden, wakeAction } from "../lib/visibility-policy.ts";
+import { getAuthStatus, getBootstrap, getSpeedtestHistory, openTelemetryWs } from "@/lib/api";
+import { createHydrateGate } from "@/lib/hydrate-gate.ts";
+import { HIDDEN_PAUSE_AFTER_MS, mayPauseWhenHidden, wakeAction } from "@/lib/visibility-policy.ts";
 import { useAuthStore } from "./auth-store";
 import { useGatewayStore } from "./gateway-store";
-import { useRevertStore } from "./revert-store";
 import { useObsStore } from "./obs-store";
-import type { FailoverStatus, ObsEvent } from "../types/obs";
+import { useRevertStore } from "./revert-store";
+import { applyBootstrapPayload, applyWsFrame, INITIAL_SPEEDTEST } from "./ws-merge";
 import type {
-  AntennaAlignState,
-  AuthStateResponse,
   BootstrapPayload,
-  DataUsageSummary,
-  ModemSnapshot,
-  PingPoint,
-  SignalHistoryPoint,
   SpeedtestLiveState,
   SpeedtestRun,
-  TrafficInterfaceStats,
-  UptimeTelemetry,
   WsStoreState,
-} from "../types/cellcore";
-
-const INITIAL_SPEEDTEST: SpeedtestLiveState = {
-  running: false,
-  phase: "idle",
-  pingMs: null,
-  jitterMs: null,
-  downloadMbps: null,
-  uploadMbps: null,
-  dlLatencyIqm: null,
-  ulLatencyIqm: null,
-  bufferbloatGrade: null,
-  packetLoss: null,
-  progress: 0,
-  samples: [],
-};
+} from "@/types/cellcore";
 
 let socket: WebSocket | null = null;
 let reconnectTimer: number | null = null;
@@ -66,41 +41,7 @@ export function holdTelemetry(): () => void {
   };
 }
 
-const SIGNAL_BUCKET_MS = 60_000;
-const SIGNAL_HISTORY_CAP = 180;
 const BACKOFF_STEPS_MS = [1_000, 2_000, 4_000, 10_000];
-
-function buildLiveSignalPoint(
-  chains: (number | null)[] | undefined,
-  fallback: number | null | undefined,
-  now: number,
-  label: string
-): SignalHistoryPoint | null {
-  const valid = (chains ?? []).filter((v): v is number => v != null && Number.isFinite(v));
-  if (valid.length > 0) {
-    const avg = Math.round((valid.reduce((a, b) => a + b, 0) / valid.length) * 10) / 10;
-    return { ts: now, label, value: avg, chains: chains ?? [] };
-  }
-  if (fallback != null && Number.isFinite(fallback)) {
-    return { ts: now, label, value: Math.round(fallback * 10) / 10, chains: chains ?? [fallback] };
-  }
-  return null;
-}
-
-function appendSignalBucket(
-  prev: SignalHistoryPoint[],
-  point: SignalHistoryPoint | null
-): SignalHistoryPoint[] {
-  if (!point) return prev;
-  const last = prev[prev.length - 1];
-  if (last) {
-    const lastMs = last.ts < 1e12 ? last.ts * 1000 : last.ts;
-    if (point.ts - lastMs < SIGNAL_BUCKET_MS) {
-      return prev;
-    }
-  }
-  return [...prev, point].slice(-SIGNAL_HISTORY_CAP);
-}
 
 /**
  * The daemon pushes traffic frames every second. A frozen or unreachable gateway does not close
@@ -110,73 +51,6 @@ function appendSignalBucket(
  */
 export const STALE_AFTER_MS = 8_000;
 export const RECONNECT_AFTER_MS = 20_000;
-
-function normalizePing(raw: Partial<PingPoint>, fallbackTs = Date.now()): PingPoint {
-  const loss = Number(raw.packetLoss ?? raw.packet_loss ?? 0);
-  return {
-    timestamp: String(raw.timestamp ?? new Date(fallbackTs).toISOString()),
-    ts: typeof raw.ts === "number" ? raw.ts : Date.parse(String(raw.timestamp ?? "")) || fallbackTs,
-    // An unknown target stays empty; the UI must not name a host the gateway did not report.
-    host: raw.host ? String(raw.host) : "",
-    latency: Number(raw.latency ?? 0),
-    packetLoss: loss,
-    packet_loss: loss,
-    ok: raw.ok !== false,
-  };
-}
-
-function normalizeUptime(raw: UptimeTelemetry | null | undefined): UptimeTelemetry | null {
-  if (!raw) return null;
-  const secs = Number(raw.uptimeSeconds ?? raw.uptime_seconds ?? 0);
-  const fmt = String(raw.uptimeFormatted ?? raw.uptime_formatted ?? "--");
-  const conn = raw.isConnected ?? raw.is_connected;
-  const disc = raw.disconnectCount ?? raw.disconnect_count;
-  return {
-    ...raw,
-    uptimeSeconds: secs,
-    uptime_seconds: secs,
-    uptimeFormatted: fmt,
-    uptime_formatted: fmt,
-    isConnected: conn,
-    is_connected: conn,
-    disconnectCount: disc,
-    disconnect_count: disc,
-  };
-}
-
-function buildTrafficState(
-  interfaces: TrafficInterfaceStats[],
-  history: BootstrapPayload["traffic"]["history"],
-  prev: WsStoreState["traffic"],
-  primaryName?: string,
-  lanName?: string
-): WsStoreState["traffic"] {
-  const { primary, lan } = pickActiveRmnetInterfaces(interfaces);
-  const effPrimary = interfaces.find((i) => i.name === primaryName) ?? primary;
-  const effLan = interfaces.find((i) => i.name === lanName) ?? lan;
-
-  const rxBps = Number(effPrimary?.rx?.bps ?? prev.rxBps ?? 0);
-  const txBps = Number(effPrimary?.tx?.bps ?? prev.txBps ?? 0);
-
-  return {
-    primaryIface: effPrimary?.name ?? primaryName ?? prev.primaryIface,
-    primaryState: effPrimary?.state ?? prev.primaryState,
-    rxBps,
-    txBps,
-    rxPps: Number(effPrimary?.rx?.packetsPerSec ?? effPrimary?.rx?.packets_per_sec ?? 0),
-    txPps: Number(effPrimary?.tx?.packetsPerSec ?? effPrimary?.tx?.packets_per_sec ?? 0),
-    rxTotalBytes: Number(effPrimary?.rx?.bytesTotal ?? effPrimary?.rx?.bytes_total ?? prev.rxTotalBytes),
-    txTotalBytes: Number(effPrimary?.tx?.bytesTotal ?? effPrimary?.tx?.bytes_total ?? prev.txTotalBytes),
-    lanIface: effLan?.name ?? lanName ?? prev.lanIface,
-    lanState: effLan?.state ?? prev.lanState,
-    lanRxBps: Number(effLan?.rx?.bps ?? 0),
-    lanTxBps: Number(effLan?.tx?.bps ?? 0),
-    lanRxTotalBytes: Number(effLan?.rx?.bytesTotal ?? effLan?.rx?.bytes_total ?? prev.lanRxTotalBytes),
-    lanTxTotalBytes: Number(effLan?.tx?.bytesTotal ?? effLan?.tx?.bytes_total ?? prev.lanTxTotalBytes),
-    interfaces,
-    history,
-  };
-}
 
 export const useWsStore = create<WsStoreState>((set, get) => ({
   status: "disconnected",
@@ -237,15 +111,13 @@ export const useWsStore = create<WsStoreState>((set, get) => ({
 
   refreshSpeedtestHistory: async () => {
     try {
-      const res = await apiFetch<{ live?: SpeedtestLiveState; history?: SpeedtestRun[] }>(
-        "/api/v1/speedtest/history"
-      );
+      const res = await getSpeedtestHistory<{ live?: SpeedtestLiveState; history?: SpeedtestRun[] }>();
       set((s) => ({
         speedtest: res.live ?? s.speedtest,
         speedtestHistory: Array.isArray(res.history) ? res.history : s.speedtestHistory,
       }));
-    } catch {
-      // ignore transient poll errors
+    } catch (err) {
+      console.warn("[ws] speedtest history refresh failed", err);
     }
   },
 
@@ -263,16 +135,13 @@ export const useWsStore = create<WsStoreState>((set, get) => ({
       reconnectTimer = null;
     }
 
-    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const host = window.location.host;
-    // Authenticate via the HttpOnly SameSite=Strict qm_session cookie instead of leaking tokens into WS URLs.
-    const url = `${proto}//${host}/api/v1/ws`;
     set({ status: "connecting", paused: false });
     startWatchdog(get, set);
     attachWakeListeners(get, set);
 
     try {
-      const ws = new WebSocket(url);
+      // Authenticate via the HttpOnly SameSite=Strict qm_session cookie instead of leaking tokens into WS URLs.
+      const ws = openTelemetryWs();
       socket = ws;
 
       ws.onopen = () => {
@@ -296,157 +165,7 @@ export const useWsStore = create<WsStoreState>((set, get) => ({
         } catch {
           return;
         }
-
-        const now = Date.now();
-        const ch = String(msg?.channel ?? msg?.type ?? "");
-
-        if (ch === "rf_snapshot" && msg.modem) {
-          // A frame may omit identity/thermals/bearers/timeAdvance when unchanged; merge it onto the
-          // previous snapshot and share unchanged sub-trees so untouched selectors do not re-render.
-          const nextModem = mergeModemFrame(get().modem, msg.modem as Partial<ModemSnapshot>);
-          const label = new Date(now).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
-          const rsrpPt = buildLiveSignalPoint(nextModem.mimo?.rsrp, nextModem.serving?.rsrp, now, label);
-          const sinrPt = buildLiveSignalPoint(nextModem.mimo?.sinr, nextModem.serving?.sinr, now, label);
-          const rsrqPt = buildLiveSignalPoint(nextModem.mimo?.rsrq, nextModem.serving?.rsrq, now, label);
-          set((s) => {
-            const nextRsrp = appendSignalBucket(s.signalHistory.rsrp, rsrpPt);
-            const nextSinr = appendSignalBucket(s.signalHistory.sinr, sinrPt);
-            const nextRsrq = appendSignalBucket(s.rsrqHistory, rsrqPt);
-            const sigChanged = nextRsrp !== s.signalHistory.rsrp || nextSinr !== s.signalHistory.sinr;
-            return {
-              lastFrameAt: now,
-              stale: false,
-              modem: nextModem,
-              signalHistory: sigChanged ? { rsrp: nextRsrp, sinr: nextSinr } : s.signalHistory,
-              rsrqHistory: nextRsrq,
-            };
-          });
-          return;
-        }
-
-        if (ch === "antenna_align" && msg.align) {
-          set({ lastFrameAt: now, stale: false, antennaAlign: msg.align as AntennaAlignState });
-          return;
-        }
-
-        if (ch === "network-monitor" && Array.isArray(msg.interfaces)) {
-          const ifaces = msg.interfaces as TrafficInterfaceStats[];
-          const usageSum = msg.usageSummary as DataUsageSummary | undefined;
-          set((s) => {
-            const nextTraffic = buildTrafficState(ifaces, s.traffic.history, s.traffic);
-            const history = [
-              ...s.traffic.history,
-              { ts: now, rxBps: nextTraffic.rxBps, txBps: nextTraffic.txBps },
-            ].slice(-120);
-            return {
-              lastFrameAt: now,
-              stale: false,
-              traffic: { ...nextTraffic, history },
-              ...(usageSum ? { usageSummary: replaceEqualDeep(s.usageSummary, usageSum) } : {}),
-            };
-          });
-          return;
-        }
-
-        if (ch === "ping") {
-          const point = normalizePing(msg as unknown as Partial<PingPoint>, now);
-          set((s) => ({
-            lastFrameAt: now,
-            stale: false,
-            ping: point,
-            pingHistory: [...s.pingHistory, point].slice(-180),
-          }));
-          return;
-        }
-
-        if (ch === "memory") {
-          const total = Number(msg.total ?? 0);
-          const used = Number(msg.used ?? 0);
-          const available = Number(msg.available ?? Math.max(0, total - used));
-          const computed = total > 0 ? Math.round((used / total) * 1000) / 10 : 0;
-          const percent = msg.percent != null ? Number(msg.percent) : computed;
-          set({
-            lastFrameAt: now,
-            stale: false,
-            memory: {
-              total,
-              used,
-              available,
-              percent: Number.isFinite(percent) ? percent : 0,
-              timestamp: String(msg.timestamp ?? new Date(now).toISOString()),
-            },
-          });
-          return;
-        }
-
-        if (ch === "uptime") {
-          const norm = normalizeUptime(msg as unknown as UptimeTelemetry);
-          if (norm) set({ lastFrameAt: now, stale: false, sessionUptime: norm });
-          else if (get().stale) set({ lastFrameAt: now, stale: false });
-          return;
-        }
-
-        if (ch === "device-uptime" || ch === "device_uptime") {
-          const norm = normalizeUptime(msg as unknown as UptimeTelemetry);
-          if (norm) set({ lastFrameAt: now, stale: false, deviceUptime: norm });
-          else if (get().stale) set({ lastFrameAt: now, stale: false });
-          return;
-        }
-
-        if (ch === "speedtest") {
-          const live = msg as unknown as SpeedtestLiveState;
-          set({ lastFrameAt: now, stale: false, speedtest: live });
-          if (!live.running && live.phase === "complete") {
-            void get().refreshSpeedtestHistory();
-          }
-          return;
-        }
-
-        if (ch === "event" && msg.event) {
-          if (get().stale || get().lastFrameAt == null || now - (get().lastFrameAt ?? 0) > 1_000) {
-            set({ lastFrameAt: now, stale: false });
-          }
-          const ev = msg.event as ObsEvent;
-          useObsStore.getState().pushEvent(ev);
-          if (ev?.type === "safe_mode") useGatewayStore.getState().markSafeModeStarted();
-          return;
-        }
-
-        if (ch === "radio_revert") {
-          // The radio change on trial (or its end). Also sent in the initial burst while one is
-          // pending, so the keep-or-revert bar comes back after a reconnect or a daemon restart.
-          useRevertStore.getState().ingest(msg, now);
-          return;
-        }
-
-        if (ch === "failover" && msg.failover) {
-          if (get().stale || get().lastFrameAt == null || now - (get().lastFrameAt ?? 0) > 1_000) {
-            set({ lastFrameAt: now, stale: false });
-          }
-          useObsStore.getState().setFailover(msg.failover as FailoverStatus);
-          return;
-        }
-
-        if (ch === "cell-lock-alert" || ch === "alert" || ch === "quecwatch") {
-          set((s) => ({
-            lastFrameAt: now,
-            stale: false,
-            alerts: [
-              {
-                type: ch,
-                message: String(msg.message ?? JSON.stringify(msg)),
-                timestamp: String(msg.timestamp ?? new Date(now).toISOString()),
-              },
-              ...s.alerts,
-            ].slice(0, 20),
-          }));
-          return;
-        }
-
-        // Any unrecognized frame still proves the gateway is alive.
-        if (get().stale || get().lastFrameAt == null || now - (get().lastFrameAt ?? 0) > 1_000) {
-          set({ lastFrameAt: now, stale: false });
-        }
+        applyWsFrame(msg, Date.now(), get, set);
       };
 
       ws.onerror = () => {
@@ -476,7 +195,7 @@ export const useWsStore = create<WsStoreState>((set, get) => ({
         // so expired sessions don't spin through backoff retries and rotated CSRF tokens resync cleanly.
         const isAuthClose = ev.code === 1008 || ev.code === 4401;
         if (isAuthClose || consecutiveFailures >= 2) {
-          void apiFetch<AuthStateResponse>("/api/v1/auth/status", { skipAuthRedirect: true })
+          void getAuthStatus()
             .then((res) => {
               const ok = Boolean(res?.authenticated || res?.state === "valid");
               if (!ok) {
@@ -492,15 +211,17 @@ export const useWsStore = create<WsStoreState>((set, get) => ({
                 scheduleReconnect();
               }
             })
-            .catch(() => {
+            .catch((err) => {
               // Network/gateway unreachable (not a 401): keep backing off and retrying.
+              console.warn("[ws] auth status check failed during reconnect", err);
               scheduleReconnect();
             });
         } else {
           scheduleReconnect();
         }
       };
-    } catch {
+    } catch (err) {
+      console.warn("[ws] failed to open telemetry websocket", err);
       set({ status: "error" });
     }
   },
@@ -529,56 +250,24 @@ export const useWsStore = create<WsStoreState>((set, get) => ({
 
 /**
  * One bootstrap request. Resolves true when the store was hydrated from the answer. For a
- * speculative call a failure (a 401 is an ordinary "not signed in") must not redirect or mark
- * the store as hydrated; a real call always ends hydrated so the console never waits forever.
+ * speculative call a failure (a 401 is an ordinary "not signed in") must not mark the store
+ * as hydrated; a real call always ends hydrated so the console never waits forever.
  */
 const hydrateGate = createHydrateGate(async (speculative) => {
   const set = useWsStore.setState;
   try {
-    const boot = await apiFetch<BootstrapPayload>("/api/v1/bootstrap", speculative ? { skipAuthRedirect: true } : undefined);
+    const boot = await getBootstrap<BootstrapPayload>();
     lastHydrateAt = Date.now();
-    set((state) => {
-      const pings = Array.isArray(boot.pingHistory)
-        ? boot.pingHistory.map((p) => normalizePing(p)).slice(-180)
-        : state.pingHistory;
-      const ifaces = Array.isArray(boot.traffic?.interfaces) ? boot.traffic.interfaces : [];
-      const hist = Array.isArray(boot.traffic?.history) ? boot.traffic.history : state.traffic.history;
-      return {
-        hydrated: true,
-        version: boot.version || state.version,
-        modem: boot.modem ? mergeModemFrame(state.modem, boot.modem) : state.modem,
-        signalHistory: boot.signalHistory ?? state.signalHistory,
-        rsrqHistory: boot.rsrqHistory ?? state.rsrqHistory,
-        traffic: buildTrafficState(
-          ifaces,
-          hist,
-          state.traffic,
-          boot.traffic?.primaryIface,
-          boot.traffic?.lanIface
-        ),
-        dataUsage: boot.dataUsage ?? state.dataUsage,
-        usageSummary: boot.dataUsage?.usageSummary ?? state.usageSummary,
-        pingHistory: pings,
-        ping: pings[pings.length - 1] ?? state.ping,
-        memory: boot.memory ?? state.memory,
-        deviceUptime: normalizeUptime(boot.deviceUptime) ?? state.deviceUptime,
-        sessionUptime: normalizeUptime(boot.sessionUptime) ?? state.sessionUptime,
-        internals: boot.internals ?? state.internals,
-        settings: boot.settings ?? state.settings,
-        speedtest: boot.speedtest ?? state.speedtest,
-        speedtestHistory: Array.isArray(boot.speedtestHistory)
-          ? boot.speedtestHistory
-          : state.speedtestHistory,
-        antennaAlign: boot.antennaAlign ?? state.antennaAlign,
-        alerts: Array.isArray(boot.alerts) ? boot.alerts : state.alerts,
-      };
-    });
+    set((state) => applyBootstrapPayload(state, boot));
     // Gateway-wide state the bootstrap carries: the first-run marker, safe mode, a change on trial.
     useGatewayStore.getState().ingest(boot);
     if (boot && "pendingRevert" in boot) useRevertStore.getState().ingest({ pendingRevert: boot.pendingRevert });
     return true;
-  } catch {
-    if (!speculative) set({ hydrated: true });
+  } catch (err) {
+    if (!speculative) {
+      console.warn("[ws] bootstrap hydration failed", err);
+      set({ hydrated: true });
+    }
     return false;
   }
 });

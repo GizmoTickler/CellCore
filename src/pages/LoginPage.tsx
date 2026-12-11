@@ -1,21 +1,15 @@
 import React, { useEffect, useState } from "react";
 import { Eye, EyeOff } from "lucide-react";
-import { apiFetch } from "../lib/api";
-import { ratLabel } from "../lib/link-verdict.ts";
-import { TIER_LABEL, overallTier, type SignalTier } from "../lib/signal.ts";
-import { useAuthStore } from "../stores/auth-store";
-import type { AuthStateResponse } from "../types/cellcore";
-import { APP_VERSION, BrandMark } from "../components/brand";
+import { APP_VERSION, BrandMark } from "@/components/brand";
+import { StatusPill } from "@/components/shell/OrbitalPrimitives";
+import { getPublicPreview, loginSession } from "@/lib/api";
+import { ratLabel } from "@/lib/link-verdict.ts";
+import { TIER_LABEL, overallTier, type SignalTier } from "@/lib/signal.ts";
+import { useAuthStore } from "@/stores/auth-store";
 
-/**
- * What the gateway shows before sign-in. Every field is optional: newer daemons publish only a
- * coarse signal tier and the radio technology, older ones the full RF summary. Nothing is
- * invented for a field that is missing.
- */
 interface PublicPreview {
   operator?: string | null;
   rat?: string | null;
-  /** Coarse tier published by daemons that no longer expose raw RF before sign-in. */
   signalTier?: string | null;
   tier?: string | null;
   mimo?: { rsrp?: Array<number | null>; sinr?: Array<number | null> } | null;
@@ -35,7 +29,6 @@ function previewTier(p: PublicPreview | null): SignalTier | null {
   return overallTier(mean(p.mimo?.rsrp), mean(p.mimo?.sinr));
 }
 
-/** Polls the public status line while the page is visible; a hidden tab makes no requests. */
 function usePublicPreview(): { data: PublicPreview | null; failed: boolean } {
   const [data, setData] = useState<PublicPreview | null>(null);
   const [failed, setFailed] = useState(false);
@@ -46,11 +39,10 @@ function usePublicPreview(): { data: PublicPreview | null; failed: boolean } {
       window.clearTimeout(timer);
       if (document.visibilityState !== "visible") return;
       try {
-        const res = await apiFetch<PublicPreview>("/api/v1/public/preview", { skipAuthRedirect: true });
+        const res = await getPublicPreview<PublicPreview>();
         if (!active) return;
-        // An answer without any of the known fields is not a status (an HTML page from a proxy,
-        // an empty object): say "unavailable" rather than "no signal".
-        const usable = res && typeof res === "object" && ["operator", "rat", "signalTier", "tier", "mimo"].some((k) => k in res);
+        const usable =
+          res && typeof res === "object" && ["operator", "rat", "signalTier", "tier", "mimo"].some((k) => k in res);
         setData(usable ? res : null);
         setFailed(!usable);
       } catch {
@@ -74,29 +66,29 @@ function usePublicPreview(): { data: PublicPreview | null; failed: boolean } {
   return { data, failed };
 }
 
-/** One line under the brand: what the gateway reports before sign-in. No box, no glyph. */
 function GatewayStatus() {
   const { data, failed } = usePublicPreview();
   const tier = previewTier(data);
   const rat = data?.rat ? ratLabel(data.rat) : null;
   const operator = data?.operator?.trim() || null;
-  const tone = !data ? "muted" : tier === "weak" ? "bad" : tier === "fair" ? "warn" : tier ? "good" : "muted";
-  const text = failed && !data
-    ? "Gateway status unavailable"
-    : !data
-      ? "Checking the gateway…"
-      : tier
-        ? `${[operator, rat].filter(Boolean).join(" ")}${operator || rat ? " · " : ""}${TIER_LABEL[tier]} signal`
-        : rat || operator
-          ? [operator, rat].filter(Boolean).join(" ")
-          : "No cellular signal reported";
+  const tone = !data ? "neutral" : tier === "weak" ? "bad" : tier === "fair" ? "warn" : tier ? "good" : "neutral";
+  const text =
+    failed && !data
+      ? "Gateway status unavailable"
+      : !data
+        ? "Checking gateway…"
+        : tier
+          ? `${[operator, rat].filter(Boolean).join(" ")}${operator || rat ? " · " : ""}${TIER_LABEL[tier]} signal`
+          : rat || operator
+            ? [operator, rat].filter(Boolean).join(" ")
+            : "No cellular signal reported";
   return (
-    <p className="mt-1.5 flex items-center gap-2 text-xs text-muted" role="status" aria-live="polite">
-      <span className="qm-dot" data-tone={tone} data-hollow={!data ? "" : undefined} aria-hidden />
-      <span className="truncate">
-        {typeof window !== "undefined" && <span className="qm-fig font-normal">{window.location.host}</span>} · {text}
-      </span>
-    </p>
+    <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-muted" role="status" aria-live="polite">
+      <StatusPill tone={tone} dot mono>
+        {typeof window !== "undefined" ? window.location.host : "cellcore"}
+      </StatusPill>
+      <span className="truncate">{text}</span>
+    </div>
   );
 }
 
@@ -116,11 +108,7 @@ export function LoginPage({ onSuccess }: { onSuccess?: () => void }) {
     setSubmitting(true);
     setError("");
     try {
-      const res = await apiFetch<AuthStateResponse>("/api/v1/auth/login", {
-        method: "POST",
-        skipAuthRedirect: true,
-        body: JSON.stringify({ password }),
-      });
+      const res = await loginSession(password);
       if (res?.status === "success" || res?.state === "success") {
         setAuthenticated(true, res.csrfToken ?? null);
         onSuccess?.();
@@ -135,57 +123,62 @@ export function LoginPage({ onSuccess }: { onSuccess?: () => void }) {
   }
 
   return (
-    <main className="flex min-h-dvh flex-col items-center bg-paper px-4 pb-8 pt-12 lg:justify-center lg:pt-8">
-      <div className="w-full max-w-[400px] lg:-mt-16">
+    <main className="flex min-h-dvh flex-col items-center justify-center bg-paper px-4 py-10">
+      <div className="og-glass w-full max-w-[420px] rounded-2xl p-6 sm:p-7">
         <div className="flex items-center gap-2.5">
           <BrandMark className="h-7 w-7 text-accent" />
-          <h1 className="text-lg font-semibold tracking-[-0.02em] text-ink">CellCore</h1>
+          <div>
+            <h1 className="text-lg font-semibold tracking-[-0.02em] text-ink">CellCore</h1>
+            <p className="text-[11px] text-muted">Orbital Glass Studio v2 · SDX75 Gateway</p>
+          </div>
         </div>
         <GatewayStatus />
 
-        <form onSubmit={handleSubmit} className="mt-8">
-          {/* Lets password managers file the credential under the right account. */}
+        <form onSubmit={handleSubmit} className="mt-6 space-y-4">
           <input type="text" name="username" autoComplete="username" value="root" readOnly hidden />
           {error && (
-            <div id="qm-login-error" role="alert" className="qm-callout mb-4" data-tone="bad">
-              <span className="qm-dot mt-[5px]" data-tone="bad" aria-hidden />
-              <span className="min-w-0 flex-1 font-[550]">{error}</span>
+            <div id="cellcore-login-error" role="alert" className="rounded-xl border border-bad/40 bg-bad-soft px-3 py-2 text-xs font-medium text-bad-ink">
+              {error}
             </div>
           )}
-          <label className="mb-1.5 block text-xs font-[550] text-ink-2" htmlFor="qm-password">
-            Administrator password
-          </label>
-          <div className="relative">
-            <input
-              id="qm-password"
-              type={showPassword ? "text" : "password"}
-              autoComplete="current-password"
-              autoFocus={typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(min-width: 1024px)").matches}
-              value={password}
-              onChange={(e: React.ChangeEvent<HTMLInputElement>) => setPassword(e.target.value)}
-              className="qm-input !h-11 !pr-12"
-              aria-invalid={Boolean(error)}
-              aria-describedby={error ? "qm-login-error qm-password-hint" : "qm-password-hint"}
-            />
-            <button
-              type="button"
-              onClick={() => setShowPassword((v) => !v)}
-              aria-label={showPassword ? "Hide password" : "Show password"}
-              aria-pressed={showPassword}
-              className="absolute right-0 top-0 grid h-11 w-11 cursor-pointer place-items-center rounded-ctl text-muted hover:text-ink"
-            >
-              {showPassword ? <EyeOff className="h-4 w-4" aria-hidden /> : <Eye className="h-4 w-4" aria-hidden />}
-            </button>
+          <div>
+            <label className="mb-1.5 block text-xs font-medium text-ink-2" htmlFor="cellcore-password">
+              Administrator password
+            </label>
+            <div className="relative">
+              <input
+                id="cellcore-password"
+                type={showPassword ? "text" : "password"}
+                autoComplete="current-password"
+                autoFocus={typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(min-width: 1024px)").matches}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                className="og-input !h-11 !pr-12"
+                aria-invalid={Boolean(error)}
+                aria-describedby={error ? "cellcore-login-error cellcore-password-hint" : "cellcore-password-hint"}
+              />
+              <button
+                type="button"
+                onClick={() => setShowPassword((v) => !v)}
+                aria-label={showPassword ? "Hide password" : "Show password"}
+                aria-pressed={showPassword}
+                className="absolute right-0 top-0 grid h-11 w-11 cursor-pointer place-items-center rounded-lg text-muted hover:text-ink"
+              >
+                {showPassword ? <EyeOff className="h-4 w-4" aria-hidden /> : <Eye className="h-4 w-4" aria-hidden />}
+              </button>
+            </div>
+            <p id="cellcore-password-hint" className="mt-1.5 text-xs text-muted">
+              Matches the gateway&apos;s <code className="font-mono text-ink-2">root</code> SSH password.
+            </p>
           </div>
-          <p id="qm-password-hint" className="mt-1.5 text-xs text-muted">
-            The same password as the gateway&apos;s <span className="qm-fig font-normal">root</span> account over SSH.
-          </p>
-          <button type="submit" disabled={submitting} className="qm-btn qm-btn-primary mt-5 !h-11 w-full">
+          <button type="submit" disabled={submitting} className="og-btn og-btn-primary !h-11 w-full">
             {submitting ? "Signing in…" : "Sign in"}
           </button>
         </form>
 
-        <p className="qm-fig mt-10 text-2xs font-normal text-muted">CellCore{APP_VERSION ? ` ${APP_VERSION}` : ""}</p>
+        <p className="mt-6 font-mono text-[11px] text-muted">
+          CellCore{APP_VERSION ? ` v${APP_VERSION}` : " v4.1.0"}
+        </p>
       </div>
     </main>
   );

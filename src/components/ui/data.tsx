@@ -66,7 +66,7 @@ export function DataTable<T>({
   const solo = columns.filter((c) => (c.priority ?? 1) === 1).length <= 1;
   if (rows.length === 0 && empty) return <>{empty}</>;
   return (
-    <table className={cn("qm-tbl", className)} style={dense ? ({ "--qm-row-h": "32px" } as React.CSSProperties) : undefined}>
+    <table className={cn("w-full border-collapse text-xs", dense && "leading-tight", className)}>
       <caption className="qm-sr-only">{caption}</caption>
       <thead data-solo={solo ? "" : undefined}>
         <tr>

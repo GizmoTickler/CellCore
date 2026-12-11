@@ -1,0 +1,130 @@
+import { useAuthStore } from "@/stores/auth-store";
+import { useTotpStore } from "@/stores/totp-store";
+import { useWsStore } from "@/stores/ws-store";
+
+export class ApiError extends Error {
+  status: number;
+  /** Parsed JSON error body, when the server sent one (e.g. `confirm` on HTTP 428). */
+  data?: Record<string, unknown>;
+  constructor(status: number, message: string, data?: Record<string, unknown>) {
+    super(message);
+    this.status = status;
+    this.data = data;
+  }
+}
+
+export type ApiRequestOptions = RequestInit & {
+  skipAuthRedirect?: boolean;
+  skipTotpPrompt?: boolean;
+  totpCode?: string;
+};
+
+async function executeFetch<T>(path: string, options: ApiRequestOptions): Promise<T> {
+  const { skipAuthRedirect, skipTotpPrompt, totpCode, headers: extraHeaders, ...rest } = options;
+  const { csrfToken } = useAuthStore.getState();
+
+  const headers = new Headers(extraHeaders);
+  headers.set("X-QM-CSRF", csrfToken || "1");
+  if (totpCode) headers.set("X-CellCore-Totp", totpCode);
+  if (rest.body && typeof rest.body === "string" && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+
+  const res = await fetch(path, {
+    credentials: "same-origin",
+    cache: "no-store",
+    ...rest,
+    headers,
+  });
+
+  if (res.status === 401 && !skipAuthRedirect) {
+    useWsStore.getState().disconnect();
+    useAuthStore.getState().clearAuth();
+    if (window.location.hash !== "#/login") {
+      window.location.hash = "#/login";
+    }
+    throw new ApiError(401, "Session expired");
+  }
+
+  const text = await res.text();
+  if (!res.ok) {
+    let msg = text || `HTTP ${res.status}`;
+    let data: Record<string, unknown> | undefined;
+    try {
+      const parsed = JSON.parse(text) as { error?: string; message?: string };
+      if (parsed && typeof parsed === "object") data = parsed as Record<string, unknown>;
+      if (parsed?.error) msg = parsed.error;
+      else if (parsed?.message) msg = parsed.message;
+    } catch {
+      const trimmed = text.trimStart();
+      if (/^<!doctype\s+html|^<html\b/i.test(trimmed)) {
+        msg = `HTTP ${res.status} (${path})`;
+      } else if (trimmed.length > 240) {
+        msg = `${trimmed.slice(0, 240)}…`;
+      }
+    }
+
+    if (res.status === 403 && data?.error === "totp_required" && !skipTotpPrompt && !totpCode) {
+      const code = await useTotpStore.getState().requestCode(path, typeof data.message === "string" ? data.message : undefined);
+      if (code) {
+        return executeFetch<T>(path, { ...options, totpCode: code, skipTotpPrompt: true });
+      }
+    }
+
+    throw new ApiError(res.status, msg, data);
+  }
+
+  if (!text.trim()) return {} as T;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    return { raw: text } as T;
+  }
+}
+
+export async function apiFetch<T = unknown>(path: string, options: ApiRequestOptions = {}): Promise<T> {
+  return executeFetch<T>(path, options);
+}
+
+export async function apiFetchText(path: string, options: ApiRequestOptions = {}): Promise<string> {
+  const { csrfToken } = useAuthStore.getState();
+  const headers = new Headers(options.headers);
+  headers.set("X-QM-CSRF", csrfToken || "1");
+  const res = await fetch(path, { credentials: "same-origin", cache: "no-store", ...options, headers });
+  if (!res.ok) throw new ApiError(res.status, `HTTP ${res.status} (${path})`);
+  return res.text();
+}
+
+export async function apiFetchBlob(path: string, options: ApiRequestOptions = {}): Promise<Blob> {
+  const { csrfToken } = useAuthStore.getState();
+  const headers = new Headers(options.headers);
+  headers.set("X-QM-CSRF", csrfToken || "1");
+  const res = await fetch(path, { credentials: "same-origin", cache: "no-store", ...options, headers });
+  if (!res.ok) throw new ApiError(res.status, `HTTP ${res.status} (${path})`);
+  return res.blob();
+}
+
+export function apiPostJson<T = unknown>(path: string, body: unknown = {}, options: ApiRequestOptions = {}): Promise<T> {
+  return apiFetch<T>(path, { ...options, method: "POST", body: JSON.stringify(body) });
+}
+
+export function apiPutJson<T = unknown>(path: string, body: unknown = {}, options: ApiRequestOptions = {}): Promise<T> {
+  return apiFetch<T>(path, { ...options, method: "PUT", body: JSON.stringify(body) });
+}
+
+export function apiDeleteJson<T = unknown>(path: string, body?: unknown, options: ApiRequestOptions = {}): Promise<T> {
+  return apiFetch<T>(path, {
+    ...options,
+    method: "DELETE",
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  });
+}
+
+export function openApiEventSource(path: string): EventSource {
+  return new EventSource(path, { withCredentials: true });
+}
+
+export function openApiWebSocket(path: string): WebSocket {
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  return new WebSocket(`${proto}//${window.location.host}${path}`);
+}

@@ -1,14 +1,11 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 
-/* CellCore "Instrument". A flat neutral faceplate, hairline rules instead of cards, tabular mono
-   figures, one cobalt accent, status colour only next to a word. How to use it: docs/DESIGN.md.
+/* CellCore v4.1 — Orbital Glass Studio v2
+   Obsidian Glass (#07090E) Dark default · Ceramic Quartz Glass (#F3F5F9) Light
+   21:1 Rooftop Sunlight High-Contrast (#FFFFFF / #05070B) for /aim
+   Orbital Glass v2 design tokens · Inter (tabular-nums) + JetBrains Mono */
 
-   This file is the critical stylesheet: tokens, base, the Tailwind utilities, and the few
-   component classes the boot screens and the sign-in page need. Classes only the signed-in
-   console uses live in src/styles/app.css, which loads with that chunk. */
-
-/* ───────── Fonts: one text face, one mono, both preloaded by the build (vite.config.ts) ───────── */
 @font-face {
   font-family: "Inter";
   font-style: normal;
@@ -16,6 +13,7 @@
   font-weight: 100 900;
   src: url("../node_modules/@fontsource-variable/inter/files/inter-latin-wght-normal.woff2") format("woff2-variations");
 }
+
 @font-face {
   font-family: "JetBrains Mono";
   font-style: normal;
@@ -24,415 +22,321 @@
   src: url("../node_modules/@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2") format("woff2-variations");
 }
 
-/* ───────── Tokens ───────── */
 :root {
   color-scheme: light;
-  --qm-font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
-  --qm-font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --og-font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --og-font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 
-  /* surfaces */
-  --qm-paper: #fafaf8;
-  --qm-rail: #f2f2ef;
-  --qm-fill: #edede9;
-  --qm-raised: #ffffff;
-  --qm-rule: #e2e2dd;
-  --qm-rule-strong: #c6c6bf;
-  --qm-ctl: #7f848b;
-  /* ink */
-  --qm-ink: #131517;
-  --qm-ink-2: #40454b;
-  --qm-muted: #646a71;
-  /* the one accent */
-  --qm-accent: #2a4bd7;
-  --qm-accent-ink: #2a4bd7;
-  --qm-accent-soft: #e7ebfb;
-  --qm-on-accent: #ffffff;
-  /* status: mark colour, text-safe ink, soft ground */
-  --qm-good: #1a9150;
-  --qm-good-ink: #146c3d;
-  --qm-good-soft: #e3f3ea;
-  --qm-warn: #b07500;
-  --qm-warn-ink: #7a5200;
-  --qm-warn-soft: #fbf0d5;
-  --qm-bad: #d5392f;
-  --qm-bad-ink: #a8261d;
-  --qm-bad-soft: #fbe6e3;
-  --qm-on-bad: #ffffff;
-  /* filled state marks (a solid chip with text on it) */
-  --qm-state-good: #146c3d;
-  --qm-on-state-good: #ffffff;
-  --qm-state-warn: #e6b03c;
-  --qm-on-state-warn: #1a1300;
-  --qm-state-bad: #a8261d;
-  --qm-on-state-bad: #ffffff;
+  /* Ceramic Quartz Glass (Light) */
+  --og-bg: #f3f5f9;
+  --og-bg-elevated: #ffffff;
+  --og-surface: rgba(255, 255, 255, 0.86);
+  --og-surface-solid: #ffffff;
+  --og-surface-subtle: #e9eef6;
+  --og-glass: rgba(255, 255, 255, 0.78);
+  --og-border: rgba(15, 23, 42, 0.12);
+  --og-border-strong: rgba(15, 23, 42, 0.24);
+  --og-ink: #0b1120;
+  --og-ink-2: #334155;
+  --og-muted: #526074;
 
-  --qm-series-2: #40454b;
-  --qm-scrim: rgba(19, 21, 23, 0.45);
-  --qm-shadow: 0 8px 24px rgba(19, 21, 23, 0.12), 0 1px 2px rgba(19, 21, 23, 0.08);
+  --og-accent: #1d4ed8;
+  --og-accent-ink: #1e40af;
+  --og-accent-soft: rgba(29, 78, 216, 0.12);
+  --og-on-accent: #ffffff;
 
-  --qm-ctl-h: 36px;
-  --qm-row-h: 36px;
-  --qm-gutter: 32px;
-  --qm-tabbar-h: 0px;
-  --qm-ease: cubic-bezier(0.2, 0.7, 0.2, 1);
-  --qm-t-fast: 120ms;
-  --qm-t-value: 240ms;
-  --qm-t-layer: 200ms;
+  --og-good: #059669;
+  --og-good-ink: #065f46;
+  --og-good-soft: rgba(5, 150, 105, 0.12);
+  --og-warn: #b45309;
+  --og-warn-ink: #78350f;
+  --og-warn-soft: rgba(217, 119, 6, 0.14);
+  --og-bad: #dc2626;
+  --og-bad-ink: #991b1b;
+  --og-bad-soft: rgba(220, 38, 38, 0.12);
+  --og-on-bad: #ffffff;
+
+  --og-cyan: #0284c7;
+  --og-violet: #6d28d9;
+  --og-shadow: 0 10px 30px rgba(15, 23, 42, 0.08), 0 1px 2px rgba(15, 23, 42, 0.06);
+  --og-scrim: rgba(11, 17, 32, 0.42);
 }
 
 :root.dark {
   color-scheme: dark;
-  --qm-paper: #0d0e10;
-  --qm-rail: #08090a;
-  --qm-fill: #1b1d20;
-  --qm-raised: #15171a;
-  --qm-rule: #24272b;
-  --qm-rule-strong: #3d4147;
-  --qm-ctl: #757a82;
-  --qm-ink: #edeeef;
-  --qm-ink-2: #b9bdc2;
-  --qm-muted: #8d939a;
-  --qm-accent: #8fa6ff;
-  --qm-accent-ink: #8fa6ff;
-  --qm-accent-soft: #1a2248;
-  --qm-on-accent: #0a0f2a;
-  --qm-good: #39c277;
-  --qm-good-ink: #5ad08d;
-  --qm-good-soft: #12301f;
-  --qm-warn: #e6b03c;
-  --qm-warn-ink: #edbe5a;
-  --qm-warn-soft: #33270a;
-  --qm-bad: #f0655a;
-  --qm-bad-ink: #ff8a80;
-  --qm-bad-soft: #3a1614;
-  --qm-on-bad: #1c0602;
-  --qm-state-good: #39c277;
-  --qm-on-state-good: #06140d;
-  --qm-state-bad: #f0655a;
-  --qm-on-state-bad: #1c0602;
-  --qm-series-2: #7e848b;
-  --qm-scrim: rgba(0, 0, 0, 0.6);
-  --qm-shadow: 0 12px 32px rgba(0, 0, 0, 0.6), 0 0 0 1px #2a2d32;
+  /* Obsidian Glass (Dark default) */
+  --og-bg: #07090e;
+  --og-bg-elevated: #0d111a;
+  --og-surface: rgba(15, 20, 31, 0.88);
+  --og-surface-solid: #101521;
+  --og-surface-subtle: #161d2d;
+  --og-glass: rgba(12, 16, 26, 0.78);
+  --og-border: rgba(148, 163, 184, 0.16);
+  --og-border-strong: rgba(148, 163, 184, 0.30);
+  --og-ink: #f1f5f9;
+  --og-ink-2: #cbd5e1;
+  --og-muted: #94a3b8;
+
+  --og-accent: #38bdf8;
+  --og-accent-ink: #7dd3fc;
+  --og-accent-soft: rgba(56, 189, 248, 0.16);
+  --og-on-accent: #04121f;
+
+  --og-good: #34d399;
+  --og-good-ink: #6ee7b7;
+  --og-good-soft: rgba(16, 185, 129, 0.18);
+  --og-warn: #f59e0b;
+  --og-warn-ink: #fcd34d;
+  --og-warn-soft: rgba(245, 158, 11, 0.18);
+  --og-bad: #f87171;
+  --og-bad-ink: #fca5a5;
+  --og-bad-soft: rgba(248, 113, 113, 0.18);
+  --og-on-bad: #240707;
+
+  --og-cyan: #38bdf8;
+  --og-violet: #a78bfa;
+  --og-shadow: 0 18px 42px rgba(0, 0, 0, 0.52), 0 0 0 1px rgba(148, 163, 184, 0.12);
+  --og-scrim: rgba(2, 4, 9, 0.65);
 }
 
-/* "Black": the dark theme on a true-black ground, for OLED screens. */
-:root.dark[data-skin="black"] {
-  --qm-paper: #000000;
-  --qm-rail: #000000;
-  --qm-fill: #16181b;
-  --qm-raised: #0e0f11;
-  --qm-rule: #202327;
-  --qm-ctl: #7a8088;
-}
-
-@media (pointer: coarse) {
-  :root {
-    --qm-ctl-h: 44px;
-    --qm-row-h: 44px;
-  }
-}
-@media (max-width: 1023.98px) {
-  :root {
-    --qm-gutter: 16px;
-    --qm-tabbar-h: 60px;
-  }
+/* 21:1 Rooftop Sunlight High-Contrast Mode for /aim */
+[data-sunlight="1"] {
+  color-scheme: light;
+  --og-bg: #ffffff;
+  --og-bg-elevated: #ffffff;
+  --og-surface: #ffffff;
+  --og-surface-solid: #ffffff;
+  --og-surface-subtle: #f1f5f9;
+  --og-glass: #ffffff;
+  --og-border: #05070b;
+  --og-border-strong: #05070b;
+  --og-ink: #05070b;
+  --og-ink-2: #05070b;
+  --og-muted: #1e293b;
+  --og-accent: #05070b;
+  --og-accent-ink: #05070b;
+  --og-accent-soft: #e2e8f0;
+  --og-on-accent: #ffffff;
+  --og-good: #046c4e;
+  --og-good-ink: #03543f;
+  --og-good-soft: #def7ec;
+  --og-warn: #92400e;
+  --og-warn-ink: #78350f;
+  --og-warn-soft: #fef3c7;
+  --og-bad: #9b1c1c;
+  --og-bad-ink: #771d1d;
+  --og-bad-soft: #fde8e8;
 }
 
 @theme inline {
-  --font-sans: var(--qm-font-sans);
-  --font-mono: var(--qm-font-mono);
-
-  --color-paper: var(--qm-paper);
-  --color-rail: var(--qm-rail);
-  --color-fill: var(--qm-fill);
-  --color-raised: var(--qm-raised);
-  --color-rule: var(--qm-rule);
-  --color-rule-strong: var(--qm-rule-strong);
-  --color-ctl: var(--qm-ctl);
-  --color-ink: var(--qm-ink);
-  --color-ink-2: var(--qm-ink-2);
-  --color-muted: var(--qm-muted);
-  --color-accent: var(--qm-accent);
-  --color-accent-ink: var(--qm-accent-ink);
-  --color-accent-soft: var(--qm-accent-soft);
-  --color-on-accent: var(--qm-on-accent);
-  --color-good: var(--qm-good);
-  --color-good-ink: var(--qm-good-ink);
-  --color-good-soft: var(--qm-good-soft);
-  --color-warn: var(--qm-warn);
-  --color-warn-ink: var(--qm-warn-ink);
-  --color-warn-soft: var(--qm-warn-soft);
-  --color-bad: var(--qm-bad);
-  --color-bad-ink: var(--qm-bad-ink);
-  --color-bad-soft: var(--qm-bad-soft);
-  --color-on-bad: var(--qm-on-bad);
-  --color-series-2: var(--qm-series-2);
-
-  --radius-mark: 2px;
-  --radius-tag: 3px;
-  --radius-ctl: 6px;
-  --radius-sheet: 12px;
-  --shadow-float: var(--qm-shadow);
-}
-
-@theme {
-  --text-2xs: 11px;
-  --text-2xs--line-height: 16px;
-  --text-xs: 12px;
-  --text-xs--line-height: 16px;
-  --text-sm: 13px;
-  --text-sm--line-height: 20px;
-  --text-base: 14px;
-  --text-base--line-height: 20px;
-  --text-md: 16px;
-  --text-md--line-height: 22px;
-  --text-lg: 20px;
-  --text-lg--line-height: 26px;
-
+  --font-sans: var(--og-font-sans);
+  --font-mono: var(--og-font-mono);
+  --color-paper: var(--og-bg);
+  --color-rail: var(--og-bg-elevated);
+  --color-fill: var(--og-surface-subtle);
+  --color-raised: var(--og-surface-solid);
+  --color-rule: var(--og-border);
+  --color-rule-strong: var(--og-border-strong);
+  --color-ink: var(--og-ink);
+  --color-ink-2: var(--og-ink-2);
+  --color-muted: var(--og-muted);
+  --color-accent: var(--og-accent);
+  --color-accent-ink: var(--og-accent-ink);
+  --color-accent-soft: var(--og-accent-soft);
+  --color-on-accent: var(--og-on-accent);
+  --color-good: var(--og-good);
+  --color-good-ink: var(--og-good-ink);
+  --color-good-soft: var(--og-good-soft);
+  --color-warn: var(--og-warn);
+  --color-warn-ink: var(--og-warn-ink);
+  --color-warn-soft: var(--og-warn-soft);
+  --color-bad: var(--og-bad);
+  --color-bad-ink: var(--og-bad-ink);
+  --color-bad-soft: var(--og-bad-soft);
+  --color-on-bad: var(--og-on-bad);
+  --radius-card: 16px;
+  --radius-sheet: 18px;
+  --radius-ctl: 10px;
+  --radius-tag: 8px;
+  --shadow-float: var(--og-shadow);
 }
 
 @layer base {
   html {
-    -webkit-text-size-adjust: 100%;
-    min-height: 100%;
+    scrollbar-gutter: stable;
   }
+
+  html,
   body {
-    min-height: 100%;
-    background-color: var(--qm-paper);
-    color: var(--qm-ink);
-    font-family: var(--font-sans);
-    font-size: 13px;
-    line-height: 20px;
-    font-feature-settings: "cv11", "ss03";
-    -webkit-font-smoothing: antialiased;
-    -moz-osx-font-smoothing: grayscale;
-  }
-  @media (max-width: 1023.98px) {
-    body {
-      font-size: 14px;
-    }
-  }
-  ::selection {
-    background: color-mix(in srgb, var(--qm-accent) 26%, transparent);
-  }
-  :focus-visible {
-    outline: 2px solid var(--qm-accent);
-    outline-offset: 2px;
-    border-radius: 3px;
-  }
-  /* The page heading receives focus on navigation so screen readers announce the new view; it is
-     not a control, so it shows no ring. */
-  [data-route-heading]:focus {
-    outline: none;
-  }
-  code,
-  kbd,
-  pre,
-  samp,
-  .font-mono {
-    font-family: var(--font-mono);
-    font-feature-settings: "zero" 0;
-  }
-  button,
-  [role="button"],
-  summary,
-  label[for] {
-    cursor: pointer;
-  }
-  button:disabled {
-    cursor: not-allowed;
-  }
-  * {
-    scrollbar-width: thin;
-    scrollbar-color: color-mix(in srgb, var(--qm-muted) 45%, transparent) transparent;
-  }
-}
-
-@layer components {
-  /* ───────── Type ───────── */
-  /* Figures: every number that is a reading. Mono, tabular; sizes are in styles/app.css. */
-  .qm-fig {
-    font-family: var(--font-mono);
-    font-weight: 500;
-    font-variant-numeric: tabular-nums;
-    font-feature-settings: "zero" 0;
-    letter-spacing: -0.01em;
-  }
-  /* ───────── State: a dot plus a word, never colour alone ───────── */
-  .qm-dot {
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    flex: none;
-    background: var(--qm-muted);
-  }
-  .qm-dot[data-tone="good"] {
-    background: var(--qm-good);
-  }
-  .qm-dot[data-tone="warn"] {
-    background: var(--qm-warn);
-  }
-  .qm-dot[data-tone="bad"] {
-    background: var(--qm-bad);
-  }
-  .qm-dot[data-tone="info"] {
-    background: var(--qm-accent);
-  }
-  .qm-dot[data-hollow] {
-    background: transparent;
-    box-shadow: inset 0 0 0 1.5px var(--qm-muted);
-  }
-
-  /* ───────── Controls ───────── */
-  .qm-btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 8px;
-    height: var(--qm-ctl-h);
-    padding: 0 14px;
-    border: 1px solid var(--qm-ctl);
-    border-radius: 6px;
-    background: transparent;
-    color: var(--qm-ink);
-    font-weight: 550;
-    white-space: nowrap;
-    user-select: none;
-    transition: background-color var(--qm-t-fast), border-color var(--qm-t-fast), color var(--qm-t-fast);
-  }
-  .qm-btn:hover:not(:disabled) {
-    background: var(--qm-fill);
-  }
-  .qm-btn:disabled {
-    opacity: 0.4;
-  }
-  .qm-btn-primary {
-    background: var(--qm-accent);
-    border-color: var(--qm-accent);
-    color: var(--qm-on-accent);
-  }
-  .qm-btn-primary:hover:not(:disabled) {
-    background: color-mix(in srgb, var(--qm-accent) 88%, var(--qm-ink));
-  }
-
-  .qm-input {
-    display: block;
-    width: 100%;
-    height: var(--qm-ctl-h);
-    padding: 0 10px;
-    border: 1px solid var(--qm-ctl);
-    border-radius: 6px;
-    background: var(--qm-raised);
-    color: var(--qm-ink);
-    transition: border-color var(--qm-t-fast);
-  }
-  .qm-input::placeholder {
-    color: var(--qm-muted);
-    font-family: var(--font-sans);
-  }
-  .qm-input:hover:not(:disabled) {
-    border-color: var(--qm-ink-2);
-  }
-  .qm-input:focus-visible {
-    outline-offset: 0;
-    border-color: var(--qm-accent);
-    border-radius: 6px;
-  }
-  .qm-input:disabled {
-    opacity: 0.55;
-    background: var(--qm-fill);
-  }
-  .qm-input[aria-invalid="true"] {
-    border-color: var(--qm-bad);
-  }
-  /* iOS zooms the page when a focused field is under 16 px. */
-  @media (pointer: coarse) {
-    .qm-input {
-      font-size: 16px;
-    }
-  }
-
-  /* ───────── Callout: the one message block (info, good, warn, bad) ───────── */
-  .qm-callout {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: flex-start;
-    gap: 8px 10px;
-    padding: 10px 12px;
-    border-left: 3px solid var(--qm-accent);
-    border-radius: 3px;
-    background: var(--qm-accent-soft);
-    color: var(--qm-ink);
-  }
-  .qm-callout[data-tone="good"] {
-    border-left-color: var(--qm-good);
-    background: var(--qm-good-soft);
-  }
-  .qm-callout[data-tone="warn"] {
-    border-left-color: var(--qm-warn);
-    background: var(--qm-warn-soft);
-  }
-  .qm-callout[data-tone="bad"] {
-    border-left-color: var(--qm-bad);
-    background: var(--qm-bad-soft);
-  }
-
-  /* ───────── Placeholders and assistive ───────── */
-  .qm-skel {
-    display: block;
-    border-radius: 3px;
-    background: var(--qm-fill);
-    /* Hidden for the first 150 ms (space still reserved), so loads that finish sooner never flash.
-       Under reduced motion the fade collapses to an instant appearance after the same delay. */
-    animation: qm-skel-in 160ms ease-out 150ms both;
-  }
-  .qm-sr-only {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    margin: -1px;
+    margin: 0;
     padding: 0;
-    overflow: hidden;
-    clip: rect(0, 0, 0, 0);
-    white-space: nowrap;
-    border: 0;
+    min-height: 100%;
+    background: var(--og-bg);
+    color: var(--og-ink);
+    font-family: var(--og-font-sans);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  body {
+    background-image:
+      radial-gradient(900px 420px at 14% -8%, var(--og-accent-soft), transparent 65%),
+      radial-gradient(760px 360px at 88% -10%, var(--og-good-soft), transparent 62%);
+    background-attachment: fixed;
+  }
+
+  [data-sunlight="1"] body,
+  body[data-sunlight="1"] {
+    background-image: none;
+  }
+
+  * {
+    box-sizing: border-box;
+    border-color: var(--og-border);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--og-accent);
+    outline-offset: 2px;
   }
 }
 
-/* ───────── Touch targets: 44 px in the smaller dimension on touch devices ───────── */
-@media (pointer: coarse) {
-  .qm-btn,
-  .qm-touch {
-    min-height: 44px;
-    min-width: 44px;
-  }
+/* Primary blurred chrome (strictly <= 5 simultaneous elements per viewport) */
+.og-glass {
+  background: var(--og-glass);
+  border: 1px solid var(--og-border);
+  backdrop-filter: blur(14px) saturate(140%);
+  -webkit-backdrop-filter: blur(14px) saturate(140%);
+  box-shadow: var(--og-shadow);
 }
 
-@keyframes qm-skel-in {
-  from {
-    opacity: 0;
-  }
-  to {
-    opacity: 1;
-  }
+/* Crisp studio card without backdrop-filter to preserve GPU frame budget */
+.og-card {
+  background: var(--og-surface);
+  border: 1px solid var(--og-border);
+  border-radius: 16px;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.06);
 }
 
-/* ───────── Motion: transitions only, nothing loops (the spinner aside) ───────── */
-:root[data-motion="reduced"] *,
-:root[data-motion="reduced"] *::before,
-:root[data-motion="reduced"] *::after {
-  transition-duration: 0.01ms !important;
-  animation-duration: 0.01ms !important;
-  animation-iteration-count: 1 !important;
-  scroll-behavior: auto !important;
+.og-panel {
+  background: var(--og-surface-solid);
+  border: 1px solid var(--og-border);
+  border-radius: 14px;
 }
+
+.og-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45rem;
+  min-height: 36px;
+  padding: 0 0.85rem;
+  border-radius: 10px;
+  font-size: 0.8125rem;
+  font-weight: 560;
+  border: 1px solid var(--og-border);
+  background: var(--og-surface-solid);
+  color: var(--og-ink);
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, opacity 120ms ease;
+}
+
+.og-btn:hover:not(:disabled) {
+  background: var(--og-surface-subtle);
+  border-color: var(--og-border-strong);
+}
+
+.og-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.og-btn-primary {
+  background: var(--og-accent);
+  color: var(--og-on-accent);
+  border-color: transparent;
+}
+
+.og-btn-primary:hover:not(:disabled) {
+  opacity: 0.92;
+  background: var(--og-accent);
+}
+
+.og-btn-danger {
+  background: var(--og-bad-soft);
+  color: var(--og-bad-ink);
+  border-color: var(--og-bad);
+}
+
+.og-btn-ghost {
+  background: transparent;
+  border-color: transparent;
+}
+
+.og-btn-sm {
+  min-height: 30px;
+  padding: 0 0.65rem;
+  font-size: 0.75rem;
+  border-radius: 8px;
+}
+
+.og-input {
+  width: 100%;
+  min-height: 36px;
+  padding: 0.45rem 0.75rem;
+  border-radius: 10px;
+  border: 1px solid var(--og-border);
+  background: var(--og-bg-elevated);
+  color: var(--og-ink);
+  font-size: 0.8125rem;
+}
+
+.og-input:focus {
+  border-color: var(--og-accent);
+}
+
+.og-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.18rem 0.6rem;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  border: 1px solid var(--og-border);
+  background: var(--og-surface-subtle);
+  color: var(--og-ink-2);
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.sr-only-focusable:not(:focus):not(:focus-within) {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
   *::after {
-    transition-duration: 0.01ms !important;
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
 }

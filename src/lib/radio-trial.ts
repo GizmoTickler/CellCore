@@ -284,7 +284,7 @@ export function radioChangeError(status: number, message: string, data?: Record<
 }
 
 /**
- * Keep (POST /api/v1/cellular/revert/confirm) refused because the cellular link is down: the daemon
+ * Keep (confirmRadioRevert) refused because the cellular link is down: the daemon
  * answers 409 `code: link_down` with the reason, and keeps the change only with `force: true`.
  * Returns the reason, or null for any other answer.
  */
@@ -341,7 +341,7 @@ export function unverifiedText(p: PendingRevert): string {
 }
 
 /**
- * Tuning fields a trial covers. The daemon lists them in `GET /api/v1/cellular/tuning` (`trial`);
+ * Tuning fields a trial covers. The daemon lists them in the cellular tuning endpoint (`trial`);
  * this is the fallback for an older answer without that list.
  */
 export const TUNING_TRIAL_NOT_COVERED = ["simSlot", "sarBackoffLockZero"];

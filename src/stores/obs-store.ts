@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { apiFetch } from "../lib/api";
+import { getEvents, getFailover } from "@/lib/api";
 import type { EventsResponse, FailoverStatus, ObsEvent } from "../types/obs";
 
 /** Recent events kept client-side for the Now card and live pushes. */
@@ -50,13 +50,14 @@ export const useObsStore = create<ObsState>((set, get) => ({
     loadInFlight = (async () => {
       try {
         const [f, ev] = await Promise.all([
-          apiFetch<FailoverStatus>("/api/v1/failover"),
-          apiFetch<EventsResponse>(`/api/v1/events?limit=${RECENT_CAP}`),
+          getFailover<FailoverStatus>(),
+          getEvents<EventsResponse>(`?limit=${RECENT_CAP}`),
         ]);
         lastLoadedAt = Date.now();
         set({ failover: f, recent: Array.isArray(ev.events) ? ev.events : [] });
-      } catch {
+      } catch (err) {
         // older daemon or transient error: badges simply stay hidden
+        console.warn("[obs] failed to load failover/events", err);
       } finally {
         loadInFlight = null;
       }

@@ -1,7 +1,7 @@
 import { Suspense, lazy, useCallback, useEffect, useState } from "react";
 import { ErrorBoundary } from "@/boot/ErrorBoundary";
 import { GatewayUnreachable, LoginSkeleton, ShellSkeleton } from "@/boot/screens";
-import { ApiError, apiFetch } from "@/lib/api";
+import { ApiError, getAuthStatus } from "@/lib/api";
 import { importWithReload, installPreloadErrorHandler } from "@/lib/chunk-reload.ts";
 import { registerServiceWorker } from "@/lib/sw-register";
 import { useAuthStore } from "@/stores/auth-store";
@@ -9,19 +9,8 @@ import { useGatewayStore } from "@/stores/gateway-store";
 import { useObsStore } from "@/stores/obs-store";
 import { useRouteStore } from "@/stores/route-store";
 import { useWsStore } from "@/stores/ws-store";
-import type { AuthStateResponse } from "@/types/cellcore";
 
-/**
- * Boot. The entry bundle holds only what both paths need (React, the stores, this file); the
- * sign-in page and the signed-in console are separate chunks. Everything the first screen needs
- * starts at once, before the session check has answered:
- *
- *   returning visitor:  auth/status ∥ console chunk ∥ /bootstrap (speculative)
- *   new visitor:        auth/status ∥ sign-in chunk
- *
- * The hint is only a guess about which chunk to warm; the session check alone decides what renders.
- */
-const SESSION_HINT_KEY = "qm-session-hint";
+const SESSION_HINT_KEY = "cellcore-session-hint";
 
 const loadConsole = importWithReload(() => import("@/AuthedApp"));
 const loadLogin = importWithReload(() => import("@/pages/LoginPage"));
@@ -41,18 +30,19 @@ function writeHint(on: boolean) {
     if (on) localStorage.setItem(SESSION_HINT_KEY, "1");
     else localStorage.removeItem(SESSION_HINT_KEY);
   } catch {
-    // private mode: the next visit simply warms the sign-in chunk first
+    // private mode fallback
   }
 }
 
 const expectSession = readHint() && useRouteStore.getState().section !== "/login";
 if (expectSession) {
-  void loadConsole().catch(() => {});
-  // The Status view is its own chunk; fetch it alongside the console instead of after it.
-  if (useRouteStore.getState().section === "/") void import("@/pages/OverviewPage").catch(() => {});
+  void loadConsole().catch((err) => console.warn("preload console failed:", err));
+  if (useRouteStore.getState().section === "/") {
+    void import("@/pages/FlightDeckPage").catch((err) => console.warn("preload flight deck failed:", err));
+  }
   void useWsStore.getState().hydrateBootstrap({ speculative: true });
 } else {
-  void loadLogin().catch(() => {});
+  void loadLogin().catch((err) => console.warn("preload login failed:", err));
 }
 installPreloadErrorHandler();
 registerServiceWorker();
@@ -65,14 +55,13 @@ function RouterView() {
   const connectWs = useWsStore((s) => s.connect);
   const disconnectWs = useWsStore((s) => s.disconnect);
   const route = useRouteStore((s) => s.section);
-  // Counts session checks that got no answer at all (gateway restarting or unreachable).
   const [unreachable, setUnreachable] = useState<number | null>(null);
   const [attempt, setAttempt] = useState(0);
   const retry = useCallback(() => setAttempt((n) => n + 1), []);
 
   useEffect(() => {
     let active = true;
-    apiFetch<AuthStateResponse>("/api/v1/auth/status", { skipAuthRedirect: true })
+    getAuthStatus()
       .then((res) => {
         if (!active) return;
         setUnreachable(null);
@@ -85,8 +74,6 @@ function RouterView() {
       })
       .catch((err: unknown) => {
         if (!active) return;
-        // No HTTP answer (network error) or the gateway's services are still starting (5xx):
-        // that is "unreachable", not "signed out". Stay put and retry.
         if (!(err instanceof ApiError) || err.status >= 500) {
           setUnreachable((n) => (n == null ? 0 : n + 1));
           return;

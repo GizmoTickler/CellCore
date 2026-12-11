@@ -70,15 +70,12 @@ const SIZES = {
 
 function allRoutes() {
   const src = readFileSync(join(ROOT, "src/lib/nav.ts"), "utf8");
-  const out = ["/"];
-  let section = "";
+  const out = [];
   for (const line of src.split("\n")) {
-    const sec = line.match(/^\s*route:\s*"(\/[a-z]*)"/);
-    if (sec) section = sec[1];
-    const sub = line.match(/\{\s*id:\s*"([a-z0-9-]+)"/);
-    if (sub && section && section !== "/") out.push(`${section}/${sub[1]}`);
+    const sec = line.match(/^\s*route:\s*"(\/[a-z0-9-]*)"/);
+    if (sec) out.push(sec[1]);
   }
-  return [...new Set(out)];
+  return [...new Set(out.length ? out : ["/", "/radio", "/aim", "/network", "/tunnels", "/appliance"])];
 }
 const routes = opt("routes", "") ? opt("routes", "").split(",") : allRoutes();
 const shotName = (route) => (route === "/" ? "status" : route === "/login" ? "login" : route.replace(/^\//, "").replace(/\//g, "-"));
@@ -516,7 +513,7 @@ for (const size of sizes)
   await settle(tab, 1500);
   tab.authed = false; // from here a 401 and the socket closing are expected
   const clicked = await tab.eval(`(async () => {
-    const btn = [...document.querySelectorAll('button')].find((b) => (b.getAttribute('aria-label') || '') === 'Account' && b.getClientRects().length);
+    const btn = [...document.querySelectorAll('button')].find((b) => ['Account', 'Session menu'].includes(b.getAttribute('aria-label') || '') && b.getClientRects().length);
     if (!btn) return "no account menu";
     btn.click();
     await new Promise((r) => setTimeout(r, 300));

@@ -1,0 +1,948 @@
+{
+  "base": "https://192.168.228.1",
+  "startedAt": "2026-12-11T21:27:28.479Z",
+  "perf": {
+    "signInCold": {
+      "fcp_ms": 244,
+      "fcp_min_ms": 232,
+      "fcp_max_ms": 280,
+      "password_field_ms": 585.1,
+      "load_ms": 186,
+      "bytes": 186873,
+      "sw_controlling_after_load": 5,
+      "resources_first_sample": [
+        {
+          "path": "/",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "gzip",
+          "bytes": 1223
+        },
+        {
+          "path": "/assets/index-B6-MWWNs.css",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "br",
+          "bytes": 7231
+        },
+        {
+          "path": "/theme-init.js",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "br",
+          "bytes": 647
+        },
+        {
+          "path": "/manifest.webmanifest",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "br",
+          "bytes": 883
+        },
+        {
+          "path": "/assets/index-B6MNni8P.js",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "br",
+          "bytes": 13912
+        },
+        {
+          "path": "/assets/jetbrains-mono-latin-wght-normal-B9CIFXIH.woff2",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "",
+          "bytes": 40484
+        },
+        {
+          "path": "/assets/inter-latin-wght-normal-Dx4kXJAl.woff2",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "",
+          "bytes": 48345
+        },
+        {
+          "path": "/assets/vendor-CYIcJgok.js",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "br",
+          "bytes": 60074
+        },
+        {
+          "path": "/assets/link-verdict-DIviEFEd.js",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "br",
+          "bytes": 2147
+        },
+        {
+          "path": "/assets/LoginPage-DaDe9438.js",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "br",
+          "bytes": 2288
+        },
+        {
+          "path": "/assets/OrbitalPrimitives-DtiGkDBE.js",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "br",
+          "bytes": 9695
+        },
+        {
+          "path": "/login-logo.svg",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "br",
+          "bytes": 814
+        },
+        {
+          "path": "/api/v1/auth/status",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "",
+          "bytes": 113
+        },
+        {
+          "path": "/api/v1/public/preview",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "",
+          "bytes": 64
+        }
+      ],
+      "n": 5
+    },
+    "signInWarm": {
+      "fcp_ms": 144,
+      "fcp_min_ms": 140,
+      "fcp_max_ms": 156,
+      "password_field_ms": 466.8,
+      "load_ms": 99,
+      "bytes": 1211,
+      "sw_controlling_after_load": 5,
+      "resources_first_sample": [
+        {
+          "path": "/",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "gzip",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/index-B6-MWWNs.css",
+          "status": 200,
+          "sw": true,
+          "cache": true,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/inter-latin-wght-normal-Dx4kXJAl.woff2",
+          "status": 200,
+          "sw": true,
+          "cache": true,
+          "enc": "",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/jetbrains-mono-latin-wght-normal-B9CIFXIH.woff2",
+          "status": 200,
+          "sw": true,
+          "cache": true,
+          "enc": "",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/index-B6MNni8P.js",
+          "status": 200,
+          "sw": true,
+          "cache": true,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/vendor-CYIcJgok.js",
+          "status": 200,
+          "sw": true,
+          "cache": true,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/manifest.webmanifest",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "br",
+          "bytes": 425
+        },
+        {
+          "path": "/theme-init.js",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "br",
+          "bytes": 647
+        },
+        {
+          "path": "/assets/link-verdict-DIviEFEd.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/LoginPage-DaDe9438.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/OrbitalPrimitives-DtiGkDBE.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/api/v1/auth/status",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "",
+          "bytes": 75
+        },
+        {
+          "path": "/api/v1/public/preview",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "",
+          "bytes": 64
+        }
+      ],
+      "n": 5
+    },
+    "signIn": {
+      "submit_to_status_rendered_ms": 437.1,
+      "submit_to_first_rf_snapshot_ms_wallclock": 443,
+      "ws_open_to_first_frame_ms": 6.9,
+      "ws_open_to_first_rf_snapshot_ms": 6.9,
+      "status_http_bytes_first_3s": 16532,
+      "ws_frames_first_3s": 15,
+      "ws_payload_bytes_first_3s": 10635,
+      "ws_channels": [
+        "rf_snapshot",
+        "network-monitor",
+        "uptime",
+        "memory",
+        "device_uptime",
+        "ping",
+        "event"
+      ],
+      "status_resources": [
+        {
+          "path": "/api/v1/auth/login",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "",
+          "bytes": 241
+        },
+        {
+          "path": "/api/v1/failover",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "",
+          "bytes": 375
+        },
+        {
+          "path": "/api/v1/bootstrap",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "gzip",
+          "bytes": 6390
+        },
+        {
+          "path": "/assets/AuthedApp-CM5leGd7.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/overlay-Ccy5cpgc.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/api/v1/events",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "gzip",
+          "bytes": 1702
+        },
+        {
+          "path": "/assets/format-DwwUR8V9.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/FlightDeckPage-BgdvHsQj.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/api/v1/admin/firewall",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "gzip",
+          "bytes": 2576
+        },
+        {
+          "path": "/api/v1/system/firmware-ab",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "gzip",
+          "bytes": 2824
+        },
+        {
+          "path": "/api/v1/overview/pulse",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "",
+          "bytes": 391
+        },
+        {
+          "path": "/api/v1/dataplane/phy-capacity",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "",
+          "bytes": 334
+        },
+        {
+          "path": "/api/v1/failover",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "",
+          "bytes": 375
+        },
+        {
+          "path": "/api/v1/network/data-usage/cycle",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "",
+          "bytes": 727
+        },
+        {
+          "path": "/api/v1/diagnostics/health",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "",
+          "bytes": 597
+        },
+        {
+          "path": "/assets/MimoOscilloscope-DipHxfzc.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/lock-CVkxQqhX.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/sliders-vertical-NMRIztkn.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/RfStudioPage-zKUzEfyl.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/AntennaAimPage-YMTWZc8s.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/trash-2-CtRvtIqs.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/DataplaneEdgePage-BbRjqo2n.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/wrench-TsBWenJg.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/VaultOsPage-DGkucmW9.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/MeshTunnelsPage-DqQctR7L.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        }
+      ],
+      "first_rf_snapshot": {
+        "operator": "Searching",
+        "rat": null,
+        "serving": null,
+        "identity": {
+          "manufacturer": "Quectel",
+          "model": "RM551E-GL",
+          "revision": "RM551EGL00AAR02A02M8G_01.001.01.001",
+          "rel": "3GPP Rel-17",
+          "maskedImei": "•••••••••••0694",
+          "maskedIccid": "••••••••••••••••657F",
+          "maskedImsi": "•••••••••••3765",
+          "phoneNumber": "•••••••8563",
+          "simSlot": 1,
+          "cfun": 1,
+          "hasPreviousImei": false
+        },
+        "bearers": 0,
+        "carriers": 0,
+        "mimo": {
+          "rsrp": [
+            null,
+            null,
+            null,
+            null
+          ],
+          "rsrq": [
+            null,
+            null,
+            null,
+            null
+          ],
+          "sinr": [
+            null,
+            null,
+            null,
+            null
+          ],
+          "rat": null
+        }
+      }
+    }
+  },
+  "views": [
+    {
+      "route": "/login",
+      "size": "phone",
+      "theme": "light",
+      "file": "login-phone-light.png",
+      "settle_ms": null,
+      "hash": "#/login",
+      "h1": "CellCore",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/login",
+      "size": "phone",
+      "theme": "dark",
+      "file": "login-phone-dark.png",
+      "settle_ms": null,
+      "hash": "#/login",
+      "h1": "CellCore",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/login",
+      "size": "desktop",
+      "theme": "light",
+      "file": "login-desktop-light.png",
+      "settle_ms": null,
+      "hash": "#/login",
+      "h1": "CellCore",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/login",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "login-desktop-dark.png",
+      "settle_ms": null,
+      "hash": "#/login",
+      "h1": "CellCore",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/",
+      "size": "phone",
+      "theme": "light",
+      "file": "status-phone-light.png",
+      "settle_ms": 5951,
+      "hash": "#/",
+      "h1": "",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/radio",
+      "size": "phone",
+      "theme": "light",
+      "file": "radio-phone-light.png",
+      "settle_ms": 1969,
+      "hash": "#/radio",
+      "h1": "",
+      "alerts": [
+        "Rogue-Cell Alert: Null air-interface cipher NEA0 (Null) detected on serving cell.Inspect Air-Cipher"
+      ],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/aim",
+      "size": "phone",
+      "theme": "light",
+      "file": "aim-phone-light.png",
+      "settle_ms": 1969,
+      "hash": "#/aim",
+      "h1": "",
+      "alerts": [
+        "Fast-RF alignment lease errorFailed to fetchRetry"
+      ],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/network",
+      "size": "phone",
+      "theme": "light",
+      "file": "network-phone-light.png",
+      "settle_ms": 1970,
+      "hash": "#/network",
+      "h1": "",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/tunnels",
+      "size": "phone",
+      "theme": "light",
+      "file": "tunnels-phone-light.png",
+      "settle_ms": 1968,
+      "hash": "#/tunnels",
+      "h1": "",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/appliance",
+      "size": "phone",
+      "theme": "light",
+      "file": "appliance-phone-light.png",
+      "settle_ms": 1967,
+      "hash": "#/appliance",
+      "h1": "",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/",
+      "size": "phone",
+      "theme": "dark",
+      "file": "status-phone-dark.png",
+      "settle_ms": 6094,
+      "hash": "#/",
+      "h1": "",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/radio",
+      "size": "phone",
+      "theme": "dark",
+      "file": "radio-phone-dark.png",
+      "settle_ms": 1968,
+      "hash": "#/radio",
+      "h1": "",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/aim",
+      "size": "phone",
+      "theme": "dark",
+      "file": "aim-phone-dark.png",
+      "settle_ms": 1968,
+      "hash": "#/aim",
+      "h1": "",
+      "alerts": [
+        "Fast-RF alignment lease errorFailed to fetchRetry"
+      ],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/network",
+      "size": "phone",
+      "theme": "dark",
+      "file": "network-phone-dark.png",
+      "settle_ms": 1967,
+      "hash": "#/network",
+      "h1": "",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/tunnels",
+      "size": "phone",
+      "theme": "dark",
+      "file": "tunnels-phone-dark.png",
+      "settle_ms": 1967,
+      "hash": "#/tunnels",
+      "h1": "",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/appliance",
+      "size": "phone",
+      "theme": "dark",
+      "file": "appliance-phone-dark.png",
+      "settle_ms": 1965,
+      "hash": "#/appliance",
+      "h1": "",
+      "alerts": [],
+      "suspicious": [
+        "null in \"ular encryption NR5G · NEA0 (Null) (no null-cipher alert) SDX75 A/B Firmware Banks\""
+      ],
+      "wide": ""
+    },
+    {
+      "route": "/",
+      "size": "desktop",
+      "theme": "light",
+      "file": "status-desktop-light.png",
+      "settle_ms": 6100,
+      "hash": "#/",
+      "h1": "",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/radio",
+      "size": "desktop",
+      "theme": "light",
+      "file": "radio-desktop-light.png",
+      "settle_ms": 1967,
+      "hash": "#/radio",
+      "h1": "",
+      "alerts": [
+        "Rogue-Cell Alert: Null air-interface cipher NEA0 (Null) detected on serving cell.Inspect Air-Cipher"
+      ],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/aim",
+      "size": "desktop",
+      "theme": "light",
+      "file": "aim-desktop-light.png",
+      "settle_ms": 1968,
+      "hash": "#/aim",
+      "h1": "",
+      "alerts": [
+        "Fast-RF alignment lease errorFailed to fetchRetry"
+      ],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/network",
+      "size": "desktop",
+      "theme": "light",
+      "file": "network-desktop-light.png",
+      "settle_ms": 1968,
+      "hash": "#/network",
+      "h1": "",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/tunnels",
+      "size": "desktop",
+      "theme": "light",
+      "file": "tunnels-desktop-light.png",
+      "settle_ms": 1968,
+      "hash": "#/tunnels",
+      "h1": "",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/appliance",
+      "size": "desktop",
+      "theme": "light",
+      "file": "appliance-desktop-light.png",
+      "settle_ms": 1967,
+      "hash": "#/appliance",
+      "h1": "",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "status-desktop-dark.png",
+      "settle_ms": 6093,
+      "hash": "#/",
+      "h1": "",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/radio",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "radio-desktop-dark.png",
+      "settle_ms": 1970,
+      "hash": "#/radio",
+      "h1": "",
+      "alerts": [
+        "Rogue-Cell Alert: Null air-interface cipher NEA0 (Null) detected on serving cell.Inspect Air-Cipher"
+      ],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/aim",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "aim-desktop-dark.png",
+      "settle_ms": 1968,
+      "hash": "#/aim",
+      "h1": "",
+      "alerts": [
+        "Fast-RF alignment lease errorFailed to fetchRetry"
+      ],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/network",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "network-desktop-dark.png",
+      "settle_ms": 1969,
+      "hash": "#/network",
+      "h1": "",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/tunnels",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "tunnels-desktop-dark.png",
+      "settle_ms": 1969,
+      "hash": "#/tunnels",
+      "h1": "",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/appliance",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "appliance-desktop-dark.png",
+      "settle_ms": 1968,
+      "hash": "#/appliance",
+      "h1": "",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    }
+  ],
+  "issues": [],
+  "writesBlocked": [
+    {
+      "ctx": "/aim phone light",
+      "kind": "write-blocked",
+      "text": "POST /api/v1/cellular/align"
+    },
+    {
+      "ctx": "/network phone light",
+      "kind": "write-blocked",
+      "text": "POST /api/v1/cellular/align"
+    },
+    {
+      "ctx": "/aim phone dark",
+      "kind": "write-blocked",
+      "text": "POST /api/v1/cellular/align"
+    },
+    {
+      "ctx": "/network phone dark",
+      "kind": "write-blocked",
+      "text": "POST /api/v1/cellular/align"
+    },
+    {
+      "ctx": "/aim desktop light",
+      "kind": "write-blocked",
+      "text": "POST /api/v1/cellular/align"
+    },
+    {
+      "ctx": "/network desktop light",
+      "kind": "write-blocked",
+      "text": "POST /api/v1/cellular/align"
+    },
+    {
+      "ctx": "/aim desktop dark",
+      "kind": "write-blocked",
+      "text": "POST /api/v1/cellular/align"
+    },
+    {
+      "ctx": "/network desktop dark",
+      "kind": "write-blocked",
+      "text": "POST /api/v1/cellular/align"
+    }
+  ],
+  "wsSent": [
+    {
+      "ctx": "/aim phone light",
+      "payload": "{\"action\":\"set_fast_rf\",\"enabled\":true}"
+    },
+    {
+      "ctx": "/network phone light",
+      "payload": "{\"action\":\"set_fast_rf\",\"enabled\":false}"
+    },
+    {
+      "ctx": "/aim phone dark",
+      "payload": "{\"action\":\"set_fast_rf\",\"enabled\":true}"
+    },
+    {
+      "ctx": "/network phone dark",
+      "payload": "{\"action\":\"set_fast_rf\",\"enabled\":false}"
+    },
+    {
+      "ctx": "/aim desktop light",
+      "payload": "{\"action\":\"set_fast_rf\",\"enabled\":true}"
+    },
+    {
+      "ctx": "/network desktop light",
+      "payload": "{\"action\":\"set_fast_rf\",\"enabled\":false}"
+    },
+    {
+      "ctx": "/aim desktop dark",
+      "payload": "{\"action\":\"set_fast_rf\",\"enabled\":true}"
+    },
+    {
+      "ctx": "/network desktop dark",
+      "payload": "{\"action\":\"set_fast_rf\",\"enabled\":false}"
+    }
+  ],
+  "signOut": {
+    "clicked": "clicked",
+    "hash": "#/login",
+    "loginShown": true,
+    "status": {
+      "authenticated": false,
+      "state": "invalid"
+    }
+  },
+  "finishedAt": "2026-12-11T21:30:14.617Z"
+}

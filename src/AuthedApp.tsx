@@ -1,56 +1,32 @@
-import { Suspense, lazy, useDeferredValue, useEffect } from "react";
-import { lazyPreload, preloadWhenIdle } from "@/lib/lazy-preload";
-import "@/styles/app.css";
+import { Suspense, useDeferredValue, useEffect } from "react";
 import { QueryCache, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ErrorBoundary } from "@/boot/ErrorBoundary";
-import { AppShell } from "@/components/AppShell";
 import { ReconnectOverlay } from "@/components/ReconnectOverlay";
+import { OrbitalShell } from "@/components/shell/OrbitalShell";
 import { Skeleton, ToastViewport } from "@/components/ui";
 import { ApiError } from "@/lib/api";
-import { importWithReload } from "@/lib/chunk-reload.ts";
+import { lazyPreload, preloadWhenIdle } from "@/lib/lazy-preload";
 import { useReconnectStore } from "@/stores/reconnect-store";
 import { useRevertStore } from "@/stores/revert-store";
 import { useRouteStore } from "@/stores/route-store";
 import { useToastStore } from "@/stores/toast-store";
 
-const page = <T,>(load: () => Promise<T>) => importWithReload(load);
-// Status is a chunk of its own so the shell (navigation, link capsule) paints without waiting for
-// the charts; App.tsx starts fetching it together with this chunk when the visit opens on Status.
-const OverviewPage = lazyPreload(() => import("@/pages/OverviewPage").then((m) => ({ default: m.OverviewPage })));
-const CellularPage = lazyPreload(() => import("@/pages/CellularPage").then((m) => ({ default: m.CellularPage })));
-const DiagnosticsPage = lazyPreload(() => import("@/pages/DiagnosticsPage").then((m) => ({ default: m.DiagnosticsPage })));
-const NetworkPage = lazyPreload(() => import("@/pages/NetworkPage").then((m) => ({ default: m.NetworkPage })));
-const SystemPage = lazyPreload(() => import("@/pages/SystemPage").then((m) => ({ default: m.SystemPage })));
-const AdminPage = lazyPreload(() => import("@/pages/AdminPage").then((m) => ({ default: m.AdminPage })));
+const FlightDeckPage = lazyPreload(() => import("@/pages/FlightDeckPage").then((m) => ({ default: m.FlightDeckPage })));
+const RfStudioPage = lazyPreload(() => import("@/pages/RfStudioPage").then((m) => ({ default: m.RfStudioPage })));
+const AntennaAimPage = lazyPreload(() => import("@/pages/AntennaAimPage").then((m) => ({ default: m.AntennaAimPage })));
+const DataplaneEdgePage = lazyPreload(() => import("@/pages/DataplaneEdgePage").then((m) => ({ default: m.DataplaneEdgePage })));
+const MeshTunnelsPage = lazyPreload(() => import("@/pages/MeshTunnelsPage").then((m) => ({ default: m.MeshTunnelsPage })));
+const VaultOsPage = lazyPreload(() => import("@/pages/VaultOsPage").then((m) => ({ default: m.VaultOsPage })));
 
-/**
- * Once the console has painted and the browser is idle, fetch the other sections' chunks so the
- * first visit to each one renders at once (a preloaded section renders without suspending).
- * Failures are ignored here: a stale chunk is handled by `importWithReload` when the section is
- * really opened (a reload from an idle prefetch could throw away input the user is typing).
- */
 let prefetched = false;
 function prefetchSections(): void {
   if (prefetched) return;
   prefetched = true;
   const nav = navigator as Navigator & { connection?: { saveData?: boolean } };
   if (nav.connection?.saveData) return;
-  preloadWhenIdle(OverviewPage, CellularPage, NetworkPage, DiagnosticsPage, SystemPage, AdminPage);
+  preloadWhenIdle(FlightDeckPage, RfStudioPage, AntennaAimPage, DataplaneEdgePage, MeshTunnelsPage, VaultOsPage);
 }
 
-// The keep-or-revert dialog is rendered here, outside the routed views, so it survives navigation.
-// Its code is only needed while a confirmation is pending: the Cellular page fetches the same
-// chunk when it loads and waits for it before applying a change (the dialog must not depend on
-// the network once the link may be cut); after a reload it is fetched with the app.
-const BandRevertHost = lazy(page(() => import("@/components/KeepOrRevert").then((m) => ({ default: m.BandRevertHost }))));
-
-/**
- * A view whose data never arrived must say so instead of spinning or rendering blanks. Every
- * query that fails before it ever had data raises one error toast (per query, at most every
- * 30 s); views add their own inline error state. Failed background refreshes of data already
- * on screen stay quiet (the stale indicator covers those), 401 is handled by the login flow, and
- * while a reboot or update is being tracked the reconnect overlay explains the outage instead.
- */
 const lastErrorToast = new Map<string, number>();
 const queryCache = new QueryCache({
   onError: (error, query) => {
@@ -70,53 +46,37 @@ const queryClient = new QueryClient({
     queries: {
       retry: 1,
       refetchOnWindowFocus: false,
-      // Switching tabs within 15 s shows the cached answer instead of asking the modem again.
-      // Mutations invalidate what they change (invalidation ignores staleTime), and queries that
-      // must track the gateway set their own staleTime / refetchInterval.
       staleTime: 15_000,
     },
   },
 });
 
-// A radio trial can end without a mutation on this page (timer expiry, revert from another tab, a
-// daemon retry), so the radio views refetch whenever one ends rather than waiting out staleTime.
 const RADIO_KEYS = [["cellular-bands"], ["cellular-mode"], ["cell-lock-state"], ["cellular-tuning"], ["cellular-profiles"]];
 useRevertStore.subscribe((s, prev) => {
   if (s.restored === prev.restored && !(prev.pending && !s.pending)) return;
   for (const queryKey of RADIO_KEYS) void queryClient.invalidateQueries({ queryKey });
 });
 
-/** The signed-in console: shell, routed pages, toasts. Loaded as its own chunk after sign-in. */
 export default function AuthedApp() {
   const route = useRouteStore((s) => s.section);
-  // The navigation highlights the new section at once; the page itself renders from the deferred
-  // value, so React keeps the previous page on screen while a section's chunk is still loading
-  // instead of replacing it with a skeleton.
   const shown = useDeferredValue(route);
-  // A caught error clears when the section or the sub-view changes, so one broken tab does not
-  // take the rest of its section with it.
   const sub = useRouteStore((s) => s.sub);
-  const revertPending = useRevertStore((s) => s.pending != null);
   useEffect(prefetchSections, []);
+
   return (
     <QueryClientProvider client={queryClient}>
-      <AppShell route={route === "/login" ? "/" : route}>
+      <OrbitalShell route={route === "/login" ? "/" : route}>
         <ErrorBoundary scope="view" resetKey={`${shown}/${sub ?? ""}`}>
           <Suspense fallback={<Skeleton className="h-[60vh]" />}>
-            {shown === "/" && <OverviewPage />}
-            {shown === "/cellular" && <CellularPage />}
-            {shown === "/network" && <NetworkPage />}
-            {shown === "/diagnostics" && <DiagnosticsPage />}
-            {shown === "/system" && <SystemPage />}
-            {shown === "/admin" && <AdminPage />}
+            {shown === "/" && <FlightDeckPage />}
+            {shown === "/radio" && <RfStudioPage />}
+            {shown === "/aim" && <AntennaAimPage />}
+            {shown === "/network" && <DataplaneEdgePage />}
+            {shown === "/tunnels" && <MeshTunnelsPage />}
+            {shown === "/appliance" && <VaultOsPage />}
           </Suspense>
         </ErrorBoundary>
-      </AppShell>
-      {revertPending && (
-        <Suspense fallback={null}>
-          <BandRevertHost />
-        </Suspense>
-      )}
+      </OrbitalShell>
       <ReconnectOverlay />
       <ToastViewport />
     </QueryClientProvider>

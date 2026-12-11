@@ -1,0 +1,190 @@
+import { useMemo, useState } from "react";
+import { ArrowRight, Gauge, Radio, Search, Terminal, Zap } from "lucide-react";
+import { InspectorSheet } from "@/components/ui";
+import { sendAtCommand, startSpeedtest, triggerRrcWake } from "@/lib/api";
+import { NAV } from "@/lib/nav";
+import { navigate } from "@/stores/route-store";
+import { useToastStore } from "@/stores/toast-store";
+
+interface IntentAction {
+  id: string;
+  label: string;
+  hint: string;
+  keywords: string;
+  kind: "route" | "intent";
+  run: () => void | Promise<void>;
+}
+
+/**
+ * `⌘K` Command Intent Palette rendered inside the right-hand InspectorSheet
+ * (zero centered modals). Supports instant tab jumps plus safe read-only AT,
+ * RRC 5G Wake, and inline Speedtest intents.
+ */
+export function CommandIntentPalette({
+  open,
+  onClose,
+  onOpenTray,
+}: {
+  open: boolean;
+  onClose: () => void;
+  onOpenTray: (tab: "at" | "events" | "speedtest" | "diag") => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [atOut, setAtOut] = useState<string | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const pushToast = useToastStore((s) => s.push);
+
+  const actions = useMemo<IntentAction[]>(() => {
+    const routeActions: IntentAction[] = NAV.map((n) => ({
+      id: `route-${n.route}`,
+      label: n.label,
+      hint: n.hint,
+      keywords: `${n.label} ${n.keywords} ${n.route}`,
+      kind: "route",
+      run: () => {
+        navigate(n.route);
+        onClose();
+      },
+    }));
+
+    const intents: IntentAction[] = [
+      {
+        id: "intent-rrc-wake",
+        label: "Wake 5G Carriers (RRC Wake)",
+        hint: "POST /api/v1/dataplane/rrc-wake — non-disruptive 12B UDP wake probe",
+        keywords: "rrc wake 5g nr carriers idle lte anchor",
+        kind: "intent",
+        run: async () => {
+          setBusyId("intent-rrc-wake");
+          try {
+            await triggerRrcWake();
+            pushToast("5G RRC wake probe sent", "success");
+            onClose();
+          } catch (e) {
+            pushToast("RRC wake failed", "error", e instanceof Error ? e.message : String(e));
+          } finally {
+            setBusyId(null);
+          }
+        },
+      },
+      {
+        id: "intent-speedtest",
+        label: "Run 5G Speedtest (Cloudflare HTTPS)",
+        hint: "Starts built-in speedtest and opens the bottom Speedtest tray",
+        keywords: "speedtest throughput cloudflare ndt7 bufferbloat",
+        kind: "intent",
+        run: async () => {
+          setBusyId("intent-speedtest");
+          try {
+            await startSpeedtest({ engine: "cloudflare" });
+            onOpenTray("speedtest");
+            onClose();
+          } catch (e) {
+            pushToast("Speedtest failed to start", "error", e instanceof Error ? e.message : String(e));
+          } finally {
+            setBusyId(null);
+          }
+        },
+      },
+      {
+        id: "intent-at-serving",
+        label: 'Read-Only AT: AT+QENG="servingcell"',
+        hint: "Safe read-only serving cell diagnostic query",
+        keywords: "at servingcell qeng radio read only",
+        kind: "intent",
+        run: async () => {
+          setBusyId("intent-at-serving");
+          try {
+            const res = await sendAtCommand('AT+QENG="servingcell"', 8, false);
+            setAtOut(res.response || res.status);
+          } catch (e) {
+            setAtOut(e instanceof Error ? e.message : String(e));
+          } finally {
+            setBusyId(null);
+          }
+        },
+      },
+      {
+        id: "intent-tray-at",
+        label: "Open AT / QMI Console Tray",
+        hint: "Expand the bottom 52px console tray to AT / QMI",
+        keywords: "console tray at qmi terminal",
+        kind: "intent",
+        run: () => {
+          onOpenTray("at");
+          onClose();
+        },
+      },
+    ];
+
+    return [...intents, ...routeActions];
+  }, [onClose, onOpenTray, pushToast]);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return actions;
+    return actions.filter((a) => `${a.label} ${a.hint} ${a.keywords}`.toLowerCase().includes(q));
+  }, [actions, query]);
+
+  return (
+    <InspectorSheet
+      open={open}
+      onClose={() => {
+        setQuery("");
+        setAtOut(null);
+        onClose();
+      }}
+      title="Command & Intent Palette"
+      subtitle="Jump to any studio tab or run safe RF & dataplane intents (⌘K)"
+    >
+      <div className="space-y-3">
+        <div className="relative">
+          <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted" aria-hidden />
+          <input
+            type="search"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Filter tabs, rrc-wake, speedtest, AT…"
+            aria-label="Search commands and tabs"
+            className="og-input pl-9"
+          />
+        </div>
+
+        <div className="space-y-1.5">
+          {filtered.map((a) => (
+            <button
+              key={a.id}
+              type="button"
+              disabled={busyId !== null}
+              onClick={() => void a.run()}
+              className="flex w-full items-center justify-between gap-3 rounded-xl border border-rule bg-raised/70 px-3 py-2.5 text-left transition hover:bg-fill"
+            >
+              <div className="flex min-w-0 items-center gap-2.5">
+                {a.id.includes("rrc") ? (
+                  <Zap className="h-4 w-4 shrink-0 text-accent" aria-hidden />
+                ) : a.id.includes("speedtest") ? (
+                  <Gauge className="h-4 w-4 shrink-0 text-good" aria-hidden />
+                ) : a.id.includes("at") ? (
+                  <Terminal className="h-4 w-4 shrink-0 text-warn" aria-hidden />
+                ) : (
+                  <Radio className="h-4 w-4 shrink-0 text-muted" aria-hidden />
+                )}
+                <div className="min-w-0">
+                  <div className="truncate text-xs font-semibold text-ink">{a.label}</div>
+                  <div className="truncate text-[11px] text-muted">{a.hint}</div>
+                </div>
+              </div>
+              <ArrowRight className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />
+            </button>
+          ))}
+        </div>
+
+        {atOut && (
+          <pre className="max-h-40 overflow-auto rounded-xl border border-rule bg-paper p-3 font-mono text-[11px] text-ink-2">
+            {atOut}
+          </pre>
+        )}
+      </div>
+    </InspectorSheet>
+  );
+}

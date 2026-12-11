@@ -1,0 +1,375 @@
+import { useEffect, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Activity, Gauge, RefreshCw, ShieldCheck, Square, Zap } from "lucide-react";
+import { MetricTile, StatusPill, StudioCard, StudioSplit, type PillTone } from "@/components/shell/OrbitalPrimitives";
+import { Meter, QueryErrorBanner } from "@/components/ui";
+import {
+  getDataUsageCycle,
+  getDiagnosticsHealth,
+  getFailover,
+  getOverviewPulse,
+  getPhyCapacity,
+  refreshModem,
+  startSpeedtest,
+  stopSpeedtest,
+  streamPhyCapacity,
+  triggerRrcWake,
+  type PhyCapacitySnapshot,
+} from "@/lib/api";
+import { fmtSigned, formatBytes, formatMbps, formatPlan, NO_DATA } from "@/lib/format";
+import { useLinkVerdict } from "@/lib/use-link-verdict";
+import { useToastStore } from "@/stores/toast-store";
+import { useWsStore } from "@/stores/ws-store";
+import type { OverviewPulse } from "@/types/cellcore";
+import type { FailoverStatus, UsageCycle } from "@/types/obs";
+import { CellularSiliconSchematic } from "./flight/CellularSiliconSchematic";
+import { TelemetryChart } from "./flight/TelemetryChart";
+
+interface DiagnosticsHealthResp {
+  score?: number;
+  status?: string;
+}
+
+function postureMeta(posture: string | undefined, band: string | undefined): { label: string; tone: PillTone; detail: string } {
+  if (posture === "idle_lte_anchor_5g_ready") {
+    return {
+      label: `Idle LTE ${band || "Anchor"} · 5G Wake Ready`,
+      tone: "accent",
+      detail: "Camped on LTE anchor while idle; NR5G carriers wake automatically under load.",
+    };
+  }
+  if (posture === "active_5g_sa") return { label: "Active 5G Standalone (SA)", tone: "good", detail: "Direct 5G NR core session active." };
+  if (posture === "active_5g_endc") return { label: "Active 5G EN-DC (NSA)", tone: "good", detail: "LTE anchor paired with active NR5G carriers." };
+  if (posture === "lte_only") return { label: "LTE Only", tone: "warn", detail: "Connected on LTE without active NR5G carriers." };
+  if (posture === "offline") return { label: "Offline / Searching", tone: "bad", detail: "No active cellular data bearer." };
+  return { label: posture ? posture.replace(/_/g, " ") : "Evaluating posture", tone: "neutral", detail: "Waiting for PHY telemetry." };
+}
+
+function congestionMeta(sig: string | undefined): { label: string; tone: PillTone } {
+  switch (sig) {
+    case "none":
+    case undefined:
+      return { label: "Clear", tone: "good" };
+    case "scc_deactivated":
+      return { label: "SCC Deactivated", tone: "warn" };
+    case "mimo_rank_drop":
+      return { label: "MIMO Rank Drop", tone: "warn" };
+    case "ul_power_limited":
+      return { label: "UL Power Limited", tone: "warn" };
+    case "sinr_collapse":
+      return { label: "SINR Collapse", tone: "bad" };
+    case "thermal_throttle":
+      return { label: "Thermal Throttle", tone: "bad" };
+    default:
+      return { label: sig.replace(/_/g, " "), tone: "warn" };
+  }
+}
+
+export function FlightDeckPage() {
+  const qc = useQueryClient();
+  const modem = useWsStore((s) => s.modem);
+  const trafficHistory = useWsStore((s) => s.traffic.history);
+  const internals = useWsStore((s) => s.internals);
+  const speedtest = useWsStore((s) => s.speedtest);
+  const latestRun = useWsStore((s) => s.speedtestHistory[0] ?? null);
+  const hydrateBootstrap = useWsStore((s) => s.hydrateBootstrap);
+  const verdict = useLinkVerdict();
+
+  const [ssePhy, setSsePhy] = useState<PhyCapacitySnapshot | null>(null);
+  const [sseLive, setSseLive] = useState(false);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+
+  const phyQ = useQuery({ queryKey: ["phy-capacity"], queryFn: getPhyCapacity, refetchInterval: sseLive ? false : 15_000 });
+  const pulseQ = useQuery({ queryKey: ["overview-pulse"], queryFn: () => getOverviewPulse<OverviewPulse>(), refetchInterval: 30_000 });
+  const failoverQ = useQuery({ queryKey: ["failover-status"], queryFn: () => getFailover<FailoverStatus>(), refetchInterval: 20_000 });
+  const usageQ = useQuery({ queryKey: ["data-usage-cycle"], queryFn: () => getDataUsageCycle<UsageCycle>(), refetchInterval: 60_000 });
+  const healthQ = useQuery({ queryKey: ["diagnostics-health"], queryFn: () => getDiagnosticsHealth<DiagnosticsHealthResp>(), refetchInterval: 60_000 });
+
+  useEffect(() => {
+    let es: EventSource | null = null;
+    try {
+      es = streamPhyCapacity();
+      es.onopen = () => setSseLive(true);
+      es.onmessage = (ev) => {
+        try {
+          const parsed = JSON.parse(String(ev.data)) as PhyCapacitySnapshot;
+          if (parsed && typeof parsed.dlPhyCeilingMbps === "number") {
+            setSsePhy(parsed);
+            setSseLive(true);
+          }
+        } catch {
+          // ignore keepalive comments
+        }
+      };
+      es.onerror = () => setSseLive(false);
+    } catch {
+      setSseLive(false);
+    }
+    return () => es?.close();
+  }, []);
+
+  const phy = ssePhy ?? phyQ.data ?? null;
+  const serving = modem?.serving ?? null;
+  const posture = postureMeta(phy?.rrcCampPosture, serving?.band);
+  const congestion = congestionMeta(phy?.preCongestionSignal);
+  const usage = usageQ.data ?? null;
+  const failover = failoverQ.data ?? null;
+  const pulse = pulseQ.data ?? null;
+  const health = healthQ.data ?? null;
+  const firstError = phyQ.error ?? failoverQ.error ?? usageQ.error ?? pulseQ.error ?? healthQ.error;
+  const verdictTone: PillTone =
+    verdict.tone === "good" ? "good" : verdict.tone === "warn" ? "warn" : verdict.tone === "bad" ? "bad" : "neutral";
+
+  async function runAction(id: string, fn: () => Promise<void>, errTitle: string) {
+    setBusyAction(id);
+    try {
+      await fn();
+    } catch (e) {
+      useToastStore.getState().push(errTitle, "error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  const mainCol = (
+    <>
+      {firstError && (
+        <QueryErrorBanner
+          title="Telemetry query error"
+          error={firstError}
+          onRetry={() => {
+            void phyQ.refetch();
+            void failoverQ.refetch();
+            void usageQ.refetch();
+            void pulseQ.refetch();
+            void healthQ.refetch();
+          }}
+        />
+      )}
+
+      <StudioCard
+        title="Cellular Silicon Datapath"
+        subtitle="Zero-AT-overhead AF_QIPCRTR pipeline from serving sector to 2.5GbE upstream edge"
+        badge={<StatusPill tone={verdictTone} dot>{verdict.headline}</StatusPill>}
+      >
+        <CellularSiliconSchematic modem={modem} phy={phy} internals={internals} />
+      </StudioCard>
+
+      <StudioCard
+        title="Live Throughput vs. PHY Ceiling"
+        subtitle="60s real-time WAN RX/TX envelope against instantaneous 5G PHY capacity"
+        badge={<StatusPill tone={sseLive ? "good" : "neutral"} dot mono>{sseLive ? "SSE Live" : "Polling"}</StatusPill>}
+      >
+        <TelemetryChart history={trafficHistory} dlPhyCeilingMbps={phy?.dlPhyCeilingMbps ?? null} />
+      </StudioCard>
+
+      <StudioCard
+        title="5G PHY Capacity & Pre-Congestion"
+        subtitle="Instantaneous radio ceiling, carrier aggregation depth, and uplink headroom"
+        badge={<StatusPill tone={congestion.tone} dot>{congestion.label}</StatusPill>}
+      >
+        <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+          <MetricTile label="DL PHY Ceiling" value={phy ? Math.round(phy.dlPhyCeilingMbps) : NO_DATA} unit="Mbps" tone={phy && phy.dlPhyCeilingMbps >= 200 ? "good" : "neutral"} />
+          <MetricTile label="UL PHY Ceiling" value={phy ? Math.round(phy.ulPhyCeilingMbps) : NO_DATA} unit="Mbps" />
+          <MetricTile label="UL Power Headroom" value={phy?.ulPowerHeadroomDb != null ? fmtSigned(phy.ulPowerHeadroomDb, { decimals: 1 }) : NO_DATA} unit="dB" tone={phy?.ulPowerHeadroomDb != null && phy.ulPowerHeadroomDb < 3 ? "warn" : "neutral"} />
+          <MetricTile label="Active CA / BW" value={phy ? `${phy.activeCarriers}CA · ${phy.totalBwMhz}` : NO_DATA} unit={phy ? "MHz" : undefined} />
+          <MetricTile label="MIMO Rank" value={phy ? `${phy.mimoRank}×${phy.mimoRank}` : NO_DATA} hint={phy?.dlBlerPct != null ? `BLER ${phy.dlBlerPct.toFixed(1)}%` : undefined} />
+          <MetricTile label="DL / UL MCS" value={phy?.dlMcs != null || phy?.ulMcs != null ? `${phy?.dlMcs ?? "—"} / ${phy?.ulMcs ?? "—"}` : NO_DATA} mono />
+          <MetricTile label="Pre-Congestion" value={congestion.label} tone={congestion.tone} />
+          <MetricTile label="HW Offload" value={phy?.hwOffloadPct != null ? `${Math.round(phy.hwOffloadPct)}%` : NO_DATA} hint={phy?.hwOffloadMode?.toUpperCase()} />
+        </div>
+      </StudioCard>
+
+      <StudioCard
+        title="Failover Readiness & Data-Cap"
+        subtitle="RRC camp posture, Route10 failover role, and billing-cycle usage"
+        badge={<StatusPill tone={posture.tone} dot>{posture.label}</StatusPill>}
+      >
+        <p className="mb-3 text-xs text-ink-2">{posture.detail}</p>
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+          <MetricTile
+            label="Failover Role"
+            value={failover ? (failover.active ? "ACTIVE WAN" : "STANDBY") : NO_DATA}
+            tone={failover?.active ? "warn" : "good"}
+            hint={failover?.hint ? `Hint: ${failover.hint.role} (${failover.hint.fresh ? "fresh" : "stale"})` : `${failover?.episodesTotal ?? 0} episodes`}
+          />
+          <MetricTile
+            label="Cycle Data Used"
+            value={usage ? formatBytes(usage.totalBytes) : NO_DATA}
+            hint={usage?.quotaBytes ? `of ${formatPlan(usage.quotaBytes)} · ${usage.daysRemaining}d left` : usage ? `Day ${usage.daysElapsed}/${usage.cycleDays}` : undefined}
+          />
+          <MetricTile
+            label="Health & LinkWatch"
+            value={health?.score != null ? `${health.score}/100` : pulse?.linkWatch?.state ?? NO_DATA}
+            tone={health?.score != null && health.score < 70 ? "warn" : "good"}
+            hint={pulse ? `Cell Lock: ${pulse.cellLock.active ? (pulse.cellLock.bypassed ? "Bypassed" : "Active") : "Off"}` : undefined}
+          />
+        </div>
+        {usage?.usedPct != null && (
+          <div className="mt-3 space-y-1">
+            <div className="flex items-center justify-between text-[11px] text-muted">
+              <span>Monthly Cap Utilization</span>
+              <span className="tabular font-mono text-ink">
+                {usage.usedPct.toFixed(1)}% {usage.projectedPct != null ? `(proj ${Math.round(usage.projectedPct)}%)` : ""}
+              </span>
+            </div>
+            <Meter pct={usage.usedPct} tone={usage.usedPct >= 90 ? "bad" : usage.usedPct >= 75 ? "warn" : "accent"} label="Monthly data cap utilization" />
+          </div>
+        )}
+      </StudioCard>
+    </>
+  );
+
+  const inspectorCol = (
+    <StudioCard
+      title="Live Radio & Speedtest Pulse"
+      subtitle="Instant carrier wake, on-demand speedtest, and radio telemetry sync"
+      badge={<StatusPill tone={verdictTone} dot>{verdict.state}</StatusPill>}
+    >
+      <div className="space-y-3">
+        <div className="rounded-xl border border-rule bg-raised/70 p-3 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-semibold text-ink">{verdict.headline}</span>
+            <span className="font-mono text-[11px] text-muted">{serving?.pci != null ? `PCI ${serving.pci}` : NO_DATA}</span>
+          </div>
+          <p className="mt-1 text-ink-2">{verdict.detail}</p>
+          <div className="mt-2.5 grid grid-cols-2 gap-2 border-t border-rule pt-2.5">
+            <div>
+              <div className="text-[10px] uppercase tracking-wider text-muted">RSRP</div>
+              <div className="tabular text-sm font-semibold text-ink">{serving?.rsrp != null ? `${fmtSigned(serving.rsrp)} dBm` : NO_DATA}</div>
+            </div>
+            <div>
+              <div className="text-[10px] uppercase tracking-wider text-muted">SINR</div>
+              <div className="tabular text-sm font-semibold text-ink">{serving?.sinr != null ? `${fmtSigned(serving.sinr)} dB` : NO_DATA}</div>
+            </div>
+            <div>
+              <div className="text-[10px] uppercase tracking-wider text-muted">ARFCN</div>
+              <div className="tabular font-mono text-xs text-ink">{serving?.arfcn ?? NO_DATA}</div>
+            </div>
+            <div>
+              <div className="text-[10px] uppercase tracking-wider text-muted">Public IP</div>
+              <div className="truncate font-mono text-xs text-ink">{modem?.publicIp ?? NO_DATA}</div>
+            </div>
+          </div>
+        </div>
+
+        <div className="flex flex-col gap-2">
+          <button
+            type="button"
+            disabled={busyAction !== null}
+            onClick={() =>
+              void runAction(
+                "wake",
+                async () => {
+                  await triggerRrcWake();
+                  useToastStore.getState().push("5G carrier wake triggered", "success");
+                  void qc.invalidateQueries({ queryKey: ["phy-capacity"] });
+                },
+                "5G wake failed"
+              )
+            }
+            className="og-btn og-btn-primary w-full justify-center"
+          >
+            <Zap className="h-4 w-4" aria-hidden />
+            {busyAction === "wake" ? "Waking 5G Carriers…" : "Wake 5G Carriers"}
+          </button>
+
+          <button
+            type="button"
+            disabled={busyAction !== null && busyAction !== "speedtest"}
+            onClick={() =>
+              void runAction(
+                "speedtest",
+                async () => {
+                  if (speedtest.running) {
+                    await stopSpeedtest();
+                    useToastStore.getState().push("Speedtest stopped", "info");
+                  } else {
+                    await startSpeedtest({ engine: "cloudflare" });
+                    useToastStore.getState().push("Cloudflare 5G speedtest started", "info");
+                  }
+                },
+                "Speedtest error"
+              )
+            }
+            className={speedtest.running ? "og-btn og-btn-danger w-full justify-center" : "og-btn w-full justify-center"}
+          >
+            {speedtest.running ? <Square className="h-3.5 w-3.5" aria-hidden /> : <Gauge className="h-4 w-4" aria-hidden />}
+            {speedtest.running ? `Stop Speedtest (${speedtest.phase})` : "Run 5G Speedtest"}
+          </button>
+
+          <button
+            type="button"
+            disabled={busyAction !== null}
+            onClick={() =>
+              void runAction(
+                "refresh",
+                async () => {
+                  await refreshModem();
+                  await hydrateBootstrap();
+                  void qc.invalidateQueries({ queryKey: ["phy-capacity"] });
+                  void qc.invalidateQueries({ queryKey: ["overview-pulse"] });
+                  useToastStore.getState().push("Modem telemetry refreshed", "success");
+                },
+                "Modem refresh failed"
+              )
+            }
+            className="og-btn w-full justify-center"
+          >
+            <RefreshCw className={busyAction === "refresh" ? "h-4 w-4 animate-spin" : "h-4 w-4"} aria-hidden />
+            {busyAction === "refresh" ? "Refreshing…" : "Refresh Modem"}
+          </button>
+        </div>
+
+        <div className="rounded-xl border border-rule bg-raised/70 p-3">
+          <div className="mb-2 flex items-center justify-between text-xs">
+            <span className="inline-flex items-center gap-1.5 font-semibold text-ink">
+              <Activity className="h-3.5 w-3.5 text-accent" aria-hidden />
+              {speedtest.running ? `Live Speedtest (${speedtest.phase})` : "Last Speedtest"}
+            </span>
+            {(speedtest.bufferbloatGrade || latestRun?.bufferbloatGrade) && (
+              <StatusPill tone="accent" mono>Grade {speedtest.running ? speedtest.bufferbloatGrade : latestRun?.bufferbloatGrade}</StatusPill>
+            )}
+          </div>
+          <div className="grid grid-cols-3 gap-2 text-center">
+            {(
+              [
+                ["Down", formatMbps(speedtest.running ? speedtest.downloadMbps : latestRun?.downloadMbps), "Mbps"],
+                ["Up", formatMbps(speedtest.running ? speedtest.uploadMbps : latestRun?.uploadMbps), "Mbps"],
+                [
+                  "Ping",
+                  speedtest.running
+                    ? speedtest.pingMs != null
+                      ? String(Math.round(speedtest.pingMs))
+                      : NO_DATA
+                    : latestRun
+                      ? String(Math.round(latestRun.pingMs))
+                      : NO_DATA,
+                  "ms",
+                ],
+              ] as const
+            ).map(([lbl, val, u]) => (
+              <div key={lbl} className="rounded-lg bg-fill/70 p-2">
+                <div className="text-[10px] uppercase text-muted">{lbl}</div>
+                <div className="tabular text-sm font-semibold text-ink">{val}</div>
+                <div className="text-[10px] text-muted">{u}</div>
+              </div>
+            ))}
+          </div>
+          {speedtest.running && <div className="mt-2.5"><Meter pct={speedtest.progress} tone="accent" thin label="Speedtest progress" /></div>}
+          {pulse && (
+            <div className="mt-2.5 flex items-center justify-between border-t border-rule pt-2 text-[11px] text-muted">
+              <span className="inline-flex items-center gap-1">
+                <ShieldCheck className="h-3.5 w-3.5 text-good" aria-hidden />
+                DSP TMD {pulse.dsp.tmdThrottling ? "Throttled" : "Nominal"}
+              </span>
+              <span className="tabular font-mono">SAR {pulse.dsp.sarState}</span>
+            </div>
+          )}
+        </div>
+      </div>
+    </StudioCard>
+  );
+
+  return <StudioSplit main={mainCol} inspector={inspectorCol} />;
+}

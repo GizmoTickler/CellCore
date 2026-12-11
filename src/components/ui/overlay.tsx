@@ -1,84 +1,71 @@
 import React, { useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { MoreHorizontal, X } from "lucide-react";
-import { GLOSSARY, type GlossaryKey } from "../../lib/glossary.ts";
-import { cn } from "../../lib/utils";
-import { useToastStore } from "../../stores/toast-store";
+import { AlertTriangle, MoreHorizontal, RefreshCw, X } from "lucide-react";
+import { GLOSSARY, type GlossaryKey } from "@/lib/glossary";
+import { cn } from "@/lib/utils";
+import { useToastStore } from "@/stores/toast-store";
 
 const FOCUSABLE_SELECTOR =
-  'a[href], area[href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), button:not([disabled]), iframe, object, embed, [contenteditable="true"], [tabindex]:not([tabindex="-1"])';
+  'a[href], area[href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), button:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
-const modalStack: string[] = [];
+const sheetStack: string[] = [];
 
 /**
- * A modal dialog. Below 1024 px it is a bottom sheet; above, a centred dialog. Focus moves in,
- * Tab stays inside, Escape and the scrim close it, and focus returns to where it came from.
- * `bare` drops the body padding for content that brings its own rows (lists, menus).
+ * Right-hand InspectorSheet (desktop) / bottom drawer (<768px).
+ * Replaces all centered modals and confirm dialogs across CellCore v4.1.
  */
-export function Modal({
+export function InspectorSheet({
   open,
   onClose,
   title,
-  zIndexClass = "z-[60]",
-  size = "md",
-  bare = false,
+  subtitle,
+  widthClass = "md:w-[440px] lg:w-[480px]",
+  footer,
   children,
 }: {
   open: boolean;
   onClose: () => void;
   title: string;
-  zIndexClass?: string;
-  size?: "md" | "lg";
-  bare?: boolean;
+  subtitle?: string;
+  widthClass?: string;
+  footer?: React.ReactNode;
   children: React.ReactNode;
 }) {
-  const modalId = useId();
-  const dialogRef = useRef<HTMLDivElement>(null);
+  const sheetId = useId();
+  const panelRef = useRef<HTMLDivElement>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!open) return;
-    modalStack.push(modalId);
+    sheetStack.push(sheetId);
     const prevActive = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const prevOverflow = document.body.style.overflow;
-    if (modalStack.length === 1) {
-      document.body.style.overflow = "hidden";
-    }
-
-    const focusTimer = window.requestAnimationFrame(() => {
-      const container = dialogRef.current;
-      if (!container) return;
-      if (container.contains(document.activeElement)) return;
-      const focusable = container.querySelector<HTMLElement>(
-        '[data-autofocus], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [data-modal-body] button:not([disabled]), [data-modal-body] a[href]'
-      );
-      (focusable ?? container).focus();
+    const raf = window.requestAnimationFrame(() => {
+      const el = panelRef.current;
+      if (!el || el.contains(document.activeElement)) return;
+      const first = el.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
+      (first ?? el).focus();
     });
-
     const onKey = (e: KeyboardEvent) => {
-      if (modalStack[modalStack.length - 1] !== modalId) return;
+      if (sheetStack[sheetStack.length - 1] !== sheetId) return;
       if (e.key === "Escape") {
         e.stopPropagation();
         onCloseRef.current();
       } else if (e.key === "Tab") {
-        const container = dialogRef.current;
-        if (!container) return;
-        const focusables = Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
-        if (focusables.length === 0) {
+        const el = panelRef.current;
+        if (!el) return;
+        const nodes = Array.from(el.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+        if (nodes.length === 0) {
           e.preventDefault();
-          container.focus();
+          el.focus();
           return;
         }
-        const first = focusables[0];
-        const last = focusables[focusables.length - 1];
-        const activeEl = document.activeElement;
-        if (e.shiftKey) {
-          if (activeEl === first || activeEl === container || !container.contains(activeEl)) {
-            e.preventDefault();
-            last.focus();
-          }
-        } else if (activeEl === last || !container.contains(activeEl)) {
+        const first = nodes[0];
+        const last = nodes[nodes.length - 1];
+        if (e.shiftKey && (document.activeElement === first || !el.contains(document.activeElement))) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && (document.activeElement === last || !el.contains(document.activeElement))) {
           e.preventDefault();
           first.focus();
         }
@@ -86,57 +73,99 @@ export function Modal({
     };
     window.addEventListener("keydown", onKey);
     return () => {
-      window.cancelAnimationFrame(focusTimer);
+      window.cancelAnimationFrame(raf);
       window.removeEventListener("keydown", onKey);
-      const idx = modalStack.lastIndexOf(modalId);
-      if (idx >= 0) modalStack.splice(idx, 1);
-      if (modalStack.length === 0) {
-        document.body.style.overflow = prevOverflow;
-      }
-      if (prevActive && prevActive.isConnected) {
-        prevActive.focus();
-      }
+      const i = sheetStack.lastIndexOf(sheetId);
+      if (i >= 0) sheetStack.splice(i, 1);
+      if (prevActive?.isConnected) prevActive.focus();
     };
-  }, [open, modalId]);
+  }, [open, sheetId]);
 
   if (!open) return null;
-  const dialog = (
-    <div className={cn("qm-scrim fixed inset-0 flex items-end justify-center lg:items-center lg:p-4", zIndexClass)} onClick={onClose}>
-      <div
-        ref={dialogRef}
+  const node = (
+    <div
+      className="fixed inset-0 z-[70] flex items-end justify-end md:items-stretch"
+      style={{ background: "var(--og-scrim)" }}
+      onClick={onClose}
+    >
+      <aside
+        ref={panelRef}
         role="dialog"
         aria-modal="true"
-        aria-labelledby={`${modalId}-t`}
+        aria-labelledby={`${sheetId}-title`}
         tabIndex={-1}
         className={cn(
-          "qm-sheet flex max-h-[88dvh] w-full flex-col overflow-hidden rounded-t-sheet bg-raised shadow-float focus:outline-none lg:max-h-[85vh] lg:rounded-sheet",
-          size === "lg" ? "lg:max-w-2xl" : "lg:max-w-md"
+          "og-glass flex max-h-[88dvh] w-full flex-col overflow-hidden rounded-t-2xl md:h-full md:max-h-none md:rounded-none md:rounded-l-2xl focus:outline-none",
+          widthClass
         )}
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-rule py-2 pl-5 pr-2">
-          <h2 id={`${modalId}-t`} className="text-md font-semibold tracking-[-0.01em] text-ink">
-            {title}
-          </h2>
-          <button type="button" onClick={onClose} aria-label="Close" className="qm-iconbtn qm-touch">
+        <div className="flex shrink-0 items-start justify-between gap-3 border-b border-rule px-5 py-4">
+          <div className="min-w-0">
+            <h2 id={`${sheetId}-title`} className="truncate text-base font-semibold text-ink">
+              {title}
+            </h2>
+            {subtitle && <p className="mt-0.5 text-xs text-muted">{subtitle}</p>}
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label={`Close ${title}`}
+            className="og-btn og-btn-ghost og-btn-sm !px-2 shrink-0"
+          >
             <X className="h-4 w-4" aria-hidden />
           </button>
         </div>
-        <div data-modal-body className={cn("min-h-0 flex-1 overflow-y-auto text-ink-2", bare ? "pb-[env(safe-area-inset-bottom)]" : "px-5 pt-4 pb-[calc(1.25rem+env(safe-area-inset-bottom))]")}>
-          {children}
-        </div>
-      </div>
+        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4 text-sm text-ink-2">{children}</div>
+        {footer && (
+          <div className="shrink-0 border-t border-rule px-5 py-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))]">
+            {footer}
+          </div>
+        )}
+      </aside>
     </div>
   );
-  return typeof document !== "undefined" ? createPortal(dialog, document.body) : dialog;
+  return typeof document !== "undefined" ? createPortal(node, document.body) : node;
 }
 
-/** A modal whose body is a list of rows (a picker, the phone "More" menu): no body padding. */
-export function Sheet(props: Omit<React.ComponentProps<typeof Modal>, "bare">) {
-  return <Modal {...props} bare />;
+/** Standard inline error banner replacing silent `.catch(() => {})` swallowers. */
+export function QueryErrorBanner({
+  title = "Unable to load data",
+  error,
+  onRetry,
+  className,
+}: {
+  title?: string;
+  error: unknown;
+  onRetry?: () => void;
+  className?: string;
+}) {
+  if (!error) return null;
+  const message = error instanceof Error ? error.message : String(error);
+  return (
+    <div
+      role="alert"
+      className={cn(
+        "flex flex-wrap items-center justify-between gap-3 rounded-xl border border-bad/40 bg-bad-soft px-3.5 py-2.5 text-xs text-bad-ink",
+        className
+      )}
+    >
+      <div className="flex min-w-0 items-start gap-2">
+        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden />
+        <div className="min-w-0">
+          <div className="font-semibold text-ink">{title}</div>
+          <div className="break-words text-bad-ink">{message}</div>
+        </div>
+      </div>
+      {onRetry && (
+        <button type="button" onClick={onRetry} className="og-btn og-btn-sm shrink-0">
+          <RefreshCw className="h-3.5 w-3.5" aria-hidden />
+          Retry
+        </button>
+      )}
+    </div>
+  );
 }
-
-/* ───────── Menu ───────── */
 
 export interface MenuItem {
   label: string;
@@ -146,11 +175,23 @@ export interface MenuItem {
   hint?: string;
 }
 
-/** A button that opens a short list of actions. Arrow keys move, Escape or a click outside closes. */
-export function Menu({ label, trigger, items, align = "right", className }: { label: string; trigger: React.ReactNode; items: MenuItem[]; align?: "left" | "right"; className?: string }) {
+export function Menu({
+  label,
+  trigger,
+  items,
+  align = "right",
+  className,
+}: {
+  label: string;
+  trigger: React.ReactNode;
+  items: MenuItem[];
+  align?: "left" | "right";
+  className?: string;
+}) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+
   useEffect(() => {
     if (!open) return;
     listRef.current?.querySelector<HTMLElement>("[role=menuitem]")?.focus();
@@ -160,6 +201,7 @@ export function Menu({ label, trigger, items, align = "right", className }: { la
     document.addEventListener("pointerdown", onDown);
     return () => document.removeEventListener("pointerdown", onDown);
   }, [open]);
+
   const onKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === "Escape") {
       setOpen(false);
@@ -172,13 +214,30 @@ export function Menu({ label, trigger, items, align = "right", className }: { la
     const i = rows.indexOf(document.activeElement as HTMLElement);
     rows[(i + (e.key === "ArrowDown" ? 1 : -1) + rows.length) % rows.length]?.focus();
   };
+
   return (
     <div ref={ref} className="relative" onKeyDown={onKeyDown}>
-      <button type="button" aria-haspopup="menu" aria-expanded={open} aria-label={label} title={label} onClick={() => setOpen((v) => !v)} className={className ?? "qm-iconbtn"}>
+      <button
+        type="button"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-label={label}
+        title={label}
+        onClick={() => setOpen((v) => !v)}
+        className={className ?? "og-btn og-btn-ghost og-btn-sm !px-2"}
+      >
         {trigger}
       </button>
       {open && (
-        <div ref={listRef} role="menu" aria-label={label} className={cn("qm-pop absolute top-full z-40 mt-1.5 min-w-[200px] p-1", align === "right" ? "right-0" : "left-0")}>
+        <div
+          ref={listRef}
+          role="menu"
+          aria-label={label}
+          className={cn(
+            "og-panel absolute top-full z-50 mt-1.5 min-w-[210px] p-1 shadow-float",
+            align === "right" ? "right-0" : "left-0"
+          )}
+        >
           {items.map((it) => (
             <button
               key={it.label}
@@ -188,11 +247,14 @@ export function Menu({ label, trigger, items, align = "right", className }: { la
                 setOpen(false);
                 it.onSelect();
               }}
-              className={cn("qm-touch flex h-9 w-full items-center gap-2.5 rounded-tag px-2.5 text-left hover:bg-fill focus-visible:bg-fill", it.danger ? "text-bad-ink" : "text-ink")}
+              className={cn(
+                "flex h-9 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-xs font-medium hover:bg-fill focus-visible:bg-fill",
+                it.danger ? "text-bad-ink" : "text-ink"
+              )}
             >
               {it.icon}
               <span className="flex-1">{it.label}</span>
-              {it.hint && <span className="text-2xs text-muted">{it.hint}</span>}
+              {it.hint && <span className="text-[11px] text-muted">{it.hint}</span>}
             </button>
           ))}
         </div>
@@ -201,22 +263,14 @@ export function Menu({ label, trigger, items, align = "right", className }: { la
   );
 }
 
-/* ───────── Row actions ───────── */
-
 export interface RowAction {
   label: string;
-  /** What the action applies to, for the accessible name: "Edit" + "profile Home 5G". */
   onSelect: () => void;
   icon?: React.ReactNode;
   danger?: boolean;
   disabled?: boolean;
 }
 
-/**
- * The actions at the end of a table or list row. One or two show as quiet buttons; three or
- * more fold into a single "more" menu so a row never ends in a run of words. `subject` names
- * the row for screen readers ("profile Home 5G").
- */
 export function RowActions({ actions, subject }: { actions: Array<RowAction | false | null | undefined>; subject: string }) {
   const list = actions.filter((a): a is RowAction => !!a);
   if (list.length === 0) return null;
@@ -225,7 +279,6 @@ export function RowActions({ actions, subject }: { actions: Array<RowAction | fa
       <span className="inline-flex justify-end">
         <Menu
           label={`Actions for ${subject}`}
-          className="qm-iconbtn"
           trigger={<MoreHorizontal className="h-4 w-4" aria-hidden />}
           items={list.filter((a) => !a.disabled).map((a) => ({ label: a.label, icon: a.icon, onSelect: a.onSelect, danger: a.danger }))}
         />
@@ -238,8 +291,7 @@ export function RowActions({ actions, subject }: { actions: Array<RowAction | fa
         <button
           key={a.label}
           type="button"
-          className="qm-btn qm-btn-ghost qm-btn-sm"
-          data-danger={a.danger ? "" : undefined}
+          className={cn("og-btn og-btn-sm", a.danger ? "og-btn-danger" : "og-btn-ghost")}
           disabled={a.disabled}
           onClick={a.onSelect}
           aria-label={`${a.label} ${subject}`}
@@ -252,13 +304,6 @@ export function RowActions({ actions, subject }: { actions: Array<RowAction | fa
   );
 }
 
-/* ───────── Toasts ───────── */
-
-/**
- * Toasts. The two live regions are always in the DOM (a region inserted together with its first
- * message is not announced reliably): errors go to an assertive `alert` region, everything else
- * to a polite `status` region. Hover or keyboard focus pauses the dismiss timer.
- */
 export function ToastViewport() {
   const toasts = useToastStore((s) => s.toasts);
   const dismiss = useToastStore((s) => s.dismiss);
@@ -272,23 +317,31 @@ export function ToastViewport() {
         onMouseLeave={() => resume(t.id)}
         onFocus={() => pause(t.id)}
         onBlur={() => resume(t.id)}
-        className="qm-pop pointer-events-auto flex items-start gap-2.5 py-2.5 pl-3 pr-1.5"
+        className="og-panel pointer-events-auto flex items-start gap-2.5 py-2.5 pl-3 pr-2 shadow-float"
       >
-        <span aria-hidden className="qm-dot mt-1.5" data-tone={t.tone === "success" ? "good" : t.tone === "error" ? "bad" : "info"} />
-        <div className="min-w-0 flex-1">
-          <div className="font-[550] text-ink">
-            <span className="qm-sr-only">{t.tone === "error" ? "Error: " : t.tone === "success" ? "Done: " : ""}</span>
-            {t.title}
-          </div>
-          {t.description && <div className="mt-0.5 break-words text-xs text-ink-2">{t.description}</div>}
+        <span
+          aria-hidden
+          className={cn(
+            "mt-1.5 h-2 w-2 shrink-0 rounded-full",
+            t.tone === "success" ? "bg-good" : t.tone === "error" ? "bg-bad" : "bg-accent"
+          )}
+        />
+        <div className="min-w-0 flex-1 text-xs">
+          <div className="font-semibold text-ink">{t.title}</div>
+          {t.description && <div className="mt-0.5 break-words text-ink-2">{t.description}</div>}
         </div>
-        <button type="button" onClick={() => dismiss(t.id)} aria-label="Dismiss notification" className="qm-iconbtn qm-hit !h-7 !w-7 shrink-0">
+        <button
+          type="button"
+          onClick={() => dismiss(t.id)}
+          aria-label="Dismiss notification"
+          className="og-btn og-btn-ghost og-btn-sm !min-h-6 !px-1.5 shrink-0"
+        >
           <X className="h-3.5 w-3.5" aria-hidden />
         </button>
       </div>
     ));
   return (
-    <div className="pointer-events-none fixed bottom-[calc(var(--qm-tabbar-h)+env(safe-area-inset-bottom)+12px)] right-0 z-[95] w-full max-w-sm px-4 lg:bottom-5 lg:right-5 lg:px-0">
+    <div className="pointer-events-none fixed bottom-16 right-4 z-[95] w-full max-w-sm">
       <div role="alert" aria-live="assertive" className="flex flex-col gap-2">
         {render(toasts.filter((t) => t.tone === "error"))}
       </div>
@@ -299,12 +352,6 @@ export function ToastViewport() {
   );
 }
 
-/* ───────── Glossary ───────── */
-
-/**
- * A radio term with its plain-language explanation. The label stays as written; activating it
- * (click, tap, Enter or Space) opens a short explanation, Escape or a click elsewhere closes it.
- */
 export function Term({ k, children }: { k: GlossaryKey; children?: React.ReactNode }) {
   const [open, setOpen] = useState(false);
   const id = useId();
@@ -327,11 +374,21 @@ export function Term({ k, children }: { k: GlossaryKey; children?: React.ReactNo
   }, [open]);
   return (
     <span ref={ref} className="relative inline-block">
-      <button type="button" className="qm-term text-inherit [font:inherit] [letter-spacing:inherit] [text-transform:inherit]" aria-expanded={open} aria-describedby={open ? id : undefined} onClick={() => setOpen((v) => !v)}>
+      <button
+        type="button"
+        className="underline decoration-dotted underline-offset-4 text-inherit"
+        aria-expanded={open}
+        aria-describedby={open ? id : undefined}
+        onClick={() => setOpen((v) => !v)}
+      >
         {children ?? entry.term}
       </button>
       {open && (
-        <span id={id} role="tooltip" className="qm-pop absolute left-0 top-full z-40 mt-1.5 block w-64 max-w-[80vw] p-3 text-left font-sans text-xs font-normal normal-case leading-snug tracking-normal text-ink-2">
+        <span
+          id={id}
+          role="tooltip"
+          className="og-panel absolute left-0 top-full z-50 mt-1.5 block w-64 max-w-[80vw] p-3 text-left font-sans text-xs font-normal leading-snug text-ink-2 shadow-float"
+        >
           <span className="block font-semibold text-ink">{entry.name}</span>
           <span className="mt-1 block">{entry.text}</span>
         </span>

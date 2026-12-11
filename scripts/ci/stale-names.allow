@@ -17,8 +17,6 @@ crates/cellcored/src/appbackup.rs               config bundle format id and file
 crates/cellcored/src/obs/notify.rs              webhook source / Loki job label read by alert rules
 crates/cellcored/src/vpn/warp.rs                fallback WARP device name
 crates/cellcored/src/handlers/system.rs         log source id used by the UI
-src/pages/system/LogsView.tsx                   log source id
-src/pages/system/useSystemController.ts         log source id
 
 # History and attribution.
 CHANGELOG.md                                    release history

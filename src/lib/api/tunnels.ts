@@ -1,0 +1,26 @@
+import { apiFetch, apiPostJson } from "./client";
+
+export const getWarpStatus = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/vpn/warp");
+export const getWarpAccount = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/vpn/warp/account");
+export const registerWarp = (body: Record<string, unknown> = {}) => apiPostJson<Record<string, unknown>>("/api/v1/vpn/warp/register", body);
+export const setWarpLicense = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/vpn/warp/license", body);
+export const setWarpTeams = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/vpn/warp/teams", body);
+export const installWarp = (body: Record<string, unknown> = {}) => apiPostJson<Record<string, unknown>>("/api/v1/vpn/warp/install", body);
+export const setWarpConnection = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/vpn/warp/connection", body);
+export const saveWarpPolicy = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/vpn/warp/policy", body);
+export const removeWarp = (body: Record<string, unknown> = {}) => apiPostJson<Record<string, unknown>>("/api/v1/vpn/warp/remove", body);
+
+export const getTailscaleStatus = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/vpn/tailscale");
+export const setTailscaleService = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/vpn/tailscale/service", body);
+export const loginTailscale = (body: Record<string, unknown> = {}) => apiPostJson<Record<string, unknown>>("/api/v1/vpn/tailscale/login", body);
+export const logoutTailscale = (body: Record<string, unknown> = {}) => apiPostJson<Record<string, unknown>>("/api/v1/vpn/tailscale/logout", body);
+export const saveTailscaleSettings = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/vpn/tailscale/settings", body);
+
+export const getCloudflaredStatus = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/vpn/cloudflared");
+export const saveCloudflaredConfig = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/vpn/cloudflared/config", body);
+export const setCloudflaredService = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/vpn/cloudflared/service", body);
+export const installCloudflared = (body: Record<string, unknown> = {}) => apiPostJson<Record<string, unknown>>("/api/v1/vpn/cloudflared/install", body);
+export const removeCloudflared = (body: Record<string, unknown> = {}) => apiPostJson<Record<string, unknown>>("/api/v1/vpn/cloudflared/remove", body);
+
+export const getVpnPackages = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/vpn/packages");
+export const runVpnPackageAction = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/vpn/packages", body);

@@ -1,7 +1,7 @@
 import React from "react";
 import { splitUnit } from "../../lib/format.ts";
 import { cn } from "../../lib/utils";
-import { sectionFor, subFor } from "../../lib/nav";
+import { sectionFor } from "../../lib/nav";
 import type { Section } from "../../stores/route-store";
 import { Button } from "./controls";
 
@@ -64,7 +64,6 @@ export function Group({ children, className, ...rest }: React.HTMLAttributes<HTM
  */
 export function PageHeader({
   section,
-  sub,
   title,
   hint,
   actions,
@@ -76,17 +75,16 @@ export function PageHeader({
   actions?: React.ReactNode;
 }) {
   const sec = sectionFor(section);
-  const active = sec.subs.length ? subFor(section, sub ?? null) : null;
-  const description = hint ?? active?.hint ?? sec.hint;
+  const description = hint ?? sec.hint;
   return (
-    <header className="qm-page-head">
+    <header className="mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-rule pb-3">
       <div className="min-w-0">
-        <h1 data-route-heading tabIndex={-1}>
-          {title ?? active?.label ?? sec.label}
+        <h1 data-route-heading tabIndex={-1} className="text-lg font-semibold text-ink">
+          {title ?? sec.label}
         </h1>
-        {description && <p>{description}</p>}
+        {description && <p className="text-xs text-muted">{description}</p>}
       </div>
-      {actions && <div className="qm-page-actions">{actions}</div>}
+      {actions && <div className="flex items-center gap-2">{actions}</div>}
     </header>
   );
 }
