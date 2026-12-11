@@ -29,6 +29,137 @@ const MAX_NR_ARFCN: u32 = 3_279_165;
 /// 30 s PHY polls never hammer slow `at_fwd`.
 static SFE_AT_CACHE: AtomicI8 = AtomicI8::new(-1);
 
+/// Process-global cache of the active `AT+QNWCFG="nr5g_earfcn_lock"` frequency lock list
+/// so cell-lock dead-man's-switch, scheduler, and keep-or-revert trials detect and restore
+/// `nr_arfcn`-only frequency locks without polling `/dev/smd11` on every tick.
+static SAVED_NR_ARFCN_LOCK: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn set_cached_nr_arfcn_lock(list: Vec<String>) {
+    *SAVED_NR_ARFCN_LOCK.lock().unwrap_or_else(|e| e.into_inner()) = list;
+}
+
+pub(crate) async fn cached_nr_arfcn_lock(app: &crate::state::AppState) -> Vec<String> {
+    if let Some((tuning, _, _)) = app.tuning_cache.read().await.as_ref()
+        && !tuning.nr5g_earfcn_lock.is_empty()
+    {
+        return tuning.nr5g_earfcn_lock.clone();
+    }
+    SAVED_NR_ARFCN_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// True when any PCI/cell lock (`cell_lock_nr5g`, `cell_lock_lte`) OR `nr_arfcn`-only
+/// frequency lock (`nr5g_earfcn_lock`) is configured.
+pub(crate) fn has_cell_locks(cfg: &crate::state::DaemonSettings, nr_arfcn: &[String]) -> bool {
+    !cfg.cell_lock_nr5g.is_empty() || !cfg.cell_lock_lte.is_empty() || !nr_arfcn.is_empty()
+}
+
+/// Query the live `AT+QNWCFG="nr5g_earfcn_lock"` list from the modem and update the cache.
+pub(crate) async fn read_live_nr_arfcn_lock(app: &crate::state::AppState) -> Option<Vec<String>> {
+    let r = app
+        .smd
+        .exec(r#"AT+QNWCFG="nr5g_earfcn_lock""#, Priority::Background, READ_TIMEOUT)
+        .await
+        .ok()
+        .filter(|r| r.ok)?;
+    let list = parse_arfcn_list(&r.body, "nr5g_earfcn_lock");
+    set_cached_nr_arfcn_lock(list.clone());
+    Some(list)
+}
+
+/// Write (or clear when empty) `AT+QNWCFG="nr5g_earfcn_lock"` and update the cache.
+pub(crate) async fn write_nr_arfcn_lock(
+    app: &crate::state::AppState,
+    list: &[String],
+    prio: Priority,
+) -> Result<(), String> {
+    let val = validate_arfcn_list(list, "nr5gEarfcnLock")?;
+    let cmd = format!(r#"AT+QNWCFG="nr5g_earfcn_lock",{val}"#);
+    match app.smd.exec(&cmd, prio, WRITE_TIMEOUT).await {
+        Ok(r) if r.ok => {
+            let canonical = arfcn_pairs(&val);
+            set_cached_nr_arfcn_lock(canonical);
+            Ok(())
+        }
+        Ok(r) => {
+            // RM551E-GL returns ERROR when clearing `nr5g_earfcn_lock` with `,0` if already unset.
+            let already_cleared = val == "0"
+                && app
+                    .smd
+                    .exec(r#"AT+QNWCFG="nr5g_earfcn_lock""#, prio, READ_TIMEOUT)
+                    .await
+                    .ok()
+                    .filter(|q| q.ok)
+                    .is_some_and(|q| parse_arfcn_list(&q.body, "nr5g_earfcn_lock").is_empty());
+            if already_cleared {
+                set_cached_nr_arfcn_lock(Vec::new());
+                Ok(())
+            } else {
+                Err(format!("nr5g_earfcn_lock rejected by modem: {}", r.body.trim()))
+            }
+        }
+        Err(e) => Err(format!("nr5g_earfcn_lock AT command failed: {e}")),
+    }
+}
+
+/// Maximum active QMI TMD thermal mitigation level (`0` = none).
+pub fn dsp_thermal_mitigation_level(dsp: &crate::qmi::dsp::DspTelemetrySnapshot) -> u8 {
+    let max_dev = dsp
+        .tmd_devices
+        .iter()
+        .map(|d| d.current_level)
+        .max()
+        .unwrap_or(0);
+    if max_dev > 0 {
+        max_dev
+    } else if dsp.any_throttling {
+        1
+    } else {
+        0
+    }
+}
+
+/// Annotate a 5G MIMO rank drop with active QMI TMD thermal mitigation and/or SAR RF backoff
+/// context when `dsp_telemetry` reports active backoff (`thermal_mitigation > 0` or `sar_rf_state > 0`).
+pub fn annotate_mimo_rank_drop_warning(
+    prev_rank: u32,
+    cur_rank: u32,
+    dsp: &crate::qmi::dsp::DspTelemetrySnapshot,
+) -> Option<String> {
+    if prev_rank <= 1 || cur_rank == 0 || cur_rank >= prev_rank {
+        return None;
+    }
+    let thermal_level = dsp_thermal_mitigation_level(dsp);
+    let sar_state = dsp.sar_rf_state.filter(|&s| s > 0);
+    let base = format!("5G MIMO rank dropped from {prev_rank}x{prev_rank} to {cur_rank}x{cur_rank}");
+    let active_devs: Vec<&str> = dsp
+        .tmd_devices
+        .iter()
+        .filter(|d| d.throttling || d.current_level > 0)
+        .map(|d| d.name.as_str())
+        .collect();
+    let dev_suffix = if active_devs.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", active_devs.join(", "))
+    };
+    let msg = match (thermal_level > 0, sar_state) {
+        (true, Some(sar)) => format!(
+            "{base} (correlated with active thermal mitigation level {thermal_level}{dev_suffix} and SAR backoff state {sar})"
+        ),
+        (true, None) => format!(
+            "{base} (correlated with active thermal mitigation level {thermal_level}{dev_suffix})"
+        ),
+        (false, Some(sar)) => format!(
+            "{base} (correlated with active SAR backoff state {sar})"
+        ),
+        (false, None) => base,
+    };
+    Some(msg)
+}
+
 pub fn set_cached_sfe_state(enabled: Option<bool>) {
     let val = match enabled {
         Some(true) => 1,
@@ -211,6 +342,8 @@ pub struct PhyDiagnostics {
     pub c_rnti: Option<u32>,
     pub overheat_ind: Option<bool>,
     pub sfe_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mimo_rank_drop_warning: Option<String>,
 }
 
 /// Accept either `["501390:30", "521310:30"]`, `["501390"]`, or legacy `[501390]`.
@@ -835,6 +968,7 @@ pub(crate) fn scrub_phy_without_cell(phy: &mut PhyDiagnostics, registered: bool)
     phy.nr5g_dl_bler = None;
     phy.nr5g_ul_bler = None;
     phy.lte_dl_bler = None;
+    phy.mimo_rank_drop_warning = None;
     if let Some(sec) = phy.air_security.as_mut() {
         sec.unregistered = sec.null_cipher_alert;
     }
@@ -1249,6 +1383,7 @@ fn parse_phy_from_bodies(
         c_rnti: parse_c_rnti(c_rnti),
         overheat_ind: overheat,
         sfe_enabled: sfe,
+        mimo_rank_drop_warning: None,
     }
 }
 
@@ -1477,13 +1612,14 @@ pub async fn poll_phy_telemetry(app: &crate::state::AppState) -> Result<PhyDiagn
         *g = Some(cur_ctx.clone());
         prev
     };
-    let (prev_rrc_conn, prev_qos, prev_ambr_caps, prev_ambr_str) = {
+    let (prev_rrc_conn, prev_qos, prev_ambr_caps, prev_ambr_str, prev_rank) = {
         let p = app.phy_diag.read().await;
         (
             p.rrc_state.as_ref().is_some_and(|r| r.state_code == 2),
             p.qos_bearers.clone(),
             p.ambr_caps.clone(),
             p.nr5g_ambr.clone(),
+            p.nr5g_active_rank.or(p.nr5g_mimo_layers),
         )
     };
     let poll_connected_only =
@@ -1572,10 +1708,8 @@ pub async fn poll_phy_telemetry(app: &crate::state::AppState) -> Result<PhyDiagn
             parsed
         }
     };
-    let overheat = {
-        let dsp = app.dsp_telemetry.read().await;
-        resolve_overheat_ind(&dsp)
-    };
+    let dsp_snap = app.dsp_telemetry.read().await.clone();
+    let overheat = resolve_overheat_ind(&dsp_snap);
     let mut phy = parse_phy_from_bodies(
         body(0),
         body(1),
@@ -1604,6 +1738,25 @@ pub async fn poll_phy_telemetry(app: &crate::state::AppState) -> Result<PhyDiagn
             phy.ambr_caps = prev_ambr_caps;
             phy.nr5g_ambr = prev_ambr_str;
         }
+    }
+    if let (Some(prev), Some(cur)) = (prev_rank, phy.nr5g_active_rank.or(phy.nr5g_mimo_layers))
+        && let Some(warn) = annotate_mimo_rank_drop_warning(prev, cur, &dsp_snap)
+    {
+        let thermal_level = dsp_thermal_mitigation_level(&dsp_snap);
+        phy.mimo_rank_drop_warning = Some(warn.clone());
+        app.push_daemon_log(&warn);
+        crate::obs::emit(
+            crate::obs::EventKind::AntennaDegraded,
+            crate::obs::Severity::Warning,
+            warn,
+            serde_json::json!({
+                "previousRank": prev,
+                "currentRank": cur,
+                "thermalMitigation": thermal_level,
+                "sarRfState": dsp_snap.sar_rf_state,
+                "thermalCorrelated": thermal_level > 0 || dsp_snap.sar_rf_state.is_some_and(|s| s > 0),
+            }),
+        );
     }
     crate::obs::events::on_phy_diagnostics(&phy);
     *app.phy_diag.write().await = phy.clone();
@@ -1637,6 +1790,7 @@ pub async fn read_tuning_snapshot(app: &crate::state::AppState) -> Result<(Radio
         }
     }
     let (tuning, mut phy) = parse_snapshot(&bodies);
+    set_cached_nr_arfcn_lock(tuning.nr5g_earfcn_lock.clone());
     let registered = {
         let m = app.modem.read().await;
         m.identity.cfun == 1 && crate::telemetry::is_modem_registered(m.serving.as_ref())
@@ -1647,9 +1801,30 @@ pub async fn read_tuning_snapshot(app: &crate::state::AppState) -> Result<(Radio
     } else if phy.sfe_enabled.is_some() {
         set_cached_sfe_state(phy.sfe_enabled);
     }
+    let dsp_snap = app.dsp_telemetry.read().await.clone();
+    phy.overheat_ind = resolve_overheat_ind(&dsp_snap);
+    let prev_rank = {
+        let p = app.phy_diag.read().await;
+        p.nr5g_active_rank.or(p.nr5g_mimo_layers)
+    };
+    if let (Some(prev), Some(cur)) = (prev_rank, phy.nr5g_active_rank.or(phy.nr5g_mimo_layers))
+        && let Some(warn) = annotate_mimo_rank_drop_warning(prev, cur, &dsp_snap)
     {
-        let dsp = app.dsp_telemetry.read().await;
-        phy.overheat_ind = resolve_overheat_ind(&dsp);
+        let thermal_level = dsp_thermal_mitigation_level(&dsp_snap);
+        phy.mimo_rank_drop_warning = Some(warn.clone());
+        app.push_daemon_log(&warn);
+        crate::obs::emit(
+            crate::obs::EventKind::AntennaDegraded,
+            crate::obs::Severity::Warning,
+            warn,
+            serde_json::json!({
+                "previousRank": prev,
+                "currentRank": cur,
+                "thermalMitigation": thermal_level,
+                "sarRfState": dsp_snap.sar_rf_state,
+                "thermalCorrelated": thermal_level > 0 || dsp_snap.sar_rf_state.is_some_and(|s| s > 0),
+            }),
+        );
     }
     crate::obs::events::on_phy_diagnostics(&phy);
     *app.phy_diag.write().await = phy.clone();
@@ -1926,10 +2101,14 @@ async fn apply_tuning_patch_ext(
         return Err((StatusCode::BAD_REQUEST, "No radio tuning fields specified".into(), Vec::new()));
     }
     let validated = validate_patch(&req).map_err(|e| (StatusCode::BAD_REQUEST, e, Vec::new()))?;
+    let next_earfcn_lock = validated.earfcn_lock.as_deref().map(arfcn_pairs);
 
     let _radio = crate::radio::lock(app).await;
     let writes = tuning_writes(app, &req, validated).await;
     let mut applied = exec_tuning_writes(app, writes).await?;
+    if let Some(list) = next_earfcn_lock {
+        set_cached_nr_arfcn_lock(list);
+    }
 
     if sar_backoff_lock_zero == Some(true) {
         match crate::qmi::dsp::set_sar_rf_state(0).await {
@@ -2199,6 +2378,11 @@ pub(crate) async fn revert_tuning(
         };
     }
     let patch = map_patch(&restore);
+    let next_earfcn_lock = patch
+        .nr5g_earfcn_lock
+        .as_deref()
+        .and_then(|l| validate_arfcn_list(l, "nr5gEarfcnLock").ok())
+        .map(|v| arfcn_pairs(&v));
     let writes = match validate_patch(&patch) {
         Ok(v) => tuning_writes(app, &patch, v).await,
         Err(e) => return Reverted::Failed(format!("the previous tuning is not valid to write: {e}")),
@@ -2207,6 +2391,9 @@ pub(crate) async fn revert_tuning(
         Ok(d) => d,
         Err((_, e, _)) => return Reverted::Failed(format!("restoring the tuning failed: {e}")),
     };
+    if let Some(list) = next_earfcn_lock {
+        set_cached_nr_arfcn_lock(list);
+    }
     *app.tuning_cache.write().await = None;
     if cycle && let Err(e) = radio_cycle(app).await {
         return Reverted::Failed(format!("the previous tuning is written, but the radio cycle failed: {e}"));
@@ -2303,9 +2490,15 @@ async fn apply_tuning_trial(app: &crate::state::AppState, req: RadioTuningPatch,
             false
         }
     };
+    let next_earfcn_lock = validated.earfcn_lock.as_deref().map(arfcn_pairs);
     let writes = tuning_writes(app, &applied_patch, validated).await;
     let written = match exec_tuning_writes(app, writes).await {
-        Ok(w) => w,
+        Ok(w) => {
+            if let Some(list) = next_earfcn_lock {
+                set_cached_nr_arfcn_lock(list);
+            }
+            w
+        }
         Err((_, msg, done)) => {
             // Put back whatever was written before the refusal.
             let back = Trial { partial: true, ..trial.clone() };
@@ -2839,5 +3032,58 @@ mod phy_join_tests {
             parse_ssb_beams(&qnwcfg_reply_lines(joined, Some("ssb_beam_id")).unwrap()),
             parse_ssb_beams("+QNWCFG: \"ssb_beam_id\",1,4,4,-90,-11,340")
         );
+    }
+
+    #[test]
+    fn mimo_rank_drop_warning_annotates_thermal_and_sar_backoff() {
+        use crate::qmi::dsp::{DspTelemetrySnapshot, TmdDeviceInfo};
+
+        let mut dsp = DspTelemetrySnapshot::default();
+        // No drop -> None
+        assert_eq!(annotate_mimo_rank_drop_warning(4, 4, &dsp), None);
+        assert_eq!(annotate_mimo_rank_drop_warning(2, 4, &dsp), None);
+        assert_eq!(annotate_mimo_rank_drop_warning(1, 1, &dsp), None);
+        assert_eq!(annotate_mimo_rank_drop_warning(4, 0, &dsp), None);
+
+        // Drop without thermal/SAR backoff -> plain warning
+        let plain = annotate_mimo_rank_drop_warning(4, 2, &dsp).unwrap();
+        assert!(plain.contains("4x4 to 2x2"), "{plain}");
+        assert!(!plain.contains("thermal"), "{plain}");
+        assert!(!plain.contains("SAR"), "{plain}");
+
+        // Drop with active TMD thermal mitigation (> 0)
+        dsp.any_throttling = true;
+        dsp.tmd_devices.push(TmdDeviceInfo {
+            name: "pa".into(),
+            max_level: 3,
+            current_level: 2,
+            requested_level: 2,
+            throttling: true,
+        });
+        assert_eq!(dsp_thermal_mitigation_level(&dsp), 2);
+        let thermal = annotate_mimo_rank_drop_warning(4, 2, &dsp).unwrap();
+        assert!(thermal.contains("thermal mitigation level 2"), "{thermal}");
+        assert!(thermal.contains("[pa]"), "{thermal}");
+
+        // Drop with both thermal mitigation AND SAR backoff
+        dsp.sar_rf_state = Some(3);
+        let both = annotate_mimo_rank_drop_warning(4, 1, &dsp).unwrap();
+        assert!(both.contains("thermal mitigation level 2"), "{both}");
+        assert!(both.contains("SAR backoff state 3"), "{both}");
+
+        // Drop with SAR backoff only
+        dsp.any_throttling = false;
+        dsp.tmd_devices.clear();
+        assert_eq!(dsp_thermal_mitigation_level(&dsp), 0);
+        let sar_only = annotate_mimo_rank_drop_warning(4, 2, &dsp).unwrap();
+        assert!(sar_only.contains("SAR backoff state 3"), "{sar_only}");
+        assert!(!sar_only.contains("thermal"), "{sar_only}");
+    }
+
+    #[test]
+    fn has_cell_locks_detects_nr_arfcn_only_locks() {
+        let cfg = crate::state::DaemonSettings::default();
+        assert!(!has_cell_locks(&cfg, &[]));
+        assert!(has_cell_locks(&cfg, &["521310:30".into()]));
     }
 }

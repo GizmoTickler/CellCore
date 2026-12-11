@@ -1,19 +1,23 @@
 use std::{
     net::SocketAddr,
     os::fd::AsRawFd,
+    path::Path,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 
+use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
+use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpSocket, TcpStream},
     sync::watch,
     task::JoinSet,
 };
+use tokio_rustls::TlsConnector;
 
 use crate::{
     auth::now_secs,
@@ -28,7 +32,8 @@ mod mlab;
 pub const SPEEDTEST_HISTORY_PATH: &str = "/etc/cellcore/speedtest_history.json";
 
 const NATIVE_DEFAULT_HOST: &str = "speed.cloudflare.com";
-const NATIVE_DEFAULT_PORT: u16 = 80;
+const NATIVE_DEFAULT_PORT: u16 = 443;
+const NATIVE_HTTP_PORT: u16 = 80;
 const NATIVE_DL_STREAMS: usize = 8;
 const NATIVE_UL_STREAMS: usize = 6;
 const NATIVE_DL_CHUNK_BYTES: usize = 90_000_000;
@@ -36,6 +41,207 @@ const NATIVE_UL_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 const NATIVE_DL_SECS: u64 = 10;
 const NATIVE_UL_SECS: u64 = 8;
 const NATIVE_WARMUP_SECS: f64 = 2.0;
+
+pub const SERVER_ID_CLOUDFLARE_HTTPS: i64 = 1;
+pub const SERVER_ID_CLOUDFLARE_HTTP: i64 = 2;
+pub const SERVER_ID_MLAB_BASE: i64 = 100;
+
+/// Selectable speedtest target returned by `GET /api/v1/speedtest/servers`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeedtestServer {
+    pub id: i64,
+    pub engine: String,
+    pub name: String,
+    pub location: String,
+    pub host: String,
+    pub port: u16,
+    pub tls: bool,
+}
+
+/// Built-in Cloudflare targets (HTTPS `:443` primary to bypass carrier port-80 proxies,
+/// plus explicit HTTP `:80` fallback).
+pub fn builtin_servers() -> Vec<SpeedtestServer> {
+    vec![
+        SpeedtestServer {
+            id: SERVER_ID_CLOUDFLARE_HTTPS,
+            engine: "cloudflare".into(),
+            name: "Cloudflare Edge (HTTPS :443)".into(),
+            location: "Anycast Edge (TLS)".into(),
+            host: NATIVE_DEFAULT_HOST.into(),
+            port: NATIVE_DEFAULT_PORT,
+            tls: true,
+        },
+        SpeedtestServer {
+            id: SERVER_ID_CLOUDFLARE_HTTP,
+            engine: "cloudflare-http".into(),
+            name: "Cloudflare Edge (HTTP :80)".into(),
+            location: "Anycast Edge (Plaintext)".into(),
+            host: NATIVE_DEFAULT_HOST.into(),
+            port: NATIVE_HTTP_PORT,
+            tls: false,
+        },
+    ]
+}
+
+/// Discover selectable speedtest targets: Cloudflare HTTPS `:443`, Cloudflare HTTP `:80`,
+/// and the nearest M-Lab NDT7 machines (gracefully returning built-in Cloudflare targets if offline).
+#[allow(dead_code)]
+pub async fn list_servers() -> Vec<SpeedtestServer> {
+    let mut servers = builtin_servers();
+    let bind = crate::vpn::bypass_iface();
+    let url = format!(
+        "https://locate.measurementlab.net/v2/nearest/ndt/ndt7?client_name=cellcore&client_version={}",
+        env!("CARGO_PKG_VERSION")
+    );
+    let mut args: Vec<&str> = vec!["-fsS", "--proto", "=https", "--max-time", "5", "--max-filesize", "65536"];
+    if let Some(dev) = bind.as_deref() {
+        args.extend(["--interface", dev]);
+    }
+    args.push(&url);
+    if let Ok(body) = crate::uci::run_cmd("curl", &args, Duration::from_secs(6)).await
+        && let Ok(targets) = mlab::parse_locate(body.as_bytes())
+    {
+        for (idx, t) in targets.into_iter().take(4).enumerate() {
+            let loc = match (t.city.is_empty(), t.country.is_empty()) {
+                (false, false) => format!("{}, {}", t.city, t.country),
+                (false, true) => t.city.clone(),
+                (true, false) => t.country.clone(),
+                (true, true) => "Nearest M-Lab".into(),
+            };
+            servers.push(SpeedtestServer {
+                id: SERVER_ID_MLAB_BASE + idx as i64,
+                engine: "mlab".into(),
+                name: format!("M-Lab NDT7 ({})", t.machine),
+                location: loc,
+                host: t.machine,
+                port: 80,
+                tls: false,
+            });
+        }
+    }
+    servers
+}
+
+static CLOUDFLARE_TLS_CFG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+
+fn build_system_tls_client_config() -> Result<Arc<rustls::ClientConfig>, String> {
+    let mut roots = rustls::RootCertStore::empty();
+    let bundle_paths = [
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/ssl/cert.pem",
+        "/etc/ssl/certs/ca-bundle.crt",
+    ];
+    for p in bundle_paths {
+        if Path::new(p).exists()
+            && let Ok(iter) = CertificateDer::pem_file_iter(p)
+        {
+            for cert in iter.flatten() {
+                let _ = roots.add(cert);
+            }
+            if !roots.is_empty() {
+                break;
+            }
+        }
+    }
+    if roots.is_empty()
+        && let Ok(rd) = std::fs::read_dir("/etc/ssl/certs")
+    {
+        for ent in rd.flatten() {
+            let path = ent.path();
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| matches!(e, "pem" | "crt"))
+                && let Ok(iter) = CertificateDer::pem_file_iter(&path)
+            {
+                for cert in iter.flatten() {
+                    let _ = roots.add(cert);
+                }
+            }
+        }
+    }
+    if roots.is_empty() {
+        return Err("No system CA root certificates found in /etc/ssl/certs".into());
+    }
+    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| format!("TLS protocol config: {e}"))?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    Ok(Arc::new(cfg))
+}
+
+fn cloudflare_tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
+    CLOUDFLARE_TLS_CFG
+        .get_or_init(build_system_tls_client_config)
+        .clone()
+}
+
+/// Transport stream for Cloudflare measurement connections: plaintext HTTP `:80`
+/// or TLS-encrypted HTTPS `:443` (default, bypassing carrier port-80 transparent proxies).
+enum NativeStream {
+    Plain(TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+impl NativeStream {
+    async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read(buf).await,
+            Self::Tls(s) => s.read(buf).await,
+        }
+    }
+
+    async fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        match self {
+            Self::Plain(s) => s.write_all(buf).await,
+            Self::Tls(s) => s.write_all(buf).await,
+        }
+    }
+
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        match self {
+            Self::Plain(s) => s.as_raw_fd(),
+            Self::Tls(s) => s.get_ref().0.as_raw_fd(),
+        }
+    }
+
+    fn plain_tcp(&self) -> Option<&TcpStream> {
+        match self {
+            Self::Plain(s) => Some(s),
+            Self::Tls(_) => None,
+        }
+    }
+}
+
+async fn connect_native_stream(
+    addr: SocketAddr,
+    host: &str,
+    use_tls: bool,
+    tls_cfg: Option<&Arc<rustls::ClientConfig>>,
+    bypass_dev: Option<&str>,
+    notsent_lowat: Option<i32>,
+) -> Result<NativeStream, String> {
+    let tcp = connect_native_socket(addr, bypass_dev, notsent_lowat).await?;
+    if !use_tls {
+        return Ok(NativeStream::Plain(tcp));
+    }
+    let cfg = match tls_cfg {
+        Some(c) => Arc::clone(c),
+        None => cloudflare_tls_config()?,
+    };
+    let server_name = ServerName::try_from(host.to_string())
+        .map_err(|_| format!("invalid TLS server name {host:?}"))?;
+    let connector = TlsConnector::from(cfg);
+    let tls = tokio::time::timeout(Duration::from_secs(5), connector.connect(server_name, tcp))
+        .await
+        .map_err(|_| "TLS handshake timed out".to_string())?
+        .map_err(|e| format!("TLS handshake failed: {e}"))?;
+    Ok(NativeStream::Tls(Box::new(tls)))
+}
 
 /// Grace period after a local speedtest ends during which rmnet byte deltas
 /// are still draining and must not falsely trip failover or standby-leak alerts.
@@ -241,20 +447,24 @@ async fn finish_speedtest_slot(state: &AppState, run_id: u64) -> bool {
 /// Which servers a speed test measures against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Engine {
-    /// Cloudflare's edge (`speed.cloudflare.com`); recorded as `native`.
+    /// Cloudflare's edge over HTTPS `:443` (`speed.cloudflare.com`); recorded as `native`.
     Cloudflare,
+    /// Cloudflare's edge over plaintext HTTP `:80` (explicit fallback target).
+    CloudflareHttp,
     /// The nearest M-Lab (Measurement Lab) NDT7 server.
     Mlab,
 }
 
 impl Engine {
-    /// `auto`, `native`, `cloudflare` or nothing: Cloudflare; `mlab` (`m-lab`, `ndt7`): M-Lab.
+    /// `auto`, `native`, `cloudflare`, `cloudflare-https`, `https` or nothing: Cloudflare HTTPS `:443`;
+    /// `cloudflare-http` / `http`: Cloudflare HTTP `:80`; `mlab` (`m-lab`, `ndt7`): M-Lab.
     pub fn parse(s: Option<&str>) -> Result<Self, String> {
         match s.map(str::trim).unwrap_or("") {
-            "" | "auto" | "native" | "cloudflare" => Ok(Self::Cloudflare),
+            "" | "auto" | "native" | "cloudflare" | "cloudflare-https" | "https" => Ok(Self::Cloudflare),
+            "cloudflare-http" | "http" => Ok(Self::CloudflareHttp),
             "mlab" | "m-lab" | "ndt7" => Ok(Self::Mlab),
             "ookla" => Err("Ookla is no longer offered: its terms do not allow it on a modem (use \"cloudflare\" or \"mlab\")".into()),
-            other => Err(format!("Unsupported speedtest engine {other:?} (use \"cloudflare\" or \"mlab\")")),
+            other => Err(format!("Unsupported speedtest engine {other:?} (use \"cloudflare\", \"cloudflare-http\", or \"mlab\")")),
         }
     }
 }
@@ -269,16 +479,43 @@ pub fn parse_start(engine: Option<&str>, server_id: Option<i64>) -> Result<Engin
     Ok(engine)
 }
 
+/// Resolve a multi-server selection request (`GET /api/v1/speedtest/servers` IDs)
+/// to an `Engine`: `1` = Cloudflare HTTPS `:443`, `2` = Cloudflare HTTP `:80`,
+/// `>= 100` = M-Lab NDT7, `None` = `Engine::parse(engine)`.
+#[allow(dead_code)]
+pub fn resolve_start_target(engine: Option<&str>, server_id: Option<i64>) -> Result<Engine, String> {
+    match server_id {
+        None => Engine::parse(engine),
+        Some(SERVER_ID_CLOUDFLARE_HTTPS) => Ok(Engine::Cloudflare),
+        Some(SERVER_ID_CLOUDFLARE_HTTP) => Ok(Engine::CloudflareHttp),
+        Some(id) if id >= SERVER_ID_MLAB_BASE => Ok(Engine::Mlab),
+        Some(other) => Err(format!(
+            "Unsupported serverId {other} (expected 1=Cloudflare HTTPS, 2=Cloudflare HTTP, or >=100=M-Lab)"
+        )),
+    }
+}
+
 /// What one run measures against.
 enum RunPlan {
-    Cloudflare { host: String, port: u16 },
+    Cloudflare {
+        host: String,
+        port: u16,
+        use_tls: bool,
+        tls_cfg: Option<Arc<rustls::ClientConfig>>,
+    },
     /// `targets`: the machines to use (from M-Lab's locate service when `None`).
     Mlab { targets: Option<Vec<mlab::Target>> },
 }
 
 /// The wire protocol the transfer streams and latency probes speak.
 enum Proto {
-    Cloudflare { host: String, meas_id: u64, probe_path: ProbePath },
+    Cloudflare {
+        host: String,
+        use_tls: bool,
+        tls_cfg: Option<Arc<rustls::ClientConfig>>,
+        meas_id: u64,
+        probe_path: ProbePath,
+    },
     /// One WebSocket per direction (the NDT7 design); latency comes from
     /// the server's TCP_INFO (download) and ours (upload).
     Mlab(Arc<mlab::Session>),
@@ -286,7 +523,18 @@ enum Proto {
 
 pub async fn start_speedtest(state: AppState, engine: Engine) -> Result<(), String> {
     let plan = match engine {
-        Engine::Cloudflare => RunPlan::Cloudflare { host: NATIVE_DEFAULT_HOST.to_string(), port: NATIVE_DEFAULT_PORT },
+        Engine::Cloudflare => RunPlan::Cloudflare {
+            host: NATIVE_DEFAULT_HOST.to_string(),
+            port: NATIVE_DEFAULT_PORT,
+            use_tls: true,
+            tls_cfg: None,
+        },
+        Engine::CloudflareHttp => RunPlan::Cloudflare {
+            host: NATIVE_DEFAULT_HOST.to_string(),
+            port: NATIVE_HTTP_PORT,
+            use_tls: false,
+            tls_cfg: None,
+        },
         Engine::Mlab => RunPlan::Mlab { targets: None },
     };
     start_run(state, plan, None).await
@@ -407,7 +655,7 @@ enum ProbeErr {
     Transport(String),
 }
 
-async fn read_http_headers_typed(stream: &mut TcpStream) -> Result<(String, Vec<u8>), ProbeErr> {
+async fn read_http_headers_typed(stream: &mut NativeStream) -> Result<(String, Vec<u8>), ProbeErr> {
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 1024];
     loop {
@@ -446,11 +694,34 @@ async fn read_http_headers_typed(stream: &mut TcpStream) -> Result<(String, Vec<
     }
 }
 
-async fn read_http_headers(stream: &mut TcpStream) -> Result<(String, Vec<u8>), String> {
+async fn read_http_headers(stream: &mut NativeStream) -> Result<(String, Vec<u8>), String> {
     read_http_headers_typed(stream).await.map_err(|e| match e {
         ProbeErr::KeepAliveClosed => "keep-alive closed".into(),
         ProbeErr::Transport(s) => s,
     })
+}
+
+async fn read_tcp_http_headers(stream: &mut TcpStream) -> Result<(String, Vec<u8>), String> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 1024];
+    loop {
+        let n = tokio::time::timeout(Duration::from_secs(4), stream.read(&mut tmp))
+            .await
+            .map_err(|_| "header timeout".to_string())?
+            .map_err(|e| format!("header read: {e}"))?;
+        if n == 0 {
+            return Err("unexpected EOF reading HTTP headers".into());
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let hdr = String::from_utf8_lossy(&buf[..pos]).to_string();
+            let rest = buf[pos + 4..].to_vec();
+            return Ok((hdr, rest));
+        }
+        if buf.len() > 16384 {
+            return Err("HTTP response headers too large".into());
+        }
+    }
 }
 
 fn parse_content_length(headers: &str) -> Option<usize> {
@@ -476,7 +747,7 @@ enum ProbePath {
 }
 
 async fn probe_http_rtt_typed(
-    stream: &mut TcpStream,
+    stream: &mut NativeStream,
     host: &str,
     meas_id: u64,
     path: ProbePath,
@@ -534,7 +805,7 @@ async fn probe_http_rtt_typed(
 }
 
 async fn probe_http_rtt(
-    stream: &mut TcpStream,
+    stream: &mut NativeStream,
     host: &str,
     meas_id: u64,
     path: ProbePath,
@@ -547,9 +818,12 @@ async fn probe_http_rtt(
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn native_dl_worker(
     addr: SocketAddr,
     host: String,
+    use_tls: bool,
+    tls_cfg: Option<Arc<rustls::ClientConfig>>,
     meas_id: u64,
     bypass_dev: Option<String>,
     bytes_total: Arc<AtomicU64>,
@@ -563,11 +837,11 @@ async fn native_dl_worker(
         // Receive window is left to tcp_rmem autotuning (see connect_native_socket).
         let conn = tokio::select! {
             _ = stop_rx.changed() => break,
-            res = connect_native_socket(addr, bypass_dev.as_deref(), None) => res,
+            res = connect_native_stream(addr, &host, use_tls, tls_cfg.as_ref(), bypass_dev.as_deref(), None) => res,
         };
-        // Payload is only counted, never inspected: discard it in the kernel. Falls back
-        // to reading into `buf` if this kernel refuses the copy-free discard.
-        let mut discard_in_kernel = true;
+        // Payload is only counted, never inspected: discard it in the kernel on plain TCP.
+        // TLS streams decrypt into `buf` (and plain TCP falls back to `buf` if kernel refuses MSG_TRUNC).
+        let mut discard_in_kernel = !use_tls;
         let Ok(mut stream) = conn else {
             tokio::select! {
                 _ = stop_rx.changed() => break,
@@ -610,10 +884,11 @@ async fn native_dl_worker(
                 tokio::select! {
                     _ = stop_rx.changed() => break,
                     res = async {
-                        if discard_in_kernel {
-                            discard_received(&stream, DL_DISCARD_MAX_BYTES.min(target - got)).await
+                        if discard_in_kernel && let Some(tcp) = stream.plain_tcp() {
+                            discard_received(tcp, DL_DISCARD_MAX_BYTES.min(target - got)).await
                         } else {
-                            stream.read(&mut buf).await
+                            let take = buf.len().min(target - got);
+                            stream.read(&mut buf[..take]).await
                         }
                     } => {
                         match res {
@@ -697,9 +972,12 @@ pub fn compute_probe_loss_pct(sent: u64, failed: u64) -> Option<f64> {
     Some(round2(((failed.min(sent) as f64) / (sent as f64)) * 100.0))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn native_ul_worker(
     addr: SocketAddr,
     host: String,
+    use_tls: bool,
+    tls_cfg: Option<Arc<rustls::ClientConfig>>,
     meas_id: u64,
     bypass_dev: Option<String>,
     payload: Arc<[u8]>,
@@ -714,7 +992,7 @@ async fn native_ul_worker(
         // show a fake initial buffer-fill spike followed by a drain stall.
         let conn = tokio::select! {
             _ = stop_rx.changed() => break,
-            res = connect_native_socket(addr, bypass_dev.as_deref(), Some(128 * 1024)) => res,
+            res = connect_native_stream(addr, &host, use_tls, tls_cfg.as_ref(), bypass_dev.as_deref(), Some(128 * 1024)) => res,
         };
         let Ok(mut stream) = conn else {
             tokio::select! {
@@ -813,13 +1091,16 @@ async fn native_ul_worker(
     }
 }
 
-/// Probe a single HTTP RTT, transparently reconnecting once when the remote
+/// Probe a single HTTP(S) RTT, transparently reconnecting once when the remote
 /// server closes an idle/max-requests keep-alive socket so normal keep-alive
 /// recycles are never miscounted as packet loss.
+#[allow(clippy::too_many_arguments)]
 async fn probe_once_with_keepalive_retry(
-    stream_opt: &mut Option<TcpStream>,
+    stream_opt: &mut Option<NativeStream>,
     addr: SocketAddr,
     host: &str,
+    use_tls: bool,
+    tls_cfg: Option<&Arc<rustls::ClientConfig>>,
     meas_id: u64,
     bypass_dev: Option<&str>,
     path: ProbePath,
@@ -827,7 +1108,7 @@ async fn probe_once_with_keepalive_retry(
     let mut reused = stream_opt.is_some();
     for _attempt in 0..2 {
         if stream_opt.is_none() {
-            match connect_native_socket(addr, bypass_dev, None).await {
+            match connect_native_stream(addr, host, use_tls, tls_cfg, bypass_dev, None).await {
                 Ok(s) => {
                     *stream_opt = Some(s);
                     reused = false;
@@ -866,6 +1147,8 @@ async fn probe_once_with_keepalive_retry(
 async fn native_loaded_ping_worker(
     addr: SocketAddr,
     host: String,
+    use_tls: bool,
+    tls_cfg: Option<Arc<rustls::ClientConfig>>,
     meas_id: u64,
     bypass_dev: Option<String>,
     probe_path: ProbePath,
@@ -874,7 +1157,7 @@ async fn native_loaded_ping_worker(
     probes_failed: Arc<AtomicU64>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
-    let mut stream_opt: Option<TcpStream> = None;
+    let mut stream_opt: Option<NativeStream> = None;
     while !*stop_rx.borrow() {
         let res = tokio::select! {
             _ = stop_rx.changed() => break,
@@ -882,6 +1165,8 @@ async fn native_loaded_ping_worker(
                 &mut stream_opt,
                 addr,
                 &host,
+                use_tls,
+                tls_cfg.as_ref(),
                 meas_id,
                 bypass_dev.as_deref(),
                 probe_path,
@@ -932,7 +1217,17 @@ async fn start_native_speedtest(
     port: u16,
     custom_durations: Option<NativePhaseDurations>,
 ) -> Result<(), String> {
-    start_run(state, RunPlan::Cloudflare { host, port }, custom_durations).await
+    start_run(
+        state,
+        RunPlan::Cloudflare {
+            host,
+            port,
+            use_tls: false,
+            tls_cfg: None,
+        },
+        custom_durations,
+    )
+    .await
 }
 
 async fn start_run(state: AppState, plan: RunPlan, custom_durations: Option<NativePhaseDurations>) -> Result<(), String> {
@@ -966,9 +1261,13 @@ async fn start_run(state: AppState, plan: RunPlan, custom_durations: Option<Nati
             ..Default::default()
         };
         match &plan {
-            RunPlan::Cloudflare { .. } => {
+            RunPlan::Cloudflare { use_tls, .. } => {
                 live.engine = Some("native".into());
-                live.server_name = Some("Cloudflare Edge (Native Rust)".into());
+                live.server_name = Some(if *use_tls {
+                    "Cloudflare Edge (HTTPS :443)".into()
+                } else {
+                    "Cloudflare Edge (HTTP :80)".into()
+                });
                 live.isp = Some("Cloudflare Anycast".into());
             }
             RunPlan::Mlab { .. } => {
@@ -982,8 +1281,18 @@ async fn start_run(state: AppState, plan: RunPlan, custom_durations: Option<Nati
 
     tokio::spawn(async move {
         let res = match plan {
-            RunPlan::Cloudflare { host, port } => {
-                run_native_pipeline(&state, &host, port, &hist_path, custom.unwrap_or_default(), cancel_rx).await
+            RunPlan::Cloudflare { host, port, use_tls, tls_cfg } => {
+                run_native_pipeline(
+                    &state,
+                    &host,
+                    port,
+                    use_tls,
+                    tls_cfg,
+                    &hist_path,
+                    custom.unwrap_or_default(),
+                    cancel_rx,
+                )
+                .await
             }
             RunPlan::Mlab { targets } => mlab::run_pipeline(&state, targets, &hist_path, custom, cancel_rx).await,
         };
@@ -1002,10 +1311,13 @@ async fn start_run(state: AppState, plan: RunPlan, custom_durations: Option<Nati
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_native_pipeline(
     state: &AppState,
     host: &str,
     port: u16,
+    use_tls: bool,
+    tls_cfg: Option<Arc<rustls::ClientConfig>>,
     hist_path: &str,
     durs: NativePhaseDurations,
     mut cancel_rx: watch::Receiver<bool>,
@@ -1026,7 +1338,7 @@ async fn run_native_pipeline(
     }
 
     // Iterate all resolved SocketAddrs (IPv4 + IPv6) until one connects cleanly.
-    let mut connected: Option<(SocketAddr, Option<String>, TcpStream)> = None;
+    let mut connected: Option<(SocketAddr, Option<String>, NativeStream)> = None;
     let mut last_err = format!("Failed to connect to {host}");
     for cand in addrs {
         if *cancel_rx.borrow() {
@@ -1039,7 +1351,7 @@ async fn run_native_pipeline(
         };
         let conn_res = tokio::select! {
             _ = cancel_rx.changed() => return Ok(()),
-            res = connect_native_socket(cand, bypass_dev.as_deref(), None) => res,
+            res = connect_native_stream(cand, host, use_tls, tls_cfg.as_ref(), bypass_dev.as_deref(), None) => res,
         };
         match conn_res {
             Ok(stream) => {
@@ -1063,7 +1375,7 @@ async fn run_native_pipeline(
     let probes_sent = Arc::new(AtomicU64::new(0));
     let probes_failed = Arc::new(AtomicU64::new(0));
 
-    let mut ping_opt: Option<TcpStream> = Some(ping_stream);
+    let mut ping_opt: Option<NativeStream> = Some(ping_stream);
     let mut probe_path = ProbePath::CfTrace;
     for i in 0..10 {
         if *cancel_rx.borrow() {
@@ -1082,7 +1394,15 @@ async fn run_native_pipeline(
                     // Fallback for custom/mock servers that do not expose /cdn-cgi/trace.
                     probe_path = ProbePath::DownZero;
                     ping_opt = None;
-                    let mut s2 = connect_native_socket(addr, bypass_dev.as_deref(), None).await?;
+                    let mut s2 = connect_native_stream(
+                        addr,
+                        host,
+                        use_tls,
+                        tls_cfg.as_ref(),
+                        bypass_dev.as_deref(),
+                        None,
+                    )
+                    .await?;
                     let (_rtt, h, b, clean) =
                         probe_http_rtt(&mut s2, host, meas_id, ProbePath::DownZero).await?;
                     if clean && !header_requests_close(&h) {
@@ -1110,6 +1430,8 @@ async fn run_native_pipeline(
             &mut ping_opt,
             addr,
             host,
+            use_tls,
+            tls_cfg.as_ref(),
             meas_id,
             bypass_dev.as_deref(),
             probe_path,
@@ -1139,7 +1461,13 @@ async fn run_native_pipeline(
     let idle_jitter = compute_jitter(&idle_rtts);
 
     // --- Phase 2: Multi-Stream Download + Loaded Latency ---
-    let proto = Proto::Cloudflare { host: host.to_string(), meas_id, probe_path };
+    let proto = Proto::Cloudflare {
+        host: host.to_string(),
+        use_tls,
+        tls_cfg,
+        meas_id,
+        probe_path,
+    };
     let (dl_mbps, dl_iqm) = run_native_transfer_phase(
         state,
         addr,
@@ -1197,8 +1525,16 @@ async fn run_native_pipeline(
             probes_sent: probes_sent.load(Ordering::Relaxed),
             probes_failed: probes_failed.load(Ordering::Relaxed),
             isp: Some("Cloudflare Anycast".into()),
-            server_id: None,
-            server_name: Some("Cloudflare Edge (Native Rust)".to_string()),
+            server_id: Some(if use_tls {
+                SERVER_ID_CLOUDFLARE_HTTPS
+            } else {
+                SERVER_ID_CLOUDFLARE_HTTP
+            }),
+            server_name: Some(if use_tls {
+                "Cloudflare Edge (HTTPS :443)".to_string()
+            } else {
+                "Cloudflare Edge (HTTP :80)".to_string()
+            }),
             server_location: colo.map(|c| format!("PoP {c}")).or_else(|| Some("Anycast Edge".into())),
             external_ip: ext_ip,
         },
@@ -1324,11 +1660,30 @@ async fn run_native_transfer_phase(
         let dev = bypass_dev.clone();
         let payload = ul_payload.as_ref().map(Arc::clone);
         match (proto, payload) {
-            (Proto::Cloudflare { host, meas_id, .. }, None) => {
-                workers.spawn(native_dl_worker(addr, host.clone(), *meas_id, dev, b, rx));
+            (Proto::Cloudflare { host, use_tls, tls_cfg, meas_id, .. }, None) => {
+                workers.spawn(native_dl_worker(
+                    addr,
+                    host.clone(),
+                    *use_tls,
+                    tls_cfg.clone(),
+                    *meas_id,
+                    dev,
+                    b,
+                    rx,
+                ));
             }
-            (Proto::Cloudflare { host, meas_id, .. }, Some(payload)) => {
-                workers.spawn(native_ul_worker(addr, host.clone(), *meas_id, dev, payload, b, rx));
+            (Proto::Cloudflare { host, use_tls, tls_cfg, meas_id, .. }, Some(payload)) => {
+                workers.spawn(native_ul_worker(
+                    addr,
+                    host.clone(),
+                    *use_tls,
+                    tls_cfg.clone(),
+                    *meas_id,
+                    dev,
+                    payload,
+                    b,
+                    rx,
+                ));
             }
             (Proto::Mlab(session), None) => {
                 let samples = Arc::clone(&rtt_samples);
@@ -1345,17 +1700,19 @@ async fn run_native_transfer_phase(
     }
     let samples = Arc::clone(&rtt_samples);
     match proto {
-        Proto::Cloudflare { host, meas_id, probe_path } => {
+        Proto::Cloudflare { host, use_tls, tls_cfg, meas_id, probe_path } => {
             workers.spawn(native_loaded_ping_worker(
-            addr,
-            host.clone(),
-            *meas_id,
-            bypass_dev,
-            *probe_path,
-            samples,
-            probes_sent,
-            probes_failed,
-            phase_stop_rx,
+                addr,
+                host.clone(),
+                *use_tls,
+                tls_cfg.clone(),
+                *meas_id,
+                bypass_dev,
+                *probe_path,
+                samples,
+                probes_sent,
+                probes_failed,
+                phase_stop_rx,
             ));
         }
         Proto::Mlab(_) => {
@@ -1490,7 +1847,7 @@ fn process_cpu_time() -> Duration {
 async fn bench_loopback_serve(mut sock: TcpStream) {
     let chunk = vec![0x5au8; 256 * 1024];
     let mut sink = vec![0u8; 256 * 1024];
-    while let Ok((hdr, rest)) = read_http_headers(&mut sock).await {
+    while let Ok((hdr, rest)) = read_tcp_http_headers(&mut sock).await {
         let first = hdr.lines().next().unwrap_or("");
         if first.starts_with("GET /__down") {
             let head =
@@ -1569,6 +1926,8 @@ pub async fn bench_loopback() -> Result<String, String> {
                 workers.spawn(native_ul_worker(
                     addr,
                     "127.0.0.1".into(),
+                    false,
+                    None,
                     i as u64,
                     None,
                     payload.clone(),
@@ -1576,7 +1935,16 @@ pub async fn bench_loopback() -> Result<String, String> {
                     stop_rx,
                 ));
             } else {
-                workers.spawn(native_dl_worker(addr, "127.0.0.1".into(), i as u64, None, bytes, stop_rx));
+                workers.spawn(native_dl_worker(
+                    addr,
+                    "127.0.0.1".into(),
+                    false,
+                    None,
+                    i as u64,
+                    None,
+                    bytes,
+                    stop_rx,
+                ));
             }
         }
         tokio::time::sleep(BENCH_LOOPBACK_PHASE).await;
@@ -1719,7 +2087,7 @@ mod tests {
                 count += 1;
                 let announce_close = count % 2 == 1;
                 tokio::spawn(async move {
-                    if read_http_headers(&mut sock).await.is_ok() {
+                    if read_tcp_http_headers(&mut sock).await.is_ok() {
                         let resp = if announce_close {
                             "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                         } else {
@@ -1732,12 +2100,14 @@ mod tests {
             }
         });
 
-        let mut stream_opt: Option<TcpStream> = None;
+        let mut stream_opt: Option<NativeStream> = None;
         for _ in 0..6 {
             let rtt = probe_once_with_keepalive_retry(
                 &mut stream_opt,
                 addr,
                 "127.0.0.1",
+                false,
+                None,
                 42,
                 None,
                 ProbePath::CfTrace,
@@ -1768,7 +2138,7 @@ mod tests {
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
                     loop {
-                        let Ok((hdr, rest)) = read_http_headers(&mut sock).await else {
+                        let Ok((hdr, rest)) = read_tcp_http_headers(&mut sock).await else {
                             break;
                         };
                         let first = hdr.lines().next().unwrap_or("");
@@ -2007,5 +2377,30 @@ mod tests {
             let rate: f64 = line.split("mbit_per_s=").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
             assert!(rate > 50.0, "{line}");
         }
+    }
+
+    #[test]
+    fn multi_server_selection_defaults_to_cloudflare_https_443() {
+        let servers = builtin_servers();
+        assert_eq!(servers.len(), 2);
+        assert_eq!(servers[0].id, SERVER_ID_CLOUDFLARE_HTTPS);
+        assert_eq!(servers[0].port, 443);
+        assert!(servers[0].tls);
+        assert_eq!(servers[0].engine, "cloudflare");
+        assert_eq!(servers[1].id, SERVER_ID_CLOUDFLARE_HTTP);
+        assert_eq!(servers[1].port, 80);
+        assert!(!servers[1].tls);
+        assert_eq!(servers[1].engine, "cloudflare-http");
+
+        assert_eq!(Engine::parse(Some("cloudflare")), Ok(Engine::Cloudflare));
+        assert_eq!(Engine::parse(Some("https")), Ok(Engine::Cloudflare));
+        assert_eq!(Engine::parse(Some("cloudflare-http")), Ok(Engine::CloudflareHttp));
+        assert_eq!(Engine::parse(Some("http")), Ok(Engine::CloudflareHttp));
+
+        assert_eq!(resolve_start_target(None, None), Ok(Engine::Cloudflare));
+        assert_eq!(resolve_start_target(None, Some(SERVER_ID_CLOUDFLARE_HTTPS)), Ok(Engine::Cloudflare));
+        assert_eq!(resolve_start_target(None, Some(SERVER_ID_CLOUDFLARE_HTTP)), Ok(Engine::CloudflareHttp));
+        assert_eq!(resolve_start_target(None, Some(SERVER_ID_MLAB_BASE)), Ok(Engine::Mlab));
+        assert!(resolve_start_target(None, Some(42)).is_err());
     }
 }

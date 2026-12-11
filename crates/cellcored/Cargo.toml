@@ -1,6 +1,6 @@
 [package]
 name = "cellcored"
-version = "3.1.3"
+version = "4.0.0"
 edition = "2024"
 license = "GPL-3.0-only"
 repository = "https://github.com/GizmoTickler/CellCore"
@@ -13,7 +13,9 @@ path = "src/main.rs"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "process", "fs", "io-util", "signal"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "ws", "tokio", "query", "matched-path"] }
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.6", features = ["fs", "compression-br", "compression-gzip", "set-header"] }
+tower-http = { version = "0.6", features = ["compression-gzip", "set-header"] }
+brotli-decompressor = "6"
+ring = "0.17"
 hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "client-legacy", "http1", "http2"] }
 futures-util = "0.3"

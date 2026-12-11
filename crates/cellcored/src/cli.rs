@@ -499,15 +499,268 @@ fn marker_version() -> &'static str {
         .trim_end_matches(';')
 }
 
+/// Canonical list of the 20 operational CLI domains supported by `cellctl`.
+/// Kept in lockstep with `parse_cellctl_args`, `run_cellctl`, help output, and
+/// the `cli_domain_parity` integration test.
+pub const CLI_DOMAINS: &[&str] = &[
+    "status",
+    "phy-capacity",
+    "rrc-wake",
+    "dataplane",
+    "bands",
+    "mode",
+    "tuning",
+    "lock",
+    "revert",
+    "scan",
+    "profiles",
+    "sim",
+    "tunnels",
+    "events",
+    "failover",
+    "tokens",
+    "totp",
+    "sms",
+    "backup",
+    "safe-mode",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedCellctl {
+    pub command: String,
+    pub args: Vec<String>,
+    pub json: bool,
+}
+
+/// Parse `cellctl` CLI arguments, accepting global `--json` in any position
+/// (e.g. `cellctl --json status` or `cellctl status --json`) and validating
+/// domain-level subcommands.
+pub(crate) fn parse_cellctl_args(raw: &[String]) -> Result<ParsedCellctl, String> {
+    let mut json = false;
+    let mut rest = Vec::with_capacity(raw.len());
+    for a in raw {
+        if a == "--json" {
+            json = true;
+        } else {
+            rest.push(a.clone());
+        }
+    }
+    let (command, args) = match rest.split_first() {
+        Some((first, tail)) => (first.clone(), tail.to_vec()),
+        None => ("status".to_string(), Vec::new()),
+    };
+    validate_domain_args(&command, &args)?;
+    Ok(ParsedCellctl { command, args, json })
+}
+
+fn validate_domain_args(command: &str, args: &[String]) -> Result<(), String> {
+    let first = args.first().map(String::as_str);
+    match command {
+        "phy-capacity" => {
+            for a in args {
+                if a != "--watch" {
+                    return Err(format!("unknown phy-capacity flag: {a}"));
+                }
+            }
+        }
+        "rrc-wake" => {
+            if !args.is_empty() {
+                return Err(format!("unexpected rrc-wake argument: {}", args[0]));
+            }
+        }
+        "dataplane" => {
+            if let Some(act) = first
+                && !matches!(act, "status" | "profiles" | "config" | "reconnect")
+            {
+                return Err(format!("unknown dataplane action: {act} (expected status|profiles|config|reconnect)"));
+            }
+        }
+        "bands" => {
+            if let Some(act) = first
+                && !matches!(act, "get" | "set" | "reset")
+            {
+                return Err(format!("unknown bands action: {act} (expected get|set|reset)"));
+            }
+        }
+        "mode" => {
+            if let Some(act) = first
+                && !matches!(act, "get" | "set")
+            {
+                return Err(format!("unknown mode action: {act} (expected get|set)"));
+            }
+        }
+        "tuning" => {
+            if let Some(act) = first
+                && !matches!(act, "get" | "set")
+            {
+                return Err(format!("unknown tuning action: {act} (expected get|set)"));
+            }
+        }
+        "lock" => {
+            if let Some(act) = first
+                && !matches!(act, "status" | "set" | "clear" | "bypass")
+            {
+                return Err(format!("unknown lock action: {act} (expected status|set|clear|bypass)"));
+            }
+        }
+        "revert" => {
+            if let Some(act) = first
+                && !matches!(act, "status" | "keep" | "revert")
+            {
+                return Err(format!("unknown revert action: {act} (expected status|keep|revert)"));
+            }
+        }
+        "scan" => {
+            if let Some(act) = first
+                && !matches!(act, "start" | "status")
+            {
+                return Err(format!("unknown scan action: {act} (expected start|status)"));
+            }
+        }
+        "profiles" => {
+            if let Some(act) = first
+                && !matches!(act, "list" | "apply" | "save" | "delete")
+            {
+                return Err(format!("unknown profiles action: {act} (expected list|apply|save|delete)"));
+            }
+        }
+        "sim" => {
+            if let Some(act) = first
+                && !matches!(act, "status" | "switch")
+            {
+                return Err(format!("unknown sim action: {act} (expected status|switch)"));
+            }
+        }
+        "tunnels" => {
+            if let Some(tunnel) = first {
+                if !matches!(tunnel, "warp" | "cloudflared" | "tailscale") {
+                    return Err(format!("unknown tunnel: {tunnel} (expected warp|cloudflared|tailscale)"));
+                }
+                if let Some(act) = args.get(1).map(String::as_str)
+                    && !matches!(act, "status" | "start" | "stop" | "restart")
+                {
+                    return Err(format!("unknown tunnel action: {act} (expected status|start|stop|restart)"));
+                }
+            }
+        }
+        "events" => {
+            let mut i = 0;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--limit" => {
+                        let Some(val) = args.get(i + 1) else {
+                            return Err("--limit requires a positive integer".into());
+                        };
+                        val.parse::<usize>()
+                            .ok()
+                            .filter(|&n| n > 0)
+                            .ok_or_else(|| format!("invalid --limit value {val:?}"))?;
+                        i += 2;
+                    }
+                    s if s.starts_with("--limit=") => {
+                        let val = &s["--limit=".len()..];
+                        val.parse::<usize>()
+                            .ok()
+                            .filter(|&n| n > 0)
+                            .ok_or_else(|| format!("invalid --limit value {val:?}"))?;
+                        i += 1;
+                    }
+                    other => return Err(format!("unknown events flag: {other}")),
+                }
+            }
+        }
+        "failover" => {
+            if let Some(act) = first
+                && !matches!(act, "status" | "role" | "config")
+            {
+                return Err(format!("unknown failover action: {act} (expected status|role|config)"));
+            }
+        }
+        "tokens" => {
+            if let Some(act) = first
+                && !matches!(act, "list" | "create" | "revoke")
+            {
+                return Err(format!("unknown tokens action: {act} (expected list|create|revoke)"));
+            }
+        }
+        "totp" => {
+            if let Some(act) = first
+                && !matches!(act, "status" | "disable")
+            {
+                return Err(format!("unknown totp action: {act} (expected status|disable)"));
+            }
+        }
+        "sms" => {
+            if let Some(act) = first
+                && !matches!(act, "list" | "send" | "delete")
+            {
+                return Err(format!("unknown sms action: {act} (expected list|send|delete)"));
+            }
+        }
+        "backup" => {
+            if let Some(act) = first
+                && !matches!(act, "export" | "import")
+            {
+                return Err(format!("unknown backup action: {act} (expected export|import)"));
+            }
+        }
+        "safe-mode" => {
+            if let Some(act) = first
+                && !matches!(act, "status" | "exit")
+            {
+                return Err(format!("unknown safe-mode action: {act} (expected status|exit)"));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn cellctl_usage() -> String {
+    format!(
+        "Usage: cellctl [--json] <command> [args...]\n\
+         Operational domains ({}): {}\n\
+         Legacy & utility commands: version | metrics [--at] | at <CMD> | reconcile | \
+         dataplane-restore | verify | upgrade | acme | security | overlay | firmware-flash | \
+         speedtest [cloudflare|mlab|stop] | lan | wan-restart | modem-reset | reboot",
+        CLI_DOMAINS.len(),
+        CLI_DOMAINS.join(" | "),
+    )
+}
+
 pub fn run_cellctl(args: &[String]) -> i32 {
-    let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
+    let parsed = match parse_cellctl_args(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("cellctl: {e}\n{}", cellctl_usage());
+            return 2;
+        }
+    };
+    let sub = parsed.command.as_str();
+    let rest = &parsed.args;
+    let json = parsed.json;
+
     match sub {
-        "version" | "--version" | "-V" => {
-            println!("cellcored {} (RM551E-GL SDX75)", marker_version());
+        "help" | "-h" | "--help" => {
+            println!("{}", cellctl_usage());
             0
         }
-        "overlay" => crate::overlay::run_cli(&args[1..]),
-        "firmware-flash" => crate::firmware_ab::run_cli(&args[1..]),
+        "version" | "--version" | "-V" => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "version": marker_version(),
+                        "hardware": "RM551E-GL SDX75",
+                    })
+                );
+            } else {
+                println!("cellcored {} (RM551E-GL SDX75)", marker_version());
+            }
+            0
+        }
+        "overlay" => crate::overlay::run_cli(rest),
+        "firmware-flash" | "firmware-ab" => crate::firmware_ab::run_cli(rest),
         "reconcile" => {
             if let Ok(resp) = call_daemon_sync(&IpcRequest::Reconcile)
                 && resp.ok
@@ -525,7 +778,7 @@ pub fn run_cellctl(args: &[String]) -> i32 {
                 0
             }
             Ok(resp) => {
-                eprintln!("{}", resp.error.unwrap_or_else(|| "status failed".into()));
+                emit_cli_error(json, &resp.error.unwrap_or_else(|| "status failed".into()));
                 1
             }
             Err(_) => {
@@ -534,12 +787,44 @@ pub fn run_cellctl(args: &[String]) -> i32 {
                     Some(_lock) => direct_r10_status_fallback(started),
                     None => r10_status_without_at(started),
                 };
-                print!("{text}");
+                if json {
+                    let mut map = serde_json::Map::new();
+                    for line in text.lines() {
+                        if let Some((k, v)) = line.split_once('=') {
+                            map.insert(k.to_string(), serde_json::Value::String(v.to_string()));
+                        }
+                    }
+                    println!("{}", serde_json::Value::Object(map));
+                } else {
+                    print!("{text}");
+                }
                 0
             }
         },
+        "phy-capacity" => run_phy_capacity_cmd(rest, json),
+        "rrc-wake" => call_domain_ipc(&IpcRequest::RrcWake, IPC_ACTION_TIMEOUT, json),
+        "dataplane" => run_dataplane_cmd(rest, json),
+        "bands" => run_bands_cmd(rest, json),
+        "mode" => run_mode_cmd(rest, json),
+        "tuning" => run_tuning_cmd(rest, json),
+        "lock" => run_lock_cmd(rest, json),
+        "revert" => run_revert_cmd(rest, json),
+        "scan" => run_scan_cmd(rest, json),
+        "profiles" => run_profiles_cmd(rest, json),
+        "sim" => run_sim_cmd(rest, json),
+        "tunnels" => run_tunnels_cmd(rest, json),
+        "events" => run_events_cmd(rest, json),
+        "failover" => run_failover_cmd(rest, json),
+        "tokens" => run_tokens_cmd(rest, json),
+        "totp" => run_totp_cmd(rest, json),
+        "sms" => run_sms_cmd(rest, json),
+        "backup" => run_backup_cmd(rest, json),
+        "safe-mode" => run_safe_mode_cmd(rest, json),
+        "wan-restart" => print_ipc_output(&IpcRequest::R10WanRestart, IPC_ACTION_TIMEOUT),
+        "modem-reset" => print_ipc_output(&IpcRequest::R10ModemReset, IPC_ACTION_TIMEOUT),
+        "reboot" => print_ipc_output(&IpcRequest::R10Reboot, IPC_ACTION_TIMEOUT),
         "at" => {
-            let cmd = args[1..].join(" ");
+            let cmd = rest.join(" ");
             if cmd.trim().is_empty() {
                 eprintln!("Usage: cellctl at <AT_COMMAND>");
                 return 2;
@@ -549,20 +834,46 @@ pub fn run_cellctl(args: &[String]) -> i32 {
                 timeout_secs: Some(12),
             }) {
                 Ok(resp) => {
-                    println!("{}", resp.output);
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "ok": resp.ok,
+                                "command": cmd,
+                                "output": resp.output,
+                                "error": resp.error,
+                            })
+                        );
+                    } else {
+                        println!("{}", resp.output);
+                    }
                     if resp.ok { 0 } else { 1 }
                 }
                 Err(ipc_err) => match direct_exec(&cmd, Duration::from_secs(12)) {
                     Some(Ok(r)) => {
-                        println!("{}", r.body);
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::json!({
+                                    "ok": r.ok,
+                                    "command": cmd,
+                                    "output": r.body,
+                                })
+                            );
+                        } else {
+                            println!("{}", r.body);
+                        }
                         if r.ok { 0 } else { 1 }
                     }
                     Some(Err(e)) => {
-                        eprintln!("AT error: {e}");
+                        emit_cli_error(json, &format!("AT error: {e}"));
                         1
                     }
                     None => {
-                        eprintln!("cellcored is running but did not answer ({ipc_err}); not opening the AT device directly");
+                        emit_cli_error(
+                            json,
+                            &format!("cellcored is running but did not answer ({ipc_err}); not opening the AT device directly"),
+                        );
                         1
                     }
                 },
@@ -572,7 +883,7 @@ pub fn run_cellctl(args: &[String]) -> i32 {
         // counters and the per-command table instead. Always through IPC: a
         // daemon that is not running is an error, never started from here.
         "metrics" => {
-            let req = match args.get(1).map(String::as_str) {
+            let req = match rest.first().map(String::as_str) {
                 None => IpcRequest::Metrics,
                 Some("--at") => IpcRequest::AtStats,
                 Some(_) => {
@@ -584,11 +895,11 @@ pub fn run_cellctl(args: &[String]) -> i32 {
         }
         // Development aid (scripts/dev/bench-modem.sh): serialisation timings
         // measured inside the running daemon. Not listed in the usage text.
-        "bench" if args.get(1).map(String::as_str) == Some("speedtest") => {
+        "bench" if rest.first().map(String::as_str) == Some("speedtest") => {
             print_ipc_output(&IpcRequest::BenchSpeedtest, IPC_ACTION_TIMEOUT)
         }
         "bench" => {
-            let iters = match args.get(1).map(|s| s.parse::<u32>()) {
+            let iters = match rest.first().map(|s| s.parse::<u32>()) {
                 None => None,
                 Some(Ok(n)) => Some(n),
                 Some(Err(_)) => {
@@ -598,7 +909,13 @@ pub fn run_cellctl(args: &[String]) -> i32 {
             };
             print_ipc_output(&IpcRequest::Bench { iters }, IPC_ACTION_TIMEOUT)
         }
-        "speedtest" => speedtest_cmd(&args[1..]),
+        "speedtest" => {
+            let mut st_args = rest.to_vec();
+            if json && !st_args.iter().any(|a| a == "--json") {
+                st_args.push("--json".into());
+            }
+            speedtest_cmd(&st_args)
+        }
         "lan" => {
             let req = IpcRequest::QuectelAt {
                 command: "AT+QMAP=\"LANIP\"".into(),
@@ -611,16 +928,563 @@ pub fn run_cellctl(args: &[String]) -> i32 {
                     .map(|r| r.body)
                     .unwrap_or_default(),
             };
-            println!("{lanip}");
+            if json {
+                println!("{}", serde_json::json!({ "lan": lanip.trim() }));
+            } else {
+                println!("{lanip}");
+            }
             0
         }
-        "verify" => run_verify(&args[1..]),
-        "upgrade" => run_upgrade(&args[1..]),
-        "acme" => crate::acme::run_cli(&args[1..]),
-        "security" => crate::hardening::run_cli(&args[1..]),
+        "verify" => run_verify(rest),
+        "upgrade" => run_upgrade(rest),
+        "acme" => crate::acme::run_cli(rest),
+        "security" => crate::hardening::run_cli(rest),
         "dataplane-restore" => crate::dataplane::run_dataplane_restore_cli(),
         _ => {
-            eprintln!("Usage: cellctl <status|metrics [--at]|at <CMD>|reconcile|dataplane-restore|verify [--expect-wan 0|1] [--expect-version V] [--timeout SECS]|upgrade [--check | --yes [--allow-downgrade] [--version V]]|acme <status|config|issue|reset>|security <audit|harden>|overlay <status|pivot|remount-rw|revert>|firmware-flash <status|inspect|flash|switch|rollback|confirm>|speedtest [cloudflare|mlab] [--json]|speedtest stop|lan>");
+            eprintln!("{}", cellctl_usage());
+            2
+        }
+    }
+}
+
+fn emit_cli_error(json: bool, msg: &str) {
+    if json {
+        println!("{}", serde_json::json!({ "ok": false, "error": msg }));
+    } else {
+        eprintln!("{msg}");
+    }
+}
+
+fn call_domain_ipc(req: &IpcRequest, timeout: Duration, json: bool) -> i32 {
+    match call_daemon_sync_timeout(req, timeout) {
+        Ok(resp) if resp.ok => {
+            out(&resp.output);
+            0
+        }
+        Ok(resp) => {
+            let err = resp.error.unwrap_or_else(|| "request failed".into());
+            emit_cli_error(json, &err);
+            1
+        }
+        Err(e) => {
+            emit_cli_error(json, &format!("daemon unavailable: {e}"));
+            1
+        }
+    }
+}
+
+fn flag_value(args: &[String], flag: &str) -> Option<String> {
+    let prefix = format!("{flag}=");
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == flag {
+            return args.get(i + 1).cloned();
+        }
+        if let Some(v) = args[i].strip_prefix(&prefix) {
+            return Some(v.to_string());
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_csv_opt(raw: Option<String>) -> Option<Vec<String>> {
+    raw.map(|s| {
+        s.split(',')
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+            .map(str::to_string)
+            .collect()
+    })
+}
+
+fn run_phy_capacity_cmd(args: &[String], json: bool) -> i32 {
+    let watch = args.iter().any(|a| a == "--watch");
+    if !watch {
+        return call_domain_ipc(&IpcRequest::PhyCapacity, IPC_QUICK_TIMEOUT, json);
+    }
+    SPEEDTEST_INTERRUPTED.store(false, std::sync::atomic::Ordering::SeqCst);
+    // SAFETY: handler only writes to an AtomicBool (async-signal-safe).
+    unsafe {
+        libc::signal(libc::SIGINT, speedtest_on_sigint as *const () as libc::sighandler_t);
+    }
+    loop {
+        if SPEEDTEST_INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst) {
+            return 0;
+        }
+        match call_daemon_sync_timeout(&IpcRequest::PhyCapacity, IPC_QUICK_TIMEOUT) {
+            Ok(resp) if resp.ok => {
+                if json {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&resp.output) {
+                        out(&format!("{v}\n"));
+                    } else {
+                        out(&resp.output);
+                    }
+                } else {
+                    out(&resp.output);
+                }
+            }
+            Ok(resp) => {
+                emit_cli_error(json, &resp.error.unwrap_or_else(|| "phy-capacity failed".into()));
+                return 1;
+            }
+            Err(e) => {
+                emit_cli_error(json, &format!("daemon unavailable: {e}"));
+                return 1;
+            }
+        }
+        for _ in 0..10 {
+            if SPEEDTEST_INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst) {
+                return 0;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+fn run_dataplane_cmd(args: &[String], json: bool) -> i32 {
+    let act = args.first().map(String::as_str).unwrap_or("status");
+    let tail = args.get(1..).unwrap_or(&[]);
+    match act {
+        "status" => call_domain_ipc(&IpcRequest::DataplaneStatus, IPC_QUICK_TIMEOUT, json),
+        "profiles" => call_domain_ipc(&IpcRequest::DataplaneProfiles, IPC_QUICK_TIMEOUT, json),
+        "config" => {
+            let mode = flag_value(tail, "--mode");
+            let iface = flag_value(tail, "--iface");
+            let profile_index = match flag_value(tail, "--profile") {
+                Some(s) => match s.parse::<u8>() {
+                    Ok(n) => Some(n),
+                    Err(_) => {
+                        emit_cli_error(json, "invalid --profile value (expected 1..255)");
+                        return 2;
+                    }
+                },
+                None => None,
+            };
+            let req = if mode.is_none() && iface.is_none() && profile_index.is_none() {
+                IpcRequest::DataplaneConfigGet
+            } else {
+                IpcRequest::DataplaneConfigSet { mode, iface, profile_index }
+            };
+            call_domain_ipc(&req, IPC_ACTION_TIMEOUT, json)
+        }
+        "reconnect" => call_domain_ipc(&IpcRequest::DataplaneReconnect, IPC_ACTION_TIMEOUT, json),
+        _ => {
+            emit_cli_error(json, "Usage: cellctl dataplane <status|profiles|config|reconnect> [--json]");
+            2
+        }
+    }
+}
+
+fn run_bands_cmd(args: &[String], json: bool) -> i32 {
+    let act = args.first().map(String::as_str).unwrap_or("get");
+    let tail = args.get(1..).unwrap_or(&[]);
+    match act {
+        "get" => call_domain_ipc(&IpcRequest::BandsGet, IPC_STATUS_TIMEOUT, json),
+        "reset" => call_domain_ipc(
+            &IpcRequest::BandsSet { lte: None, nsa: None, sa: None, reset: true },
+            IPC_ACTION_TIMEOUT,
+            json,
+        ),
+        "set" => {
+            let lte = split_csv_opt(flag_value(tail, "--lte"));
+            let nsa = split_csv_opt(flag_value(tail, "--nsa"));
+            let sa = split_csv_opt(flag_value(tail, "--sa"));
+            if lte.is_none() && nsa.is_none() && sa.is_none() {
+                emit_cli_error(json, "Usage: cellctl bands set [--lte 2,4,12] [--nsa 41,71] [--sa 41,71]");
+                return 2;
+            }
+            call_domain_ipc(&IpcRequest::BandsSet { lte, nsa, sa, reset: false }, IPC_ACTION_TIMEOUT, json)
+        }
+        _ => {
+            emit_cli_error(json, "Usage: cellctl bands <get|set|reset> [--json]");
+            2
+        }
+    }
+}
+
+fn run_mode_cmd(args: &[String], json: bool) -> i32 {
+    let act = args.first().map(String::as_str).unwrap_or("get");
+    let tail = args.get(1..).unwrap_or(&[]);
+    match act {
+        "get" => call_domain_ipc(&IpcRequest::ModeGet, IPC_STATUS_TIMEOUT, json),
+        "set" => {
+            let mode_pref = flag_value(tail, "--mode-pref").or_else(|| tail.first().filter(|s| !s.starts_with('-')).cloned());
+            let nr5g_disable = match flag_value(tail, "--nr5g-disable") {
+                Some(s) => match s.parse::<i32>() {
+                    Ok(n) => Some(n),
+                    Err(_) => {
+                        emit_cli_error(json, "invalid --nr5g-disable value (expected 0..3)");
+                        return 2;
+                    }
+                },
+                None => None,
+            };
+            call_domain_ipc(&IpcRequest::ModeSet { mode_pref, nr5g_disable }, IPC_ACTION_TIMEOUT, json)
+        }
+        _ => {
+            emit_cli_error(json, "Usage: cellctl mode <get|set> [--mode-pref M] [--nr5g-disable 0..3] [--json]");
+            2
+        }
+    }
+}
+
+fn run_tuning_cmd(args: &[String], json: bool) -> i32 {
+    let act = args.first().map(String::as_str).unwrap_or("get");
+    let tail = args.get(1..).unwrap_or(&[]);
+    match act {
+        "get" => call_domain_ipc(&IpcRequest::TuningGet, IPC_STATUS_TIMEOUT, json),
+        "set" => {
+            let raw = tail.join(" ");
+            let patch: serde_json::Value = match serde_json::from_str(raw.trim()) {
+                Ok(v) => v,
+                Err(e) => {
+                    emit_cli_error(json, &format!("Usage: cellctl tuning set '<JSON_PATCH>': {e}"));
+                    return 2;
+                }
+            };
+            call_domain_ipc(&IpcRequest::TuningSet { patch }, IPC_ACTION_TIMEOUT, json)
+        }
+        _ => {
+            emit_cli_error(json, "Usage: cellctl tuning <get|set> [--json]");
+            2
+        }
+    }
+}
+
+fn run_lock_cmd(args: &[String], json: bool) -> i32 {
+    let act = args.first().map(String::as_str).unwrap_or("status");
+    let tail = args.get(1..).unwrap_or(&[]);
+    match act {
+        "status" => call_domain_ipc(&IpcRequest::LockStatus, IPC_STATUS_TIMEOUT, json),
+        "set" => {
+            let rat = flag_value(tail, "--rat").unwrap_or_else(|| "nr5g".into());
+            let pci = match flag_value(tail, "--pci").and_then(|s| s.parse::<i64>().ok()) {
+                Some(v) => v,
+                None => {
+                    emit_cli_error(json, "Usage: cellctl lock set --rat lte|nr5g --pci N --arfcn N [--scs N] [--band N] [--persist]");
+                    return 2;
+                }
+            };
+            let arfcn = match flag_value(tail, "--arfcn").and_then(|s| s.parse::<i64>().ok()) {
+                Some(v) => v,
+                None => {
+                    emit_cli_error(json, "missing or invalid --arfcn");
+                    return 2;
+                }
+            };
+            let scs = flag_value(tail, "--scs").and_then(|s| s.parse::<i64>().ok());
+            let band = flag_value(tail, "--band").and_then(|s| s.parse::<i64>().ok());
+            let persist = tail.iter().any(|a| a == "--persist");
+            call_domain_ipc(
+                &IpcRequest::LockSet { rat, pci, arfcn, scs, band, persist },
+                IPC_ACTION_TIMEOUT,
+                json,
+            )
+        }
+        "clear" => {
+            let rat = flag_value(tail, "--rat").or_else(|| tail.first().cloned());
+            call_domain_ipc(&IpcRequest::LockClear { rat }, IPC_ACTION_TIMEOUT, json)
+        }
+        "bypass" => {
+            let enabled = if tail.iter().any(|a| a == "--enable" || a == "on" || a == "1") {
+                Some(true)
+            } else if tail.iter().any(|a| a == "--disable" || a == "off" || a == "0") {
+                Some(false)
+            } else {
+                None
+            };
+            call_domain_ipc(&IpcRequest::LockBypass { enabled }, IPC_QUICK_TIMEOUT, json)
+        }
+        _ => {
+            emit_cli_error(json, "Usage: cellctl lock <status|set|clear|bypass> [--json]");
+            2
+        }
+    }
+}
+
+fn run_revert_cmd(args: &[String], json: bool) -> i32 {
+    let act = args.first().map(String::as_str).unwrap_or("status");
+    match act {
+        "status" => call_domain_ipc(&IpcRequest::RevertStatus, IPC_QUICK_TIMEOUT, json),
+        "keep" => call_domain_ipc(&IpcRequest::RevertKeep, IPC_ACTION_TIMEOUT, json),
+        "revert" => call_domain_ipc(&IpcRequest::RevertNow, IPC_ACTION_TIMEOUT, json),
+        _ => {
+            emit_cli_error(json, "Usage: cellctl revert <status|keep|revert> [--json]");
+            2
+        }
+    }
+}
+
+fn run_scan_cmd(args: &[String], json: bool) -> i32 {
+    let act = args.first().map(String::as_str).unwrap_or("status");
+    let tail = args.get(1..).unwrap_or(&[]);
+    match act {
+        "status" => call_domain_ipc(&IpcRequest::ScanStatus, IPC_QUICK_TIMEOUT, json),
+        "start" => {
+            let mode = flag_value(tail, "--mode").or_else(|| tail.first().cloned());
+            call_domain_ipc(&IpcRequest::ScanStart { mode }, IPC_ACTION_TIMEOUT, json)
+        }
+        _ => {
+            emit_cli_error(json, "Usage: cellctl scan <start|status> [--mode all|nr5g|lte] [--json]");
+            2
+        }
+    }
+}
+
+fn run_profiles_cmd(args: &[String], json: bool) -> i32 {
+    let act = args.first().map(String::as_str).unwrap_or("list");
+    let tail = args.get(1..).unwrap_or(&[]);
+    match act {
+        "list" => call_domain_ipc(&IpcRequest::ProfilesList, IPC_QUICK_TIMEOUT, json),
+        "apply" => {
+            let index = flag_value(tail, "--index")
+                .or_else(|| tail.first().cloned())
+                .and_then(|s| s.parse::<usize>().ok());
+            call_domain_ipc(&IpcRequest::ProfilesApply { index }, IPC_ACTION_TIMEOUT, json)
+        }
+        "save" => {
+            let edit_index = flag_value(tail, "--index").and_then(|s| s.parse::<usize>().ok());
+            let raw = flag_value(tail, "--profile").unwrap_or_else(|| tail.join(" "));
+            let profile: serde_json::Value = match serde_json::from_str(raw.trim()) {
+                Ok(v) => v,
+                Err(e) => {
+                    emit_cli_error(json, &format!("Usage: cellctl profiles save '<JSON_PROFILE>': {e}"));
+                    return 2;
+                }
+            };
+            call_domain_ipc(&IpcRequest::ProfilesSave { profile, edit_index }, IPC_ACTION_TIMEOUT, json)
+        }
+        "delete" => {
+            let Some(index) = flag_value(tail, "--index")
+                .or_else(|| tail.first().cloned())
+                .and_then(|s| s.parse::<usize>().ok())
+            else {
+                emit_cli_error(json, "Usage: cellctl profiles delete <INDEX>");
+                return 2;
+            };
+            call_domain_ipc(&IpcRequest::ProfilesDelete { index }, IPC_ACTION_TIMEOUT, json)
+        }
+        _ => {
+            emit_cli_error(json, "Usage: cellctl profiles <list|apply|save|delete> [--json]");
+            2
+        }
+    }
+}
+
+fn run_sim_cmd(args: &[String], json: bool) -> i32 {
+    let act = args.first().map(String::as_str).unwrap_or("status");
+    let tail = args.get(1..).unwrap_or(&[]);
+    match act {
+        "status" => call_domain_ipc(&IpcRequest::SimStatus, IPC_QUICK_TIMEOUT, json),
+        "switch" => {
+            let Some(slot) = flag_value(tail, "--slot")
+                .or_else(|| tail.first().cloned())
+                .and_then(|s| s.parse::<u8>().ok())
+                .filter(|&s| s == 1 || s == 2)
+            else {
+                emit_cli_error(json, "Usage: cellctl sim switch <1|2>");
+                return 2;
+            };
+            call_domain_ipc(&IpcRequest::SimSwitch { slot }, IPC_ACTION_TIMEOUT, json)
+        }
+        _ => {
+            emit_cli_error(json, "Usage: cellctl sim <status|switch> [--json]");
+            2
+        }
+    }
+}
+
+fn run_tunnels_cmd(args: &[String], json: bool) -> i32 {
+    let tunnel = args.first().map(String::as_str).unwrap_or("warp");
+    let action = args.get(1).map(String::as_str).unwrap_or("status");
+    let req = if action == "status" {
+        IpcRequest::TunnelStatus { tunnel: tunnel.to_string() }
+    } else {
+        IpcRequest::TunnelAction {
+            tunnel: tunnel.to_string(),
+            action: action.to_string(),
+        }
+    };
+    call_domain_ipc(&req, IPC_ACTION_TIMEOUT, json)
+}
+
+fn run_events_cmd(args: &[String], json: bool) -> i32 {
+    let limit = flag_value(args, "--limit").and_then(|s| s.parse::<usize>().ok());
+    call_domain_ipc(&IpcRequest::Events { limit }, IPC_QUICK_TIMEOUT, json)
+}
+
+fn run_failover_cmd(args: &[String], json: bool) -> i32 {
+    let act = args.first().map(String::as_str).unwrap_or("status");
+    let tail = args.get(1..).unwrap_or(&[]);
+    match act {
+        "status" => call_domain_ipc(&IpcRequest::FailoverStatus, IPC_QUICK_TIMEOUT, json),
+        "role" => {
+            let Some(role) = tail.first().cloned() else {
+                emit_cli_error(json, "Usage: cellctl failover role <active|standby>");
+                return 2;
+            };
+            call_domain_ipc(&IpcRequest::Role { role }, IPC_QUICK_TIMEOUT, json)
+        }
+        "config" => {
+            let throughput_detect = flag_value(tail, "--throughput-detect")
+                .and_then(|v| parse_bool_flag("--throughput-detect", &v).ok());
+            let baseline_bps = flag_value(tail, "--baseline-bps").and_then(|s| s.parse::<u64>().ok());
+            let sustain_secs = flag_value(tail, "--sustain-secs").and_then(|s| s.parse::<u64>().ok());
+            let release_secs = flag_value(tail, "--release-secs").and_then(|s| s.parse::<u64>().ok());
+            let hint_ttl_secs = flag_value(tail, "--hint-ttl-secs").and_then(|s| s.parse::<u64>().ok());
+            let req = if throughput_detect.is_none()
+                && baseline_bps.is_none()
+                && sustain_secs.is_none()
+                && release_secs.is_none()
+                && hint_ttl_secs.is_none()
+            {
+                IpcRequest::FailoverConfigGet
+            } else {
+                IpcRequest::FailoverConfigSet {
+                    throughput_detect,
+                    baseline_bps,
+                    sustain_secs,
+                    release_secs,
+                    hint_ttl_secs,
+                }
+            };
+            call_domain_ipc(&req, IPC_QUICK_TIMEOUT, json)
+        }
+        _ => {
+            emit_cli_error(json, "Usage: cellctl failover <status|role|config> [--json]");
+            2
+        }
+    }
+}
+
+fn run_tokens_cmd(args: &[String], json: bool) -> i32 {
+    let act = args.first().map(String::as_str).unwrap_or("list");
+    let tail = args.get(1..).unwrap_or(&[]);
+    match act {
+        "list" => call_domain_ipc(&IpcRequest::TokensList, IPC_QUICK_TIMEOUT, json),
+        "create" => {
+            let Some(name) = flag_value(tail, "--name").or_else(|| tail.first().cloned()) else {
+                emit_cli_error(json, "Usage: cellctl tokens create --name <NAME> [--kind read|rw] [--expires-days N]");
+                return 2;
+            };
+            let kind = flag_value(tail, "--kind").unwrap_or_else(|| "read".into());
+            let expires_in_days = flag_value(tail, "--expires-days").and_then(|s| s.parse::<u32>().ok());
+            call_domain_ipc(
+                &IpcRequest::TokensCreate { name, kind, expires_in_days },
+                IPC_QUICK_TIMEOUT,
+                json,
+            )
+        }
+        "revoke" => {
+            let Some(id) = flag_value(tail, "--id").or_else(|| tail.first().cloned()) else {
+                emit_cli_error(json, "Usage: cellctl tokens revoke <ID>");
+                return 2;
+            };
+            call_domain_ipc(&IpcRequest::TokensRevoke { id }, IPC_QUICK_TIMEOUT, json)
+        }
+        _ => {
+            emit_cli_error(json, "Usage: cellctl tokens <list|create|revoke> [--json]");
+            2
+        }
+    }
+}
+
+fn run_totp_cmd(args: &[String], json: bool) -> i32 {
+    let act = args.first().map(String::as_str).unwrap_or("status");
+    let tail = args.get(1..).unwrap_or(&[]);
+    match act {
+        "status" => call_domain_ipc(&IpcRequest::TotpStatus, IPC_QUICK_TIMEOUT, json),
+        "disable" => {
+            let code = flag_value(tail, "--code").or_else(|| tail.first().cloned());
+            call_domain_ipc(&IpcRequest::TotpDisable { code }, IPC_QUICK_TIMEOUT, json)
+        }
+        _ => {
+            emit_cli_error(json, "Usage: cellctl totp <status|disable> [--code CODE] [--json]");
+            2
+        }
+    }
+}
+
+fn run_sms_cmd(args: &[String], json: bool) -> i32 {
+    let act = args.first().map(String::as_str).unwrap_or("list");
+    let tail = args.get(1..).unwrap_or(&[]);
+    match act {
+        "list" => call_domain_ipc(&IpcRequest::SmsList, IPC_STATUS_TIMEOUT, json),
+        "send" => {
+            let phone = flag_value(tail, "--to").or_else(|| tail.first().cloned());
+            let message = flag_value(tail, "--message").or_else(|| tail.get(1).cloned());
+            match (phone, message) {
+                (Some(phone), Some(message)) => {
+                    call_domain_ipc(&IpcRequest::SmsSend { phone, message }, IPC_ACTION_TIMEOUT, json)
+                }
+                _ => {
+                    emit_cli_error(json, "Usage: cellctl sms send --to <PHONE> --message <TEXT>");
+                    2
+                }
+            }
+        }
+        "delete" => {
+            let indices: Vec<i32> = tail
+                .iter()
+                .filter(|a| *a != "--index")
+                .filter_map(|s| s.parse::<i32>().ok())
+                .collect();
+            if indices.is_empty() {
+                emit_cli_error(json, "Usage: cellctl sms delete <INDEX...>");
+                return 2;
+            }
+            call_domain_ipc(&IpcRequest::SmsDelete { indices }, IPC_ACTION_TIMEOUT, json)
+        }
+        _ => {
+            emit_cli_error(json, "Usage: cellctl sms <list|send|delete> [--json]");
+            2
+        }
+    }
+}
+
+fn run_backup_cmd(args: &[String], json: bool) -> i32 {
+    let act = args.first().map(String::as_str).unwrap_or("export");
+    let tail = args.get(1..).unwrap_or(&[]);
+    match act {
+        "export" => {
+            let include_identifiers = tail.iter().any(|a| a == "--include-identifiers");
+            let with_radio = tail.iter().any(|a| a == "--with-radio");
+            call_domain_ipc(
+                &IpcRequest::BackupExport { include_identifiers, with_radio },
+                IPC_ACTION_TIMEOUT,
+                json,
+            )
+        }
+        "import" => {
+            let dry_run = tail.iter().any(|a| a == "--dry-run");
+            let Some(path) = flag_value(tail, "--file").or_else(|| tail.iter().find(|a| !a.starts_with('-')).cloned()) else {
+                emit_cli_error(json, "Usage: cellctl backup import --file <PATH> [--dry-run]");
+                return 2;
+            };
+            let bundle_json = match fs::read_to_string(&path) {
+                Ok(s) => s,
+                Err(e) => {
+                    emit_cli_error(json, &format!("read {path}: {e}"));
+                    return 1;
+                }
+            };
+            call_domain_ipc(&IpcRequest::BackupImport { bundle_json, dry_run }, IPC_ACTION_TIMEOUT, json)
+        }
+        _ => {
+            emit_cli_error(json, "Usage: cellctl backup <export|import> [--json]");
+            2
+        }
+    }
+}
+
+fn run_safe_mode_cmd(args: &[String], json: bool) -> i32 {
+    let act = args.first().map(String::as_str).unwrap_or("status");
+    match act {
+        "status" => call_domain_ipc(&IpcRequest::SafeModeStatus, IPC_QUICK_TIMEOUT, json),
+        "exit" => call_domain_ipc(&IpcRequest::SafeModeExit, IPC_QUICK_TIMEOUT, json),
+        _ => {
+            emit_cli_error(json, "Usage: cellctl safe-mode <status|exit> [--json]");
             2
         }
     }
@@ -1266,5 +2130,97 @@ mod tests {
     fn peer_pid_comes_from_the_socket_credentials() {
         let (a, _b) = UnixStream::pair().unwrap();
         assert_eq!(peer_pid(&a), Some(process::id()));
+    }
+
+    fn domain_probe_ipc_request(domain: &str) -> IpcRequest {
+        match domain {
+            "status" => IpcRequest::QuectelStatus,
+            "phy-capacity" => IpcRequest::PhyCapacity,
+            "rrc-wake" => IpcRequest::RrcWake,
+            "dataplane" => IpcRequest::DataplaneStatus,
+            "bands" => IpcRequest::BandsGet,
+            "mode" => IpcRequest::ModeGet,
+            "tuning" => IpcRequest::TuningGet,
+            "lock" => IpcRequest::LockStatus,
+            "revert" => IpcRequest::RevertStatus,
+            "scan" => IpcRequest::ScanStatus,
+            "profiles" => IpcRequest::ProfilesList,
+            "sim" => IpcRequest::SimStatus,
+            "tunnels" => IpcRequest::TunnelStatus { tunnel: "warp".into() },
+            "events" => IpcRequest::Events { limit: Some(10) },
+            "failover" => IpcRequest::FailoverStatus,
+            "tokens" => IpcRequest::TokensList,
+            "totp" => IpcRequest::TotpStatus,
+            "sms" => IpcRequest::SmsList,
+            "backup" => IpcRequest::BackupExport {
+                include_identifiers: false,
+                with_radio: false,
+            },
+            "safe-mode" => IpcRequest::SafeModeStatus,
+            other => panic!("unmapped CLI domain in cli_domain_parity: {other}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn cli_domain_parity() {
+        assert_eq!(CLI_DOMAINS.len(), 20, "CLI_DOMAINS must cover all 20 operational domains");
+
+        // 1. Verify every domain parses cleanly without --json, with leading --json, and trailing --json.
+        for &domain in CLI_DOMAINS {
+            let plain = parse_cellctl_args(&[domain.to_string()])
+                .unwrap_or_else(|e| panic!("domain {domain} failed to parse without --json: {e}"));
+            assert_eq!(plain.command, domain);
+            assert!(!plain.json);
+
+            let leading = parse_cellctl_args(&["--json".to_string(), domain.to_string()])
+                .unwrap_or_else(|e| panic!("domain {domain} failed with leading --json: {e}"));
+            assert_eq!(leading.command, domain);
+            assert!(leading.json);
+
+            let trailing = parse_cellctl_args(&[domain.to_string(), "--json".to_string()])
+                .unwrap_or_else(|e| panic!("domain {domain} failed with trailing --json: {e}"));
+            assert_eq!(trailing.command, domain);
+            assert!(trailing.json);
+        }
+
+        // 2. Dispatch representative read-only / status IPC requests for every domain
+        //    against an in-process AppState::for_tests and assert resp.ok + valid JSON schema.
+        let sbx = crate::paths::TestSandbox::new("cli-domain-parity");
+        let auth = crate::auth::AuthStore::new(sbx.root.join("sessions"));
+        let app = crate::state::AppState::for_tests(sbx.root.clone(), auth);
+
+        crate::paths::TEST_ENV
+            .scope(sbx.env(), async {
+                for &domain in CLI_DOMAINS {
+                    let req = domain_probe_ipc_request(domain);
+                    let resp = crate::ipc::dispatch_ipc(app.clone(), req, false).await;
+                    assert!(
+                        resp.ok,
+                        "domain {domain} IPC dispatch failed: {:?}",
+                        resp.error
+                    );
+                    let parsed: Result<serde_json::Value, _> = serde_json::from_str(&resp.output);
+                    assert!(
+                        parsed.is_ok(),
+                        "domain {domain} IPC output is not valid JSON: {:?} (output={:?})",
+                        parsed.err(),
+                        resp.output
+                    );
+                }
+
+                // Also verify secondary tunnel targets (cloudflared, tailscale) and dataplane profiles/config.
+                for extra in [
+                    IpcRequest::TunnelStatus { tunnel: "cloudflared".into() },
+                    IpcRequest::TunnelStatus { tunnel: "tailscale".into() },
+                    IpcRequest::DataplaneProfiles,
+                    IpcRequest::DataplaneConfigGet,
+                    IpcRequest::FailoverConfigGet,
+                ] {
+                    let resp = crate::ipc::dispatch_ipc(app.clone(), extra, false).await;
+                    assert!(resp.ok, "extra IPC probe failed: {:?}", resp.error);
+                    assert!(serde_json::from_str::<serde_json::Value>(&resp.output).is_ok());
+                }
+            })
+            .await;
     }
 }

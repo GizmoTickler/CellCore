@@ -1,0 +1,53 @@
+# mgw0 4.0.0-1 stability & zero-AT r10-modem-ctl status proof (2026-12-11T20:23:48Z)
+ok=1 version=4.0.0 pid=15199 wan_up=0 iface=none
+sfe_modules=0
+ipa_clientsm=yes
+ip_filter_chains=4
+--- r10-modem-ctl status (sample) ---
+wan_up=0
+wan_uptime=0
+l3_device=rmnet_data1
+modem_uptime_s=892
+at_token_ok=1
+cfun=1
+rsrp_dbm=-96
+rat=LTE
+band=LTE BAND 131
+mode=
+lte_band=B131
+lte_rsrp_dbm=-96
+lte_rsrq_db=-12
+nr_band=
+nr_rsrp_dbm=
+nr_sinr_db=
+nr_rsrq_db=
+wan_v4_usable=0
+wan_v6_usable=0
+dl_phy_ceiling_mbps=0.0
+ul_phy_ceiling_mbps=0.0
+pre_congestion_signal=none
+ul_power_headroom_db=
+hw_offload_mode=software
+hw_offload_pct=0.0
+--- 50x r10-modem-ctl status AT counter delta ---
+at_commands_before=35
+at_commands_after=35
+at_commands_delta=0
+--- cellctl phy-capacity --json ---
+{
+  "updatedAtMs": 93398,
+  "dlPhyCeilingMbps": 0.0,
+  "ulPhyCeilingMbps": 0.0,
+  "preCongestionSignal": "none",
+  "rrcCampPosture": "offline",
+  "ulPowerHeadroomDb": null,
+  "hwOffloadMode": "software",
+  "hwOffloadPct": 0.0,
+  "activeCarriers": 0,
+  "totalBwMhz": 0.0,
+  "mimoRank": 0,
+  "dlMcs": null,
+  "ulMcs": null,
+  "dlBlerPct": null,
+  "sinrDb": 5.4
+}

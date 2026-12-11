@@ -1,0 +1,1272 @@
+use std::{
+    collections::HashMap,
+    fs,
+    path::Path,
+    sync::{Mutex, atomic::Ordering},
+    time::{Duration, Instant},
+};
+
+use crate::{
+    admin::exec::{ExecOpts, KIB, run},
+    netlink,
+};
+
+use super::*;
+
+/// True when Qualcomm Shortcut Forwarding Engine (`shortcut_fe` / `shortcut_fe_cm`) is currently loaded in the kernel.
+pub fn is_sfe_loaded() -> bool {
+    for rel in [
+        "/sys/module/shortcut_fe_cm",
+        "/sys/module/shortcut_fe",
+        "/sys/sfe_cm",
+        "/sys/sfe_ipv4",
+    ] {
+        if Path::new(&crate::paths::p(rel)).exists() {
+            return true;
+        }
+    }
+    if let Ok(mods) = fs::read_to_string(crate::paths::p("/proc/modules")) {
+        return mods.lines().any(|line| {
+            let name = line.split_whitespace().next().unwrap_or("");
+            matches!(name, "shortcut_fe_cm" | "shortcut_fe" | "shortcut_fe_ipv6")
+        });
+    }
+    false
+}
+
+/// Fail-closed hardware guard: true whenever kernel-space `ipa_clientsm` is loaded
+/// (`/sys/module/ipa_clientsm`) or `/sys/kernel/debug/ipa/eth/status` reports an
+/// active IPA Ethernet pipe (e.g. `RTK8125B` on SDX75). Loading `shortcut-fe`
+/// (`SFE`) underneath kernel-space IPA Ethernet DMA rings wedges `eth0`.
+pub(crate) fn ipa_clientsm_or_eth_pipe_active() -> bool {
+    if Path::new(&crate::paths::p("/sys/module/ipa_clientsm")).exists() {
+        return true;
+    }
+    if let Some(status) = read_trimmed("/sys/kernel/debug/ipa/eth/status") {
+        for line in status.lines() {
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let lower = t.to_ascii_lowercase();
+            if lower.starts_with("protocol")
+                || lower.starts_with("no ")
+                || lower.contains("not active")
+                || lower.contains("none")
+                || t.chars().all(|c| c == '-' || c == '=' || c == '|' || c.is_whitespace())
+            {
+                continue;
+            }
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn sfe_mutual_exclusion_warning(
+    preserve_ipa_offload: bool,
+    ippt: bool,
+) -> Option<String> {
+    if ipa_clientsm_or_eth_pipe_active() {
+        return Some(
+            "SFE fastpath refused: kernel-space IPA Ethernet offload (ipa_clientsm / ipa/eth pipe) is active"
+                .into(),
+        );
+    }
+    match (preserve_ipa_offload, ippt) {
+        (true, true) => Some(
+            "SFE fastpath refused: mutually exclusive with IPA hardware offload (preserveIpaOffload) and IP Passthrough (ippt)"
+                .into(),
+        ),
+        (true, false) => Some(
+            "SFE fastpath refused: mutually exclusive with IPA hardware offload (preserveIpaOffload)"
+                .into(),
+        ),
+        (false, true) => Some(
+            "SFE fastpath refused: mutually exclusive with IP Passthrough (ippt)".into(),
+        ),
+        (false, false) => None,
+    }
+}
+
+pub(crate) async fn reconcile_sfe_fastpath_with_guard(
+    enable: bool,
+    force_unload: bool,
+    preserve_ipa_offload: bool,
+    ippt: bool,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let opt_bin = "/usr/sbin/data_path_opt";
+    if enable {
+        if let Some(warn) = sfe_mutual_exclusion_warning(preserve_ipa_offload, ippt) {
+            warnings.push(warn);
+            if SFE_LOADED_BY_US.load(Ordering::Relaxed) && is_sfe_loaded() {
+                if Path::new(&crate::paths::p(opt_bin)).exists() {
+                    let _ = run(opt_bin, &["-u", "SFE"], ExecOpts::new(10, 16 * KIB)).await;
+                }
+                if is_sfe_loaded() {
+                    for kmod in ["shortcut_fe_cm", "shortcut_fe_ipv6", "shortcut_fe"] {
+                        let _ = run("rmmod", &[kmod], ExecOpts::new(5, 16 * KIB)).await;
+                    }
+                }
+                if !is_sfe_loaded() {
+                    SFE_LOADED_BY_US.store(false, Ordering::Relaxed);
+                }
+            }
+            crate::radio_tuning::set_cached_sfe_state(Some(is_sfe_loaded()));
+            return warnings;
+        }
+        if !is_sfe_loaded() {
+            if Path::new(&crate::paths::p(opt_bin)).exists() {
+                let _ = run(opt_bin, &["-l", "SFE"], ExecOpts::new(10, 16 * KIB)).await;
+            }
+            if !is_sfe_loaded() {
+                for kmod in ["shortcut-fe", "shortcut-fe-ipv6", "shortcut-fe-cm"] {
+                    let _ = run("modprobe", &[kmod], ExecOpts::new(5, 16 * KIB)).await;
+                }
+            }
+            if !is_sfe_loaded()
+                && let Some(release) = read_trimmed("/proc/sys/kernel/osrelease")
+            {
+                for ko in ["shortcut-fe.ko", "shortcut-fe-ipv6.ko", "shortcut-fe-cm.ko"] {
+                    let rel = format!("/lib/modules/{release}/{ko}");
+                    let real = crate::paths::p(&rel);
+                    if Path::new(&real).exists() {
+                        let _ = run("insmod", &[&real], ExecOpts::new(5, 16 * KIB)).await;
+                    }
+                }
+            }
+            if is_sfe_loaded() {
+                SFE_LOADED_BY_US.store(true, Ordering::Relaxed);
+            } else {
+                warnings.push("Failed to load Qualcomm SFE fastpath modules (shortcut-fe)".into());
+            }
+        } else {
+            SFE_LOADED_BY_US.store(true, Ordering::Relaxed);
+        }
+    } else if force_unload || SFE_LOADED_BY_US.load(Ordering::Relaxed) {
+        if is_sfe_loaded() {
+            if Path::new(&crate::paths::p(opt_bin)).exists() {
+                let _ = run(opt_bin, &["-u", "SFE"], ExecOpts::new(10, 16 * KIB)).await;
+            }
+            if is_sfe_loaded() {
+                for kmod in ["shortcut_fe_cm", "shortcut_fe_ipv6", "shortcut_fe"] {
+                    let _ = run("rmmod", &[kmod], ExecOpts::new(5, 16 * KIB)).await;
+                }
+            }
+        }
+        if !is_sfe_loaded() {
+            SFE_LOADED_BY_US.store(false, Ordering::Relaxed);
+        } else {
+            warnings.push("Failed to unload Qualcomm SFE fastpath modules".into());
+        }
+    }
+    crate::radio_tuning::set_cached_sfe_state(Some(is_sfe_loaded()));
+    warnings
+}
+
+/// Reconcile opt-in Qualcomm SFE software fastpath kernel modules.
+#[allow(dead_code)]
+pub async fn reconcile_sfe_fastpath(enable: bool, force_unload: bool) -> Vec<String> {
+    let cfg = hub().config.read().await.clone();
+    reconcile_sfe_fastpath_with_guard(enable, force_unload, cfg.preserve_ipa_offload, cfg.ippt).await
+}
+
+
+pub(crate) fn build_ipa_ippass_enable_args(cfg: &DataplaneConfig, mac: &str) -> Vec<String> {
+    vec![
+        "ippass".into(),
+        "enable".into(),
+        "dev_type".into(),
+        cfg.ippt_dev_type.clone(),
+        "vlan".into(),
+        cfg.ippt_vlan.to_string(),
+        "mac".into(),
+        mac.to_string(),
+        "skip_nat".into(),
+        if cfg.ippt_skip_nat { "1" } else { "0" }.into(),
+        "default_pdn".into(),
+        "1".into(),
+        "dev_name".into(),
+        cfg.iface.clone(),
+    ]
+}
+
+pub(crate) fn build_ipa_ippass_disable_args(dev_type: &str, vlan: u16, iface: &str) -> Vec<String> {
+    vec![
+        "ippass".into(),
+        "disable".into(),
+        "dev_type".into(),
+        dev_type.to_string(),
+        "vlan".into(),
+        vlan.to_string(),
+        "dev_name".into(),
+        iface.to_string(),
+    ]
+}
+
+pub(crate) fn build_ipa_v6_sharing_enable_args(prefix64: &str, iface: &str) -> Vec<String> {
+    vec![
+        "idu_ipv6_config".into(),
+        "sharing".into(),
+        "ipv6_prefix".into(),
+        prefix64.to_string(),
+        "ipv6_mask".into(),
+        "ffff:ffff:ffff:ffff".into(),
+        "pdn_name".into(),
+        iface.to_string(),
+    ]
+}
+
+pub(crate) fn build_ipa_v6_sharing_disable_args(iface: &str) -> Vec<String> {
+    vec![
+        "idu_ipv6_config".into(),
+        "disable".into(),
+        "ipv6_prefix".into(),
+        "0".into(),
+        "ipv6_mask".into(),
+        "0".into(),
+        "pdn_name".into(),
+        iface.to_string(),
+    ]
+}
+
+
+pub(super) async fn run_ipa_cli(args: &[String]) -> Result<bool, String> {
+    let bin = "/usr/bin/ipa";
+    if !Path::new(&crate::paths::p(bin)).exists() {
+        return Ok(false);
+    }
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    match run(bin, &refs, ExecOpts::new(10, 16 * KIB)).await {
+        Ok(out) if out.code == Some(0) => Ok(true),
+        Ok(out) => Err(format!(
+            "ipa {} exited {}: {}",
+            refs.first().copied().unwrap_or(""),
+            out.code.map_or_else(|| "signal".to_string(), |c| c.to_string()),
+            out.stderr.trim()
+        )),
+        Err(e) => Err(format!("ipa exec: {e}")),
+    }
+}
+
+/// A small sysfs / procfs value, trimmed. One `read` call for anything that
+/// fits the scalar buffer (`fs::read_to_string` needs a second one to see
+/// EOF); longer values fall back to reading the whole file.
+pub(super) fn read_trimmed(rel: &str) -> Option<String> {
+    let path = crate::paths::p(rel);
+    let raw = match crate::parsers::read_sysfs_scalar(Path::new(&path)) {
+        Some(s) if s.len() < crate::parsers::SYSFS_SCALAR_MAX => s,
+        Some(_) => fs::read_to_string(&path).ok()?,
+        None => return None,
+    };
+    let t = raw.trim();
+    (!t.is_empty()).then(|| t.to_string())
+}
+
+pub(super) fn read_u64_sys(rel: &str) -> Option<u64> {
+    read_trimmed(rel).and_then(|s| s.parse::<u64>().ok())
+}
+
+pub(super) fn comm_matches(comm: &str, target: &str) -> bool {
+    let c = comm.trim();
+    c == target || (target.len() > 15 && c == &target[..15])
+}
+
+pub(super) fn read_comm(pid: u32) -> Option<String> {
+    // `comm` is at most 16 bytes: one read.
+    crate::parsers::read_sysfs_scalar(std::path::Path::new(&crate::paths::p(&format!("/proc/{pid}/comm"))))
+}
+
+/// How often the vendor daemons are looked for with a walk of all of `/proc`.
+pub(super) const COMM_FULL_RESCAN: Duration = Duration::from_secs(300);
+
+/// Remembers where the processes it was asked about were found, and up to
+/// which PID `/proc` has been examined. PIDs are allocated in increasing
+/// order, so between two full walks only the PIDs handed out since need a
+/// look (a walk is one read per process, about 250 on the modem).
+#[derive(Debug, Default)]
+pub(crate) struct CommScan {
+    targets: Vec<String>,
+    pids: Vec<Option<u32>>,
+    scanned_to: Option<u32>,
+    full_at: Option<Instant>,
+}
+
+impl CommScan {
+    pub(crate) const fn new() -> Self {
+        Self { targets: Vec::new(), pids: Vec::new(), scanned_to: None, full_at: None }
+    }
+
+    pub(crate) fn present(&mut self, targets: &[&str], now: Instant) -> Vec<bool> {
+        // Read before looking: a process created meanwhile is seen next time.
+        let newest = crate::telemetry::newest_pid();
+        let same_targets = self.targets.len() == targets.len()
+            && self.targets.iter().zip(targets).all(|(a, b)| a == b);
+        // A process that was there and is gone may have been one of several.
+        let all_alive = self.pids.iter().zip(targets).all(|(pid, t)| {
+            pid.is_none_or(|pid| read_comm(pid).is_some_and(|c| comm_matches(&c, t)))
+        });
+        let window = match (self.scanned_to, newest, self.full_at) {
+            (Some(from), Some(to), Some(at))
+                if same_targets
+                    && all_alive
+                    && now.saturating_duration_since(at) < COMM_FULL_RESCAN =>
+            {
+                Some((from, to))
+            }
+            _ => None,
+        };
+        match window {
+            Some((from, to)) if from == to => {}
+            Some((from, to)) => {
+                // A few PIDs below the last one examined are looked at
+                // again: `comm` changes at `exec`, after the PID exists.
+                let from = from.saturating_sub(crate::telemetry::PROC_RECHECK_BELOW);
+                self.scan(targets, |pid| crate::telemetry::pid_in_window(pid, from, to));
+            }
+            None => {
+                self.targets = targets.iter().map(|t| (*t).to_string()).collect();
+                self.pids = vec![None; targets.len()];
+                self.full_at = Some(now);
+                self.scan(targets, |_| true);
+            }
+        }
+        self.scanned_to = newest;
+        self.pids.iter().map(Option::is_some).collect()
+    }
+
+    fn scan(&mut self, targets: &[&str], wanted: impl Fn(u32) -> bool) {
+        let Ok(rd) = fs::read_dir(crate::paths::p("/proc")) else {
+            return;
+        };
+        for ent in rd.flatten() {
+            let name = ent.file_name();
+            let Some(pid) = name.to_str().and_then(|n| n.parse::<u32>().ok()) else {
+                continue;
+            };
+            if !wanted(pid) {
+                continue;
+            }
+            let Some(comm) = read_comm(pid) else {
+                continue;
+            };
+            for (idx, t) in targets.iter().enumerate() {
+                if self.pids[idx].is_none() && comm_matches(&comm, t) {
+                    self.pids[idx] = Some(pid);
+                }
+            }
+        }
+    }
+}
+
+pub(super) static VENDOR_COMM_SCAN: Mutex<CommScan> = Mutex::new(CommScan::new());
+
+/// Whether a process with each of these names is running.
+pub(super) fn proc_comms_present(targets: &[&str]) -> Vec<bool> {
+    VENDOR_COMM_SCAN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .present(targets, Instant::now())
+}
+
+pub(super) const HIGH_THROUGHPUT_SYSCTLS: &[(&str, &str)] = &[
+    ("/proc/sys/net/core/default_qdisc", "fq_codel"),
+    ("/proc/sys/net/core/rmem_max", "16777216"),
+    ("/proc/sys/net/core/wmem_max", "16777216"),
+    ("/proc/sys/net/ipv4/tcp_rmem", "4096 131072 16777216"),
+    ("/proc/sys/net/ipv4/tcp_wmem", "4096 65536 16777216"),
+    ("/proc/sys/net/core/netdev_max_backlog", "16384"),
+    ("/proc/sys/net/core/netdev_budget", "1200"),
+    ("/proc/sys/net/core/netdev_budget_usecs", "8000"),
+    ("/proc/sys/net/ipv4/tcp_slow_start_after_idle", "0"),
+    ("/proc/sys/net/ipv4/tcp_mtu_probing", "1"),
+    ("/proc/sys/net/ipv4/tcp_notsent_lowat", "131072"),
+    ("/proc/sys/net/core/rps_sock_flow_entries", "32768"),
+    ("/proc/sys/net/ipv4/tcp_fastopen", "3"),
+    ("/proc/sys/net/netfilter/nf_conntrack_max", "65536"),
+    ("/sys/module/nf_conntrack/parameters/hashsize", "16384"),
+    ("/sys/class/net/eth0/queues/rx-0/rps_cpus", "c"),
+    ("/sys/class/net/eth0/queues/rx-0/rps_flow_cnt", "4096"),
+    ("/sys/class/net/eth0/queues/tx-0/xps_cpus", "c"),
+    ("/sys/class/net/eth0/gro_flush_timeout", "20000"),
+    ("/sys/class/net/eth0/napi_defer_hard_irqs", "2"),
+    ("/sys/class/net/rmnet_ipa0/gro_flush_timeout", "20000"),
+    ("/sys/class/net/rmnet_ipa0/napi_defer_hard_irqs", "2"),
+    ("/sys/class/net/rmnet_ipa0/queues/rx-0/rps_cpus", "c"),
+    ("/sys/class/net/rmnet_ipa0/queues/rx-1/rps_cpus", "c"),
+    ("/sys/class/net/rmnet_ipa0/queues/rx-2/rps_cpus", "c"),
+    ("/sys/class/net/rmnet_ipa0/queues/rx-3/rps_cpus", "c"),
+    ("/sys/class/net/rmnet_ipa0/queues/rx-0/rps_flow_cnt", "4096"),
+    ("/sys/class/net/rmnet_ipa0/queues/rx-1/rps_flow_cnt", "4096"),
+    ("/sys/class/net/rmnet_ipa0/queues/rx-2/rps_flow_cnt", "4096"),
+    ("/sys/class/net/rmnet_ipa0/queues/rx-3/rps_flow_cnt", "4096"),
+    ("/sys/class/net/rmnet_ipa0/queues/tx-0/xps_cpus", "4"),
+    ("/sys/class/net/rmnet_ipa0/queues/tx-1/xps_cpus", "8"),
+    ("/sys/class/net/rmnet_ipa0/queues/tx-2/xps_cpus", "4"),
+    ("/sys/class/net/rmnet_ipa0/queues/tx-3/xps_cpus", "8"),
+    ("/sys/class/net/rmnet_data0/queues/rx-0/rps_cpus", "c"),
+    ("/sys/class/net/rmnet_data0/queues/rx-0/rps_flow_cnt", "4096"),
+    ("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", "performance"),
+    ("/sys/devices/system/cpu/cpu1/cpufreq/scaling_governor", "performance"),
+    ("/sys/devices/system/cpu/cpu2/cpufreq/scaling_governor", "performance"),
+    ("/sys/devices/system/cpu/cpu3/cpufreq/scaling_governor", "performance"),
+    ("/sys/power/autosleep", "off"),
+];
+
+pub(super) const OPTIONAL_IPA_SYSCTLS: &[(&str, &str)] = &[
+    ("/sys/kernel/debug/ipa/clock_scaling_bw_threshold_nominal_mbps", "100"),
+    ("/sys/kernel/debug/ipa/clock_scaling_bw_threshold_turbo_mbps", "300"),
+];
+
+pub(crate) fn parse_memtotal_mib(meminfo: &str) -> Option<u64> {
+    for line in meminfo.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:")
+            && let Some(kb_str) = rest.split_whitespace().next()
+            && let Ok(kb) = kb_str.parse::<u64>()
+        {
+            return Some(kb / 1024);
+        }
+    }
+    None
+}
+
+pub(super) fn total_ram_mib() -> Option<u64> {
+    fs::read_to_string(crate::paths::p("/proc/meminfo"))
+        .ok()
+        .and_then(|s| parse_memtotal_mib(&s))
+}
+
+/// Cap socket buffers to 8 MiB on <= 512 MiB RAM boards (16 MiB on > 512 MiB).
+pub(crate) fn socket_buf_max_bytes_for_ram(ram_mib: Option<u64>) -> u64 {
+    match ram_mib {
+        Some(mib) if mib <= 512 => 8_388_608,
+        _ => 16_777_216,
+    }
+}
+
+pub fn apply_kernel_tuning(profile: KernelTuningProfile, active_iface: Option<&str>) -> Vec<String> {
+    let baseline_lock = BASELINE_SYSCTLS.get_or_init(|| Mutex::new(Vec::new()));
+
+    let mut dyn_entries: Vec<(String, &'static str)> = Vec::new();
+    if let Some(iface) = active_iface
+        && netlink::validate_managed_iface(iface).is_ok()
+    {
+        for (suffix, val) in [("rps_cpus", "c"), ("rps_flow_cnt", "4096")] {
+            let rel = format!("/sys/class/net/{iface}/queues/rx-0/{suffix}");
+            if !HIGH_THROUGHPUT_SYSCTLS.iter().any(|(r, _)| *r == rel) {
+                dyn_entries.push((rel, val));
+            }
+        }
+        for (leaf, val) in [("gro_flush_timeout", "20000"), ("napi_defer_hard_irqs", "2")] {
+            let rel = format!("/sys/class/net/{iface}/{leaf}");
+            if !HIGH_THROUGHPUT_SYSCTLS.iter().any(|(r, _)| *r == rel) {
+                dyn_entries.push((rel, val));
+            }
+        }
+    }
+
+    let mut warnings = Vec::new();
+    match profile {
+        KernelTuningProfile::HighThroughput => {
+            // Strictly BEFORE applying tuning: load any previously persisted original baseline
+            // (so crash-restart reuses the original pre-tuning values rather than capturing
+            // already-tuned values!), and only capture values for paths not yet recorded.
+            {
+                let _state_guard = NATIVE_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let mut persisted = load_persisted_native_state_locked().unwrap_or_default();
+                for rel in HIGH_THROUGHPUT_SYSCTLS
+                    .iter()
+                    .chain(OPTIONAL_IPA_SYSCTLS.iter())
+                    .map(|(r, _)| *r)
+                    .chain(dyn_entries.iter().map(|(r, _)| r.as_str()))
+                {
+                    if !persisted.baseline_sysctls.iter().any(|(k, _)| k == rel)
+                        && let Some(orig) = read_trimmed(rel)
+                    {
+                        persisted.baseline_sysctls.push((rel.to_string(), orig));
+                    }
+                }
+                {
+                    let mut mem = baseline_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    *mem = persisted.baseline_sysctls.clone();
+                }
+                let _ = save_persisted_native_state_locked(&persisted);
+            }
+
+            let buf_max = socket_buf_max_bytes_for_ram(total_ram_mib());
+            let buf_max_s = buf_max.to_string();
+            let tcp_rmem_s = format!("4096 131072 {buf_max}");
+            let tcp_wmem_s = format!("4096 65536 {buf_max}");
+            for (rel, default_val) in HIGH_THROUGHPUT_SYSCTLS
+                .iter()
+                .map(|(r, v)| (*r, *v))
+                .chain(dyn_entries.iter().map(|(r, v)| (r.as_str(), *v)))
+            {
+                let real = crate::paths::p(rel);
+                if !Path::new(&real).exists() {
+                    continue;
+                }
+                let val: &str = match rel {
+                    "/proc/sys/net/core/rmem_max" | "/proc/sys/net/core/wmem_max" => &buf_max_s,
+                    "/proc/sys/net/ipv4/tcp_rmem" => &tcp_rmem_s,
+                    "/proc/sys/net/ipv4/tcp_wmem" => &tcp_wmem_s,
+                    _ => default_val,
+                };
+                if let Err(e) = fs::write(&real, format!("{val}\n")) {
+                    warnings.push(format!("{rel}: {e}"));
+                }
+            }
+            for (rel, val) in OPTIONAL_IPA_SYSCTLS {
+                let real = crate::paths::p(rel);
+                if Path::new(&real).exists() {
+                    let _ = fs::write(&real, format!("{val}\n"));
+                }
+            }
+            tune_nic_offloads_and_irqs(active_iface);
+        }
+        KernelTuningProfile::Default => {
+            let persisted = load_persisted_native_state();
+            let pairs = persisted
+                .as_ref()
+                .filter(|st| !st.baseline_sysctls.is_empty())
+                .map(|st| st.baseline_sysctls.clone())
+                .unwrap_or_else(|| baseline_lock.lock().unwrap_or_else(|e| e.into_inner()).clone());
+            for (rel, orig) in pairs {
+                let real = crate::paths::p(&rel);
+                if !Path::new(&real).exists() {
+                    continue;
+                }
+                if let Err(e) = fs::write(&real, format!("{orig}\n"))
+                    && !rel.starts_with("/sys/kernel/debug/")
+                {
+                    warnings.push(format!("restore {rel}: {e}"));
+                }
+            }
+            restore_nic_offloads_and_irqs(&mut warnings);
+            {
+                let _state_guard = NATIVE_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(mut st) = load_persisted_native_state_locked() {
+                    st.baseline_sysctls.clear();
+                    st.baseline_irq_affinities.clear();
+                    st.baseline_ethtool_features.clear();
+                    if !st.native_active && !st.vendor_daemons_stopped && !st.mwan3_stopped {
+                        clear_persisted_native_state_locked();
+                    } else {
+                        let _ = save_persisted_native_state_locked(&st);
+                    }
+                }
+            }
+        }
+    }
+    warnings
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IrqPinTarget {
+    pub irq: String,
+    pub cpu_list: &'static str,
+    pub cpu_mask: &'static str,
+}
+
+/// Plan IRQ pinning from `/proc/interrupts`:
+/// - Active `eth0-*` PCIe MSI vectors split across CPU 2 (`4`) and CPU 3 (`8`) instead of both on `c`.
+/// - `gsi` (Qualcomm IPAv5 GSI) pinned to CPU 1 (`2`) so it does not collide with `ipcc_0` on CPU 0 (`1`).
+pub(crate) fn plan_irq_affinities(interrupts_text: &str) -> Vec<IrqPinTarget> {
+    let mut eth0_irqs: Vec<(u64, u64, String)> = Vec::new();
+    let mut gsi_irqs: Vec<(u64, String)> = Vec::new();
+    for line in interrupts_text.lines() {
+        let Some((num_raw, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let irq = num_raw.trim();
+        if irq.is_empty() || !irq.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(irq_num) = irq.parse::<u64>() else {
+            continue;
+        };
+        let total_hits: u64 = rest
+            .split_whitespace()
+            .take_while(|tok| tok.bytes().all(|b| b.is_ascii_digit()))
+            .filter_map(|tok| tok.parse::<u64>().ok())
+            .sum();
+        let last_tok = rest.split_whitespace().last().unwrap_or("");
+        if line.contains("eth0-") {
+            eth0_irqs.push((total_hits, irq_num, irq.to_string()));
+        } else if last_tok == "gsi" || last_tok.starts_with("gsi_") {
+            gsi_irqs.push((irq_num, irq.to_string()));
+        }
+    }
+
+    // Active eth0 vectors first (non-zero hits before idle), deterministic by IRQ number.
+    eth0_irqs.sort_by_key(|(hits, irq_num, _)| (*hits == 0, *irq_num));
+    gsi_irqs.sort_by_key(|(irq_num, _)| *irq_num);
+
+    let mut plan = Vec::with_capacity(eth0_irqs.len() + gsi_irqs.len());
+    for (_, irq) in gsi_irqs {
+        plan.push(IrqPinTarget {
+            irq,
+            cpu_list: "1",
+            cpu_mask: "2",
+        });
+    }
+    for (idx, (_, _, irq)) in eth0_irqs.into_iter().enumerate() {
+        let (cpu_list, cpu_mask) = if idx % 2 == 0 { ("2", "4") } else { ("3", "8") };
+        plan.push(IrqPinTarget {
+            irq,
+            cpu_list,
+            cpu_mask,
+        });
+    }
+    plan
+}
+
+pub(super) fn irq_affinity_file_for(irq: &str) -> Option<(String, bool)> {
+    let list_rel = format!("/proc/irq/{irq}/smp_affinity_list");
+    if Path::new(&crate::paths::p(&list_rel)).exists() {
+        return Some((list_rel, true));
+    }
+    let mask_rel = format!("/proc/irq/{irq}/smp_affinity");
+    if Path::new(&crate::paths::p(&mask_rel)).exists() {
+        return Some((mask_rel, false));
+    }
+    None
+}
+
+/// Pin `eth0-*` PCIe MSI IRQs split across CPU 2 (`4`) and CPU 3 (`8`), and `gsi` to CPU 1 (`2`),
+/// saving original IRQ affinities (persisted on disk + in-memory) so reverting to
+/// `KernelTuningProfile::Default` restores them even across crash-restarts.
+pub(crate) fn pin_eth0_irqs_to_cpu2_3() -> Vec<(String, &'static str)> {
+    let irqs_path = crate::paths::p("/proc/interrupts");
+    let Ok(text) = fs::read_to_string(&irqs_path) else {
+        return Vec::new();
+    };
+    let plan = plan_irq_affinities(&text);
+    let baseline = BASELINE_IRQ_AFFINITIES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut assigned = Vec::with_capacity(plan.len());
+    let mut to_write: Vec<(String, &'static str)> = Vec::with_capacity(plan.len());
+    {
+        let _state_guard = NATIVE_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut persisted = load_persisted_native_state_locked().unwrap_or_default();
+        let mut persisted_dirty = false;
+        for target in plan {
+            if let Some((rel, is_list)) = irq_affinity_file_for(&target.irq) {
+                if !persisted.baseline_irq_affinities.contains_key(&rel)
+                    && let Some(orig) = read_trimmed(&rel)
+                {
+                    persisted.baseline_irq_affinities.insert(rel.clone(), orig.clone());
+                    persisted_dirty = true;
+                    baseline
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .entry(rel.clone())
+                        .or_insert(orig);
+                } else if let Some(orig) = persisted.baseline_irq_affinities.get(&rel) {
+                    baseline
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .entry(rel.clone())
+                        .or_insert_with(|| orig.clone());
+                }
+                let val = if is_list {
+                    target.cpu_list
+                } else {
+                    target.cpu_mask
+                };
+                to_write.push((rel, val));
+            }
+            assigned.push((target.irq, target.cpu_list));
+        }
+        if persisted_dirty {
+            let _ = save_persisted_native_state_locked(&persisted);
+        }
+    }
+    for (rel, val) in to_write {
+        let _ = fs::write(crate::paths::p(&rel), format!("{val}\n"));
+    }
+    assigned
+}
+
+pub(crate) fn parse_ethtool_gro_features(stdout: &str) -> (Option<bool>, Option<bool>) {
+    let mut gro_list = None;
+    let mut udp_gro_fwd = None;
+    for line in stdout.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.split_whitespace().next().unwrap_or("");
+        let parsed = match val {
+            "on" => Some(true),
+            "off" => Some(false),
+            _ => None,
+        };
+        match key {
+            "rx-gro-list" => gro_list = parsed,
+            "rx-udp-gro-forwarding" => udp_gro_fwd = parsed,
+            _ => {}
+        }
+    }
+    (gro_list, udp_gro_fwd)
+}
+
+pub(super) fn tune_nic_offloads_and_irqs(active_iface: Option<&str>) {
+    let mut ifaces: Vec<&str> = vec!["eth0"];
+    if let Some(iface) = active_iface
+        && netlink::validate_managed_iface(iface).is_ok()
+        && iface != "eth0"
+    {
+        ifaces.push(iface);
+    }
+    let eth_baseline = BASELINE_ETHTOOL_FEATURES.get_or_init(|| Mutex::new(HashMap::new()));
+    let known_saved: std::collections::HashSet<String> = load_persisted_native_state()
+        .map(|st| st.baseline_ethtool_features.into_keys().collect())
+        .unwrap_or_default();
+    let mut captured: Vec<(String, EthtoolGroFeatures)> = Vec::new();
+    for iface in ifaces {
+        let sys_if = crate::paths::p(&format!("/sys/class/net/{iface}"));
+        if !Path::new(&sys_if).exists() {
+            continue;
+        }
+        if !known_saved.contains(iface)
+            && let Ok(stdout) = crate::uci::run_cmd_blocking_timeout(
+                &crate::paths::program("ethtool"),
+                &["-k", iface],
+                Duration::from_secs(2),
+            )
+        {
+            let feats = parse_ethtool_gro_features(&stdout);
+            if feats.0.is_some() || feats.1.is_some() {
+                captured.push((iface.to_string(), feats));
+            }
+        }
+        let _ = crate::uci::run_cmd_blocking_timeout(
+            &crate::paths::program("ethtool"),
+            &["-K", iface, "rx-gro-list", "off", "rx-udp-gro-forwarding", "on"],
+            Duration::from_secs(2),
+        );
+    }
+    if !captured.is_empty() {
+        let _state_guard = NATIVE_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut persisted = load_persisted_native_state_locked().unwrap_or_default();
+        let mut dirty = false;
+        for (iface, feats) in captured {
+            if !persisted.baseline_ethtool_features.contains_key(&iface) {
+                persisted.baseline_ethtool_features.insert(iface.clone(), feats);
+                dirty = true;
+            }
+            eth_baseline
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(iface)
+                .or_insert(feats);
+        }
+        if dirty {
+            let _ = save_persisted_native_state_locked(&persisted);
+        }
+    }
+
+    let _ = pin_eth0_irqs_to_cpu2_3();
+}
+
+pub(super) fn restore_nic_offloads_and_irqs(warnings: &mut Vec<String>) {
+    let persisted = load_persisted_native_state();
+    let irq_entries: Vec<(String, String)> = persisted
+        .as_ref()
+        .filter(|st| !st.baseline_irq_affinities.is_empty())
+        .map(|st| {
+            st.baseline_irq_affinities
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        })
+        .unwrap_or_else(|| {
+            BASELINE_IRQ_AFFINITIES
+                .get()
+                .map(|b| {
+                    b.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
+    for (rel, orig) in irq_entries {
+        let real = crate::paths::p(&rel);
+        if Path::new(&real).exists()
+            && let Err(e) = fs::write(&real, format!("{orig}\n"))
+        {
+            warnings.push(format!("restore {rel}: {e}"));
+        }
+    }
+
+    let eth_entries: Vec<(String, EthtoolGroFeatures)> = persisted
+        .as_ref()
+        .filter(|st| !st.baseline_ethtool_features.is_empty())
+        .map(|st| {
+            st.baseline_ethtool_features
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect()
+        })
+        .unwrap_or_else(|| {
+            BASELINE_ETHTOOL_FEATURES
+                .get()
+                .map(|b| {
+                    b.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .map(|(k, v)| (k.clone(), *v))
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
+    for (iface, (gro_list, udp_gro_fwd)) in eth_entries {
+        let sys_if = crate::paths::p(&format!("/sys/class/net/{iface}"));
+        if !Path::new(&sys_if).exists() {
+            continue;
+        }
+        let mut args: Vec<&str> = vec!["-K", &iface];
+        if let Some(v) = gro_list {
+            args.push("rx-gro-list");
+            args.push(if v { "on" } else { "off" });
+        }
+        if let Some(v) = udp_gro_fwd {
+            args.push("rx-udp-gro-forwarding");
+            args.push(if v { "on" } else { "off" });
+        }
+        if args.len() > 2 {
+            let _ = crate::uci::run_cmd_blocking_timeout(
+                &crate::paths::program("ethtool"),
+                &args,
+                Duration::from_secs(2),
+            );
+        }
+    }
+}
+
+pub(crate) fn parse_ipa_eth_driver(status_text: &str) -> Option<String> {
+    for line in status_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.to_ascii_lowercase().contains("protocol") {
+            continue;
+        }
+        if let Some(proto) = trimmed.split('|').next().map(str::trim)
+            && !proto.is_empty()
+        {
+            return Some(proto.to_string());
+        }
+    }
+    None
+}
+
+pub(crate) fn parse_ioss_statistics(stats_text: &str) -> (Option<u64>, Option<u64>, Option<u64>, Option<u64>) {
+    let mut hwp_rx = None;
+    let mut exp_rx = None;
+    let mut hwp_tx = None;
+    let mut exp_tx = None;
+    for line in stats_text.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let Ok(n) = v.trim().parse::<u64>() else {
+            continue;
+        };
+        match k.trim() {
+            "hwp_rx_packets" => hwp_rx = Some(n),
+            "exp_rx_packets" => exp_rx = Some(n),
+            "hwp_tx_packets" => hwp_tx = Some(n),
+            "exp_tx_packets" => exp_tx = Some(n),
+            _ => {}
+        }
+    }
+    (hwp_rx, exp_rx, hwp_tx, exp_tx)
+}
+
+pub(crate) fn parse_ipa_eth_stats(stats_text: &str) -> (Option<u64>, Option<u64>) {
+    let mut cons_util = None;
+    let mut prod_util = None;
+    for line in stats_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let extract_val = |prefix: &str| -> Option<u64> {
+            let rest = trimmed.strip_prefix(prefix)?;
+            let val_str = rest
+                .trim_start_matches(|c: char| c == ':' || c == '=' || c.is_whitespace())
+                .split_whitespace()
+                .next()?;
+            val_str.parse::<u64>().ok()
+        };
+        if let Some(v) = extract_val("IPA_CLIENT_RTK_ETHERNET_CONS_RingUtilCount") {
+            cons_util = Some(v);
+        } else if let Some(v) = extract_val("IPA_CLIENT_RTK_ETHERNET_PROD_RingUtilCount") {
+            prod_util = Some(v);
+        }
+    }
+    (cons_util, prod_util)
+}
+
+/// Detect whether `/sys/kernel/debug/ipa/ip4_rt` or `/sys/kernel/debug/ipa/ip4_nat`
+/// contains at least one active hardware routing or NAT rule.
+pub(crate) fn parse_ipa_table_has_rules(table_text: &str) -> bool {
+    for line in table_text.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let lower = t.to_ascii_lowercase();
+        if lower.starts_with("===")
+            || lower.starts_with("---")
+            || lower.contains("no entries")
+            || lower.contains("no nat")
+            || lower.contains("table is empty")
+            || lower == "empty"
+            || lower.starts_with("0 entries")
+            || lower.starts_with("total entries: 0")
+            || lower.starts_with("num_entries: 0")
+        {
+            continue;
+        }
+        if lower.contains("rule_idx")
+            || lower.contains("tbl_idx")
+            || lower.contains("priv_ip")
+            || lower.contains("pub_ip")
+            || lower.contains("dst_ip")
+            || lower.contains("target_ip")
+            || lower.contains("nat_entry")
+            || lower.contains("hdl:")
+            || lower.contains("hdl=")
+            || t.split_whitespace()
+                .any(|tok| tok.trim_end_matches(',').parse::<std::net::Ipv4Addr>().is_ok())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+static LAST_IPA_ETH_CONS_RING_UTIL: Mutex<Option<u64>> = Mutex::new(None);
+static LAST_IPA_ETH_CONS_DELTA: Mutex<Option<u64>> = Mutex::new(None);
+
+fn collect_ipa_eth_ring_util_stats() -> (Option<u64>, Option<u64>) {
+    let dir = crate::paths::p("/sys/kernel/debug/ipa/eth");
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return (None, None);
+    };
+    let mut files: Vec<std::path::PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with("_stats"))
+        })
+        .collect();
+    files.sort();
+    let mut cons = None;
+    let mut prod = None;
+    for path in files {
+        if let Ok(text) = fs::read_to_string(&path) {
+            let (c, p) = parse_ipa_eth_stats(&text);
+            if cons.is_none() {
+                cons = c;
+            }
+            if prod.is_none() {
+                prod = p;
+            }
+            if cons.is_some() && prod.is_some() {
+                break;
+            }
+        }
+    }
+    (cons, prod)
+}
+
+pub(super) fn collect_ipa_offload_telemetry() -> IpaOffloadTelemetry {
+    let eth_offload_driver = fs::read_to_string(crate::paths::p("/sys/kernel/debug/ipa/eth/status"))
+        .ok()
+        .and_then(|s| parse_ipa_eth_driver(&s));
+
+    let (ipa_eth_cons_ring_util, ipa_eth_prod_ring_util) = collect_ipa_eth_ring_util_stats();
+    let cons_delta = if let Some(cur) = ipa_eth_cons_ring_util {
+        let mut prev = LAST_IPA_ETH_CONS_RING_UTIL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let delta = prev.map(|p| cur.saturating_sub(p));
+        *prev = Some(cur);
+        *LAST_IPA_ETH_CONS_DELTA
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = delta;
+        delta
+    } else {
+        *LAST_IPA_ETH_CONS_DELTA
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        None
+    };
+
+    let ipa_ip4_rt_present = fs::read_to_string(crate::paths::p("/sys/kernel/debug/ipa/ip4_rt"))
+        .ok()
+        .is_some_and(|s| parse_ipa_table_has_rules(&s));
+    let ipa_ip4_nat_present = fs::read_to_string(crate::paths::p("/sys/kernel/debug/ipa/ip4_nat"))
+        .ok()
+        .is_some_and(|s| parse_ipa_table_has_rules(&s));
+
+    // Retain IOSS parser as fallback for older/non-SDX75 kernels where IOSS debugfs exists.
+    let (eth_hwp_rx_packets, eth_exp_rx_packets, eth_hwp_tx_packets, eth_exp_tx_packets) =
+        fs::read_to_string(crate::paths::p("/sys/kernel/debug/ioss/devices/eth0/statistics"))
+            .ok()
+            .map(|s| parse_ioss_statistics(&s))
+            .unwrap_or((None, None, None, None));
+
+    let eth_hardware_offload_pct: Option<f64> = match (eth_hwp_rx_packets, eth_exp_rx_packets) {
+        (Some(hwp), Some(exp)) if hwp > 0 => {
+            let pct = ((hwp.saturating_sub(exp) as f64) * 100.0 / (hwp as f64)).clamp(0.0, 100.0);
+            Some((pct * 10.0).round() / 10.0)
+        }
+        (Some(hwp), None) if hwp > 0 => Some(100.0),
+        _ => match ipa_eth_cons_ring_util {
+            Some(cons) if cons > 0 && (ipa_ip4_nat_present || ipa_ip4_rt_present) && cons_delta != Some(0) => {
+                Some(100.0)
+            }
+            Some(_) => Some(0.0),
+            None => None,
+        },
+    };
+
+    let hw_offload_mode = if eth_hardware_offload_pct.is_some_and(|pct| pct > 0.0) {
+        "ipav5".to_string()
+    } else if is_sfe_loaded() {
+        "sfe".to_string()
+    } else {
+        "software".to_string()
+    };
+
+    IpaOffloadTelemetry {
+        hw_type: read_trimmed("/sys/kernel/debug/ipa/hw_type"),
+        clk_rate_mhz: read_u64_sys("/sys/kernel/debug/ipa/clk_rate").map(|hz| hz / 1_000_000),
+        clock_scaling_enabled: read_trimmed("/sys/kernel/debug/ipa/enable_clock_scaling").map(|s| s == "1"),
+        nominal_mbps: read_u64_sys("/sys/kernel/debug/ipa/clock_scaling_bw_threshold_nominal_mbps"),
+        turbo_mbps: read_u64_sys("/sys/kernel/debug/ipa/clock_scaling_bw_threshold_turbo_mbps"),
+        napi_chain_enabled: read_trimmed("/sys/kernel/debug/ipa/enable_napi_chain").map(|s| s == "1"),
+        eth_offload_driver,
+        eth_hwp_rx_packets,
+        eth_exp_rx_packets,
+        eth_hwp_tx_packets,
+        eth_exp_tx_packets,
+        eth_hardware_offload_pct,
+        hw_offload_mode,
+        ipa_eth_cons_ring_util,
+        ipa_eth_prod_ring_util,
+        ipa_ip4_rt_present,
+        ipa_ip4_nat_present,
+    }
+}
+
+#[cfg(test)]
+pub fn collect_kernel_telemetry(
+    profile: KernelTuningProfile,
+    warnings: Vec<String>,
+    active_iface: Option<&str>,
+) -> KernelTelemetry {
+    collect_kernel_telemetry_with_procs(profile, warnings, active_iface, None)
+}
+
+pub(super) fn collect_kernel_telemetry_with_procs(
+    profile: KernelTuningProfile,
+    warnings: Vec<String>,
+    active_iface: Option<&str>,
+    pre_scanned_procs: Option<[bool; 3]>,
+) -> KernelTelemetry {
+    let mut rps_paths: Vec<String> = [
+        "/sys/class/net/eth0/queues/rx-0/rps_cpus",
+        "/sys/class/net/eth0/queues/rx-0/rps_flow_cnt",
+        "/sys/class/net/rmnet_ipa0/queues/rx-0/rps_cpus",
+        "/sys/class/net/rmnet_ipa0/queues/rx-1/rps_cpus",
+        "/sys/class/net/rmnet_ipa0/queues/rx-2/rps_cpus",
+        "/sys/class/net/rmnet_ipa0/queues/rx-3/rps_cpus",
+        "/sys/class/net/rmnet_ipa0/queues/rx-0/rps_flow_cnt",
+        "/sys/class/net/rmnet_data0/queues/rx-0/rps_cpus",
+        "/sys/class/net/rmnet_data0/queues/rx-0/rps_flow_cnt",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    if let Some(iface) = active_iface
+        && netlink::validate_managed_iface(iface).is_ok()
+    {
+        for suffix in ["rps_cpus", "rps_flow_cnt"] {
+            let p = format!("/sys/class/net/{iface}/queues/rx-0/{suffix}");
+            if !rps_paths.contains(&p) {
+                rps_paths.push(p);
+            }
+        }
+    }
+    let mut rps_maps = HashMap::new();
+    for rel in rps_paths {
+        if let Some(v) = read_trimmed(&rel) {
+            let short = rel
+                .trim_start_matches("/sys/class/net/")
+                .replace("/queues/", ":");
+            rps_maps.insert(short, v);
+        }
+    }
+    let mut xps_maps = HashMap::new();
+    for rel in [
+        "/sys/class/net/eth0/queues/tx-0/xps_cpus",
+        "/sys/class/net/rmnet_ipa0/queues/tx-0/xps_cpus",
+        "/sys/class/net/rmnet_ipa0/queues/tx-1/xps_cpus",
+        "/sys/class/net/rmnet_ipa0/queues/tx-2/xps_cpus",
+        "/sys/class/net/rmnet_ipa0/queues/tx-3/xps_cpus",
+    ] {
+        if let Some(v) = read_trimmed(rel) {
+            let short = rel
+                .trim_start_matches("/sys/class/net/")
+                .replace("/queues/", ":");
+            xps_maps.insert(short, v);
+        }
+    }
+    let procs = match pre_scanned_procs {
+        Some(p) => p,
+        None => {
+            let v = proc_comms_present(&["ipacm", "QCMAP_ConnectionManager", "netmgrd"]);
+            [v[0], v[1], v[2]]
+        }
+    };
+    KernelTelemetry {
+        tcp_congestion_control: read_trimmed("/proc/sys/net/ipv4/tcp_congestion_control")
+            .unwrap_or_default(),
+        tcp_available_congestion_control: read_trimmed(
+            "/proc/sys/net/ipv4/tcp_available_congestion_control",
+        )
+        .map(|s| s.split_whitespace().map(str::to_string).collect())
+        .unwrap_or_default(),
+        default_qdisc: read_trimmed("/proc/sys/net/core/default_qdisc").unwrap_or_default(),
+        rmem_max: read_u64_sys("/proc/sys/net/core/rmem_max"),
+        wmem_max: read_u64_sys("/proc/sys/net/core/wmem_max"),
+        tcp_rmem: read_trimmed("/proc/sys/net/ipv4/tcp_rmem").unwrap_or_default(),
+        tcp_wmem: read_trimmed("/proc/sys/net/ipv4/tcp_wmem").unwrap_or_default(),
+        netdev_max_backlog: read_u64_sys("/proc/sys/net/core/netdev_max_backlog"),
+        netdev_budget: read_u64_sys("/proc/sys/net/core/netdev_budget"),
+        netdev_budget_usecs: read_u64_sys("/proc/sys/net/core/netdev_budget_usecs"),
+        tcp_slow_start_after_idle: read_u64_sys("/proc/sys/net/ipv4/tcp_slow_start_after_idle"),
+        tcp_mtu_probing: read_u64_sys("/proc/sys/net/ipv4/tcp_mtu_probing"),
+        tcp_notsent_lowat: read_u64_sys("/proc/sys/net/ipv4/tcp_notsent_lowat"),
+        rps_sock_flow_entries: read_u64_sys("/proc/sys/net/core/rps_sock_flow_entries"),
+        tcp_fastopen: read_u64_sys("/proc/sys/net/ipv4/tcp_fastopen"),
+        conntrack_max: read_u64_sys("/proc/sys/net/netfilter/nf_conntrack_max"),
+        conntrack_count: read_u64_sys("/proc/sys/net/netfilter/nf_conntrack_count"),
+        conntrack_hashsize: read_u64_sys("/sys/module/nf_conntrack/parameters/hashsize"),
+        cpu_governor: read_trimmed("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"),
+        cpu_cur_freq_mhz: read_u64_sys("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq").map(|khz| khz / 1000),
+        cpu_max_freq_mhz: read_u64_sys("/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq").map(|khz| khz / 1000),
+        rps_maps,
+        xps_maps,
+        ipa_dev_present: Path::new(&crate::paths::p("/dev/ipa")).exists(),
+        ipacm_running: procs[0],
+        qcmap_running: procs[1],
+        netmgrd_running: procs[2],
+        ipa_offload: collect_ipa_offload_telemetry(),
+        active_tuning: profile,
+        tuning_warnings: warnings,
+    }
+}
+
+
+pub(super) fn apply_iface_rps_high_throughput(iface: &str) {
+    if netlink::validate_managed_iface(iface).is_err() {
+        return;
+    }
+    for (suffix, val) in [("rps_cpus", "c\n"), ("rps_flow_cnt", "4096\n")] {
+        let rel = format!("/sys/class/net/{iface}/queues/rx-0/{suffix}");
+        let real = crate::paths::p(&rel);
+        if Path::new(&real).exists() {
+            let _ = fs::write(&real, val);
+        }
+    }
+}
+
+
+pub(super) async fn collect_kernel_telemetry_async(
+    profile: KernelTuningProfile,
+    warnings: Vec<String>,
+    iface: Option<String>,
+    pre_scanned_procs: Option<[bool; 3]>,
+) -> KernelTelemetry {
+    crate::paths::spawn_blocking(move || {
+        collect_kernel_telemetry_with_procs(profile, warnings, iface.as_deref(), pre_scanned_procs)
+    })
+    .await
+    .unwrap_or_default()
+}
+
+pub(super) fn kernel_tuning_drifted(active_iface: &str) -> bool {
+    if read_u64_sys("/proc/sys/net/netfilter/nf_conntrack_max").is_some_and(|v| v < 65536) {
+        return true;
+    }
+    for cpu in 0..=3 {
+        let rel = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_governor");
+        if read_trimmed(&rel).is_some_and(|g| g != "performance") {
+            return true;
+        }
+    }
+    if read_trimmed("/sys/power/autosleep").is_some_and(|a| a != "off") {
+        return true;
+    }
+    for rel in [
+        "/sys/class/net/eth0/gro_flush_timeout",
+        "/sys/class/net/rmnet_ipa0/gro_flush_timeout",
+    ] {
+        if read_trimmed(rel).is_some_and(|v| v != "20000") {
+            return true;
+        }
+    }
+    for q in 0..=3 {
+        let rps_rel = format!("/sys/class/net/rmnet_ipa0/queues/rx-{q}/rps_cpus");
+        if read_trimmed(&rps_rel).is_some_and(|v| v != "c") {
+            return true;
+        }
+        let cnt_rel = format!("/sys/class/net/rmnet_ipa0/queues/rx-{q}/rps_flow_cnt");
+        if read_trimmed(&cnt_rel).is_some_and(|v| v != "4096") {
+            return true;
+        }
+        let expected_xps = if q % 2 == 0 { "4" } else { "8" };
+        let xps_rel = format!("/sys/class/net/rmnet_ipa0/queues/tx-{q}/xps_cpus");
+        if read_trimmed(&xps_rel).is_some_and(|v| v != expected_xps) {
+            return true;
+        }
+    }
+    if netlink::validate_managed_iface(active_iface).is_ok() {
+        let rel = format!("/sys/class/net/{active_iface}/queues/rx-0/rps_cpus");
+        if let Some(rps) = read_trimmed(&rel)
+            && (rps == "0" || rps == "00")
+        {
+            return true;
+        }
+        let gro_rel = format!("/sys/class/net/{active_iface}/gro_flush_timeout");
+        if read_trimmed(&gro_rel).is_some_and(|v| v != "20000") {
+            return true;
+        }
+    }
+    if let Ok(irqs) = fs::read_to_string(crate::paths::p("/proc/interrupts")) {
+        for target in plan_irq_affinities(&irqs) {
+            if let Some((rel, is_list)) = irq_affinity_file_for(&target.irq)
+                && let Some(cur) = read_trimmed(&rel)
+            {
+                let expected = if is_list {
+                    target.cpu_list
+                } else {
+                    target.cpu_mask
+                };
+                if cur != expected {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}

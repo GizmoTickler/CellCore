@@ -198,6 +198,8 @@ pub struct EventStore {
     next_id: u64,
     dirty: bool,
     urgent_dirty: bool,
+    critical_dirty: bool,
+    tmp_dirty: bool,
     pub counts: BTreeMap<EventKind, u64>,
 }
 
@@ -222,8 +224,12 @@ impl EventStore {
         self.ring.push_back(ev.clone());
         *self.counts.entry(kind).or_insert(0) += 1;
         self.dirty = true;
+        self.tmp_dirty = true;
         if severity >= Severity::Warning {
             self.urgent_dirty = true;
+        }
+        if severity >= Severity::Critical {
+            self.critical_dirty = true;
         }
         ev
     }
@@ -231,7 +237,30 @@ impl EventStore {
     #[allow(dead_code)]
     pub fn take_dirty(&mut self) -> bool {
         self.urgent_dirty = false;
+        self.critical_dirty = false;
+        self.tmp_dirty = false;
         std::mem::replace(&mut self.dirty, false)
+    }
+
+    /// Take a snapshot for volatile `/tmp/cellcore/events.json` (zero NAND wear).
+    pub fn take_tmp_snapshot(&mut self) -> Option<StoredEvents> {
+        if !self.tmp_dirty {
+            return None;
+        }
+        self.tmp_dirty = false;
+        Some(self.to_stored())
+    }
+
+    /// Take a snapshot for UBIFS `/etc/cellcore/events.json` on `Critical` transitions or forced flush.
+    pub fn take_critical_flash_snapshot(&mut self, force: bool) -> Option<StoredEvents> {
+        if !self.dirty || (!force && !self.critical_dirty) {
+            return None;
+        }
+        self.dirty = false;
+        self.urgent_dirty = false;
+        self.critical_dirty = false;
+        self.tmp_dirty = false;
+        Some(self.to_stored())
     }
 
     /// Take dirty snapshot if `force` is set, any `Warning`/`Critical` event arrived
@@ -243,6 +272,8 @@ impl EventStore {
         if force || self.urgent_dirty || allow_info_flush {
             self.dirty = false;
             self.urgent_dirty = false;
+            self.critical_dirty = false;
+            self.tmp_dirty = false;
             Some(self.to_stored())
         } else {
             None
@@ -287,6 +318,9 @@ pub fn emit(kind: EventKind, severity: Severity, title: impl Into<String>, detai
             || tx.try_send(ev).is_err())
     {
         lock(&o.notify).dropped += 1;
+    }
+    if severity == Severity::Critical || kind == EventKind::OtaInstall {
+        super::schedule_critical_events_flash(kind == EventKind::OtaInstall);
     }
 }
 

@@ -191,7 +191,7 @@ pub struct RegStateInfo {
     pub cell_id: String,
 }
 
-pub fn clean_at_lines(resp: &str) -> Vec<String> {
+pub fn clean_at_lines_iter(resp: &str) -> impl Iterator<Item = &str> {
     resp.lines()
         .map(|l| l.trim().trim_end_matches('\r'))
         .filter(|l| {
@@ -202,32 +202,40 @@ pub fn clean_at_lines(resp: &str) -> Vec<String> {
                 && !l.starts_with("+CMS ERROR")
                 && !is_at_echo(l)
         })
-        .map(|s| s.to_string())
-        .collect()
+}
+
+pub fn clean_at_lines(resp: &str) -> Vec<String> {
+    clean_at_lines_iter(resp).map(str::to_string).collect()
 }
 
 fn is_at_echo(line: &str) -> bool {
-    let up = line.to_ascii_uppercase();
-    up == "AT" || up.starts_with("AT+") || up.starts_with("ATE")
+    let b = line.as_bytes();
+    if b.len() < 2 || !b[..2].eq_ignore_ascii_case(b"AT") {
+        return false;
+    }
+    b.len() == 2 || matches!(b[2], b'+' | b'E' | b'e')
 }
 
-pub fn unquote(v: Option<&str>) -> String {
+fn unquote_str(v: Option<&str>) -> &str {
     let Some(raw) = v else {
-        return String::new();
+        return "";
     };
     let s = raw.trim();
     if s == "-" || s.eq_ignore_ascii_case("null") || s.eq_ignore_ascii_case("N/A") {
-        return String::new();
+        return "";
     }
     s.strip_prefix('"')
         .and_then(|t| t.strip_suffix('"'))
         .unwrap_or(s)
         .trim()
-        .to_string()
+}
+
+pub fn unquote(v: Option<&str>) -> String {
+    unquote_str(v).to_string()
 }
 
 fn to_i32(v: Option<&str>) -> Option<i32> {
-    let s = unquote(v);
+    let s = unquote_str(v);
     if s.is_empty() {
         return None;
     }
@@ -235,7 +243,7 @@ fn to_i32(v: Option<&str>) -> Option<i32> {
 }
 
 fn to_i64(v: Option<&str>) -> Option<i64> {
-    let s = unquote(v);
+    let s = unquote_str(v);
     if s.is_empty() {
         return None;
     }
@@ -243,36 +251,81 @@ fn to_i64(v: Option<&str>) -> Option<i64> {
 }
 
 fn to_f64(v: Option<&str>) -> Option<f64> {
-    let s = unquote(v);
+    let s = unquote_str(v);
     if s.is_empty() {
         return None;
     }
     s.parse::<f64>().ok().filter(|n| n.is_finite())
 }
 
-pub fn split_csv_fields(line: &str) -> Vec<String> {
-    let mut fields = Vec::new();
-    let mut cur = String::new();
-    let mut in_quotes = false;
-    for ch in line.chars() {
-        match ch {
-            '"' => {
-                in_quotes = !in_quotes;
-                cur.push(ch);
+pub struct SplitCsvFields<'a> {
+    rest: Option<&'a str>,
+}
+
+impl<'a> Iterator for SplitCsvFields<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let s = self.rest?;
+        let mut in_quotes = false;
+        for (idx, b) in s.bytes().enumerate() {
+            match b {
+                b'"' => in_quotes = !in_quotes,
+                b',' if !in_quotes => {
+                    self.rest = Some(&s[idx + 1..]);
+                    return Some(s[..idx].trim());
+                }
+                _ => {}
             }
-            ',' if !in_quotes => {
-                fields.push(cur.trim().to_string());
-                cur.clear();
-            }
-            _ => cur.push(ch),
         }
+        self.rest = None;
+        Some(s.trim())
     }
-    fields.push(cur.trim().to_string());
-    fields
+}
+
+pub fn split_csv_fields_iter(line: &str) -> SplitCsvFields<'_> {
+    SplitCsvFields { rest: Some(line) }
+}
+
+pub fn split_csv_fields(line: &str) -> Vec<String> {
+    split_csv_fields_iter(line).map(str::to_string).collect()
+}
+
+struct CsvFields<'a> {
+    buf: [&'a str; 24],
+    len: usize,
+}
+
+impl<'a> CsvFields<'a> {
+    fn parse(line: &'a str) -> Self {
+        let mut buf = [""; 24];
+        let mut len = 0;
+        for field in split_csv_fields_iter(line) {
+            if len < buf.len() {
+                buf[len] = field;
+                len += 1;
+            } else {
+                break;
+            }
+        }
+        Self { buf, len }
+    }
+
+    fn first(&self) -> Option<&'a str> {
+        (self.len > 0).then(|| self.buf[0])
+    }
+
+    fn get(&self, idx: usize) -> Option<&'a str> {
+        (idx < self.len).then(|| self.buf[idx])
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
 }
 
 pub fn parse_scalar_at_value(resp: &str, prefix: &str) -> String {
-    for line in clean_at_lines(resp) {
+    for line in clean_at_lines_iter(resp) {
         if !prefix.is_empty() {
             if let Some(rest) = line.strip_prefix(prefix) {
                 let cleaned = rest.trim_start_matches([':', ' ', '\t']);
@@ -280,7 +333,7 @@ pub fn parse_scalar_at_value(resp: &str, prefix: &str) -> String {
             }
             continue;
         }
-        return unquote(Some(&line));
+        return unquote(Some(line));
     }
     String::new()
 }
@@ -288,11 +341,12 @@ pub fn parse_scalar_at_value(resp: &str, prefix: &str) -> String {
 /// The subscriber number from `AT+CNUM`: `+CNUM: [<alpha>],<number>,<type>`,
 /// the first line that carries a number. Empty when the SIM stores none.
 pub fn parse_cnum_number(resp: &str) -> String {
-    clean_at_lines(resp)
-        .iter()
+    clean_at_lines_iter(resp)
         .filter_map(|line| line.strip_prefix("+CNUM:"))
-        .map(|rest| split_csv_fields(rest.trim()))
-        .find_map(|f| f.get(1).map(|n| unquote(Some(n))).filter(|n| !n.is_empty()))
+        .find_map(|rest| {
+            let num = unquote_str(split_csv_fields_iter(rest.trim()).nth(1));
+            (!num.is_empty()).then(|| num.to_string())
+        })
         .unwrap_or_default()
 }
 
@@ -351,22 +405,22 @@ fn decode_scs_khz(code: Option<i32>) -> Option<u32> {
 
 pub fn parse_carrier_aggregation(resp: &str) -> Vec<CarrierComponent> {
     let mut out = Vec::new();
-    for line in clean_at_lines(resp) {
+    for line in clean_at_lines_iter(resp) {
         let Some(body) = line.strip_prefix("+QCAINFO:") else {
             continue;
         };
-        let f = split_csv_fields(body);
-        let role = unquote(f.first().map(|s| s.as_str())).to_ascii_uppercase();
+        let f = CsvFields::parse(body);
+        let role = unquote_str(f.first()).to_ascii_uppercase();
         if role != "PCC" && role != "SCC" {
             continue;
         }
-        let Some(arfcn) = to_i64(f.get(1).map(|s| s.as_str())) else {
+        let Some(arfcn) = to_i64(f.get(1)) else {
             continue;
         };
-        let Some(bw_code) = to_i32(f.get(2).map(|s| s.as_str())) else {
+        let Some(bw_code) = to_i32(f.get(2)) else {
             continue;
         };
-        let band_raw = unquote(f.get(3).map(|s| s.as_str()));
+        let band_raw = unquote_str(f.get(3));
         let is_nr = band_raw.to_ascii_uppercase().contains("NR5G");
         let bandwidth_mhz = if is_nr {
             decode_nr_bw_mhz(Some(bw_code), Some(arfcn), false)
@@ -376,27 +430,27 @@ pub fn parse_carrier_aggregation(resp: &str) -> Vec<CarrierComponent> {
 
         let (pcell_state, pci, ul_configured, ul_arfcn, ul_bandwidth_mhz, rsrp, rsrq, rssi, sinr) = if is_nr {
             let pcell_state = if role == "SCC" {
-                to_i32(f.get(4).map(|s| s.as_str()))
+                to_i32(f.get(4))
             } else {
                 None
             };
             let pci = if role == "PCC" {
-                to_i32(f.get(4).map(|s| s.as_str()))
+                to_i32(f.get(4))
             } else {
-                to_i32(f.get(5).map(|s| s.as_str()))
+                to_i32(f.get(5))
             };
             let ul_flag = if role == "SCC" {
-                to_i32(f.get(6).map(|s| s.as_str()))
+                to_i32(f.get(6))
             } else {
                 None
             };
             let ul_bw_code = if role == "SCC" {
-                to_i32(f.get(7).map(|s| s.as_str()))
+                to_i32(f.get(7))
             } else {
                 None
             };
             let ul_arfcn = if role == "SCC" {
-                to_i64(f.get(8).map(|s| s.as_str()))
+                to_i64(f.get(8))
             } else {
                 None
             };
@@ -409,9 +463,9 @@ pub fn parse_carrier_aggregation(resp: &str) -> Vec<CarrierComponent> {
         } else {
             // Quectel LTE +QCAINFO: "PCC"|"SCC",<earfcn>,<bw>,<band>,<state>,<pcid>,<rsrp>,<rsrq>,<rssi>,<sinr>
             let (pcell_state, pci) = if f.len() >= 6 {
-                (to_i32(f.get(4).map(|s| s.as_str())), to_i32(f.get(5).map(|s| s.as_str())))
+                (to_i32(f.get(4)), to_i32(f.get(5)))
             } else {
-                (None, to_i32(f.get(4).map(|s| s.as_str())))
+                (None, to_i32(f.get(4)))
             };
             let filt = |v: Option<f64>| v.filter(|&x| x != -140.0 && x != -32768.0);
             (
@@ -420,16 +474,16 @@ pub fn parse_carrier_aggregation(resp: &str) -> Vec<CarrierComponent> {
                 role == "PCC",
                 None,
                 None,
-                filt(to_f64(f.get(6).map(|s| s.as_str()))),
-                filt(to_f64(f.get(7).map(|s| s.as_str()))),
-                filt(to_f64(f.get(8).map(|s| s.as_str()))),
-                filt(to_f64(f.get(9).map(|s| s.as_str()))),
+                filt(to_f64(f.get(6))),
+                filt(to_f64(f.get(7))),
+                filt(to_f64(f.get(8))),
+                filt(to_f64(f.get(9))),
             )
         };
 
-        let compact_band = compact_band_name(&band_raw);
+        let compact_band = compact_band_name(band_raw);
         out.push(CarrierComponent {
-            role: role.clone(),
+            role,
             arfcn,
             bandwidth_code: bw_code,
             bandwidth_mhz,
@@ -473,34 +527,34 @@ pub fn parse_serving_cell(
     let mut header_only: Option<ServingCellInfo> = None;
     let mut endc_anchor: Option<ServingCellInfo> = None;
 
-    for line in clean_at_lines(qeng_resp) {
+    for line in clean_at_lines_iter(qeng_resp) {
         let Some(body) = line.strip_prefix("+QENG:") else {
             continue;
         };
-        let f = split_csv_fields(body);
-        let kind = unquote(f.first().map(|s| s.as_str())).to_ascii_lowercase();
+        let f = CsvFields::parse(body);
+        let kind = unquote_str(f.first()).to_ascii_lowercase();
         if kind == "servingcell" {
             let state = {
-                let s = unquote(f.get(1).map(|s| s.as_str()));
+                let s = unquote(f.get(1));
                 if s.is_empty() { "UNKNOWN".into() } else { s }
             };
-            let rat = unquote(f.get(2).map(|s| s.as_str())).to_ascii_uppercase();
+            let rat = unquote_str(f.get(2)).to_ascii_uppercase();
             if rat == "NR5G-SA" {
-                let arfcn = to_i64(f.get(9).map(|s| s.as_str()));
-                let band_num = unquote(f.get(10).map(|s| s.as_str()));
-                let dl_code = to_i32(f.get(11).map(|s| s.as_str()));
-                let pci = to_i32(f.get(7).map(|s| s.as_str()));
+                let arfcn = to_i64(f.get(9));
+                let band_num = unquote_str(f.get(10));
+                let dl_code = to_i32(f.get(11));
+                let pci = to_i32(f.get(7));
                 let raw_dl_bw = decode_nr_bw_mhz(dl_code, arfcn, true);
                 let resolved_bw = pcc.and_then(|c| c.bandwidth_mhz).or(raw_dl_bw);
                 return Some(ServingCellInfo {
                     state,
                     rat,
-                    duplex_mode: non_empty_or(unquote(f.get(3).map(|s| s.as_str())), "-"),
-                    mcc: unquote(f.get(4).map(|s| s.as_str())),
-                    mnc: unquote(f.get(5).map(|s| s.as_str())),
-                    cell_id: unquote(f.get(6).map(|s| s.as_str())),
+                    duplex_mode: non_empty_or(unquote(f.get(3)), "-"),
+                    mcc: unquote(f.get(4)),
+                    mnc: unquote(f.get(5)),
+                    cell_id: unquote(f.get(6)),
                     pci,
-                    tac: unquote(f.get(8).map(|s| s.as_str())),
+                    tac: unquote(f.get(8)),
                     arfcn,
                     band: if band_num.is_empty() {
                         pcc.map(|c| c.band.clone()).unwrap_or_else(|| "-".into())
@@ -509,41 +563,41 @@ pub fn parse_serving_cell(
                     },
                     ul_bandwidth_mhz: resolved_bw,
                     dl_bandwidth_mhz: resolved_bw,
-                    rsrp: to_f64(f.get(12).map(|s| s.as_str())),
-                    rsrq: to_f64(f.get(13).map(|s| s.as_str())),
-                    sinr: to_f64(f.get(14).map(|s| s.as_str())),
+                    rsrp: to_f64(f.get(12)),
+                    rsrq: to_f64(f.get(13)),
+                    sinr: to_f64(f.get(14)),
                     tx_power: None,
-                    scs_khz: decode_scs_khz(to_i32(f.get(15).map(|s| s.as_str()))),
-                    srxlev: to_f64(f.get(16).map(|s| s.as_str())),
-                    raw: line,
+                    scs_khz: decode_scs_khz(to_i32(f.get(15))),
+                    srxlev: to_f64(f.get(16)),
+                    raw: line.to_string(),
                     ..Default::default()
                 });
             }
             if rat == "LTE" {
-                let band_num = unquote(f.get(9).map(|s| s.as_str()));
+                let band_num = unquote_str(f.get(9));
                 return Some(ServingCellInfo {
                     state,
                     rat,
-                    duplex_mode: non_empty_or(unquote(f.get(3).map(|s| s.as_str())), "-"),
-                    mcc: unquote(f.get(4).map(|s| s.as_str())),
-                    mnc: unquote(f.get(5).map(|s| s.as_str())),
-                    cell_id: unquote(f.get(6).map(|s| s.as_str())),
-                    pci: to_i32(f.get(7).map(|s| s.as_str())),
-                    tac: unquote(f.get(12).map(|s| s.as_str())),
-                    arfcn: to_i64(f.get(8).map(|s| s.as_str())),
+                    duplex_mode: non_empty_or(unquote(f.get(3)), "-"),
+                    mcc: unquote(f.get(4)),
+                    mnc: unquote(f.get(5)),
+                    cell_id: unquote(f.get(6)),
+                    pci: to_i32(f.get(7)),
+                    tac: unquote(f.get(12)),
+                    arfcn: to_i64(f.get(8)),
                     band: if band_num.is_empty() {
                         "-".into()
                     } else {
                         format!("B{band_num}")
                     },
-                    ul_bandwidth_mhz: decode_lte_bw_mhz(to_i32(f.get(10).map(|s| s.as_str()))),
-                    dl_bandwidth_mhz: decode_lte_bw_mhz(to_i32(f.get(11).map(|s| s.as_str()))),
-                    rsrp: to_f64(f.get(13).map(|s| s.as_str())),
-                    rsrq: to_f64(f.get(14).map(|s| s.as_str())),
-                    sinr: to_f64(f.get(16).map(|s| s.as_str())),
+                    ul_bandwidth_mhz: decode_lte_bw_mhz(to_i32(f.get(10))),
+                    dl_bandwidth_mhz: decode_lte_bw_mhz(to_i32(f.get(11))),
+                    rsrp: to_f64(f.get(13)),
+                    rsrq: to_f64(f.get(14)),
+                    sinr: to_f64(f.get(16)),
                     tx_power: None,
-                    srxlev: to_f64(f.get(17).map(|s| s.as_str())),
-                    raw: line,
+                    srxlev: to_f64(f.get(17)),
+                    raw: line.to_string(),
                     ..Default::default()
                 });
             }
@@ -552,22 +606,22 @@ pub fn parse_serving_cell(
                 header_only = Some(ServingCellInfo {
                     state,
                     rat: "UNKNOWN".into(),
-                    duplex_mode: non_empty_or(unquote(f.get(3).map(|s| s.as_str())), "-"),
-                    mcc: unquote(f.get(4).map(|s| s.as_str())),
-                    mnc: unquote(f.get(5).map(|s| s.as_str())),
-                    cell_id: unquote(f.get(6).map(|s| s.as_str())),
-                    pci: to_i32(f.get(7).map(|s| s.as_str())),
-                    tac: unquote(f.get(8).map(|s| s.as_str())),
-                    arfcn: to_i64(f.get(9).map(|s| s.as_str())),
-                    band: non_empty_or(unquote(f.get(10).map(|s| s.as_str())), "-"),
+                    duplex_mode: non_empty_or(unquote(f.get(3)), "-"),
+                    mcc: unquote(f.get(4)),
+                    mnc: unquote(f.get(5)),
+                    cell_id: unquote(f.get(6)),
+                    pci: to_i32(f.get(7)),
+                    tac: unquote(f.get(8)),
+                    arfcn: to_i64(f.get(9)),
+                    band: non_empty_or(unquote(f.get(10)), "-"),
                     ul_bandwidth_mhz: None,
                     dl_bandwidth_mhz: None,
-                    rsrp: to_f64(f.get(12).map(|s| s.as_str())),
-                    rsrq: to_f64(f.get(13).map(|s| s.as_str())),
-                    sinr: to_f64(f.get(14).map(|s| s.as_str())),
+                    rsrp: to_f64(f.get(12)),
+                    rsrq: to_f64(f.get(13)),
+                    sinr: to_f64(f.get(14)),
                     tx_power: None,
                     srxlev: None,
-                    raw: line,
+                    raw: line.to_string(),
                     ..Default::default()
                 });
                 continue;
@@ -575,66 +629,66 @@ pub fn parse_serving_cell(
             return Some(ServingCellInfo {
                 state,
                 rat,
-                duplex_mode: non_empty_or(unquote(f.get(3).map(|s| s.as_str())), "-"),
-                mcc: unquote(f.get(4).map(|s| s.as_str())),
-                mnc: unquote(f.get(5).map(|s| s.as_str())),
-                cell_id: unquote(f.get(6).map(|s| s.as_str())),
-                pci: to_i32(f.get(7).map(|s| s.as_str())),
-                tac: unquote(f.get(8).map(|s| s.as_str())),
-                arfcn: to_i64(f.get(9).map(|s| s.as_str())),
-                band: non_empty_or(unquote(f.get(10).map(|s| s.as_str())), "-"),
+                duplex_mode: non_empty_or(unquote(f.get(3)), "-"),
+                mcc: unquote(f.get(4)),
+                mnc: unquote(f.get(5)),
+                cell_id: unquote(f.get(6)),
+                pci: to_i32(f.get(7)),
+                tac: unquote(f.get(8)),
+                arfcn: to_i64(f.get(9)),
+                band: non_empty_or(unquote(f.get(10)), "-"),
                 ul_bandwidth_mhz: None,
                 dl_bandwidth_mhz: None,
-                rsrp: to_f64(f.get(12).map(|s| s.as_str())),
-                rsrq: to_f64(f.get(13).map(|s| s.as_str())),
-                sinr: to_f64(f.get(14).map(|s| s.as_str())),
+                rsrp: to_f64(f.get(12)),
+                rsrq: to_f64(f.get(13)),
+                sinr: to_f64(f.get(14)),
                 tx_power: None,
                 srxlev: None,
-                raw: line,
+                raw: line.to_string(),
                 ..Default::default()
             });
         }
         if kind == "lte" {
-            let band_num = unquote(f.get(7).map(|s| s.as_str()));
+            let band_num = unquote_str(f.get(7));
             endc_anchor = Some(ServingCellInfo {
                 state: header_only
                     .as_ref()
                     .map(|h| h.state.clone())
                     .unwrap_or_else(|| "CONNECT".into()),
                 rat: "LTE (EN-DC)".into(),
-                duplex_mode: non_empty_or(unquote(f.get(1).map(|s| s.as_str())), "-"),
-                mcc: unquote(f.get(2).map(|s| s.as_str())),
-                mnc: unquote(f.get(3).map(|s| s.as_str())),
-                cell_id: unquote(f.get(4).map(|s| s.as_str())),
-                pci: to_i32(f.get(5).map(|s| s.as_str())),
-                tac: unquote(f.get(10).map(|s| s.as_str())),
-                arfcn: to_i64(f.get(6).map(|s| s.as_str())),
+                duplex_mode: non_empty_or(unquote(f.get(1)), "-"),
+                mcc: unquote(f.get(2)),
+                mnc: unquote(f.get(3)),
+                cell_id: unquote(f.get(4)),
+                pci: to_i32(f.get(5)),
+                tac: unquote(f.get(10)),
+                arfcn: to_i64(f.get(6)),
                 band: if band_num.is_empty() {
                     "-".into()
                 } else {
                     format!("B{band_num}")
                 },
-                ul_bandwidth_mhz: decode_lte_bw_mhz(to_i32(f.get(8).map(|s| s.as_str()))),
-                dl_bandwidth_mhz: decode_lte_bw_mhz(to_i32(f.get(9).map(|s| s.as_str()))),
-                rsrp: to_f64(f.get(11).map(|s| s.as_str())),
-                rsrq: to_f64(f.get(12).map(|s| s.as_str())),
-                sinr: to_f64(f.get(14).map(|s| s.as_str())),
+                ul_bandwidth_mhz: decode_lte_bw_mhz(to_i32(f.get(8))),
+                dl_bandwidth_mhz: decode_lte_bw_mhz(to_i32(f.get(9))),
+                rsrp: to_f64(f.get(11)),
+                rsrq: to_f64(f.get(12)),
+                sinr: to_f64(f.get(14)),
                 tx_power: None,
-                srxlev: to_f64(f.get(16).map(|s| s.as_str())),
-                raw: line,
+                srxlev: to_f64(f.get(16)),
+                raw: line.to_string(),
                 ..Default::default()
             });
             continue;
         }
         if kind == "nr5g-nsa" {
-            let nr_pci = to_i32(f.get(3).map(|s| s.as_str()));
-            let nr_rsrp = to_f64(f.get(4).map(|s| s.as_str()));
-            let nr_sinr = to_f64(f.get(5).map(|s| s.as_str()));
-            let nr_rsrq = to_f64(f.get(6).map(|s| s.as_str()));
-            let nr_arfcn = to_i64(f.get(7).map(|s| s.as_str()));
-            let nr_band_num = unquote(f.get(8).map(|s| s.as_str()));
-            let nr_bw = decode_nr_bw_mhz(to_i32(f.get(9).map(|s| s.as_str())), nr_arfcn, true);
-            let nr_scs = decode_scs_khz(to_i32(f.get(10).map(|s| s.as_str())));
+            let nr_pci = to_i32(f.get(3));
+            let nr_rsrp = to_f64(f.get(4));
+            let nr_sinr = to_f64(f.get(5));
+            let nr_rsrq = to_f64(f.get(6));
+            let nr_arfcn = to_i64(f.get(7));
+            let nr_band_num = unquote_str(f.get(8));
+            let nr_bw = decode_nr_bw_mhz(to_i32(f.get(9)), nr_arfcn, true);
+            let nr_scs = decode_scs_khz(to_i32(f.get(10)));
             let nr_band = (!nr_band_num.is_empty()).then(|| format!("n{nr_band_num}"));
 
             let info = endc_anchor.get_or_insert_with(|| ServingCellInfo {
@@ -643,8 +697,8 @@ pub fn parse_serving_cell(
                     .map(|h| h.state.clone())
                     .unwrap_or_else(|| "CONNECT".into()),
                 rat: "NR5G-NSA".into(),
-                mcc: unquote(f.get(1).map(|s| s.as_str())),
-                mnc: unquote(f.get(2).map(|s| s.as_str())),
+                mcc: unquote(f.get(1)),
+                mnc: unquote(f.get(2)),
                 pci: nr_pci,
                 arfcn: nr_arfcn,
                 band: nr_band.clone().unwrap_or_else(|| "-".into()),
@@ -653,7 +707,7 @@ pub fn parse_serving_cell(
                 rsrp: nr_rsrp,
                 sinr: nr_sinr,
                 rsrq: nr_rsrq,
-                raw: line.clone(),
+                raw: line.to_string(),
                 ..Default::default()
             });
             info.nsa_nr5g_pci = nr_pci;
@@ -681,19 +735,18 @@ fn non_empty_or(val: String, fallback: &str) -> String {
 
 pub fn parse_mimo_signal(qrsrp_resp: &str, qrsrq_resp: &str, qsinr_resp: &str) -> MimoSignalData {
     let parse_tuples = |resp: &str, prefix: &str| -> Vec<(Vec<Option<f64>>, String)> {
-        clean_at_lines(resp)
-            .into_iter()
+        clean_at_lines_iter(resp)
             .filter(|l| l.starts_with(prefix))
             .map(|line| {
                 let rest = line[prefix.len()..].trim_start_matches([':', ' ', '\t']);
-                let f = split_csv_fields(rest);
+                let f = CsvFields::parse(rest);
                 let vals = (0..4)
                     .map(|i| {
-                        to_f64(f.get(i).map(|s| s.as_str()))
+                        to_f64(f.get(i))
                             .filter(|&n| n != -140.0 && n != -32768.0 && n != 255.0)
                     })
                     .collect();
-                let rat = unquote(f.get(4).map(|s| s.as_str()));
+                let rat = unquote(f.get(4));
                 (vals, rat)
             })
             .collect()
@@ -847,17 +900,17 @@ pub fn decode_3gpp_address(raw: Option<&str>) -> (String, Option<u8>) {
 pub fn parse_active_wwan(qmap_wwan_resp: &str, cgcontrdp_resp: &str) -> Vec<WwanBearerInfo> {
     let mut by_cid: BTreeMap<i32, WwanBearerInfo> = BTreeMap::new();
 
-    for line in clean_at_lines(cgcontrdp_resp) {
+    for line in clean_at_lines_iter(cgcontrdp_resp) {
         let Some(body) = line.strip_prefix("+CGCONTRDP:") else {
             continue;
         };
-        let f = split_csv_fields(body);
-        let cid = to_i32(f.first().map(|s| s.as_str())).unwrap_or(1);
-        let apn = unquote(f.get(2).map(|s| s.as_str()));
-        let (loc_addr, loc_plen) = decode_3gpp_address(f.get(3).map(|s| s.as_str()));
-        let (gw_addr, _) = decode_3gpp_address(f.get(4).map(|s| s.as_str()));
-        let (dns1_addr, _) = decode_3gpp_address(f.get(5).map(|s| s.as_str()));
-        let (dns2_addr, _) = decode_3gpp_address(f.get(6).map(|s| s.as_str()));
+        let f = CsvFields::parse(body);
+        let cid = to_i32(f.first()).unwrap_or(1);
+        let apn = unquote(f.get(2));
+        let (loc_addr, loc_plen) = decode_3gpp_address(f.get(3));
+        let (gw_addr, _) = decode_3gpp_address(f.get(4));
+        let (dns1_addr, _) = decode_3gpp_address(f.get(5));
+        let (dns2_addr, _) = decode_3gpp_address(f.get(6));
 
         let entry = by_cid.entry(cid).or_insert_with(|| WwanBearerInfo {
             iface: "rmnet_data1".into(),
@@ -896,19 +949,19 @@ pub fn parse_active_wwan(qmap_wwan_resp: &str, cgcontrdp_resp: &str) -> Vec<Wwan
         }
     }
 
-    for line in clean_at_lines(qmap_wwan_resp) {
+    for line in clean_at_lines_iter(qmap_wwan_resp) {
         let Some(body) = line.strip_prefix("+QMAP:") else {
             continue;
         };
-        let f = split_csv_fields(body);
-        if !unquote(f.first().map(|s| s.as_str())).eq_ignore_ascii_case("WWAN") {
+        let f = CsvFields::parse(body);
+        if !unquote_str(f.first()).eq_ignore_ascii_case("WWAN") {
             continue;
         }
-        let state_num = to_i32(f.get(1).map(|s| s.as_str()));
-        let cid = to_i32(f.get(2).map(|s| s.as_str())).unwrap_or(1);
-        let ip_type = unquote(f.get(3).map(|s| s.as_str())).to_ascii_uppercase();
-        let addr = unquote(f.get(4).map(|s| s.as_str()));
-        let iface = unquote(f.get(5).map(|s| s.as_str()));
+        let state_num = to_i32(f.get(1));
+        let cid = to_i32(f.get(2)).unwrap_or(1);
+        let ip_type = unquote_str(f.get(3)).to_ascii_uppercase();
+        let addr = unquote(f.get(4));
+        let iface = unquote(f.get(5));
 
         let entry = by_cid.entry(cid).or_insert_with(|| WwanBearerInfo {
             iface: if iface.is_empty() {
@@ -1010,16 +1063,16 @@ pub fn overlay_native_bearer(
 
 pub fn parse_nr5g_mimo_info(resp: &str) -> Vec<(i32, i64, u8, u8)> {
     let mut out = Vec::new();
-    for line in clean_at_lines(resp) {
+    for line in clean_at_lines_iter(resp) {
         if !line.to_ascii_lowercase().contains("nr5g_mimo_info") {
             continue;
         }
-        let body = line.strip_prefix("+QNWCFG:").unwrap_or(&line);
-        let f = split_csv_fields(body);
-        let Some(pci) = to_i32(f.get(1).map(|s| s.as_str())) else { continue };
-        let Some(arfcn) = to_i64(f.get(2).map(|s| s.as_str())) else { continue };
-        let Some(dl) = to_i32(f.get(3).map(|s| s.as_str())).and_then(|v| u8::try_from(v).ok()) else { continue };
-        let ul = to_i32(f.get(4).map(|s| s.as_str()))
+        let body = line.strip_prefix("+QNWCFG:").unwrap_or(line);
+        let f = CsvFields::parse(body);
+        let Some(pci) = to_i32(f.get(1)) else { continue };
+        let Some(arfcn) = to_i64(f.get(2)) else { continue };
+        let Some(dl) = to_i32(f.get(3)).and_then(|v| u8::try_from(v).ok()) else { continue };
+        let ul = to_i32(f.get(4))
             .and_then(|v| u8::try_from(v).ok())
             .unwrap_or(0);
         out.push((pci, arfcn, dl, ul));
@@ -1041,24 +1094,24 @@ pub fn merge_nr5g_mimo_layers(carriers: &mut [CarrierComponent], info: &[(i32, i
 }
 
 pub fn parse_ssb_beam_id(resp: &str) -> Option<i32> {
-    for line in clean_at_lines(resp) {
+    for line in clean_at_lines_iter(resp) {
         if !line.to_ascii_lowercase().contains("ssb_beam_id") {
             continue;
         }
-        let body = line.strip_prefix("+QNWCFG:").unwrap_or(&line);
-        let f = split_csv_fields(body);
+        let body = line.strip_prefix("+QNWCFG:").unwrap_or(line);
+        let f = CsvFields::parse(body);
         if f.len() >= 3
-            && let Some(valid) = to_i32(f.get(1).map(|s| s.as_str()))
+            && let Some(valid) = to_i32(f.get(1))
             && valid == 0
         {
             continue;
         }
-        let candidate = f
-            .iter()
-            .skip(1)
-            .rev()
-            .find_map(|s| to_i32(Some(s.as_str())))
-            .filter(|&v| (0..=64).contains(&v));
+        let mut candidate = None;
+        for s in split_csv_fields_iter(body).skip(1) {
+            if let Some(v) = to_i32(Some(s)).filter(|&v| (0..=64).contains(&v)) {
+                candidate = Some(v);
+            }
+        }
         if candidate.is_some() {
             return candidate;
         }
@@ -1067,18 +1120,17 @@ pub fn parse_ssb_beam_id(resp: &str) -> Option<i32> {
 }
 
 pub fn parse_nr5g_pathloss(resp: &str) -> Option<f64> {
-    for line in clean_at_lines(resp) {
+    for line in clean_at_lines_iter(resp) {
         if !line.to_ascii_lowercase().contains("nr5g_pathloss") {
             continue;
         }
-        let body = line.strip_prefix("+QNWCFG:").unwrap_or(&line);
-        let f = split_csv_fields(body);
-        let cand = f
-            .iter()
-            .skip(1)
-            .rev()
-            .find_map(|s| to_f64(Some(s.as_str())))
-            .filter(|&v| v.is_finite() && (20.0..=180.0).contains(&v));
+        let body = line.strip_prefix("+QNWCFG:").unwrap_or(line);
+        let mut cand = None;
+        for s in split_csv_fields_iter(body).skip(1) {
+            if let Some(v) = to_f64(Some(s)).filter(|&v| v.is_finite() && (20.0..=180.0).contains(&v)) {
+                cand = Some(v);
+            }
+        }
         if cand.is_some() {
             return cand;
         }
@@ -1097,13 +1149,13 @@ pub fn parse_time_advance_for_rat(
     serving_rat: Option<&str>,
 ) -> TimeAdvanceInfo {
     let mut info = TimeAdvanceInfo::default();
-    for line in clean_at_lines(nr5g_resp) {
+    for line in clean_at_lines_iter(nr5g_resp) {
         if !line.contains("nr5g_time_advance") {
             continue;
         }
-        let f = split_csv_fields(line.strip_prefix("+QNWCFG:").unwrap_or(&line));
-        let valid = to_i32(f.get(1).map(|s| s.as_str()));
-        let raw = to_i64(f.get(2).map(|s| s.as_str()));
+        let f = CsvFields::parse(line.strip_prefix("+QNWCFG:").unwrap_or(line));
+        let valid = to_i32(f.get(1));
+        let raw = to_i64(f.get(2));
         if valid == Some(1)
             && let Some(r) = raw
             && (0..20_000_000).contains(&r)
@@ -1114,20 +1166,20 @@ pub fn parse_time_advance_for_rat(
             break;
         }
     }
-    for line in clean_at_lines(lte_resp) {
+    for line in clean_at_lines_iter(lte_resp) {
         if !line.contains("lte_time_advance") {
             continue;
         }
-        let f = split_csv_fields(line.strip_prefix("+QNWCFG:").unwrap_or(&line));
+        let f = CsvFields::parse(line.strip_prefix("+QNWCFG:").unwrap_or(line));
         let valid = if f.len() >= 3 {
-            to_i32(f.get(1).map(|s| s.as_str()))
+            to_i32(f.get(1))
         } else {
             Some(1)
         };
         let ta = if f.len() >= 3 {
-            to_i64(f.get(2).map(|s| s.as_str()))
+            to_i64(f.get(2))
         } else {
-            to_i64(f.get(1).map(|s| s.as_str()))
+            to_i64(f.get(1))
         };
         if valid == Some(1)
             && let Some(t) = ta
@@ -1148,12 +1200,13 @@ pub fn parse_time_advance_for_rat(
 }
 
 pub fn parse_3gpp_rel(resp: &str) -> String {
-    for line in clean_at_lines(resp) {
-        let stripped = line.strip_prefix("+QNWCFG:").unwrap_or(&line);
-        let f = split_csv_fields(stripped);
-        let token = unquote(f.get(1).map(|s| s.as_str()));
+    for line in clean_at_lines_iter(resp) {
+        let stripped = line.strip_prefix("+QNWCFG:").unwrap_or(line);
+        let token = unquote_str(split_csv_fields_iter(stripped).nth(1));
+        let fallback;
         let candidate = if token.is_empty() {
-            line.replace("\"3gpp_rel\"", "")
+            fallback = line.replace("\"3gpp_rel\"", "");
+            fallback.as_str()
         } else {
             token
         };
@@ -1209,17 +1262,16 @@ pub fn infer_lan_netmask(pool_start: &str, pool_end: &str, gateway_ip: &str) -> 
 }
 
 pub fn parse_qmap_lan_ip(resp: &str) -> Option<QmapLanIpInfo> {
-    for line in clean_at_lines(resp) {
+    for line in clean_at_lines_iter(resp) {
         if !line.to_ascii_uppercase().contains("LANIP") {
             continue;
         }
-        let body = line.strip_prefix("+QMAP:").unwrap_or(&line);
-        let f = split_csv_fields(body);
-        let ips: Vec<String> = f
-            .into_iter()
+        let body = line.strip_prefix("+QMAP:").unwrap_or(line);
+        let ips: Vec<String> = split_csv_fields_iter(body)
             .skip(1)
-            .map(|s| unquote(Some(&s)))
+            .map(|s| unquote_str(Some(s)))
             .filter(|s| !s.is_empty())
+            .map(str::to_string)
             .collect();
         if ips.len() >= 4 {
             let raw = ips.join(", ");
@@ -1258,21 +1310,21 @@ pub fn parse_qmap_lan_ip(resp: &str) -> Option<QmapLanIpInfo> {
 
 pub fn parse_mpdn_rules(resp: &str) -> Vec<MpdnRule> {
     let mut rules = Vec::new();
-    for line in clean_at_lines(resp) {
+    for line in clean_at_lines_iter(resp) {
         if !line.to_ascii_uppercase().contains("MPDN_RULE") {
             continue;
         }
-        let body = line.strip_prefix("+QMAP:").unwrap_or(&line);
-        let f = split_csv_fields(body);
-        let Some(slot) = to_i32(f.get(1).map(|s| s.as_str())) else {
+        let body = line.strip_prefix("+QMAP:").unwrap_or(line);
+        let f = CsvFields::parse(body);
+        let Some(slot) = to_i32(f.get(1)) else {
             continue;
         };
-        let Some(apn_slot) = to_i32(f.get(2).map(|s| s.as_str())) else {
+        let Some(apn_slot) = to_i32(f.get(2)) else {
             continue;
         };
-        let vlan_id = to_i32(f.get(3).map(|s| s.as_str())).unwrap_or(0);
-        let mode = non_empty_or(unquote(f.get(4).map(|s| s.as_str())), "0");
-        let cand = unquote(f.get(6).or_else(|| f.get(5)).map(|s| s.as_str()));
+        let vlan_id = to_i32(f.get(3)).unwrap_or(0);
+        let mode = non_empty_or(unquote(f.get(4)), "0");
+        let cand = unquote(f.get(6).or_else(|| f.get(5)));
         let mac = if is_valid_mac(&cand) {
             cand
         } else {
@@ -1284,7 +1336,7 @@ pub fn parse_mpdn_rules(resp: &str) -> Vec<MpdnRule> {
             vlan_id,
             mode,
             mac,
-            raw: line,
+            raw: line.to_string(),
         });
     }
     rules
@@ -1319,13 +1371,13 @@ pub fn classify_thermal_domain(sensor: &str) -> &'static str {
 
 pub fn parse_temp_sensors(resp: &str) -> Vec<TempSensor> {
     let mut out = Vec::new();
-    for line in clean_at_lines(resp) {
+    for line in clean_at_lines_iter(resp) {
         let Some(body) = line.strip_prefix("+QTEMP:") else {
             continue;
         };
-        let f = split_csv_fields(body);
-        let sensor = unquote(f.first().map(|s| s.as_str()));
-        if let Some(celsius) = to_f64(f.get(1).map(|s| s.as_str()))
+        let f = CsvFields::parse(body);
+        let sensor = unquote(f.first());
+        if let Some(celsius) = to_f64(f.get(1))
             && !sensor.is_empty()
             && celsius > -40.0
             && celsius < 150.0
@@ -1497,28 +1549,28 @@ pub fn read_sysfs_thermals() -> Vec<TempSensor> {
 
 pub fn parse_mbn_list(resp: &str) -> Vec<MbnProfile> {
     let mut out = Vec::new();
-    for line in clean_at_lines(resp) {
+    for line in clean_at_lines_iter(resp) {
         let Some(body) = line.strip_prefix("+QMBNCFG:") else {
             continue;
         };
-        let f = split_csv_fields(body);
-        if !unquote(f.first().map(|s| s.as_str())).eq_ignore_ascii_case("list") {
+        let f = CsvFields::parse(body);
+        if !unquote_str(f.first()).eq_ignore_ascii_case("list") {
             continue;
         }
-        let Some(index) = to_i32(f.get(1).map(|s| s.as_str())) else {
+        let Some(index) = to_i32(f.get(1)) else {
             continue;
         };
-        let selected = to_i32(f.get(2).map(|s| s.as_str())) == Some(1);
-        let activated = to_i32(f.get(3).map(|s| s.as_str())) == Some(1);
-        let name = unquote(f.get(4).map(|s| s.as_str()));
+        let selected = to_i32(f.get(2)) == Some(1);
+        let activated = to_i32(f.get(3)) == Some(1);
+        let name = unquote(f.get(4));
         if !name.is_empty() {
             out.push(MbnProfile {
                 index,
                 selected,
                 activated,
                 name,
-                version: unquote(f.get(5).map(|s| s.as_str())),
-                date: unquote(f.get(6).map(|s| s.as_str())),
+                version: unquote(f.get(5)),
+                date: unquote(f.get(6)),
             });
         }
     }
@@ -1526,16 +1578,16 @@ pub fn parse_mbn_list(resp: &str) -> Vec<MbnProfile> {
 }
 
 pub fn parse_qspn_operator(resp: &str) -> String {
-    for line in clean_at_lines(resp) {
+    for line in clean_at_lines_iter(resp) {
         let Some(body) = line.strip_prefix("+QSPN:") else {
             continue;
         };
-        let f = split_csv_fields(body);
-        let full = unquote(f.first().map(|s| s.as_str()));
+        let f = CsvFields::parse(body);
+        let full = unquote(f.first());
         if !full.is_empty() {
             return full;
         }
-        let short = unquote(f.get(1).map(|s| s.as_str()));
+        let short = unquote(f.get(1));
         if !short.is_empty() {
             return short;
         }
@@ -1544,7 +1596,7 @@ pub fn parse_qspn_operator(resp: &str) -> String {
 }
 
 pub fn parse_reg_state(resp: &str) -> RegStateInfo {
-    for line in clean_at_lines(resp) {
+    for line in clean_at_lines_iter(resp) {
         let body = line
             .strip_prefix("+C5GREG:")
             .or_else(|| line.strip_prefix("+CEREG:"))
@@ -1553,9 +1605,9 @@ pub fn parse_reg_state(resp: &str) -> RegStateInfo {
         let Some(body) = body else {
             continue;
         };
-        let f = split_csv_fields(body);
-        let f0 = to_i32(f.first().map(|s| s.as_str()));
-        let f1 = to_i32(f.get(1).map(|s| s.as_str()));
+        let f = CsvFields::parse(body);
+        let f0 = to_i32(f.first());
+        let f1 = to_i32(f.get(1));
         let stat = match (f0, f1) {
             (Some(n), Some(s)) if (0..=2).contains(&n) && (0..=11).contains(&s) => Some(s),
             _ => f0,
@@ -1573,8 +1625,8 @@ pub fn parse_reg_state(resp: &str) -> RegStateInfo {
         return RegStateInfo {
             stat,
             label,
-            tac: unquote(f.get(2).map(|s| s.as_str())),
-            cell_id: unquote(f.get(3).map(|s| s.as_str())),
+            tac: unquote(f.get(2)),
+            cell_id: unquote(f.get(3)),
         };
     }
     RegStateInfo {
@@ -1587,17 +1639,17 @@ pub fn parse_reg_state(resp: &str) -> RegStateInfo {
 
 pub fn parse_neighbor_cells(resp: &str) -> Vec<NeighborCellInfo> {
     let mut out = Vec::new();
-    for line in clean_at_lines(resp) {
+    for line in clean_at_lines_iter(resp) {
         let Some(body) = line.strip_prefix("+QENG:") else {
             continue;
         };
-        let f = split_csv_fields(body);
-        let kind = unquote(f.first().map(|s| s.as_str())).to_ascii_lowercase();
+        let f = CsvFields::parse(body);
+        let kind = unquote_str(f.first()).to_ascii_lowercase();
         if !kind.contains("neighbourcell") && !kind.contains("neighborcell") {
             continue;
         }
         let rat = non_empty_or(
-            unquote(f.get(1).map(|s| s.as_str())).to_ascii_uppercase(),
+            unquote_str(f.get(1)).to_ascii_uppercase(),
             if kind.contains("nr") { "NR5G" } else { "LTE" },
         );
         out.push(NeighborCellInfo {
@@ -1607,13 +1659,13 @@ pub fn parse_neighbor_cells(resp: &str) -> Vec<NeighborCellInfo> {
             } else {
                 "intra".into()
             },
-            arfcn: to_i64(f.get(2).map(|s| s.as_str())),
-            pci: to_i32(f.get(3).map(|s| s.as_str())),
-            rsrp: to_f64(f.get(4).map(|s| s.as_str())).filter(|&v| v != -140.0),
-            rsrq: to_f64(f.get(5).map(|s| s.as_str())).filter(|&v| v != -140.0),
-            sinr: to_f64(f.get(6).map(|s| s.as_str())),
-            srxlev: to_f64(f.get(7).map(|s| s.as_str())),
-            raw: line,
+            arfcn: to_i64(f.get(2)),
+            pci: to_i32(f.get(3)),
+            rsrp: to_f64(f.get(4)).filter(|&v| v != -140.0),
+            rsrq: to_f64(f.get(5)).filter(|&v| v != -140.0),
+            sinr: to_f64(f.get(6)),
+            srxlev: to_f64(f.get(7)),
+            raw: line.to_string(),
         });
     }
     out
@@ -1621,30 +1673,30 @@ pub fn parse_neighbor_cells(resp: &str) -> Vec<NeighborCellInfo> {
 
 pub fn parse_qscan_entries(resp: &str) -> Vec<QscanEntry> {
     let mut out = Vec::new();
-    for line in clean_at_lines(resp) {
+    for line in clean_at_lines_iter(resp) {
         let Some(body) = line.strip_prefix("+QSCAN:") else {
             continue;
         };
-        let f = split_csv_fields(body);
-        let rat = unquote(f.first().map(|s| s.as_str())).to_ascii_uppercase();
+        let f = CsvFields::parse(body);
+        let rat = unquote_str(f.first()).to_ascii_uppercase();
         if rat.is_empty() {
             continue;
         }
         out.push(QscanEntry {
             rat,
-            mcc: unquote(f.get(1).map(|s| s.as_str())),
-            mnc: unquote(f.get(2).map(|s| s.as_str())),
-            arfcn: to_i64(f.get(3).map(|s| s.as_str())),
-            pci: to_i32(f.get(4).map(|s| s.as_str())),
-            rsrp: to_f64(f.get(5).map(|s| s.as_str())).filter(|&v| v != -140.0 && v != -32768.0),
-            rsrq: to_f64(f.get(6).map(|s| s.as_str())).filter(|&v| v != -140.0 && v != -32768.0),
-            srxlev: to_f64(f.get(7).map(|s| s.as_str())),
-            scs: unquote(f.get(8).map(|s| s.as_str())),
-            cell_id: unquote(f.get(10).map(|s| s.as_str())),
-            tac: unquote(f.get(11).map(|s| s.as_str())),
-            bandwidth: unquote(f.get(12).map(|s| s.as_str())),
-            band: unquote(f.get(13).map(|s| s.as_str())),
-            raw: line,
+            mcc: unquote(f.get(1)),
+            mnc: unquote(f.get(2)),
+            arfcn: to_i64(f.get(3)),
+            pci: to_i32(f.get(4)),
+            rsrp: to_f64(f.get(5)).filter(|&v| v != -140.0 && v != -32768.0),
+            rsrq: to_f64(f.get(6)).filter(|&v| v != -140.0 && v != -32768.0),
+            srxlev: to_f64(f.get(7)),
+            scs: unquote(f.get(8)),
+            cell_id: unquote(f.get(10)),
+            tac: unquote(f.get(11)),
+            bandwidth: unquote(f.get(12)),
+            band: unquote(f.get(13)),
+            raw: line.to_string(),
         });
     }
     out
@@ -1652,13 +1704,12 @@ pub fn parse_qscan_entries(resp: &str) -> Vec<QscanEntry> {
 
 pub fn parse_qnw_band_list(resp: &str, key: &str) -> Vec<String> {
     let needle = format!("\"{key}\"");
-    for line in clean_at_lines(resp) {
+    for line in clean_at_lines_iter(resp) {
         if !line.to_ascii_lowercase().contains(&needle.to_ascii_lowercase()) {
             continue;
         }
-        let body = line.strip_prefix("+QNWPREFCFG:").unwrap_or(&line);
-        let f = split_csv_fields(body);
-        let val = unquote(f.get(1).map(|s| s.as_str()));
+        let body = line.strip_prefix("+QNWPREFCFG:").unwrap_or(line);
+        let val = unquote_str(split_csv_fields_iter(body).nth(1));
         return val
             .split(':')
             .map(|x| x.trim().trim_start_matches('0'))

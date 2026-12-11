@@ -10,13 +10,13 @@ packaging/sdxpinn-cellcore/CONTROL/postinst     moves /etc/quecmanager to /etc/c
 feed/Packages                                   copy of the control fields above
 crates/cellcored/src/reconcile.rs               prunes the old cron entry; existing backup path
 crates/cellcored/src/admin/services.rs          old daemon name stays on the blocked-service list
-crates/cellcored/src/http.rs                    test that the old CGI paths are not served
+crates/cellcored/src/http/tests.rs              test that the old CGI paths are not served
 
 # Interfaces other systems or saved files depend on (renaming needs a migration).
 crates/cellcored/src/appbackup.rs               config bundle format id and file name
 crates/cellcored/src/obs/notify.rs              webhook source / Loki job label read by alert rules
 crates/cellcored/src/vpn/warp.rs                fallback WARP device name
-crates/cellcored/src/handlers.rs                log source id used by the UI
+crates/cellcored/src/handlers/system.rs         log source id used by the UI
 src/pages/system/LogsView.tsx                   log source id
 src/pages/system/useSystemController.ts         log source id
 

@@ -178,10 +178,35 @@ refuses "a feed that cannot be fetched fails at the deadline" rl_wait_published 
 echo "package staging"
 mkdir -p "$WORK/dist/assets"
 printf '<html></html>' > "$WORK/dist/index.html"
-printf 'js' > "$WORK/dist/assets/app.js"
+printf 'const app = "%0400d";\n' 0 > "$WORK/dist/assets/app.js"
+printf 'body { color: #fff; %0400d }\n' 0 > "$WORK/dist/assets/style.css"
+printf 'tiny' > "$WORK/dist/assets/tiny.js"
+printf '{"name":"CellCore","pad":"%0400d"}\n' 0 > "$WORK/dist/manifest.webmanifest"
+# Run precompress-dist.mjs against $WORK/dist and verify .br-only emission (no .gz).
+if (cd "$WORK" && node "$ROOT/scripts/precompress-dist.mjs") >/dev/null 2>&1; then
+  ok "precompress-dist.mjs runs on dist/"
+else
+  bad "precompress-dist.mjs runs on dist/"
+fi
+passes "precompress-dist.mjs emits .br for >= 256 B js" test -f "$WORK/dist/assets/app.js.br"
+passes "precompress-dist.mjs emits .br for >= 256 B css" test -f "$WORK/dist/assets/style.css.br"
+passes "precompress-dist.mjs emits .br for >= 256 B webmanifest" test -f "$WORK/dist/manifest.webmanifest.br"
+refuses "precompress-dist.mjs skips < 256 B assets" test -e "$WORK/dist/assets/tiny.js.br"
+refuses "precompress-dist.mjs does not emit .gz duplicates" test -e "$WORK/dist/assets/app.js.gz"
+# Seed a stray .gz sibling to confirm rl_stage_package strips both raw and .gz when .br exists.
+printf 'gz' > "$WORK/dist/assets/app.js.gz"
 if rl_stage_package "$ROOT" "$WORK/bin-ok" "$WORK/dist" "$WORK/pkg" >/dev/null 2>&1; then ok "stages a package tree"; else bad "stages a package tree"; fi
 passes "SPA entry is served as login.html" test -f "$WORK/pkg/root/www/login.html"
 refuses "index.html is not shipped" test -e "$WORK/pkg/root/www/index.html"
+passes "staged /www ships app.js.br" test -f "$WORK/pkg/root/www/assets/app.js.br"
+refuses "staged /www omits raw app.js when .br exists" test -e "$WORK/pkg/root/www/assets/app.js"
+refuses "staged /www omits .gz duplicate when .br exists" test -e "$WORK/pkg/root/www/assets/app.js.gz"
+passes "staged /www ships style.css.br" test -f "$WORK/pkg/root/www/assets/style.css.br"
+refuses "staged /www omits raw style.css when .br exists" test -e "$WORK/pkg/root/www/assets/style.css"
+passes "staged /www ships manifest.webmanifest.br" test -f "$WORK/pkg/root/www/manifest.webmanifest.br"
+refuses "staged /www omits raw manifest.webmanifest when .br exists" test -e "$WORK/pkg/root/www/manifest.webmanifest"
+passes "staged /www keeps < 256 B tiny.js uncompressed" test -f "$WORK/pkg/root/www/assets/tiny.js"
+passes "source dist/ keeps raw app.js for local preview" test -f "$WORK/dist/assets/app.js"
 passes "daemon is executable" test -x "$WORK/pkg/root/usr/sbin/cellcored"
 for link in usr/bin/cellctl usr/bin/quecctl usr/bin/menu usr/sbin/modem-ctl usr/sbin/r10-modem-ctl; do
   if [ -L "$WORK/pkg/root/$link" ] && [ "$(readlink -f "$WORK/pkg/root/$link")" = "$(readlink -f "$WORK/pkg/root/usr/sbin/cellcored")" ]; then

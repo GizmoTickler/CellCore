@@ -740,6 +740,7 @@ pub async fn tick_cell_lock_scheduler(
         let probe_cmds = vec![
             ("AT+QNWLOCK=\"common/5g\"".into(), Duration::from_secs(4)),
             ("AT+QNWLOCK=\"common/4g\"".into(), Duration::from_secs(4)),
+            ("AT+QNWCFG=\"nr5g_earfcn_lock\"".into(), Duration::from_secs(4)),
         ];
         if let Ok(res) = state.smd.exec_batch(probe_cmds, Priority::Background).await {
             let mut any_ok = false;
@@ -754,6 +755,16 @@ pub async fn tick_cell_lock_scheduler(
                     {
                         modem_locked = true;
                     }
+                }
+            }
+            if let Some(Ok(r)) = res.get(2)
+                && r.ok
+            {
+                any_ok = true;
+                let live_arfcn = crate::radio_tuning::parse_arfcn_list(&r.body, "nr5g_earfcn_lock");
+                if !live_arfcn.is_empty() {
+                    crate::radio_tuning::set_cached_nr_arfcn_lock(live_arfcn);
+                    modem_locked = true;
                 }
             }
             if any_ok {
@@ -777,7 +788,8 @@ pub async fn tick_cell_lock_scheduler(
     }
 
     if cfg.cell_lock_sched_enabled || engaged {
-        let has_locks = !cfg.cell_lock_nr5g.is_empty() || !cfg.cell_lock_lte.is_empty();
+        let nr_arfcn = crate::radio_tuning::cached_nr_arfcn_lock(state).await;
+        let has_locks = crate::radio_tuning::has_cell_locks(cfg, &nr_arfcn);
         let action = if cfg.cell_lock_sched_enabled {
             cell_lock_sched_action(
                 now_min,
@@ -823,6 +835,15 @@ pub async fn tick_cell_lock_scheduler(
                         all_ok = false;
                     }
                 }
+                if !nr_arfcn.is_empty() {
+                    any_sent = true;
+                    if crate::radio_tuning::write_nr_arfcn_lock(state, &nr_arfcn, Priority::Background)
+                        .await
+                        .is_err()
+                    {
+                        all_ok = false;
+                    }
+                }
                 if any_sent && all_ok {
                     let _ = crate::state::atomic_write_tmpfs(std::path::Path::new(&marker_path), b"1\n", 0o600);
                     let _ = crate::state::atomic_write_tmpfs(
@@ -850,7 +871,17 @@ pub async fn tick_cell_lock_scheduler(
                         .await,
                     Ok(r) if r.ok
                 );
-                if ok5 && ok4 {
+                let ok_arfcn = if nr_arfcn.is_empty() {
+                    true
+                } else {
+                    let res = crate::radio_tuning::write_nr_arfcn_lock(state, &[], Priority::Background)
+                        .await
+                        .is_ok();
+                    // Preserve configured nr_arfcn list in cache so the next schedule window can re-engage it.
+                    crate::radio_tuning::set_cached_nr_arfcn_lock(nr_arfcn.clone());
+                    res
+                };
+                if ok5 && ok4 && ok_arfcn {
                     let _ = fs::remove_file(&marker_path);
                     let _ = crate::state::atomic_write_tmpfs(
                         std::path::Path::new(&status_path),
@@ -1440,6 +1471,81 @@ mod tests {
                 allow_ok.store(true, Ordering::Relaxed);
                 tick_cell_lock_scheduler(&app, &cfg, 20 * 60).await;
                 assert!(!marker.exists(), "marker must be removed when Release AT succeeds");
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn scheduler_engages_and_releases_nr_arfcn_only_lock() {
+        use std::io::{Read, Write};
+        use std::os::unix::io::IntoRawFd;
+        use std::os::unix::net::UnixStream;
+        use std::sync::atomic::Ordering;
+
+        let sbx = crate::paths::TestSandbox::new("sched-nr-arfcn-only");
+        std::fs::create_dir_all(sbx.root.join("tmp/cellcore")).unwrap();
+        let earfcn_state = std::sync::Arc::new(std::sync::Mutex::new("0".to_string()));
+        let earfcn_srv = earfcn_state.clone();
+
+        let (a, mut b) = UnixStream::pair().unwrap();
+        std::thread::spawn(move || {
+            let mut acc = Vec::new();
+            let mut buf = [0u8; 512];
+            while let Ok(n) = b.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                acc.extend_from_slice(&buf[..n]);
+                while let Some(pos) = acc.iter().position(|&c| c == b'\r') {
+                    let line: Vec<u8> = acc.drain(..=pos).collect();
+                    if acc.first() == Some(&b'\n') {
+                        acc.remove(0);
+                    }
+                    let cmd = String::from_utf8_lossy(&line).trim().to_string();
+                    if cmd.is_empty() {
+                        continue;
+                    }
+                    if let Some(val) = cmd.strip_prefix(r#"AT+QNWCFG="nr5g_earfcn_lock","#) {
+                        *earfcn_srv.lock().unwrap() = val.trim().to_string();
+                    }
+                    let reply = format!("{cmd}\r\r\nOK\r\n");
+                    let _ = b.write_all(reply.as_bytes());
+                }
+            }
+        });
+        let fd_opt = std::sync::Mutex::new(Some(a.into_raw_fd()));
+        let smd = crate::smd::SmdClient::spawn_with_opener(Box::new(move || {
+            fd_opt.lock().unwrap().take().ok_or_else(|| "closed".into())
+        }));
+
+        crate::paths::TEST_ENV
+            .scope(sbx.env(), async {
+                let auth = crate::auth::AuthStore::new(sbx.root.join("sessions"));
+                let app = AppState::for_tests_with_smd(sbx.root.clone(), auth, smd);
+                app.sched_boot_checked.store(true, Ordering::Release);
+                crate::radio_tuning::set_cached_nr_arfcn_lock(vec!["521310:30".into()]);
+                let cfg = crate::state::DaemonSettings {
+                    cell_lock_sched_enabled: true,
+                    cell_lock_start_time: "08:00".into(),
+                    cell_lock_end_time: "18:00".into(),
+                    ..Default::default()
+                };
+                let marker = sbx.root.join("tmp/cellcore/cell_lock_sched_engaged");
+
+                // Inside window: engages nr_arfcn-only lock
+                tick_cell_lock_scheduler(&app, &cfg, 10 * 60).await;
+                assert!(marker.exists());
+                assert_eq!(*earfcn_state.lock().unwrap(), "1,521310:30");
+
+                // Outside window: releases nr_arfcn-only lock while keeping cache for next window
+                tick_cell_lock_scheduler(&app, &cfg, 20 * 60).await;
+                assert!(!marker.exists());
+                assert_eq!(*earfcn_state.lock().unwrap(), "0");
+                assert_eq!(
+                    crate::radio_tuning::cached_nr_arfcn_lock(&app).await,
+                    vec!["521310:30".to_string()]
+                );
+                crate::radio_tuning::set_cached_nr_arfcn_lock(Vec::new());
             })
             .await;
     }

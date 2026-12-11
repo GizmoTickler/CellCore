@@ -31,6 +31,7 @@ mod speedtest;
 mod state;
 mod telemetry;
 mod tokens;
+mod totp;
 mod tower_finder;
 mod tz;
 mod uci;

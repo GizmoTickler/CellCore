@@ -1,0 +1,163 @@
+# bench-modem host=mgw0 resolved=192.168.228.1 lan=192.168.228.1 date=2026-12-11T18:06:20Z
+info version=cellcored 3.1.3
+info binary_bytes=8960216
+info pid=20163 daemon_age_s=9671
+info threads=8
+info VmHWM_kb=12912
+info VmRSS_kb=11580
+info RssAnon_kb=4120
+info RssFile_kb=7460
+info VmData_kb=20720
+info fds=29
+info mem_available_kb=337656
+http path=/ n=10 tls_handshake_ms med=12.5 min=11.9 max=14.6 status=200 bytes=1659
+http path=/ n=10 total_ms med=22.9 min=22.0 max=30.6
+http path=/api/v1/auth/status n=10 tls_handshake_ms med=12.5 min=11.8 max=15.1 status=200 bytes=41
+http path=/api/v1/auth/status n=10 total_ms med=23.2 min=21.8 max=25.9
+idle at_commands=10 (0.165/s)
+idle cpu_ticks=13 (0.21% of one core) child_ticks=0
+idle syscr=647 (10.70/s) syscw=94 (1.55/s) rchar=201866 wchar=1092
+idle system_forks=251224 (all processes on the unit, incl. one ssh login) system_ctxt=97427921
+idle   thread cellcore-wdt     tid=20266 slices=2 (0.03/s) run_ms=0.9 wakeups=2
+idle   thread smd-rx           tid=20263 slices=15 (0.25/s) run_ms=1.1 wakeups=15
+idle   thread smd-tx           tid=20264 slices=20 (0.33/s) run_ms=1.9 wakeups=20
+idle   thread tokio-rt-worker  tid=20172 slices=194 (3.21/s) run_ms=35.5 wakeups=194
+idle   thread tokio-rt-worker  tid=20173 slices=203 (3.36/s) run_ms=37.1 wakeups=200
+idle   thread tokio-rt-worker  tid=23996 slices=17 (0.28/s) run_ms=14.0 wakeups=16
+idle   thread tokio-rt-worker  tid=25717 slices=50 (0.83/s) run_ms=33.0 wakeups=50
+idle wakeups(vol_ctxt)=497 (8.22/s) invol_ctxt=4 timeslices=501 (8.28/s)
+idle window_s=60.5
+ipcload at_commands=8 (0.132/s)
+ipcload cpu_ticks=14 (0.23% of one core) child_ticks=0
+ipcload syscr=380 (6.29/s) syscw=84 (1.39/s) rchar=199785 wchar=784
+ipcload system_forks=251480 (all processes on the unit, incl. one ssh login) system_ctxt=97447770
+ipcload   thread cellcore-wdt     tid=20266 slices=2 (0.03/s) run_ms=0.8 wakeups=2
+ipcload   thread smd-rx           tid=20263 slices=12 (0.20/s) run_ms=0.9 wakeups=12
+ipcload   thread smd-tx           tid=20264 slices=16 (0.26/s) run_ms=1.2 wakeups=16
+ipcload   thread tokio-rt-worker  tid=20172 slices=224 (3.70/s) run_ms=54.9 wakeups=224
+ipcload   thread tokio-rt-worker  tid=20173 slices=209 (3.46/s) run_ms=52.6 wakeups=208
+ipcload   thread tokio-rt-worker  tid=23996 slices=32 (0.53/s) run_ms=22.7 wakeups=32
+ipcload   thread tokio-rt-worker  tid=25717 slices=15 (0.25/s) run_ms=13.3 wakeups=15
+ipcload wakeups(vol_ctxt)=509 (8.42/s) invol_ctxt=1 timeslices=510 (8.44/s)
+ipcload window_s=60.5
+scrape at_commands=12 (0.198/s)
+scrape cpu_ticks=17 (0.28% of one core) child_ticks=0
+scrape syscr=658 (10.88/s) syscw=110 (1.82/s) rchar=206256 wchar=1448
+scrape system_forks=251626 (all processes on the unit, incl. one ssh login) system_ctxt=97464472
+scrape   thread cellcore-wdt     tid=20266 slices=2 (0.03/s) run_ms=0.9 wakeups=2
+scrape   thread smd-rx           tid=20263 slices=18 (0.30/s) run_ms=2.2 wakeups=18
+scrape   thread smd-tx           tid=20264 slices=24 (0.40/s) run_ms=3.0 wakeups=24
+scrape   thread tokio-rt-worker  tid=20172 slices=203 (3.36/s) run_ms=40.0 wakeups=203
+scrape   thread tokio-rt-worker  tid=20173 slices=222 (3.67/s) run_ms=47.9 wakeups=220
+scrape   thread tokio-rt-worker  tid=23996 slices=89 (1.47/s) run_ms=52.6 wakeups=89
+scrape   thread tokio-rt-worker  tid=25717 slices=19 (0.31/s) run_ms=19.8 wakeups=19
+scrape wakeups(vol_ctxt)=575 (9.51/s) invol_ctxt=2 timeslices=577 (9.54/s)
+scrape window_s=60.5
+ipc runs=50 cellctl_status_ms_avg=2.6
+ipc runs=50 exec_only_ms_avg(cellctl version)=1.8
+ipc runs=50 ipc_metrics_ms_avg=4.4
+ipc status: {
+ipc status:   "bearers": [],
+ipc status:   "carriers": [],
+at at_commands 1611
+at at_errors 14
+at at_timeouts 0
+at at_preempted 0
+at at_port_opens 1
+at rf_polls_fast 390
+at rf_polls_full 329
+at rf_signal_queries_down 1
+at rf_one_line_allowed 1
+at at_lat_count 1611
+at at_lat_sum_us 29054113
+at at_lat_p50_le_us 25000
+at at_lat_p90_le_us 50000
+at at_lat_p99_le_us 50000
+at at_lat_bucket_le_us 250 0
+at at_lat_bucket_le_us 500 78
+at at_lat_bucket_le_us 1000 217
+at at_lat_bucket_le_us 2500 440
+at at_lat_bucket_le_us 5000 564
+at at_lat_bucket_le_us 10000 598
+at at_lat_bucket_le_us 25000 1282
+at at_lat_bucket_le_us 50000 1606
+at at_lat_bucket_le_us 100000 1609
+at at_lat_bucket_le_us 250000 1611
+at at_lat_bucket_le_us 500000 1611
+at at_lat_bucket_le_us 1000000 1611
+at at_lat_bucket_le_us 2500000 1611
+at at_lat_bucket_le_us 5000000 1611
+at ws_clients 0
+at daemon_uptime_ms 9855820
+at first_snapshot_ms 830
+at first_snapshot_at_commands 35
+at at_cmd count=718 failed=0 avg_us=16653 max_us=45922 total_ms=11957 cmd=AT+QENG="servingcell";+QCAINFO
+at at_cmd count=329 failed=0 avg_us=20801 max_us=45072 total_ms=6843 cmd=AT+CFUN?
+at at_cmd count=334 failed=0 avg_us=10017 max_us=44871 total_ms=3345 cmd=AT+QUIMSLOT?
+at at_cmd count=84 failed=0 avg_us=36355 max_us=147531 total_ms=3053 cmd=(other)
+at at_cmd count=37 failed=0 avg_us=26368 max_us=44400 total_ms=975 cmd=AT+QNWCFG="nr5g_csi";+QNWCFG="lte_csi";+QNWCFG="
+at at_cmd count=37 failed=0 avg_us=20505 max_us=44479 total_ms=758 cmd=AT+QNWCFG="nr5g_dlMCS";+QNWCFG="nr5g_ulMCS";+QNW
+at at_cmd count=4 failed=0 avg_us=42572 max_us=44604 total_ms=170 cmd=AT+CGDCONT?
+at at_cmd count=3 failed=0 avg_us=40034 max_us=41361 total_ms=120 cmd=AT+QNWPREFCFG="mode_pref"
+at at_cmd count=3 failed=0 avg_us=39701 max_us=40986 total_ms=119 cmd=AT+QNWPREFCFG="nr5g_disable_mode"
+at at_cmd count=3 failed=0 avg_us=37647 max_us=42287 total_ms=112 cmd=AT+QNWPREFCFG="policy_band"
+at at_cmd count=3 failed=3 avg_us=33714 max_us=43325 total_ms=101 cmd=AT+QRSRP
+at at_cmd count=3 failed=3 avg_us=32123 max_us=43189 total_ms=96 cmd=AT+QSINR
+at at_cmd count=3 failed=0 avg_us=29759 max_us=44514 total_ms=89 cmd=AT+QNWPREFCFG="nsa_nr5g_band"
+at at_cmd count=3 failed=3 avg_us=28986 max_us=38172 total_ms=86 cmd=AT+QRSRP;+QRSRQ;+QSINR
+at at_cmd count=3 failed=0 avg_us=27725 max_us=41196 total_ms=83 cmd=AT+QNWPREFCFG="nr5g_band"
+at at_cmd count=2 failed=0 avg_us=41453 max_us=41463 total_ms=82 cmd=AT+QNWCFG="disable_nr_ca"
+at at_cmd count=2 failed=0 avg_us=40881 max_us=42572 total_ms=81 cmd=AT+QNWCFG="nr5g_ambr";+QNWCFG="nr5g_qos";+QNWCFG
+at at_cmd count=2 failed=0 avg_us=40094 max_us=42393 total_ms=80 cmd=AT+QNWCFG="nr5g_4mimo_enable"
+at at_cmd count=3 failed=3 avg_us=26435 max_us=41218 total_ms=79 cmd=AT+QRSRQ
+at at_cmd count=3 failed=0 avg_us=26075 max_us=37606 total_ms=78 cmd=AT+QNWPREFCFG="lte_band"
+at at_cmd count=2 failed=0 avg_us=37818 max_us=37849 total_ms=75 cmd=AT+QNWCFG="dis_4mimo_enable"
+at at_cmd count=2 failed=0 avg_us=35727 max_us=37387 total_ms=71 cmd=AT+QNWCFG="disable_lte_ca"
+at at_cmd count=2 failed=2 avg_us=30444 max_us=37610 total_ms=60 cmd=AT+QNWCFG="nr5g_mimo_info"
+at at_cmd count=1 failed=0 avg_us=43689 max_us=43689 total_ms=43 cmd=AT+QCAINFO=…;+QCAINFO;+QCAINFO=…
+at at_cmd count=1 failed=0 avg_us=26041 max_us=26041 total_ms=26 cmd=AT+QNWCFG="nr5g_tx_pwr",…
+at at_cmd count=1 failed=0 avg_us=25357 max_us=25357 total_ms=25 cmd=AT+CGMM
+at at_cmd count=1 failed=0 avg_us=25108 max_us=25108 total_ms=25 cmd=AT+CIMI
+at at_cmd count=1 failed=0 avg_us=24285 max_us=24285 total_ms=24 cmd=AT+CGSN
+at at_cmd count=1 failed=0 avg_us=24261 max_us=24261 total_ms=24 cmd=AT+QGMR
+at at_cmd count=1 failed=0 avg_us=23594 max_us=23594 total_ms=23 cmd=AT+QNWCFG="nr5g_time_advance",…;+QNWCFG="nr5g_
+at at_cmd count=1 failed=0 avg_us=23239 max_us=23239 total_ms=23 cmd=AT+CGMI
+at at_cmd count=1 failed=0 avg_us=23227 max_us=23227 total_ms=23 cmd=AT+ICCID
+at at_cmd count=1 failed=0 avg_us=23178 max_us=23178 total_ms=23 cmd=AT+CNUM
+at at_cmd count=1 failed=0 avg_us=23176 max_us=23176 total_ms=23 cmd=AT+QNWCFG="lte_time_advance",…;+QNWCFG="lte_ti
+at at_cmd count=1 failed=0 avg_us=23158 max_us=23158 total_ms=23 cmd=AT+QENG="servingcell"
+at at_cmd count=1 failed=0 avg_us=22936 max_us=22936 total_ms=22 cmd=AT+QSPN
+at at_cmd count=1 failed=0 avg_us=22879 max_us=22879 total_ms=22 cmd=AT+QNWCFG="csi_ctrl",…
+at at_cmd count=1 failed=0 avg_us=22765 max_us=22765 total_ms=22 cmd=AT+QNWCFG="c_rnti",…
+at at_cmd count=1 failed=0 avg_us=22763 max_us=22763 total_ms=22 cmd=AT+QNWCFG="rrc_state",…
+at at_cmd count=1 failed=0 avg_us=22156 max_us=22156 total_ms=22 cmd=AT+QNWCFG="3gpp_rel"
+at at_cmd count=1 failed=0 avg_us=12955 max_us=12955 total_ms=12 cmd=AT+QNWCFG="nr5g_ulMCS",…
+at at_cmd count=1 failed=0 avg_us=12003 max_us=12003 total_ms=12 cmd=AT+QNWCFG="nr5g_mimo_layers",…
+at at_cmd count=1 failed=0 avg_us=11981 max_us=11981 total_ms=11 cmd=AT+QNWCFG="ssb_beam_id",…
+at at_cmd count=1 failed=0 avg_us=11925 max_us=11925 total_ms=11 cmd=AT+QNWCFG="nr5g_mimo",…
+at at_cmd count=1 failed=0 avg_us=11860 max_us=11860 total_ms=11 cmd=AT+QNWCFG="nr5g_pathloss",…
+at at_cmd count=1 failed=0 avg_us=11826 max_us=11826 total_ms=11 cmd=AT+QNWCFG="freq_info",…
+at at_cmd count=1 failed=0 avg_us=11820 max_us=11820 total_ms=11 cmd=AT+QNWCFG="rrc_time_info",…
+at at_cmd count=1 failed=0 avg_us=11723 max_us=11723 total_ms=11 cmd=AT+QNWCFG="used_algo",…
+at at_cmd count=1 failed=0 avg_us=11547 max_us=11547 total_ms=11 cmd=AT+QNWCFG="nr5g_dlMCS",…
+bench rf_snapshot_frame_live iters=200 us_per_iter=18.581 bytes=2045
+bench fast_tier_parse_4cc iters=200 us_per_iter=70.240 bytes=391
+bench rf_snapshot_frame_4cc iters=200 us_per_iter=27.320 bytes=2890
+bench modem_snapshot_clone iters=200 us_per_iter=20.586 bytes=13
+bench network_monitor_frame iters=200 us_per_iter=10.782 bytes=1017
+bench ws_initial_frames iters=200 us_per_iter=41.885 bytes=3558
+bench ipc_status_json iters=200 us_per_iter=13.657 bytes=1673
+bench metrics_render iters=200 us_per_iter=427.913 bytes=20285
+bench bootstrap_core_state iters=200 us_per_iter=2209.243 bytes=28347
+
+# mgw0 storage & memory snapshot (3.1.3-1)
+cellcored_bytes=8960216
+www_bytes=3100403
+usrdata_df_k:
+Filesystem           1K-blocks      Used Available Use% Mounted on
+/dev/ubi2_0             270504     60508    209996  22% /usrdata
+pid=20163
+VmHWM:	   12912 kB
+VmRSS:	   11608 kB
+RssAnon:	    4148 kB
+RssFile:	    7460 kB

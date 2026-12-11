@@ -15,4 +15,4 @@ rustflags = [
 [env]
 CC_aarch64_unknown_linux_musl = "clang"
 AR_aarch64_unknown_linux_musl = "llvm-ar"
-CFLAGS_aarch64_unknown_linux_musl = "--target=aarch64-unknown-linux-musl"
+CFLAGS_aarch64_unknown_linux_musl = "--target=aarch64-unknown-linux-musl -mcpu=cortex-a55+crypto -O3"

@@ -190,7 +190,11 @@ pub async fn gather_as(state: &AppState, scrape: bool) -> MetricsInput {
     let cell_lock_active = has_cell_lock && !cell_lock_bypassed;
     let quecwatch = state.quecwatch.read().await.clone();
     let last_speedtest = state.speedtest_history.read().await.iter().max_by_key(|r| r.ts).cloned();
-    let usage_state = state.data_usage.read().await.clone();
+    let (today, secs) = usage_cycle::local_now();
+    let mut usage = {
+        let usage_state = state.data_usage.read().await;
+        usage_view(&usage_state, today, secs)
+    };
 
     let s = state.smd.stats();
     let at = AtStatsView {
@@ -209,9 +213,19 @@ pub async fn gather_as(state: &AppState, scrape: bool) -> MetricsInput {
 
     let o = obs();
     let events = lock(&o.events).counts.clone();
-    let baseline_bps = lock(&o.config).failover.baseline_bps;
-    let hint_ttl = lock(&o.config).failover.hint_ttl_secs;
-    let p = lock(&o.persisted).clone();
+    let (baseline_bps, hint_ttl) = {
+        let cfg = lock(&o.config);
+        (cfg.failover.baseline_bps, cfg.failover.hint_ttl_secs)
+    };
+    let (failover_episodes, lifetime_rx, lifetime_tx, standby_today) = {
+        let p = lock(&o.persisted);
+        let standby = if p.usage.standby_day == today.ymd() {
+            p.usage.standby_bytes
+        } else {
+            0
+        };
+        (p.failover_episodes, p.lifetime_rx, p.lifetime_tx, standby)
+    };
     let failover = {
         let f = lock(&o.failover);
         let mono_now = std::time::Instant::now();
@@ -223,16 +237,14 @@ pub async fn gather_as(state: &AppState, scrape: bool) -> MetricsInput {
             hint_fresh: f.hint.is_some_and(|(_, at)| {
                 mono_now.saturating_duration_since(at) <= std::time::Duration::from_secs(hint_ttl)
             }),
-            episodes_total: p.failover_episodes,
+            episodes_total: failover_episodes,
             episode_secs: f.episode_elapsed_secs(now),
             episode_bytes: f.episode.as_ref().map(|e| e.bytes).unwrap_or(0),
         }
     };
-    let (today, secs) = usage_cycle::local_now();
-    let mut usage = usage_view(&usage_state, today, secs);
-    usage.lifetime_rx = p.lifetime_rx;
-    usage.lifetime_tx = p.lifetime_tx;
-    usage.standby_today = if p.usage.standby_day == today.ymd() { p.usage.standby_bytes } else { 0 };
+    usage.lifetime_rx = lifetime_rx;
+    usage.lifetime_tx = lifetime_tx;
+    usage.standby_today = standby_today;
     let notify = {
         let n = lock(&o.notify);
         NotifyView { sent: n.sent.clone(), failed: n.failed.clone(), suppressed: n.suppressed.clone(), dropped: n.dropped }
@@ -301,8 +313,36 @@ pub async fn render_state(state: &AppState) -> String {
 // Writer
 // ---------------------------------------------------------------------------
 
-pub fn label_value(raw: &str) -> String {
-    let mut out = String::new();
+const CHAIN_LABELS: [&str; 4] = ["0", "1", "2", "3"];
+const INDEX_LABELS: [&str; 8] = ["0", "1", "2", "3", "4", "5", "6", "7"];
+
+struct StackBuf {
+    buf: [u8; 32],
+    len: usize,
+}
+
+impl StackBuf {
+    fn new() -> Self {
+        Self { buf: [0; 32], len: 0 }
+    }
+
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl std::fmt::Write for StackBuf {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let bytes = s.as_bytes();
+        let avail = self.buf.len().saturating_sub(self.len);
+        let n = bytes.len().min(avail);
+        self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
+        self.len += n;
+        Ok(())
+    }
+}
+
+fn write_label_value(out: &mut String, raw: &str) {
     for c in raw.chars().filter(|c| !c.is_control()).take(MAX_LABEL_LEN) {
         match c {
             '\\' => out.push_str("\\\\"),
@@ -310,18 +350,24 @@ pub fn label_value(raw: &str) -> String {
             c => out.push(c),
         }
     }
+}
+
+#[allow(dead_code)]
+pub fn label_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_LABEL_LEN));
+    write_label_value(&mut out, raw);
     out
 }
 
-fn fmt_value(v: f64) -> String {
+fn write_value<W: std::fmt::Write>(out: &mut W, v: f64) {
     if v.is_nan() {
-        "NaN".into()
+        let _ = out.write_str("NaN");
     } else if v.is_infinite() {
-        if v > 0.0 { "+Inf".into() } else { "-Inf".into() }
+        let _ = out.write_str(if v > 0.0 { "+Inf" } else { "-Inf" });
     } else if v.fract() == 0.0 && v.abs() < 1e15 {
-        format!("{}", v as i64)
+        let _ = write!(out, "{}", v as i64);
     } else {
-        format!("{v}")
+        let _ = write!(out, "{v}");
     }
 }
 
@@ -344,12 +390,15 @@ impl Prom {
                 if i > 0 {
                     self.out.push(',');
                 }
-                let _ = write!(self.out, "{k}=\"{}\"", label_value(val));
+                self.out.push_str(k);
+                self.out.push_str("=\"");
+                write_label_value(&mut self.out, val);
+                self.out.push('"');
             }
             self.out.push('}');
         }
         self.out.push(' ');
-        self.out.push_str(&fmt_value(v));
+        write_value(&mut self.out, v);
         self.out.push('\n');
     }
 
@@ -392,11 +441,11 @@ pub fn parse_eth_speed_mbps(raw: &str) -> Option<f64> {
     if s.eq_ignore_ascii_case("down") {
         return Some(0.0);
     }
-    let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() {
+    let end = s.bytes().take_while(u8::is_ascii_digit).count();
+    if end == 0 {
         return None;
     }
-    digits.parse::<f64>().ok()
+    s[..end].parse::<f64>().ok()
 }
 
 pub fn render(m: &MetricsInput) -> String {
@@ -425,55 +474,63 @@ pub fn render(m: &MetricsInput) -> String {
         ("rsrq_db", "Per-chain RSRQ (dB).", &modem.mimo.rsrq),
         ("sinr_db", "Per-chain SINR (dB).", &modem.mimo.sinr),
     ] {
-        let present: Vec<(usize, f64)> =
-            vals.iter().take(4).enumerate().filter_map(|(i, v)| v.filter(|v| v.is_finite()).map(|v| (i, v))).collect();
-        if !present.is_empty() {
+        if vals.iter().take(4).any(|v| v.is_some_and(f64::is_finite)) {
             p.head(name, help, "gauge");
-            for (i, v) in present {
-                p.sample(name, &[("chain", &i.to_string())], v);
+            for (i, v) in vals.iter().take(4).enumerate() {
+                if let Some(val) = v.filter(|x| x.is_finite()) {
+                    p.sample(name, &[("chain", CHAIN_LABELS[i])], val);
+                }
             }
         }
     }
-    let registered = match modem.serving.as_ref().map(|s| s.state.to_ascii_uppercase()) {
-        _ if modem.identity.cfun != 1 => 0.0,
-        Some(s) if s == "NOCONN" || s == "CONNECT" => 1.0,
-        _ => 0.0,
+    let registered = if modem.identity.cfun == 1
+        && modem
+            .serving
+            .as_ref()
+            .is_some_and(|s| s.state.eq_ignore_ascii_case("NOCONN") || s.state.eq_ignore_ascii_case("CONNECT"))
+    {
+        1.0
+    } else {
+        0.0
     };
     p.gauge("registered", "1 when registered on the network.", registered);
-    let present_rsrp: Vec<f64> = modem
-        .mimo
-        .rsrp
-        .iter()
-        .take(4)
-        .filter_map(|v| v.filter(|x| x.is_finite()))
-        .collect();
+    let mut rsrp_count = 0usize;
+    let mut rsrp_min = f64::INFINITY;
+    let mut rsrp_max = f64::NEG_INFINITY;
+    for v in modem.mimo.rsrp.iter().take(4).filter_map(|v| v.filter(|x| x.is_finite())) {
+        rsrp_count += 1;
+        if v < rsrp_min {
+            rsrp_min = v;
+        }
+        if v > rsrp_max {
+            rsrp_max = v;
+        }
+    }
     if registered == 1.0 {
         p.head(
             "antenna_chain_present",
             "1 if the receive antenna chain reports a valid RSRP reading, 0 otherwise.",
             "gauge",
         );
-        for i in 0..4 {
+        for (i, chain_label) in CHAIN_LABELS.iter().enumerate() {
             let ok = modem
                 .mimo
                 .rsrp
                 .get(i)
                 .and_then(|v| *v)
                 .is_some_and(f64::is_finite);
-            p.sample("antenna_chain_present", &[("chain", &i.to_string())], b(ok));
+            p.sample("antenna_chain_present", &[("chain", chain_label)], b(ok));
         }
     }
-    if registered == 1.0 || !present_rsrp.is_empty() {
+    if registered == 1.0 || rsrp_count > 0 {
         p.gauge(
             "antenna_active_chains",
             "Number of active receive antenna chains reporting RSRP.",
-            present_rsrp.len() as f64,
+            rsrp_count as f64,
         );
     }
-    if !present_rsrp.is_empty() {
-        let max_r = present_rsrp.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let min_r = present_rsrp.iter().copied().fold(f64::INFINITY, f64::min);
-        let spread = ((max_r - min_r) * 100.0).round() / 100.0;
+    if rsrp_count > 0 {
+        let spread = ((rsrp_max - rsrp_min) * 100.0).round() / 100.0;
         p.gauge(
             "antenna_rsrp_spread_db",
             "RSRP spread (max - min, dB) across active receive antenna chains.",
@@ -482,13 +539,21 @@ pub fn render(m: &MetricsInput) -> String {
     }
     if let Some(s) = modem.serving.as_ref() {
         p.head("serving_cell_info", "Serving cell identity (value is always 1).", "gauge");
+        let mut pci_buf = StackBuf::new();
+        if let Some(v) = s.pci {
+            let _ = write!(pci_buf, "{v}");
+        }
+        let mut arfcn_buf = StackBuf::new();
+        if let Some(v) = s.arfcn {
+            let _ = write!(arfcn_buf, "{v}");
+        }
         p.sample(
             "serving_cell_info",
             &[
                 ("rat", &s.rat),
                 ("band", &s.band),
-                ("pci", &s.pci.map(|v| v.to_string()).unwrap_or_default()),
-                ("arfcn", &s.arfcn.map(|v| v.to_string()).unwrap_or_default()),
+                ("pci", pci_buf.as_str()),
+                ("arfcn", arfcn_buf.as_str()),
                 ("duplex", &s.duplex_mode),
             ],
             1.0,
@@ -544,7 +609,7 @@ pub fn render(m: &MetricsInput) -> String {
         for (i, c) in modem.carriers.iter().take(8).enumerate() {
             p.sample(
                 "ca_component_bandwidth_mhz",
-                &[("index", &i.to_string()), ("role", &c.role), ("band", &c.band)],
+                &[("index", INDEX_LABELS[i]), ("role", &c.role), ("band", &c.band)],
                 c.bandwidth_mhz.unwrap_or(0.0),
             );
         }
@@ -555,7 +620,7 @@ pub fn render(m: &MetricsInput) -> String {
                 if let Some(dl) = c.dl_mimo_layers {
                     p.sample(
                         "ca_component_dl_mimo_layers",
-                        &[("index", &i.to_string()), ("role", &c.role), ("band", &c.band)],
+                        &[("index", INDEX_LABELS[i]), ("role", &c.role), ("band", &c.band)],
                         f64::from(dl),
                     );
                 }
@@ -568,7 +633,7 @@ pub fn render(m: &MetricsInput) -> String {
                 if let Some(ul) = c.ul_mimo_layers {
                     p.sample(
                         "ca_component_ul_mimo_layers",
-                        &[("index", &i.to_string()), ("role", &c.role), ("band", &c.band)],
+                        &[("index", INDEX_LABELS[i]), ("role", &c.role), ("band", &c.band)],
                         f64::from(ul),
                     );
                 }
@@ -606,7 +671,9 @@ pub fn render(m: &MetricsInput) -> String {
     let mut cum = 0u64;
     for (i, le) in LATENCY_BUCKETS_US.iter().enumerate() {
         cum += at.buckets.get(i).copied().unwrap_or(0);
-        p.sample("at_latency_seconds_bucket", &[("le", &fmt_value(*le as f64 / 1_000_000.0))], cum as f64);
+        let mut le_buf = StackBuf::new();
+        write_value(&mut le_buf, *le as f64 / 1_000_000.0);
+        p.sample("at_latency_seconds_bucket", &[("le", le_buf.as_str())], cum as f64);
     }
     p.sample("at_latency_seconds_bucket", &[("le", "+Inf")], at.latency_count as f64);
     p.sample("at_latency_seconds_sum", &[], at.latency_sum_us as f64 / 1_000_000.0);
@@ -641,15 +708,22 @@ pub fn render(m: &MetricsInput) -> String {
     // --- latency -----------------------------------------------------------
     if let Some(last) = m.ping.first() {
         p.gauge("ping_up", "1 if the most recent ping got a reply.", b(last.ok));
-        let oks: Vec<f64> = m.ping.iter().filter(|x| x.ok).map(|x| x.latency).collect();
+        let mut ok_count = 0usize;
+        let mut ok_sum = 0.0f64;
+        for x in &m.ping {
+            if x.ok {
+                ok_count += 1;
+                ok_sum += x.latency;
+            }
+        }
         p.opt_gauge("ping_latency_ms", "Most recent ping round-trip (ms).", last.ok.then_some(last.latency));
-        if !oks.is_empty() {
-            p.gauge("ping_latency_avg_ms", "Mean ping round-trip over the recent window (ms).", oks.iter().sum::<f64>() / oks.len() as f64);
+        if ok_count > 0 {
+            p.gauge("ping_latency_avg_ms", "Mean ping round-trip over the recent window (ms).", ok_sum / ok_count as f64);
         }
         p.gauge(
             "ping_loss_ratio",
             "Fraction of recent pings without a reply.",
-            m.ping.iter().filter(|x| !x.ok).count() as f64 / m.ping.len() as f64,
+            (m.ping.len() - ok_count) as f64 / m.ping.len() as f64,
         );
     }
 
@@ -883,9 +957,11 @@ pub fn render(m: &MetricsInput) -> String {
     if !phy.qos_bearers.is_empty() {
         p.head("nr5g_five_qi", "Carrier-provisioned 5G QoS Identifier (5QI) per PDU session.", "gauge");
         for q in phy.qos_bearers.iter().take(8) {
+            let mut qfi_buf = StackBuf::new();
+            let _ = write!(qfi_buf, "{}", q.qfi);
             p.sample(
                 "nr5g_five_qi",
-                &[("apn", &q.apn), ("qfi", &q.qfi.to_string())],
+                &[("apn", &q.apn), ("qfi", qfi_buf.as_str())],
                 f64::from(q.five_qi),
             );
         }

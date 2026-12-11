@@ -1,11 +1,12 @@
 import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { brotliCompressSync, constants, gzipSync } from "node:zlib";
+import { brotliCompressSync, constants } from "node:zlib";
 
-// The daemon serves the whole web root through a static handler that prefers a `.br` or `.gz`
-// sibling, so files in the root (service worker, theme bootstrap, manifest, icons) are
-// precompressed as well as the hashed assets. HTML is left alone on purpose: packaging renames
-// index.html to login.html, and a compressed copy under the old name would be left behind.
+// The daemon serves the web root through StaticCache, which serves standalone `.br` assets
+// zero-copy and lazily decompresses for non-`br` clients. Packaging (`rl_stage_package`) ships
+// `.br`-only assets in `/www` (omitting raw originals and `.gz` duplicates when a `.br` sibling
+// exists), while `dist/` keeps raw files intact for local `vite preview`. HTML is left alone on
+// purpose: packaging renames index.html to login.html, and `< 256 B` files stay uncompressed.
 const dist = join(process.cwd(), "dist");
 const COMPRESSIBLE = /\.(js|css|svg|json|webmanifest)$/i;
 
@@ -22,11 +23,6 @@ function precompress(dir) {
     });
     if (br.length < raw.length) {
       writeFileSync(`${p}.br`, br);
-    }
-
-    const gz = gzipSync(raw, { level: 9 });
-    if (gz.length < raw.length) {
-      writeFileSync(`${p}.gz`, gz);
     }
   }
 }

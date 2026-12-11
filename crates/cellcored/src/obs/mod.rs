@@ -42,7 +42,7 @@ use crate::{
     auth::now_secs,
     state::{
         AppState, ETC_QM_DIR, load_json_or_default, mono_ms, save_json_atomic,
-        save_json_atomic_async, save_json_compact_atomic,
+        save_json_atomic_async, save_json_compact_atomic, save_json_compact_tmpfs,
     },
 };
 
@@ -52,13 +52,17 @@ pub use events::{EventKind, Severity, emit};
 pub const OBS_STATE_PATH: &str = "/etc/cellcore/obs_state.json";
 pub const OBS_CONFIG_PATH: &str = "/etc/cellcore/observability.json";
 pub const EVENTS_PATH: &str = "/etc/cellcore/events.json";
+/// Live runtime event ring on tmpfs (zero UBIFS NAND wear); flushed to
+/// `EVENTS_PATH` on clean shutdown, OTA upgrade, or rate-limited Critical events.
+pub const EVENTS_TMP_PATH: &str = "/tmp/cellcore/events.json";
+/// Rate-limit Critical event UBIFS flushes to at most once per 60 seconds.
+pub const EVENTS_CRITICAL_FLASH_MIN_INTERVAL_SECS: u64 = 60;
 /// Periodic flush check interval (monotonic).
 pub const FLUSH_INTERVAL_SECS: u64 = 3600;
-/// Coalesce routine `obs_state.json` & `Info`-only `events.json` flash writes to 6 hours
-/// (cutting UBIFS NAND wear ~10x while keeping immediate/hourly flushes for `state_dirty`
-/// and `Warning`/`Critical` events, plus clean shutdown).
+/// Coalesce routine `obs_state.json` flash writes to 6 hours
+/// (cutting UBIFS NAND wear ~10x while keeping immediate/hourly flushes for `state_dirty`,
+/// plus clean shutdown).
 pub const OBS_PERIODIC_FLUSH_SECS: u64 = 6 * 3600;
-pub const EVENTS_INFO_FLUSH_SECS: u64 = 6 * 3600;
 /// Gate periodic `obs_state.json` flash writes on >= 512 MiB delta or >= 24h (eliminating standby NAND wear).
 pub const OBS_FLUSH_MIN_BYTES: u64 = 512 * 1024 * 1024;
 pub const OBS_FLUSH_MAX_INTERVAL_SECS: u64 = 24 * 3600;
@@ -98,6 +102,7 @@ pub struct Obs {
     last_flushed: Mutex<Option<PersistedObs>>,
     last_state_flush_mono_ms: AtomicU64,
     last_events_flush_mono_ms: AtomicU64,
+    last_events_critical_flush_mono_ms: AtomicU64,
     pub config: Mutex<config::ObsConfig>,
     pub events: Mutex<events::EventStore>,
     pub detector: Mutex<events::SnapshotDetector>,
@@ -113,6 +118,7 @@ static OBS: LazyLock<Obs> = LazyLock::new(|| Obs {
     last_flushed: Mutex::new(None),
     last_state_flush_mono_ms: AtomicU64::new(0),
     last_events_flush_mono_ms: AtomicU64::new(0),
+    last_events_critical_flush_mono_ms: AtomicU64::new(0),
     config: Mutex::new(config::ObsConfig::default()),
     events: Mutex::new(events::EventStore::default()),
     detector: Mutex::new(events::SnapshotDetector::default()),
@@ -166,6 +172,16 @@ pub fn boot_reason(prev: &PersistedObs, device_uptime_secs: u64, first_run: bool
     }
 }
 
+/// Load the event ring from volatile `/tmp/cellcore/events.json` if present
+/// (e.g. daemon restart without reboot), else fall back to UBIFS `/etc/cellcore/events.json`.
+pub fn load_events_tiered() -> events::StoredEvents {
+    if std::path::Path::new(&crate::paths::p(EVENTS_TMP_PATH)).exists() {
+        load_json_or_default(EVENTS_TMP_PATH)
+    } else {
+        load_json_or_default(EVENTS_PATH)
+    }
+}
+
 /// Load persisted state, record the daemon start, spawn the background
 /// tasks. Called once from `main` after `AppState` exists.
 pub fn start(state: &AppState) {
@@ -175,7 +191,7 @@ pub fn start(state: &AppState) {
     let disk_baseline = (!first_run).then(|| prev.clone());
     *lock(&OBS.config) = load_json_or_default(OBS_CONFIG_PATH);
     {
-        let stored: events::StoredEvents = load_json_or_default(EVENTS_PATH);
+        let stored = load_events_tiered();
         lock(&OBS.events).restore(stored);
     }
     let _ = OBS.ws.set(state.ws_tx.clone());
@@ -227,6 +243,59 @@ pub fn start(state: &AppState) {
     tokio::spawn(run_obs_loop(state.clone()));
 }
 
+fn flush_events_to_tmp_blocking() {
+    let snapshot = lock(&OBS.events).take_tmp_snapshot();
+    if let Some(stored) = snapshot {
+        let _ = save_json_compact_tmpfs(EVENTS_TMP_PATH, &stored, 0o600);
+    }
+}
+
+fn flush_events_to_flash_blocking(force: bool) -> Result<(), String> {
+    let snapshot = lock(&OBS.events).take_critical_flash_snapshot(force);
+    let Some(stored) = snapshot else {
+        return Ok(());
+    };
+    let _ = save_json_compact_tmpfs(EVENTS_TMP_PATH, &stored, 0o600);
+    save_json_compact_atomic(EVENTS_PATH, &stored, 0o600)?;
+    OBS.last_events_flush_mono_ms
+        .store(mono_ms(), Ordering::Release);
+    Ok(())
+}
+
+/// Flush the live event ring to UBIFS `/etc/cellcore/events.json` strictly
+/// inside `paths::spawn_blocking` (clean shutdown, OTA upgrade, or tests).
+#[allow(dead_code)]
+pub async fn flush_events_to_flash() -> Result<(), String> {
+    crate::paths::spawn_blocking(|| flush_events_to_flash_blocking(true))
+        .await
+        .map_err(|e| format!("flush_events_to_flash task failed: {e}"))?
+}
+
+/// Schedule a rate-limited UBIFS event flush on `Severity::Critical` or OTA events
+/// without ever running synchronous UBIFS `fsync` on an async Tokio worker thread.
+pub(crate) fn schedule_critical_events_flash(force: bool) {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    if !force {
+        let now_m = mono_ms().max(1);
+        let prev = OBS.last_events_critical_flush_mono_ms.load(Ordering::Acquire);
+        if prev != 0 && now_m.saturating_sub(prev) < EVENTS_CRITICAL_FLASH_MIN_INTERVAL_SECS * 1000 {
+            return;
+        }
+        if OBS
+            .last_events_critical_flush_mono_ms
+            .compare_exchange(prev, now_m, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+    }
+    std::mem::drop(crate::paths::spawn_blocking(move || {
+        let _ = flush_events_to_flash_blocking(force);
+    }));
+}
+
 /// Immediate flush to flash (SIGTERM / reboot / tests).
 /// Skips NAND writes for `/etc/cellcore/obs_state.json` when unchanged (`!state_dirty`).
 pub fn flush_now(clean_shutdown: bool) {
@@ -234,8 +303,9 @@ pub fn flush_now(clean_shutdown: bool) {
 }
 
 /// Periodic flush:
-/// - `events.json`: flushes hourly when any `Warning`/`Critical` event arrived, or every 6 h
-///   for routine `Info` events (`CaChange`/`Handover`), plus always on clean shutdown.
+/// - `events.json`: live updates go to `/tmp/cellcore/events.json` (tmpfs, zero NAND wear);
+///   UBIFS `/etc/cellcore/events.json` is written only on clean shutdown, OTA upgrade, or
+///   rate-limited `Severity::Critical` transitions.
 /// - `obs_state.json`: flushes immediately/hourly when `state_dirty` (failover episode, OTA,
 ///   cycle rollover, boot_reason, shutdown), otherwise coalesced to every 6 h when `>= 512 MiB`
 ///   delta (or `>= 24 h` elapsed), eliminating routine UBIFS NAND wear.
@@ -244,22 +314,17 @@ pub fn flush_periodic() {
 }
 
 fn flush_impl(force: bool, clean_shutdown: bool, now_mono_ms: u64) {
-    let last_ev_ms = OBS.last_events_flush_mono_ms.load(Ordering::Acquire);
-    let ev_elapsed_secs = if last_ev_ms == 0 {
-        EVENTS_INFO_FLUSH_SECS
+    if force || clean_shutdown {
+        let snapshot = lock(&OBS.events).take_flush_snapshot(true, true);
+        if let Some(stored) = snapshot {
+            let _ = save_json_compact_tmpfs(EVENTS_TMP_PATH, &stored, 0o600);
+            if save_json_compact_atomic(EVENTS_PATH, &stored, 0o600).is_ok() {
+                OBS.last_events_flush_mono_ms
+                    .store(now_mono_ms, Ordering::Release);
+            }
+        }
     } else {
-        now_mono_ms.saturating_sub(last_ev_ms) / 1000
-    };
-    let allow_info_flush = ev_elapsed_secs >= EVENTS_INFO_FLUSH_SECS;
-    let snapshot = {
-        let mut ev = lock(&OBS.events);
-        ev.take_flush_snapshot(force || clean_shutdown, allow_info_flush)
-    };
-    if let Some(stored) = snapshot
-        && save_json_compact_atomic(EVENTS_PATH, &stored, 0o600).is_ok()
-    {
-        OBS.last_events_flush_mono_ms
-            .store(now_mono_ms, Ordering::Release);
+        flush_events_to_tmp_blocking();
     }
     let maybe_state = {
         let mut p = lock(&OBS.persisted);
@@ -398,6 +463,7 @@ async fn run_obs_loop(state: AppState) {
                 last_sms_ms = now_m;
                 notify::sms_forward_tick(&state).await;
             }
+            std::mem::drop(crate::paths::spawn_blocking(flush_events_to_tmp_blocking));
         }
         if tick.is_multiple_of(60) {
             failover::check_deferred_reboot(&state, now).await;
@@ -405,7 +471,7 @@ async fn run_obs_loop(state: AppState) {
         }
         if now_m.saturating_sub(last_flush_ms) >= FLUSH_INTERVAL_SECS * 1000 {
             last_flush_ms = now_m;
-            tokio::task::spawn_blocking(flush_periodic);
+            std::mem::drop(crate::paths::spawn_blocking(flush_periodic));
         }
     }
 }
@@ -487,5 +553,71 @@ mod tests {
             200,
         );
         assert!(store.take_flush_snapshot(false, false).is_some());
+    }
+
+    #[test]
+    fn tiered_events_prefers_tmpfs_and_falls_back_to_flash() {
+        let env = crate::paths::TestSandbox::new("obs-tiered-load");
+        let flash = events::StoredEvents {
+            next_id: 2,
+            events: vec![events::Event {
+                id: 1,
+                ts: 100,
+                kind: EventKind::DaemonStart,
+                severity: Severity::Info,
+                title: "from flash".into(),
+                detail: serde_json::json!({}),
+            }],
+        };
+        env.write(EVENTS_PATH, serde_json::to_vec(&flash).unwrap());
+        let loaded = load_events_tiered();
+        assert_eq!(loaded.events.len(), 1);
+        assert_eq!(loaded.events[0].title, "from flash");
+
+        let tmp = events::StoredEvents {
+            next_id: 3,
+            events: vec![events::Event {
+                id: 2,
+                ts: 200,
+                kind: EventKind::Handover,
+                severity: Severity::Info,
+                title: "from tmpfs".into(),
+                detail: serde_json::json!({}),
+            }],
+        };
+        env.write(EVENTS_TMP_PATH, serde_json::to_vec(&tmp).unwrap());
+        let loaded = load_events_tiered();
+        assert_eq!(loaded.events.len(), 1);
+        assert_eq!(loaded.events[0].title, "from tmpfs");
+    }
+
+    #[tokio::test]
+    async fn periodic_writes_tmpfs_only_and_flush_events_to_flash_persists_ubifs() {
+        let env = crate::paths::TestSandbox::new("obs-tiered-flush");
+        let sbx_env = env.env();
+        let tmp_file = env.root.join("tmp/cellcore/events.json");
+        let flash_file = env.root.join("etc/cellcore/events.json");
+
+        crate::paths::TEST_ENV
+            .scope(sbx_env, async {
+                {
+                    let mut ev = lock(&OBS.events);
+                    *ev = events::EventStore::default();
+                    ev.push(
+                        EventKind::CaChange,
+                        Severity::Info,
+                        "routine ca".into(),
+                        serde_json::json!({}),
+                        300,
+                    );
+                }
+                crate::paths::spawn_blocking(flush_periodic).await.unwrap();
+                assert!(tmp_file.exists(), "periodic flush must update tmpfs events.json");
+                assert!(!flash_file.exists(), "periodic flush must not touch UBIFS events.json");
+
+                flush_events_to_flash().await.unwrap();
+                assert!(flash_file.exists(), "explicit flash flush must write UBIFS events.json");
+            })
+            .await;
     }
 }

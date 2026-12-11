@@ -140,11 +140,18 @@ pub fn probe_tcp_port_listener(port: u16) -> Option<(bool, bool)> {
     }
 }
 
-pub fn dropbear_configured_port() -> u16 {
-    uci_get_blocking("dropbear.@dropbear[0].Port")
-        .and_then(|s| s.trim().parse::<u16>().ok())
-        .filter(|&p| p > 0)
+/// Sanitize a UCI TCP port string strictly to integer `1..=65535`, falling back
+/// to `22` on empty, non-numeric, signed, or out-of-range values.
+pub fn sanitize_tcp_port(raw: Option<&str>) -> u16 {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|&p| p >= 1)
         .unwrap_or(22)
+}
+
+pub fn dropbear_configured_port() -> u16 {
+    sanitize_tcp_port(uci_get_blocking("dropbear.@dropbear[0].Port").as_deref())
 }
 
 const NFT_SSH_LAN_PATH: &str = "/etc/nftables.d/25-cellcore-ssh-lan.nft";
@@ -715,37 +722,172 @@ fn check_dropbear_lan_only() -> SecurityCheck {
     }
 }
 
-/// Number of usable public keys in an `authorized_keys` file.
-pub(crate) fn count_valid_authorized_keys(text: &str) -> usize {
-    text.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .filter(|l| {
-            let toks: Vec<&str> = l.split_whitespace().collect();
-            toks.windows(2).any(|w| {
-                let known_type = matches!(w[0], "ssh-ed25519" | "ssh-rsa" | "ssh-dss")
-                    || w[0].starts_with("ecdsa-sha2-")
-                    || w[0].starts_with("sk-ssh-ed25519")
-                    || w[0].starts_with("sk-ecdsa-sha2-");
-                known_type
-                    && w[1].len() >= 40
-                    && w[1].starts_with("AAAA")
-                    && w[1].bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
-            })
-        })
-        .count()
+fn is_known_ssh_key_type(tok: &str) -> bool {
+    matches!(tok, "ssh-ed25519" | "ssh-rsa" | "ssh-dss")
+        || tok.starts_with("ecdsa-sha2-")
+        || tok.starts_with("sk-ssh-ed25519")
+        || tok.starts_with("sk-ecdsa-sha2-")
 }
 
-fn dropbear_authorized_key_count() -> usize {
+fn is_valid_ssh_key_blob(tok: &str) -> bool {
+    tok.len() >= 40
+        && tok.starts_with("AAAA")
+        && tok
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+}
+
+/// Split an `authorized_keys` line into `(options_prefix, key_type, key_blob)` while
+/// respecting double-quoted option values (e.g. `command="/bin/echo hi there"`).
+fn parse_authorized_key_line(line: &str) -> Option<(&str, &str, &str)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut i = 0usize;
+    let mut tok_start: Option<usize> = None;
+    let mut tokens: Vec<(usize, usize)> = Vec::new();
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            if tok_start.is_none() {
+                tok_start = Some(i);
+            }
+            in_quotes = true;
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            if let Some(s) = tok_start.take() {
+                tokens.push((s, i));
+            }
+        } else if tok_start.is_none() {
+            tok_start = Some(i);
+        }
+        i += 1;
+    }
+    if let Some(s) = tok_start {
+        tokens.push((s, bytes.len()));
+    }
+    if in_quotes || tokens.len() < 2 {
+        return None;
+    }
+    // Authorized keys syntax allows either:
+    //   <key-type> <base64-blob> [comment]
+    // or:
+    //   <options> <key-type> <base64-blob> [comment]
+    for &(idx_type, idx_blob) in &[(0usize, 1usize), (1usize, 2usize)] {
+        let (Some(&(ts, te)), Some(&(bs, be))) = (tokens.get(idx_type), tokens.get(idx_blob)) else {
+            continue;
+        };
+        let key_type = &trimmed[ts..te];
+        let key_blob = &trimmed[bs..be];
+        if is_known_ssh_key_type(key_type) && is_valid_ssh_key_blob(key_blob) {
+            let opts = if idx_type == 0 {
+                ""
+            } else {
+                trimmed[..ts].trim()
+            };
+            return Some((opts, key_type, key_blob));
+        }
+    }
+    None
+}
+
+/// True when the SSH `authorized_keys` option prefix restricts the key from
+/// opening an interactive login shell (e.g. `command="..."`, `no-pty`, or
+/// `restrict` without an explicit `pty` override).
+fn ssh_options_restrict_interactive_shell(opts: &str) -> bool {
+    if opts.trim().is_empty() {
+        return false;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in opts.chars() {
+        if in_quotes {
+            cur.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_quotes = true;
+                cur.push(ch);
+            }
+            ',' => {
+                parts.push(cur.trim().to_ascii_lowercase());
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.trim().is_empty() {
+        parts.push(cur.trim().to_ascii_lowercase());
+    }
+    let has_forced_cmd = parts.iter().any(|p| p.starts_with("command="));
+    let has_no_pty = parts.iter().any(|p| p == "no-pty");
+    let has_restrict_no_pty = parts.iter().any(|p| p == "restrict") && !parts.iter().any(|p| p == "pty");
+    has_forced_cmd || has_no_pty || has_restrict_no_pty
+}
+
+/// Returns `(interactive_shell_keys, restricted_keys)` in an `authorized_keys` file.
+pub(crate) fn count_authorized_keys_detail(text: &str) -> (usize, usize) {
+    let mut interactive = 0usize;
+    let mut restricted = 0usize;
+    for line in text.lines() {
+        if let Some((opts, _, _)) = parse_authorized_key_line(line) {
+            if ssh_options_restrict_interactive_shell(opts) {
+                restricted += 1;
+            } else {
+                interactive += 1;
+            }
+        }
+    }
+    (interactive, restricted)
+}
+
+/// Number of usable **interactive shell** public keys in an `authorized_keys` file.
+/// Keys with `command="..."`, `no-pty`, or `restrict` (without `pty`) are excluded
+/// so disabling password SSH cannot lock out interactive shell access.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn count_valid_authorized_keys(text: &str) -> usize {
+    count_authorized_keys_detail(text).0
+}
+
+fn dropbear_authorized_key_counts() -> (usize, usize) {
     fs::read_to_string(crate::paths::p(DROPBEAR_AUTHORIZED_KEYS))
-        .map(|t| count_valid_authorized_keys(&t))
-        .unwrap_or(0)
+        .map(|t| count_authorized_keys_detail(&t))
+        .unwrap_or((0, 0))
 }
 
 fn check_dropbear_key_only() -> SecurityCheck {
     let pw = uci_get_blocking("dropbear.@dropbear[0].PasswordAuth").unwrap_or_default();
     let root_pw = uci_get_blocking("dropbear.@dropbear[0].RootPasswordAuth").unwrap_or_default();
     let off = |v: &str| matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false");
+    let (interactive_keys, restricted_keys) = dropbear_authorized_key_counts();
     if off(&pw) && off(&root_pw) {
         SecurityCheck {
             id: "dropbear_key_only".into(),
@@ -754,13 +896,23 @@ fn check_dropbear_key_only() -> SecurityCheck {
             detail: "PasswordAuth=off, RootPasswordAuth=off".into(),
             fix_action: None,
         }
-    } else if dropbear_authorized_key_count() > 0 {
+    } else if interactive_keys > 0 {
         SecurityCheck {
             id: "dropbear_key_only".into(),
             title: "SSH key-only authentication".into(),
             status: "warn".into(),
             detail: format!("PasswordAuth={pw:?}, RootPasswordAuth={root_pw:?} (key-only recommended)"),
             fix_action: Some("dropbear_key_only".into()),
+        }
+    } else if restricted_keys > 0 {
+        SecurityCheck {
+            id: "dropbear_key_only".into(),
+            title: "SSH key-only authentication".into(),
+            status: "warn".into(),
+            detail: format!(
+                "PasswordAuth={pw:?}, RootPasswordAuth={root_pw:?}; {DROPBEAR_AUTHORIZED_KEYS} only has {restricted_keys} restricted/forced-command key(s) — add an interactive shell key before switching to key-only"
+            ),
+            fix_action: None,
         }
     } else {
         SecurityCheck {
@@ -775,13 +927,19 @@ fn check_dropbear_key_only() -> SecurityCheck {
     }
 }
 
-/// Turn off SSH password logins. Refused unless an authorized key is installed, and
-/// rolled back if Dropbear does not come back listening.
+/// Turn off SSH password logins. Refused unless at least one interactive shell
+/// authorized key is installed (forced-command / `no-pty` keys do not count),
+/// and rolled back if Dropbear does not come back listening.
 pub fn set_dropbear_key_only() -> Result<String, String> {
-    let keys = dropbear_authorized_key_count();
-    if keys == 0 {
+    let (interactive_keys, restricted_keys) = dropbear_authorized_key_counts();
+    if interactive_keys == 0 {
+        let extra = if restricted_keys > 0 {
+            format!(" ({restricted_keys} restricted/forced-command key(s) found, which do not grant interactive shell login)")
+        } else {
+            String::new()
+        };
         return Err(format!(
-            "refusing to disable SSH password login: {DROPBEAR_AUTHORIZED_KEYS} holds no usable public key (add one first, otherwise SSH access is lost)"
+            "refusing to disable SSH password login: {DROPBEAR_AUTHORIZED_KEYS} holds no usable public key for interactive shell access{extra} (add an interactive key first, otherwise SSH access is lost)"
         ));
     }
     let port = dropbear_configured_port();
@@ -804,7 +962,7 @@ pub fn set_dropbear_key_only() -> Result<String, String> {
             "Dropbear did not come back on port {port} with password login off; password login restored"
         ));
     }
-    Ok(format!("SSH password login disabled ({keys} authorized key(s) installed)"))
+    Ok(format!("SSH password login disabled ({interactive_keys} interactive authorized key(s) installed)"))
 }
 
 /// UCI sections of `uci show <config>` output: name -> (type, options). List
@@ -2449,6 +2607,50 @@ firewall.ssh.target='ACCEPT'
             assert_eq!(reapply_pinned_hardened_sysctls(), vec!["kptr_restrict=2".to_string()]);
             assert_eq!(fs::read_to_string(sbx.root.join("proc/sys/kernel/kptr_restrict")).unwrap(), "2\n");
         });
+    }
+
+    #[test]
+    fn forced_command_and_no_pty_keys_do_not_satisfy_interactive_ssh_guard() {
+        let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHk0m1Qv3J9d0ZqT5l7o8u9w2x4y6z8A1B3C5D7E9F0G ops@host";
+        let forced = format!("command=\"/usr/sbin/backup --run\",no-port-forwarding {key}\n");
+        let no_pty = format!("no-pty,no-agent-forwarding {key}\n");
+        let restricted = format!("restrict {key}\n");
+        let restricted_with_pty = format!("restrict,pty {key}\n");
+
+        assert_eq!(count_authorized_keys_detail(&forced), (0, 1));
+        assert_eq!(count_valid_authorized_keys(&forced), 0);
+        assert_eq!(count_authorized_keys_detail(&no_pty), (0, 1));
+        assert_eq!(count_valid_authorized_keys(&no_pty), 0);
+        assert_eq!(count_authorized_keys_detail(&restricted), (0, 1));
+        assert_eq!(count_valid_authorized_keys(&restricted), 0);
+        assert_eq!(count_authorized_keys_detail(&restricted_with_pty), (1, 0));
+
+        let mixed = format!("{forced}{no_pty}no-port-forwarding {key}\n");
+        assert_eq!(count_authorized_keys_detail(&mixed), (1, 2));
+        assert_eq!(count_valid_authorized_keys(&mixed), 1);
+
+        // set_dropbear_key_only refuses when only a forced-command key is present.
+        let sbx = TestSandbox::new("hardening-restricted-key");
+        sbx.write("/etc/dropbear/authorized_keys", &forced);
+        crate::paths::TEST_ENV.sync_scope(sbx.env(), || {
+            let err = set_dropbear_key_only().unwrap_err();
+            assert!(err.contains("restricted/forced-command"), "{err}");
+        });
+    }
+
+    #[test]
+    fn sanitize_tcp_port_clamps_invalid_values_to_22() {
+        assert_eq!(sanitize_tcp_port(None), 22);
+        assert_eq!(sanitize_tcp_port(Some("")), 22);
+        assert_eq!(sanitize_tcp_port(Some("0")), 22);
+        assert_eq!(sanitize_tcp_port(Some("65536")), 22);
+        assert_eq!(sanitize_tcp_port(Some("-1")), 22);
+        assert_eq!(sanitize_tcp_port(Some("+2222")), 22);
+        assert_eq!(sanitize_tcp_port(Some("22; drop")), 22);
+        assert_eq!(sanitize_tcp_port(Some("ssh")), 22);
+        assert_eq!(sanitize_tcp_port(Some("1")), 1);
+        assert_eq!(sanitize_tcp_port(Some(" 2222 \n")), 2222);
+        assert_eq!(sanitize_tcp_port(Some("65535")), 65535);
     }
 
     #[test]

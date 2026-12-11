@@ -1,0 +1,31 @@
+{
+  "device": "mgateway0 (192.168.228.1, FM551E-GL, 5.15.144-perf)",
+  "baseline_version": "3.1.3-1",
+  "candidate_version": "4.0.0-1",
+  "captured_utc": "2026-12-11T20:26:55Z",
+  "binary_bytes": {
+    "baseline_3_1_3": 8960216,
+    "candidate_4_0_0": 8870072,
+    "delta_bytes": -90144
+  },
+  "www_bytes": {
+    "baseline_3_1_3": 3100403,
+    "candidate_4_0_0": 1537341,
+    "delta_bytes": -1563062,
+    "delta_pct": -50.41
+  },
+  "usrdata_free_kib": {
+    "baseline_3_1_3": 209996,
+    "candidate_4_0_0": 212240,
+    "delta_kib": 2244
+  },
+  "memory_kib": {
+    "baseline_3_1_3_vmrss_kb": 11608,
+    "baseline_3_1_3_vmhwm_kb": 12912,
+    "candidate_4_0_0_vmrss_kb_initial": 10428,
+    "candidate_4_0_0_vmrss_kb_post_bench": 11020,
+    "candidate_4_0_0_vmhwm_kb_post_bench": 11276,
+    "rss_budget_kb": 14336,
+    "within_rss_budget": true
+  }
+}

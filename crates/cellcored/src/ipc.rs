@@ -27,6 +27,7 @@ const IPC_MAX_REQUEST_BYTES: u64 = 64 * 1024;
 
 /// Route10's watchdog kills the SSH session after 25 s. The daemon answers
 /// `status` within this budget (the CLI adds connect/print overhead).
+#[allow(dead_code)]
 pub const R10_STATUS_BUDGET: Duration = Duration::from_secs(18);
 /// wan-restart / modem-reset reply after at most this long; a sequence that
 /// is still running keeps going in the background and is reported as
@@ -247,6 +248,194 @@ pub enum IpcRequest {
     /// `GET /api/v1/speedtest/history`).
     SpeedtestStatus,
     SpeedtestStop,
+    /// Real-time PHY capacity ceiling and pre-congestion snapshot (`cellctl phy-capacity`).
+    PhyCapacity,
+    /// Non-disruptive UDP wake packet + RF loop wake (`cellctl rrc-wake`).
+    RrcWake,
+    /// Native / coexist dataplane snapshot (`cellctl dataplane status`).
+    DataplaneStatus,
+    /// Modem PDP/WDS profiles (`cellctl dataplane profiles`).
+    DataplaneProfiles,
+    /// Current dataplane configuration (`cellctl dataplane config`).
+    DataplaneConfigGet,
+    /// Update dataplane configuration (`cellctl dataplane config --mode ...`).
+    DataplaneConfigSet {
+        #[serde(default)]
+        mode: Option<String>,
+        #[serde(default)]
+        iface: Option<String>,
+        #[serde(default)]
+        profile_index: Option<u8>,
+    },
+    /// Trigger native dataplane reconnect (`cellctl dataplane reconnect`).
+    DataplaneReconnect,
+    /// Query active/configured LTE & NR5G bands (`cellctl bands get`).
+    BandsGet,
+    /// Set or reset LTE / NR5G-NSA / NR5G-SA band masks (`cellctl bands set|reset`).
+    BandsSet {
+        #[serde(default)]
+        lte: Option<Vec<String>>,
+        #[serde(default)]
+        nsa: Option<Vec<String>>,
+        #[serde(default)]
+        sa: Option<Vec<String>>,
+        #[serde(default)]
+        reset: bool,
+    },
+    /// Query network mode preference & NR5G disable mask (`cellctl mode get`).
+    ModeGet,
+    /// Set network mode preference / NR5G disable mask (`cellctl mode set`).
+    ModeSet {
+        #[serde(default)]
+        mode_pref: Option<String>,
+        #[serde(default)]
+        nr5g_disable: Option<i32>,
+    },
+    /// Query radio tuning & PHY diagnostics (`cellctl tuning get`).
+    TuningGet,
+    /// Apply radio tuning JSON patch (`cellctl tuning set`).
+    TuningSet {
+        patch: serde_json::Value,
+    },
+    /// Query cell-lock status & schedule (`cellctl lock status`).
+    LockStatus,
+    /// Apply LTE or NR5G cell lock (`cellctl lock set`).
+    LockSet {
+        rat: String,
+        pci: i64,
+        arfcn: i64,
+        #[serde(default)]
+        scs: Option<i64>,
+        #[serde(default)]
+        band: Option<i64>,
+        #[serde(default)]
+        persist: bool,
+    },
+    /// Clear LTE and/or NR5G cell locks (`cellctl lock clear`).
+    LockClear {
+        #[serde(default)]
+        rat: Option<String>,
+    },
+    /// Read or toggle cell-lock bypass state (`cellctl lock bypass`).
+    LockBypass {
+        #[serde(default)]
+        enabled: Option<bool>,
+    },
+    /// Query keep-or-revert trial status (`cellctl revert status`).
+    RevertStatus,
+    /// Confirm/keep pending radio trial (`cellctl revert keep`).
+    RevertKeep,
+    /// Immediately revert pending radio trial (`cellctl revert revert`).
+    RevertNow,
+    /// Start background cell scan (`cellctl scan start`).
+    ScanStart {
+        #[serde(default)]
+        mode: Option<String>,
+    },
+    /// Query cell scan status & last result (`cellctl scan status`).
+    ScanStatus,
+    /// List stored ICCID profiles (`cellctl profiles list`).
+    ProfilesList,
+    /// Trigger ICCID profile sync/apply (`cellctl profiles apply`).
+    ProfilesApply {
+        #[serde(default)]
+        index: Option<usize>,
+    },
+    /// Save or update a profile (`cellctl profiles save`).
+    ProfilesSave {
+        profile: serde_json::Value,
+        #[serde(default)]
+        edit_index: Option<usize>,
+    },
+    /// Delete a profile by index (`cellctl profiles delete`).
+    ProfilesDelete {
+        index: usize,
+    },
+    /// Query active SIM slot & identity (`cellctl sim status`).
+    SimStatus,
+    /// Switch active SIM slot 1|2 (`cellctl sim switch`).
+    SimSwitch {
+        slot: u8,
+    },
+    /// Query tunnel status for warp|cloudflared|tailscale (`cellctl tunnels <t> status`).
+    TunnelStatus {
+        tunnel: String,
+    },
+    /// Start/stop/restart tunnel service (`cellctl tunnels <t> <start|stop|restart>`).
+    TunnelAction {
+        tunnel: String,
+        action: String,
+    },
+    /// Query observability event ring (`cellctl events [--limit N]`).
+    Events {
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    /// Query failover status (`cellctl failover status`).
+    FailoverStatus,
+    /// Query failover configuration (`cellctl failover config`).
+    FailoverConfigGet,
+    /// Update failover configuration (`cellctl failover config ...`).
+    FailoverConfigSet {
+        #[serde(default)]
+        throughput_detect: Option<bool>,
+        #[serde(default)]
+        baseline_bps: Option<u64>,
+        #[serde(default)]
+        sustain_secs: Option<u64>,
+        #[serde(default)]
+        release_secs: Option<u64>,
+        #[serde(default)]
+        hint_ttl_secs: Option<u64>,
+    },
+    /// List API tokens (`cellctl tokens list`).
+    TokensList,
+    /// Create an API token (`cellctl tokens create`).
+    TokensCreate {
+        name: String,
+        kind: String,
+        #[serde(default)]
+        expires_in_days: Option<u32>,
+    },
+    /// Revoke an API token by id (`cellctl tokens revoke`).
+    TokensRevoke {
+        id: String,
+    },
+    /// Query TOTP step-up MFA status (`cellctl totp status`).
+    TotpStatus,
+    /// Disable TOTP step-up MFA (`cellctl totp disable`).
+    TotpDisable {
+        #[serde(default)]
+        code: Option<String>,
+    },
+    /// List SMS inbox (`cellctl sms list`).
+    SmsList,
+    /// Send SMS (`cellctl sms send`).
+    SmsSend {
+        phone: String,
+        message: String,
+    },
+    /// Delete SMS message indices (`cellctl sms delete`).
+    SmsDelete {
+        indices: Vec<i32>,
+    },
+    /// Export configuration backup bundle (`cellctl backup export`).
+    BackupExport {
+        #[serde(default)]
+        include_identifiers: bool,
+        #[serde(default)]
+        with_radio: bool,
+    },
+    /// Validate / preview / import configuration backup bundle (`cellctl backup import`).
+    BackupImport {
+        bundle_json: String,
+        #[serde(default)]
+        dry_run: bool,
+    },
+    /// Query crash-loop safe-mode status (`cellctl safe-mode status`).
+    SafeModeStatus,
+    /// Exit safe mode via clean daemon restart (`cellctl safe-mode exit`).
+    SafeModeExit,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -582,7 +771,909 @@ pub(crate) async fn dispatch_ipc(
                 error: None,
             }
         }
+        IpcRequest::PhyCapacity => {
+            let cap = crate::dataplane::phy_capacity::current_phy_capacity(&state).await;
+            ok_json(&cap)
+        }
+        IpcRequest::RrcWake => dispatch_rrc_wake(&state).await,
+        IpcRequest::DataplaneStatus => {
+            let snap = crate::dataplane::current_snapshot().await;
+            ok_json(&snap)
+        }
+        IpcRequest::DataplaneProfiles => {
+            let snap = crate::dataplane::current_snapshot().await;
+            ok_json(&serde_json::json!({
+                "status": "ok",
+                "source": snap.profiles_source,
+                "profiles": snap.profiles,
+            }))
+        }
+        IpcRequest::DataplaneConfigGet => {
+            let cfg = crate::dataplane::load_config();
+            ok_json(&cfg)
+        }
+        IpcRequest::DataplaneConfigSet { mode, iface, profile_index } => {
+            dispatch_dataplane_config_set(&state, mode, iface, profile_index).await
+        }
+        IpcRequest::DataplaneReconnect => {
+            let native = crate::dataplane::trigger_native_reconnect_if_active().await;
+            ok_json(&serde_json::json!({
+                "status": "ok",
+                "nativeReconnected": native,
+            }))
+        }
+        IpcRequest::BandsGet => dispatch_bands_get(&state).await,
+        IpcRequest::BandsSet { lte, nsa, sa, reset } => {
+            dispatch_bands_set(&state, lte, nsa, sa, reset).await
+        }
+        IpcRequest::ModeGet => dispatch_mode_get(&state).await,
+        IpcRequest::ModeSet { mode_pref, nr5g_disable } => {
+            dispatch_mode_set(&state, mode_pref, nr5g_disable).await
+        }
+        IpcRequest::TuningGet => dispatch_tuning_get(&state).await,
+        IpcRequest::TuningSet { patch } => dispatch_tuning_set(&state, patch).await,
+        IpcRequest::LockStatus => dispatch_lock_status(&state).await,
+        IpcRequest::LockSet { rat, pci, arfcn, scs, band, persist } => {
+            dispatch_lock_set(&state, &rat, pci, arfcn, scs, band, persist).await
+        }
+        IpcRequest::LockClear { rat } => dispatch_lock_clear(&state, rat.as_deref()).await,
+        IpcRequest::LockBypass { enabled } => dispatch_lock_bypass(&state, enabled).await,
+        IpcRequest::RevertStatus => ok_json(&crate::revert::status_json(&state)),
+        IpcRequest::RevertKeep => {
+            let outcome = match crate::revert::confirm(&state).await {
+                crate::revert::Confirmed::Kept => "kept",
+                crate::revert::Confirmed::Nothing => "nothing_pending",
+                crate::revert::Confirmed::Reverting => "already_reverting",
+            };
+            ok_json(&serde_json::json!({
+                "status": "ok",
+                "outcome": outcome,
+                "revert": crate::revert::status_json(&state),
+            }))
+        }
+        IpcRequest::RevertNow => {
+            let result = crate::revert::revert_now(&state, "cli").await;
+            ok_json(&serde_json::json!({
+                "status": "ok",
+                "reverted": result.is_some(),
+                "result": result,
+                "revert": crate::revert::status_json(&state),
+            }))
+        }
+        IpcRequest::ScanStart { mode } => dispatch_scan_start(&state, mode.as_deref()).await,
+        IpcRequest::ScanStatus => {
+            let running = state.qscan_running.lock().await.is_some();
+            let started_ms = state.qscan_started_ms.load(std::sync::atomic::Ordering::Acquire);
+            let last_scan = state.qscan_last.read().await.clone();
+            ok_json(&serde_json::json!({
+                "status": "ok",
+                "scanRunning": running,
+                "scanStartedMs": started_ms,
+                "scanResult": last_scan,
+            }))
+        }
+        IpcRequest::ProfilesList => {
+            let profiles = crate::profiles::list_profiles().await;
+            ok_json(&serde_json::json!({
+                "status": "ok",
+                "profiles": profiles,
+            }))
+        }
+        IpcRequest::ProfilesApply { index } => {
+            crate::profiles::tick_iccid_profile_sync(&state).await;
+            ok_json(&serde_json::json!({
+                "status": "ok",
+                "applied": true,
+                "index": index,
+            }))
+        }
+        IpcRequest::ProfilesSave { profile, edit_index } => {
+            let input: crate::profiles::ProfileInput = match serde_json::from_value(profile) {
+                Ok(p) => p,
+                Err(e) => return err_ipc(format!("Invalid profile JSON: {e}")),
+            };
+            let reported = crate::handlers::reported_bands(&state);
+            match crate::profiles::upsert_profile(edit_index, input, &reported, crate::profiles::ProfileOrigin::Api).await {
+                Ok(()) => ok_json(&serde_json::json!({ "status": "ok", "saved": true, "editIndex": edit_index })),
+                Err(e) => err_ipc(e.to_string()),
+            }
+        }
+        IpcRequest::ProfilesDelete { index } => match crate::profiles::delete_profile(index).await {
+            Ok(()) => ok_json(&serde_json::json!({ "status": "ok", "deleted": index })),
+            Err(e) => err_ipc(e.to_string()),
+        },
+        IpcRequest::SimStatus => {
+            let m = state.modem.read().await;
+            let last_slot = state.last_sim_slot.load(std::sync::atomic::Ordering::Acquire);
+            let switched_at = state.sim_switched_at_ms.load(std::sync::atomic::Ordering::Acquire);
+            ok_json(&serde_json::json!({
+                "status": "ok",
+                "simSlot": m.identity.sim_slot,
+                "lastSimSlot": last_slot,
+                "iccid": m.identity.masked_iccid,
+                "imsi": m.identity.masked_imsi,
+                "phoneNumber": m.identity.phone_number,
+                "switchedAtMs": switched_at,
+            }))
+        }
+        IpcRequest::SimSwitch { slot } => {
+            if slot != 1 && slot != 2 {
+                return err_ipc("SIM slot must be 1 or 2");
+            }
+            let cmd = format!("AT+QUIMSLOT={slot}");
+            match state.smd.exec(cmd, Priority::Interactive, Duration::from_secs(10)).await {
+                Ok(r) if r.ok => {
+                    crate::handlers::post_sim_slot(&state).await;
+                    state.audit.event("ipc", "sim/switch", format!("SIM slot switched to {slot} via cellctl"));
+                    ok_json(&serde_json::json!({ "status": "ok", "simSlot": slot }))
+                }
+                Ok(r) => err_ipc(format!("Modem rejected SIM switch: {}", r.body)),
+                Err(e) => err_ipc(e),
+            }
+        }
+        IpcRequest::TunnelStatus { tunnel } => dispatch_tunnel_status(&tunnel),
+        IpcRequest::TunnelAction { tunnel, action } => dispatch_tunnel_action(&state, &tunnel, &action).await,
+        IpcRequest::Events { limit } => {
+            let cap = limit.unwrap_or(50).clamp(1, crate::obs::events::RING_CAP);
+            let (events, counts, stored) = {
+                let st = crate::obs::lock(&crate::obs::obs().events);
+                (st.query(None, &[], cap), st.counts.clone(), st.len())
+            };
+            let counts_map: std::collections::BTreeMap<&str, u64> = crate::obs::events::EventKind::ALL
+                .iter()
+                .map(|k| (k.as_str(), counts.get(k).copied().unwrap_or(0)))
+                .collect();
+            ok_json(&serde_json::json!({
+                "status": "ok",
+                "events": events,
+                "stored": stored,
+                "countsSinceStart": counts_map,
+            }))
+        }
+        IpcRequest::FailoverStatus => ok_json(&crate::obs::failover::status_json()),
+        IpcRequest::FailoverConfigGet => {
+            let cfg = crate::obs::lock(&crate::obs::obs().config).failover.clone();
+            ok_json(&cfg)
+        }
+        IpcRequest::FailoverConfigSet {
+            throughput_detect,
+            baseline_bps,
+            sustain_secs,
+            release_secs,
+            hint_ttl_secs,
+        } => {
+            {
+                let mut obs_cfg = crate::obs::lock(&crate::obs::obs().config);
+                if let Some(v) = throughput_detect {
+                    obs_cfg.failover.throughput_detect = v;
+                }
+                if let Some(v) = baseline_bps {
+                    if !(64_000..=10_000_000_000).contains(&v) {
+                        return err_ipc("baseline_bps must be between 64000 and 10000000000");
+                    }
+                    obs_cfg.failover.baseline_bps = v;
+                }
+                if let Some(v) = sustain_secs {
+                    if !(5..=3600).contains(&v) {
+                        return err_ipc("sustain_secs must be between 5 and 3600");
+                    }
+                    obs_cfg.failover.sustain_secs = v;
+                }
+                if let Some(v) = release_secs {
+                    if !(5..=3600).contains(&v) {
+                        return err_ipc("release_secs must be between 5 and 3600");
+                    }
+                    obs_cfg.failover.release_secs = v;
+                }
+                if let Some(v) = hint_ttl_secs {
+                    if !(10..=86400).contains(&v) {
+                        return err_ipc("hint_ttl_secs must be between 10 and 86400");
+                    }
+                    obs_cfg.failover.hint_ttl_secs = v;
+                }
+            }
+            if let Err(e) = crate::obs::save_config_async().await {
+                return err_ipc(e);
+            }
+            let cfg = crate::obs::lock(&crate::obs::obs().config).failover.clone();
+            ok_json(&cfg)
+        }
+        IpcRequest::TokensList => {
+            let tokens = state.tokens.list();
+            ok_json(&serde_json::json!({
+                "status": "ok",
+                "tokens": tokens,
+            }))
+        }
+        IpcRequest::TokensCreate { name, kind, expires_in_days } => {
+            let parsed_kind = match kind.to_ascii_lowercase().as_str() {
+                "read" => crate::tokens::TokenKind::Read,
+                "rw" => crate::tokens::TokenKind::Rw,
+                _ => return err_ipc("Token kind must be 'read' or 'rw'"),
+            };
+            match state.tokens.create(&name, parsed_kind, expires_in_days) {
+                Ok((info, plain)) => {
+                    state.audit.event("ipc", "tokens/create", format!("Token {:?} created via cellctl", info.name));
+                    ok_json(&serde_json::json!({
+                        "status": "ok",
+                        "info": info,
+                        "token": plain,
+                    }))
+                }
+                Err(e) => err_ipc(e),
+            }
+        }
+        IpcRequest::TokensRevoke { id } => match state.tokens.revoke(&id) {
+            Ok(Some(name)) => {
+                state.audit.event("ipc", "tokens/revoke", format!("Token {name:?} revoked via cellctl"));
+                ok_json(&serde_json::json!({ "status": "ok", "revoked": true, "id": id, "name": name }))
+            }
+            Ok(None) => err_ipc(format!("Token {id:?} not found")),
+            Err(e) => err_ipc(e),
+        },
+        IpcRequest::TotpStatus => {
+            let cfg: crate::totp::TotpConfig =
+                crate::state::load_json_or_default(&crate::paths::p(crate::totp::TOTP_STATE_PATH));
+            ok_json(&serde_json::json!({
+                "status": "ok",
+                "enabled": cfg.enabled,
+                "pending": cfg.pending,
+                "armed": crate::totp::is_totp_armed(),
+                "algorithm": cfg.algorithm.as_str(),
+                "digits": cfg.digits,
+                "periodSecs": cfg.period_secs,
+                "recoveryCodesRemaining": cfg.recovery_code_hashes.len(),
+                "enrolledAt": cfg.enrolled_at,
+            }))
+        }
+        IpcRequest::TotpDisable { code } => dispatch_totp_disable(&state, code.as_deref()),
+        IpcRequest::SmsList => dispatch_sms_list(&state).await,
+        IpcRequest::SmsSend { phone, message } => dispatch_sms_send(&state, &phone, &message).await,
+        IpcRequest::SmsDelete { indices } => dispatch_sms_delete(&state, &indices).await,
+        IpcRequest::BackupExport { include_identifiers, with_radio } => {
+            let bundle = crate::appbackup::collect(&state, include_identifiers, with_radio).await;
+            ok_json(&bundle)
+        }
+        IpcRequest::BackupImport { bundle_json, dry_run } => {
+            dispatch_backup_import(&state, &bundle_json, dry_run).await
+        }
+        IpcRequest::SafeModeStatus => ok_json(&crate::safemode::status_json()),
+        IpcRequest::SafeModeExit => {
+            if !crate::safemode::active() {
+                return err_ipc("The daemon is not in safe mode");
+            }
+            state.push_daemon_log("Leaving safe mode via cellctl: restarting the daemon");
+            tokio::spawn(async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                // SAFETY: signalling our own pid; SIGTERM runs the clean shutdown.
+                unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
+            });
+            ok_json(&serde_json::json!({ "status": "restarting", "restartSecs": 8 }))
+        }
     }
+}
+
+fn ok_json<T: Serialize + ?Sized>(value: &T) -> IpcResponse {
+    match serde_json::to_string_pretty(value) {
+        Ok(mut s) => {
+            s.push('\n');
+            IpcResponse { ok: true, output: s, error: None }
+        }
+        Err(e) => err_ipc(format!("JSON serialization error: {e}")),
+    }
+}
+
+fn err_ipc(msg: impl Into<String>) -> IpcResponse {
+    IpcResponse { ok: false, output: String::new(), error: Some(msg.into()) }
+}
+
+async fn dispatch_rrc_wake(state: &AppState) -> IpcResponse {
+    let current = crate::dataplane::phy_capacity::current_phy_capacity(state).await;
+    let on_active_5g = matches!(
+        current.rrc_camp_posture.as_str(),
+        "active_5g_sa" | "active_5g_endc"
+    );
+    if crate::obs::failover::is_active() && on_active_5g {
+        return err_ipc("RRC wake refused: failover is active and modem is already on active 5G");
+    }
+    let ipv6_only = {
+        let m = state.modem.read().await;
+        let has_v4 = m
+            .bearers
+            .iter()
+            .any(|b| b.ipv4.as_deref().is_some_and(|ip| !ip.is_empty() && ip != "0.0.0.0"));
+        let has_v6 = m
+            .bearers
+            .iter()
+            .any(|b| b.ipv6.as_deref().is_some_and(|ip| !ip.is_empty() && ip != "::"));
+        has_v6 && !has_v4
+    };
+    let (bind_addr, target) = if ipv6_only {
+        ("[::]:0", "[2606:4700:4700::1111]:53")
+    } else {
+        ("0.0.0.0:0", "1.1.1.1:53")
+    };
+    let probe_res = match tokio::net::UdpSocket::bind(bind_addr).await {
+        Ok(sock) => sock.send_to(&[0u8; 12], target).await.map(|_| ()).map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    };
+    state.wake_rf_loop();
+    let updated = crate::dataplane::phy_capacity::current_phy_capacity(state).await;
+    ok_json(&serde_json::json!({
+        "status": "ok",
+        "target": target,
+        "probeSent": probe_res.is_ok(),
+        "probeError": probe_res.err(),
+        "capacity": updated,
+    }))
+}
+
+async fn dispatch_dataplane_config_set(
+    state: &AppState,
+    mode: Option<String>,
+    iface: Option<String>,
+    profile_index: Option<u8>,
+) -> IpcResponse {
+    let mut cfg = crate::dataplane::load_config();
+    if let Some(m) = mode {
+        match m.to_ascii_lowercase().as_str() {
+            "native" => cfg.mode = crate::dataplane::DataplaneMode::Native,
+            "coexist" => cfg.mode = crate::dataplane::DataplaneMode::Coexist,
+            _ => return err_ipc("mode must be 'native' or 'coexist'"),
+        }
+    }
+    if let Some(i) = iface {
+        cfg.iface = i;
+    }
+    if let Some(idx) = profile_index {
+        cfg.profile_index = idx;
+    }
+    if let Err(e) = crate::dataplane::validate_full_config(&cfg) {
+        return err_ipc(e);
+    }
+    if let Err(e) = crate::dataplane::apply_config_from_backup(state, cfg.clone()).await {
+        return err_ipc(e);
+    }
+    ok_json(&cfg)
+}
+
+async fn dispatch_bands_get(state: &AppState) -> IpcResponse {
+    match crate::handlers::read_radio_fields(state).await {
+        Ok((cfg, _)) => ok_json(&serde_json::json!({
+            "status": "ok",
+            "live": true,
+            "lte": cfg.lte,
+            "nsa": cfg.nsa,
+            "sa": cfg.sa,
+            "modePref": cfg.mode,
+            "nr5gDisable": cfg.disable,
+        })),
+        Err(_) => {
+            let reported = crate::handlers::reported_bands(state);
+            ok_json(&serde_json::json!({
+                "status": "ok",
+                "live": false,
+                "lte": crate::handlers::modem_band_set(&reported, crate::handlers::BandRat::Lte),
+                "nsa": crate::handlers::modem_band_set(&reported, crate::handlers::BandRat::NsaNr5g),
+                "sa": crate::handlers::modem_band_set(&reported, crate::handlers::BandRat::SaNr5g),
+            }))
+        }
+    }
+}
+
+async fn dispatch_bands_set(
+    state: &AppState,
+    lte: Option<Vec<String>>,
+    nsa: Option<Vec<String>>,
+    sa: Option<Vec<String>>,
+    reset: bool,
+) -> IpcResponse {
+    let _radio = crate::radio::lock(state).await;
+    let (cur, _) = match crate::handlers::read_radio_fields(state).await {
+        Ok(v) => v,
+        Err(e) => return err_ipc(e),
+    };
+    let next_bands = if reset {
+        let reported = crate::handlers::reported_bands(state);
+        [
+            crate::handlers::modem_band_set(&reported, crate::handlers::BandRat::Lte),
+            crate::handlers::modem_band_set(&reported, crate::handlers::BandRat::NsaNr5g),
+            crate::handlers::modem_band_set(&reported, crate::handlers::BandRat::SaNr5g),
+        ]
+    } else {
+        let clean = |rat: crate::handlers::BandRat, opt: Option<Vec<String>>, cur_list: &[String]| {
+            match opt {
+                Some(list) => crate::handlers::clean_band_list(rat, &list, None),
+                None => Ok(cur_list.to_vec()),
+            }
+        };
+        let lte_v = match clean(crate::handlers::BandRat::Lte, lte, &cur.lte) {
+            Ok(v) => v,
+            Err(e) => return err_ipc(e),
+        };
+        let nsa_v = match clean(crate::handlers::BandRat::NsaNr5g, nsa, &cur.nsa) {
+            Ok(v) => v,
+            Err(e) => return err_ipc(e),
+        };
+        let sa_v = match clean(crate::handlers::BandRat::SaNr5g, sa, &cur.sa) {
+            Ok(v) => v,
+            Err(e) => return err_ipc(e),
+        };
+        [lte_v, nsa_v, sa_v]
+    };
+    let steps = crate::handlers::plan_radio_steps(&cur, Some(&next_bands), None, None);
+    let mut applied = Vec::with_capacity(steps.len());
+    for step in &steps {
+        match state.smd.exec(step.command(), Priority::Interactive, Duration::from_secs(10)).await {
+            Ok(r) if r.ok => applied.push(step.name().to_string()),
+            Ok(r) => return err_ipc(format!("Band write {} failed: {}", step.name(), r.body)),
+            Err(e) => return err_ipc(format!("Band write {} failed: {e}", step.name())),
+        }
+    }
+    crate::handlers::forget_radio_mode(state);
+    ok_json(&serde_json::json!({
+        "status": "ok",
+        "reset": reset,
+        "appliedSteps": applied,
+        "lte": next_bands[0],
+        "nsa": next_bands[1],
+        "sa": next_bands[2],
+    }))
+}
+
+async fn dispatch_mode_get(state: &AppState) -> IpcResponse {
+    match crate::handlers::read_radio_fields(state).await {
+        Ok((cfg, _)) => ok_json(&serde_json::json!({
+            "status": "ok",
+            "live": true,
+            "modePref": cfg.mode,
+            "nr5gDisable": cfg.disable,
+        })),
+        Err(_) => ok_json(&serde_json::json!({
+            "status": "ok",
+            "live": false,
+            "modePref": "AUTO",
+            "nr5gDisable": 0,
+        })),
+    }
+}
+
+async fn dispatch_mode_set(
+    state: &AppState,
+    mode_pref: Option<String>,
+    nr5g_disable: Option<i32>,
+) -> IpcResponse {
+    if mode_pref.is_none() && nr5g_disable.is_none() {
+        return err_ipc("Specify mode_pref and/or nr5g_disable");
+    }
+    if let Some(d) = nr5g_disable
+        && !(0..=3).contains(&d)
+    {
+        return err_ipc("nr5g_disable must be 0, 1, 2, or 3");
+    }
+    let _radio = crate::radio::lock(state).await;
+    let (cur, _) = match crate::handlers::read_radio_fields(state).await {
+        Ok(v) => v,
+        Err(e) => return err_ipc(e),
+    };
+    let steps = crate::handlers::plan_radio_steps(&cur, None, mode_pref.as_deref(), nr5g_disable);
+    let mut applied = Vec::with_capacity(steps.len());
+    for step in &steps {
+        match state.smd.exec(step.command(), Priority::Interactive, Duration::from_secs(10)).await {
+            Ok(r) if r.ok => applied.push(step.name().to_string()),
+            Ok(r) => return err_ipc(format!("Mode write {} failed: {}", step.name(), r.body)),
+            Err(e) => return err_ipc(format!("Mode write {} failed: {e}", step.name())),
+        }
+    }
+    crate::handlers::forget_radio_mode(state);
+    ok_json(&serde_json::json!({
+        "status": "ok",
+        "appliedSteps": applied,
+        "modePref": mode_pref.unwrap_or(cur.mode),
+        "nr5gDisable": nr5g_disable.unwrap_or(cur.disable),
+    }))
+}
+
+async fn dispatch_tuning_get(state: &AppState) -> IpcResponse {
+    if let Some((tuning, phy, _)) = state.tuning_cache.read().await.as_ref() {
+        return ok_json(&serde_json::json!({
+            "status": "ok",
+            "live": true,
+            "cached": true,
+            "tuning": tuning,
+            "phy": phy,
+        }));
+    }
+    match crate::radio_tuning::read_tuning_snapshot(state).await {
+        Ok((tuning, phy)) => ok_json(&serde_json::json!({
+            "status": "ok",
+            "live": true,
+            "cached": false,
+            "tuning": tuning,
+            "phy": phy,
+        })),
+        Err(_) => {
+            let phy = state.phy_diag.read().await.clone();
+            ok_json(&serde_json::json!({
+                "status": "ok",
+                "live": false,
+                "cached": true,
+                "tuning": crate::radio_tuning::RadioTuningState::default(),
+                "phy": phy,
+            }))
+        }
+    }
+}
+
+async fn dispatch_tuning_set(state: &AppState, patch_val: serde_json::Value) -> IpcResponse {
+    let patch: crate::radio_tuning::RadioTuningPatch = match serde_json::from_value(patch_val) {
+        Ok(p) => p,
+        Err(e) => return err_ipc(format!("Invalid tuning patch JSON: {e}")),
+    };
+    match crate::radio_tuning::apply_tuning_patch(state, patch).await {
+        Ok(applied) => ok_json(&serde_json::json!({
+            "status": "ok",
+            "applied": applied,
+        })),
+        Err((_, msg, _)) => err_ipc(msg),
+    }
+}
+
+async fn dispatch_lock_status(state: &AppState) -> IpcResponse {
+    let cmds = vec![
+        ("AT+QNWLOCK=\"common/4g\"".into(), Duration::from_secs(4)),
+        ("AT+QNWLOCK=\"common/5g\"".into(), Duration::from_secs(4)),
+        ("AT+QNWLOCK=\"save_ctrl\"".into(), Duration::from_secs(4)),
+    ];
+    let res = state.smd.exec_batch(cmds, Priority::Interactive).await.ok();
+    let get_b = |i: usize| -> String {
+        res.as_ref()
+            .and_then(|v| v.get(i))
+            .and_then(|r| r.as_ref().ok())
+            .map(|r| r.body.clone())
+            .unwrap_or_default()
+    };
+    let s = state.settings.read().await.clone();
+    let bypassed = state.cell_lock_bypassed.load(std::sync::atomic::Ordering::Acquire);
+    let reason = crate::state::CellLockBypassReason::from_u8(
+        state.cell_lock_bypass_reason.load(std::sync::atomic::Ordering::Acquire),
+    );
+    ok_json(&serde_json::json!({
+        "status": "ok",
+        "lteRaw": get_b(0),
+        "nr5gRaw": get_b(1),
+        "saveCtrlRaw": get_b(2),
+        "bypassed": bypassed,
+        "bypassReason": reason.as_str(),
+        "cellLockDeadmanEnabled": s.cell_lock_deadman_enabled,
+        "cellLockDeadmanSecs": s.cell_lock_deadman_secs,
+        "schedule": {
+            "enabled": s.cell_lock_sched_enabled,
+            "startTime": s.cell_lock_start_time,
+            "endTime": s.cell_lock_end_time,
+            "lteLock": s.cell_lock_lte,
+            "nr5gLock": s.cell_lock_nr5g,
+            "ltePersist": s.cell_lock_lte_persist,
+            "nr5gPersist": s.cell_lock_nr5g_persist,
+        },
+    }))
+}
+
+async fn dispatch_lock_set(
+    state: &AppState,
+    rat: &str,
+    pci: i64,
+    arfcn: i64,
+    scs: Option<i64>,
+    band: Option<i64>,
+    persist: bool,
+) -> IpcResponse {
+    let rat_low = rat.to_ascii_lowercase();
+    let cmd = match rat_low.as_str() {
+        "lte" | "4g" => {
+            if let Err(e) = crate::handlers::validate_lte_lock(pci, arfcn) {
+                return err_ipc(e);
+            }
+            format!("AT+QNWLOCK=\"common/4g\",1,{arfcn},{pci}")
+        }
+        "nr5g" | "5g" => {
+            let scs_val = scs.unwrap_or(30);
+            let band_val = band.unwrap_or(41);
+            if let Err(e) = crate::handlers::validate_nr5g_lock(pci, arfcn, scs_val, band_val) {
+                return err_ipc(e);
+            }
+            format!("AT+QNWLOCK=\"common/5g\",{pci},{arfcn},{scs_val},{band_val}")
+        }
+        _ => return err_ipc("rat must be 'lte' or 'nr5g'"),
+    };
+    let _radio = crate::radio::lock(state).await;
+    match state.smd.exec(cmd, Priority::Interactive, Duration::from_secs(10)).await {
+        Ok(r) if r.ok => {
+            if persist {
+                let save = if matches!(rat_low.as_str(), "nr5g" | "5g") {
+                    "AT+QNWLOCK=\"save_ctrl\",0,1"
+                } else {
+                    "AT+QNWLOCK=\"save_ctrl\",1,0"
+                };
+                let _ = state.smd.exec(save, Priority::Interactive, Duration::from_secs(5)).await;
+            }
+            ok_json(&serde_json::json!({
+                "status": "ok",
+                "rat": rat_low,
+                "pci": pci,
+                "arfcn": arfcn,
+                "persist": persist,
+            }))
+        }
+        Ok(r) => err_ipc(format!("Cell lock failed: {}", r.body)),
+        Err(e) => err_ipc(e),
+    }
+}
+
+async fn dispatch_lock_clear(state: &AppState, rat: Option<&str>) -> IpcResponse {
+    let _radio = crate::radio::lock(state).await;
+    let targets: Vec<&str> = match rat.map(|s| s.to_ascii_lowercase()).as_deref() {
+        None | Some("all") => vec!["AT+QNWLOCK=\"common/4g\",0", "AT+QNWLOCK=\"common/5g\",0"],
+        Some("lte" | "4g") => vec!["AT+QNWLOCK=\"common/4g\",0"],
+        Some("nr5g" | "5g") => vec!["AT+QNWLOCK=\"common/5g\",0"],
+        Some(_) => return err_ipc("rat must be 'lte', 'nr5g', or 'all'"),
+    };
+    let mut cleared = Vec::with_capacity(targets.len());
+    for cmd in targets {
+        match state.smd.exec(cmd, Priority::Interactive, Duration::from_secs(10)).await {
+            Ok(r) if r.ok => cleared.push(cmd),
+            Ok(r) => return err_ipc(format!("Clear lock failed: {}", r.body)),
+            Err(e) => return err_ipc(e),
+        }
+    }
+    ok_json(&serde_json::json!({ "status": "ok", "cleared": cleared }))
+}
+
+async fn dispatch_lock_bypass(state: &AppState, enabled: Option<bool>) -> IpcResponse {
+    if let Some(en) = enabled {
+        state.cell_lock_bypassed.store(en, std::sync::atomic::Ordering::Release);
+        if !en {
+            state.cell_lock_bypass_reason.store(
+                crate::state::CellLockBypassReason::None.to_u8(),
+                std::sync::atomic::Ordering::Release,
+            );
+        }
+    }
+    let bypassed = state.cell_lock_bypassed.load(std::sync::atomic::Ordering::Acquire);
+    let reason = crate::state::CellLockBypassReason::from_u8(
+        state.cell_lock_bypass_reason.load(std::sync::atomic::Ordering::Acquire),
+    );
+    ok_json(&serde_json::json!({
+        "status": "ok",
+        "bypassed": bypassed,
+        "bypassReason": reason.as_str(),
+    }))
+}
+
+async fn dispatch_scan_start(state: &AppState, mode: Option<&str>) -> IpcResponse {
+    let (mode_label, qscan_cmd) = match crate::handlers::qscan_command_for_mode(mode) {
+        Ok(v) => v,
+        Err(e) => return err_ipc(e),
+    };
+    {
+        let mut guard = state.qscan_running.lock().await;
+        if guard.is_some() {
+            return err_ipc("A cell scan is already running");
+        }
+        *guard = Some(serde_json::json!({ "mode": mode_label }));
+    }
+    state
+        .qscan_started_ms
+        .store(crate::state::mono_ms(), std::sync::atomic::Ordering::Release);
+    let st = state.clone();
+    let cmd = qscan_cmd.to_string();
+    let label = mode_label.to_string();
+    tokio::spawn(async move {
+        let res = st.smd.exec(cmd, Priority::Interactive, Duration::from_secs(120)).await;
+        let payload = match res {
+            Ok(r) => serde_json::json!({
+                "ok": r.ok,
+                "mode": label,
+                "raw": r.body,
+            }),
+            Err(e) => serde_json::json!({
+                "ok": false,
+                "mode": label,
+                "error": e,
+            }),
+        };
+        *st.qscan_last.write().await = Some(payload);
+        *st.qscan_running.lock().await = None;
+        st.qscan_started_ms.store(0, std::sync::atomic::Ordering::Release);
+    });
+    ok_json(&serde_json::json!({
+        "status": "started",
+        "mode": mode_label,
+    }))
+}
+
+fn dispatch_tunnel_status(tunnel: &str) -> IpcResponse {
+    match tunnel.to_ascii_lowercase().as_str() {
+        "warp" => {
+            let st = crate::vpn::load_state();
+            let rt = crate::vpn::runtime();
+            let mode = crate::vpn::current_mode();
+            ok_json(&serde_json::json!({
+                "status": "ok",
+                "tunnel": "warp",
+                "mode": mode,
+                "state": st,
+                "runtime": rt,
+            }))
+        }
+        "cloudflared" => {
+            let init_path = crate::paths::p("/etc/init.d/cloudflared");
+            let init_exists = Path::new(&init_path).exists();
+            let installed = crate::vpn::have("cloudflared");
+            ok_json(&serde_json::json!({
+                "status": "ok",
+                "tunnel": "cloudflared",
+                "installed": installed,
+                "configured": init_exists,
+            }))
+        }
+        "tailscale" => {
+            let pulse = crate::vpn::cached_tailscale_pulse();
+            ok_json(&serde_json::json!({
+                "status": "ok",
+                "tunnel": "tailscale",
+                "enabled": pulse.enabled,
+                "running": pulse.running,
+                "loggedIn": pulse.logged_in,
+            }))
+        }
+        _ => err_ipc("tunnel must be 'warp', 'cloudflared', or 'tailscale'"),
+    }
+}
+
+async fn dispatch_tunnel_action(state: &AppState, tunnel: &str, action: &str) -> IpcResponse {
+    let t = tunnel.to_ascii_lowercase();
+    let a = action.to_ascii_lowercase();
+    if !matches!(a.as_str(), "start" | "stop" | "restart") {
+        return err_ipc("action must be 'start', 'stop', or 'restart'");
+    }
+    let res = match t.as_str() {
+        "warp" => match a.as_str() {
+            "start" => run_cmd("ifup", &["warp0"], Duration::from_secs(10)).await,
+            "stop" => run_cmd("ifdown", &["warp0"], Duration::from_secs(10)).await,
+            _ => {
+                let _ = run_cmd("ifdown", &["warp0"], Duration::from_secs(10)).await;
+                run_cmd("ifup", &["warp0"], Duration::from_secs(10)).await
+            }
+        },
+        "cloudflared" => run_cmd("/etc/init.d/cloudflared", &[a.as_str()], Duration::from_secs(10)).await,
+        "tailscale" => run_cmd("/etc/init.d/tailscale", &[a.as_str()], Duration::from_secs(10)).await,
+        _ => return err_ipc("tunnel must be 'warp', 'cloudflared', or 'tailscale'"),
+    };
+    state.audit.event("ipc", &format!("tunnels/{t}/{a}"), format!("Tunnel {t} {a} via cellctl"));
+    match res {
+        Ok(out) => ok_json(&serde_json::json!({
+            "status": "ok",
+            "tunnel": t,
+            "action": a,
+            "output": out.trim(),
+        })),
+        Err(e) => err_ipc(e),
+    }
+}
+
+fn dispatch_totp_disable(state: &AppState, code: Option<&str>) -> IpcResponse {
+    let path = crate::paths::p(crate::totp::TOTP_STATE_PATH);
+    let mut cfg: crate::totp::TotpConfig = crate::state::load_json_or_default(&path);
+    if cfg.enabled {
+        let Some(presented) = code.map(str::trim).filter(|s| !s.is_empty()) else {
+            return err_ipc("totp_required");
+        };
+        if let Err(why) = crate::totp::verify_code_against_config(
+            &mut cfg,
+            presented,
+            crate::auth::now_secs(),
+            true,
+        ) {
+            return err_ipc(why);
+        }
+    }
+    let reset = crate::totp::TotpConfig::default();
+    let bytes = match serde_json::to_vec_pretty(&reset) {
+        Ok(b) => b,
+        Err(e) => return err_ipc(format!("Serialize TOTP config: {e}")),
+    };
+    if let Err(e) = crate::state::atomic_write(Path::new(&path), &bytes, 0o600) {
+        return err_ipc(e);
+    }
+    crate::totp::clear_all_elevated();
+    state.push_daemon_log("TOTP step-up MFA disabled via cellctl");
+    ok_json(&serde_json::json!({ "status": "ok", "enabled": false }))
+}
+
+async fn dispatch_sms_list(state: &AppState) -> IpcResponse {
+    let cmds = vec![
+        ("AT+CMGF=0".into(), Duration::from_secs(4)),
+        ("AT+CPMS=\"ME\",\"ME\",\"ME\"".into(), Duration::from_secs(4)),
+        ("AT+CMGL=4".into(), Duration::from_secs(10)),
+    ];
+    match state.smd.exec_batch(cmds, Priority::Interactive).await {
+        Ok(res) => {
+            let cmgl = res.get(2).and_then(|r| r.as_ref().ok()).map(|r| r.body.as_str()).unwrap_or("");
+            let msgs = crate::sms::parse_cmgl_response(cmgl);
+            ok_json(&serde_json::json!({
+                "status": "ok",
+                "live": true,
+                "messages": msgs,
+            }))
+        }
+        Err(_) => ok_json(&serde_json::json!({
+            "status": "ok",
+            "live": false,
+            "messages": [],
+        })),
+    }
+}
+
+async fn dispatch_sms_send(state: &AppState, phone: &str, message: &str) -> IpcResponse {
+    let ref_byte = (crate::auth::now_secs() & 0xFF) as u8;
+    let pdus = match crate::sms::encode_submit_pdus(phone, message, ref_byte) {
+        Ok(p) => p,
+        Err(e) => return err_ipc(e),
+    };
+    let _ = state.smd.exec("AT+CMGF=0", Priority::Interactive, Duration::from_secs(4)).await;
+    for pdu in &pdus {
+        let cmgs = format!("AT+CMGS={}", pdu.tpdu_len);
+        match state.smd.exec_pdu(cmgs, &pdu.hex_pdu, Priority::Interactive, Duration::from_secs(20)).await {
+            Ok(r) if r.ok => {}
+            Ok(r) => return err_ipc(format!("Modem SMS error: {}", r.body)),
+            Err(e) => return err_ipc(e),
+        }
+    }
+    ok_json(&serde_json::json!({ "status": "ok", "segments": pdus.len() }))
+}
+
+async fn dispatch_sms_delete(state: &AppState, indices: &[i32]) -> IpcResponse {
+    let _ = state.smd.exec("AT+CMGF=0", Priority::Interactive, Duration::from_secs(4)).await;
+    let mut deleted = Vec::new();
+    for &idx in indices {
+        if idx >= 0
+            && state
+                .smd
+                .exec(format!("AT+CMGD={idx}"), Priority::Interactive, Duration::from_secs(5))
+                .await
+                .is_ok_and(|r| r.ok)
+        {
+            deleted.push(idx);
+        }
+    }
+    ok_json(&serde_json::json!({ "status": "ok", "deleted": deleted }))
+}
+
+async fn dispatch_backup_import(state: &AppState, bundle_json: &str, dry_run: bool) -> IpcResponse {
+    let bundle = match crate::appbackup::parse_bundle(bundle_json.as_bytes()) {
+        Ok(b) => b,
+        Err(errs) => return err_ipc(format!("Bundle rejected: {}", errs.join("; "))),
+    };
+    if let Err(errs) = crate::appbackup::validate(&bundle) {
+        return err_ipc(format!("Bundle invalid: {}", errs.join("; ")));
+    }
+    let current = crate::appbackup::collect(state, false, false).await;
+    let items = crate::appbackup::preview(&current, &bundle);
+    if !dry_run {
+        if let Some(dp) = bundle.dataplane.clone()
+            && let Err(e) = crate::dataplane::apply_config_from_backup(state, dp).await
+        {
+            return err_ipc(format!("Apply dataplane failed: {e}"));
+        }
+        state.audit.event("ipc", "backup/import", "Configuration backup imported via cellctl");
+    }
+    ok_json(&serde_json::json!({
+        "status": "ok",
+        "dryRun": dry_run,
+        "validated": true,
+        "items": items,
+    }))
 }
 
 /// Body of the `cellctl status` reply. Serialised from borrowed state: the
@@ -695,48 +1786,25 @@ fn log_r10_busy(state: &AppState, requested: R10Action, running: R10Action, elap
 }
 
 async fn build_r10_status_text_async(state: &AppState) -> String {
-    // Fresh AT commands on every call (never a cached snapshot), at the
-    // highest priority so UI/telemetry work cannot starve Route10. ubus runs
-    // concurrently; the whole thing is capped so Route10's 25 s kill never
-    // fires. On the cap the AT fields are reported empty (at_token_ok=0).
-    let cmds = vec![
-        ("AT+CFUN?".into(), Duration::from_secs(4)),
-        ("AT+QENG=\"servingcell\"".into(), Duration::from_secs(4)),
-        ("AT+QRSRP".into(), Duration::from_secs(4)),
-        ("AT+QNWINFO".into(), Duration::from_secs(4)),
-    ];
-    let at_fut = async {
-        tokio::time::timeout(R10_STATUS_BUDGET, state.smd.exec_batch(cmds, Priority::Emergency))
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-    };
-    let ubus_fut = async {
-        tokio::time::timeout(R10_STATUS_BUDGET, query_wan_ubus_async())
-            .await
-            .unwrap_or((0, 0, detect_first_up_rmnet()))
-    };
-    let (res, (wan_up, wan_uptime, l3_device)) = tokio::join!(at_fut, ubus_fut);
+    // Synthesize all 19 legacy `r10-modem-ctl status` keys directly from
+    // cached daemon state + live RTNETLINK with 0 `/dev/smd11` AT commands,
+    // 0 `Priority::Emergency` preemptions, and 0 `ubus` subprocess forks.
+    let dp = crate::dataplane::current_snapshot().await;
+    let (wan_up, wan_uptime, l3_device) = query_wan_zero_fork(&dp).await;
     let modem_uptime_s = read_proc_uptime_secs();
     let maintenance_pause = is_maintenance_pause_active(state).await;
-    let get_b = |idx: usize| -> String {
-        res.as_ref()
-            .and_then(|v| v.get(idx))
-            .and_then(|r| r.as_ref().ok())
-            .map(|r| r.body.clone())
-            .unwrap_or_default()
-    };
 
-    let mut text = format_r10_status_lines(
-        wan_up,
-        wan_uptime,
-        &l3_device,
-        modem_uptime_s,
-        &get_b(0),
-        &get_b(1),
-        &get_b(2),
-        &get_b(3),
-    );
+    let mut text = {
+        let modem = state.modem.read().await;
+        format_r10_status_from_cached(
+            wan_up,
+            wan_uptime,
+            &l3_device,
+            modem_uptime_s,
+            &modem,
+            &dp,
+        )
+    };
     if maintenance_pause {
         text.push_str("maintenance_pause=1\n");
     }
@@ -751,7 +1819,287 @@ async fn build_r10_status_text_async(state: &AppState) -> String {
     text.push_str(&format!(
         "wan_v4_usable={wan_v4_usable}\nwan_v6_usable={wan_v6_usable}\n"
     ));
+    append_phy_capacity_status_lines(&mut text, state, &dp).await;
     text
+}
+
+/// Appends the 6 PHY/offload status lines (`dl_phy_ceiling_mbps`,
+/// `ul_phy_ceiling_mbps`, `pre_congestion_signal`, `ul_power_headroom_db`,
+/// `hw_offload_mode`, `hw_offload_pct`) after the 19 legacy Route10 keys.
+async fn append_phy_capacity_status_lines(
+    out: &mut String,
+    state: &AppState,
+    _dp: &crate::dataplane::DataplaneSnapshot,
+) {
+    let cap = crate::dataplane::phy_capacity::current_phy_capacity(state).await;
+    crate::dataplane::phy_capacity::append_r10_phy_offload_lines(out, &cap);
+}
+
+/// Zero-fork WAN liveness check using pure `AF_NETLINK` + native WDS state.
+async fn query_wan_zero_fork(dp: &crate::dataplane::DataplaneSnapshot) -> (u8, u64, String) {
+    let native_mode = crate::dataplane::is_native_mode();
+    let wds_connected = crate::dataplane::is_wds_connected();
+    let netlink_dev = if !native_mode || wds_connected {
+        tokio::task::spawn_blocking(crate::netlink::detect_active_rmnet_wan_live)
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let (wan_up, wan_uptime, mut l3_device) = resolve_native_wan_up(
+        native_mode,
+        wds_connected,
+        netlink_dev,
+        crate::dataplane::native_wan_uptime_secs(),
+        read_proc_uptime_secs(),
+    );
+    if l3_device == "none" {
+        l3_device = dp
+            .links
+            .iter()
+            .find(|l| l.name.starts_with("rmnet_data") && l.up)
+            .map(|l| l.name.clone())
+            .unwrap_or_else(detect_first_up_rmnet);
+    }
+    (wan_up, wan_uptime, l3_device)
+}
+
+/// Synthesize the 17 core `r10-modem-ctl status` `key=value` lines directly
+/// from cached `ModemSnapshot` + QRTR `DataplaneSnapshot` (0 AT commands).
+pub(crate) fn format_r10_status_from_cached(
+    wan_up: u8,
+    wan_uptime: u64,
+    l3_device: &str,
+    modem_uptime_s: u64,
+    modem: &crate::state::ModemSnapshot,
+    dp: &crate::dataplane::DataplaneSnapshot,
+) -> String {
+    let cfun: i32 = if let Some(op) = dp.operating_mode.as_deref() {
+        match op.to_ascii_lowercase().as_str() {
+            "online" => 1,
+            "low-power" | "lpm" => 0,
+            "offline" => 4,
+            _ if modem.answering == Some(true) || modem.updated_mono_ms > 0 => modem.identity.cfun,
+            _ => 1,
+        }
+    } else if modem.answering == Some(true) || modem.updated_mono_ms > 0 {
+        modem.identity.cfun
+    } else if dp.qrtr.available && dp.nas_sys.is_some() {
+        1
+    } else {
+        -1
+    };
+    let at_token_ok = if cfun != -1 { 1 } else { 0 };
+
+    let mut mode = String::new();
+    let mut lte_band = String::new();
+    let mut lte_rsrp = String::new();
+    let mut lte_rsrq = String::new();
+    let mut nr_band = String::new();
+    let mut nr_rsrp = String::new();
+    let mut nr_sinr = String::new();
+    let mut nr_rsrq = String::new();
+    let mut band = String::new();
+
+    if let Some(sc) = modem.serving.as_ref()
+        && !sc.state.eq_ignore_ascii_case("SEARCH")
+        && !sc.rat.is_empty()
+        && sc.rat != "UNKNOWN"
+    {
+        if sc.rat == "NR5G-SA" {
+            mode = "NR5G-SA".into();
+            if sc.band != "-" && !sc.band.is_empty() {
+                nr_band = sc.band.clone();
+            }
+            if let Some(v) = sc.rsrp.filter(|&v| v > -140.0 && v < 0.0) {
+                nr_rsrp = format!("{}", v.round() as i64);
+            }
+            if let Some(v) = sc.rsrq.filter(|&v| (-40.0..=5.0).contains(&v)) {
+                nr_rsrq = format!("{}", v.round() as i64);
+            }
+            if let Some(v) = sc.sinr.filter(|&v| (-30.0..=60.0).contains(&v)) {
+                nr_sinr = format!("{}", v.round() as i64);
+            }
+            if !nr_band.is_empty() {
+                let bnum = nr_band.trim_start_matches('n');
+                if !sc.duplex_mode.is_empty() && !sc.mcc.is_empty() {
+                    band = format!(
+                        "{} NR5G,{}{},NR5G BAND {},{}",
+                        sc.duplex_mode,
+                        sc.mcc,
+                        sc.mnc,
+                        bnum,
+                        sc.arfcn.unwrap_or(0)
+                    );
+                } else {
+                    band = format!("NR5G BAND {bnum}");
+                }
+            }
+        } else if sc.rat.starts_with("LTE") || sc.rat == "NR5G-NSA" || sc.rat.contains("EN-DC") {
+            mode = "LTE".into();
+            if sc.band != "-" && !sc.band.is_empty() {
+                lte_band = sc.band.clone();
+            }
+            if let Some(v) = sc.rsrp.filter(|&v| v > -140.0 && v < 0.0) {
+                lte_rsrp = format!("{}", v.round() as i64);
+            }
+            if let Some(v) = sc.rsrq.filter(|&v| (-40.0..=5.0).contains(&v)) {
+                lte_rsrq = format!("{}", v.round() as i64);
+            }
+            if sc.rat == "NR5G-NSA"
+                || sc.nsa_nr5g_band.is_some()
+                || sc.nsa_nr5g_rsrp.is_some()
+            {
+                mode = "NR5G-NSA".into();
+                if let Some(ref b) = sc.nsa_nr5g_band
+                    && !b.is_empty()
+                    && b != "-"
+                {
+                    nr_band = if b.bytes().all(|c| c.is_ascii_digit()) {
+                        format!("n{b}")
+                    } else {
+                        b.clone()
+                    };
+                }
+                if let Some(v) = sc.nsa_nr5g_rsrp.filter(|&v| v > -140.0 && v < 0.0) {
+                    nr_rsrp = format!("{}", v.round() as i64);
+                }
+                if let Some(v) = sc.nsa_nr5g_sinr.filter(|&v| (-30.0..=60.0).contains(&v)) {
+                    nr_sinr = format!("{}", v.round() as i64);
+                }
+                if let Some(v) = sc.nsa_nr5g_rsrq.filter(|&v| (-40.0..=5.0).contains(&v)) {
+                    nr_rsrq = format!("{}", v.round() as i64);
+                }
+            }
+            if !lte_band.is_empty() {
+                let bnum = lte_band.trim_start_matches('B');
+                if !sc.duplex_mode.is_empty() && !sc.mcc.is_empty() {
+                    band = format!(
+                        "{} LTE,{}{},LTE BAND {},{}",
+                        sc.duplex_mode,
+                        sc.mcc,
+                        sc.mnc,
+                        bnum,
+                        sc.arfcn.unwrap_or(0)
+                    );
+                } else {
+                    band = format!("LTE BAND {bnum}");
+                }
+            }
+        }
+    }
+
+    // Fill any missing RF fields from native QRTR NAS telemetry so status
+    // stays complete even when `/dev/smd11` AT polling is idle (~0 AT/min).
+    if mode.is_empty()
+        && let Some(sys) = dp.nas_sys.as_ref()
+        && sys.registered
+        && sys.rat != "none"
+    {
+        mode = match sys.rat {
+            "NR5G-NSA+SA" => "NR5G-SA".into(),
+            other => other.into(),
+        };
+    }
+    if let Some(sig) = dp.nas_signal.as_ref() {
+        if nr_rsrp.is_empty()
+            && let Some(v) = sig.nr5g_rsrp_dbm.filter(|&v| (-139..0).contains(&v))
+        {
+            nr_rsrp = v.to_string();
+        }
+        if nr_rsrq.is_empty()
+            && let Some(v) = sig.nr5g_rsrq_db.filter(|&v| (-40..=5).contains(&v))
+        {
+            nr_rsrq = v.to_string();
+        }
+        if nr_sinr.is_empty()
+            && let Some(v) = sig.nr5g_snr_db.filter(|&v| (-30.0..=60.0).contains(&v))
+        {
+            nr_sinr = format!("{}", v.round() as i64);
+        }
+        if lte_rsrp.is_empty()
+            && let Some(v) = sig.lte_rsrp_dbm.filter(|&v| (-139..0).contains(&v))
+        {
+            lte_rsrp = v.to_string();
+        }
+        if lte_rsrq.is_empty()
+            && let Some(v) = sig.lte_rsrq_db.filter(|&v| (-40..=5).contains(&v))
+        {
+            lte_rsrq = v.to_string();
+        }
+    }
+    for entry in &dp.nas_bands {
+        if entry.radio_if == crate::qmi::nas::RADIO_IF_NR5G && nr_band.is_empty() && entry.band > 0 {
+            nr_band = format!("n{}", entry.band);
+        } else if entry.radio_if == crate::qmi::nas::RADIO_IF_LTE
+            && lte_band.is_empty()
+            && entry.band > 0
+        {
+            lte_band = format!("B{}", entry.band);
+        }
+    }
+    if band.is_empty() {
+        if !nr_band.is_empty() {
+            band = format!("NR5G BAND {}", nr_band.trim_start_matches('n'));
+        } else if !lte_band.is_empty() {
+            band = format!("LTE BAND {}", lte_band.trim_start_matches('B'));
+        }
+    }
+
+    let rat = modem
+        .mimo
+        .rat
+        .as_deref()
+        .map(str::to_ascii_uppercase)
+        .filter(|r| matches!(r.as_str(), "LTE" | "NR5G"))
+        .unwrap_or_else(|| {
+            if mode.starts_with("NR5G") || !nr_rsrp.is_empty() {
+                "NR5G".into()
+            } else if mode == "LTE" || !lte_rsrp.is_empty() {
+                "LTE".into()
+            } else {
+                String::new()
+            }
+        });
+
+    let mimo_rsrp = modem
+        .mimo
+        .rsrp
+        .iter()
+        .copied()
+        .flatten()
+        .find(|&v| v > -140.0 && v < 0.0)
+        .map(|v| format!("{}", v.round() as i64))
+        .unwrap_or_default();
+
+    let rsrp_dbm = if !nr_rsrp.is_empty() {
+        nr_rsrp.clone()
+    } else if !lte_rsrp.is_empty() {
+        lte_rsrp.clone()
+    } else {
+        mimo_rsrp
+    };
+
+    format!(
+        "wan_up={wan_up}\n\
+wan_uptime={wan_uptime}\n\
+l3_device={l3_device}\n\
+modem_uptime_s={modem_uptime_s}\n\
+at_token_ok={at_token_ok}\n\
+cfun={cfun}\n\
+rsrp_dbm={rsrp_dbm}\n\
+rat={rat}\n\
+band={band}\n\
+mode={mode}\n\
+lte_band={lte_band}\n\
+lte_rsrp_dbm={lte_rsrp}\n\
+lte_rsrq_db={lte_rsrq}\n\
+nr_band={nr_band}\n\
+nr_rsrp_dbm={nr_rsrp}\n\
+nr_sinr_db={nr_sinr}\n\
+nr_rsrq_db={nr_rsrq}\n"
+    )
 }
 
 pub(crate) fn resolve_wan_family_usable(
@@ -813,6 +2161,7 @@ pub(crate) fn resolve_native_wan_up(
     (0, 0, String::from("none"))
 }
 
+#[allow(dead_code)]
 pub async fn query_wan_ubus_async() -> (u8, u64, String) {
     let mut wan_up = 0u8;
     let mut wan_uptime = 0u64;
@@ -1441,5 +2790,95 @@ lte_rsrq_db=\nnr_band=n41\nnr_rsrp_dbm=-101\nnr_sinr_db=9\nnr_rsrq_db=-11\n"
         let m = app.modem.read().await;
         assert_eq!(v["mimo"], serde_json::to_value(&m.mimo).unwrap());
         assert_eq!(v["carriers"], serde_json::to_value(&m.carriers).unwrap());
+    }
+
+    #[test]
+    fn cached_r10_status_matches_legacy_format_and_overlays_qrtr() {
+        let modem = crate::state::ModemSnapshot {
+            answering: Some(true),
+            updated_mono_ms: 1000,
+            identity: crate::state::ModemIdentity {
+                cfun: 1,
+                ..Default::default()
+            },
+            serving: Some(crate::parsers::ServingCellInfo {
+                state: "NOCONN".into(),
+                rat: "NR5G-SA".into(),
+                duplex_mode: "TDD".into(),
+                mcc: "310".into(),
+                mnc: "260".into(),
+                arfcn: Some(521310),
+                band: "n41".into(),
+                rsrp: Some(-101.0),
+                rsrq: Some(-11.0),
+                sinr: Some(9.0),
+                ..Default::default()
+            }),
+            mimo: crate::parsers::MimoSignalData {
+                rat: Some("NR5G".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let dp = crate::dataplane::DataplaneSnapshot::default();
+
+        let out = format_r10_status_from_cached(1, 15261, "rmnet_data1", 21534, &modem, &dp);
+        assert_eq!(
+            out,
+            "wan_up=1\nwan_uptime=15261\nl3_device=rmnet_data1\nmodem_uptime_s=21534\nat_token_ok=1\ncfun=1\n\
+rsrp_dbm=-101\nrat=NR5G\nband=TDD NR5G,310260,NR5G BAND 41,521310\nmode=NR5G-SA\nlte_band=\nlte_rsrp_dbm=\n\
+lte_rsrq_db=\nnr_band=n41\nnr_rsrp_dbm=-101\nnr_sinr_db=9\nnr_rsrq_db=-11\n"
+        );
+
+        // QRTR-only synthesis when AT snapshot is completely empty
+        let empty_modem = crate::state::ModemSnapshot::default();
+        let mut qrtr_dp = crate::dataplane::DataplaneSnapshot::default();
+        qrtr_dp.qrtr.available = true;
+        qrtr_dp.operating_mode = Some("online".into());
+        qrtr_dp.nas_sys = Some(crate::qmi::nas::SysInfoSnapshot {
+            nr5g_srv_status: Some(2),
+            nr5g_ps_attached: true,
+            registered: true,
+            rat: "NR5G-SA",
+            ..Default::default()
+        });
+        qrtr_dp.nas_signal = Some(crate::qmi::nas::SignalInfoSnapshot {
+            nr5g_rsrp_dbm: Some(-88),
+            nr5g_rsrq_db: Some(-10),
+            nr5g_snr_db: Some(19.6),
+            ..Default::default()
+        });
+        qrtr_dp.nas_bands.push(crate::qmi::nas::RfBandEntry {
+            radio_if: crate::qmi::nas::RADIO_IF_NR5G,
+            band: 41,
+            arfcn: 521310,
+            bandwidth_raw: Some(90),
+        });
+        let qrtr_out = format_r10_status_from_cached(1, 60, "rmnet_data0", 120, &empty_modem, &qrtr_dp);
+        assert!(qrtr_out.contains("at_token_ok=1\ncfun=1\n"), "{qrtr_out}");
+        assert!(qrtr_out.contains("rsrp_dbm=-88\nrat=NR5G\n"), "{qrtr_out}");
+        assert!(qrtr_out.contains("mode=NR5G-SA\n"), "{qrtr_out}");
+        assert!(qrtr_out.contains("nr_band=n41\nnr_rsrp_dbm=-88\nnr_sinr_db=20\nnr_rsrq_db=-10\n"), "{qrtr_out}");
+    }
+
+    #[tokio::test]
+    async fn r10_status_ipc_executes_zero_at_commands() {
+        let sbx = crate::paths::TestSandbox::new("ipc-r10-zero-at");
+        let auth = crate::auth::AuthStore::new(sbx.root.join("sessions"));
+        let app = AppState::for_tests(sbx.root.clone(), auth);
+        {
+            let mut m = app.modem.write().await;
+            m.answering = Some(true);
+            m.updated_mono_ms = 500;
+            m.identity.cfun = 1;
+        }
+        let resp = dispatch_ipc(app.clone(), IpcRequest::R10Status, false).await;
+        assert!(resp.ok);
+        assert_eq!(resp.output.lines().count(), 25, "{}", resp.output);
+        assert_eq!(
+            app.smd.stats().commands_total.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "R10Status must issue 0 AT commands"
+        );
     }
 }

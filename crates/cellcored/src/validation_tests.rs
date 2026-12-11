@@ -1473,12 +1473,14 @@ async fn r10_cfun_recovery_respects_bounded_radio_lock() {
     let st = crate::ipc::dispatch_ipc(t.app.clone(), crate::ipc::IpcRequest::R10Status, true).await;
     assert!(st.ok, "{:?}", st.error);
     assert!(t0.elapsed() < Duration::from_secs(2), "R10Status blocked on radio_lock");
-    assert_eq!(st.output.lines().count(), 19, "{}", st.output);
+    assert_eq!(st.output.lines().count(), 25, "{}", st.output);
     for key in [
         "wan_up=", "wan_uptime=", "l3_device=", "modem_uptime_s=", "at_token_ok=", "cfun=",
         "rsrp_dbm=", "rat=", "band=", "mode=", "lte_band=", "lte_rsrp_dbm=", "lte_rsrq_db=",
         "nr_band=", "nr_rsrp_dbm=", "nr_sinr_db=", "nr_rsrq_db=",
         "wan_v4_usable=", "wan_v6_usable=",
+        "dl_phy_ceiling_mbps=", "ul_phy_ceiling_mbps=", "pre_congestion_signal=",
+        "ul_power_headroom_db=", "hw_offload_mode=", "hw_offload_pct=",
     ] {
         assert!(st.output.contains(key), "missing {key}: {}", st.output);
     }
@@ -2092,6 +2094,7 @@ async fn keeping_a_trial_while_the_link_is_down_needs_force() {
         // (The change refreshed the snapshot from the fake modem: set it again.)
         let mut snap = t.app.modem.write().await;
         snap.answering = Some(true);
+        snap.identity.cfun = 1;
         snap.serving = Some(crate::parsers::ServingCellInfo {
             rat: "NR5G-SA".into(),
             band: "n41".into(),
@@ -2105,7 +2108,7 @@ async fn keeping_a_trial_while_the_link_is_down_needs_force() {
     let (s, v) = post(&t, "/api/v1/cellular/revert/confirm", json!({})).await;
     assert_eq!((s, v["confirmed"].clone()), (StatusCode::OK, json!(true)), "{v}");
 
-    // A modem that does not answer says nothing about the link: not refused.
+    // A modem that does not answer must be refused unless force: true is passed.
     let (s, _) = post(&t, "/api/v1/cellular/mode", json!({ "modePref": "LTE", "commitConfirm": true })).await;
     assert_eq!(s, StatusCode::OK);
     {
@@ -2114,6 +2117,8 @@ async fn keeping_a_trial_while_the_link_is_down_needs_force() {
         snap.serving = None;
     }
     let (s, v) = post(&t, "/api/v1/cellular/revert/confirm", json!({ "force": false })).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let (s, v) = post(&t, "/api/v1/cellular/revert/confirm", json!({ "force": true })).await;
     assert_eq!((s, v["confirmed"].clone()), (StatusCode::OK, json!(true)), "{v}");
 }
 
@@ -2263,6 +2268,7 @@ async fn cell_lock_revert_sends_save_ctrl_again_after_it_failed() {
 async fn report_link_up(t: &T) {
     let mut snap = t.app.modem.write().await;
     snap.answering = Some(true);
+    snap.identity.cfun = 1;
     snap.serving = Some(crate::parsers::ServingCellInfo { rat: "NR5G-SA".into(), band: "n41".into(), ..Default::default() });
     snap.bearers = vec![crate::parsers::WwanBearerInfo { status: "CONNECTED".into(), ..Default::default() }];
     snap.updated_mono_ms = crate::state::mono_ms();

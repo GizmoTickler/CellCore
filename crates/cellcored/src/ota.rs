@@ -1472,6 +1472,95 @@ pub fn plan_from_index(
     })
 }
 
+/// Minimum free RAM/tmpfs headroom required *after* accounting for a staged
+/// OTA `.ipk` or firmware archive (48 MiB).
+pub const TMPFS_MIN_HEADROOM_BYTES: u64 = 48 * 1024 * 1024;
+
+/// Pure headroom validation helper (exposed for unit testing boundary conditions).
+pub(crate) fn validate_tmpfs_headroom(
+    path: &Path,
+    avail_bytes: u64,
+    archive_bytes: u64,
+) -> Result<u64, String> {
+    let required = archive_bytes.saturating_add(TMPFS_MIN_HEADROOM_BYTES);
+    if avail_bytes < required {
+        return Err(format!(
+            "Insufficient free space on {} for staging ({} MiB available, need at least {} MiB = {} MiB payload + 48 MiB RAM headroom)",
+            path.display(),
+            avail_bytes / (1024 * 1024),
+            required.div_ceil(1024 * 1024),
+            archive_bytes.div_ceil(1024 * 1024),
+        ));
+    }
+    Ok(avail_bytes - archive_bytes)
+}
+
+/// Check via `libc::statvfs` that the filesystem containing `path` (or its
+/// nearest existing ancestor) has at least 48 MiB free *after* `archive_bytes`.
+pub fn check_tmpfs_headroom(path: &Path, archive_bytes: u64) -> Result<u64, String> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut probe = path;
+    while !probe.exists() {
+        match probe.parent() {
+            Some(p) if !p.as_os_str().is_empty() => probe = p,
+            _ => {
+                probe = Path::new("/");
+                break;
+            }
+        }
+    }
+    let c_path = CString::new(probe.as_os_str().as_bytes())
+        .map_err(|_| format!("Invalid NUL byte in path {}", probe.display()))?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut st) };
+    if rc != 0 {
+        return Err(format!(
+            "statvfs({}) failed: {}",
+            probe.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    let frsize = if st.f_frsize > 0 { st.f_frsize as u64 } else { st.f_bsize as u64 };
+    let avail = (st.f_bavail as u64).saturating_mul(frsize);
+    validate_tmpfs_headroom(path, avail, archive_bytes)
+}
+
+fn parse_pkg_size(stanzas: &str, pkg: &str, target_version: &str) -> Option<u64> {
+    let mut cur_pkg = "";
+    let mut cur_ver = "";
+    let mut cur_size: Option<u64> = None;
+    for raw in stanzas.lines() {
+        let line = raw.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            if cur_pkg == pkg
+                && !cur_ver.is_empty()
+                && compare_versions(cur_ver, target_version) == Ordering::Equal
+                && let Some(sz) = cur_size
+            {
+                return Some(sz);
+            }
+            cur_pkg = "";
+            cur_ver = "";
+            cur_size = None;
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            match k.trim() {
+                "Package" => cur_pkg = v.trim(),
+                "Version" => cur_ver = v.trim(),
+                "Size" => cur_size = v.trim().parse::<u64>().ok(),
+                _ => {}
+            }
+        }
+    }
+    if cur_pkg == pkg && !cur_ver.is_empty() && compare_versions(cur_ver, target_version) == Ordering::Equal {
+        return cur_size;
+    }
+    None
+}
+
 fn overlay_space_check() -> Result<(), String> {
     if let Some(free) = crate::admin::opkg::overlay_free_bytes()
         && free < crate::admin::opkg::MIN_SELF_UPGRADE_BYTES
@@ -1497,7 +1586,12 @@ pub async fn plan_verified_upgrade(pkg: &str, requested: Option<&str>, allow_dow
     let (_, verified) = check_feed_for(pkg).await;
     let idx = verified?;
     let installed = installed_version(pkg).await?;
-    plan_from_index(&idx, pkg, installed.as_deref(), requested, allow_downgrade)
+    let plan = plan_from_index(&idx, pkg, installed.as_deref(), requested, allow_downgrade)?;
+    let ipk_bytes = parse_pkg_size(&idx.text, pkg, &plan.target).unwrap_or(0);
+    let tmp_dir = crate::paths::p("/tmp");
+    let _ = fs::create_dir_all(&tmp_dir);
+    check_tmpfs_headroom(Path::new(&tmp_dir), ipk_bytes)?;
+    Ok(plan)
 }
 
 /// The one self-upgrade entry point for the HTTP API: space check, fresh
@@ -2786,5 +2880,22 @@ echo "ok=1 version=$run pid=$(cat "$st/pid") wan_up=$wan iface=rmnet_data0"
         assert!(!INSTALL_SCRIPT.contains("opkg upgrade"), "must never run blanket opkg upgrade");
         assert!(INSTALL_SCRIPT.contains(&RESCUE_IPK_PATH["/etc/cellcore-rescue/".len()..]));
         assert!(INSTALL_SCRIPT.contains("uclient-fetch -T 60") && INSTALL_SCRIPT.contains("wget -T 60"));
+    }
+
+    #[test]
+    fn tmpfs_headroom_enforces_48mib_free_after_archive() {
+        let p = Path::new("/tmp");
+        let archive = 10 * 1024 * 1024;
+        // Exactly 48 MiB remaining after archive passes.
+        let exact = archive + TMPFS_MIN_HEADROOM_BYTES;
+        assert_eq!(validate_tmpfs_headroom(p, exact, archive), Ok(TMPFS_MIN_HEADROOM_BYTES));
+        // 1 byte below 48 MiB remaining fails.
+        let err = validate_tmpfs_headroom(p, exact - 1, archive).unwrap_err();
+        assert!(err.contains("48 MiB RAM headroom"), "{err}");
+        // Overflowing archive size fails closed cleanly.
+        assert!(validate_tmpfs_headroom(p, u64::MAX - 1, u64::MAX).is_err());
+        // Live statvfs on /tmp succeeds for a small archive and rejects an impossible one.
+        assert!(check_tmpfs_headroom(Path::new("/tmp"), 1024).is_ok());
+        assert!(check_tmpfs_headroom(Path::new("/tmp"), u64::MAX / 2).is_err());
     }
 }

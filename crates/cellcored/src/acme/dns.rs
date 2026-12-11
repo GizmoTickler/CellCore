@@ -30,6 +30,8 @@ pub enum DnsProvider {
     Desec,
     Rfc2136,
     Webhook,
+    #[serde(rename = "zonecore")]
+    Zonecore,
 }
 
 impl DnsProvider {
@@ -44,6 +46,7 @@ impl DnsProvider {
             Self::Desec => "desec",
             Self::Rfc2136 => "rfc2136",
             Self::Webhook => "webhook",
+            Self::Zonecore => "zonecore",
         }
     }
 }
@@ -109,11 +112,28 @@ async fn https_req(
     headers: &[(&str, String)],
     body: Option<&str>,
 ) -> Result<(u16, String), String> {
+    https_req_with_tls(method, url, headers, body, None, None).await
+}
+
+async fn https_req_with_tls(
+    method: &str,
+    url: &str,
+    headers: &[(&str, String)],
+    body: Option<&str>,
+    ca_pem_path: Option<&str>,
+    resolve_entry: Option<&str>,
+) -> Result<(u16, String), String> {
     let mut cfg = format!(
         "url = {}\nrequest = {}\nsilent\nshow-error\nmax-time = {API_TIMEOUT_SECS}\nproto = \"=https\"\nwrite-out = \"\\n%{{http_code}}\"\n",
         curl_escape(url),
         curl_escape(method),
     );
+    if let Some(ca) = ca_pem_path {
+        cfg.push_str(&format!("cacert = {}\n", curl_escape(ca)));
+    }
+    if let Some(res) = resolve_entry {
+        cfg.push_str(&format!("resolve = {}\n", curl_escape(res)));
+    }
     for (k, v) in headers {
         cfg.push_str(&format!("header = {}\n", curl_escape(&format!("{k}: {v}"))));
     }
@@ -185,6 +205,7 @@ pub async fn present_txt(
         DnsProvider::Desec => desec_present(creds, &clean_domain, &fqdn, txt_value).await,
         DnsProvider::Rfc2136 => rfc2136_update(creds, &clean_domain, &fqdn, txt_value, false).await,
         DnsProvider::Webhook => webhook_call(creds, &clean_domain, &fqdn, txt_value, "present").await,
+        DnsProvider::Zonecore => zonecore_present(creds, &clean_domain, &fqdn, txt_value).await,
     }
 }
 
@@ -199,6 +220,7 @@ pub async fn cleanup_txt(creds: &HashMap<String, String>, h: &DnsRecordHandle) -
         DnsProvider::Desec => desec_cleanup(creds, h).await,
         DnsProvider::Rfc2136 => rfc2136_update(creds, &h.domain, &h.fqdn, &h.value, true).await.map(|_| ()),
         DnsProvider::Webhook => webhook_call(creds, &h.domain, &h.fqdn, &h.value, "cleanup").await.map(|_| ()),
+        DnsProvider::Zonecore => zonecore_cleanup(creds, h).await,
     }
 }
 
@@ -937,6 +959,264 @@ async fn webhook_call(
     })
 }
 
+// ---------------------------------------------------------------------------
+// 10. Native ZoneCore v2.1 REST DNS API
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ZonecoreReqPlan {
+    pub url: String,
+    pub resolve_entry: Option<String>,
+    pub payload: String,
+    pub record_name: String,
+    pub zone: String,
+}
+
+fn first_cred<'a>(creds: &'a HashMap<String, String>, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|k| {
+        creds
+            .get(*k)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    })
+}
+
+fn parse_https_authority(endpoint: &str) -> Result<(&str, u16, &str), String> {
+    let rest = endpoint
+        .trim()
+        .strip_prefix("https://")
+        .ok_or_else(|| "ZoneCore endpoint must start with https://".to_string())?;
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], rest[idx..].trim_end_matches('/')),
+        None => (rest, ""),
+    };
+    if authority.is_empty() || authority.contains('@') || authority.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+        return Err(format!("invalid ZoneCore endpoint authority: {endpoint:?}"));
+    }
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_open.split_once(']') else {
+            return Err("unclosed IPv6 bracket in ZoneCore endpoint".into());
+        };
+        let port = if tail.is_empty() {
+            443
+        } else if let Some(p_str) = tail.strip_prefix(':') {
+            p_str
+                .parse::<u16>()
+                .ok()
+                .filter(|&p| p >= 1)
+                .ok_or_else(|| format!("invalid port in ZoneCore endpoint: {endpoint:?}"))?
+        } else {
+            return Err(format!("invalid IPv6 authority in ZoneCore endpoint: {endpoint:?}"));
+        };
+        Ok((ipv6, port, path))
+    } else if let Some((host, p_str)) = authority.rsplit_once(':') {
+        let port = p_str
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p >= 1)
+            .ok_or_else(|| format!("invalid port in ZoneCore endpoint: {endpoint:?}"))?;
+        if host.is_empty() {
+            return Err("missing host in ZoneCore endpoint".into());
+        }
+        Ok((host, port, path))
+    } else {
+        Ok((authority, 443, path))
+    }
+}
+
+pub(crate) fn zonecore_build_request(
+    creds: &HashMap<String, String>,
+    domain: &str,
+    fqdn: &str,
+    txt_value: &str,
+    zone_override: Option<&str>,
+    delete: bool,
+) -> Result<ZonecoreReqPlan, String> {
+    let endpoint = first_cred(creds, &["apiUrl", "endpoint", "url"])
+        .ok_or_else(|| "DNS provider 'zonecore' requires credential 'apiUrl' (or 'endpoint')".to_string())?;
+    let _token = first_cred(creds, &["apiToken", "token", "bearerToken"])
+        .ok_or_else(|| "DNS provider 'zonecore' requires credential 'apiToken'".to_string())?;
+    let (host, port, base_path) = parse_https_authority(endpoint)?;
+
+    let zone = zone_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| first_cred(creds, &["zone"]).map(str::to_string))
+        .or_else(|| candidate_zones(domain).last().cloned())
+        .ok_or_else(|| format!("ZoneCore: unable to determine zone for {domain}"))?;
+    let zone = zone.trim_end_matches('.').to_string();
+    if zone.is_empty()
+        || !zone
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return Err(format!("ZoneCore: invalid zone name {zone:?}"));
+    }
+
+    let sni = first_cred(creds, &["tlsSni", "tls_sni", "sni"]);
+    let (url_authority, resolve_entry) = if let Some(sni_host) = sni {
+        if sni_host.is_empty()
+            || sni_host.len() > 253
+            || !sni_host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        {
+            return Err(format!("ZoneCore: invalid tlsSni hostname {sni_host:?}"));
+        }
+        let target_ip: std::net::IpAddr = host.parse().map_err(|_| {
+            format!("ZoneCore: tlsSni override requires a raw IP endpoint host (got {host:?})")
+        })?;
+        let auth = if port == 443 {
+            sni_host.to_string()
+        } else {
+            format!("{sni_host}:{port}")
+        };
+        let resolve = match target_ip {
+            std::net::IpAddr::V4(v4) => format!("{sni_host}:{port}:{v4}"),
+            std::net::IpAddr::V6(v6) => format!("{sni_host}:{port}:[{v6}]"),
+        };
+        (auth, Some(resolve))
+    } else {
+        let host_fmt = if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host.to_string()
+        };
+        let auth = if port == 443 {
+            host_fmt
+        } else {
+            format!("{host_fmt}:{port}")
+        };
+        (auth, None)
+    };
+
+    let url = format!("https://{url_authority}{base_path}/api/v1/zones/{zone}/records");
+    let record_name = relative_subname(fqdn, &zone);
+    let payload = if delete {
+        serde_json::json!({
+            "name": record_name,
+            "rtype": "TXT",
+            "value": txt_value,
+        })
+        .to_string()
+    } else {
+        serde_json::json!({
+            "name": record_name,
+            "rtype": "TXT",
+            "ttl": 60,
+            "value": txt_value,
+        })
+        .to_string()
+    };
+
+    Ok(ZonecoreReqPlan {
+        url,
+        resolve_entry,
+        payload,
+        record_name,
+        zone,
+    })
+}
+
+async fn zonecore_exec(
+    creds: &HashMap<String, String>,
+    method: &str,
+    plan: &ZonecoreReqPlan,
+) -> Result<(u16, String), String> {
+    let token = first_cred(creds, &["apiToken", "token", "bearerToken"])
+        .ok_or_else(|| "DNS provider 'zonecore' requires credential 'apiToken'".to_string())?;
+    let hdrs = [
+        ("Authorization", format!("Bearer {token}")),
+        ("Content-Type", "application/json".into()),
+    ];
+
+    let mut temp_ca: Option<std::path::PathBuf> = None;
+    let ca_path: Option<String> = if let Some(pem_inline) = first_cred(creds, &["caPem", "ca_pem"]) {
+        if !pem_inline.contains("BEGIN CERTIFICATE") {
+            return Err("ZoneCore: caPem does not contain a PEM certificate".into());
+        }
+        let dir = std::path::PathBuf::from(crate::paths::p("/tmp/cellcore"));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join(format!("zonecore-ca-{}-{}.pem", std::process::id(), crate::auth::now_secs()));
+        crate::state::atomic_write_tmpfs(&p, pem_inline.as_bytes(), 0o600)?;
+        let p_str = p.to_string_lossy().into_owned();
+        temp_ca = Some(p);
+        Some(p_str)
+    } else if let Some(path_str) = first_cred(creds, &["caPemPath", "ca_pem_path"]) {
+        if path_str.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err("ZoneCore: invalid caPemPath".into());
+        }
+        Some(crate::paths::p(path_str))
+    } else {
+        None
+    };
+
+    let res = https_req_with_tls(
+        method,
+        &plan.url,
+        &hdrs,
+        Some(&plan.payload),
+        ca_path.as_deref(),
+        plan.resolve_entry.as_deref(),
+    )
+    .await;
+    if let Some(p) = temp_ca {
+        let _ = std::fs::remove_file(p);
+    }
+    res
+}
+
+async fn zonecore_present(
+    creds: &HashMap<String, String>,
+    domain: &str,
+    fqdn: &str,
+    txt_value: &str,
+) -> Result<DnsRecordHandle, String> {
+    let zones: Vec<String> = if let Some(z) = first_cred(creds, &["zone"]) {
+        vec![z.trim_end_matches('.').to_string()]
+    } else {
+        candidate_zones(domain)
+    };
+    let mut last_err = format!("ZoneCore: no candidate zones for {domain}");
+    for z in zones {
+        let plan = zonecore_build_request(creds, domain, fqdn, txt_value, Some(&z), false)?;
+        let (code, body) = zonecore_exec(creds, "POST", &plan).await?;
+        if (200..300).contains(&code) {
+            return Ok(DnsRecordHandle {
+                provider: DnsProvider::Zonecore,
+                fqdn: fqdn.into(),
+                domain: domain.into(),
+                value: txt_value.into(),
+                zone_id: Some(plan.zone),
+                record_id: Some(plan.record_name),
+            });
+        }
+        last_err = format!("ZoneCore TXT create failed on zone '{}' (HTTP {code}): {body}", plan.zone);
+        if code != 404 {
+            break;
+        }
+    }
+    Err(last_err)
+}
+
+async fn zonecore_cleanup(creds: &HashMap<String, String>, h: &DnsRecordHandle) -> Result<(), String> {
+    let plan = zonecore_build_request(
+        creds,
+        &h.domain,
+        &h.fqdn,
+        &h.value,
+        h.zone_id.as_deref(),
+        true,
+    )?;
+    let (code, body) = zonecore_exec(creds, "DELETE", &plan).await?;
+    if !(200..300).contains(&code) && code != 404 {
+        return Err(format!("ZoneCore TXT delete failed (HTTP {code}): {body}"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -999,5 +1279,76 @@ mod tests {
         assert_eq!(&pkt[2..4], &[0x28, 0x00]); // OPCODE=UPDATE
         assert_eq!(&pkt[10..12], &[0x00, 0x01]); // ADCOUNT=1 (TSIG)
         assert!(pkt.len() > 90);
+    }
+
+    #[test]
+    fn zonecore_provider_serializes_and_formats_raw_ip_with_sni() {
+        assert_eq!(serde_json::to_string(&DnsProvider::Zonecore).unwrap(), "\"zonecore\"");
+        let parsed: DnsProvider = serde_json::from_str("\"zonecore\"").unwrap();
+        assert_eq!(parsed, DnsProvider::Zonecore);
+        assert_eq!(DnsProvider::Zonecore.as_str(), "zonecore");
+
+        let mut creds = HashMap::new();
+        creds.insert("apiUrl".into(), "https://192.168.120.240:8443".into());
+        creds.insert("apiToken".into(), "zc_secret_token".into());
+        creds.insert("zone".into(), "achva.casa".into());
+        creds.insert("tlsSni".into(), "zonecore.achva.casa".into());
+
+        let create = zonecore_build_request(
+            &creds,
+            "mgateway0.achva.casa",
+            "_acme-challenge.mgateway0.achva.casa",
+            "txt-digest-123",
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(create.url, "https://zonecore.achva.casa:8443/api/v1/zones/achva.casa/records");
+        assert_eq!(
+            create.resolve_entry.as_deref(),
+            Some("zonecore.achva.casa:8443:192.168.120.240")
+        );
+        let body: serde_json::Value = serde_json::from_str(&create.payload).unwrap();
+        assert_eq!(body["name"], "_acme-challenge.mgateway0");
+        assert_eq!(body["rtype"], "TXT");
+        assert_eq!(body["ttl"], 60);
+        assert_eq!(body["value"], "txt-digest-123");
+
+        let del = zonecore_build_request(
+            &creds,
+            "mgateway0.achva.casa",
+            "_acme-challenge.mgateway0.achva.casa",
+            "txt-digest-123",
+            Some("achva.casa"),
+            true,
+        )
+        .unwrap();
+        let del_body: serde_json::Value = serde_json::from_str(&del.payload).unwrap();
+        assert_eq!(del_body["name"], "_acme-challenge.mgateway0");
+        assert_eq!(del_body["rtype"], "TXT");
+        assert_eq!(del_body["value"], "txt-digest-123");
+        assert!(del_body.get("ttl").is_none());
+    }
+
+    #[test]
+    fn zonecore_provider_rejects_invalid_config() {
+        let mut creds = HashMap::new();
+        // Missing endpoint
+        assert!(zonecore_build_request(&creds, "a.achva.casa", "_acme-challenge.a.achva.casa", "v", None, false).is_err());
+
+        // Plain HTTP rejected
+        creds.insert("apiUrl".into(), "http://192.168.120.240:8443".into());
+        creds.insert("apiToken".into(), "tok".into());
+        assert!(zonecore_build_request(&creds, "a.achva.casa", "_acme-challenge.a.achva.casa", "v", None, false).is_err());
+
+        // Invalid SNI rejected
+        creds.insert("apiUrl".into(), "https://192.168.120.240:8443".into());
+        creds.insert("tlsSni".into(), "bad/host:8443".into());
+        assert!(zonecore_build_request(&creds, "a.achva.casa", "_acme-challenge.a.achva.casa", "v", None, false).is_err());
+
+        // tlsSni with non-IP endpoint rejected
+        creds.insert("apiUrl".into(), "https://zonecore.achva.casa:8443".into());
+        creds.insert("tlsSni".into(), "other.achva.casa".into());
+        assert!(zonecore_build_request(&creds, "a.achva.casa", "_acme-challenge.a.achva.casa", "v", None, false).is_err());
     }
 }

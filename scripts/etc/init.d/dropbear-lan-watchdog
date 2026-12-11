@@ -87,9 +87,20 @@ install_wan_guard() { # <port> <deny>
 	return 0
 }
 
+sanitize_port() {
+	case "$1" in
+		''|*[!0-9]*) echo 22; return ;;
+	esac
+	p=$(printf '%s' "$1" | sed 's/^0*//')
+	if [ -n "$p" ] && [ "$p" -ge 1 ] && [ "$p" -le 65535 ] 2>/dev/null; then
+		echo "$p"
+	else
+		echo 22
+	fi
+}
+
 enforce_wan_guard() {
-	port=$(uci -q get dropbear.@dropbear[0].Port)
-	[ -n "$port" ] || port=22
+	port=$(sanitize_port "$(uci -q get dropbear.@dropbear[0].Port)")
 	deny=1
 	[ -e "$WAN_DENY_OFF" ] && deny=0
 	if ! install_wan_guard "$port" "$deny" && [ "$deny" = 1 ]; then

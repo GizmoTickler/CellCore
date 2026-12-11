@@ -1,0 +1,1121 @@
+{
+  "base": "https://192.168.228.1",
+  "startedAt": "2026-12-11T20:27:17.080Z",
+  "perf": {
+    "signInCold": {
+      "fcp_ms": 240,
+      "fcp_min_ms": 228,
+      "fcp_max_ms": 336,
+      "password_field_ms": 574.3,
+      "load_ms": 179.5,
+      "bytes": 180821,
+      "sw_controlling_after_load": 3,
+      "resources_first_sample": [
+        {
+          "path": "/",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "gzip",
+          "bytes": 1225
+        },
+        {
+          "path": "/assets/index-BJWKi9TJ.css",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "br",
+          "bytes": 9418
+        },
+        {
+          "path": "/theme-init.js",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "br",
+          "bytes": 647
+        },
+        {
+          "path": "/assets/index-DLss_RHT.js",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "br",
+          "bytes": 14290
+        },
+        {
+          "path": "/assets/jetbrains-mono-latin-wght-normal-B9CIFXIH.woff2",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "",
+          "bytes": 40494
+        },
+        {
+          "path": "/manifest.webmanifest",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "br",
+          "bytes": 883
+        },
+        {
+          "path": "/assets/inter-latin-wght-normal-Dx4kXJAl.woff2",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "",
+          "bytes": 48336
+        },
+        {
+          "path": "/assets/vendor-CYIcJgok.js",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "br",
+          "bytes": 60074
+        },
+        {
+          "path": "/assets/eye-OQNwVXgJ.js",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "br",
+          "bytes": 470
+        },
+        {
+          "path": "/assets/LoginPage-DbaT1P2a.js",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "br",
+          "bytes": 1973
+        },
+        {
+          "path": "/assets/link-verdict-B8nmfJz0.js",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "br",
+          "bytes": 3067
+        },
+        {
+          "path": "/login-logo.svg",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "br",
+          "bytes": 814
+        },
+        {
+          "path": "/api/v1/auth/status",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "",
+          "bytes": 113
+        },
+        {
+          "path": "/api/v1/public/preview",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "",
+          "bytes": 64
+        }
+      ],
+      "n": 3
+    },
+    "signInWarm": {
+      "fcp_ms": 144,
+      "fcp_min_ms": 140,
+      "fcp_max_ms": 144,
+      "password_field_ms": 468.2,
+      "load_ms": 99.9,
+      "bytes": 1234,
+      "sw_controlling_after_load": 3,
+      "resources_first_sample": [
+        {
+          "path": "/assets/index-BJWKi9TJ.css",
+          "status": 200,
+          "sw": true,
+          "cache": true,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "gzip",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/jetbrains-mono-latin-wght-normal-B9CIFXIH.woff2",
+          "status": 200,
+          "sw": true,
+          "cache": true,
+          "enc": "",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/inter-latin-wght-normal-Dx4kXJAl.woff2",
+          "status": 200,
+          "sw": true,
+          "cache": true,
+          "enc": "",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/index-DLss_RHT.js",
+          "status": 200,
+          "sw": true,
+          "cache": true,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/vendor-CYIcJgok.js",
+          "status": 200,
+          "sw": true,
+          "cache": true,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/theme-init.js",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "br",
+          "bytes": 647
+        },
+        {
+          "path": "/manifest.webmanifest",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "br",
+          "bytes": 425
+        },
+        {
+          "path": "/assets/eye-OQNwVXgJ.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/LoginPage-DbaT1P2a.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/link-verdict-B8nmfJz0.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/api/v1/auth/status",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "",
+          "bytes": 98
+        },
+        {
+          "path": "/api/v1/public/preview",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "",
+          "bytes": 64
+        }
+      ],
+      "n": 3
+    },
+    "signIn": {
+      "submit_to_status_rendered_ms": 471.4,
+      "submit_to_first_rf_snapshot_ms_wallclock": 474,
+      "ws_open_to_first_frame_ms": 9.2,
+      "ws_open_to_first_rf_snapshot_ms": 9.2,
+      "status_http_bytes_first_3s": 12961,
+      "ws_frames_first_3s": 13,
+      "ws_payload_bytes_first_3s": 8746,
+      "ws_channels": [
+        "rf_snapshot",
+        "network-monitor",
+        "uptime",
+        "memory",
+        "device_uptime",
+        "ping"
+      ],
+      "status_resources": [
+        {
+          "path": "/api/v1/auth/login",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "",
+          "bytes": 218
+        },
+        {
+          "path": "/assets/AuthedApp-BJNCusHB.css",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/AuthedApp-BqPI02rO.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/api/v1/bootstrap",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "gzip",
+          "bytes": 6696
+        },
+        {
+          "path": "/api/v1/failover",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "",
+          "bytes": 375
+        },
+        {
+          "path": "/api/v1/events",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "gzip",
+          "bytes": 1708
+        },
+        {
+          "path": "/assets/AppShell-DRIpFK2o.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/data-_NRZOSEC.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/Charts-BAlYea6v.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/layout-CtniPjxe.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/OverviewPage-w1lhzoz_.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/api/v1/overview/pulse",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "",
+          "bytes": 414
+        },
+        {
+          "path": "/api/v1/system/firmware-ab",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "gzip",
+          "bytes": 2823
+        },
+        {
+          "path": "/api/v1/network/data-usage/cycle",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "",
+          "bytes": 727
+        },
+        {
+          "path": "/assets/draft-Bz-7Xg90.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/plus-D2YtL7ds.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/CellularPage-DtwhhjYl.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/external-link-BqIVW0db.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/shared-BSTxBLHu.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/NetworkPage-KtXn5t4O.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/trash-2-DLrQCOKx.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/VpnParts-DE1qjuNA.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/minus-CAZJw_p-.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/DiagnosticsPage-CR76r7v6.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/shared-AGPbkJcX.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/arrow-right-c2g-g2fr.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/SystemPage-CklXWnXW.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/AdminPage-51nn1ZVb.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/KeepOrRevert-BtWlpjCw.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/RadioTuningCard-CSJztAG8.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/AlignView-B74FAHZy.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/WarpView-DFB8GX0c.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/DataPlaneView-DiZYbekL.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/TailscaleView-BsGsGIA-.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/HardwareView-DqgZDrh1.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/BackupView-D27DSFDB.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/SecurityView-DJTxGxDg.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/OtaView-BKnJb3uU.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        }
+      ],
+      "first_rf_snapshot": {
+        "operator": "Searching",
+        "rat": null,
+        "serving": null,
+        "identity": {
+          "manufacturer": "Quectel",
+          "model": "RM551E-GL",
+          "revision": "RM551EGL00AAR02A02M8G_01.001.01.001",
+          "rel": "3GPP Rel-17",
+          "maskedImei": "•••••••••••0694",
+          "maskedIccid": "••••••••••••••••657F",
+          "maskedImsi": "•••••••••••3765",
+          "phoneNumber": "•••••••8563",
+          "simSlot": 1,
+          "cfun": 1,
+          "hasPreviousImei": false
+        },
+        "bearers": 0,
+        "carriers": 0,
+        "mimo": {
+          "rsrp": [
+            null,
+            null,
+            null,
+            null
+          ],
+          "rsrq": [
+            null,
+            null,
+            null,
+            null
+          ],
+          "sinr": [
+            null,
+            null,
+            null,
+            null
+          ],
+          "rat": null
+        }
+      }
+    }
+  },
+  "views": [
+    {
+      "route": "/login",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "login-desktop-dark.png",
+      "settle_ms": null,
+      "hash": "#/login",
+      "h1": "CellCore",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "status-desktop-dark.png",
+      "settle_ms": 5489,
+      "hash": "#/",
+      "h1": "No service",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/cellular/profiles",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "cellular-profiles-desktop-dark.png",
+      "settle_ms": 1969,
+      "hash": "#/cellular/profiles",
+      "h1": "SIM & APN",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/cellular/bands",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "cellular-bands-desktop-dark.png",
+      "settle_ms": 1970,
+      "hash": "#/cellular/bands",
+      "h1": "Bands & Mode",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/cellular/tuning",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "cellular-tuning-desktop-dark.png",
+      "settle_ms": 1968,
+      "hash": "#/cellular/tuning",
+      "h1": "Advanced Radio",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/cellular/lock",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "cellular-lock-desktop-dark.png",
+      "settle_ms": 1970,
+      "hash": "#/cellular/lock",
+      "h1": "Cell Lock",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/cellular/align",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "cellular-align-desktop-dark.png",
+      "settle_ms": 1970,
+      "hash": "#/cellular/align",
+      "h1": "Antenna Aim",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/cellular/scan",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "cellular-scan-desktop-dark.png",
+      "settle_ms": 2274,
+      "hash": "#/cellular/scan",
+      "h1": "Cell Scan",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/network/lan",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "network-lan-desktop-dark.png",
+      "settle_ms": 1970,
+      "hash": "#/network/lan",
+      "h1": "LAN & Ethernet",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/network/policy",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "network-policy-desktop-dark.png",
+      "settle_ms": 1966,
+      "hash": "#/network/policy",
+      "h1": "TTL, MTU & DNS",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/network/usage",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "network-usage-desktop-dark.png",
+      "settle_ms": 1969,
+      "hash": "#/network/usage",
+      "h1": "Data Usage",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/network/dataplane",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "network-dataplane-desktop-dark.png",
+      "settle_ms": 1969,
+      "hash": "#/network/dataplane",
+      "h1": "Data Path",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/network/warp",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "network-warp-desktop-dark.png",
+      "settle_ms": 5487,
+      "hash": "#/network/warp",
+      "h1": "Cloudflare",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/network/tailscale",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "network-tailscale-desktop-dark.png",
+      "settle_ms": 1967,
+      "hash": "#/network/tailscale",
+      "h1": "Tailscale",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/diagnostics/speedtest",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "diagnostics-speedtest-desktop-dark.png",
+      "settle_ms": 1972,
+      "hash": "#/diagnostics/speedtest",
+      "h1": "Speedtest",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/diagnostics/health",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "diagnostics-health-desktop-dark.png",
+      "settle_ms": 1969,
+      "hash": "#/diagnostics/health",
+      "h1": "LinkWatch",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/diagnostics/latency",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "diagnostics-latency-desktop-dark.png",
+      "settle_ms": 1969,
+      "hash": "#/diagnostics/latency",
+      "h1": "Latency",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/diagnostics/at",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "diagnostics-at-desktop-dark.png",
+      "settle_ms": 1969,
+      "hash": "#/diagnostics/at",
+      "h1": "AT Console",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/diagnostics/sms",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "diagnostics-sms-desktop-dark.png",
+      "settle_ms": 1970,
+      "hash": "#/diagnostics/sms",
+      "h1": "SMS",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/diagnostics/events",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "diagnostics-events-desktop-dark.png",
+      "settle_ms": 1967,
+      "hash": "#/diagnostics/events",
+      "h1": "Events",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/system/hardware",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "system-hardware-desktop-dark.png",
+      "settle_ms": 1972,
+      "hash": "#/system/hardware",
+      "h1": "Device",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/system/internals",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "system-internals-desktop-dark.png",
+      "settle_ms": 1970,
+      "hash": "#/system/internals",
+      "h1": "Internals",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/system/logs",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "system-logs-desktop-dark.png",
+      "settle_ms": 1971,
+      "hash": "#/system/logs",
+      "h1": "Logs",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/system/alerts",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "system-alerts-desktop-dark.png",
+      "settle_ms": 1967,
+      "hash": "#/system/alerts",
+      "h1": "Alerts & Schedule",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/system/ota",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "system-ota-desktop-dark.png",
+      "settle_ms": 1969,
+      "hash": "#/system/ota",
+      "h1": "Updates",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/system/backup",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "system-backup-desktop-dark.png",
+      "settle_ms": 1967,
+      "hash": "#/system/backup",
+      "h1": "Backup & Restore",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/system/security",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "system-security-desktop-dark.png",
+      "settle_ms": 1972,
+      "hash": "#/system/security",
+      "h1": "Security",
+      "alerts": [
+        "Signs out every other browser and cancels all API tokensAnything that uses a token, such as a monitoring scraper or a home automation hub, needs a new one afterwards."
+      ],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/system/prefs",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "system-prefs-desktop-dark.png",
+      "settle_ms": 1968,
+      "hash": "#/system/prefs",
+      "h1": "Preferences",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/admin/system",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "admin-system-desktop-dark.png",
+      "settle_ms": 1968,
+      "hash": "#/admin/system",
+      "h1": "Time & Name",
+      "alerts": [
+        "Time sync has stoppedWith no cellular network either, nothing corrects the clock now; it runs on its own until one of them is back. Check the server names, or restart the sysntpd service under Services."
+      ],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/admin/access",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "admin-access-desktop-dark.png",
+      "settle_ms": 1968,
+      "hash": "#/admin/access",
+      "h1": "SSH Access",
+      "alerts": [
+        "Only one key can open a command lineAdd a second key, so that losing one does not lock you out of SSH."
+      ],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/admin/services",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "admin-services-desktop-dark.png",
+      "settle_ms": 1975,
+      "hash": "#/admin/services",
+      "h1": "Services",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/admin/cron",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "admin-cron-desktop-dark.png",
+      "settle_ms": 1968,
+      "hash": "#/admin/cron",
+      "h1": "Scheduled Tasks",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/admin/processes",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "admin-processes-desktop-dark.png",
+      "settle_ms": 1972,
+      "hash": "#/admin/processes",
+      "h1": "Processes",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/admin/software",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "admin-software-desktop-dark.png",
+      "settle_ms": 1976,
+      "hash": "#/admin/software",
+      "h1": "Software",
+      "alerts": [],
+      "suspicious": [
+        "null in \"d 5.15-1 Details Remove kmod-crypto-null Needed 5.15-1 Details Remove kmod-c\""
+      ],
+      "wide": ""
+    },
+    {
+      "route": "/admin/firewall",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "admin-firewall-desktop-dark.png",
+      "settle_ms": 1969,
+      "hash": "#/admin/firewall",
+      "h1": "Firewall",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/admin/mwan3",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "admin-mwan3-desktop-dark.png",
+      "settle_ms": 1969,
+      "hash": "#/admin/mwan3",
+      "h1": "Multi-WAN",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/admin/status",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "admin-status-desktop-dark.png",
+      "settle_ms": 1970,
+      "hash": "#/admin/status",
+      "h1": "Routes & Connections",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/admin/dhcp",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "admin-dhcp-desktop-dark.png",
+      "settle_ms": 1969,
+      "hash": "#/admin/dhcp",
+      "h1": "DHCP & DNS",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    },
+    {
+      "route": "/admin/tools",
+      "size": "desktop",
+      "theme": "dark",
+      "file": "admin-tools-desktop-dark.png",
+      "settle_ms": 1967,
+      "hash": "#/admin/tools",
+      "h1": "Net Tools",
+      "alerts": [],
+      "suspicious": [],
+      "wide": ""
+    }
+  ],
+  "issues": [],
+  "writesBlocked": [
+    {
+      "ctx": "/cellular/align desktop dark",
+      "kind": "write-blocked",
+      "text": "POST /api/v1/cellular/align"
+    },
+    {
+      "ctx": "/cellular/scan desktop dark",
+      "kind": "write-blocked",
+      "text": "POST /api/v1/cellular/align"
+    }
+  ],
+  "wsSent": [
+    {
+      "ctx": "/cellular/align desktop dark",
+      "payload": "{\"action\":\"set_fast_rf\",\"enabled\":true}"
+    },
+    {
+      "ctx": "/cellular/scan desktop dark",
+      "payload": "{\"action\":\"set_fast_rf\",\"enabled\":false}"
+    }
+  ],
+  "signOut": {
+    "clicked": "clicked",
+    "hash": "#/login",
+    "loginShown": true,
+    "status": {
+      "authenticated": false,
+      "state": "invalid"
+    }
+  },
+  "finishedAt": "2026-12-11T20:29:35.455Z"
+}

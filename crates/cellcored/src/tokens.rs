@@ -65,6 +65,7 @@ const LAST_USED_TMP_PERSIST_SECS: u64 = 300;
 /// itself or anything below it). Checked before anything else and never
 /// relaxed by the type rules below.
 pub const SESSION_ONLY: &[&str] = &[
+    "/api/v1/auth/totp",
     "/api/v1/system/password",
     "/api/v1/security/tokens",
     // root SSH: dropbear settings and authorized keys
@@ -157,6 +158,7 @@ pub const RW_MUTATE: &[&str] = &[
     "/api/v1/notify/test",
     "/api/v1/dataplane/config",
     "/api/v1/dataplane/reconnect",
+    "/api/v1/dataplane/rrc-wake",
     "/api/v1/admin/system",
     "/api/v1/admin/services/action",
     "/api/v1/admin/cron/validate",
@@ -219,6 +221,8 @@ pub const READ_ALLOW: &[&str] = &[
     "/api/v1/system/config-backup/export",
     "/api/v1/modem/at/classify",
     "/api/v1/dataplane/status",
+    "/api/v1/dataplane/phy-capacity",
+    "/api/v1/dataplane/phy-capacity/stream",
     "/api/v1/vpn/warp",
     "/api/v1/vpn/warp/account",
     "/api/v1/vpn/tailscale",
@@ -774,15 +778,17 @@ impl TokenStore {
             return Err(TokenError::RateLimited);
         }
         let fail = |g: &mut Inner| {
-            if !g.failures.contains_key(&ip)
-                && g.failures.len() >= MAX_FAILURE_PEERS
-                && let Some(oldest_ip) = g
+            if !g.failures.contains_key(&ip) && g.failures.len() >= MAX_FAILURE_PEERS {
+                // Evict the oldest window entry (preferring non-locked entries first
+                // so source-IP cycling cannot evict an actively rate-limited peer).
+                let evict_ip = g
                     .failures
                     .iter()
-                    .min_by_key(|(_, (start, _))| *start)
-                    .map(|(k, _)| *k)
-            {
-                g.failures.remove(&oldest_ip);
+                    .min_by_key(|(_, (start, count))| (*count >= FAIL_MAX, *start))
+                    .map(|(k, _)| *k);
+                if let Some(oldest_ip) = evict_ip {
+                    g.failures.remove(&oldest_ip);
+                }
             }
             let e = g.failures.entry(ip).or_insert((now_mono, 0));
             e.1 += 1;
@@ -1195,5 +1201,35 @@ mod tests {
         assert!(TokenStore::new(Some(path)).list().is_empty());
         assert_eq!(st.revoke_all().unwrap(), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failure_map_evicts_oldest_window_and_preserves_active_lockouts() {
+        let st = TokenStore::ram_only();
+        let base = Instant::now();
+        let locked_ip = IpAddr::from([198, 51, 100, 1]);
+        let oldest_unlocked = IpAddr::from([198, 51, 100, 2]);
+        let newer_unlocked = IpAddr::from([198, 51, 100, 3]);
+        {
+            let mut g = lock(&st.inner);
+            // Actively locked-out attacker has the very earliest timestamp,
+            // followed by oldest_unlocked, then newer_unlocked, then fillers.
+            g.failures.insert(locked_ip, (base - Duration::from_secs(30), FAIL_MAX));
+            g.failures.insert(oldest_unlocked, (base - Duration::from_secs(20), 1));
+            g.failures.insert(newer_unlocked, (base - Duration::from_secs(10), 1));
+            for i in 3..MAX_FAILURE_PEERS {
+                let p = IpAddr::from([198, 51, ((i >> 8) & 0xff) as u8, (i & 0xff) as u8]);
+                g.failures.insert(p, (base - Duration::from_secs(5), 1));
+            }
+            assert_eq!(g.failures.len(), MAX_FAILURE_PEERS);
+        }
+        let fresh = IpAddr::from([203, 0, 113, 9]);
+        assert_eq!(st.authenticate("qmt_bad", fresh), Err(TokenError::Invalid));
+        let g = lock(&st.inner);
+        assert_eq!(g.failures.len(), MAX_FAILURE_PEERS);
+        assert!(g.failures.contains_key(&locked_ip), "actively rate-limited peer must not be evicted");
+        assert!(!g.failures.contains_key(&oldest_unlocked), "oldest unlocked window must be evicted");
+        assert!(g.failures.contains_key(&newer_unlocked), "newer unlocked window must survive");
+        assert!(g.failures.contains_key(&fresh), "new failing peer must be recorded");
     }
 }

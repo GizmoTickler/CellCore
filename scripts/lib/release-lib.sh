@@ -212,6 +212,18 @@ rl_stage_package() { # <root> <binary> <dist dir> <out pkg dir>
   cp -a "$root/packaging/$RL_PKG/CONTROL" "$out/CONTROL"
   cp -a "$dist/." "$out/root/www/"
   mv -f "$out/root/www/index.html" "$out/root/www/login.html"
+  # Ship standalone .br-only assets in /www: omit redundant raw originals and .gz
+  # duplicates whenever a .br sibling exists (login.html and < 256 B files stay raw).
+  local br base lower
+  while IFS= read -r -d '' br; do
+    base="${br%.br}"
+    lower="${base,,}"
+    case "$lower" in
+      *.js|*.css|*.svg|*.json|*.webmanifest)
+        rm -f "$base" "${base}.gz"
+        ;;
+    esac
+  done < <(find "$out/root/www" -type f -name '*.br' -print0)
   install -m 0755 "$bin" "$out/root/usr/sbin/cellcored"
   install -m 0755 "$root/scripts/etc/init.d/cellcored" "$out/root/etc/init.d/cellcored"
   install -m 0755 "$root/scripts/etc/init.d/dropbear-lan-watchdog" "$out/root/etc/init.d/dropbear-lan-watchdog"

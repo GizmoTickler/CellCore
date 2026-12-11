@@ -1,0 +1,1118 @@
+//! Clean-room native Rust QRTR/QMI + `RTNETLINK` data-plane supervisor, kernel
+//! offload/sysctl inspection & tuning, and `/api/v1/dataplane/*` REST API.
+
+
+mod config;
+mod ipa;
+mod ipv6;
+mod liveness;
+mod nat;
+pub mod phy_capacity;
+mod qmi_loop;
+
+#[cfg(test)]
+mod tests;
+
+use std::{
+    collections::HashMap,
+    fs,
+    path::Path,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Notify, RwLock};
+
+use crate::{
+    netlink::{self, NetlinkAddr, NetlinkLink, NetlinkRoute},
+    qmi::{
+        ServiceEndpoint,
+        nas::{RfBandEntry, SignalInfoSnapshot, SysInfoSnapshot},
+        uim::UimCardStatus,
+        wda::{self, WdaDataFormat},
+        wds::{PktSrvcStatus, WdsProfileSummary, WdsRuntimeSettings},
+    },
+    state::{AppState, save_json_atomic, save_json_compact_tmpfs},
+};
+
+#[allow(unused_imports)]
+pub use config::{
+    ConfigReq, ReconnectReq, apply_config_from_backup, routes, validate_full_config,
+};
+#[cfg(test)]
+pub use ipa::collect_kernel_telemetry;
+#[allow(unused_imports)]
+pub use ipa::{apply_kernel_tuning, is_sfe_loaded, reconcile_sfe_fastpath};
+
+#[allow(unused_imports)]
+pub(crate) use config::{
+    AppliedCfgSig, bearer_restart_needed, validate_ippt_dev_type, validate_unicast_mac,
+};
+#[allow(unused_imports)]
+pub(crate) use ipa::{
+    CommScan, IrqPinTarget, build_ipa_ippass_disable_args, build_ipa_ippass_enable_args,
+    build_ipa_v6_sharing_disable_args, build_ipa_v6_sharing_enable_args,
+    parse_ethtool_gro_features, parse_ioss_statistics, parse_ipa_eth_driver, parse_ipa_eth_stats,
+    parse_ipa_table_has_rules, parse_memtotal_mib, pin_eth0_irqs_to_cpu2_3, plan_irq_affinities,
+    ipa_clientsm_or_eth_pipe_active, reconcile_sfe_fastpath_with_guard,
+    sfe_mutual_exclusion_warning,
+    socket_buf_max_bytes_for_ram,
+};
+#[allow(unused_imports)]
+pub(crate) use ipv6::{
+    SavedResolvSnapshot, apply_native_dns, build_ippt_dnsmasq_conf, build_rfc9096_deprecate_ra,
+    collect_runtime_dns, ipv6_bearer_changed, ipv6_bearer_key, ipv6_upper64_prefix,
+    mask_ipv6_prefix, reload_odhcpd_if_present, remove_ippt_dnsmasq_conf,
+    resolve_dual_stack_link_mtu, restore_native_dns, write_ippt_dnsmasq_conf,
+};
+#[allow(unused_imports)]
+pub(crate) use liveness::{
+    DriftCheck, LivenessResult, NetlinkDrift, drift_recheck_due_in, evaluate_liveness_probe_outcome,
+    evaluate_native_bearer_health, liveness_probe_interval_ms, liveness_verdict_applies,
+    liveness_zombie_min_streak_ms, native_netlink_drift, parse_link_addr_route_filter,
+    race_first_success,
+};
+#[allow(unused_imports)]
+pub(crate) use nat::{
+    Fw4ForwardPlan, LEGACY_ALG_CT_HELPERS, NatTableMode, build_conntrack_eviction_args,
+    build_native_fw4_forward_ops, build_native_fw4_include, build_native_nat_nft_script_ext,
+    build_native_nat_nft_script_with_dmz, build_prune_legacy_alg_ops,
+    cleanup_orphaned_native_firewall_rules, cleanup_redundant_legacy_filter_tables,
+    detect_redundant_legacy_filter_tables, extract_legacy_alg_ct_helper_handles,
+    extract_qm_native_ipt_delete_args, extract_qm_native_nft_handles, flow_offload_refusal,
+    fw4_chain_covers_iface, ipt_oif_covers_iface, ipt_rules_cover_iface, ipt_tcpmss_covers_dir,
+    nft_ifname_pattern_matches, nft_rule_ifname_patterns, plan_native_fw4_forward,
+    prune_legacy_fw4_alg_helpers, should_re_stop_vendor_cm, validate_dmz_ip,
+};
+#[allow(unused_imports)]
+pub(crate) use qmi_loop::{bus_event_should_wake, drain_coalesced_indications};
+
+#[allow(unused_imports)]
+use config::{get_profiles, get_status, post_config, post_reconnect};
+#[allow(unused_imports)]
+use ipa::{
+    COMM_FULL_RESCAN, apply_iface_rps_high_throughput, collect_ipa_offload_telemetry,
+    collect_kernel_telemetry_async, collect_kernel_telemetry_with_procs, kernel_tuning_drifted,
+    proc_comms_present, read_trimmed, read_u64_sys, restore_nic_offloads_and_irqs, run_ipa_cli,
+    tune_nic_offloads_and_irqs,
+};
+#[allow(unused_imports)]
+use ipv6::{IPPT_DNSMASQ_CONF_PATH, send_rfc9096_deprecate_ra_on_lan};
+#[allow(unused_imports)]
+use liveness::{
+    DRIFT_REAPPLY_MIN_INTERVAL_MS, LIVENESS_PROBE_FAILOVER_MS, LIVENESS_PROBE_RETRY_MS,
+    LIVENESS_PROBE_STANDBY_MS, LIVENESS_PROBE_TIMEOUT, LIVENESS_ZOMBIE_MIN_STREAK_FAILOVER_MS,
+    LIVENESS_ZOMBIE_MIN_STREAK_STANDBY_MS, LIVENESS_ZOMBIE_THRESHOLD, WDS_STATS_POLL_INTERVAL_MS,
+    dump_netlink_filtered, fold_liveness_result, fold_liveness_verdicts, liveness_probe_due_in,
+    native_drift_needs_reapply, probe_family_liveness, rate_limit_drift, spawn_liveness_probe,
+};
+#[allow(unused_imports)]
+use nat::{
+    NATIVE_FW4_INCLUDE_PATH, NFT_BIN, NativeNatState, apply_native_nat, effective_flow_offload,
+    flush_stale_wan_conntrack_and_reload_odhcpd, heal_native_firewall_if_needed, mwan3_is_active,
+    native_nat_refresh_is_atomic, remove_native_fw4_include, start_mwan3, start_vendor_cm_daemons,
+    stop_mwan3_if_active, stop_vendor_cm_daemons, sync_native_fw4_include, teardown_native_nat,
+};
+#[allow(unused_imports)]
+use qmi_loop::{
+    NativeHandles, ProbeHandles, apply_native_netlink, apply_qmi_indication,
+    bring_up_native_family, ensure_native_rmnet_link, flush_rmnet_stale_family,
+    flush_rmnet_stale_state, handle_modem_ssr, indication_waits_for_start,
+    persist_native_handoff_state, probe_readonly_qmi, qrtr_telemetry_from, recv_bus_wakeup,
+    refresh_netlink_into, resolve_effective_mux_id, supervisor_loop, teardown_ipa_and_dns,
+    teardown_ipa_and_routes, teardown_native_handles,
+};
+
+pub const DATAPLANE_CONFIG_PATH: &str = "/etc/cellcore/dataplane.json";
+pub const NATIVE_STATE_PATH: &str = "/var/run/cellcore-native-state.json";
+pub const CONFIRM_NATIVE: &str = "NATIVE";
+const NATIVE_WDS_START_TIMEOUT: Duration = Duration::from_secs(30);
+const QMI_IND_DEBOUNCE_WINDOW: Duration = Duration::from_millis(300);
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum DataplaneMode {
+    #[default]
+    Coexist,
+    Native,
+}
+
+impl DataplaneMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Coexist => "coexist",
+            Self::Native => "native",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum IpFamily {
+    Ipv4,
+    Ipv6,
+    #[default]
+    Ipv4v6,
+}
+
+impl IpFamily {
+    pub fn wants_v4(self) -> bool {
+        matches!(self, Self::Ipv4 | Self::Ipv4v6)
+    }
+
+    pub fn wants_v6(self) -> bool {
+        matches!(self, Self::Ipv6 | Self::Ipv4v6)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum KernelTuningProfile {
+    #[default]
+    Default,
+    HighThroughput,
+}
+
+impl KernelTuningProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::HighThroughput => "high-throughput",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DataplaneConfig {
+    pub mode: DataplaneMode,
+    pub iface: String,
+    pub mux_id: u8,
+    pub ep_type: u32,
+    pub ep_iface_id: u32,
+    pub profile_index: u8,
+    pub ip_family: IpFamily,
+    pub route_table: u32,
+    pub ippt: bool,
+    pub ippt_mac: Option<String>,
+    pub ippt_dev_type: String,
+    pub ippt_skip_nat: bool,
+    pub ippt_vlan: u16,
+    pub manage_dns: bool,
+    pub ipv6_prefix_sharing: bool,
+    pub preserve_ipa_offload: bool,
+    pub kernel_tuning: KernelTuningProfile,
+    #[serde(default)]
+    pub sfe_fastpath: bool,
+    /// Opt-in nftables software flow offload (flowtable) between `br-lan` and the
+    /// cellular interface. Off by default; never used together with IPA hardware
+    /// offload, SFE or IP Passthrough, and dropped automatically if the kernel refuses it.
+    #[serde(default)]
+    pub flow_offload: bool,
+    /// Optional `Native`-mode routed DMZ DNAT IPv4 target (e.g. `192.168.224.2` for `Route10`),
+    /// matching `Coexist` DMZ parity. Ignored when `ippt` is enabled.
+    #[serde(default)]
+    pub dmz_ip: Option<String>,
+}
+
+impl Default for DataplaneConfig {
+    fn default() -> Self {
+        Self {
+            mode: DataplaneMode::Coexist,
+            iface: "rmnet_data0".into(),
+            mux_id: 1,
+            ep_type: wda::EP_TYPE_EMBEDDED,
+            ep_iface_id: 1,
+            profile_index: 1,
+            ip_family: IpFamily::Ipv4v6,
+            route_table: netlink::TABLE_MAIN,
+            ippt: false,
+            ippt_mac: None,
+            ippt_dev_type: "eth0".into(),
+            ippt_skip_nat: true,
+            ippt_vlan: 0,
+            manage_dns: true,
+            ipv6_prefix_sharing: true,
+            preserve_ipa_offload: true,
+            kernel_tuning: KernelTuningProfile::Default,
+            sfe_fastpath: false,
+            flow_offload: false,
+            dmz_ip: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QrtrTelemetry {
+    pub available: bool,
+    pub local_node: Option<u32>,
+    pub modem_node: u32,
+    pub ssr_count: u64,
+    pub last_ssr_epoch: Option<u64>,
+    pub services: Vec<ServiceEndpoint>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WdsFamilySnapshot {
+    pub state: &'static str,
+    pub handle: Option<u32>,
+    pub pkt_status: Option<PktSrvcStatus>,
+    pub runtime: Option<WdsRuntimeSettings>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpaOffloadTelemetry {
+    pub hw_type: Option<String>,
+    pub clk_rate_mhz: Option<u64>,
+    pub clock_scaling_enabled: Option<bool>,
+    pub nominal_mbps: Option<u64>,
+    pub turbo_mbps: Option<u64>,
+    pub napi_chain_enabled: Option<bool>,
+    pub eth_offload_driver: Option<String>,
+    pub eth_hwp_rx_packets: Option<u64>,
+    pub eth_exp_rx_packets: Option<u64>,
+    pub eth_hwp_tx_packets: Option<u64>,
+    pub eth_exp_tx_packets: Option<u64>,
+    pub eth_hardware_offload_pct: Option<f64>,
+    /// Active hardware/fastpath mode: `"ipav5"`, `"sfe"`, or `"software"`.
+    pub hw_offload_mode: String,
+    pub ipa_eth_cons_ring_util: Option<u64>,
+    pub ipa_eth_prod_ring_util: Option<u64>,
+    pub ipa_ip4_rt_present: bool,
+    pub ipa_ip4_nat_present: bool,
+}
+
+/// Shared `AF_QIPCRTR` QMI radio snapshot populated in both `Native` and `Coexist` modes
+/// whenever the QRTR bus is available, ready for zero-AT telemetry synthesis and PHY capacity.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QrtrRadioSnapshot {
+    pub updated_at_ms: u64,
+    pub available: bool,
+    pub registered: bool,
+    pub rat: Option<String>,
+    pub operating_mode: Option<String>,
+    pub sim_present: Option<bool>,
+    pub sim_state: Option<String>,
+    pub rsrp_dbm: Option<i16>,
+    pub rsrq_db: Option<i16>,
+    pub sinr_db: Option<f32>,
+    pub rssi_dbm: Option<i8>,
+    pub pci: Option<u16>,
+    pub arfcn: Option<u32>,
+    pub band: Option<String>,
+    pub bandwidth_raw: Option<u32>,
+    pub tac: Option<u32>,
+    pub cell_id: Option<u64>,
+    pub tx_power_dbm: Option<f32>,
+    pub lte_rsrp_dbm: Option<i16>,
+    pub lte_rsrq_db: Option<i8>,
+    pub lte_snr_db: Option<f32>,
+    pub nr5g_rsrp_dbm: Option<i16>,
+    pub nr5g_rsrq_db: Option<i16>,
+    pub nr5g_snr_db: Option<f32>,
+    pub endc_available: Option<bool>,
+    pub restrict_dcnr: Option<bool>,
+}
+
+/// Build a `QrtrRadioSnapshot` from live QMI `DMS`/`UIM`/`NAS` responses.
+pub(crate) fn build_qrtr_radio_snapshot(
+    updated_at_ms: u64,
+    available: bool,
+    operating_mode: Option<&str>,
+    uim: Option<&UimCardStatus>,
+    nas_sys: Option<&SysInfoSnapshot>,
+    nas_signal: Option<&SignalInfoSnapshot>,
+    nas_bands: &[RfBandEntry],
+) -> QrtrRadioSnapshot {
+    let primary_slot = uim
+        .and_then(|u| u.slots.iter().find(|s| s.card_state == "present").or_else(|| u.slots.first()));
+    let sim_present = uim.map(|u| u.slots.iter().any(|s| s.card_state == "present"));
+    let sim_state = primary_slot.map(|s| format!("{}/{}", s.card_state, s.app_state));
+
+    let prefer_nr = nas_sys.is_some_and(|s| s.nr5g_ps_attached)
+        || nas_signal.is_some_and(|s| s.nr5g_rsrp_dbm.is_some());
+    let (rsrp_dbm, rsrq_db, sinr_db) = if let Some(sig) = nas_signal {
+        if prefer_nr && sig.nr5g_rsrp_dbm.is_some() {
+            (sig.nr5g_rsrp_dbm, sig.nr5g_rsrq_db, sig.nr5g_snr_db)
+        } else {
+            (
+                sig.lte_rsrp_dbm.or(sig.nr5g_rsrp_dbm),
+                sig.lte_rsrq_db.map(i16::from).or(sig.nr5g_rsrq_db),
+                sig.lte_snr_db.or(sig.nr5g_snr_db),
+            )
+        }
+    } else {
+        (None, None, None)
+    };
+
+    // Prefer NR5G RF band entry (radio_if 0x0C) when NR is active, else first reported band.
+    let primary_band = if prefer_nr {
+        nas_bands.iter().find(|b| b.radio_if == 0x0C).or_else(|| nas_bands.first())
+    } else {
+        nas_bands.first()
+    };
+    let band_label = primary_band.map(|b| match b.radio_if {
+        0x0C => format!("n{}", b.band),
+        0x08 => format!("B{}", b.band),
+        _ => format!("{}", b.band),
+    });
+
+    QrtrRadioSnapshot {
+        updated_at_ms,
+        available,
+        registered: nas_sys.is_some_and(|s| s.registered),
+        rat: nas_sys.map(|s| s.rat.to_string()),
+        operating_mode: operating_mode.map(str::to_string),
+        sim_present,
+        sim_state,
+        rsrp_dbm,
+        rsrq_db,
+        sinr_db,
+        rssi_dbm: nas_signal.and_then(|s| s.lte_rssi_dbm),
+        pci: None,
+        arfcn: primary_band.map(|b| b.arfcn),
+        band: band_label,
+        bandwidth_raw: primary_band.and_then(|b| b.bandwidth_raw),
+        tac: None,
+        cell_id: None,
+        tx_power_dbm: None,
+        lte_rsrp_dbm: nas_signal.and_then(|s| s.lte_rsrp_dbm),
+        lte_rsrq_db: nas_signal.and_then(|s| s.lte_rsrq_db),
+        lte_snr_db: nas_signal.and_then(|s| s.lte_snr_db),
+        nr5g_rsrp_dbm: nas_signal.and_then(|s| s.nr5g_rsrp_dbm),
+        nr5g_rsrq_db: nas_signal.and_then(|s| s.nr5g_rsrq_db),
+        nr5g_snr_db: nas_signal.and_then(|s| s.nr5g_snr_db),
+        endc_available: nas_sys.and_then(|s| s.endc_available),
+        restrict_dcnr: nas_sys.and_then(|s| s.restrict_dcnr),
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KernelTelemetry {
+    pub tcp_congestion_control: String,
+    pub tcp_available_congestion_control: Vec<String>,
+    pub default_qdisc: String,
+    pub rmem_max: Option<u64>,
+    pub wmem_max: Option<u64>,
+    pub tcp_rmem: String,
+    pub tcp_wmem: String,
+    pub netdev_max_backlog: Option<u64>,
+    pub netdev_budget: Option<u64>,
+    pub netdev_budget_usecs: Option<u64>,
+    pub tcp_slow_start_after_idle: Option<u64>,
+    pub tcp_mtu_probing: Option<u64>,
+    pub tcp_notsent_lowat: Option<u64>,
+    pub rps_sock_flow_entries: Option<u64>,
+    pub tcp_fastopen: Option<u64>,
+    pub conntrack_max: Option<u64>,
+    pub conntrack_count: Option<u64>,
+    pub conntrack_hashsize: Option<u64>,
+    pub cpu_governor: Option<String>,
+    pub cpu_cur_freq_mhz: Option<u64>,
+    pub cpu_max_freq_mhz: Option<u64>,
+    pub rps_maps: HashMap<String, String>,
+    pub xps_maps: HashMap<String, String>,
+    pub ipa_dev_present: bool,
+    pub ipacm_running: bool,
+    pub qcmap_running: bool,
+    pub netmgrd_running: bool,
+    pub ipa_offload: IpaOffloadTelemetry,
+    pub active_tuning: KernelTuningProfile,
+    pub tuning_warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataplaneSnapshot {
+    pub updated_at: u64,
+    pub mode: DataplaneMode,
+    pub supervisor_state: String,
+    pub qrtr: QrtrTelemetry,
+    pub device_rev: Option<String>,
+    pub operating_mode: Option<String>,
+    pub uim: Option<UimCardStatus>,
+    pub nas_sys: Option<SysInfoSnapshot>,
+    pub nas_signal: Option<SignalInfoSnapshot>,
+    pub nas_bands: Vec<RfBandEntry>,
+    pub wda_format: Option<WdaDataFormat>,
+    pub wds_v4: WdsFamilySnapshot,
+    pub wds_v6: WdsFamilySnapshot,
+    pub profiles: Vec<WdsProfileSummary>,
+    pub profiles_source: Option<String>,
+    pub links: Vec<NetlinkLink>,
+    pub addrs: Vec<NetlinkAddr>,
+    pub routes: Vec<NetlinkRoute>,
+    pub kernel: KernelTelemetry,
+    pub applied_dns: Vec<String>,
+    pub active_ippt_mac: Option<String>,
+    pub ipa_ippt_active: bool,
+    pub ipa_v6_sharing_prefix: Option<String>,
+    pub ipa_cli_present: bool,
+    pub sfe_loaded: bool,
+    /// Active hardware/fastpath mode mirrored from IPA/SFE telemetry (`"ipav5"`, `"sfe"`, or `"software"`).
+    pub hw_offload_mode: String,
+    /// Measured Ethernet/IPA hardware offload percentage (`0.0..=100.0`).
+    pub eth_hardware_offload_pct: Option<f64>,
+    /// Shared `AF_QIPCRTR` QMI radio snapshot populated in both `Native` and `Coexist` modes.
+    pub qrtr_radio: QrtrRadioSnapshot,
+    pub indications_received: u64,
+    pub reconnect_attempts: u64,
+    pub netlink_updates: u64,
+    pub last_indication: Option<String>,
+    pub v4_usable: Option<bool>,
+    pub v6_usable: Option<bool>,
+    pub v4_probe_failures: u8,
+    pub v6_probe_failures: u8,
+    pub wds_tx_drops: Option<u32>,
+    pub wds_rx_drops: Option<u32>,
+    pub wds_tx_overflows: Option<u32>,
+    pub wds_rx_overflows: Option<u32>,
+    /// QMI indications lost to a full queue since start (each loss forces a re-poll).
+    pub indications_dropped: u64,
+    /// Kernel link/address/route events are being received (else: periodic dumps only).
+    pub netlink_events_active: bool,
+    /// Times an external change to the managed interface forced a netlink re-apply.
+    pub netlink_drift_reapplies: u64,
+    /// The software flowtable is installed for the native bearer.
+    pub flow_offload_active: bool,
+    pub warnings: Vec<String>,
+}
+
+/// Backoff sequence `{1, 3, 10, 20, 40, 60}` seconds used in `Native` mode after a FAILED
+/// attempt (a clean drop reconnects in the same pass without consulting it). The first
+/// retry is short so a transient reject costs about a second, never zero: back-to-back
+/// PDN requests invite network-side throttling. The tail stays at the old 60 s cap.
+#[derive(Debug, Clone)]
+pub struct ReconnectBackoff {
+    step: usize,
+}
+
+impl ReconnectBackoff {
+    pub const SCHEDULE_SECS: [u64; 6] = [1, 3, 10, 20, 40, 60];
+
+    pub fn new() -> Self {
+        Self { step: 0 }
+    }
+
+    pub fn next_delay(&mut self) -> Duration {
+        let secs = Self::SCHEDULE_SECS[self.step.min(Self::SCHEDULE_SECS.len() - 1)];
+        if self.step + 1 < Self::SCHEDULE_SECS.len() {
+            self.step += 1;
+        }
+        Duration::from_secs(secs)
+    }
+
+    pub fn reset(&mut self) {
+        self.step = 0;
+    }
+
+    #[cfg(test)]
+    pub fn current_step(&self) -> usize {
+        self.step
+    }
+}
+
+struct DataplaneHub {
+    pub(super) config: RwLock<DataplaneConfig>,
+    pub(super) snapshot: RwLock<DataplaneSnapshot>,
+    pub(super) wake: Notify,
+    pub(super) tuning_warnings: Mutex<Vec<String>>,
+    pub(super) reconnect_queue: Mutex<Option<String>>,
+    pub(super) shutdown_requested: AtomicBool,
+    pub(super) supervisor_running: AtomicBool,
+    pub(super) done_notify: Notify,
+}
+
+type EthtoolGroFeatures = (Option<bool>, Option<bool>);
+
+/// Persistent Native-mode handoff & pre-tuning sysctl baseline saved to
+/// `/var/run/cellcore-native-state.json` so stop, crash-restart, or `opkg remove`
+/// (`dataplane-restore`) can cleanly restore `netmgrd`/QCMAP, `mwan3`, DNS,
+/// firewall rules, and original pre-tuning sysctls.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PersistedNativeState {
+    pub native_active: bool,
+    pub vendor_daemons_stopped: bool,
+    pub mwan3_stopped: bool,
+    pub iface: Option<String>,
+    pub route_table: Option<u32>,
+    pub created_rmnet_iface: Option<String>,
+    pub saved_resolv: Option<SavedResolvSnapshot>,
+    pub ippt_dnsmasq_active: bool,
+    pub ipa_ippt_active: bool,
+    pub ipa_ippt_dev_type: Option<String>,
+    pub ipa_ippt_vlan: u16,
+    pub ipa_v6_sharing_active: bool,
+    /// Original sysctl values captured strictly BEFORE applying high-throughput tuning.
+    pub baseline_sysctls: Vec<(String, String)>,
+    pub baseline_irq_affinities: HashMap<String, String>,
+    pub baseline_ethtool_features: HashMap<String, EthtoolGroFeatures>,
+}
+
+static HUB: OnceLock<Arc<DataplaneHub>> = OnceLock::new();
+static NATIVE_STATE_LOCK: Mutex<()> = Mutex::new(());
+static LAST_WRITTEN_NATIVE_STATE: Mutex<Option<(String, PersistedNativeState)>> = Mutex::new(None);
+static BASELINE_SYSCTLS: OnceLock<Mutex<Vec<(String, String)>>> = OnceLock::new();
+static BASELINE_IRQ_AFFINITIES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+static BASELINE_ETHTOOL_FEATURES: OnceLock<Mutex<HashMap<String, EthtoolGroFeatures>>> =
+    OnceLock::new();
+/// Monotonic milliseconds (`crate::state::mono_ms()`) when the native bearer connected (`0` = disconnected).
+static NATIVE_CONNECTED_SINCE: AtomicU64 = AtomicU64::new(0);
+/// `mono_ms()` of the supervisor's last kernel telemetry collection (0 = never).
+static KERNEL_TELEMETRY_AT_MS: AtomicU64 = AtomicU64::new(0);
+/// `mono_ms()` of the last dataplane status request (0 = never).
+static STATUS_REQUEST_AT_MS: AtomicU64 = AtomicU64::new(0);
+
+/// A status request, WebSocket client or metrics scrape this recent means
+/// someone is looking at what the supervisor collects for display.
+const DATAPLANE_WATCH_WINDOW_MS: u64 = 5 * 60 * 1000;
+/// Unwatched, the display-only collections run on every Nth supervisor pass
+/// (about once a minute) instead of on every pass.
+const IDLE_COLLECT_EVERY: u64 = 4;
+/// Native mode looks for late-started vendor connection managers on every
+/// pass for this many passes (about two minutes: they start late in boot),
+/// then on every `IDLE_COLLECT_EVERY`th.
+const NATIVE_PROC_SCAN_EAGER_TICKS: u64 = 8;
+
+fn dataplane_watched(state: &AppState) -> bool {
+    let last_status = STATUS_REQUEST_AT_MS.load(Ordering::Relaxed);
+    state.ws_tx.receiver_count() > 0
+        || crate::obs::metrics::scraped_within(DATAPLANE_WATCH_WINDOW_MS)
+        || (last_status != 0
+            && crate::state::mono_ms().saturating_sub(last_status) < DATAPLANE_WATCH_WINDOW_MS)
+}
+
+/// Whether this pass walks `/proc` for the vendor daemons in native mode.
+pub(crate) fn native_proc_scan_due(native_tick: u64, have_cached: bool) -> bool {
+    !have_cached
+        || native_tick <= NATIVE_PROC_SCAN_EAGER_TICKS
+        || native_tick % IDLE_COLLECT_EVERY == 1
+}
+
+/// Whether this pass re-reads the kernel tuning/offload telemetry (about 50
+/// sysfs and procfs files). Nothing acts on it: it is shown on the dataplane
+/// page, so an unwatched daemon refreshes it once a minute.
+pub(crate) fn kernel_telemetry_due(loop_tick: u64, watched: bool, have_previous: bool) -> bool {
+    watched || !have_previous || loop_tick % IDLE_COLLECT_EVERY == 1
+}
+static NATIVE_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static NATIVE_WDS_V4_CONNECTED: AtomicBool = AtomicBool::new(false);
+static NATIVE_WDS_V6_CONNECTED: AtomicBool = AtomicBool::new(false);
+/// Per-family active data-plane usability: `0 = unknown`, `1 = down`, `2 = usable`.
+static WDS_V4_USABLE: AtomicU8 = AtomicU8::new(0);
+static WDS_V6_USABLE: AtomicU8 = AtomicU8::new(0);
+static FORCE_FW_HEAL: AtomicBool = AtomicBool::new(false);
+static SFE_LOADED_BY_US: AtomicBool = AtomicBool::new(false);
+
+fn load_persisted_native_state_locked() -> Option<PersistedNativeState> {
+    let p = crate::paths::p(NATIVE_STATE_PATH);
+    let raw = fs::read_to_string(&p).ok()?;
+    serde_json::from_str::<PersistedNativeState>(&raw).ok()
+}
+
+fn save_persisted_native_state_locked(st: &PersistedNativeState) -> Result<(), String> {
+    let p = crate::paths::p(NATIVE_STATE_PATH);
+    {
+        let last = LAST_WRITTEN_NATIVE_STATE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((ref last_p, ref last_st)) = *last
+            && last_p == &p
+            && last_st == st
+            && Path::new(&p).exists()
+        {
+            return Ok(());
+        }
+    }
+    save_json_compact_tmpfs(&p, st, 0o600)?;
+    *LAST_WRITTEN_NATIVE_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some((p, st.clone()));
+    Ok(())
+}
+
+fn clear_persisted_native_state_locked() {
+    let p = crate::paths::p(NATIVE_STATE_PATH);
+    let _ = fs::remove_file(&p);
+    let mut last = LAST_WRITTEN_NATIVE_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if last.as_ref().is_some_and(|(lp, _)| lp == &p) {
+        *last = None;
+    }
+}
+
+pub fn load_persisted_native_state() -> Option<PersistedNativeState> {
+    let _guard = NATIVE_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    load_persisted_native_state_locked()
+}
+
+#[cfg(test)]
+pub fn save_persisted_native_state(st: &PersistedNativeState) -> Result<(), String> {
+    let _guard = NATIVE_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    save_persisted_native_state_locked(st)
+}
+
+pub fn clear_persisted_native_state() {
+    let _guard = NATIVE_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    clear_persisted_native_state_locked();
+}
+
+/// True when at least one native QMI WDS family (IPv4 or IPv6) is currently connected.
+pub fn is_wds_connected() -> bool {
+    NATIVE_WDS_V4_CONNECTED.load(Ordering::Acquire)
+        || NATIVE_WDS_V6_CONNECTED.load(Ordering::Acquire)
+}
+
+pub fn is_wds_v4_connected() -> bool {
+    NATIVE_WDS_V4_CONNECTED.load(Ordering::Acquire)
+}
+
+pub fn is_wds_v6_connected() -> bool {
+    NATIVE_WDS_V6_CONNECTED.load(Ordering::Acquire)
+}
+
+/// Latest active data-plane IPv4 liveness probe state (`None` = unknown, `Some(false)` = down, `Some(true)` = usable).
+pub fn wds_v4_usable() -> Option<bool> {
+    match WDS_V4_USABLE.load(Ordering::Acquire) {
+        2 => Some(true),
+        1 => Some(false),
+        _ => None,
+    }
+}
+
+/// Latest active data-plane IPv6 liveness probe state (`None` = unknown, `Some(false)` = down, `Some(true)` = usable).
+pub fn wds_v6_usable() -> Option<bool> {
+    match WDS_V6_USABLE.load(Ordering::Acquire) {
+        2 => Some(true),
+        1 => Some(false),
+        _ => None,
+    }
+}
+
+fn set_wds_family_usable(is_v6: bool, val: Option<bool>) {
+    let code = match val {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    if is_v6 {
+        WDS_V6_USABLE.store(code, Ordering::Release);
+    } else {
+        WDS_V4_USABLE.store(code, Ordering::Release);
+    }
+}
+
+/// Read-only cached snapshot for diagnostics & health endpoints (no QMI/AT/sysfs I/O).
+pub async fn current_snapshot() -> DataplaneSnapshot {
+    hub().snapshot.read().await.clone()
+}
+
+/// Read-only cached `AF_QIPCRTR` QMI radio snapshot (no QMI/AT/sysfs I/O).
+#[allow(dead_code)]
+pub async fn current_qrtr_radio_snapshot() -> QrtrRadioSnapshot {
+    hub().snapshot.read().await.qrtr_radio.clone()
+}
+
+/// Immediately wake the native supervisor to re-assert native fw4/nft/iptables rules
+/// (e.g. right after an external or hardening `fw4 reload`).
+pub fn request_native_firewall_heal() {
+    FORCE_FW_HEAL.store(true, Ordering::Release);
+    if let Some(h) = HUB.get() {
+        h.wake.notify_one();
+    }
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn set_native_wds_state_for_test(native_mode: bool, v4: bool, v6: bool) {
+    NATIVE_MODE_ACTIVE.store(native_mode, Ordering::Release);
+    NATIVE_WDS_V4_CONNECTED.store(v4, Ordering::Release);
+    NATIVE_WDS_V6_CONNECTED.store(v6, Ordering::Release);
+}
+
+
+/// True while `DataplaneMode::Native` is active (or stopping QCMAP/netmgrd), so `at_fwd`
+/// commands backed by QCMAP (`AT+QMAP`, `+QMAPWAC`, `+QDMZ`, `+QIP6CFG`) are never written
+/// to `/dev/smd11` where `atfwd-daemon` would wedge waiting for the stopped daemon.
+pub fn is_native_mode() -> bool {
+    NATIVE_MODE_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Monotonic seconds since the native cellular bearer became connected (`None` when not connected in native mode).
+pub fn native_wan_uptime_secs() -> Option<u64> {
+    let since_ms = NATIVE_CONNECTED_SINCE.load(Ordering::Relaxed);
+    (since_ms > 0).then(|| (crate::state::mono_ms().saturating_sub(since_ms) / 1000).max(1))
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NativeBearerOverlay {
+    pub iface: String,
+    pub profile_index: u8,
+    pub connected: bool,
+    pub ipv4: Option<String>,
+    pub ipv4_gateway: Option<String>,
+    pub ipv4_dns1: Option<String>,
+    pub ipv4_dns2: Option<String>,
+    pub ipv6: Option<String>,
+    pub ipv6_gateway: Option<String>,
+    pub ipv6_dns1: Option<String>,
+    pub ipv6_dns2: Option<String>,
+    pub ipv6_prefix_length: Option<u8>,
+}
+
+/// Live QMI WDS bearer settings in `Native` mode for merging into `modem.bearers`
+/// (ensures 464XLAT CLAT `192.0.0.2` and live IPv6/DNS appear cleanly in Addressing).
+pub async fn native_bearer_overlay() -> Option<NativeBearerOverlay> {
+    let h = hub();
+    let cfg = h.config.read().await.clone();
+    if !native_is_driven(cfg.mode == DataplaneMode::Native, h.supervisor_running.load(Ordering::Acquire)) {
+        // Not native, or native only on paper (safe mode): the bearers the
+        // modem reports are the real ones.
+        return None;
+    }
+    let snap = h.snapshot.read().await;
+    let r4 = snap.wds_v4.runtime.as_ref();
+    let r6 = snap.wds_v6.runtime.as_ref();
+    let connected = snap.wds_v4.state == "connected"
+        || snap.wds_v6.state == "connected"
+        || snap.supervisor_state == "native-connected";
+    Some(NativeBearerOverlay {
+        iface: cfg.iface,
+        profile_index: cfg.profile_index,
+        connected,
+        ipv4: r4.and_then(|r| r.ipv4_addr.clone()),
+        ipv4_gateway: r4.and_then(|r| r.ipv4_gateway.clone()),
+        ipv4_dns1: r4.and_then(|r| r.ipv4_dns1.clone()),
+        ipv4_dns2: r4.and_then(|r| r.ipv4_dns2.clone()),
+        ipv6: r6.and_then(|r| r.ipv6_addr.clone()),
+        ipv6_gateway: r6.and_then(|r| r.ipv6_gateway.clone()),
+        ipv6_dns1: r6.and_then(|r| r.ipv6_dns1.clone()),
+        ipv6_dns2: r6.and_then(|r| r.ipv6_dns2.clone()),
+        ipv6_prefix_length: r6.and_then(|r| r.ipv6_prefix_len),
+    })
+}
+
+/// Queue a full native bearer reconnect if `Native` mode is active.
+///
+/// `false` when nothing will act on the request: the configuration is not
+/// native, or no supervisor is running (safe mode, shutdown). The caller
+/// then takes the vendor path (`ubus call network.interface.wan up`).
+pub async fn trigger_native_reconnect_if_active() -> bool {
+    trigger_native_reconnect_on(&hub()).await
+}
+
+async fn trigger_native_reconnect_on(h: &DataplaneHub) -> bool {
+    let native = h.config.read().await.mode == DataplaneMode::Native;
+    if !native_is_driven(native, h.supervisor_running.load(Ordering::Acquire)) {
+        return false;
+    }
+    *h.reconnect_queue.lock().unwrap_or_else(|e| e.into_inner()) = Some("all".into());
+    h.wake.notify_one();
+    true
+}
+
+/// The native data plane exists only while its supervisor runs. A native
+/// *configuration* with no supervisor (safe mode hands the data path back to
+/// the vendor connection manager) must not be treated as native by WAN
+/// status, recovery or reconnect.
+fn native_is_driven(config_native: bool, supervisor_running: bool) -> bool {
+    config_native && supervisor_running
+}
+
+/// What [`NATIVE_MODE_ACTIVE`] starts as when the hub is first touched
+/// (which may be a status read, long before or entirely without
+/// [`start`]): never native in safe mode.
+fn native_flag_at_init(config_native: bool, safe_mode: bool) -> bool {
+    config_native && !safe_mode
+}
+
+/// A configuration change to `Native` takes effect through the supervisor;
+/// with none running it is only stored, for the next normal start.
+fn mark_native_configured(h: &DataplaneHub) {
+    if h.supervisor_running.load(Ordering::Acquire) {
+        NATIVE_MODE_ACTIVE.store(true, Ordering::Relaxed);
+    }
+}
+
+fn new_hub(cfg: DataplaneConfig) -> DataplaneHub {
+    let snap = DataplaneSnapshot {
+        mode: cfg.mode,
+        supervisor_state: if crate::safemode::active() { "safe-mode".into() } else { "initializing".into() },
+        ..Default::default()
+    };
+    DataplaneHub {
+        config: RwLock::new(cfg),
+        snapshot: RwLock::new(snap),
+        wake: Notify::new(),
+        tuning_warnings: Mutex::new(Vec::new()),
+        reconnect_queue: Mutex::new(None),
+        shutdown_requested: AtomicBool::new(false),
+        supervisor_running: AtomicBool::new(false),
+        done_notify: Notify::new(),
+    }
+}
+
+fn hub() -> Arc<DataplaneHub> {
+    HUB.get_or_init(|| {
+        let cfg = load_config();
+        NATIVE_MODE_ACTIVE.store(
+            native_flag_at_init(cfg.mode == DataplaneMode::Native, crate::safemode::active()),
+            Ordering::Relaxed,
+        );
+        Arc::new(new_hub(cfg))
+    })
+    .clone()
+}
+
+pub fn load_config() -> DataplaneConfig {
+    crate::state::load_json_or_default(DATAPLANE_CONFIG_PATH)
+}
+
+pub fn save_config(cfg: &DataplaneConfig) -> Result<(), String> {
+    let p = crate::paths::p(DATAPLANE_CONFIG_PATH);
+    save_json_atomic(&p, cfg, 0o600)
+}
+
+pub fn start(state: &AppState) {
+    let h = hub();
+    let cfg = load_config();
+    NATIVE_MODE_ACTIVE.store(cfg.mode == DataplaneMode::Native, Ordering::Relaxed);
+    let st = state.clone();
+    tokio::spawn(async move {
+        if cfg.kernel_tuning == KernelTuningProfile::HighThroughput {
+            let iface = cfg.iface.clone();
+            let warns = tokio::task::spawn_blocking(move || {
+                apply_kernel_tuning(KernelTuningProfile::HighThroughput, Some(&iface))
+            })
+            .await
+            .unwrap_or_default();
+            *h.tuning_warnings.lock().unwrap_or_else(|e| e.into_inner()) = warns;
+        }
+        if cfg.sfe_fastpath {
+            let _ = reconcile_sfe_fastpath_with_guard(
+                true,
+                false,
+                cfg.preserve_ipa_offload,
+                cfg.ippt,
+            )
+            .await;
+        }
+        supervisor_loop(st, h).await;
+    });
+}
+
+
+#[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
+pub struct DataplaneMetricsView {
+    pub mode: &'static str,
+    pub wds_v4_connected: bool,
+    pub wds_v6_connected: bool,
+    pub wds_v4_usable: Option<bool>,
+    pub wds_v6_usable: Option<bool>,
+    pub wds_tx_drops: Option<u32>,
+    pub wds_rx_drops: Option<u32>,
+    pub wds_tx_overflows: Option<u32>,
+    pub wds_rx_overflows: Option<u32>,
+    pub ipa_clk_mhz: Option<u64>,
+    pub ipa_hardware_offload_pct: Option<u8>,
+    pub qrtr_ssr_total: u64,
+    pub tuning_warnings: usize,
+    pub indications_total: u64,
+    pub netlink_updates_total: u64,
+    pub sfe_loaded: bool,
+    pub reconnect_attempts_total: u64,
+    pub ioss_hwp_rx: Option<u64>,
+    pub ioss_hwp_tx: Option<u64>,
+    pub ioss_exp_rx: Option<u64>,
+    pub ioss_exp_tx: Option<u64>,
+}
+
+pub async fn metrics_view() -> DataplaneMetricsView {
+    let h = hub();
+    let mode = h.config.read().await.mode.as_str();
+    let snap = h.snapshot.read().await;
+    let tuning_warnings = h.tuning_warnings.lock().unwrap_or_else(|e| e.into_inner()).len();
+    DataplaneMetricsView {
+        mode,
+        wds_v4_connected: snap.wds_v4.state == "connected",
+        wds_v6_connected: snap.wds_v6.state == "connected",
+        wds_v4_usable: snap.v4_usable,
+        wds_v6_usable: snap.v6_usable,
+        wds_tx_drops: snap.wds_tx_drops,
+        wds_rx_drops: snap.wds_rx_drops,
+        wds_tx_overflows: snap.wds_tx_overflows,
+        wds_rx_overflows: snap.wds_rx_overflows,
+        ipa_clk_mhz: snap.kernel.ipa_offload.clk_rate_mhz,
+        ipa_hardware_offload_pct: snap
+            .kernel
+            .ipa_offload
+            .eth_hardware_offload_pct
+            .map(|v| v.round().clamp(0.0, 100.0) as u8),
+        qrtr_ssr_total: snap.qrtr.ssr_count,
+        tuning_warnings,
+        indications_total: snap.indications_received,
+        netlink_updates_total: snap.netlink_updates,
+        sfe_loaded: snap.sfe_loaded,
+        reconnect_attempts_total: snap.reconnect_attempts,
+        ioss_hwp_rx: snap.kernel.ipa_offload.eth_hwp_rx_packets,
+        ioss_hwp_tx: snap.kernel.ipa_offload.eth_hwp_tx_packets,
+        ioss_exp_rx: snap.kernel.ipa_offload.eth_exp_rx_packets,
+        ioss_exp_tx: snap.kernel.ipa_offload.eth_exp_tx_packets,
+    }
+}
+
+
+/// Restore vendor CM daemons (`netmgrd`/QCMAP), `mwan3`, DNS, firewall rules,
+/// and original pre-tuning sysctls from `/var/run/cellcore-native-state.json`.
+/// Safe to invoke on clean shutdown, crash recovery, or `opkg remove` (`postrm`).
+pub async fn restore_from_persisted_state() -> Result<Vec<String>, String> {
+    let Some(st) = load_persisted_native_state() else {
+        return Ok(Vec::new());
+    };
+    let mut actions = Vec::new();
+    let mut warnings = Vec::new();
+
+    NATIVE_WDS_V4_CONNECTED.store(false, Ordering::Release);
+    NATIVE_WDS_V6_CONNECTED.store(false, Ordering::Release);
+    set_wds_family_usable(false, None);
+    set_wds_family_usable(true, None);
+    NATIVE_CONNECTED_SINCE.store(0, Ordering::Release);
+
+    if st.native_active {
+        cleanup_orphaned_native_firewall_rules(&mut warnings, true).await;
+        actions.push("Cleaned native nft/iptables/ip6tables rules".into());
+
+        if let Some(ref iface) = st.iface {
+            if st.ipa_ippt_active {
+                let dt = st.ipa_ippt_dev_type.as_deref().unwrap_or("eth0");
+                let args = build_ipa_ippass_disable_args(dt, st.ipa_ippt_vlan, iface);
+                let _ = run_ipa_cli(&args).await;
+                actions.push(format!("Disabled IPA IPPT on {iface}"));
+            }
+            if st.ipa_v6_sharing_active {
+                let args = build_ipa_v6_sharing_disable_args(iface);
+                let _ = run_ipa_cli(&args).await;
+                actions.push(format!("Disabled IPA IPv6 prefix sharing on {iface}"));
+            }
+            let tbl = st.route_table.unwrap_or(netlink::TABLE_MAIN);
+            flush_rmnet_stale_state(iface.clone(), tbl).await;
+            actions.push(format!("Flushed stale rmnet state on {iface}"));
+        }
+
+        if (st.ippt_dnsmasq_active || Path::new(&crate::paths::p(IPPT_DNSMASQ_CONF_PATH)).exists())
+            && remove_ippt_dnsmasq_conf().await.unwrap_or(false)
+        {
+            actions.push("Removed IPPT dnsmasq override".into());
+        }
+
+        let mut saved_resolv = st.saved_resolv.clone();
+        if saved_resolv.is_some() {
+            let _ = restore_native_dns(&mut saved_resolv).await;
+            actions.push("Restored pre-native resolv.conf files".into());
+        }
+
+        if let Some(created_iface) = st.created_rmnet_iface.clone() {
+            let del = created_iface.clone();
+            if let Ok(Ok(())) = tokio::task::spawn_blocking(move || netlink::delete_rmnet_link(&del)).await {
+                actions.push(format!("Deleted daemon-created rmnet link {created_iface}"));
+            }
+        }
+    }
+
+    if !st.baseline_sysctls.is_empty()
+        || !st.baseline_irq_affinities.is_empty()
+        || !st.baseline_ethtool_features.is_empty()
+    {
+        let iface_opt = st.iface.clone();
+        let _ = crate::paths::spawn_blocking(move || {
+            apply_kernel_tuning(KernelTuningProfile::Default, iface_opt.as_deref())
+        })
+        .await;
+        actions.push("Restored pre-tuning original kernel sysctls and IRQ/NIC baselines".into());
+    }
+
+    if st.vendor_daemons_stopped || st.native_active {
+        start_vendor_cm_daemons().await;
+        actions.push("Restored vendor netmgrd/QCMAP daemons".into());
+    }
+    if st.mwan3_stopped {
+        start_mwan3().await;
+        actions.push("Restored mwan3".into());
+    }
+
+    NATIVE_MODE_ACTIVE.store(false, Ordering::Release);
+    clear_persisted_native_state();
+    Ok(actions)
+}
+
+/// Clean shutdown hook invoked on `SIGTERM`/`SIGINT` in `main.rs`:
+/// stops the supervisor and restores vendor QCMAP/`netmgrd`, `mwan3`, and original
+/// pre-tuning sysctls whenever Native mode was active.
+pub async fn shutdown_cleanly(state: &AppState) {
+    let Some(h) = HUB.get().cloned() else {
+        if load_persisted_native_state().is_some_and(|s| s.native_active) {
+            let _ = restore_from_persisted_state().await;
+        }
+        return;
+    };
+    let was_native = NATIVE_MODE_ACTIVE.load(Ordering::Acquire)
+        || load_persisted_native_state().is_some_and(|s| s.native_active);
+    h.shutdown_requested.store(true, Ordering::Release);
+    h.wake.notify_one();
+
+    // Registered before the check: `notify_waiters` stores no permit, so a
+    // supervisor exiting between the check and the wait would be missed.
+    let supervisor_done = h.done_notify.notified();
+    if h.supervisor_running.load(Ordering::Acquire) {
+        let _ = tokio::time::timeout(Duration::from_secs(12), supervisor_done).await;
+    }
+
+    if was_native && load_persisted_native_state().is_some_and(|s| s.native_active) {
+        state.push_daemon_log("dataplane: restoring vendor QCMAP/netmgrd, mwan3, and sysctls on shutdown");
+        let _ = restore_from_persisted_state().await;
+    }
+}
+
+/// CLI entrypoint for `cellcored dataplane-restore` / `cellctl dataplane-restore`
+/// (also invoked by `postrm` on `opkg remove` to reverse Native mode cleanly).
+pub fn run_dataplane_restore_cli() -> i32 {
+    let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("dataplane-restore: runtime init failed: {e}");
+            return 1;
+        }
+    };
+    match rt.block_on(restore_from_persisted_state()) {
+        Ok(actions) => {
+            if actions.is_empty() {
+                println!("ok=1 restored=0 note=no_persisted_native_state");
+            } else {
+                for a in &actions {
+                    println!("ok=1 action={a}");
+                }
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("dataplane-restore failed: {e}");
+            1
+        }
+    }
+}
+

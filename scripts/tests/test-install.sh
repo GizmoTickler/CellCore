@@ -195,6 +195,28 @@ printf 'root:x:0:\ncloudflared:x:900:\n' > "$PI/etc/group"
 sh "$PI/account.sh"
 check "an existing group is reused for the user" grep -qx 'cloudflared:x:900:900:cloudflared:/var/empty:/bin/false' "$PI/etc/passwd"
 
+echo "package payload: standalone .br-only /www"
+# shellcheck source=scripts/lib/release-lib.sh
+. "$ROOT/scripts/lib/release-lib.sh"
+BRW="$WORK/br-pkg"
+mkdir -p "$BRW/dist/assets"
+printf '<html></html>' > "$BRW/dist/index.html"
+printf 'export const v = "%0400d";\n' 0 > "$BRW/dist/assets/main.js"
+printf 'small' > "$BRW/dist/assets/small.js"
+printf 'junk\0CELLCORE_PKG_VERSION=4.0.0;\0' > "$BRW/cellcored"
+(cd "$BRW" && node "$ROOT/scripts/precompress-dist.mjs")
+rl_stage_package "$ROOT" "$BRW/cellcored" "$BRW/dist" "$BRW/pkg"
+SOURCE_DATE_EPOCH=1700000000 python3 "$ROOT/scripts/feed/build_ipk.py" "$BRW/pkg" --out "$BRW/out" >/dev/null
+IPK_FILE="$BRW/out/sdxpinn-cellcore_$(rl_control_version "$ROOT")_sdxpinn.ipk"
+mkdir -p "$BRW/unpack"
+tar -xzf "$IPK_FILE" -C "$BRW/unpack"
+DATA_LIST="$(tar -tzf "$BRW/unpack/data.tar.gz")"
+check "ipk /www contains login.html" grep -Eq '^(\./)?www/login\.html$' <<< "$DATA_LIST"
+check "ipk /www contains standalone main.js.br" grep -Eq '^(\./)?www/assets/main\.js\.br$' <<< "$DATA_LIST"
+check "ipk /www omits raw main.js when .br exists" bash -c "! grep -Eq '^(\./)?www/assets/main\.js$' <<< '$DATA_LIST'"
+check "ipk /www omits .gz duplicates" bash -c "! grep -q '\.gz$' <<< '$DATA_LIST'"
+check "ipk /www keeps < 256 B small.js uncompressed" grep -Eq '^(\./)?www/assets/small\.js$' <<< "$DATA_LIST"
+
 echo
 echo "install.sh tests: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

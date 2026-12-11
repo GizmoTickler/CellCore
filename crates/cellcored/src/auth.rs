@@ -9,8 +9,9 @@ use std::{
 };
 
 use md5::Md5;
+use ring::digest::{Context, SHA512};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256, Sha512};
+use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, Semaphore, watch};
 
 const CRYPT_B64: &[u8; 64] = b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
@@ -227,6 +228,27 @@ impl LoginThrottle {
         self.trusted.iter().any(|k| k.ip == ip)
     }
 
+    /// Evict the single unlocked, past-window entry with the earliest `window_start`
+    /// so stale backoff-memory entries cannot clog the table while active in-window
+    /// or currently-locked brute-force counters remain protected.
+    fn evict_oldest_stale_peer(&mut self, now: Instant) -> bool {
+        let oldest_stale = self
+            .peers
+            .iter()
+            .filter(|(_, e)| {
+                e.locked_until.is_none_or(|u| u <= now)
+                    && now.saturating_duration_since(e.window_start) > Duration::from_secs(RATE_WINDOW_SECS)
+            })
+            .min_by_key(|(_, e)| e.window_start)
+            .map(|(k, _)| *k);
+        if let Some(ip) = oldest_stale {
+            self.peers.remove(&ip);
+            true
+        } else {
+            false
+        }
+    }
+
     /// `authenticated`: the request already carries a valid credential (a
     /// password re-check inside a session). Like a known-good address it is
     /// held to the per-peer limit only.
@@ -234,6 +256,9 @@ impl LoginThrottle {
         let existing = self.peers.get(&ip).copied();
         if existing.is_none() && self.peers.len() >= MAX_RATE_LIMIT_PEERS {
             self.peers.retain(|_, e| !e.is_spent(now));
+            if self.peers.len() >= MAX_RATE_LIMIT_PEERS {
+                self.evict_oldest_stale_peer(now);
+            }
         }
         let tracked = existing.is_some() || self.peers.len() < MAX_RATE_LIMIT_PEERS;
         let mut entry = match existing {
@@ -1190,19 +1215,20 @@ pub fn sha512_crypt(key: &[u8], salt: &str, rounds_opt: Option<usize>) -> String
     let salt_bytes = &salt.as_bytes()[..salt.len().min(16)];
     let rounds = rounds_opt.unwrap_or(5000).clamp(1000, 999_999_999);
 
-    let mut b_ctx = Sha512::new();
+    let mut b_ctx = Context::new(&SHA512);
     b_ctx.update(key);
     b_ctx.update(salt_bytes);
     b_ctx.update(key);
-    let b_res = b_ctx.finalize();
+    let b_digest = b_ctx.finish();
+    let b_res = b_digest.as_ref();
 
-    let mut ctx = Sha512::new();
+    let mut ctx = Context::new(&SHA512);
     ctx.update(key);
     ctx.update(salt_bytes);
 
     let mut cnt = key.len();
     while cnt > 64 {
-        ctx.update(&b_res[..]);
+        ctx.update(b_res);
         cnt -= 64;
     }
     ctx.update(&b_res[..cnt]);
@@ -1210,35 +1236,36 @@ pub fn sha512_crypt(key: &[u8], salt: &str, rounds_opt: Option<usize>) -> String
     let mut len = key.len();
     while len > 0 {
         if (len & 1) != 0 {
-            ctx.update(&b_res[..]);
+            ctx.update(b_res);
         } else {
             ctx.update(key);
         }
         len >>= 1;
     }
-    let a_res = ctx.finalize();
+    let a_digest = ctx.finish();
+    let a_res = a_digest.as_ref();
 
-    let mut dp_ctx = Sha512::new();
+    let mut dp_ctx = Context::new(&SHA512);
     for _ in 0..key.len() {
         dp_ctx.update(key);
     }
-    let dp_res = dp_ctx.finalize();
-    let p_bytes = expand_bytes(&dp_res, key.len());
+    let dp_digest = dp_ctx.finish();
+    let p_bytes = expand_bytes(dp_digest.as_ref(), key.len());
 
-    let mut ds_ctx = Sha512::new();
+    let mut ds_ctx = Context::new(&SHA512);
     for _ in 0..(16 + a_res[0] as usize) {
         ds_ctx.update(salt_bytes);
     }
-    let ds_res = ds_ctx.finalize();
-    let s_bytes = expand_bytes(&ds_res, salt_bytes.len());
+    let ds_digest = ds_ctx.finish();
+    let s_bytes = expand_bytes(ds_digest.as_ref(), salt_bytes.len());
 
-    let mut cur = a_res;
+    let mut cur = a_digest;
     for r in 0..rounds {
-        let mut c = Sha512::new();
+        let mut c = Context::new(&SHA512);
         if (r & 1) != 0 {
             c.update(&p_bytes);
         } else {
-            c.update(&cur[..]);
+            c.update(cur.as_ref());
         }
         if r % 3 != 0 {
             c.update(&s_bytes);
@@ -1247,13 +1274,14 @@ pub fn sha512_crypt(key: &[u8], salt: &str, rounds_opt: Option<usize>) -> String
             c.update(&p_bytes);
         }
         if (r & 1) != 0 {
-            c.update(&cur[..]);
+            c.update(cur.as_ref());
         } else {
             c.update(&p_bytes);
         }
-        cur = c.finalize();
+        cur = c.finish();
     }
 
+    let cur = cur.as_ref();
     let mut out = if let Some(r_orig) = rounds_opt {
         format!(
             "$6$rounds={}${}",
@@ -1801,5 +1829,36 @@ mod tests {
         store.revoke_session(&tok).await;
         assert!(!legacy.exists(), "revoking legacy session must remove legacy file");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn throttle_evicts_oldest_window_stale_peer_before_overflowing() {
+        let t0 = Instant::now();
+        let mut throttle = LoginThrottle::new(t0);
+        // Fill the table with MAX_RATE_LIMIT_PEERS entries that each have level=1
+        // (unlocked, past RATE_WINDOW_SECS, but still within LOCKOUT_MEMORY_SECS),
+        // with staggered window_start times so ip_n(0) is the oldest.
+        for i in 0..MAX_RATE_LIMIT_PEERS {
+            let ws = t0 + Duration::from_secs(i as u64);
+            throttle.peers.insert(
+                ip_n(i),
+                RateEntry {
+                    window_start: ws,
+                    attempts: 1,
+                    level: 1,
+                    locked_until: None,
+                    last_seen: ws,
+                },
+            );
+        }
+        // Advance past RATE_WINDOW_SECS for all entries, but well within LOCKOUT_MEMORY_SECS.
+        let now = t0 + Duration::from_secs(MAX_RATE_LIMIT_PEERS as u64 + RATE_WINDOW_SECS + 10);
+        throttle.global_tokens = GLOBAL_BURST;
+        let fresh = ip_n(9999);
+        assert!(throttle.begin(fresh, now, false).is_ok());
+        assert_eq!(throttle.peers.len(), MAX_RATE_LIMIT_PEERS);
+        assert!(!throttle.peers.contains_key(&ip_n(0)), "oldest window_start entry must be evicted");
+        assert!(throttle.peers.contains_key(&ip_n(1)), "newer entries must be preserved");
+        assert!(throttle.peers.contains_key(&fresh), "new peer must be tracked");
     }
 }

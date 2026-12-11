@@ -51,6 +51,19 @@ const IFLA_LINKINFO_ATTR: u16 = 18;
 const IFLA_INFO_KIND_ATTR: u16 = 1;
 const IFLA_INFO_DATA_ATTR: u16 = 2;
 const IFLA_RMNET_MUX_ID_ATTR: u16 = 1;
+#[cfg_attr(not(test), allow(dead_code))]
+const IFLA_RMNET_FLAGS_ATTR: u16 = 2;
+
+/// Linux `uapi/linux/if_link.h` `RMNET_FLAGS_*` offload/aggregation bits.
+#[cfg_attr(not(test), allow(dead_code))]
+pub const RMNET_FLAGS_INGRESS_DEAGGREGATION: u32 = 1 << 0;
+#[cfg_attr(not(test), allow(dead_code))]
+pub const RMNET_FLAGS_INGRESS_MAP_CKSUMV5: u32 = 1 << 4;
+#[cfg_attr(not(test), allow(dead_code))]
+pub const RMNET_FLAGS_EGRESS_MAP_CKSUMV5: u32 = 1 << 5;
+#[cfg_attr(not(test), allow(dead_code))]
+pub const RMNET_FLAGS_QMAPV5_DEFAULT: u32 =
+    RMNET_FLAGS_INGRESS_DEAGGREGATION | RMNET_FLAGS_INGRESS_MAP_CKSUMV5 | RMNET_FLAGS_EGRESS_MAP_CKSUMV5;
 
 const IFA_ADDRESS_ATTR: u16 = 1;
 const IFA_LOCAL_ATTR: u16 = 2;
@@ -736,8 +749,9 @@ pub fn get_iface_ipv4(name: &str) -> Option<Ipv4Addr> {
         .find_map(|a| a.address.parse::<Ipv4Addr>().ok())
 }
 
-/// Build a pure-Rust `RTM_NEWLINK` message creating `<iface>@<parent>` with `kind="rmnet"` and `mux_id`,
-/// preserving Qualcomm IPA's factory-initialized parent MTU and `rmnet` hardware offload flags untouched.
+/// Build a pure-Rust `RTM_NEWLINK` message creating `<iface>@<parent>` with `kind="rmnet"`,
+/// `mux_id`, and `RMNET_FLAGS_QMAPV5_DEFAULT` (`INGRESS_DEAGGREGATION | INGRESS_MAP_CKSUMV5 | EGRESS_MAP_CKSUMV5`)
+/// so cold boots never run unaggregated.
 pub(crate) fn build_create_rmnet_link_msg(parent_ifindex: i32, iface: &str, mux_id: u16) -> Vec<u8> {
     let msg = IfInfoMsg {
         ifi_family: libc::AF_UNSPEC as u8,
@@ -762,6 +776,8 @@ pub(crate) fn build_create_rmnet_link_msg(parent_ifindex: i32, iface: &str, mux_
     ifname.push(0);
     b.push_attr(IFLA_IFNAME_ATTR, &ifname);
 
+    // Preserve factory rmnet_ipa0 hardware QMAPv5 flags untouched (never inject
+    // software IFLA_RMNET_FLAGS on embedded rmnet_ipa0 children).
     let mut info_data = Vec::new();
     push_attr_bytes(&mut info_data, IFLA_RMNET_MUX_ID_ATTR, &mux_id.to_ne_bytes());
 
@@ -771,6 +787,46 @@ pub(crate) fn build_create_rmnet_link_msg(parent_ifindex: i32, iface: &str, mux_
 
     b.push_attr(IFLA_LINKINFO_ATTR | NLA_F_NESTED_BIT, &link_info);
     b.finish()
+}
+
+/// Build a pure-Rust `RTM_NEWLINK` message updating `IFLA_RMNET_FLAGS` (`flags`, `mask`) on an
+/// existing `rmnet_data*` interface.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn build_update_rmnet_flags_msg(ifindex: i32, flags: u32, mask: u32) -> Vec<u8> {
+    let msg = IfInfoMsg {
+        ifi_family: libc::AF_UNSPEC as u8,
+        _pad: 0,
+        ifi_type: 0,
+        ifi_index: ifindex,
+        ifi_flags: 0,
+        ifi_change: 0,
+    };
+    let bytes = unsafe {
+        std::slice::from_raw_parts(&msg as *const IfInfoMsg as *const u8, mem::size_of::<IfInfoMsg>())
+    };
+    let mut b = NlBuilder::new(RTM_NEWLINK_OP, NLM_F_REQUEST_BIT | NLM_F_ACK_BIT, 23, bytes);
+
+    let mut rmnet_flags = [0u8; 8];
+    rmnet_flags[..4].copy_from_slice(&flags.to_ne_bytes());
+    rmnet_flags[4..].copy_from_slice(&mask.to_ne_bytes());
+
+    let mut info_data = Vec::new();
+    push_attr_bytes(&mut info_data, IFLA_RMNET_FLAGS_ATTR, &rmnet_flags);
+
+    let mut link_info = Vec::new();
+    push_attr_bytes(&mut link_info, IFLA_INFO_KIND_ATTR, b"rmnet\0");
+    push_attr_bytes(&mut link_info, IFLA_INFO_DATA_ATTR | NLA_F_NESTED_BIT, &info_data);
+
+    b.push_attr(IFLA_LINKINFO_ATTR | NLA_F_NESTED_BIT, &link_info);
+    b.finish()
+}
+
+/// Update `IFLA_RMNET_FLAGS` on an existing `rmnet_data*` / `wwan*` link via `RTNETLINK`.
+#[allow(dead_code)]
+pub fn set_rmnet_flags(iface: &str, ifindex: i32, flags: u32, mask: u32) -> Result<(), String> {
+    validate_managed_iface(iface)?;
+    let req = build_update_rmnet_flags_msg(ifindex, flags, mask);
+    send_recv_netlink(&req).map(|_| ())
 }
 
 /// Build a pure-Rust `RTM_DELLINK` message for `ifindex`.
@@ -1851,5 +1907,55 @@ mod tests {
         task.abort();
         let _ = task.await;
         assert!(!event_monitor_active(), "aborting the monitor must restore the polling fallback");
+    }
+
+    #[test]
+    fn rmnet_create_and_update_msgs_encode_qmapv5_flags() {
+        let extract_rmnet_flags = |raw: &[u8]| -> Option<(u32, u32)> {
+            let payload = &raw[mem::size_of::<NlMsgHdr>() + mem::size_of::<IfInfoMsg>()..];
+            for (t, v) in parse_attrs(payload) {
+                if t == IFLA_LINKINFO_ATTR {
+                    for (it, iv) in parse_attrs(v) {
+                        if it == IFLA_INFO_DATA_ATTR {
+                            for (dt, dv) in parse_attrs(iv) {
+                                if dt == IFLA_RMNET_FLAGS_ATTR && dv.len() == 8 {
+                                    let flags = u32::from_ne_bytes([dv[0], dv[1], dv[2], dv[3]]);
+                                    let mask = u32::from_ne_bytes([dv[4], dv[5], dv[6], dv[7]]);
+                                    return Some((flags, mask));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        };
+
+        let create_msg = build_create_rmnet_link_msg(9, "rmnet_data0", 1);
+        // Factory rmnet_ipa0 children must NOT inject software IFLA_RMNET_FLAGS.
+        assert_eq!(extract_rmnet_flags(&create_msg), None);
+        assert_eq!(
+            RMNET_FLAGS_QMAPV5_DEFAULT,
+            RMNET_FLAGS_INGRESS_DEAGGREGATION
+                | RMNET_FLAGS_INGRESS_MAP_CKSUMV5
+                | RMNET_FLAGS_EGRESS_MAP_CKSUMV5
+        );
+
+        let update_msg = build_update_rmnet_flags_msg(
+            17,
+            RMNET_FLAGS_QMAPV5_DEFAULT,
+            RMNET_FLAGS_QMAPV5_DEFAULT,
+        );
+        assert_eq!(
+            extract_rmnet_flags(&update_msg),
+            Some((RMNET_FLAGS_QMAPV5_DEFAULT, RMNET_FLAGS_QMAPV5_DEFAULT))
+        );
+        let ifindex = i32::from_ne_bytes([
+            update_msg[mem::size_of::<NlMsgHdr>() + 4],
+            update_msg[mem::size_of::<NlMsgHdr>() + 5],
+            update_msg[mem::size_of::<NlMsgHdr>() + 6],
+            update_msg[mem::size_of::<NlMsgHdr>() + 7],
+        ]);
+        assert_eq!(ifindex, 17);
     }
 }

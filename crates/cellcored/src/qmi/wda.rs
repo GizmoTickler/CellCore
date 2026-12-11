@@ -14,7 +14,6 @@ pub const WDA_GET_DATA_FORMAT: u16 = 0x0021;
 
 #[allow(dead_code)]
 pub const LINK_PROT_802_3: u32 = 1;
-#[allow(dead_code)]
 pub const LINK_PROT_RAW_IP: u32 = 2;
 
 #[allow(dead_code)]
@@ -23,10 +22,15 @@ pub const AGG_NONE: u32 = 0;
 pub const AGG_QMAP_V1: u32 = 5;
 #[allow(dead_code)]
 pub const AGG_QMAP_V4: u32 = 8;
-#[allow(dead_code)]
 pub const AGG_QMAP_V5: u32 = 9;
 
 pub const EP_TYPE_EMBEDDED: u32 = 4;
+
+/// SDX75 (`RM551E-GL`) QMAPv5 aggregation defaults with checksum offload.
+pub const DEFAULT_DL_MAX_DATAGRAMS: u32 = 32;
+pub const DEFAULT_DL_MAX_SIZE: u32 = 32768;
+pub const DEFAULT_UL_MAX_DATAGRAMS: u32 = 16;
+pub const DEFAULT_UL_MAX_SIZE: u32 = 16384;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -77,7 +81,8 @@ pub async fn get_data_format(
     Ok(parse_data_format_resp(&tlvs))
 }
 
-#[allow(dead_code, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn set_data_format(
     client: &dyn QmiClient,
     link_protocol: u32,
@@ -96,20 +101,43 @@ pub async fn set_data_format(
         .push_u32(0x12, ul_agg)
         .push_u32(0x13, dl_agg)
         .push_u32(0x15, dl_max_dgrams)
-        .push_u32(0x16, dl_max_size);
+        .push_u32(0x16, dl_max_size)
+        .push_u32(0x17, ul_max_dgrams)
+        .push_u32(0x18, ul_max_size)
+        .push_u32(0x1A, 0);
     let mut ep_bytes = Vec::with_capacity(8);
     ep_bytes.extend_from_slice(&ep.0.to_le_bytes());
     ep_bytes.extend_from_slice(&ep.1.to_le_bytes());
-    w.push_bytes(0x17, &ep_bytes)?;
-    w.push_u32(0x1A, 0)
-        .push_u8(0x1B, flow_control)
-        .push_u32(0x1D, ul_max_dgrams)
-        .push_u32(0x1E, ul_max_size);
+    w.push_bytes(0x1B, &ep_bytes)?;
+    w.push_u8(0x1C, flow_control);
     let tlvs = client
         .rpc(WDA_SET_DATA_FORMAT, w.finish(), Duration::from_secs(5))
         .await?;
     check_result_tlv(&tlvs)?;
     Ok(parse_data_format_resp(&tlvs))
+}
+
+/// Configure QMAPv5 aggregation + checksum offload for non-embedded endpoints.
+/// Never invoked on embedded `rmnet_ipa0` (`EP_TYPE_EMBEDDED = 4`), where IPA
+/// manages QMAPv5 in silicon.
+#[cfg_attr(not(test), allow(dead_code))]
+pub async fn set_qmap_v5_data_format(
+    client: &dyn QmiClient,
+    ep: (u32, u32),
+) -> Result<WdaDataFormat, QmiError> {
+    set_data_format(
+        client,
+        LINK_PROT_RAW_IP,
+        AGG_QMAP_V5,
+        AGG_QMAP_V5,
+        DEFAULT_DL_MAX_DATAGRAMS,
+        DEFAULT_DL_MAX_SIZE,
+        DEFAULT_UL_MAX_DATAGRAMS,
+        DEFAULT_UL_MAX_SIZE,
+        1,
+        ep,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -155,10 +183,12 @@ mod tests {
             assert_eq!(read_u32_le(&req_tlvs, 0x13), Some(AGG_QMAP_V5));
             assert_eq!(read_u32_le(&req_tlvs, 0x15), Some(64));
             assert_eq!(read_u32_le(&req_tlvs, 0x16), Some(32768));
+            assert_eq!(read_u32_le(&req_tlvs, 0x17), Some(16));
+            assert_eq!(read_u32_le(&req_tlvs, 0x18), Some(16384));
             assert_eq!(read_u32_le(&req_tlvs, 0x1A), Some(0));
-            assert_eq!(read_u8(&req_tlvs, 0x1B), Some(1));
-            assert_eq!(read_u32_le(&req_tlvs, 0x1D), Some(16));
-            assert_eq!(read_u32_le(&req_tlvs, 0x1E), Some(16384));
+            let ep_tlv = req_tlvs.iter().find(|(t, _)| *t == 0x1B).map(|(_, v)| v.as_slice());
+            assert_eq!(ep_tlv, Some(&[4, 0, 0, 0, 1, 0, 0, 0][..]));
+            assert_eq!(read_u8(&req_tlvs, 0x1C), Some(1));
 
             let mut w = TlvWriter::new();
             w.push_u8(0x10, 0)
@@ -196,5 +226,46 @@ mod tests {
         assert_eq!(fmt.ul_max_size, Some(16384));
         assert_eq!(fmt.dl_min_padding, Some(0));
         assert_eq!(fmt.flow_control, Some(1));
+    }
+
+    #[tokio::test]
+    async fn sets_default_qmapv5_aggregation_parameters() {
+        let mock = MockQmiClient::new(|msg_id, req_bytes| {
+            assert_eq!(msg_id, WDA_SET_DATA_FORMAT);
+            let req_tlvs = parse_tlvs(req_bytes)?;
+            assert_eq!(read_u32_le(&req_tlvs, 0x11), Some(LINK_PROT_RAW_IP));
+            assert_eq!(read_u32_le(&req_tlvs, 0x12), Some(AGG_QMAP_V5));
+            assert_eq!(read_u32_le(&req_tlvs, 0x13), Some(AGG_QMAP_V5));
+            assert_eq!(read_u32_le(&req_tlvs, 0x15), Some(32));
+            assert_eq!(read_u32_le(&req_tlvs, 0x16), Some(32768));
+            assert_eq!(read_u32_le(&req_tlvs, 0x17), Some(16));
+            assert_eq!(read_u32_le(&req_tlvs, 0x18), Some(16384));
+            let ep_tlv = req_tlvs.iter().find(|(t, _)| *t == 0x1B).map(|(_, v)| v.as_slice());
+            assert_eq!(ep_tlv, Some(&[4, 0, 0, 0, 1, 0, 0, 0][..]));
+            assert_eq!(read_u8(&req_tlvs, 0x1C), Some(1));
+
+            let mut w = TlvWriter::new();
+            w.push_u8(0x10, 0)
+                .push_u32(0x11, LINK_PROT_RAW_IP)
+                .push_u32(0x12, AGG_QMAP_V5)
+                .push_u32(0x13, AGG_QMAP_V5)
+                .push_u32(0x15, 32)
+                .push_u32(0x16, 32768)
+                .push_u32(0x17, 16)
+                .push_u32(0x18, 16384)
+                .push_u8(0x1B, 1);
+            let mut out = parse_tlvs(&make_result_ok_tlv())?;
+            out.extend(parse_tlvs(&w.finish())?);
+            Ok(out)
+        });
+        let fmt = set_qmap_v5_data_format(&mock, (EP_TYPE_EMBEDDED, 1))
+            .await
+            .unwrap();
+        assert_eq!(fmt.dl_agg_protocol, Some(AGG_QMAP_V5));
+        assert_eq!(fmt.ul_agg_protocol, Some(AGG_QMAP_V5));
+        assert_eq!(fmt.dl_max_datagrams, Some(32));
+        assert_eq!(fmt.dl_max_size, Some(32768));
+        assert_eq!(fmt.ul_max_datagrams, Some(16));
+        assert_eq!(fmt.ul_max_size, Some(16384));
     }
 }

@@ -1,0 +1,1069 @@
+//! Proactive 5G PHY Capacity & Pre-Congestion Engine.
+//!
+//! Synthesizes live downlink/uplink PHY throughput ceilings (`Mbps`), pre-congestion
+//! signals, RRC camp posture, uplink power headroom, and hardware offload posture
+//! purely from cached daemon state (zero extra `/dev/smd11` AT commands or forks).
+//!
+//! Exposes:
+//! - `GET /api/v1/dataplane/phy-capacity` (fast JSON snapshot)
+//! - `GET /api/v1/dataplane/phy-capacity/stream` (keep-alive SSE pushing within `<= 100 ms`
+//!   on pre-congestion signal changes or `>= 10%` ceiling shifts, plus `5 s` heartbeat)
+//! - `POST /api/v1/dataplane/rrc-wake` (non-disruptive 12-byte UDP wake packet + 5G carrier re-sample)
+//! - `append_r10_phy_offload_lines` (6 keys appended to `r10-modem-ctl status`)
+
+use std::{
+    collections::VecDeque,
+    convert::Infallible,
+    fmt::Write as _,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+use axum::{
+    Json,
+    extract::State,
+    http::StatusCode,
+    response::{
+        IntoResponse,
+        sse::{Event, KeepAlive, Sse},
+    },
+};
+use futures_util::stream;
+use serde::{Deserialize, Serialize};
+use tokio::net::UdpSocket;
+
+use crate::{
+    dataplane::DataplaneSnapshot,
+    http::HttpCtx,
+    parsers::CarrierComponent,
+    qmi::dsp::DspTelemetrySnapshot,
+    radio_tuning::{McsDetail, PhyDiagnostics},
+    state::{AppState, ModemSnapshot, mono_ms},
+};
+
+/// 3GPP TS 38.306 FR1 DL overhead factor (`1 - 0.14 = 0.86`).
+const NR_DL_OVERHEAD: f64 = 0.86;
+/// 3GPP TS 38.306 FR1 UL overhead factor (`1 - 0.08 = 0.92`).
+const NR_UL_OVERHEAD: f64 = 0.92;
+/// SINR collapse detection window (`<= 2 s`).
+const SINR_COLLAPSE_WINDOW: Duration = Duration::from_secs(2);
+/// SINR drop threshold (`>= 6.0 dB` within `SINR_COLLAPSE_WINDOW`).
+const SINR_COLLAPSE_DELTA_DB: f64 = 6.0;
+/// Uplink power-limited headroom threshold (`<= 2.0 dB`).
+const UL_POWER_LIMITED_HEADROOM_DB: f64 = 2.0;
+/// Thermal sensor fallback threshold when QMI TMD snapshot is absent (`>= 85.0 C`).
+const THERMAL_SENSOR_FALLBACK_C: f64 = 85.0;
+/// SSE poll cadence (`50 ms` guarantees `<= 100 ms` push latency on state shifts).
+const SSE_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// SSE heartbeat interval (`5 s`).
+const SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+/// Relative ceiling shift threshold (`10%`) that triggers an immediate SSE push.
+const SSE_CEILING_SHIFT_RATIO: f64 = 0.10;
+/// 12-byte minimal DNS header (no questions) used as a non-disruptive RRC wake probe.
+const RRC_WAKE_PACKET: [u8; 12] = [
+    0xCC, 0x01, // Transaction ID
+    0x01, 0x00, // Standard query flags
+    0x00, 0x00, // QDCOUNT = 0
+    0x00, 0x00, // ANCOUNT = 0
+    0x00, 0x00, // NSCOUNT = 0
+    0x00, 0x00, // ARCOUNT = 0
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PhyCapacitySnapshot {
+    pub updated_at_ms: u64,
+    pub dl_phy_ceiling_mbps: f64,
+    pub ul_phy_ceiling_mbps: f64,
+    /// `"none"` | `"scc_deactivated"` | `"mimo_rank_drop"` | `"ul_power_limited"` |
+    /// `"sinr_collapse"` | `"thermal_throttle"`
+    pub pre_congestion_signal: String,
+    /// `"idle_lte_anchor_5g_ready"` | `"active_5g_endc"` | `"active_5g_sa"` |
+    /// `"lte_only"` | `"offline"`
+    pub rrc_camp_posture: String,
+    pub ul_power_headroom_db: Option<f64>,
+    /// `"ipav5"` | `"sfe"` | `"software"`
+    pub hw_offload_mode: String,
+    pub hw_offload_pct: Option<f64>,
+    pub active_carriers: usize,
+    pub total_bw_mhz: f64,
+    pub mimo_rank: u8,
+    pub dl_mcs: Option<u8>,
+    pub ul_mcs: Option<u8>,
+    pub dl_bler_pct: Option<f64>,
+    pub sinr_db: Option<f64>,
+}
+
+#[derive(Debug, Default)]
+struct PhyCapacityTracker {
+    prev_scc_count: Option<usize>,
+    prev_mimo_rank: Option<u8>,
+    sinr_window: VecDeque<(f64, Instant)>,
+}
+
+impl PhyCapacityTracker {
+    fn evaluate(
+        &mut self,
+        now: Instant,
+        thermal_throttle: bool,
+        ul_headroom_db: Option<f64>,
+        sinr_db: Option<f64>,
+        scc_count: usize,
+        mimo_rank: u8,
+    ) -> &'static str {
+        while let Some(&(_, ts)) = self.sinr_window.front() {
+            if now.saturating_duration_since(ts) > SINR_COLLAPSE_WINDOW {
+                self.sinr_window.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        let sinr_collapse = sinr_db.is_some_and(|cur| {
+            self.sinr_window
+                .iter()
+                .any(|&(old, _)| (old - cur) >= SINR_COLLAPSE_DELTA_DB)
+        });
+        let scc_deactivated = self.prev_scc_count.is_some_and(|prev| scc_count < prev);
+        let mimo_rank_drop = self
+            .prev_mimo_rank
+            .is_some_and(|prev| mimo_rank > 0 && mimo_rank < prev);
+
+        self.prev_scc_count = Some(scc_count);
+        if mimo_rank > 0 {
+            self.prev_mimo_rank = Some(mimo_rank);
+        }
+        if let Some(cur) = sinr_db {
+            if self.sinr_window.len() >= 32 {
+                self.sinr_window.pop_front();
+            }
+            self.sinr_window.push_back((cur, now));
+        }
+
+        if thermal_throttle {
+            "thermal_throttle"
+        } else if ul_headroom_db.is_some_and(|h| h <= UL_POWER_LIMITED_HEADROOM_DB) {
+            "ul_power_limited"
+        } else if sinr_collapse {
+            "sinr_collapse"
+        } else if scc_deactivated {
+            "scc_deactivated"
+        } else if mimo_rank_drop {
+            "mimo_rank_drop"
+        } else {
+            "none"
+        }
+    }
+}
+
+static PHY_TRACKER: Mutex<PhyCapacityTracker> = Mutex::new(PhyCapacityTracker {
+    prev_scc_count: None,
+    prev_mimo_rank: None,
+    sinr_window: VecDeque::new(),
+});
+
+/// True for TDD bands (`n41`, `n77`, `n78`, `n79`, `n48`, `n38`, `n40`, `B41`, `B48`, ...)
+/// or when `duplex_mode` explicitly reports `"TDD"`.
+fn is_tdd_band(band: &str, duplex_mode: &str) -> bool {
+    if duplex_mode.eq_ignore_ascii_case("TDD") {
+        return true;
+    }
+    if duplex_mode.eq_ignore_ascii_case("FDD") {
+        return false;
+    }
+    let digits: String = band.chars().filter(char::is_ascii_digit).collect();
+    let Ok(num) = digits.parse::<u16>() else {
+        return false;
+    };
+    matches!(
+        num,
+        34 | 38 | 39 | 40 | 41 | 42 | 43 | 46 | 48 | 50 | 51 | 53 | 77 | 78 | 79 | 90 | 96 | 102 | 104
+    )
+}
+
+/// `(dl_slot_ratio, ul_slot_ratio)` for TDD (~75% DL / 25% UL) vs FDD (100% DL / 100% UL).
+fn slot_ratios(band: &str, duplex_mode: &str) -> (f64, f64) {
+    if is_tdd_band(band, duplex_mode) {
+        (0.75, 0.25)
+    } else {
+        (1.0, 1.0)
+    }
+}
+
+/// 3GPP TS 38.214 Table 5.1.3.1-2 (256QAM MCS index -> spectral efficiency in bits/s/Hz).
+fn mcs_spectral_efficiency(mcs: &McsDetail) -> f64 {
+    const TABLE: [f64; 28] = [
+        0.2344, 0.3770, 0.6016, 0.8770, 1.1758, // 0..4  QPSK
+        1.4766, 1.6953, 1.9141, 2.1602, 2.4063, // 5..9  16QAM
+        2.5703, 2.7305, 3.0293, 3.3223, 3.6094, // 10..14 16/64QAM
+        3.9023, 4.2129, 4.5234, 4.8164, 5.1152, // 15..19 64QAM
+        5.3320, 5.5547, 5.8906, 6.2266, 6.5703, // 20..24 256QAM
+        6.9141, 7.1602, 7.4063, // 25..27 256QAM
+    ];
+    if let Some(&se) = TABLE.get(usize::from(mcs.mcs)) {
+        return se;
+    }
+    match mcs.mod_order {
+        0 => 1.2,
+        1 => 2.6,
+        2 => 4.8,
+        3 => 6.8,
+        4 => 7.4,
+        _ => 2.5,
+    }
+}
+
+/// Fallback spectral efficiency (bits/s/Hz) from SINR (dB) using a 3GPP-calibrated
+/// Shannon/CQI curve when live MCS is unavailable (e.g. RRC Idle).
+fn sinr_spectral_efficiency(sinr_db: f64) -> f64 {
+    let lin = 10f64.powf(sinr_db.clamp(-10.0, 35.0) / 10.0);
+    (0.75 * (1.0 + lin).log2()).clamp(0.23, 7.41)
+}
+
+fn round1(v: f64) -> f64 {
+    if !v.is_finite() || v <= 0.0 {
+        0.0
+    } else {
+        (v * 10.0).round() / 10.0
+    }
+}
+
+fn carrier_is_active(c: &CarrierComponent) -> bool {
+    if c.role.eq_ignore_ascii_case("PCC") {
+        return true;
+    }
+    // In Quectel +QCAINFO, pcell_state == Some(0) denotes a deconfigured/deactivated SCC.
+    c.pcell_state != Some(0)
+}
+
+fn extract_sinr_db(modem: &ModemSnapshot, dp: &DataplaneSnapshot) -> Option<f64> {
+    if let Some(s) = modem.serving.as_ref()
+        && let Some(v) = s.nsa_nr5g_sinr.or(s.sinr)
+    {
+        return Some(v);
+    }
+    if let Some(sig) = dp.nas_signal.as_ref()
+        && let Some(v) = sig.nr5g_snr_db.or(sig.lte_snr_db)
+    {
+        return Some(f64::from(v));
+    }
+    let vals: Vec<f64> = modem.mimo.sinr.iter().flatten().copied().collect();
+    if vals.is_empty() {
+        None
+    } else {
+        Some(vals.iter().sum::<f64>() / vals.len() as f64)
+    }
+}
+
+fn extract_mimo_rank(
+    modem: &ModemSnapshot,
+    phy: Option<&PhyDiagnostics>,
+    registered: bool,
+) -> u8 {
+    if !registered {
+        return 0;
+    }
+    if let Some(r) = phy.and_then(|p| p.nr5g_active_rank.or(p.nr5g_mimo_layers)) {
+        return u8::try_from(r.clamp(1, 4)).unwrap_or(2);
+    }
+    if let Some(max_layers) = modem
+        .carriers
+        .iter()
+        .filter(|c| carrier_is_active(c))
+        .filter_map(|c| c.dl_mimo_layers)
+        .max()
+        && max_layers > 0
+    {
+        return max_layers.clamp(1, 4);
+    }
+    let valid_chains = modem
+        .mimo
+        .rsrp
+        .iter()
+        .filter(|v| v.is_some_and(|r| r > -139.0))
+        .count();
+    match valid_chains {
+        4.. => 4,
+        2..=3 => 2,
+        1 => 1,
+        _ => 2,
+    }
+}
+
+fn extract_ul_headroom_db(
+    modem: &ModemSnapshot,
+    phy: Option<&PhyDiagnostics>,
+) -> Option<f64> {
+    if let Some(d) = phy.and_then(|p| p.nr5g_tx_pwr_detail.as_ref()) {
+        return Some(f64::from(d.headroom_db.max(0)));
+    }
+    modem
+        .serving
+        .as_ref()
+        .and_then(|s| s.tx_power)
+        .filter(|tx| tx.is_finite() && (-50.0..=30.0).contains(tx))
+        .map(|tx| {
+            // Assume PC2 HPUE (26 dBm) on TDD n41/n77/n78, PC3 (23 dBm) otherwise.
+            let max_dbm = modem
+                .serving
+                .as_ref()
+                .map(|s| if is_tdd_band(&s.band, &s.duplex_mode) { 26.0 } else { 23.0 })
+                .unwrap_or(23.0);
+            round1((max_dbm - tx).max(0.0))
+        })
+}
+
+fn derive_rrc_camp_posture(
+    modem: &ModemSnapshot,
+    dp: &DataplaneSnapshot,
+    _phy: Option<&PhyDiagnostics>,
+) -> &'static str {
+    let Some(serving) = modem.serving.as_ref() else {
+        return "offline";
+    };
+    if !crate::telemetry::is_modem_registered(Some(serving))
+        || (modem.answering == Some(true) && modem.identity.cfun != 1)
+    {
+        return "offline";
+    }
+    let rat_upper = serving.rat.trim().to_ascii_uppercase();
+    if rat_upper.contains("NR5G-SA")
+        || dp.nas_sys.as_ref().is_some_and(|s| s.rat == "NR5G-SA")
+    {
+        return "active_5g_sa";
+    }
+    let has_active_nr_leg = rat_upper.contains("NR5G-NSA")
+        || rat_upper.contains("ENDC")
+        || serving
+            .nsa_nr5g_band
+            .as_deref()
+            .is_some_and(|b| !b.trim().is_empty() && b.trim() != "-")
+        || modem.carriers.iter().any(|c| {
+            carrier_is_active(c)
+                && c.band.trim().starts_with(['n', 'N'])
+        })
+        || dp.nas_sys.as_ref().is_some_and(|s| s.rat == "NR5G-NSA+SA");
+    if has_active_nr_leg {
+        return "active_5g_endc";
+    }
+    let endc_ready = dp
+        .nas_sys
+        .as_ref()
+        .is_some_and(|s| s.endc_available == Some(true) && s.restrict_dcnr != Some(true));
+    if endc_ready {
+        "idle_lte_anchor_5g_ready"
+    } else {
+        "lte_only"
+    }
+}
+
+fn is_thermal_throttling(
+    modem: &ModemSnapshot,
+    phy: Option<&PhyDiagnostics>,
+    dsp: Option<&DspTelemetrySnapshot>,
+) -> bool {
+    if dsp.is_some_and(|d| d.any_throttling || d.tmd_devices.iter().any(|t| t.current_level > 0)) {
+        return true;
+    }
+    if phy.and_then(|p| p.overheat_ind) == Some(true) {
+        return true;
+    }
+    modem
+        .thermals
+        .iter()
+        .any(|t| t.celsius.is_finite() && t.celsius >= THERMAL_SENSOR_FALLBACK_C)
+}
+
+pub fn resolve_hw_offload(dp: &DataplaneSnapshot) -> (&'static str, Option<f64>) {
+    let pct = dp
+        .eth_hardware_offload_pct
+        .or(dp.kernel.ipa_offload.eth_hardware_offload_pct);
+    match dp.hw_offload_mode.as_str() {
+        "ipav5" => ("ipav5", pct),
+        "sfe" => ("sfe", pct),
+        "software" => ("software", pct),
+        _ if dp.sfe_loaded => ("sfe", pct),
+        _ if dp.kernel.ipa_offload.hw_type.is_some() || dp.kernel.ipa_dev_present => ("ipav5", pct),
+        _ => ("software", pct),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_with_tracker(
+    modem: &ModemSnapshot,
+    dp: &DataplaneSnapshot,
+    phy: Option<&PhyDiagnostics>,
+    dsp: Option<&DspTelemetrySnapshot>,
+    hw_offload_mode: &str,
+    hw_offload_pct: Option<f64>,
+    tracker: &mut PhyCapacityTracker,
+    now: Instant,
+) -> PhyCapacitySnapshot {
+    let posture = derive_rrc_camp_posture(modem, dp, phy);
+    let registered = posture != "offline";
+    let sinr_db = extract_sinr_db(modem, dp);
+    let mimo_rank = extract_mimo_rank(modem, phy, registered);
+    let ul_headroom_db = extract_ul_headroom_db(modem, phy);
+
+    let dl_mcs_detail = phy.and_then(|p| p.nr5g_dl_mcs.as_ref());
+    let ul_mcs_detail = phy.and_then(|p| p.nr5g_ul_mcs.as_ref());
+    let dl_bler_pct = phy
+        .and_then(|p| p.nr5g_dl_bler.or(p.lte_dl_bler))
+        .map(|v| v.clamp(0.0, 100.0));
+    let ul_bler_pct = phy
+        .and_then(|p| p.nr5g_ul_bler)
+        .map(|v| v.clamp(0.0, 100.0))
+        .or(dl_bler_pct);
+
+    let dl_se = if !registered {
+        0.0
+    } else if let Some(m) = dl_mcs_detail {
+        mcs_spectral_efficiency(m)
+    } else if let Some(s) = sinr_db {
+        sinr_spectral_efficiency(s)
+    } else {
+        2.0
+    };
+    let ul_se = if !registered {
+        0.0
+    } else if let Some(m) = ul_mcs_detail {
+        mcs_spectral_efficiency(m)
+    } else if let Some(s) = sinr_db {
+        sinr_spectral_efficiency(s)
+    } else {
+        1.5
+    };
+
+    let dl_bler_scale = (1.0 - dl_bler_pct.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0);
+    let ul_bler_scale = (1.0 - ul_bler_pct.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0);
+
+    let default_duplex = modem
+        .serving
+        .as_ref()
+        .map(|s| s.duplex_mode.as_str())
+        .unwrap_or("");
+
+    let mut active_carriers = 0usize;
+    let mut scc_count = 0usize;
+    let mut total_bw_mhz = 0.0f64;
+    let mut dl_mbps = 0.0f64;
+    let mut ul_mbps = 0.0f64;
+
+    if registered {
+        let active_list: Vec<&CarrierComponent> = modem
+            .carriers
+            .iter()
+            .filter(|c| carrier_is_active(c))
+            .collect();
+        if !active_list.is_empty() {
+            for c in active_list {
+                let bw = c.bandwidth_mhz.unwrap_or(0.0).max(0.0);
+                if bw <= 0.0 {
+                    continue;
+                }
+                active_carriers += 1;
+                if !c.role.eq_ignore_ascii_case("PCC") {
+                    scc_count += 1;
+                }
+                total_bw_mhz += bw;
+                let (dl_ratio, ul_ratio) = slot_ratios(&c.band, "");
+                let c_dl_rank = f64::from(c.dl_mimo_layers.unwrap_or(mimo_rank).clamp(1, 4));
+                dl_mbps += bw * dl_ratio * c_dl_rank * dl_se * NR_DL_OVERHEAD * dl_bler_scale;
+
+                if c.ul_configured || c.role.eq_ignore_ascii_case("PCC") {
+                    let ul_bw = c.ul_bandwidth_mhz.unwrap_or(bw).max(0.0);
+                    let c_ul_rank = f64::from(c.ul_mimo_layers.unwrap_or(1).clamp(1, 2));
+                    ul_mbps += ul_bw * ul_ratio * c_ul_rank * ul_se * NR_UL_OVERHEAD * ul_bler_scale;
+                }
+            }
+        } else if let Some(s) = modem.serving.as_ref() {
+            let bw = s.dl_bandwidth_mhz.unwrap_or(20.0).max(0.0);
+            if bw > 0.0 {
+                active_carriers += 1;
+                total_bw_mhz += bw;
+                let (dl_ratio, ul_ratio) = slot_ratios(&s.band, default_duplex);
+                let ul_bw = s.ul_bandwidth_mhz.unwrap_or(bw).max(0.0);
+                dl_mbps +=
+                    bw * dl_ratio * f64::from(mimo_rank.max(1)) * dl_se * NR_DL_OVERHEAD * dl_bler_scale;
+                ul_mbps += ul_bw * ul_ratio * ul_se * NR_UL_OVERHEAD * ul_bler_scale;
+            }
+            if let Some(nr_band) = s.nsa_nr5g_band.as_deref()
+                && !nr_band.trim().is_empty()
+                && nr_band.trim() != "-"
+            {
+                let nr_bw = s.nsa_nr5g_bw_mhz.unwrap_or(40.0).max(0.0);
+                if nr_bw > 0.0 {
+                    active_carriers += 1;
+                    scc_count += 1;
+                    total_bw_mhz += nr_bw;
+                    let (dl_ratio, ul_ratio) = slot_ratios(nr_band, "");
+                    dl_mbps += nr_bw
+                        * dl_ratio
+                        * f64::from(mimo_rank.max(1))
+                        * dl_se
+                        * NR_DL_OVERHEAD
+                        * dl_bler_scale;
+                    ul_mbps += nr_bw * ul_ratio * ul_se * NR_UL_OVERHEAD * ul_bler_scale;
+                }
+            }
+        }
+    }
+
+    let thermal_throttle = is_thermal_throttling(modem, phy, dsp);
+    let signal = tracker.evaluate(
+        now,
+        thermal_throttle,
+        ul_headroom_db,
+        sinr_db,
+        scc_count,
+        mimo_rank,
+    );
+
+    PhyCapacitySnapshot {
+        updated_at_ms: mono_ms(),
+        dl_phy_ceiling_mbps: round1(dl_mbps),
+        ul_phy_ceiling_mbps: round1(ul_mbps),
+        pre_congestion_signal: signal.to_string(),
+        rrc_camp_posture: posture.to_string(),
+        ul_power_headroom_db: ul_headroom_db.map(round1),
+        hw_offload_mode: hw_offload_mode.to_string(),
+        hw_offload_pct: hw_offload_pct.map(round1),
+        active_carriers,
+        total_bw_mhz: round1(total_bw_mhz),
+        mimo_rank,
+        dl_mcs: dl_mcs_detail.map(|m| m.mcs),
+        ul_mcs: ul_mcs_detail.map(|m| m.mcs),
+        dl_bler_pct: dl_bler_pct.map(round1),
+        sinr_db: sinr_db.map(round1),
+    }
+}
+
+/// Compute a `PhyCapacitySnapshot` from cached modem + dataplane state, updating the
+/// process-global `PhyCapacityTracker` for pre-congestion signal transitions.
+#[allow(dead_code)]
+pub fn compute_phy_capacity(
+    modem: &ModemSnapshot,
+    dp: &DataplaneSnapshot,
+    hw_offload_mode: &str,
+    hw_offload_pct: Option<f64>,
+) -> PhyCapacitySnapshot {
+    compute_phy_capacity_with_diag(modem, dp, None, None, hw_offload_mode, hw_offload_pct)
+}
+
+/// Like [`compute_phy_capacity`], enriched with live `PhyDiagnostics` (MCS, BLER,
+/// TX power headroom, active rank, RRC state) and `DspTelemetrySnapshot` (QMI TMD).
+pub fn compute_phy_capacity_with_diag(
+    modem: &ModemSnapshot,
+    dp: &DataplaneSnapshot,
+    phy: Option<&PhyDiagnostics>,
+    dsp: Option<&DspTelemetrySnapshot>,
+    hw_offload_mode: &str,
+    hw_offload_pct: Option<f64>,
+) -> PhyCapacitySnapshot {
+    let mut tracker = PHY_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+    compute_with_tracker(
+        modem,
+        dp,
+        phy,
+        dsp,
+        hw_offload_mode,
+        hw_offload_pct,
+        &mut tracker,
+        Instant::now(),
+    )
+}
+
+/// Synthesize the current `PhyCapacitySnapshot` directly from cached `AppState`
+/// and `dataplane::current_snapshot()` (zero AT commands or subprocess forks).
+pub async fn current_phy_capacity(app: &AppState) -> PhyCapacitySnapshot {
+    let modem = app.modem.read().await.clone();
+    let dp = crate::dataplane::current_snapshot().await;
+    let phy = app.phy_diag.read().await.clone();
+    let dsp = app.dsp_telemetry.read().await.clone();
+    let (mode, pct) = resolve_hw_offload(&dp);
+    compute_phy_capacity_with_diag(&modem, &dp, Some(&phy), Some(&dsp), mode, pct)
+}
+
+/// Append the 6 PHY capacity & hardware offload keys to `r10-modem-ctl status` output.
+pub fn append_r10_phy_offload_lines(out: &mut String, cap: &PhyCapacitySnapshot) {
+    let _ = writeln!(out, "dl_phy_ceiling_mbps={:.1}", cap.dl_phy_ceiling_mbps);
+    let _ = writeln!(out, "ul_phy_ceiling_mbps={:.1}", cap.ul_phy_ceiling_mbps);
+    let _ = writeln!(out, "pre_congestion_signal={}", cap.pre_congestion_signal);
+    match cap.ul_power_headroom_db {
+        Some(v) => {
+            let _ = writeln!(out, "ul_power_headroom_db={v:.1}");
+        }
+        None => out.push_str("ul_power_headroom_db=\n"),
+    }
+    let _ = writeln!(out, "hw_offload_mode={}", cap.hw_offload_mode);
+    match cap.hw_offload_pct {
+        Some(v) => {
+            let _ = writeln!(out, "hw_offload_pct={v:.1}");
+        }
+        None => out.push_str("hw_offload_pct=\n"),
+    }
+}
+
+fn ceiling_shifted_10pct(prev: f64, cur: f64) -> bool {
+    if prev <= 0.0 && cur <= 0.0 {
+        return false;
+    }
+    if prev <= 0.0 || cur <= 0.0 {
+        return true;
+    }
+    ((cur - prev).abs() / prev) >= SSE_CEILING_SHIFT_RATIO
+}
+
+fn should_push_sse_update(prev: &PhyCapacitySnapshot, cur: &PhyCapacitySnapshot) -> bool {
+    prev.pre_congestion_signal != cur.pre_congestion_signal
+        || prev.rrc_camp_posture != cur.rrc_camp_posture
+        || ceiling_shifted_10pct(prev.dl_phy_ceiling_mbps, cur.dl_phy_ceiling_mbps)
+        || ceiling_shifted_10pct(prev.ul_phy_ceiling_mbps, cur.ul_phy_ceiling_mbps)
+}
+
+/// `GET /api/v1/dataplane/phy-capacity`: fast JSON PHY capacity & pre-congestion snapshot.
+pub async fn get_phy_capacity(State(ctx): State<HttpCtx>) -> impl IntoResponse {
+    Json(current_phy_capacity(&ctx.app).await)
+}
+
+/// `GET /api/v1/dataplane/phy-capacity/stream`: keep-alive SSE stream pushing within
+/// `<= 100 ms` on any `pre_congestion_signal` change or `>= 10%` ceiling shift, plus `5 s` heartbeat.
+pub async fn stream_phy_capacity(State(ctx): State<HttpCtx>) -> impl IntoResponse {
+    let app = ctx.app;
+    let initial = current_phy_capacity(&app).await;
+    let stream = stream::unfold(
+        (app, Some(initial), None::<PhyCapacitySnapshot>, Instant::now()),
+        |(app, first, last, last_sent)| async move {
+            if let Some(snap) = first {
+                let ev = Event::default()
+                    .event("phy_capacity")
+                    .json_data(&snap)
+                    .unwrap_or_else(|_| Event::default().data("{}"));
+                return Some((Ok::<Event, Infallible>(ev), (app, None, Some(snap), Instant::now())));
+            }
+            let mut last_snap = last;
+            let mut last_push = last_sent;
+            loop {
+                tokio::time::sleep(SSE_POLL_INTERVAL).await;
+                let cur = current_phy_capacity(&app).await;
+                let changed = last_snap
+                    .as_ref()
+                    .is_none_or(|prev| should_push_sse_update(prev, &cur));
+                if changed || last_push.elapsed() >= SSE_HEARTBEAT_INTERVAL {
+                    let ev = Event::default()
+                        .event("phy_capacity")
+                        .json_data(&cur)
+                        .unwrap_or_else(|_| Event::default().data("{}"));
+                    last_snap = Some(cur);
+                    last_push = Instant::now();
+                    return Some((Ok::<Event, Infallible>(ev), (app, None, last_snap, last_push)));
+                }
+            }
+        },
+    );
+    Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(SSE_HEARTBEAT_INTERVAL)
+            .text("heartbeat"),
+    )
+}
+
+async fn send_rrc_wake_udp(ipv6_only: bool) -> Result<SocketAddr, String> {
+    let (bind_addr, target): (SocketAddr, SocketAddr) = if ipv6_only {
+        (
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+            SocketAddr::from((Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111), 53)),
+        )
+    } else {
+        (
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+            SocketAddr::from((Ipv4Addr::new(1, 1, 1, 1), 53)),
+        )
+    };
+    let sock = UdpSocket::bind(bind_addr)
+        .await
+        .map_err(|e| format!("UDP bind failed: {e}"))?;
+    tokio::time::timeout(Duration::from_secs(1), sock.send_to(&RRC_WAKE_PACKET, target))
+        .await
+        .map_err(|_| "UDP wake packet timed out".to_string())?
+        .map_err(|e| format!("UDP send failed: {e}"))?;
+    Ok(target)
+}
+
+/// `POST /api/v1/dataplane/rrc-wake`: non-disruptive 12-byte UDP wake packet to DNS/anycast
+/// target + 5G carrier re-sample. Refuses with `409 Conflict` if failover is active and
+/// the modem is already on active 5G.
+pub async fn post_rrc_wake(State(ctx): State<HttpCtx>) -> impl IntoResponse {
+    let current = current_phy_capacity(&ctx.app).await;
+    let on_active_5g = matches!(
+        current.rrc_camp_posture.as_str(),
+        "active_5g_sa" | "active_5g_endc"
+    );
+    if crate::obs::failover::is_active() && on_active_5g {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "status": "error",
+                "code": "failover_active_5g",
+                "error": "RRC wake refused: failover is active and modem is already on active 5G",
+                "capacity": current,
+            })),
+        )
+            .into_response();
+    }
+
+    let ipv6_only = {
+        let m = ctx.app.modem.read().await;
+        let has_v4 = m
+            .bearers
+            .iter()
+            .any(|b| b.ipv4.as_deref().is_some_and(|ip| !ip.is_empty() && ip != "0.0.0.0"));
+        let has_v6 = m
+            .bearers
+            .iter()
+            .any(|b| b.ipv6.as_deref().is_some_and(|ip| !ip.is_empty() && ip != "::"));
+        has_v6 && !has_v4
+    };
+
+    let target = match send_rrc_wake_udp(ipv6_only).await {
+        Ok(addr) => addr.to_string(),
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({
+                    "status": "error",
+                    "error": e,
+                    "capacity": current,
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    ctx.app.wake_rf_loop();
+    #[cfg(not(test))]
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let refreshed = current_phy_capacity(&ctx.app).await;
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "status": "ok",
+            "woke": true,
+            "sentBytes": RRC_WAKE_PACKET.len(),
+            "target": target,
+            "capacity": refreshed,
+        })),
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        parsers::{ServingCellInfo, TempSensor},
+        qmi::{dsp::TmdDeviceInfo, nas::SysInfoSnapshot},
+        radio_tuning::{RrcStateInfo, TxPowerDetail},
+    };
+
+    fn nr_sa_modem(band: &str, duplex: &str, bw_mhz: f64, sinr: f64, mimo_layers: u8) -> ModemSnapshot {
+        let mut m = ModemSnapshot {
+            answering: Some(true),
+            serving: Some(ServingCellInfo {
+                state: "CONNECT".into(),
+                rat: "NR5G-SA".into(),
+                duplex_mode: duplex.into(),
+                band: band.into(),
+                dl_bandwidth_mhz: Some(bw_mhz),
+                ul_bandwidth_mhz: Some(bw_mhz),
+                sinr: Some(sinr),
+                ..Default::default()
+            }),
+            carriers: vec![CarrierComponent {
+                role: "PCC".into(),
+                arfcn: 521_310,
+                bandwidth_code: 14,
+                bandwidth_mhz: Some(bw_mhz),
+                band: band.into(),
+                pci: Some(589),
+                pcell_state: Some(1),
+                ul_configured: true,
+                ul_arfcn: Some(521_310),
+                ul_bandwidth_mhz: Some(bw_mhz),
+                dl_mimo_layers: Some(mimo_layers),
+                ul_mimo_layers: Some(1),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        m.identity.cfun = 1;
+        m
+    }
+
+    #[test]
+    fn tdd_and_fdd_ceilings_reflect_slot_ratios_mimo_mcs_sinr_and_bler() {
+        let dp = DataplaneSnapshot::default();
+        let now = Instant::now();
+
+        // 100 MHz TDD n41, 4x4 MIMO, MCS 27 (7.4063 bps/Hz), 0% BLER
+        let m_tdd = nr_sa_modem("n41", "TDD", 100.0, 22.0, 4);
+        let phy_mcs = PhyDiagnostics {
+            nr5g_active_rank: Some(4),
+            nr5g_dl_mcs: Some(McsDetail { mcs: 27, mod_order: 3, modulation: "256QAM".into() }),
+            nr5g_ul_mcs: Some(McsDetail { mcs: 20, mod_order: 2, modulation: "64QAM".into() }),
+            nr5g_dl_bler: Some(0.0),
+            ..Default::default()
+        };
+        let mut tr = PhyCapacityTracker::default();
+        let cap_tdd = compute_with_tracker(&m_tdd, &dp, Some(&phy_mcs), None, "ipav5", Some(98.5), &mut tr, now);
+        // Expected DL: 100 * 0.75 * 4 * 7.4063 * 0.86 = 1910.8 Mbps
+        assert!((cap_tdd.dl_phy_ceiling_mbps - 1910.8).abs() < 1.0, "{cap_tdd:?}");
+        // Expected UL: 100 * 0.25 * 1 * 5.3320 * 0.92 = 122.6 Mbps
+        assert!((cap_tdd.ul_phy_ceiling_mbps - 122.6).abs() < 1.0, "{cap_tdd:?}");
+        assert_eq!(cap_tdd.active_carriers, 1);
+        assert_eq!(cap_tdd.total_bw_mhz, 100.0);
+        assert_eq!(cap_tdd.mimo_rank, 4);
+        assert_eq!(cap_tdd.dl_mcs, Some(27));
+        assert_eq!(cap_tdd.ul_mcs, Some(20));
+
+        // 20% BLER scales ceiling down by 0.8x
+        let mut phy_bler = phy_mcs.clone();
+        phy_bler.nr5g_dl_bler = Some(20.0);
+        let cap_bler = compute_with_tracker(&m_tdd, &dp, Some(&phy_bler), None, "ipav5", Some(98.5), &mut tr, now);
+        assert!((cap_bler.dl_phy_ceiling_mbps - cap_tdd.dl_phy_ceiling_mbps * 0.8).abs() < 1.0, "{cap_bler:?}");
+
+        // FDD n71 (20 MHz, 2x2 MIMO) uses 100% DL / 100% UL slot ratio and SINR fallback when MCS is None
+        let m_fdd = nr_sa_modem("n71", "FDD", 20.0, 15.0, 2);
+        let mut tr_fdd = PhyCapacityTracker::default();
+        let cap_fdd = compute_with_tracker(&m_fdd, &dp, None, None, "sfe", None, &mut tr_fdd, now);
+        let se_15db = sinr_spectral_efficiency(15.0);
+        let want_dl = round1(20.0 * 1.0 * 2.0 * se_15db * NR_DL_OVERHEAD);
+        let want_ul = round1(20.0 * 1.0 * 1.0 * se_15db * NR_UL_OVERHEAD);
+        assert_eq!(cap_fdd.dl_phy_ceiling_mbps, want_dl);
+        assert_eq!(cap_fdd.ul_phy_ceiling_mbps, want_ul);
+        assert_eq!(cap_fdd.dl_mcs, None);
+        assert_eq!(cap_fdd.sinr_db, Some(15.0));
+    }
+
+    #[test]
+    fn detects_all_six_pre_congestion_signals() {
+        let dp = DataplaneSnapshot::default();
+        let t0 = Instant::now();
+
+        // 1. "none"
+        let mut m = nr_sa_modem("n41", "TDD", 100.0, 20.0, 4);
+        m.carriers.push(CarrierComponent {
+            role: "SCC".into(),
+            arfcn: 501_390,
+            bandwidth_mhz: Some(80.0),
+            band: "n41".into(),
+            pcell_state: Some(2),
+            dl_mimo_layers: Some(4),
+            ..Default::default()
+        });
+        let mut tr = PhyCapacityTracker::default();
+        let c0 = compute_with_tracker(&m, &dp, None, None, "ipav5", Some(99.0), &mut tr, t0);
+        assert_eq!(c0.pre_congestion_signal, "none");
+        assert_eq!(c0.active_carriers, 2);
+
+        // 2. "scc_deactivated" (SCC drops from 1 -> 0)
+        m.carriers[1].pcell_state = Some(0);
+        let c1 = compute_with_tracker(&m, &dp, None, None, "ipav5", Some(99.0), &mut tr, t0 + Duration::from_millis(200));
+        assert_eq!(c1.pre_congestion_signal, "scc_deactivated");
+        assert_eq!(c1.active_carriers, 1);
+
+        // 3. "mimo_rank_drop" (rank drops 4 -> 2)
+        m.carriers[0].dl_mimo_layers = Some(2);
+        let c2 = compute_with_tracker(&m, &dp, None, None, "ipav5", Some(99.0), &mut tr, t0 + Duration::from_millis(400));
+        assert_eq!(c2.pre_congestion_signal, "mimo_rank_drop");
+
+        // 4. "sinr_collapse" (>= 6.0 dB drop within <= 2 s: 20 dB -> 12 dB)
+        m.serving.as_mut().unwrap().sinr = Some(12.0);
+        let c3 = compute_with_tracker(&m, &dp, None, None, "ipav5", Some(99.0), &mut tr, t0 + Duration::from_millis(800));
+        assert_eq!(c3.pre_congestion_signal, "sinr_collapse");
+
+        // 5. "ul_power_limited" (headroom_db <= 2.0)
+        let phy_ul = PhyDiagnostics {
+            nr5g_active_rank: Some(2),
+            nr5g_tx_pwr_detail: Some(TxPowerDetail {
+                pusch_dbm: 25,
+                pucch_dbm: 20,
+                max_dbm: 26,
+                srs_dbm: 0,
+                headroom_db: 1,
+            }),
+            ..Default::default()
+        };
+        let c4 = compute_with_tracker(&m, &dp, Some(&phy_ul), None, "ipav5", Some(99.0), &mut tr, t0 + Duration::from_secs(4));
+        assert_eq!(c4.pre_congestion_signal, "ul_power_limited");
+        assert_eq!(c4.ul_power_headroom_db, Some(1.0));
+
+        // 6. "thermal_throttle" (highest priority via QMI TMD or thermal sensor)
+        let dsp = DspTelemetrySnapshot {
+            any_throttling: true,
+            tmd_devices: vec![TmdDeviceInfo {
+                name: "pa".into(),
+                max_level: 3,
+                current_level: 2,
+                requested_level: 2,
+                throttling: true,
+            }],
+            ..Default::default()
+        };
+        let c5 = compute_with_tracker(&m, &dp, Some(&phy_ul), Some(&dsp), "ipav5", Some(99.0), &mut tr, t0 + Duration::from_secs(5));
+        assert_eq!(c5.pre_congestion_signal, "thermal_throttle");
+
+        // Fallback thermal sensor >= 85 C also triggers thermal_throttle
+        m.thermals.push(TempSensor { sensor: "pa".into(), celsius: 86.5, domain: "rf".into() });
+        let c6 = compute_with_tracker(&m, &dp, None, None, "ipav5", None, &mut tr, t0 + Duration::from_secs(6));
+        assert_eq!(c6.pre_congestion_signal, "thermal_throttle");
+    }
+
+    #[test]
+    fn derives_all_five_rrc_camp_postures() {
+        let mut dp = DataplaneSnapshot::default();
+        let now = Instant::now();
+        let mut tr = PhyCapacityTracker::default();
+
+        // 1. "offline"
+        let offline_m = ModemSnapshot::default();
+        let c_off = compute_with_tracker(&offline_m, &dp, None, None, "software", None, &mut tr, now);
+        assert_eq!(c_off.rrc_camp_posture, "offline");
+        assert_eq!(c_off.dl_phy_ceiling_mbps, 0.0);
+
+        // 2. "active_5g_sa"
+        let sa_m = nr_sa_modem("n41", "TDD", 100.0, 18.0, 4);
+        assert_eq!(derive_rrc_camp_posture(&sa_m, &dp, None), "active_5g_sa");
+
+        // 3. "active_5g_endc"
+        let mut endc_m = ModemSnapshot {
+            answering: Some(true),
+            serving: Some(ServingCellInfo {
+                state: "CONNECT".into(),
+                rat: "NR5G-NSA".into(),
+                band: "B66".into(),
+                nsa_nr5g_band: Some("n41".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        endc_m.identity.cfun = 1;
+        assert_eq!(derive_rrc_camp_posture(&endc_m, &dp, None), "active_5g_endc");
+
+        // 4. "idle_lte_anchor_5g_ready"
+        let mut lte_idle = ModemSnapshot {
+            answering: Some(true),
+            serving: Some(ServingCellInfo {
+                state: "NOCONN".into(),
+                rat: "LTE".into(),
+                band: "B66".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        lte_idle.identity.cfun = 1;
+        dp.nas_sys = Some(SysInfoSnapshot {
+            lte_srv_status: Some(2),
+            lte_ps_attached: true,
+            endc_available: Some(true),
+            restrict_dcnr: Some(false),
+            registered: true,
+            rat: "NR5G-NSA",
+            ..Default::default()
+        });
+        let phy_idle = PhyDiagnostics {
+            rrc_state: Some(RrcStateInfo { rat: "LTE".into(), state_code: 1, state_name: "Idle".into() }),
+            ..Default::default()
+        };
+        assert_eq!(
+            derive_rrc_camp_posture(&lte_idle, &dp, Some(&phy_idle)),
+            "idle_lte_anchor_5g_ready"
+        );
+
+        // 5. "lte_only"
+        dp.nas_sys = Some(SysInfoSnapshot {
+            lte_srv_status: Some(2),
+            lte_ps_attached: true,
+            endc_available: Some(false),
+            registered: true,
+            rat: "LTE",
+            ..Default::default()
+        });
+        assert_eq!(derive_rrc_camp_posture(&lte_idle, &dp, Some(&phy_idle)), "lte_only");
+    }
+
+    #[test]
+    fn appends_exact_six_r10_phy_offload_lines() {
+        let cap = PhyCapacitySnapshot {
+            updated_at_ms: 1000,
+            dl_phy_ceiling_mbps: 1420.5,
+            ul_phy_ceiling_mbps: 118.2,
+            pre_congestion_signal: "ul_power_limited".into(),
+            rrc_camp_posture: "active_5g_sa".into(),
+            ul_power_headroom_db: Some(1.5),
+            hw_offload_mode: "ipav5".into(),
+            hw_offload_pct: Some(98.4),
+            active_carriers: 2,
+            total_bw_mhz: 140.0,
+            mimo_rank: 4,
+            dl_mcs: Some(24),
+            ul_mcs: Some(18),
+            dl_bler_pct: Some(1.2),
+            sinr_db: Some(19.5),
+        };
+        let mut out = String::new();
+        append_r10_phy_offload_lines(&mut out, &cap);
+        assert_eq!(
+            out,
+            "dl_phy_ceiling_mbps=1420.5\n\
+             ul_phy_ceiling_mbps=118.2\n\
+             pre_congestion_signal=ul_power_limited\n\
+             ul_power_headroom_db=1.5\n\
+             hw_offload_mode=ipav5\n\
+             hw_offload_pct=98.4\n"
+        );
+
+        // Missing optional fields render as empty values (matching r10-modem-ctl status contract).
+        let mut cap_none = cap;
+        cap_none.ul_power_headroom_db = None;
+        cap_none.hw_offload_pct = None;
+        let mut out2 = String::new();
+        append_r10_phy_offload_lines(&mut out2, &cap_none);
+        assert!(out2.contains("ul_power_headroom_db=\n"), "{out2}");
+        assert!(out2.contains("hw_offload_pct=\n"), "{out2}");
+        assert_eq!(out2.lines().count(), 6);
+    }
+
+    #[test]
+    fn sse_update_triggers_on_signal_change_or_10pct_ceiling_shift() {
+        let base = PhyCapacitySnapshot {
+            updated_at_ms: 1,
+            dl_phy_ceiling_mbps: 1000.0,
+            ul_phy_ceiling_mbps: 100.0,
+            pre_congestion_signal: "none".into(),
+            rrc_camp_posture: "active_5g_sa".into(),
+            ul_power_headroom_db: Some(8.0),
+            hw_offload_mode: "ipav5".into(),
+            hw_offload_pct: Some(99.0),
+            active_carriers: 2,
+            total_bw_mhz: 140.0,
+            mimo_rank: 4,
+            dl_mcs: Some(22),
+            ul_mcs: Some(16),
+            dl_bler_pct: Some(0.5),
+            sinr_db: Some(18.0),
+        };
+        let mut small = base.clone();
+        small.dl_phy_ceiling_mbps = 950.0; // 5% shift
+        assert!(!should_push_sse_update(&base, &small));
+
+        let mut big_dl = base.clone();
+        big_dl.dl_phy_ceiling_mbps = 890.0; // 11% shift
+        assert!(should_push_sse_update(&base, &big_dl));
+
+        let mut sig = base.clone();
+        sig.pre_congestion_signal = "sinr_collapse".into();
+        assert!(should_push_sse_update(&base, &sig));
+    }
+}

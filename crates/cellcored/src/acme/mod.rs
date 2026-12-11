@@ -862,6 +862,75 @@ async fn append_log(msg: impl Into<String>) {
     }
 }
 
+/// Returns `true` if `ip` is a non-public / internal address that must be
+/// rejected during ACME HTTP-01 preflight to prevent internal SSRF probing:
+/// loopback (`127.0.0.0/8`, `::1`), RFC1918 (`10/8`, `172.16/12`, `192.168/16`),
+/// CGNAT (`100.64.0.0/10`), link-local (`169.254/16`, `fe80::/10`), ULA (`fc00::/7`),
+/// unspecified/broadcast/multicast, and IPv4-mapped IPv6 equivalents.
+pub fn is_forbidden_http01_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            let is_cgnat = o[0] == 100 && (o[1] & 0xc0) == 64;
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || is_cgnat
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_forbidden_http01_ip(std::net::IpAddr::V4(v4));
+            }
+            let seg0 = v6.segments()[0];
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_link_local
+                || is_ula
+        }
+    }
+}
+
+/// Validate a resolved set of IPs for an ACME HTTP-01 target domain.
+pub fn validate_http01_ips(domain: &str, ips: &[std::net::IpAddr]) -> Result<(), String> {
+    if ips.is_empty() {
+        return Err(format!("HTTP-01 preflight failed: '{domain}' did not resolve to any IP address"));
+    }
+    for &ip in ips {
+        if is_forbidden_http01_ip(ip) {
+            return Err(format!(
+                "HTTP-01 preflight refused '{domain}': resolved to private/internal IP {ip}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Resolve `domain` and refuse loopback, RFC1918, CGNAT, link-local, or ULA IPs
+/// before attempting HTTP-01 validation.
+pub async fn preflight_http01_domain(domain: &str) -> Result<Vec<std::net::IpAddr>, String> {
+    if let Ok(ip) = domain.parse::<std::net::IpAddr>() {
+        validate_http01_ips(domain, &[ip])?;
+        return Ok(vec![ip]);
+    }
+    let addrs = tokio::net::lookup_host((domain, 80))
+        .await
+        .map_err(|e| format!("HTTP-01 preflight DNS lookup failed for '{domain}': {e}"))?;
+    let mut ips = Vec::new();
+    for sa in addrs {
+        if !ips.contains(&sa.ip()) {
+            ips.push(sa.ip());
+        }
+    }
+    validate_http01_ips(domain, &ips)?;
+    Ok(ips)
+}
+
 pub async fn issue_certificate(mut cfg: AcmeConfig) -> Result<String, String> {
     let _guard = issue_lock()
         .try_lock()
@@ -882,6 +951,9 @@ pub async fn issue_certificate(mut cfg: AcmeConfig) -> Result<String, String> {
         }
         if clean.starts_with("*.") && cfg.validation == ValidationMethod::Http01 {
             return Err("Wildcard domains (*.example.com) require DNS-01 validation".into());
+        }
+        if cfg.validation == ValidationMethod::Http01 {
+            preflight_http01_domain(clean).await?;
         }
     }
 
@@ -1508,8 +1580,9 @@ fn parse_dns_provider_cli(s: &str) -> Result<DnsProvider, String> {
         "desec" => Ok(DnsProvider::Desec),
         "rfc2136" | "knot" | "nsupdate" => Ok(DnsProvider::Rfc2136),
         "webhook" => Ok(DnsProvider::Webhook),
+        "zonecore" => Ok(DnsProvider::Zonecore),
         other => Err(format!(
-            "unsupported --dns-provider {other:?} (allowed: cloudflare, route53, digitalocean, hetzner, porkbun, duckdns, desec, rfc2136, webhook)"
+            "unsupported --dns-provider {other:?} (allowed: cloudflare, route53, digitalocean, hetzner, porkbun, duckdns, desec, rfc2136, webhook, zonecore)"
         )),
     }
 }
@@ -1647,7 +1720,7 @@ fn print_acme_cli_usage() {
          \x20   --domains <d1,d2>\n\
          \x20   --validation <dns-01|http-01>\n\
          \x20   --eab-kid <kid> --eab-hmac <key> | --clear-eab\n\
-         \x20   --dns-provider <cloudflare|route53|digitalocean|hetzner|porkbun|duckdns|desec|rfc2136|webhook>\n\
+         \x20   --dns-provider <cloudflare|route53|digitalocean|hetzner|porkbun|duckdns|desec|rfc2136|webhook|zonecore>\n\
          \x20   --dns-cred <KEY=VALUE> (repeatable)\n\
          \x20   --propagation <5..300> --renew-days <1..60>\n\
          \x20 issue                Issue or renew certificate now (uses running daemon IPC if active)\n\
@@ -2120,5 +2193,59 @@ mod tests {
             assert!(!final_cfg.enabled, "account_urls update must never re-enable after reset");
             assert!(final_cfg.account_urls.is_empty());
         });
+    }
+
+    #[test]
+    fn http01_ssrf_guard_rejects_internal_and_allows_public_ips() {
+        let forbidden = [
+            "127.0.0.1",
+            "127.255.255.254",
+            "10.0.0.1",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.120.240",
+            "100.64.0.1",
+            "100.127.255.254",
+            "169.254.169.254",
+            "0.0.0.0",
+            "::1",
+            "fe80::1",
+            "fc00::1",
+            "fd12:3456:789a::1",
+            "::ffff:127.0.0.1",
+            "::ffff:192.168.1.1",
+            "::ffff:100.64.0.1",
+        ];
+        for s in forbidden {
+            let ip: std::net::IpAddr = s.parse().unwrap();
+            assert!(is_forbidden_http01_ip(ip), "{s} must be refused");
+            assert!(validate_http01_ips("internal.test", &[ip]).is_err(), "{s}");
+        }
+
+        let allowed = [
+            "1.1.1.1",
+            "8.8.8.8",
+            "100.63.255.255",
+            "100.128.0.1",
+            "172.15.255.255",
+            "172.32.0.1",
+            "2606:4700:4700::1111",
+        ];
+        for s in allowed {
+            let ip: std::net::IpAddr = s.parse().unwrap();
+            assert!(!is_forbidden_http01_ip(ip), "{s} should be allowed");
+            assert!(validate_http01_ips("public.example.com", &[ip]).is_ok(), "{s}");
+        }
+
+        // Mixed resolution (one public + one private) must still fail closed.
+        let mixed = [
+            "1.1.1.1".parse::<std::net::IpAddr>().unwrap(),
+            "192.168.224.1".parse::<std::net::IpAddr>().unwrap(),
+        ];
+        assert!(validate_http01_ips("split.example.com", &mixed).is_err());
+        assert!(validate_http01_ips("empty.example.com", &[]).is_err());
+
+        // ZoneCore CLI provider parses cleanly.
+        assert_eq!(parse_dns_provider_cli("zonecore"), Ok(DnsProvider::Zonecore));
     }
 }

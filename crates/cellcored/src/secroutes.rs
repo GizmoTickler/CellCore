@@ -225,13 +225,13 @@ mod tests {
     /// sources so a route added anywhere is covered automatically.
     fn declared_routes() -> Vec<(Method, String)> {
         let sources = [
-            ("", include_str!("http.rs")),
+            ("", include_str!("http/router.rs")),
             ("/api/v1/admin", include_str!("admin/mod.rs")),
             ("", include_str!("secroutes.rs")),
             ("", include_str!("obs/api.rs")),
             ("/api/v1/system/config-backup", include_str!("appbackup.rs")),
             ("", include_str!("vpn/mod.rs")),
-            ("", include_str!("dataplane.rs")),
+            ("", include_str!("dataplane/config.rs")),
         ];
         let mut out = Vec::new();
         for (prefix, src) in sources {
@@ -253,7 +253,13 @@ mod tests {
                 };
                 let body = chunk.split(".route(").next().unwrap_or(chunk);
                 let body = body.split("\n        .").next().unwrap_or(body);
-                for (needle, m) in [("get(", Method::GET), ("post(", Method::POST), ("put(", Method::PUT), ("delete(", Method::DELETE)] {
+                for (needle, m) in [
+                    ("get(", Method::GET),
+                    ("post(", Method::POST),
+                    ("put(", Method::PUT),
+                    ("delete(", Method::DELETE),
+                    ("patch(", Method::PATCH),
+                ] {
                     let hit = body.match_indices(needle).any(|(i, _)| i == 0 || !body.as_bytes()[i - 1].is_ascii_alphanumeric() && body.as_bytes()[i - 1] != b'_');
                     if hit {
                         out.push((m, path.clone()));
@@ -478,5 +484,250 @@ mod tests {
             assert!(!all.contains(secret), "{secret} leaked: {all}");
         }
         assert!(all.contains("/api/v1/system/password") && all.contains("/api/v1/modem/imei"));
+    }
+
+    #[tokio::test]
+    async fn route_auth_policy_gate() {
+        use crate::{
+            auth::now_secs,
+            paths::{TEST_ENV, TestSandbox},
+            totp::{
+                TOTP_HEADER, TOTP_STATE_PATH, TotpAlgorithm, TotpConfig, base32_encode, format_totp,
+                is_step_up_required_path, totp_code_at,
+            },
+        };
+
+        let sbx = TestSandbox::new("route-auth-policy-gate");
+        TEST_ENV
+            .scope(sbx.env(), async {
+                let state_dir = sbx.root.join("state");
+                std::fs::create_dir_all(&state_dir).unwrap();
+                let auth = AuthStore::new(state_dir.join("sessions"));
+                let app = AppState::for_tests(state_dir, auth.clone());
+                let ctx = HttpCtx {
+                    app: app.clone(),
+                    proxy: Client::builder(TokioExecutor::new()).build_http(),
+                    enforce_uhttpd_loopback: true,
+                };
+                let t = T {
+                    router: build_router(ctx),
+                    app,
+                    auth,
+                };
+
+                let routes: Vec<(Method, String)> = declared_routes()
+                    .into_iter()
+                    .filter(|(_, p)| p.starts_with("/api/v1/"))
+                    .collect();
+                assert!(routes.len() > 80, "expected > 80 /api/v1/* routes, found {}", routes.len());
+
+                let public = [
+                    "/api/v1/auth/status",
+                    "/api/v1/auth/login",
+                    "/api/v1/public/preview",
+                ];
+                let protected: Vec<&(Method, String)> = routes
+                    .iter()
+                    .filter(|(_, p)| !public.contains(&p.as_str()))
+                    .collect();
+                assert!(protected.len() > 75, "expected > 75 protected routes, found {}", protected.len());
+
+                // 1. Unauthenticated rejection: every protected /api/v1/* route must return 401
+                //    when called with no session cookie and no Bearer token.
+                for (m, p) in &protected {
+                    let uri = p.replace("{id}", "0123456789abcdef");
+                    let body = if *m == Method::GET { "" } else { "{}" };
+                    let (status, v) = send(&t, m.clone(), &uri, &[], body, PEER).await;
+                    assert_eq!(
+                        status,
+                        StatusCode::UNAUTHORIZED,
+                        "unauthenticated {m} {p} must return 401, got {status}: {v}"
+                    );
+                }
+
+                // 2. TokenKind::Read write-rejection: every non-GET protected /api/v1/* route
+                //    must return 403 when called with a valid Read Bearer token.
+                let (_, read_tok) = t.app.tokens.create("gate-reader", TokenKind::Read, None).unwrap();
+                let read_auth = format!("Bearer {read_tok}");
+                let mut write_routes = 0usize;
+                for (m, p) in &protected {
+                    if *m == Method::GET {
+                        continue;
+                    }
+                    write_routes += 1;
+                    let uri = p.replace("{id}", "0123456789abcdef");
+                    let (status, v) =
+                        send(&t, m.clone(), &uri, &[("authorization", &read_auth)], "{}", PEER).await;
+                    assert_eq!(
+                        status,
+                        StatusCode::FORBIDDEN,
+                        "TokenKind::Read reached mutating {m} {p}: {status} {v}"
+                    );
+                }
+                assert!(write_routes > 40, "expected > 40 mutating routes, found {write_routes}");
+
+                // 3. CSRF enforcement on session mutations: middleware checks constant-time
+                //    `x-qm-csrf` matching `session.csrf_token` on every mutating method.
+                let sess = t.auth.create_session().await.unwrap();
+                let cookie = format!("qm_session={}", sess.token);
+                for (m, p) in &protected {
+                    if *m == Method::GET {
+                        continue;
+                    }
+                    let uri = p.replace("{id}", "0123456789abcdef");
+                    // Missing x-qm-csrf must be rejected with 403 before any handler runs.
+                    let (status, v) =
+                        send(&t, m.clone(), &uri, &[("cookie", &cookie)], "{}", PEER).await;
+                    assert_eq!(
+                        status,
+                        StatusCode::FORBIDDEN,
+                        "session {m} {p} without x-qm-csrf must return 403, got {status}: {v}"
+                    );
+                    assert_eq!(v["error"], "CSRF check failed", "{m} {p}: {v}");
+                }
+                // Mismatched x-qm-csrf (even with cross-site Origin/Sec-Fetch-Site) must also fail.
+                for (m, p) in [
+                    (Method::POST, "/api/v1/security/tokens"),
+                    (Method::DELETE, "/api/v1/security/tokens/0123456789abcdef"),
+                    (Method::POST, "/api/v1/modem/refresh"),
+                    (Method::PUT, "/api/v1/admin/cron"),
+                ] {
+                    let (status, v) = send(
+                        &t,
+                        m.clone(),
+                        p,
+                        &[
+                            ("cookie", &cookie),
+                            ("x-qm-csrf", "wrong-csrf-token"),
+                            ("origin", "https://evil.example"),
+                            ("sec-fetch-site", "cross-site"),
+                        ],
+                        "{}",
+                        PEER,
+                    )
+                    .await;
+                    assert_eq!(
+                        status,
+                        StatusCode::FORBIDDEN,
+                        "session {m} {p} with mismatched x-qm-csrf must return 403, got {status}: {v}"
+                    );
+                    assert_eq!(v["error"], "CSRF check failed", "{m} {p}: {v}");
+                }
+
+                // 4. TOTP step-up enforcement: arm TOTP in the sandbox with a known secret and
+                //    verify every destructive step-up route rejects missing X-CellCore-Totp with
+                //    exact JSON `{"status":"error","error":"totp_required"}` and passes the TOTP
+                //    gate when a valid X-CellCore-Totp code is presented.
+                let secret = b"12345678901234567890";
+                let arm_totp = || {
+                    let cfg = TotpConfig {
+                        enabled: true,
+                        pending: false,
+                        secret_b32: base32_encode(secret),
+                        algorithm: TotpAlgorithm::Sha1,
+                        digits: 6,
+                        period_secs: 30,
+                        last_used_step: None,
+                        recovery_code_hashes: Vec::new(),
+                        enrolled_at: Some(now_secs()),
+                    };
+                    sbx.write(TOTP_STATE_PATH, serde_json::to_vec_pretty(&cfg).unwrap());
+                };
+                arm_totp();
+
+                let expected_totp_err = serde_json::json!({
+                    "status": "error",
+                    "error": "totp_required",
+                });
+                let step_up_routes = [
+                    ("/api/v1/modem/imei", "{}"),
+                    ("/api/v1/modem/at", "{}"),
+                    ("/api/v1/system/firmware-ab/flash", "{}"),
+                    ("/api/v1/system/firmware-ab/switch", r#"{"slot":"invalid"}"#),
+                    ("/api/v1/system/factory-reset", "{}"),
+                ];
+                let mut live_step_up_checked = 0usize;
+                for (path, body) in step_up_routes {
+                    assert!(
+                        is_step_up_required_path(&Method::POST, path, None),
+                        "TOTP step-up policy must cover POST {path}"
+                    );
+                    let mounted = routes
+                        .iter()
+                        .any(|(m, p)| *m == Method::POST && p == path);
+                    if !mounted {
+                        // Defensive policy path not yet mounted in router: confirm router returns 404.
+                        let (status, _) = send(
+                            &t,
+                            Method::POST,
+                            path,
+                            &[("cookie", &cookie), ("x-qm-csrf", &sess.csrf_token)],
+                            body,
+                            PEER,
+                        )
+                        .await;
+                        assert_eq!(status, StatusCode::NOT_FOUND, "unmounted {path} should 404");
+                        continue;
+                    }
+
+                    // Fresh un-elevated session + valid CSRF + NO X-CellCore-Totp -> 403 totp_required.
+                    let step_sess = t.auth.create_session().await.unwrap();
+                    let step_cookie = format!("qm_session={}", step_sess.token);
+                    let (status, v) = send(
+                        &t,
+                        Method::POST,
+                        path,
+                        &[("cookie", &step_cookie), ("x-qm-csrf", &step_sess.csrf_token)],
+                        body,
+                        PEER,
+                    )
+                    .await;
+                    assert_eq!(
+                        status,
+                        StatusCode::FORBIDDEN,
+                        "armed TOTP must reject POST {path} without {TOTP_HEADER}: {v}"
+                    );
+                    assert_eq!(
+                        v, expected_totp_err,
+                        "POST {path} without {TOTP_HEADER} returned wrong body: {v}"
+                    );
+
+                    // Reset last_used_step so each route independently exercises header verification
+                    // (without relying on cached session elevation or hitting replay rejection).
+                    arm_totp();
+                    let code = format_totp(
+                        totp_code_at(secret, now_secs(), 30, 6, TotpAlgorithm::Sha1),
+                        6,
+                    );
+                    let (status, v) = send(
+                        &t,
+                        Method::POST,
+                        path,
+                        &[
+                            ("cookie", &step_cookie),
+                            ("x-qm-csrf", &step_sess.csrf_token),
+                            (TOTP_HEADER, &code),
+                        ],
+                        body,
+                        PEER,
+                    )
+                    .await;
+                    assert!(
+                        !(status == StatusCode::FORBIDDEN && v["error"] == "totp_required"),
+                        "POST {path} with valid {TOTP_HEADER} must pass TOTP gate, got {status}: {v}"
+                    );
+                    assert_ne!(
+                        status,
+                        StatusCode::UNAUTHORIZED,
+                        "POST {path} with valid session + {TOTP_HEADER} must not 401: {v}"
+                    );
+                    live_step_up_checked += 1;
+                }
+                assert!(
+                    live_step_up_checked >= 4,
+                    "expected >= 4 mounted TOTP step-up routes tested, got {live_step_up_checked}"
+                );
+            })
+            .await;
     }
 }

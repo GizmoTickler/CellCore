@@ -199,7 +199,8 @@ impl RadioSnapshot {
 }
 
 /// The cell locks as the daemon records them (`QNWLOCK` parameter strings,
-/// empty = unlocked) with their keep-across-reboot flags.
+/// empty = unlocked, plus `nr5g_earfcn_lock` frequency lock list) with their
+/// keep-across-reboot flags.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CellLockSnapshot {
@@ -207,16 +208,20 @@ pub struct CellLockSnapshot {
     pub nr5g: String,
     pub lte_persist: bool,
     pub nr5g_persist: bool,
+    #[serde(default)]
+    pub nr_arfcn: Vec<String>,
 }
 
 impl CellLockSnapshot {
     pub async fn read(app: &AppState) -> Self {
+        let nr_arfcn = crate::radio_tuning::cached_nr_arfcn_lock(app).await;
         let s = app.settings.read().await;
         CellLockSnapshot {
             lte: s.cell_lock_lte.clone(),
             nr5g: s.cell_lock_nr5g.clone(),
             lte_persist: s.cell_lock_lte_persist,
             nr5g_persist: s.cell_lock_nr5g_persist,
+            nr_arfcn,
         }
     }
 }
@@ -548,26 +553,60 @@ fn finish(app: &AppState, id: &str, outcome: &'static str, reason: &'static str,
     });
 }
 
-/// Why the cellular link counts as down for keeping a radio trial, or `None`
-/// when it is up or cannot be told. Keeping a change that took the link down
-/// makes the outage permanent, so the confirm route asks for `force` then.
+/// Maximum telemetry snapshot age (2 min) before `/dev/smd11` + QRTR are
+/// considered wedged/stale for non-forced trial confirmation.
+pub const LINK_SNAPSHOT_STALE_MS: u64 = 120_000;
+
+/// Pure link-down verdict used by [`link_down_reason`].
 ///
-/// Mirrors the console's link verdict (`src/lib/link-verdict.ts`): no serving
-/// cell, or a data session reported and none of its bearers connected. Only a
-/// snapshot from a modem that answered its last poll is judged: a silent AT
-/// channel says nothing about the radio, and then nothing is refused.
-pub fn link_down_reason(m: &crate::state::ModemSnapshot) -> Option<&'static str> {
-    if m.answering != Some(true) {
-        return None;
+/// Rejects non-forced `Keep` when:
+/// - `Native` WDS has no connected IPv4/IPv6 bearer,
+/// - `/dev/smd11` is not answering (`answering == Some(false)`) or telemetry is stale,
+/// - there is no serving cell,
+/// - `CFUN != 1` (radio offline / airplane mode),
+/// - or a data session is reported with no connected bearer.
+pub(crate) fn link_down_reason_with(
+    m: &crate::state::ModemSnapshot,
+    now_mono_ms: u64,
+    native_mode: bool,
+    native_wds_connected: bool,
+) -> Option<&'static str> {
+    if native_mode && !native_wds_connected {
+        return Some("no native WDS bearer");
+    }
+    match m.answering {
+        Some(false) => return Some("modem not answering"),
+        None => return None,
+        Some(true) => {}
+    }
+    if m.updated_mono_ms > 0
+        && now_mono_ms.saturating_sub(m.updated_mono_ms) > LINK_SNAPSHOT_STALE_MS
+    {
+        return Some("modem telemetry stale");
     }
     if no_serving_cell(m) {
         return Some("no serving cell");
+    }
+    if m.identity.cfun != 1 {
+        return Some("radio offline (CFUN != 1)");
     }
     let session_down = !m.bearers.is_empty()
         && !m.bearers.iter().any(|b| {
             b.status.eq_ignore_ascii_case("CONNECTED") || b.ipv4.is_some() || b.ipv6.is_some()
         });
     session_down.then_some("no data session")
+}
+
+/// Why the cellular link counts as down for keeping a radio trial, or `None`
+/// when it is up or cannot be told. Keeping a change that took the link down
+/// makes the outage permanent, so the confirm route asks for `force` then.
+pub fn link_down_reason(m: &crate::state::ModemSnapshot) -> Option<&'static str> {
+    link_down_reason_with(
+        m,
+        mono_ms(),
+        crate::dataplane::is_native_mode(),
+        crate::dataplane::is_wds_connected(),
+    )
 }
 
 /// Whether a modem that answered its last poll reports no serving cell (no
@@ -705,6 +744,14 @@ async fn revert_cell_lock(app: &AppState, trial: &Trial<CellLockSnapshot>) -> Re
                 }
             }
             Err(e) => return Reverted::Failed(format!("restoring the {name} was not confirmed by the modem: {e}")),
+        }
+    }
+    if trial.previous.nr_arfcn != trial.applied.nr_arfcn
+        || (trial.partial && (!trial.previous.nr_arfcn.is_empty() || !trial.applied.nr_arfcn.is_empty()))
+    {
+        match crate::radio_tuning::write_nr_arfcn_lock(app, &trial.previous.nr_arfcn, Priority::Interactive).await {
+            Ok(()) => done.push("5G ARFCN lock".to_string()),
+            Err(e) => return Reverted::Failed(format!("restoring the 5G ARFCN lock failed: {e}")),
         }
     }
     let snap = {
@@ -1290,5 +1337,88 @@ mod tests {
         assert!(!json.contains("deadlineMono"), "{json}");
         let back: Pending = serde_json::from_str(&json).unwrap();
         assert_eq!((back.id.as_str(), back.deadline_mono_ms, back.deadline_at), ("x", 0, t0 + 90));
+    }
+
+    #[test]
+    fn link_down_reason_rejects_cfun_not_one_wedged_stale_and_disconnected_native_wds() {
+        let healthy = || {
+            let mut m = crate::state::ModemSnapshot {
+                answering: Some(true),
+                updated_mono_ms: 10_000,
+                serving: Some(crate::parsers::ServingCellInfo {
+                    rat: "NR5G-SA".into(),
+                    band: "n41".into(),
+                    ..Default::default()
+                }),
+                bearers: vec![crate::parsers::WwanBearerInfo {
+                    status: "CONNECTED".into(),
+                    ipv4: Some("10.0.0.2".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            m.identity.cfun = 1;
+            m
+        };
+
+        // Healthy coexist and native connected -> allowed (None)
+        assert_eq!(link_down_reason_with(&healthy(), 15_000, false, false), None);
+        assert_eq!(link_down_reason_with(&healthy(), 15_000, true, true), None);
+
+        // Native WDS with no connected v4/v6 bearer -> rejected
+        assert_eq!(
+            link_down_reason_with(&healthy(), 15_000, true, false),
+            Some("no native WDS bearer")
+        );
+
+        // CFUN != 1 -> rejected
+        let mut cfun0 = healthy();
+        cfun0.identity.cfun = 0;
+        assert_eq!(
+            link_down_reason_with(&cfun0, 15_000, false, false),
+            Some("radio offline (CFUN != 1)")
+        );
+        let mut cfun4 = healthy();
+        cfun4.identity.cfun = 4;
+        assert_eq!(
+            link_down_reason_with(&cfun4, 15_000, false, false),
+            Some("radio offline (CFUN != 1)")
+        );
+
+        // /dev/smd11 wedged (answering == Some(false)) -> rejected
+        let mut wedged = healthy();
+        wedged.answering = Some(false);
+        assert_eq!(
+            link_down_reason_with(&wedged, 15_000, false, false),
+            Some("modem not answering")
+        );
+
+        // Stale snapshot (> LINK_SNAPSHOT_STALE_MS) -> rejected
+        assert_eq!(
+            link_down_reason_with(&healthy(), 10_000 + LINK_SNAPSHOT_STALE_MS + 1, false, false),
+            Some("modem telemetry stale")
+        );
+
+        // No serving cell -> rejected
+        let mut nocell = healthy();
+        nocell.serving = None;
+        assert_eq!(
+            link_down_reason_with(&nocell, 15_000, false, false),
+            Some("no serving cell")
+        );
+    }
+
+    #[test]
+    fn cell_lock_snapshot_round_trips_nr_arfcn() {
+        let snap = CellLockSnapshot {
+            nr_arfcn: vec!["521310:30".into(), "632628:30".into()],
+            ..Default::default()
+        };
+        let raw = serde_json::to_string(&snap).unwrap();
+        let back: CellLockSnapshot = serde_json::from_str(&raw).unwrap();
+        assert_eq!(back, snap);
+        // Older persisted records without nrArfcn still deserialize cleanly.
+        let legacy: CellLockSnapshot = serde_json::from_str(r#"{"lte":"1,66786,371","nr5g":"","ltePersist":true,"nr5gPersist":false}"#).unwrap();
+        assert!(legacy.nr_arfcn.is_empty());
     }
 }

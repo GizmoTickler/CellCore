@@ -293,7 +293,7 @@ pub(crate) fn append_overlay_log_at(log_path: &Path, msg: &str) {
             }
             _ => Vec::new(),
         };
-        let _ = crate::state::atomic_write(log_path, &kept, 0o644);
+        let _ = crate::state::atomic_write_tmpfs(log_path, &kept, 0o644);
     }
     if let Ok(mut f) = fs::OpenOptions::new()
         .create(true)
