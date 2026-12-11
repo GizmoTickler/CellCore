@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ApiError, apiFetch } from "../lib/api";
 import { disruptiveFetch, isCancelled } from "../lib/disruptive";
@@ -25,7 +25,7 @@ import { ProfilesView } from "./cellular/ProfilesView";
 import { BandsView, type BandGroup, type BandGroupId } from "./cellular/BandsView";
 import { LockView } from "./cellular/LockView";
 import { ScanView, type QscanEntry } from "./cellular/ScanView";
-import { importWithReload } from "../lib/chunk-reload.ts";
+import { lazyPreload, preloadWhenIdle } from "../lib/lazy-preload.ts";
 
 // The keep-or-revert bar is rendered by the app shell from its own chunk. It is fetched as soon as
 // this page loads, and a radio change waits for it, because the change itself can cut the
@@ -34,8 +34,9 @@ import { importWithReload } from "../lib/chunk-reload.ts";
 const loadKeepOrRevert = () => import("../components/KeepOrRevert");
 void loadKeepOrRevert().catch(() => {});
 
-const RadioTuningCard = lazy(importWithReload(() => import("./cellular/RadioTuningCard").then((m) => ({ default: m.RadioTuningCard }))));
-const AlignView = lazy(importWithReload(() => import("./cellular/AlignView").then((m) => ({ default: m.AlignView }))));
+const RadioTuningCard = lazyPreload(() => import("./cellular/RadioTuningCard").then((m) => ({ default: m.RadioTuningCard })));
+const AlignView = lazyPreload(() => import("./cellular/AlignView").then((m) => ({ default: m.AlignView })));
+preloadWhenIdle(RadioTuningCard, AlignView);
 
 const CELL_TABS = ["profiles", "bands", "tuning", "lock", "align", "scan"] as const;
 type CellTab = (typeof CELL_TABS)[number];

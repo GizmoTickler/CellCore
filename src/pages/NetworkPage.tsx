@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { RefreshCw } from "lucide-react";
 import { apiFetch } from "../lib/api";
@@ -11,11 +11,12 @@ import type { NetMutator, NetworkLanResponse } from "./network/shared";
 import { LanView } from "./network/LanView";
 import { PolicyView } from "./network/PolicyView";
 import { UsageView } from "./network/UsageView";
-import { importWithReload } from "../lib/chunk-reload.ts";
+import { lazyPreload, preloadWhenIdle } from "../lib/lazy-preload.ts";
 
-const DataPlaneView = lazy(importWithReload(() => import("./network/DataPlaneView").then((m) => ({ default: m.DataPlaneView }))));
-const WarpView = lazy(importWithReload(() => import("./network/WarpView").then((m) => ({ default: m.WarpView }))));
-const TailscaleView = lazy(importWithReload(() => import("./network/TailscaleView").then((m) => ({ default: m.TailscaleView }))));
+const DataPlaneView = lazyPreload(() => import("./network/DataPlaneView").then((m) => ({ default: m.DataPlaneView })));
+const WarpView = lazyPreload(() => import("./network/WarpView").then((m) => ({ default: m.WarpView })));
+const TailscaleView = lazyPreload(() => import("./network/TailscaleView").then((m) => ({ default: m.TailscaleView })));
+preloadWhenIdle(DataPlaneView, WarpView, TailscaleView);
 
 const TABS = ["lan", "policy", "usage", "dataplane", "warp", "tailscale"] as const;
 type Tab = (typeof TABS)[number];

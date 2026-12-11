@@ -1,4 +1,4 @@
-import React, { Suspense, lazy } from "react";
+import React, { Suspense } from "react";
 import { RefreshCw } from "lucide-react";
 import { useSubRoute } from "../stores/route-store";
 import { useLiveness } from "../stores/ws-store";
@@ -9,12 +9,13 @@ import { LogsView } from "./system/LogsView";
 import { MaintenanceView } from "./system/MaintenanceView";
 import { ConfigBackupView } from "./system/ConfigBackupView";
 import { PreferencesView } from "./system/PreferencesView";
-import { importWithReload } from "../lib/chunk-reload.ts";
+import { lazyPreload, preloadWhenIdle } from "../lib/lazy-preload.ts";
 
-const SystemBackupView = lazy(importWithReload(() => import("./admin/BackupView").then((m) => ({ default: m.BackupView }))));
-const HardwareView = lazy(importWithReload(() => import("./system/HardwareView").then((m) => ({ default: m.HardwareView }))));
-const OtaView = lazy(importWithReload(() => import("./system/OtaView").then((m) => ({ default: m.OtaView }))));
-const SecurityView = lazy(importWithReload(() => import("./system/SecurityView").then((m) => ({ default: m.SecurityView }))));
+const SystemBackupView = lazyPreload(() => import("./admin/BackupView").then((m) => ({ default: m.BackupView })));
+const HardwareView = lazyPreload(() => import("./system/HardwareView").then((m) => ({ default: m.HardwareView })));
+const OtaView = lazyPreload(() => import("./system/OtaView").then((m) => ({ default: m.OtaView })));
+const SecurityView = lazyPreload(() => import("./system/SecurityView").then((m) => ({ default: m.SecurityView })));
+preloadWhenIdle(SystemBackupView, HardwareView, OtaView, SecurityView);
 
 export { validateImeiLuhn } from "./system/useSystemController";
 

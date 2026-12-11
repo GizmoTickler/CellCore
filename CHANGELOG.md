@@ -1,5 +1,9 @@
 # Changelog
 
+## 3.1.3 — Tabs open without React's reveal delay
+
+- **Warm tabs render at once (`src/lib/lazy-preload.ts`):** a lazily loaded tab (Radio tuning, Antenna alignment, Hardware, OTA, Security, Backup, Data plane, WARP, Tailscale) suspended on its first render even when its code was already cached, and React then held the content back for about 300 ms after showing the fallback, so the tab's data request only started ~320 ms after the click (measured on the production modem). Sections and tabs are now made with `lazyPreload`, which renders directly once the chunk has loaded, and each page warms its tabs' code when the browser is idle. On the mock gateway the Radio tuning tab now asks for its data 42 ms after the click. A background warm-up never reloads the page; stale chunks are still recovered when a tab is really opened.
+
 ## 3.1.2 — Smoother console, leaner modem polling
 
 - **MIMO layers no longer flicker (`telemetry.rs`):** `AT+QNWCFG="nr5g_mimo_info"` answers ERROR whenever no NR cell is served (seen on the production modem whenever it sat on LTE). The full poll stored that ERROR reply over the last good layer report, so the per-carrier layer counts vanished until the next full poll. A refused report now keeps the last good one, and the report is only asked for while an NR cell (SA, NSA or EN-DC) is served; on LTE an old report is dropped.

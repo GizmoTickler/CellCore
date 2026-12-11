@@ -1,4 +1,5 @@
 import { Suspense, lazy, useDeferredValue, useEffect } from "react";
+import { lazyPreload, preloadWhenIdle } from "@/lib/lazy-preload";
 import "@/styles/app.css";
 import { QueryCache, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ErrorBoundary } from "@/boot/ErrorBoundary";
@@ -15,41 +16,26 @@ import { useToastStore } from "@/stores/toast-store";
 const page = <T,>(load: () => Promise<T>) => importWithReload(load);
 // Status is a chunk of its own so the shell (navigation, link capsule) paints without waiting for
 // the charts; App.tsx starts fetching it together with this chunk when the visit opens on Status.
-const loadOverview = () => import("@/pages/OverviewPage");
-const loadCellular = () => import("@/pages/CellularPage");
-const loadDiagnostics = () => import("@/pages/DiagnosticsPage");
-const loadNetwork = () => import("@/pages/NetworkPage");
-const loadSystem = () => import("@/pages/SystemPage");
-const loadAdmin = () => import("@/pages/AdminPage");
-const OverviewPage = lazy(page(() => loadOverview().then((m) => ({ default: m.OverviewPage }))));
-const CellularPage = lazy(page(() => loadCellular().then((m) => ({ default: m.CellularPage }))));
-const DiagnosticsPage = lazy(page(() => loadDiagnostics().then((m) => ({ default: m.DiagnosticsPage }))));
-const NetworkPage = lazy(page(() => loadNetwork().then((m) => ({ default: m.NetworkPage }))));
-const SystemPage = lazy(page(() => loadSystem().then((m) => ({ default: m.SystemPage }))));
-const AdminPage = lazy(page(() => loadAdmin().then((m) => ({ default: m.AdminPage }))));
+const OverviewPage = lazyPreload(() => import("@/pages/OverviewPage").then((m) => ({ default: m.OverviewPage })));
+const CellularPage = lazyPreload(() => import("@/pages/CellularPage").then((m) => ({ default: m.CellularPage })));
+const DiagnosticsPage = lazyPreload(() => import("@/pages/DiagnosticsPage").then((m) => ({ default: m.DiagnosticsPage })));
+const NetworkPage = lazyPreload(() => import("@/pages/NetworkPage").then((m) => ({ default: m.NetworkPage })));
+const SystemPage = lazyPreload(() => import("@/pages/SystemPage").then((m) => ({ default: m.SystemPage })));
+const AdminPage = lazyPreload(() => import("@/pages/AdminPage").then((m) => ({ default: m.AdminPage })));
 
 /**
  * Once the console has painted and the browser is idle, fetch the other sections' chunks so the
- * first visit to each one renders at once. Failures are ignored here: this is a background warm-up,
- * and a stale chunk is handled by `importWithReload` when the section is really opened (a reload
- * from an idle prefetch could throw away input the user is typing).
+ * first visit to each one renders at once (a preloaded section renders without suspending).
+ * Failures are ignored here: a stale chunk is handled by `importWithReload` when the section is
+ * really opened (a reload from an idle prefetch could throw away input the user is typing).
  */
 let prefetched = false;
-function prefetchSections(): () => void {
-  if (prefetched) return () => {};
+function prefetchSections(): void {
+  if (prefetched) return;
+  prefetched = true;
   const nav = navigator as Navigator & { connection?: { saveData?: boolean } };
-  if (nav.connection?.saveData) return () => {};
-  const loaders = [loadOverview, loadCellular, loadNetwork, loadDiagnostics, loadSystem, loadAdmin];
-  const run = () => {
-    prefetched = true;
-    for (const load of loaders) load().catch(() => {});
-  };
-  if (typeof window.requestIdleCallback === "function") {
-    const id = window.requestIdleCallback(run, { timeout: 5_000 });
-    return () => window.cancelIdleCallback(id);
-  }
-  const t = window.setTimeout(run, 1_500);
-  return () => window.clearTimeout(t);
+  if (nav.connection?.saveData) return;
+  preloadWhenIdle(OverviewPage, CellularPage, NetworkPage, DiagnosticsPage, SystemPage, AdminPage);
 }
 
 // The keep-or-revert dialog is rendered here, outside the routed views, so it survives navigation.
@@ -111,7 +97,7 @@ export default function AuthedApp() {
   // take the rest of its section with it.
   const sub = useRouteStore((s) => s.sub);
   const revertPending = useRevertStore((s) => s.pending != null);
-  useEffect(() => prefetchSections(), []);
+  useEffect(prefetchSections, []);
   return (
     <QueryClientProvider client={queryClient}>
       <AppShell route={route === "/login" ? "/" : route}>
