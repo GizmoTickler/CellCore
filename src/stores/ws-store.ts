@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { apiFetch } from "../lib/api";
 import { createHydrateGate } from "../lib/hydrate-gate.ts";
 import { pickActiveRmnetInterfaces } from "../lib/parsers";
+import { mergeModemFrame, replaceEqualDeep } from "../lib/structural-share.ts";
 import { HIDDEN_PAUSE_AFTER_MS, mayPauseWhenHidden, wakeAction } from "../lib/visibility-policy.ts";
 import { useAuthStore } from "./auth-store";
 import { useGatewayStore } from "./gateway-store";
@@ -300,7 +301,9 @@ export const useWsStore = create<WsStoreState>((set, get) => ({
         const ch = String(msg?.channel ?? msg?.type ?? "");
 
         if (ch === "rf_snapshot" && msg.modem) {
-          const nextModem = msg.modem as ModemSnapshot;
+          // A frame may omit identity/thermals/bearers/timeAdvance when unchanged; merge it onto the
+          // previous snapshot and share unchanged sub-trees so untouched selectors do not re-render.
+          const nextModem = mergeModemFrame(get().modem, msg.modem as Partial<ModemSnapshot>);
           const label = new Date(now).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
           const rsrpPt = buildLiveSignalPoint(nextModem.mimo?.rsrp, nextModem.serving?.rsrp, now, label);
           const sinrPt = buildLiveSignalPoint(nextModem.mimo?.sinr, nextModem.serving?.sinr, now, label);
@@ -339,7 +342,7 @@ export const useWsStore = create<WsStoreState>((set, get) => ({
               lastFrameAt: now,
               stale: false,
               traffic: { ...nextTraffic, history },
-              ...(usageSum ? { usageSummary: usageSum } : {}),
+              ...(usageSum ? { usageSummary: replaceEqualDeep(s.usageSummary, usageSum) } : {}),
             };
           });
           return;
@@ -543,7 +546,7 @@ const hydrateGate = createHydrateGate(async (speculative) => {
       return {
         hydrated: true,
         version: boot.version || state.version,
-        modem: boot.modem ?? state.modem,
+        modem: boot.modem ? mergeModemFrame(state.modem, boot.modem) : state.modem,
         signalHistory: boot.signalHistory ?? state.signalHistory,
         rsrqHistory: boot.rsrqHistory ?? state.rsrqHistory,
         traffic: buildTrafficState(

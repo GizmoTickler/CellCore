@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiFetch } from "../../lib/api";
 import { useDraft } from "../../lib/draft";
 import { cn } from "../../lib/utils";
@@ -56,7 +56,10 @@ export function LatencyView({ header }: { header: HeaderFn }) {
     queryKey: ["diag-latency", latWindow],
     queryFn: () => apiFetch<LatencyResp>(`/api/v1/diagnostics/latency?window=${latWindow}`),
     refetchInterval: latWindow !== "realtime" ? 15000 : false,
+    // Another window keeps the previous chart on screen (dimmed) until its points arrive.
+    placeholderData: keepPreviousData,
   });
+  const chartDimmed = latWindow !== "realtime" && latencyQuery.isPlaceholderData;
 
   const cfg = latencyQuery.data?.config;
   // Draft: a refetch never overwrites the host being typed.
@@ -222,7 +225,7 @@ export function LatencyView({ header }: { header: HeaderFn }) {
             ]}
           />
         </div>
-        <div className="mt-5">
+        <div className={cn("mt-5 transition-opacity", chartDimmed && "opacity-60")} aria-busy={chartDimmed || undefined}>
           {latWindow !== "realtime" && <QueryErrors queries={[["latency history", latencyQuery]]} />}
           <LineChart
             series={chartSeries}

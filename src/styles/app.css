@@ -1394,3 +1394,10 @@
     }
   }
 }
+
+/* Long lists (event days): the browser skips layout and paint for sections that are off screen.
+   `auto` remembers each section's real height once it has been rendered, so the scrollbar settles. */
+.qm-cv-auto {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 600px;
+}

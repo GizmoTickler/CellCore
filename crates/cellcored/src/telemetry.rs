@@ -52,6 +52,19 @@ static COMPOUND_RF_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
 
 pub fn reset_compound_rf_cache() {
     COMPOUND_RF_UNSUPPORTED.store(false, Ordering::Relaxed);
+    ALIGN_BEAM_ID_UNSUPPORTED.store(false, Ordering::Relaxed);
+}
+
+/// The serving SSB beam of an `AT+QNWCFG="ssb_beam_id"` reply
+/// (`1,<serving_beam>,<beam_id>,<rsrp>,<rsrq>,<pci>` per beam).
+fn align_serving_beam_id(body: &str) -> Option<i32> {
+    let beams = crate::radio_tuning::parse_ssb_beams(body);
+    beams
+        .iter()
+        .find(|b| b.is_serving)
+        .map(|b| b.beam_id)
+        .or_else(|| beams.first().map(|b| b.serving_beam_id))
+        .filter(|v| (0..=63).contains(v))
 }
 
 /// Whether the one-line fast tier (`AT+QENG="servingcell";+QCAINFO;+QRSRP;+QRSRQ;+QSINR`)
@@ -396,6 +409,11 @@ pub(crate) fn build_fast_tier_commands(one_line: bool, include_qspn: bool) -> Ve
     cmds
 }
 
+/// Whether a serving-cell RAT includes an NR carrier (SA, NSA or EN-DC).
+pub(crate) fn serves_nr(rat: &str) -> bool {
+    rat.starts_with("NR5G") || rat.contains("EN-DC")
+}
+
 /// Whether a serving-cell report describes a cell (not a search for one).
 pub(crate) fn has_serving_cell(serving: Option<&ServingCellInfo>) -> bool {
     serving.is_some_and(|s| {
@@ -594,6 +612,48 @@ fn network_monitor_rows(ifaces: &[TrafficInterfaceStats]) -> Vec<&TrafficInterfa
 
 fn rf_snapshot_frame(modem: &crate::state::ModemSnapshot) -> RfSnapshotFrame<'_> {
     RfSnapshotFrame { channel: "rf_snapshot", modem }
+}
+
+/// Snapshot parts that only a full poll (every 30 s or more) changes. A
+/// broadcast `rf_snapshot` leaves them out while they equal what was last
+/// sent: every client got them in its initial frames (and from bootstrap) and
+/// keeps the last value of a key a frame does not carry.
+const RF_SLOW_PARTS: [&str; 4] = ["identity", "thermals", "bearers", "timeAdvance"];
+/// A complete frame goes out at least this often all the same.
+const RF_FULL_FRAME_EVERY: Duration = Duration::from_secs(30);
+
+static RF_SLOW_SENT: std::sync::Mutex<Option<(String, Instant)>> = std::sync::Mutex::new(None);
+
+fn broadcast_rf_frame(modem: &crate::state::ModemSnapshot) -> Option<axum::extract::ws::Utf8Bytes> {
+    let mut v = serde_json::to_value(rf_snapshot_frame(modem)).ok()?;
+    {
+        let mut last = RF_SLOW_SENT.lock().unwrap_or_else(|e| e.into_inner());
+        lean_rf_frame(&mut v, &mut last, Instant::now());
+    }
+    serde_json::to_string(&v).ok().map(axum::extract::ws::Utf8Bytes::from)
+}
+
+/// Drop the unchanged slow parts from a serialised `rf_snapshot` frame;
+/// `last` holds what the last complete frame carried and when it went out.
+fn lean_rf_frame(frame: &mut serde_json::Value, last: &mut Option<(String, Instant)>, now: Instant) {
+    let Some(m) = frame.get_mut("modem").and_then(|m| m.as_object_mut()) else {
+        return;
+    };
+    let slow: String = RF_SLOW_PARTS
+        .iter()
+        .map(|k| m.get(*k).map(|x| x.to_string()).unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\u{1}");
+    let unchanged = last
+        .as_ref()
+        .is_some_and(|(sent, at)| *sent == slow && now.saturating_duration_since(*at) < RF_FULL_FRAME_EVERY);
+    if unchanged {
+        for k in RF_SLOW_PARTS {
+            m.remove(k);
+        }
+    } else {
+        *last = Some((slow, now));
+    }
 }
 
 fn align_frame(align: &crate::state::AntennaAlignState) -> AlignFrame<'_> {
@@ -2929,6 +2989,8 @@ pub(crate) fn build_telemetry_commands_with_opts(
         true,
         need_static,
         false,
+        false,
+        true,
     )
 }
 
@@ -2943,23 +3005,32 @@ pub(crate) fn build_telemetry_commands_full(
     include_qspn: bool,
     need_static: bool,
     need_sim_identity: bool,
+    one_line: bool,
+    include_mimo_info: bool,
 ) -> Vec<(String, Duration)> {
     // Keep at_fwd commands (QMAP WWAN, QTEMP) in their mid-batch positions so trailing
     // baseband queries always follow them; moving them to the end caused a post-CFUN resync miss.
     // Combine AT+QRSRP;+QRSRQ;+QSINR into one compound query unless cached as unsupported on this firmware.
-    let mut cmds: Vec<(String, Duration)> = vec![
-        ("AT+CFUN?".into(), Duration::from_secs(3)),
-        ("AT+QENG=\"servingcell\"".into(), Duration::from_secs(4)),
-        (qcainfo_cmd.into(), Duration::from_secs(4)),
-    ];
-    if COMPOUND_RF_UNSUPPORTED.load(Ordering::Relaxed) {
-        cmds.push(("AT+QRSRP".into(), Duration::from_secs(2)));
-        cmds.push(("AT+QRSRQ".into(), Duration::from_secs(2)));
-        cmds.push(("AT+QSINR".into(), Duration::from_secs(2)));
+    let mut cmds: Vec<(String, Duration)> = vec![("AT+CFUN?".into(), Duration::from_secs(3))];
+    // The one-line query (serving cell, carriers and signal in one round
+    // trip) where the fast tier already proved it on this connection. The
+    // URC-arming variant of QCAINFO cannot be part of it.
+    if one_line && qcainfo_cmd == CMD_QCAINFO && !COMPOUND_RF_UNSUPPORTED.load(Ordering::Relaxed) {
+        cmds.push((CMD_FAST_COMPOUND.into(), Duration::from_secs(5)));
     } else {
-        cmds.push(("AT+QRSRP;+QRSRQ;+QSINR".into(), Duration::from_secs(3)));
+        cmds.push(("AT+QENG=\"servingcell\"".into(), Duration::from_secs(4)));
+        cmds.push((qcainfo_cmd.into(), Duration::from_secs(4)));
+        if COMPOUND_RF_UNSUPPORTED.load(Ordering::Relaxed) {
+            cmds.push(("AT+QRSRP".into(), Duration::from_secs(2)));
+            cmds.push(("AT+QRSRQ".into(), Duration::from_secs(2)));
+            cmds.push(("AT+QSINR".into(), Duration::from_secs(2)));
+        } else {
+            cmds.push(("AT+QRSRP;+QRSRQ;+QSINR".into(), Duration::from_secs(3)));
+        }
     }
-    cmds.push(("AT+QNWCFG=\"nr5g_mimo_info\"".into(), Duration::from_secs(3)));
+    if include_mimo_info {
+        cmds.push((CMD_MIMO_INFO.into(), Duration::from_secs(3)));
+    }
     if include_qmap {
         cmds.push(("AT+QMAP=\"WWAN\"".into(), Duration::from_secs(4)));
     }
@@ -3032,7 +3103,7 @@ pub(crate) async fn refresh_modem_snapshot_tiered(
         "AT+QNWCFG=\"lte_time_advance\""
     };
 
-    let (identity_incomplete, thermals_empty, cached_wwan_raw, cached_thermals, prev_rat, prev_plmn, have_slow_tier, prev_has_cell) = {
+    let (identity_incomplete, thermals_empty, cached_wwan_raw, cached_thermals, prev_rat, prev_plmn, have_slow_tier, prev_has_cell, prev_mimo_info) = {
         let m = state.modem.read().await;
         // A fast tick leaves the slow-tier fields as the last full poll set
         // them, so one must have answered the two commands those fields
@@ -3054,6 +3125,7 @@ pub(crate) async fn refresh_modem_snapshot_tiered(
                 .unwrap_or_default(),
             have_slow_tier,
             has_serving_cell(m.serving.as_ref()),
+            m.raw_commands.get(CMD_MIMO_INFO).cloned().unwrap_or_default(),
         )
     };
     let chan = state.smd.stats();
@@ -3108,10 +3180,17 @@ pub(crate) async fn refresh_modem_snapshot_tiered(
             LAST_ATFWD_POLL_SECS.load(std::sync::atomic::Ordering::Relaxed),
         );
     let native_mode = crate::dataplane::is_native_mode();
+    // A background poll while no cell is served (no SIM, no coverage) leaves
+    // out what can only describe a cell: bearer contexts, operator name and
+    // timing advance. A cell appearing marks the radio changed, which makes
+    // the next tick a full poll that asks for all of them again.
+    let no_cell_lean = !init_urcs && priority == Priority::Telemetry && have_slow_tier && !prev_has_cell;
     let include_qmap = poll_atfwd && !native_mode;
-    let include_cgcontrdp = !native_mode;
+    let include_cgcontrdp = !native_mode && !no_cell_lean;
     let include_qtemp = poll_atfwd && sysfs_thermals_empty;
-    let include_qspn = !spn_cache_hit;
+    let include_qspn = !spn_cache_hit && !no_cell_lean;
+    // The NR MIMO layer report answers ERROR unless an NR cell is served.
+    let include_mimo_info = init_urcs || serves_nr(&prev_rat);
     let ta_lte_cmd = if !init_urcs && prev_rat == "NR5G-SA" {
         None
     } else {
@@ -3129,6 +3208,8 @@ pub(crate) async fn refresh_modem_snapshot_tiered(
             include_qspn,
             need_static,
             need_sim_identity,
+            fast_compound_allowed(state) && !init_urcs,
+            include_mimo_info,
         ),
         // The operator name is asked for on a fast tick only once there
         // is a network to name.
@@ -3139,6 +3220,9 @@ pub(crate) async fn refresh_modem_snapshot_tiered(
     };
     if skip_signal {
         strip_signal_queries(&mut cmds);
+    }
+    if no_cell_lean {
+        cmds.retain(|(c, _)| c != CMD_TA_NR && c != CMD_TA_LTE);
     }
 
     let cmd_names: Vec<String> = cmds.iter().map(|(c, _)| c.clone()).collect();
@@ -3184,6 +3268,14 @@ pub(crate) async fn refresh_modem_snapshot_tiered(
         }
         let key = canonical_telemetry_key(&name);
         match res {
+            // A refused layer report (the modem dropped to idle or LTE for a
+            // moment) must not wipe the last good one: the carriers would
+            // lose their layer counts until the next full poll.
+            Ok(r) if key == CMD_MIMO_INFO && !r.ok => {
+                if !prev_mimo_info.is_empty() {
+                    raw_map.insert(CMD_MIMO_INFO.into(), prev_mimo_info.clone());
+                }
+            }
             Ok(r) => {
                 raw_map.insert(key.to_string(), r.body);
             }
@@ -3621,6 +3713,10 @@ pub(crate) async fn refresh_modem_snapshot_tiered(
     for k in unanswered_slow {
         modem.raw_commands.remove(k);
     }
+    if full && !include_mimo_info {
+        // No NR cell: an older layer report describes carriers long gone.
+        modem.raw_commands.remove(CMD_MIMO_INFO);
+    }
     for (k, v) in raw_map {
         // Never keep raw CGSN/ICCID/CIMI inside raw_commands exposed on regular snapshot
         if k.contains("CGSN") || k.contains("ICCID") || k.contains("CIMI") {
@@ -3635,7 +3731,7 @@ pub(crate) async fn refresh_modem_snapshot_tiered(
     // Event detectors diff consecutive snapshots here (no extra AT).
     crate::obs::events::on_snapshot(&modem);
     let frame = (state.ws_tx.receiver_count() > 0)
-        .then(|| crate::state::ws_frame(&rf_snapshot_frame(&modem)))
+        .then(|| broadcast_rf_frame(&modem))
         .flatten();
     drop(modem);
     state.rf_last_refresh_ms.store(mono_ms(), Ordering::Release);
@@ -3850,7 +3946,9 @@ async fn poll_antenna_alignment(state: &AppState) {
         let query_beam = !ALIGN_BEAM_ID_UNSUPPORTED.load(Ordering::Relaxed);
         let mut phy_cmds = Vec::with_capacity(5);
         if query_beam {
-            phy_cmds.push(("AT+QNWCFG=\"nr5g_ssb_beam_id\"".into(), Duration::from_secs(2)));
+            // `ssb_beam_id` is the key this firmware takes (`nr5g_ssb_beam_id`
+            // answers ERROR, which used to switch the beam off for good).
+            phy_cmds.push(("AT+QNWCFG=\"ssb_beam_id\"".into(), Duration::from_secs(2)));
         }
         phy_cmds.push(("AT+QNWCFG=\"nr5g_pathloss\"".into(), Duration::from_secs(2)));
         phy_cmds.push(("AT+QNWCFG=\"nr5g_csi\"".into(), Duration::from_secs(2)));
@@ -3879,7 +3977,7 @@ async fn poll_antenna_alignment(state: &AppState) {
                     !t.is_empty() && t != "0" && t != "0.0"
                 });
             (
-                if query_beam { parse_ssb_beam_id(get_ok(0)) } else { None },
+                if query_beam { align_serving_beam_id(get_ok(0)) } else { None },
                 pl,
                 crate::radio_tuning::parse_csi(get_ok(off + 1), "nr5g_csi"),
                 tx,
@@ -6342,6 +6440,8 @@ mod tests {
             false,
             false,
             false,
+            false,
+            true,
         )
         .into_iter()
         .map(|(c, _)| c)
@@ -8266,11 +8366,29 @@ mod tests {
         strip_signal_queries(&mut cmds);
         let names: Vec<&str> = cmds.iter().map(|(c, _)| c.as_str()).collect();
         assert_eq!(names, [CMD_QENG_SERVING, CMD_QCAINFO]);
-        let mut cmds = build_telemetry_commands_full("AT+QCAINFO", CMD_TA_NR, None, false, false, false, false, false, false);
+        let mut cmds =
+            build_telemetry_commands_full("AT+QCAINFO", CMD_TA_NR, None, false, false, false, false, false, false, false, true);
         let before = cmds.len();
         strip_signal_queries(&mut cmds);
         assert_eq!(cmds.len(), before - 1);
         assert!(!cmds.iter().any(|(c, _)| c.contains("QRSRP")));
+        // The full tier takes the one-line query when it is allowed, and the
+        // no-signal variant when no cell is served.
+        let mut cmds =
+            build_telemetry_commands_full("AT+QCAINFO", CMD_TA_NR, None, false, false, false, false, false, false, true, false);
+        let names: Vec<&str> = cmds.iter().map(|(c, _)| c.as_str()).collect();
+        assert_eq!(names, ["AT+CFUN?", CMD_FAST_COMPOUND, CMD_TA_NR, CMD_QUIMSLOT]);
+        strip_signal_queries(&mut cmds);
+        assert_eq!(cmds[1].0, CMD_FAST_NOSIG);
+        // ... but never with the URC-arming QCAINFO of the first poll.
+        let names: Vec<String> = build_telemetry_commands_full(
+            "AT+QCAINFO=1;+QCAINFO;+QCAINFO=0", CMD_TA_NR, None, false, false, false, false, false, false, true, true,
+        )
+        .into_iter()
+        .map(|(c, _)| c)
+        .collect();
+        assert_eq!(names[1], CMD_QENG_SERVING);
+        assert!(names.iter().any(|c| c == CMD_MIMO_INFO));
     }
 
     #[tokio::test]
@@ -8307,11 +8425,15 @@ mod tests {
                 assert_eq!(st.rf_full_polls.load(Ordering::Relaxed), 2);
                 assert_eq!(st.rf_fast_polls.load(Ordering::Relaxed), 1);
 
-                // A cell appears: the same tick fetches the signal ...
+                // A cell appears: the same tick fetches the signal and the
+                // operator name (left out of polls while there was no cell) ...
                 modem.lock().unwrap().searching = false;
                 let out = refresh_modem_snapshot_tiered(&app, Priority::Telemetry, false, RfTier::Fast).await;
                 assert_eq!(out.tier, Some(RfTier::Fast));
-                assert_eq!(take_log(&modem), vec![CMD_FAST_NOSIG.to_string(), CMD_RF_COMPOUND.to_string()]);
+                assert_eq!(
+                    take_log(&modem),
+                    vec![CMD_FAST_NOSIG.to_string(), CMD_RF_COMPOUND.to_string(), "AT+QSPN".to_string()]
+                );
                 assert_eq!(app.modem.read().await.mimo.rsrp.first().copied().flatten(), Some(-95.0));
                 assert!(!app.smd.stats().signal_queries_down.load(Ordering::Relaxed));
 
@@ -8520,5 +8642,70 @@ mod tests {
                 assert!(capped.contains(&format!("iters={BENCH_MAX_ITERS} ")), "{capped}");
             })
             .await;
+    }
+}
+
+#[cfg(test)]
+mod align_beam_tests {
+    use super::*;
+
+    #[test]
+    fn align_beam_comes_from_the_serving_ssb_entry() {
+        // Real RM551E-GL replies: on LTE every NR beam reads 0 dBm (no NR
+        // beam to report); on NR the serving entry names the beam.
+        assert_eq!(align_serving_beam_id("+QNWCFG: \"ssb_beam_id\",1,255,4,0,0,340"), None);
+        let nr = "+QNWCFG: \"ssb_beam_id\",1,4,7,-97,-12,340\n+QNWCFG: \"ssb_beam_id\",1,4,4,-90,-11,340";
+        assert_eq!(align_serving_beam_id(nr), Some(4));
+        assert_eq!(align_serving_beam_id(""), None);
+    }
+
+    #[test]
+    fn nr_rats_are_recognised() {
+        for rat in ["NR5G-SA", "NR5G-NSA", "LTE (EN-DC)"] {
+            assert!(serves_nr(rat), "{rat}");
+        }
+        for rat in ["LTE", "", "UNKNOWN"] {
+            assert!(!serves_nr(rat), "{rat}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod lean_rf_frame_tests {
+    use super::*;
+
+    #[test]
+    fn slow_parts_are_sent_only_when_changed_or_due() {
+        let mut m = crate::state::ModemSnapshot {
+            operator: "T-Mobile".into(),
+            ..Default::default()
+        };
+        let frame = |m: &crate::state::ModemSnapshot| serde_json::to_value(rf_snapshot_frame(m)).unwrap();
+        let mut last = None;
+        let t0 = Instant::now();
+        let mut f = frame(&m);
+        lean_rf_frame(&mut f, &mut last, t0);
+        for k in RF_SLOW_PARTS {
+            assert!(f["modem"].get(k).is_some(), "first frame carries {k}");
+        }
+        let mut f = frame(&m);
+        lean_rf_frame(&mut f, &mut last, t0 + Duration::from_secs(1));
+        for k in RF_SLOW_PARTS {
+            assert!(f["modem"].get(k).is_none(), "unchanged {k} left out");
+        }
+        assert_eq!(f["modem"]["operator"], "T-Mobile");
+        assert!(f["modem"].get("serving").is_some() && f["modem"].get("carriers").is_some());
+        // A change in any slow part sends them all again.
+        m.identity.cfun = 1;
+        let mut f = frame(&m);
+        lean_rf_frame(&mut f, &mut last, t0 + Duration::from_secs(2));
+        assert!(f["modem"].get("thermals").is_some() && f["modem"]["identity"]["cfun"] == 1);
+        // ... and so does the periodic complete frame.
+        let mut f = frame(&m);
+        lean_rf_frame(&mut f, &mut last, t0 + Duration::from_secs(3));
+        assert!(f["modem"].get("identity").is_none());
+        let mut f = frame(&m);
+        lean_rf_frame(&mut f, &mut last, t0 + Duration::from_secs(2) + RF_FULL_FRAME_EVERY);
+        assert!(f["modem"].get("identity").is_some());
     }
 }

@@ -9,11 +9,12 @@ import { LogsView } from "./system/LogsView";
 import { MaintenanceView } from "./system/MaintenanceView";
 import { ConfigBackupView } from "./system/ConfigBackupView";
 import { PreferencesView } from "./system/PreferencesView";
+import { importWithReload } from "../lib/chunk-reload.ts";
 
-const SystemBackupView = lazy(() => import("./admin/BackupView").then((m) => ({ default: m.BackupView })));
-const HardwareView = lazy(() => import("./system/HardwareView").then((m) => ({ default: m.HardwareView })));
-const OtaView = lazy(() => import("./system/OtaView").then((m) => ({ default: m.OtaView })));
-const SecurityView = lazy(() => import("./system/SecurityView").then((m) => ({ default: m.SecurityView })));
+const SystemBackupView = lazy(importWithReload(() => import("./admin/BackupView").then((m) => ({ default: m.BackupView }))));
+const HardwareView = lazy(importWithReload(() => import("./system/HardwareView").then((m) => ({ default: m.HardwareView }))));
+const OtaView = lazy(importWithReload(() => import("./system/OtaView").then((m) => ({ default: m.OtaView }))));
+const SecurityView = lazy(importWithReload(() => import("./system/SecurityView").then((m) => ({ default: m.SecurityView }))));
 
 export { validateImeiLuhn } from "./system/useSystemController";
 

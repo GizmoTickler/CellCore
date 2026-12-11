@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { RefreshCw } from "lucide-react";
 import { apiFetch } from "../../lib/api";
 import { Button, Callout, Card, CardHeader, DataTable, EmptyState, Input, Select, Skeleton, StateWord, type Column } from "../../components/ui";
 import { LoadError } from "../admin/shared";
 import { formatDateTime } from "../../lib/format";
+import { cn } from "../../lib/utils";
 
 interface AuditEntry {
   id: number;
@@ -71,6 +72,8 @@ export function AuditLogCard() {
     queryKey: ["security", "audit", params],
     queryFn: () => apiFetch<{ entries: AuditEntry[]; retained: number; authFailures: AuthFailure[]; authFailuresOther: number; tokenReads: TokenReads[] }>(`/api/v1/audit?${params}`),
     refetchInterval: 30_000,
+    // A new filter keeps the previous rows on screen (dimmed) until its answer arrives.
+    placeholderData: keepPreviousData,
   });
   const entries = q.data?.entries ?? [];
   const failures = q.data?.authFailures ?? [];
@@ -174,11 +177,11 @@ export function AuditLogCard() {
         </div>
       )}
       {q.isLoading ? (
-        <Skeleton className="h-40" />
+        <Skeleton className="h-96" />
       ) : q.error ? (
         <LoadError title="Couldn't load the audit log" error={q.error} onRetry={() => void q.refetch()} />
       ) : (
-        <div className="max-h-[32rem] overflow-y-auto">
+        <div className={cn("max-h-[32rem] overflow-y-auto transition-opacity", q.isPlaceholderData && "opacity-60")} aria-busy={q.isPlaceholderData || undefined}>
           <DataTable
             dense
             caption="Audit log"

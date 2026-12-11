@@ -25,6 +25,7 @@ import { ProfilesView } from "./cellular/ProfilesView";
 import { BandsView, type BandGroup, type BandGroupId } from "./cellular/BandsView";
 import { LockView } from "./cellular/LockView";
 import { ScanView, type QscanEntry } from "./cellular/ScanView";
+import { importWithReload } from "../lib/chunk-reload.ts";
 
 // The keep-or-revert bar is rendered by the app shell from its own chunk. It is fetched as soon as
 // this page loads, and a radio change waits for it, because the change itself can cut the
@@ -33,8 +34,8 @@ import { ScanView, type QscanEntry } from "./cellular/ScanView";
 const loadKeepOrRevert = () => import("../components/KeepOrRevert");
 void loadKeepOrRevert().catch(() => {});
 
-const RadioTuningCard = lazy(() => import("./cellular/RadioTuningCard").then((m) => ({ default: m.RadioTuningCard })));
-const AlignView = lazy(() => import("./cellular/AlignView").then((m) => ({ default: m.AlignView })));
+const RadioTuningCard = lazy(importWithReload(() => import("./cellular/RadioTuningCard").then((m) => ({ default: m.RadioTuningCard }))));
+const AlignView = lazy(importWithReload(() => import("./cellular/AlignView").then((m) => ({ default: m.AlignView }))));
 
 const CELL_TABS = ["profiles", "bands", "tuning", "lock", "align", "scan"] as const;
 type CellTab = (typeof CELL_TABS)[number];
@@ -671,8 +672,7 @@ export function CellularPage() {
         { confirmed: true }
       );
       ingestRadioChange(res);
-      await qc.invalidateQueries({ queryKey: ["cellular-bands"] });
-      await qc.invalidateQueries({ queryKey: ["cellular-mode"] });
+      await Promise.all([qc.invalidateQueries({ queryKey: ["cellular-bands"] }), qc.invalidateQueries({ queryKey: ["cellular-mode"] })]);
       resetBandDrafts();
       void hydrateBootstrap();
       if (!useRevertStore.getState().pending) notify("ok", "Network mode and bands applied");

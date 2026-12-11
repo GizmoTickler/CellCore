@@ -382,6 +382,9 @@
     display: block;
     border-radius: 3px;
     background: var(--qm-fill);
+    /* Hidden for the first 150 ms (space still reserved), so loads that finish sooner never flash.
+       Under reduced motion the fade collapses to an instant appearance after the same delay. */
+    animation: qm-skel-in 160ms ease-out 150ms both;
   }
   .qm-sr-only {
     position: absolute;
@@ -402,6 +405,15 @@
   .qm-touch {
     min-height: 44px;
     min-width: 44px;
+  }
+}
+
+@keyframes qm-skel-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
   }
 }
 

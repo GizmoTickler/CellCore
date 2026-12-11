@@ -937,6 +937,7 @@ fn run_tool_timeout(prog: &str, args: &[&str], timeout: Duration) -> Result<Stri
     });
 
     let deadline = std::time::Instant::now() + timeout;
+    let mut nap_step = 0;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
@@ -945,7 +946,7 @@ fn run_tool_timeout(prog: &str, args: &[&str], timeout: Duration) -> Result<Stri
                 let _ = child.wait();
                 break None;
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Ok(None) => std::thread::sleep(crate::uci::child_poll_nap(&mut nap_step)),
             Err(e) => return Err(format!("wait {prog}: {e}")),
         }
     };
@@ -1975,6 +1976,7 @@ fn prepare_single_image(
                 return Err(e);
             }
 
+            let mut nap_step = 0;
             let status = loop {
                 match child.try_wait() {
                     Ok(Some(st)) => break Some(st),
@@ -1983,7 +1985,7 @@ fn prepare_single_image(
                         let _ = child.wait();
                         break None;
                     }
-                    Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                    Ok(None) => std::thread::sleep(crate::uci::child_poll_nap(&mut nap_step)),
                     Err(e) => {
                         let _ = child.kill();
                         let _ = child.wait();

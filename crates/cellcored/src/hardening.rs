@@ -1349,25 +1349,30 @@ pub async fn run_security_audit(app: &AppState) -> SecurityAuditReport {
     let https_redirect = app.settings.read().await.https_redirect;
     let phy = app.phy_diag.read().await.clone();
 
-    let blocking_checks = tokio::task::spawn_blocking(|| {
-        vec![
-            check_dropbear_lan_only(),
-            check_dropbear_key_only(),
-            check_wan_firewall(),
-            check_wan_fw4_policy(),
-            check_usb_gadget(),
-            check_kernel_sysctls(),
-            check_file_permissions(),
-        ]
-    })
-    .await
-    .unwrap_or_default();
+    // The checks are independent and mostly wait on short `uci`/`nft` runs,
+    // so they run side by side (results keep their fixed order).
+    let blocking = crate::paths::spawn_blocking(|| {
+        let checks: [fn() -> SecurityCheck; 7] = [
+            check_dropbear_lan_only,
+            check_dropbear_key_only,
+            check_wan_firewall,
+            check_wan_fw4_policy,
+            check_usb_gadget,
+            check_kernel_sysctls,
+            check_file_permissions,
+        ];
+        std::thread::scope(|sc| {
+            let handles: Vec<_> = checks.iter().map(|f| sc.spawn(crate::paths::carry_test_env(*f))).collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect::<Vec<_>>()
+        })
+    });
+    let cert_for_key = cert.clone();
+    let key_task = crate::paths::spawn_blocking(move || check_tls_key_and_root_hash(&cert_for_key));
+    let (blocking_checks, key_and_hash) = tokio::join!(blocking, key_task);
+    let blocking_checks = blocking_checks.unwrap_or_default();
 
     let (tls_check, https_check) = check_tls_and_https(&cert, https_redirect);
     let air_check = check_air_cipher(&phy);
-
-    let cert_for_key = cert.clone();
-    let key_and_hash = tokio::task::spawn_blocking(move || check_tls_key_and_root_hash(&cert_for_key)).await;
 
     let mut checks = blocking_checks;
     checks.push(tls_check);

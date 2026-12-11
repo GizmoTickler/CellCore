@@ -90,6 +90,30 @@ pub fn ipc_socket() -> String {
     env::var("QM_IPC_SOCKET").unwrap_or_else(|_| p(crate::ipc::IPC_SOCKET_PATH))
 }
 
+/// Wrap `f` so it runs under the caller's test sandbox on another OS thread
+/// (e.g. `std::thread::scope`). A no-op outside `#[cfg(test)]`.
+pub fn carry_test_env<F, R>(f: F) -> impl FnOnce() -> R + Send
+where
+    F: FnOnce() -> R + Send,
+{
+    #[cfg(test)]
+    {
+        let inherited = test_env();
+        move || {
+            let prev = TEST_LOCAL.with(|cell| cell.replace(inherited));
+            let out = f();
+            TEST_LOCAL.with(|cell| {
+                let _ = cell.replace(prev);
+            });
+            out
+        }
+    }
+    #[cfg(not(test))]
+    {
+        f
+    }
+}
+
 /// Like `tokio::task::spawn_blocking`, but propagates the active `TEST_ENV`
 /// sandbox into the blocking worker thread under `#[cfg(test)]`.
 pub fn spawn_blocking<F, R>(f: F) -> tokio::task::JoinHandle<R>

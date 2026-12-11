@@ -204,8 +204,7 @@ export function UsageView({ usage: queryUsage, loading }: { usage: DataUsageStat
         method: "POST",
         body: JSON.stringify({ standbyFloorBytes: Number.isFinite(mib) && mib > 0 ? Math.round(mib * MIB) : 0 }),
       });
-      await qc.invalidateQueries({ queryKey: ["network-data-usage"] });
-      await qc.invalidateQueries({ queryKey: ["usage-cycle"] });
+      await Promise.all([qc.invalidateQueries({ queryKey: ["network-data-usage"] }), qc.invalidateQueries({ queryKey: ["usage-cycle"] })]);
       floorD.reset();
       cycleDayD.reset();
       quotaD.reset();
@@ -236,8 +235,7 @@ export function UsageView({ usage: queryUsage, loading }: { usage: DataUsageStat
         method: "DELETE",
       });
       if (res.dataUsage) setDataUsage(res.dataUsage);
-      await qc.invalidateQueries({ queryKey: ["network-data-usage"] });
-      await qc.invalidateQueries({ queryKey: ["usage-cycle"] });
+      await Promise.all([qc.invalidateQueries({ queryKey: ["network-data-usage"] }), qc.invalidateQueries({ queryKey: ["usage-cycle"] })]);
       push("Persistent data usage rollup cleared", "success");
     } catch (e) {
       push("Reset failed", "error", e instanceof Error ? e.message : undefined);

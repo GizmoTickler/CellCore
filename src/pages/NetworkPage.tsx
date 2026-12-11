@@ -11,10 +11,11 @@ import type { NetMutator, NetworkLanResponse } from "./network/shared";
 import { LanView } from "./network/LanView";
 import { PolicyView } from "./network/PolicyView";
 import { UsageView } from "./network/UsageView";
+import { importWithReload } from "../lib/chunk-reload.ts";
 
-const DataPlaneView = lazy(() => import("./network/DataPlaneView").then((m) => ({ default: m.DataPlaneView })));
-const WarpView = lazy(() => import("./network/WarpView").then((m) => ({ default: m.WarpView })));
-const TailscaleView = lazy(() => import("./network/TailscaleView").then((m) => ({ default: m.TailscaleView })));
+const DataPlaneView = lazy(importWithReload(() => import("./network/DataPlaneView").then((m) => ({ default: m.DataPlaneView }))));
+const WarpView = lazy(importWithReload(() => import("./network/WarpView").then((m) => ({ default: m.WarpView }))));
+const TailscaleView = lazy(importWithReload(() => import("./network/TailscaleView").then((m) => ({ default: m.TailscaleView }))));
 
 const TABS = ["lan", "policy", "usage", "dataplane", "warp", "tailscale"] as const;
 type Tab = (typeof TABS)[number];
@@ -24,7 +25,7 @@ export function NetworkPage() {
   const push = useToastStore((s) => s.push);
   const [tab] = useSubRoute<Tab>("/network", TABS, "lan");
   // Legacy & convenience aliases: #/network/vpn -> tailscale; #/network/cloudflare or #/network/tunnel -> warp.
-  const rawSub = useRouteStore((s) => s.sub);
+  const rawSub = useRouteStore((s) => (s.section === "/network" ? s.sub : null));
   useEffect(() => {
     if (rawSub === "vpn") navigate("/network", "tailscale");
     else if (rawSub === "cloudflare" || rawSub === "tunnel") navigate("/network", "warp");

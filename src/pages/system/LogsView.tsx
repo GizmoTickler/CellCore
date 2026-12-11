@@ -177,7 +177,8 @@ export function LogsView({ ctl }: { ctl: SystemController }) {
         <div
           ref={scroller}
           onScroll={onLogScroll}
-          className="qm-raw max-h-[62vh] min-h-[240px] overflow-auto !px-0 !py-1.5"
+          className={cn("qm-raw max-h-[62vh] min-h-[240px] overflow-auto !px-0 !py-1.5 transition-opacity", q.isPlaceholderData && "opacity-60")}
+          aria-busy={q.isPlaceholderData || undefined}
           role="log"
           aria-live="off"
           aria-label={ctl.logSource === "system" ? "System log" : "CellCore service log"}

@@ -358,32 +358,40 @@ pub async fn get_bootstrap(
     State(ctx): State<HttpCtx>,
     who: Option<axum::Extension<crate::http::AuthCtx>>,
 ) -> Response {
-    let mut modem = ctx.app.modem.read().await.clone();
-    if is_read_token(&who) && !modem.identity.phone_number.is_empty() {
-        modem.identity.phone_number = crate::parsers::mask_secret_id(&modem.identity.phone_number);
+    // Each part is serialised straight from its read guard: no deep copy of
+    // the snapshot (with its raw AT reply cache) or of the history rings.
+    fn val<T: serde::Serialize + ?Sized>(v: &T) -> serde_json::Value {
+        serde_json::to_value(v).unwrap_or(serde_json::Value::Null)
     }
-    let rsrp_hist: Vec<_> = ctx.app.rsrp_hist.read().await.iter().cloned().collect();
-    let sinr_hist: Vec<_> = ctx.app.sinr_hist.read().await.iter().cloned().collect();
-    let rsrq_hist: Vec<_> = ctx.app.rsrq_hist.read().await.iter().cloned().collect();
+    let mut modem = val(&*ctx.app.modem.read().await);
+    if is_read_token(&who)
+        && let Some(phone) = modem.pointer_mut("/identity/phoneNumber")
+        && let Some(masked) = phone.as_str().filter(|p| !p.is_empty()).map(crate::parsers::mask_secret_id)
+    {
+        *phone = serde_json::Value::String(masked);
+    }
+    let rsrp_hist = val(&*ctx.app.rsrp_hist.read().await);
+    let sinr_hist = val(&*ctx.app.sinr_hist.read().await);
+    let rsrq_hist = val(&*ctx.app.rsrq_hist.read().await);
     let tr = ctx.app.traffic.read().await;
     let traffic_json = serde_json::json!({
         "primaryIface": tr.primary_iface,
         "lanIface": tr.lan_iface,
         "interfaces": tr.interfaces,
-        "history": tr.history.iter().cloned().collect::<Vec<_>>(),
+        "history": tr.history,
     });
     drop(tr);
-    let data_usage = ctx.app.data_usage.read().await.clone();
-    let ping_realtime: Vec<_> = ctx.app.ping_realtime.read().await.iter().cloned().collect();
-    let memory = ctx.app.memory.read().await.clone();
-    let device_uptime = ctx.app.device_uptime.read().await.clone();
-    let session_uptime = ctx.app.session_uptime.read().await.clone();
-    let internals = ctx.app.internals.read().await.clone();
-    let speedtest_live = ctx.app.speedtest_live.read().await.clone();
-    let speedtest_history = ctx.app.speedtest_history.read().await.clone();
-    let settings = ctx.app.settings.read().await.clone();
-    let antenna_align = ctx.app.antenna_align.read().await.clone();
-    let alerts: Vec<_> = ctx.app.alerts.read().await.iter().cloned().collect();
+    let data_usage = val(&*ctx.app.data_usage.read().await);
+    let ping_realtime = val(&*ctx.app.ping_realtime.read().await);
+    let memory = val(&*ctx.app.memory.read().await);
+    let device_uptime = val(&*ctx.app.device_uptime.read().await);
+    let session_uptime = val(&*ctx.app.session_uptime.read().await);
+    let internals = val(&*ctx.app.internals.read().await);
+    let speedtest_live = val(&*ctx.app.speedtest_live.read().await);
+    let speedtest_history = val(&*ctx.app.speedtest_history.read().await);
+    let settings = val(&*ctx.app.settings.read().await);
+    let antenna_align = val(&*ctx.app.antenna_align.read().await);
+    let alerts = val(&*ctx.app.alerts.read().await);
 
     Json(serde_json::json!({
         "version": ctx.app.version,
@@ -618,28 +626,26 @@ pub async fn post_modem_imei(
 
 pub async fn get_profiles(State(ctx): State<HttpCtx>) -> Response {
     // Legacy stored values (TTL "064", band 0) come back normalised, with a warning each.
-    let (profiles, warnings) = crate::profiles::list_profiles_noting().await;
-    let mbn_raw = ctx
-        .app
-        .smd
-        .exec("AT+QMBNCFG=\"List\"", Priority::Interactive, Duration::from_secs(5))
-        .await
-        .map(|r| r.body)
-        .unwrap_or_default();
-    let autosel_raw = ctx
-        .app
-        .smd
-        .exec("AT+QMBNCFG=\"AutoSel\"", Priority::Interactive, Duration::from_secs(4))
-        .await
-        .map(|r| r.body)
-        .unwrap_or_default();
-    let apn_raw = ctx
-        .app
-        .smd
-        .exec("AT+CGDCONT?", Priority::Interactive, Duration::from_secs(4))
-        .await
-        .map(|r| r.body)
-        .unwrap_or_default();
+    // The stored profiles (`uci`) and the three modem reads (one AT batch) are
+    // independent, so they run together.
+    let cmds: Vec<(String, Duration)> = vec![
+        ("AT+QMBNCFG=\"List\"".into(), Duration::from_secs(5)),
+        ("AT+QMBNCFG=\"AutoSel\"".into(), Duration::from_secs(4)),
+        ("AT+CGDCONT?".into(), Duration::from_secs(4)),
+    ];
+    let ((profiles, warnings), at) = tokio::join!(
+        crate::profiles::list_profiles_noting(),
+        ctx.app.smd.exec_batch(cmds, Priority::Interactive)
+    );
+    let body = |i: usize| -> String {
+        at.as_ref()
+            .ok()
+            .and_then(|v| v.get(i))
+            .and_then(|r| r.as_ref().ok())
+            .map(|r| r.body.clone())
+            .unwrap_or_default()
+    };
+    let (mbn_raw, autosel_raw, apn_raw) = (body(0), body(1), body(2));
     let mbn_profiles = parse_mbn_list(&mbn_raw);
     let mbn_auto_sel = parse_scalar_at_value(&autosel_raw, "+QMBNCFG:")
         .split(',')
@@ -1627,7 +1633,7 @@ pub async fn post_mode(State(ctx): State<HttpCtx>, Json(body): Json<ModeMutateRe
         Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
     };
     // One radio change at a time, from the read to the last write (and repair).
-    let _radio = crate::radio::lock(&ctx.app).await;
+    let radio_guard = crate::radio::lock(&ctx.app).await;
     if mode_change && let Err(e) = crate::revert::refuse_while_pending(&ctx.app, window, crate::revert::TrialKind::Radio) {
         return err_resp(StatusCode::CONFLICT, e);
     }
@@ -1726,6 +1732,9 @@ pub async fn post_mode(State(ctx): State<HttpCtx>, Json(body): Json<ModeMutateRe
     if result.is_ok() && body.sim_slot.is_some() {
         post_sim_slot(&ctx.app).await;
     }
+    // The writes are done and the trial is armed: let a queued radio change
+    // start while this one reads the result back.
+    drop(radio_guard);
     refresh_modem_snapshot(&ctx.app, Priority::Interactive, false).await;
     match result {
         Ok(applied) => Json(serde_json::json!({ "status": "success", "applied": applied, "pendingRevert": pending })).into_response(),
@@ -4171,7 +4180,13 @@ pub async fn get_health(State(ctx): State<HttpCtx>) -> Response {
     if !native_mode {
         cmds.push(("AT+QMAP=\"WWAN\"".into(), Duration::from_secs(4)));
     }
-    let res = ctx.app.smd.exec_batch(cmds, Priority::Interactive).await.ok();
+    // The AT batch and the upstream ping are independent: run them together.
+    let (res, icmp) = tokio::join!(
+        ctx.app.smd.exec_batch(cmds, Priority::Interactive),
+        icmp_ping_once("8.8.8.8", 9001)
+    );
+    let res = res.ok();
+    let icmp_ok = icmp.is_ok();
     let b = |i: usize| -> String {
         res.as_ref()
             .and_then(|v| v.get(i))
@@ -4192,7 +4207,6 @@ pub async fn get_health(State(ctx): State<HttpCtx>) -> Response {
         b(3).contains("1,")
     };
     let wwan_label = if native_mode { "Native WWAN Session" } else { "QMAP WWAN Session" };
-    let icmp_ok = icmp_ping_once("8.8.8.8", 9001).await.is_ok();
     let no_cell = crate::revert::no_serving_cell(&*ctx.app.modem.read().await);
     let (reg_ok, reg_detail) = registration_row(c5greg, cereg, no_cell);
 

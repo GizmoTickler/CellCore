@@ -147,8 +147,9 @@ const Banners = React.memo(function Banners() {
   const qc = useQueryClient();
   const toast = useToastStore((s) => s.push);
   const failover = useObsStore((s) => s.failover);
-  const rxBps = useWsStore((s) => s.traffic.rxBps);
-  const txBps = useWsStore((s) => s.traffic.txBps);
+  const failoverActive = Boolean(failover?.active);
+  // Throughput shows only during failover; otherwise a constant, so 1 Hz traffic frames skip the banners.
+  const trafficBps = useWsStore((s) => (failoverActive ? s.traffic.rxBps + s.traffic.txBps : 0));
   const modemBypassed = useWsStore((s) => Boolean((s.modem as (typeof s.modem & { cellLockBypassed?: boolean }) | null)?.cellLockBypassed));
   const daemonVersion = useWsStore((s) => s.version);
   const alerts = useWsStore((s) => s.alerts);
@@ -169,8 +170,8 @@ const Banners = React.memo(function Banners() {
   const abQuery = useQuery<FirmwareAbStatus>({
     queryKey: ["firmware-ab"],
     queryFn: getFirmwareAbStatus,
-    staleTime: 60_000,
-    refetchInterval: 60_000,
+    staleTime: 120_000,
+    refetchInterval: 120_000,
     retry: false,
   });
   const pulseQuery = useQuery<OverviewPulse>({
@@ -181,7 +182,6 @@ const Banners = React.memo(function Banners() {
     retry: false,
   });
 
-  const failoverActive = Boolean(failover?.active);
   useEffect(() => {
     if (!failoverActive) return;
     setNowSec(Math.floor(Date.now() / 1000));
@@ -272,7 +272,7 @@ const Banners = React.memo(function Banners() {
     });
   }
   if (failoverActive) {
-    const liveBps = rxBps + txBps > 0 ? rxBps + txBps : (failover?.avgBps ?? 0);
+    const liveBps = trafficBps > 0 ? trafficBps : (failover?.avgBps ?? 0);
     const epBytes = failover?.episode?.bytes ?? null;
     const epDuration = failover?.episode?.startedAt != null ? formatDuration(Math.max(0, nowSec - failover.episode.startedAt)) : null;
     items.push({

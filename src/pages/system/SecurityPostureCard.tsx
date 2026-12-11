@@ -99,6 +99,9 @@ const STATUS = {
   fail: { Icon: XCircle, ink: "text-bad-ink", word: "Fails" },
 } as const;
 
+/** How many checks `cellctl security audit` reports today; sizes the loading placeholder only. */
+const EXPECTED_CHECKS = 12;
+
 export function SecurityPostureCard() {
   const qc = useQueryClient();
   const toast = useToastStore((s) => s.push);
@@ -167,11 +170,19 @@ export function SecurityPostureCard() {
       {q.error && !audit ? (
         <LoadError title="Couldn't run the security check" error={q.error} onRetry={() => void q.refetch()} />
       ) : !audit ? (
-        <div className="space-y-2">
-          <Skeleton className="h-5 w-56" />
-          <Skeleton className="h-11" />
-          <Skeleton className="h-11" />
-          <Skeleton className="h-11" />
+        // Shaped like the loaded list (summary line, one row per check the daemon runs, the shell
+        // hint) so the cards below do not jump when the audit arrives.
+        <div aria-busy="true">
+          <Skeleton className="h-[22px] w-56" />
+          <ul className="mt-3 border-t border-rule-strong" aria-hidden>
+            {Array.from({ length: EXPECTED_CHECKS }, (_, i) => (
+              <li key={i} className="border-b border-rule py-2.5 last:border-b-0">
+                <Skeleton className="h-5 w-48 max-w-full" />
+                <Skeleton className="mt-0.5 h-4 w-3/4" />
+              </li>
+            ))}
+          </ul>
+          <Skeleton className="mt-3 h-4 w-64 max-w-full" />
         </div>
       ) : (
         <>

@@ -296,7 +296,7 @@ export function AcmeCertCard() {
       <QueryErrors className="mb-4" queries={[["the certificate settings", acmeQuery]]} />
 
       {!data && acmeQuery.isLoading ? (
-        <Skeleton className="h-40" />
+        <div className="min-h-[56rem]"><Skeleton className="h-40" /></div>
       ) : (
         <>
           {cert && (

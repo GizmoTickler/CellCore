@@ -1,4 +1,4 @@
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import { create } from "zustand";
 import type { AppRoute } from "@/types/cellcore";
 
@@ -65,7 +65,15 @@ export function useSubRoute<T extends string>(
   allowed: readonly T[],
   fallback: T
 ): [T, (next: T) => void] {
-  const current = useRouteStore((s) => (s.section === section ? s.sub : null));
+  // `undefined` while another section is current. The console keeps the previous page on screen
+  // while the next section's code loads (AuthedApp renders a deferred route), so a page that is
+  // being left keeps the sub-view it showed instead of jumping to its fallback.
+  const routed = useRouteStore((s) => (s.section === section ? s.sub : undefined));
+  const lastSub = useRef<string | null>(routed ?? null);
+  useEffect(() => {
+    if (routed !== undefined) lastSub.current = routed;
+  }, [routed]);
+  const current = routed === undefined ? lastSub.current : routed;
   const value = (current && (allowed as readonly string[]).includes(current) ? current : fallback) as T;
   const set = useCallback((next: T) => navigate(section, next), [section]);
   useEffect(() => {

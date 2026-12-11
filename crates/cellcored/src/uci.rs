@@ -34,6 +34,15 @@ pub async fn run_cmd(prog: &str, args: &[&str], timeout: Duration) -> Result<Str
     }
 }
 
+/// Sleep between `try_wait` checks of a blocking child wait: 1 ms, doubling
+/// up to 25 ms. Most tools (`abctl`, `uci`, `nft`) exit within a few ms, so a
+/// fixed 20–25 ms nap made every call cost at least that much.
+pub(crate) fn child_poll_nap(step: &mut u32) -> Duration {
+    let ms = (1u64 << (*step).min(5)).min(25);
+    *step = step.saturating_add(1);
+    Duration::from_millis(ms)
+}
+
 /// Blocking variant with a hard deadline: the child is killed and reaped
 /// when it overruns (used by the CLI, which must finish inside Route10's
 /// 25 s SSH budget).
@@ -55,6 +64,7 @@ pub fn run_cmd_blocking_timeout(prog: &str, args: &[&str], timeout: Duration) ->
         out
     });
     let deadline = std::time::Instant::now() + timeout;
+    let mut nap_step = 0;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
@@ -63,7 +73,7 @@ pub fn run_cmd_blocking_timeout(prog: &str, args: &[&str], timeout: Duration) ->
                 let _ = child.wait();
                 break None;
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) => std::thread::sleep(child_poll_nap(&mut nap_step)),
             Err(e) => return Err(format!("wait {prog}: {e}")),
         }
     };

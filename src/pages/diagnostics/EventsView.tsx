@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Activity, ChevronDown } from "lucide-react";
 import { apiFetch } from "../../lib/api";
 import { cn, formatBitrate, formatBytes, formatClock, formatDuration } from "../../lib/utils";
@@ -97,8 +97,12 @@ function Density({ events, range }: { events: ObsEvent[]; range: Range }) {
   );
 }
 
-/** One line of the timeline: time, icon, what happened, and the severity as a word. Opens to show the recorded detail. */
-function TimelineItem({ e }: { e: ObsEvent }) {
+/**
+ * One line of the timeline: time, icon, what happened, and the severity as a word. Opens to show
+ * the recorded detail. Memoized: live events are prepended to the cached list without replacing
+ * the existing event objects, so only the new lines render.
+ */
+const TimelineItem = memo(function TimelineItem({ e }: { e: ObsEvent }) {
   const [open, setOpen] = useState(false);
   const Icon = EVENT_META[e.type]?.icon ?? Activity;
   const rows = detailEntries(e.detail);
@@ -137,7 +141,7 @@ function TimelineItem({ e }: { e: ObsEvent }) {
       )}
     </li>
   );
-}
+});
 
 export function EventsView({ header }: { header: HeaderFn }) {
   const qc = useQueryClient();
@@ -159,6 +163,8 @@ export function EventsView({ header }: { header: HeaderFn }) {
       return apiFetch<EventsResponse>(`/api/v1/events?${p.toString()}`);
     },
     refetchInterval: 60_000,
+    // Another range or kind filter keeps the previous timeline on screen (dimmed) meanwhile.
+    placeholderData: keepPreviousData,
   });
 
   // Prepend matching incoming WS events directly into the query cache (deduped by id, capped at 1000)
@@ -340,7 +346,7 @@ export function EventsView({ header }: { header: HeaderFn }) {
           />
         ) : (
           byDay.map((day) => (
-            <section key={day.key} className="mt-4 first:mt-0">
+            <section key={day.key} className={cn("qm-cv-auto mt-4 transition-opacity first:mt-0", q.isPlaceholderData && "opacity-60")} aria-busy={q.isPlaceholderData || undefined}>
               <h3 className="flex items-baseline gap-2 border-b border-rule-strong pb-1.5 text-xs font-[550] text-ink-2">
                 {day.label}
                 <span className="qm-fig font-normal text-muted">{day.items.length}</span>

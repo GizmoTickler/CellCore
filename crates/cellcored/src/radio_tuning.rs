@@ -1368,6 +1368,61 @@ const PHY_POLL_CMDS: &[&str] = &[
     r#"AT+QNWCFG="c_rnti""#,           // 15
 ];
 
+/// `PHY_POLL_CMDS` indices that only answer with a data session up.
+const PHY_CONNECTED_ONLY: [usize; 4] = [5, 11, 14, 15];
+/// Most `AT+QNWCFG` reads joined with `;` into one line.
+const PHY_JOIN_MAX: usize = 6;
+/// AT device open count when the modem refused a joined PHY line (0: never).
+static PHY_JOIN_REFUSED_OPEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The `AT+QNWCFG` key of a PHY poll command (`None` for `AT+QMAP="SFE"`).
+fn phy_key(idx: usize) -> Option<&'static str> {
+    PHY_POLL_CMDS[idx].strip_prefix("AT+QNWCFG=\"")?.strip_suffix('"')
+}
+
+/// Group the PHY poll's reads into AT lines: `AT+QNWCFG` reads joined up to
+/// `PHY_JOIN_MAX` per line (the connected-only ones on lines of their own, at
+/// the end, as they are the likeliest to fail), other commands alone.
+/// Without `join` every read is its own line, as before.
+pub(crate) fn plan_phy_lines(active: &[usize], join: bool) -> Vec<Vec<usize>> {
+    if !join {
+        return active.iter().map(|&i| vec![i]).collect();
+    }
+    let mut lines: Vec<Vec<usize>> = active.iter().filter(|&&i| phy_key(i).is_none()).map(|&i| vec![i]).collect();
+    for connected_only in [false, true] {
+        let keys: Vec<usize> = active
+            .iter()
+            .copied()
+            .filter(|&i| phy_key(i).is_some() && PHY_CONNECTED_ONLY.contains(&i) == connected_only)
+            .collect();
+        lines.extend(keys.chunks(PHY_JOIN_MAX).map(<[usize]>::to_vec));
+    }
+    lines
+}
+
+/// The AT command of one planned line.
+fn phy_line_command(line: &[usize]) -> String {
+    match line {
+        [idx] => PHY_POLL_CMDS[*idx].to_string(),
+        _ => {
+            let keys: Vec<&str> = line.iter().filter_map(|&i| phy_key(i)).collect();
+            format!("AT+QNWCFG=\"{}\"", keys.join("\";+QNWCFG=\""))
+        }
+    }
+}
+
+/// The lines of a joined reply that answer `key` (`+QNWCFG: "<key>",...`),
+/// as the command alone would have returned them; `None` when there are none.
+pub(crate) fn qnwcfg_reply_lines(body: &str, key: Option<&str>) -> Option<String> {
+    let needle = format!("\"{}\"", key?);
+    let own: Vec<&str> = body
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.strip_prefix("+QNWCFG:").is_some_and(|t| t.trim_start().starts_with(&needle)))
+        .collect();
+    (!own.is_empty()).then(|| own.join("\n"))
+}
+
 /// Enable non-disruptive SDX75 PHY telemetry counters once on startup (and post-SSR).
 pub async fn enable_phy_telemetry_counters(app: &crate::state::AppState) {
     let cmds: Vec<(String, Duration)> = PHY_ENABLE_KEYS
@@ -1441,32 +1496,68 @@ pub async fn poll_phy_telemetry(app: &crate::state::AppState) -> Result<PhyDiagn
     };
 
     let mut active_indices = Vec::with_capacity(PHY_POLL_CMDS.len());
-    let mut cmds = Vec::with_capacity(PHY_POLL_CMDS.len());
-    for (idx, &cmd) in PHY_POLL_CMDS.iter().enumerate() {
+    for idx in 0..PHY_POLL_CMDS.len() {
         if idx == 1 && skip_lte_csi {
             continue;
         }
         if idx == 6 && cached_sfe.is_some() {
             continue;
         }
-        if !poll_connected_only && matches!(idx, 5 | 11 | 14 | 15) {
+        if !poll_connected_only && PHY_CONNECTED_ONLY.contains(&idx) {
             continue;
         }
         active_indices.push(idx);
-        cmds.push((cmd.to_string(), READ_TIMEOUT));
     }
 
+    let port_opens = app.smd.stats().port_opens.load(Ordering::Relaxed);
+    let join = PHY_JOIN_REFUSED_OPEN.load(Ordering::Relaxed) != port_opens.max(1);
+    let lines = plan_phy_lines(&active_indices, join);
+    let cmds: Vec<(String, Duration)> = lines.iter().map(|l| (phy_line_command(l), READ_TIMEOUT)).collect();
     let results = app
         .smd
         .exec_batch(cmds, Priority::Telemetry)
         .await
         .map_err(|e| format!("AT queue error: {e}"))?;
     let mut bodies: Vec<Option<String>> = vec![None; PHY_POLL_CMDS.len()];
-    for (slot_idx, res) in active_indices.into_iter().zip(results) {
-        if let Ok(resp) = res
-            && resp.ok
-        {
-            bodies[slot_idx] = Some(resp.body);
+    let mut retry: Vec<usize> = Vec::new();
+    for (line, res) in lines.iter().zip(results) {
+        if let [idx] = line.as_slice() {
+            if let Ok(resp) = res
+                && resp.ok
+            {
+                bodies[*idx] = Some(resp.body);
+            }
+            continue;
+        }
+        // A joined line: hand each key its own reply lines. An ERROR ends
+        // the line at the key that failed, so the keys without a reply are
+        // asked again one by one, and while this port stays open the reads
+        // are not joined again.
+        // (A timeout or a dead channel is no refusal: those keys stay empty,
+        // as their separate commands would have.)
+        let Ok(resp) = res else { continue };
+        if !resp.ok {
+            PHY_JOIN_REFUSED_OPEN.store(port_opens.max(1), Ordering::Relaxed);
+        }
+        for &idx in line {
+            match qnwcfg_reply_lines(&resp.body, phy_key(idx)) {
+                Some(own) => bodies[idx] = Some(own),
+                None if resp.ok => bodies[idx] = Some(String::new()),
+                None => retry.push(idx),
+            }
+        }
+    }
+    if !retry.is_empty() {
+        let cmds: Vec<(String, Duration)> =
+            retry.iter().map(|&i| (PHY_POLL_CMDS[i].to_string(), READ_TIMEOUT)).collect();
+        if let Ok(results) = app.smd.exec_batch(cmds, Priority::Telemetry).await {
+            for (idx, res) in retry.into_iter().zip(results) {
+                if let Ok(resp) = res
+                    && resp.ok
+                {
+                    bodies[idx] = Some(resp.body);
+                }
+            }
         }
     }
 
@@ -2702,5 +2793,51 @@ mod tests {
         assert_eq!(v["phy"]["sfeEnabled"], false);
         // The test modem serves no cell, so the per-link readings are scrubbed (scrub_phy_without_cell).
         assert_eq!(v["phy"]["nr5gPathlossDb"], serde_json::Value::Null);
+    }
+}
+
+#[cfg(test)]
+mod phy_join_tests {
+    use super::*;
+
+    #[test]
+    fn phy_reads_are_joined_with_connected_only_keys_last() {
+        let all: Vec<usize> = (0..PHY_POLL_CMDS.len()).collect();
+        let lines = plan_phy_lines(&all, true);
+        // QMAP="SFE" alone, 12 plain reads in two lines, 4 connected-only in one.
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0], vec![6]);
+        assert!(lines[1..].iter().all(|l| l.len() <= PHY_JOIN_MAX));
+        assert_eq!(lines.last().unwrap(), &vec![5, 11, 14, 15]);
+        let mut seen: Vec<usize> = lines.concat();
+        seen.sort_unstable();
+        assert_eq!(seen, all);
+        assert_eq!(
+            phy_line_command(&[12, 13]),
+            r#"AT+QNWCFG="rrc_state";+QNWCFG="rrc_time_info""#
+        );
+        assert_eq!(phy_line_command(&[6]), r#"AT+QMAP="SFE""#);
+        // Not joined: one line per read, in poll order.
+        assert_eq!(plan_phy_lines(&[0, 3, 6], false), vec![vec![0], vec![3], vec![6]]);
+    }
+
+    #[test]
+    fn joined_reply_is_split_by_exact_key() {
+        let body = "+QNWCFG: \"nr5g_mimo_layers\",1,1\n+QNWCFG: \"nr5g_mimo\",1,1\n\
+                    +QNWCFG: \"nr5g_ambr\",\"ims\",6,100,6,100\n+QNWCFG: \"nr5g_ambr\",\"fast.t-mobile.com\",6,4294,6,4294";
+        assert_eq!(qnwcfg_reply_lines(body, Some("nr5g_mimo")).as_deref(), Some("+QNWCFG: \"nr5g_mimo\",1,1"));
+        assert_eq!(
+            qnwcfg_reply_lines(body, Some("nr5g_mimo_layers")).as_deref(),
+            Some("+QNWCFG: \"nr5g_mimo_layers\",1,1")
+        );
+        assert_eq!(qnwcfg_reply_lines(body, Some("nr5g_ambr")).unwrap().lines().count(), 2);
+        assert_eq!(qnwcfg_reply_lines(body, Some("rrc_state")), None);
+        assert_eq!(qnwcfg_reply_lines(body, None), None);
+        // The split reply parses exactly like the separate command's.
+        let joined = "+QNWCFG: \"ssb_beam_id\",1,4,4,-90,-11,340\n+QNWCFG: \"rrc_state\",1,\"NR5G\",2";
+        assert_eq!(
+            parse_ssb_beams(&qnwcfg_reply_lines(joined, Some("ssb_beam_id")).unwrap()),
+            parse_ssb_beams("+QNWCFG: \"ssb_beam_id\",1,4,4,-90,-11,340")
+        );
     }
 }

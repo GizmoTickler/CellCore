@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ApiError,
   apiFetch,
@@ -413,6 +413,8 @@ export function useSystemController(tab: SysTab) {
       ),
     enabled: tab === "logs",
     refetchInterval: tab === "logs" && logAutoRefresh ? 5000 : false,
+    // Another source, line count or filter keeps the previous lines on screen (dimmed) meanwhile.
+    placeholderData: keepPreviousData,
   });
 
   // Drafts: a refetch never overwrites a schedule or recipient being edited.
