@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-12T16:33:23.813Z",
+  "generatedAt": "2026-12-12T17:33:31.592Z",
   "checks": [
     {
       "screen": "login-desktop-dark",
@@ -158,7 +158,7 @@
     {
       "screen": "flight-deck-mobile-3x-dark",
       "blurCount": 0,
-      "cls": 0.013,
+      "cls": 0.0131,
       "scrollHeight": 2508,
       "innerHeight": 844,
       "scrollWidth": 390,
@@ -180,7 +180,7 @@
     {
       "screen": "antenna-aim-mobile-3x-dark",
       "blurCount": 0,
-      "cls": 0.0245,
+      "cls": 0.0246,
       "scrollHeight": 844,
       "innerHeight": 844,
       "scrollWidth": 390,
@@ -203,7 +203,7 @@
       "screen": "mesh-tunnels-mobile-3x-dark",
       "blurCount": 0,
       "cls": 0.0256,
-      "scrollHeight": 2622,
+      "scrollHeight": 2654,
       "innerHeight": 844,
       "scrollWidth": 390,
       "innerWidth": 390,

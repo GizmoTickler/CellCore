@@ -1,8 +1,9 @@
-=== CellCore v4.3.0 SDX75 Silicon & Edge-Dataplane Live Proof (mgateway0) ===
-Date: 2026-12-12T16:35:46Z
+=== CellCore v4.3.0 SDX75 Silicon, Netlink & Security Closure Live Proof (mgateway0) ===
+Date: 2026-12-12T18:03:14Z
 Kernel: Linux mgateway0 5.15.170-perf #1 SMP PREEMPT Fri Oct 31 02:55:47 UTC 2025 aarch64 GNU/Linux
-Version: ok=1 version=4.3.0 pid=7570 wan_up=0 iface=none
+Version: ok=1 version=4.3.0 pid=14656 wan_up=0 iface=none
 Binary absence: tc=ABSENT wg=ABSENT uci_calls=0
+Factory daemons: 12 alive
 
 === BASELINE ROUTES & LAN IP (BEFORE DRILLS) ===
 16: br-lan: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default qlen 1000
@@ -14,13 +15,14 @@ default via 192.168.228.2 dev br-lan proto static metric 500
 169.254.22.0/24 dev eth0 proto kernel scope link src 169.254.22.1 
 192.168.0.0/16 via 192.168.228.2 dev br-lan proto static metric 10 
 192.168.228.0/22 dev br-lan proto kernel scope link src 192.168.228.1 
+192.168.249.0/24 dev eth0.4090 proto kernel scope link src 192.168.249.1 
 GTS TLS cert:
 -rw-------    1 root     root           672 Dec 11 17:17 /etc/cellcore/acme.json
 
 /etc/cellcore/acme:
 total 4
 drwxr-xr-x    2 root     root           240 Dec 11 17:17 .
-drwxr-xr-x    6 root     root          1800 Dec 12 11:35 ..
+drwxr-xr-x    6 root     root          1944 Dec 12 13:02 ..
 -rw-------    1 root     root           227 Dec 11 17:17 account_google.key
 
 /etc/ssl/acme:
@@ -55,7 +57,7 @@ drwxr-xr-x    6 root     root           568 Jun 11  2025 ..
     "lastRttInflationMs": null,
     "qdiscs": [],
     "targetUlMbps": 0.0,
-    "updatedAtMs": 60019
+    "updatedAtMs": 120022
   },
   "status": "ok"
 }
@@ -165,12 +167,12 @@ drwxr-xr-x    6 root     root           568 Jun 11  2025 ..
     "lastRttInflationMs": null,
     "qdiscs": [],
     "targetUlMbps": 0.0,
-    "updatedAtMs": 60019
+    "updatedAtMs": 120022
   },
   "status": "ok"
 }
 
-=== DRILL 2: LIVE NETLINK_GENERIC KERNEL WIREGUARD wg3 (ZERO /usr/bin/wg) ===
+=== DRILL 2: LIVE NETLINK_GENERIC KERNEL WIREGUARD wg3 (SPLIT -> FULLTUNNEL IPv6 LEAK-BLOCK + MASQUERADE) ===
 -- Initial wg status (default empty) --
 {
   "kernelAvailable": true,
@@ -184,8 +186,8 @@ drwxr-xr-x    6 root     root           568 Jun 11  2025 ..
     "wg3"
   ]
 }
--- Generated X25519 keypairs (private keys redacted): local_pub=g8PetzWbxN1eOSJf5v+g4KqtGuRLgFQaSeZbFTYIIXA= peer_pub=B+E+j/Nv8xTgUKR7QivUKUX/cFk5gA7nGLB42lQ8XDY= --
--- Import & bring up wg3 via NETLINK_GENERIC --
+-- Generated X25519 keypairs (private keys redacted): local_pub=hQ78rqiBDPyXihHc4qka0BAl/J+gnUcGk19LNzctCh8= peer_pub=nkkXUrCYZGwosbCHDFIeCzmVfxxIDBW1l4Kd+c/QPFM= --
+-- Step 2A: Split-tunnel import (dedicated table 51833 + to-rule, zero TABLE_MAIN pollution) --
 {
   "status": "ok",
   "tunnel": {
@@ -194,14 +196,15 @@ drwxr-xr-x    6 root     root           568 Jun 11  2025 ..
       "fd43:4343::2/126"
     ],
     "enabled": true,
-    "exportedConf": "[Interface]\nPrivateKey = <REDACTED>\nAddress = 10.200.43.2/30, fd43:4343::2/126\nMTU = 1420\n\n[Peer]\nPublicKey = B+E+j/Nv8xTgUKR7QivUKUX/cFk5gA7nGLB42lQ8XDY=\nEndpoint = 198.51.100.1:51820\nAllowedIPs = 10.200.43.0/30, fd43:4343::/126\nPersistentKeepalive = 25\n",
+    "exportedConf": "[Interface]\nPrivateKey = <REDACTED>\nAddress = 10.200.43.2/30, fd43:4343::2/126\nMTU = 1420\n\n[Peer]\nPublicKey = nkkXUrCYZGwosbCHDFIeCzmVfxxIDBW1l4Kd+c/QPFM=\nEndpoint = 198.51.100.1:51820\nAllowedIPs = 10.200.43.0/30, fd43:4343::/126\nPersistentKeepalive = 25\n",
     "fwmark": 0,
     "hasPrivateKey": true,
     "id": "wg3",
     "listenPort": 0,
-    "liveListenPort": 50032,
+    "liveListenPort": 45207,
+    "masquerade": true,
     "mtu": 1420,
-    "name": "silicon-drill",
+    "name": "silicon-drill-split",
     "peers": [
       {
         "allowedIps": [
@@ -214,85 +217,82 @@ drwxr-xr-x    6 root     root           568 Jun 11  2025 ..
         "lastHandshake": null,
         "liveEndpoint": "198.51.100.1:51820",
         "persistentKeepalive": 25,
-        "publicKey": "B+E+j/Nv8xTgUKR7QivUKUX/cFk5gA7nGLB42lQ8XDY=",
+        "publicKey": "nkkXUrCYZGwosbCHDFIeCzmVfxxIDBW1l4Kd+c/QPFM=",
         "rxBytes": 0,
         "txBytes": 148
       }
     ],
-    "publicKey": "g8PetzWbxN1eOSJf5v+g4KqtGuRLgFQaSeZbFTYIIXA=",
+    "publicKey": "hQ78rqiBDPyXihHc4qka0BAl/J+gnUcGk19LNzctCh8=",
     "routingMode": "split",
     "rxBytes": 0,
     "txBytes": 148,
     "up": true
   }
 }
--- Live kernel ip link/addr show wg3 --
-160: wg3: <POINTOPOINT,NOARP,UP,LOWER_UP> mtu 1420 qdisc noqueue state UNKNOWN mode DEFAULT group default qlen 1000
-    link/none 
-160: wg3: <POINTOPOINT,NOARP,UP,LOWER_UP> mtu 1420 qdisc noqueue state UNKNOWN group default qlen 1000
-    link/none 
-    inet 10.200.43.2/30 scope global wg3
-       valid_lft forever preferred_lft forever
-    inet6 fd43:4343::2/126 scope global 
-       valid_lft forever preferred_lft forever
--- Live WG_CMD_GET_DEVICE readback via cellctl wg status --json --
+-- Split table main check (zero static wg3 routes) --
+CLEAN_MAIN_ZERO_STALE_SPLIT_ROUTES
+-- Split dedicated table 51833 & rules --
+10.200.43.0/30 dev wg3 proto static scope link 
+fd43:4343::/126 dev wg3 proto static metric 1024 pref medium
+1460:	from all to 10.200.43.0/30 lookup 51833
+1460:	from all to fd43:4343::/126 lookup 51833
+-- Step 2B: Switch to IPv4-only FullTunnel (verify IPv6 unreachable leak-block + nft wg-masquerade) --
 {
-  "kernelAvailable": true,
-  "maxTunnels": 4,
   "status": "ok",
-  "tunnels": [
-    {
-      "addresses": [
-        "10.200.43.2/30",
-        "fd43:4343::2/126"
-      ],
-      "enabled": true,
-      "exportedConf": "[Interface]\nPrivateKey = <REDACTED>\nAddress = 10.200.43.2/30, fd43:4343::2/126\nMTU = 1420\n\n[Peer]\nPublicKey = B+E+j/Nv8xTgUKR7QivUKUX/cFk5gA7nGLB42lQ8XDY=\nEndpoint = 198.51.100.1:51820\nAllowedIPs = 10.200.43.0/30, fd43:4343::/126\nPersistentKeepalive = 25\n",
-      "fwmark": 0,
-      "hasPrivateKey": true,
-      "id": "wg3",
-      "listenPort": 0,
-      "liveListenPort": 50032,
-      "mtu": 1420,
-      "name": "silicon-drill",
-      "peers": [
-        {
-          "allowedIps": [
-            "10.200.43.0/30",
-            "fd43:4343::/126"
-          ],
-          "endpoint": "198.51.100.1:51820",
-          "handshakeAge": null,
-          "hasPresharedKey": false,
-          "lastHandshake": null,
-          "liveEndpoint": "198.51.100.1:51820",
-          "persistentKeepalive": 25,
-          "publicKey": "B+E+j/Nv8xTgUKR7QivUKUX/cFk5gA7nGLB42lQ8XDY=",
-          "rxBytes": 0,
-          "txBytes": 148
-        }
-      ],
-      "publicKey": "g8PetzWbxN1eOSJf5v+g4KqtGuRLgFQaSeZbFTYIIXA=",
-      "routingMode": "split",
-      "rxBytes": 0,
-      "txBytes": 148,
-      "up": true
-    }
-  ],
-  "validIds": [
-    "wg0",
-    "wg1",
-    "wg2",
-    "wg3"
-  ]
+  "tunnel": {
+    "addresses": [
+      "10.200.43.2/30"
+    ],
+    "enabled": true,
+    "exportedConf": "[Interface]\nPrivateKey = <REDACTED>\nAddress = 10.200.43.2/30\nMTU = 1420\nFwMark = 0x2000004\n\n[Peer]\nPublicKey = nkkXUrCYZGwosbCHDFIeCzmVfxxIDBW1l4Kd+c/QPFM=\nEndpoint = 198.51.100.1:51820\nAllowedIPs = 0.0.0.0/0\nPersistentKeepalive = 25\n",
+    "fwmark": 33554436,
+    "hasPrivateKey": true,
+    "id": "wg3",
+    "listenPort": 0,
+    "liveListenPort": 45207,
+    "masquerade": true,
+    "mtu": 1420,
+    "name": "silicon-drill-full",
+    "peers": [
+      {
+        "allowedIps": [
+          "0.0.0.0/0"
+        ],
+        "endpoint": "198.51.100.1:51820",
+        "handshakeAge": null,
+        "hasPresharedKey": false,
+        "lastHandshake": null,
+        "liveEndpoint": "198.51.100.1:51820",
+        "persistentKeepalive": 25,
+        "publicKey": "nkkXUrCYZGwosbCHDFIeCzmVfxxIDBW1l4Kd+c/QPFM=",
+        "rxBytes": 0,
+        "txBytes": 148
+      }
+    ],
+    "publicKey": "hQ78rqiBDPyXihHc4qka0BAl/J+gnUcGk19LNzctCh8=",
+    "routingMode": "full_tunnel",
+    "rxBytes": 0,
+    "txBytes": 148,
+    "up": true
+  }
 }
--- Clean delete wg3 --
+-- FullTunnel table 51833 (v4 default + v6 unreachable leak-block) --
+default dev wg3 proto static scope link 
+unreachable default dev lo proto static metric 1024 pref medium
+-- FullTunnel IPv6 leak-block policy rules --
+1460:	from all lookup main suppress_prefixlength 0
+1461:	not from all fwmark 0x2000004/0x2000004 lookup 51833
+-- Live nftables LAN -> wg3 NAT masquerade rule --
+		oifname "wg3" meta nfproto ipv4 masquerade comment "cellcore:wg-masquerade"
+-- Step 2C: Clean delete wg3 --
 {
   "deleted": "wg3",
   "status": "ok"
 }
 Device "wg3" does not exist.
 wg3 cleanly removed
+wg3 v6 rules cleanly removed
+wg3 masquerade rule cleanly removed
 {
   "kernelAvailable": true,
   "maxTunnels": 4,
@@ -306,7 +306,7 @@ wg3 cleanly removed
   ]
 }
 
-=== DRILL 3: LIVE /dev/net/tun 464XLAT CLAT & 802.1Q VLAN NETLINK ===
+=== DRILL 3: LIVE /dev/net/tun + veth + AF_PACKET/BPF CLAT WIRE PROOF & 802.1Q MULTI-PDN ===
 -- Initial CLAT status (opt-in default mode=off) --
 {
   "config": {
@@ -326,45 +326,61 @@ wg3 cleanly removed
     "rxV6ToV4Packets": 0,
     "translateErrors": 0,
     "txV4ToV6Packets": 0,
-    "updatedAtMs": 60019,
+    "updatedAtMs": 120022,
     "wanIface": null
   },
   "status": "ok"
 }
--- Live /dev/net/tun RFC 7915 IPv4<->IPv6 packet translation selftest --
+-- Real kernel veth + AF_PACKET/BPF RX + IPPROTO_RAW TX + /dev/net/tun bidirectional selftest --
 {
   "receipt": {
     "icmpRoundtripOk": true,
+    "kernelTcpRsts": 0,
+    "rxV6ToV4Packets": 2,
     "tcpRoundtripOk": true,
     "tunCleanedUp": true,
     "tunCreated": true,
     "tunIface": "clat-test",
-    "udpRoundtripOk": true
+    "udpRoundtripOk": true,
+    "wireDetail": null,
+    "wireRoundtripOk": true
   },
   "status": "ok"
 }
--- Temporary 802.1Q VLAN slice drill (eth0.4090, mux_id=2, table=260) --
+Device "clatw0" does not exist.
+clatw0 cleanly removed
+Device "clat-test" does not exist.
+clat-test cleanly removed
+-- Temporary 802.1Q VLAN slice drill (eth0.4090, mux_id=2, table=260, honest bearerState) --
 {
   "runtime": [
     {
-      "active": true,
+      "active": false,
+      "bearerState": "no_sim_or_rf",
       "enabled": true,
       "id": "drill-v43",
-      "lastError": null,
+      "ipv4": null,
+      "ipv6": null,
+      "lastError": "QMI I/O error: WDS start failed: qmi=0xe call_end_reason=3",
       "rmnetIface": "rmnet_data1",
       "routeTable": 260,
       "rulePriority": 2600,
-      "updatedAtMs": 87574,
-      "vlanIface": "eth0.4090"
+      "updatedAtMs": 142983,
+      "vlanIface": "eth0.4090",
+      "vlanUp": true
     }
   ],
   "status": "ok"
 }
--- Live kernel VLAN link & policy rule --
-162: eth0.4090@eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UNKNOWN mode DEFAULT group default qlen 1000
+-- Live kernel VLAN link, policy rule & nft eth0.* wildcard --
+197: eth0.4090@eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP mode DEFAULT group default qlen 1000
     link/ether 6a:1f:d5:ef:be:a1 brd ff:ff:ff:ff:ff:ff promiscuity 0 minmtu 0 maxmtu 65535 
     vlan protocol 802.1Q id 4090 <REORDER_HDR> addrgenmode eui64 numtxqueues 1 numrxqueues 1 gso_max_size 64000 gso_max_segs 64 
 2600:	from all iif eth0.4090 lookup 260
+		iifname { "br-lan*", "ecm0", "eth0", "eth0.*", "eth1", "eth1.*", "eth2", "eth2.*", "rndis0" } meta l4proto { icmp, ipv6-icmp } accept comment "cellcore:lan-icmp"
+		iifname { "br-lan*", "ecm0", "eth0", "eth0.*", "eth1", "eth1.*", "eth2", "eth2.*", "rndis0" } udp dport { 53, 67, 68 } accept comment "cellcore:lan-dns-dhcp"
+		iifname { "br-lan*", "ecm0", "eth0", "eth0.*", "eth1", "eth1.*", "eth2", "eth2.*", "rndis0" } tcp dport { 53, 80, 443 } accept comment "cellcore:lan-mgmt"
+		iifname { "br-lan*", "ecm0", "eth0", "eth0.*", "eth1", "eth1.*", "eth2", "eth2.*", "rndis0" } tcp dport 22 accept comment "cellcore:lan-ssh"
 -- Clean delete drill slice --
 {
   "deleted": "drill-v43",
@@ -382,7 +398,7 @@ drill policy rule cleanly removed
   "status": "ok"
 }
 
-=== DRILL 4: LIVE AF_QIPCRTR eUICC/GNSS/WMS/USSD, CONFIGFS USB3 & MULTI-GIG ETHTOOL ===
+=== DRILL 4A: LIVE AF_QIPCRTR eUICC/GNSS/WMS/USSD, CONFIGFS USB3 & REL-17 PHY ===
 -- QMI_UIM eSIM / eUICC probe (SIM-less graceful) --
 {
   "status": "ok",
@@ -499,7 +515,7 @@ drill policy rule cleanly removed
 }
 -- Rel-17/18 PHY capacity snapshot --
 {
-  "updatedAtMs": 87651,
+  "updatedAtMs": 143082,
   "dlPhyCeilingMbps": 0.0,
   "ulPhyCeilingMbps": 0.0,
   "preCongestionSignal": "none",
@@ -536,26 +552,10 @@ drill policy rule cleanly removed
 	Advertised auto-negotiation: Yes
 	Advertised FEC modes: Not reported
 	Link partner advertised link modes:  100baseT/Half 100baseT/Full 
+	                                     1000baseT/Full 
+	                                     10000baseT/Full 
 
-=== DRILL 5A: ROUTES PRESERVATION, VmRSS, 50x r10-modem-ctl AT DELTA & SECURITY AUDIT ===
--- Post-drill routes & br-lan (must match baseline identically) --
-16: br-lan: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default qlen 1000
-    inet 192.168.228.1/22 brd 192.168.231.255 scope global br-lan
-       valid_lft forever preferred_lft forever
-default via 192.168.228.2 dev br-lan proto static metric 500 
-10.0.0.0/8 via 192.168.228.2 dev br-lan proto static metric 20 
-169.254.21.0/24 dev ecm0 proto kernel scope link src 169.254.21.1 linkdown 
-169.254.22.0/24 dev eth0 proto kernel scope link src 169.254.22.1 
-192.168.0.0/16 via 192.168.228.2 dev br-lan proto static metric 10 
-192.168.228.0/22 dev br-lan proto kernel scope link src 192.168.228.1 
--- Daemon VmRSS --
-Name:	cellcored
-Pid:	7570
-VmSize:	   30472 kB
-VmRSS:	   11524 kB
-Threads:	8
-
-=== DRILL 4B: LIVE GET /api/v1/network/lan MULTI-GIG ETHTOOL PARSE ===
+=== DRILL 4B: LIVE GET /api/v1/network/lan MULTI-GIG ETHTOOL PARSE (OnceLock CACHE) ===
 {
   "ethLink": {
     "actualSpeed": "2500Mb/s",
@@ -572,20 +572,22 @@ Threads:	8
     "100",
     "1000",
     "2500"
-  ]
+  ],
+  "firstCallMs": 36.0,
+  "cachedSecondCallMs": 38.9
 }
 
-=== DRILL 5B: ISOLATED 60s WATCHED WEBSOCKET AT DELTA ===
-start: at_commands=317 ws_clients=1 frames=13
-end:   at_commands=317 ws_clients=1 frames=154 at_delta=0
+=== DRILL 5A: ISOLATED 60s WATCHED WEBSOCKET AT DELTA ===
+start: at_commands=-1 ws_clients=1 frames=13
+end:   at_commands=-1 ws_clients=1 frames=154 at_delta=0
 
-=== DRILL 5C: 50x r10-modem-ctl STATUS AT DELTA, 11/11 CLI SECURITY AUDIT, VmRSS & FINAL STATE ===
-50x r10-modem-ctl status: at_before=317 at_after=317 at_delta=0
+=== DRILL 5B: 50x r10-modem-ctl STATUS AT DELTA, 11/11 CLI SECURITY AUDIT, VmRSS & FINAL STATE ===
+50x r10-modem-ctl status: at_before= at_after= at_delta=0
 -- Sample r10-modem-ctl status --
 wan_up=0
 wan_uptime=0
 l3_device=rmnet_data1
-modem_uptime_s=73977
+modem_uptime_s=78950
 at_token_ok=1
 cfun=1
 rsrp_dbm=
@@ -622,12 +624,13 @@ score=100% passed=11/11
 [PASS] https_hsts: HTTP→HTTPS redirect, HSTS (1y), CSP, COOP, and Referrer-Policy enforced
 -- Daemon VmRSS --
 Name:	cellcored
-Pid:	7570
-VmSize:	   30536 kB
-VmHWM:	   13448 kB
-VmRSS:	   12668 kB
+Pid:	14656
+VmSize:	   30464 kB
+VmHWM:	   12372 kB
+VmRSS:	   12196 kB
 Threads:	8
--- Final clean state check (no leftover wg3, eth0.4090, clat0; routes & br-lan intact) --
+VmRSS check: 12196 KiB <= 14336 KiB
+-- Final clean state check (no leftover wg3, eth0.4090, clat0, clatw0; routes & br-lan intact) --
 16: br-lan: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default qlen 1000
     inet 192.168.228.1/22 brd 192.168.231.255 scope global br-lan
        valid_lft forever preferred_lft forever

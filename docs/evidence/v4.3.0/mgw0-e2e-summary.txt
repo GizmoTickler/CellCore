@@ -15,23 +15,23 @@ radio-desktop-light.png (110021 B, sha256:a1a6dfb1fb65)
 aim-desktop-light.png (109378 B, sha256:7f1a77a520fe)
 network-desktop-light.png (188377 B, sha256:ad933e10c093)
 tunnels-desktop-light.png (172666 B, sha256:20bb2dabb4ea)
-appliance-desktop-light.png (206225 B, sha256:32474410cabe)
+appliance-desktop-light.png (206229 B, sha256:a89dbb90eaea)
 status-desktop-dark.png (148382 B, sha256:094b3078db97)
 radio-desktop-dark.png (111754 B, sha256:d2865e9da2e8)
 aim-desktop-dark.png (113123 B, sha256:709078ea2dbd)
 network-desktop-dark.png (192801 B, sha256:224fb79a43cd)
 tunnels-desktop-dark.png (177171 B, sha256:fa6b8e3ab237)
-appliance-desktop-dark.png (211513 B, sha256:fb379347cec5)
+appliance-desktop-dark.png (211534 B, sha256:5e64f91a50ad)
 
 == perf
 {
   "signInCold": {
-    "fcp_ms": 272,
-    "fcp_min_ms": 248,
-    "fcp_max_ms": 348,
-    "password_field_ms": 608.7,
-    "load_ms": 210.2,
-    "bytes": 189262,
+    "fcp_ms": 224,
+    "fcp_min_ms": 212,
+    "fcp_max_ms": 300,
+    "password_field_ms": 566.4,
+    "load_ms": 172.2,
+    "bytes": 189258,
     "sw_controlling_after_load": 5,
     "resources_first_sample": [
       {
@@ -40,7 +40,7 @@ appliance-desktop-dark.png (211513 B, sha256:fb379347cec5)
         "sw": false,
         "cache": false,
         "enc": "gzip",
-        "bytes": 1229
+        "bytes": 1227
       },
       {
         "path": "/assets/index-BOhquBhw.css",
@@ -59,36 +59,20 @@ appliance-desktop-dark.png (211513 B, sha256:fb379347cec5)
         "bytes": 647
       },
       {
+        "path": "/assets/index-C8NEtW8t.js",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "br",
+        "bytes": 14652
+      },
+      {
         "path": "/assets/jetbrains-mono-latin-wght-normal-B9CIFXIH.woff2",
         "status": 200,
         "sw": false,
         "cache": false,
         "enc": "",
         "bytes": 40494
-      },
-      {
-        "path": "/assets/index-CKgMbgpy.js",
-        "status": 200,
-        "sw": false,
-        "cache": false,
-        "enc": "br",
-        "bytes": 14640
-      },
-      {
-        "path": "/assets/vendor-CYIcJgok.js",
-        "status": 200,
-        "sw": false,
-        "cache": false,
-        "enc": "br",
-        "bytes": 60074
-      },
-      {
-        "path": "/assets/inter-latin-wght-normal-Dx4kXJAl.woff2",
-        "status": 200,
-        "sw": false,
-        "cache": false,
-        "enc": "",
-        "bytes": 48336
       },
       {
         "path": "/manifest.webmanifest",
@@ -99,6 +83,22 @@ appliance-desktop-dark.png (211513 B, sha256:fb379347cec5)
         "bytes": 888
       },
       {
+        "path": "/assets/inter-latin-wght-normal-Dx4kXJAl.woff2",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "",
+        "bytes": 48336
+      },
+      {
+        "path": "/assets/vendor-CYIcJgok.js",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "br",
+        "bytes": 60074
+      },
+      {
         "path": "/assets/link-verdict-C3ZSPNuS.js",
         "status": 200,
         "sw": false,
@@ -107,12 +107,12 @@ appliance-desktop-dark.png (211513 B, sha256:fb379347cec5)
         "bytes": 2145
       },
       {
-        "path": "/assets/LoginPage-BPBGpGHc.js",
+        "path": "/assets/LoginPage-8jqAMOsk.js",
         "status": 200,
         "sw": false,
         "cache": false,
         "enc": "br",
-        "bytes": 2287
+        "bytes": 2296
       },
       {
         "path": "/assets/OrbitalPrimitives-9DqhQ303.js",
@@ -158,12 +158,12 @@ appliance-desktop-dark.png (211513 B, sha256:fb379347cec5)
     "n": 5
   },
   "signInWarm": {
-    "fcp_ms": 152,
+    "fcp_ms": 148,
     "fcp_min_ms": 120,
-    "fcp_max_ms": 152,
-    "password_field_ms": 479.2,
-    "load_ms": 105.4,
-    "bytes": 325,
+    "fcp_max_ms": 156,
+    "password_field_ms": 474.4,
+    "load_ms": 108,
+    "bytes": 302,
     "sw_controlling_after_load": 5,
     "resources_first_sample": [
       {
@@ -199,7 +199,7 @@ appliance-desktop-dark.png (211513 B, sha256:fb379347cec5)
         "bytes": 0
       },
       {
-        "path": "/assets/index-CKgMbgpy.js",
+        "path": "/assets/index-C8NEtW8t.js",
         "status": 200,
         "sw": true,
         "cache": true,
@@ -231,7 +231,7 @@ appliance-desktop-dark.png (211513 B, sha256:fb379347cec5)
         "bytes": 69
       },
       {
-        "path": "/assets/LoginPage-BPBGpGHc.js",
+        "path": "/assets/LoginPage-8jqAMOsk.js",
         "status": 200,
         "sw": true,
         "cache": true,
@@ -255,20 +255,20 @@ appliance-desktop-dark.png (211513 B, sha256:fb379347cec5)
         "bytes": 0
       },
       {
-        "path": "/login-logo.svg",
-        "status": 200,
-        "sw": false,
-        "cache": false,
-        "enc": "br",
-        "bytes": 47
-      },
-      {
         "path": "/api/v1/auth/status",
         "status": 200,
         "sw": false,
         "cache": false,
         "enc": "",
         "bytes": 75
+      },
+      {
+        "path": "/login-logo.svg",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "br",
+        "bytes": 47
       },
       {
         "path": "/api/v1/public/preview",
@@ -282,13 +282,13 @@ appliance-desktop-dark.png (211513 B, sha256:fb379347cec5)
     "n": 5
   },
   "signIn": {
-    "submit_to_status_rendered_ms": 445,
-    "submit_to_first_rf_snapshot_ms_wallclock": 456,
-    "ws_open_to_first_frame_ms": 2.7,
-    "ws_open_to_first_rf_snapshot_ms": 2.7,
-    "status_http_bytes_first_3s": 17312,
-    "ws_frames_first_3s": 14,
-    "ws_payload_bytes_first_3s": 11741,
+    "submit_to_status_rendered_ms": 437.8,
+    "submit_to_first_rf_snapshot_ms_wallclock": 446,
+    "ws_open_to_first_frame_ms": 2.3,
+    "ws_open_to_first_rf_snapshot_ms": 2.3,
+    "status_http_bytes_first_3s": 17487,
+    "ws_frames_first_3s": 15,
+    "ws_payload_bytes_first_3s": 12815,
     "ws_channels": [
       "rf_snapshot",
       "network-monitor",
@@ -304,18 +304,10 @@ appliance-desktop-dark.png (211513 B, sha256:fb379347cec5)
         "sw": false,
         "cache": false,
         "enc": "",
-        "bytes": 242
+        "bytes": 219
       },
       {
-        "path": "/api/v1/failover",
-        "status": 200,
-        "sw": false,
-        "cache": false,
-        "enc": "",
-        "bytes": 375
-      },
-      {
-        "path": "/assets/overlay-0FNVWUXf.js",
+        "path": "/assets/overlay-C2S1tlcR.js",
         "status": 200,
         "sw": true,
         "cache": false,
@@ -323,7 +315,7 @@ appliance-desktop-dark.png (211513 B, sha256:fb379347cec5)
         "bytes": 0
       },
       {
-        "path": "/assets/AuthedApp-BQkmQ_bg.js",
+        "path": "/assets/AuthedApp-DkJYPeD7.js",
         "status": 200,
         "sw": true,
         "cache": false,
@@ -336,7 +328,7 @@ appliance-desktop-dark.png (211513 B, sha256:fb379347cec5)
         "sw": false,
         "cache": false,
         "enc": "gzip",
-        "bytes": 6834
+        "bytes": 7017
       },
       {
         "path": "/api/v1/events",
@@ -344,7 +336,15 @@ appliance-desktop-dark.png (211513 B, sha256:fb379347cec5)
         "sw": false,
         "cache": false,
         "enc": "gzip",
-        "bytes": 1559
+        "bytes": 1516
+      },
+      {
+        "path": "/api/v1/failover",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "",
+        "bytes": 375
       },
       {
         "path": "/assets/format-s2h355gF.js",
@@ -355,7 +355,7 @@ appliance-desktop-dark.png (211513 B, sha256:fb379347cec5)
         "bytes": 0
       },
       {
-        "path": "/assets/FlightDeckPage-Db8JOD4N.js",
+        "path": "/assets/FlightDeckPage-ZmJU0Dyl.js",
         "status": 200,
         "sw": true,
         "cache": false,
@@ -379,20 +379,20 @@ appliance-desktop-dark.png (211513 B, sha256:fb379347cec5)
         "bytes": 2833
       },
       {
-        "path": "/api/v1/dataplane/phy-capacity",
-        "status": 200,
-        "sw": false,
-        "cache": false,
-        "enc": "",
-        "bytes": 435
-      },
-      {
         "path": "/api/v1/overview/pulse",
         "status": 200,
         "sw": false,
         "cache": false,
         "enc": "",
         "bytes": 391
+      },
+      {
+        "path": "/api/v1/dataplane/phy-capacity",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "",
+        "bytes": 435
       },
       {
         "path": "/api/v1/failover",
@@ -408,7 +408,7 @@ appliance-desktop-dark.png (211513 B, sha256:fb379347cec5)
         "sw": false,
         "cache": false,
         "enc": "",
-        "bytes": 727
+        "bytes": 785
       },
       {
         "path": "/api/v1/cellular/capabilities",
@@ -427,7 +427,7 @@ appliance-desktop-dark.png (211513 B, sha256:fb379347cec5)
         "bytes": 597
       },
       {
-        "path": "/assets/MimoOscilloscope-AhnGYYC1.js",
+        "path": "/assets/MimoOscilloscope-qxHZ1chY.js",
         "status": 200,
         "sw": true,
         "cache": false,
@@ -443,7 +443,7 @@ appliance-desktop-dark.png (211513 B, sha256:fb379347cec5)
         "bytes": 0
       },
       {
-        "path": "/assets/sliders-vertical-CPDySmjh.js",
+        "path": "/assets/RfStudioPage-Ceq-BZ4F.js",
         "status": 200,
         "sw": true,
         "cache": false,
@@ -451,7 +451,7 @@ appliance-desktop-dark.png (211513 B, sha256:fb379347cec5)
         "bytes": 0
       },
       {
-        "path": "/assets/RfStudioPage-CkYxva8u.js",
+        "path": "/assets/sliders-vertical-CPDySmjh.js",
         "status": 200,
         "sw": true,
         "cache": false,
@@ -475,6 +475,14 @@ appliance-desktop-dark.png (211513 B, sha256:fb379347cec5)
         "bytes": 0
       },
       {
+        "path": "/assets/AntennaAimPage-X-nQTOBA.js",
+        "status": 200,
+        "sw": true,
+        "cache": false,
+        "enc": "br",
+        "bytes": 0
+      },
+      {
         "path": "/assets/wrench-Ba1N11xE.js",
         "status": 200,
         "sw": true,
@@ -483,7 +491,7 @@ appliance-desktop-dark.png (211513 B, sha256:fb379347cec5)
         "bytes": 0
       },
       {
-        "path": "/assets/controls-sH1ACxfl.js",
+        "path": "/assets/controls-CQv0zDio.js",
         "status": 200,
         "sw": true,
         "cache": false,
@@ -491,7 +499,7 @@ appliance-desktop-dark.png (211513 B, sha256:fb379347cec5)
         "bytes": 0
       },
       {
-        "path": "/assets/AntennaAimPage-jmrlTDJi.js",
+        "path": "/assets/MeshTunnelsPage-CHo2i87w.js",
         "status": 200,
         "sw": true,
         "cache": false,
@@ -507,7 +515,7 @@ appliance-desktop-dark.png (211513 B, sha256:fb379347cec5)
         "bytes": 0
       },
       {
-        "path": "/assets/MeshTunnelsPage-cg2e8Qpc.js",
+        "path": "/assets/VaultOsPage-CIovS2MF.js",
         "status": 200,
         "sw": true,
         "cache": false,
@@ -515,92 +523,12 @@ appliance-desktop-dark.png (211513 B, sha256:fb379347cec5)
         "bytes": 0
       },
       {
-        "path": "/assets/VaultOsPage-BM2HjySr.js",
+        "path": "/assets/DataplaneEdgePage-BI6BSYjl.js",
         "status": 200,
         "sw": true,
         "cache": false,
         "enc": "br",
         "bytes": 0
-      },
-      {
-        "path": "/assets/DataplaneEdgePage-i_VBkQb_.js",
-        "status": 200,
-        "sw": true,
-        "cache": false,
-        "enc": "br",
-        "bytes": 0
-      },
-      {
-        "path": "/api/v1/failover",
-        "status": 200,
-        "sw": false,
-        "cache": false,
-        "enc": "",
-        "bytes": 398
-      },
-      {
-        "path": "/api/v1/overview/pulse",
-        "status": 200,
-        "sw": false,
-        "cache": false,
-        "enc": "",
-        "bytes": 414
-      },
-      {
-        "path": "/api/v1/dataplane/firewall",
-        "status": 200,
-        "sw": false,
-        "cache": false,
-        "enc": "",
-        "bytes": 2410
-      },
-      {
-        "path": "/api/v1/failover",
-        "status": 200,
-        "sw": false,
-        "cache": false,
-        "enc": "",
-        "bytes": 398
-      },
-      {
-        "path": "/api/v1/network/data-usage/cycle",
-        "status": 200,
-        "sw": false,
-        "cache": false,
-        "enc": "",
-        "bytes": 750
-      },
-      {
-        "path": "/api/v1/overview/pulse",
-        "status": 200,
-        "sw": false,
-        "cache": false,
-        "enc": "",
-        "bytes": 391
-      },
-      {
-        "path": "/api/v1/dataplane/firewall",
-        "status": 200,
-        "sw": false,
-        "cache": false,
-        "enc": "",
-        "bytes": 2410
-      },
-      {
-        "path": "/api/v1/failover",
-        "status": 200,
-        "sw": false,
-        "cache": false,
-        "enc": "",
-        "bytes": 375
-      },
-      {
-        "path": "/api/v1/diagnostics/health",
-        "status": 200,
-        "sw": false,
-        "cache": false,
-        "enc": "",
-        "bytes": 597
       }
     ],
     "first_rf_snapshot": {
@@ -663,21 +591,6 @@ appliance-desktop-dark.png (211513 B, sha256:fb379347cec5)
         "rat": null
       }
     }
-  },
-  "hold": {
-    "seconds": 60,
-    "ws_frames": 144,
-    "ws_payload_bytes": 103366,
-    "daemon_pids": [
-      "7570"
-    ],
-    "cpu_ticks": 295,
-    "wall_s": 60.2,
-    "cpu_pct_one_core": 4.9,
-    "rss_kb_start": 12816,
-    "rss_kb_end": 12772,
-    "hwm_kb": 12904,
-    "threads": 8
   }
 }
 
