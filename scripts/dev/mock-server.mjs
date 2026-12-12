@@ -30,7 +30,7 @@
  * fixture is easy to find. Writes (POST/PUT/DELETE) answer `{ "status": "success" }` unless a
  * fixture says otherwise.
  */
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import http from "node:http";
 import { dirname, extname, join, normalize, resolve } from "node:path";
@@ -145,7 +145,70 @@ export function createMockServer({ dist = join(ROOT, "dist"), quiet = true } = {
   const safety = createSafetyState();
   const routes = { ...viewRoutes, ...netdiagRoutes, ...sysadminRoutes, ...coreRoutes, ...netdiagOverrides, ...safetyRoutes(safety) };
   Object.assign(routes, sysadminOverrides({ ...routes }));
+  const baseNetworkLan = routes["/api/v1/network/lan"];
+  routes["/api/v1/network/lan"] = (ctx) => {
+    const out = typeof baseNetworkLan === "function" ? baseNetworkLan(ctx) : baseNetworkLan;
+    const ethSupportedSpeeds = out?.ethSupportedSpeeds ?? ["100", "1000", "2500", "5000", "10000"];
+    return {
+      ...out,
+      ethSupportedSpeeds,
+      ethLink: {
+        ...out?.ethLink,
+        supportedSpeeds: out?.ethLink?.supportedSpeeds ?? ethSupportedSpeeds,
+      },
+    };
+  };
   const log = { requests: [], unmocked: new Set() };
+  let v43State = null;
+
+  const resetV43State = () => {
+    v43State = null;
+  };
+  const ensureV43State = (ctx) => {
+    if (!v43State || v43State.scenario !== ctx.scenario) {
+      v43State = {
+        scenario: ctx.scenario,
+        esim: structuredClone(viewRoutes["/api/v1/cellular/esim"](ctx)),
+        gnss: structuredClone(viewRoutes["/api/v1/cellular/gnss"](ctx)),
+        ussd: structuredClone(viewRoutes["/api/v1/cellular/ussd"](ctx)),
+        shaper: structuredClone(viewRoutes["/api/v1/dataplane/shaper"](ctx)),
+        clat: structuredClone(viewRoutes["/api/v1/dataplane/clat"](ctx)),
+        slices: structuredClone(viewRoutes["/api/v1/dataplane/slices"](ctx)),
+        usbGadget: structuredClone(sysadminRoutes["/api/v1/system/usb-gadget"](ctx)),
+        wireguard: structuredClone(viewRoutes["/api/v1/vpn/wireguard"](ctx)),
+      };
+    }
+    return v43State;
+  };
+
+  const buildSliceRuntime = (slices, nowMs) =>
+    slices.map((s, idx) => ({
+      id: s.id,
+      enabled: s.enabled !== false,
+      vlanIface: `${(s.parentIface || "eth0").trim()}.${s.vlanId}`,
+      rmnetIface: `rmnet_data${Math.max(0, Number(s.muxId || 2) - 1)}`,
+      routeTable: 260 + idx,
+      rulePriority: 2600 + idx,
+      active: s.enabled !== false,
+      lastError: null,
+      updatedAtMs: nowMs,
+    }));
+
+  const buildRedactedWgConf = (t) => {
+    const lines = ["[Interface]", "PrivateKey = <REDACTED>"];
+    if (t.addresses?.length) lines.push(`Address = ${t.addresses.join(", ")}`);
+    if (t.listenPort > 0) lines.push(`ListenPort = ${t.listenPort}`);
+    if (t.mtu > 0) lines.push(`MTU = ${t.mtu}`);
+    if (t.fwmark > 0) lines.push(`FwMark = 0x${t.fwmark.toString(16)}`);
+    for (const p of t.peers ?? []) {
+      lines.push("", "[Peer]", `PublicKey = ${p.publicKey}`);
+      if (p.hasPresharedKey) lines.push("PresharedKey = <REDACTED>");
+      if (p.endpoint) lines.push(`Endpoint = ${p.endpoint}`);
+      if (p.allowedIps?.length) lines.push(`AllowedIPs = ${p.allowedIps.join(", ")}`);
+      if (p.persistentKeepalive > 0) lines.push(`PersistentKeepalive = ${p.persistentKeepalive}`);
+    }
+    return `${lines.join("\n")}\n`;
+  };
 
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, "http://mock");
@@ -190,7 +253,12 @@ export function createMockServer({ dist = join(ROOT, "dist"), quiet = true } = {
           ulPhyCeilingMbps: scenario === "degraded" ? 14.2 : 98.4,
           preCongestionSignal: scenario === "degraded" ? "ul_power_limited" : "none",
           rrcCampPosture: scenario === "offline" ? "offline" : "active_5g_sa",
+          rrcState: scenario === "offline" ? "IDLE_CAMPED" : "CONNECTED",
           ulPowerHeadroomDb: scenario === "degraded" ? 1.4 : 11.2,
+          ulMaxTxDbm: 29.0,
+          ulPowerLimited: scenario === "degraded",
+          ulCaCarriers: scenario === "offline" ? 0 : 2,
+          ulMimoLayers: scenario === "offline" ? 0 : scenario === "degraded" ? 1 : 2,
           hwOffloadMode: "ipav5",
           hwOffloadPct: 98.6,
           activeCarriers: 3,
@@ -210,7 +278,12 @@ export function createMockServer({ dist = join(ROOT, "dist"), quiet = true } = {
           ulPhyCeilingMbps: 98.4,
           preCongestionSignal: "none",
           rrcCampPosture: "active_5g_sa",
+          rrcState: "CONNECTED",
           ulPowerHeadroomDb: 11.2,
+          ulMaxTxDbm: 29.0,
+          ulPowerLimited: false,
+          ulCaCarriers: 2,
+          ulMimoLayers: 2,
           hwOffloadMode: "ipav5",
           hwOffloadPct: 98.6,
           activeCarriers: 3,
@@ -363,6 +436,482 @@ export function createMockServer({ dist = join(ROOT, "dist"), quiet = true } = {
         return res.end("# HELP cellcore_up 1\ncellcore_up 1\n");
       }
 
+      /* ── v4.3.0 eSIM / eUICC (6 routes) ── */
+      if (path === "/api/v1/cellular/esim" && req.method === "GET") {
+        const st = ensureV43State(ctx).esim;
+        const reqSlot = Number(url.searchParams.get("slot"));
+        return json(res, 200, reqSlot === 1 || reqSlot === 2 ? { ...st, slot: reqSlot } : st);
+      }
+      if (path === "/api/v1/cellular/esim/download" && req.method === "POST") {
+        const body = await readBody(req);
+        const st = ensureV43State(ctx).esim;
+        const raw = String(body.activationCode ?? "").trim();
+        const parts = raw.split("$");
+        if (!raw.startsWith("LPA:1$") || parts.length < 3 || !parts[1]) {
+          return json(res, 400, { status: "error", error: "Invalid LPA activation code (expected LPA:1$<smdp>$<matchingId>)" });
+        }
+        const slot = Number(body.slot) === 2 ? 2 : st.slot || 1;
+        const smdpAddress = parts[1];
+        const iccid = `89019900${String(Date.now()).slice(-11)}`;
+        const isdpAid = "A0000005591010FFFFFFFF8900001500";
+        const newProfile = {
+          iccid,
+          isdpAid,
+          profileState: "disabled",
+          profileNickname: null,
+          serviceProviderName: "Mock SM-DP+",
+          profileName: `Installed eSIM (${smdpAddress})`,
+          profileClass: "operational",
+        };
+        st.profiles.push(newProfile);
+        return json(res, 200, {
+          status: "ok",
+          slot,
+          transactionId: `TX-${Date.now().toString(16).toUpperCase()}`,
+          smdpAddress,
+          iccid,
+          profileName: newProfile.profileName,
+          serviceProviderName: newProfile.serviceProviderName,
+          isdpAid,
+          notificationsFlushed: 1,
+          notificationsPending: 0,
+        });
+      }
+      if (path === "/api/v1/cellular/esim/enable" && req.method === "POST") {
+        const body = await readBody(req);
+        const st = ensureV43State(ctx).esim;
+        const iccid = String(body.iccid ?? "").trim();
+        const target = st.profiles.find((p) => p.iccid === iccid);
+        if (!target) return json(res, 404, { status: "error", error: `eUICC EnableProfile: iccidOrAidNotFound (code 1)` });
+        for (const p of st.profiles) p.profileState = p.iccid === iccid ? "enabled" : "disabled";
+        return json(res, 200, {
+          status: "ok",
+          action: "enable",
+          slot: Number(body.slot) === 2 ? 2 : st.slot || 1,
+          iccid,
+          refresh: body.refresh !== false,
+          notificationsFlushed: 1,
+          notificationsPending: 0,
+        });
+      }
+      if (path === "/api/v1/cellular/esim/disable" && req.method === "POST") {
+        const body = await readBody(req);
+        const st = ensureV43State(ctx).esim;
+        const iccid = String(body.iccid ?? "").trim();
+        const target = st.profiles.find((p) => p.iccid === iccid);
+        if (!target) return json(res, 404, { status: "error", error: `eUICC DisableProfile: iccidOrAidNotFound (code 1)` });
+        target.profileState = "disabled";
+        return json(res, 200, {
+          status: "ok",
+          action: "disable",
+          slot: Number(body.slot) === 2 ? 2 : st.slot || 1,
+          iccid,
+          refresh: body.refresh !== false,
+          notificationsFlushed: 1,
+          notificationsPending: 0,
+        });
+      }
+      if (path === "/api/v1/cellular/esim/nickname" && req.method === "POST") {
+        const body = await readBody(req);
+        const st = ensureV43State(ctx).esim;
+        const iccid = String(body.iccid ?? "").trim();
+        const nickname = String(body.nickname ?? "");
+        const target = st.profiles.find((p) => p.iccid === iccid);
+        if (!target) return json(res, 404, { status: "error", error: `eUICC SetNickname: iccidNotFound (code 1)` });
+        target.profileNickname = nickname || null;
+        return json(res, 200, {
+          status: "ok",
+          action: "nickname",
+          slot: Number(body.slot) === 2 ? 2 : st.slot || 1,
+          iccid,
+          nickname,
+          notificationsFlushed: 0,
+          notificationsPending: 0,
+        });
+      }
+      const esimDelMatch = /^\/api\/v1\/cellular\/esim\/profiles\/([^/]+)$/.exec(path);
+      if (esimDelMatch && req.method === "DELETE") {
+        const iccid = decodeURIComponent(esimDelMatch[1]);
+        const st = ensureV43State(ctx).esim;
+        const idx = st.profiles.findIndex((p) => p.iccid === iccid);
+        if (idx < 0) return json(res, 404, { status: "error", error: `eUICC DeleteProfile: iccidOrAidNotFound (code 1)` });
+        if (st.profiles[idx].profileState === "enabled") {
+          return json(res, 409, { status: "error", error: `eUICC DeleteProfile: profileNotInDisabledState (code 2)` });
+        }
+        st.profiles.splice(idx, 1);
+        const reqSlot = Number(url.searchParams.get("slot"));
+        return json(res, 200, {
+          status: "ok",
+          action: "delete",
+          slot: reqSlot === 1 || reqSlot === 2 ? reqSlot : st.slot || 1,
+          iccid,
+          notificationsFlushed: 1,
+          notificationsPending: 0,
+        });
+      }
+
+      /* ── v4.3.0 GNSS (2 routes) ── */
+      if (path === "/api/v1/cellular/gnss") {
+        const state = ensureV43State(ctx);
+        if (req.method === "PUT") {
+          const body = await readBody(req);
+          const enabled = Boolean(body.enabled);
+          const autoSyncOrigin = typeof body.autoSyncOrigin === "boolean" ? body.autoSyncOrigin : state.gnss.autoSyncOrigin;
+          if (!enabled) {
+            state.gnss = {
+              status: "ok",
+              supported: true,
+              serviceAvailable: true,
+              enabled: false,
+              autoSyncOrigin,
+              fixStatus: "no_fix",
+              constellations: {
+                gps: { visible: 0, used: 0 },
+                glonass: { visible: 0, used: 0 },
+                galileo: { visible: 0, used: 0 },
+                beidou: { visible: 0, used: 0 },
+              },
+              satellitesVisible: 0,
+              satellitesUsed: 0,
+              updatedAt: 0,
+            };
+          } else {
+            state.gnss = {
+              ...viewRoutes["/api/v1/cellular/gnss"]({ ...ctx, scenario: "online" }),
+              enabled: true,
+              autoSyncOrigin,
+            };
+          }
+          return json(res, 200, state.gnss);
+        }
+        if (req.method === "GET") return json(res, 200, state.gnss);
+      }
+
+      /* ── v4.3.0 USSD (3 routes) ── */
+      if (path === "/api/v1/cellular/ussd") {
+        const state = ensureV43State(ctx);
+        const nowSec = Math.floor(Date.now() / 1000);
+        if (req.method === "GET") return json(res, 200, state.ussd);
+        if (req.method === "POST") {
+          const body = await readBody(req);
+          const code = String(body.code ?? "").trim();
+          if (!code) return json(res, 400, { status: "error", error: "USSD code or reply cannot be empty" });
+          const action = String(body.action ?? "").trim() || (state.ussd.awaitingReply ? "reply" : "send");
+          if (action === "reply" && !state.ussd.awaitingReply) {
+            return json(res, 409, { status: "error", error: "No active interactive USSD session awaiting a reply" });
+          }
+          state.ussd.history.push({ direction: "outbound", text: code, timestamp: nowSec });
+          const interactive = action === "send" && (code === "*123#" || code === "*#100#");
+          const replyText = interactive
+            ? "1. Check Balance\n2. Data Usage\nReply with option number."
+            : action === "reply"
+              ? `Option ${code} confirmed: 5G Unlimited active.`
+              : `Network response for ${code}: Service active.`;
+          const notif = interactive ? "further_action_required" : "no_further_action";
+          state.ussd.history.push({ direction: "inbound", text: replyText, notificationType: notif, timestamp: nowSec });
+          state.ussd.state = interactive ? "awaiting_reply" : "completed";
+          state.ussd.awaitingReply = interactive;
+          state.ussd.lastResponse = replyText;
+          state.ussd.notificationType = notif;
+          if (interactive) state.ussd.expiresInSecs = 60;
+          else delete state.ussd.expiresInSecs;
+          state.ussd.updatedAt = nowSec;
+          return json(res, 200, state.ussd);
+        }
+        if (req.method === "DELETE") {
+          state.ussd.state = "idle";
+          state.ussd.awaitingReply = false;
+          state.ussd.notificationType = "cancelled";
+          delete state.ussd.expiresInSecs;
+          state.ussd.updatedAt = nowSec;
+          state.ussd.history.push({ direction: "system", text: "USSD session cancelled", notificationType: "cancelled", timestamp: nowSec });
+          return json(res, 200, state.ussd);
+        }
+      }
+
+      /* ── v4.3.0 Adaptive UL Shaper (2 routes) ── */
+      if (path === "/api/v1/dataplane/shaper") {
+        const state = ensureV43State(ctx);
+        if (req.method === "GET") return json(res, 200, state.shaper);
+        if (req.method === "PUT") {
+          const body = await readBody(req);
+          const cfg = { ...state.shaper.config, ...body };
+          const active = cfg.mode !== "off";
+          const target = cfg.mode === "static"
+            ? Math.min(Math.max(cfg.staticUlMbps, cfg.minUlMbps), cfg.maxUlMbps)
+            : Math.round(98.4 * cfg.headroomFactor * 10) / 10;
+          state.shaper = {
+            status: "ok",
+            config: cfg,
+            runtime: {
+              ...state.shaper.runtime,
+              active,
+              iface: active ? cfg.iface || "rmnet_data0" : null,
+              backend: active ? "tbf_fq_codel" : "none",
+              targetUlMbps: active ? target : 0,
+              appliedUlMbps: active ? target : 0,
+              updatedAtMs: Date.now(),
+              lastError: null,
+              qdiscs: active ? state.shaper.runtime.qdiscs : [],
+            },
+          };
+          return json(res, 200, state.shaper);
+        }
+      }
+
+      /* ── v4.3.0 464XLAT CLAT (2 routes) ── */
+      if (path === "/api/v1/dataplane/clat") {
+        const state = ensureV43State(ctx);
+        if (req.method === "GET") return json(res, 200, state.clat);
+        if (req.method === "PUT") {
+          const body = await readBody(req);
+          const cfg = { ...state.clat.config, ...body };
+          const active = cfg.mode !== "off";
+          state.clat = {
+            status: "ok",
+            config: cfg,
+            runtime: {
+              ...state.clat.runtime,
+              active,
+              iface: cfg.iface || "clat0",
+              wanIface: active ? "rmnet_data0" : null,
+              localV4: active ? "192.0.0.2/29" : null,
+              localV6: active ? "2001:db8:464c:1::464c:2/128" : null,
+              nat64Prefix: active ? cfg.fallbackNat64Prefix || "64:ff9b::/96" : null,
+              nat64Source: active ? "rfc7050" : "none",
+              mtu: active ? 1408 : null,
+              updatedAtMs: Date.now(),
+              lastError: null,
+            },
+          };
+          return json(res, 200, state.clat);
+        }
+      }
+
+      /* ── v4.3.0 Multi-PDN VLAN Slices (4 routes) ── */
+      if (path === "/api/v1/dataplane/slices") {
+        const state = ensureV43State(ctx);
+        if (req.method === "GET") return json(res, 200, state.slices);
+        if (req.method === "PUT") {
+          const body = await readBody(req);
+          const slices = Array.isArray(body.slices) ? body.slices : [];
+          state.slices = {
+            status: "ok",
+            config: { slices },
+            runtime: buildSliceRuntime(slices, Date.now()),
+          };
+          return json(res, 200, state.slices);
+        }
+      }
+      const sliceIdMatch = /^\/api\/v1\/dataplane\/slices\/([^/]+)$/.exec(path);
+      if (sliceIdMatch) {
+        const id = decodeURIComponent(sliceIdMatch[1]);
+        const state = ensureV43State(ctx);
+        if (req.method === "POST") {
+          const body = await readBody(req);
+          const slice = {
+            enabled: true,
+            ipFamily: "ipv4v6",
+            parentIface: "eth0",
+            forwardingMode: "nat",
+            ipptMac: null,
+            subnetCidr: null,
+            ...body,
+            id,
+          };
+          const list = state.slices.config.slices;
+          const idx = list.findIndex((s) => s.id === id);
+          if (idx >= 0) list[idx] = slice;
+          else list.push(slice);
+          state.slices.runtime = buildSliceRuntime(list, Date.now());
+          return json(res, 200, { status: "ok", slice, runtime: state.slices.runtime });
+        }
+        if (req.method === "DELETE") {
+          const list = state.slices.config.slices;
+          const before = list.length;
+          state.slices.config.slices = list.filter((s) => s.id !== id);
+          if (state.slices.config.slices.length === before) {
+            return json(res, 400, { status: "error", error: `unknown slice "${id}"` });
+          }
+          state.slices.runtime = buildSliceRuntime(state.slices.config.slices, Date.now());
+          return json(res, 200, { status: "ok", deleted: id, runtime: state.slices.runtime });
+        }
+      }
+
+      /* ── v4.3.0 USB3 Gadget Personality Switcher (GET/PUT + legacy POST) ── */
+      if (path === "/api/v1/system/usb-gadget") {
+        const state = ensureV43State(ctx);
+        if (req.method === "GET") return json(res, 200, state.usbGadget);
+        if (req.method === "PUT") {
+          const body = await readBody(req);
+          const mode = String(body.mode ?? "").trim();
+          const allowed = ["gsi.ecm", "gsi.mbim", "gsi.rndis", "ncm.0"];
+          if (!allowed.includes(mode)) {
+            return json(res, 400, { status: "error", error: `mode must be one of ${allowed.join(", ")}` });
+          }
+          const preserved = state.usbGadget.preservedSlots;
+          const activeFunctions = [mode, ...preserved];
+          const usbGadget = {
+            ...state.usbGadget.usbGadget,
+            activeFunctions,
+            activeMode: mode,
+            configuredMode: mode,
+          };
+          state.usbGadget = {
+            status: "ok",
+            usbGadget,
+            present: usbGadget.present,
+            udc: usbGadget.udc,
+            activeFunctions,
+            availableFunctions: usbGadget.availableFunctions,
+            activeMode: mode,
+            supportedModes: usbGadget.supportedModes,
+            adbEnabled: usbGadget.adbEnabled,
+            preservedSlots: preserved,
+            configuredMode: mode,
+          };
+          return json(res, 200, {
+            status: "ok",
+            usbGadget,
+            activeMode: mode,
+            udc: usbGadget.udc,
+            preservedSlots: preserved,
+          });
+        }
+        if (req.method === "POST") {
+          const body = await readBody(req);
+          const udc = body.enabled === false ? "" : "a600000.dwc3";
+          state.usbGadget.udc = udc;
+          state.usbGadget.usbGadget.udc = udc;
+          return json(res, 200, { status: "success", usbUdc: udc });
+        }
+      }
+
+      /* ── v4.3.0 Generic WireGuard Tunnels (4 routes) ── */
+      if (path === "/api/v1/vpn/wireguard") {
+        const state = ensureV43State(ctx);
+        if (req.method === "GET") return json(res, 200, state.wireguard);
+        if (req.method === "POST") {
+          const body = await readBody(req);
+          if (body.action === "generate_keypair") {
+            return json(res, 200, {
+              status: "ok",
+              privateKey: randomBytes(32).toString("base64"),
+              publicKey: randomBytes(32).toString("base64"),
+            });
+          }
+          const validIds = state.wireguard.validIds;
+          const tunnels = state.wireguard.tunnels;
+          const pickId = () => {
+            const reqId = String(body.id ?? "").trim();
+            if (reqId) return validIds.includes(reqId) ? reqId : null;
+            return validIds.find((cand) => !tunnels.some((t) => t.id === cand)) ?? null;
+          };
+          const targetId = pickId();
+          if (!targetId) {
+            return json(res, 400, { status: "error", error: "invalid or full WireGuard tunnel slot (wg0..wg3)" });
+          }
+          const existing = tunnels.find((t) => t.id === targetId);
+          let addresses = Array.isArray(body.addresses) ? body.addresses : existing?.addresses ?? ["10.66.66.2/32"];
+          let peers = Array.isArray(body.peers) ? body.peers : [];
+          let mtu = Number(body.mtu) || existing?.mtu || 1420;
+          let listenPort = Number(body.listenPort ?? existing?.listenPort ?? 0);
+          let routingMode = body.routingMode || existing?.routingMode || "split";
+
+          if (body.action === "import_conf") {
+            const conf = String(body.conf ?? "");
+            if (!conf.includes("[Interface]")) {
+              return json(res, 400, { status: "error", error: "conf field is required for import_conf" });
+            }
+            const addrM = /^\s*Address\s*=\s*(.+)$/im.exec(conf);
+            if (addrM) addresses = addrM[1].split(",").map((s) => s.trim()).filter(Boolean);
+            const mtuM = /^\s*MTU\s*=\s*(\d+)/im.exec(conf);
+            if (mtuM) mtu = Number(mtuM[1]);
+            const lpM = /^\s*ListenPort\s*=\s*(\d+)/im.exec(conf);
+            if (lpM) listenPort = Number(lpM[1]);
+            const pubM = /^\s*PublicKey\s*=\s*(\S+)/im.exec(conf);
+            const epM = /^\s*Endpoint\s*=\s*(\S+)/im.exec(conf);
+            const aipM = /^\s*AllowedIPs\s*=\s*(.+)$/im.exec(conf);
+            const aips = aipM ? aipM[1].split(",").map((s) => s.trim()).filter(Boolean) : ["10.66.66.0/24"];
+            routingMode = aips.some((a) => a === "0.0.0.0/0" || a === "::/0") ? "full_tunnel" : "split";
+            peers = pubM
+              ? [
+                  {
+                    publicKey: pubM[1],
+                    presharedKey: /^\s*PresharedKey\s*=/im.test(conf) ? "redacted" : null,
+                    endpoint: epM ? epM[1] : null,
+                    allowedIps: aips,
+                    persistentKeepalive: 25,
+                  },
+                ]
+              : [];
+          }
+
+          const enabled = typeof body.enabled === "boolean" ? body.enabled : existing?.enabled ?? false;
+          const peerViews = peers.map((p) => ({
+            publicKey: p.publicKey || randomBytes(32).toString("base64"),
+            hasPresharedKey: Boolean(p.presharedKey || p.hasPresharedKey),
+            endpoint: p.endpoint ?? null,
+            liveEndpoint: enabled ? p.endpoint ?? null : null,
+            allowedIps: Array.isArray(p.allowedIps) ? p.allowedIps : [],
+            persistentKeepalive: Number(p.persistentKeepalive) || 0,
+            lastHandshake: enabled ? Math.floor(Date.now() / 1000) - 5 : null,
+            handshakeAge: enabled ? 5 : null,
+            rxBytes: enabled ? 1024 : 0,
+            txBytes: enabled ? 512 : 0,
+          }));
+          const tunnel = {
+            id: targetId,
+            name: String(body.name ?? "").trim() || existing?.name || targetId,
+            enabled,
+            hasPrivateKey: true,
+            publicKey: existing?.publicKey || randomBytes(32).toString("base64"),
+            addresses,
+            mtu,
+            listenPort,
+            liveListenPort: enabled && listenPort > 0 ? listenPort : null,
+            fwmark: Number(body.fwmark ?? (routingMode === "full_tunnel" ? 0x02000001 : 0)),
+            routingMode,
+            up: enabled,
+            rxBytes: peerViews.reduce((a, p) => a + p.rxBytes, 0),
+            txBytes: peerViews.reduce((a, p) => a + p.txBytes, 0),
+            peers: peerViews,
+            exportedConf: "",
+          };
+          tunnel.exportedConf = buildRedactedWgConf(tunnel);
+          const idx = tunnels.findIndex((t) => t.id === targetId);
+          if (idx >= 0) tunnels[idx] = tunnel;
+          else {
+            tunnels.push(tunnel);
+            tunnels.sort((a, b) => a.id.localeCompare(b.id));
+          }
+          return json(res, 200, { status: "ok", tunnel });
+        }
+      }
+      const wgToggleMatch = /^\/api\/v1\/vpn\/wireguard\/([^/]+)\/toggle$/.exec(path);
+      if (wgToggleMatch && req.method === "POST") {
+        const id = decodeURIComponent(wgToggleMatch[1]);
+        const body = await readBody(req);
+        const state = ensureV43State(ctx);
+        const tunnel = state.wireguard.tunnels.find((t) => t.id === id);
+        if (!tunnel) return json(res, 404, { status: "error", error: `WireGuard tunnel ${id} not found` });
+        tunnel.enabled = Boolean(body.enabled);
+        tunnel.up = tunnel.enabled;
+        tunnel.liveListenPort = tunnel.enabled && tunnel.listenPort > 0 ? tunnel.listenPort : null;
+        return json(res, 200, { status: "ok", tunnel });
+      }
+      const wgDelMatch = /^\/api\/v1\/vpn\/wireguard\/([^/]+)$/.exec(path);
+      if (wgDelMatch && req.method === "DELETE") {
+        const id = decodeURIComponent(wgDelMatch[1]);
+        const state = ensureV43State(ctx);
+        const before = state.wireguard.tunnels.length;
+        state.wireguard.tunnels = state.wireguard.tunnels.filter((t) => t.id !== id);
+        if (state.wireguard.tunnels.length === before) {
+          return json(res, 404, { status: "error", error: `WireGuard tunnel ${id} not found` });
+        }
+        return json(res, 200, { status: "ok", id });
+      }
+
       const handler = routes[`${req.method} ${path}`] ?? (req.method === "GET" ? routes[path] : undefined);
       if (handler !== undefined) {
         const body = req.method === "GET" ? null : await readBody(req);
@@ -393,7 +942,10 @@ export function createMockServer({ dist = join(ROOT, "dist"), quiet = true } = {
     if (file.endsWith("index.html")) {
       let html = readFileSync(file, "utf8");
       // A document loaded with mock parameters starts its scenario afresh (a new screenshot).
-      if ([...url.searchParams.keys()].length) resetSafety(safety);
+      if ([...url.searchParams.keys()].length) {
+        resetSafety(safety);
+        resetV43State();
+      }
       if ([...url.searchParams.keys()].length) html = html.replace(/<script[^>]*theme-init/, (m) => seedScript(url.searchParams) + m);
       res.writeHead(200, { "content-type": MIME[".html"], "cache-control": "no-store" });
       return res.end(html);

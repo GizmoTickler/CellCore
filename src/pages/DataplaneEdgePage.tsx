@@ -13,6 +13,8 @@ import { ingestRadioChange } from "@/stores/revert-store";
 import { useSubRoute } from "@/stores/route-store";
 import { useToastStore } from "@/stores/toast-store";
 import { DataplaneInspectorSheet, type DataplaneSheetMode } from "./dataplane/DataplaneInspectorSheet";
+import { EdgeShaperClatPanel } from "./dataplane/EdgeShaperClatPanel";
+import { EsimPanel } from "./dataplane/EsimPanel";
 import { FirewallDhcpSheet, type FirewallDhcpTab } from "./dataplane/FirewallDhcpSheet";
 
 type Rec = Record<string, unknown>;
@@ -26,15 +28,17 @@ export function DataplaneEdgePage() {
   const pushToast = useToastStore((s) => s.push);
   const [subRoute] = useSubRoute(
     "/network",
-    ["overview", "profiles", "lan", "usage", "dataplane", "firewall", "dhcp", "routes"] as const,
+    ["overview", "qos", "esim", "profiles", "lan", "usage", "dataplane", "firewall", "dhcp", "routes"] as const,
     "overview"
   );
+  const [view, setView] = useState<"overview" | "qos" | "esim">("overview");
   const [busy, setBusy] = useState<string | null>(null);
   const [sheet, setSheet] = useState<{ mode: DataplaneSheetMode; profile?: Rec | null } | null>(null);
   const [edgeSheet, setEdgeSheet] = useState<FirewallDhcpTab | null>(null);
 
   useEffect(() => {
-    if (subRoute === "profiles") setSheet({ mode: "profile", profile: null });
+    if (subRoute === "qos" || subRoute === "esim" || subRoute === "overview") setView(subRoute);
+    else if (subRoute === "profiles") setSheet({ mode: "profile", profile: null });
     else if (subRoute === "lan" || subRoute === "dataplane") setSheet({ mode: "lan" });
     else if (subRoute === "usage") setSheet({ mode: "usage" });
     else if (subRoute === "firewall") setEdgeSheet("firewall");
@@ -64,9 +68,13 @@ export function DataplaneEdgePage() {
   const usageSum = rec(usage.usageSummary);
 
   const ipaActive = Boolean(kernel.ipaDevPresent && kernel.ipacmRunning);
+  const ipaState = str(ipa.ipaState ?? ipa.ipa_state, "");
   const sfeEnabled = Boolean(dpCfg.sfeFastpath);
   const sfeLoaded = Boolean(dpSnap.sfeLoaded);
   const hwMode = phy?.hwOffloadMode ?? (ipaActive ? "ipav5" : sfeLoaded ? "sfe" : "software");
+  const ipaTone = ipaState === "hw_active" ? "good" : ipaState === "hw_ready_idle" || ipaState === "sw_flowtable" ? "accent" : "warn";
+  const ethSpeeds = Array.isArray(lan.ethSupportedSpeeds) ? lan.ethSupportedSpeeds.map(String) : [];
+  const ethLabel = ethSpeeds.includes("10000") ? "10GbE" : ethSpeeds.includes("5000") ? "5GbE" : "2.5GbE";
   const consRing = num(ipa.consRingUtilCount ?? ipa.CONS_RingUtilCount ?? ipa.ethHwpRxPackets);
   const prodRing = num(ipa.prodRingUtilCount ?? ipa.PROD_RingUtilCount ?? ipa.ethHwpTxPackets);
   const ip4Nat = num(ipa.ip4Nat ?? ipa.ip4_nat ?? ipa.ethHardwareOffloadPct);
@@ -95,9 +103,14 @@ export function DataplaneEdgePage() {
       <QueryErrorBanner title="Dataplane status unavailable" error={dpQ.error} onRetry={() => void dpQ.refetch()} />
       <StudioCard
         title="Hardware Offload Pipeline"
-        subtitle="AF_QIPCRTR -> rmnet_data* (QMAPv5) -> IPAv5.5 / Fast-Path -> RTK8125B 2.5GbE"
+        subtitle={`AF_QIPCRTR -> rmnet_data* (QMAPv5) -> IPAv5.5 / Fast-Path -> Multi-Gig ${ethLabel}`}
         className="min-h-[360px]"
-        badge={<StatusPill tone={hwMode === "ipav5" ? "good" : hwMode === "sfe" ? "accent" : "warn"} dot mono>{hwMode}</StatusPill>}
+        badge={
+          <div className="flex flex-wrap items-center gap-1.5">
+            <StatusPill tone={hwMode === "ipav5" ? "good" : hwMode === "sfe" ? "accent" : "warn"} dot mono>{hwMode}</StatusPill>
+            {ipaState && <StatusPill tone={ipaTone} mono>{ipaState}</StatusPill>}
+          </div>
+        }
         action={
           <button
             type="button"
@@ -119,7 +132,7 @@ export function DataplaneEdgePage() {
             {ipaActive ? `IPAv${str(ipa.hwType, "5.5")}` : sfeLoaded ? "SFE Fast-Path" : "CPU Software"}
           </StatusPill>
           <ArrowRight className="h-3.5 w-3.5 text-muted" aria-hidden />
-          <StatusPill tone="neutral" mono>RTK8125B 2.5GbE</StatusPill>
+          <StatusPill tone="neutral" mono>Ethernet {ethLabel}</StatusPill>
         </div>
 
         <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
@@ -373,9 +386,41 @@ export function DataplaneEdgePage() {
     </>
   );
 
+  const activeMain = view === "qos" ? <EdgeShaperClatPanel /> : view === "esim" ? <EsimPanel /> : mainCol;
+
   return (
     <div className="space-y-4">
-      <StudioSplit main={mainCol} inspector={inspectorCol} />
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-rule bg-raised/70 p-1.5">
+        <div className="flex flex-wrap items-center gap-1" role="tablist" aria-label="Dataplane views">
+          {(
+            [
+              ["overview", "Overview"],
+              ["qos", "Edge QoS & Slicing"],
+              ["esim", "eSIM (LPAd)"],
+            ] as const
+          ).map(([k, lbl]) => (
+            <button
+              key={k}
+              type="button"
+              role="tab"
+              aria-selected={view === k}
+              onClick={() => setView(k)}
+              className={`og-btn og-btn-sm ${view === k ? "og-btn-primary" : "og-btn-ghost"}`}
+            >
+              {lbl}
+            </button>
+          ))}
+        </div>
+        <div className="flex flex-wrap items-center gap-1">
+          <button type="button" onClick={() => setEdgeSheet("firewall")} className="og-btn og-btn-ghost og-btn-sm">
+            <Shield className="h-3.5 w-3.5" aria-hidden />Firewall
+          </button>
+          <button type="button" onClick={() => setEdgeSheet("dhcp")} className="og-btn og-btn-ghost og-btn-sm">
+            <Network className="h-3.5 w-3.5" aria-hidden />LAN &amp; DHCP
+          </button>
+        </div>
+      </div>
+      <StudioSplit main={activeMain} inspector={inspectorCol} />
       <DataplaneInspectorSheet open={sheet != null} mode={sheet?.mode ?? "lan"} profile={sheet?.profile ?? null} dpConfig={dpCfg} lanData={lan} usageData={usage} onClose={() => setSheet(null)} />
       <FirewallDhcpSheet open={edgeSheet != null} initialTab={edgeSheet ?? "firewall"} onClose={() => setEdgeSheet(null)} />
     </div>

@@ -2,15 +2,19 @@
 //! offload/sysctl inspection & tuning, and `/api/v1/dataplane/*` REST API.
 
 
+pub mod clat;
 mod config;
 pub mod dhcp_lan;
 pub mod firewall_nft;
 mod ipa;
 mod ipv6;
 mod liveness;
+pub mod multipdn;
 mod nat;
 pub mod phy_capacity;
 mod qmi_loop;
+pub mod ul_shaper;
+pub mod usb_gadget;
 
 #[cfg(test)]
 mod tests;
@@ -292,6 +296,15 @@ pub struct IpaOffloadTelemetry {
     pub ipa_eth_prod_ring_util: Option<u64>,
     pub ipa_ip4_rt_present: bool,
     pub ipa_ip4_nat_present: bool,
+    /// Truthful IPv4/IPv6 IPAv5.5 state: `"hw_active" | "hw_ready_idle" | "sw_flowtable" | "sw_kernel"`.
+    #[serde(default)]
+    pub ipa_state: String,
+    #[serde(default)]
+    pub ip4_rt_rules: u32,
+    #[serde(default)]
+    pub ip6_rt_rules: u32,
+    #[serde(default)]
+    pub active_clients: u32,
 }
 
 /// Shared `AF_QIPCRTR` QMI radio snapshot populated in both `Native` and `Coexist` modes

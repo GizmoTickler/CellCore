@@ -17,6 +17,7 @@ import { MetricTile, ScrollTableWrap, StatusPill, StudioCard, StudioSplit } from
 import { useSubRoute } from "@/stores/route-store";
 import { useToastStore } from "@/stores/toast-store";
 import { TunnelInspectorSheet, type TunnelMode } from "./tunnels/TunnelInspectorSheet";
+import { WireGuardPanel } from "./tunnels/WireGuardPanel";
 
 type Rec = Record<string, unknown>;
 const rec = (v: unknown): Rec => (v && typeof v === "object" ? (v as Rec) : {});
@@ -289,6 +290,8 @@ export function MeshTunnelsPage() {
           <MetricTile label="Failbacks" value={n(warpPol.failbacks) ?? 0} />
         </div>
       </StudioCard>
+
+      <WireGuardPanel />
     </>
   );
 

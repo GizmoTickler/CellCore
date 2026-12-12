@@ -43,10 +43,18 @@ const RTM_NEWROUTE_OP: u16 = 24;
 const RTM_DELROUTE_OP: u16 = 25;
 const RTM_GETROUTE_OP: u16 = 26;
 const RTM_NEWNEIGH_OP: u16 = 28;
+const RTM_DELNEIGH_OP: u16 = 29;
+const RTM_NEWRULE_OP: u16 = 32;
+const RTM_DELRULE_OP: u16 = 33;
+const RTM_NEWQDISC_OP: u16 = 36;
+const RTM_DELQDISC_OP: u16 = 37;
+const RTM_GETQDISC_OP: u16 = 38;
 
 const NDA_DST_ATTR: u16 = 1;
 const NDA_LLADDR_ATTR: u16 = 2;
 const NUD_REACHABLE_VAL: u16 = 0x02;
+const NUD_PERMANENT_VAL: u16 = 0x80;
+const NTF_PROXY_VAL: u8 = 0x08;
 
 const IFLA_IFNAME_ATTR: u16 = 3;
 const IFLA_MTU_ATTR: u16 = 4;
@@ -58,6 +66,46 @@ const IFLA_INFO_DATA_ATTR: u16 = 2;
 const IFLA_RMNET_MUX_ID_ATTR: u16 = 1;
 #[cfg_attr(not(test), allow(dead_code))]
 const IFLA_RMNET_FLAGS_ATTR: u16 = 2;
+const IFLA_VLAN_ID_ATTR: u16 = 1;
+
+// Traffic control (qdisc) constants from `<linux/rtnetlink.h>`, `<linux/pkt_sched.h>`, `<linux/gen_stats.h>`.
+#[allow(dead_code)]
+pub const TC_H_UNSPEC: u32 = 0;
+pub const TC_H_ROOT: u32 = 0xFFFF_FFFF;
+
+const TCA_KIND_ATTR: u16 = 1;
+const TCA_OPTIONS_ATTR: u16 = 2;
+const TCA_STATS_ATTR: u16 = 3;
+const TCA_STATS2_ATTR: u16 = 7;
+
+const TCA_STATS_BASIC_ATTR: u16 = 1;
+const TCA_STATS_QUEUE_ATTR: u16 = 3;
+const TCA_STATS_PKT64_ATTR: u16 = 8;
+
+const TC_LINKLAYER_ETHERNET: u8 = 1;
+
+const TCA_TBF_PARMS_ATTR: u16 = 1;
+const TCA_TBF_RATE64_ATTR: u16 = 4;
+const TCA_TBF_BURST_ATTR: u16 = 6;
+
+const TCA_FQ_CODEL_TARGET_ATTR: u16 = 1;
+const TCA_FQ_CODEL_LIMIT_ATTR: u16 = 2;
+const TCA_FQ_CODEL_INTERVAL_ATTR: u16 = 3;
+const TCA_FQ_CODEL_ECN_ATTR: u16 = 4;
+const TCA_FQ_CODEL_QUANTUM_ATTR: u16 = 6;
+
+const TCA_CAKE_BASE_RATE64_ATTR: u16 = 2;
+const TCA_CAKE_DIFFSERV_MODE_ATTR: u16 = 3;
+const TCA_CAKE_OVERHEAD_ATTR: u16 = 6;
+const TCA_CAKE_RTT_ATTR: u16 = 7;
+const TCA_CAKE_NAT_ATTR: u16 = 11;
+const CAKE_DIFFSERV_DIFFSERV4: u32 = 1;
+
+// Policy routing rules (`<linux/fib_rules.h>`).
+const FR_ACT_TO_TBL_VAL: u8 = 1;
+const FRA_IIFNAME_ATTR: u16 = 3;
+const FRA_PRIORITY_ATTR: u16 = 6;
+const FRA_TABLE_ATTR: u16 = 15;
 
 /// Linux `uapi/linux/if_link.h` `RMNET_FLAGS_*` offload/aggregation bits.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -1885,6 +1933,851 @@ pub fn set_proxy_arp(iface: &str, enabled: bool) -> Result<(), String> {
         .map_err(|e| format!("write {path}: {e}"))
 }
 
+// ── Traffic control (qdiscs), VLAN/WireGuard links, FIB rules & Proxy NDP ────
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QdiscInfo {
+    pub ifindex: i32,
+    pub kind: String,
+    pub handle: u32,
+    pub parent: u32,
+    pub bytes: u64,
+    pub packets: u64,
+    pub drops: u32,
+    pub overlimits: u32,
+    pub qlen: u32,
+    pub backlog: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TcMsg {
+    tcm_family: u8,
+    tcm_pad1: u8,
+    tcm_pad2: u16,
+    tcm_ifindex: i32,
+    tcm_handle: u32,
+    tcm_parent: u32,
+    tcm_info: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct TcRatespec {
+    cell_log: u8,
+    linklayer: u8,
+    overhead: u16,
+    cell_align: i16,
+    mpu: u16,
+    rate: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct TcTbfQopt {
+    rate: TcRatespec,
+    peakrate: TcRatespec,
+    limit: u32,
+    buffer: u32,
+    mtu: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FibRuleHdr {
+    family: u8,
+    dst_len: u8,
+    src_len: u8,
+    tos: u8,
+    table: u8,
+    res1: u8,
+    res2: u8,
+    action: u8,
+    flags: u32,
+}
+
+/// Parse `ns_per_tick` (column 1 = `PSCHED_TICKS2NS(1)`) from `/proc/net/psched`
+/// (`<t2us_hex> <us2t_hex> <clock_res_hex> <ticks_per_sec_hex>`), defaulting to `64`.
+#[allow(dead_code)]
+pub(crate) fn parse_psched_ns_per_tick(raw: &str) -> u64 {
+    let mut parts = raw.split_whitespace();
+    let _t2us = parts.next();
+    if let Some(col1) = parts.next()
+        && let Ok(ns) = u64::from_str_radix(col1.trim(), 16)
+        && ns > 0
+    {
+        return ns;
+    }
+    64
+}
+
+#[allow(dead_code)]
+pub(crate) fn read_psched_ns_per_tick() -> u64 {
+    std::fs::read_to_string(crate::paths::p("/proc/net/psched"))
+        .ok()
+        .map(|s| parse_psched_ns_per_tick(&s))
+        .unwrap_or(64)
+}
+
+/// Convert a TBF `(rate_bytes_per_sec, burst_bytes)` pair into Linux `psched` ticks
+/// matching `psched_l2t_ns(&rate, burst) / PSCHED_TICKS2NS(1)`.
+#[allow(dead_code)]
+pub(crate) fn psched_l2t_ticks(rate_bytes_per_sec: u64, burst_bytes: u32, ns_per_tick: u64) -> u32 {
+    let rate = rate_bytes_per_sec.max(1) as u128;
+    let burst = burst_bytes.max(1) as u128;
+    let ns_tick = ns_per_tick.max(1) as u128;
+    let l2t_ns = burst.saturating_mul(1_000_000_000u128) / rate;
+    let ticks = (l2t_ns / ns_tick).max(1);
+    u32::try_from(ticks).unwrap_or(u32::MAX)
+}
+
+#[allow(dead_code)]
+pub(crate) fn build_replace_qdisc_cake_msg(
+    ifindex: i32,
+    handle: u32,
+    parent: u32,
+    rate_bytes_per_sec: u64,
+    overhead: i32,
+    rtt_us: u32,
+) -> Vec<u8> {
+    let msg = TcMsg {
+        tcm_family: libc::AF_UNSPEC as u8,
+        tcm_pad1: 0,
+        tcm_pad2: 0,
+        tcm_ifindex: ifindex,
+        tcm_handle: handle,
+        tcm_parent: parent,
+        tcm_info: 0,
+    };
+    let bytes = unsafe {
+        std::slice::from_raw_parts(&msg as *const TcMsg as *const u8, mem::size_of::<TcMsg>())
+    };
+    let mut b = NlBuilder::new(
+        RTM_NEWQDISC_OP,
+        NLM_F_REQUEST_BIT | NLM_F_ACK_BIT | NLM_F_CREATE_BIT | NLM_F_REPLACE_BIT,
+        40,
+        bytes,
+    );
+    b.push_attr(TCA_KIND_ATTR, b"cake\0");
+
+    let mut opts = Vec::new();
+    push_attr_bytes(
+        &mut opts,
+        TCA_CAKE_BASE_RATE64_ATTR,
+        &rate_bytes_per_sec.max(1).to_ne_bytes(),
+    );
+    push_attr_bytes(
+        &mut opts,
+        TCA_CAKE_DIFFSERV_MODE_ATTR,
+        &CAKE_DIFFSERV_DIFFSERV4.to_ne_bytes(),
+    );
+    push_attr_bytes(&mut opts, TCA_CAKE_OVERHEAD_ATTR, &overhead.to_ne_bytes());
+    push_attr_bytes(&mut opts, TCA_CAKE_RTT_ATTR, &rtt_us.max(1000).to_ne_bytes());
+    push_attr_bytes(&mut opts, TCA_CAKE_NAT_ATTR, &1u32.to_ne_bytes());
+
+    b.push_attr(TCA_OPTIONS_ATTR | NLA_F_NESTED_BIT, &opts);
+    b.finish()
+}
+
+/// Replace/attach a `cake` qdisc via `RTM_NEWQDISC`, preserving kernel errno so callers
+/// can fall back cleanly on `EOPNOTSUPP` / `ENOENT` when `sch_cake` is absent.
+#[allow(dead_code)]
+pub fn replace_qdisc_cake_errno(
+    ifindex: i32,
+    handle: u32,
+    parent: u32,
+    rate_bytes_per_sec: u64,
+    overhead: i32,
+    rtt_us: u32,
+) -> Result<(), (Option<i32>, String)> {
+    let req = build_replace_qdisc_cake_msg(
+        ifindex,
+        handle,
+        parent,
+        rate_bytes_per_sec,
+        overhead,
+        rtt_us,
+    );
+    send_recv_netlink_errno(&req).map(|_| ())
+}
+
+#[allow(dead_code)]
+pub fn replace_qdisc_cake(
+    ifindex: i32,
+    handle: u32,
+    parent: u32,
+    rate_bytes_per_sec: u64,
+    overhead: i32,
+    rtt_us: u32,
+) -> Result<(), String> {
+    replace_qdisc_cake_errno(ifindex, handle, parent, rate_bytes_per_sec, overhead, rtt_us)
+        .map_err(|(_, msg)| msg)
+}
+
+#[allow(dead_code)]
+pub(crate) fn build_replace_qdisc_tbf_msg(
+    ifindex: i32,
+    handle: u32,
+    parent: u32,
+    rate_bytes_per_sec: u64,
+    burst_bytes: u32,
+    limit_bytes: u32,
+    ns_per_tick: u64,
+) -> Vec<u8> {
+    let rate64 = rate_bytes_per_sec.max(128);
+    let burst = burst_bytes.max(1600);
+    let limit = limit_bytes.max(burst.saturating_mul(2));
+    let buffer_ticks = psched_l2t_ticks(rate64, burst, ns_per_tick);
+
+    let qopt = TcTbfQopt {
+        rate: TcRatespec {
+            cell_log: 0,
+            linklayer: TC_LINKLAYER_ETHERNET,
+            overhead: 0,
+            cell_align: 0,
+            mpu: 0,
+            rate: u32::try_from(rate64).unwrap_or(u32::MAX),
+        },
+        peakrate: TcRatespec::default(),
+        limit,
+        buffer: buffer_ticks,
+        mtu: 0,
+    };
+    let qopt_bytes = unsafe {
+        std::slice::from_raw_parts(
+            &qopt as *const TcTbfQopt as *const u8,
+            mem::size_of::<TcTbfQopt>(),
+        )
+    };
+
+    let msg = TcMsg {
+        tcm_family: libc::AF_UNSPEC as u8,
+        tcm_pad1: 0,
+        tcm_pad2: 0,
+        tcm_ifindex: ifindex,
+        tcm_handle: handle,
+        tcm_parent: parent,
+        tcm_info: 0,
+    };
+    let bytes = unsafe {
+        std::slice::from_raw_parts(&msg as *const TcMsg as *const u8, mem::size_of::<TcMsg>())
+    };
+    let mut b = NlBuilder::new(
+        RTM_NEWQDISC_OP,
+        NLM_F_REQUEST_BIT | NLM_F_ACK_BIT | NLM_F_CREATE_BIT | NLM_F_REPLACE_BIT,
+        41,
+        bytes,
+    );
+    b.push_attr(TCA_KIND_ATTR, b"tbf\0");
+
+    let mut opts = Vec::new();
+    push_attr_bytes(&mut opts, TCA_TBF_PARMS_ATTR, qopt_bytes);
+    push_attr_bytes(&mut opts, TCA_TBF_RATE64_ATTR, &rate64.to_ne_bytes());
+    push_attr_bytes(&mut opts, TCA_TBF_BURST_ATTR, &burst.to_ne_bytes());
+
+    b.push_attr(TCA_OPTIONS_ATTR | NLA_F_NESTED_BIT, &opts);
+    b.finish()
+}
+
+#[allow(dead_code)]
+pub fn replace_qdisc_tbf(
+    ifindex: i32,
+    handle: u32,
+    parent: u32,
+    rate_bytes_per_sec: u64,
+    burst_bytes: u32,
+    limit_bytes: u32,
+) -> Result<(), String> {
+    let ns_per_tick = read_psched_ns_per_tick();
+    let req = build_replace_qdisc_tbf_msg(
+        ifindex,
+        handle,
+        parent,
+        rate_bytes_per_sec,
+        burst_bytes,
+        limit_bytes,
+        ns_per_tick,
+    );
+    send_recv_netlink(&req).map(|_| ())
+}
+
+#[allow(dead_code)]
+pub(crate) fn build_replace_qdisc_fq_codel_msg(
+    ifindex: i32,
+    handle: u32,
+    parent: u32,
+    target_us: u32,
+    interval_us: u32,
+    ecn: bool,
+    quantum: u32,
+) -> Vec<u8> {
+    let msg = TcMsg {
+        tcm_family: libc::AF_UNSPEC as u8,
+        tcm_pad1: 0,
+        tcm_pad2: 0,
+        tcm_ifindex: ifindex,
+        tcm_handle: handle,
+        tcm_parent: parent,
+        tcm_info: 0,
+    };
+    let bytes = unsafe {
+        std::slice::from_raw_parts(&msg as *const TcMsg as *const u8, mem::size_of::<TcMsg>())
+    };
+    let mut b = NlBuilder::new(
+        RTM_NEWQDISC_OP,
+        NLM_F_REQUEST_BIT | NLM_F_ACK_BIT | NLM_F_CREATE_BIT | NLM_F_REPLACE_BIT,
+        42,
+        bytes,
+    );
+    b.push_attr(TCA_KIND_ATTR, b"fq_codel\0");
+
+    let mut opts = Vec::new();
+    push_attr_bytes(&mut opts, TCA_FQ_CODEL_TARGET_ATTR, &target_us.max(500).to_ne_bytes());
+    push_attr_bytes(&mut opts, TCA_FQ_CODEL_LIMIT_ATTR, &1024u32.to_ne_bytes());
+    push_attr_bytes(
+        &mut opts,
+        TCA_FQ_CODEL_INTERVAL_ATTR,
+        &interval_us.max(target_us.saturating_mul(2)).to_ne_bytes(),
+    );
+    push_attr_bytes(
+        &mut opts,
+        TCA_FQ_CODEL_ECN_ATTR,
+        &(if ecn { 1u32 } else { 0u32 }).to_ne_bytes(),
+    );
+    if quantum > 0 {
+        push_attr_bytes(&mut opts, TCA_FQ_CODEL_QUANTUM_ATTR, &quantum.to_ne_bytes());
+    }
+
+    b.push_attr(TCA_OPTIONS_ATTR | NLA_F_NESTED_BIT, &opts);
+    b.finish()
+}
+
+#[allow(dead_code)]
+pub fn replace_qdisc_fq_codel(
+    ifindex: i32,
+    handle: u32,
+    parent: u32,
+    target_us: u32,
+    interval_us: u32,
+    ecn: bool,
+    quantum: u32,
+) -> Result<(), String> {
+    let req = build_replace_qdisc_fq_codel_msg(
+        ifindex,
+        handle,
+        parent,
+        target_us,
+        interval_us,
+        ecn,
+        quantum,
+    );
+    send_recv_netlink(&req).map(|_| ())
+}
+
+#[allow(dead_code)]
+pub(crate) fn build_del_root_qdisc_msg(ifindex: i32) -> Vec<u8> {
+    let msg = TcMsg {
+        tcm_family: libc::AF_UNSPEC as u8,
+        tcm_pad1: 0,
+        tcm_pad2: 0,
+        tcm_ifindex: ifindex,
+        tcm_handle: 0,
+        tcm_parent: TC_H_ROOT,
+        tcm_info: 0,
+    };
+    let bytes = unsafe {
+        std::slice::from_raw_parts(&msg as *const TcMsg as *const u8, mem::size_of::<TcMsg>())
+    };
+    NlBuilder::new(RTM_DELQDISC_OP, NLM_F_REQUEST_BIT | NLM_F_ACK_BIT, 43, bytes).finish()
+}
+
+#[allow(dead_code)]
+pub fn del_root_qdisc(ifindex: i32) -> Result<(), String> {
+    let req = build_del_root_qdisc_msg(ifindex);
+    match send_recv_netlink_errno(&req) {
+        Ok(_) | Err((Some(libc::ENOENT | libc::ENODEV | libc::EINVAL), _)) => Ok(()),
+        Err((_, msg)) => Err(format!("del_root_qdisc(ifindex={ifindex}): {msg}")),
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn parse_qdisc_payload(payload: &[u8]) -> Option<QdiscInfo> {
+    let hdr_len = mem::size_of::<TcMsg>();
+    if payload.len() < hdr_len {
+        return None;
+    }
+    let ifindex = i32::from_ne_bytes([payload[4], payload[5], payload[6], payload[7]]);
+    let handle = u32::from_ne_bytes([payload[8], payload[9], payload[10], payload[11]]);
+    let parent = u32::from_ne_bytes([payload[12], payload[13], payload[14], payload[15]]);
+    let attrs = parse_attrs(&payload[hdr_len..]);
+
+    let mut kind = String::new();
+    let mut bytes = 0u64;
+    let mut packets = 0u64;
+    let mut drops = 0u32;
+    let mut overlimits = 0u32;
+    let mut qlen = 0u32;
+    let mut backlog = 0u32;
+    let mut saw_stats2 = false;
+
+    for (t, v) in attrs {
+        match t {
+            TCA_KIND_ATTR => {
+                kind = String::from_utf8_lossy(v).trim_end_matches('\0').to_string();
+            }
+            TCA_STATS2_ATTR => {
+                saw_stats2 = true;
+                for (st, sv) in parse_attrs(v) {
+                    match st {
+                        TCA_STATS_BASIC_ATTR if sv.len() >= 12 => {
+                            bytes = u64::from_ne_bytes(sv[0..8].try_into().unwrap_or([0; 8]));
+                            if packets == 0 {
+                                packets = u64::from(u32::from_ne_bytes(
+                                    sv[8..12].try_into().unwrap_or([0; 4]),
+                                ));
+                            }
+                        }
+                        TCA_STATS_PKT64_ATTR if sv.len() >= 8 => {
+                            packets = u64::from_ne_bytes(sv[0..8].try_into().unwrap_or([0; 8]));
+                        }
+                        TCA_STATS_QUEUE_ATTR if sv.len() >= 20 => {
+                            qlen = u32::from_ne_bytes(sv[0..4].try_into().unwrap_or([0; 4]));
+                            backlog = u32::from_ne_bytes(sv[4..8].try_into().unwrap_or([0; 4]));
+                            drops = u32::from_ne_bytes(sv[8..12].try_into().unwrap_or([0; 4]));
+                            // sv[12..16] = requeues
+                            overlimits = u32::from_ne_bytes(sv[16..20].try_into().unwrap_or([0; 4]));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            TCA_STATS_ATTR if !saw_stats2 && v.len() >= 36 => {
+                bytes = u64::from_ne_bytes(v[0..8].try_into().unwrap_or([0; 8]));
+                packets = u64::from(u32::from_ne_bytes(v[8..12].try_into().unwrap_or([0; 4])));
+                drops = u32::from_ne_bytes(v[12..16].try_into().unwrap_or([0; 4]));
+                overlimits = u32::from_ne_bytes(v[16..20].try_into().unwrap_or([0; 4]));
+                // v[20..24] = bps, v[24..28] = pps
+                qlen = u32::from_ne_bytes(v[28..32].try_into().unwrap_or([0; 4]));
+                backlog = u32::from_ne_bytes(v[32..36].try_into().unwrap_or([0; 4]));
+            }
+            _ => {}
+        }
+    }
+    if kind.is_empty() {
+        return None;
+    }
+    Some(QdiscInfo {
+        ifindex,
+        kind,
+        handle,
+        parent,
+        bytes,
+        packets,
+        drops,
+        overlimits,
+        qlen,
+        backlog,
+    })
+}
+
+#[allow(dead_code)]
+pub fn get_qdiscs(ifindex: i32) -> Result<Vec<QdiscInfo>, String> {
+    let msg = TcMsg {
+        tcm_family: libc::AF_UNSPEC as u8,
+        tcm_pad1: 0,
+        tcm_pad2: 0,
+        tcm_ifindex: ifindex,
+        tcm_handle: 0,
+        tcm_parent: 0,
+        tcm_info: 0,
+    };
+    let bytes = unsafe {
+        std::slice::from_raw_parts(&msg as *const TcMsg as *const u8, mem::size_of::<TcMsg>())
+    };
+    let req = NlBuilder::new(RTM_GETQDISC_OP, NLM_F_DUMP_BITS, 44, bytes).finish();
+    let frames = send_recv_netlink(&req)?;
+    Ok(frames
+        .into_iter()
+        .filter_map(|(t, p)| (t == RTM_NEWQDISC_OP).then(|| parse_qdisc_payload(&p)).flatten())
+        .filter(|q| ifindex == 0 || q.ifindex == ifindex)
+        .collect())
+}
+
+// ── 802.1Q VLAN & WireGuard virtual link creation / deletion ─────────────────
+
+#[allow(dead_code)]
+fn validate_virtual_ifname(name: &str) -> Result<(), String> {
+    let n = name.trim();
+    if n.is_empty() || n.len() > 15 {
+        return Err(format!("invalid interface name {name:?} (must be 1..=15 chars)"));
+    }
+    if !n
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return Err(format!("invalid characters in interface name {name:?}"));
+    }
+    if matches!(n, "lo" | "eth0" | "br-lan" | "rmnet_ipa0") {
+        return Err(format!("refusing to create/delete protected interface {n}"));
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+pub(crate) fn build_create_vlan_link_msg(parent_ifindex: i32, name: &str, vlan_id: u16) -> Vec<u8> {
+    let msg = IfInfoMsg {
+        ifi_family: libc::AF_UNSPEC as u8,
+        _pad: 0,
+        ifi_type: 0,
+        ifi_index: 0,
+        ifi_flags: 0,
+        ifi_change: 0,
+    };
+    let bytes = unsafe {
+        std::slice::from_raw_parts(&msg as *const IfInfoMsg as *const u8, mem::size_of::<IfInfoMsg>())
+    };
+    let mut b = NlBuilder::new(
+        RTM_NEWLINK_OP,
+        NLM_F_REQUEST_BIT | NLM_F_ACK_BIT | NLM_F_CREATE_BIT | NLM_F_EXCL_BIT,
+        45,
+        bytes,
+    );
+    b.push_u32(IFLA_LINK_ATTR, parent_ifindex as u32);
+    let mut ifname = Vec::with_capacity(name.len() + 1);
+    ifname.extend_from_slice(name.as_bytes());
+    ifname.push(0);
+    b.push_attr(IFLA_IFNAME_ATTR, &ifname);
+
+    let mut info_data = Vec::new();
+    push_attr_bytes(&mut info_data, IFLA_VLAN_ID_ATTR, &vlan_id.to_ne_bytes());
+
+    let mut link_info = Vec::new();
+    push_attr_bytes(&mut link_info, IFLA_INFO_KIND_ATTR, b"vlan\0");
+    push_attr_bytes(
+        &mut link_info,
+        IFLA_INFO_DATA_ATTR | NLA_F_NESTED_BIT,
+        &info_data,
+    );
+
+    b.push_attr(IFLA_LINKINFO_ATTR | NLA_F_NESTED_BIT, &link_info);
+    b.finish()
+}
+
+/// Create an 802.1Q VLAN interface `<name>` on `parent_ifindex` with `vlan_id` (`1..=4094`).
+/// Idempotent if `<name>` already exists.
+#[allow(dead_code)]
+pub fn create_vlan_link(
+    parent_ifindex: i32,
+    name: &str,
+    vlan_id: u16,
+) -> Result<NetlinkLink, String> {
+    validate_virtual_ifname(name)?;
+    if !(1..=4094).contains(&vlan_id) {
+        return Err(format!("invalid VLAN ID {vlan_id} (expected 1..=4094)"));
+    }
+    if parent_ifindex <= 0 {
+        return Err(format!("invalid parent ifindex {parent_ifindex}"));
+    }
+    let req = build_create_vlan_link_msg(parent_ifindex, name, vlan_id);
+    match send_recv_netlink_errno(&req) {
+        Ok(_) | Err((Some(libc::EEXIST), _)) => {}
+        Err((_, msg)) => return Err(format!("create_vlan_link({name}, vid={vlan_id}): {msg}")),
+    }
+    list_links()?
+        .into_iter()
+        .find(|l| l.name == name)
+        .ok_or_else(|| format!("VLAN link {name} missing after RTM_NEWLINK"))
+}
+
+#[allow(dead_code)]
+pub(crate) fn build_create_wireguard_link_msg(name: &str) -> Vec<u8> {
+    let msg = IfInfoMsg {
+        ifi_family: libc::AF_UNSPEC as u8,
+        _pad: 0,
+        ifi_type: 0,
+        ifi_index: 0,
+        ifi_flags: 0,
+        ifi_change: 0,
+    };
+    let bytes = unsafe {
+        std::slice::from_raw_parts(&msg as *const IfInfoMsg as *const u8, mem::size_of::<IfInfoMsg>())
+    };
+    let mut b = NlBuilder::new(
+        RTM_NEWLINK_OP,
+        NLM_F_REQUEST_BIT | NLM_F_ACK_BIT | NLM_F_CREATE_BIT | NLM_F_EXCL_BIT,
+        46,
+        bytes,
+    );
+    let mut ifname = Vec::with_capacity(name.len() + 1);
+    ifname.extend_from_slice(name.as_bytes());
+    ifname.push(0);
+    b.push_attr(IFLA_IFNAME_ATTR, &ifname);
+
+    let mut link_info = Vec::new();
+    push_attr_bytes(&mut link_info, IFLA_INFO_KIND_ATTR, b"wireguard\0");
+    b.push_attr(IFLA_LINKINFO_ATTR | NLA_F_NESTED_BIT, &link_info);
+    b.finish()
+}
+
+/// Create a WireGuard interface `<name>` via pure-Rust `RTM_NEWLINK` (`kind="wireguard"`).
+#[allow(dead_code)]
+pub fn create_wireguard_link(name: &str) -> Result<NetlinkLink, String> {
+    validate_virtual_ifname(name)?;
+    let req = build_create_wireguard_link_msg(name);
+    match send_recv_netlink_errno(&req) {
+        Ok(_) | Err((Some(libc::EEXIST), _)) => {}
+        Err((_, msg)) => return Err(format!("create_wireguard_link({name}): {msg}")),
+    }
+    list_links()?
+        .into_iter()
+        .find(|l| l.name == name)
+        .ok_or_else(|| format!("WireGuard link {name} missing after RTM_NEWLINK"))
+}
+
+/// Delete a virtual link by name (`vlan`, `wireguard`, `clat*`, etc.); refuses protected links.
+#[allow(dead_code)]
+pub fn delete_link_by_name(name: &str) -> Result<(), String> {
+    validate_virtual_ifname(name)?;
+    let links = list_links()?;
+    let Some(link) = links.into_iter().find(|l| l.name == name) else {
+        return Ok(());
+    };
+    let req = build_delete_link_msg(link.ifindex);
+    match send_recv_netlink_errno(&req) {
+        Ok(_) | Err((Some(libc::ENODEV | libc::ENOENT), _)) => Ok(()),
+        Err((_, msg)) => Err(format!("delete_link_by_name({name}): {msg}")),
+    }
+}
+
+/// Bring a virtual interface (e.g. `clat0`, VLAN slice) UP or DOWN by `ifindex`.
+#[allow(dead_code)]
+pub fn set_virtual_link_up(name: &str, ifindex: i32, up: bool) -> Result<(), String> {
+    validate_virtual_ifname(name)?;
+    let msg = IfInfoMsg {
+        ifi_family: libc::AF_UNSPEC as u8,
+        _pad: 0,
+        ifi_type: 0,
+        ifi_index: ifindex,
+        ifi_flags: if up { IFF_UP_BIT } else { 0 },
+        ifi_change: IFF_UP_BIT,
+    };
+    let bytes = unsafe {
+        std::slice::from_raw_parts(&msg as *const IfInfoMsg as *const u8, mem::size_of::<IfInfoMsg>())
+    };
+    let req = NlBuilder::new(RTM_NEWLINK_OP, NLM_F_REQUEST_BIT | NLM_F_ACK_BIT, 47, bytes).finish();
+    send_recv_netlink(&req).map(|_| ())
+}
+
+/// Set MTU on a virtual interface (e.g. `clat0`, VLAN slice).
+#[allow(dead_code)]
+pub fn set_virtual_link_mtu(name: &str, ifindex: i32, mtu: u32) -> Result<(), String> {
+    validate_virtual_ifname(name)?;
+    if !(576..=9216).contains(&mtu) {
+        return Err(format!("invalid MTU {mtu}"));
+    }
+    let msg = IfInfoMsg {
+        ifi_family: libc::AF_UNSPEC as u8,
+        _pad: 0,
+        ifi_type: 0,
+        ifi_index: ifindex,
+        ifi_flags: 0,
+        ifi_change: 0,
+    };
+    let bytes = unsafe {
+        std::slice::from_raw_parts(&msg as *const IfInfoMsg as *const u8, mem::size_of::<IfInfoMsg>())
+    };
+    let mut b = NlBuilder::new(RTM_NEWLINK_OP, NLM_F_REQUEST_BIT | NLM_F_ACK_BIT, 48, bytes);
+    b.push_u32(IFLA_MTU_ATTR, mtu);
+    send_recv_netlink(&b.finish()).map(|_| ())
+}
+
+/// Replace/add an IPv4 or IPv6 address on a virtual interface (`clat0`, VLAN slice, etc.).
+#[allow(dead_code)]
+pub fn replace_virtual_addr(
+    name: &str,
+    ifindex: i32,
+    ip: IpAddr,
+    prefix_len: u8,
+) -> Result<(), String> {
+    validate_virtual_ifname(name)?;
+    let (family, max_prefix, octets): (u8, u8, Vec<u8>) = match ip {
+        IpAddr::V4(v4) => (libc::AF_INET as u8, 32, v4.octets().to_vec()),
+        IpAddr::V6(v6) => (libc::AF_INET6 as u8, 128, v6.octets().to_vec()),
+    };
+    let msg = IfAddrMsg {
+        ifa_family: family,
+        ifa_prefixlen: prefix_len.min(max_prefix),
+        ifa_flags: 0,
+        ifa_scope: RT_SCOPE_UNIVERSE_VAL,
+        ifa_index: ifindex as u32,
+    };
+    let bytes = unsafe {
+        std::slice::from_raw_parts(&msg as *const IfAddrMsg as *const u8, mem::size_of::<IfAddrMsg>())
+    };
+    let mut b = NlBuilder::new(
+        RTM_NEWADDR_OP,
+        NLM_F_REQUEST_BIT | NLM_F_ACK_BIT | NLM_F_CREATE_BIT | NLM_F_REPLACE_BIT,
+        49,
+        bytes,
+    );
+    b.push_attr(IFA_LOCAL_ATTR, &octets);
+    b.push_attr(IFA_ADDRESS_ATTR, &octets);
+    match send_recv_netlink_errno(&b.finish()) {
+        Ok(_) | Err((Some(libc::EEXIST), _)) => Ok(()),
+        Err((_, msg)) => Err(format!("replace_virtual_addr({name}, {ip}/{prefix_len}): {msg}")),
+    }
+}
+
+// ── Policy routing rules (`RTM_NEWRULE` / `RTM_DELRULE`) ─────────────────────
+
+#[allow(dead_code)]
+pub(crate) fn build_iif_rule_msg(
+    op: u16,
+    flags: u16,
+    family: u8,
+    iif_name: &str,
+    table: u32,
+    priority: u32,
+) -> Vec<u8> {
+    let hdr = FibRuleHdr {
+        family,
+        dst_len: 0,
+        src_len: 0,
+        tos: 0,
+        table: if table <= 255 {
+            table as u8
+        } else {
+            RT_TABLE_COMPAT_VAL
+        },
+        res1: 0,
+        res2: 0,
+        action: FR_ACT_TO_TBL_VAL,
+        flags: 0,
+    };
+    let bytes = unsafe {
+        std::slice::from_raw_parts(
+            &hdr as *const FibRuleHdr as *const u8,
+            mem::size_of::<FibRuleHdr>(),
+        )
+    };
+    let mut b = NlBuilder::new(op, flags, 50, bytes);
+    let mut ifname = Vec::with_capacity(iif_name.len() + 1);
+    ifname.extend_from_slice(iif_name.as_bytes());
+    ifname.push(0);
+    b.push_attr(FRA_IIFNAME_ATTR, &ifname);
+    b.push_u32(FRA_PRIORITY_ATTR, priority);
+    b.push_u32(FRA_TABLE_ATTR, table);
+    b.finish()
+}
+
+/// Add a policy routing rule `iif <iif_name> lookup <table> pref <priority>`.
+#[allow(dead_code)]
+pub fn add_iif_rule(family: u8, iif_name: &str, table: u32, priority: u32) -> Result<(), String> {
+    validate_managed_table(table)?;
+    let n = iif_name.trim();
+    if n.is_empty() || n.len() > 15 {
+        return Err(format!("invalid iif_name {iif_name:?}"));
+    }
+    if family != libc::AF_INET as u8 && family != libc::AF_INET6 as u8 {
+        return Err(format!("unsupported rule address family {family}"));
+    }
+    let req = build_iif_rule_msg(
+        RTM_NEWRULE_OP,
+        NLM_F_REQUEST_BIT | NLM_F_ACK_BIT | NLM_F_CREATE_BIT | NLM_F_EXCL_BIT,
+        family,
+        n,
+        table,
+        priority,
+    );
+    match send_recv_netlink_errno(&req) {
+        Ok(_) | Err((Some(libc::EEXIST), _)) => Ok(()),
+        Err((_, msg)) => Err(format!("add_iif_rule({n}, table={table}, pref={priority}): {msg}")),
+    }
+}
+
+/// Delete a policy routing rule `iif <iif_name> lookup <table> pref <priority>`.
+#[allow(dead_code)]
+pub fn del_iif_rule(family: u8, iif_name: &str, table: u32, priority: u32) -> Result<(), String> {
+    validate_managed_table(table)?;
+    let n = iif_name.trim();
+    if n.is_empty() || n.len() > 15 {
+        return Err(format!("invalid iif_name {iif_name:?}"));
+    }
+    if family != libc::AF_INET as u8 && family != libc::AF_INET6 as u8 {
+        return Err(format!("unsupported rule address family {family}"));
+    }
+    let req = build_iif_rule_msg(
+        RTM_DELRULE_OP,
+        NLM_F_REQUEST_BIT | NLM_F_ACK_BIT,
+        family,
+        n,
+        table,
+        priority,
+    );
+    match send_recv_netlink_errno(&req) {
+        Ok(_) | Err((Some(libc::ENOENT | libc::ESRCH), _)) => Ok(()),
+        Err((_, msg)) => Err(format!("del_iif_rule({n}, table={table}, pref={priority}): {msg}")),
+    }
+}
+
+// ── Proxy NDP (`RTM_NEWNEIGH` / `RTM_DELNEIGH` with `NTF_PROXY`) ─────────────
+
+#[allow(dead_code)]
+pub(crate) fn build_proxy_ndp_neigh_msg(op: u16, flags: u16, ifindex: i32, addr: Ipv6Addr) -> Vec<u8> {
+    let msg = NdMsg {
+        ndm_family: libc::AF_INET6 as u8,
+        _pad1: 0,
+        _pad2: 0,
+        ndm_ifindex: ifindex,
+        ndm_state: NUD_PERMANENT_VAL,
+        ndm_flags: NTF_PROXY_VAL,
+        ndm_type: RTN_UNICAST_VAL,
+    };
+    let bytes = unsafe {
+        std::slice::from_raw_parts(&msg as *const NdMsg as *const u8, mem::size_of::<NdMsg>())
+    };
+    let mut b = NlBuilder::new(op, flags, 51, bytes);
+    b.push_attr(NDA_DST_ATTR, &addr.octets());
+    b.finish()
+}
+
+/// Install a Proxy NDP neighbor entry (`NTF_PROXY`, `NUD_PERMANENT`) for `addr` on `ifindex`.
+#[allow(dead_code)]
+pub fn add_proxy_ndp_neigh(ifindex: i32, addr: Ipv6Addr) -> Result<(), String> {
+    if ifindex <= 0 {
+        return Err(format!("invalid ifindex {ifindex}"));
+    }
+    let req = build_proxy_ndp_neigh_msg(
+        RTM_NEWNEIGH_OP,
+        NLM_F_REQUEST_BIT | NLM_F_ACK_BIT | NLM_F_CREATE_BIT | NLM_F_REPLACE_BIT,
+        ifindex,
+        addr,
+    );
+    match send_recv_netlink_errno(&req) {
+        Ok(_) | Err((Some(libc::EEXIST), _)) => Ok(()),
+        Err((_, msg)) => Err(format!("add_proxy_ndp_neigh(ifindex={ifindex}, {addr}): {msg}")),
+    }
+}
+
+/// Remove a Proxy NDP neighbor entry for `addr` on `ifindex`.
+#[allow(dead_code)]
+pub fn del_proxy_ndp_neigh(ifindex: i32, addr: Ipv6Addr) -> Result<(), String> {
+    if ifindex <= 0 {
+        return Err(format!("invalid ifindex {ifindex}"));
+    }
+    let req = build_proxy_ndp_neigh_msg(
+        RTM_DELNEIGH_OP,
+        NLM_F_REQUEST_BIT | NLM_F_ACK_BIT,
+        ifindex,
+        addr,
+    );
+    match send_recv_netlink_errno(&req) {
+        Ok(_) | Err((Some(libc::ENOENT | libc::ESRCH | libc::ENODEV), _)) => Ok(()),
+        Err((_, msg)) => Err(format!("del_proxy_ndp_neigh(ifindex={ifindex}, {addr}): {msg}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2304,5 +3197,190 @@ mod tests {
 
         let neigh = build_neigh_v4_msg(5, Ipv4Addr::new(198, 51, 100, 10), [0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
         assert!(neigh.len() > mem::size_of::<NlMsgHdr>() + mem::size_of::<NdMsg>());
+    }
+
+    #[test]
+    fn encodes_qdisc_tbf_fq_codel_cake_and_parses_stats2() {
+        // Verify psched tick parsing & conversion (`000003e8 00000040 000f4240 3b9aca00` -> 64 ns/tick).
+        assert_eq!(parse_psched_ns_per_tick("000003e8 00000040 000f4240 3b9aca00\n"), 64);
+        assert_eq!(parse_psched_ns_per_tick(""), 64);
+        // 50 Mbps = 6_250_000 B/s, burst 25_000 B => 4 ms = 4_000_000 ns => 62_500 ticks @ 64 ns/tick.
+        assert_eq!(psched_l2t_ticks(6_250_000, 25_000, 64), 62_500);
+
+        let nl_hdr = mem::size_of::<NlMsgHdr>();
+        let tc_hdr = mem::size_of::<TcMsg>();
+        assert_eq!(tc_hdr, 20);
+        assert_eq!(mem::size_of::<TcTbfQopt>(), 36);
+
+        // 1. TBF qdisc (rate > 34 Mbps / 64-bit rate + burst + parms)
+        let tbf_rate = 12_500_000u64; // 100 Mbps in B/s
+        let tbf = build_replace_qdisc_tbf_msg(17, 0x0001_0000, TC_H_ROOT, tbf_rate, 50_000, 100_000, 64);
+        assert_eq!(tbf.len() % 4, 0);
+        assert_eq!(u32::from_ne_bytes(tbf[0..4].try_into().unwrap()) as usize, tbf.len());
+        assert_eq!(u16::from_ne_bytes(tbf[4..6].try_into().unwrap()), RTM_NEWQDISC_OP);
+        assert_eq!(i32::from_ne_bytes(tbf[nl_hdr + 4..nl_hdr + 8].try_into().unwrap()), 17);
+        assert_eq!(u32::from_ne_bytes(tbf[nl_hdr + 8..nl_hdr + 12].try_into().unwrap()), 0x0001_0000);
+        assert_eq!(u32::from_ne_bytes(tbf[nl_hdr + 12..nl_hdr + 16].try_into().unwrap()), TC_H_ROOT);
+        let tbf_attrs = parse_attrs(&tbf[nl_hdr + tc_hdr..]);
+        assert_eq!(tbf_attrs.iter().find(|(t, _)| *t == TCA_KIND_ATTR).unwrap().1, b"tbf\0");
+        let tbf_opts = parse_attrs(tbf_attrs.iter().find(|(t, _)| *t == TCA_OPTIONS_ATTR).unwrap().1);
+        let parms = tbf_opts.iter().find(|(t, _)| *t == TCA_TBF_PARMS_ATTR).unwrap().1;
+        assert_eq!(parms.len(), 36);
+        assert_eq!(u32::from_ne_bytes(parms[24..28].try_into().unwrap()), 100_000); // limit
+        assert_eq!(u32::from_ne_bytes(parms[28..32].try_into().unwrap()), 62_500); // buffer ticks
+        let r64 = tbf_opts.iter().find(|(t, _)| *t == TCA_TBF_RATE64_ATTR).unwrap().1;
+        assert_eq!(u64::from_ne_bytes(r64.try_into().unwrap()), tbf_rate);
+        let burst = tbf_opts.iter().find(|(t, _)| *t == TCA_TBF_BURST_ATTR).unwrap().1;
+        assert_eq!(u32::from_ne_bytes(burst.try_into().unwrap()), 50_000);
+
+        // 2. fq_codel qdisc
+        let fq = build_replace_qdisc_fq_codel_msg(17, 0x0010_0000, 0x0001_0001, 5_000, 50_000, true, 300);
+        assert_eq!(fq.len() % 4, 0);
+        let fq_attrs = parse_attrs(&fq[nl_hdr + tc_hdr..]);
+        assert_eq!(fq_attrs.iter().find(|(t, _)| *t == TCA_KIND_ATTR).unwrap().1, b"fq_codel\0");
+        let fq_opts = parse_attrs(fq_attrs.iter().find(|(t, _)| *t == TCA_OPTIONS_ATTR).unwrap().1);
+        assert_eq!(
+            u32::from_ne_bytes(fq_opts.iter().find(|(t, _)| *t == TCA_FQ_CODEL_TARGET_ATTR).unwrap().1.try_into().unwrap()),
+            5_000
+        );
+        assert_eq!(
+            u32::from_ne_bytes(fq_opts.iter().find(|(t, _)| *t == TCA_FQ_CODEL_INTERVAL_ATTR).unwrap().1.try_into().unwrap()),
+            50_000
+        );
+        assert_eq!(
+            u32::from_ne_bytes(fq_opts.iter().find(|(t, _)| *t == TCA_FQ_CODEL_ECN_ATTR).unwrap().1.try_into().unwrap()),
+            1
+        );
+        assert_eq!(
+            u32::from_ne_bytes(fq_opts.iter().find(|(t, _)| *t == TCA_FQ_CODEL_QUANTUM_ATTR).unwrap().1.try_into().unwrap()),
+            300
+        );
+
+        // 3. CAKE qdisc
+        let cake = build_replace_qdisc_cake_msg(17, 0x0001_0000, TC_H_ROOT, 8_000_000, 18, 45_000);
+        assert_eq!(cake.len() % 4, 0);
+        let cake_attrs = parse_attrs(&cake[nl_hdr + tc_hdr..]);
+        assert_eq!(cake_attrs.iter().find(|(t, _)| *t == TCA_KIND_ATTR).unwrap().1, b"cake\0");
+        let cake_opts = parse_attrs(cake_attrs.iter().find(|(t, _)| *t == TCA_OPTIONS_ATTR).unwrap().1);
+        assert_eq!(
+            u64::from_ne_bytes(cake_opts.iter().find(|(t, _)| *t == TCA_CAKE_BASE_RATE64_ATTR).unwrap().1.try_into().unwrap()),
+            8_000_000
+        );
+        assert_eq!(
+            u32::from_ne_bytes(cake_opts.iter().find(|(t, _)| *t == TCA_CAKE_DIFFSERV_MODE_ATTR).unwrap().1.try_into().unwrap()),
+            CAKE_DIFFSERV_DIFFSERV4
+        );
+        assert_eq!(
+            i32::from_ne_bytes(cake_opts.iter().find(|(t, _)| *t == TCA_CAKE_OVERHEAD_ATTR).unwrap().1.try_into().unwrap()),
+            18
+        );
+        assert_eq!(
+            u32::from_ne_bytes(cake_opts.iter().find(|(t, _)| *t == TCA_CAKE_RTT_ATTR).unwrap().1.try_into().unwrap()),
+            45_000
+        );
+        assert_eq!(
+            u32::from_ne_bytes(cake_opts.iter().find(|(t, _)| *t == TCA_CAKE_NAT_ATTR).unwrap().1.try_into().unwrap()),
+            1
+        );
+
+        // 4. Parse RTM_NEWQDISC stats payload with TCA_STATS2
+        let mut qpayload = vec![0u8; tc_hdr];
+        qpayload[4..8].copy_from_slice(&17i32.to_ne_bytes());
+        qpayload[8..12].copy_from_slice(&0x0001_0000u32.to_ne_bytes());
+        qpayload[12..16].copy_from_slice(&TC_H_ROOT.to_ne_bytes());
+        push_raw_attr(&mut qpayload, TCA_KIND_ATTR, b"tbf\0");
+        let mut stats2 = Vec::new();
+        let mut basic = [0u8; 12];
+        basic[0..8].copy_from_slice(&987_654u64.to_ne_bytes());
+        basic[8..12].copy_from_slice(&1234u32.to_ne_bytes());
+        push_raw_attr(&mut stats2, TCA_STATS_BASIC_ATTR, &basic);
+        let mut queue = [0u8; 20];
+        queue[0..4].copy_from_slice(&3u32.to_ne_bytes()); // qlen
+        queue[4..8].copy_from_slice(&4500u32.to_ne_bytes()); // backlog
+        queue[8..12].copy_from_slice(&7u32.to_ne_bytes()); // drops
+        queue[16..20].copy_from_slice(&19u32.to_ne_bytes()); // overlimits
+        push_raw_attr(&mut stats2, TCA_STATS_QUEUE_ATTR, &queue);
+        push_raw_attr(&mut qpayload, TCA_STATS2_ATTR | NLA_F_NESTED_BIT, &stats2);
+        let qi = parse_qdisc_payload(&qpayload).unwrap();
+        assert_eq!(qi.ifindex, 17);
+        assert_eq!(qi.kind, "tbf");
+        assert_eq!(qi.bytes, 987_654);
+        assert_eq!(qi.packets, 1234);
+        assert_eq!(qi.drops, 7);
+        assert_eq!(qi.overlimits, 19);
+        assert_eq!(qi.qlen, 3);
+        assert_eq!(qi.backlog, 4500);
+    }
+
+    #[test]
+    fn encodes_vlan_wireguard_iif_rule_and_proxy_ndp_messages() {
+        let nl_hdr = mem::size_of::<NlMsgHdr>();
+        let if_hdr = mem::size_of::<IfInfoMsg>();
+
+        // VLAN
+        let vlan = build_create_vlan_link_msg(2, "eth0.100", 100);
+        assert_eq!(vlan.len() % 4, 0);
+        assert_eq!(u16::from_ne_bytes(vlan[4..6].try_into().unwrap()), RTM_NEWLINK_OP);
+        let v_attrs = parse_attrs(&vlan[nl_hdr + if_hdr..]);
+        assert_eq!(u32::from_ne_bytes(v_attrs.iter().find(|(t, _)| *t == IFLA_LINK_ATTR).unwrap().1.try_into().unwrap()), 2);
+        assert_eq!(v_attrs.iter().find(|(t, _)| *t == IFLA_IFNAME_ATTR).unwrap().1, b"eth0.100\0");
+        let li = parse_attrs(v_attrs.iter().find(|(t, _)| *t == IFLA_LINKINFO_ATTR).unwrap().1);
+        assert_eq!(li.iter().find(|(t, _)| *t == IFLA_INFO_KIND_ATTR).unwrap().1, b"vlan\0");
+        let ld = parse_attrs(li.iter().find(|(t, _)| *t == IFLA_INFO_DATA_ATTR).unwrap().1);
+        assert_eq!(u16::from_ne_bytes(ld.iter().find(|(t, _)| *t == IFLA_VLAN_ID_ATTR).unwrap().1.try_into().unwrap()), 100);
+
+        // WireGuard
+        let wg = build_create_wireguard_link_msg("wg0");
+        assert_eq!(wg.len() % 4, 0);
+        let wg_attrs = parse_attrs(&wg[nl_hdr + if_hdr..]);
+        assert_eq!(wg_attrs.iter().find(|(t, _)| *t == IFLA_IFNAME_ATTR).unwrap().1, b"wg0\0");
+        let wg_li = parse_attrs(wg_attrs.iter().find(|(t, _)| *t == IFLA_LINKINFO_ATTR).unwrap().1);
+        assert_eq!(wg_li.iter().find(|(t, _)| *t == IFLA_INFO_KIND_ATTR).unwrap().1, b"wireguard\0");
+
+        // FIB rule (FRA_IIFNAME)
+        let rule = build_iif_rule_msg(
+            RTM_NEWRULE_OP,
+            NLM_F_REQUEST_BIT | NLM_F_ACK_BIT | NLM_F_CREATE_BIT | NLM_F_EXCL_BIT,
+            libc::AF_INET as u8,
+            "eth0.100",
+            260,
+            2600,
+        );
+        assert_eq!(rule.len() % 4, 0);
+        assert_eq!(u16::from_ne_bytes(rule[4..6].try_into().unwrap()), RTM_NEWRULE_OP);
+        let fr_hdr = mem::size_of::<FibRuleHdr>();
+        assert_eq!(fr_hdr, 12);
+        assert_eq!(rule[nl_hdr], libc::AF_INET as u8);
+        assert_eq!(rule[nl_hdr + 4], RT_TABLE_COMPAT_VAL); // table 260 > 255
+        assert_eq!(rule[nl_hdr + 7], FR_ACT_TO_TBL_VAL);
+        let r_attrs = parse_attrs(&rule[nl_hdr + fr_hdr..]);
+        assert_eq!(r_attrs.iter().find(|(t, _)| *t == FRA_IIFNAME_ATTR).unwrap().1, b"eth0.100\0");
+        assert_eq!(u32::from_ne_bytes(r_attrs.iter().find(|(t, _)| *t == FRA_PRIORITY_ATTR).unwrap().1.try_into().unwrap()), 2600);
+        assert_eq!(u32::from_ne_bytes(r_attrs.iter().find(|(t, _)| *t == FRA_TABLE_ATTR).unwrap().1.try_into().unwrap()), 260);
+
+        // Proxy NDP neighbor (NTF_PROXY | NUD_PERMANENT)
+        let target: Ipv6Addr = "2001:db8:1:2::42".parse().unwrap();
+        let ndp = build_proxy_ndp_neigh_msg(
+            RTM_NEWNEIGH_OP,
+            NLM_F_REQUEST_BIT | NLM_F_ACK_BIT | NLM_F_CREATE_BIT | NLM_F_REPLACE_BIT,
+            17,
+            target,
+        );
+        assert_eq!(ndp.len() % 4, 0);
+        assert_eq!(u16::from_ne_bytes(ndp[4..6].try_into().unwrap()), RTM_NEWNEIGH_OP);
+        let nd_hdr = mem::size_of::<NdMsg>();
+        assert_eq!(ndp[nl_hdr], libc::AF_INET6 as u8);
+        assert_eq!(i32::from_ne_bytes(ndp[nl_hdr + 4..nl_hdr + 8].try_into().unwrap()), 17);
+        assert_eq!(u16::from_ne_bytes(ndp[nl_hdr + 8..nl_hdr + 10].try_into().unwrap()), NUD_PERMANENT_VAL);
+        assert_eq!(ndp[nl_hdr + 10], NTF_PROXY_VAL);
+        let n_attrs = parse_attrs(&ndp[nl_hdr + nd_hdr..]);
+        assert_eq!(n_attrs.iter().find(|(t, _)| *t == NDA_DST_ATTR).unwrap().1, &target.octets());
+
+        // Guard checks
+        assert!(delete_link_by_name("eth0").is_err());
+        assert!(delete_link_by_name("br-lan").is_err());
+        assert!(delete_link_by_name("lo").is_err());
+        assert!(create_vlan_link(2, "eth0.0", 0).is_err());
+        assert!(add_iif_rule(libc::AF_INET as u8, "eth0.100", TABLE_WARP, 2600).is_err());
     }
 }

@@ -97,6 +97,10 @@ pub async fn get_network_lan(
         live_mtu_opt.unwrap_or(1500)
     };
     let (eth_speed, _) = crate::telemetry::read_eth0_speed_and_duplex();
+    let eth_supported_speeds = run_cmd("ethtool", &["eth0"], Duration::from_secs(2))
+        .await
+        .map(|out| parse_supported_link_modes(&out))
+        .unwrap_or_default();
     let net_cfg = load_network_config();
     let dns_list = if !net_cfg.dhcp.dns_servers.is_empty() {
         &net_cfg.dhcp.dns_servers
@@ -116,9 +120,11 @@ pub async fn get_network_lan(
         "dhcpDnsRaw": dhcp_dns_raw,
         "usbnetRaw": usbnet_raw,
         "arpClients": arp_clients,
+        "ethSupportedSpeeds": eth_supported_speeds,
         "ethLink": {
             "currentLimit": settings.eth_link_speed,
             "actualSpeed": eth_speed,
+            "supportedSpeeds": eth_supported_speeds,
         },
         "ttl": {
             "enabled": live_ttl.unwrap_or(0) > 0,
@@ -490,6 +496,17 @@ pub(super) fn collect_ethtool_speeds(segment: &str, out: &mut std::collections::
     }
 }
 
+/// Parse `Supported link modes:` from `ethtool eth0` output dynamically (`10`..`10000`).
+pub fn parse_supported_link_modes(ethtool_out: &str) -> Vec<&'static str> {
+    crate::reconcile::parse_supported_link_modes(ethtool_out)
+}
+
+/// Compute Linux `ethtool -s eth0 advertise <hex>` bitmask for local NIC-supported speeds
+/// and optional manual ceiling (`None` = advertise all hardware-supported speeds).
+pub fn compute_advertise_mask(supported: &[&str], ceiling_mbps: Option<u32>) -> Option<String> {
+    crate::reconcile::compute_advertise_mask(supported, ceiling_mbps)
+}
+
 pub fn check_partner_speed_limit(ethtool_out: &str, limit: &str) -> Result<(), String> {
     let Some(speeds) = parse_partner_advertised_speeds(ethtool_out) else {
         return Ok(());
@@ -501,6 +518,13 @@ pub fn check_partner_speed_limit(ethtool_out: &str, limit: &str) -> Result<(), S
         ));
     }
     Ok(())
+}
+
+/// Validate a manual Ethernet ceiling against both local NIC `Supported link modes`
+/// and `Link partner advertised link modes`.
+pub fn check_eth_speed_limit(ethtool_out: &str, limit: &str) -> Result<(), String> {
+    crate::reconcile::check_local_eth_speed_limit(ethtool_out, limit)?;
+    check_partner_speed_limit(ethtool_out, limit)
 }
 
 pub(super) async fn clean_live_tcpmss_rules(ifaces: &[String]) {
@@ -1123,25 +1147,48 @@ pub async fn post_network_lan(State(ctx): State<HttpCtx>, Json(body): Json<Netwo
             }
         }
         NetworkMutateReq::EthLimit { limit } => {
-            let adv = match limit.as_str() {
+            let ceiling_mbps: Option<u32> = match limit.as_str() {
                 "auto" => None,
-                "10" => Some("0x003"),
-                "100" => Some("0x00f"),
-                "1000" => Some("0x02f"),
+                "10" => Some(10),
+                "100" => Some(100),
+                "1000" => Some(1000),
+                "2500" => Some(2500),
+                "5000" => Some(5000),
+                "10000" => Some(10000),
                 _ => return err_resp(StatusCode::BAD_REQUEST, "Invalid Ethernet limit"),
             };
-            if matches!(limit.as_str(), "10" | "100" | "1000")
-                && let Ok(info) = run_cmd("ethtool", &["eth0"], Duration::from_secs(4)).await
-                && let Err(msg) = check_partner_speed_limit(&info, &limit)
+            let eth_info = run_cmd("ethtool", &["eth0"], Duration::from_secs(4)).await.ok();
+            let supported = eth_info
+                .as_deref()
+                .map(parse_supported_link_modes)
+                .unwrap_or_default();
+            if ceiling_mbps.is_some()
+                && let Some(ref info) = eth_info
+                && let Err(msg) = check_eth_speed_limit(info, &limit)
             {
                 return err_resp(StatusCode::BAD_REQUEST, msg);
             }
-            let res = match adv {
-                None => match run_cmd("ethtool", &["-s", "eth0", "autoneg", "on", "advertise", "0x80000000002f"], Duration::from_secs(4)).await {
+            let adv_mask = compute_advertise_mask(&supported, ceiling_mbps);
+            let res = match (ceiling_mbps, adv_mask.as_deref()) {
+                (None, Some(mask)) => match run_cmd(
+                    "ethtool",
+                    &["-s", "eth0", "autoneg", "on", "advertise", mask],
+                    Duration::from_secs(4),
+                )
+                .await
+                {
                     Ok(out) => Ok(out),
                     Err(_) => run_cmd("ethtool", &["-s", "eth0", "autoneg", "on"], Duration::from_secs(4)).await,
                 },
-                Some(h) => run_cmd("ethtool", &["-s", "eth0", "advertise", h, "autoneg", "on"], Duration::from_secs(4)).await,
+                (None, None) => {
+                    run_cmd("ethtool", &["-s", "eth0", "autoneg", "on"], Duration::from_secs(4)).await
+                }
+                (Some(_), Some(mask)) => {
+                    run_cmd("ethtool", &["-s", "eth0", "advertise", mask, "autoneg", "on"], Duration::from_secs(4)).await
+                }
+                (Some(_), None) => {
+                    return err_resp(StatusCode::BAD_REQUEST, "Unable to compute Ethernet advertise mask");
+                }
             };
             if let Err(e) = res {
                 return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
@@ -1350,4 +1397,92 @@ pub async fn delete_data_usage(State(ctx): State<HttpCtx>) -> Response {
     let _ = save_json_compact_atomic_async(DATA_USAGE_PATH, snap.clone(), 0o600).await;
     let _ = save_json_compact_tmpfs_async(DATA_USAGE_TMP_PATH, snap.clone(), 0o600).await;
     Json(serde_json::json!({ "status": "success", "dataUsage": snap })).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RM551E_25G_ETHTOOL: &str = "\
+Settings for eth0:
+\tSupported ports: [ TP MII ]
+\tSupported link modes:   100baseT/Full
+\t                        1000baseT/Full
+\t                        2500baseT/Full
+\tAdvertised link modes:  100baseT/Full
+\t                        1000baseT/Full
+\t                        2500baseT/Full
+\tLink partner advertised link modes:  100baseT/Full
+\t                                     1000baseT/Full
+\t                                     2500baseT/Full
+\t                                     5000baseT/Full
+\t                                     10000baseT/Full
+\tSpeed: 2500Mb/s
+";
+
+    const AQR113C_10G_ETHTOOL: &str = "\
+Settings for eth0:
+\tSupported ports: [ TP ]
+\tSupported link modes:   100baseT/Full
+\t                        1000baseT/Full
+\t                        2500baseT/Full
+\t                        5000baseT/Full
+\t                        10000baseT/Full
+\tAdvertised link modes:  100baseT/Full
+\t                        1000baseT/Full
+\t                        2500baseT/Full
+\t                        5000baseT/Full
+\t                        10000baseT/Full
+\tLink partner advertised link modes:  100baseT/Full
+\t                                     1000baseT/Full
+\t                                     2500baseT/Full
+\t                                     5000baseT/Full
+\t                                     10000baseT/Full
+\tSpeed: 10000Mb/s
+";
+
+    #[test]
+    fn parses_rm551e_25g_and_aqr113c_10g_supported_modes_and_masks() {
+        let rm = parse_supported_link_modes(RM551E_25G_ETHTOOL);
+        assert_eq!(rm, vec!["100", "1000", "2500"]);
+        assert_eq!(compute_advertise_mask(&rm, None).as_deref(), Some("0x80000000002f"));
+        assert_eq!(compute_advertise_mask(&rm, Some(100)).as_deref(), Some("0x00f"));
+        assert_eq!(compute_advertise_mask(&rm, Some(1000)).as_deref(), Some("0x02f"));
+        assert_eq!(compute_advertise_mask(&rm, Some(2500)).as_deref(), Some("0x80000000002f"));
+
+        let aqr = parse_supported_link_modes(AQR113C_10G_ETHTOOL);
+        assert_eq!(aqr, vec!["100", "1000", "2500", "5000", "10000"]);
+        assert_eq!(compute_advertise_mask(&aqr, None).as_deref(), Some("0x180000000102f"));
+        assert_eq!(compute_advertise_mask(&aqr, Some(5000)).as_deref(), Some("0x180000000002f"));
+        assert_eq!(compute_advertise_mask(&aqr, Some(10000)).as_deref(), Some("0x180000000102f"));
+
+        // Pure optical 10GbE-only NIC without 10/100 copper
+        assert_eq!(compute_advertise_mask(&["10000"], None).as_deref(), Some("0x1000"));
+        // Empty supported list: auto returns None (falls back to `autoneg on`)
+        assert_eq!(compute_advertise_mask(&[], None), None);
+    }
+
+    #[test]
+    fn validates_manual_ceiling_against_both_local_and_partner_modes() {
+        // RM551E-GL (2.5G NIC) connected to 10G switch: 2500 OK, 5000/10000 rejected by local NIC
+        assert!(check_eth_speed_limit(RM551E_25G_ETHTOOL, "2500").is_ok());
+        assert!(check_eth_speed_limit(RM551E_25G_ETHTOOL, "5000").is_err());
+        assert!(check_eth_speed_limit(RM551E_25G_ETHTOOL, "10000").is_err());
+        assert!(check_eth_speed_limit(RM551E_25G_ETHTOOL, "10").is_err());
+
+        // AQR113C (10G NIC) connected to 10G switch: 2500/5000/10000 all OK
+        assert!(check_eth_speed_limit(AQR113C_10G_ETHTOOL, "2500").is_ok());
+        assert!(check_eth_speed_limit(AQR113C_10G_ETHTOOL, "5000").is_ok());
+        assert!(check_eth_speed_limit(AQR113C_10G_ETHTOOL, "10000").is_ok());
+
+        // AQR113C connected to 1G-only partner: 2500 rejected by partner check
+        let aqr_1g_partner = "\
+Settings for eth0:
+\tSupported link modes:   100baseT/Full 1000baseT/Full 2500baseT/Full 5000baseT/Full 10000baseT/Full
+\tLink partner advertised link modes:  100baseT/Full 1000baseT/Full
+";
+        assert!(check_eth_speed_limit(aqr_1g_partner, "1000").is_ok());
+        let err = check_eth_speed_limit(aqr_1g_partner, "2500").unwrap_err();
+        assert!(err.contains("Link partner"), "{err}");
+    }
 }

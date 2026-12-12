@@ -83,7 +83,7 @@ test("typed TypeScript API interfaces cover critical wire-contract fields", () =
 test("dev mock fixtures match wire-contracts.json keys for covered endpoints", async () => {
   const { viewRoutes } = await import("../../../scripts/dev/fixtures/views.mjs");
   const { sysadminRoutes } = await import("../../../scripts/dev/fixtures/system-admin.mjs");
-  const ctx = { now: Date.now(), version: "4.2.0", scenario: "normal", url: new URL("http://localhost/") };
+  const ctx = { now: Date.now(), version: "4.3.0", scenario: "normal", url: new URL("http://localhost/") };
   const evalRoute = (handler) => (typeof handler === "function" ? handler(ctx) : handler);
 
   const pairs = [
@@ -95,12 +95,49 @@ test("dev mock fixtures match wire-contracts.json keys for covered endpoints", a
     ["GET /api/v1/admin/network/routes", evalRoute(sysadminRoutes["/api/v1/admin/network/routes"])],
     ["GET /api/v1/admin/network/static-routes", evalRoute(sysadminRoutes["/api/v1/admin/network/static-routes"])],
     ["GET /api/v1/security/audit", evalRoute(sysadminRoutes["/api/v1/security/audit"])],
+    // v4.3.0 endpoints
+    ["GET /api/v1/cellular/esim", evalRoute(viewRoutes["/api/v1/cellular/esim"])],
+    ["GET /api/v1/cellular/gnss", evalRoute(viewRoutes["/api/v1/cellular/gnss"])],
+    ["GET /api/v1/cellular/ussd", evalRoute(viewRoutes["/api/v1/cellular/ussd"])],
+    ["GET /api/v1/dataplane/shaper", evalRoute(viewRoutes["/api/v1/dataplane/shaper"])],
+    ["GET /api/v1/dataplane/clat", evalRoute(viewRoutes["/api/v1/dataplane/clat"])],
+    ["GET /api/v1/dataplane/slices", evalRoute(viewRoutes["/api/v1/dataplane/slices"])],
+    ["GET /api/v1/system/usb-gadget", evalRoute(sysadminRoutes["/api/v1/system/usb-gadget"])],
+    ["GET /api/v1/vpn/wireguard", evalRoute(viewRoutes["/api/v1/vpn/wireguard"])],
   ];
+
+  const v43NestedChecked = new Set([
+    "GET /api/v1/cellular/esim",
+    "GET /api/v1/cellular/gnss",
+    "GET /api/v1/cellular/ussd",
+    "GET /api/v1/dataplane/shaper",
+    "GET /api/v1/dataplane/clat",
+    "GET /api/v1/dataplane/slices",
+    "GET /api/v1/system/usb-gadget",
+    "GET /api/v1/vpn/wireguard",
+  ]);
 
   for (const [endpoint, payload] of pairs) {
     const spec = CONTRACTS.responses[endpoint];
+    assert.ok(spec, `Missing wire-contracts.json entry for ${endpoint}`);
     for (const k of spec.keys) {
       assert.ok(k in payload, `Mock fixture for ${endpoint} missing key ${k}`);
+    }
+    if (v43NestedChecked.has(endpoint) && spec.nestedKeys) {
+      for (const [path, reqKeys] of Object.entries(spec.nestedKeys)) {
+        if (path.endsWith("[]")) {
+          const arrKey = path.slice(0, -2);
+          assert.ok(Array.isArray(payload[arrKey]) && payload[arrKey].length > 0, `Mock fixture for ${endpoint} expected non-empty array ${arrKey}`);
+          for (const nk of reqKeys) {
+            assert.ok(nk in payload[arrKey][0], `Mock fixture for ${endpoint} (${path}) missing nested key ${nk}`);
+          }
+        } else {
+          assert.ok(payload[path] && typeof payload[path] === "object", `Mock fixture for ${endpoint} expected object ${path}`);
+          for (const nk of reqKeys) {
+            assert.ok(nk in payload[path], `Mock fixture for ${endpoint} (${path}) missing nested key ${nk}`);
+          }
+        }
+      }
     }
   }
 });

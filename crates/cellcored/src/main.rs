@@ -7,6 +7,7 @@ mod audit;
 mod auth;
 mod cli;
 mod dataplane;
+mod esim;
 mod firmware_ab;
 mod hal;
 mod handlers;
@@ -518,6 +519,12 @@ async fn async_main() {
     } else {
         vpn::start(&state);
         dataplane::start(&state);
+        dataplane::ul_shaper::spawn_ul_shaper_loop(state.clone());
+        dataplane::clat::spawn_clat_supervisor(state.clone());
+        tokio::spawn(async {
+            let _ = dataplane::multipdn::reconcile_from_disk().await;
+            let _ = vpn::wireguard::reconcile_all_enabled().await;
+        });
         acme::spawn_renewal_task();
         firmware_ab::spawn_boot_auto_confirm(state.clone());
     }

@@ -35,6 +35,7 @@ import { useSubRoute } from "@/stores/route-store";
 import { useToastStore } from "@/stores/toast-store";
 import { AdminOsSheets, type AdminOsSheetMode } from "./vault/AdminOsSheets";
 import { FirmwareOtaSheet, type FirmwareSheetTab } from "./vault/FirmwareOtaSheet";
+import { SiliconToolsPanel } from "./vault/SiliconToolsPanel";
 import { VaultInspectorSheets, type VaultSheetMode } from "./vault/VaultInspectorSheets";
 
 type Rec = Record<string, unknown>;
@@ -287,6 +288,8 @@ export function VaultOsPage() {
           </button>
         </div>
       </StudioCard>
+
+      <SiliconToolsPanel />
     </>
   );
 

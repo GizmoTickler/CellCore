@@ -34,8 +34,8 @@ use crate::{
 
 pub const FIREWALL_CONFIG_PATH: &str = "/etc/cellcore/firewall.json";
 const DEFAULT_REVERT_SECS: u64 = 60;
-const WAN_IFACES_NFT: &str = "{ \"rmnet_data*\", \"wwan*\", \"ccmni*\", \"usb_rmnet*\" }";
-const WAN_MGMT_GUARD_IFACES_NFT: &str = "{ \"rmnet*\", \"wwan*\", \"ccmni*\", \"usb_rmnet*\" }";
+const WAN_IFACES_NFT: &str = "{ \"rmnet_data*\", \"wwan*\", \"ccmni*\", \"usb_rmnet*\", \"clat*\" }";
+const WAN_MGMT_GUARD_IFACES_NFT: &str = "{ \"rmnet*\", \"wwan*\", \"ccmni*\", \"usb_rmnet*\", \"clat*\" }";
 const LAN_IFACES_NFT: &str =
     "{ \"br-lan\", \"br-lan*\", \"eth0\", \"eth1\", \"eth2\", \"rndis0\", \"ecm0\" }";
 const TUNNEL_IFACES_NFT: &str = "{ \"tailscale0\", \"wg*\", \"warp*\" }";
@@ -91,6 +91,9 @@ pub struct FirewallConfig {
     pub ssh_port: u16,
     pub tcp_mss_clamp: bool,
     pub nat_masquerade: bool,
+    /// RFC 7278 stateful IPv6 `/64` LAN prefix sharing forward rules (zero NAT66).
+    #[serde(default = "default_true")]
+    pub ipv6_prefix_sharing: bool,
     pub dmz_ip: Option<String>,
     /// `"ipa"`, `"software"`, or `"none"`. Software `flowtable f` is ONLY emitted
     /// when `hw_offload_mode == "software"` AND IPA hardware offload is NOT active.
@@ -117,6 +120,7 @@ impl Default for FirewallConfig {
             ssh_port: 22,
             tcp_mss_clamp: true,
             nat_masquerade: true,
+            ipv6_prefix_sharing: true,
             dmz_ip: None,
             hw_offload_mode: "ipa".into(),
             port_forwards: Vec::new(),
@@ -583,6 +587,15 @@ pub fn render_nft_ruleset(cfg: &FirewallConfig, rt: ApplyRuntimeContext) -> Stri
     out.push_str(&format!(
         "        iifname {LAN_IFACES_NFT} oifname {WAN_IFACES_NFT} accept comment \"cellcore:lan-to-wan\"\n"
     ));
+    // RFC 7278 stateful IPv6 `/64` prefix sharing (zero NAT66)
+    if cfg.ipv6_prefix_sharing && !rt.ippt_active {
+        out.push_str(&format!(
+            "        iifname \"br-lan\" oifname {WAN_IFACES_NFT} meta nfproto ipv6 accept comment \"cellcore:rfc7278-v6-lan-to-wan\"\n"
+        ));
+        out.push_str(&format!(
+            "        iifname {WAN_IFACES_NFT} oifname \"br-lan\" meta nfproto ipv6 ct state {{ established, related }} accept comment \"cellcore:rfc7278-v6-wan-to-lan\"\n"
+        ));
+    }
     out.push_str(&format!(
         "        iifname {LAN_IFACES_NFT} oifname {TUNNEL_IFACES_NFT} accept comment \"cellcore:lan-to-tunnel\"\n"
     ));
@@ -1126,18 +1139,25 @@ mod tests {
         assert!(nft_ipa.contains("iifname { \"tailscale0\", \"wg*\", \"warp*\" } oifname"));
         assert!(nft_ipa.contains("comment \"cellcore:tunnel-to-lan\""));
         assert!(nft_ipa.contains(
-            "iifname { \"rmnet*\", \"wwan*\", \"ccmni*\", \"usb_rmnet*\" } tcp dport { 22, 80, 443 } drop comment \"cellcore:wan-mgmt-lock\""
+            "iifname { \"rmnet*\", \"wwan*\", \"ccmni*\", \"usb_rmnet*\", \"clat*\" } tcp dport { 22, 80, 443 } drop comment \"cellcore:wan-mgmt-lock\""
         ));
         assert!(!nft_ipa.contains("set rt mtu"), "must never inflate MSS with set rt mtu");
         assert!(nft_ipa.contains(
-            "oifname { \"rmnet_data*\", \"wwan*\", \"ccmni*\", \"usb_rmnet*\" } meta nfproto ipv4 tcp flags syn / syn,rst tcp option maxseg size > 1432 tcp option maxseg size set 1432"
+            "oifname { \"rmnet_data*\", \"wwan*\", \"ccmni*\", \"usb_rmnet*\", \"clat*\" } meta nfproto ipv4 tcp flags syn / syn,rst tcp option maxseg size > 1432 tcp option maxseg size set 1432"
         ));
         assert!(nft_ipa.contains(
-            "iifname { \"rmnet_data*\", \"wwan*\", \"ccmni*\", \"usb_rmnet*\" } meta nfproto ipv6 tcp flags syn / syn,rst tcp option maxseg size > 1412 tcp option maxseg size set 1412"
+            "iifname { \"rmnet_data*\", \"wwan*\", \"ccmni*\", \"usb_rmnet*\", \"clat*\" } meta nfproto ipv6 tcp flags syn / syn,rst tcp option maxseg size > 1412 tcp option maxseg size set 1412"
         ));
         assert!(nft_ipa.contains(
-            "oifname { \"rmnet_data*\", \"wwan*\", \"ccmni*\", \"usb_rmnet*\" } meta nfproto ipv4 masquerade comment \"cellcore:wan-masquerade\""
+            "oifname { \"rmnet_data*\", \"wwan*\", \"ccmni*\", \"usb_rmnet*\", \"clat*\" } meta nfproto ipv4 masquerade comment \"cellcore:wan-masquerade\""
         ));
+        assert!(nft_ipa.contains(
+            "iifname \"br-lan\" oifname { \"rmnet_data*\", \"wwan*\", \"ccmni*\", \"usb_rmnet*\", \"clat*\" } meta nfproto ipv6 accept comment \"cellcore:rfc7278-v6-lan-to-wan\""
+        ));
+        assert!(nft_ipa.contains(
+            "iifname { \"rmnet_data*\", \"wwan*\", \"ccmni*\", \"usb_rmnet*\", \"clat*\" } oifname \"br-lan\" meta nfproto ipv6 ct state { established, related } accept comment \"cellcore:rfc7278-v6-wan-to-lan\""
+        ));
+        assert!(!nft_ipa.contains("meta nfproto ipv6 masquerade"), "must never emit NAT66");
         assert!(nft_ipa.contains("ip saddr 203.0.113.0/24 tcp dport 8443 dnat ip to 192.168.1.20:443"));
         assert!(nft_ipa.contains("tcp dport { 8443 } return comment \"cellcore:dmz-skip-tcp-pf\""));
         assert!(nft_ipa.contains("dnat ip to 192.168.1.50 comment \"cellcore:dmz\""));

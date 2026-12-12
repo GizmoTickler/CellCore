@@ -102,6 +102,8 @@ pub const SESSION_ONLY_MUTATE: &[&str] = &[
     "/api/v1/vpn/warp/teams",
     // where WARP carries traffic (modem only, or the whole LAN)
     "/api/v1/vpn/warp/policy",
+    // Generic WireGuard tunnel peer/key enrollment
+    "/api/v1/vpn/wireguard",
 ];
 
 /// The WebSocket authenticates with the session cookie and is re-validated
@@ -125,6 +127,13 @@ pub const RW_MUTATE: &[&str] = &[
     "/api/v1/cellular/tower-finder",
     "/api/v1/cellular/tower-finder/lookup",
     "/api/v1/cellular/tuning",
+    "/api/v1/cellular/esim/download",
+    "/api/v1/cellular/esim/enable",
+    "/api/v1/cellular/esim/disable",
+    "/api/v1/cellular/esim/nickname",
+    "/api/v1/cellular/esim/profiles/{iccid}",
+    "/api/v1/cellular/gnss",
+    "/api/v1/cellular/ussd",
     "/api/v1/network/lan",
     "/api/v1/network/data-usage",
     "/api/v1/network/data-usage/alerts",
@@ -151,6 +160,10 @@ pub const RW_MUTATE: &[&str] = &[
     "/api/v1/dataplane/config",
     "/api/v1/dataplane/reconnect",
     "/api/v1/dataplane/rrc-wake",
+    "/api/v1/dataplane/shaper",
+    "/api/v1/dataplane/clat",
+    "/api/v1/dataplane/slices",
+    "/api/v1/dataplane/slices/{id}",
     "/api/v1/dataplane/firewall",
     "/api/v1/dataplane/firewall/port-forwards",
     "/api/v1/dataplane/firewall/port-forwards/{id}",
@@ -177,6 +190,8 @@ pub const RW_MUTATE: &[&str] = &[
     "/api/v1/vpn/tailscale/logout",
     "/api/v1/vpn/cloudflared/service",
     "/api/v1/vpn/cloudflared/remove",
+    "/api/v1/vpn/wireguard/{id}/toggle",
+    "/api/v1/vpn/wireguard/{id}",
 ];
 
 /// Every GET a `read` token may make: status and telemetry for monitoring
@@ -213,12 +228,17 @@ pub const READ_ALLOW: &[&str] = &[
     "/api/v1/system/firmware-ab",
     "/api/v1/system/firmware-ab/staged",
     "/api/v1/system/settings",
+    "/api/v1/system/usb-gadget",
     "/api/v1/modem/at/classify",
     "/api/v1/dataplane/status",
     "/api/v1/dataplane/phy-capacity",
     "/api/v1/dataplane/phy-capacity/stream",
+    "/api/v1/dataplane/shaper",
+    "/api/v1/dataplane/clat",
+    "/api/v1/dataplane/slices",
     "/api/v1/vpn/warp",
     "/api/v1/vpn/warp/account",
+    "/api/v1/vpn/wireguard",
     "/api/v1/vpn/tailscale",
     "/api/v1/vpn/cloudflared",
     "/api/v1/vpn/packages",
@@ -252,6 +272,9 @@ pub const READ_DENY: &[&str] = &[
     "/api/v1/system/acme",
     "/api/v1/system/config-backup/export",
     "/api/v1/cellular/profiles",
+    "/api/v1/cellular/esim",
+    "/api/v1/cellular/gnss",
+    "/api/v1/cellular/ussd",
     "/api/v1/security/audit",
     "/api/v1/diagnostics/snapshot",
 ];

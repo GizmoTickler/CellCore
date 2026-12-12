@@ -1,6 +1,30 @@
-use std::collections::BTreeMap;
+//! 3GPP TS 23.040 SMS TPDU codec (GSM-7, 8-bit, UCS-2), ISO-8601 SCTS timestamps,
+//! UDH 8-bit/16-bit multipart reassembly, and AT (`/dev/smd11`) fallback transport.
+//!
+//! When QRTR `QMI_WMS` (`0x05`) is available, `crate::qmi::wms` uses these codecs
+//! directly for zero-AT event-driven SMS and falls back to the AT helpers below
+//! only when `SVC_WMS` is unavailable.
+
+use std::{collections::BTreeMap, time::Duration};
 
 use serde::{Deserialize, Serialize};
+
+use crate::{smd::Priority, state::AppState};
+
+pub const TRANSPORT_QMI_WMS: &str = "qmi_wms";
+pub const TRANSPORT_AT_FALLBACK: &str = "at_fallback";
+pub const STORAGE_UIM: &str = "uim";
+pub const STORAGE_NV: &str = "nv";
+pub const STORAGE_AT: &str = "at";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MultipartInfo {
+    pub ref_num: u16,
+    pub total: u8,
+    pub parts_present: u8,
+    pub complete: bool,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -13,16 +37,31 @@ pub struct SmsMessage {
     pub total_parts: u8,
     pub received_parts: u8,
     pub raw_pdu: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multipart: Option<MultipartInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConcatUdh {
+    pub ref_num: u16,
+    pub total_parts: u8,
+    pub part_num: u8,
 }
 
 #[derive(Debug, Clone)]
-struct DecodedSegment {
-    index: i32,
-    sender: String,
-    timestamp: String,
-    text: String,
-    concat: Option<(u16, u8, u8)>, // (ref, total, seq)
-    raw_pdu: String,
+pub struct DecodedSegment {
+    pub index: i32,
+    pub sender: String,
+    pub timestamp: String,
+    pub text: String,
+    pub concat: Option<ConcatUdh>,
+    pub raw_pdu: String,
+    pub storage: String,
+    pub transport: String,
 }
 
 pub fn parse_cmgl_response(raw: &str) -> Vec<SmsMessage> {
@@ -57,14 +96,19 @@ pub fn parse_cmgl_response(raw: &str) -> Vec<SmsMessage> {
     reassemble_segments(segments)
 }
 
-fn reassemble_segments(segments: Vec<DecodedSegment>) -> Vec<SmsMessage> {
-    let mut grouped: BTreeMap<(String, u16), Vec<DecodedSegment>> = BTreeMap::new();
+/// Reassemble decoded SMS segments into logical messages.
+///
+/// Multipart UDH segments matching `(sender, ref_num, total_parts)` are merged
+/// in ascending `part_num` order while preserving every constituent storage
+/// index so deletion cleans up all parts.
+pub fn reassemble_segments(segments: Vec<DecodedSegment>) -> Vec<SmsMessage> {
+    let mut grouped: BTreeMap<(String, u16, u8), Vec<DecodedSegment>> = BTreeMap::new();
     let mut singles = Vec::new();
 
     for seg in segments {
-        if let Some((ref_id, _, _)) = seg.concat {
+        if let Some(c) = seg.concat {
             grouped
-                .entry((seg.sender.clone(), ref_id))
+                .entry((seg.sender.clone(), c.ref_num, c.total_parts))
                 .or_default()
                 .push(seg);
         } else {
@@ -77,17 +121,20 @@ fn reassemble_segments(segments: Vec<DecodedSegment>) -> Vec<SmsMessage> {
                 total_parts: 1,
                 received_parts: 1,
                 raw_pdu: seg.raw_pdu,
+                multipart: None,
+                storage: Some(seg.storage),
+                transport: Some(seg.transport),
             });
         }
     }
 
-    for ((_, ref_id), mut parts) in grouped {
-        parts.sort_by_key(|p| p.concat.map(|c| c.2).unwrap_or(0));
-        let total_parts = parts.first().and_then(|p| p.concat.map(|c| c.1)).unwrap_or(1);
-        let received_parts = parts.len() as u8;
+    for ((_, ref_id, total_parts), mut parts) in grouped {
+        parts.sort_by_key(|p| p.concat.map(|c| c.part_num).unwrap_or(0));
+        let received_parts = parts.len().min(u8::MAX as usize) as u8;
         let indices: Vec<i32> = parts.iter().map(|p| p.index).collect();
         let text: String = parts.iter().map(|p| p.text.as_str()).collect();
         let first = &parts[0];
+        let complete = total_parts > 0 && received_parts >= total_parts;
         singles.push(SmsMessage {
             indices,
             sender: first.sender.clone(),
@@ -97,6 +144,14 @@ fn reassemble_segments(segments: Vec<DecodedSegment>) -> Vec<SmsMessage> {
             total_parts,
             received_parts,
             raw_pdu: first.raw_pdu.clone(),
+            multipart: Some(MultipartInfo {
+                ref_num: ref_id,
+                total: total_parts,
+                parts_present: received_parts,
+                complete,
+            }),
+            storage: Some(first.storage.clone()),
+            transport: Some(first.transport.clone()),
         });
     }
 
@@ -104,8 +159,22 @@ fn reassemble_segments(segments: Vec<DecodedSegment>) -> Vec<SmsMessage> {
     singles
 }
 
-fn decode_deliver_pdu(index: i32, hex_str: &str) -> Option<DecodedSegment> {
+/// Decode a hex-encoded 3GPP SMS-DELIVER/SMS-SUBMIT PDU (AT `+CMGL` format).
+pub fn decode_deliver_pdu(index: i32, hex_str: &str) -> Option<DecodedSegment> {
     let bytes = hex::decode(hex_str).ok()?;
+    let mut seg = decode_tpdu_bytes(index, &bytes, STORAGE_AT, TRANSPORT_AT_FALLBACK)?;
+    seg.raw_pdu = hex_str.to_string();
+    Some(seg)
+}
+
+/// Decode raw 3GPP TS 23.040 SMS-DELIVER/SMS-SUBMIT PDU bytes (with leading SMSC length byte),
+/// as returned by both `QMI_WMS_RAW_READ` / `QMI_WMS_EVENT_REPORT_IND` and `AT+CMGL`.
+pub fn decode_tpdu_bytes(
+    index: i32,
+    bytes: &[u8],
+    storage: &str,
+    transport: &str,
+) -> Option<DecodedSegment> {
     if bytes.is_empty() {
         return None;
     }
@@ -120,10 +189,11 @@ fn decode_deliver_pdu(index: i32, hex_str: &str) -> Option<DecodedSegment> {
     let mti = first_octet & 0x03;
     let udhi = (first_octet & 0x40) != 0;
 
-    // 0x00 = SMS-DELIVER, 0x01 = SMS-SUBMIT (ignore status reports gracefully)
+    // 0x00 = SMS-DELIVER, 0x01 = SMS-SUBMIT (skip TP-MR), ignore status reports gracefully.
     if mti == 0x01 {
-        // SMS-SUBMIT stored
-        pos += 1; // MR
+        pos += 1;
+    } else if mti != 0x00 {
+        return None;
     }
 
     if pos + 2 > bytes.len() {
@@ -171,19 +241,7 @@ fn decode_deliver_pdu(index: i32, hex_str: &str) -> Option<DecodedSegment> {
     pos += 1;
     let ud = bytes.get(pos..)?;
 
-    let coding = match (dcs >> 2) & 0x03 {
-        0 => Coding::Gsm7,
-        2 => Coding::Ucs2,
-        _ => {
-            if (dcs & 0xF0) == 0x00 {
-                Coding::Gsm7
-            } else if (dcs & 0x0C) == 0x08 {
-                Coding::Ucs2
-            } else {
-                Coding::Octets
-            }
-        }
-    };
+    let coding = decode_dcs(dcs);
 
     let mut udhl = 0usize;
     let mut concat = None;
@@ -199,7 +257,8 @@ fn decode_deliver_pdu(index: i32, hex_str: &str) -> Option<DecodedSegment> {
     let text = match coding {
         Coding::Gsm7 => decode_gsm7_with_udhl(ud, udl, udhl),
         Coding::Ucs2 => {
-            let body = ud.get(udhl..).unwrap_or(&[]);
+            let body_end = udl.min(ud.len());
+            let body = ud.get(udhl..body_end).unwrap_or(&[]);
             let units: Vec<u16> = body
                 .as_chunks::<2>()
                 .0
@@ -208,7 +267,10 @@ fn decode_deliver_pdu(index: i32, hex_str: &str) -> Option<DecodedSegment> {
                 .collect();
             String::from_utf16_lossy(&units)
         }
-        Coding::Octets => String::from_utf8_lossy(ud.get(udhl..).unwrap_or(&[])).to_string(),
+        Coding::Octets => {
+            let body_end = udl.min(ud.len());
+            String::from_utf8_lossy(ud.get(udhl..body_end).unwrap_or(&[])).to_string()
+        }
     };
 
     Some(DecodedSegment {
@@ -217,28 +279,65 @@ fn decode_deliver_pdu(index: i32, hex_str: &str) -> Option<DecodedSegment> {
         timestamp,
         text,
         concat,
-        raw_pdu: hex_str.to_string(),
+        raw_pdu: hex::encode_upper(bytes),
+        storage: storage.to_string(),
+        transport: transport.to_string(),
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Coding {
     Gsm7,
     Ucs2,
     Octets,
 }
 
-fn parse_concat_udh(udh: &[u8]) -> Option<(u16, u8, u8)> {
+/// 3GPP TS 23.038 §4 Data Coding Scheme decoding.
+fn decode_dcs(dcs: u8) -> Coding {
+    let group = dcs & 0xF0;
+    if (dcs & 0xC0) == 0x00 {
+        // General Data Coding indication: bits 3..2 select alphabet
+        match (dcs >> 2) & 0x03 {
+            0 => Coding::Gsm7,
+            1 => Coding::Octets,
+            2 => Coding::Ucs2,
+            _ => Coding::Gsm7,
+        }
+    } else if group == 0xC0 || group == 0xD0 {
+        Coding::Gsm7
+    } else if group == 0xE0 {
+        Coding::Ucs2
+    } else if group == 0xF0 {
+        if (dcs & 0x04) != 0 {
+            Coding::Octets
+        } else {
+            Coding::Gsm7
+        }
+    } else {
+        Coding::Gsm7
+    }
+}
+
+pub fn parse_concat_udh(udh: &[u8]) -> Option<ConcatUdh> {
     let mut i = 0;
     while i + 2 <= udh.len() {
         let iei = udh[i];
         let ielen = udh[i + 1] as usize;
         let data = udh.get(i + 2..i + 2 + ielen)?;
-        if iei == 0x00 && data.len() == 3 {
-            return Some((data[0] as u16, data[1], data[2]));
+        if iei == 0x00 && data.len() == 3 && data[1] > 0 && data[2] > 0 {
+            return Some(ConcatUdh {
+                ref_num: data[0] as u16,
+                total_parts: data[1],
+                part_num: data[2],
+            });
         }
-        if iei == 0x08 && data.len() == 4 {
+        if iei == 0x08 && data.len() == 4 && data[2] > 0 && data[3] > 0 {
             let ref16 = u16::from_be_bytes([data[0], data[1]]);
-            return Some((ref16, data[2], data[3]));
+            return Some(ConcatUdh {
+                ref_num: ref16,
+                total_parts: data[2],
+                part_num: data[3],
+            });
         }
         i += 2 + ielen;
     }
@@ -276,25 +375,47 @@ fn decode_address(bytes: &[u8], digit_len: usize, toa: u8) -> String {
     }
 }
 
-/// True when `ts` is a valid decoded SCTS timestamp (`YYYY-MM-DD hh:mm:ss`),
-/// which sorts chronologically in lexicographical order.
+/// True when `ts` is a valid decoded SCTS timestamp — either ISO-8601
+/// (`YYYY-MM-DDTHH:MM:SSZ` or `YYYY-MM-DDTHH:MM:SS+HH:MM` / `-HH:MM`)
+/// or the legacy space-separated form (`YYYY-MM-DD hh:mm:ss`).
 pub fn is_valid_sms_timestamp(ts: &str) -> bool {
     let b = ts.as_bytes();
-    b.len() == 19
-        && b[4] == b'-'
+    if b.len() < 19 {
+        return false;
+    }
+    let date_time_ok = b[4] == b'-'
         && b[7] == b'-'
-        && b[10] == b' '
+        && (b[10] == b' ' || b[10] == b'T')
         && b[13] == b':'
         && b[16] == b':'
         && [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18]
             .into_iter()
-            .all(|i| b[i].is_ascii_digit())
+            .all(|i| b[i].is_ascii_digit());
+    if !date_time_ok {
+        return false;
+    }
+    match b.len() {
+        19 => true,
+        20 => b[10] == b'T' && b[19] == b'Z',
+        25 => {
+            b[10] == b'T'
+                && (b[19] == b'+' || b[19] == b'-')
+                && b[22] == b':'
+                && [20, 21, 23, 24].into_iter().all(|i| b[i].is_ascii_digit())
+        }
+        _ => false,
+    }
 }
 
-/// TP-SCTS: seven semi-octets (swapped BCD) YY MM DD hh mm ss TZ. Returns "YYYY-MM-DD hh:mm:ss",
-/// or an empty string when any digit is not BCD (0xF filler, corrupt PDU) or a field is out of
-/// range: an invalid stamp must read as "unknown", never as a made-up date like 20165-165-165.
-fn decode_scts(bytes: &[u8]) -> String {
+/// Decode 3GPP TS 23.040 §9.2.3.11 7-byte swapped-BCD TP-SCTS into an ISO-8601
+/// timestamp with explicit UTC offset (`YYYY-MM-DDTHH:MM:SS+HH:MM` / `-HH:MM`).
+///
+/// Returns an empty string when any date/time digit is non-BCD (e.g. `0xFF` filler)
+/// or out of calendar range so corrupt PDUs never produce bogus dates.
+pub fn decode_scts(bytes: &[u8]) -> String {
+    if bytes.len() < 7 {
+        return String::new();
+    }
     let dec = |b: u8| -> Option<u8> {
         let (lo, hi) = (b & 0x0F, (b >> 4) & 0x0F);
         (lo < 10 && hi < 10).then_some(lo * 10 + hi)
@@ -307,7 +428,24 @@ fn decode_scts(bytes: &[u8]) -> String {
     if !(1..=12).contains(&mo) || !(1..=31).contains(&day) || hr > 23 || min > 59 || sec > 59 {
         return String::new();
     }
-    format!("20{yr:02}-{mo:02}-{day:02} {hr:02}:{min:02}:{sec:02}")
+    // Byte 6: Time Zone in quarters of an hour (swapped-nibble signed BCD):
+    // bit 3 (0x08) = sign (0 = '+', 1 = '-'), bits 2..0 = tens digit, bits 7..4 = units digit.
+    let tz_raw = bytes[6];
+    let neg = (tz_raw & 0x08) != 0;
+    let tz_tens = tz_raw & 0x07;
+    let tz_units = (tz_raw >> 4) & 0x0F;
+    let (sign, tz_h, tz_m) = if tz_units < 10 {
+        let quarters = tz_tens * 10 + tz_units;
+        if quarters <= 56 {
+            let mins_total = u16::from(quarters) * 15;
+            (if neg && quarters > 0 { '-' } else { '+' }, mins_total / 60, mins_total % 60)
+        } else {
+            ('+', 0, 0)
+        }
+    } else {
+        ('+', 0, 0)
+    };
+    format!("20{yr:02}-{mo:02}-{day:02}T{hr:02}:{min:02}:{sec:02}{sign}{tz_h:02}:{tz_m:02}")
 }
 
 const GSM7_BASIC: [char; 128] = [
@@ -390,6 +528,7 @@ fn decode_gsm7_with_udhl(ud: &[u8], udl_septets: usize, udhl_bytes: usize) -> St
 #[derive(Debug, Clone)]
 pub struct EncodedSmsPdu {
     pub tpdu_len: usize,
+    pub raw_bytes: Vec<u8>,
     pub hex_pdu: String,
 }
 
@@ -528,10 +667,77 @@ fn build_tpdu(
     let mut full = Vec::with_capacity(1 + tpdu_len);
     full.push(0x00); // use stored SMSC
     full.extend_from_slice(&tpdu);
+    let hex_pdu = hex::encode_upper(&full);
     EncodedSmsPdu {
         tpdu_len,
-        hex_pdu: hex::encode_upper(full),
+        raw_bytes: full,
+        hex_pdu,
     }
+}
+
+/// Fallback `/dev/smd11` AT inbox read (`AT+CMGL=4`). Used strictly when QRTR
+/// `QMI_WMS` (`0x05`) is unavailable. Returns an empty list gracefully when no
+/// SIM is inserted or AT storage is unreadable.
+#[allow(dead_code)]
+pub async fn at_list_inbox(app: &AppState) -> Vec<SmsMessage> {
+    let cmds = vec![
+        ("AT+CMGF=0".into(), Duration::from_secs(4)),
+        ("AT+CPMS=\"ME\",\"ME\",\"ME\"".into(), Duration::from_secs(4)),
+        ("AT+CMGL=4".into(), Duration::from_secs(10)),
+    ];
+    let Ok(res) = app.smd.exec_batch(cmds, Priority::Interactive).await else {
+        return Vec::new();
+    };
+    let cmgl = res
+        .get(2)
+        .and_then(|r| r.as_ref().ok())
+        .map(|r| r.body.as_str())
+        .unwrap_or("");
+    parse_cmgl_response(cmgl)
+}
+
+/// Fallback `/dev/smd11` AT SMS send (`AT+CMGS`). Used strictly when QRTR `QMI_WMS` is unavailable.
+#[allow(dead_code)]
+pub async fn at_send_sms(app: &AppState, pdus: &[EncodedSmsPdu]) -> Result<usize, String> {
+    let _ = app
+        .smd
+        .exec("AT+CMGF=0", Priority::Interactive, Duration::from_secs(4))
+        .await;
+    for pdu in pdus {
+        let cmgs = format!("AT+CMGS={}", pdu.tpdu_len);
+        match app
+            .smd
+            .exec_pdu(cmgs, &pdu.hex_pdu, Priority::Interactive, Duration::from_secs(20))
+            .await
+        {
+            Ok(r) if r.ok => {}
+            Ok(r) => return Err(format!("Modem SMS error: {}", r.body)),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(pdus.len())
+}
+
+/// Fallback `/dev/smd11` AT SMS delete (`AT+CMGD`). Used strictly when QRTR `QMI_WMS` is unavailable.
+#[allow(dead_code)]
+pub async fn at_delete_sms(app: &AppState, indices: &[i32]) -> Vec<i32> {
+    let _ = app
+        .smd
+        .exec("AT+CMGF=0", Priority::Interactive, Duration::from_secs(4))
+        .await;
+    let mut deleted = Vec::new();
+    for &idx in indices {
+        if idx >= 0
+            && app
+                .smd
+                .exec(format!("AT+CMGD={idx}"), Priority::Interactive, Duration::from_secs(5))
+                .await
+                .is_ok_and(|r| r.ok)
+        {
+            deleted.push(idx);
+        }
+    }
+    deleted
 }
 
 #[cfg(test)]
@@ -540,21 +746,35 @@ mod tests {
 
     #[test]
     fn sms_gsm7_and_ucs2_roundtrip() {
-        let single = encode_submit_pdus("+15551234567", "Hello 5G!", 1).unwrap();
+        let single = encode_submit_pdus("+15551234567", "Hello 5G! {€}^~", 1).unwrap();
         assert_eq!(single.len(), 1);
         let decoded = decode_deliver_pdu(0, &single[0].hex_pdu).unwrap();
         assert_eq!(decoded.sender, "+15551234567");
-        assert_eq!(decoded.text, "Hello 5G!");
+        assert_eq!(decoded.text, "Hello 5G! {€}^~");
+        assert_eq!(decoded.storage, STORAGE_AT);
+        assert_eq!(decoded.transport, TRANSPORT_AT_FALLBACK);
 
         let long_gsm: String = "A".repeat(180);
         let multi = encode_submit_pdus("5551234567", &long_gsm, 42).unwrap();
         assert_eq!(multi.len(), 2);
         let s1 = decode_deliver_pdu(1, &multi[0].hex_pdu).unwrap();
         let s2 = decode_deliver_pdu(2, &multi[1].hex_pdu).unwrap();
-        let combined = reassemble_segments(vec![s1, s2]);
+        // Reverse order to prove reassembler orders parts by part_num
+        let combined = reassemble_segments(vec![s2, s1]);
         assert_eq!(combined.len(), 1);
         assert_eq!(combined[0].text, long_gsm);
         assert_eq!(combined[0].total_parts, 2);
+        assert_eq!(combined[0].received_parts, 2);
+        assert_eq!(combined[0].indices, vec![1, 2]);
+        assert_eq!(
+            combined[0].multipart,
+            Some(MultipartInfo {
+                ref_num: 42,
+                total: 2,
+                parts_present: 2,
+                complete: true,
+            })
+        );
 
         let ucs = encode_submit_pdus("+15551234567", "Signal OK 📶🚀", 7).unwrap();
         assert_eq!(ucs.len(), 1);
@@ -563,16 +783,84 @@ mod tests {
     }
 
     #[test]
-    fn scts_valid_decodes() {
-        // 2026-11-18 12:21:42, TZ byte ignored
-        assert_eq!(decode_scts(&[0x62, 0x11, 0x81, 0x21, 0x12, 0x24, 0x00]), "2026-11-18 12:21:42");
+    fn udh_16bit_multipart_reassembly_and_incomplete_detection() {
+        // Build two SMS-DELIVER UCS-2 PDUs with 16-bit concat ref 0x1234 (IEI 0x08, len 4)
+        let make_deliver_16bit = |part_num: u8, total: u8, text: &str| -> Vec<u8> {
+            let mut pdu = vec![
+                0x00, // SMSC len 0
+                0x44, // SMS-DELIVER (0x00) | UDHI (0x40) | MMS (0x04)
+                0x04, 0x81, 0x21, 0x43, // sender "1234"
+                0x00, // PID
+                0x08, // DCS = UCS-2
+                0x62, 0x11, 0x81, 0x21, 0x12, 0x24, 0x0A, // 2026-11-18T12:21:42-05:00
+            ];
+            let mut ud = vec![0x06, 0x08, 0x04, 0x12, 0x34, total, part_num];
+            for u in text.encode_utf16() {
+                ud.extend_from_slice(&u.to_be_bytes());
+            }
+            pdu.push(ud.len() as u8);
+            pdu.extend_from_slice(&ud);
+            pdu
+        };
+
+        let p2 = decode_tpdu_bytes(11, &make_deliver_16bit(2, 3, " world"), STORAGE_UIM, TRANSPORT_QMI_WMS).unwrap();
+        let p1 = decode_tpdu_bytes(10, &make_deliver_16bit(1, 3, "Hello"), STORAGE_UIM, TRANSPORT_QMI_WMS).unwrap();
+        assert_eq!(p1.timestamp, "2026-11-18T12:21:42-05:00");
+        assert_eq!(p1.concat, Some(ConcatUdh { ref_num: 0x1234, total_parts: 3, part_num: 1 }));
+
+        // Only 2 of 3 parts arrived -> complete == false
+        let partial = reassemble_segments(vec![p2.clone(), p1.clone()]);
+        assert_eq!(partial.len(), 1);
+        assert_eq!(partial[0].text, "Hello world");
+        assert_eq!(partial[0].indices, vec![10, 11]);
+        assert_eq!(partial[0].storage.as_deref(), Some(STORAGE_UIM));
+        assert_eq!(partial[0].transport.as_deref(), Some(TRANSPORT_QMI_WMS));
+        assert_eq!(
+            partial[0].multipart,
+            Some(MultipartInfo {
+                ref_num: 0x1234,
+                total: 3,
+                parts_present: 2,
+                complete: false,
+            })
+        );
+
+        let p3 = decode_tpdu_bytes(12, &make_deliver_16bit(3, 3, "!"), STORAGE_UIM, TRANSPORT_QMI_WMS).unwrap();
+        let full = reassemble_segments(vec![p3, p1, p2]);
+        assert_eq!(full[0].text, "Hello world!");
+        assert_eq!(full[0].indices, vec![10, 11, 12]);
+        assert!(full[0].multipart.as_ref().unwrap().complete);
+    }
+
+    #[test]
+    fn scts_valid_decodes_iso8601_with_timezone() {
+        // 2026-11-18 12:21:42 UTC (+00:00)
+        assert_eq!(
+            decode_scts(&[0x62, 0x11, 0x81, 0x21, 0x12, 0x24, 0x00]),
+            "2026-11-18T12:21:42+00:00"
+        );
+        // -05:00 (-20 quarters: tens=2|sign(8)=0xA, units=0 -> 0x0A)
+        assert_eq!(
+            decode_scts(&[0x62, 0x11, 0x81, 0x21, 0x12, 0x24, 0x0A]),
+            "2026-11-18T12:21:42-05:00"
+        );
+        // -04:00 (-16 quarters: tens=1|sign(8)=0x9, units=6 -> 0x69)
+        assert_eq!(
+            decode_scts(&[0x62, 0x11, 0x81, 0x21, 0x12, 0x24, 0x69]),
+            "2026-11-18T12:21:42-04:00"
+        );
+        // +05:30 (+22 quarters: tens=2, units=2 -> 0x22)
+        assert_eq!(
+            decode_scts(&[0x62, 0x11, 0x81, 0x21, 0x12, 0x24, 0x22]),
+            "2026-11-18T12:21:42+05:30"
+        );
     }
 
     #[test]
     fn scts_non_bcd_is_unknown_not_a_bogus_date() {
-        // All-0xFF SCTS used to render as "20165-165-165 165:165:165".
+        // All-0xFF SCTS must never produce a fabricated date
         assert_eq!(decode_scts(&[0xFF; 7]), "");
-        // a single non-BCD nibble is enough to reject it
+        // A single non-BCD nibble in date/time is enough to reject it
         assert_eq!(decode_scts(&[0x62, 0x11, 0x81, 0x2F, 0x12, 0x24, 0x00]), "");
     }
 
@@ -586,26 +874,56 @@ mod tests {
 
     #[test]
     fn sms_message_json_shape_is_the_ui_contract() {
-        // The UI reads exactly these keys (src/types/cellcore.ts SmsMessage).
+        // Preserves all legacy UI keys + adds optional multipart/storage/transport enrichment.
         let m = SmsMessage {
             indices: vec![3, 4],
             sender: "+15555550100".into(),
-            timestamp: String::new(),
+            timestamp: "2026-11-18T12:21:42+00:00".into(),
             text: "hi".into(),
-            reference: None,
+            reference: Some("7".into()),
             total_parts: 2,
             received_parts: 2,
             raw_pdu: String::new(),
+            multipart: Some(MultipartInfo {
+                ref_num: 7,
+                total: 2,
+                parts_present: 2,
+                complete: true,
+            }),
+            storage: Some(STORAGE_UIM.into()),
+            transport: Some(TRANSPORT_QMI_WMS.into()),
         };
         let v = serde_json::to_value(&m).unwrap();
         let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(|k| k.as_str()).collect();
         keys.sort_unstable();
-        assert_eq!(keys, ["indices", "rawPdu", "receivedParts", "reference", "sender", "text", "timestamp", "totalParts"]);
+        assert_eq!(
+            keys,
+            [
+                "indices",
+                "multipart",
+                "rawPdu",
+                "receivedParts",
+                "reference",
+                "sender",
+                "storage",
+                "text",
+                "timestamp",
+                "totalParts",
+                "transport",
+            ]
+        );
+        assert_eq!(v["multipart"]["refNum"], 7);
+        assert_eq!(v["multipart"]["total"], 2);
+        assert_eq!(v["multipart"]["partsPresent"], 2);
+        assert_eq!(v["multipart"]["complete"], true);
     }
 
     #[test]
-    fn sms_timestamp_validator_accepts_decoded_scts_only() {
+    fn sms_timestamp_validator_accepts_legacy_and_iso8601() {
         assert!(is_valid_sms_timestamp("2026-11-23 21:15:00"));
+        assert!(is_valid_sms_timestamp("2026-11-23T21:15:00Z"));
+        assert!(is_valid_sms_timestamp("2026-11-23T21:15:00+00:00"));
+        assert!(is_valid_sms_timestamp("2026-11-23T21:15:00-05:00"));
         assert!(!is_valid_sms_timestamp(""));
         assert!(!is_valid_sms_timestamp("Sent"));
         assert!(!is_valid_sms_timestamp("2026/11/23 21:15:00"));

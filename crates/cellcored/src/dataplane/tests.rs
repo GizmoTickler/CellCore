@@ -1804,10 +1804,10 @@ use super::*;
             assert!(!ruleset.contains("set rt mtu"), "must not use upward-clamping set rt mtu: {ruleset}");
             for dir in ["oifname", "iifname"] {
                 let v4_rule = format!(
-                    "{dir} {{ \"rmnet_data*\", \"wwan*\", \"ccmni*\", \"usb_rmnet*\" }} meta nfproto ipv4 tcp flags syn / syn,rst tcp option maxseg size > {want_mss4} tcp option maxseg size set {want_mss4}"
+                    "{dir} {{ \"rmnet_data*\", \"wwan*\", \"ccmni*\", \"usb_rmnet*\", \"clat*\" }} meta nfproto ipv4 tcp flags syn / syn,rst tcp option maxseg size > {want_mss4} tcp option maxseg size set {want_mss4}"
                 );
                 let v6_rule = format!(
-                    "{dir} {{ \"rmnet_data*\", \"wwan*\", \"ccmni*\", \"usb_rmnet*\" }} meta nfproto ipv6 tcp flags syn / syn,rst tcp option maxseg size > {want_mss6} tcp option maxseg size set {want_mss6}"
+                    "{dir} {{ \"rmnet_data*\", \"wwan*\", \"ccmni*\", \"usb_rmnet*\", \"clat*\" }} meta nfproto ipv6 tcp flags syn / syn,rst tcp option maxseg size > {want_mss6} tcp option maxseg size set {want_mss6}"
                 );
                 assert!(ruleset.contains(&v4_rule), "missing v4 downward clamp ({wan_mtu:?}): {ruleset}");
                 assert!(ruleset.contains(&v6_rule), "missing v6 downward clamp ({wan_mtu:?}): {ruleset}");

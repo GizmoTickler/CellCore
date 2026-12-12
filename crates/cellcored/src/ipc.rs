@@ -436,6 +436,138 @@ pub enum IpcRequest {
     SafeModeStatus,
     /// Exit safe mode via clean daemon restart (`cellctl safe-mode exit`).
     SafeModeExit,
+    /// Query eUICC / eSIM status and installed profiles (`cellctl esim status|list`).
+    EsimStatus {
+        #[serde(default)]
+        slot: Option<u8>,
+    },
+    /// Download and install an eSIM profile from an SM-DP+ activation code (`cellctl esim download`).
+    EsimDownload {
+        activation_code: String,
+        #[serde(default)]
+        confirmation_code: Option<String>,
+        #[serde(default)]
+        slot: Option<u8>,
+    },
+    /// Enable an installed eSIM profile (`cellctl esim enable`).
+    EsimEnable {
+        iccid: String,
+        #[serde(default)]
+        slot: Option<u8>,
+    },
+    /// Disable an active eSIM profile (`cellctl esim disable`).
+    EsimDisable {
+        iccid: String,
+        #[serde(default)]
+        slot: Option<u8>,
+    },
+    /// Set nickname for an installed eSIM profile (`cellctl esim nickname`).
+    EsimNickname {
+        iccid: String,
+        nickname: String,
+        #[serde(default)]
+        slot: Option<u8>,
+    },
+    /// Delete a disabled eSIM profile (`cellctl esim delete`).
+    EsimDelete {
+        iccid: String,
+        #[serde(default)]
+        slot: Option<u8>,
+    },
+    /// Query native QMI_LOC GNSS status and cached fix (`cellctl gnss status`).
+    GnssStatus,
+    /// Enable or disable native QMI_LOC GNSS receiver (`cellctl gnss enable|disable`).
+    GnssSet {
+        enabled: bool,
+        #[serde(default)]
+        auto_sync: Option<bool>,
+    },
+    /// Query native QMI_VOICE USSD session status (`cellctl ussd status`).
+    UssdStatus,
+    /// Originate a USSD request (`cellctl ussd send`).
+    UssdSend {
+        code: String,
+    },
+    /// Reply to an active interactive USSD session (`cellctl ussd reply`).
+    UssdReply {
+        text: String,
+    },
+    /// Cancel an active USSD session (`cellctl ussd cancel`).
+    UssdCancel,
+    /// Query adaptive UL shaper config and runtime (`cellctl shaper status`).
+    ShaperStatus,
+    /// Update adaptive UL shaper config (`cellctl shaper set|off`).
+    ShaperSet {
+        #[serde(default)]
+        mode: Option<String>,
+        #[serde(default)]
+        iface: Option<String>,
+        #[serde(default)]
+        static_ul_mbps: Option<f64>,
+        #[serde(default)]
+        min_ul_mbps: Option<f64>,
+        #[serde(default)]
+        max_ul_mbps: Option<f64>,
+    },
+    /// Probe UL shaper once on an interface (`cellctl shaper probe`).
+    ShaperProbe {
+        iface: String,
+        rate_mbps: f64,
+    },
+    /// Detach root qdisc on an interface (`cellctl shaper detach`).
+    ShaperDetach {
+        iface: String,
+    },
+    /// Query 464XLAT CLAT config and runtime (`cellctl clat status`).
+    ClatStatus,
+    /// Update 464XLAT CLAT config (`cellctl clat set|off`).
+    ClatSet {
+        #[serde(default)]
+        mode: Option<String>,
+        #[serde(default)]
+        fallback_nat64_prefix: Option<String>,
+        #[serde(default)]
+        iface: Option<String>,
+    },
+    /// Run `/dev/net/tun` RFC 7915 CLAT loopback self-test (`cellctl clat selftest`).
+    ClatSelftest,
+    /// List Multi-PDN 802.1Q VLAN slices config and runtime (`cellctl slices status|list`).
+    SlicesStatus,
+    /// Delete a Multi-PDN VLAN slice by slug id (`cellctl slices delete`).
+    SlicesDelete {
+        id: String,
+    },
+    /// Reconcile Multi-PDN VLAN slices from disk (`cellctl slices reconcile`).
+    SlicesReconcile,
+    /// List WireGuard tunnels and live kernel telemetry (`cellctl wg status|list`).
+    WgList,
+    /// Generate a fresh WireGuard X25519 keypair (`cellctl wg keygen`).
+    WgKeygen,
+    /// Import a wg-quick `.conf` payload into a WireGuard slot (`cellctl wg import`).
+    WgImport {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+        conf: String,
+        #[serde(default)]
+        enabled: bool,
+    },
+    /// Enable or disable a WireGuard tunnel (`cellctl wg toggle`).
+    WgToggle {
+        id: String,
+        enabled: bool,
+    },
+    /// Tear down and delete a WireGuard tunnel (`cellctl wg delete`).
+    WgDelete {
+        id: String,
+    },
+    /// Inspect ConfigFS USB3 gadget personality (`cellctl usb status`).
+    UsbStatus,
+    /// Switch ConfigFS USB3 network gadget personality (`cellctl usb set-mode`).
+    UsbSetMode {
+        mode: String,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1050,6 +1182,280 @@ pub(crate) async fn dispatch_ipc(
             });
             ok_json(&serde_json::json!({ "status": "restarting", "restartSecs": 8 }))
         }
+        IpcRequest::EsimStatus { slot } => match crate::esim::esim_status(slot).await {
+            Ok(resp) => ok_json(&resp),
+            Err(e) => err_ipc(e.to_string()),
+        },
+        IpcRequest::EsimDownload {
+            activation_code,
+            confirmation_code,
+            slot,
+        } => {
+            let req = crate::esim::EsimDownloadReq {
+                activation_code,
+                confirmation_code,
+                slot,
+            };
+            match crate::esim::esim_download(req).await {
+                Ok(resp) => {
+                    state.audit.event(
+                        "ipc",
+                        "esim/download",
+                        format!("Downloaded eSIM profile from {} on slot {} via cellctl", resp.smdp_address, resp.slot),
+                    );
+                    ok_json(&resp)
+                }
+                Err(e) => err_ipc(e.to_string()),
+            }
+        }
+        IpcRequest::EsimEnable { iccid, slot } => {
+            let req = crate::esim::EsimToggleReq {
+                iccid,
+                slot,
+                refresh: true,
+            };
+            match crate::esim::esim_enable(req).await {
+                Ok(resp) => {
+                    crate::handlers::post_sim_slot(&state).await;
+                    state.audit.event(
+                        "ipc",
+                        "esim/enable",
+                        format!("Enabled eSIM profile {} on slot {} via cellctl", resp.iccid, resp.slot),
+                    );
+                    ok_json(&resp)
+                }
+                Err(e) => err_ipc(e.to_string()),
+            }
+        }
+        IpcRequest::EsimDisable { iccid, slot } => {
+            let req = crate::esim::EsimToggleReq {
+                iccid,
+                slot,
+                refresh: true,
+            };
+            match crate::esim::esim_disable(req).await {
+                Ok(resp) => {
+                    crate::handlers::post_sim_slot(&state).await;
+                    state.audit.event(
+                        "ipc",
+                        "esim/disable",
+                        format!("Disabled eSIM profile {} on slot {} via cellctl", resp.iccid, resp.slot),
+                    );
+                    ok_json(&resp)
+                }
+                Err(e) => err_ipc(e.to_string()),
+            }
+        }
+        IpcRequest::EsimNickname { iccid, nickname, slot } => {
+            let req = crate::esim::EsimNicknameReq { iccid, nickname, slot };
+            match crate::esim::esim_set_nickname(req).await {
+                Ok(resp) => {
+                    state.audit.event(
+                        "ipc",
+                        "esim/nickname",
+                        format!("Updated eSIM profile {} nickname on slot {} via cellctl", resp.iccid, resp.slot),
+                    );
+                    ok_json(&resp)
+                }
+                Err(e) => err_ipc(e.to_string()),
+            }
+        }
+        IpcRequest::EsimDelete { iccid, slot } => match crate::esim::esim_delete(&iccid, slot).await {
+            Ok(resp) => {
+                state.audit.event(
+                    "ipc",
+                    "esim/delete",
+                    format!("Deleted eSIM profile {} on slot {} via cellctl", resp.iccid, resp.slot),
+                );
+                ok_json(&resp)
+            }
+            Err(e) => err_ipc(e.to_string()),
+        },
+        IpcRequest::GnssStatus => ok_json(&crate::qmi::loc::get_gnss_snapshot_for_cli(&state).await),
+        IpcRequest::GnssSet { enabled, auto_sync } => {
+            match crate::qmi::loc::set_gnss_enabled(&state, enabled, auto_sync).await {
+                Ok(resp) => {
+                    state.audit.event(
+                        "ipc",
+                        "gnss/set",
+                        format!("GNSS enabled={enabled} auto_sync={auto_sync:?} via cellctl"),
+                    );
+                    ok_json(&resp)
+                }
+                Err(e) => err_ipc(e),
+            }
+        }
+        IpcRequest::UssdStatus => ok_json(&crate::qmi::ussd::ussd_status().await),
+        IpcRequest::UssdSend { code } => match crate::qmi::ussd::ussd_send(&code).await {
+            Ok(resp) => ok_json(&resp),
+            Err(e) => err_ipc(e),
+        },
+        IpcRequest::UssdReply { text } => match crate::qmi::ussd::ussd_reply(&text).await {
+            Ok(resp) => ok_json(&resp),
+            Err(e) => err_ipc(e),
+        },
+        IpcRequest::UssdCancel => match crate::qmi::ussd::ussd_cancel().await {
+            Ok(resp) => ok_json(&resp),
+            Err(e) => err_ipc(e),
+        },
+        IpcRequest::ShaperStatus => ok_json(&serde_json::json!({
+            "status": "ok",
+            "config": crate::dataplane::ul_shaper::load_ul_shaper_config(),
+            "runtime": crate::dataplane::ul_shaper::current_runtime(),
+        })),
+        IpcRequest::ShaperSet {
+            mode,
+            iface,
+            static_ul_mbps,
+            min_ul_mbps,
+            max_ul_mbps,
+        } => dispatch_shaper_set(&state, mode, iface, static_ul_mbps, min_ul_mbps, max_ul_mbps).await,
+        IpcRequest::ShaperProbe { iface, rate_mbps } => {
+            if !rate_mbps.is_finite() || !(0.5..=2000.0).contains(&rate_mbps) {
+                return err_ipc("rate_mbps must be between 0.5 and 2000.0");
+            }
+            match crate::dataplane::ul_shaper::apply_shaper_once(&iface, rate_mbps).await {
+                Ok(receipt) => ok_json(&serde_json::json!({
+                    "status": "ok",
+                    "receipt": receipt,
+                })),
+                Err(e) => err_ipc(e),
+            }
+        }
+        IpcRequest::ShaperDetach { iface } => match crate::dataplane::ul_shaper::detach_shaper(&iface).await {
+            Ok(()) => ok_json(&serde_json::json!({
+                "status": "ok",
+                "detached": iface,
+            })),
+            Err(e) => err_ipc(e),
+        },
+        IpcRequest::ClatStatus => ok_json(&serde_json::json!({
+            "status": "ok",
+            "config": crate::dataplane::clat::load_clat_config(),
+            "runtime": crate::dataplane::clat::current_runtime(),
+        })),
+        IpcRequest::ClatSet {
+            mode,
+            fallback_nat64_prefix,
+            iface,
+        } => dispatch_clat_set(&state, mode, fallback_nat64_prefix, iface),
+        IpcRequest::ClatSelftest => {
+            match tokio::task::spawn_blocking(crate::dataplane::clat::run_tun_loopback_selftest).await {
+                Ok(Ok(receipt)) => ok_json(&serde_json::json!({
+                    "status": "ok",
+                    "receipt": receipt,
+                })),
+                Ok(Err(e)) => err_ipc(e),
+                Err(e) => err_ipc(format!("CLAT self-test task panicked: {e}")),
+            }
+        }
+        IpcRequest::SlicesStatus => {
+            let status = crate::dataplane::multipdn::list_slices_status().await;
+            ok_json(&serde_json::json!({
+                "status": "ok",
+                "config": status["config"],
+                "runtime": status["runtime"],
+            }))
+        }
+        IpcRequest::SlicesDelete { id } => dispatch_slices_delete(&state, &id).await,
+        IpcRequest::SlicesReconcile => match crate::dataplane::multipdn::reconcile_from_disk().await {
+            Ok(runtime) => {
+                state.audit.event("ipc", "slices/reconcile", "Reconciled Multi-PDN slices via cellctl");
+                ok_json(&serde_json::json!({
+                    "status": "ok",
+                    "runtime": runtime,
+                }))
+            }
+            Err(e) => err_ipc(e),
+        },
+        IpcRequest::WgList => match crate::vpn::wireguard::wg_list().await {
+            Ok(v) => ok_json(&v),
+            Err(e) => err_ipc(e),
+        },
+        IpcRequest::WgKeygen => {
+            let (private_key, public_key) = crate::vpn::wireguard::wg_keygen();
+            ok_json(&serde_json::json!({
+                "status": "ok",
+                "privateKey": private_key,
+                "publicKey": public_key,
+            }))
+        }
+        IpcRequest::WgImport {
+            id,
+            name,
+            conf,
+            enabled,
+        } => match crate::vpn::wireguard::wg_import_conf(id, name, &conf, enabled).await {
+            Ok(view) => {
+                state.audit.event(
+                    "ipc",
+                    "wg/import",
+                    format!("Imported WireGuard tunnel {} via cellctl", view.id),
+                );
+                ok_json(&serde_json::json!({
+                    "status": "ok",
+                    "tunnel": view,
+                }))
+            }
+            Err(e) => err_ipc(e),
+        },
+        IpcRequest::WgToggle { id, enabled } => match crate::vpn::wireguard::wg_toggle(&id, enabled).await {
+            Ok(view) => {
+                state.audit.event(
+                    "ipc",
+                    "wg/toggle",
+                    format!("Toggled WireGuard tunnel {} enabled={enabled} via cellctl", view.id),
+                );
+                ok_json(&serde_json::json!({
+                    "status": "ok",
+                    "tunnel": view,
+                }))
+            }
+            Err(e) => err_ipc(e),
+        },
+        IpcRequest::WgDelete { id } => match crate::vpn::wireguard::wg_delete(&id).await {
+            Ok(()) => {
+                state.audit.event(
+                    "ipc",
+                    "wg/delete",
+                    format!("Deleted WireGuard tunnel {id} via cellctl"),
+                );
+                ok_json(&serde_json::json!({
+                    "status": "ok",
+                    "deleted": id,
+                }))
+            }
+            Err(e) => err_ipc(e),
+        },
+        IpcRequest::UsbStatus => {
+            let mut status = tokio::task::spawn_blocking(crate::dataplane::usb_gadget::inspect_usb_gadget)
+                .await
+                .unwrap_or_default();
+            let configured = state.settings.read().await.usb_gadget_mode.clone();
+            if !configured.is_empty() {
+                status.configured_mode = Some(configured);
+            }
+            ok_json(&serde_json::json!({
+                "status": "ok",
+                "usbGadget": status,
+            }))
+        }
+        IpcRequest::UsbSetMode { mode } => {
+            match crate::dataplane::usb_gadget::set_usb_gadget_mode(&state, &mode).await {
+                Ok(status) => {
+                    state.audit.event(
+                        "ipc",
+                        "usb/set-mode",
+                        format!("Switched USB gadget mode to {} via cellctl", status.active_mode),
+                    );
+                    ok_json(&serde_json::json!({
+                        "status": "ok",
+                        "usbGadget": status,
+                    }))
+                }
+                Err(e) => err_ipc(e),
+            }
+        }
     }
 }
 
@@ -1592,62 +1998,146 @@ fn dispatch_totp_disable(state: &AppState, code: Option<&str>) -> IpcResponse {
 }
 
 async fn dispatch_sms_list(state: &AppState) -> IpcResponse {
-    let cmds = vec![
-        ("AT+CMGF=0".into(), Duration::from_secs(4)),
-        ("AT+CPMS=\"ME\",\"ME\",\"ME\"".into(), Duration::from_secs(4)),
-        ("AT+CMGL=4".into(), Duration::from_secs(10)),
-    ];
-    match state.smd.exec_batch(cmds, Priority::Interactive).await {
-        Ok(res) => {
-            let cmgl = res.get(2).and_then(|r| r.as_ref().ok()).map(|r| r.body.as_str()).unwrap_or("");
-            let msgs = crate::sms::parse_cmgl_response(cmgl);
-            ok_json(&serde_json::json!({
-                "status": "ok",
-                "live": true,
-                "messages": msgs,
-            }))
-        }
-        Err(_) => ok_json(&serde_json::json!({
-            "status": "ok",
-            "live": false,
-            "messages": [],
-        })),
-    }
+    let (msgs, transport) = crate::qmi::wms::list_inbox(state).await;
+    ok_json(&serde_json::json!({
+        "status": "ok",
+        "transport": transport,
+        "messages": msgs,
+    }))
 }
 
 async fn dispatch_sms_send(state: &AppState, phone: &str, message: &str) -> IpcResponse {
-    let ref_byte = (crate::auth::now_secs() & 0xFF) as u8;
-    let pdus = match crate::sms::encode_submit_pdus(phone, message, ref_byte) {
-        Ok(p) => p,
-        Err(e) => return err_ipc(e),
-    };
-    let _ = state.smd.exec("AT+CMGF=0", Priority::Interactive, Duration::from_secs(4)).await;
-    for pdu in &pdus {
-        let cmgs = format!("AT+CMGS={}", pdu.tpdu_len);
-        match state.smd.exec_pdu(cmgs, &pdu.hex_pdu, Priority::Interactive, Duration::from_secs(20)).await {
-            Ok(r) if r.ok => {}
-            Ok(r) => return err_ipc(format!("Modem SMS error: {}", r.body)),
-            Err(e) => return err_ipc(e),
-        }
+    match crate::qmi::wms::send_sms(state, phone, message).await {
+        Ok((segments, transport)) => ok_json(&serde_json::json!({
+            "status": "ok",
+            "segments": segments,
+            "transport": transport,
+        })),
+        Err(e) => err_ipc(e),
     }
-    ok_json(&serde_json::json!({ "status": "ok", "segments": pdus.len() }))
 }
 
 async fn dispatch_sms_delete(state: &AppState, indices: &[i32]) -> IpcResponse {
-    let _ = state.smd.exec("AT+CMGF=0", Priority::Interactive, Duration::from_secs(4)).await;
-    let mut deleted = Vec::new();
-    for &idx in indices {
-        if idx >= 0
-            && state
-                .smd
-                .exec(format!("AT+CMGD={idx}"), Priority::Interactive, Duration::from_secs(5))
-                .await
-                .is_ok_and(|r| r.ok)
-        {
-            deleted.push(idx);
-        }
+    let (transport, deleted) = crate::qmi::wms::delete_sms(state, indices, None).await;
+    ok_json(&serde_json::json!({
+        "status": "ok",
+        "deleted": deleted,
+        "transport": transport,
+    }))
+}
+
+async fn dispatch_shaper_set(
+    state: &AppState,
+    mode: Option<String>,
+    iface: Option<String>,
+    static_ul_mbps: Option<f64>,
+    min_ul_mbps: Option<f64>,
+    max_ul_mbps: Option<f64>,
+) -> IpcResponse {
+    let mut cfg = crate::dataplane::ul_shaper::load_ul_shaper_config();
+    if let Some(m) = mode {
+        cfg.mode = m.trim().to_ascii_lowercase();
     }
-    ok_json(&serde_json::json!({ "status": "ok", "deleted": deleted }))
+    if let Some(i) = iface {
+        let trimmed = i.trim();
+        cfg.iface = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
+    if let Some(v) = static_ul_mbps {
+        cfg.static_ul_mbps = v;
+    }
+    if let Some(v) = min_ul_mbps {
+        cfg.min_ul_mbps = v;
+    }
+    if let Some(v) = max_ul_mbps {
+        cfg.max_ul_mbps = v;
+    }
+    if let Err(e) = crate::dataplane::ul_shaper::validate_ul_shaper_config(&cfg) {
+        return err_ipc(e);
+    }
+    if let Err(e) = crate::dataplane::ul_shaper::save_ul_shaper_config(&cfg) {
+        return err_ipc(e);
+    }
+    crate::dataplane::ul_shaper::reconcile_once(state, &cfg).await;
+    state.audit.event(
+        "ipc",
+        "shaper/set",
+        format!(
+            "UL shaper updated via cellctl (mode={}, static={} Mbps, range={}..={} Mbps)",
+            cfg.mode, cfg.static_ul_mbps, cfg.min_ul_mbps, cfg.max_ul_mbps
+        ),
+    );
+    ok_json(&serde_json::json!({
+        "status": "ok",
+        "config": cfg,
+        "runtime": crate::dataplane::ul_shaper::current_runtime(),
+    }))
+}
+
+fn dispatch_clat_set(
+    state: &AppState,
+    mode: Option<String>,
+    fallback_nat64_prefix: Option<String>,
+    iface: Option<String>,
+) -> IpcResponse {
+    let mut cfg = crate::dataplane::clat::load_clat_config();
+    if let Some(m) = mode {
+        cfg.mode = m.trim().to_ascii_lowercase();
+    }
+    if let Some(pfx) = fallback_nat64_prefix {
+        cfg.fallback_nat64_prefix = pfx.trim().to_string();
+    }
+    if let Some(i) = iface {
+        cfg.iface = i.trim().to_string();
+    }
+    if let Err(e) = crate::dataplane::clat::validate_clat_config(&cfg) {
+        return err_ipc(e);
+    }
+    if let Err(e) = crate::dataplane::clat::save_clat_config(&cfg) {
+        return err_ipc(e);
+    }
+    state.audit.event(
+        "ipc",
+        "clat/set",
+        format!(
+            "CLAT updated via cellctl (mode={}, iface={}, fallback={})",
+            cfg.mode, cfg.iface, cfg.fallback_nat64_prefix
+        ),
+    );
+    ok_json(&serde_json::json!({
+        "status": "ok",
+        "config": cfg,
+        "runtime": crate::dataplane::clat::current_runtime(),
+    }))
+}
+
+async fn dispatch_slices_delete(state: &AppState, id: &str) -> IpcResponse {
+    let mut cfg = crate::dataplane::multipdn::load_slices_config();
+    let before = cfg.slices.len();
+    cfg.slices.retain(|s| s.id != id);
+    if cfg.slices.len() == before {
+        return err_ipc(format!("unknown slice {id:?}"));
+    }
+    let runtime = match crate::dataplane::multipdn::reconcile_slices(&cfg).await {
+        Ok(rt) => rt,
+        Err(e) => return err_ipc(e),
+    };
+    if let Err(e) = crate::dataplane::multipdn::save_slices_config(&cfg) {
+        return err_ipc(e);
+    }
+    state.audit.event(
+        "ipc",
+        "slices/delete",
+        format!("Deleted Multi-PDN slice {id} via cellctl"),
+    );
+    ok_json(&serde_json::json!({
+        "status": "ok",
+        "deleted": id,
+        "runtime": runtime,
+    }))
 }
 
 async fn dispatch_backup_import(state: &AppState, bundle_json: &str, dry_run: bool) -> IpcResponse {
@@ -2566,6 +3056,85 @@ lte_rsrq_db=\nnr_band=n41\nnr_rsrp_dbm=-101\nnr_sinr_db=9\nnr_rsrq_db=-11\n"
         assert!(matches!(r, IpcRequest::Role { ref role } if role == "active"));
         // existing ops keep their names
         assert_eq!(serde_json::to_string(&IpcRequest::R10Status).unwrap(), r#"{"op":"r10-status"}"#);
+    }
+
+    #[test]
+    fn v43_domain_ipc_ops_wire_names_roundtrip() {
+        let cases: Vec<(IpcRequest, &str)> = vec![
+            (IpcRequest::EsimStatus { slot: None }, "esim-status"),
+            (
+                IpcRequest::EsimDownload {
+                    activation_code: "LPA:1$smdp.example.com$MATCH".into(),
+                    confirmation_code: Some("1234".into()),
+                    slot: Some(1),
+                },
+                "esim-download",
+            ),
+            (IpcRequest::EsimEnable { iccid: "8901260000000000001".into(), slot: Some(2) }, "esim-enable"),
+            (IpcRequest::EsimDisable { iccid: "8901260000000000001".into(), slot: None }, "esim-disable"),
+            (
+                IpcRequest::EsimNickname {
+                    iccid: "8901260000000000001".into(),
+                    nickname: "Primary".into(),
+                    slot: None,
+                },
+                "esim-nickname",
+            ),
+            (IpcRequest::EsimDelete { iccid: "8901260000000000001".into(), slot: None }, "esim-delete"),
+            (IpcRequest::GnssStatus, "gnss-status"),
+            (IpcRequest::GnssSet { enabled: true, auto_sync: Some(true) }, "gnss-set"),
+            (IpcRequest::UssdStatus, "ussd-status"),
+            (IpcRequest::UssdSend { code: "*#06#".into() }, "ussd-send"),
+            (IpcRequest::UssdReply { text: "1".into() }, "ussd-reply"),
+            (IpcRequest::UssdCancel, "ussd-cancel"),
+            (IpcRequest::ShaperStatus, "shaper-status"),
+            (
+                IpcRequest::ShaperSet {
+                    mode: Some("phy_coupled".into()),
+                    iface: Some("rmnet_data0".into()),
+                    static_ul_mbps: Some(40.0),
+                    min_ul_mbps: Some(5.0),
+                    max_ul_mbps: Some(120.0),
+                },
+                "shaper-set",
+            ),
+            (IpcRequest::ShaperProbe { iface: "rmnet_data0".into(), rate_mbps: 25.0 }, "shaper-probe"),
+            (IpcRequest::ShaperDetach { iface: "rmnet_data0".into() }, "shaper-detach"),
+            (IpcRequest::ClatStatus, "clat-status"),
+            (
+                IpcRequest::ClatSet {
+                    mode: Some("auto".into()),
+                    fallback_nat64_prefix: Some("64:ff9b::/96".into()),
+                    iface: None,
+                },
+                "clat-set",
+            ),
+            (IpcRequest::ClatSelftest, "clat-selftest"),
+            (IpcRequest::SlicesStatus, "slices-status"),
+            (IpcRequest::SlicesDelete { id: "iot".into() }, "slices-delete"),
+            (IpcRequest::SlicesReconcile, "slices-reconcile"),
+            (IpcRequest::WgList, "wg-list"),
+            (IpcRequest::WgKeygen, "wg-keygen"),
+            (
+                IpcRequest::WgImport {
+                    id: Some("wg0".into()),
+                    name: Some("Lab".into()),
+                    conf: "[Interface]\n".into(),
+                    enabled: false,
+                },
+                "wg-import",
+            ),
+            (IpcRequest::WgToggle { id: "wg0".into(), enabled: true }, "wg-toggle"),
+            (IpcRequest::WgDelete { id: "wg0".into() }, "wg-delete"),
+            (IpcRequest::UsbStatus, "usb-status"),
+            (IpcRequest::UsbSetMode { mode: "gsi.ecm".into() }, "usb-set-mode"),
+        ];
+        for (req, expected_op) in cases {
+            let wire = serde_json::to_string(&req).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&wire).unwrap();
+            assert_eq!(v["op"], expected_op, "wire={wire}");
+            let _rt: IpcRequest = serde_json::from_str(&wire).unwrap();
+        }
     }
 
     #[tokio::test]

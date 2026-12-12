@@ -9,7 +9,7 @@ import type {
   FirmwareUploadResponse,
   StagedFirmwareFile,
 } from "@/types/cellcore";
-import { ApiError, apiDeleteJson, apiFetch, apiFetchBlob, apiPostJson } from "./client";
+import { ApiError, apiDeleteJson, apiFetch, apiFetchBlob, apiPostJson, apiPutJson } from "./client";
 
 export interface ConfigBackupDiffItem {
   id: string;
@@ -248,3 +248,24 @@ export const addAdminSshKey = (body: Record<string, unknown>) => apiPostJson<Rec
 export const deleteAdminSshKey = (body: Record<string, unknown>) => apiDeleteJson<Record<string, unknown>>("/api/v1/admin/access/keys", body);
 export const getAdminProcesses = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/admin/processes");
 export const signalAdminProcess = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/admin/processes/signal", body);
+
+export interface UsbGadgetInfo {
+  present: boolean;
+  udc: string;
+  activeFunctions: string[];
+  availableFunctions: string[];
+  activeMode: string;
+  supportedModes: string[];
+  adbEnabled: boolean;
+  preservedSlots: string[];
+  configuredMode?: string | null;
+}
+
+export interface UsbGadgetStatusResponse extends UsbGadgetInfo {
+  status: string;
+  usbGadget: UsbGadgetInfo;
+}
+
+export const getUsbGadgetStatus = () => apiFetch<UsbGadgetStatusResponse>("/api/v1/system/usb-gadget");
+export const setUsbGadgetMode = (body: { mode: string }) =>
+  apiPutJson<UsbGadgetStatusResponse>("/api/v1/system/usb-gadget", body);

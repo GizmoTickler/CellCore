@@ -27,6 +27,8 @@ use crate::{
 };
 
 pub const TOWER_FINDER_PATH: &str = "/etc/cellcore/tower_finder.json";
+/// WGS-84 arithmetic mean Earth radius in meters (IUGG / WGS-84 ellipsoid).
+pub const WGS84_MEAN_RADIUS_M: f64 = 6_371_008.8;
 const MAX_PINNED_TOWERS: usize = 64;
 const LOOKUP_TIMEOUT_SECS: u64 = 10;
 
@@ -37,6 +39,20 @@ pub struct HomeLocation {
     pub lon: f64,
     #[serde(default)]
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alt_m: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct GnssOrigin {
+    pub lat: f64,
+    pub lon: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alt_m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub horiz_unc_m: Option<f64>,
+    pub synced_at: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -62,6 +78,8 @@ pub struct PinnedTower {
     pub arfcn: Option<i64>,
     pub lat: f64,
     pub lon: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alt_m: Option<f64>,
     #[serde(default)]
     pub source: String,
     #[serde(default)]
@@ -73,6 +91,8 @@ pub struct PinnedTower {
 pub struct TowerFinderConfig {
     #[serde(default)]
     pub home: Option<HomeLocation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gnss_origin: Option<GnssOrigin>,
     #[serde(default)]
     pub opencellid_api_key: String,
     #[serde(default)]
@@ -105,10 +125,15 @@ pub struct DecodedServingCell {
 pub struct ActiveTowerTarget {
     pub tower: PinnedTower,
     pub bearing_deg: f64,
+    pub true_north_bearing_deg: f64,
     pub cardinal: &'static str,
     pub distance_meters: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elevation_tilt_deg: Option<f64>,
     pub ta_meters: Option<i64>,
     pub ta_delta_meters: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ta_distance_delta_m: Option<f64>,
 }
 
 static STORE: OnceLock<RwLock<Option<TowerFinderConfig>>> = OnceLock::new();
@@ -153,25 +178,103 @@ fn valid_coords(lat: f64, lon: f64) -> bool {
     lat.is_finite() && lon.is_finite() && (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon)
 }
 
-pub fn haversine_meters(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
-    const EARTH_R_M: f64 = 6_371_000.0;
+/// Great-circle Haversine distance in meters using the WGS-84 mean radius (`6_371_008.8` m).
+pub fn haversine_distance_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     let p1 = lat1.to_radians();
     let p2 = lat2.to_radians();
     let dp = (lat2 - lat1).to_radians();
     let dl = (lon2 - lon1).to_radians();
     let a = (dp / 2.0).sin().powi(2) + p1.cos() * p2.cos() * (dl / 2.0).sin().powi(2);
-    let c = 2.0 * a.sqrt().atan2((1.0 - a).max(0.0).sqrt());
-    (EARTH_R_M * c).round()
+    let c = 2.0 * a.clamp(0.0, 1.0).sqrt().atan2((1.0 - a).max(0.0).sqrt());
+    WGS84_MEAN_RADIUS_M * c
 }
 
-pub fn initial_bearing_deg(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+/// Rounded great-circle distance in meters (legacy compatibility wrapper).
+#[allow(dead_code)]
+pub fn haversine_meters(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    haversine_distance_m(lat1, lon1, lat2, lon2).round()
+}
+
+/// True-north forward azimuth from `(lat1, lon1)` to `(lat2, lon2)` normalized to `[0.0, 360.0)` degrees.
+pub fn forward_azimuth_deg(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     let p1 = lat1.to_radians();
     let p2 = lat2.to_radians();
     let dl = (lon2 - lon1).to_radians();
     let y = dl.sin() * p2.cos();
     let x = p1.cos() * p2.sin() - p1.sin() * p2.cos() * dl.cos();
-    let brng = (y.atan2(x).to_degrees() + 360.0) % 360.0;
-    (brng * 10.0).round() / 10.0
+    let deg = (y.atan2(x).to_degrees() + 360.0) % 360.0;
+    if (deg - 360.0).abs() < 1e-12 || deg.abs() < 1e-12 {
+        0.0
+    } else {
+        deg
+    }
+}
+
+pub fn initial_bearing_deg(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let rounded = (forward_azimuth_deg(lat1, lon1, lat2, lon2) * 10.0).round() / 10.0;
+    if (rounded - 360.0).abs() < 1e-9 { 0.0 } else { rounded }
+}
+
+/// Vertical elevation tilt angle in degrees (`atan2(tower_alt - origin_alt, distance)`).
+/// Positive values indicate an upward tilt from the origin toward the tower.
+pub fn elevation_tilt_deg(distance_m: f64, origin_alt_m: f64, tower_alt_m: f64) -> f64 {
+    if !distance_m.is_finite() || !origin_alt_m.is_finite() || !tower_alt_m.is_finite() {
+        return 0.0;
+    }
+    let d = distance_m.max(0.0);
+    let dz = tower_alt_m - origin_alt_m;
+    if d == 0.0 && dz == 0.0 {
+        return 0.0;
+    }
+    dz.atan2(d).to_degrees()
+}
+
+/// Signed delta (`distance_m - ta_distance_m`) in meters between the WGS-84 great-circle
+/// distance and the 5G NR Timing Advance distance envelope.
+pub fn nr_ta_distance_delta_m(distance_m: f64, ta_distance_m: Option<f64>) -> Option<f64> {
+    if !distance_m.is_finite() {
+        return None;
+    }
+    ta_distance_m
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|ta| distance_m - ta)
+}
+
+/// Sync a live `QMI_LOC` GNSS fix into Tower Finder's persisted origin.
+/// Updates `gnss_origin` and syncs `home` coordinates (preserving any custom label).
+pub async fn sync_origin_from_gnss(
+    lat: f64,
+    lon: f64,
+    alt_m: Option<f64>,
+    horiz_unc_m: Option<f64>,
+) -> Result<(), String> {
+    if !valid_coords(lat, lon) {
+        return Err("Invalid GNSS latitude/longitude".into());
+    }
+    let clean_alt = alt_m.filter(|v| v.is_finite());
+    let clean_unc = horiz_unc_m.filter(|v| v.is_finite() && *v >= 0.0);
+    let now = now_secs();
+    let mut cfg = get_config().await;
+    cfg.gnss_origin = Some(GnssOrigin {
+        lat,
+        lon,
+        alt_m: clean_alt,
+        horiz_unc_m: clean_unc,
+        synced_at: now,
+    });
+    let label = cfg
+        .home
+        .as_ref()
+        .map(|h| h.label.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .unwrap_or_else(|| "GNSS".into());
+    cfg.home = Some(HomeLocation {
+        lat,
+        lon,
+        label,
+        alt_m: clean_alt,
+    });
+    save_config(&cfg).await
 }
 
 pub fn compass_cardinal(deg: f64) -> &'static str {
@@ -281,23 +384,41 @@ fn match_pinned_tower<'a>(
     None
 }
 
+fn resolve_origin(cfg: &TowerFinderConfig) -> Option<(f64, f64, Option<f64>)> {
+    if let Some(h) = cfg.home.as_ref() {
+        let alt = h.alt_m.or_else(|| cfg.gnss_origin.as_ref().and_then(|g| g.alt_m));
+        return Some((h.lat, h.lon, alt));
+    }
+    cfg.gnss_origin.as_ref().map(|g| (g.lat, g.lon, g.alt_m))
+}
+
 fn build_active_target(
-    home: Option<&HomeLocation>,
+    origin: Option<(f64, f64, Option<f64>)>,
     tower: Option<&PinnedTower>,
     ta_meters: Option<i64>,
 ) -> Option<ActiveTowerTarget> {
-    let h = home?;
+    let (olat, olon, oalt) = origin?;
     let t = tower?;
-    let dist = haversine_meters(h.lat, h.lon, t.lat, t.lon);
-    let brng = initial_bearing_deg(h.lat, h.lon, t.lat, t.lon);
-    let ta_delta = ta_meters.filter(|&v| v > 0).map(|ta| (dist - ta as f64).round());
+    let dist_exact = haversine_distance_m(olat, olon, t.lat, t.lon);
+    let dist = dist_exact.round();
+    let az = forward_azimuth_deg(olat, olon, t.lat, t.lon);
+    let brng = initial_bearing_deg(olat, olon, t.lat, t.lon);
+    let ta_delta_exact = nr_ta_distance_delta_m(dist_exact, ta_meters.map(|v| v as f64));
+    let ta_delta_rounded = ta_delta_exact.map(|d| d.round());
+    let tilt = match (oalt, t.alt_m) {
+        (Some(oa), Some(ta)) => Some((elevation_tilt_deg(dist_exact, oa, ta) * 100.0).round() / 100.0),
+        _ => None,
+    };
     Some(ActiveTowerTarget {
         tower: t.clone(),
         bearing_deg: brng,
-        cardinal: compass_cardinal(brng),
+        true_north_bearing_deg: (az * 100.0).round() / 100.0,
+        cardinal: compass_cardinal(az),
         distance_meters: dist,
+        elevation_tilt_deg: tilt,
         ta_meters,
-        ta_delta_meters: ta_delta,
+        ta_delta_meters: ta_delta_rounded,
+        ta_distance_delta_m: ta_delta_exact.map(|d| (d * 10.0).round() / 10.0),
     })
 }
 
@@ -311,10 +432,11 @@ pub async fn get_tower_finder(State(ctx): State<HttpCtx>) -> Response {
         .as_ref()
         .map(|s| decode_serving_cell(s, ta_meters, cfg.home.as_ref()));
     let matched = match_pinned_tower(&cfg.pinned_towers, decoded.as_ref());
-    let active_target = build_active_target(cfg.home.as_ref(), matched, ta_meters);
+    let active_target = build_active_target(resolve_origin(&cfg), matched, ta_meters);
     Json(serde_json::json!({
         "status": "ok",
         "home": cfg.home,
+        "gnssOrigin": cfg.gnss_origin,
         "hasOpencellidKey": !cfg.opencellid_api_key.trim().is_empty(),
         "pinnedTowers": cfg.pinned_towers,
         "serving": decoded,
@@ -440,6 +562,8 @@ pub struct LookupTowerReq {
     pub pci: Option<i32>,
     #[serde(default)]
     pub rat: Option<String>,
+    #[serde(default)]
+    pub tower_alt_m: Option<f64>,
 }
 
 fn curl_escape(s: &str) -> String {
@@ -539,6 +663,57 @@ async fn lookup_beacondb(
     }
 }
 
+struct LookupHit<'a> {
+    source: &'a str,
+    lat: f64,
+    lon: f64,
+    accuracy_m: Option<f64>,
+    tower_alt_m: Option<f64>,
+}
+
+fn build_lookup_found_response(
+    hit: &LookupHit<'_>,
+    providers_tried: &[&str],
+    cfg: &TowerFinderConfig,
+    ta_meters: Option<i64>,
+) -> serde_json::Value {
+    let mut payload = serde_json::json!({
+        "status": "ok",
+        "found": true,
+        "source": hit.source,
+        "lat": hit.lat,
+        "lon": hit.lon,
+        "accuracyMeters": hit.accuracy_m,
+        "providersTried": providers_tried,
+    });
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(gnss) = &cfg.gnss_origin {
+            obj.insert("gnssOrigin".into(), serde_json::json!(gnss));
+        }
+        if let Some((olat, olon, oalt)) = resolve_origin(cfg) {
+            let dist = haversine_distance_m(olat, olon, hit.lat, hit.lon);
+            let bearing = forward_azimuth_deg(olat, olon, hit.lat, hit.lon);
+            obj.insert("distanceMeters".into(), serde_json::json!(dist.round()));
+            obj.insert(
+                "trueNorthBearingDeg".into(),
+                serde_json::json!((bearing * 100.0).round() / 100.0),
+            );
+            obj.insert("cardinal".into(), serde_json::json!(compass_cardinal(bearing)));
+            if let (Some(oa), Some(ta)) = (oalt, hit.tower_alt_m.filter(|v| v.is_finite())) {
+                let tilt = (elevation_tilt_deg(dist, oa, ta) * 100.0).round() / 100.0;
+                obj.insert("elevationTiltDeg".into(), serde_json::json!(tilt));
+            }
+            if let Some(delta) = nr_ta_distance_delta_m(dist, ta_meters.map(|v| v as f64)) {
+                obj.insert(
+                    "taDistanceDeltaM".into(),
+                    serde_json::json!((delta * 10.0).round() / 10.0),
+                );
+            }
+        }
+    }
+    payload
+}
+
 pub async fn post_tower_lookup(
     State(ctx): State<HttpCtx>,
     body: Option<Json<LookupTowerReq>>,
@@ -594,16 +769,15 @@ pub async fn post_tower_lookup(
         let radio = if is_nr { "NR" } else { "LTE" };
         match lookup_opencellid(cfg.opencellid_api_key.trim(), mcc, mnc, tac, cell_id, radio).await {
             Ok(Some((lat, lon, acc))) => {
-                return Json(serde_json::json!({
-                    "status": "ok",
-                    "found": true,
-                    "source": "opencellid",
-                    "lat": lat,
-                    "lon": lon,
-                    "accuracyMeters": acc,
-                    "providersTried": providers_tried,
-                }))
-                .into_response();
+                let hit = LookupHit {
+                    source: "opencellid",
+                    lat,
+                    lon,
+                    accuracy_m: acc,
+                    tower_alt_m: req.tower_alt_m,
+                };
+                return Json(build_lookup_found_response(&hit, &providers_tried, &cfg, ta_meters))
+                    .into_response();
             }
             Ok(None) => {}
             Err(e) => errors.push(format!("opencellid: {e}")),
@@ -614,16 +788,15 @@ pub async fn post_tower_lookup(
     let b_radio = if is_nr { "nr" } else { "lte" };
     match lookup_beacondb(mcc, mnc, tac, cell_id, pci, b_radio).await {
         Ok(Some((lat, lon, acc))) => {
-            return Json(serde_json::json!({
-                "status": "ok",
-                "found": true,
-                "source": "beacondb",
-                "lat": lat,
-                "lon": lon,
-                "accuracyMeters": acc,
-                "providersTried": providers_tried,
-            }))
-            .into_response();
+            let hit = LookupHit {
+                source: "beacondb",
+                lat,
+                lon,
+                accuracy_m: acc,
+                tower_alt_m: req.tower_alt_m,
+            };
+            return Json(build_lookup_found_response(&hit, &providers_tried, &cfg, ta_meters))
+                .into_response();
         }
         Ok(None) => {}
         Err(e) => errors.push(format!("beacondb: {e}")),
@@ -661,7 +834,7 @@ mod tests {
             cell_id: "10250D138".into(),
             ..Default::default()
         };
-        let home = HomeLocation { lat: 39.10, lon: -84.51, label: "Home".into() };
+        let home = HomeLocation { lat: 39.10, lon: -84.51, label: "Home".into(), alt_m: None };
         let d = decode_serving_cell(&s, Some(3630), Some(&home));
         assert_eq!(d.nci_dec, Some(4_333_818_168));
         assert_eq!(d.tac_dec, Some(11_598_592));
@@ -674,7 +847,7 @@ mod tests {
 
     #[test]
     fn bearing_and_distance_match_known_vectors() {
-        // Due north ~111.2 km per degree of latitude
+        // Due north ~111.195 km per degree of latitude (WGS-84 mean radius 6_371_008.8 m)
         let d_n = haversine_meters(39.0, -84.0, 40.0, -84.0);
         assert!((d_n - 111_195.0).abs() < 200.0, "d_n={d_n}");
         assert!((initial_bearing_deg(39.0, -84.0, 40.0, -84.0) - 0.0).abs() < 0.2);
@@ -683,5 +856,85 @@ mod tests {
         assert_eq!(compass_cardinal(135.0), "SE");
         assert_eq!(compass_cardinal(270.0), "W");
         assert_eq!(compass_cardinal(359.0), "N");
+    }
+
+    #[test]
+    fn wgs84_haversine_distance_is_exact() {
+        // Same point = 0.0 m
+        assert_eq!(haversine_distance_m(37.7749, -122.4194, 37.7749, -122.4194), 0.0);
+        // 1 degree along meridian = pi / 180 * 6_371_008.8 m = 111_195.079734... m
+        let expected_1deg = std::f64::consts::PI / 180.0 * WGS84_MEAN_RADIUS_M;
+        let actual_1deg = haversine_distance_m(0.0, 0.0, 1.0, 0.0);
+        assert!((actual_1deg - expected_1deg).abs() < 1e-6, "actual={actual_1deg} expected={expected_1deg}");
+        // Quarter circumference along equator = (pi / 2) * R
+        let quarter = haversine_distance_m(0.0, 0.0, 0.0, 90.0);
+        let expected_quarter = std::f64::consts::FRAC_PI_2 * WGS84_MEAN_RADIUS_M;
+        assert!((quarter - expected_quarter).abs() < 1e-4, "quarter={quarter}");
+    }
+
+    #[test]
+    fn forward_azimuth_cardinal_directions_exact() {
+        // From equator (0, 0): N=0, E=90, S=180, W=270
+        assert!((forward_azimuth_deg(0.0, 0.0, 1.0, 0.0) - 0.0).abs() < 1e-9);
+        assert!((forward_azimuth_deg(0.0, 0.0, 0.0, 1.0) - 90.0).abs() < 1e-9);
+        assert!((forward_azimuth_deg(0.0, 0.0, -1.0, 0.0) - 180.0).abs() < 1e-9);
+        assert!((forward_azimuth_deg(0.0, 0.0, 0.0, -1.0) - 270.0).abs() < 1e-9);
+        // Always normalized to [0.0, 360.0)
+        let nw = forward_azimuth_deg(37.0, -122.0, 38.0, -123.0);
+        assert!((0.0..360.0).contains(&nw));
+        assert!(nw > 300.0 && nw < 330.0, "nw={nw}");
+    }
+
+    #[test]
+    fn elevation_tilt_and_nr_ta_delta_math() {
+        // 1000 m horizontal, +1000 m vertical -> +45 deg uptilt
+        assert!((elevation_tilt_deg(1000.0, 100.0, 1100.0) - 45.0).abs() < 1e-9);
+        // 1000 m horizontal, -1000 m vertical -> -45 deg downtilt
+        assert!((elevation_tilt_deg(1000.0, 1100.0, 100.0) + 45.0).abs() < 1e-9);
+        // Level -> 0 deg
+        assert!((elevation_tilt_deg(2500.0, 200.0, 200.0) - 0.0).abs() < 1e-9);
+        // Zero distance & zero delta -> 0 deg (no NaN)
+        assert_eq!(elevation_tilt_deg(0.0, 100.0, 100.0), 0.0);
+
+        // NR TA delta: WGS-84 distance minus TA distance envelope
+        assert_eq!(nr_ta_distance_delta_m(3800.0, Some(3630.0)), Some(170.0));
+        assert_eq!(nr_ta_distance_delta_m(3500.0, Some(3630.0)), Some(-130.0));
+        assert_eq!(nr_ta_distance_delta_m(3500.0, None), None);
+        assert_eq!(nr_ta_distance_delta_m(3500.0, Some(0.0)), None);
+    }
+
+    #[test]
+    fn lookup_found_enriches_with_gnss_origin_bearing_tilt_and_ta_delta() {
+        let cfg = TowerFinderConfig {
+            home: Some(HomeLocation {
+                lat: 0.0,
+                lon: 0.0,
+                label: "GNSS".into(),
+                alt_m: Some(100.0),
+            }),
+            gnss_origin: Some(GnssOrigin {
+                lat: 0.0,
+                lon: 0.0,
+                alt_m: Some(100.0),
+                horiz_unc_m: Some(3.5),
+                synced_at: 1_750_000_000,
+            }),
+            opencellid_api_key: String::new(),
+            pinned_towers: Vec::new(),
+        };
+        let hit = LookupHit {
+            source: "beacondb",
+            lat: 0.0,
+            lon: 0.01,
+            accuracy_m: Some(50.0),
+            tower_alt_m: Some(150.0),
+        };
+        let v = build_lookup_found_response(&hit, &["beacondb"], &cfg, Some(1000));
+        assert_eq!(v["found"], true);
+        assert_eq!(v["trueNorthBearingDeg"], 90.0);
+        assert_eq!(v["cardinal"], "E");
+        assert!(v["elevationTiltDeg"].as_f64().unwrap() > 2.0);
+        assert!(v["taDistanceDeltaM"].as_f64().unwrap() > 100.0);
+        assert_eq!(v["gnssOrigin"]["horizUncM"], 3.5);
     }
 }

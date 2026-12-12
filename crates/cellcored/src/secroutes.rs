@@ -229,7 +229,14 @@ mod tests {
             ("", include_str!("obs/api.rs")),
             ("/api/v1/system/config-backup", include_str!("appbackup.rs")),
             ("", include_str!("vpn/mod.rs")),
+            ("", include_str!("vpn/wireguard.rs")),
+            ("", include_str!("esim/mod.rs")),
+            ("", include_str!("qmi/loc.rs")),
+            ("", include_str!("qmi/ussd.rs")),
             ("", include_str!("dataplane/config.rs")),
+            ("", include_str!("dataplane/ul_shaper.rs")),
+            ("", include_str!("dataplane/clat.rs")),
+            ("", include_str!("dataplane/multipdn.rs")),
             ("", include_str!("dataplane/firewall_nft.rs")),
             ("", include_str!("dataplane/dhcp_lan.rs")),
         ];
@@ -540,7 +547,7 @@ mod tests {
                 // 1. Unauthenticated rejection: every protected /api/v1/* route must return 401
                 //    when called with no session cookie and no Bearer token.
                 for (m, p) in &protected {
-                    let uri = p.replace("{id}", "0123456789abcdef");
+                    let uri = p.replace("{id}", "0123456789abcdef").replace("{iccid}", "8901260000000000000");
                     let body = if *m == Method::GET { "" } else { "{}" };
                     let (status, v) = send(&t, m.clone(), &uri, &[], body, PEER).await;
                     assert_eq!(
@@ -560,7 +567,7 @@ mod tests {
                         continue;
                     }
                     write_routes += 1;
-                    let uri = p.replace("{id}", "0123456789abcdef");
+                    let uri = p.replace("{id}", "0123456789abcdef").replace("{iccid}", "8901260000000000000");
                     let (status, v) =
                         send(&t, m.clone(), &uri, &[("authorization", &read_auth)], "{}", PEER).await;
                     assert_eq!(
@@ -579,7 +586,7 @@ mod tests {
                     if *m == Method::GET {
                         continue;
                     }
-                    let uri = p.replace("{id}", "0123456789abcdef");
+                    let uri = p.replace("{id}", "0123456789abcdef").replace("{iccid}", "8901260000000000000");
                     // Missing x-qm-csrf must be rejected with 403 before any handler runs.
                     let (status, v) =
                         send(&t, m.clone(), &uri, &[("cookie", &cookie)], "{}", PEER).await;

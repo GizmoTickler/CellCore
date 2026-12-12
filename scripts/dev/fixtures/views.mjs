@@ -70,7 +70,107 @@ export const viewRoutes = {
   // Advanced Radio, Cell Lock, Cell Scan, tower finder, Antenna Aim: fixtures/cellular.mjs.
   ...cellularRoutes,
 
-  /* ── Network ── */
+  "/api/v1/cellular/esim": (ctx) => ({
+    status: "ok",
+    supported: true,
+    euiccPresent: ctx.scenario !== "noservice",
+    slot: 1,
+    eid: ctx.scenario === "noservice" ? null : "89049032001008882600012345678901",
+    svn: ctx.scenario === "noservice" ? null : "2.2.0",
+    reason: ctx.scenario === "noservice" ? "No SIM or eUICC card present in slot 1" : null,
+    profiles:
+      empty(ctx) || ctx.scenario === "noservice"
+        ? []
+        : [
+            {
+              iccid: "8901260012345678901",
+              isdpAid: "A0000005591010FFFFFFFF8900001300",
+              profileState: "enabled",
+              profileNickname: "Primary 5G",
+              serviceProviderName: "Carrier 5G",
+              profileName: "5G Unlimited eSIM",
+              profileClass: "operational",
+            },
+            {
+              iccid: "8901410098765432109",
+              isdpAid: "A0000005591010FFFFFFFF8900001400",
+              profileState: "disabled",
+              profileNickname: "Backup Travel",
+              serviceProviderName: "RoamNet",
+              profileName: "Global Data Pass",
+              profileClass: "operational",
+            },
+          ],
+    pendingNotifications: 0,
+  }),
+  "/api/v1/cellular/gnss": (ctx) => {
+    const noFix = empty(ctx) || ctx.scenario === "offline" || ctx.scenario === "radio-off";
+    const base = {
+      status: "ok",
+      supported: true,
+      serviceAvailable: true,
+      enabled: !empty(ctx),
+      autoSyncOrigin: false,
+      fixStatus: noFix ? "no_fix" : "3d",
+      constellations: noFix
+        ? {
+            gps: { visible: 0, used: 0 },
+            glonass: { visible: 0, used: 0 },
+            galileo: { visible: 0, used: 0 },
+            beidou: { visible: 0, used: 0 },
+          }
+        : {
+            gps: { visible: 8, used: 6 },
+            glonass: { visible: 5, used: 3 },
+            galileo: { visible: 4, used: 3 },
+            beidou: { visible: 3, used: 1 },
+          },
+      satellitesVisible: noFix ? 0 : 20,
+      satellitesUsed: noFix ? 0 : 13,
+      updatedAt: noFix ? 0 : sec(ctx) - 2,
+    };
+    if (noFix) return base;
+    return {
+      ...base,
+      sessionStatus: "success",
+      latitude: 37.774929,
+      longitude: -122.419416,
+      horUncCircularM: 3.4,
+      altitudeWrtEllipsoidM: 48.2,
+      speedHorizontalMps: 0.1,
+      headingDeg: 142.5,
+      timestampUtcMs: ctx.now - 2000,
+      dop: { pdop: 1.4, hdop: 0.8, vdop: 1.1 },
+      peakCn0DbHz: 44.6,
+    };
+  },
+  "/api/v1/cellular/ussd": (ctx) => ({
+    status: "ok",
+    supported: true,
+    serviceAvailable: true,
+    state: empty(ctx) ? "idle" : "completed",
+    awaitingReply: false,
+    ...(empty(ctx)
+      ? {}
+      : {
+          lastResponse: "Account active. High-speed 5G data remaining: Unlimited.",
+          notificationType: "no_further_action",
+        }),
+    updatedAt: empty(ctx) ? 0 : sec(ctx) - 420,
+    history: empty(ctx)
+      ? []
+      : [
+          { direction: "outbound", text: "#932#", timestamp: sec(ctx) - 422 },
+          {
+            direction: "inbound",
+            text: "Account active. High-speed 5G data remaining: Unlimited.",
+            notificationType: "no_further_action",
+            timestamp: sec(ctx) - 420,
+          },
+        ],
+  }),
+
+  /* ── Network & Dataplane ── */
   "/api/v1/network/lan": (ctx) => ({
     lanIp: { gatewayIp: "192.168.225.1", poolStart: "192.168.225.20", poolEnd: "192.168.225.60", netmask: "255.255.255.0" },
     mpdnRules: [],
@@ -80,10 +180,196 @@ export const viewRoutes = {
           { hostname: "router10", ip: "192.168.225.20", mac: "bc:24:11:5a:10:02" },
           { hostname: "laptop", ip: "192.168.225.34", mac: "f0:2f:74:c1:9e:11" },
         ],
-    ethLink: { currentLimit: "auto", actualSpeed: "2500Mb/s" },
+    ethSupportedSpeeds: ["100", "1000", "2500", "5000", "10000"],
+    ethLink: { currentLimit: "auto", actualSpeed: "2500Mb/s", supportedSpeeds: ["100", "1000", "2500", "5000", "10000"] },
     ttl: { enabled: true, ttl: 65, hl: 65 },
     mtu: { enabled: false, value: 1500 },
     dns: { uciOption: "peerdns", custom: null },
+  }),
+  "/api/v1/dataplane/shaper": (ctx) => ({
+    status: "ok",
+    config: {
+      mode: empty(ctx) ? "off" : "phy_coupled",
+      iface: null,
+      staticUlMbps: 50.0,
+      minUlMbps: 5.0,
+      maxUlMbps: 150.0,
+      headroomFactor: 0.85,
+      rttInflationMs: 18.0,
+      ecn: true,
+    },
+    runtime: empty(ctx)
+      ? {
+          active: false,
+          iface: null,
+          backend: "none",
+          targetUlMbps: 0,
+          appliedUlMbps: 0,
+          lastPhyCeilingMbps: 0,
+          lastPreCongestionSignal: "none",
+          lastRttInflationMs: null,
+          backedOff: false,
+          updatedAtMs: ctx.now,
+          lastError: null,
+          qdiscs: [],
+        }
+      : {
+          active: true,
+          iface: "rmnet_data0",
+          backend: "tbf_fq_codel",
+          targetUlMbps: ctx.scenario === "degraded" ? 12.1 : 83.6,
+          appliedUlMbps: ctx.scenario === "degraded" ? 12.1 : 83.6,
+          lastPhyCeilingMbps: ctx.scenario === "degraded" ? 14.2 : 98.4,
+          lastPreCongestionSignal: ctx.scenario === "degraded" ? "ul_power_limited" : "none",
+          lastRttInflationMs: ctx.scenario === "degraded" ? 26.4 : 4.2,
+          backedOff: ctx.scenario === "degraded",
+          updatedAtMs: ctx.now - 250,
+          lastError: null,
+          qdiscs: [
+            {
+              ifindex: 12,
+              kind: "tbf",
+              handle: 0x00010000,
+              parent: 0xffffffff,
+              bytes: 184_210_944,
+              packets: 214_512,
+              drops: 12,
+              overlimits: 842,
+              qlen: 0,
+              backlog: 0,
+            },
+            {
+              ifindex: 12,
+              kind: "fq_codel",
+              handle: 0x00100000,
+              parent: 0x00010001,
+              bytes: 184_210_944,
+              packets: 214_512,
+              drops: 4,
+              overlimits: 0,
+              qlen: 0,
+              backlog: 0,
+            },
+          ],
+        },
+  }),
+  "/api/v1/dataplane/clat": (ctx) => ({
+    status: "ok",
+    config: {
+      mode: empty(ctx) ? "off" : "auto",
+      iface: "clat0",
+      fallbackNat64Prefix: "64:ff9b::/96",
+    },
+    runtime: empty(ctx)
+      ? {
+          active: false,
+          iface: "clat0",
+          wanIface: null,
+          localV4: null,
+          localV6: null,
+          nat64Prefix: null,
+          nat64Source: "none",
+          mtu: null,
+          txV4ToV6Packets: 0,
+          rxV6ToV4Packets: 0,
+          translateErrors: 0,
+          updatedAtMs: ctx.now,
+          lastError: null,
+        }
+      : {
+          active: true,
+          iface: "clat0",
+          wanIface: "rmnet_data0",
+          localV4: "192.0.0.2/29",
+          localV6: "2001:db8:464c:1::464c:2/128",
+          nat64Prefix: "64:ff9b::/96",
+          nat64Source: "rfc7050",
+          mtu: 1408,
+          txV4ToV6Packets: 48_912,
+          rxV6ToV4Packets: 61_304,
+          translateErrors: 0,
+          updatedAtMs: ctx.now - 500,
+          lastError: null,
+        },
+  }),
+  "/api/v1/dataplane/slices": (ctx) => ({
+    status: "ok",
+    config: {
+      slices: empty(ctx)
+        ? []
+        : [
+            {
+              id: "iot",
+              name: "IoT Telemetry",
+              enabled: true,
+              profileIndex: 2,
+              ipFamily: "ipv4v6",
+              muxId: 2,
+              vlanId: 100,
+              parentIface: "eth0",
+              forwardingMode: "nat",
+              ipptMac: null,
+              subnetCidr: "10.200.10.1/24",
+            },
+          ],
+    },
+    runtime: empty(ctx)
+      ? []
+      : [
+          {
+            id: "iot",
+            enabled: true,
+            vlanIface: "eth0.100",
+            rmnetIface: "rmnet_data1",
+            routeTable: 260,
+            rulePriority: 2600,
+            active: true,
+            lastError: null,
+            updatedAtMs: ctx.now - 1000,
+          },
+        ],
+  }),
+  "/api/v1/vpn/wireguard": (ctx) => ({
+    status: "ok",
+    kernelAvailable: true,
+    maxTunnels: 4,
+    validIds: ["wg0", "wg1", "wg2", "wg3"],
+    tunnels: empty(ctx)
+      ? []
+      : [
+          {
+            id: "wg0",
+            name: "Site-to-Site Lab",
+            enabled: true,
+            hasPrivateKey: true,
+            publicKey: "q2h5eW91dHViZWRlbW9wdWJsaWNrZXkwMDAwMDAwMDE=",
+            addresses: ["10.66.66.2/32", "fd42:42:42::2/128"],
+            mtu: 1420,
+            listenPort: 51820,
+            liveListenPort: 51820,
+            fwmark: 0,
+            routingMode: "split",
+            up: ctx.scenario !== "offline",
+            rxBytes: 128_441_920,
+            txBytes: 42_118_400,
+            peers: [
+              {
+                publicKey: "cGVlcnB1YmxpY2tleTAwMDAwMDAwMDAwMDAwMDAwMDI=",
+                hasPresharedKey: true,
+                endpoint: "vpn.example.net:51820",
+                liveEndpoint: "198.51.100.10:51820",
+                allowedIps: ["10.66.66.0/24", "fd42:42:42::/64"],
+                persistentKeepalive: 25,
+                lastHandshake: sec(ctx) - 42,
+                handshakeAge: 42,
+                rxBytes: 128_441_920,
+                txBytes: 42_118_400,
+              },
+            ],
+            exportedConf:
+              "[Interface]\nPrivateKey = <REDACTED>\nAddress = 10.66.66.2/32, fd42:42:42::2/128\nListenPort = 51820\nMTU = 1420\n\n[Peer]\nPublicKey = cGVlcnB1YmxpY2tleTAwMDAwMDAwMDAwMDAwMDAwMDI=\nPresharedKey = <REDACTED>\nEndpoint = vpn.example.net:51820\nAllowedIPs = 10.66.66.0/24, fd42:42:42::/64\nPersistentKeepalive = 25\n",
+          },
+        ],
   }),
 
   /* ── Diagnostics ── */

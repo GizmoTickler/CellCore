@@ -499,7 +499,7 @@ fn marker_version() -> &'static str {
         .trim_end_matches(';')
 }
 
-/// Canonical list of the 20 operational CLI domains supported by `cellctl`.
+/// Canonical list of the 28 operational CLI domains supported by `cellctl`.
 /// Kept in lockstep with `parse_cellctl_args`, `run_cellctl`, help output, and
 /// the `cli_domain_parity` integration test.
 pub const CLI_DOMAINS: &[&str] = &[
@@ -523,6 +523,14 @@ pub const CLI_DOMAINS: &[&str] = &[
     "sms",
     "backup",
     "safe-mode",
+    "esim",
+    "gnss",
+    "ussd",
+    "shaper",
+    "clat",
+    "slices",
+    "wg",
+    "usb",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -711,6 +719,75 @@ fn validate_domain_args(command: &str, args: &[String]) -> Result<(), String> {
                 return Err(format!("unknown safe-mode action: {act} (expected status|exit)"));
             }
         }
+        "esim" => {
+            if let Some(act) = first
+                && !matches!(
+                    act,
+                    "status" | "list" | "download" | "enable" | "disable" | "nickname" | "delete"
+                )
+            {
+                return Err(format!(
+                    "unknown esim action: {act} (expected status|list|download|enable|disable|nickname|delete)"
+                ));
+            }
+        }
+        "gnss" => {
+            if let Some(act) = first
+                && !matches!(act, "status" | "enable" | "disable")
+            {
+                return Err(format!("unknown gnss action: {act} (expected status|enable|disable)"));
+            }
+        }
+        "ussd" => {
+            if let Some(act) = first
+                && !matches!(act, "status" | "send" | "reply" | "cancel")
+            {
+                return Err(format!("unknown ussd action: {act} (expected status|send|reply|cancel)"));
+            }
+        }
+        "shaper" => {
+            if let Some(act) = first
+                && !matches!(act, "status" | "set" | "off" | "probe" | "detach")
+            {
+                return Err(format!(
+                    "unknown shaper action: {act} (expected status|set|off|probe|detach)"
+                ));
+            }
+        }
+        "clat" => {
+            if let Some(act) = first
+                && !matches!(act, "status" | "set" | "off" | "selftest")
+            {
+                return Err(format!(
+                    "unknown clat action: {act} (expected status|set|off|selftest)"
+                ));
+            }
+        }
+        "slices" => {
+            if let Some(act) = first
+                && !matches!(act, "status" | "list" | "delete" | "reconcile")
+            {
+                return Err(format!(
+                    "unknown slices action: {act} (expected status|list|delete|reconcile)"
+                ));
+            }
+        }
+        "wg" => {
+            if let Some(act) = first
+                && !matches!(act, "status" | "list" | "keygen" | "import" | "toggle" | "delete")
+            {
+                return Err(format!(
+                    "unknown wg action: {act} (expected status|list|keygen|import|toggle|delete)"
+                ));
+            }
+        }
+        "usb" => {
+            if let Some(act) = first
+                && !matches!(act, "status" | "set-mode")
+            {
+                return Err(format!("unknown usb action: {act} (expected status|set-mode)"));
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -822,6 +899,14 @@ pub fn run_cellctl(args: &[String]) -> i32 {
         "firewall" => run_firewall_cmd(rest, json),
         "dhcp" => run_dhcp_cmd(rest, json),
         "safe-mode" => run_safe_mode_cmd(rest, json),
+        "esim" => run_esim_cmd(rest, json),
+        "gnss" => run_gnss_cmd(rest, json),
+        "ussd" => run_ussd_cmd(rest, json),
+        "shaper" => run_shaper_cmd(rest, json),
+        "clat" => run_clat_cmd(rest, json),
+        "slices" => run_slices_cmd(rest, json),
+        "wg" => run_wg_cmd(rest, json),
+        "usb" => run_usb_cmd(rest, json),
         "wan-restart" => print_ipc_output(&IpcRequest::R10WanRestart, IPC_ACTION_TIMEOUT),
         "modem-reset" => print_ipc_output(&IpcRequest::R10ModemReset, IPC_ACTION_TIMEOUT),
         "reboot" => print_ipc_output(&IpcRequest::R10Reboot, IPC_ACTION_TIMEOUT),
@@ -1469,6 +1554,486 @@ fn run_safe_mode_cmd(args: &[String], json: bool) -> i32 {
         "exit" => call_domain_ipc(&IpcRequest::SafeModeExit, IPC_QUICK_TIMEOUT, json),
         _ => {
             emit_cli_error(json, "Usage: cellctl safe-mode <status|exit> [--json]");
+            2
+        }
+    }
+}
+
+fn positional_args(args: &[String], value_flags: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if value_flags.contains(&a) {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        out.push(args[i].clone());
+        i += 1;
+    }
+    out
+}
+
+fn parse_slot_flag(args: &[String]) -> Result<Option<u8>, String> {
+    let present = args
+        .iter()
+        .any(|a| a == "--slot" || a.starts_with("--slot="));
+    if !present {
+        return Ok(None);
+    }
+    let raw = flag_value(args, "--slot").ok_or_else(|| "--slot requires 1 or 2".to_string())?;
+    raw.parse::<u8>()
+        .ok()
+        .filter(|&s| s == 1 || s == 2)
+        .map(Some)
+        .ok_or_else(|| format!("invalid --slot value {raw:?} (expected 1 or 2)"))
+}
+
+fn parse_f64_flag(args: &[String], flag: &str) -> Result<Option<f64>, String> {
+    let prefix = format!("{flag}=");
+    let present = args
+        .iter()
+        .any(|a| a == flag || a.starts_with(&prefix));
+    if !present {
+        return Ok(None);
+    }
+    let raw = flag_value(args, flag).ok_or_else(|| format!("{flag} requires a numeric value"))?;
+    raw.parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .map(Some)
+        .ok_or_else(|| format!("invalid {flag} value {raw:?}"))
+}
+
+fn run_esim_cmd(args: &[String], json: bool) -> i32 {
+    let act = args.first().map(String::as_str).unwrap_or("status");
+    let tail = args.get(1..).unwrap_or(&[]);
+    let slot = match parse_slot_flag(tail) {
+        Ok(s) => s,
+        Err(e) => {
+            emit_cli_error(json, &e);
+            return 2;
+        }
+    };
+    match act {
+        "status" | "list" => call_domain_ipc(&IpcRequest::EsimStatus { slot }, IPC_ACTION_TIMEOUT, json),
+        "download" => {
+            let pos = positional_args(tail, &["--slot", "--cc", "--confirmation-code"]);
+            let Some(activation_code) = pos.first().cloned() else {
+                emit_cli_error(
+                    json,
+                    "Usage: cellctl esim download <ACTIVATION_CODE> [--cc <CODE>] [--slot 1|2] [--json]",
+                );
+                return 2;
+            };
+            let confirmation_code =
+                flag_value(tail, "--cc").or_else(|| flag_value(tail, "--confirmation-code"));
+            call_domain_ipc(
+                &IpcRequest::EsimDownload {
+                    activation_code,
+                    confirmation_code,
+                    slot,
+                },
+                Duration::from_secs(60),
+                json,
+            )
+        }
+        "enable" => {
+            let pos = positional_args(tail, &["--slot"]);
+            let Some(iccid) = pos.first().cloned() else {
+                emit_cli_error(json, "Usage: cellctl esim enable <ICCID> [--slot 1|2] [--json]");
+                return 2;
+            };
+            call_domain_ipc(&IpcRequest::EsimEnable { iccid, slot }, IPC_ACTION_TIMEOUT, json)
+        }
+        "disable" => {
+            let pos = positional_args(tail, &["--slot"]);
+            let Some(iccid) = pos.first().cloned() else {
+                emit_cli_error(json, "Usage: cellctl esim disable <ICCID> [--slot 1|2] [--json]");
+                return 2;
+            };
+            call_domain_ipc(&IpcRequest::EsimDisable { iccid, slot }, IPC_ACTION_TIMEOUT, json)
+        }
+        "nickname" => {
+            let pos = positional_args(tail, &["--slot"]);
+            if pos.len() < 2 {
+                emit_cli_error(
+                    json,
+                    "Usage: cellctl esim nickname <ICCID> <NICKNAME> [--slot 1|2] [--json]",
+                );
+                return 2;
+            }
+            let iccid = pos[0].clone();
+            let nickname = pos[1..].join(" ");
+            call_domain_ipc(
+                &IpcRequest::EsimNickname { iccid, nickname, slot },
+                IPC_ACTION_TIMEOUT,
+                json,
+            )
+        }
+        "delete" => {
+            let pos = positional_args(tail, &["--slot"]);
+            let Some(iccid) = pos.first().cloned() else {
+                emit_cli_error(json, "Usage: cellctl esim delete <ICCID> [--slot 1|2] [--json]");
+                return 2;
+            };
+            call_domain_ipc(&IpcRequest::EsimDelete { iccid, slot }, IPC_ACTION_TIMEOUT, json)
+        }
+        _ => {
+            emit_cli_error(
+                json,
+                "Usage: cellctl esim <status|list|download|enable|disable|nickname|delete> [--slot 1|2] [--json]",
+            );
+            2
+        }
+    }
+}
+
+fn run_gnss_cmd(args: &[String], json: bool) -> i32 {
+    let act = args.first().map(String::as_str).unwrap_or("status");
+    let tail = args.get(1..).unwrap_or(&[]);
+    match act {
+        "status" => call_domain_ipc(&IpcRequest::GnssStatus, IPC_QUICK_TIMEOUT, json),
+        "enable" => {
+            let auto_sync = if let Some(raw) = tail.iter().find_map(|a| a.strip_prefix("--auto-sync=")) {
+                match parse_bool_flag("--auto-sync", raw) {
+                    Ok(b) => Some(b),
+                    Err(e) => {
+                        emit_cli_error(json, &e);
+                        return 2;
+                    }
+                }
+            } else if tail.iter().any(|a| a == "--auto-sync") {
+                Some(true)
+            } else if tail.iter().any(|a| a == "--no-auto-sync") {
+                Some(false)
+            } else {
+                None
+            };
+            call_domain_ipc(
+                &IpcRequest::GnssSet {
+                    enabled: true,
+                    auto_sync,
+                },
+                IPC_ACTION_TIMEOUT,
+                json,
+            )
+        }
+        "disable" => call_domain_ipc(
+            &IpcRequest::GnssSet {
+                enabled: false,
+                auto_sync: None,
+            },
+            IPC_ACTION_TIMEOUT,
+            json,
+        ),
+        _ => {
+            emit_cli_error(json, "Usage: cellctl gnss <status|enable [--auto-sync]|disable> [--json]");
+            2
+        }
+    }
+}
+
+fn run_ussd_cmd(args: &[String], json: bool) -> i32 {
+    let act = args.first().map(String::as_str).unwrap_or("status");
+    let tail = args.get(1..).unwrap_or(&[]);
+    match act {
+        "status" => call_domain_ipc(&IpcRequest::UssdStatus, IPC_QUICK_TIMEOUT, json),
+        "send" => {
+            let code = tail.join(" ").trim().to_string();
+            if code.is_empty() {
+                emit_cli_error(json, "Usage: cellctl ussd send <CODE> [--json]");
+                return 2;
+            }
+            call_domain_ipc(&IpcRequest::UssdSend { code }, IPC_ACTION_TIMEOUT, json)
+        }
+        "reply" => {
+            let text = tail.join(" ").trim().to_string();
+            if text.is_empty() {
+                emit_cli_error(json, "Usage: cellctl ussd reply <TEXT> [--json]");
+                return 2;
+            }
+            call_domain_ipc(&IpcRequest::UssdReply { text }, IPC_ACTION_TIMEOUT, json)
+        }
+        "cancel" => call_domain_ipc(&IpcRequest::UssdCancel, IPC_QUICK_TIMEOUT, json),
+        _ => {
+            emit_cli_error(json, "Usage: cellctl ussd <status|send|reply|cancel> [--json]");
+            2
+        }
+    }
+}
+
+fn run_shaper_cmd(args: &[String], json: bool) -> i32 {
+    let act = args.first().map(String::as_str).unwrap_or("status");
+    let tail = args.get(1..).unwrap_or(&[]);
+    match act {
+        "status" => call_domain_ipc(&IpcRequest::ShaperStatus, IPC_QUICK_TIMEOUT, json),
+        "off" => call_domain_ipc(
+            &IpcRequest::ShaperSet {
+                mode: Some("off".into()),
+                iface: None,
+                static_ul_mbps: None,
+                min_ul_mbps: None,
+                max_ul_mbps: None,
+            },
+            IPC_ACTION_TIMEOUT,
+            json,
+        ),
+        "set" => {
+            let mode = flag_value(tail, "--mode");
+            let iface = flag_value(tail, "--iface");
+            let static_ul_mbps = match parse_f64_flag(tail, "--static-mbps") {
+                Ok(v) => v,
+                Err(e) => {
+                    emit_cli_error(json, &e);
+                    return 2;
+                }
+            };
+            let min_ul_mbps = match parse_f64_flag(tail, "--min-mbps") {
+                Ok(v) => v,
+                Err(e) => {
+                    emit_cli_error(json, &e);
+                    return 2;
+                }
+            };
+            let max_ul_mbps = match parse_f64_flag(tail, "--max-mbps") {
+                Ok(v) => v,
+                Err(e) => {
+                    emit_cli_error(json, &e);
+                    return 2;
+                }
+            };
+            if mode.is_none()
+                && iface.is_none()
+                && static_ul_mbps.is_none()
+                && min_ul_mbps.is_none()
+                && max_ul_mbps.is_none()
+            {
+                emit_cli_error(
+                    json,
+                    "Usage: cellctl shaper set --mode <off|static|phy_coupled> [--iface <IF>] [--static-mbps <F>] [--min-mbps <F>] [--max-mbps <F>]",
+                );
+                return 2;
+            }
+            call_domain_ipc(
+                &IpcRequest::ShaperSet {
+                    mode,
+                    iface,
+                    static_ul_mbps,
+                    min_ul_mbps,
+                    max_ul_mbps,
+                },
+                IPC_ACTION_TIMEOUT,
+                json,
+            )
+        }
+        "probe" => {
+            let pos = positional_args(tail, &[]);
+            if pos.len() < 2 {
+                emit_cli_error(json, "Usage: cellctl shaper probe <IFACE> <MBPS> [--json]");
+                return 2;
+            }
+            let iface = pos[0].clone();
+            let Ok(rate_mbps) = pos[1].parse::<f64>() else {
+                emit_cli_error(json, &format!("invalid mbps value {:?}", pos[1]));
+                return 2;
+            };
+            call_domain_ipc(
+                &IpcRequest::ShaperProbe { iface, rate_mbps },
+                IPC_ACTION_TIMEOUT,
+                json,
+            )
+        }
+        "detach" => {
+            let pos = positional_args(tail, &["--iface"]);
+            let Some(iface) = flag_value(tail, "--iface").or_else(|| pos.first().cloned()) else {
+                emit_cli_error(json, "Usage: cellctl shaper detach <IFACE> [--json]");
+                return 2;
+            };
+            call_domain_ipc(&IpcRequest::ShaperDetach { iface }, IPC_ACTION_TIMEOUT, json)
+        }
+        _ => {
+            emit_cli_error(
+                json,
+                "Usage: cellctl shaper <status|set|off|probe|detach> [--json]",
+            );
+            2
+        }
+    }
+}
+
+fn run_clat_cmd(args: &[String], json: bool) -> i32 {
+    let act = args.first().map(String::as_str).unwrap_or("status");
+    let tail = args.get(1..).unwrap_or(&[]);
+    match act {
+        "status" => call_domain_ipc(&IpcRequest::ClatStatus, IPC_QUICK_TIMEOUT, json),
+        "off" => call_domain_ipc(
+            &IpcRequest::ClatSet {
+                mode: Some("off".into()),
+                fallback_nat64_prefix: None,
+                iface: None,
+            },
+            IPC_ACTION_TIMEOUT,
+            json,
+        ),
+        "set" => {
+            let mode = flag_value(tail, "--mode");
+            let fallback_nat64_prefix = flag_value(tail, "--prefix");
+            let iface = flag_value(tail, "--iface");
+            if mode.is_none() && fallback_nat64_prefix.is_none() && iface.is_none() {
+                emit_cli_error(
+                    json,
+                    "Usage: cellctl clat set --mode <off|auto|forced> [--prefix <CIDR>] [--json]",
+                );
+                return 2;
+            }
+            call_domain_ipc(
+                &IpcRequest::ClatSet {
+                    mode,
+                    fallback_nat64_prefix,
+                    iface,
+                },
+                IPC_ACTION_TIMEOUT,
+                json,
+            )
+        }
+        "selftest" => call_domain_ipc(&IpcRequest::ClatSelftest, IPC_ACTION_TIMEOUT, json),
+        _ => {
+            emit_cli_error(json, "Usage: cellctl clat <status|set|off|selftest> [--json]");
+            2
+        }
+    }
+}
+
+fn run_slices_cmd(args: &[String], json: bool) -> i32 {
+    let act = args.first().map(String::as_str).unwrap_or("status");
+    let tail = args.get(1..).unwrap_or(&[]);
+    match act {
+        "status" | "list" => call_domain_ipc(&IpcRequest::SlicesStatus, IPC_QUICK_TIMEOUT, json),
+        "delete" => {
+            let pos = positional_args(tail, &["--id"]);
+            let Some(id) = flag_value(tail, "--id").or_else(|| pos.first().cloned()) else {
+                emit_cli_error(json, "Usage: cellctl slices delete <ID> [--json]");
+                return 2;
+            };
+            call_domain_ipc(&IpcRequest::SlicesDelete { id }, IPC_ACTION_TIMEOUT, json)
+        }
+        "reconcile" => call_domain_ipc(&IpcRequest::SlicesReconcile, IPC_ACTION_TIMEOUT, json),
+        _ => {
+            emit_cli_error(json, "Usage: cellctl slices <status|list|delete|reconcile> [--json]");
+            2
+        }
+    }
+}
+
+fn run_wg_cmd(args: &[String], json: bool) -> i32 {
+    let act = args.first().map(String::as_str).unwrap_or("status");
+    let tail = args.get(1..).unwrap_or(&[]);
+    match act {
+        "status" | "list" => call_domain_ipc(&IpcRequest::WgList, IPC_QUICK_TIMEOUT, json),
+        "keygen" => call_domain_ipc(&IpcRequest::WgKeygen, IPC_QUICK_TIMEOUT, json),
+        "import" => {
+            let name = flag_value(tail, "--name");
+            let enabled = tail.iter().any(|a| a == "--enable");
+            let pos = positional_args(tail, &["--name"]);
+            if pos.len() < 2 {
+                emit_cli_error(
+                    json,
+                    "Usage: cellctl wg import <ID> <CONF_PATH_OR_STRING> [--name <NAME>] [--json]",
+                );
+                return 2;
+            }
+            let id = Some(pos[0].clone());
+            let raw_conf = &pos[1];
+            let conf = if Path::new(raw_conf).is_file() {
+                match fs::read_to_string(raw_conf) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        emit_cli_error(json, &format!("read {raw_conf}: {e}"));
+                        return 1;
+                    }
+                }
+            } else {
+                raw_conf.clone()
+            };
+            call_domain_ipc(
+                &IpcRequest::WgImport {
+                    id,
+                    name,
+                    conf,
+                    enabled,
+                },
+                IPC_ACTION_TIMEOUT,
+                json,
+            )
+        }
+        "toggle" => {
+            let pos = positional_args(tail, &[]);
+            if pos.len() < 2 {
+                emit_cli_error(json, "Usage: cellctl wg toggle <ID> <on|off> [--json]");
+                return 2;
+            }
+            let id = pos[0].clone();
+            let enabled = match pos[1].to_ascii_lowercase().as_str() {
+                "on" | "1" | "true" | "enable" => true,
+                "off" | "0" | "false" | "disable" => false,
+                other => {
+                    emit_cli_error(json, &format!("invalid toggle state {other:?} (expected on|off)"));
+                    return 2;
+                }
+            };
+            call_domain_ipc(&IpcRequest::WgToggle { id, enabled }, IPC_ACTION_TIMEOUT, json)
+        }
+        "delete" => {
+            let pos = positional_args(tail, &["--id"]);
+            let Some(id) = flag_value(tail, "--id").or_else(|| pos.first().cloned()) else {
+                emit_cli_error(json, "Usage: cellctl wg delete <ID> [--json]");
+                return 2;
+            };
+            call_domain_ipc(&IpcRequest::WgDelete { id }, IPC_ACTION_TIMEOUT, json)
+        }
+        _ => {
+            emit_cli_error(
+                json,
+                "Usage: cellctl wg <status|list|keygen|import|toggle|delete> [--json]",
+            );
+            2
+        }
+    }
+}
+
+fn run_usb_cmd(args: &[String], json: bool) -> i32 {
+    let act = args.first().map(String::as_str).unwrap_or("status");
+    let tail = args.get(1..).unwrap_or(&[]);
+    match act {
+        "status" => call_domain_ipc(&IpcRequest::UsbStatus, IPC_QUICK_TIMEOUT, json),
+        "set-mode" => {
+            let pos = positional_args(tail, &["--mode"]);
+            let Some(mode) = flag_value(tail, "--mode").or_else(|| pos.first().cloned()) else {
+                emit_cli_error(
+                    json,
+                    "Usage: cellctl usb set-mode <gsi.ecm|gsi.mbim|gsi.rndis|ncm.0> [--json]",
+                );
+                return 2;
+            };
+            if !crate::dataplane::usb_gadget::SWITCHABLE_MODES.contains(&mode.as_str()) {
+                emit_cli_error(
+                    json,
+                    &format!(
+                        "invalid USB gadget mode {mode:?} (expected one of {})",
+                        crate::dataplane::usb_gadget::SWITCHABLE_MODES.join("|")
+                    ),
+                );
+                return 2;
+            }
+            call_domain_ipc(&IpcRequest::UsbSetMode { mode }, IPC_ACTION_TIMEOUT, json)
+        }
+        _ => {
+            emit_cli_error(json, "Usage: cellctl usb <status|set-mode> [--json]");
             2
         }
     }
@@ -2310,13 +2875,21 @@ mod tests {
                 with_radio: false,
             },
             "safe-mode" => IpcRequest::SafeModeStatus,
+            "esim" => IpcRequest::EsimStatus { slot: None },
+            "gnss" => IpcRequest::GnssStatus,
+            "ussd" => IpcRequest::UssdStatus,
+            "shaper" => IpcRequest::ShaperStatus,
+            "clat" => IpcRequest::ClatStatus,
+            "slices" => IpcRequest::SlicesStatus,
+            "wg" => IpcRequest::WgList,
+            "usb" => IpcRequest::UsbStatus,
             other => panic!("unmapped CLI domain in cli_domain_parity: {other}"),
         }
     }
 
     #[tokio::test]
     async fn cli_domain_parity() {
-        assert_eq!(CLI_DOMAINS.len(), 20, "CLI_DOMAINS must cover all 20 operational domains");
+        assert_eq!(CLI_DOMAINS.len(), 28, "CLI_DOMAINS must cover all 28 operational domains");
 
         // 1. Verify every domain parses cleanly without --json, with leading --json, and trailing --json.
         for &domain in CLI_DOMAINS {
@@ -2334,6 +2907,21 @@ mod tests {
                 .unwrap_or_else(|e| panic!("domain {domain} failed with trailing --json: {e}"));
             assert_eq!(trailing.command, domain);
             assert!(trailing.json);
+        }
+
+        // Verify v4.3.0 domain subcommand validation accepts valid actions and rejects unknown ones.
+        for (domain, ok_sub, bad_sub) in [
+            ("esim", "list", "bogus"),
+            ("gnss", "enable", "bogus"),
+            ("ussd", "cancel", "bogus"),
+            ("shaper", "off", "bogus"),
+            ("clat", "selftest", "bogus"),
+            ("slices", "reconcile", "bogus"),
+            ("wg", "keygen", "bogus"),
+            ("usb", "set-mode", "bogus"),
+        ] {
+            assert!(parse_cellctl_args(&[domain.into(), ok_sub.into(), "--json".into()]).is_ok());
+            assert!(parse_cellctl_args(&[domain.into(), bad_sub.into()]).is_err());
         }
 
         // 2. Dispatch representative read-only / status IPC requests for every domain
@@ -2361,13 +2949,29 @@ mod tests {
                     );
                 }
 
-                // Also verify secondary tunnel targets (cloudflared, tailscale) and dataplane profiles/config.
+                // Also verify secondary tunnel targets, dataplane/failover config, and v4.3.0 safe probes.
                 for extra in [
                     IpcRequest::TunnelStatus { tunnel: "cloudflared".into() },
                     IpcRequest::TunnelStatus { tunnel: "tailscale".into() },
                     IpcRequest::DataplaneProfiles,
                     IpcRequest::DataplaneConfigGet,
                     IpcRequest::FailoverConfigGet,
+                    IpcRequest::WgKeygen,
+                    IpcRequest::UssdCancel,
+                    IpcRequest::SlicesReconcile,
+                    IpcRequest::GnssSet { enabled: false, auto_sync: Some(false) },
+                    IpcRequest::ShaperSet {
+                        mode: Some("off".into()),
+                        iface: None,
+                        static_ul_mbps: None,
+                        min_ul_mbps: None,
+                        max_ul_mbps: None,
+                    },
+                    IpcRequest::ClatSet {
+                        mode: Some("off".into()),
+                        fallback_nat64_prefix: None,
+                        iface: None,
+                    },
                 ] {
                     let resp = crate::ipc::dispatch_ipc(app.clone(), extra, false).await;
                     assert!(resp.ok, "extra IPC probe failed: {:?}", resp.error);

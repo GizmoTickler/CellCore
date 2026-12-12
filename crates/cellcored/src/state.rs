@@ -506,6 +506,12 @@ pub struct DaemonSettings {
     pub sim_failback_mins: u64,
     #[serde(default)]
     pub antenna_labels: [String; 4],
+    #[serde(default)]
+    pub gnss_enabled: bool,
+    #[serde(default)]
+    pub gnss_auto_sync: bool,
+    #[serde(default)]
+    pub usb_gadget_mode: String,
 }
 
 impl Default for DaemonSettings {
@@ -547,6 +553,9 @@ impl Default for DaemonSettings {
             preferred_sim_slot: 0,
             sim_failback_mins: default_sim_failback_mins(),
             antenna_labels: Default::default(),
+            gnss_enabled: false,
+            gnss_auto_sync: false,
+            usb_gadget_mode: String::new(),
         }
     }
 }

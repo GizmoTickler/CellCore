@@ -206,7 +206,7 @@ const PROCS = [
 ];
 
 const PACKAGES = [
-  ["sdxpinn-cellcore", "3.2.0-1", "blocked"], ["base-files", "1562-r23809", "protected"], ["busybox", "1.36.1-1", "protected"], ["dnsmasq", "2.90-2", "protected"],
+  ["sdxpinn-cellcore", "4.3.0-1", "blocked"], ["base-files", "1562-r23809", "protected"], ["busybox", "1.36.1-1", "protected"], ["dnsmasq", "2.90-2", "protected"],
   ["dropbear", "2024.85-1", "protected"], ["firewall4", "2024-05-21-1", "protected"], ["kmod-nft-core", "5.15.150-1", "protected"], ["libc", "1.2.4-4", "protected"],
   ["mwan3", "2.11.13-1", "protected"], ["netifd", "2024-01-04-1", "protected"], ["nftables-json", "1.0.9-1", "protected"], ["opkg", "2022-02-24-2", "protected"],
   ["curl", "8.7.1-1", "none"], ["htop", "3.3.0-1", "none"], ["iperf3", "3.17.1-1", "none"], ["jq", "1.7.1-1", "none"], ["tailscale", "1.66.4-1", "none"],
@@ -283,6 +283,32 @@ const route = (dst, via, dev, table = "main", extra = {}) => ({ kind: "unicast",
 export const sysadminRoutes = {
   /* ── System ── */
   "/api/v1/system/maintenance": (ctx) => ({ scheduledReboot: { enabled: !empty(ctx), time: "04:30", days: ["sunday"] }, alerts: { smtpConfigured: !empty(ctx), recipient: empty(ctx) ? "" : "alerts@example.net" } }),
+  "/api/v1/system/usb-gadget": () => {
+    const usbGadget = {
+      present: true,
+      udc: "a600000.dwc3",
+      activeFunctions: ["gsi.ecm", "ffs.diag", "gser.0", "cser.dun.0", "ffs.adb"],
+      availableFunctions: ["cser.dun.0", "ffs.adb", "ffs.diag", "gser.0", "gsi.ecm", "gsi.mbim", "gsi.rndis", "ncm.0"],
+      activeMode: "gsi.ecm",
+      supportedModes: ["gsi.ecm", "gsi.mbim", "gsi.rndis", "ncm.0"],
+      adbEnabled: true,
+      preservedSlots: ["ffs.diag", "gser.0", "cser.dun.0", "ffs.adb"],
+      configuredMode: "gsi.ecm",
+    };
+    return {
+      status: "ok",
+      usbGadget,
+      present: usbGadget.present,
+      udc: usbGadget.udc,
+      activeFunctions: usbGadget.activeFunctions,
+      availableFunctions: usbGadget.availableFunctions,
+      activeMode: usbGadget.activeMode,
+      supportedModes: usbGadget.supportedModes,
+      adbEnabled: usbGadget.adbEnabled,
+      preservedSlots: usbGadget.preservedSlots,
+      configuredMode: usbGadget.configuredMode,
+    };
+  },
   "/api/v1/system/logs": logs,
   "/api/v1/notify": notify,
   "/api/v1/security/audit": posture,
@@ -354,18 +380,18 @@ export const sysadminRoutes = {
       status: "success",
       package: "sdxpinn-cellcore",
       installedVersion: `${ctx.version}-1`,
-      availableVersion: upd ? "3.3.0-1" : `${ctx.version}-1`,
+      availableVersion: upd ? "4.4.0-1" : `${ctx.version}-1`,
       updateAvailable: upd,
       listsAgeSecs: 5 * 3600,
       overlayFreeBytes: (ctx.scenario === "degraded" ? 9_100 : 71_420) * 1024,
       minOverlayBytes: 15 * 1024 * 1024,
-      state: { active: running, phase: running ? "installing" : "idle", package: "sdxpinn-cellcore", fromVersion: `${ctx.version}-1`, targetVersion: running ? "3.3.0-1" : null, startedAt: sec(ctx) - 21, updatedAt: sec(ctx) - 2 },
+      state: { active: running, phase: running ? "installing" : "idle", package: "sdxpinn-cellcore", fromVersion: `${ctx.version}-1`, targetVersion: running ? "4.4.0-1" : null, startedAt: sec(ctx) - 21, updatedAt: sec(ctx) - 2 },
     };
   },
   [`${A}/software/self-upgrade`]: (ctx) => ({
     status: "success",
-    state: { active: true, phase: "installing", package: "sdxpinn-cellcore", fromVersion: `${ctx.version}-1`, targetVersion: "3.3.0-1", startedAt: sec(ctx) - 21, updatedAt: sec(ctx) - 2 },
-    log: ["Downloading sdxpinn-cellcore_3.3.0-1_aarch64.ipk", "Signature of the package list verified", "Saving the current binary and console for rollback", "Installing sdxpinn-cellcore (3.3.0-1) to root..."],
+    state: { active: true, phase: "installing", package: "sdxpinn-cellcore", fromVersion: `${ctx.version}-1`, targetVersion: "4.4.0-1", startedAt: sec(ctx) - 21, updatedAt: sec(ctx) - 2 },
+    log: ["Downloading sdxpinn-cellcore_4.4.0-1_aarch64.ipk", "Signature of the package list verified", "Saving the current binary and console for rollback", "Installing sdxpinn-cellcore (4.4.0-1) to root..."],
   }),
   [`${A}/software/feeds`]: {
     customPath: "/etc/opkg/customfeeds.conf",
@@ -507,15 +533,15 @@ export function sysadminOverrides(base) {
   return {
     "/api/v1/system/ota": (ctx) => {
       const b = call("/api/v1/system/ota", ctx);
-      if (ctx.scenario === "update") return { ...b, availableVersion: "3.3.0", updateAvailable: true, state: "updateAvailable", lastChecked: sec(ctx) - 1200 };
+      if (ctx.scenario === "update") return { ...b, availableVersion: "4.4.0", updateAvailable: true, state: "updateAvailable", lastChecked: sec(ctx) - 1200 };
       if (ctx.scenario === "installing") {
         return {
           ...b,
-          availableVersion: "3.3.0",
+          availableVersion: "4.4.0",
           updateAvailable: true,
           state: "updateAvailable",
-          upgrade: { state: "running", target: "3.3.0", from: ctx.version, startedAt: sec(ctx) - 21 },
-          upgradeLog: ["Downloading cellcore_3.3.0_aarch64.ipk", "Signature of the package list verified", "Saving the current version for rollback", "Installing cellcore (3.3.0) to root..."],
+          upgrade: { state: "running", target: "4.4.0", from: ctx.version, startedAt: sec(ctx) - 21 },
+          upgradeLog: ["Downloading cellcore_4.4.0_aarch64.ipk", "Signature of the package list verified", "Saving the current version for rollback", "Installing cellcore (4.4.0) to root..."],
         };
       }
       return b;

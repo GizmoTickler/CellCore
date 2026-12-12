@@ -1,10 +1,11 @@
 import { useEffect, useState } from "react";
-import { QueryErrorBanner } from "@/components/ui";
+import { InspectorSheet, QueryErrorBanner } from "@/components/ui";
 import { controlAntennaAlign, getAntennaAlign } from "@/lib/api";
 import { useSubRoute } from "@/stores/route-store";
 import { useToastStore } from "@/stores/toast-store";
 import { holdTelemetry, useWsStore } from "@/stores/ws-store";
 import type { AntennaAlignState } from "@/types/cellcore";
+import { GnssCard } from "./aim/GnssCard";
 import { RooftopAimCockpit } from "./aim/RooftopAimCockpit";
 
 export function AntennaAimPage() {
@@ -14,6 +15,7 @@ export function AntennaAimPage() {
   const sendWsCommand = useWsStore((s) => s.sendWsCommand);
   const [leaseError, setLeaseError] = useState<unknown>(null);
   const [busyReset, setBusyReset] = useState(false);
+  const [gnssOpen, setGnssOpen] = useState(false);
 
   // Maintain 400ms fast-RF polling lease and keep telemetry open while on the rooftop
   useEffect(() => {
@@ -91,8 +93,24 @@ export function AntennaAimPage() {
         />
       )}
       <div data-aim-mode={aimSub}>
-        <RooftopAimCockpit align={align} onResetPeaks={onResetPeaks} busyReset={busyReset} />
+        <RooftopAimCockpit
+          align={align}
+          onResetPeaks={onResetPeaks}
+          busyReset={busyReset}
+          onOpenGnss={() => setGnssOpen(true)}
+        />
       </div>
+      <div className="hidden md:block">
+        <GnssCard />
+      </div>
+      <InspectorSheet
+        open={gnssOpen}
+        onClose={() => setGnssOpen(false)}
+        title="Built-In GNSS Receiver"
+        subtitle="QMI_LOC satellite fix & Tower Finder origin sync"
+      >
+        <GnssCard />
+      </InspectorSheet>
     </div>
   );
 }

@@ -1,4 +1,4 @@
-import { apiFetch, apiPostJson } from "./client";
+import { apiDeleteJson, apiFetch, apiPostJson } from "./client";
 
 export const getWarpStatus = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/vpn/warp");
 export const getWarpAccount = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/vpn/warp/account");
@@ -24,3 +24,61 @@ export const removeCloudflared = (body: Record<string, unknown> = {}) => apiPost
 
 export const getVpnPackages = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/vpn/packages");
 export const runVpnPackageAction = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/vpn/packages", body);
+
+export interface WireGuardPeerView {
+  publicKey: string;
+  hasPresharedKey: boolean;
+  endpoint?: string | null;
+  liveEndpoint?: string | null;
+  allowedIps: string[];
+  persistentKeepalive: number;
+  lastHandshake?: number | null;
+  handshakeAge?: number | null;
+  rxBytes: number;
+  txBytes: number;
+}
+
+export interface WireGuardTunnelView {
+  id: string;
+  name: string;
+  enabled: boolean;
+  hasPrivateKey: boolean;
+  publicKey: string;
+  addresses: string[];
+  mtu: number;
+  listenPort: number;
+  liveListenPort?: number | null;
+  fwmark: number;
+  routingMode: "split" | "full_tunnel" | string;
+  up: boolean;
+  rxBytes: number;
+  txBytes: number;
+  peers: WireGuardPeerView[];
+  exportedConf: string;
+}
+
+export interface WireGuardStatusResponse {
+  status: string;
+  kernelAvailable: boolean;
+  maxTunnels: number;
+  validIds: string[];
+  tunnels: WireGuardTunnelView[];
+}
+
+export interface WireGuardMutateResponse {
+  status: string;
+  privateKey?: string;
+  publicKey?: string;
+  tunnel?: WireGuardTunnelView;
+}
+
+export const getWireGuardStatus = () => apiFetch<WireGuardStatusResponse>("/api/v1/vpn/wireguard");
+export const mutateWireGuard = (body: Record<string, unknown>) =>
+  apiPostJson<WireGuardMutateResponse>("/api/v1/vpn/wireguard", body);
+export const toggleWireGuard = (id: string, enabled: boolean) =>
+  apiPostJson<{ status: string; tunnel: WireGuardTunnelView }>(
+    `/api/v1/vpn/wireguard/${encodeURIComponent(id)}/toggle`,
+    { enabled }
+  );
+export const deleteWireGuard = (id: string) =>
+  apiDeleteJson<{ status: string; id: string }>(`/api/v1/vpn/wireguard/${encodeURIComponent(id)}`);

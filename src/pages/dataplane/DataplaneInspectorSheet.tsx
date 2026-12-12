@@ -16,6 +16,14 @@ type Rec = Record<string, unknown>;
 const rec = (v: unknown): Rec => (v && typeof v === "object" ? (v as Rec) : {});
 const s = (v: unknown, fb = ""): string => (typeof v === "string" ? v : v != null ? String(v) : fb);
 
+const ETH_SPEED_OPTIONS = [
+  ["10000", "10000baseT Full (10G)"],
+  ["5000", "5000baseT Full (5G)"],
+  ["2500", "2500baseT Full (2.5G)"],
+  ["1000", "1000baseT Full (1G)"],
+  ["100", "100baseTX Full (100M)"],
+] as const;
+
 export function DataplaneInspectorSheet({ open, mode, profile, dpConfig, lanData, usageData, onClose }: {
   open: boolean; mode: DataplaneSheetMode; profile: Rec | null; dpConfig: Rec; lanData: Rec; usageData: Rec; onClose: () => void;
 }) {
@@ -127,6 +135,14 @@ export function DataplaneInspectorSheet({ open, mode, profile, dpConfig, lanData
     }
   };
 
+  const ethObjLive = rec(lanData.ethLink);
+  const rawSupported = Array.isArray(lanData.ethSupportedSpeeds)
+    ? lanData.ethSupportedSpeeds
+    : Array.isArray(ethObjLive.supportedSpeeds)
+      ? ethObjLive.supportedSpeeds
+      : [];
+  const ethSupported = rawSupported.map(String);
+  const ethMax = ethSupported.includes("10000") ? "10G" : ethSupported.includes("5000") ? "5G" : ethSupported.includes("2500") ? "2.5G" : "";
   const title = mode === "profile" ? (profile ? `Edit Profile (${s(profile.name, "APN")})` : "Add SIM / APN Profile") : mode === "lan" ? "Dataplane, IP Passthrough, DMZ & LAN Policy" : "Data Usage & Quota Alerts";
 
   return (
@@ -329,7 +345,7 @@ export function DataplaneInspectorSheet({ open, mode, profile, dpConfig, lanData
           </div>
 
           <div className="space-y-2.5 rounded-xl border border-rule p-3">
-            <div className="text-xs font-semibold text-ink">Edge LAN Policy (MTU, TTL/HL, DHCP DNS &amp; 2.5GbE Link)</div>
+            <div className="text-xs font-semibold text-ink">Edge LAN Policy (MTU, TTL/HL, DHCP DNS &amp; Multi-Gig Ethernet)</div>
             <div className="grid grid-cols-2 gap-2">
               <div className="flex items-center gap-1.5">
                 <input type="checkbox" checked={mtuEnabled} onChange={(e) => setMtuEnabled(e.target.checked)} aria-label="Enable WAN MTU override" />
@@ -374,11 +390,16 @@ export function DataplaneInspectorSheet({ open, mode, profile, dpConfig, lanData
               </button>
             </div>
             <div className="flex items-center justify-between gap-2">
-              <select value={ethLimit} onChange={(e) => setEthLimit(e.target.value)} className="og-input font-mono">
-                <option value="auto">2.5GbE Auto-Negotiate</option>
-                <option value="2500">2500baseT Full</option>
-                <option value="1000">1000baseT Full</option>
-                <option value="100">100baseTX Full</option>
+              <select aria-label="Ethernet link speed limit" value={ethLimit} onChange={(e) => setEthLimit(e.target.value)} className="og-input font-mono">
+                <option value="auto">{ethMax ? `Auto-Negotiate (up to ${ethMax})` : "Multi-Gig Auto-Negotiate"}</option>
+                {ETH_SPEED_OPTIONS.map(([val, lbl]) => {
+                  const unsupported = ethSupported.length > 0 && !ethSupported.includes(val);
+                  return (
+                    <option key={val} value={val} disabled={unsupported && ethLimit !== val}>
+                      {unsupported ? `${lbl} (unsupported)` : lbl}
+                    </option>
+                  );
+                })}
               </select>
               <button
                 type="button"

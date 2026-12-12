@@ -82,7 +82,18 @@ pub struct PhyCapacitySnapshot {
     /// `"idle_lte_anchor_5g_ready"` | `"active_5g_endc"` | `"active_5g_sa"` |
     /// `"lte_only"` | `"offline"`
     pub rrc_camp_posture: String,
+    /// `"CONNECTED"` | `"IDLE_CAMPED"`
+    #[serde(default)]
+    pub rrc_state: String,
     pub ul_power_headroom_db: Option<f64>,
+    #[serde(default)]
+    pub ul_max_tx_dbm: Option<f64>,
+    #[serde(default)]
+    pub ul_power_limited: bool,
+    #[serde(default)]
+    pub ul_ca_carriers: u8,
+    #[serde(default)]
+    pub ul_mimo_layers: u8,
     /// `"ipav5"` | `"sfe"` | `"software"`
     pub hw_offload_mode: String,
     pub hw_offload_pct: Option<f64>,
@@ -291,27 +302,131 @@ fn extract_mimo_rank(
     }
 }
 
-fn extract_ul_headroom_db(
+/// Extract numeric band identifier (`"n41"` -> `Some(41)`, `"B66"` -> `Some(66)`).
+fn parse_band_number(band: &str) -> Option<u16> {
+    let digits: String = band.chars().filter(char::is_ascii_digit).collect();
+    digits.parse::<u16>().ok()
+}
+
+/// True for TDD mid-band NR (`n41`, `n77`, `n78`) supporting Rel-17/18 PC1.5 HPUE (`29 dBm`)
+/// and `2×2 UL MIMO` on SDX75.
+fn is_tdd_midband_nr(band: &str) -> bool {
+    let trimmed = band.trim();
+    if !trimmed.starts_with(['n', 'N']) {
+        return false;
+    }
+    matches!(parse_band_number(trimmed), Some(41 | 77 | 78))
+}
+
+/// 3GPP Rel-17/18 UE max TX power ceiling (`dBm`) by band class:
+/// - **PC1.5 HPUE (`29.0 dBm`)** on TDD mid-band NR (`n41`, `n77`, `n78`)
+/// - **PC2 (`26.0 dBm`)** on other TDD NR bands and LTE `B41`
+/// - **PC3 (`23.0 dBm`)** on FDD bands
+fn band_max_tx_dbm(band: &str, duplex_mode: &str) -> f64 {
+    if is_tdd_midband_nr(band) {
+        return 29.0;
+    }
+    let trimmed = band.trim();
+    let num = parse_band_number(trimmed);
+    if is_tdd_band(trimmed, duplex_mode)
+        && (trimmed.starts_with(['n', 'N']) || num == Some(41))
+    {
+        return 26.0;
+    }
+    23.0
+}
+
+/// Resolve per-carrier UL MIMO spatial layers (`1` or `2`):
+/// honors explicit modem-reported `ul_mimo_layers` when present, and infers `2×2 UL MIMO`
+/// on TDD mid-band (`n41`/`n77`/`n78`) when SINR `>= 12 dB` and UL TX headroom `>= 3 dB`.
+fn resolve_carrier_ul_mimo(
+    band: &str,
+    explicit_ul_layers: Option<u8>,
+    sinr_db: Option<f64>,
+    ul_headroom_db: Option<f64>,
+) -> u8 {
+    if let Some(layers) = explicit_ul_layers
+        && layers > 0
+    {
+        return layers.clamp(1, 2);
+    }
+    if is_tdd_midband_nr(band)
+        && sinr_db.is_some_and(|s| s >= 12.0)
+        && ul_headroom_db.is_none_or(|h| h >= 3.0)
+    {
+        2
+    } else {
+        1
+    }
+}
+
+/// Derive RRC connection state (`"CONNECTED"` vs `"IDLE_CAMPED"`).
+fn derive_rrc_state(modem: &ModemSnapshot, phy: Option<&PhyDiagnostics>, registered: bool) -> &'static str {
+    if !registered {
+        return "IDLE_CAMPED";
+    }
+    if let Some(rrc) = phy.and_then(|p| p.rrc_state.as_ref()) {
+        let lower = rrc.state_name.trim().to_ascii_lowercase();
+        if lower.contains("idle") || lower.contains("inactive") || lower.contains("camp") {
+            return "IDLE_CAMPED";
+        }
+        if lower.contains("connect") || lower.contains("active") || rrc.state_code >= 2 {
+            return "CONNECTED";
+        }
+    }
+    if let Some(s) = modem.serving.as_ref() {
+        let st = s.state.trim().to_ascii_uppercase();
+        if st == "CONNECT" || st == "CONNECTED" {
+            return "CONNECTED";
+        }
+    }
+    "IDLE_CAMPED"
+}
+
+fn extract_ul_power_metrics(
     modem: &ModemSnapshot,
     phy: Option<&PhyDiagnostics>,
-) -> Option<f64> {
-    if let Some(d) = phy.and_then(|p| p.nr5g_tx_pwr_detail.as_ref()) {
-        return Some(f64::from(d.headroom_db.max(0)));
+    registered: bool,
+) -> (Option<f64>, Option<f64>) {
+    if !registered {
+        return (None, None);
     }
-    modem
+    // Determine primary UL band (prefer active PCC carrier, else serving cell / NSA NR band).
+    let primary_band = modem
+        .carriers
+        .iter()
+        .find(|c| c.role.eq_ignore_ascii_case("PCC") && !c.band.trim().is_empty())
+        .map(|c| (c.band.as_str(), ""))
+        .or_else(|| {
+            modem.serving.as_ref().map(|s| {
+                if let Some(nr) = s.nsa_nr5g_band.as_deref()
+                    && !nr.trim().is_empty()
+                    && nr.trim() != "-"
+                {
+                    (nr, "")
+                } else {
+                    (s.band.as_str(), s.duplex_mode.as_str())
+                }
+            })
+        });
+    let modeled_max = primary_band.map(|(b, d)| band_max_tx_dbm(b, d));
+
+    if let Some(d) = phy.and_then(|p| p.nr5g_tx_pwr_detail.as_ref()) {
+        let max_dbm = if d.max_dbm > 0 {
+            f64::from(d.max_dbm)
+        } else {
+            modeled_max.unwrap_or(23.0)
+        };
+        return (Some(round1(max_dbm)), Some(f64::from(d.headroom_db.max(0))));
+    }
+    let max_dbm = modeled_max.unwrap_or(23.0);
+    let headroom = modem
         .serving
         .as_ref()
         .and_then(|s| s.tx_power)
         .filter(|tx| tx.is_finite() && (-50.0..=30.0).contains(tx))
-        .map(|tx| {
-            // Assume PC2 HPUE (26 dBm) on TDD n41/n77/n78, PC3 (23 dBm) otherwise.
-            let max_dbm = modem
-                .serving
-                .as_ref()
-                .map(|s| if is_tdd_band(&s.band, &s.duplex_mode) { 26.0 } else { 23.0 })
-                .unwrap_or(23.0);
-            round1((max_dbm - tx).max(0.0))
-        })
+        .map(|tx| round1((max_dbm - tx).max(0.0)));
+    (modeled_max.map(round1), headroom)
 }
 
 fn derive_rrc_camp_posture(
@@ -402,9 +517,11 @@ fn compute_with_tracker(
 ) -> PhyCapacitySnapshot {
     let posture = derive_rrc_camp_posture(modem, dp, phy);
     let registered = posture != "offline";
+    let rrc_state = derive_rrc_state(modem, phy, registered);
     let sinr_db = extract_sinr_db(modem, dp);
     let mimo_rank = extract_mimo_rank(modem, phy, registered);
-    let ul_headroom_db = extract_ul_headroom_db(modem, phy);
+    let (ul_max_tx_dbm, ul_headroom_db) = extract_ul_power_metrics(modem, phy, registered);
+    let ul_power_limited = ul_headroom_db.is_some_and(|h| h <= UL_POWER_LIMITED_HEADROOM_DB);
 
     let dl_mcs_detail = phy.and_then(|p| p.nr5g_dl_mcs.as_ref());
     let ul_mcs_detail = phy.and_then(|p| p.nr5g_ul_mcs.as_ref());
@@ -446,6 +563,8 @@ fn compute_with_tracker(
 
     let mut active_carriers = 0usize;
     let mut scc_count = 0usize;
+    let mut ul_ca_carriers = 0u8;
+    let mut ul_mimo_layers = 0u8;
     let mut total_bw_mhz = 0.0f64;
     let mut dl_mbps = 0.0f64;
     let mut ul_mbps = 0.0f64;
@@ -473,8 +592,22 @@ fn compute_with_tracker(
 
                 if c.ul_configured || c.role.eq_ignore_ascii_case("PCC") {
                     let ul_bw = c.ul_bandwidth_mhz.unwrap_or(bw).max(0.0);
-                    let c_ul_rank = f64::from(c.ul_mimo_layers.unwrap_or(1).clamp(1, 2));
-                    ul_mbps += ul_bw * ul_ratio * c_ul_rank * ul_se * NR_UL_OVERHEAD * ul_bler_scale;
+                    if ul_bw > 0.0 {
+                        ul_ca_carriers = ul_ca_carriers.saturating_add(1);
+                        let c_ul_layers = resolve_carrier_ul_mimo(
+                            &c.band,
+                            c.ul_mimo_layers,
+                            c.sinr.or(sinr_db),
+                            ul_headroom_db,
+                        );
+                        ul_mimo_layers = ul_mimo_layers.max(c_ul_layers);
+                        ul_mbps += ul_bw
+                            * ul_ratio
+                            * f64::from(c_ul_layers)
+                            * ul_se
+                            * NR_UL_OVERHEAD
+                            * ul_bler_scale;
+                    }
                 }
             }
         } else if let Some(s) = modem.serving.as_ref() {
@@ -486,7 +619,18 @@ fn compute_with_tracker(
                 let ul_bw = s.ul_bandwidth_mhz.unwrap_or(bw).max(0.0);
                 dl_mbps +=
                     bw * dl_ratio * f64::from(mimo_rank.max(1)) * dl_se * NR_DL_OVERHEAD * dl_bler_scale;
-                ul_mbps += ul_bw * ul_ratio * ul_se * NR_UL_OVERHEAD * ul_bler_scale;
+                if ul_bw > 0.0 {
+                    ul_ca_carriers = ul_ca_carriers.saturating_add(1);
+                    let c_ul_layers =
+                        resolve_carrier_ul_mimo(&s.band, None, sinr_db, ul_headroom_db);
+                    ul_mimo_layers = ul_mimo_layers.max(c_ul_layers);
+                    ul_mbps += ul_bw
+                        * ul_ratio
+                        * f64::from(c_ul_layers)
+                        * ul_se
+                        * NR_UL_OVERHEAD
+                        * ul_bler_scale;
+                }
             }
             if let Some(nr_band) = s.nsa_nr5g_band.as_deref()
                 && !nr_band.trim().is_empty()
@@ -504,7 +648,20 @@ fn compute_with_tracker(
                         * dl_se
                         * NR_DL_OVERHEAD
                         * dl_bler_scale;
-                    ul_mbps += nr_bw * ul_ratio * ul_se * NR_UL_OVERHEAD * ul_bler_scale;
+                    ul_ca_carriers = ul_ca_carriers.saturating_add(1);
+                    let c_ul_layers = resolve_carrier_ul_mimo(
+                        nr_band,
+                        None,
+                        s.nsa_nr5g_sinr.or(sinr_db),
+                        ul_headroom_db,
+                    );
+                    ul_mimo_layers = ul_mimo_layers.max(c_ul_layers);
+                    ul_mbps += nr_bw
+                        * ul_ratio
+                        * f64::from(c_ul_layers)
+                        * ul_se
+                        * NR_UL_OVERHEAD
+                        * ul_bler_scale;
                 }
             }
         }
@@ -526,7 +683,12 @@ fn compute_with_tracker(
         ul_phy_ceiling_mbps: round1(ul_mbps),
         pre_congestion_signal: signal.to_string(),
         rrc_camp_posture: posture.to_string(),
+        rrc_state: rrc_state.to_string(),
         ul_power_headroom_db: ul_headroom_db.map(round1),
+        ul_max_tx_dbm,
+        ul_power_limited,
+        ul_ca_carriers,
+        ul_mimo_layers,
         hw_offload_mode: hw_offload_mode.to_string(),
         hw_offload_pct: hw_offload_pct.map(round1),
         active_carriers,
@@ -1001,7 +1163,12 @@ mod tests {
             ul_phy_ceiling_mbps: 118.2,
             pre_congestion_signal: "ul_power_limited".into(),
             rrc_camp_posture: "active_5g_sa".into(),
+            rrc_state: "CONNECTED".into(),
             ul_power_headroom_db: Some(1.5),
+            ul_max_tx_dbm: Some(29.0),
+            ul_power_limited: true,
+            ul_ca_carriers: 2,
+            ul_mimo_layers: 2,
             hw_offload_mode: "ipav5".into(),
             hw_offload_pct: Some(98.4),
             active_carriers: 2,
@@ -1043,7 +1210,12 @@ mod tests {
             ul_phy_ceiling_mbps: 100.0,
             pre_congestion_signal: "none".into(),
             rrc_camp_posture: "active_5g_sa".into(),
+            rrc_state: "CONNECTED".into(),
             ul_power_headroom_db: Some(8.0),
+            ul_max_tx_dbm: Some(29.0),
+            ul_power_limited: false,
+            ul_ca_carriers: 2,
+            ul_mimo_layers: 2,
             hw_offload_mode: "ipav5".into(),
             hw_offload_pct: Some(99.0),
             active_carriers: 2,
@@ -1065,5 +1237,72 @@ mod tests {
         let mut sig = base.clone();
         sig.pre_congestion_signal = "sinr_collapse".into();
         assert!(should_push_sse_update(&base, &sig));
+    }
+
+    #[test]
+    fn rel17_ul_ca_2x2_ul_mimo_pc15_hpue_and_rrc_state() {
+        let dp = DataplaneSnapshot::default();
+        let now = Instant::now();
+        let mut tr = PhyCapacityTracker::default();
+
+        // 2CC UL-CA: n41 100 MHz TDD (PCC, inferred 2x2 UL MIMO at SINR 20 dB + 9 dB headroom)
+        //          + n25 15 MHz FDD (UL SCC, 1x1 UL MIMO)
+        let mut m = nr_sa_modem("n41", "TDD", 100.0, 20.0, 4);
+        m.serving.as_mut().unwrap().tx_power = Some(20.0); // 29.0 - 20.0 = 9.0 dB headroom (PC1.5 HPUE)
+        m.carriers[0].ul_mimo_layers = None; // allow 2x2 UL MIMO inference on n41
+        m.carriers.push(CarrierComponent {
+            role: "SCC".into(),
+            arfcn: 396_000,
+            bandwidth_mhz: Some(15.0),
+            band: "n25".into(),
+            pcell_state: Some(2),
+            ul_configured: true,
+            ul_bandwidth_mhz: Some(15.0),
+            dl_mimo_layers: Some(4),
+            ul_mimo_layers: Some(1),
+            ..Default::default()
+        });
+        let phy = PhyDiagnostics {
+            nr5g_active_rank: Some(4),
+            nr5g_ul_mcs: Some(McsDetail { mcs: 20, mod_order: 2, modulation: "64QAM".into() }),
+            rrc_state: Some(RrcStateInfo { rat: "NR5G".into(), state_code: 2, state_name: "Connected".into() }),
+            ..Default::default()
+        };
+        let cap = compute_with_tracker(&m, &dp, Some(&phy), None, "ipav5", Some(99.0), &mut tr, now);
+        assert_eq!(cap.ul_ca_carriers, 2);
+        assert_eq!(cap.ul_mimo_layers, 2);
+        assert_eq!(cap.ul_max_tx_dbm, Some(29.0));
+        assert_eq!(cap.ul_power_headroom_db, Some(9.0));
+        assert!(!cap.ul_power_limited);
+        assert_eq!(cap.rrc_state, "CONNECTED");
+        // Expected UL:
+        // n41: 100 * 0.25 * 2 * 5.3320 * 0.92 = 245.272 Mbps
+        // n25:  15 * 1.00 * 1 * 5.3320 * 0.92 =  73.5816 Mbps
+        // Total = 318.9 Mbps
+        assert!((cap.ul_phy_ceiling_mbps - 318.9).abs() < 1.0, "{cap:?}");
+
+        // Power-limited on PC1.5 (tx=28 dBm -> 1 dB headroom <= 2 dB) drops inferred 2x2 UL MIMO to 1x1!
+        m.serving.as_mut().unwrap().tx_power = Some(28.0);
+        let cap_pl = compute_with_tracker(&m, &dp, Some(&phy), None, "ipav5", Some(99.0), &mut tr, now);
+        assert_eq!(cap_pl.ul_power_headroom_db, Some(1.0));
+        assert!(cap_pl.ul_power_limited);
+        assert_eq!(cap_pl.ul_mimo_layers, 1);
+        assert_eq!(cap_pl.pre_congestion_signal, "ul_power_limited");
+
+        // PC2 (26 dBm) on LTE B41 / TDD n79, PC3 (23 dBm) on FDD n71
+        assert_eq!(band_max_tx_dbm("n41", "TDD"), 29.0);
+        assert_eq!(band_max_tx_dbm("n77", "TDD"), 29.0);
+        assert_eq!(band_max_tx_dbm("n78", "TDD"), 29.0);
+        assert_eq!(band_max_tx_dbm("B41", "TDD"), 26.0);
+        assert_eq!(band_max_tx_dbm("n79", "TDD"), 26.0);
+        assert_eq!(band_max_tx_dbm("n71", "FDD"), 23.0);
+
+        // Idle camped RRC state
+        let phy_idle = PhyDiagnostics {
+            rrc_state: Some(RrcStateInfo { rat: "NR5G".into(), state_code: 1, state_name: "Idle".into() }),
+            ..Default::default()
+        };
+        let cap_idle = compute_with_tracker(&m, &dp, Some(&phy_idle), None, "ipav5", None, &mut tr, now);
+        assert_eq!(cap_idle.rrc_state, "IDLE_CAMPED");
     }
 }

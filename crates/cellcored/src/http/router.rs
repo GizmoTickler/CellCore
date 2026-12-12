@@ -193,7 +193,12 @@ pub(crate) fn build_router(ctx: HttpCtx) -> Router {
         .route("/api/v1/speedtest/history", get(handlers::get_speedtest_history).delete(handlers::delete_speedtest_history))
         .route("/api/v1/sms", get(handlers::get_sms_inbox).post(handlers::post_sms_send).delete(handlers::delete_sms))
         .route("/api/v1/system/internals", get(handlers::get_system_internals))
-        .route("/api/v1/system/usb-gadget", post(handlers::post_usb_gadget))
+        .route(
+            "/api/v1/system/usb-gadget",
+            get(crate::dataplane::usb_gadget::get_usb_gadget)
+                .put(crate::dataplane::usb_gadget::put_usb_gadget)
+                .post(handlers::post_usb_gadget),
+        )
         .route("/api/v1/system/reconcile", post(handlers::post_reconcile))
         .route("/api/v1/system/logs", get(handlers::get_logs))
         .route("/api/v1/system/maintenance", get(handlers::get_maintenance).post(handlers::post_maintenance))
@@ -222,8 +227,14 @@ pub(crate) fn build_router(ctx: HttpCtx) -> Router {
         .route("/api/v1/auth/logout", post(handlers::post_logout))
         .merge(crate::admin::routes())
         .merge(crate::secroutes::routes())
+        .merge(crate::esim::routes())
+        .merge(crate::qmi::loc::routes())
+        .merge(crate::qmi::ussd::routes())
         .merge(crate::vpn::routes())
         .merge(crate::dataplane::routes())
+        .merge(crate::dataplane::ul_shaper::routes())
+        .merge(crate::dataplane::clat::routes())
+        .merge(crate::dataplane::multipdn::routes())
         .merge(crate::dataplane::firewall_nft::routes())
         .merge(crate::dataplane::dhcp_lan::routes())
         .merge(crate::obs::routes())

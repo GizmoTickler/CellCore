@@ -5,12 +5,15 @@
 pub mod codec;
 pub mod dms;
 pub mod dsp;
+pub mod loc;
 pub mod nas;
 pub mod pdc;
 pub mod qrtr;
 pub mod uim;
+pub mod ussd;
 pub mod wda;
 pub mod wds;
+pub mod wms;
 
 use std::{fmt, future::Future, pin::Pin, time::Duration};
 
@@ -21,7 +24,9 @@ pub const SVC_DMS: u32 = 0x02;
 pub const SVC_NAS: u32 = 0x03;
 pub const SVC_QOS: u32 = 0x04;
 pub const SVC_WMS: u32 = 0x05;
+pub const SVC_VOICE: u32 = 0x09;
 pub const SVC_UIM: u32 = 0x0B;
+pub const SVC_LOC: u32 = 0x10;
 pub const SVC_SAR: u32 = 0x11;
 pub const SVC_TS: u32 = 0x17;
 pub const SVC_TMD: u32 = 0x18;

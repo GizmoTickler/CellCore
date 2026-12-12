@@ -249,3 +249,143 @@ export const runNetInterfaceAction = (body: NetInterfaceActionReq) =>
 export const getNetRoutes = <T = NetRoutesResponse>() => apiFetch<T>("/api/v1/admin/network/routes");
 export const getNetNeighbours = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/admin/network/neighbours");
 export const getNetConnections = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/admin/network/connections");
+
+// PHY-Coupled UL Smart Queue (/api/v1/dataplane/shaper)
+export interface QdiscInfo {
+  ifindex: number;
+  kind: string;
+  handle: number;
+  parent: number;
+  bytes: number;
+  packets: number;
+  drops: number;
+  overlimits: number;
+  qlen: number;
+  backlog: number;
+}
+
+export interface UlShaperConfig {
+  mode: "off" | "static" | "phy_coupled" | string;
+  iface?: string | null;
+  staticUlMbps: number;
+  minUlMbps: number;
+  maxUlMbps: number;
+  headroomFactor: number;
+  rttInflationMs: number;
+  ecn: boolean;
+}
+
+export interface UlShaperRuntime {
+  active: boolean;
+  iface: string | null;
+  backend: "cake" | "tbf_fq_codel" | "none" | string;
+  targetUlMbps: number;
+  appliedUlMbps: number;
+  lastPhyCeilingMbps: number;
+  lastPreCongestionSignal: string;
+  lastRttInflationMs: number | null;
+  backedOff: boolean;
+  updatedAtMs: number;
+  lastError: string | null;
+  qdiscs: QdiscInfo[];
+}
+
+export interface UlShaperResponse {
+  status: string;
+  config: UlShaperConfig;
+  runtime: UlShaperRuntime;
+}
+
+export const getUlShaperStatus = () => apiFetch<UlShaperResponse>("/api/v1/dataplane/shaper");
+export const saveUlShaperConfig = (body: UlShaperConfig) =>
+  apiPutJson<UlShaperResponse>("/api/v1/dataplane/shaper", body);
+
+// Stateless 464XLAT CLAT (/api/v1/dataplane/clat)
+export interface ClatConfig {
+  mode: "off" | "auto" | "forced" | string;
+  iface: string;
+  fallbackNat64Prefix: string;
+}
+
+export interface ClatRuntime {
+  active: boolean;
+  iface: string;
+  wanIface: string | null;
+  localV4: string | null;
+  localV6: string | null;
+  nat64Prefix: string | null;
+  nat64Source: "pref64" | "rfc7050" | "fallback" | "none" | string;
+  mtu: number | null;
+  txV4ToV6Packets: number;
+  rxV6ToV4Packets: number;
+  translateErrors: number;
+  updatedAtMs: number;
+  lastError: string | null;
+}
+
+export interface ClatResponse {
+  status: string;
+  config: ClatConfig;
+  runtime: ClatRuntime;
+}
+
+export const getClatStatus = () => apiFetch<ClatResponse>("/api/v1/dataplane/clat");
+export const saveClatConfig = (body: ClatConfig) =>
+  apiPutJson<ClatResponse>("/api/v1/dataplane/clat", body);
+
+// Multi-PDN 802.1Q VLAN Slices (/api/v1/dataplane/slices*)
+export interface PdnSliceConfig {
+  id: string;
+  name: string;
+  enabled: boolean;
+  profileIndex: number;
+  ipFamily: "ipv4" | "ipv6" | "ipv4v6" | string;
+  muxId: number;
+  vlanId: number;
+  parentIface: "eth0" | "br-lan" | string;
+  forwardingMode: "nat" | "ippt" | string;
+  ipptMac?: string | null;
+  subnetCidr?: string | null;
+}
+
+export interface PdnSlicesConfig {
+  slices: PdnSliceConfig[];
+}
+
+export interface PdnSliceRuntime {
+  id: string;
+  enabled: boolean;
+  vlanIface: string;
+  rmnetIface: string;
+  routeTable: number;
+  rulePriority: number;
+  active: boolean;
+  lastError: string | null;
+  updatedAtMs: number;
+}
+
+export interface PdnSlicesResponse {
+  status: string;
+  config: PdnSlicesConfig;
+  runtime: PdnSliceRuntime[];
+}
+
+export interface PdnSliceUpsertResponse {
+  status: string;
+  slice: PdnSliceConfig;
+  runtime: PdnSliceRuntime[];
+}
+
+export interface PdnSliceDeleteResponse {
+  status: string;
+  deleted: string;
+  runtime: PdnSliceRuntime[];
+}
+
+export const getPdnSlices = () => apiFetch<PdnSlicesResponse>("/api/v1/dataplane/slices");
+export const replacePdnSlices = (body: PdnSlicesConfig) =>
+  apiPutJson<PdnSlicesResponse>("/api/v1/dataplane/slices", body);
+export const upsertPdnSlice = (id: string, body: PdnSliceConfig) =>
+  apiPostJson<PdnSliceUpsertResponse>(`/api/v1/dataplane/slices/${encodeURIComponent(id)}`, body);
+export const deletePdnSlice = (id: string) =>
+  apiDeleteJson<PdnSliceDeleteResponse>(`/api/v1/dataplane/slices/${encodeURIComponent(id)}`);

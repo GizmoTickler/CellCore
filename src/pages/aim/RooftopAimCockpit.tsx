@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Crosshair, RotateCcw, Smartphone, Sun, Vibrate, Volume2, VolumeX } from "lucide-react";
+import { Crosshair, RotateCcw, Satellite, Smartphone, Sun, Vibrate, Volume2, VolumeX } from "lucide-react";
 import { StatusPill } from "@/components/shell/OrbitalPrimitives";
 import { controlAntennaAlign, getAntennaAlign } from "@/lib/api";
 import { fmtSigned, NO_DATA } from "@/lib/format";
@@ -31,10 +31,12 @@ export function RooftopAimCockpit({
   align,
   onResetPeaks,
   busyReset,
+  onOpenGnss,
 }: {
   align: AntennaAlignState | null;
   onResetPeaks: () => Promise<void>;
   busyReset: boolean;
+  onOpenGnss?: () => void;
 }) {
   const modem = useWsStore((s) => s.modem);
   const signalHistory = useWsStore((s) => s.signalHistory);
@@ -248,6 +250,17 @@ export function RooftopAimCockpit({
           >
             <Smartphone className="h-3.5 w-3.5" aria-hidden />
           </button>
+          {onOpenGnss && (
+            <button
+              type="button"
+              onClick={onOpenGnss}
+              className="og-btn og-btn-sm !px-2 md:hidden"
+              aria-label="Open Built-In GNSS Receiver"
+              title="Built-In GNSS"
+            >
+              <Satellite className="h-3.5 w-3.5" aria-hidden />
+            </button>
+          )}
           <StatusPill tone={scoreTone} mono>
             {align?.servingBand || modem?.serving?.band || "—"} · PCI {align?.servingPci ?? modem?.serving?.pci ?? "—"}
           </StatusPill>

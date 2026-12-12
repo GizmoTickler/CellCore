@@ -77,6 +77,18 @@ pub struct Bundle {
     /// Native LAN / static-route / DHCP / IPPT configuration (`/etc/cellcore/network.json`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<crate::dataplane::dhcp_lan::NetworkConfig>,
+    /// PHY-coupled adaptive uplink smart queue config (`/etc/cellcore/ul_shaper.json`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ul_shaper: Option<crate::dataplane::ul_shaper::UlShaperConfig>,
+    /// Stateless 464XLAT (CLAT) configuration (`/etc/cellcore/clat.json`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clat: Option<crate::dataplane::clat::ClatConfig>,
+    /// Multi-PDN 5G SA 802.1Q VLAN slice configuration (`/etc/cellcore/slices.json`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slices: Option<crate::dataplane::multipdn::PdnSlicesConfig>,
+    /// Kernel WireGuard tunnels (`/etc/cellcore/wireguard.json`); keys redacted unless authorized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wireguard: Option<crate::vpn::wireguard::WireGuardStore>,
     /// Legacy profile values normalised when the bundle was read (not part of
     /// the file): reported with the restore.
     #[serde(skip)]
@@ -152,6 +164,12 @@ pub struct Policy {
     pub dns_servers: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eth_link_speed: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gnss_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gnss_auto_sync: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usb_gadget_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -244,11 +262,15 @@ pub enum Item {
     RadioTuning,
     Firewall,
     Network,
+    UlShaper,
+    Clat,
+    Slices,
+    Wireguard,
 }
 
 /// Apply order: non-radio first, radio-affecting next, raw radio last
 /// (carrier firmware, then mode, then bands, then cell lock, then dataplane & tuning).
-pub const APPLY_ORDER: [Item; 16] = [
+pub const APPLY_ORDER: [Item; 20] = [
     Item::Preferences,
     Item::Latency,
     Item::Quecwatch,
@@ -257,6 +279,10 @@ pub const APPLY_ORDER: [Item; 16] = [
     Item::Policy,
     Item::Firewall,
     Item::Network,
+    Item::UlShaper,
+    Item::Clat,
+    Item::Slices,
+    Item::Wireguard,
     Item::Profiles,
     Item::CellLockSchedule,
     Item::RadioMbn,
@@ -278,6 +304,10 @@ impl Item {
             Item::Policy => "policy",
             Item::Firewall => "firewall",
             Item::Network => "network",
+            Item::UlShaper => "ulShaper",
+            Item::Clat => "clat",
+            Item::Slices => "slices",
+            Item::Wireguard => "wireguard",
             Item::Profiles => "profiles",
             Item::CellLockSchedule => "cellLockSchedule",
             Item::RadioMbn => "radio.mbn",
@@ -300,9 +330,13 @@ impl Item {
             Item::Quecwatch => "Health watch (LinkWatch)",
             Item::Maintenance => "Scheduled reboot & alert recipient",
             Item::DataUsage => "Data plan (cycle day, quota)",
-            Item::Policy => "TTL · MTU · DNS policy",
+            Item::Policy => "TTL · MTU · DNS · GNSS · USB policy",
             Item::Firewall => "Firewall (nftables rules & port forwards)",
             Item::Network => "LAN · static routes · DHCP",
+            Item::UlShaper => "Uplink Smart Queue (UL shaper)",
+            Item::Clat => "464XLAT (CLAT IPv6-only transition)",
+            Item::Slices => "Multi-PDN 802.1Q VLAN slices",
+            Item::Wireguard => "WireGuard tunnels",
             Item::Profiles => "APN profiles",
             Item::CellLockSchedule => "Cell-lock schedule",
             Item::RadioMbn => "Carrier firmware (MBN) selection",
@@ -352,6 +386,32 @@ fn band_list_ok(v: &[String]) -> bool {
 
 fn lock_params_ok(s: &str) -> bool {
     s.len() <= 64 && s.bytes().all(|c| c.is_ascii_digit() || c == b',')
+}
+
+fn validate_wireguard_store(wg: &crate::vpn::wireguard::WireGuardStore) -> Result<(), String> {
+    if wg.tunnels.len() > crate::vpn::wireguard::MAX_TUNNELS {
+        return Err(format!(
+            "at most {} WireGuard tunnels are allowed",
+            crate::vpn::wireguard::MAX_TUNNELS
+        ));
+    }
+    let dummy_key = crate::vpn::wg_netlink::key_to_base64(&[1u8; 32]);
+    let mut seen_ids = std::collections::HashSet::new();
+    for t in &wg.tunnels {
+        let mut cand = t.clone();
+        if cand.private_key.trim().is_empty() {
+            if !cand.public_key.trim().is_empty() {
+                crate::vpn::wg_netlink::key_from_base64(&cand.public_key)
+                    .map_err(|e| format!("invalid interface publicKey: {e}"))?;
+            }
+            cand.private_key = dummy_key.clone();
+        }
+        crate::vpn::wireguard::normalize_and_validate_tunnel(&mut cand)?;
+        if !seen_ids.insert(cand.id.clone()) {
+            return Err(format!("duplicate WireGuard tunnel id {}", cand.id));
+        }
+    }
+    Ok(())
 }
 
 pub fn parse_bundle(bytes: &[u8]) -> Result<Bundle, Vec<String>> {
@@ -454,8 +514,15 @@ pub fn validate(b: &Bundle) -> Result<(), Vec<String>> {
         &mut e,
         po.eth_link_speed
             .as_deref()
-            .is_none_or(|s| matches!(s, "auto" | "10" | "100" | "1000")),
-        "policy.ethLinkSpeed must be auto, 10, 100, or 1000",
+            .is_none_or(|s| matches!(s, "auto" | "10" | "100" | "1000" | "2500" | "5000" | "10000")),
+        "policy.ethLinkSpeed must be auto, 10, 100, 1000, 2500, 5000, or 10000",
+    );
+    need(
+        &mut e,
+        po.usb_gadget_mode
+            .as_deref()
+            .is_none_or(|s| matches!(s, "" | "gsi.ecm" | "gsi.mbim" | "gsi.rndis" | "ncm.0")),
+        "policy.usbGadgetMode must be empty or one of gsi.ecm, gsi.mbim, gsi.rndis, ncm.0",
     );
     need(&mut e, b.profiles.len() <= MAX_PROFILES, "too many profiles");
     let mut names = std::collections::HashSet::new();
@@ -553,6 +620,26 @@ pub fn validate(b: &Bundle) -> Result<(), Vec<String>> {
     {
         e.push(format!("network: {msg}"));
     }
+    if let Some(shaper) = &b.ul_shaper
+        && let Err(msg) = crate::dataplane::ul_shaper::validate_ul_shaper_config(shaper)
+    {
+        e.push(format!("ulShaper: {msg}"));
+    }
+    if let Some(clat) = &b.clat
+        && let Err(msg) = crate::dataplane::clat::validate_clat_config(clat)
+    {
+        e.push(format!("clat: {msg}"));
+    }
+    if let Some(slices) = &b.slices
+        && let Err(msg) = crate::dataplane::multipdn::validate_slices_config(slices)
+    {
+        e.push(format!("slices: {msg}"));
+    }
+    if let Some(wg) = &b.wireguard
+        && let Err(msg) = validate_wireguard_store(wg)
+    {
+        e.push(format!("wireguard: {msg}"));
+    }
     if e.is_empty() { Ok(()) } else { Err(e) }
 }
 
@@ -640,8 +727,22 @@ async fn read_radio(app: &AppState) -> Option<Radio> {
 
 // ───────────────────────────── Export ─────────────────────────────
 
-/// Snapshot of the current configuration in bundle form.
+/// Snapshot of the current configuration in bundle form (secrets always redacted).
 pub async fn collect(app: &AppState, include_identifiers: bool, with_radio: bool) -> Bundle {
+    collect_with_secrets(app, include_identifiers, false, with_radio).await
+}
+
+/// Snapshot of the current configuration in bundle form.
+///
+/// Raw WireGuard private/preshared keys are exported ONLY when `include_secrets`
+/// is explicitly `true`. GNSS coordinates and eSIM EIDs are never exported;
+/// SIM ICCID/IMEI identifiers are omitted unless `include_identifiers` is `true`.
+pub async fn collect_with_secrets(
+    app: &AppState,
+    include_identifiers: bool,
+    include_secrets: bool,
+    with_radio: bool,
+) -> Bundle {
     let s = app.settings.read().await.clone();
     let du = app.data_usage.read().await.clone();
     let recipient = fs::read_to_string(crate::paths::p(RECIPIENT_PATH)).unwrap_or_default().trim().to_string();
@@ -677,6 +778,10 @@ pub async fn collect(app: &AppState, include_identifiers: bool, with_radio: bool
             crate::dataplane::dhcp_lan::sanitize_network_config(&mut net);
             net
         });
+    let ul_shaper = Some(crate::dataplane::ul_shaper::load_ul_shaper_config());
+    let clat = Some(crate::dataplane::clat::load_clat_config());
+    let slices = Some(crate::dataplane::multipdn::load_slices_config());
+    let wireguard = Some(crate::vpn::wireguard::export_for_backup(include_secrets));
     let radio_tuning = if with_radio {
         crate::radio_tuning::read_tuning_snapshot(app)
             .await
@@ -733,6 +838,9 @@ pub async fn collect(app: &AppState, include_identifiers: bool, with_radio: bool
             mtu: s.mtu_value,
             dns_servers: s.custom_dns.clone(),
             eth_link_speed: Some(s.eth_link_speed.clone()),
+            gnss_enabled: Some(s.gnss_enabled),
+            gnss_auto_sync: Some(s.gnss_auto_sync),
+            usb_gadget_mode: Some(s.usb_gadget_mode.clone()),
         },
         profiles,
         cell_lock_schedule: CellLockSchedule {
@@ -751,6 +859,10 @@ pub async fn collect(app: &AppState, include_identifiers: bool, with_radio: bool
         radio_tuning,
         firewall,
         network,
+        ul_shaper,
+        clat,
+        slices,
+        wireguard,
         legacy_notes: Vec::new(),
     }
 }
@@ -785,6 +897,23 @@ pub fn item_value(b: &Bundle, item: Item) -> Option<Value> {
         Item::RadioTuning => json!(b.radio_tuning.as_ref()?),
         Item::Firewall => json!(b.firewall.as_ref()?),
         Item::Network => json!(b.network.as_ref()?),
+        Item::UlShaper => json!(b.ul_shaper.as_ref()?),
+        Item::Clat => json!(b.clat.as_ref()?),
+        Item::Slices => json!(b.slices.as_ref()?),
+        Item::Wireguard => {
+            let mut wg = b.wireguard.as_ref()?.clone();
+            for t in &mut wg.tunnels {
+                if !t.private_key.is_empty() {
+                    t.private_key = "[redacted]".into();
+                }
+                for p in &mut t.peers {
+                    if p.preshared_key.is_some() {
+                        p.preshared_key = Some("[redacted]".into());
+                    }
+                }
+            }
+            json!(wg)
+        }
     })
 }
 
@@ -848,9 +977,13 @@ pub fn preview(current: &Bundle, wanted: &Bundle) -> Vec<ItemPreview> {
             let mut applicable = want.is_some();
             if want.is_none() {
                 note = Some(match item {
-                    Item::Dataplane | Item::Firewall | Item::Network => {
-                        "Not included in this legacy bundle".into()
-                    }
+                    Item::Dataplane
+                    | Item::Firewall
+                    | Item::Network
+                    | Item::UlShaper
+                    | Item::Clat
+                    | Item::Slices
+                    | Item::Wireguard => "Not included in this legacy bundle".into(),
                     Item::RadioTuning => "Not in this bundle (legacy export or modem did not answer)".into(),
                     _ => "Not in this bundle (the modem did not answer at export time)".into(),
                 });
@@ -1091,6 +1224,36 @@ impl Applier for HandlerApplier {
                     let eth = json!({ "action": "eth_limit", "limit": limit });
                     outcome(handlers::post_network_lan(st(), req(eth)?).await).await?;
                 }
+                if p.gnss_enabled.is_some() || p.gnss_auto_sync.is_some() {
+                    let en = match p.gnss_enabled {
+                        Some(v) => v,
+                        None => self.ctx.app.settings.read().await.gnss_enabled,
+                    };
+                    crate::qmi::loc::set_gnss_enabled(&self.ctx.app, en, p.gnss_auto_sync).await?;
+                }
+                if let Some(ref mode) = p.usb_gadget_mode {
+                    if mode.is_empty() {
+                        let mut s = self.ctx.app.settings.write().await;
+                        s.usb_gadget_mode.clear();
+                        save_json_atomic(&format!("{ETC_QM_DIR}/settings.json"), &*s, 0o600)?;
+                    } else if crate::dataplane::usb_gadget::inspect_usb_gadget().present {
+                        let mode_owned = mode.clone();
+                        let status = crate::paths::spawn_blocking(move || {
+                            crate::dataplane::usb_gadget::switch_usb_gadget_mode_fs(&mode_owned)
+                        })
+                        .await
+                        .map_err(|e| format!("usb gadget switch task failed: {e}"))??;
+                        let mut s = self.ctx.app.settings.write().await;
+                        s.usb_gadget_mode = status.active_mode.clone();
+                        save_json_atomic(&format!("{ETC_QM_DIR}/settings.json"), &*s, 0o600)?;
+                        drop(s);
+                        self.ctx.app.internals.write().await.usb_udc = status.udc;
+                    } else {
+                        let mut s = self.ctx.app.settings.write().await;
+                        s.usb_gadget_mode = mode.clone();
+                        save_json_atomic(&format!("{ETC_QM_DIR}/settings.json"), &*s, 0o600)?;
+                    }
+                }
             }
             Item::Profiles => {
                 let existing = list_profiles().await;
@@ -1253,6 +1416,26 @@ impl Applier for HandlerApplier {
                 crate::dataplane::dhcp_lan::save_network_config(net)?;
                 let _ = crate::dataplane::dhcp_lan::sync_ippt_to_dataplane_and_firewall(&net.ippt).await;
             }
+            Item::UlShaper => {
+                let shaper = b.ul_shaper.as_ref().ok_or("no ulShaper section")?;
+                crate::dataplane::ul_shaper::validate_ul_shaper_config(shaper)?;
+                crate::dataplane::ul_shaper::save_ul_shaper_config(shaper)?;
+            }
+            Item::Clat => {
+                let clat = b.clat.as_ref().ok_or("no clat section")?;
+                crate::dataplane::clat::validate_clat_config(clat)?;
+                crate::dataplane::clat::save_clat_config(clat)?;
+            }
+            Item::Slices => {
+                let slices = b.slices.as_ref().ok_or("no slices section")?;
+                crate::dataplane::multipdn::validate_slices_config(slices)?;
+                crate::dataplane::multipdn::save_slices_config(slices)?;
+            }
+            Item::Wireguard => {
+                let wg = b.wireguard.clone().ok_or("no wireguard section")?;
+                validate_wireguard_store(&wg)?;
+                crate::vpn::wireguard::import_from_backup(wg)?;
+            }
             Item::Dataplane => {
                 let dp = b.dataplane.clone().ok_or("no dataplane section")?;
                 crate::dataplane::apply_config_from_backup(&self.ctx.app, dp).await?;
@@ -1327,11 +1510,20 @@ fn export_wants_identifiers(q: &ExportQuery) -> bool {
     q.identifiers.as_deref().is_some_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "false" | "no" | "off"))
 }
 
+/// Only an explicit opt-in (`1`, `true`, `yes`, `on`) includes WireGuard raw secrets.
+fn export_wants_secrets(q: &ExportQuery) -> bool {
+    q.secrets
+        .as_deref()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportQuery {
     #[serde(default)]
     identifiers: Option<String>,
+    #[serde(default)]
+    secrets: Option<String>,
 }
 
 async fn get_export(
@@ -1340,12 +1532,22 @@ async fn get_export(
     Query(q): Query<ExportQuery>,
 ) -> Response {
     let ids = export_wants_identifiers(&q);
+    let secrets = export_wants_secrets(&q);
     // Defense-in-depth RBAC check: read-only tokens must never export config backups
     // (which include firewall, LAN, and profile data gated by READ_DENY).
-    if who.as_ref().and_then(|w| w.token.as_ref()).is_some_and(|t| t.kind == crate::tokens::TokenKind::Read) {
-        return fail(StatusCode::FORBIDDEN, "Read-only tokens cannot export configuration backups", None);
+    if let Some(tok) = who.as_ref().and_then(|w| w.token.as_ref()) {
+        if tok.kind == crate::tokens::TokenKind::Read {
+            return fail(StatusCode::FORBIDDEN, "Read-only tokens cannot export configuration backups", None);
+        }
+        if secrets {
+            return fail(
+                StatusCode::FORBIDDEN,
+                "API tokens cannot export WireGuard private/preshared keys; use an interactive admin session",
+                None,
+            );
+        }
     }
-    let bundle = collect(&ctx.app, ids, true).await;
+    let bundle = collect_with_secrets(&ctx.app, ids, secrets, true).await;
     let Ok(body) = serde_json::to_vec_pretty(&bundle) else {
         return fail(StatusCode::INTERNAL_SERVER_ERROR, "serialize failed", None);
     };
@@ -1511,6 +1713,9 @@ pub mod tests {
                 mtu: None,
                 dns_servers: Some(vec!["1.1.1.1".into()]),
                 eth_link_speed: None,
+                gnss_enabled: None,
+                gnss_auto_sync: None,
+                usb_gadget_mode: None,
             },
             profiles: vec![Profile {
                 name: "T-Mobile".into(),
@@ -1553,6 +1758,10 @@ pub mod tests {
             radio_tuning: None,
             firewall: None,
             network: None,
+            ul_shaper: None,
+            clat: None,
+            slices: None,
+            wireguard: None,
             legacy_notes: Vec::new(),
         }
     }
@@ -1783,7 +1992,7 @@ pub mod tests {
 
     #[test]
     fn identifiers_flag_fails_closed() {
-        let q = |v: Option<&str>| ExportQuery { identifiers: v.map(str::to_string) };
+        let q = |v: Option<&str>| ExportQuery { identifiers: v.map(str::to_string), secrets: None };
         for on in ["1", "true", "TRUE", "yes", "on", " 1", "2"] {
             assert!(export_wants_identifiers(&q(Some(on))), "{on:?}");
         }
@@ -1791,6 +2000,15 @@ pub mod tests {
             assert!(!export_wants_identifiers(&q(Some(off))), "{off:?}");
         }
         assert!(!export_wants_identifiers(&q(None)));
+
+        let qs = |v: Option<&str>| ExportQuery { identifiers: None, secrets: v.map(str::to_string) };
+        for on in ["1", "true", "TRUE", "yes", "on", " 1 "] {
+            assert!(export_wants_secrets(&qs(Some(on))), "{on:?}");
+        }
+        for off in ["", "0", "false", "False", "no", "off", "2", "maybe"] {
+            assert!(!export_wants_secrets(&qs(Some(off))), "{off:?}");
+        }
+        assert!(!export_wants_secrets(&qs(None)));
     }
 
     #[test]
@@ -1890,12 +2108,21 @@ pub mod tests {
         assert_eq!(parsed_legacy.cell_lock_schedule.cell_lock_deadman_enabled, None);
         assert_eq!(parsed_legacy.cell_lock_schedule.cell_lock_deadman_secs, None);
 
+        // Multi-gig Ethernet speeds must be accepted.
+        for speed in ["auto", "10", "100", "1000", "2500", "5000", "10000"] {
+            let mut ok_speed = b.clone();
+            ok_speed.policy.eth_link_speed = Some(speed.into());
+            assert!(validate(&ok_speed).is_ok(), "eth_link_speed {speed:?} rejected");
+        }
+
         // Invalid values for the new fields must be rejected.
         type Mutation = Box<dyn Fn(&mut Bundle)>;
         let bad_cases: Vec<Mutation> = vec![
             Box::new(|x| x.quecwatch.preferred_sim_slot = Some(3)),
             Box::new(|x| x.quecwatch.sim_failback_mins = Some(0)),
-            Box::new(|x| x.policy.eth_link_speed = Some("10000".into())),
+            Box::new(|x| x.policy.eth_link_speed = Some("25000".into())),
+            Box::new(|x| x.policy.eth_link_speed = Some("invalid".into())),
+            Box::new(|x| x.policy.usb_gadget_mode = Some("ffs.adb".into())),
             Box::new(|x| x.cell_lock_schedule.cell_lock_deadman_secs = Some(0)),
             Box::new(|x| x.preferences.antenna_labels = Some(["bad\nlabel".into(), "A".into(), "B".into(), "C".into()])),
         ];
@@ -1932,7 +2159,7 @@ pub mod tests {
         let resp = get_export(
             State(ctx.clone()),
             Some(read_auth),
-            Query(ExportQuery { identifiers: None }),
+            Query(ExportQuery { identifiers: None, secrets: None }),
         )
         .await;
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
@@ -1991,5 +2218,303 @@ pub mod tests {
                 "apply case {idx} should return 400"
             );
         }
+    }
+
+    #[test]
+    fn v420_legacy_bundle_without_v430_fields_parses_validates_and_previews() {
+        let mut v420 = serde_json::to_value(sample()).unwrap();
+        let obj = v420.as_object_mut().unwrap();
+        obj["appVersion"] = json!("4.2.0");
+        for k in ["ulShaper", "clat", "slices", "wireguard"] {
+            obj.remove(k);
+        }
+        let po = obj["policy"].as_object_mut().unwrap();
+        for k in ["gnssEnabled", "gnssAutoSync", "usbGadgetMode"] {
+            po.remove(k);
+        }
+
+        let parsed = reparse(v420).unwrap();
+        assert!(parsed.ul_shaper.is_none());
+        assert!(parsed.clat.is_none());
+        assert!(parsed.slices.is_none());
+        assert!(parsed.wireguard.is_none());
+        assert_eq!(parsed.policy.gnss_enabled, None);
+        assert_eq!(parsed.policy.gnss_auto_sync, None);
+        assert_eq!(parsed.policy.usb_gadget_mode, None);
+
+        let mut cur = sample();
+        cur.ul_shaper = Some(crate::dataplane::ul_shaper::UlShaperConfig::default());
+        cur.clat = Some(crate::dataplane::clat::ClatConfig::default());
+        cur.slices = Some(crate::dataplane::multipdn::PdnSlicesConfig::default());
+        cur.wireguard = Some(crate::vpn::wireguard::WireGuardStore::default());
+
+        let items = preview(&cur, &parsed);
+        for id in ["ulShaper", "clat", "slices", "wireguard"] {
+            let it = items.iter().find(|i| i.id == id).unwrap();
+            assert!(!it.applicable && !it.default_selected, "{id} should not be applicable in v4.2.0 bundle");
+            assert!(it.note.as_deref().unwrap_or("").contains("legacy"), "{id} note: {:?}", it.note);
+        }
+    }
+
+    #[tokio::test]
+    async fn v430_export_validate_apply_secret_redaction_and_gnss_privacy() {
+        use axum::http::StatusCode;
+        use hyper_util::{client::legacy::Client, rt::TokioExecutor};
+
+        let sbx = crate::paths::TestSandbox::new("appbackup-v430-roundtrip");
+        crate::paths::TEST_ENV
+            .scope(sbx.env(), async {
+        // Stub ethtool so policy apply tests multi-gig eth_link_speed ("2500") end-to-end.
+        sbx.write_exec(
+            "/bin/ethtool",
+            "#!/bin/sh\nif [ \"$1\" = \"eth0\" ]; then\n  cat <<'EOF'\nSettings for eth0:\n\tSupported link modes:   100baseT/Full\n\t                        1000baseT/Full\n\t                        2500baseT/Full\n\t                        5000baseT/Full\n\t                        10000baseT/Full\nEOF\nfi\nexit 0\n",
+        );
+
+        let auth = crate::auth::AuthStore::new(sbx.root.join("sessions"));
+        let app = AppState::for_tests(sbx.root.clone(), auth);
+        let ctx = HttpCtx {
+            app: app.clone(),
+            proxy: Client::builder(TokioExecutor::new()).build_http(),
+            enforce_uhttpd_loopback: true,
+        };
+
+        // Seed v4.3.0 persistent configs on disk + settings.
+        let seeded_shaper = crate::dataplane::ul_shaper::UlShaperConfig {
+            mode: "phy_coupled".into(),
+            iface: Some("rmnet_data0".into()),
+            static_ul_mbps: 80.0,
+            min_ul_mbps: 10.0,
+            max_ul_mbps: 180.0,
+            headroom_factor: 0.85,
+            rtt_inflation_ms: 20.0,
+            ecn: true,
+        };
+        crate::dataplane::ul_shaper::save_ul_shaper_config(&seeded_shaper).unwrap();
+
+        let seeded_clat = crate::dataplane::clat::ClatConfig {
+            mode: "auto".into(),
+            iface: "clat0".into(),
+            fallback_nat64_prefix: "64:ff9b::/96".into(),
+        };
+        crate::dataplane::clat::save_clat_config(&seeded_clat).unwrap();
+
+        let seeded_slices = crate::dataplane::multipdn::PdnSlicesConfig {
+            slices: vec![crate::dataplane::multipdn::PdnSliceConfig {
+                id: "iot".into(),
+                name: "IoT Slice".into(),
+                enabled: true,
+                profile_index: 2,
+                ip_family: "ipv4v6".into(),
+                mux_id: 2,
+                vlan_id: 100,
+                parent_iface: "eth0".into(),
+                forwarding_mode: "nat".into(),
+                ippt_mac: None,
+                subnet_cidr: Some("10.200.10.1/24".into()),
+            }],
+        };
+        crate::dataplane::multipdn::save_slices_config(&seeded_slices).unwrap();
+
+        let (priv_key, pub_key) = crate::vpn::wireguard::wg_keygen();
+        let (_, peer_pub) = crate::vpn::wireguard::wg_keygen();
+        let (psk_key, _) = crate::vpn::wireguard::wg_keygen();
+        let seeded_wg = crate::vpn::wireguard::WireGuardStore {
+            tunnels: vec![crate::vpn::wireguard::WgTunnelConfig {
+                id: "wg0".into(),
+                name: "Home Tunnel".into(),
+                enabled: false,
+                private_key: priv_key.clone(),
+                public_key: pub_key.clone(),
+                addresses: vec!["10.66.0.2/32".into()],
+                mtu: 1420,
+                listen_port: 51820,
+                fwmark: 0,
+                routing_mode: crate::vpn::wireguard::WgRoutingMode::Split,
+                peers: vec![crate::vpn::wireguard::WgPeerConfig {
+                    public_key: peer_pub.clone(),
+                    preshared_key: Some(psk_key.clone()),
+                    endpoint: Some("203.0.113.10:51820".into()),
+                    allowed_ips: vec!["10.66.0.0/24".into()],
+                    persistent_keepalive: 25,
+                }],
+            }],
+        };
+        crate::vpn::wireguard::save_store(&seeded_wg).unwrap();
+
+        {
+            let mut s = app.settings.write().await;
+            s.eth_link_speed = "2500".into();
+            s.gnss_enabled = true;
+            s.gnss_auto_sync = true;
+            s.usb_gadget_mode = "gsi.mbim".into();
+        }
+
+        // 1. Default export (include_identifiers = false, include_secrets = false)
+        let exported = collect(&app, false, false).await;
+        assert!(validate(&exported).is_ok(), "{:?}", validate(&exported));
+        assert_eq!(exported.ul_shaper.as_ref(), Some(&seeded_shaper));
+        assert_eq!(exported.clat.as_ref(), Some(&seeded_clat));
+        assert_eq!(exported.slices.as_ref(), Some(&seeded_slices));
+        assert_eq!(exported.policy.eth_link_speed.as_deref(), Some("2500"));
+        assert_eq!(exported.policy.gnss_enabled, Some(true));
+        assert_eq!(exported.policy.gnss_auto_sync, Some(true));
+        assert_eq!(exported.policy.usb_gadget_mode.as_deref(), Some("gsi.mbim"));
+
+        // WireGuard privateKey & presharedKey MUST be stripped when include_secrets == false.
+        let exp_wg = exported.wireguard.as_ref().unwrap();
+        assert_eq!(exp_wg.tunnels.len(), 1);
+        assert!(exp_wg.tunnels[0].private_key.is_empty(), "private_key leaked in redacted export");
+        assert!(exp_wg.tunnels[0].peers[0].preshared_key.is_none(), "preshared_key leaked in redacted export");
+        assert_eq!(exp_wg.tunnels[0].public_key, pub_key);
+
+        let raw_json = serde_json::to_string(&exported).unwrap();
+        assert!(!raw_json.contains(&priv_key), "raw private key leaked into JSON");
+        assert!(!raw_json.contains(&psk_key), "raw preshared key leaked into JSON");
+        // GNSS privacy: never export coordinates or EIDs.
+        assert!(!raw_json.contains("\"latitude\""));
+        assert!(!raw_json.contains("\"longitude\""));
+        assert!(!raw_json.contains("\"eid\""));
+        assert_eq!(reparse(serde_json::to_value(&exported).unwrap()).unwrap(), exported);
+
+        // 2. Authorized secret export includes keys, while preview never echoes raw keys.
+        let exported_with_secrets = collect_with_secrets(&app, false, true, false).await;
+        assert!(validate(&exported_with_secrets).is_ok());
+        let sec_wg = exported_with_secrets.wireguard.as_ref().unwrap();
+        assert_eq!(sec_wg.tunnels[0].private_key, priv_key);
+        assert_eq!(sec_wg.tunnels[0].peers[0].preshared_key.as_deref(), Some(psk_key.as_str()));
+
+        let preview_items = preview(&exported, &exported_with_secrets);
+        let preview_json = serde_json::to_string(&preview_items).unwrap();
+        assert!(!preview_json.contains(&priv_key), "raw private key echoed in preview diff");
+        assert!(!preview_json.contains(&psk_key), "raw preshared key echoed in preview diff");
+
+        // 3. HTTP export?secrets=1 blocks API tokens (Read and Rw) and allows interactive admin session.
+        let rw_auth = axum::Extension(crate::http::AuthCtx {
+            token: Some(crate::tokens::TokenAuth {
+                id: "fedcba9876543210".into(),
+                name: "ops".into(),
+                kind: crate::tokens::TokenKind::Rw,
+            }),
+            peer: None,
+        });
+        let rw_sec_resp = get_export(
+            State(ctx.clone()),
+            Some(rw_auth.clone()),
+            Query(ExportQuery { identifiers: None, secrets: Some("1".into()) }),
+        )
+        .await;
+        assert_eq!(rw_sec_resp.status(), StatusCode::FORBIDDEN);
+
+        // Rw token without secrets=1 succeeds with redacted keys.
+        let rw_ok_resp = get_export(
+            State(ctx.clone()),
+            Some(rw_auth),
+            Query(ExportQuery { identifiers: None, secrets: None }),
+        )
+        .await;
+        assert_eq!(rw_ok_resp.status(), StatusCode::OK);
+        let rw_body = axum::body::to_bytes(rw_ok_resp.into_body(), MAX_BUNDLE_BYTES).await.unwrap();
+        let rw_text = String::from_utf8(rw_body.to_vec()).unwrap();
+        assert!(!rw_text.contains(&priv_key));
+        assert!(!rw_text.contains(&psk_key));
+
+        // Interactive admin session (token == None) with secrets=1 succeeds with keys.
+        let admin_sec_resp = get_export(
+            State(ctx.clone()),
+            None,
+            Query(ExportQuery { identifiers: None, secrets: Some("1".into()) }),
+        )
+        .await;
+        assert_eq!(admin_sec_resp.status(), StatusCode::OK);
+        let admin_body = axum::body::to_bytes(admin_sec_resp.into_body(), MAX_BUNDLE_BYTES).await.unwrap();
+        let admin_bundle = parse_bundle(&admin_body).unwrap();
+        assert_eq!(admin_bundle.wireguard.as_ref().unwrap().tunnels[0].private_key, priv_key);
+
+        // 4. Apply round-trip via post_apply for policy, ulShaper, clat, slices, wireguard (redacted!).
+        let mut updated = exported.clone();
+        updated.policy.eth_link_speed = Some("5000".into());
+        updated.policy.gnss_enabled = Some(false);
+        updated.policy.gnss_auto_sync = Some(false);
+        updated.policy.usb_gadget_mode = Some("ncm.0".into());
+        updated.ul_shaper.as_mut().unwrap().mode = "static".into();
+        updated.ul_shaper.as_mut().unwrap().static_ul_mbps = 65.0;
+        updated.clat.as_mut().unwrap().mode = "forced".into();
+        updated.slices.as_mut().unwrap().slices[0].vlan_id = 200;
+        updated.wireguard.as_mut().unwrap().tunnels[0].mtu = 1380;
+        updated.wireguard.as_mut().unwrap().tunnels[0].name = "Updated Tunnel".into();
+        // Confirm incoming WireGuard payload is redacted (empty private_key, None preshared_key)
+        assert!(updated.wireguard.as_ref().unwrap().tunnels[0].private_key.is_empty());
+        assert!(updated.wireguard.as_ref().unwrap().tunnels[0].peers[0].preshared_key.is_none());
+
+        let apply_payload = json!({
+            "bundle": updated,
+            "items": ["policy", "ulShaper", "clat", "slices", "wireguard"],
+            "confirm": CONFIRM_PHRASE,
+        });
+        let apply_resp = post_apply(
+            State(ctx.clone()),
+            Bytes::from(serde_json::to_vec(&apply_payload).unwrap()),
+        )
+        .await;
+        assert_eq!(apply_resp.status(), StatusCode::OK);
+
+        {
+            let s = app.settings.read().await;
+            assert_eq!(s.eth_link_speed, "5000");
+            assert!(!s.gnss_enabled);
+            assert!(!s.gnss_auto_sync);
+            assert_eq!(s.usb_gadget_mode, "ncm.0");
+        }
+        assert_eq!(crate::dataplane::ul_shaper::load_ul_shaper_config().mode, "static");
+        assert_eq!(crate::dataplane::ul_shaper::load_ul_shaper_config().static_ul_mbps, 65.0);
+        assert_eq!(crate::dataplane::clat::load_clat_config().mode, "forced");
+        assert_eq!(crate::dataplane::multipdn::load_slices_config().slices[0].vlan_id, 200);
+        let restored_wg = crate::vpn::wireguard::load_store();
+        assert_eq!(restored_wg.tunnels[0].mtu, 1380);
+        assert_eq!(restored_wg.tunnels[0].name, "Updated Tunnel");
+        // Local secrets MUST be preserved when restoring a redacted backup!
+        assert_eq!(restored_wg.tunnels[0].private_key, priv_key);
+        assert_eq!(restored_wg.tunnels[0].peers[0].preshared_key.as_deref(), Some(psk_key.as_str()));
+
+        // 5. All valid usb_gadget_mode and multi-gig eth_link_speed values validate cleanly,
+        // and invalid v4.3.0 configs are rejected by preview & apply.
+        for mode in ["", "gsi.ecm", "gsi.mbim", "gsi.rndis", "ncm.0"] {
+            let mut m = exported.clone();
+            m.policy.usb_gadget_mode = Some(mode.into());
+            assert!(validate(&m).is_ok(), "usb_gadget_mode {mode:?} rejected");
+        }
+        for speed in ["2500", "5000", "10000"] {
+            let mut sp = exported.clone();
+            sp.policy.eth_link_speed = Some(speed.into());
+            assert!(validate(&sp).is_ok(), "eth_link_speed {speed:?} rejected");
+        }
+
+        let mut bad_shaper = serde_json::to_value(&exported).unwrap();
+        bad_shaper["ulShaper"]["mode"] = json!("turbo");
+        let mut bad_clat = serde_json::to_value(&exported).unwrap();
+        bad_clat["clat"]["fallbackNat64Prefix"] = json!("64:ff9b::/64");
+        let mut bad_slices = serde_json::to_value(&exported).unwrap();
+        bad_slices["slices"]["slices"][0]["muxId"] = json!(1);
+        let mut bad_wg = serde_json::to_value(&exported).unwrap();
+        bad_wg["wireguard"]["tunnels"][0]["id"] = json!("wg9");
+        let mut bad_usb = serde_json::to_value(&exported).unwrap();
+        bad_usb["policy"]["usbGadgetMode"] = json!("gsi.bogus");
+
+        for (idx, bad_b) in [bad_shaper, bad_clat, bad_slices, bad_wg, bad_usb].into_iter().enumerate() {
+            let prev = post_preview(State(ctx.clone()), Bytes::from(serde_json::to_vec(&bad_b).unwrap())).await;
+            assert_eq!(prev.status(), StatusCode::BAD_REQUEST, "v4.3.0 preview bad case {idx}");
+            let app_r = post_apply(
+                State(ctx.clone()),
+                Bytes::from(serde_json::to_vec(&json!({
+                    "bundle": bad_b,
+                    "items": ["policy", "ulShaper", "clat", "slices", "wireguard"],
+                    "confirm": CONFIRM_PHRASE,
+                })).unwrap()),
+            )
+            .await;
+            assert_eq!(app_r.status(), StatusCode::BAD_REQUEST, "v4.3.0 apply bad case {idx}");
+        }
+            })
+            .await;
     }
 }

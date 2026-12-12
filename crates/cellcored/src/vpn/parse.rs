@@ -214,6 +214,7 @@ pub struct WgDump {
 
 /// Parse `wg show <if> dump`. The first line carries the interface's
 /// private key: it is read past and never stored.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn parse_wg_dump(text: &str) -> Option<WgDump> {
     let mut lines = text.lines().filter(|l| !l.trim().is_empty());
     let first: Vec<&str> = lines.next()?.split('\t').collect();
@@ -245,6 +246,7 @@ pub fn parse_wg_dump(text: &str) -> Option<WgDump> {
 }
 
 /// Parse `wg show <if> latest-handshakes`: newest handshake epoch (0 = never).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn parse_latest_handshake(text: &str) -> Option<u64> {
     text.lines().filter_map(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok()).max()
 }

@@ -13,6 +13,8 @@ pub mod parse;
 pub mod policy;
 pub mod teams;
 pub mod validate;
+pub mod wg_netlink;
+pub mod wireguard;
 
 mod cloudflared;
 mod pkg;
@@ -97,6 +99,7 @@ pub fn routes() -> Router<HttpCtx> {
         .route("/api/v1/vpn/cloudflared/install", post(cloudflared::post_install))
         .route("/api/v1/vpn/cloudflared/remove", post(cloudflared::post_remove))
         .route("/api/v1/vpn/packages", get(pkg::get_packages).post(pkg::post_package))
+        .merge(wireguard::routes())
 }
 
 /// Filesystem roots. Overridable in tests only.

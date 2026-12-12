@@ -1,12 +1,18 @@
 //! QMI User Identity Module (`UIM`, `0x0B`) client helpers.
 
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use serde::Serialize;
 
 use super::{
     QmiClient, QmiError,
-    codec::{TlvWriter, check_result_tlv, find_tlv},
+    codec::{TlvWriter, check_result_tlv, find_tlv, read_u8},
 };
 
 pub const UIM_READ_TRANSPARENT: u16 = 0x0020;
@@ -14,8 +20,24 @@ pub const UIM_VERIFY_PIN: u16 = 0x0026;
 pub const UIM_GET_CARD_STATUS: u16 = 0x002F;
 pub const UIM_POWER_DOWN: u16 = 0x0030;
 pub const UIM_POWER_UP: u16 = 0x0031;
+pub const UIM_SEND_APDU: u16 = 0x003B;
+pub const UIM_CLOSE_LOGICAL_CHANNEL: u16 = 0x003F;
+pub const UIM_OPEN_LOGICAL_CHANNEL: u16 = 0x0042;
 pub const UIM_SWITCH_SLOT: u16 = 0x0046;
 pub const UIM_GET_SLOTS_STATUS: u16 = 0x0047;
+
+/// GSMA SGP.22 `ISD-R` Application Identifier (`A0000005591010FFFFFFFF8900000100`).
+pub const GSMA_ISDR_AID: &[u8] = &[
+    0xA0, 0x00, 0x00, 0x05, 0x59, 0x10, 0x10, 0xFF,
+    0xFF, 0xFF, 0xFF, 0x89, 0x00, 0x00, 0x01, 0x00,
+];
+
+static DROPPED_CHANNELS_CLOSED: AtomicU64 = AtomicU64::new(0);
+
+/// Number of UIM logical channels closed via the `Drop` fallback path.
+pub fn dropped_channels_closed_total() -> u64 {
+    DROPPED_CHANNELS_CLOSED.load(Ordering::Relaxed)
+}
 
 /// Standard `EF-ICCID` file ID under MF (`0x3F00`).
 pub const EF_ICCID_FILE_ID: u16 = 0x2FE2;
@@ -408,6 +430,252 @@ pub async fn power_up(client: &dyn QmiClient, slot: u8) -> Result<(), QmiError> 
     check_result_tlv(&tlvs)
 }
 
+/// Decoded response from `QMI_UIM_OPEN_LOGICAL_CHANNEL` (`0x0042`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenLogicalChannelResult {
+    pub channel_id: u8,
+    pub card_result: Option<[u8; 2]>,
+    pub select_response: Vec<u8>,
+}
+
+impl OpenLogicalChannelResult {
+    /// Returns `true` when `card_result` is absent or reports ISO 7816-4 success
+    /// (`90 00` or `61 XX` more-data-available).
+    pub fn is_ok_sw(&self) -> bool {
+        matches!(self.card_result, None | Some([0x90, 0x00]) | Some([0x61, _]))
+    }
+}
+
+fn validate_slot(slot: u8) -> Result<(), QmiError> {
+    if slot == 1 || slot == 2 {
+        Ok(())
+    } else {
+        Err(QmiError::Malformed(format!(
+            "invalid UIM slot {slot} (expected 1 or 2)"
+        )))
+    }
+}
+
+/// Open an ISO 7816-4 logical channel on `slot` (`1` or `2`) selecting `aid`
+/// via `QMI_UIM_OPEN_LOGICAL_CHANNEL` (`0x0042`).
+pub async fn open_logical_channel(
+    client: &dyn QmiClient,
+    slot: u8,
+    aid: &[u8],
+) -> Result<OpenLogicalChannelResult, QmiError> {
+    validate_slot(slot)?;
+    let mut w = TlvWriter::new();
+    w.push_u8(0x01, slot);
+    if !aid.is_empty() {
+        let aid_len = u8::try_from(aid.len())
+            .map_err(|_| QmiError::Malformed("AID exceeds 255 bytes".into()))?;
+        let mut buf = Vec::with_capacity(1 + aid.len());
+        buf.push(aid_len);
+        buf.extend_from_slice(aid);
+        w.push_bytes(0x10, &buf)?;
+    }
+
+    let tlvs = client
+        .rpc(UIM_OPEN_LOGICAL_CHANNEL, w.finish(), Duration::from_secs(10))
+        .await?;
+    check_result_tlv(&tlvs)?;
+
+    let channel_id = read_u8(&tlvs, 0x10).ok_or_else(|| {
+        QmiError::Malformed("UIM open_logical_channel missing TLV 0x10 (channel_id)".into())
+    })?;
+    let card_result = find_tlv(&tlvs, 0x11).and_then(|v| (v.len() >= 2).then_some([v[0], v[1]]));
+    let select_response = match find_tlv(&tlvs, 0x12) {
+        Some(raw) if !raw.is_empty() && raw[0] as usize == raw.len() - 1 => raw[1..].to_vec(),
+        Some(raw) => raw.to_vec(),
+        None => Vec::new(),
+    };
+    Ok(OpenLogicalChannelResult {
+        channel_id,
+        card_result,
+        select_response,
+    })
+}
+
+/// Close an ISO 7816-4 logical channel via `QMI_UIM_LOGICAL_CHANNEL` (`0x003F`).
+pub async fn close_logical_channel(
+    client: &dyn QmiClient,
+    slot: u8,
+    channel_id: u8,
+) -> Result<(), QmiError> {
+    validate_slot(slot)?;
+    let mut w = TlvWriter::new();
+    w.push_u8(0x01, slot);
+    w.push_u8(0x11, channel_id);
+    let tlvs = client
+        .rpc(UIM_CLOSE_LOGICAL_CHANNEL, w.finish(), Duration::from_secs(5))
+        .await?;
+    check_result_tlv(&tlvs)
+}
+
+/// Transmit a single ISO 7816-4 APDU over `channel_id` via `QMI_UIM_SEND_APDU` (`0x003B`).
+///
+/// Request TLVs:
+/// - `0x01`: slot (`u8`)
+/// - `0x02`: `[len: u16 LE, apdu...]`
+/// - `0x10`: channel_id (`u8`)
+///
+/// Response TLV `0x10`: `[len: u16 LE, response_apdu...]`.
+pub async fn send_apdu(
+    client: &dyn QmiClient,
+    slot: u8,
+    channel_id: u8,
+    apdu: &[u8],
+) -> Result<Vec<u8>, QmiError> {
+    validate_slot(slot)?;
+    let apdu_len = u16::try_from(apdu.len())
+        .map_err(|_| QmiError::Malformed("APDU exceeds u16 length".into()))?;
+    let mut w = TlvWriter::new();
+    w.push_u8(0x01, slot);
+    let mut apdu_buf = Vec::with_capacity(2 + apdu.len());
+    apdu_buf.extend_from_slice(&apdu_len.to_le_bytes());
+    apdu_buf.extend_from_slice(apdu);
+    w.push_bytes(0x02, &apdu_buf)?;
+    w.push_u8(0x10, channel_id);
+
+    let tlvs = client
+        .rpc(UIM_SEND_APDU, w.finish(), Duration::from_secs(30))
+        .await?;
+    check_result_tlv(&tlvs)?;
+
+    let raw = find_tlv(&tlvs, 0x10)
+        .ok_or_else(|| QmiError::Malformed("UIM send_apdu missing TLV 0x10 (response)".into()))?;
+    if raw.len() < 2 {
+        return Err(QmiError::Malformed(
+            "UIM send_apdu TLV 0x10 too short".into(),
+        ));
+    }
+    let resp_len = u16::from_le_bytes([raw[0], raw[1]]) as usize;
+    if raw.len() < 2 + resp_len {
+        return Err(QmiError::Malformed(format!(
+            "UIM send_apdu response truncated: declared {resp_len}, have {}",
+            raw.len() - 2
+        )));
+    }
+    Ok(raw[2..2 + resp_len].to_vec())
+}
+
+/// RAII guard for an open UICC logical channel.
+///
+/// Call [`LogicalChannelGuard::close`] on the normal completion path to await
+/// the `QMI_UIM_CLOSE_LOGICAL_CHANNEL` response. If the guard is dropped without
+/// calling `close()` (for example on `?` error return or task cancellation),
+/// `Drop` spawns an asynchronous cleanup close on the active Tokio runtime so
+/// scarce UICC logical channel slots never leak.
+pub struct LogicalChannelGuard {
+    client: Arc<dyn QmiClient>,
+    slot: u8,
+    channel_id: u8,
+    card_result: Option<[u8; 2]>,
+    select_response: Vec<u8>,
+    closed: bool,
+}
+
+impl LogicalChannelGuard {
+    /// Open a logical channel without checking `card_result` SW1/SW2.
+    /// Callers inspecting non-`9000` select status words should still close the
+    /// guard if a channel was allocated.
+    pub async fn open_raw(
+        client: Arc<dyn QmiClient>,
+        slot: u8,
+        aid: &[u8],
+    ) -> Result<Self, QmiError> {
+        let res = open_logical_channel(client.as_ref(), slot, aid).await?;
+        Ok(Self {
+            client,
+            slot,
+            channel_id: res.channel_id,
+            card_result: res.card_result,
+            select_response: res.select_response,
+            closed: false,
+        })
+    }
+
+    /// Open a logical channel and verify `card_result` reports success (`90 00` or `61 XX`).
+    /// If the card rejects the AID select after opening a channel, the channel is closed
+    /// immediately before returning `Err(QmiError::Protocol { code })`.
+    pub async fn open(
+        client: Arc<dyn QmiClient>,
+        slot: u8,
+        aid: &[u8],
+    ) -> Result<Self, QmiError> {
+        let guard = Self::open_raw(client, slot, aid).await?;
+        if let Some([sw1, sw2]) = guard.card_result
+            && !(sw1 == 0x90 && sw2 == 0x00)
+            && sw1 != 0x61
+        {
+            let _ = guard.close().await;
+            return Err(QmiError::Protocol {
+                code: u16::from_be_bytes([sw1, sw2]),
+            });
+        }
+        Ok(guard)
+    }
+
+    pub fn slot(&self) -> u8 {
+        self.slot
+    }
+
+    pub fn channel_id(&self) -> u8 {
+        self.channel_id
+    }
+
+    pub fn card_result(&self) -> Option<[u8; 2]> {
+        self.card_result
+    }
+
+    pub fn select_response(&self) -> &[u8] {
+        &self.select_response
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    pub(crate) fn client(&self) -> &dyn QmiClient {
+        self.client.as_ref()
+    }
+
+    pub async fn send_apdu(&self, apdu: &[u8]) -> Result<Vec<u8>, QmiError> {
+        if self.closed {
+            return Err(QmiError::Malformed(
+                "attempted to send APDU on closed logical channel".into(),
+            ));
+        }
+        send_apdu(self.client.as_ref(), self.slot, self.channel_id, apdu).await
+    }
+
+    pub async fn close(mut self) -> Result<(), QmiError> {
+        if self.closed {
+            return Ok(());
+        }
+        self.closed = true;
+        close_logical_channel(self.client.as_ref(), self.slot, self.channel_id).await
+    }
+}
+
+impl Drop for LogicalChannelGuard {
+    fn drop(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        DROPPED_CHANNELS_CLOSED.fetch_add(1, Ordering::Relaxed);
+        let client = Arc::clone(&self.client);
+        let slot = self.slot;
+        let channel_id = self.channel_id;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = close_logical_channel(client.as_ref(), slot, channel_id).await;
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -508,5 +776,130 @@ mod tests {
         verify_pin(&mock, SESSION_CARD_SLOT_1, 1, "1234").await.unwrap();
         power_down(&mock, 1).await.unwrap();
         power_up(&mock, 1).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn logical_channel_open_send_apdu_and_explicit_close() {
+        let mock = Arc::new(MockQmiClient::new(|msg_id, req| {
+            let parsed = parse_tlvs(req)?;
+            let mut w = TlvWriter::new();
+            match msg_id {
+                UIM_OPEN_LOGICAL_CHANNEL => {
+                    assert_eq!(find_tlv(&parsed, 0x01), Some(&[1u8][..]));
+                    let aid_tlv = find_tlv(&parsed, 0x10).expect("AID TLV 0x10");
+                    assert_eq!(aid_tlv[0] as usize, GSMA_ISDR_AID.len());
+                    assert_eq!(&aid_tlv[1..], GSMA_ISDR_AID);
+                    w.push_u8(0x10, 2); // channel_id = 2
+                    w.push_bytes(0x11, &[0x90, 0x00]).unwrap();
+                    w.push_bytes(0x12, &[4, 0x6F, 0x02, 0x84, 0x00]).unwrap();
+                }
+                UIM_SEND_APDU => {
+                    assert_eq!(find_tlv(&parsed, 0x01), Some(&[1u8][..]));
+                    assert_eq!(find_tlv(&parsed, 0x10), Some(&[2u8][..]));
+                    let apdu_tlv = find_tlv(&parsed, 0x02).expect("APDU TLV 0x02");
+                    let apdu_len = u16::from_le_bytes([apdu_tlv[0], apdu_tlv[1]]) as usize;
+                    assert_eq!(&apdu_tlv[2..2 + apdu_len], &[0x82, 0xE2, 0x91, 0x00, 0x03, 0xBF, 0x3E, 0x00]);
+                    let resp = [0xBF, 0x3E, 0x02, 0x5A, 0x00, 0x90, 0x00];
+                    let mut rbuf = Vec::new();
+                    rbuf.extend_from_slice(&(resp.len() as u16).to_le_bytes());
+                    rbuf.extend_from_slice(&resp);
+                    w.push_bytes(0x10, &rbuf).unwrap();
+                }
+                UIM_CLOSE_LOGICAL_CHANNEL => {
+                    assert_eq!(find_tlv(&parsed, 0x01), Some(&[1u8][..]));
+                    assert_eq!(find_tlv(&parsed, 0x11), Some(&[2u8][..]));
+                }
+                other => return Err(QmiError::Malformed(format!("unexpected msg {other:#x}"))),
+            }
+            let mut out = parse_tlvs(&make_result_ok_tlv())?;
+            out.extend(parse_tlvs(&w.finish())?);
+            Ok(out)
+        }));
+
+        let guard = LogicalChannelGuard::open(mock.clone(), 1, GSMA_ISDR_AID)
+            .await
+            .unwrap();
+        assert_eq!(guard.slot(), 1);
+        assert_eq!(guard.channel_id(), 2);
+        assert_eq!(guard.card_result(), Some([0x90, 0x00]));
+        assert_eq!(guard.select_response(), &[0x6F, 0x02, 0x84, 0x00]);
+
+        let resp = guard
+            .send_apdu(&[0x82, 0xE2, 0x91, 0x00, 0x03, 0xBF, 0x3E, 0x00])
+            .await
+            .unwrap();
+        assert_eq!(resp, vec![0xBF, 0x3E, 0x02, 0x5A, 0x00, 0x90, 0x00]);
+        guard.close().await.unwrap();
+
+        let calls = mock.calls.lock().unwrap();
+        let ids: Vec<u16> = calls.iter().map(|(id, _)| *id).collect();
+        assert_eq!(
+            ids,
+            vec![UIM_OPEN_LOGICAL_CHANNEL, UIM_SEND_APDU, UIM_CLOSE_LOGICAL_CHANNEL]
+        );
+    }
+
+    #[tokio::test]
+    async fn logical_channel_guard_drop_closes_leaked_channel() {
+        let closed_tx = Arc::new(tokio::sync::Notify::new());
+        let closed_rx = Arc::clone(&closed_tx);
+        let mock = Arc::new(MockQmiClient::new(move |msg_id, req| {
+            let parsed = parse_tlvs(req)?;
+            let mut w = TlvWriter::new();
+            match msg_id {
+                UIM_OPEN_LOGICAL_CHANNEL => {
+                    w.push_u8(0x10, 3);
+                    w.push_bytes(0x11, &[0x90, 0x00]).unwrap();
+                }
+                UIM_CLOSE_LOGICAL_CHANNEL => {
+                    assert_eq!(find_tlv(&parsed, 0x01), Some(&[2u8][..]));
+                    assert_eq!(find_tlv(&parsed, 0x11), Some(&[3u8][..]));
+                    closed_tx.notify_one();
+                }
+                other => return Err(QmiError::Malformed(format!("unexpected msg {other:#x}"))),
+            }
+            let mut out = parse_tlvs(&make_result_ok_tlv())?;
+            out.extend(parse_tlvs(&w.finish())?);
+            Ok(out)
+        }));
+
+        let before = dropped_channels_closed_total();
+        {
+            let guard = LogicalChannelGuard::open(mock.clone(), 2, GSMA_ISDR_AID)
+                .await
+                .unwrap();
+            assert_eq!(guard.channel_id(), 3);
+            // Drop without calling close().await
+        }
+        tokio::time::timeout(Duration::from_secs(2), closed_rx.notified())
+            .await
+            .expect("Drop fallback must invoke UIM_CLOSE_LOGICAL_CHANNEL");
+        assert!(dropped_channels_closed_total() > before);
+    }
+
+    #[tokio::test]
+    async fn open_logical_channel_closes_on_failed_select_sw() {
+        let mock = Arc::new(MockQmiClient::new(|msg_id, _| {
+            let mut w = TlvWriter::new();
+            match msg_id {
+                UIM_OPEN_LOGICAL_CHANNEL => {
+                    w.push_u8(0x10, 1);
+                    w.push_bytes(0x11, &[0x6A, 0x82]).unwrap();
+                }
+                UIM_CLOSE_LOGICAL_CHANNEL => {}
+                other => return Err(QmiError::Malformed(format!("unexpected msg {other:#x}"))),
+            }
+            let mut out = parse_tlvs(&make_result_ok_tlv())?;
+            out.extend(parse_tlvs(&w.finish())?);
+            Ok(out)
+        }));
+
+        let err = LogicalChannelGuard::open(mock.clone(), 1, GSMA_ISDR_AID)
+            .await
+            .err()
+            .expect("6A82 must fail");
+        assert_eq!(err, QmiError::Protocol { code: 0x6A82 });
+        let ids: Vec<u16> = mock.calls.lock().unwrap().iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, vec![UIM_OPEN_LOGICAL_CHANNEL, UIM_CLOSE_LOGICAL_CHANNEL]);
     }
 }

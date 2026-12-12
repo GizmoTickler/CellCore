@@ -3,6 +3,7 @@
 //! policy + fail-back monitor.
 
 use std::{
+    net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -15,7 +16,10 @@ use super::{
     parse::{self, WgProfile},
     paths,
     policy::{self, Health, RouteAction},
-    redact, save_state, teams, validate, write_secret,
+    redact, save_state, teams, validate,
+    wg_netlink::{
+        self, WgAllowedIp, WgDeviceInfo, WgDeviceSet, WgPeerSet, key_from_base64, key_to_base64,
+    },
 };
 use crate::{
     admin::{
@@ -56,18 +60,147 @@ fn consumer_account() -> Option<parse::WgcfAccount> {
 
 // ── live data ───────────────────────────────────────────────────────────────
 
+/// IPv6 prefixes that never enter the WARP tunnel (loopback, LAN link-local, ULA, multicast).
+pub const EXCLUDE_V6: &[&str] = &["::1/128", "fe80::/10", "fc00::/7", "ff00::/8"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WarpV6RouteMode {
+    Off,
+    /// WARP profile carries an IPv6 tunnel address: route `::/0` into `warp`.
+    Tunnel,
+    /// WARP profile has no IPv6 tunnel address while active: install `unreachable ::/0`
+    /// in the WARP policy table so IPv6 cannot silently leak outside WARP.
+    BlockLeak,
+}
+
+impl WarpV6RouteMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Tunnel => "tunnel",
+            Self::BlockLeak => "block_leak",
+        }
+    }
+}
+
+pub(crate) fn warp_v6_route_decision(policy: Mode, address_v6: Option<&str>) -> WarpV6RouteMode {
+    if policy == Mode::Off {
+        return WarpV6RouteMode::Off;
+    }
+    if address_v6.is_some_and(|a| !a.trim().is_empty()) {
+        WarpV6RouteMode::Tunnel
+    } else {
+        WarpV6RouteMode::BlockLeak
+    }
+}
+
+/// Planned IPv6 policy rules mirroring `policy::Plan::rules()` in the same owned
+/// priority range, preserving LAN `fe80::/10`, ULA `fc00::/7`, loopback, multicast,
+/// and `BYPASS_MARK` while preventing silent IPv6 egress bypass.
+pub(crate) fn plan_rules_v6(st: &WarpState) -> Vec<(u32, String)> {
+    if st.policy == Mode::Off {
+        return Vec::new();
+    }
+    let plan = st.plan();
+    let end = plan.end();
+    let mut v = vec![(
+        plan.pref,
+        format!("from all fwmark {m:#x}/{m:#x} goto {end}", m = policy::BYPASS_MARK),
+    )];
+    for (i, net) in EXCLUDE_V6.iter().enumerate() {
+        v.push((plan.pref + 1 + i as u32, format!("from all to {net} goto {end}")));
+    }
+    v.push((plan.pref + 10, format!("from all iif lo lookup {}", plan.table)));
+    if st.policy == Mode::Lan {
+        v.push((
+            plan.pref + 11,
+            format!("from all iif {} lookup {}", plan.lan_dev, plan.table),
+        ));
+    }
+    v.push((end, "from all nop".to_string()));
+    v
+}
+
+fn add_argv_v6(pref: u32, text: &str) -> Vec<String> {
+    let mut a = vec![
+        "-6".into(),
+        "rule".into(),
+        "add".into(),
+        "pref".into(),
+        pref.to_string(),
+    ];
+    a.extend(
+        text.trim_start_matches("from all")
+            .split_whitespace()
+            .map(str::to_string),
+    );
+    a
+}
+
+#[cfg(test)]
+fn use_test_wg_mocks() -> bool {
+    crate::admin::exec::BIN_OVERRIDE
+        .read()
+        .ok()
+        .and_then(|g| g.clone())
+        .is_some()
+}
+
+pub(crate) fn wg_device_to_dump(dev: &WgDeviceInfo) -> parse::WgDump {
+    parse::WgDump {
+        public_key: dev.public_key.as_ref().map(key_to_base64).unwrap_or_default(),
+        listen_port: dev.listen_port,
+        fwmark: (dev.fwmark != 0).then(|| format!("{:#x}", dev.fwmark)),
+        peers: dev
+            .peers
+            .iter()
+            .map(|p| parse::WgPeer {
+                public_key: key_to_base64(&p.public_key),
+                endpoint: p.endpoint.map(|e| e.to_string()),
+                allowed_ips: p.allowed_ips.iter().map(WgAllowedIp::to_cidr_string).collect(),
+                latest_handshake: p.last_handshake_sec.max(0) as u64,
+                rx_bytes: p.rx_bytes,
+                tx_bytes: p.tx_bytes,
+                keepalive: (p.persistent_keepalive > 0).then_some(p.persistent_keepalive),
+            })
+            .collect(),
+    }
+}
+
 fn device_present() -> bool {
     paths().sys_net.join(WG_IF).exists()
 }
 
 async fn wg_dump() -> Option<parse::WgDump> {
-    let out = run("wg", &["show", WG_IF, "dump"], ExecOpts::new(5, 64 * KIB)).await.ok()?;
-    out.ok().then(|| parse::parse_wg_dump(&out.stdout_str())).flatten()
+    #[cfg(test)]
+    if use_test_wg_mocks() {
+        let out = run("wg", &["show", WG_IF, "dump"], ExecOpts::new(5, 64 * KIB)).await.ok()?;
+        return out.ok().then(|| parse::parse_wg_dump(&out.stdout_str())).flatten();
+    }
+    let dev = tokio::task::spawn_blocking(|| wg_netlink::wg_get_device(WG_IF).ok())
+        .await
+        .ok()??;
+    Some(wg_device_to_dump(&dev))
 }
 
 async fn latest_handshake() -> Option<u64> {
-    let out = run("wg", &["show", WG_IF, "latest-handshakes"], ExecOpts::new(5, 16 * KIB)).await.ok()?;
-    out.ok().then(|| parse::parse_latest_handshake(&out.stdout_str())).flatten()
+    #[cfg(test)]
+    if use_test_wg_mocks() {
+        let out = run("wg", &["show", WG_IF, "latest-handshakes"], ExecOpts::new(5, 16 * KIB))
+            .await
+            .ok()?;
+        return out
+            .ok()
+            .then(|| parse::parse_latest_handshake(&out.stdout_str()))
+            .flatten();
+    }
+    let dev = tokio::task::spawn_blocking(|| wg_netlink::wg_get_device(WG_IF).ok())
+        .await
+        .ok()??;
+    dev.peers
+        .iter()
+        .map(|p| p.last_handshake_sec.max(0) as u64)
+        .max()
 }
 
 async fn route_present(table: u32) -> bool {
@@ -87,7 +220,37 @@ async fn iface_status() -> serde_json::Value {
     serde_json::json!({ "up": up })
 }
 
-/// Bring the ip rules in our range in line with the stored policy.
+async fn live_rules_v6() -> Vec<(u32, String)> {
+    match run("ip", &["-6", "rule", "show"], ExecOpts::new(5, 256 * KIB)).await {
+        Ok(o) if o.ok() => parse::parse_ip_rules(&o.stdout_str()),
+        _ => Vec::new(),
+    }
+}
+
+async fn reconcile_rules_v6(st: &WarpState) {
+    let plan = st.plan();
+    let want = plan_rules_v6(st);
+    let live = live_rules_v6().await;
+    let ours: Vec<&(u32, String)> = live.iter().filter(|(p, _)| plan.owns(*p)).collect();
+    let same = ours.len() == want.len()
+        && want.iter().all(|w| ours.iter().any(|o| o.0 == w.0 && o.1 == w.1));
+    if same {
+        return;
+    }
+    for (p, _) in &ours {
+        let ps = p.to_string();
+        let _ = run("ip", &["-6", "rule", "del", "pref", &ps], ExecOpts::new(5, KIB)).await;
+    }
+    let mut add = want;
+    add.sort_by_key(|(p, _)| std::cmp::Reverse(*p));
+    for (p, t) in &add {
+        let argv = add_argv_v6(*p, t);
+        let a: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let _ = run("ip", &a, ExecOpts::new(5, KIB)).await;
+    }
+}
+
+/// Bring the IPv4 and IPv6 ip rules in our range in line with the stored policy.
 pub async fn reconcile_rules(st: &WarpState) -> Result<policy::RuleDiff, String> {
     let plan = st.plan();
     let diff = policy::diff_rules(&plan, &live_rules().await?);
@@ -100,6 +263,7 @@ pub async fn reconcile_rules(st: &WarpState) -> Result<policy::RuleDiff, String>
         let a: Vec<&str> = argv.iter().map(String::as_str).collect();
         run_ok("ip", &a, 5, KIB).await?;
     }
+    reconcile_rules_v6(st).await;
     Ok(diff)
 }
 
@@ -111,6 +275,8 @@ static STEADY_TICKS: AtomicU64 = AtomicU64::new(0);
 pub struct WarpWgConfig {
     pub private_key: String,
     pub address_v4: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address_v6: Option<String>,
     pub mtu: u16,
     pub fwmark: u32,
     pub peer_public_key: String,
@@ -120,8 +286,16 @@ pub struct WarpWgConfig {
     pub autostart: bool,
 }
 
+fn wg_config_path() -> String {
+    let mapped = crate::paths::p(WARP_WG_CONFIG_PATH);
+    if mapped != WARP_WG_CONFIG_PATH {
+        return mapped;
+    }
+    super::etc_cellcore_path("warp.json")
+}
+
 pub fn load_wg_config() -> WarpWgConfig {
-    let p = super::etc_cellcore_path("warp.json");
+    let p = wg_config_path();
     std::fs::read_to_string(&p)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -129,7 +303,7 @@ pub fn load_wg_config() -> WarpWgConfig {
 }
 
 pub fn save_wg_config(cfg: &WarpWgConfig) -> Result<(), String> {
-    let p = super::etc_cellcore_path("warp.json");
+    let p = wg_config_path();
     save_json_atomic(&p, cfg, 0o600)
 }
 
@@ -200,11 +374,32 @@ pub async fn tick(now: u64) -> RouteAction {
             if let Err(e) = run_ok("ip", &["-4", "route", "replace", "default", "dev", WG_IF, "table", &table], 5, KIB).await {
                 err = Some(e);
             }
+            let wg_cfg = load_wg_config();
+            match warp_v6_route_decision(st.policy, wg_cfg.address_v6.as_deref()) {
+                WarpV6RouteMode::Tunnel => {
+                    let _ = run(
+                        "ip",
+                        &["-6", "route", "replace", "default", "dev", WG_IF, "table", &table],
+                        ExecOpts::new(5, KIB),
+                    )
+                    .await;
+                }
+                WarpV6RouteMode::BlockLeak => {
+                    let _ = run(
+                        "ip",
+                        &["-6", "route", "replace", "unreachable", "default", "table", &table],
+                        ExecOpts::new(5, KIB),
+                    )
+                    .await;
+                }
+                WarpV6RouteMode::Off => {}
+            }
         }
         RouteAction::Withdraw => {
             if let Err(e) = run_ok("ip", &["-4", "route", "flush", "table", &table], 5, KIB).await {
                 err = Some(e);
             }
+            let _ = run("ip", &["-6", "route", "flush", "table", &table], ExecOpts::new(5, KIB)).await;
         }
         RouteAction::Keep => {}
     }
@@ -275,9 +470,12 @@ pub async fn get_warp() -> Response {
     if st.policy != Mode::Off && !rt.usable {
         warnings.push("The tunnel is not usable; traffic is taking the normal cellular path (fail-back).".into());
     }
-    if st.installed && !have("wg") {
-        warnings.push("wireguard-tools is not installed; tunnel statistics are unavailable.".into());
-    }
+    let wg_cfg = load_wg_config();
+    let v6_mode = warp_v6_route_decision(st.policy, wg_cfg.address_v6.as_deref());
+    let kernel_wg = paths().sys_module.join("wireguard").exists()
+        || tokio::task::spawn_blocking(wg_netlink::is_kernel_wireguard_available)
+            .await
+            .unwrap_or(false);
     let consumer = acct.as_ref().map(|a| {
         serde_json::json!({
             "deviceId": a.device_id,
@@ -288,9 +486,10 @@ pub async fn get_warp() -> Response {
     ok(serde_json::json!({
         "tools": {
             "wgcf": have("wgcf"),
-            "wg": have("wg"),
+            "wg": true,
+            "nativeNetlink": true,
             "curl": have("curl"),
-            "kernelModule": paths().sys_module.join("wireguard").exists(),
+            "kernelModule": kernel_wg,
         },
         "account": {
             "kind": st.kind,
@@ -305,6 +504,7 @@ pub async fn get_warp() -> Response {
             "devicePresent": device_present(),
             "mtu": st.mtu,
             "keepalive": st.keepalive,
+            "addressV6": wg_cfg.address_v6,
             "endpointOverride": st.endpoint,
             "publicKey": dump.as_ref().map(|d| d.public_key.clone()),
             "endpoint": peer.and_then(|p| p.endpoint.clone()),
@@ -314,6 +514,7 @@ pub async fn get_warp() -> Response {
         },
         "policy": {
             "mode": st.policy,
+            "ipv6Mode": v6_mode.as_str(),
             "changedAt": st.policy_changed_at,
             "usable": rt.usable,
             "routeInstalled": rt.route_installed,
@@ -501,8 +702,8 @@ pub async fn post_teams(State(ctx): State<HttpCtx>, Json(req): Json<TeamsReq>) -
         }
         _ => return bad("Give either a team token or a service token (Client ID and Client Secret)"),
     };
-    if !have("curl") || !have("wg") {
-        return conflict("Zero Trust enrollment needs curl and wireguard-tools (wg) installed");
+    if !have("curl") {
+        return conflict("Zero Trust enrollment needs curl installed");
     }
     let _g = mutate_lock().await;
     let mut st = load_state();
@@ -534,15 +735,32 @@ pub async fn post_teams(State(ctx): State<HttpCtx>, Json(req): Json<TeamsReq>) -
         }
     };
     let sref: Vec<&str> = secrets.iter().map(String::as_str).collect();
-    // Fresh WireGuard key pair for this device.
-    let private = match run_ok("wg", &["genkey"], 5, KIB).await {
-        Ok(k) if validate::is_wg_key(k.trim()) => k.trim().to_string(),
-        Ok(_) => return server("wg genkey returned an unexpected value"),
-        Err(e) => return server(e),
-    };
-    let public = match run("wg", &["pubkey"], ExecOpts::new(5, KIB).stdin(format!("{private}\n").into_bytes())).await {
-        Ok(o) if o.ok() && validate::is_wg_key(o.stdout_str().trim()) => o.stdout_str().trim().to_string(),
-        _ => return server("wg pubkey failed"),
+    // Fresh WireGuard key pair for this device (pure-Rust RFC 7748 X25519).
+    let (private, public) = {
+        #[cfg(test)]
+        let mocked = if use_test_wg_mocks() {
+            let private = match run_ok("wg", &["genkey"], 5, KIB).await {
+                Ok(k) if validate::is_wg_key(k.trim()) => k.trim().to_string(),
+                Ok(_) => return server("wg genkey returned an unexpected value"),
+                Err(e) => return server(e),
+            };
+            let public = match run("wg", &["pubkey"], ExecOpts::new(5, KIB).stdin(format!("{private}\n").into_bytes())).await {
+                Ok(o) if o.ok() && validate::is_wg_key(o.stdout_str().trim()) => o.stdout_str().trim().to_string(),
+                _ => return server("wg pubkey failed"),
+            };
+            Some((private, public))
+        } else {
+            None
+        };
+        #[cfg(not(test))]
+        let mocked: Option<(String, String)> = None;
+        match mocked {
+            Some(pair) => pair,
+            None => {
+                let (sk, pk) = wg_netlink::generate_keypair();
+                (key_to_base64(&sk), key_to_base64(&pk))
+            }
+        }
     };
     let host = std::fs::read_to_string("/proc/sys/kernel/hostname").map(|h| h.trim().to_string()).unwrap_or_default();
     let name = if crate::admin::validate::is_host_label(&host) { host } else { "quecmanager".into() };
@@ -600,16 +818,26 @@ pub fn build_profile(st: &WarpState) -> Result<WgProfile, String> {
         Some(WarpKind::Teams) => {
             let d = st.teams.as_ref().ok_or("No Zero Trust enrollment")?;
             let (h, p) = d.endpoint();
+            let addrs = if d.address_v6.trim().is_empty() {
+                format!("{}/32", d.address_v4)
+            } else {
+                let v6 = if d.address_v6.contains('/') {
+                    d.address_v6.clone()
+                } else {
+                    format!("{}/128", d.address_v6)
+                };
+                format!("{}/32, {v6}", d.address_v4)
+            };
             parse::parse_wg_profile(&format!(
-                "[Interface]\nPrivateKey = {}\nAddress = {}/32\n[Peer]\nPublicKey = {}\nAllowedIPs = 0.0.0.0/0\nEndpoint = {h}:{p}\n",
-                st.teams_private_key, d.address_v4, d.peer_public_key
+                "[Interface]\nPrivateKey = {}\nAddress = {addrs}\n[Peer]\nPublicKey = {}\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = {h}:{p}\n",
+                st.teams_private_key, d.peer_public_key
             ))
         }
         None => Err("Register WARP or enroll in Zero Trust first".into()),
     }
 }
 
-/// Build the pure-Rust WireGuard interface config (IPv4 only).
+/// Build the pure-Rust dual-stack WireGuard interface config (IPv4 + optional IPv6).
 pub fn build_wg_config(st: &WarpState, p: &WgProfile) -> Result<WarpWgConfig, String> {
     let (host, port) = match st.endpoint.as_deref() {
         Some(e) => validate::endpoint(e).ok_or("invalid endpoint override")?,
@@ -617,9 +845,15 @@ pub fn build_wg_config(st: &WarpState, p: &WgProfile) -> Result<WarpWgConfig, St
     };
     let addr = p.v4_address().ok_or("no IPv4 address")?;
     let addr = if addr.contains('/') { addr.to_string() } else { format!("{addr}/32") };
+    let addr_v6 = p
+        .addresses
+        .iter()
+        .find(|a| a.contains(':'))
+        .map(|a| if a.contains('/') { a.clone() } else { format!("{a}/128") });
     Ok(WarpWgConfig {
         private_key: p.private_key.clone(),
         address_v4: addr,
+        address_v6: addr_v6,
         mtu: st.mtu,
         fwmark: policy::BYPASS_MARK,
         peer_public_key: p.peer_public_key.clone(),
@@ -630,56 +864,100 @@ pub fn build_wg_config(st: &WarpState, p: &WgProfile) -> Result<WarpWgConfig, St
     })
 }
 
+async fn resolve_warp_endpoint(host: &str, port: u16) -> Result<SocketAddr, String> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, port));
+    }
+    let mut addrs = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| format!("resolve WARP endpoint {host}:{port}: {e}"))?;
+    addrs
+        .next()
+        .ok_or_else(|| format!("WARP endpoint {host}:{port} resolved to no addresses"))
+}
+
 async fn apply_wg_interface_up(cfg: &WarpWgConfig) -> Result<(), String> {
     if cfg.private_key.is_empty() || cfg.peer_public_key.is_empty() || cfg.address_v4.is_empty() {
         return Err("WARP WireGuard configuration is incomplete; install WARP first".into());
     }
-    if !device_present() {
-        run_ok("ip", &["link", "add", "dev", WG_IF, "type", "wireguard"], 10, KIB).await?;
+    #[cfg(test)]
+    if use_test_wg_mocks() {
+        if !device_present() {
+            run_ok("ip", &["link", "add", "dev", WG_IF, "type", "wireguard"], 10, KIB).await?;
+        }
+        let _ = run("ip", &["-4", "addr", "flush", "dev", WG_IF], ExecOpts::new(5, KIB)).await;
+        run_ok("ip", &["-4", "addr", "add", &cfg.address_v4, "dev", WG_IF], 5, KIB).await?;
+        if let Some(ref v6) = cfg.address_v6
+            && !v6.trim().is_empty()
+        {
+            let _ = run("ip", &["-6", "addr", "replace", v6, "dev", WG_IF], ExecOpts::new(5, KIB)).await;
+        }
+        let mtu_s = cfg.mtu.to_string();
+        run_ok("ip", &["link", "set", "dev", WG_IF, "mtu", &mtu_s, "up"], 5, KIB).await?;
+        return Ok(());
     }
-    let keyfile = paths().run.join("warp-privkey");
-    write_secret(&keyfile, cfg.private_key.as_bytes())?;
-    let keyfile_s = s(&keyfile);
-    let fwmark_s = format!("{:#x}", cfg.fwmark);
-    let endpoint_s = format!("{}:{}", cfg.endpoint_host, cfg.endpoint_port);
-    let keepalive_s = cfg.keepalive.to_string();
-    let wg_res = run_ok(
-        "wg",
-        &[
-            "set",
-            WG_IF,
-            "private-key",
-            &keyfile_s,
-            "fwmark",
-            &fwmark_s,
-            "peer",
-            &cfg.peer_public_key,
-            "endpoint",
-            &endpoint_s,
-            "allowed-ips",
-            "0.0.0.0/0",
-            "persistent-keepalive",
-            &keepalive_s,
-        ],
-        10,
-        16 * KIB,
-    )
-    .await;
-    let _ = std::fs::remove_file(&keyfile);
-    wg_res.map_err(|e| redact(&e, &[&cfg.private_key]))?;
 
-    let _ = run("ip", &["-4", "addr", "flush", "dev", WG_IF], ExecOpts::new(5, KIB)).await;
-    run_ok("ip", &["-4", "addr", "add", &cfg.address_v4, "dev", WG_IF], 5, KIB).await?;
-    let mtu_s = cfg.mtu.to_string();
-    run_ok("ip", &["link", "set", "dev", WG_IF, "mtu", &mtu_s, "up"], 5, KIB).await?;
-    Ok(())
+    let priv_bytes = key_from_base64(&cfg.private_key)
+        .map_err(|e| redact(&format!("invalid WARP private key: {e}"), &[&cfg.private_key]))?;
+    let peer_pub = key_from_base64(&cfg.peer_public_key)
+        .map_err(|e| format!("invalid WARP peer public key: {e}"))?;
+    let endpoint = resolve_warp_endpoint(&cfg.endpoint_host, cfg.endpoint_port).await?;
+    let v4 = WgAllowedIp::parse_cidr(&cfg.address_v4)?;
+    let v6 = match cfg.address_v6.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(WgAllowedIp::parse_cidr(raw)?),
+        None => None,
+    };
+
+    let dev_set = WgDeviceSet {
+        ifname: WG_IF.to_string(),
+        private_key: Some(priv_bytes),
+        listen_port: None,
+        fwmark: Some(cfg.fwmark),
+        replace_peers: true,
+        peers: vec![WgPeerSet {
+            public_key: peer_pub,
+            preshared_key: None,
+            remove_me: false,
+            replace_allowedips: true,
+            update_only: false,
+            endpoint: Some(endpoint),
+            persistent_keepalive: Some(cfg.keepalive),
+            allowed_ips: vec![
+                WgAllowedIp::parse_cidr("0.0.0.0/0")?,
+                WgAllowedIp::parse_cidr("::/0")?,
+            ],
+        }],
+    };
+    let mtu = u32::from(cfg.mtu);
+    let priv_secret = cfg.private_key.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        wg_netlink::create_wg_link(WG_IF)?;
+        wg_netlink::wg_set_device(&dev_set).map_err(|e| redact(&e, &[&priv_secret]))?;
+        wg_netlink::flush_wg_addrs(WG_IF)?;
+        wg_netlink::add_wg_addr(WG_IF, v4.ip, v4.cidr)?;
+        if let Some(a6) = v6 {
+            let _ = wg_netlink::add_wg_addr(WG_IF, a6.ip, a6.cidr);
+        }
+        wg_netlink::set_wg_link_mtu_and_up(WG_IF, mtu, true)?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("WARP netlink up join error: {e}"))?
 }
 
 async fn apply_wg_interface_down() -> Result<(), String> {
-    if !device_present() {
-        return Ok(());
+    let table = load_state().table.to_string();
+    let _ = run("ip", &["-6", "route", "flush", "table", &table], ExecOpts::new(5, KIB)).await;
+    #[cfg(test)]
+    if use_test_wg_mocks() {
+        if !device_present() {
+            return Ok(());
+        }
+        return run_ok("ip", &["link", "del", "dev", WG_IF], 10, KIB).await.map(|_| ());
     }
-    run_ok("ip", &["link", "del", "dev", WG_IF], 10, KIB).await.map(|_| ())
+    tokio::task::spawn_blocking(|| wg_netlink::delete_wg_link(WG_IF))
+        .await
+        .map_err(|e| format!("WARP netlink down join error: {e}"))?
 }
 
 pub async fn post_install(
@@ -907,6 +1185,7 @@ pub async fn post_remove(
     }
     let table = st.table.to_string();
     let _ = run("ip", &["-4", "route", "flush", "table", &table], ExecOpts::new(5, KIB)).await;
+    let _ = run("ip", &["-6", "route", "flush", "table", &table], ExecOpts::new(5, KIB)).await;
     if let Err(e) = apply_wg_interface_down().await {
         errors.push(e);
     }
@@ -943,6 +1222,7 @@ mod tests {
         let cfg = WarpWgConfig {
             private_key: "secret-key".into(),
             address_v4: "172.16.0.2/32".into(),
+            address_v6: Some("2606:4700:110:8a36::2/128".into()),
             mtu: 1280,
             fwmark: policy::BYPASS_MARK,
             peer_public_key: "peer-pub".into(),
@@ -958,6 +1238,68 @@ mod tests {
             let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "/etc/cellcore/warp.json must be 0600");
         });
+    }
+
+    #[test]
+    fn warp_ipv6_policy_rules_and_leak_prevention() {
+        let mut st = WarpState::default();
+        assert!(plan_rules_v6(&st).is_empty());
+        assert_eq!(warp_v6_route_decision(Mode::Off, None), WarpV6RouteMode::Off);
+
+        st.policy = Mode::Modem;
+        let r_modem = plan_rules_v6(&st);
+        assert!(r_modem.iter().any(|(_, t)| t.contains("fwmark 0x1000000/0x1000000 goto 1415")));
+        assert!(r_modem.iter().any(|(_, t)| t == "from all to fe80::/10 goto 1415"));
+        assert!(r_modem.iter().any(|(_, t)| t == "from all to fc00::/7 goto 1415"));
+        assert!(r_modem.iter().any(|(_, t)| t == "from all iif lo lookup 51820"));
+        assert!(!r_modem.iter().any(|(_, t)| t.contains("br-lan")));
+
+        st.policy = Mode::Lan;
+        let r_lan = plan_rules_v6(&st);
+        assert!(r_lan.iter().any(|(_, t)| t == "from all iif br-lan lookup 51820"));
+        assert_eq!(
+            warp_v6_route_decision(Mode::Lan, Some("2606:4700::2/128")),
+            WarpV6RouteMode::Tunnel
+        );
+        assert_eq!(
+            warp_v6_route_decision(Mode::Lan, None),
+            WarpV6RouteMode::BlockLeak
+        );
+        assert_eq!(
+            warp_v6_route_decision(Mode::Lan, Some("")),
+            WarpV6RouteMode::BlockLeak
+        );
+    }
+
+    #[test]
+    fn wg_device_info_converts_to_wg_dump() {
+        let (_, dev_pub) = wg_netlink::generate_keypair();
+        let (_, peer_pub) = wg_netlink::generate_keypair();
+        let dev = WgDeviceInfo {
+            ifindex: 9,
+            ifname: "warp".into(),
+            public_key: Some(dev_pub),
+            listen_port: 51820,
+            fwmark: policy::BYPASS_MARK,
+            peers: vec![wg_netlink::WgPeerInfo {
+                public_key: peer_pub,
+                preshared_key: None,
+                endpoint: Some("162.159.192.1:2408".parse().unwrap()),
+                persistent_keepalive: 25,
+                last_handshake_sec: 1_763_450_000,
+                last_handshake_nsec: 0,
+                rx_bytes: 1_048_576,
+                tx_bytes: 524_288,
+                allowed_ips: vec![WgAllowedIp::parse_cidr("0.0.0.0/0").unwrap()],
+            }],
+        };
+        let dump = wg_device_to_dump(&dev);
+        assert_eq!(dump.public_key, key_to_base64(&dev_pub));
+        assert_eq!(dump.fwmark.as_deref(), Some("0x1000000"));
+        assert_eq!(dump.peers.len(), 1);
+        assert_eq!(dump.peers[0].endpoint.as_deref(), Some("162.159.192.1:2408"));
+        assert_eq!(dump.peers[0].latest_handshake, 1_763_450_000);
+        assert_eq!(dump.peers[0].rx_bytes, 1_048_576);
     }
 
     #[test]

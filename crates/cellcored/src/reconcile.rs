@@ -788,6 +788,149 @@ pub fn build_mtu_firewall_script(ifaces: &[String], mtu_val: u32) -> String {
     out
 }
 
+fn collect_ethtool_mode_speeds(segment: &str, out: &mut std::collections::BTreeSet<u32>) {
+    for tok in segment.split_whitespace() {
+        let lower = tok.to_ascii_lowercase();
+        let speed = if lower.starts_with("10base") {
+            Some(10)
+        } else if lower.starts_with("100base") {
+            Some(100)
+        } else if lower.starts_with("1000base") {
+            Some(1000)
+        } else if lower.starts_with("2500base") {
+            Some(2500)
+        } else if lower.starts_with("5000base") {
+            Some(5000)
+        } else if lower.starts_with("10000base") {
+            Some(10000)
+        } else {
+            None
+        };
+        if let Some(s) = speed {
+            out.insert(s);
+        }
+    }
+}
+
+fn parse_ethtool_link_mode_section(ethtool_out: &str, header: &str) -> Vec<&'static str> {
+    let mut found_header = false;
+    let mut speeds = std::collections::BTreeSet::<u32>::new();
+
+    for line in ethtool_out.lines() {
+        let trimmed = line.trim();
+        if !found_header {
+            if let Some(idx) = trimmed.find(header) {
+                found_header = true;
+                let rest = trimmed[idx + header.len()..].trim();
+                if rest.eq_ignore_ascii_case("Not reported") {
+                    break;
+                }
+                collect_ethtool_mode_speeds(rest, &mut speeds);
+            }
+            continue;
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.contains(':') || trimmed.eq_ignore_ascii_case("Not reported") {
+            break;
+        }
+        collect_ethtool_mode_speeds(trimmed, &mut speeds);
+    }
+
+    speeds
+        .into_iter()
+        .filter_map(|s| match s {
+            10 => Some("10"),
+            100 => Some("100"),
+            1000 => Some("1000"),
+            2500 => Some("2500"),
+            5000 => Some("5000"),
+            10000 => Some("10000"),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Parse `Supported link modes:` from `ethtool eth0` output into sorted Mb/s strings
+/// (`10`, `100`, `1000`, `2500`, `5000`, `10000`).
+pub fn parse_supported_link_modes(ethtool_out: &str) -> Vec<&'static str> {
+    parse_ethtool_link_mode_section(ethtool_out, "Supported link modes:")
+}
+
+/// Parse `Advertised link modes:` from `ethtool eth0` output into sorted Mb/s strings.
+pub fn parse_advertised_link_modes(ethtool_out: &str) -> Vec<&'static str> {
+    parse_ethtool_link_mode_section(ethtool_out, "Advertised link modes:")
+}
+
+fn ethtool_speed_bit(speed: &str) -> Option<(u32, u64)> {
+    match speed {
+        "10" => Some((10, 0x003)),
+        "100" => Some((100, 0x00c)),
+        "1000" => Some((1000, 0x020)),
+        "2500" => Some((2500, 1u64 << 47)),
+        "5000" => Some((5000, 1u64 << 48)),
+        "10000" => Some((10000, 1u64 << 12)),
+        _ => None,
+    }
+}
+
+/// Compute the Linux `ethtool -s eth0 advertise <hex>` bitmask for the given NIC-supported
+/// link modes and optional manual speed ceiling (`None` = advertise all supported speeds).
+pub fn compute_advertise_mask(supported: &[&str], ceiling_mbps: Option<u32>) -> Option<String> {
+    const ALL_SPEEDS: [&str; 6] = ["10", "100", "1000", "2500", "5000", "10000"];
+
+    let mut mask: u64 = 0;
+    if supported.is_empty() {
+        let ceil = ceiling_mbps?;
+        if !matches!(ceil, 10 | 100 | 1000 | 2500 | 5000 | 10000) {
+            return None;
+        }
+        for s in ALL_SPEEDS {
+            if let Some((mbps, bit)) = ethtool_speed_bit(s)
+                && mbps <= ceil
+            {
+                mask |= bit;
+            }
+        }
+    } else {
+        let cap = ceiling_mbps.unwrap_or(u32::MAX);
+        for &s in supported {
+            if let Some((mbps, bit)) = ethtool_speed_bit(s)
+                && mbps <= cap
+            {
+                mask |= bit;
+            }
+        }
+        // Standard copper BaseT PHYs include 10baseT bits (0x003) in cumulative
+        // advertisement masks (0x00f, 0x02f, 0x80000000002f, 0x180000000102f).
+        if mask != 0 && supported.iter().any(|&s| s == "10" || s == "100") {
+            mask |= 0x003;
+        }
+    }
+
+    if mask == 0 {
+        return None;
+    }
+    if mask <= 0xfff {
+        Some(format!("0x{mask:03x}"))
+    } else {
+        Some(format!("0x{mask:x}"))
+    }
+}
+
+/// Validate a manual Ethernet speed ceiling against local NIC `Supported link modes:`.
+pub fn check_local_eth_speed_limit(ethtool_out: &str, limit: &str) -> Result<(), String> {
+    let supported = parse_supported_link_modes(ethtool_out);
+    if !supported.is_empty() && !supported.contains(&limit) {
+        return Err(format!(
+            "Local NIC does not support {limit} Mb/s (supported: {} Mb/s)",
+            supported.join(", ")
+        ));
+    }
+    Ok(())
+}
+
 fn read_eth_link_speed_from_settings() -> Option<String> {
     let raw = fs::read_to_string(crate::paths::p(&format!("{}/settings.json", crate::state::ETC_QM_DIR))).ok()?;
     let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
@@ -798,32 +941,77 @@ fn read_eth_link_speed_from_settings() -> Option<String> {
 }
 
 fn reapply_network_policies(actions: &mut Vec<String>, warnings: &mut Vec<String>) {
-    // Ethernet PHY speed limit
-    if let Some(limit) = read_eth_link_speed_from_settings()
-        && limit != "auto"
-    {
-        let adv = match limit.as_str() {
-            "10" => Some("0x003"),
-            "100" => Some("0x00f"),
-            "1000" => Some("0x02f"),
-            _ => None,
-        };
-        if let Some(hex_adv) = adv {
-            if let Ok(eth_info) = run_reconcile_cmd("ethtool", &["eth0"], RECONCILE_CMD_TIMEOUT)
-                && let Err(reason) = crate::handlers::check_partner_speed_limit(&eth_info, &limit)
+    // Ethernet PHY speed limit (supports 10/100/1000/2500/5000/10000 and dynamic auto)
+    if let Some(limit) = read_eth_link_speed_from_settings() {
+        let valid_manual = matches!(limit.as_str(), "10" | "100" | "1000" | "2500" | "5000" | "10000");
+        if valid_manual {
+            let eth_info = run_reconcile_cmd("ethtool", &["eth0"], RECONCILE_CMD_TIMEOUT).ok();
+            let supported = eth_info
+                .as_deref()
+                .map(parse_supported_link_modes)
+                .unwrap_or_default();
+            if let Some(ref info) = eth_info {
+                if let Err(reason) = check_local_eth_speed_limit(info, &limit) {
+                    warnings.push(format!("Skipped eth0 speed limit {limit}M: {reason}"));
+                    // Skip applying unsupported speed
+                } else if let Err(reason) = crate::handlers::check_partner_speed_limit(info, &limit) {
+                    warnings.push(format!("Skipped eth0 speed limit {limit}M: {reason}"));
+                } else if let Some(ceil) = limit.parse::<u32>().ok()
+                    && let Some(hex_adv) = compute_advertise_mask(&supported, Some(ceil))
+                {
+                    if run_reconcile_cmd(
+                        "ethtool",
+                        &["-s", "eth0", "advertise", &hex_adv, "autoneg", "on"],
+                        RECONCILE_CMD_TIMEOUT,
+                    )
+                    .is_ok()
+                    {
+                        let _ = run_reconcile_cmd("ethtool", &["-r", "eth0"], RECONCILE_CMD_TIMEOUT);
+                        actions.push(format!("Applied eth0 speed limit {limit}M"));
+                    } else {
+                        warnings.push(format!("Failed to apply eth0 limit {limit}M"));
+                    }
+                }
+            } else if let Some(ceil) = limit.parse::<u32>().ok()
+                && let Some(hex_adv) = compute_advertise_mask(&[], Some(ceil))
             {
-                warnings.push(format!("Skipped eth0 speed limit {limit}M: {reason}"));
-            } else if run_reconcile_cmd(
-                "ethtool",
-                &["-s", "eth0", "advertise", hex_adv, "autoneg", "on"],
-                RECONCILE_CMD_TIMEOUT,
-            )
-            .is_ok()
+                if run_reconcile_cmd(
+                    "ethtool",
+                    &["-s", "eth0", "advertise", &hex_adv, "autoneg", "on"],
+                    RECONCILE_CMD_TIMEOUT,
+                )
+                .is_ok()
+                {
+                    let _ = run_reconcile_cmd("ethtool", &["-r", "eth0"], RECONCILE_CMD_TIMEOUT);
+                    actions.push(format!("Applied eth0 speed limit {limit}M"));
+                } else {
+                    warnings.push(format!("Failed to apply eth0 limit {limit}M"));
+                }
+            }
+        } else if limit == "auto"
+            && let Ok(eth_info) = run_reconcile_cmd("ethtool", &["eth0"], RECONCILE_CMD_TIMEOUT)
+        {
+            let supported = parse_supported_link_modes(&eth_info);
+            let advertised = parse_advertised_link_modes(&eth_info);
+            // Only re-advertise in auto mode when hardware-supported speeds are currently suppressed.
+            if !supported.is_empty() && !advertised.is_empty() && advertised.len() < supported.len()
+                && let Some(hex_adv) = compute_advertise_mask(&supported, None)
             {
-                let _ = run_reconcile_cmd("ethtool", &["-r", "eth0"], RECONCILE_CMD_TIMEOUT);
-                actions.push(format!("Applied eth0 speed limit {limit}M"));
-            } else {
-                warnings.push(format!("Failed to apply eth0 limit {limit}M"));
+                let applied = run_reconcile_cmd(
+                    "ethtool",
+                    &["-s", "eth0", "autoneg", "on", "advertise", &hex_adv],
+                    RECONCILE_CMD_TIMEOUT,
+                )
+                .or_else(|_| {
+                    run_reconcile_cmd("ethtool", &["-s", "eth0", "autoneg", "on"], RECONCILE_CMD_TIMEOUT)
+                });
+                if applied.is_ok() {
+                    let _ = run_reconcile_cmd("ethtool", &["-r", "eth0"], RECONCILE_CMD_TIMEOUT);
+                    actions.push(format!(
+                        "Restored eth0 auto-negotiation ({})",
+                        supported.join("/")
+                    ));
+                }
             }
         }
     }
@@ -1080,6 +1268,62 @@ mod tests {
         assert!(warnings.iter().any(|w| w.contains("Skipped eth0 speed limit 10M")), "{warnings:?}");
         assert!(actions.is_empty(), "{actions:?}");
         assert_eq!(std::fs::read_to_string(&calls).unwrap().trim(), "eth0");
+    }
+
+    #[test]
+    fn reconcile_supports_multi_gig_5g_10g_aqr113c_and_dynamic_auto() {
+        const AQR113C: &str = "\
+Settings for eth0:
+\tSupported ports: [ TP ]
+\tSupported link modes:   100baseT/Full
+\t                        1000baseT/Full
+\t                        2500baseT/Full
+\t                        5000baseT/Full
+\t                        10000baseT/Full
+\tAdvertised link modes:  100baseT/Full
+\t                        1000baseT/Full
+\tLink partner advertised link modes:  100baseT/Full
+\t                                     1000baseT/Full
+\t                                     2500baseT/Full
+\t                                     5000baseT/Full
+\t                                     10000baseT/Full
+";
+        let env = crate::paths::TestSandbox::new("reconcile-eth-10g");
+        let calls = env.root.join("ethtool.log");
+        env.write("/aqr.txt", AQR113C);
+        env.write("/etc/cellcore/settings.json", r#"{"ethLinkSpeed":"5000"}"#);
+        env.write_exec(
+            "/bin/ethtool",
+            &format!(
+                "#!/bin/sh\necho \"$*\" >> {log}\nif [ \"$1\" = \"eth0\" ]; then cat {aqr}; fi\nexit 0\n",
+                log = calls.display(),
+                aqr = env.root.join("aqr.txt").display()
+            ),
+        );
+
+        let mut actions = Vec::new();
+        let mut warnings = Vec::new();
+        crate::paths::TEST_ENV.sync_scope(env.env(), || {
+            reapply_network_policies(&mut actions, &mut warnings);
+        });
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(actions.iter().any(|a| a.contains("5000M")), "{actions:?}");
+        let log = std::fs::read_to_string(&calls).unwrap();
+        assert!(log.contains("-s eth0 advertise 0x180000000002f autoneg on"), "{log}");
+
+        // Auto restores full 10GbE mask when advertised modes are restricted
+        std::fs::write(&calls, "").unwrap();
+        env.write("/etc/cellcore/settings.json", r#"{"ethLinkSpeed":"auto"}"#);
+        actions.clear();
+        warnings.clear();
+        crate::paths::TEST_ENV.sync_scope(env.env(), || {
+            reapply_network_policies(&mut actions, &mut warnings);
+        });
+        let log_auto = std::fs::read_to_string(&calls).unwrap();
+        assert!(
+            log_auto.contains("-s eth0 autoneg on advertise 0x180000000102f"),
+            "{log_auto}"
+        );
     }
 
     #[test]

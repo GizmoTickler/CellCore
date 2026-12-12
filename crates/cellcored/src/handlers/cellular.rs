@@ -12,12 +12,10 @@ use axum::{
 use serde::Deserialize;
 
 use crate::{
-    auth::now_secs,
     http::HttpCtx,
     parsers::{parse_mbn_list, parse_scalar_at_value, validate_imei_luhn},
     profiles::{ProfileInput, delete_profile as remove_profile, toggle_profile_pause, upsert_profile_noting},
     smd::Priority,
-    sms::{encode_submit_pdus, parse_cmgl_response},
     state::{AppState, save_json_atomic},
     telemetry::refresh_modem_snapshot,
 };
@@ -532,17 +530,7 @@ pub async fn post_sim_slot(app: &AppState) {
 
 
 pub async fn get_sms_inbox(State(ctx): State<HttpCtx>) -> Response {
-    let cmds = vec![
-        ("AT+CMGF=0".into(), Duration::from_secs(4)),
-        ("AT+CPMS=\"ME\",\"ME\",\"ME\"".into(), Duration::from_secs(4)),
-        ("AT+CMGL=4".into(), Duration::from_secs(10)),
-    ];
-    let Ok(res) = ctx.app.smd.exec_batch(cmds, Priority::Interactive).await else {
-        return err_resp(StatusCode::BAD_GATEWAY, "Failed to query SMS inbox");
-    };
-    let cmgl = res.get(2).and_then(|r| r.as_ref().ok()).map(|r| r.body.as_str()).unwrap_or("");
-    let msgs = parse_cmgl_response(cmgl);
-    Json(serde_json::json!({ "messages": msgs })).into_response()
+    crate::qmi::wms::get_sms_inbox(State(ctx)).await
 }
 
 #[derive(Deserialize)]
@@ -552,44 +540,25 @@ pub struct SendSmsReq {
 }
 
 pub async fn post_sms_send(State(ctx): State<HttpCtx>, Json(body): Json<SendSmsReq>) -> Response {
-    let ref_byte = (now_secs() & 0xFF) as u8;
-    let pdus = match encode_submit_pdus(&body.phone, &body.message, ref_byte) {
-        Ok(p) => p,
-        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+    let wms_req = crate::qmi::wms::SendSmsReq {
+        phone: body.phone,
+        message: body.message,
     };
-    let _ = ctx.app.smd.exec("AT+CMGF=0", Priority::Interactive, Duration::from_secs(4)).await;
-    for pdu in &pdus {
-        let cmgs = format!("AT+CMGS={}", pdu.tpdu_len);
-        match ctx
-            .app
-            .smd
-            .exec_pdu(cmgs, &pdu.hex_pdu, Priority::Interactive, Duration::from_secs(20))
-            .await
-        {
-            Ok(r) if r.ok => {}
-            Ok(r) => return err_resp(StatusCode::BAD_GATEWAY, format!("Modem SMS error: {}", r.body)),
-            Err(e) => return err_resp(StatusCode::BAD_GATEWAY, e),
-        }
-    }
-    Json(serde_json::json!({ "status": "success", "segments": pdus.len() })).into_response()
+    crate::qmi::wms::post_sms_send(State(ctx), Json(wms_req)).await
 }
 
 #[derive(Deserialize)]
 pub struct DeleteSmsReq {
     indices: Vec<i32>,
+    #[serde(default)]
+    storage: Option<String>,
 }
 
 pub async fn delete_sms(State(ctx): State<HttpCtx>, Json(body): Json<DeleteSmsReq>) -> Response {
-    let _ = ctx.app.smd.exec("AT+CMGF=0", Priority::Interactive, Duration::from_secs(4)).await;
-    for idx in body.indices {
-        if idx >= 0 {
-            let _ = ctx
-                .app
-                .smd
-                .exec(format!("AT+CMGD={idx}"), Priority::Interactive, Duration::from_secs(5))
-                .await;
-        }
-    }
-    Json(serde_json::json!({ "status": "success" })).into_response()
+    let wms_req = crate::qmi::wms::DeleteSmsReq {
+        indices: body.indices,
+        storage: body.storage,
+    };
+    crate::qmi::wms::delete_sms_handler(State(ctx), Json(wms_req)).await
 }
 

@@ -88,3 +88,72 @@ export const lookupTowerFinder = (body: Record<string, unknown> = {}) => apiPost
 export const getRadioTuning = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/cellular/tuning");
 export const applyRadioTuning = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/cellular/tuning", body);
 export const getCellularDsp = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/cellular/dsp");
+
+export interface GnssDop {
+  pdop: number;
+  hdop: number;
+  vdop: number;
+}
+
+export interface GnssConstellationCount {
+  visible: number;
+  used: number;
+}
+
+export interface GnssStatusResponse {
+  status: string;
+  supported: boolean;
+  serviceAvailable: boolean;
+  enabled: boolean;
+  autoSyncOrigin: boolean;
+  fixStatus: "no_fix" | "2d" | "3d" | string;
+  sessionStatus?: string;
+  latitude?: number;
+  longitude?: number;
+  horUncCircularM?: number;
+  altitudeWrtEllipsoidM?: number;
+  speedHorizontalMps?: number;
+  headingDeg?: number;
+  timestampUtcMs?: number;
+  dop?: GnssDop;
+  constellations: {
+    gps: GnssConstellationCount;
+    glonass: GnssConstellationCount;
+    galileo: GnssConstellationCount;
+    beidou: GnssConstellationCount;
+  };
+  satellitesVisible: number;
+  satellitesUsed: number;
+  peakCn0DbHz?: number;
+  updatedAt: number;
+  redacted?: boolean;
+}
+
+export interface UssdHistoryEntry {
+  direction: "outbound" | "inbound" | "system" | string;
+  text: string;
+  notificationType?: string;
+  timestamp: number;
+}
+
+export interface UssdStatusResponse {
+  status: string;
+  supported: boolean;
+  serviceAvailable: boolean;
+  state: "idle" | "awaiting_reply" | "completed" | "timed_out" | "cancelled" | string;
+  awaitingReply: boolean;
+  lastResponse?: string;
+  notificationType?: string;
+  expiresInSecs?: number;
+  updatedAt: number;
+  history: UssdHistoryEntry[];
+}
+
+export const getGnssStatus = () => apiFetch<GnssStatusResponse>("/api/v1/cellular/gnss");
+export const setGnssConfig = (body: { enabled: boolean; autoSyncOrigin?: boolean }) =>
+  apiPutJson<GnssStatusResponse>("/api/v1/cellular/gnss", body);
+
+export const getUssdStatus = () => apiFetch<UssdStatusResponse>("/api/v1/cellular/ussd");
+export const sendUssd = (body: { action?: "send" | "reply"; code: string }) =>
+  apiPostJson<UssdStatusResponse>("/api/v1/cellular/ussd", body);
+export const cancelUssd = () => apiDeleteJson<UssdStatusResponse>("/api/v1/cellular/ussd");

@@ -250,6 +250,229 @@
         "atPort",
         "version"
       ]
+    },
+    "GET /api/v1/cellular/esim": {
+      "keys": [
+        "status",
+        "supported",
+        "euiccPresent",
+        "slot",
+        "eid",
+        "svn",
+        "reason",
+        "profiles",
+        "pendingNotifications"
+      ],
+      "nestedKeys": {
+        "profiles[]": [
+          "iccid",
+          "isdpAid",
+          "profileState",
+          "profileNickname",
+          "serviceProviderName",
+          "profileName",
+          "profileClass"
+        ]
+      }
+    },
+    "GET /api/v1/cellular/gnss": {
+      "keys": [
+        "status",
+        "supported",
+        "serviceAvailable",
+        "enabled",
+        "autoSyncOrigin",
+        "fixStatus",
+        "constellations",
+        "satellitesVisible",
+        "satellitesUsed",
+        "updatedAt"
+      ],
+      "optionalKeys": [
+        "sessionStatus",
+        "latitude",
+        "longitude",
+        "horUncCircularM",
+        "altitudeWrtEllipsoidM",
+        "speedHorizontalMps",
+        "headingDeg",
+        "timestampUtcMs",
+        "dop",
+        "peakCn0DbHz",
+        "redacted"
+      ],
+      "nestedKeys": {
+        "constellations": [
+          "gps",
+          "glonass",
+          "galileo",
+          "beidou"
+        ]
+      }
+    },
+    "GET /api/v1/cellular/ussd": {
+      "keys": [
+        "status",
+        "supported",
+        "serviceAvailable",
+        "state",
+        "awaitingReply",
+        "updatedAt",
+        "history"
+      ],
+      "optionalKeys": [
+        "lastResponse",
+        "notificationType",
+        "expiresInSecs"
+      ],
+      "nestedKeys": {
+        "history[]": [
+          "direction",
+          "text",
+          "timestamp"
+        ]
+      }
+    },
+    "GET /api/v1/dataplane/shaper": {
+      "keys": [
+        "status",
+        "config",
+        "runtime"
+      ],
+      "nestedKeys": {
+        "config": [
+          "mode",
+          "iface",
+          "staticUlMbps",
+          "minUlMbps",
+          "maxUlMbps",
+          "headroomFactor",
+          "rttInflationMs",
+          "ecn"
+        ],
+        "runtime": [
+          "active",
+          "iface",
+          "backend",
+          "targetUlMbps",
+          "appliedUlMbps",
+          "lastPhyCeilingMbps",
+          "lastPreCongestionSignal",
+          "lastRttInflationMs",
+          "backedOff",
+          "updatedAtMs",
+          "lastError",
+          "qdiscs"
+        ]
+      }
+    },
+    "GET /api/v1/dataplane/clat": {
+      "keys": [
+        "status",
+        "config",
+        "runtime"
+      ],
+      "nestedKeys": {
+        "config": [
+          "mode",
+          "iface",
+          "fallbackNat64Prefix"
+        ],
+        "runtime": [
+          "active",
+          "iface",
+          "wanIface",
+          "localV4",
+          "localV6",
+          "nat64Prefix",
+          "nat64Source",
+          "mtu",
+          "txV4ToV6Packets",
+          "rxV6ToV4Packets",
+          "translateErrors",
+          "updatedAtMs",
+          "lastError"
+        ]
+      }
+    },
+    "GET /api/v1/dataplane/slices": {
+      "keys": [
+        "status",
+        "config",
+        "runtime"
+      ],
+      "nestedKeys": {
+        "config": [
+          "slices"
+        ],
+        "runtime[]": [
+          "id",
+          "enabled",
+          "vlanIface",
+          "rmnetIface",
+          "routeTable",
+          "rulePriority",
+          "active",
+          "lastError",
+          "updatedAtMs"
+        ]
+      }
+    },
+    "GET /api/v1/system/usb-gadget": {
+      "keys": [
+        "status",
+        "usbGadget",
+        "present",
+        "udc",
+        "activeFunctions",
+        "availableFunctions",
+        "activeMode",
+        "supportedModes",
+        "adbEnabled",
+        "preservedSlots",
+        "configuredMode"
+      ],
+      "nestedKeys": {
+        "usbGadget": [
+          "present",
+          "udc",
+          "activeFunctions",
+          "availableFunctions",
+          "activeMode",
+          "supportedModes",
+          "adbEnabled",
+          "preservedSlots"
+        ]
+      }
+    },
+    "GET /api/v1/vpn/wireguard": {
+      "keys": [
+        "status",
+        "kernelAvailable",
+        "maxTunnels",
+        "validIds",
+        "tunnels"
+      ],
+      "nestedKeys": {
+        "tunnels[]": [
+          "id",
+          "name",
+          "enabled",
+          "hasPrivateKey",
+          "publicKey",
+          "addresses",
+          "mtu",
+          "listenPort",
+          "liveListenPort",
+          "fwmark",
+          "routingMode",
+          "up",
+          "rxBytes",
+          "txBytes",
+          "peers",
+          "exportedConf"
+        ]
+      }
     }
   },
   "requests": {
