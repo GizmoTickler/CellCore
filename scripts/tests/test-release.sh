@@ -236,6 +236,25 @@ if "$ROOT/scripts/feed/usign_x64" -G -s "$WORK/test.sec" -p "$WORK/test.pub" >/d
 else
   bad "the staged tree builds into a signed universal bundle verified by rl_verify_bundle_sig"
 fi
+# Verify N-1 universal bundle retention across 3 sequential releases (N and N-1 kept, N-2 pruned).
+mkdir -p "$WORK/bfeed"
+: > "$WORK/bfeed/Packages"
+for v in 4.1.0-1 4.1.1-1 4.2.0-1; do
+  cp -a "$WORK/pkg" "$WORK/pkg-$v"
+  sed -i "s/^Version:.*/Version: $v/" "$WORK/pkg-$v/CONTROL/control"
+  SOURCE_DATE_EPOCH=1700000000 python3 "$ROOT/scripts/feed/build_ipk.py" "$WORK/pkg-$v" --out "$WORK/out-$v" >/dev/null 2>&1
+  SOURCE_DATE_EPOCH=1700000000 python3 "$ROOT/scripts/feed/build_bundle.py" "$WORK/pkg-$v" --out "$WORK/out-$v" --init-dir "$ROOT/packaging/init" >/dev/null 2>&1
+  python3 "$ROOT/scripts/feed/build_feed.py" --prune-missing --keep-previous sdxpinn-cellcore \
+    --bundle "$WORK/out-$v/$(rl_bundle_name "$v")" \
+    "$WORK/bfeed" "$WORK/out-$v/sdxpinn-cellcore_${v}_sdxpinn.ipk" >/dev/null 2>&1
+done
+if [ -f "$WORK/bfeed/$(rl_bundle_name 4.2.0-1)" ] &&
+   [ -f "$WORK/bfeed/$(rl_bundle_name 4.1.1-1)" ] &&
+   [ ! -e "$WORK/bfeed/$(rl_bundle_name 4.1.0-1)" ]; then
+  ok "publishing N retains N and N-1 universal bundles and prunes N-2"
+else
+  bad "publishing N retains N and N-1 universal bundles and prunes N-2"
+fi
 refuses "refuses to stage without a frontend build" rl_stage_package "$ROOT" "$WORK/bin-ok" "$WORK/nodist" "$WORK/pkg2"
 refuses "refuses to stage without a binary" rl_stage_package "$ROOT" "$WORK/bin-absent" "$WORK/dist" "$WORK/pkg3"
 
@@ -248,6 +267,7 @@ passes "cargo runs with --locked" bash -c "! grep -E '^ *cargo (test|clippy|buil
 passes "installs frontend deps from the lockfile" grep -q '^  npm ci$' "$REL"
 passes "runs the frontend tests" grep -q '^  npm test$' "$REL"
 passes "keeps the previous release in the signed index" grep -q -- '--keep-previous "\$RL_PKG"' "$REL"
+passes "stages universal bundle alongside --keep-previous in primary build_feed call" grep -q -- '--keep-previous "\$RL_PKG" --bundle "\$bundle"' "$REL"
 passes "builds and signs universal bundle alongside ipk" bash -c "grep -q 'build_bundle.py' '$REL' && grep -q 'rl_verify_bundle_sig' '$REL'"
 passes "audits dependencies" bash -c "grep -q 'cargo deny' '$REL' && grep -q 'npm audit' '$REL'"
 refuses "never rewrites CONTROL/control" grep -q 'sed -i' "$REL"

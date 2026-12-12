@@ -196,12 +196,56 @@ export const promoteLanLease = (body: { mac: string; hostname?: string }) =>
 export const resetIpptLearnedMac = () =>
   apiPostJson<Record<string, unknown>>("/api/v1/dataplane/lan/ippt/reset-mac", {});
 
+export interface NetInterface {
+  name: string;
+  up: boolean;
+  proto: string;
+  device: string;
+  l3Device: string;
+  uptime: number;
+  ipv4: string[];
+  ipv6: string[];
+  dns: string[];
+  rxBytes: number | null;
+  txBytes: number | null;
+  rxPackets?: number | null;
+  txPackets?: number | null;
+}
+
+export interface NetInterfacesResponse {
+  interfaces: NetInterface[];
+}
+
+export interface NetInterfaceActionReq {
+  name: string;
+  action: "up" | "down" | "renew";
+  confirm?: string;
+}
+
+export interface NetRoute {
+  kind: string;
+  dst: string;
+  via: string | null;
+  dev: string | null;
+  table: string;
+  proto: string | null;
+  scope: string | null;
+  src: string | null;
+  metric: number | null;
+  mtu: string | null;
+  flags: string[];
+}
+
+export interface NetRoutesResponse {
+  ipv4: NetRoute[];
+  ipv6: NetRoute[];
+  rules: string[];
+}
+
 // Pure-Rust kernel netstat (/proc + netlink)
-export const getNetInterfaces = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/admin/network/interfaces");
-export const runNetInterfaceAction = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/admin/network/interfaces/action", body);
-export const getNetRoutes = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/admin/network/routes");
-export const getNetStaticRoutes = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/admin/network/static-routes");
-export const saveNetStaticRoute = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/admin/network/static-route", body);
-export const deleteNetStaticRoute = (body: Record<string, unknown>) => apiDeleteJson<Record<string, unknown>>("/api/v1/admin/network/static-route", body);
+export const getNetInterfaces = <T = NetInterfacesResponse>() => apiFetch<T>("/api/v1/admin/network/interfaces");
+export const runNetInterfaceAction = (body: NetInterfaceActionReq) =>
+  apiPostJson<Record<string, unknown>>("/api/v1/admin/network/interfaces/action", body);
+export const getNetRoutes = <T = NetRoutesResponse>() => apiFetch<T>("/api/v1/admin/network/routes");
 export const getNetNeighbours = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/admin/network/neighbours");
 export const getNetConnections = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/admin/network/connections");

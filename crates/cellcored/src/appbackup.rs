@@ -73,10 +73,10 @@ pub struct Bundle {
     pub radio_tuning: Option<crate::radio_tuning::RadioTuningState>,
     /// Native nftables firewall configuration (`/etc/cellcore/firewall.json`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub firewall: Option<Value>,
+    pub firewall: Option<crate::dataplane::firewall_nft::FirewallConfig>,
     /// Native LAN / static-route / DHCP / IPPT configuration (`/etc/cellcore/network.json`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub network: Option<Value>,
+    pub network: Option<crate::dataplane::dhcp_lan::NetworkConfig>,
     /// Legacy profile values normalised when the bundle was read (not part of
     /// the file): reported with the restore.
     #[serde(skip)]
@@ -543,6 +543,16 @@ pub fn validate(b: &Bundle) -> Result<(), Vec<String>> {
             e.push(msg);
         }
     }
+    if let Some(fw) = &b.firewall
+        && let Err(msg) = crate::dataplane::firewall_nft::validate_firewall_config(fw)
+    {
+        e.push(format!("firewall: {msg}"));
+    }
+    if let Some(net) = &b.network
+        && let Err(msg) = crate::dataplane::dhcp_lan::validate_network_config(net)
+    {
+        e.push(format!("network: {msg}"));
+    }
     if e.is_empty() { Ok(()) } else { Err(e) }
 }
 
@@ -659,10 +669,14 @@ pub async fn collect(app: &AppState, include_identifiers: bool, with_radio: bool
     let dataplane = Some(crate::dataplane::load_config());
     let firewall = fs::read_to_string(crate::paths::p(&format!("{ETC_QM_DIR}/firewall.json")))
         .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+        .and_then(|raw| serde_json::from_str::<crate::dataplane::firewall_nft::FirewallConfig>(&raw).ok());
     let network = fs::read_to_string(crate::paths::p(&format!("{ETC_QM_DIR}/network.json")))
         .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+        .and_then(|raw| serde_json::from_str::<crate::dataplane::dhcp_lan::NetworkConfig>(&raw).ok())
+        .map(|mut net| {
+            crate::dataplane::dhcp_lan::sanitize_network_config(&mut net);
+            net
+        });
     let radio_tuning = if with_radio {
         crate::radio_tuning::read_tuning_snapshot(app)
             .await
@@ -769,8 +783,8 @@ pub fn item_value(b: &Bundle, item: Item) -> Option<Value> {
         Item::RadioCellLock => json!({ "lte": r?.lte_lock, "nr5g": r?.nr5g_lock }),
         Item::Dataplane => json!(b.dataplane.as_ref()?),
         Item::RadioTuning => json!(b.radio_tuning.as_ref()?),
-        Item::Firewall => b.firewall.clone()?,
-        Item::Network => b.network.clone()?,
+        Item::Firewall => json!(b.firewall.as_ref()?),
+        Item::Network => json!(b.network.as_ref()?),
     })
 }
 
@@ -834,7 +848,9 @@ pub fn preview(current: &Bundle, wanted: &Bundle) -> Vec<ItemPreview> {
             let mut applicable = want.is_some();
             if want.is_none() {
                 note = Some(match item {
-                    Item::Dataplane => "Not included in this legacy bundle".into(),
+                    Item::Dataplane | Item::Firewall | Item::Network => {
+                        "Not included in this legacy bundle".into()
+                    }
                     Item::RadioTuning => "Not in this bundle (legacy export or modem did not answer)".into(),
                     _ => "Not in this bundle (the modem did not answer at export time)".into(),
                 });
@@ -1217,11 +1233,25 @@ impl Applier for HandlerApplier {
             }
             Item::Firewall => {
                 let fw = b.firewall.as_ref().ok_or("no firewall section")?;
-                save_json_atomic(&format!("{ETC_QM_DIR}/firewall.json"), fw, 0o600)?;
+                crate::dataplane::firewall_nft::validate_firewall_config(fw)?;
+                crate::dataplane::firewall_nft::apply_firewall_atomic(
+                    fw,
+                    crate::dataplane::firewall_nft::current_runtime_context(),
+                )
+                .await?;
+                crate::dataplane::firewall_nft::save_firewall_config(fw)?;
             }
             Item::Network => {
                 let net = b.network.as_ref().ok_or("no network section")?;
-                save_json_atomic(&format!("{ETC_QM_DIR}/network.json"), net, 0o600)?;
+                crate::dataplane::dhcp_lan::validate_network_config(net)?;
+                let net_for_reconcile = net.clone();
+                crate::paths::spawn_blocking(move || {
+                    crate::dataplane::dhcp_lan::reconcile_lan_netlink(&net_for_reconcile)
+                })
+                .await
+                .map_err(|e| format!("lan reconcile task failed: {e}"))??;
+                crate::dataplane::dhcp_lan::save_network_config(net)?;
+                let _ = crate::dataplane::dhcp_lan::sync_ippt_to_dataplane_and_firewall(&net.ippt).await;
             }
             Item::Dataplane => {
                 let dp = b.dataplane.clone().ok_or("no dataplane section")?;
@@ -1310,10 +1340,10 @@ async fn get_export(
     Query(q): Query<ExportQuery>,
 ) -> Response {
     let ids = export_wants_identifiers(&q);
-    // Authoritative check on the decoded query (the router-level token check is
-    // only a pre-filter): read-only tokens never receive SIM identifiers.
-    if ids && who.as_ref().and_then(|w| w.token.as_ref()).is_some_and(|t| t.kind == crate::tokens::TokenKind::Read) {
-        return fail(StatusCode::FORBIDDEN, "Read-only tokens cannot export SIM identifiers", None);
+    // Defense-in-depth RBAC check: read-only tokens must never export config backups
+    // (which include firewall, LAN, and profile data gated by READ_DENY).
+    if who.as_ref().and_then(|w| w.token.as_ref()).is_some_and(|t| t.kind == crate::tokens::TokenKind::Read) {
+        return fail(StatusCode::FORBIDDEN, "Read-only tokens cannot export configuration backups", None);
     }
     let bundle = collect(&ctx.app, ids, true).await;
     let Ok(body) = serde_json::to_vec_pretty(&bundle) else {
@@ -1873,6 +1903,93 @@ pub mod tests {
             let mut bad = b.clone();
             mutate(&mut bad);
             assert!(validate(&bad).is_err(), "v1.4/v1.5 bad case {idx} accepted");
+        }
+    }
+
+    #[tokio::test]
+    async fn firewall_and_network_validation_enforced_in_preview_and_apply_and_read_token_denied_export() {
+        use axum::http::StatusCode;
+        use hyper_util::{client::legacy::Client, rt::TokioExecutor};
+
+        let sbx = crate::paths::TestSandbox::new("appbackup-fw-net-rbac");
+        let auth = crate::auth::AuthStore::new(sbx.root.join("sessions"));
+        let app = AppState::for_tests(sbx.root.clone(), auth);
+        let ctx = HttpCtx {
+            app: app.clone(),
+            proxy: Client::builder(TokioExecutor::new()).build_http(),
+            enforce_uhttpd_loopback: true,
+        };
+
+        // 1. Read-only token must be denied on export (defense in depth alongside tokens.rs READ_DENY)
+        let read_auth = axum::Extension(crate::http::AuthCtx {
+            token: Some(crate::tokens::TokenAuth {
+                id: "0123456789abcdef".into(),
+                name: "reader".into(),
+                kind: crate::tokens::TokenKind::Read,
+            }),
+            peer: None,
+        });
+        let resp = get_export(
+            State(ctx.clone()),
+            Some(read_auth),
+            Query(ExportQuery { identifiers: None }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // 2. Valid firewall + network bundle roundtrips cleanly
+        let mut good = sample();
+        good.firewall = Some(crate::dataplane::firewall_nft::FirewallConfig::default());
+        good.network = Some(crate::dataplane::dhcp_lan::NetworkConfig {
+            lan_iface: "br-lan".into(),
+            lan_ip: "192.168.100.1".into(),
+            lan_prefix: 22,
+            ..Default::default()
+        });
+        assert!(validate(&good).is_ok());
+        assert_eq!(reparse(serde_json::to_value(&good).unwrap()).unwrap(), good);
+
+        // 3. Invalid firewall & network payloads must return 400 Bad Request on BOTH /preview and /apply
+        let mut bad_fw = serde_json::to_value(&good).unwrap();
+        bad_fw["firewall"]["sshPort"] = json!(0);
+        let mut bad_fw_proto = serde_json::to_value(&good).unwrap();
+        bad_fw_proto["firewall"]["rules"] = json!([{
+            "id": "r1", "name": "Bad proto", "enabled": true,
+            "direction": "wan_in", "proto": "igmp", "action": "accept"
+        }]);
+        let mut bad_net_prefix = serde_json::to_value(&good).unwrap();
+        bad_net_prefix["network"]["lanPrefix"] = json!(40);
+        let mut bad_net_pool = serde_json::to_value(&good).unwrap();
+        bad_net_pool["network"]["dhcp"]["enabled"] = json!(true);
+        bad_net_pool["network"]["dhcp"]["startIp"] = json!("192.168.1.100");
+        bad_net_pool["network"]["dhcp"]["endIp"] = json!("192.168.1.200");
+        let mut bad_fw_type = serde_json::to_value(&good).unwrap();
+        bad_fw_type["firewall"] = json!("not-an-object");
+
+        for (idx, bad_bundle) in [bad_fw, bad_fw_proto, bad_net_prefix, bad_net_pool, bad_fw_type]
+            .into_iter()
+            .enumerate()
+        {
+            let prev_body = Bytes::from(serde_json::to_vec(&bad_bundle).unwrap());
+            let prev_resp = post_preview(State(ctx.clone()), prev_body).await;
+            assert_eq!(
+                prev_resp.status(),
+                StatusCode::BAD_REQUEST,
+                "preview case {idx} should return 400"
+            );
+
+            let apply_payload = json!({
+                "bundle": bad_bundle,
+                "items": ["firewall", "network"],
+                "confirm": CONFIRM_PHRASE,
+            });
+            let apply_body = Bytes::from(serde_json::to_vec(&apply_payload).unwrap());
+            let apply_resp = post_apply(State(ctx.clone()), apply_body).await;
+            assert_eq!(
+                apply_resp.status(),
+                StatusCode::BAD_REQUEST,
+                "apply case {idx} should return 400"
+            );
         }
     }
 }

@@ -149,24 +149,23 @@ cmd_build() {
   # the tree exactly as it was.
   step "[7/8] Feed index and signature (scratch copy)"
   cp -a "$ROOT/feed" "$work/feed"
-  # The previous release (N-1) stays in the signed index beside this one, so
-  # a verified rollback can name it (cellctl upgrade --yes --allow-downgrade
-  # --version <N-1>, or DOWNGRADE in the console).
-  python3 scripts/feed/build_feed.py --prune-missing --keep-previous "$RL_PKG" "$work/feed" "$ipk"
   chmod 600 "$keyfile"
   op read "$SIGNING_KEY_REF" > "$keyfile"
-  "$usign" -S -m "$work/feed/Packages" -s "$keyfile" -x "$work/feed/Packages.sig"
   local bundle_name bundle
   bundle_name="$(rl_bundle_name "$version")"
   python3 scripts/feed/build_bundle.py "$work/pkg" --out "$work/out" --init-dir "$ROOT/packaging/init" --usign "$usign" --usign-key "$keyfile"
-  shred -u "$keyfile" 2>/dev/null || rm -f "$keyfile"
   bundle="$work/out/$bundle_name"
   [ -s "$bundle" ] || rl_die "build_bundle.py did not produce $bundle_name"
+  # The previous release (N-1) stays in the signed index and universal bundle
+  # beside this one, so a verified rollback can name it (cellctl upgrade --yes
+  # --allow-downgrade --version <N-1>, or DOWNGRADE in the console).
+  python3 scripts/feed/build_feed.py --prune-missing --keep-previous "$RL_PKG" --bundle "$bundle" "$work/feed" "$ipk"
+  "$usign" -S -m "$work/feed/Packages" -s "$keyfile" -x "$work/feed/Packages.sig"
+  shred -u "$keyfile" 2>/dev/null || rm -f "$keyfile"
   "$usign" -V -m "$work/feed/Packages" -x "$work/feed/Packages.sig" -p "$ROOT/feed/usign.pub" ||
     rl_die "the new index does not verify against feed/usign.pub; feed/ was not changed"
-  rl_verify_bundle_sig "$bundle" "$usign" "$ROOT/feed/usign.pub" ||
+  rl_verify_bundle_sig "$work/feed/$bundle_name" "$usign" "$ROOT/feed/usign.pub" ||
     rl_die "the new universal bundle does not verify against feed/usign.pub; feed/ was not changed"
-  python3 scripts/feed/build_feed.py --keep-previous "$RL_PKG" --bundle "$bundle" "$work/feed"
   [ "$(rl_index_version "$work/feed/Packages")" = "$version" ] ||
     rl_die "the new index does not offer $version; feed/ was not changed"
   echo "Signed index offers ${RL_PKG}: $(rl_index_versions "$work/feed/Packages" | tr '\n' ' ')"

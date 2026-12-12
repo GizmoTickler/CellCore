@@ -73,7 +73,7 @@ export function VaultOsPage() {
 
   const secQ = useQuery({ queryKey: ["security-audit"], queryFn: () => getSecurityAudit<Rec>() });
   const fwQ = useQuery({ queryKey: ["firmware-ab"], queryFn: () => getFirmwareAbStatus() });
-  const otaQ = useQuery({ queryKey: ["system-ota"], queryFn: () => getSystemOta<Rec>() });
+  const otaQ = useQuery({ queryKey: ["system-ota"], queryFn: () => getSystemOta() });
   const acmeQ = useQuery({ queryKey: ["acme-status"], queryFn: () => getAcmeStatus<Rec>() });
   const totpQ = useQuery({ queryKey: ["totp-status"], queryFn: () => getTotpStatus() });
   const tokQ = useQuery({ queryKey: ["api-tokens"], queryFn: () => getApiTokens<Rec>() });
@@ -203,7 +203,7 @@ export function VaultOsPage() {
           <MetricTile label="A/B Partitions" value={fw?.abBaseCount ?? 22} hint={`${fw?.totalMtds ?? 0} total MTDs`} />
           <MetricTile
             label="OTA Feed"
-            value={s(otaQ.data?.latestVersion ?? otaQ.data?.currentVersion, "Up to date")}
+            value={s(otaQ.data?.availableVersion ?? otaQ.data?.installedVersion ?? otaQ.data?.daemonVersion, "Up to date")}
             mono
           />
         </div>

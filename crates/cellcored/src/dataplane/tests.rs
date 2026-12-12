@@ -223,6 +223,8 @@ use super::*;
 
     #[tokio::test]
     async fn dataplane_routes_enforce_validation_confirm_and_rbac() {
+        let _hub_guard = super::HUB_TEST_LOCK.lock().await;
+        *super::hub().config.write().await = DataplaneConfig::default();
         let sbx = crate::paths::TestSandbox::new("dp_api");
         let www = sbx.root.join("www");
         fs::create_dir_all(&www).unwrap();
@@ -1028,6 +1030,7 @@ use super::*;
     #[tokio::test]
     async fn native_nat_is_one_transaction_and_heal_adds_only_the_missing_rule() {
         let sbx = crate::paths::TestSandbox::new("dp_nat_atomic");
+        sbx.write(firewall_nft::FIREWALL_CONFIG_PATH, r#"{"enabled":false}"#);
         fake_nft(&sbx, "@@never@@");
         fs::create_dir_all(sbx.root.join("etc/nftables.d")).unwrap();
         let fw4_log = sbx.root.join("fw4.log");
@@ -1124,6 +1127,7 @@ use super::*;
     #[tokio::test]
     async fn rejected_fw4_include_is_removed_and_refused_flowtable_falls_back() {
         let sbx = crate::paths::TestSandbox::new("dp_nat_fallback");
+        sbx.write(firewall_nft::FIREWALL_CONFIG_PATH, r#"{"enabled":false}"#);
         fake_nft(&sbx, "flowtable");
         fs::create_dir_all(sbx.root.join("etc/nftables.d")).unwrap();
         let fw4_log = sbx.root.join("fw4.log");
@@ -1172,6 +1176,7 @@ use super::*;
         //    kernel rejects the transaction. The chain is read again and the same single
         //    transaction is sent once more, without the stale delete.
         let sbx = crate::paths::TestSandbox::new("dp_nat_stale_handle");
+        sbx.write(firewall_nft::FIREWALL_CONFIG_PATH, r#"{"enabled":false}"#);
         let root = sbx.root.display().to_string();
         sbx.write_exec(
             "/usr/sbin/nft",
@@ -1208,6 +1213,7 @@ use super::*;
         //    loads, and the old table is replaced inside its own transaction instead of
         //    being deleted up front.
         let sbx = crate::paths::TestSandbox::new("dp_nat_split_fallback");
+        sbx.write(firewall_nft::FIREWALL_CONFIG_PATH, r#"{"enabled":false}"#);
         fake_nft(&sbx, "qm_native_nat*accept_to_wan");
         sbx.write("accept.txt", "table inet fw4 {\n\tchain accept_to_wan {\n\t}\n}\n");
         crate::paths::TEST_ENV
@@ -1235,6 +1241,7 @@ use super::*;
     #[tokio::test]
     async fn config_change_keeps_nat_in_place_for_the_atomic_refresh() {
         let sbx = crate::paths::TestSandbox::new("dp_cfg_keep_nat");
+        sbx.write(firewall_nft::FIREWALL_CONFIG_PATH, r#"{"enabled":false}"#);
         fake_nft(&sbx, "@@never@@");
         sbx.write(
             "accept.txt",
@@ -1763,4 +1770,131 @@ use super::*;
         assert_eq!(radio.sinr_db, Some(21.5));
         assert_eq!(radio.band.as_deref(), Some("n41"));
         assert_eq!(radio.arfcn, Some(520110));
+    }
+
+    #[test]
+    fn cellcore_firewall_downward_only_mss_ipv4_only_masquerade_and_unified_ippt() {
+        // Explicit MSS ceiling calculation (downward-only, never upward-clamping)
+        assert_eq!(firewall_nft::compute_mss_ceilings(None), (1432, 1412));
+        assert_eq!(firewall_nft::compute_mss_ceilings(Some(1500)), (1432, 1412));
+        assert_eq!(firewall_nft::compute_mss_ceilings(Some(1428)), (1388, 1368));
+        assert_eq!(firewall_nft::compute_mss_ceilings(Some(1492)), (1452, 1432));
+        assert_eq!(firewall_nft::compute_mss_ceilings(Some(1499)), (1452, 1432));
+        assert_eq!(firewall_nft::compute_mss_ceilings(Some(1280)), (1240, 1220));
+        assert_eq!(firewall_nft::compute_mss_ceilings(Some(900)), (1240, 1220));
+
+        let cfg = firewall_nft::FirewallConfig::default();
+        // Default / 1500 MTU -> mss4=1432, mss6=1412; 1492 MTU -> mss4=1452, mss6=1432.
+        // Because every clamp rule matches `tcp option maxseg size > {mss}`, a SYN with
+        // Route10 MSS 1420 (or VPN MSS 1340) is NEVER inflated upward!
+        for (wan_mtu, want_mss4, want_mss6) in [
+            (None, 1432u16, 1412u16),
+            (Some(1500), 1432, 1412),
+            (Some(1492), 1452, 1432),
+            (Some(1428), 1388, 1368),
+        ] {
+            let ruleset = firewall_nft::render_nft_ruleset(
+                &cfg,
+                firewall_nft::ApplyRuntimeContext {
+                    ippt_active: false,
+                    ipa_offload_active: false,
+                    wan_mtu,
+                },
+            );
+            assert!(!ruleset.contains("set rt mtu"), "must not use upward-clamping set rt mtu: {ruleset}");
+            for dir in ["oifname", "iifname"] {
+                let v4_rule = format!(
+                    "{dir} {{ \"rmnet_data*\", \"wwan*\", \"ccmni*\", \"usb_rmnet*\" }} meta nfproto ipv4 tcp flags syn / syn,rst tcp option maxseg size > {want_mss4} tcp option maxseg size set {want_mss4}"
+                );
+                let v6_rule = format!(
+                    "{dir} {{ \"rmnet_data*\", \"wwan*\", \"ccmni*\", \"usb_rmnet*\" }} meta nfproto ipv6 tcp flags syn / syn,rst tcp option maxseg size > {want_mss6} tcp option maxseg size set {want_mss6}"
+                );
+                assert!(ruleset.contains(&v4_rule), "missing v4 downward clamp ({wan_mtu:?}): {ruleset}");
+                assert!(ruleset.contains(&v6_rule), "missing v6 downward clamp ({wan_mtu:?}): {ruleset}");
+            }
+            // Verify strict IPv4-only masquerade (zero unscoped IPv6 NAT66)
+            let masq_lines: Vec<&str> = ruleset.lines().filter(|l| l.contains("masquerade")).collect();
+            assert_eq!(masq_lines.len(), 1);
+            assert!(
+                masq_lines[0].contains("meta nfproto ipv4 masquerade comment \"cellcore:wan-masquerade\""),
+                "masquerade must be strictly IPv4-only: {}",
+                masq_lines[0]
+            );
+        }
+
+        // Unified IPPT detection (dataplane.json OR network.json) + live WAN MTU from /sys/class/net
+        let sbx = crate::paths::TestSandbox::new("fw_rt_ctx");
+        sbx.write("/sys/class/net/rmnet_data0/operstate", "down\n");
+        sbx.write("/sys/class/net/rmnet_data0/carrier", "0\n");
+        sbx.write("/sys/class/net/rmnet_data0/mtu", "1280\n");
+        sbx.write("/sys/class/net/rmnet_data1/operstate", "unknown\n");
+        sbx.write("/sys/class/net/rmnet_data1/flags", "0x10d1\n");
+        sbx.write("/sys/class/net/rmnet_data1/carrier", "1\n");
+        sbx.write("/sys/class/net/rmnet_data1/mtu", "1428\n");
+        sbx.write(
+            dhcp_lan::NETWORK_CONFIG_PATH,
+            r#"{"ippt":{"enabled":true,"mac":"auto","leaseSecs":90}}"#,
+        );
+        crate::paths::TEST_ENV.sync_scope(sbx.env(), || {
+            let rt = firewall_nft::current_runtime_context();
+            assert!(rt.ippt_active, "network.json ippt.enabled must activate unified ippt_active");
+            assert_eq!(rt.wan_mtu, Some(1428), "must read active UP+carrier cellular MTU and ignore down iface");
+        });
+    }
+
+    #[tokio::test]
+    async fn apply_native_nat_delegates_to_cellcore_and_deletes_stale_qm_native_nat() {
+        let sbx = crate::paths::TestSandbox::new("dp_nat_cellcore_delegate");
+        let root = sbx.root.display().to_string();
+        let nft_script = format!(
+            "#!/bin/sh\nR={root}\nif [ \"$1\" = \"-c\" ] && [ \"$2\" = \"-f\" ]; then\n  cat >/dev/null\n  echo \"DRYRUN\" >> $R/nft.log\n  exit 0\nfi\nif [ \"$1\" = \"-f\" ]; then\n  body=$(cat)\n  printf 'LOAD\\n%s\\nEND\\n' \"$body\" >> $R/nft.log\n  : > $R/cellcore_loaded\n  exit 0\nfi\necho \"CMD $*\" >> $R/nft.log\ncase \"$*\" in\n  \"list tables\") echo \"table inet cellcore\";;\n  \"list table inet cellcore\") [ -f $R/cellcore_loaded ] || exit 1;;\nesac\nexit 0\n"
+        );
+        sbx.write_exec("/usr/sbin/nft", &nft_script);
+        sbx.write_exec("/bin/nft", &nft_script);
+        // Default firewall.json has enabled=true -> apply_native_nat delegates to firewall_nft.
+        crate::paths::TEST_ENV
+            .scope(sbx.env(), async {
+                let mut nh = NativeHandles::new();
+                let mut warns = Vec::new();
+                apply_native_nat(
+                    &mut nh,
+                    "rmnet_data1",
+                    true,
+                    1428,
+                    false,
+                    Some(Ipv4Addr::new(192, 168, 1, 50)),
+                    &mut warns,
+                )
+                .await;
+                assert!(warns.is_empty(), "{warns:?}");
+                let st = nh.native_nat.as_ref().unwrap();
+                assert!(st.cellcore_table && !st.nft_table && !st.fw4_forward);
+                assert_eq!(st.link_mtu, 1428);
+
+                let log = fs::read_to_string(sbx.root.join("nft.log")).unwrap();
+                assert!(log.contains("CMD delete table inet qm_native_nat"), "{log}");
+                let loads = nft_loads(&sbx);
+                assert_eq!(loads.len(), 1);
+                assert!(loads[0].contains("table inet cellcore"), "{}", loads[0]);
+                assert!(!loads[0].contains("qm_native_nat"), "{}", loads[0]);
+                assert!(loads[0].contains("maxseg size > 1388 tcp option maxseg size set 1388"), "{}", loads[0]);
+                assert!(loads[0].contains("meta nfproto ipv4 masquerade"), "{}", loads[0]);
+                assert!(loads[0].contains("dnat ip to 192.168.1.50 comment \"cellcore:dmz\""), "{}", loads[0]);
+
+                // Heal is a no-op while `table inet cellcore` is present and MTU/DMZ unchanged.
+                assert!(
+                    !heal_native_firewall_if_needed(
+                        &mut nh,
+                        "rmnet_data1",
+                        true,
+                        1428,
+                        false,
+                        Some(Ipv4Addr::new(192, 168, 1, 50)),
+                        &mut warns,
+                    )
+                    .await
+                );
+                assert_eq!(nft_loads(&sbx).len(), 1);
+            })
+            .await;
     }

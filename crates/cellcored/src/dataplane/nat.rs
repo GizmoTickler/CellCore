@@ -16,6 +16,8 @@ pub(super) struct NativeNatState {
     pub(super) iface: String,
     pub(super) link_mtu: u32,
     pub(super) dmz_ip: Option<Ipv4Addr>,
+    /// Managed atomically by `table inet cellcore` (`firewall_nft`).
+    pub(super) cellcore_table: bool,
     pub(super) nft_table: bool,
     /// The native table carries the software flowtable.
     pub(super) flow_offload: bool,
@@ -424,8 +426,9 @@ pub(crate) fn build_prune_legacy_alg_ops(chain_name: &str, handles: &[u64]) -> S
     out
 }
 
-/// Remove redundant `table ip filter` and `table ip6 filter` tables when `inet fw4`
-/// `cellcore_ssh_wan_guard` is active.
+/// Remove redundant `table ip filter` and `table ip6 filter` tables when
+/// `inet cellcore` (`cellcore:wan-mgmt-lock`) or `inet fw4` (`cellcore_ssh_wan_guard`)
+/// is active.
 pub(crate) async fn cleanup_redundant_legacy_filter_tables(warnings: &mut Vec<String>) -> (bool, bool) {
     if !Path::new(&crate::paths::p(NFT_BIN)).exists() {
         return (false, false);
@@ -434,9 +437,22 @@ pub(crate) async fn cleanup_redundant_legacy_filter_tables(warnings: &mut Vec<St
         Ok(out) if out.ok() => out.stdout_str(),
         _ => return (false, false),
     };
-    let fw4_text = match run(NFT_BIN, &["list", "table", "inet", "fw4"], ExecOpts::new(5, 64 * KIB)).await {
-        Ok(out) if out.ok() => out.stdout_str(),
-        _ => return (false, false),
+    let guard_active = if tables_text.lines().any(|l| l.trim() == "table inet cellcore") {
+        run(NFT_BIN, &["list", "chain", "inet", "cellcore", "input"], ExecOpts::new(5, 32 * KIB))
+            .await
+            .ok()
+            .filter(|o| o.ok())
+            .is_some_and(|o| o.stdout_str().contains("cellcore:wan-mgmt-lock"))
+    } else {
+        false
+    };
+    let fw4_text = if guard_active {
+        "cellcore_ssh_wan_guard".to_string()
+    } else {
+        match run(NFT_BIN, &["list", "table", "inet", "fw4"], ExecOpts::new(5, 64 * KIB)).await {
+            Ok(out) if out.ok() => out.stdout_str(),
+            _ => return (false, false),
+        }
     };
     if !fw4_text.contains("cellcore_ssh_wan_guard") {
         return (false, false);
@@ -568,7 +584,8 @@ pub(super) const NFT_BIN: &str = "/usr/sbin/nft";
 pub(super) const NATIVE_FW4_INCLUDE_PATH: &str = "/etc/nftables.d/30-cellcore-native-forward.nft";
 
 pub(super) fn native_nat_state_is_empty(st: &NativeNatState) -> bool {
-    !(st.nft_table
+    !(st.cellcore_table
+        || st.nft_table
         || st.fw4_forward
         || st.ipt_nat
         || st.ipt_forward
@@ -669,6 +686,31 @@ pub(super) async fn apply_native_nat(
     }
     let mtu = link_mtu.clamp(1280, 1500);
     if Path::new(&crate::paths::p(NFT_BIN)).exists() {
+        let mut fw_cfg = super::firewall_nft::load_firewall_config();
+        if fw_cfg.enabled {
+            // Single atomic firewall owner: delete any stale duplicate qm_native_nat table
+            // and legacy fw4 include, then delegate to `table inet cellcore` with live MTU/IPPT/DMZ.
+            let _ = run(NFT_BIN, &["delete", "table", "inet", "qm_native_nat"], ExecOpts::new(5, 16 * KIB)).await;
+            remove_native_fw4_include();
+            if let Some(ip) = dmz_ip {
+                fw_cfg.dmz_ip = Some(ip.to_string());
+            }
+            let mut rt = super::firewall_nft::current_runtime_context();
+            rt.wan_mtu = Some(mtu as u16);
+            match super::firewall_nft::apply_firewall_atomic(&fw_cfg, rt).await {
+                Ok(()) => {
+                    nh.native_nat = Some(NativeNatState {
+                        iface: iface.to_string(),
+                        link_mtu: mtu,
+                        dmz_ip,
+                        cellcore_table: true,
+                        ..Default::default()
+                    });
+                }
+                Err(e) => warnings.push(format!("cellcore firewall apply: {e}")),
+            }
+            return;
+        }
         apply_native_nat_nft(nh, iface, want_masq, mtu, want_flow_offload, dmz_ip, warnings).await;
     } else if Path::new(&crate::paths::p("/usr/sbin/iptables")).exists() {
         apply_native_nat_iptables(nh, iface, want_masq, mtu, warnings).await;
@@ -1210,6 +1252,17 @@ pub(super) async fn heal_native_firewall_if_needed(
         .as_ref()
         .is_some_and(|st| st.dmz_ip != dmz_ip);
     if Path::new(&crate::paths::p(NFT_BIN)).exists() {
+        if super::firewall_nft::load_firewall_config().enabled {
+            let table_missing = run("nft", &["list", "table", "inet", "cellcore"], ExecOpts::new(5, 16 * KIB))
+                .await
+                .is_ok_and(|o| !o.ok());
+            let not_yet_cellcore = nh.native_nat.as_ref().is_none_or(|st| !st.cellcore_table);
+            if table_missing || mtu_changed || dmz_changed || not_yet_cellcore {
+                apply_native_nat(nh, iface, want_masq, link_mtu, want_flow_offload, dmz_ip, warnings).await;
+                return true;
+            }
+            return false;
+        }
         let table_missing = run(NFT_BIN, &["list", "table", "inet", "qm_native_nat"], ExecOpts::new(5, 16 * KIB))
             .await
             .is_ok_and(|o| !o.ok());

@@ -166,6 +166,187 @@ fn run_hardening_cmd(prog: &str, args: &[&str], timeout: Duration) -> Result<Str
     run_cmd_blocking_timeout(&resolved, args, timeout)
 }
 
+fn run_hardening_cmd_stdin(
+    prog: &str,
+    args: &[&str],
+    stdin_data: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    let resolved = crate::paths::program(prog);
+    let mut child = std::process::Command::new(&resolved)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("exec {prog}: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(stdin_data.as_bytes());
+    }
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(s) = stdout.as_mut() {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(s) = stderr.as_mut() {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let mut nap_step = 0u32;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            Ok(None) => std::thread::sleep(crate::proc_exec::child_poll_nap(&mut nap_step)),
+            Err(e) => return Err(format!("wait {prog}: {e}")),
+        }
+    };
+    let out = String::from_utf8_lossy(&out_reader.join().unwrap_or_default()).to_string();
+    let err = String::from_utf8_lossy(&err_reader.join().unwrap_or_default()).to_string();
+    match status {
+        None => Err(format!("{prog} timed out after {}ms", timeout.as_millis())),
+        Some(st) if st.success() => Ok(out),
+        Some(st) => {
+            let msg = if err.trim().is_empty() { out.trim() } else { err.trim() };
+            Err(format!("{prog} exited {:?}: {msg}", st.code()))
+        }
+    }
+}
+
+/// Live security posture parsed from `nft list chain inet cellcore input`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct CellcoreInputPosture {
+    pub present: bool,
+    pub wan_mgmt_lock: bool,
+    pub wan_default_drop: bool,
+    pub policy_drop: bool,
+    pub dropped_tcp_ports: Vec<u16>,
+}
+
+fn parse_nft_port_token(tok: &str) -> Option<u16> {
+    let clean = tok.trim().trim_matches(|c: char| matches!(c, ',' | '{' | '}' | ';'));
+    match clean {
+        "ssh" => Some(22),
+        "http" => Some(80),
+        "https" => Some(443),
+        other => other.parse::<u16>().ok().filter(|&p| p >= 1),
+    }
+}
+
+fn extract_nft_tcp_dport_ports(line: &str) -> Vec<u16> {
+    let body = line.split(" comment ").next().unwrap_or(line);
+    let body = body.split(" # handle").next().unwrap_or(body);
+    let Some(pos) = body.find("tcp dport ") else {
+        return Vec::new();
+    };
+    let after = body[pos + "tcp dport ".len()..].trim_start();
+    let mut ports = Vec::new();
+    if let Some(set_rest) = after.strip_prefix('{') {
+        let inside = set_rest.split('}').next().unwrap_or(set_rest);
+        for tok in inside.split(|c: char| c.is_whitespace() || c == ',') {
+            if let Some(p) = parse_nft_port_token(tok)
+                && !ports.contains(&p)
+            {
+                ports.push(p);
+            }
+        }
+    } else if let Some(tok) = after.split_whitespace().next()
+        && let Some(p) = parse_nft_port_token(tok)
+    {
+        ports.push(p);
+    }
+    ports
+}
+
+/// Parse `nft list chain inet cellcore input` into [`CellcoreInputPosture`].
+/// Requires `table inet cellcore`, `chain input`, and `hook input` so listings
+/// from `table inet fw4` are never misclassified as `table inet cellcore`.
+pub(crate) fn parse_cellcore_input_chain(chain_text: &str) -> CellcoreInputPosture {
+    if !(chain_text.contains("table inet cellcore")
+        && chain_text.contains("chain input")
+        && chain_text.contains("hook input"))
+    {
+        return CellcoreInputPosture::default();
+    }
+    let mut posture = CellcoreInputPosture {
+        present: true,
+        policy_drop: chain_text.contains("policy drop"),
+        ..Default::default()
+    };
+    for line in chain_text.lines() {
+        if !nft_line_matches_cellular_input(line) {
+            continue;
+        }
+        let body = line.split(" comment ").next().unwrap_or(line);
+        let body = body.split(" # handle").next().unwrap_or(body);
+        let has_drop_verdict = body
+            .split_whitespace()
+            .last()
+            .is_some_and(|v| matches!(v, "drop" | "reject"));
+        if !has_drop_verdict {
+            continue;
+        }
+        let residue = nft_rule_residue(line);
+        if matches!(residue.as_slice(), ["drop"] | ["reject"])
+            || line.contains("cellcore:wan-default-drop")
+        {
+            posture.wan_default_drop = true;
+            continue;
+        }
+        let ports = extract_nft_tcp_dport_ports(line);
+        if !ports.is_empty() {
+            if line.contains("cellcore:wan-mgmt-lock") {
+                posture.wan_mgmt_lock = true;
+            }
+            for p in ports {
+                if !posture.dropped_tcp_ports.contains(&p) {
+                    posture.dropped_tcp_ports.push(p);
+                }
+            }
+        }
+    }
+    posture
+}
+
+fn live_cellcore_input_posture() -> Option<CellcoreInputPosture> {
+    let out = run_hardening_cmd(
+        "nft",
+        &["list", "chain", "inet", "cellcore", "input"],
+        Duration::from_secs(2),
+    )
+    .ok()?;
+    let posture = parse_cellcore_input_chain(&out);
+    posture.present.then_some(posture)
+}
+
+fn sync_cellcore_firewall_blocking(
+    cfg: &crate::dataplane::firewall_nft::FirewallConfig,
+) -> Result<(), String> {
+    crate::dataplane::firewall_nft::validate_firewall_config(cfg)?;
+    let rt = crate::dataplane::firewall_nft::current_runtime_context();
+    let script = crate::dataplane::firewall_nft::render_nft_ruleset(cfg, rt);
+    run_hardening_cmd_stdin("nft", &["-c", "-f", "-"], &script, Duration::from_secs(10))
+        .map_err(|e| format!("nft dry-run validation failed: {e}"))?;
+    run_hardening_cmd_stdin("nft", &["-f", "-"], &script, Duration::from_secs(10))
+        .map_err(|e| format!("nft atomic apply failed: {e}"))?;
+    crate::dataplane::firewall_nft::save_firewall_config(cfg)?;
+    Ok(())
+}
+
 /// TCP ports explicitly dropped on inbound cellular WAN interfaces (`rmnet+`, `wwan+`):
 /// Dropbear's configured SSH port plus HTTP (80) and HTTPS (443).
 pub(crate) fn wan_guarded_tcp_ports(ssh_port: u16) -> Vec<u16> {
@@ -295,6 +476,12 @@ fn live_wan_guard_matches(body: &str) -> Option<bool> {
 /// by rule with it (not by a marker comment); a missing, partial, edited or
 /// stale chain makes fw4 reload the include.
 fn install_wan_guard_include(body: &str) -> Result<bool, String> {
+    if let Some(cc) = live_cellcore_input_posture()
+        && cc.wan_mgmt_lock
+        && (cc.wan_default_drop || !wan_default_deny_configured())
+    {
+        return Ok(false);
+    }
     let mapped = crate::paths::p(NFT_SSH_LAN_PATH);
     let previous = fs::read_to_string(&mapped).ok();
     if previous.as_deref() == Some(body) {
@@ -507,15 +694,11 @@ pub(crate) fn fw4_zone_chain_drops(zone_chain: &str) -> bool {
 }
 
 /// Switch the cellular-WAN input guard between default-deny mode (the
-/// default) and port mode. The new include is validated with `fw4 check`
-/// before the firewall is reloaded; if fw4 rejects it, the previous file and
-/// the previous choice are put back and nothing changes.
+/// default) and port mode. Uses `table inet cellcore` atomically whenever it
+/// is active (OpenWrt and Yocto, zero `fw4` / `/etc/nftables.d` touches);
+/// otherwise validates with `fw4 check` before reloading legacy fw4.
 pub fn set_wan_default_deny(enable: bool) -> Result<String, String> {
-    if !Path::new(&crate::paths::p("/etc/nftables.d")).exists() {
-        return Err("WAN default deny needs fw4 (nftables); this firmware has no /etc/nftables.d".into());
-    }
     let port = dropbear_configured_port();
-    let body = build_wan_guard_nft_chain(port, enable);
     let done = if enable {
         "Cellular WAN default deny enabled: unsolicited inbound traffic on rmnet*/wwan* is dropped (replies, ICMP errors, IPv6 RA/ND and DHCPv6 client allowed)"
     } else {
@@ -533,6 +716,32 @@ pub fn set_wan_default_deny(enable: bool) -> Result<String, String> {
             }
         }
     };
+    if let Some(cc) = live_cellcore_input_posture() {
+        let mut fw_cfg = crate::dataplane::firewall_nft::load_firewall_config();
+        let already = fw_cfg.wan_default_drop == enable
+            && fw_cfg.ssh_port == port
+            && cc.wan_mgmt_lock
+            && cc.wan_default_drop == enable
+            && cc.dropped_tcp_ports.contains(&port);
+        set_marker(!enable)?;
+        if already {
+            return Ok(format!("{done} (already in place)"));
+        }
+        fw_cfg.enabled = true;
+        fw_cfg.wan_default_drop = enable;
+        fw_cfg.ssh_port = port;
+        return match sync_cellcore_firewall_blocking(&fw_cfg) {
+            Ok(()) => Ok(done.into()),
+            Err(e) => {
+                let _ = set_marker(was_off);
+                Err(e)
+            }
+        };
+    }
+    if !Path::new(&crate::paths::p("/etc/nftables.d")).exists() {
+        return Err("WAN default deny needs table inet cellcore or fw4 (nftables); this firmware has neither".into());
+    }
+    let body = build_wan_guard_nft_chain(port, enable);
     set_marker(!enable)?;
     match install_wan_guard_include(&body) {
         Ok(true) => Ok(done.into()),
@@ -582,6 +791,9 @@ pub(crate) fn update_firewall_user_ssh_guard(existing: &str, port: u16) -> Strin
 }
 
 pub(crate) fn has_wan_ssh_drop_rule(port: u16) -> bool {
+    if let Some(cc) = live_cellcore_input_posture() {
+        return cc.dropped_tcp_ports.contains(&port);
+    }
     if let Ok(nft_out) = run_hardening_cmd(
         "nft",
         &["list", "chain", "inet", "fw4", "cellcore_ssh_wan_guard"],
@@ -628,6 +840,26 @@ pub fn sync_wan_ssh_drop_rules(old_port: Option<u16>, port: u16) {
 }
 
 fn apply_wan_ssh_drop_rules(port: u16) {
+    // When atomic `table inet cellcore` is active, it is the single firewall
+    // authority on both OpenWrt and Yocto: never invoke `fw4`, write
+    // `/etc/nftables.d/*`, or install duplicate `iptables` rules.
+    if let Some(cc) = live_cellcore_input_posture() {
+        let want_deny = wan_default_deny_configured();
+        if cc.wan_mgmt_lock
+            && cc.dropped_tcp_ports.contains(&port)
+            && (cc.wan_default_drop || !want_deny)
+        {
+            return;
+        }
+        let mut fw_cfg = crate::dataplane::firewall_nft::load_firewall_config();
+        fw_cfg.enabled = true;
+        fw_cfg.ssh_port = port;
+        fw_cfg.wan_default_drop = want_deny;
+        if let Err(e) = sync_cellcore_firewall_blocking(&fw_cfg) {
+            eprintln!("cellcored: cellcore WAN guard sync: {e}");
+        }
+        return;
+    }
     for p in wan_guarded_tcp_ports(port) {
         let p_str = p.to_string();
         for bin in ["iptables", "ip6tables"] {
@@ -1080,14 +1312,15 @@ fn check_wan_fw4_policy() -> SecurityCheck {
         fix_action: None,
     };
     if let Ok(cc) = run_hardening_cmd("nft", &["list", "table", "inet", "cellcore"], Duration::from_secs(2))
+        && cc.contains("table inet cellcore")
         && cc.contains("chain input")
         && cc.contains("chain forward")
     {
-        let input_drops = cc.contains("policy drop");
-        if input_drops {
+        let enforces_drop = cc.matches("policy drop").count() >= 2;
+        if enforces_drop {
             return mk("pass", "Atomic table inet cellcore enforces WAN default-drop on input & forward".into());
         }
-        return mk("warn", "table inet cellcore is present but does not enforce policy drop".into());
+        return mk("warn", "table inet cellcore is present but does not enforce policy drop on input & forward".into());
     }
     let forward = run_hardening_cmd("nft", &["list", "chain", "inet", "fw4", "forward"], Duration::from_secs(2)).ok();
     let findings = fw4_wan_policy_findings("", "", forward.as_deref());
@@ -1118,6 +1351,35 @@ fn check_wan_firewall() -> SecurityCheck {
         fix_action: fix.map(str::to_string),
     };
     let nft = |args: &[&str]| run_hardening_cmd("nft", args, Duration::from_secs(2)).ok();
+
+    if let Some(cc) = live_cellcore_input_posture() {
+        if cc.wan_default_drop || cc.policy_drop {
+            return mk(
+                "pass",
+                "Atomic table inet cellcore enforces WAN management guard and default-drop on rmnet*/wwan*".into(),
+                None,
+            );
+        }
+        let port_strs: Vec<String> = cc.dropped_tcp_ports.iter().map(u16::to_string).collect();
+        let ports = if port_strs.is_empty() {
+            "no port is blocked".to_string()
+        } else {
+            format!("only TCP {} is blocked", port_strs.join("/"))
+        };
+        let exposed = unguarded_wildcard_listeners(&port_strs);
+        let exposed = if exposed.is_empty() {
+            String::new()
+        } else {
+            format!(". Listening on all addresses and not blocked: {}", exposed.join(", "))
+        };
+        return mk(
+            "warn",
+            format!(
+                "table inet cellcore has WAN default-drop disabled; {ports}, so UDP services, DNS and any other listener are reachable from the carrier side{exposed}"
+            ),
+            Some("wan_default_deny"),
+        );
+    }
 
     let guard = nft(&["list", "chain", "inet", "fw4", "cellcore_ssh_wan_guard"])
         .map(|out| classify_wan_guard_chain(&out))
@@ -2365,29 +2627,32 @@ firewall.ssh.target='ACCEPT'
         let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/etc/init.d/dropbear-lan-watchdog");
         let body = build_wan_guard_nft_chain(22, true);
         let partial: String = body.lines().filter(|l| !l.contains("WAN ICMP errors")).map(|l| format!("{l}\n")).collect();
+        let boot_guard_listing = |inner: &str, counters: bool| {
+            nft_listing(inner, counters).replace("table inet fw4 {", "table inet cellcore_boot_guard {")
+        };
+
+        // 1. When `table inet cellcore` is NOT yet loaded, watchdog installs/heals standalone
+        //    `table inet cellcore_boot_guard` without ever touching `table inet fw4`.
         for (live, want_load) in [
-            (nft_listing(&body, true), false),
-            (nft_listing(&partial, true), true),
-            (nft_listing(&build_wan_guard_nft_chain(22, false), false), true),
+            (boot_guard_listing(&body, true), false),
+            (boot_guard_listing(&partial, true), true),
+            (boot_guard_listing(&build_wan_guard_nft_chain(22, false), false), true),
             (String::new(), true),
         ] {
             let sbx = TestSandbox::new("watchdog-guard-live");
             let root = sbx.root.display().to_string();
-            sbx.write("/etc/nftables.d/25-cellcore-ssh-lan.nft", &body);
             sbx.write("/live.txt", &live);
             sbx.write_exec(
                 "/bin/nft",
                 &format!(
-                    "#!/bin/sh\ncase \"$1 $2\" in\n'list table') exit 0;;\n'list chain') [ -s {root}/live.txt ] || exit 1; cat {root}/live.txt;;\n'-f -') cat > {root}/loaded.txt;;\nesac\n"
+                    "#!/bin/sh\ncase \"$*\" in\n'list table inet cellcore') exit 1;;\n'list chain inet cellcore_boot_guard cellcore_ssh_wan_guard') [ -s {root}/live.txt ] || exit 1; cat {root}/live.txt;;\n'-f -') cat > {root}/loaded.txt;;\n*) echo \"UNEXPECTED: $*\" >> {root}/unexpected.log; exit 1;;\nesac\n"
                 ),
             );
-            sbx.write_exec("/bin/fw4", "#!/bin/sh\nexit 0\n");
+            sbx.write_exec("/bin/fw4", &format!("#!/bin/sh\necho \"$*\" >> {root}/fw4.log\nexit 0\n"));
             sbx.write_exec("/bin/logger", "#!/bin/sh\nexit 0\n");
             let out = std::process::Command::new("/bin/sh")
                 .arg("-c")
-                .arg(format!(
-                    ". '{script}'; WAN_GUARD_NFT='{root}/etc/nftables.d/25-cellcore-ssh-lan.nft'; install_wan_guard 22 1"
-                ))
+                .arg(format!(". '{script}'; install_wan_guard 22 1"))
                 .env("PATH", format!("{root}/bin:/usr/bin:/bin"))
                 .output()
                 .unwrap();
@@ -2395,10 +2660,116 @@ firewall.ssh.target='ACCEPT'
             let loaded = fs::read_to_string(sbx.root.join("loaded.txt")).ok();
             assert_eq!(loaded.is_some(), want_load, "{live}");
             if let Some(l) = loaded {
+                assert!(l.contains("table inet cellcore_boot_guard\nflush table inet cellcore_boot_guard\n"), "{l}");
                 assert!(l.contains(&body), "{l}");
-                assert_eq!(l.starts_with("flush chain inet fw4 cellcore_ssh_wan_guard\n"), !live.is_empty(), "{l}");
+                assert!(!l.contains("fw4"), "boot guard must never touch fw4: {l}");
             }
+            assert!(!sbx.root.join("fw4.log").exists(), "watchdog must never invoke fw4");
+            assert!(!sbx.root.join("unexpected.log").exists());
         }
+
+        // 2. When `table inet cellcore` IS loaded with `cellcore:wan-mgmt-lock`, watchdog is a
+        //    strict no-op (never loads `cellcore_boot_guard`, never touches `fw4`).
+        let sbx = TestSandbox::new("watchdog-cellcore-active");
+        let root = sbx.root.display().to_string();
+        sbx.write_exec(
+            "/bin/nft",
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in\n'list table inet cellcore') exit 0;;\n'list chain inet cellcore input') echo 'iifname {{ \"rmnet*\", \"wwan*\" }} tcp dport {{ 22, 80, 443 }} drop comment \"cellcore:wan-mgmt-lock\"';;\n'-f -') cat > {root}/loaded.txt;;\n*) echo \"UNEXPECTED: $*\" >> {root}/unexpected.log; exit 1;;\nesac\n"
+            ),
+        );
+        sbx.write_exec("/bin/fw4", &format!("#!/bin/sh\necho \"$*\" >> {root}/fw4.log\nexit 0\n"));
+        sbx.write_exec("/bin/logger", "#!/bin/sh\nexit 0\n");
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!(". '{script}'; install_wan_guard 22 1"))
+            .env("PATH", format!("{root}/bin:/usr/bin:/bin"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(!sbx.root.join("loaded.txt").exists(), "must not load boot guard when table inet cellcore is active");
+        assert!(!sbx.root.join("fw4.log").exists(), "must never invoke fw4");
+    }
+
+    #[test]
+    fn cellcore_table_passes_wan_audit_and_suppresses_all_fw4_reloads() {
+        let rendered = crate::dataplane::firewall_nft::render_nft_ruleset(
+            &crate::dataplane::firewall_nft::FirewallConfig::default(),
+            crate::dataplane::firewall_nft::ApplyRuntimeContext::default(),
+        );
+        // Simulate kernel `nft list chain inet cellcore input` formatting (counters, handles, service names).
+        let input_listing = concat!(
+            "table inet cellcore {\n",
+            "\tchain input {\n",
+            "\t\ttype filter hook input priority filter; policy drop;\n",
+            "\t\tiifname \"lo\" accept # handle 2\n",
+            "\t\tiifname { \"rmnet*\", \"wwan*\", \"ccmni*\", \"usb_rmnet*\" } tcp dport { ssh, http, https } counter packets 3 bytes 180 drop comment \"cellcore:wan-mgmt-lock\" # handle 12\n",
+            "\t\tiifname { \"rmnet_data*\", \"wwan*\", \"ccmni*\", \"usb_rmnet*\" } counter packets 9 bytes 540 drop comment \"cellcore:wan-default-drop\" # handle 15\n",
+            "\t}\n",
+            "}\n",
+        );
+        let posture = parse_cellcore_input_chain(input_listing);
+        assert!(posture.present);
+        assert!(posture.wan_mgmt_lock);
+        assert!(posture.wan_default_drop);
+        assert!(posture.policy_drop);
+        assert_eq!(posture.dropped_tcp_ports, vec![22, 80, 443]);
+
+        // Also parse rendered output directly (numeric ports).
+        let rendered_posture = parse_cellcore_input_chain(&rendered);
+        assert!(rendered_posture.present && rendered_posture.wan_mgmt_lock && rendered_posture.wan_default_drop);
+        assert_eq!(rendered_posture.dropped_tcp_ports, vec![22, 80, 443]);
+
+        // fw4 listing must NOT be mistaken for table inet cellcore.
+        let fw4_input = "table inet fw4 {\n\tchain input {\n\t\ttype filter hook input priority filter; policy drop;\n\t}\n}\n";
+        assert!(!parse_cellcore_input_chain(fw4_input).present);
+
+        // Live sandbox with `table inet cellcore` active (both OpenWrt with /etc/nftables.d and Yocto without it):
+        // - `has_wan_ssh_drop_rule(22)` is true, `has_wan_ssh_drop_rule(2222)` is false
+        // - `check_wan_firewall()` and `check_wan_fw4_policy()` both PASS
+        // - `reconcile_dropbear_listener()` and `apply_wan_ssh_drop_rules(22)` NEVER call `fw4`,
+        //   NEVER write `/etc/nftables.d/*`, and NEVER call `uci`!
+        let sbx = TestSandbox::new("hardening-cellcore-unified");
+        let root = sbx.root.display().to_string();
+        fs::create_dir_all(sbx.root.join("etc/nftables.d")).unwrap();
+        sbx.write("/cellcore_table.txt", &rendered);
+        sbx.write("/cellcore_input.txt", input_listing);
+        sbx.write_exec(
+            "/bin/nft",
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in\n'list chain inet cellcore input') cat {root}/cellcore_input.txt;;\n'list table inet cellcore') cat {root}/cellcore_table.txt;;\n*) exit 1;;\nesac\n"
+            ),
+        );
+        sbx.write_exec("/bin/fw4", &format!("#!/bin/sh\necho \"$*\" >> {root}/fw4.log\nexit 0\n"));
+        sbx.write_exec("/bin/uci", &format!("#!/bin/sh\necho \"$*\" >> {root}/uci.log\nexit 0\n"));
+        sbx.write_exec("/bin/iptables", &format!("#!/bin/sh\necho \"$*\" >> {root}/ipt.log\nexit 0\n"));
+        sbx.write_exec("/bin/ip6tables", &format!("#!/bin/sh\necho \"$*\" >> {root}/ipt.log\nexit 0\n"));
+        sbx.write(
+            "/proc/net/tcp",
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00:00000000 0 0 1234\n",
+        );
+
+        crate::paths::TEST_ENV.sync_scope(sbx.env(), || {
+            assert!(has_wan_ssh_drop_rule(22));
+            assert!(!has_wan_ssh_drop_rule(2222));
+            let c_ssh = check_dropbear_lan_only();
+            assert_eq!(c_ssh.status, "pass", "{}", c_ssh.detail);
+            let c_fw = check_wan_firewall();
+            assert_eq!(c_fw.status, "pass", "{}", c_fw.detail);
+            let c_pol = check_wan_fw4_policy();
+            assert_eq!(c_pol.status, "pass", "{}", c_pol.detail);
+
+            assert_eq!(reconcile_dropbear_listener(), None);
+            assert_eq!(install_wan_guard_include("dummy"), Ok(false));
+        });
+
+        assert!(!sbx.root.join("fw4.log").exists(), "must never invoke fw4 when table inet cellcore is active");
+        assert!(!sbx.root.join("uci.log").exists(), "must never invoke uci when table inet cellcore is active");
+        assert!(!sbx.root.join("ipt.log").exists(), "must never invoke iptables when table inet cellcore is active");
+        assert!(
+            !sbx.root.join("etc/nftables.d/25-cellcore-ssh-lan.nft").exists(),
+            "must never write /etc/nftables.d/* when table inet cellcore is active"
+        );
     }
 
     #[test]

@@ -617,6 +617,94 @@ pub(super) async fn radio_before_write(ctx: &HttpCtx) -> (Option<RadioConfig>, O
     }
 }
 
+/// Band-lock execution transport chosen from modem vendor HAL and QRTR NAS availability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BandLockTransport {
+    /// Vendor-neutral `QMI_NAS_SET_SYSTEM_SELECTION_PREFERENCE` (`0x0033`).
+    QmiNas,
+    /// Quectel AT `AT+QNWPREFCFG` (with per-step rollback and keep-or-revert).
+    QuectelAt,
+}
+
+/// Prefer vendor-neutral QMI NAS (`0x0033`) on non-Quectel modems (`FibocomHal` /
+/// `GenericQmiHal`) whenever QRTR NAS is active, or on Quectel when no AT port is
+/// available; keep `AT+QNWPREFCFG` on Quectel when AT is available for full
+/// SA/NSA/nr5g_disable_mode parity and keep-or-revert trials.
+pub(crate) fn select_band_lock_transport(
+    vendor: crate::hal::ModemVendor,
+    qrtr_nas_available: bool,
+    at_port_available: bool,
+) -> BandLockTransport {
+    match vendor {
+        crate::hal::ModemVendor::Fibocom | crate::hal::ModemVendor::Generic if qrtr_nas_available => {
+            BandLockTransport::QmiNas
+        }
+        crate::hal::ModemVendor::Quectel if !at_port_available && qrtr_nas_available => {
+            BandLockTransport::QmiNas
+        }
+        _ => BandLockTransport::QuectelAt,
+    }
+}
+
+pub(crate) fn radio_config_from_qmi_pref(
+    pref: &crate::qmi::nas::SystemSelectionPreference,
+) -> RadioConfig {
+    let lte: Vec<String> = pref.ext_lte_band_pref.iter().map(u16::to_string).collect();
+    let sa: Vec<String> = pref.nr5g_band_pref.iter().map(u16::to_string).collect();
+    let nsa: Vec<String> = if pref.nr5g_nsa_band_pref.is_empty() {
+        sa.clone()
+    } else {
+        pref.nr5g_nsa_band_pref.iter().map(u16::to_string).collect()
+    };
+    let mode = pref
+        .mode_pref
+        .map(crate::qmi::nas::mode_pref_to_str)
+        .unwrap_or_else(|| "AUTO".into());
+    RadioConfig {
+        lte,
+        nsa,
+        sa,
+        mode,
+        disable: 0,
+    }
+}
+
+pub(crate) async fn apply_band_lock_qmi(
+    client: &dyn crate::qmi::QmiClient,
+    target: &RadioConfig,
+    mode_requested: bool,
+) -> Result<Vec<String>, crate::qmi::QmiError> {
+    let parse_u16s = |list: &[String]| -> Vec<u16> {
+        list.iter().filter_map(|s| s.parse::<u16>().ok()).collect()
+    };
+    let lte = parse_u16s(&target.lte);
+    let nsa = parse_u16s(&target.nsa);
+    let sa = parse_u16s(&target.sa);
+    let pref = crate::qmi::nas::build_band_lock_preference(
+        &lte,
+        &nsa,
+        &sa,
+        Some(&target.mode),
+        Some(target.disable),
+        true,
+    );
+    crate::qmi::nas::set_system_selection_preference(client, &pref).await?;
+    let mut applied = Vec::new();
+    if !lte.is_empty() {
+        applied.push("lte_band".to_string());
+    }
+    if !nsa.is_empty() {
+        applied.push("nsa_nr5g_band".to_string());
+    }
+    if !sa.is_empty() {
+        applied.push("nr5g_band".to_string());
+    }
+    if mode_requested {
+        applied.push("mode_pref".to_string());
+    }
+    Ok(applied)
+}
+
 pub async fn post_bands(State(ctx): State<HttpCtx>, Json(body): Json<BandLockReq>) -> Response {
     // Everything is validated before the first write. Bands and mode are one
     // radio change: the result must satisfy the invariant, and so must every
@@ -654,6 +742,130 @@ pub async fn post_bands(State(ctx): State<HttpCtx>, Json(body): Json<BandLockReq
     if let Err(e) = crate::revert::refuse_while_pending(&ctx.app, window, crate::revert::TrialKind::Radio) {
         return err_resp(StatusCode::CONFLICT, e);
     }
+
+    // Vendor-neutral QMI NAS 0x0033 dispatch for Fibocom/Generic (or Quectel without AT).
+    let (vendor, at_available) = {
+        let m = ctx.app.modem.read().await;
+        let ext = crate::qmi::nas::latest_extended_radio();
+        let mfr = if !m.identity.manufacturer.is_empty() {
+            m.identity.manufacturer.clone()
+        } else {
+            ext.device_mfr.unwrap_or_default()
+        };
+        let mdl = if !m.identity.model.is_empty() {
+            m.identity.model.clone()
+        } else {
+            ext.device_model.unwrap_or_default()
+        };
+        (
+            crate::hal::detect_vendor(&mfr, &mdl),
+            m.answering == Some(true) || crate::hal::probe_at_port().is_some(),
+        )
+    };
+    let dp_snap = crate::dataplane::current_snapshot().await;
+    let qrtr_nas_available = dp_snap.qrtr.available
+        && dp_snap
+            .qrtr
+            .services
+            .iter()
+            .any(|s| s.service == crate::qmi::SVC_NAS);
+
+    if select_band_lock_transport(vendor, qrtr_nas_available, at_available)
+        == BandLockTransport::QmiNas
+        && let Ok(bus) = crate::qmi::qrtr::shared_bus()
+    {
+        let (ind_tx, _ind_rx) = tokio::sync::mpsc::channel(8);
+        match bus
+            .open_service(
+                crate::qmi::SVC_NAS,
+                "NAS_BAND_LOCK",
+                ind_tx,
+                Duration::from_secs(3),
+            )
+            .await
+        {
+            Ok(nas_c) => {
+                let pre = crate::qmi::nas::get_system_selection_preference(nas_c.as_ref())
+                    .await
+                    .ok()
+                    .map(|p| radio_config_from_qmi_pref(&p));
+                if window.is_some() && pre.is_none() {
+                    return err_resp(
+                        StatusCode::BAD_GATEWAY,
+                        "The current bands and mode could not be read via QMI NAS, so they could not be restored afterwards. Nothing was changed; try again, or apply without a confirm window",
+                    );
+                }
+                let (fb_mode, fb_disable) = pre
+                    .as_ref()
+                    .map(|p| (p.mode.clone(), p.disable))
+                    .unwrap_or_else(|| cached_mode(&ctx.app));
+                let target = RadioConfig {
+                    lte: lists[0].clone(),
+                    nsa: lists[1].clone(),
+                    sa: lists[2].clone(),
+                    mode: mode.clone().unwrap_or(fb_mode),
+                    disable: body.nr5g_disable_mode.unwrap_or(fb_disable),
+                };
+                if let Err(e) = target.check() {
+                    return err_resp(StatusCode::BAD_REQUEST, e);
+                }
+                let what: &[&str] = if mode.is_some() || body.nr5g_disable_mode.is_some() {
+                    &["bands", "mode"]
+                } else {
+                    &["bands"]
+                };
+                let prepared =
+                    prepare_radio_trial(&ctx.app, window, what, pre.as_ref(), &target).await;
+                match apply_band_lock_qmi(nas_c.as_ref(), &target, mode.is_some()).await {
+                    Ok(applied) => {
+                        note_mode(&ctx.app, target.mode.clone(), target.disable);
+                        let pending = arm_radio_trial(
+                            &ctx.app,
+                            window,
+                            what,
+                            pre.as_ref(),
+                            &target,
+                            !applied.is_empty(),
+                            prepared,
+                        )
+                        .await;
+                        return Json(serde_json::json!({
+                            "status": "success",
+                            "transport": "qmi-nas",
+                            "applied": applied,
+                            "pendingRevert": pending,
+                        }))
+                        .into_response();
+                    }
+                    Err(e) => {
+                        if prepared {
+                            crate::revert::abandon(&ctx.app).await;
+                        }
+                        forget_radio_mode(&ctx.app);
+                        let status = if matches!(e, crate::qmi::QmiError::Protocol { .. }) {
+                            StatusCode::UNPROCESSABLE_ENTITY
+                        } else {
+                            StatusCode::BAD_GATEWAY
+                        };
+                        return err_resp(
+                            status,
+                            format!("Band lock via QMI NAS (0x0033) failed: {e}"),
+                        );
+                    }
+                }
+            }
+            Err(e) if !at_available => {
+                return err_resp(
+                    StatusCode::BAD_GATEWAY,
+                    format!("QMI NAS unavailable for band lock: {e}"),
+                );
+            }
+            Err(_) => {
+                // Fall through to AT fallback when an AT port is available.
+            }
+        }
+    }
+
     let (cur, pre, (fb_mode, fb_disable)) = radio_before_write(&ctx).await;
     if window.is_some() && pre.is_none() {
         return err_resp(
@@ -1535,14 +1747,22 @@ pub async fn get_cell_scan(State(ctx): State<HttpCtx>) -> Response {
     let neighbors = if running {
         Vec::new()
     } else {
-        let n_res = ctx
-            .app
-            .smd
-            .exec("AT+QENG=\"neighbourcell\"", Priority::Interactive, Duration::from_secs(6))
-            .await
-            .map(|r| r.body)
-            .unwrap_or_default();
-        parse_neighbor_cells(&n_res)
+        let dp = crate::dataplane::current_snapshot().await;
+        let ext = crate::qmi::nas::latest_extended_radio();
+        if let Some(qrtr_neighbors) =
+            crate::qmi::nas::fresh_qrtr_neighbors(&dp, &ext, now_secs(), crate::state::mono_ms())
+        {
+            qrtr_neighbors
+        } else {
+            let n_res = ctx
+                .app
+                .smd
+                .exec("AT+QENG=\"neighbourcell\"", Priority::Interactive, Duration::from_secs(6))
+                .await
+                .map(|r| r.body)
+                .unwrap_or_default();
+            parse_neighbor_cells(&n_res)
+        }
     };
     let last_scan = ctx.app.qscan_last.read().await.clone();
     Json(serde_json::json!({
@@ -1698,5 +1918,84 @@ pub async fn post_antenna_align(State(ctx): State<HttpCtx>, Json(body): Json<Ali
         "align": snap,
     }));
     Json(serde_json::json!({ "status": "ok", "align": snap })).into_response()
+}
+
+#[cfg(test)]
+mod qmi_radio_tests {
+    use super::*;
+    use crate::{
+        hal::ModemVendor,
+        qmi::{
+            QmiError,
+            codec::{find_tlv, make_result_ok_tlv, parse_tlvs, read_u8, read_u16_le},
+            nas::{MODE_PREF_LTE, MODE_PREF_NR5G, NAS_SET_SYSTEM_SELECTION_PREFERENCE},
+            test_support::MockQmiClient,
+        },
+    };
+
+    #[test]
+    fn band_lock_transport_dispatch_policy() {
+        // Non-Quectel modems with QRTR NAS use vendor-neutral QMI 0x0033.
+        assert_eq!(
+            select_band_lock_transport(ModemVendor::Fibocom, true, true),
+            BandLockTransport::QmiNas
+        );
+        assert_eq!(
+            select_band_lock_transport(ModemVendor::Generic, true, true),
+            BandLockTransport::QmiNas
+        );
+        // Quectel with AT available keeps AT+QNWPREFCFG; without AT uses QMI 0x0033.
+        assert_eq!(
+            select_band_lock_transport(ModemVendor::Quectel, true, true),
+            BandLockTransport::QuectelAt
+        );
+        assert_eq!(
+            select_band_lock_transport(ModemVendor::Quectel, true, false),
+            BandLockTransport::QmiNas
+        );
+        // Without QRTR NAS, falls back to AT.
+        assert_eq!(
+            select_band_lock_transport(ModemVendor::Fibocom, false, true),
+            BandLockTransport::QuectelAt
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_band_lock_qmi_dispatches_0x0033_and_converts_pref() {
+        let target = RadioConfig {
+            lte: vec!["2".into(), "66".into(), "71".into()],
+            nsa: vec!["41".into(), "71".into()],
+            sa: vec!["25".into(), "41".into(), "71".into()],
+            mode: "LTE:NR5G".into(),
+            disable: 0,
+        };
+        let mock = MockQmiClient::new(|msg_id, req| {
+            if msg_id != NAS_SET_SYSTEM_SELECTION_PREFERENCE {
+                return Err(QmiError::Malformed(format!("unexpected {msg_id:#x}")));
+            }
+            let parsed = parse_tlvs(req)?;
+            assert_eq!(read_u16_le(&parsed, 0x11), Some(MODE_PREF_LTE | MODE_PREF_NR5G));
+            assert_eq!(read_u8(&parsed, 0x17), Some(1));
+            assert!(find_tlv(&parsed, 0x29).is_some());
+            assert!(find_tlv(&parsed, 0x2E).is_some());
+            assert!(find_tlv(&parsed, 0x2F).is_some());
+            parse_tlvs(&make_result_ok_tlv())
+        });
+
+        let applied = apply_band_lock_qmi(&mock, &target, true).await.unwrap();
+        assert_eq!(applied, vec!["lte_band", "nsa_nr5g_band", "nr5g_band", "mode_pref"]);
+
+        let pref = crate::qmi::nas::SystemSelectionPreference {
+            mode_pref: Some(MODE_PREF_LTE | MODE_PREF_NR5G),
+            lte_band_pref: None,
+            ext_lte_band_pref: vec![2, 66, 71],
+            nr5g_band_pref: vec![25, 41, 71],
+            nr5g_nsa_band_pref: vec![41, 71],
+            ue_usage_setting: None,
+            change_duration: 1,
+        };
+        let cfg = radio_config_from_qmi_pref(&pref);
+        assert_eq!(cfg, target);
+    }
 }
 

@@ -24,8 +24,14 @@ const RUST_SRC = join(ROOT, "crates/cellcored/src");
 const DIST = join(ROOT, "dist");
 
 const MAX_LOC = 500;
-// Legacy compatibility alias in router.rs (linkwatch is canonical)
-const ROUTE_ALIASES = new Set(["GET /api/v1/diagnostics/quecwatch", "POST /api/v1/diagnostics/quecwatch"]);
+// Legacy compatibility aliases (canonical endpoints are wired in src/lib/api/*.ts)
+const ROUTE_ALIASES = new Set([
+  "GET /api/v1/diagnostics/quecwatch",
+  "POST /api/v1/diagnostics/quecwatch",
+  "GET /api/v1/admin/network/static-routes",
+  "POST /api/v1/admin/network/static-route",
+  "DELETE /api/v1/admin/network/static-route",
+]);
 
 function walk(dir, filter) {
   const out = [];
@@ -287,6 +293,56 @@ if (existsSync(DIST)) {
     .reduce((acc, f) => acc + statSync(f).size, 0);
   if (brTotal > 400 * 1024) {
     failures.push(`Staged .br + static asset budget exceeded (${(brTotal / 1024).toFixed(1)} KiB > 400 KiB)`);
+  }
+}
+
+// 9. Mechanical Rust <-> UI wire-schema contract gate (tests/fixtures/wire-contracts.json)
+const CONTRACT_PATH = join(ROOT, "tests/fixtures/wire-contracts.json");
+if (!existsSync(CONTRACT_PATH)) {
+  failures.push("Missing wire-schema contract fixture: tests/fixtures/wire-contracts.json");
+} else {
+  const contracts = JSON.parse(readFileSync(CONTRACT_PATH, "utf8"));
+  for (const binding of contracts.uiBindings ?? []) {
+    const filePath = join(ROOT, binding.file);
+    const resp = contracts.responses?.[binding.endpoint];
+    if (!existsSync(filePath)) {
+      failures.push(`Wire-contract UI binding references missing file: ${binding.file}`);
+      continue;
+    }
+    if (!resp) {
+      failures.push(`Wire-contract UI binding references missing endpoint: ${binding.endpoint}`);
+      continue;
+    }
+    const allowedTop = new Set(resp.keys ?? []);
+    const nested = resp.nestedKeys ?? {};
+    const txt = readFileSync(filePath, "utf8");
+    const esc = binding.expr.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const propRe = new RegExp(`\\b${esc}(?:\\?\\.|\\.)([A-Za-z_][A-Za-z0-9_]*)(?:(?:\\?\\.|\\.)([A-Za-z_][A-Za-z0-9_]*))?`, "g");
+    let m;
+    while ((m = propRe.exec(txt))) {
+      const top = m[1];
+      const sub = m[2];
+      if (!allowedTop.has(top)) {
+        failures.push(`Wire-contract drift in ${binding.file}: ${binding.expr}.${top} is not in ${binding.endpoint} keys [${[...allowedTop].join(", ")}]`);
+      } else if (sub && Array.isArray(nested[top]) && !nested[top].includes(sub)) {
+        failures.push(`Wire-contract drift in ${binding.file}: ${binding.expr}.${top}.${sub} is not in ${binding.endpoint} nestedKeys.${top}`);
+      }
+    }
+  }
+
+  for (const rule of contracts.forbiddenPatterns ?? []) {
+    const re = new RegExp(rule.pattern);
+    for (const file of srcFiles) {
+      const txt = readFileSync(file, "utf8");
+      if (re.test(txt)) {
+        failures.push(`Wire-contract regression in ${relative(ROOT, file)}: ${rule.reason}`);
+      }
+    }
+  }
+
+  const clientTxt = readFileSync(join(API_DIR, "client.ts"), "utf8");
+  if (!clientTxt.includes("data?.confirm") || !clientTxt.includes("data?.requiredConfirm")) {
+    failures.push("Wire-contract drift in src/lib/api/client.ts: HTTP 428 confirmation handler must accept both data?.confirm and data?.requiredConfirm");
   }
 }
 

@@ -1154,4 +1154,93 @@ mod tests {
         assert_eq!(s.talkers.len(), 10);
     }
 
+    #[test]
+    fn wire_contracts_netstat_structs_and_requests() {
+        let contracts: Value =
+            serde_json::from_str(include_str!("../../../../tests/fixtures/wire-contracts.json"))
+                .expect("valid tests/fixtures/wire-contracts.json");
+
+        // Verify request fixtures deserialize & validate cleanly
+        for sample in contracts["requests"]["POST /api/v1/admin/network/interfaces/action"]["samples"]
+            .as_array()
+            .unwrap()
+        {
+            let req: IfaceActionReq = serde_json::from_value(sample.clone())
+                .unwrap_or_else(|e| panic!("IfaceActionReq failed on {sample}: {e}"));
+            assert!(is_safe_name(req.name.trim(), 32));
+            assert!(matches!(req.action.trim(), "up" | "down" | "renew"));
+        }
+        let ifaces = vec!["br-lan".to_string(), "rmnet_data0".to_string()];
+        for sample in contracts["requests"]["POST /api/v1/admin/network/static-route"]["samples"]
+            .as_array()
+            .unwrap()
+        {
+            let req: StaticRouteReq = serde_json::from_value(sample.clone())
+                .unwrap_or_else(|e| panic!("StaticRouteReq failed on {sample}: {e}"));
+            validate_static_route_req(&req, &ifaces)
+                .unwrap_or_else(|e| panic!("validate_static_route_req failed on {sample}: {e}"));
+        }
+        for sample in contracts["requests"]["DELETE /api/v1/admin/network/static-route"]["samples"]
+            .as_array()
+            .unwrap()
+        {
+            let req: DeleteRouteReq = serde_json::from_value(sample.clone())
+                .unwrap_or_else(|e| panic!("DeleteRouteReq failed on {sample}: {e}"));
+            assert!(!req.id.is_empty());
+        }
+
+        // Verify serialized struct keys match wire-contracts.json nestedKeys
+        let iface_json = serde_json::to_value(Iface {
+            name: "br-lan".into(),
+            up: true,
+            proto: "static".into(),
+            device: "br-lan".into(),
+            l3_device: "br-lan".into(),
+            uptime: 0,
+            ipv4: vec![],
+            ipv6: vec![],
+            dns: vec![],
+            rx_bytes: None,
+            tx_bytes: None,
+            rx_packets: None,
+            tx_packets: None,
+        })
+        .unwrap();
+        for k in contracts["responses"]["GET /api/v1/admin/network/interfaces"]["nestedKeys"]["interfaces[]"]
+            .as_array()
+            .unwrap()
+        {
+            assert!(iface_json.get(k.as_str().unwrap()).is_some(), "Iface missing {k}");
+        }
+
+        let route_json = serde_json::to_value(Route::default()).unwrap();
+        for path in ["ipv4[]", "ipv6[]"] {
+            for k in contracts["responses"]["GET /api/v1/admin/network/routes"]["nestedKeys"][path]
+                .as_array()
+                .unwrap()
+            {
+                assert!(route_json.get(k.as_str().unwrap()).is_some(), "Route missing {k}");
+            }
+        }
+
+        let static_json = serde_json::to_value(StaticRoute {
+            id: "rt-1".into(),
+            family: "ipv4".into(),
+            interface: "br-lan".into(),
+            target: "10.20.0.0/16".into(),
+            netmask: None,
+            gateway: Some("192.168.100.2".into()),
+            metric: None,
+            table: Some(254),
+            disabled: false,
+        })
+        .unwrap();
+        for k in contracts["responses"]["GET /api/v1/admin/network/static-routes"]["nestedKeys"]["routes[]"]
+            .as_array()
+            .unwrap()
+        {
+            assert!(static_json.get(k.as_str().unwrap()).is_some(), "StaticRoute missing {k}");
+        }
+    }
+
 }

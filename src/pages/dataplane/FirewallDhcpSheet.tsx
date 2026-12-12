@@ -3,15 +3,12 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Plus, Trash2 } from "lucide-react";
 import {
   deleteLanStaticRoute,
-  deleteNetStaticRoute,
   getDataplaneLan,
   getNetConnections,
   getNetInterfaces,
   getNetNeighbours,
   getNetRoutes,
-  getNetStaticRoutes,
   runNetInterfaceAction,
-  saveNetStaticRoute,
   upsertLanStaticRoute,
 } from "@/lib/api";
 import { InspectorSheet, QueryErrorBanner } from "@/components/ui";
@@ -23,7 +20,7 @@ import { LanDhcpPanel } from "./LanDhcpPanel";
 export type FirewallDhcpTab = "firewall" | "dhcp" | "net";
 type Rec = Record<string, unknown>;
 const arr = (v: unknown): Rec[] => (Array.isArray(v) ? (v as Rec[]) : []);
-const str = (v: unknown, fb = ""): string => (typeof v === "string" ? v : v != null ? String(v) : fb);
+const PROTECTED_DOWN_IFACES = new Set(["lan", "br-lan", "eth0", "lo", "loopback"]);
 
 export function FirewallDhcpSheet({
   open,
@@ -49,11 +46,14 @@ export function FirewallDhcpSheet({
   }, [open, initialTab]);
 
   const lanQ = useQuery({ queryKey: ["dataplane-lan"], queryFn: getDataplaneLan, enabled: open && tab === "net" });
-  const ifQ = useQuery({ queryKey: ["net-if"], queryFn: () => getNetInterfaces<Rec>(), enabled: open && tab === "net" });
-  const rtQ = useQuery({ queryKey: ["net-rt"], queryFn: () => getNetRoutes<Rec>(), enabled: open && tab === "net" });
-  const srtQ = useQuery({ queryKey: ["net-srt"], queryFn: () => getNetStaticRoutes<Rec>(), enabled: open && tab === "net" });
+  const ifQ = useQuery({ queryKey: ["net-if"], queryFn: () => getNetInterfaces(), enabled: open && tab === "net" });
+  const rtQ = useQuery({ queryKey: ["net-rt"], queryFn: () => getNetRoutes(), enabled: open && tab === "net" });
   const nbQ = useQuery({ queryKey: ["net-nb"], queryFn: () => getNetNeighbours<Rec>(), enabled: open && tab === "net" });
   const cnQ = useQuery({ queryKey: ["net-cn"], queryFn: () => getNetConnections<Rec>(), enabled: open && tab === "net" });
+
+  const v4Routes = rtQ.data?.ipv4 ?? [];
+  const v6Routes = rtQ.data?.ipv6 ?? [];
+  const totalKernelRoutes = v4Routes.length + v6Routes.length;
 
   const act = async (key: string, fn: () => Promise<unknown>, okMsg: string, keys: string[][]) => {
     setBusy(key);
@@ -103,7 +103,7 @@ export function FirewallDhcpSheet({
           <QueryErrorBanner title="Netstat unavailable" error={ifQ.error ?? rtQ.error ?? lanQ.error} onRetry={() => { void ifQ.refetch(); void rtQ.refetch(); void lanQ.refetch(); }} />
 
           <div className="space-y-2 rounded-xl border border-rule p-3">
-            <div className="font-semibold text-ink">LAN Static Routes ({lanQ.data?.config.staticRoutes.length ?? 0})</div>
+            <div className="font-semibold text-ink">Static Routes ({lanQ.data?.config.staticRoutes.length ?? 0})</div>
             <div className="grid grid-cols-4 gap-1.5">
               <input value={rtName} onChange={(e) => setRtName(e.target.value)} placeholder="Label" className="og-input" />
               <input value={rtTarget} onChange={(e) => setRtTarget(e.target.value)} placeholder="10.20.0.0/16" className="og-input font-mono" />
@@ -127,42 +127,19 @@ export function FirewallDhcpSheet({
                         enabled: true,
                       });
                     },
-                    "Static route added",
-                    [["dataplane-lan"], ["net-srt"], ["net-rt"]]
+                    "Static route saved and applied",
+                    [["dataplane-lan"], ["net-rt"]]
                   ).then(() => { setRtName(""); setRtTarget(""); setRtGw(""); })
                 }
                 className="og-btn og-btn-primary og-btn-sm"
               >
                 <Plus className="h-3.5 w-3.5" aria-hidden /> Add Route
               </button>
-              <button
-                type="button"
-                disabled={busy != null || !rtTarget.trim()}
-                onClick={() =>
-                  void act(
-                    "sync-net-rt",
-                    () => saveNetStaticRoute({ target: rtTarget.trim(), gateway: rtGw.trim(), interface: rtIface.trim() }),
-                    "Kernel route synced",
-                    [["net-srt"], ["net-rt"]]
-                  )
-                }
-                className="og-btn og-btn-sm"
-              >
-                Sync Kernel
-              </button>
             </div>
             {(lanQ.data?.config.staticRoutes ?? []).map((r) => (
               <div key={r.id} className="flex items-center justify-between gap-2 rounded-lg border border-rule px-2.5 py-1.5 font-mono">
                 <span className="truncate text-ink">{r.name || r.id}: {r.target} via {r.gateway || r.interface || "direct"}</span>
-                <button type="button" disabled={busy != null} onClick={() => void act(`del-rt-${r.id}`, () => deleteLanStaticRoute(r.id), "Static route deleted", [["dataplane-lan"], ["net-srt"], ["net-rt"]])} className="og-btn og-btn-ghost og-btn-sm text-bad-ink">
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            ))}
-            {arr(srtQ.data?.routes).filter((r) => !(lanQ.data?.config.staticRoutes ?? []).some((lr) => lr.id === str(r.id))).map((r, i) => (
-              <div key={str(r.id || i)} className="flex items-center justify-between gap-2 rounded-lg border border-rule px-2.5 py-1.5 font-mono">
-                <span className="truncate text-ink-2">{str(r.target)} via {str(r.gateway || r.interface)}</span>
-                <button type="button" disabled={busy != null} onClick={() => void act(`del-nsrt-${i}`, () => deleteNetStaticRoute({ id: r.id, target: r.target }), "Static route removed", [["net-srt"], ["net-rt"]])} className="og-btn og-btn-ghost og-btn-sm text-bad-ink">
+                <button type="button" disabled={busy != null} onClick={() => void act(`del-rt-${r.id}`, () => deleteLanStaticRoute(r.id), "Static route deleted", [["dataplane-lan"], ["net-rt"]])} className="og-btn og-btn-ghost og-btn-sm text-bad-ink">
                   <Trash2 className="h-3.5 w-3.5" />
                 </button>
               </div>
@@ -170,13 +147,46 @@ export function FirewallDhcpSheet({
           </div>
 
           <div className="space-y-1.5">
-            <div className="font-semibold text-ink">Interfaces ({arr(ifQ.data?.interfaces).length})</div>
-            {arr(ifQ.data?.interfaces).slice(0, 8).map((i) => {
-              const name = str(i.name ?? i.device);
+            <div className="font-semibold text-ink">Interfaces ({ifQ.data?.interfaces.length ?? 0})</div>
+            {(ifQ.data?.interfaces ?? []).slice(0, 8).map((i) => {
+              const name = i.name || i.device;
               return (
-                <div key={name} className="flex items-center justify-between rounded-lg border border-rule px-2.5 py-1.5">
+                <div key={name} className="flex items-center justify-between gap-2 rounded-lg border border-rule px-2.5 py-1.5">
                   <span className="font-mono text-ink">{name} <StatusPill tone={i.up ? "good" : "neutral"}>{i.up ? "UP" : "DOWN"}</StatusPill></span>
-                  <button type="button" disabled={busy != null} onClick={() => void act(`if-${name}`, () => runNetInterfaceAction({ interface: name, action: "restart" }), `Restarted ${name}`, [["net-if"]])} className="og-btn og-btn-sm">Restart</button>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={busy != null}
+                      onClick={() =>
+                        void act(
+                          `if-${name}`,
+                          () => runNetInterfaceAction({ name, action: i.up ? "renew" : "up" }),
+                          i.up ? `Renewed ${name}` : `Brought up ${name}`,
+                          [["net-if"], ["net-rt"]]
+                        )
+                      }
+                      className="og-btn og-btn-sm"
+                    >
+                      {i.up ? "Renew" : "Up"}
+                    </button>
+                    {i.up && !PROTECTED_DOWN_IFACES.has(name) && (
+                      <button
+                        type="button"
+                        disabled={busy != null}
+                        onClick={() =>
+                          void act(
+                            `if-down-${name}`,
+                            () => runNetInterfaceAction({ name, action: "down" }),
+                            `Brought down ${name}`,
+                            [["net-if"], ["net-rt"]]
+                          )
+                        }
+                        className="og-btn og-btn-ghost og-btn-sm text-bad-ink"
+                      >
+                        Down
+                      </button>
+                    )}
+                  </div>
                 </div>
               );
             })}
@@ -185,7 +195,8 @@ export function FirewallDhcpSheet({
           <div className="grid grid-cols-3 gap-2">
             <div className="rounded-xl border border-rule bg-fill/40 p-2.5">
               <div className="text-muted">Kernel Routes</div>
-              <div className="tabular font-mono text-base font-semibold text-ink">{arr(rtQ.data?.routes).length}</div>
+              <div className="tabular font-mono text-base font-semibold text-ink">{totalKernelRoutes}</div>
+              <div className="tabular font-mono text-[10px] text-muted">{v4Routes.length} v4 · {v6Routes.length} v6</div>
             </div>
             <div className="rounded-xl border border-rule bg-fill/40 p-2.5">
               <div className="text-muted">ARP / NDP</div>

@@ -122,15 +122,19 @@ export const viewRoutes = {
 
   /* ── System ── */
   "/api/v1/system/ota": (ctx) => ({
-    package: "cellcore",
+    package: "sdxpinn-cellcore",
     installedVersion: ctx.version,
     availableVersion: ctx.version,
+    availableVersions: [ctx.version],
     updateAvailable: false,
-    state: "idle",
+    state: "upToDate",
     lastChecked: sec(ctx) - 5 * 3600,
     signatureVerified: true,
+    signerKeyId: "14647e6bee9674ba",
+    lastCheck: null,
     daemonVersion: ctx.version,
     errors: [],
+    upgrade: null,
     upgradeLog: [],
   }),
   "/api/v1/system/maintenance": { scheduledReboot: { enabled: true, time: "04:30", days: ["sun"] }, alerts: { smtpConfigured: false, recipient: "" } },

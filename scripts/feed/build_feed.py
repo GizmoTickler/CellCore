@@ -61,7 +61,9 @@ DROP_FIELDS = ("LicenseFiles",)
 CARRY_OVER = ("Section", "License")
 DEFAULT_SEP = b"\n\n\n"
 SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+~-]*\.ipk$")
-SAFE_BUNDLE_NAME = re.compile(r"^cellcore-([0-9][A-Za-z0-9._+~-]*)-([A-Za-z0-9._-]+)\.tar\.gz$")
+SAFE_BUNDLE_NAME = re.compile(
+    r"^cellcore-([0-9][A-Za-z0-9._+~]*(?:-[0-9][A-Za-z0-9._+~]*)?)-([A-Za-z][A-Za-z0-9._-]*)\.tar\.gz$"
+)
 
 
 def fail(msg):
@@ -424,9 +426,11 @@ def main():
     removed_bundles = []
     if args.bundle:
         keep_bundle_files = set()
+        staged_bundle_meta = []  # (version, arch)
         for bpath in args.bundle:
             bname = os.path.basename(bpath)
-            if not SAFE_BUNDLE_NAME.match(bname):
+            bm = SAFE_BUNDLE_NAME.match(bname)
+            if not bm:
                 fail("unsafe bundle filename: " + bname)
             if not os.path.isfile(bpath):
                 fail("bundle not found: " + bpath)
@@ -435,12 +439,50 @@ def main():
                 shutil.copyfile(bpath, dst)
             keep_bundle_files.add(bname)
             staged_bundles.append(bname)
+            staged_bundle_meta.append((bm.group(1), bm.group(2)))
         if keep_prev:
             kept_versions = set(ver for ver, _, _ in previous.values())
+            if not args.ipks:
+                # Standalone --bundle invocation (after Packages was already updated):
+                # derive the N-1 version from existing Packages stanzas for --keep-previous.
+                newest_staged = staged_bundle_meta[0][0]
+                for sv, _ in staged_bundle_meta[1:]:
+                    if compare_versions(sv, newest_staged) > 0:
+                        newest_staged = sv
+                index_older = []
+                for name, chunk in result:
+                    if name is None or name not in keep_prev:
+                        continue
+                    f = parse_fields(chunk.decode("utf-8", "surrogateescape"))
+                    ver = field_value(f, "Version")
+                    if ver and compare_versions(ver, newest_staged) < 0:
+                        index_older.append(ver)
+                if index_older:
+                    best = index_older[0]
+                    for v in index_older[1:]:
+                        if compare_versions(v, best) > 0:
+                            best = v
+                    kept_versions.add(best)
             for fname in sorted(os.listdir(feed)):
                 m = SAFE_BUNDLE_NAME.match(fname)
                 if m and m.group(1) in kept_versions:
                     keep_bundle_files.add(fname)
+            if not kept_versions:
+                # Bundle-only feed fallback: retain newest strictly older bundle per arch (N-1).
+                for staged_ver, staged_arch in staged_bundle_meta:
+                    best_bundle = None
+                    best_ver = None
+                    for fname in sorted(os.listdir(feed)):
+                        m = SAFE_BUNDLE_NAME.match(fname)
+                        if not m or m.group(2) != staged_arch:
+                            continue
+                        fver = m.group(1)
+                        if compare_versions(fver, staged_ver) < 0:
+                            if best_ver is None or compare_versions(fver, best_ver) > 0:
+                                best_ver = fver
+                                best_bundle = fname
+                    if best_bundle:
+                        keep_bundle_files.add(best_bundle)
         for fname in sorted(os.listdir(feed)):
             if SAFE_BUNDLE_NAME.match(fname) and fname not in keep_bundle_files:
                 os.remove(os.path.join(feed, fname))

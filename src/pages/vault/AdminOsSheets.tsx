@@ -76,9 +76,9 @@ export function AdminOsSheets({ open, mode, onClose }: { open: boolean; mode: Ad
   const safeQ = useQuery({ queryKey: ["sys-safemode"], queryFn: () => getSafeMode<Rec>(), enabled: open && mode === "internals" });
   const setQ = useQuery({ queryKey: ["sys-settings"], queryFn: () => getSystemSettings<Rec>(), enabled: open && mode === "internals" });
 
-  const sysQ = useQuery({ queryKey: ["ow-sys"], queryFn: () => getAdminSystem<Rec>(), enabled: open && mode === "openwrt" && osTab === "sys" });
-  const tzQ = useQuery({ queryKey: ["ow-tz"], queryFn: () => getAdminTimezones<Rec>(), enabled: open && mode === "openwrt" && osTab === "sys" });
-  const accQ = useQuery({ queryKey: ["ow-acc"], queryFn: () => getAdminAccess<Rec>(), enabled: open && mode === "openwrt" && osTab === "ssh" });
+  const sysQ = useQuery({ queryKey: ["ow-sys"], queryFn: () => getAdminSystem(), enabled: open && mode === "openwrt" && osTab === "sys" });
+  const tzQ = useQuery({ queryKey: ["ow-tz"], queryFn: () => getAdminTimezones(), enabled: open && mode === "openwrt" && osTab === "sys" });
+  const accQ = useQuery({ queryKey: ["ow-acc"], queryFn: () => getAdminAccess(), enabled: open && mode === "openwrt" && osTab === "ssh" });
   const procQ = useQuery({ queryKey: ["ow-proc"], queryFn: () => getAdminProcesses<Rec>(), enabled: open && mode === "openwrt" && osTab === "proc" });
 
   useEffect(() => {
@@ -94,7 +94,7 @@ export function AdminOsSheets({ open, mode, onClose }: { open: boolean; mode: Ad
     if (sysQ.data) {
       setHostname(s(sysQ.data.hostname));
       setTimezone(s(sysQ.data.zonename ?? sysQ.data.timezone, "UTC"));
-      setNtpEnabled(sysQ.data.ntpEnabled !== false);
+      setNtpEnabled(sysQ.data.ntp?.enabled !== false);
     }
   }, [open, maintQ.data, setQ.data, sysQ.data]);
 
@@ -411,28 +411,14 @@ export function AdminOsSheets({ open, mode, onClose }: { open: boolean; mode: Ad
               <QueryErrorBanner title="System config unavailable" error={sysQ.error} onRetry={() => void sysQ.refetch()} />
               <input value={hostname} onChange={(e) => setHostname(e.target.value)} placeholder="Hostname" className="og-input font-mono" />
               <select value={timezone} onChange={(e) => setTimezone(e.target.value)} className="og-input font-mono">
-                <option value={timezone}>{timezone}</option>
-                {arr(tzQ.data?.timezones).slice(0, 60).map((t, i) => <option key={i} value={s(t.name ?? t)}>{s(t.name ?? t)}</option>)}
+                {!(tzQ.data?.zones ?? []).includes(timezone) && <option value={timezone}>{timezone}</option>}
+                {(tzQ.data?.zones ?? []).map((zone) => <option key={zone} value={zone}>{zone}</option>)}
               </select>
               <label className="flex items-center gap-2 text-xs text-ink"><input type="checkbox" checked={ntpEnabled} onChange={(e) => setNtpEnabled(e.target.checked)} />Enable NTP Client</label>
               <button
                 type="button"
                 disabled={busy != null}
-                onClick={() =>
-                  void act(
-                    "ow-sys",
-                    () =>
-                      saveAdminSystem({
-                        hostname: hostname.trim(),
-                        zonename: timezone,
-                        ntpEnabled,
-                        ntpServer: Boolean(sysQ.data?.ntpServer),
-                        ntpServers: Array.isArray(sysQ.data?.ntpServers) ? sysQ.data.ntpServers : [],
-                      }),
-                    "System settings saved",
-                    [["ow-sys"]]
-                  )
-                }
+                onClick={() => void act("ow-sys", () => saveAdminSystem({ hostname: hostname.trim(), zonename: timezone, ntpEnabled, ntpServer: Boolean(sysQ.data?.ntp?.server), ntpServers: sysQ.data?.ntp?.servers ?? [] }), "System settings saved", [["ow-sys"]])}
                 className="og-btn og-btn-primary og-btn-sm"
               >
                 Save Hostname &amp; Timezone
@@ -443,20 +429,30 @@ export function AdminOsSheets({ open, mode, onClose }: { open: boolean; mode: Ad
           {osTab === "ssh" && (
             <div className="space-y-3">
               <QueryErrorBanner title="Access config unavailable" error={accQ.error} onRetry={() => void accQ.refetch()} />
-              {arr(accQ.data?.instances).map((inst) => (
-                <div key={s(inst.id)} className="flex items-center justify-between rounded-lg border border-rule px-2.5 py-2 text-xs">
-                  <span className="font-mono">SSH :{s(inst.port, "22")} ({inst.passwordAuth ? "pw+key" : "key-only"})</span>
-                  <button type="button" disabled={busy != null} onClick={() => void act("db", () => saveAdminDropbear({ ...inst, passwordAuth: !Boolean(inst.passwordAuth) }), "SSH config updated", [["ow-acc"]])} className="og-btn og-btn-sm">Toggle Password Auth</button>
-                </div>
-              ))}
+              {(accQ.data?.instances ?? []).map((inst) => {
+                const pwOn = Boolean(inst.passwordAuth && inst.rootPasswordAuth);
+                return (
+                  <div key={inst.id} className="flex items-center justify-between rounded-lg border border-rule px-2.5 py-2 text-xs">
+                    <span className="font-mono">SSH :{inst.port} ({pwOn ? "pw+key" : "key-only"})</span>
+                    <button
+                      type="button"
+                      disabled={busy != null}
+                      onClick={() => void act("db", () => saveAdminDropbear({ id: inst.id, port: String(inst.port), passwordAuth: !pwOn, rootPasswordAuth: !pwOn, interface: inst.interface ?? "" }), "SSH config updated", [["ow-acc"]])}
+                      className="og-btn og-btn-sm"
+                    >
+                      Toggle Password Auth
+                    </button>
+                  </div>
+                );
+              })}
               <div className="flex gap-1.5">
                 <input value={sshKey} onChange={(e) => setSshKey(e.target.value)} placeholder="ssh-ed25519 AAAA..." className="og-input font-mono" />
                 <button type="button" disabled={busy != null || !sshKey.trim()} onClick={() => void act("ssh-add", () => addAdminSshKey({ key: sshKey.trim() }), "SSH key added", [["ow-acc"]]).then(() => setSshKey(""))} className="og-btn og-btn-primary og-btn-sm shrink-0">Add Key</button>
               </div>
-              {arr(accQ.data?.keys).map((k) => (
-                <div key={s(k.fingerprint || k.line)} className="flex items-center justify-between rounded-lg border border-rule px-2.5 py-1.5 text-xs">
-                  <span className="truncate font-mono">{s(k.comment || k.fingerprint)}</span>
-                  <button type="button" disabled={busy != null} onClick={() => void act(`ssh-del-${s(k.fingerprint)}`, () => deleteAdminSshKey({ fingerprint: s(k.fingerprint) }), "SSH key deleted", [["ow-acc"]])} className="og-btn og-btn-ghost og-btn-sm text-bad-ink"><Trash2 className="h-3.5 w-3.5" /></button>
+              {(accQ.data?.keys ?? []).map((k) => (
+                <div key={k.fingerprint || String(k.line)} className="flex items-center justify-between rounded-lg border border-rule px-2.5 py-1.5 text-xs">
+                  <span className="truncate font-mono">{k.comment || k.fingerprint}</span>
+                  <button type="button" disabled={busy != null} onClick={() => void act(`ssh-del-${k.fingerprint}`, () => deleteAdminSshKey({ fingerprint: k.fingerprint }), "SSH key deleted", [["ow-acc"]])} className="og-btn og-btn-ghost og-btn-sm text-bad-ink"><Trash2 className="h-3.5 w-3.5" /></button>
                 </div>
               ))}
             </div>

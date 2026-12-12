@@ -1351,3 +1351,189 @@ async fn diagnostics_snapshot_is_structured_and_redacts_all_secrets() {
         );
     }
 }
+
+fn assert_wire_contract(endpoint: &str, actual: &serde_json::Value, contracts: &serde_json::Value) {
+    let spec = &contracts["responses"][endpoint];
+    assert!(spec.is_object(), "missing response contract for {endpoint}");
+    let obj = actual
+        .as_object()
+        .unwrap_or_else(|| panic!("{endpoint} response must be a JSON object, got: {actual}"));
+
+    for key in spec["keys"].as_array().expect("contract keys array") {
+        let k = key.as_str().expect("key string");
+        assert!(
+            obj.contains_key(k),
+            "wire-contract drift on {endpoint}: missing top-level key {k:?} in {actual}"
+        );
+    }
+
+    if let Some(nested) = spec.get("nestedKeys").and_then(|v| v.as_object()) {
+        for (path, req_keys) in nested {
+            let keys = req_keys.as_array().expect("nested keys array");
+            if let Some(arr_field) = path.strip_suffix("[]") {
+                let arr = obj
+                    .get(arr_field)
+                    .and_then(|v| v.as_array())
+                    .unwrap_or_else(|| panic!("{endpoint}: expected array field {arr_field:?}"));
+                if let Some(first) = arr.first() {
+                    let elem = first
+                        .as_object()
+                        .unwrap_or_else(|| panic!("{endpoint}: expected object in {arr_field}[0]"));
+                    for k in keys {
+                        let ks = k.as_str().unwrap();
+                        assert!(
+                            elem.contains_key(ks),
+                            "wire-contract drift on {endpoint} ({path}): missing key {ks:?} in {first}"
+                        );
+                    }
+                }
+            } else {
+                let child = obj
+                    .get(path)
+                    .and_then(|v| v.as_object())
+                    .unwrap_or_else(|| panic!("{endpoint}: expected object field {path:?} in {actual}"));
+                for k in keys {
+                    let ks = k.as_str().unwrap();
+                    assert!(
+                        child.contains_key(ks),
+                        "wire-contract drift on {endpoint} ({path}): missing key {ks:?} in {actual}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+async fn resp_json(resp: axum::response::Response) -> serde_json::Value {
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+    serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+        panic!("invalid JSON body ({e}): {}", String::from_utf8_lossy(&bytes))
+    })
+}
+
+#[tokio::test]
+async fn wire_contracts_match_rust_handlers_and_request_structs() {
+    let contracts: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../tests/fixtures/wire-contracts.json"))
+            .expect("valid tests/fixtures/wire-contracts.json");
+    let env = crate::paths::TestSandbox::new("wire-contracts");
+    let ctx = crate::http::HttpCtx::for_tests(&env.root);
+
+    crate::paths::TEST_ENV
+        .scope(env.env(), async {
+            // 1. GET /api/v1/system/ota
+            let ota_resp = super::system::get_ota(axum::extract::State(ctx.clone())).await;
+            assert_eq!(ota_resp.status(), axum::http::StatusCode::OK);
+            let ota_json = resp_json(ota_resp).await;
+            assert_wire_contract("GET /api/v1/system/ota", &ota_json, &contracts);
+
+            // 2. POST /api/v1/system/ota confirmation flow (UPGRADE & DOWNGRADE)
+            let ota_up: super::system::OtaReq =
+                serde_json::from_value(serde_json::json!({ "action": "upgrade" })).unwrap();
+            let resp_up = super::system::post_ota(axum::extract::State(ctx.clone()), axum::Json(ota_up)).await;
+            assert_eq!(resp_up.status(), axum::http::StatusCode::PRECONDITION_REQUIRED);
+            let up_json = resp_json(resp_up).await;
+            assert_wire_contract("POST /api/v1/system/ota#confirm_required", &up_json, &contracts);
+            assert_eq!(up_json["confirm"], "UPGRADE");
+            assert_eq!(up_json["requiredConfirm"], "UPGRADE");
+
+            let ota_down: super::system::OtaReq = serde_json::from_value(
+                serde_json::json!({ "action": "upgrade", "allowDowngrade": true }),
+            )
+            .unwrap();
+            let resp_down =
+                super::system::post_ota(axum::extract::State(ctx.clone()), axum::Json(ota_down)).await;
+            assert_eq!(resp_down.status(), axum::http::StatusCode::PRECONDITION_REQUIRED);
+            let down_json = resp_json(resp_down).await;
+            assert_wire_contract("POST /api/v1/system/ota#confirm_required", &down_json, &contracts);
+            assert_eq!(down_json["confirm"], "DOWNGRADE");
+            assert_eq!(down_json["requiredConfirm"], "DOWNGRADE");
+
+            // 3. GET /api/v1/admin/system & /api/v1/admin/system/timezones
+            let sys_json = resp_json(crate::admin::system::get_system().await).await;
+            assert_wire_contract("GET /api/v1/admin/system", &sys_json, &contracts);
+
+            let tz_json = resp_json(crate::admin::system::get_timezones().await).await;
+            assert_wire_contract("GET /api/v1/admin/system/timezones", &tz_json, &contracts);
+            assert!(tz_json["zones"].as_array().unwrap().len() > 400);
+
+            // 4. GET /api/v1/admin/access
+            let acc_json = resp_json(crate::admin::access::get_access().await).await;
+            assert_wire_contract("GET /api/v1/admin/access", &acc_json, &contracts);
+
+            // 5. GET /api/v1/admin/network/{interfaces,routes,static-routes} via admin router
+            let admin_router = crate::admin::routes().with_state(ctx.clone());
+            for endpoint in [
+                "/api/v1/admin/network/interfaces",
+                "/api/v1/admin/network/routes",
+                "/api/v1/admin/network/static-routes",
+            ] {
+                let req = axum::http::Request::builder()
+                    .method(axum::http::Method::GET)
+                    .uri(endpoint)
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                let resp = tower::ServiceExt::oneshot(admin_router.clone(), req).await.unwrap();
+                assert_eq!(resp.status(), axum::http::StatusCode::OK, "{endpoint} failed");
+                let body = resp_json(resp).await;
+                assert_wire_contract(&format!("GET {endpoint}"), &body, &contracts);
+            }
+
+            // 6. GET /api/v1/dataplane/lan & /api/v1/dataplane/firewall
+            let lan_json = resp_json(crate::dataplane::dhcp_lan::get_lan().await).await;
+            assert_wire_contract("GET /api/v1/dataplane/lan", &lan_json, &contracts);
+
+            let fw_json = resp_json(crate::dataplane::firewall_nft::get_firewall().await).await;
+            assert_wire_contract("GET /api/v1/dataplane/firewall", &fw_json, &contracts);
+
+            // 7. GET /api/v1/security/audit & /api/v1/cellular/capabilities
+            let sec_json =
+                resp_json(crate::hardening::get_security_audit(axum::extract::State(ctx.clone())).await)
+                    .await;
+            assert_wire_contract("GET /api/v1/security/audit", &sec_json, &contracts);
+
+            let cap_json =
+                resp_json(super::cellular::get_capabilities(axum::extract::State(ctx.clone())).await)
+                    .await;
+            assert_wire_contract("GET /api/v1/cellular/capabilities", &cap_json, &contracts);
+
+            // 8. Request payload deserialization + validation checks
+            for sample in contracts["requests"]["POST /api/v1/system/ota"]["samples"]
+                .as_array()
+                .unwrap()
+            {
+                let _: super::system::OtaReq = serde_json::from_value(sample.clone())
+                    .unwrap_or_else(|e| panic!("OtaReq failed on {sample}: {e}"));
+            }
+            for sample in contracts["requests"]["POST /api/v1/admin/system"]["samples"]
+                .as_array()
+                .unwrap()
+            {
+                let req: crate::admin::system::SystemReq = serde_json::from_value(sample.clone())
+                    .unwrap_or_else(|e| panic!("SystemReq failed on {sample}: {e}"));
+                crate::admin::system::validate_system(&req)
+                    .unwrap_or_else(|e| panic!("validate_system failed on {sample}: {e}"));
+            }
+            for sample in contracts["requests"]["POST /api/v1/admin/access/dropbear"]["samples"]
+                .as_array()
+                .unwrap()
+            {
+                let req: crate::admin::access::DropbearReq = serde_json::from_value(sample.clone())
+                    .unwrap_or_else(|e| panic!("DropbearReq failed on {sample}: {e}"));
+                assert!(
+                    crate::admin::validate::parse_port(req.port.trim()).is_some(),
+                    "DropbearReq port invalid on {sample}"
+                );
+            }
+            for sample in contracts["requests"]["POST /api/v1/dataplane/lan/static-routes"]["samples"]
+                .as_array()
+                .unwrap()
+            {
+                let route: crate::dataplane::dhcp_lan::StaticRoute =
+                    serde_json::from_value(sample.clone())
+                        .unwrap_or_else(|e| panic!("lan StaticRoute failed on {sample}: {e}"));
+                assert!(!route.id.is_empty() && !route.target.is_empty());
+            }
+        })
+        .await;
+}

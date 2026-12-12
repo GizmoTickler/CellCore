@@ -213,7 +213,6 @@ pub const READ_ALLOW: &[&str] = &[
     "/api/v1/system/firmware-ab",
     "/api/v1/system/firmware-ab/staged",
     "/api/v1/system/settings",
-    "/api/v1/system/config-backup/export",
     "/api/v1/modem/at/classify",
     "/api/v1/dataplane/status",
     "/api/v1/dataplane/phy-capacity",
@@ -251,13 +250,11 @@ pub const READ_DENY: &[&str] = &[
     "/api/v1/system/logs",
     "/api/v1/system/maintenance",
     "/api/v1/system/acme",
+    "/api/v1/system/config-backup/export",
     "/api/v1/cellular/profiles",
     "/api/v1/security/audit",
     "/api/v1/diagnostics/snapshot",
 ];
-
-/// The config export is readable, but not with SIM identifiers.
-const EXPORT_ROUTE: &str = "/api/v1/system/config-backup/export";
 
 pub fn is_session_only(route: &str) -> bool {
     SESSION_ONLY
@@ -283,59 +280,9 @@ impl TokenKind {
     }
 }
 
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn decode_query_component(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' if i + 2 < bytes.len() => {
-                if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
-                    out.push((hi << 4) | lo);
-                    i += 3;
-                } else {
-                    out.push(b'%');
-                    i += 1;
-                }
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn query_flag(query: Option<&str>, key: &str) -> bool {
-    query.is_some_and(|q| {
-        q.split('&').filter(|kv| !kv.is_empty()).any(|kv| {
-            let (k, v) = kv.split_once('=').unwrap_or((kv, "1"));
-            decode_query_component(k) == key
-                && !matches!(
-                    decode_query_component(v).trim().to_ascii_lowercase().as_str(),
-                    "" | "0" | "false" | "no" | "off"
-                )
-        })
-    })
-}
-
 /// Whether a token of `kind` may call `method route` (route = matched template).
 /// Default deny: an unlisted route is refused for both types.
-pub fn token_may_access(kind: TokenKind, method: &Method, route: &str, query: Option<&str>) -> Result<(), &'static str> {
+pub fn token_may_access(kind: TokenKind, method: &Method, route: &str, _query: Option<&str>) -> Result<(), &'static str> {
     if is_session_only(route) {
         return Err("This route requires an interactive login session (credentials and root access are not available to API tokens)");
     }
@@ -362,9 +309,6 @@ pub fn token_may_access(kind: TokenKind, method: &Method, route: &str, query: Op
             }
             if !READ_ALLOW.contains(&route) {
                 return Err("This route is not available to read-only tokens");
-            }
-            if route == EXPORT_ROUTE && query_flag(query, "identifiers") {
-                return Err("Read-only tokens cannot export SIM identifiers");
             }
             Ok(())
         }
@@ -973,18 +917,13 @@ mod tests {
             assert!(token_may_access(r, &get, p, None).is_err(), "{p}");
             assert!(token_may_access(w, &get, p, None).is_ok(), "rw reads {p}");
         }
-        assert!(token_may_access(r, &get, EXPORT_ROUTE, None).is_ok());
+        // Config backup export exposes firewall/LAN/profile data closed by READ_DENY:
+        // read-only tokens must always be denied; rw tokens retain access.
+        const EXPORT_ROUTE: &str = "/api/v1/system/config-backup/export";
+        assert!(token_may_access(r, &get, EXPORT_ROUTE, None).is_err());
+        assert!(token_may_access(r, &get, EXPORT_ROUTE, Some("identifiers=0")).is_err());
         assert!(token_may_access(r, &get, EXPORT_ROUTE, Some("identifiers=1")).is_err());
-        assert!(token_may_access(r, &get, EXPORT_ROUTE, Some("x=1&identifiers=true")).is_err());
-        assert!(token_may_access(r, &get, EXPORT_ROUTE, Some("identifiers=0")).is_ok());
-        assert!(token_may_access(r, &get, EXPORT_ROUTE, Some("identifiers=no")).is_ok());
-        assert!(token_may_access(r, &get, EXPORT_ROUTE, Some("identifiers=off")).is_ok());
-        assert!(token_may_access(r, &get, EXPORT_ROUTE, Some("identifiers=OFF")).is_ok());
-        assert!(token_may_access(r, &get, EXPORT_ROUTE, Some("identifiers=%20No%20")).is_ok());
-        assert!(token_may_access(r, &get, EXPORT_ROUTE, Some("identifiers=")).is_ok());
-        assert!(token_may_access(r, &get, EXPORT_ROUTE, Some("identifiers=maybe")).is_err());
-        assert!(token_may_access(r, &get, EXPORT_ROUTE, Some("identifiers=no&identifiers=1")).is_err());
-        assert!(token_may_access(r, &get, EXPORT_ROUTE, Some("%69dentifiers=1")).is_err());
+        assert!(token_may_access(w, &get, EXPORT_ROUTE, None).is_ok());
         assert!(token_may_access(w, &get, EXPORT_ROUTE, Some("identifiers=1")).is_ok());
         // rw: day-to-day operations
         for (m, p) in [

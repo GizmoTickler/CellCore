@@ -32,7 +32,7 @@ use crate::{
         audit, bad,
         exec::{ExecOpts, KIB, run},
         mutate_lock, ok, server,
-        validate::{is_host_label, is_ip_or_cidr, is_label, is_mac, parse_ipv4},
+        validate::{ipv4_in_subnet, is_host_label, is_ip_or_cidr, is_label, is_mac, parse_ipv4},
     },
     auth::now_secs,
     http::HttpCtx,
@@ -284,7 +284,7 @@ pub fn build_snapshot_from_kernel(
             cfg.lan_ip = a.address.clone();
             cfg.lan_prefix = a.prefix_len;
             if let Ok(ip) = a.address.parse::<Ipv4Addr>() {
-                let (s, e) = default_pool_for_lan(ip, a.prefix_len);
+                let (s, e) = default_pool_for_lan_v4(ip, a.prefix_len);
                 cfg.dhcp.start_ip = s.to_string();
                 cfg.dhcp.end_ip = e.to_string();
             }
@@ -322,18 +322,122 @@ pub fn build_snapshot_from_kernel(
     cfg
 }
 
-fn default_pool_for_lan(lan_ip: Ipv4Addr, prefix: u8) -> (Ipv4Addr, Ipv4Addr) {
+fn default_pool_for_lan_v4(lan_ip: Ipv4Addr, prefix: u8) -> (Ipv4Addr, Ipv4Addr) {
     let p = prefix.clamp(8, 30);
     let mask = u32::MAX << (32 - u32::from(p));
-    let net = u32::from(lan_ip) & mask;
+    let lan_u = u32::from(lan_ip);
+    let net = lan_u & mask;
     let bcast = net | !mask;
-    let first = (net + 100).min(bcast.saturating_sub(1));
-    let last = (net + 200).min(bcast.saturating_sub(1));
-    if first <= last {
+    let host_min = net + 1;
+    let host_max = bcast.saturating_sub(1);
+
+    if net + 200 <= host_max {
+        let mut first = net + 100;
+        let last = net + 200;
+        if first == lan_u {
+            first = (first + 1).min(last);
+        }
         (Ipv4Addr::from(first), Ipv4Addr::from(last))
+    } else if host_min < host_max {
+        let first = if lan_u == host_min { host_min + 1 } else { host_min };
+        let last = if lan_u == host_max { host_max - 1 } else { host_max };
+        if first <= last {
+            (Ipv4Addr::from(first), Ipv4Addr::from(last))
+        } else {
+            (Ipv4Addr::from(host_min), Ipv4Addr::from(host_max))
+        }
     } else {
-        (Ipv4Addr::from(net + 2), Ipv4Addr::from(bcast.saturating_sub(1)))
+        (Ipv4Addr::from(host_min), Ipv4Addr::from(host_max))
     }
+}
+
+/// Derive a safe in-subnet DHCPv4 `(start_ip, end_ip)` range from `lan_ip`/`lan_prefix`.
+pub fn default_pool_for_lan(lan_ip: &str, lan_prefix: u8) -> (String, String) {
+    match parse_ipv4(lan_ip.trim()) {
+        Some(ip) => {
+            let (s, e) = default_pool_for_lan_v4(ip, lan_prefix);
+            (s.to_string(), e.to_string())
+        }
+        None => ("192.168.1.100".into(), "192.168.1.200".into()),
+    }
+}
+
+fn is_wan_or_mhi_iface(iface: &str) -> bool {
+    let low = iface.trim().to_ascii_lowercase();
+    low.starts_with("wan") || low.starts_with("mhi")
+}
+
+/// True when `target` is an IPv6 `/32` CIDR whose lower 96 host bits are non-zero
+/// (a broken UCI-imported bare IPv6 host route that had `/32` appended instead of `/128`).
+fn is_bogus_ipv6_slash32_host(target: &str) -> bool {
+    let Some((addr, plen)) = target.trim().split_once('/') else {
+        return false;
+    };
+    if plen != "32" {
+        return false;
+    }
+    let Ok(v6) = addr.parse::<Ipv6Addr>() else {
+        return false;
+    };
+    let host_mask: u128 = (1u128 << 96) - 1;
+    (u128::from(v6) & host_mask) != 0
+}
+
+/// Idempotent startup sanitizer for `/etc/cellcore/network.json`.
+///
+/// Repairs legacy UCI import artifacts without disturbing user static routes,
+/// LAN IP/prefix, DHCP reservations, or `dhcp.enabled = false`. Returns `true`
+/// if any field was modified.
+pub fn sanitize_network_config(cfg: &mut NetworkConfig) -> bool {
+    let mut changed = false;
+
+    let before_len = cfg.static_routes.len();
+    cfg.static_routes.retain(|r| {
+        let iface = r.interface.as_deref().map(str::trim).unwrap_or("");
+        let has_gw = r.gateway.as_deref().map(str::trim).is_some_and(|g| !g.is_empty());
+        let wan_mhi = !iface.is_empty() && is_wan_or_mhi_iface(iface);
+        if wan_mhi && !has_gw {
+            return false;
+        }
+        if r.id.starts_with("uci-rt-") && (wan_mhi || is_bogus_ipv6_slash32_host(&r.target)) {
+            return false;
+        }
+        true
+    });
+    if cfg.static_routes.len() != before_len {
+        changed = true;
+    }
+
+    for r in &mut cfg.static_routes {
+        if r.interface
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|i| i.eq_ignore_ascii_case("lan"))
+        {
+            r.interface = Some(cfg.lan_iface.clone());
+            changed = true;
+        }
+    }
+
+    if !cfg.dhcp.enabled
+        && let Some(lan_ip) = parse_ipv4(cfg.lan_ip.trim())
+        && (8..=30).contains(&cfg.lan_prefix)
+    {
+        let start_ok = parse_ipv4(cfg.dhcp.start_ip.trim())
+            .is_some_and(|s| ipv4_in_subnet(s, lan_ip, cfg.lan_prefix));
+        let end_ok = parse_ipv4(cfg.dhcp.end_ip.trim())
+            .is_some_and(|e| ipv4_in_subnet(e, lan_ip, cfg.lan_prefix));
+        if !start_ok || !end_ok {
+            let (s, e) = default_pool_for_lan(&cfg.lan_ip, cfg.lan_prefix);
+            if cfg.dhcp.start_ip != s || cfg.dhcp.end_ip != e {
+                cfg.dhcp.start_ip = s;
+                cfg.dhcp.end_ip = e;
+                changed = true;
+            }
+        }
+    }
+
+    changed
 }
 
 /// Ensure `/etc/cellcore/network.json` exists; if missing, snapshot current kernel
@@ -342,8 +446,11 @@ pub fn ensure_network_snapshot() -> NetworkConfig {
     let path = crate::paths::p(NETWORK_CONFIG_PATH);
     if Path::new(&path).exists()
         && let Ok(raw) = fs::read_to_string(&path)
-        && let Ok(cfg) = serde_json::from_str::<NetworkConfig>(&raw)
+        && let Ok(mut cfg) = serde_json::from_str::<NetworkConfig>(&raw)
     {
+        if sanitize_network_config(&mut cfg) {
+            let _ = save_network_config(&cfg);
+        }
         return cfg;
     }
     let links = netlink::list_links().unwrap_or_default();
@@ -357,10 +464,16 @@ pub fn ensure_network_snapshot() -> NetworkConfig {
 
 pub fn load_network_config() -> NetworkConfig {
     let path = crate::paths::p(NETWORK_CONFIG_PATH);
-    fs::read_to_string(&path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<NetworkConfig>(&raw).ok())
-        .unwrap_or_default()
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return NetworkConfig::default();
+    };
+    let Ok(mut cfg) = serde_json::from_str::<NetworkConfig>(&raw) else {
+        return NetworkConfig::default();
+    };
+    if sanitize_network_config(&mut cfg) {
+        let _ = save_network_config(&cfg);
+    }
+    cfg
 }
 
 pub fn save_network_config(cfg: &NetworkConfig) -> Result<(), String> {
@@ -448,6 +561,30 @@ pub fn validate_network_config(cfg: &NetworkConfig) -> Result<(), String> {
         if u32::from(start) > u32::from(end) {
             return Err("dhcp.startIp must be <= dhcp.endIp".into());
         }
+        if !ipv4_in_subnet(start, lan_ip, cfg.lan_prefix) {
+            return Err(format!(
+                "dhcp.startIp {start} is outside LAN subnet {lan_ip}/{}",
+                cfg.lan_prefix
+            ));
+        }
+        if !ipv4_in_subnet(end, lan_ip, cfg.lan_prefix) {
+            return Err(format!(
+                "dhcp.endIp {end} is outside LAN subnet {lan_ip}/{}",
+                cfg.lan_prefix
+            ));
+        }
+        let mask = u32::MAX << (32 - u32::from(cfg.lan_prefix));
+        let net = u32::from(lan_ip) & mask;
+        let bcast = net | !mask;
+        if u32::from(start) == net || u32::from(start) == bcast {
+            return Err(format!("dhcp.startIp {start} cannot be network or broadcast address"));
+        }
+        if u32::from(end) == net || u32::from(end) == bcast {
+            return Err(format!("dhcp.endIp {end} cannot be network or broadcast address"));
+        }
+        if start == lan_ip && end == lan_ip {
+            return Err("dhcp pool cannot contain only lanIp".into());
+        }
         if cfg.dhcp.lease_secs < 60 {
             return Err("dhcp.leaseSecs must be >= 60".into());
         }
@@ -501,35 +638,55 @@ pub fn reconcile_lan_netlink(cfg: &NetworkConfig) -> Result<Vec<String>, String>
         links.iter().map(|l| (l.name.as_str(), l.ifindex)).collect();
 
     for r in cfg.static_routes.iter().filter(|r| r.enabled) {
-        let oif = r
+        let iface_trimmed = r
             .interface
             .as_deref()
-            .and_then(|n| ifidx_by_name.get(n.trim()).copied());
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let oif = iface_trimmed.and_then(|n| ifidx_by_name.get(n).copied());
+        let gw_trimmed = r
+            .gateway
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if iface_trimmed.is_some() && oif.is_none() && gw_trimmed.is_none() {
+            notes.push(format!(
+                "warning: skipped static route {} ({}) — interface {:?} not found",
+                r.id,
+                r.target,
+                iface_trimmed.unwrap_or("")
+            ));
+            continue;
+        }
         let already = existing_routes.iter().any(|er| {
-            er.dst == r.target.trim()
-                && er.gateway.as_deref() == r.gateway.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            er.dst == r.target.trim() && er.gateway.as_deref() == gw_trimmed
         });
         if already {
             continue;
         }
         if let Some((dst, plen)) = parse_cidr_v4(&r.target) {
-            let gw = r
-                .gateway
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .and_then(|s| s.parse::<Ipv4Addr>().ok());
-            netlink::replace_static_route_v4(dst, plen, gw, oif, TABLE_MAIN, r.metric)?;
-            notes.push(format!("installed static v4 route {}", r.target));
+            let gw = gw_trimmed.and_then(|s| s.parse::<Ipv4Addr>().ok());
+            match netlink::replace_static_route_v4(dst, plen, gw, oif, TABLE_MAIN, r.metric) {
+                Ok(()) => notes.push(format!("installed static v4 route {}", r.target)),
+                Err(e) => notes.push(format!(
+                    "warning: static v4 route {} ({}) failed: {e}",
+                    r.id, r.target
+                )),
+            }
         } else if let Some((dst, plen)) = parse_cidr_v6(&r.target) {
-            let gw = r
-                .gateway
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .and_then(|s| s.parse::<Ipv6Addr>().ok());
-            netlink::replace_static_route_v6(dst, plen, gw, oif, TABLE_MAIN, r.metric)?;
-            notes.push(format!("installed static v6 route {}", r.target));
+            let gw = gw_trimmed.and_then(|s| s.parse::<Ipv6Addr>().ok());
+            match netlink::replace_static_route_v6(dst, plen, gw, oif, TABLE_MAIN, r.metric) {
+                Ok(()) => notes.push(format!("installed static v6 route {}", r.target)),
+                Err(e) => notes.push(format!(
+                    "warning: static v6 route {} ({}) failed: {e}",
+                    r.id, r.target
+                )),
+            }
+        } else {
+            notes.push(format!(
+                "warning: skipped static route {} — unparseable target {:?}",
+                r.id, r.target
+            ));
         }
     }
     Ok(notes)
@@ -1159,19 +1316,274 @@ fn apply_ippt_netlink_hook(lan_iface: &str, wan_ip: Ipv4Addr, mac: [u8; 6]) {
     }
 }
 
-/// Cleanly stop legacy `dnsmasq` if our embedded DHCPv4 server is enabled and
-/// `/etc/init.d/dnsmasq` exists. Never fails if absent.
+/// Parse `/proc/net/udp` (or `/proc/net/udp6`) and return socket inodes bound to `port`.
+fn parse_proc_udp_port_inodes(proc_net_udp: &str, port: u16) -> HashSet<u64> {
+    let want_hex = format!("{port:04X}");
+    let mut inodes = HashSet::new();
+    for line in proc_net_udp.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 10 {
+            continue;
+        }
+        if let Some((_, p_hex)) = cols[1].split_once(':')
+            && p_hex.eq_ignore_ascii_case(&want_hex)
+            && let Ok(inode) = cols[9].parse::<u64>()
+            && inode != 0
+        {
+            inodes.insert(inode);
+        }
+    }
+    inodes
+}
+
+/// Find running `dnsmasq` PIDs (including QCMAP-spawned instances) holding UDP `:67`.
+fn find_dnsmasq_dhcp_pids(proc_root: &Path) -> Vec<(i32, Vec<String>)> {
+    let udp_raw = fs::read_to_string(proc_root.join("net/udp")).unwrap_or_default();
+    let dhcp_inodes = parse_proc_udp_port_inodes(&udp_raw, DHCP_SERVER_PORT);
+
+    let Ok(entries) = fs::read_dir(proc_root) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid_str) = name.to_str() else { continue };
+        let Ok(pid) = pid_str.parse::<i32>() else { continue };
+        if pid <= 1 {
+            continue;
+        }
+        let pdir = entry.path();
+        let comm = fs::read_to_string(pdir.join("comm")).unwrap_or_default();
+        let cmdline_bytes = fs::read(pdir.join("cmdline")).unwrap_or_default();
+        let args: Vec<String> = cmdline_bytes
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect();
+        let is_dnsmasq = comm.trim() == "dnsmasq"
+            || args
+                .first()
+                .is_some_and(|a| a == "dnsmasq" || a.ends_with("/dnsmasq"));
+        if !is_dnsmasq {
+            continue;
+        }
+
+        let mut holds_dhcp_socket = false;
+        if !dhcp_inodes.is_empty()
+            && let Ok(fds) = fs::read_dir(pdir.join("fd"))
+        {
+            for fd in fds.flatten() {
+                if let Ok(target) = fs::read_link(fd.path())
+                    && let Some(s) = target.to_str()
+                    && let Some(rest) = s.strip_prefix("socket:[")
+                    && let Some(ino_s) = rest.strip_suffix(']')
+                    && let Ok(ino) = ino_s.parse::<u64>()
+                    && dhcp_inodes.contains(&ino)
+                {
+                    holds_dhcp_socket = true;
+                    break;
+                }
+            }
+        }
+        let cli_indicates_dhcp = args.iter().any(|a| {
+            a.starts_with("--dhcp-range")
+                || a == "-F"
+                || a.starts_with("--dhcp-hostsfile")
+                || a.starts_with("--dhcp-leasefile")
+        });
+        if holds_dhcp_socket || (dhcp_inodes.is_empty() && cli_indicates_dhcp) {
+            found.push((pid, args));
+        }
+    }
+    found
+}
+
+/// Build DNS-only arguments for restarting a QCMAP-spawned `dnsmasq` without DHCP (`:67`).
+/// Returns `None` if the original process was DHCP-only (`--port=0` / `-p 0`).
+fn build_dns_only_args(orig_args: &[String], lan_iface: &str) -> Option<Vec<String>> {
+    let mut skip_next = false;
+    let mut dns_disabled = false;
+    let mut kept: Vec<String> = Vec::new();
+    for (idx, arg) in orig_args.iter().enumerate() {
+        if idx == 0 {
+            continue;
+        }
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if arg == "--port=0" || arg == "-p0" {
+            dns_disabled = true;
+            continue;
+        }
+        if (arg == "-p" || arg == "--port")
+            && orig_args.get(idx + 1).is_some_and(|v| v == "0")
+        {
+            dns_disabled = true;
+            skip_next = true;
+            continue;
+        }
+        // Strip DHCP and config-file arguments so dnsmasq never re-binds UDP :67.
+        if arg.starts_with("--dhcp-")
+            || arg == "--bootp-dynamic"
+            || arg == "--enable-ra"
+            || arg.starts_with("--conf-file")
+            || arg.starts_with("--conf-dir")
+            || arg.starts_with("--no-dhcp-interface")
+        {
+            if !arg.contains('=')
+                && matches!(
+                    arg.as_str(),
+                    "--dhcp-range"
+                        | "--dhcp-option"
+                        | "--dhcp-host"
+                        | "--dhcp-leasefile"
+                        | "--dhcp-hostsfile"
+                        | "--dhcp-script"
+                        | "--conf-file"
+                        | "--conf-dir"
+                        | "--no-dhcp-interface"
+                )
+            {
+                skip_next = true;
+            }
+            continue;
+        }
+        if matches!(arg.as_str(), "-F" | "-O" | "-G" | "-l" | "-C" | "-7" | "-2") {
+            skip_next = true;
+            continue;
+        }
+        if matches!(
+            arg.as_str(),
+            "--keep-in-foreground" | "-k" | "--no-daemon" | "-d"
+        ) {
+            continue;
+        }
+        // Keep upstream DNS / interface listener flags.
+        if arg.starts_with("--server=")
+            || arg.starts_with("--resolv-file=")
+            || arg.starts_with("--listen-address=")
+            || arg.starts_with("--interface=")
+            || arg == "--bind-interfaces"
+            || arg == "--bind-dynamic"
+            || arg == "--no-resolv"
+        {
+            kept.push(arg.clone());
+        } else if matches!(arg.as_str(), "-r" | "-S" | "-a" | "-i" | "--server" | "--resolv-file" | "--listen-address" | "--interface") {
+            kept.push(arg.clone());
+            if let Some(val) = orig_args.get(idx + 1) {
+                kept.push(val.clone());
+                skip_next = true;
+            }
+        }
+    }
+    if dns_disabled {
+        return None;
+    }
+    kept.push("--conf-file=/dev/null".into());
+    if !lan_iface.trim().is_empty() {
+        kept.push(format!("--no-dhcp-interface={}", lan_iface.trim()));
+    }
+    Some(kept)
+}
+
+/// Cleanly stop legacy OpenWrt `dnsmasq` or QCMAP-spawned `dnsmasq` DHCP listeners
+/// ONLY when our embedded DHCPv4 server or IPPT engine is explicitly enabled.
+/// Strict no-op when `!cfg.dhcp.enabled && !cfg.ippt.enabled`.
 pub async fn disable_legacy_dnsmasq_if_needed() {
-    let init = "/etc/init.d/dnsmasq";
-    if !Path::new(&crate::paths::p(init)).exists() {
+    let cfg = load_network_config();
+    if !cfg.dhcp.enabled && !cfg.ippt.enabled {
         return;
     }
-    if let Ok(o) = run(init, &["running"], ExecOpts::new(5, 4 * KIB)).await
+
+    let init = "/etc/init.d/dnsmasq";
+    if Path::new(&crate::paths::p(init)).exists()
+        && let Ok(o) = run(init, &["running"], ExecOpts::new(5, 4 * KIB)).await
         && o.ok()
     {
         let _ = run(init, &["stop"], ExecOpts::new(10, 8 * KIB)).await;
         let _ = run(init, &["disable"], ExecOpts::new(10, 8 * KIB)).await;
     }
+
+    // Detect any remaining QCMAP-spawned dnsmasq bound to UDP :67 on lan_iface.
+    let proc_root_str = crate::paths::p("/proc");
+    let proc_root = Path::new(&proc_root_str);
+    let qcmap_pids = find_dnsmasq_dhcp_pids(proc_root);
+    if qcmap_pids.is_empty() {
+        return;
+    }
+
+    let mut restart_dns_args: Option<Vec<String>> = None;
+    for (pid, args) in &qcmap_pids {
+        if restart_dns_args.is_none() {
+            restart_dns_args = build_dns_only_args(args, &cfg.lan_iface);
+        }
+        unsafe {
+            libc::kill(*pid, libc::SIGTERM);
+        }
+    }
+    // Wait briefly for UDP :67 to release; escalate to SIGKILL only if still alive.
+    for _ in 0..5 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if find_dnsmasq_dhcp_pids(proc_root).is_empty() {
+            break;
+        }
+    }
+    for (pid, _) in find_dnsmasq_dhcp_pids(proc_root) {
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+    }
+
+    // Preserve DNS-only service on :53 if the stopped QCMAP dnsmasq was serving DNS.
+    let dnsmasq_bin = "/usr/sbin/dnsmasq";
+    if let Some(dns_args) = restart_dns_args
+        && Path::new(&crate::paths::p(dnsmasq_bin)).exists()
+    {
+        let arg_refs: Vec<&str> = dns_args.iter().map(String::as_str).collect();
+        let _ = run(dnsmasq_bin, &arg_refs, ExecOpts::new(5, 4 * KIB)).await;
+    }
+}
+
+/// Synchronize `network.json`'s `ippt` configuration into `dataplane.json`
+/// (`ippt` + `ippt_mac`) and immediately re-apply `firewall_nft` when enabled
+/// so `wan-masquerade` disables and `cellcore:ippt-forward` activates right away.
+pub(crate) async fn sync_ippt_to_dataplane_and_firewall(ippt: &IpptLanConfig) -> Vec<String> {
+    let mut notes = Vec::new();
+    let trimmed = ippt.mac.trim();
+    let want_mac = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        None
+    } else {
+        Some(trimmed.to_ascii_lowercase())
+    };
+
+    let mut dp = super::load_config();
+    if dp.ippt != ippt.enabled || dp.ippt_mac != want_mac {
+        dp.ippt = ippt.enabled;
+        dp.ippt_mac = want_mac;
+        let dp_save = dp.clone();
+        match crate::paths::spawn_blocking(move || super::save_config(&dp_save)).await {
+            Ok(Ok(())) => {
+                let h = super::hub();
+                *h.config.write().await = dp;
+                h.wake.notify_one();
+                notes.push(format!("synchronized dataplane.json ippt={}", ippt.enabled));
+            }
+            Ok(Err(e)) => notes.push(format!("warning: sync dataplane.json failed: {e}")),
+            Err(e) => notes.push(format!("warning: sync dataplane.json task failed: {e}")),
+        }
+    }
+
+    let fw = super::firewall_nft::load_firewall_config();
+    if fw.enabled {
+        let mut rt = super::firewall_nft::current_runtime_context();
+        rt.ippt_active = ippt.enabled;
+        match super::firewall_nft::apply_firewall_atomic(&fw, rt).await {
+            Ok(()) => notes.push(format!("re-applied firewall for ippt={}", ippt.enabled)),
+            Err(e) => notes.push(format!("warning: firewall ippt sync failed: {e}")),
+        }
+    }
+    notes
 }
 
 /// Bind UDP `:67` on `lan_iface` and run the embedded pure-Rust DHCPv4 server loop.
@@ -1303,7 +1715,8 @@ pub async fn put_lan(State(ctx): State<HttpCtx>, Json(cfg): Json<NetworkConfig>)
         return bad(e);
     }
     let _g = mutate_lock().await;
-    let notes = match tokio::task::spawn_blocking({
+    let prev = load_network_config();
+    let mut notes = match crate::paths::spawn_blocking({
         let c = cfg.clone();
         move || reconcile_lan_netlink(&c)
     })
@@ -1315,6 +1728,11 @@ pub async fn put_lan(State(ctx): State<HttpCtx>, Json(cfg): Json<NetworkConfig>)
     };
     if let Err(e) = save_network_config(&cfg) {
         return server(e);
+    }
+    let ippt_changed = cfg.ippt.enabled != prev.ippt.enabled
+        || !cfg.ippt.mac.trim().eq_ignore_ascii_case(prev.ippt.mac.trim());
+    if ippt_changed {
+        notes.extend(sync_ippt_to_dataplane_and_firewall(&cfg.ippt).await);
     }
     audit(
         &ctx,
@@ -1689,5 +2107,277 @@ mod tests {
         assert_eq!(snap.static_routes[0].target, "192.168.120.0/24");
         assert_eq!(snap.static_routes[0].gateway.as_deref(), Some("192.168.100.2"));
         assert_eq!(snap.static_routes[0].interface.as_deref(), Some("br-lan"));
+    }
+
+    #[test]
+    fn default_pool_derives_in_subnet_ranges_across_prefixes() {
+        assert_eq!(
+            default_pool_for_lan("192.168.100.1", 22),
+            ("192.168.100.100".into(), "192.168.100.200".into())
+        );
+        assert_eq!(
+            default_pool_for_lan("10.50.10.1", 24),
+            ("10.50.10.100".into(), "10.50.10.200".into())
+        );
+        let (s28, e28) = default_pool_for_lan("192.168.100.1", 28);
+        assert_eq!(s28, "192.168.100.2");
+        assert_eq!(e28, "192.168.100.14");
+        let (s30, e30) = default_pool_for_lan("192.168.100.1", 30);
+        assert_eq!(s30, "192.168.100.2");
+        assert_eq!(e30, "192.168.100.2");
+        assert_eq!(
+            default_pool_for_lan("not-an-ip", 24),
+            ("192.168.1.100".into(), "192.168.1.200".into())
+        );
+    }
+
+    #[test]
+    fn sanitize_network_config_is_idempotent_and_preserves_lan_routes_and_reservations() {
+        let mut cfg = NetworkConfig {
+            lan_iface: "br-lan".into(),
+            lan_ip: "192.168.100.1".into(),
+            lan_prefix: 22,
+            dns_servers: vec!["1.1.1.1".into()],
+            static_routes: vec![
+                StaticRoute {
+                    id: "uci-rt-1".into(),
+                    name: "Mgmt net 1".into(),
+                    target: "10.20.0.0/16".into(),
+                    gateway: Some("192.168.100.2".into()),
+                    interface: Some("lan".into()),
+                    metric: Some(10),
+                    enabled: true,
+                },
+                StaticRoute {
+                    id: "uci-rt-2".into(),
+                    name: "Mgmt net 2".into(),
+                    target: "172.16.10.0/24".into(),
+                    gateway: Some("192.168.100.2".into()),
+                    interface: Some("lan".into()),
+                    metric: None,
+                    enabled: true,
+                },
+                StaticRoute {
+                    id: "uci-rt-3".into(),
+                    name: "QCMAP wan dummy".into(),
+                    target: "0.0.0.0/0".into(),
+                    gateway: None,
+                    interface: Some("wan".into()),
+                    metric: None,
+                    enabled: true,
+                },
+                StaticRoute {
+                    id: "uci-rt-4".into(),
+                    name: "QCMAP wan_v6 dummy".into(),
+                    target: "::/0".into(),
+                    gateway: Some("fe80::1".into()),
+                    interface: Some("wan_v6".into()),
+                    metric: None,
+                    enabled: true,
+                },
+                StaticRoute {
+                    id: "uci-rt-5".into(),
+                    name: "MHI dummy".into(),
+                    target: "10.0.0.0/8".into(),
+                    gateway: None,
+                    interface: Some("mhi0".into()),
+                    metric: None,
+                    enabled: true,
+                },
+                StaticRoute {
+                    id: "uci-rt-6".into(),
+                    name: "Broken bare v6 host".into(),
+                    target: "2001:db8::5/32".into(),
+                    gateway: Some("fe80::2".into()),
+                    interface: Some("lan".into()),
+                    metric: None,
+                    enabled: true,
+                },
+                StaticRoute {
+                    id: "uci-rt-7".into(),
+                    name: "Valid v6 prefix".into(),
+                    target: "2001:db8::/32".into(),
+                    gateway: Some("fe80::2".into()),
+                    interface: Some("lan".into()),
+                    metric: None,
+                    enabled: true,
+                },
+            ],
+            dhcp: DhcpConfig {
+                enabled: false,
+                start_ip: "192.168.1.100".into(),
+                end_ip: "192.168.1.200".into(),
+                lease_secs: 43_200,
+                dns_servers: Vec::new(),
+                domain: "lan".into(),
+                reservations: vec![DhcpReservation {
+                    id: "uci-res-0".into(),
+                    mac: "02:aa:bb:cc:dd:ee".into(),
+                    ip: "192.168.100.10".into(),
+                    hostname: "host01".into(),
+                }],
+            },
+            ippt: IpptLanConfig::default(),
+        };
+
+        assert!(sanitize_network_config(&mut cfg));
+        assert!(!sanitize_network_config(&mut cfg), "second pass must be a no-op");
+
+        assert_eq!(cfg.lan_ip, "192.168.100.1");
+        assert_eq!(cfg.lan_prefix, 22);
+        assert!(!cfg.dhcp.enabled);
+        assert_eq!(cfg.dhcp.start_ip, "192.168.100.100");
+        assert_eq!(cfg.dhcp.end_ip, "192.168.100.200");
+        assert_eq!(cfg.dhcp.reservations.len(), 1);
+        assert_eq!(cfg.dhcp.reservations[0].hostname, "host01");
+
+        let ids: Vec<&str> = cfg.static_routes.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["uci-rt-1", "uci-rt-2", "uci-rt-7"]);
+        for r in &cfg.static_routes {
+            assert_eq!(r.interface.as_deref(), Some("br-lan"));
+        }
+        assert!(validate_network_config(&cfg).is_ok());
+    }
+
+    #[tokio::test]
+    async fn load_network_config_sanitizes_stale_file_once_on_disk() {
+        let sbx = crate::paths::TestSandbox::new("dhcp-lan-sanitize-load");
+        let stale = serde_json::json!({
+            "lanIface": "br-lan",
+            "lanIp": "192.168.100.1",
+            "lanPrefix": 22,
+            "dnsServers": [],
+            "staticRoutes": [
+                { "id": "uci-rt-0", "name": "Mgmt", "target": "10.20.0.0/16", "gateway": "192.168.100.2", "interface": "lan", "enabled": true },
+                { "id": "uci-rt-1", "name": "Dummy", "target": "0.0.0.0/0", "gateway": null, "interface": "waneth0", "enabled": true }
+            ],
+            "dhcp": {
+                "enabled": false,
+                "startIp": "192.168.1.100",
+                "endIp": "192.168.1.200",
+                "leaseSecs": 43200,
+                "dnsServers": [],
+                "domain": "lan",
+                "reservations": [
+                    { "id": "uci-res-0", "mac": "02:aa:bb:cc:dd:ee", "ip": "192.168.100.5", "hostname": "switch01" }
+                ]
+            },
+            "ippt": { "enabled": false, "mac": "auto", "leaseSecs": 90 }
+        });
+        sbx.write(NETWORK_CONFIG_PATH, serde_json::to_string_pretty(&stale).unwrap());
+
+        crate::paths::TEST_ENV
+            .scope(sbx.env(), async {
+                let loaded = load_network_config();
+                assert_eq!(loaded.static_routes.len(), 1);
+                assert_eq!(loaded.static_routes[0].interface.as_deref(), Some("br-lan"));
+                assert_eq!(loaded.dhcp.start_ip, "192.168.100.100");
+                assert_eq!(loaded.dhcp.end_ip, "192.168.100.200");
+                assert_eq!(loaded.dhcp.reservations.len(), 1);
+
+                // Re-read raw JSON on disk to confirm sanitized version was persisted.
+                let disk_raw = fs::read_to_string(crate::paths::p(NETWORK_CONFIG_PATH)).unwrap();
+                let mut disk_cfg: NetworkConfig = serde_json::from_str(&disk_raw).unwrap();
+                assert!(!sanitize_network_config(&mut disk_cfg));
+            })
+            .await;
+    }
+
+    #[test]
+    fn validate_network_config_enforces_dhcp_pool_in_subnet() {
+        let mut cfg = NetworkConfig {
+            lan_iface: "br-lan".into(),
+            lan_ip: "192.168.100.1".into(),
+            lan_prefix: 22,
+            ..Default::default()
+        };
+        cfg.dhcp.enabled = true;
+        // Stale 192.168.1.x pool is outside 192.168.100.0/22 -> rejected
+        cfg.dhcp.start_ip = "192.168.1.100".into();
+        cfg.dhcp.end_ip = "192.168.1.200".into();
+        assert!(validate_network_config(&cfg).is_err());
+
+        // Network address rejected
+        cfg.dhcp.start_ip = "192.168.100.0".into();
+        cfg.dhcp.end_ip = "192.168.100.50".into();
+        assert!(validate_network_config(&cfg).is_err());
+
+        // Broadcast address rejected
+        cfg.dhcp.start_ip = "192.168.103.200".into();
+        cfg.dhcp.end_ip = "192.168.103.255".into();
+        assert!(validate_network_config(&cfg).is_err());
+
+        // Valid /22 pool accepted
+        cfg.dhcp.start_ip = "192.168.100.100".into();
+        cfg.dhcp.end_ip = "192.168.103.250".into();
+        assert!(validate_network_config(&cfg).is_ok());
+    }
+
+    #[test]
+    fn proc_udp_port67_parser_and_dns_only_args_builder() {
+        let sample = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops
+   0: 00000000:0035 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 11111 2 00000000 0
+   1: 00000000:0043 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 22222 2 00000000 0
+";
+        let inodes = parse_proc_udp_port_inodes(sample, 67);
+        assert_eq!(inodes.len(), 1);
+        assert!(inodes.contains(&22222));
+
+        let qcmap_args = vec![
+            "/usr/sbin/dnsmasq".into(),
+            "--interface=br-lan".into(),
+            "--dhcp-range=192.168.100.100,192.168.100.200,12h".into(),
+            "--dhcp-leasefile=/tmp/dhcp.leases".into(),
+            "-C".into(),
+            "/var/run/dnsmasq.conf".into(),
+            "--resolv-file=/tmp/resolv.conf.auto".into(),
+        ];
+        let dns_only = build_dns_only_args(&qcmap_args, "br-lan").expect("DNS-only args");
+        assert!(dns_only.contains(&"--interface=br-lan".to_string()));
+        assert!(dns_only.contains(&"--resolv-file=/tmp/resolv.conf.auto".to_string()));
+        assert!(dns_only.contains(&"--conf-file=/dev/null".to_string()));
+        assert!(dns_only.contains(&"--no-dhcp-interface=br-lan".to_string()));
+        assert!(!dns_only.iter().any(|a| a.contains("dhcp-range") || a.contains("dhcp-leasefile")));
+
+        let dhcp_only_args = vec!["/usr/sbin/dnsmasq".into(), "--port=0".into(), "--dhcp-range=10.0.0.10,10.0.0.20".into()];
+        assert!(build_dns_only_args(&dhcp_only_args, "br-lan").is_none());
+    }
+
+    #[tokio::test]
+    async fn sync_ippt_updates_dataplane_json_for_auto_and_explicit_mac() {
+        let _hub_guard = super::super::HUB_TEST_LOCK.lock().await;
+        let prev_cfg = super::super::hub().config.read().await.clone();
+        *super::super::hub().config.write().await = super::super::DataplaneConfig::default();
+        let sbx = crate::paths::TestSandbox::new("dhcp-lan-ippt-sync");
+        // Disable firewall in sandbox so test focuses cleanly on dataplane.json sync
+        sbx.write(
+            super::super::firewall_nft::FIREWALL_CONFIG_PATH,
+            r#"{"enabled":false}"#,
+        );
+        crate::paths::TEST_ENV
+            .scope(sbx.env(), async {
+                let ippt_auto = IpptLanConfig {
+                    enabled: true,
+                    mac: "auto".into(),
+                    lease_secs: 90,
+                };
+                let _ = sync_ippt_to_dataplane_and_firewall(&ippt_auto).await;
+                let dp = super::super::load_config();
+                assert!(dp.ippt);
+                assert_eq!(dp.ippt_mac, None);
+
+                let ippt_mac = IpptLanConfig {
+                    enabled: true,
+                    mac: "02:AA:BB:CC:DD:EE".into(),
+                    lease_secs: 90,
+                };
+                let _ = sync_ippt_to_dataplane_and_firewall(&ippt_mac).await;
+                let dp2 = super::super::load_config();
+                assert!(dp2.ippt);
+                assert_eq!(dp2.ippt_mac.as_deref(), Some("02:aa:bb:cc:dd:ee"));
+            })
+            .await;
+        *super::super::hub().config.write().await = prev_cfg;
     }
 }

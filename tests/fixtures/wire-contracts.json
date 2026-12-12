@@ -1,0 +1,360 @@
+{
+  "version": 1,
+  "responses": {
+    "GET /api/v1/system/ota": {
+      "keys": [
+        "package",
+        "installedVersion",
+        "availableVersion",
+        "availableVersions",
+        "updateAvailable",
+        "state",
+        "lastChecked",
+        "signatureVerified",
+        "signerKeyId",
+        "lastCheck",
+        "daemonVersion",
+        "errors",
+        "upgrade",
+        "upgradeLog"
+      ]
+    },
+    "POST /api/v1/system/ota#confirm_required": {
+      "keys": [
+        "status",
+        "error",
+        "code",
+        "confirm",
+        "requiredConfirm"
+      ]
+    },
+    "GET /api/v1/admin/system": {
+      "keys": [
+        "hostname",
+        "zonename",
+        "timezone",
+        "ntp",
+        "time"
+      ],
+      "nestedKeys": {
+        "ntp": [
+          "present",
+          "enabled",
+          "server",
+          "servers"
+        ],
+        "time": [
+          "epoch",
+          "local",
+          "uptime",
+          "ntpdRunning",
+          "ntpdExitCode",
+          "ntpdPid",
+          "stratumSeen"
+        ]
+      }
+    },
+    "GET /api/v1/admin/system/timezones": {
+      "keys": [
+        "zones"
+      ]
+    },
+    "GET /api/v1/admin/access": {
+      "keys": [
+        "instances",
+        "service",
+        "listening",
+        "interfaces",
+        "keys",
+        "keyErrors",
+        "shellKeys"
+      ],
+      "nestedKeys": {
+        "service": [
+          "running",
+          "pid",
+          "exitCode"
+        ],
+        "instances[]": [
+          "id",
+          "enabled",
+          "port",
+          "passwordAuth",
+          "rootPasswordAuth",
+          "interface",
+          "maxAuthTries"
+        ]
+      }
+    },
+    "GET /api/v1/admin/network/interfaces": {
+      "keys": [
+        "interfaces"
+      ],
+      "nestedKeys": {
+        "interfaces[]": [
+          "name",
+          "up",
+          "proto",
+          "device",
+          "l3Device",
+          "uptime",
+          "ipv4",
+          "ipv6",
+          "dns",
+          "rxBytes",
+          "txBytes",
+          "rxPackets",
+          "txPackets"
+        ]
+      }
+    },
+    "GET /api/v1/admin/network/routes": {
+      "keys": [
+        "ipv4",
+        "ipv6",
+        "rules"
+      ],
+      "nestedKeys": {
+        "ipv4[]": [
+          "kind",
+          "dst",
+          "via",
+          "dev",
+          "table",
+          "proto",
+          "scope",
+          "src",
+          "metric",
+          "mtu",
+          "flags"
+        ],
+        "ipv6[]": [
+          "kind",
+          "dst",
+          "via",
+          "dev",
+          "table",
+          "proto",
+          "scope",
+          "src",
+          "metric",
+          "mtu",
+          "flags"
+        ]
+      }
+    },
+    "GET /api/v1/admin/network/static-routes": {
+      "keys": [
+        "routes"
+      ],
+      "nestedKeys": {
+        "routes[]": [
+          "id",
+          "family",
+          "interface",
+          "target",
+          "netmask",
+          "gateway",
+          "metric",
+          "table",
+          "disabled"
+        ]
+      }
+    },
+    "GET /api/v1/dataplane/lan": {
+      "keys": [
+        "status",
+        "config",
+        "leases",
+        "ipptStatus"
+      ],
+      "nestedKeys": {
+        "config": [
+          "lanIface",
+          "lanIp",
+          "lanPrefix",
+          "dnsServers",
+          "staticRoutes",
+          "dhcp",
+          "ippt"
+        ],
+        "ipptStatus": [
+          "enabled",
+          "configuredMac",
+          "learnedMac",
+          "wanIpv4"
+        ]
+      }
+    },
+    "GET /api/v1/dataplane/firewall": {
+      "keys": [
+        "status",
+        "config",
+        "runtime",
+        "revert"
+      ],
+      "nestedKeys": {
+        "config": [
+          "enabled",
+          "wanDefaultDrop",
+          "lanSafeGuard",
+          "sshAllowLan",
+          "sshPort",
+          "tcpMssClamp",
+          "natMasquerade",
+          "dmzIp",
+          "hwOffloadMode",
+          "portForwards",
+          "rules"
+        ],
+        "runtime": [
+          "ipptActive",
+          "ipaOffloadActive",
+          "softwareFlowtableActive"
+        ],
+        "revert": [
+          "pending",
+          "expiresAt",
+          "remainingSecs"
+        ]
+      }
+    },
+    "GET /api/v1/security/audit": {
+      "keys": [
+        "status",
+        "audit"
+      ],
+      "nestedKeys": {
+        "audit": [
+          "scorePct",
+          "passed",
+          "total",
+          "checks",
+          "optInActions"
+        ]
+      }
+    },
+    "GET /api/v1/cellular/capabilities": {
+      "keys": [
+        "vendor",
+        "manufacturer",
+        "model",
+        "firmwareRev",
+        "imei",
+        "supportedLteBands",
+        "supportedNr5gBands",
+        "supportsCellLock",
+        "supportsQnwcfg",
+        "supportsPdcMbn",
+        "supportsAbSlots",
+        "atPort",
+        "version"
+      ]
+    }
+  },
+  "requests": {
+    "POST /api/v1/system/ota": {
+      "samples": [
+        { "action": "check" },
+        { "action": "upgrade", "confirm": "UPGRADE" },
+        { "action": "upgrade", "version": "4.1.0-1", "allowDowngrade": true, "confirm": "DOWNGRADE" }
+      ]
+    },
+    "POST /api/v1/admin/system": {
+      "samples": [
+        {
+          "hostname": "cellcore-gw",
+          "zonename": "America/New_York",
+          "ntpEnabled": true,
+          "ntpServer": false,
+          "ntpServers": ["0.pool.ntp.org", "time.cloudflare.com"]
+        },
+        {
+          "hostname": "cellcore-gw",
+          "zonename": "UTC",
+          "ntpEnabled": false,
+          "ntpServer": false,
+          "ntpServers": []
+        }
+      ]
+    },
+    "POST /api/v1/admin/access/dropbear": {
+      "samples": [
+        {
+          "id": "main",
+          "port": "22",
+          "passwordAuth": false,
+          "rootPasswordAuth": false,
+          "interface": ""
+        },
+        {
+          "id": "main",
+          "port": 22,
+          "passwordAuth": true,
+          "rootPasswordAuth": true,
+          "interface": "br-lan"
+        }
+      ]
+    },
+    "POST /api/v1/admin/network/interfaces/action": {
+      "samples": [
+        { "name": "rmnet_data0", "action": "renew" },
+        { "name": "rmnet_data0", "action": "up" },
+        { "name": "rmnet_data0", "action": "down", "confirm": "rmnet_data0" }
+      ]
+    },
+    "POST /api/v1/admin/network/static-route": {
+      "samples": [
+        {
+          "family": "ipv4",
+          "interface": "br-lan",
+          "target": "10.20.0.0/16",
+          "gateway": "192.168.100.2",
+          "disabled": false
+        },
+        {
+          "family": "ipv6",
+          "interface": "br-lan",
+          "target": "fd00:20::/64",
+          "disabled": false
+        }
+      ]
+    },
+    "DELETE /api/v1/admin/network/static-route": {
+      "samples": [
+        { "id": "rt-1" }
+      ]
+    },
+    "POST /api/v1/dataplane/lan/static-routes": {
+      "samples": [
+        {
+          "id": "rt-1",
+          "name": "Lab Subnet",
+          "target": "10.20.0.0/16",
+          "gateway": "192.168.100.2",
+          "interface": "br-lan",
+          "enabled": true
+        }
+      ]
+    }
+  },
+  "uiBindings": [
+    { "file": "src/pages/vault/FirmwareOtaSheet.tsx", "expr": "otaQ.data", "endpoint": "GET /api/v1/system/ota" },
+    { "file": "src/pages/VaultOsPage.tsx", "expr": "otaQ.data", "endpoint": "GET /api/v1/system/ota" },
+    { "file": "src/pages/VaultOsPage.tsx", "expr": "secQ.data", "endpoint": "GET /api/v1/security/audit" },
+    { "file": "src/pages/vault/AdminOsSheets.tsx", "expr": "sysQ.data", "endpoint": "GET /api/v1/admin/system" },
+    { "file": "src/pages/vault/AdminOsSheets.tsx", "expr": "tzQ.data", "endpoint": "GET /api/v1/admin/system/timezones" },
+    { "file": "src/pages/vault/AdminOsSheets.tsx", "expr": "accQ.data", "endpoint": "GET /api/v1/admin/access" },
+    { "file": "src/pages/dataplane/FirewallDhcpSheet.tsx", "expr": "lanQ.data", "endpoint": "GET /api/v1/dataplane/lan" },
+    { "file": "src/pages/dataplane/FirewallDhcpSheet.tsx", "expr": "ifQ.data", "endpoint": "GET /api/v1/admin/network/interfaces" },
+    { "file": "src/pages/dataplane/FirewallDhcpSheet.tsx", "expr": "rtQ.data", "endpoint": "GET /api/v1/admin/network/routes" }
+  ],
+  "forbiddenPatterns": [
+    { "pattern": "otaQ\\.data\\??\\.(?:currentVersion|latestVersion)\\b", "reason": "GET /api/v1/system/ota returns installedVersion/availableVersion, not currentVersion/latestVersion" },
+    { "pattern": "tzQ\\.data\\??\\.timezones\\b", "reason": "GET /api/v1/admin/system/timezones returns { zones }, not { timezones }" },
+    { "pattern": "sysQ\\.data\\??\\.(?:ntpEnabled|ntpServer|ntpServers)\\b", "reason": "GET /api/v1/admin/system nests NTP settings under sysQ.data.ntp.{enabled,server,servers}" },
+    { "pattern": "rtQ\\.data\\??\\.routes\\b", "reason": "GET /api/v1/admin/network/routes returns { ipv4, ipv6, rules }, not { routes }" },
+    { "pattern": "runNetInterfaceAction\\s*\\(\\s*\\{[^}]*\\binterface\\s*:", "reason": "POST /api/v1/admin/network/interfaces/action expects { name, action }, not { interface, action }" },
+    { "pattern": "runNetInterfaceAction\\s*\\(\\s*\\{[^}]*\\baction\\s*:\\s*[\"']restart[\"']", "reason": "POST /api/v1/admin/network/interfaces/action only accepts action 'up' | 'down' | 'renew', not 'restart'" }
+  ]
+}

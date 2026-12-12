@@ -19,7 +19,6 @@ import { useReconnectStore } from "@/stores/reconnect-store";
 import { useToastStore } from "@/stores/toast-store";
 
 export type FirmwareSheetTab = "ab" | "ota";
-type Rec = Record<string, unknown>;
 const s = (v: unknown, fb = NO_DATA): string => (typeof v === "string" && v ? v : v != null ? String(v) : fb);
 
 export function FirmwareOtaSheet({
@@ -53,7 +52,7 @@ export function FirmwareOtaSheet({
 
   const abQ = useQuery({ queryKey: ["firmware-ab"], queryFn: getFirmwareAbStatus, enabled: open && tab === "ab", refetchInterval: 5_000 });
   const stagedQ = useQuery({ queryKey: ["firmware-ab-staged"], queryFn: getFirmwareAbStaged, enabled: open && tab === "ab" });
-  const otaQ = useQuery({ queryKey: ["system-ota"], queryFn: () => getSystemOta<Rec>(), enabled: open && tab === "ota" });
+  const otaQ = useQuery({ queryKey: ["system-ota"], queryFn: () => getSystemOta(), enabled: open && tab === "ota" });
 
   const act = async (key: string, fn: () => Promise<unknown>, okMsg: string, invalidate: string[][]) => {
     setBusy(key);
@@ -253,7 +252,7 @@ export function FirmwareOtaSheet({
               <div>
                 <div className="font-semibold text-ink">Signed CellCore Daemon OTA</div>
                 <div className="font-mono text-muted">
-                  Current: {s(otaQ.data?.currentVersion)} · Latest: {s(otaQ.data?.latestVersion)}
+                  Installed: {s(otaQ.data?.installedVersion ?? otaQ.data?.daemonVersion)} · Available: {s(otaQ.data?.availableVersion)}
                 </div>
               </div>
               <StatusPill tone={otaQ.data?.updateAvailable ? "accent" : "good"} mono>

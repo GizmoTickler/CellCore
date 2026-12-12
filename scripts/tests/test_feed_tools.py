@@ -323,6 +323,70 @@ class FeedTools(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertTrue(os.path.isfile(os.path.join(feed, "cellcore-4.2.0-1-aarch64-musl.tar.gz")))
 
+    def _build_cellcore_artifacts(self, version, epoch):
+        pkg = os.path.join(self.dir, "cc-pkg-%s-%s" % (version, epoch))
+        self._make_cellcore_pkg(pkg, version)
+        out = os.path.join(self.dir, "cc-out-%s-%s" % (version, epoch))
+        res_ipk = run(BUILD_IPK, pkg, "--out", out, env={"SOURCE_DATE_EPOCH": epoch})
+        self.assertEqual(res_ipk.returncode, 0, res_ipk.stderr)
+        res_b = run(BUILD_BUNDLE, pkg, "--out", out, "--init-dir", INIT_DIR, env={"SOURCE_DATE_EPOCH": epoch})
+        self.assertEqual(res_b.returncode, 0, res_b.stderr)
+        ipk = os.path.join(out, "sdxpinn-cellcore_%s_sdxpinn.ipk" % version)
+        bundle = os.path.join(out, "cellcore-%s-aarch64-musl.tar.gz" % version)
+        return ipk, bundle
+
+    def test_bundle_n_minus_1_retention_combined_and_standalone(self):
+        # Mode 1: Combined invocation (ipk + --bundle together, as release.sh does).
+        feed1 = os.path.join(self.dir, "feed-combined")
+        os.makedirs(feed1)
+        with open(os.path.join(feed1, "Packages"), "w") as fh:
+            fh.write("")
+        bundles1 = lambda: sorted(f for f in os.listdir(feed1) if f.endswith(".tar.gz"))
+
+        ipk1, b1 = self._build_cellcore_artifacts("4.1.0-1", "1700000100")
+        ipk2, b2 = self._build_cellcore_artifacts("4.1.1-1", "1700000200")
+        ipk3, b3 = self._build_cellcore_artifacts("4.2.0-1", "1700000300")
+
+        for ipk, b in [(ipk1, b1), (ipk2, b2)]:
+            res = run(BUILD_FEED, "--prune-missing", "--keep-previous", "sdxpinn-cellcore", "--bundle", b, feed1, ipk)
+            self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(
+            bundles1(),
+            ["cellcore-4.1.0-1-aarch64-musl.tar.gz", "cellcore-4.1.1-1-aarch64-musl.tar.gz"],
+        )
+        # Publishing N=4.2.0-1 retains N and N-1 (4.1.1-1) and prunes N-2 (4.1.0-1).
+        res = run(BUILD_FEED, "--prune-missing", "--keep-previous", "sdxpinn-cellcore", "--bundle", b3, feed1, ipk3)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(
+            bundles1(),
+            ["cellcore-4.1.1-1-aarch64-musl.tar.gz", "cellcore-4.2.0-1-aarch64-musl.tar.gz"],
+        )
+
+        # Mode 2: Two-step / standalone --bundle invocation (no ipk argument in second call).
+        feed2 = os.path.join(self.dir, "feed-standalone")
+        os.makedirs(feed2)
+        with open(os.path.join(feed2, "Packages"), "w") as fh:
+            fh.write("")
+        bundles2 = lambda: sorted(f for f in os.listdir(feed2) if f.endswith(".tar.gz"))
+
+        for ipk, b in [(ipk1, b1), (ipk2, b2)]:
+            r_ipk = run(BUILD_FEED, "--prune-missing", "--keep-previous", "sdxpinn-cellcore", feed2, ipk)
+            self.assertEqual(r_ipk.returncode, 0, r_ipk.stderr)
+            r_b = run(BUILD_FEED, "--keep-previous", "sdxpinn-cellcore", "--bundle", b, feed2)
+            self.assertEqual(r_b.returncode, 0, r_b.stderr)
+        self.assertEqual(
+            bundles2(),
+            ["cellcore-4.1.0-1-aarch64-musl.tar.gz", "cellcore-4.1.1-1-aarch64-musl.tar.gz"],
+        )
+        r_ipk3 = run(BUILD_FEED, "--prune-missing", "--keep-previous", "sdxpinn-cellcore", feed2, ipk3)
+        self.assertEqual(r_ipk3.returncode, 0, r_ipk3.stderr)
+        r_b3 = run(BUILD_FEED, "--keep-previous", "sdxpinn-cellcore", "--bundle", b3, feed2)
+        self.assertEqual(r_b3.returncode, 0, r_b3.stderr)
+        self.assertEqual(
+            bundles2(),
+            ["cellcore-4.1.1-1-aarch64-musl.tar.gz", "cellcore-4.2.0-1-aarch64-musl.tar.gz"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

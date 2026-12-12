@@ -620,6 +620,7 @@ pub(super) async fn probe_readonly_qmi(
         let mut bands = None;
         let mut cell_loc = None;
         let mut tx_rx = None;
+        let mut serving_plmn = None;
         let nas_was_none = ph_nas.as_ref().filter(|c| c.is_alive()).is_none();
         if let Some(nas_c) = ensure_probe_client(ph_nas, bus, SVC_NAS, "NAS", ind_tx, wait).await {
             if nas_was_none || !*nas_ind_registered {
@@ -638,6 +639,9 @@ pub(super) async fn probe_readonly_qmi(
                 signal = nas::get_signal_info(nas_c.as_ref()).await.ok();
                 bands = nas::get_rf_band_info(nas_c.as_ref()).await.ok();
                 cell_loc = nas::get_cell_location_info(nas_c.as_ref()).await.ok();
+                if sys_info.as_ref().is_some_and(|s| s.registered) {
+                    serving_plmn = nas::get_serving_system_plmn(nas_c.as_ref()).await.ok().flatten();
+                }
                 let radio_if = if sys_info.as_ref().is_some_and(|s| s.rat.contains("NR")) {
                     nas::RADIO_IF_NR5G
                 } else {
@@ -646,7 +650,7 @@ pub(super) async fn probe_readonly_qmi(
                 tx_rx = nas::get_tx_rx_info(nas_c.as_ref(), radio_if).await.ok();
             }
         }
-        (sys_info, signal, bands, cell_loc, tx_rx)
+        (sys_info, signal, bands, cell_loc, tx_rx, serving_plmn)
     };
     let wda_fut = async {
         if (wda_format.is_none() || *wda_ep != Some(want_ep))
@@ -699,7 +703,7 @@ pub(super) async fn probe_readonly_qmi(
         (pkt_status, runtime)
     };
 
-    let ((dms_client, operating_mode), card, (sys_info, signal, bands, cell_loc, tx_rx), (), (pkt_status, runtime)) =
+    let ((dms_client, operating_mode), card, (sys_info, signal, bands, cell_loc, tx_rx, serving_plmn), (), (pkt_status, runtime)) =
         tokio::join!(dms_fut, uim_fut, nas_fut, wda_fut, wds_fut);
 
     if dms_client {
@@ -771,6 +775,7 @@ pub(super) async fn probe_readonly_qmi(
         device_model: ph.device_model.clone(),
         device_rev: ph.device_rev.clone(),
         device_imei: ph.device_imei.clone(),
+        operator_name: serving_plmn.and_then(|p| p.resolved_operator()),
         supported_lte_bands: ph
             .band_capability
             .as_ref()
@@ -796,6 +801,12 @@ pub(super) async fn probe_readonly_qmi(
             {
                 snap.qrtr_radio.band = Some(nas::decode_active_band_label(nas::RADIO_IF_NR5G, b));
             }
+            if ext.operator_name.is_none() {
+                let (mcc, mnc) = nas::decode_bcd_plmn(nr.plmn);
+                if let Some(op) = nas::plmn_operator_name(&mcc, &mnc) {
+                    ext.operator_name = Some(op.to_string());
+                }
+            }
             let (gnb_id, sector_id) = nas::decode_nr_nci(nr.global_cell_id, 28);
             ext.gnb_id = Some(gnb_id);
             ext.sector_id = Some(sector_id);
@@ -814,6 +825,12 @@ pub(super) async fn probe_readonly_qmi(
                     snap.qrtr_radio.band = Some(nas::decode_active_band_label(nas::RADIO_IF_LTE, b));
                 }
             }
+            if ext.operator_name.is_none() {
+                let (mcc, mnc) = nas::decode_bcd_plmn(lte.plmn);
+                if let Some(op) = nas::plmn_operator_name(&mcc, &mnc) {
+                    ext.operator_name = Some(op.to_string());
+                }
+            }
             let (enb_id, sector_id) = nas::decode_lte_eci(lte.global_cell_id);
             ext.enb_id = Some(enb_id);
             if ext.sector_id.is_none() {
@@ -827,9 +844,7 @@ pub(super) async fn probe_readonly_qmi(
         ext.cell_location = Some(loc);
     }
     if let Some(tr) = tx_rx {
-        if tr.in_traffic {
-            snap.qrtr_radio.tx_power_dbm = tr.tx_power_dbm;
-        }
+        snap.qrtr_radio.tx_power_dbm = if tr.in_traffic { tr.tx_power_dbm } else { None };
         ext.rx_chains = tr.rx_chains.clone();
         ext.tx_rx = Some(tr);
     }
@@ -1433,6 +1448,8 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                     snap.eth_hardware_offload_pct = snap.kernel.ipa_offload.eth_hardware_offload_pct;
                     idle_procs = Some([snap.kernel.ipacm_running, snap.kernel.qcmap_running, snap.kernel.netmgrd_running]);
                     refresh_netlink_into(&mut snap, &cfg.iface).await;
+                    let (ippt_v4, ippt_dns) = extract_live_ippt_wan(&snap, &cfg.iface);
+                    super::dhcp_lan::update_live_ippt_wan(ippt_v4, ippt_dns);
                     snap.netlink_events_active = netlink::event_monitor_active();
                     *h.snapshot.write().await = snap;
                     tokio::select! {
@@ -2645,6 +2662,9 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
             h.wake.notify_one();
         }
         snap.qrtr = qrtr_telemetry_from(b.snapshot());
+        let ippt_iface = nh.last_resolved_iface.as_deref().unwrap_or(&cfg.iface);
+        let (ippt_v4, ippt_dns) = extract_live_ippt_wan(&snap, ippt_iface);
+        super::dhcp_lan::update_live_ippt_wan(ippt_v4, ippt_dns);
         let need_services = snap.qrtr.services.is_empty();
         *h.snapshot.write().await = snap;
 
@@ -2825,6 +2845,160 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
         }
         NATIVE_MODE_ACTIVE.store(false, Ordering::Release);
         clear_persisted_native_state();
+    }
+}
+
+// ── Live IPPT WAN extraction (Native & Coexist modes) ───────────────────────
+
+fn is_usable_wan_ipv4(ip: Ipv4Addr) -> bool {
+    !ip.is_unspecified() && !ip.is_loopback() && !ip.is_link_local() && !ip.is_multicast()
+}
+
+fn push_usable_ipv4_dns(wan_dns: &mut Vec<Ipv4Addr>, raw: &str) {
+    if let Ok(ip) = raw.trim().parse::<Ipv4Addr>()
+        && is_usable_wan_ipv4(ip)
+        && !wan_dns.contains(&ip)
+    {
+        wan_dns.push(ip);
+    }
+}
+
+pub(crate) fn extract_live_ippt_wan_with_resolv(
+    snap: &DataplaneSnapshot,
+    preferred_iface: &str,
+    resolv_texts: &[&str],
+) -> (Option<Ipv4Addr>, Vec<Ipv4Addr>) {
+    let mut wan_v4 = snap
+        .wds_v4
+        .runtime
+        .as_ref()
+        .and_then(|r| r.ipv4_addr.as_deref())
+        .and_then(|s| s.parse::<Ipv4Addr>().ok())
+        .filter(|&ip| is_usable_wan_ipv4(ip));
+
+    if wan_v4.is_none() {
+        let mut rmnet_links: Vec<&netlink::NetlinkLink> = snap
+            .links
+            .iter()
+            .filter(|l| l.name.starts_with("rmnet_data"))
+            .collect();
+        rmnet_links.sort_by(|a, b| {
+            let a_pref = a.name == preferred_iface;
+            let b_pref = b.name == preferred_iface;
+            b_pref.cmp(&a_pref).then_with(|| a.name.cmp(&b.name))
+        });
+        for link in rmnet_links {
+            if let Some(ip) = snap
+                .addrs
+                .iter()
+                .filter(|a| a.ifindex == link.ifindex && a.family == libc::AF_INET as u8)
+                .filter_map(|a| a.address.parse::<Ipv4Addr>().ok())
+                .find(|&ip| is_usable_wan_ipv4(ip))
+            {
+                wan_v4 = Some(ip);
+                break;
+            }
+        }
+    }
+
+    let mut wan_dns: Vec<Ipv4Addr> = Vec::new();
+    for raw in collect_runtime_dns(snap.wds_v4.runtime.as_ref(), snap.wds_v6.runtime.as_ref()) {
+        push_usable_ipv4_dns(&mut wan_dns, &raw);
+    }
+    if wan_dns.is_empty() {
+        for raw in &snap.applied_dns {
+            push_usable_ipv4_dns(&mut wan_dns, raw);
+        }
+    }
+    if wan_dns.is_empty() {
+        for text in resolv_texts {
+            for raw in super::dhcp_lan::parse_resolv_conf_dns(text) {
+                push_usable_ipv4_dns(&mut wan_dns, &raw);
+            }
+            if !wan_dns.is_empty() {
+                break;
+            }
+        }
+    }
+    (wan_v4, wan_dns)
+}
+
+pub(crate) fn extract_live_ippt_wan(
+    snap: &DataplaneSnapshot,
+    preferred_iface: &str,
+) -> (Option<Ipv4Addr>, Vec<Ipv4Addr>) {
+    let auto_resolv = fs::read_to_string(crate::paths::p("/tmp/resolv.conf.d/resolv.conf.auto")).ok();
+    let etc_resolv = fs::read_to_string(crate::paths::p("/etc/resolv.conf")).ok();
+    let mut texts: Vec<&str> = Vec::new();
+    if let Some(ref s) = auto_resolv {
+        texts.push(s.as_str());
+    }
+    if let Some(ref s) = etc_resolv {
+        texts.push(s.as_str());
+    }
+    extract_live_ippt_wan_with_resolv(snap, preferred_iface, &texts)
+}
+
+#[cfg(test)]
+mod ippt_wan_tests {
+    use super::*;
+
+    #[test]
+    fn extracts_ippt_wan_from_wds_runtime_in_native_mode() {
+        let mut snap = DataplaneSnapshot {
+            mode: DataplaneMode::Native,
+            ..Default::default()
+        };
+        snap.wds_v4.runtime = Some(WdsRuntimeSettings {
+            ipv4_addr: Some("192.0.0.2".into()),
+            ipv4_dns1: Some("1.1.1.1".into()),
+            ipv4_dns2: Some("8.8.8.8".into()),
+            ..Default::default()
+        });
+        let (v4, dns) = extract_live_ippt_wan_with_resolv(&snap, "rmnet_data0", &[]);
+        assert_eq!(v4, Some(Ipv4Addr::new(192, 0, 0, 2)));
+        assert_eq!(dns, vec![Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)]);
+    }
+
+    #[test]
+    fn extracts_ippt_wan_from_kernel_rmnet_and_resolv_in_coexist_mode() {
+        let snap = DataplaneSnapshot {
+            mode: DataplaneMode::Coexist,
+            links: vec![
+                netlink::NetlinkLink {
+                    ifindex: 7,
+                    name: "rmnet_data1".into(),
+                    up: true,
+                    lower_up: true,
+                    mtu: 1420,
+                    kind: Some("rmnet".into()),
+                    rmnet_mux_id: Some(2),
+                    master_index: None,
+                },
+                netlink::NetlinkLink {
+                    ifindex: 6,
+                    name: "rmnet_data0".into(),
+                    up: true,
+                    lower_up: true,
+                    mtu: 1500,
+                    kind: Some("rmnet".into()),
+                    rmnet_mux_id: Some(1),
+                    master_index: None,
+                },
+            ],
+            addrs: vec![netlink::NetlinkAddr {
+                ifindex: 7,
+                family: libc::AF_INET as u8,
+                address: "100.64.20.11".into(),
+                prefix_len: 32,
+                scope: 0,
+            }],
+            ..Default::default()
+        };
+        let resolv = "nameserver 127.0.0.1\nnameserver 9.9.9.9\nnameserver 2606:4700:4700::1111\n";
+        let (v4, dns) = extract_live_ippt_wan_with_resolv(&snap, "rmnet_data0", &[resolv]);
+        assert_eq!(v4, Some(Ipv4Addr::new(100, 64, 20, 11)));
+        assert_eq!(dns, vec![Ipv4Addr::new(9, 9, 9, 9)]);
     }
 }
 

@@ -35,7 +35,10 @@ use crate::{
 pub const FIREWALL_CONFIG_PATH: &str = "/etc/cellcore/firewall.json";
 const DEFAULT_REVERT_SECS: u64 = 60;
 const WAN_IFACES_NFT: &str = "{ \"rmnet_data*\", \"wwan*\", \"ccmni*\", \"usb_rmnet*\" }";
-const LAN_IFACES_NFT: &str = "{ \"br-lan\", \"br-lan*\", \"eth0\", \"eth1\" }";
+const WAN_MGMT_GUARD_IFACES_NFT: &str = "{ \"rmnet*\", \"wwan*\", \"ccmni*\", \"usb_rmnet*\" }";
+const LAN_IFACES_NFT: &str =
+    "{ \"br-lan\", \"br-lan*\", \"eth0\", \"eth1\", \"eth2\", \"rndis0\", \"ecm0\" }";
+const TUNNEL_IFACES_NFT: &str = "{ \"tailscale0\", \"wg*\", \"warp*\" }";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -126,6 +129,7 @@ impl Default for FirewallConfig {
 pub struct ApplyRuntimeContext {
     pub ippt_active: bool,
     pub ipa_offload_active: bool,
+    pub wan_mtu: Option<u16>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -165,12 +169,49 @@ pub fn pending_revert_status() -> PendingRevertStatus {
     }
 }
 
+fn normalize_rule_proto(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "" | "all" | "any" => "any".into(),
+        "tcp" => "tcp".into(),
+        "udp" => "udp".into(),
+        "both" | "tcp udp" | "udp tcp" | "tcp+udp" | "tcp/udp" | "tcpudp" => "both".into(),
+        "icmp" => "icmp".into(),
+        "icmpv6" | "ipv6-icmp" | "icmp6" => "icmpv6".into(),
+        _ => lower,
+    }
+}
+
+fn normalize_pf_proto(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "tcp" => "tcp".into(),
+        "udp" => "udp".into(),
+        "both" | "tcp udp" | "udp tcp" | "tcp+udp" | "tcp/udp" | "tcpudp" => "both".into(),
+        _ => lower,
+    }
+}
+
+fn sanitize_firewall_config(cfg: &mut FirewallConfig) {
+    for r in &mut cfg.rules {
+        r.proto = normalize_rule_proto(&r.proto);
+        if r.dst_port.as_deref().is_some_and(|p| p.trim().is_empty()) {
+            r.dst_port = None;
+        }
+    }
+    for pf in &mut cfg.port_forwards {
+        pf.proto = normalize_pf_proto(&pf.proto);
+    }
+}
+
 pub fn load_firewall_config() -> FirewallConfig {
     let path = crate::paths::p(FIREWALL_CONFIG_PATH);
-    fs::read_to_string(&path)
+    let mut cfg = fs::read_to_string(&path)
         .ok()
         .and_then(|raw| serde_json::from_str::<FirewallConfig>(&raw).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    sanitize_firewall_config(&mut cfg);
+    cfg
 }
 
 pub fn save_firewall_config(cfg: &FirewallConfig) -> Result<(), String> {
@@ -366,6 +407,36 @@ fn format_rule_lines(r: &FirewallRule, iface_clause: &str) -> Vec<String> {
     lines
 }
 
+/// Compute downward-only `(ipv4_mss, ipv6_mss)` ceilings from live cellular WAN MTU.
+///
+/// When the cellular WAN is down or QCMAP reports a full `1500` MTU, defaults to
+/// effective MTU `1472` (`mss4 = 1432`, `mss6 = 1412`). When a smaller live bearer
+/// MTU `< 1500` is present, clamps to `1280..=1499` and derives
+/// `mss4 = (mtu - 40).min(1452)` and `mss6 = (mtu - 60).min(1432)`.
+pub(crate) fn compute_mss_ceilings(wan_mtu: Option<u16>) -> (u16, u16) {
+    match wan_mtu {
+        Some(m) if m < 1500 => {
+            let mtu = m.clamp(1280, 1499);
+            ((mtu - 40).min(1452), (mtu - 60).min(1432))
+        }
+        _ => (1432, 1412),
+    }
+}
+
+fn wan_mgmt_guard_ports(ssh_port: u16) -> String {
+    let mut ports = vec![ssh_port];
+    for p in [80u16, 443u16] {
+        if !ports.contains(&p) {
+            ports.push(p);
+        }
+    }
+    ports
+        .into_iter()
+        .map(|p| p.to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Render the complete, atomic `table inet cellcore` nftables script.
 ///
 /// Guarantees:
@@ -425,6 +496,11 @@ pub fn render_nft_ruleset(cfg: &FirewallConfig, rt: ApplyRuntimeContext) -> Stri
         ));
     }
 
+    // Tunnel overlay interfaces (Tailscale / WireGuard / WARP)
+    out.push_str(&format!(
+        "        iifname {TUNNEL_IFACES_NFT} accept comment \"cellcore:tunnel-in\"\n"
+    ));
+
     // Essential WAN control-plane ICMP / ICMPv6 ND + RA + DHCPv6 client (546)
     out.push_str(&format!(
         "        iifname {WAN_IFACES_NFT} icmp type {{ destination-unreachable, time-exceeded, parameter-problem }} accept\n"
@@ -434,6 +510,12 @@ pub fn render_nft_ruleset(cfg: &FirewallConfig, rt: ApplyRuntimeContext) -> Stri
     ));
     out.push_str(&format!(
         "        iifname {WAN_IFACES_NFT} meta nfproto ipv6 udp sport 547 udp dport 546 accept\n"
+    ));
+
+    // Unconditional hardened WAN management port guard (always before user wan_in rules)
+    let mgmt_ports = wan_mgmt_guard_ports(cfg.ssh_port);
+    out.push_str(&format!(
+        "        iifname {WAN_MGMT_GUARD_IFACES_NFT} tcp dport {{ {mgmt_ports} }} drop comment \"cellcore:wan-mgmt-lock\"\n"
     ));
 
     // User declarative wan_in rules
@@ -466,11 +548,18 @@ pub fn render_nft_ruleset(cfg: &FirewallConfig, rt: ApplyRuntimeContext) -> Stri
         out.push_str("        ip protocol { tcp, udp } flow add @f\n");
     }
     if cfg.tcp_mss_clamp {
+        let (mss4, mss6) = compute_mss_ceilings(rt.wan_mtu);
         out.push_str(&format!(
-            "        oifname {WAN_IFACES_NFT} tcp flags syn tcp option maxseg size set rt mtu comment \"cellcore:mss-clamp-out\"\n"
+            "        oifname {WAN_IFACES_NFT} meta nfproto ipv4 tcp flags syn / syn,rst tcp option maxseg size > {mss4} tcp option maxseg size set {mss4} comment \"cellcore:mss-clamp-v4-out\"\n"
         ));
         out.push_str(&format!(
-            "        iifname {WAN_IFACES_NFT} tcp flags syn tcp option maxseg size set rt mtu comment \"cellcore:mss-clamp-in\"\n"
+            "        iifname {WAN_IFACES_NFT} meta nfproto ipv4 tcp flags syn / syn,rst tcp option maxseg size > {mss4} tcp option maxseg size set {mss4} comment \"cellcore:mss-clamp-v4-in\"\n"
+        ));
+        out.push_str(&format!(
+            "        oifname {WAN_IFACES_NFT} meta nfproto ipv6 tcp flags syn / syn,rst tcp option maxseg size > {mss6} tcp option maxseg size set {mss6} comment \"cellcore:mss-clamp-v6-out\"\n"
+        ));
+        out.push_str(&format!(
+            "        iifname {WAN_IFACES_NFT} meta nfproto ipv6 tcp flags syn / syn,rst tcp option maxseg size > {mss6} tcp option maxseg size set {mss6} comment \"cellcore:mss-clamp-v6-in\"\n"
         ));
     }
     out.push_str("        ct state { established, related } accept\n");
@@ -490,9 +579,15 @@ pub fn render_nft_ruleset(cfg: &FirewallConfig, rt: ApplyRuntimeContext) -> Stri
         }
     }
 
-    // Default LAN -> WAN forwarding
+    // Default LAN -> WAN and LAN <-> Tunnel forwarding
     out.push_str(&format!(
         "        iifname {LAN_IFACES_NFT} oifname {WAN_IFACES_NFT} accept comment \"cellcore:lan-to-wan\"\n"
+    ));
+    out.push_str(&format!(
+        "        iifname {LAN_IFACES_NFT} oifname {TUNNEL_IFACES_NFT} accept comment \"cellcore:lan-to-tunnel\"\n"
+    ));
+    out.push_str(&format!(
+        "        iifname {TUNNEL_IFACES_NFT} oifname {LAN_IFACES_NFT} accept comment \"cellcore:tunnel-to-lan\"\n"
     ));
     // In IPPT mode, allow inbound WAN -> LAN forwarded traffic to the passthrough host
     if rt.ippt_active {
@@ -568,12 +663,12 @@ pub fn render_nft_ruleset(cfg: &FirewallConfig, rt: ApplyRuntimeContext) -> Stri
     }
     out.push_str("    }\n\n");
 
-    // ── postrouting NAT (masquerade, skipped in IPPT mode) ───────────────────
+    // ── postrouting NAT (IPv4-only masquerade, skipped in IPPT mode) ─────────
     out.push_str("    chain postrouting {\n");
     out.push_str("        type nat hook postrouting priority srcnat; policy accept;\n");
     if cfg.enabled && cfg.nat_masquerade && !rt.ippt_active {
         out.push_str(&format!(
-            "        oifname {WAN_IFACES_NFT} masquerade comment \"cellcore:wan-masquerade\"\n"
+            "        oifname {WAN_IFACES_NFT} meta nfproto ipv4 masquerade comment \"cellcore:wan-masquerade\"\n"
         ));
     }
     out.push_str("    }\n");
@@ -581,18 +676,79 @@ pub fn render_nft_ruleset(cfg: &FirewallConfig, rt: ApplyRuntimeContext) -> Stri
     out
 }
 
-/// Detect live runtime context (IPPT active, IPA hardware offload active).
+fn is_cellular_wan_ifname(name: &str) -> bool {
+    name.starts_with("rmnet_data")
+        || name.starts_with("wwan")
+        || name.starts_with("ccmni")
+        || name.starts_with("usb_rmnet")
+}
+
+fn iface_is_up_with_carrier(dir: &Path) -> bool {
+    let operstate = fs::read_to_string(dir.join("operstate"))
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase());
+    if operstate.as_deref() == Some("down") {
+        return false;
+    }
+    if let Ok(flags_raw) = fs::read_to_string(dir.join("flags")) {
+        let hex = flags_raw
+            .trim()
+            .trim_start_matches("0x")
+            .trim_start_matches("0X");
+        if let Ok(flags) = u32::from_str_radix(hex, 16)
+            && (flags & 0x1) == 0
+        {
+            return false;
+        }
+    }
+    if let Ok(carrier) = fs::read_to_string(dir.join("carrier")) {
+        return carrier.trim() == "1";
+    }
+    operstate.as_deref() == Some("up")
+}
+
+/// Read the live MTU of an active (UP + carrier) cellular WAN interface from `/sys/class/net`.
+pub(crate) fn detect_live_wan_mtu() -> Option<u16> {
+    let net_dir = crate::paths::p("/sys/class/net");
+    let entries = fs::read_dir(&net_dir).ok()?;
+    let mut best: Option<u16> = None;
+    for ent in entries.flatten() {
+        let name = ent.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !is_cellular_wan_ifname(name_str) {
+            continue;
+        }
+        let dir = ent.path();
+        if !iface_is_up_with_carrier(&dir) {
+            continue;
+        }
+        if let Ok(raw) = fs::read_to_string(dir.join("mtu"))
+            && let Ok(mtu) = raw.trim().parse::<u16>()
+            && mtu >= 576
+        {
+            best = Some(best.map_or(mtu, |b| b.min(mtu)));
+        }
+    }
+    best
+}
+
+/// Detect live runtime context (unified IPPT active, IPA hardware offload active, live WAN MTU).
 pub fn current_runtime_context() -> ApplyRuntimeContext {
     let dp = crate::dataplane::load_config();
+    let net_cfg = crate::dataplane::dhcp_lan::load_network_config();
     let ipa_active = crate::dataplane::ipa_clientsm_or_eth_pipe_active();
     ApplyRuntimeContext {
-        ippt_active: dp.ippt,
+        ippt_active: dp.ippt || net_cfg.ippt.enabled,
         ipa_offload_active: ipa_active,
+        wan_mtu: detect_live_wan_mtu(),
     }
 }
 
-/// Validate via `nft -c -f -`, apply atomically via `nft -f -`, and flush legacy
-/// `table inet fw4` if present once `table inet cellcore` activates cleanly.
+/// Validate via `nft -c -f -`, apply atomically via `nft -f -`, and delete legacy
+/// `table inet fw4` / `cellcore_boot_guard` / `qm_native_nat` plus stop/disable
+/// `/etc/init.d/firewall` when `cfg.enabled` is true.
 pub async fn apply_firewall_atomic(
     cfg: &FirewallConfig,
     rt: ApplyRuntimeContext,
@@ -611,6 +767,28 @@ pub async fn apply_firewall_atomic(
             check.err_summary("nft")
         ));
     }
+    // OpenWrt's `/etc/init.d/firewall stop` executes `fw4 flush` (`nft flush ruleset`),
+    // which would wipe `table inet cellcore` if run *after* `nft -f -`. Stop and disable
+    // the legacy init script *after* dry-run validation succeeds and *before* applying
+    // `table inet cellcore` so procd drops its reload trigger and our table stays intact.
+    if cfg.enabled && Path::new(&crate::paths::p("/etc/init.d/firewall")).exists() {
+        let tables_before = run("nft", &["list", "tables"], ExecOpts::new(5, 32 * KIB))
+            .await
+            .ok()
+            .filter(|o| o.ok())
+            .map(|o| o.stdout_str())
+            .unwrap_or_default();
+        let fw4_present = tables_before
+            .lines()
+            .any(|l| l.trim() == "table inet fw4");
+        let init_enabled = run("/etc/init.d/firewall", &["enabled"], ExecOpts::new(5, 8 * KIB))
+            .await
+            .is_ok_and(|r| r.ok());
+        if fw4_present || init_enabled {
+            let _ = run("/etc/init.d/firewall", &["stop"], ExecOpts::new(10, 16 * KIB)).await;
+            let _ = run("/etc/init.d/firewall", &["disable"], ExecOpts::new(5, 16 * KIB)).await;
+        }
+    }
     let apply = run(
         "nft",
         &["-f", "-"],
@@ -620,17 +798,27 @@ pub async fn apply_firewall_atomic(
     if !apply.ok() {
         return Err(format!("nft atomic apply failed: {}", apply.err_summary("nft")));
     }
-    // Flush legacy OpenWrt fw4 table if present now that table inet cellcore is live.
-    if let Ok(list) = run("nft", &["list", "tables"], ExecOpts::new(5, 32 * KIB)).await
-        && list.ok()
-        && list.stdout_str().contains("table inet fw4")
-    {
-        let _ = run(
-            "nft",
-            &["flush", "table", "inet", "fw4"],
-            ExecOpts::new(5, 16 * KIB),
-        )
-        .await;
+    if cfg.enabled {
+        let tables_text = run("nft", &["list", "tables"], ExecOpts::new(5, 32 * KIB))
+            .await
+            .ok()
+            .filter(|o| o.ok())
+            .map(|o| o.stdout_str())
+            .unwrap_or_default();
+        let has_table = |name: &str| {
+            let needle = format!("table inet {name}");
+            tables_text.lines().any(|l| l.trim() == needle)
+        };
+        for stale in ["fw4", "cellcore_boot_guard", "qm_native_nat"] {
+            if has_table(stale) {
+                let _ = run(
+                    "nft",
+                    &["delete", "table", "inet", stale],
+                    ExecOpts::new(5, 16 * KIB),
+                )
+                .await;
+            }
+        }
     }
     Ok(())
 }
@@ -924,6 +1112,7 @@ mod tests {
             ApplyRuntimeContext {
                 ippt_active: false,
                 ipa_offload_active: true,
+                wan_mtu: None,
             },
         );
         assert!(nft_ipa.contains("table inet cellcore\nflush table inet cellcore\n"));
@@ -931,8 +1120,24 @@ mod tests {
         assert!(nft_ipa.contains("tcp dport { 53, 80, 443 } accept"));
         assert!(nft_ipa.contains("tcp dport 22 accept"));
         assert!(nft_ipa.contains("udp dport { 53, 67, 68 } accept"));
-        assert!(nft_ipa.contains("tcp flags syn tcp option maxseg size set rt mtu"));
-        assert!(nft_ipa.contains("masquerade comment \"cellcore:wan-masquerade\""));
+        assert!(nft_ipa.contains("\"eth2\", \"rndis0\", \"ecm0\""));
+        assert!(nft_ipa.contains("iifname { \"tailscale0\", \"wg*\", \"warp*\" } accept comment \"cellcore:tunnel-in\""));
+        assert!(nft_ipa.contains("oifname { \"tailscale0\", \"wg*\", \"warp*\" } accept comment \"cellcore:lan-to-tunnel\""));
+        assert!(nft_ipa.contains("iifname { \"tailscale0\", \"wg*\", \"warp*\" } oifname"));
+        assert!(nft_ipa.contains("comment \"cellcore:tunnel-to-lan\""));
+        assert!(nft_ipa.contains(
+            "iifname { \"rmnet*\", \"wwan*\", \"ccmni*\", \"usb_rmnet*\" } tcp dport { 22, 80, 443 } drop comment \"cellcore:wan-mgmt-lock\""
+        ));
+        assert!(!nft_ipa.contains("set rt mtu"), "must never inflate MSS with set rt mtu");
+        assert!(nft_ipa.contains(
+            "oifname { \"rmnet_data*\", \"wwan*\", \"ccmni*\", \"usb_rmnet*\" } meta nfproto ipv4 tcp flags syn / syn,rst tcp option maxseg size > 1432 tcp option maxseg size set 1432"
+        ));
+        assert!(nft_ipa.contains(
+            "iifname { \"rmnet_data*\", \"wwan*\", \"ccmni*\", \"usb_rmnet*\" } meta nfproto ipv6 tcp flags syn / syn,rst tcp option maxseg size > 1412 tcp option maxseg size set 1412"
+        ));
+        assert!(nft_ipa.contains(
+            "oifname { \"rmnet_data*\", \"wwan*\", \"ccmni*\", \"usb_rmnet*\" } meta nfproto ipv4 masquerade comment \"cellcore:wan-masquerade\""
+        ));
         assert!(nft_ipa.contains("ip saddr 203.0.113.0/24 tcp dport 8443 dnat ip to 192.168.1.20:443"));
         assert!(nft_ipa.contains("tcp dport { 8443 } return comment \"cellcore:dmz-skip-tcp-pf\""));
         assert!(nft_ipa.contains("dnat ip to 192.168.1.50 comment \"cellcore:dmz\""));
@@ -944,10 +1149,13 @@ mod tests {
             ApplyRuntimeContext {
                 ippt_active: false,
                 ipa_offload_active: false,
+                wan_mtu: Some(1428),
             },
         );
         assert!(nft_sw.contains("flowtable f {"));
         assert!(nft_sw.contains("flow add @f"));
+        assert!(nft_sw.contains("tcp option maxseg size > 1388 tcp option maxseg size set 1388"));
+        assert!(nft_sw.contains("tcp option maxseg size > 1368 tcp option maxseg size set 1368"));
 
         // IPPT active -> NAT masquerade & port-forwards/DMZ skipped, ippt-forward added
         let nft_ippt = render_nft_ruleset(
@@ -955,23 +1163,31 @@ mod tests {
             ApplyRuntimeContext {
                 ippt_active: true,
                 ipa_offload_active: true,
+                wan_mtu: Some(1492),
             },
         );
         assert!(!nft_ippt.contains("masquerade"));
         assert!(!nft_ippt.contains("dnat ip to"));
         assert!(nft_ippt.contains("cellcore:ippt-forward"));
+        assert!(nft_ippt.contains("tcp option maxseg size > 1452 tcp option maxseg size set 1452"));
+        assert!(nft_ippt.contains("tcp option maxseg size > 1432 tcp option maxseg size set 1432"));
     }
 
     #[tokio::test]
-    async fn apply_firewall_atomic_runs_dry_run_then_apply_and_flushes_fw4() {
+    async fn apply_firewall_atomic_runs_dry_run_then_apply_deletes_legacy_tables_and_disables_fw4() {
         let sbx = crate::paths::TestSandbox::new("fw-atomic");
         let log = sbx.root.join("nft.log");
+        let fw_log = sbx.root.join("fw.log");
         sbx.write_exec(
             "/bin/nft",
             &format!(
-                "#!/bin/sh\necho \"$*\" >> {}\nif [ \"$1\" = \"list\" ] && [ \"$2\" = \"tables\" ]; then\n  echo \"table inet fw4\"\n  echo \"table inet cellcore\"\nfi\nexit 0\n",
+                "#!/bin/sh\necho \"$*\" >> {}\nif [ \"$1\" = \"list\" ] && [ \"$2\" = \"tables\" ]; then\n  echo \"table inet fw4\"\n  echo \"table inet cellcore_boot_guard\"\n  echo \"table inet qm_native_nat\"\n  echo \"table inet cellcore\"\nfi\nexit 0\n",
                 log.display()
             ),
+        );
+        sbx.write_exec(
+            "/etc/init.d/firewall",
+            &format!("#!/bin/sh\necho \"$*\" >> {}\nexit 0\n", fw_log.display()),
         );
         crate::paths::TEST_ENV
             .scope(sbx.env(), async {
@@ -986,9 +1202,55 @@ mod tests {
         let calls = fs::read_to_string(&log).unwrap();
         let lines: Vec<&str> = calls.lines().collect();
         assert_eq!(lines[0], "-c -f -");
-        assert_eq!(lines[1], "-f -");
-        assert_eq!(lines[2], "list tables");
-        assert_eq!(lines[3], "flush table inet fw4");
+        assert_eq!(lines[1], "list tables");
+        assert_eq!(lines[2], "-f -");
+        assert_eq!(lines[3], "list tables");
+        assert_eq!(lines[4], "delete table inet fw4");
+        assert_eq!(lines[5], "delete table inet cellcore_boot_guard");
+        assert_eq!(lines[6], "delete table inet qm_native_nat");
+        let fw_calls = fs::read_to_string(&fw_log).unwrap();
+        assert!(fw_calls.contains("stop\n"), "{fw_calls}");
+        assert!(fw_calls.contains("disable\n"), "{fw_calls}");
+    }
+
+    #[test]
+    fn sanitizes_legacy_uci_protos_supports_icmpv6_and_dedupes_mgmt_guard_ports() {
+        let sbx = crate::paths::TestSandbox::new("fw-sanitize");
+        sbx.write(
+            FIREWALL_CONFIG_PATH,
+            r#"{
+                "enabled": true,
+                "sshPort": 443,
+                "portForwards": [
+                    {"id":"pf1","name":"DNS","enabled":true,"proto":"tcp udp","externalPort":"53","internalIp":"192.168.1.10"}
+                ],
+                "rules": [
+                    {"id":"r1","name":"ICMPv6","enabled":true,"direction":"wan_in","proto":"ipv6-icmp","action":"accept"},
+                    {"id":"r2","name":"All","enabled":true,"direction":"wan_out","proto":"all","action":"accept"},
+                    {"id":"r3","name":"Both","enabled":true,"direction":"lan_forward","proto":"tcp udp","dstPort":"8080","action":"accept"}
+                ]
+            }"#,
+        );
+        crate::paths::TEST_ENV.sync_scope(sbx.env(), || {
+            let cfg = load_firewall_config();
+            assert_eq!(cfg.port_forwards[0].proto, "both");
+            assert_eq!(cfg.rules[0].proto, "icmpv6");
+            assert_eq!(cfg.rules[1].proto, "any");
+            assert_eq!(cfg.rules[2].proto, "both");
+            assert!(validate_firewall_config(&cfg).is_ok());
+
+            let script = render_nft_ruleset(&cfg, ApplyRuntimeContext::default());
+            assert!(script.contains("meta l4proto icmpv6 accept comment \"cellcore:rule:r1\""));
+            // sshPort=443 deduplicates set elements so nftables never sees duplicate 443!
+            assert!(
+                script.contains("tcp dport { 443, 80 } drop comment \"cellcore:wan-mgmt-lock\""),
+                "{script}"
+            );
+            // WAN management lock MUST appear BEFORE user wan_in rules.
+            let lock_pos = script.find("cellcore:wan-mgmt-lock").unwrap();
+            let user_pos = script.find("cellcore:rule:r1").unwrap();
+            assert!(lock_pos < user_pos);
+        });
     }
 
     #[test]
@@ -1015,5 +1277,40 @@ mod tests {
             action: "accept".into(),
         });
         assert!(validate_firewall_config(&cfg).is_err());
+    }
+
+    #[tokio::test]
+    async fn apply_firewall_atomic_stops_legacy_fw4_before_applying_cellcore_table() {
+        let sbx = crate::paths::TestSandbox::new("fw-apply-order");
+        let log_path = sbx.root.join("cmd.log");
+        let nft_script = format!(
+            "#!/bin/sh\necho \"nft $*\" >> \"{}\"\nif [ \"$1\" = \"list\" ] && [ \"$2\" = \"tables\" ]; then\n  echo \"table inet fw4\"\n  echo \"table inet cellcore\"\nfi\nexit 0\n",
+            log_path.display()
+        );
+        let fw_script = format!(
+            "#!/bin/sh\necho \"firewall $*\" >> \"{}\"\nexit 0\n",
+            log_path.display()
+        );
+        sbx.write_exec("bin/nft", &nft_script);
+        sbx.write_exec("/etc/init.d/firewall", &fw_script);
+
+        crate::paths::TEST_ENV
+            .scope(sbx.env(), async {
+                let cfg = FirewallConfig::default();
+                apply_firewall_atomic(&cfg, ApplyRuntimeContext::default())
+                    .await
+                    .expect("apply_firewall_atomic");
+            })
+            .await;
+
+        let log = fs::read_to_string(&log_path).expect("cmd log");
+        let lines: Vec<&str> = log.lines().collect();
+        let dry_run = lines.iter().position(|l| *l == "nft -c -f -").expect("dry-run");
+        let fw_stop = lines.iter().position(|l| *l == "firewall stop").expect("firewall stop");
+        let fw_disable = lines.iter().position(|l| *l == "firewall disable").expect("firewall disable");
+        let nft_apply = lines.iter().position(|l| *l == "nft -f -").expect("nft -f -");
+        assert!(dry_run < fw_stop, "dry-run must precede firewall stop: {lines:?}");
+        assert!(fw_stop < nft_apply, "firewall stop (fw4 flush) must precede nft -f -: {lines:?}");
+        assert!(fw_disable < nft_apply, "firewall disable must precede nft -f -: {lines:?}");
     }
 }

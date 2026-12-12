@@ -37,6 +37,102 @@ export interface ConfigBackupPreviewResponse {
   items: ConfigBackupDiffItem[];
 }
 
+export interface SystemOtaStatus {
+  package: string;
+  installedVersion: string | null;
+  availableVersion: string | null;
+  availableVersions: string[];
+  updateAvailable: boolean;
+  state: "upToDate" | "updateAvailable" | "feedOlder" | "unknown" | string;
+  lastChecked: number | null;
+  signatureVerified: boolean | null;
+  signerKeyId: string;
+  lastCheck: Record<string, unknown> | null;
+  daemonVersion: string;
+  errors: string[];
+  upgrade: Record<string, unknown> | null;
+  upgradeLog: string[];
+}
+
+export interface SystemOtaActionReq {
+  action: "check" | "upgrade";
+  version?: string;
+  confirm?: string;
+  allowDowngrade?: boolean;
+}
+
+export interface AdminSystemResponse {
+  hostname: string;
+  zonename: string;
+  timezone: string;
+  ntp: {
+    present: boolean;
+    enabled: boolean;
+    server: boolean;
+    servers: string[];
+  };
+  time: {
+    epoch: number;
+    local: string;
+    uptime: number;
+    ntpdRunning: boolean;
+    ntpdExitCode: number | null;
+    ntpdPid?: number | null;
+    stratumSeen: boolean;
+  };
+}
+
+export interface AdminSystemSaveReq {
+  hostname: string;
+  zonename: string;
+  ntpEnabled: boolean;
+  ntpServer: boolean;
+  ntpServers: string[];
+}
+
+export interface AdminTimezonesResponse {
+  zones: string[];
+}
+
+export interface AdminAccessInstance {
+  id: string;
+  enabled: boolean;
+  port: number;
+  passwordAuth: boolean;
+  rootPasswordAuth: boolean;
+  interface: string;
+  maxAuthTries?: string | null;
+}
+
+export interface AdminAccessKey {
+  line: number;
+  keyType: string;
+  bits: number;
+  fingerprint: string;
+  comment: string;
+  options: string | null;
+  forcedCommand: string | null;
+}
+
+export interface AdminAccessResponse {
+  instances: AdminAccessInstance[];
+  service: { running: boolean; pid: number | null; exitCode?: number | null };
+  listening: number[];
+  interfaces: string[];
+  keys: AdminAccessKey[];
+  keyErrors: Array<{ line: number; error: string }>;
+  shellKeys: number;
+}
+
+export interface AdminDropbearSaveReq {
+  id?: string;
+  port: string | number;
+  passwordAuth: boolean;
+  rootPasswordAuth: boolean;
+  interface?: string;
+  confirm?: string;
+}
+
 export const getSystemInternals = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/system/internals");
 export const setUsbGadget = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/system/usb-gadget", body);
 export const runReconcile = () => apiPostJson<Record<string, unknown>>("/api/v1/system/reconcile", {});
@@ -48,8 +144,8 @@ export const getSafeMode = <T = Record<string, unknown>>() => apiFetch<T>("/api/
 export const exitSafeMode = () => apiPostJson<Record<string, unknown>>("/api/v1/system/safe-mode/exit", {});
 export const completeSetup = () => apiPostJson<Record<string, unknown>>("/api/v1/system/setup/complete", {});
 export const resetSetup = () => apiDeleteJson<Record<string, unknown>>("/api/v1/system/setup/complete");
-export const getSystemOta = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/system/ota");
-export const runSystemOta = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/system/ota", body);
+export const getSystemOta = <T = SystemOtaStatus>() => apiFetch<T>("/api/v1/system/ota");
+export const runSystemOta = (body: SystemOtaActionReq) => apiPostJson<Record<string, unknown>>("/api/v1/system/ota", body);
 export const getSystemSettings = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/system/settings");
 export const saveSystemSettings = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/system/settings", body);
 
@@ -143,11 +239,11 @@ export function uploadFirmwareAbZip(
 }
 
 // Pure-Rust admin endpoints (system, SSH access, processes)
-export const getAdminSystem = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/admin/system");
-export const saveAdminSystem = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/admin/system", body);
-export const getAdminTimezones = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/admin/system/timezones");
-export const getAdminAccess = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/admin/access");
-export const saveAdminDropbear = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/admin/access/dropbear", body);
+export const getAdminSystem = <T = AdminSystemResponse>() => apiFetch<T>("/api/v1/admin/system");
+export const saveAdminSystem = (body: AdminSystemSaveReq) => apiPostJson<Record<string, unknown>>("/api/v1/admin/system", body);
+export const getAdminTimezones = <T = AdminTimezonesResponse>() => apiFetch<T>("/api/v1/admin/system/timezones");
+export const getAdminAccess = <T = AdminAccessResponse>() => apiFetch<T>("/api/v1/admin/access");
+export const saveAdminDropbear = (body: AdminDropbearSaveReq) => apiPostJson<Record<string, unknown>>("/api/v1/admin/access/dropbear", body);
 export const addAdminSshKey = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/admin/access/keys", body);
 export const deleteAdminSshKey = (body: Record<string, unknown>) => apiDeleteJson<Record<string, unknown>>("/api/v1/admin/access/keys", body);
 export const getAdminProcesses = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/admin/processes");

@@ -186,6 +186,36 @@ pub fn validate_full_config(next: &DataplaneConfig) -> Result<(), String> {
     Ok(())
 }
 
+/// Synchronize `dataplane.json`'s `ippt` / `ippt_mac` into `network.json`
+/// and immediately re-apply `firewall_nft` when enabled.
+async fn sync_ippt_to_network_and_firewall(ippt: bool, ippt_mac: Option<&str>) -> Vec<String> {
+    let mut warns = Vec::new();
+    let want_mac = ippt_mac
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| "auto".into());
+    let mut net = super::dhcp_lan::load_network_config();
+    if net.ippt.enabled != ippt || !net.ippt.mac.trim().eq_ignore_ascii_case(&want_mac) {
+        net.ippt.enabled = ippt;
+        net.ippt.mac = want_mac;
+        if let Ok(Err(e)) =
+            crate::paths::spawn_blocking(move || super::dhcp_lan::save_network_config(&net)).await
+        {
+            warns.push(format!("sync network.json ippt failed: {e}"));
+        }
+    }
+    let fw = super::firewall_nft::load_firewall_config();
+    if fw.enabled {
+        let mut rt = super::firewall_nft::current_runtime_context();
+        rt.ippt_active = ippt;
+        if let Err(e) = super::firewall_nft::apply_firewall_atomic(&fw, rt).await {
+            warns.push(format!("firewall ippt sync warning: {e}"));
+        }
+    }
+    warns
+}
+
 pub async fn apply_config_from_backup(app: &AppState, mut next: DataplaneConfig) -> Result<(), String> {
     next.iface = next.iface.trim().to_string();
     if let Some(mac) = next.ippt_mac.take() {
@@ -225,6 +255,9 @@ pub async fn apply_config_from_backup(app: &AppState, mut next: DataplaneConfig)
         .await;
     }
     *h.config.write().await = next.clone();
+    if next.ippt != prev.ippt || next.ippt_mac != prev.ippt_mac {
+        let _ = sync_ippt_to_network_and_firewall(next.ippt, next.ippt_mac.as_deref()).await;
+    }
     if next.mode == DataplaneMode::Native {
         mark_native_configured(&h);
     }
@@ -461,6 +494,11 @@ pub(super) async fn post_config(
         Vec::new()
     };
     *h.config.write().await = next.clone();
+    let ippt_warns = if next.ippt != prev.ippt || next.ippt_mac != prev.ippt_mac {
+        sync_ippt_to_network_and_firewall(next.ippt, next.ippt_mac.as_deref()).await
+    } else {
+        Vec::new()
+    };
     if next.mode == DataplaneMode::Native {
         mark_native_configured(&h);
     }
@@ -489,6 +527,7 @@ pub(super) async fn post_config(
 
     let mut snap = h.snapshot.read().await.clone();
     snap.warnings.extend(sfe_warns);
+    snap.warnings.extend(ippt_warns);
     let tw = h.tuning_warnings.lock().unwrap_or_else(|e| e.into_inner()).clone();
     snap.kernel = collect_kernel_telemetry_async(next.kernel_tuning, tw, Some(next.iface.clone()), None).await;
     snap.ipa_cli_present = Path::new(&crate::paths::p("/usr/bin/ipa")).exists();
@@ -545,4 +584,33 @@ pub(super) async fn post_reconnect(
         "triggered": true,
     }))
     .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sync_ippt_from_dataplane_updates_network_json() {
+        let sbx = crate::paths::TestSandbox::new("dataplane-config-ippt-sync");
+        sbx.write(
+            super::firewall_nft::FIREWALL_CONFIG_PATH,
+            r#"{"enabled":false}"#,
+        );
+        crate::paths::TEST_ENV
+            .scope(sbx.env(), async {
+                let warns = sync_ippt_to_network_and_firewall(true, Some("02:AA:BB:CC:DD:FF")).await;
+                assert!(warns.is_empty(), "{warns:?}");
+                let net = super::dhcp_lan::load_network_config();
+                assert!(net.ippt.enabled);
+                assert_eq!(net.ippt.mac, "02:aa:bb:cc:dd:ff");
+
+                let warns2 = sync_ippt_to_network_and_firewall(false, None).await;
+                assert!(warns2.is_empty(), "{warns2:?}");
+                let net2 = super::dhcp_lan::load_network_config();
+                assert!(!net2.ippt.enabled);
+                assert_eq!(net2.ippt.mac, "auto");
+            })
+            .await;
+    }
 }

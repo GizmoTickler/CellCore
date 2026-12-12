@@ -32,6 +32,7 @@
  * blocked too and listed under writesBlocked in the report).
  */
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -68,6 +69,57 @@ const SIZES = {
   desktop: { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false },
 };
 
+const ROUTE_ALIASES = {
+  "/status": "/",
+  "/flight": "/",
+  "/rf": "/radio",
+  "/dataplane": "/network",
+  "/mesh": "/tunnels",
+  "/vault": "/appliance",
+};
+
+/** Expected DOM landmarks for the 6 canonical Orbital Glass Studio v2 tabs. */
+const ROUTE_LANDMARKS = {
+  "/": {
+    href: "#/",
+    label: "Flight Deck",
+    headings: ["Cellular Silicon Datapath", "Live Throughput vs. PHY Ceiling", "Live Radio & Speedtest Pulse"],
+  },
+  "/radio": {
+    href: "#/radio",
+    label: "RF Studio",
+    headings: ["Carrier Aggregation Spectrum X-Ray", "4-Chain MIMO Oscilloscope", "Serving & Neighbor Cell Table"],
+  },
+  "/aim": {
+    href: "#/aim",
+    label: "Antenna Aim",
+    selector: "[data-aim-mode]",
+    headings: ["Antenna Aim"],
+  },
+  "/network": {
+    href: "#/network",
+    label: "Dataplane & Edge",
+    headings: ["Hardware Offload Pipeline", "Dual-SIM, APN & MBN Profiles", "Pure-Rust Firewall, DHCP & Routing"],
+  },
+  "/tunnels": {
+    href: "#/tunnels",
+    label: "Mesh & Zero Trust",
+    headings: ["Default-Route & Hardware-Offload", "Tailscale Mesh VPN", "Cloudflare Tunnel"],
+  },
+  "/appliance": {
+    href: "#/appliance",
+    label: "Vault & OS",
+    headings: ["Appliance Hardening Posture", "Identity, Certificates, Tokens & Alerts"],
+  },
+};
+
+function normalizeRoute(raw) {
+  const trimmed = String(raw || "").trim().replace(/^#/, "");
+  const withSlash = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+  const clean = withSlash.length > 1 ? withSlash.replace(/\/+$/, "") : "/";
+  return ROUTE_ALIASES[clean] ?? clean;
+}
+
 function allRoutes() {
   const src = readFileSync(join(ROOT, "src/lib/nav.ts"), "utf8");
   const out = [];
@@ -77,7 +129,9 @@ function allRoutes() {
   }
   return [...new Set(out.length ? out : ["/", "/radio", "/aim", "/network", "/tunnels", "/appliance"])];
 }
-const routes = opt("routes", "") ? opt("routes", "").split(",") : allRoutes();
+const routes = opt("routes", "")
+  ? [...new Set(opt("routes", "").split(",").map(normalizeRoute))]
+  : allRoutes();
 const shotName = (route) => (route === "/" ? "status" : route === "/login" ? "login" : route.replace(/^\//, "").replace(/\//g, "-"));
 
 const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
@@ -281,7 +335,62 @@ async function navigate(tab, url) {
 async function shot(tab, file) {
   await tab.eval("document.fonts.ready.then(() => 1)", true).catch(() => {});
   const r = await cdp("Page.captureScreenshot", { format: "png" }, tab.sessionId);
-  writeFileSync(join(outDir, file), Buffer.from(r.data, "base64"));
+  const buf = Buffer.from(r.data, "base64");
+  writeFileSync(join(outDir, file), buf);
+  const sha256 = createHash("sha256").update(buf).digest("hex");
+  return { bytes: buf.length, sha256 };
+}
+
+/**
+ * Navigates to an SPA hash route by clicking the real top-level studio tab link
+ * (falling back to hashchange for subroutes) and waits until the router marks the
+ * tab active (`aria-current="page"`) and the target view's landmark renders inside `<main>`.
+ */
+async function navigateSpaRoute(tab, route) {
+  const expectedHref = route === "/" ? "#/" : `#${route}`;
+  const landmark = ROUTE_LANDMARKS[route] ?? null;
+  await tab.eval(`(() => {
+    const target = ${JSON.stringify(expectedHref)};
+    const link = document.querySelector('nav[aria-label="Primary studio tabs"] a[href="' + target + '"]');
+    if (link) {
+      link.click();
+    } else {
+      if (location.hash !== target) location.hash = target;
+      window.dispatchEvent(new HashChangeEvent("hashchange"));
+    }
+    window.scrollTo(0, 0);
+    return 1;
+  })()`);
+
+  const t0 = Date.now();
+  while (Date.now() - t0 < settleMax) {
+    const ready = await tab.eval(`(() => {
+      const targetHref = ${JSON.stringify(expectedHref)};
+      const landmark = ${JSON.stringify(landmark)};
+      const main = document.querySelector("main");
+      if (!main) return false;
+      const skel = [...main.querySelectorAll('.og-skel,.qm-skel,[aria-busy=true]')].some((e) => e.getClientRects().length > 0);
+      if (skel) return false;
+      if (landmark) {
+        const navActive = !!document.querySelector('nav[aria-label="Primary studio tabs"] a[href="' + landmark.href + '"][aria-current="page"]');
+        if (!navActive) return false;
+        if (landmark.selector && main.querySelector(landmark.selector)) return true;
+        const headings = [...main.querySelectorAll("h1, h2")].map((e) => (e.textContent || "").trim());
+        const mainText = main.innerText || "";
+        return landmark.headings.some((h) => headings.some((t) => t.includes(h)) || mainText.includes(h));
+      }
+      const normHash = location.hash || "#/";
+      return normHash === targetHref && main.innerText.trim().length > 20;
+    })()`).catch(() => false);
+    if (ready) return true;
+    await sleep(150);
+  }
+  tab.issues.push({
+    ctx: tab.ctx,
+    kind: "route-nav",
+    text: `view landmark for ${route} (${expectedHref}) did not appear within ${settleMax}ms`,
+  });
+  return false;
 }
 
 /** Waits until a view has its data: no skeletons, no API request in flight for 700 ms. */
@@ -291,7 +400,7 @@ async function settle(tab, minMs = 1200) {
   let quietSince = Date.now();
   while (Date.now() - t0 < settleMax) {
     const busy = [...tab.inflight.values()].some((r) => r.url.includes("/api/") && Date.now() - r.t < 15000);
-    const skel = await tab.eval(`[...document.querySelectorAll('.qm-skel,[aria-busy=true]')].filter((e) => e.getClientRects().length).length`).catch(() => 0);
+    const skel = await tab.eval(`[...document.querySelectorAll('.og-skel,.qm-skel,[aria-busy=true]')].filter((e) => e.getClientRects().length).length`).catch(() => 0);
     if (busy || skel) quietSince = Date.now();
     else if (Date.now() - quietSince >= 700) return Date.now() - t0;
     await sleep(150);
@@ -303,7 +412,7 @@ async function settle(tab, minMs = 1200) {
 const PAGE_AUDIT = (width) => `(() => {
   const vis = (e) => e.getClientRects().length > 0;
   const txt = (e) => e.textContent.replace(/\\s+/g, " ").trim().slice(0, 240);
-  const alerts = [...document.querySelectorAll('[role=alert], .qm-callout[data-tone=bad], .qm-callout[data-tone=warn]')].filter(vis).map(txt).filter(Boolean);
+  const alerts = [...document.querySelectorAll('[role=alert], .qm-callout[data-tone=bad], .qm-callout[data-tone=warn], .og-callout[data-tone=bad], .og-callout[data-tone=warn]')].filter(vis).map(txt).filter(Boolean);
   const body = document.body.innerText;
   // Each suspicious word with the text around its first standalone occurrence.
   const letter = (c) => !!c && /[A-Za-z]/.test(c);
@@ -317,8 +426,9 @@ const PAGE_AUDIT = (width) => `(() => {
     .filter(Boolean);
   const sw = document.documentElement.scrollWidth;
   const wide = sw > ${width} ? "page is " + sw + "px wide in a ${width}px viewport" : "";
-  const h1 = document.querySelector("main h1, h1")?.textContent?.trim() ?? "";
-  return { hash: location.hash, h1, alerts: [...new Set(alerts)], suspicious: words, wide };
+  const h1 = document.querySelector("main h1, main h2, h1")?.textContent?.trim() ?? "";
+  const activeNav = document.querySelector('nav[aria-label="Primary studio tabs"] a[aria-current="page"]')?.textContent?.trim() ?? "";
+  return { hash: location.hash, activeNav, h1, alerts: [...new Set(alerts)], suspicious: words, wide };
 })()`;
 
 // ---------------------------------------------------------------------------------------------
@@ -381,8 +491,8 @@ for (const size of sizes)
     await sleep(1500);
     const audit = await tab.eval(PAGE_AUDIT(SIZES[size].width));
     const file = `login-${size}-${theme}.png`;
-    await shot(tab, file);
-    report.views.push({ route: "/login", size, theme, file, settle_ms: null, ...audit });
+    const meta = await shot(tab, file);
+    report.views.push({ route: "/login", size, theme, file, ...meta, settle_ms: null, ...audit });
     report.issues.push(...tab.issues);
     await tab.close();
   }
@@ -488,14 +598,14 @@ for (const size of sizes)
     await settle(tab, 1500);
     for (const route of routes) {
       tab.ctx = `${route} ${size} ${theme}`;
-      await tab.eval(`(location.hash = ${JSON.stringify(`#${route}`)}, window.scrollTo(0, 0), 1)`);
-      const settled = await settle(tab);
-      await sleep(400);
+      await navigateSpaRoute(tab, route);
+      const settled = await settle(tab, 600);
+      await sleep(300);
       const audit = await tab.eval(PAGE_AUDIT(SIZES[size].width)).catch((e) => ({ error: String(e) }));
       const file = `${shotName(route)}-${size}-${theme}.png`;
-      await shot(tab, file);
-      report.views.push({ route, size, theme, file, settle_ms: settled, ...audit });
-      process.stdout.write(`${file}\n`);
+      const meta = await shot(tab, file);
+      report.views.push({ route, size, theme, file, ...meta, settle_ms: settled, ...audit });
+      process.stdout.write(`${file} (${meta.bytes} B, sha256:${meta.sha256.slice(0, 12)})\n`);
     }
     report.issues.push(...tab.issues);
     report.wsSent.push(...tab.wsSent);
@@ -544,6 +654,33 @@ const EXPECTED_WRITES = ["POST /api/v1/cellular/align"];
 const expectedWrite = (i) => i.kind === "write-blocked" && EXPECTED_WRITES.includes(i.text);
 report.writesBlocked = report.issues.filter((i) => i.kind === "write-blocked");
 report.issues = report.issues.filter((i) => !expectedWrite(i));
+
+// Self-check: flag duplicate SHA-256 PNG hashes across distinct tabs within the same viewport/theme.
+report.duplicateScreenshots = [];
+const byBucket = new Map();
+for (const v of report.views) {
+  if (v.route === "/login" || !v.sha256) continue;
+  const bucket = `${v.size}:${v.theme}`;
+  if (!byBucket.has(bucket)) byBucket.set(bucket, new Map());
+  const hashes = byBucket.get(bucket);
+  if (!hashes.has(v.sha256)) hashes.set(v.sha256, []);
+  hashes.get(v.sha256).push(v);
+}
+for (const [bucket, hashes] of byBucket) {
+  for (const [sha256, group] of hashes) {
+    const distinctRoutes = [...new Set(group.map((v) => v.route))];
+    if (distinctRoutes.length > 1) {
+      const files = group.map((v) => v.file);
+      report.duplicateScreenshots.push({ bucket, sha256, routes: distinctRoutes, files });
+      report.issues.push({
+        ctx: `${distinctRoutes.join(",")} ${bucket.replace(":", " ")}`,
+        kind: "duplicate-screenshot",
+        text: `identical PNG sha256 (${sha256.slice(0, 16)}) for routes ${distinctRoutes.join(", ")} (${files.join(", ")})`,
+      });
+    }
+  }
+}
+
 report.finishedAt = new Date().toISOString();
 writeFileSync(join(outDir, "report.json"), JSON.stringify(report, null, 2));
 

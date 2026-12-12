@@ -280,14 +280,16 @@ pub async fn post_ota(State(ctx): State<HttpCtx>, Json(body): Json<OtaReq>) -> R
         }
         // Native verified self-upgrade (Ed25519 + SHA-256).
         "upgrade" => {
-            if body.confirm.as_deref() != Some("UPGRADE") {
+            let expected_phrase = if body.allow_downgrade { "DOWNGRADE" } else { "UPGRADE" };
+            if body.confirm.as_deref().map(str::trim) != Some(expected_phrase) {
                 return (
                     StatusCode::PRECONDITION_REQUIRED,
                     Json(serde_json::json!({
                         "status": "error",
-                        "error": "Confirmation required: pass confirm: \"UPGRADE\"",
+                        "error": format!("Confirmation required: pass confirm: \"{expected_phrase}\""),
                         "code": "confirm_required",
-                        "requiredConfirm": "UPGRADE",
+                        "confirm": expected_phrase,
+                        "requiredConfirm": expected_phrase,
                     })),
                 )
                     .into_response();

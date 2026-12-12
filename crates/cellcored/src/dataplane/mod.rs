@@ -864,6 +864,9 @@ fn new_hub(cfg: DataplaneConfig) -> DataplaneHub {
     }
 }
 
+#[cfg(test)]
+pub(super) static HUB_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn hub() -> Arc<DataplaneHub> {
     HUB.get_or_init(|| {
         let cfg = load_config();

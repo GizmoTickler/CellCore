@@ -74,8 +74,14 @@ async function executeFetch<T>(path: string, options: ApiRequestOptions): Promis
       }
     }
 
-    if (res.status === 428 && typeof data?.confirm === "string" && data.confirm.length > 0 && !skipConfirmPrompt) {
-      const phrase = await useTotpStore.getState().requestConfirmPhrase(path, data.confirm, msg);
+    const confirmRequired =
+      typeof data?.confirm === "string" && data.confirm.length > 0
+        ? data.confirm
+        : typeof data?.requiredConfirm === "string" && data.requiredConfirm.length > 0
+          ? data.requiredConfirm
+          : null;
+    if (res.status === 428 && confirmRequired && !skipConfirmPrompt) {
+      const phrase = await useTotpStore.getState().requestConfirmPhrase(path, confirmRequired, msg);
       if (phrase) {
         if (typeof rest.body === "string") {
           let nextBody: Record<string, unknown> = {};

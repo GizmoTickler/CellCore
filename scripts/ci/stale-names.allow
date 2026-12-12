@@ -9,6 +9,7 @@ packaging/sdxpinn-cellcore/CONTROL/preinst      stops and removes the old servic
 packaging/sdxpinn-cellcore/CONTROL/postinst     moves /etc/quecmanager to /etc/cellcore
 feed/Packages                                   copy of the control fields above
 crates/cellcored/src/reconcile.rs               prunes the old cron entry; existing backup path
+crates/cellcored/src/legacy_uci_import.rs       one-shot migration reads legacy /etc/config/quecmanager UCI file
 crates/cellcored/src/http/tests.rs              test that the old CGI paths are not served
 
 # Interfaces other systems or saved files depend on (renaming needs a migration).

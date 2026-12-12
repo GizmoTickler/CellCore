@@ -569,18 +569,48 @@ pub async fn get_access() -> Response {
     }))
 }
 
+fn deserialize_port_str<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct PortVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for PortVisitor {
+        type Value = String;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a TCP port as a string or integer (1–65535)")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(v.to_string())
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(v.to_string())
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(v.to_string())
+        }
+    }
+
+    deserializer.deserialize_any(PortVisitor)
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DropbearReq {
     #[serde(default = "default_ssh_id")]
-    id: String,
-    port: String,
-    password_auth: bool,
-    root_password_auth: bool,
+    pub id: String,
+    #[serde(deserialize_with = "deserialize_port_str")]
+    pub port: String,
+    pub password_auth: bool,
+    pub root_password_auth: bool,
     #[serde(default)]
-    interface: String,
+    pub interface: String,
     #[serde(default)]
-    confirm: Option<String>,
+    pub confirm: Option<String>,
 }
 
 pub async fn post_dropbear(State(ctx): State<HttpCtx>, Json(req): Json<DropbearReq>) -> Response {
@@ -911,5 +941,22 @@ mod tests {
         // not a file: an error, never "no keys"
         assert!(load_keys(&dir).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dropbear_req_accepts_port_as_number_or_string() {
+        let from_num: DropbearReq = serde_json::from_str(
+            r#"{"id":"main","port":22,"passwordAuth":false,"rootPasswordAuth":false,"interface":""}"#,
+        )
+        .unwrap();
+        assert_eq!(from_num.port, "22");
+        assert_eq!(parse_port(from_num.port.trim()), Some(22));
+
+        let from_str: DropbearReq = serde_json::from_str(
+            r#"{"id":"main","port":"2222","passwordAuth":true,"rootPasswordAuth":true,"interface":"br-lan"}"#,
+        )
+        .unwrap();
+        assert_eq!(from_str.port, "2222");
+        assert_eq!(parse_port(from_str.port.trim()), Some(2222));
     }
 }

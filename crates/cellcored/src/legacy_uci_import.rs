@@ -1,11 +1,23 @@
 //! One-shot pure-Rust (zero-fork) importer for legacy `/etc/config/*` OpenWrt
 //! files into `/etc/cellcore/{settings,profiles,network,firewall,system}.json`.
 
-use std::{collections::HashMap, fs, net::Ipv4Addr, path::Path};
+use std::{
+    collections::HashMap,
+    fs,
+    net::{IpAddr, Ipv4Addr},
+    path::Path,
+};
 
 use serde_json::{Value, json};
 
-use crate::state::{DaemonSettings, ETC_QM_DIR, atomic_write};
+use crate::{
+    admin::validate::{ipv4_in_subnet, is_ip_or_cidr},
+    dataplane::{
+        dhcp_lan,
+        firewall_nft::{FirewallRule, PortForward, validate_firewall_rule, validate_port_forward},
+    },
+    state::{DaemonSettings, ETC_QM_DIR, atomic_write},
+};
 
 #[derive(Debug, Clone, Default)]
 pub struct UciBlock {
@@ -87,6 +99,122 @@ fn mask_to_prefix(mask: &str) -> u8 {
     mask.parse::<Ipv4Addr>().map(|ip| u32::from(ip).leading_ones() as u8).unwrap_or(24)
 }
 
+fn is_wan_or_mhi_iface(iface: &str) -> bool {
+    let low = iface.trim().to_ascii_lowercase();
+    low.starts_with("wan") || low.starts_with("mhi")
+}
+
+fn is_real_linux_netdev(iface: &str, lan_iface: &str) -> bool {
+    let name = iface.trim();
+    if name.is_empty() || name.len() > 15 {
+        return false;
+    }
+    if name == lan_iface || name == "lo" {
+        return true;
+    }
+    if Path::new(&crate::paths::p(&format!("/sys/class/net/{name}"))).exists() {
+        return true;
+    }
+    const NETDEV_PREFIXES: &[&str] = &[
+        "br-", "eth", "en", "wlan", "rmnet", "wwan", "wg", "tun", "tap",
+        "tailscale", "vlan", "bond", "usb", "veth", "dummy", "gre", "sit", "ip6tnl",
+    ];
+    NETDEV_PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
+fn raw_uci_proto(b: &UciBlock) -> String {
+    if let Some(list) = b.lists.get("proto")
+        && !list.is_empty()
+    {
+        return list.join(" ");
+    }
+    b.get("proto").unwrap_or("").to_string()
+}
+
+/// Normalize UCI firewall `proto` to `firewall_nft`'s canonical values
+/// (`"tcp"`, `"udp"`, `"both"`, `"icmp"`, `"icmpv6"`, `"any"`).
+/// Returns `None` for unsupported L4 protocols (`igmp`, `esp`, `gre`, etc.).
+fn normalize_uci_rule_proto(raw: &str) -> Option<&'static str> {
+    let tokens: Vec<String> = raw
+        .split(|c: char| c.is_ascii_whitespace() || c == '+' || c == ',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return Some("any");
+    }
+    if tokens.len() == 1 {
+        return match tokens[0].as_str() {
+            "all" | "any" => Some("any"),
+            "tcp" | "6" => Some("tcp"),
+            "udp" | "17" => Some("udp"),
+            "both" => Some("both"),
+            "icmp" | "1" => Some("icmp"),
+            "icmpv6" | "ipv6-icmp" | "58" => Some("icmpv6"),
+            _ => None,
+        };
+    }
+    if tokens.len() == 2 {
+        let a = tokens[0].as_str();
+        let b = tokens[1].as_str();
+        if matches!((a, b), ("tcp", "udp") | ("udp", "tcp") | ("6", "17") | ("17", "6")) {
+            return Some("both");
+        }
+    }
+    None
+}
+
+fn derive_uci_dhcp_pool(
+    dhcp_blocks: &[UciBlock],
+    lan_ip: &str,
+    lan_prefix: u8,
+) -> (String, String) {
+    let fallback = dhcp_lan::default_pool_for_lan(lan_ip, lan_prefix);
+    let Ok(lan_v4) = lan_ip.trim().parse::<Ipv4Addr>() else {
+        return fallback;
+    };
+    if !(8..=30).contains(&lan_prefix) {
+        return fallback;
+    }
+    let Some(lan_dhcp) = dhcp_blocks
+        .iter()
+        .find(|b| b.stype == "dhcp" && (b.name == "lan" || b.get("interface") == Some("lan")))
+    else {
+        return fallback;
+    };
+    let Some(start_off) = lan_dhcp.get("start").and_then(|s| s.trim().parse::<u32>().ok()) else {
+        return fallback;
+    };
+    let Some(limit) = lan_dhcp
+        .get("limit")
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&l| l >= 1)
+    else {
+        return fallback;
+    };
+    let mask = u32::MAX << (32 - u32::from(lan_prefix));
+    let net = u32::from(lan_v4) & mask;
+    let bcast = net | !mask;
+    let Some(s_u32) = net.checked_add(start_off) else {
+        return fallback;
+    };
+    let Some(e_u32) = s_u32.checked_add(limit.saturating_sub(1)) else {
+        return fallback;
+    };
+    let s_ip = Ipv4Addr::from(s_u32);
+    let e_ip = Ipv4Addr::from(e_u32);
+    if s_u32 <= e_u32
+        && s_u32 > net
+        && e_u32 < bcast
+        && ipv4_in_subnet(s_ip, lan_v4, lan_prefix)
+        && ipv4_in_subnet(e_ip, lan_v4, lan_prefix)
+    {
+        (s_ip.to_string(), e_ip.to_string())
+    } else {
+        fallback
+    }
+}
+
 /// Run one-shot legacy UCI import for any missing `/etc/cellcore/*.json` stores.
 pub fn run_one_shot_import() -> Vec<String> {
     let mut imported = Vec::new();
@@ -121,22 +249,83 @@ pub fn run_one_shot_import() -> Vec<String> {
     if target_missing("network.json") && let Some(net) = read_first_uci(&["network"]) {
         let (mut lan_iface, mut lan_ip, mut lan_prefix) = ("br-lan".to_string(), "192.168.1.1".to_string(), 24u8);
         let (mut routes, mut dns, mut reservations) = (Vec::new(), Vec::new(), Vec::new());
-        for (i, b) in net.iter().enumerate() {
+
+        // Pass 1: resolve LAN interface, IP/prefix, and DNS before importing routes.
+        for b in &net {
             if b.stype == "interface" && b.name == "lan" {
-                if let Some(d) = b.get("device").or_else(|| b.get("ifname")) { lan_iface = d.to_string(); }
-                if let Some(ip) = b.get("ipaddr") { lan_ip = ip.to_string(); }
-                if let Some(m) = b.get("netmask") { lan_prefix = mask_to_prefix(m); }
+                if let Some(d) = b.get("device").or_else(|| b.get("ifname")) { lan_iface = d.trim().to_string(); }
+                if let Some(ip) = b.get("ipaddr") { lan_ip = ip.trim().to_string(); }
+                if let Some(m) = b.get("netmask") { lan_prefix = mask_to_prefix(m.trim()); }
                 if let Some(l) = b.lists.get("dns") { dns.extend(l.iter().cloned()); }
-            } else if matches!(b.stype.as_str(), "route" | "route6") && let Some(tgt) = b.get("target") {
-                let target = if tgt.contains('/') { tgt.to_string() } else { format!("{tgt}/{}", b.get("netmask").map(mask_to_prefix).unwrap_or(32)) };
-                routes.push(json!({
-                    "id": format!("uci-rt-{i}"), "name": format!("Imported {tgt}"), "target": target,
-                    "gateway": b.get("gateway"), "interface": b.get("interface"),
-                    "metric": b.get("metric").and_then(|m| m.parse::<u32>().ok()), "enabled": b.get("disabled") != Some("1"),
-                }));
             }
         }
+
+        // Pass 2: import only main-table routes with valid target, skipping non-main policy tables
+        // and logical QCMAP WAN/MHI dummy routes.
+        for (i, b) in net.iter().enumerate() {
+            if !matches!(b.stype.as_str(), "route" | "route6") {
+                continue;
+            }
+            let Some(tgt_raw) = b.get("target").map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            // Skip non-main policy routing tables (e.g. QCMAP/mwan3 table 301).
+            if let Some(tbl) = b.get("table").map(str::trim).filter(|s| !s.is_empty())
+                && !tbl.eq_ignore_ascii_case("main")
+                && tbl != "254"
+            {
+                continue;
+            }
+            let raw_iface = b.get("interface").map(str::trim).filter(|s| !s.is_empty());
+            if raw_iface.is_some_and(is_wan_or_mhi_iface) {
+                continue;
+            }
+            // Map logical UCI "lan" -> resolved lan_iface (e.g. "br-lan") before netdev check.
+            let mapped_iface = raw_iface.map(|ifn| {
+                if ifn.eq_ignore_ascii_case("lan") {
+                    lan_iface.clone()
+                } else {
+                    ifn.to_string()
+                }
+            });
+            let gateway = b
+                .get("gateway")
+                .map(str::trim)
+                .filter(|g| g.parse::<IpAddr>().is_ok())
+                .map(str::to_string);
+            let has_real_netdev = mapped_iface
+                .as_deref()
+                .is_some_and(|ifn| is_real_linux_netdev(ifn, &lan_iface));
+            if gateway.is_none() && !has_real_netdev {
+                continue;
+            }
+
+            let is_v6 = b.stype == "route6" || tgt_raw.contains(':');
+            let target = if tgt_raw.contains('/') {
+                tgt_raw.to_string()
+            } else if is_v6 {
+                let plen = b
+                    .get("netmask")
+                    .and_then(|m| m.trim().parse::<u8>().ok())
+                    .filter(|&n| n <= 128)
+                    .unwrap_or(128);
+                format!("{tgt_raw}/{plen}")
+            } else {
+                format!("{tgt_raw}/{}", b.get("netmask").map(mask_to_prefix).unwrap_or(32))
+            };
+            if !is_ip_or_cidr(&target) {
+                continue;
+            }
+            routes.push(json!({
+                "id": format!("uci-rt-{i}"), "name": format!("Imported {tgt_raw}"), "target": target,
+                "gateway": gateway, "interface": mapped_iface,
+                "metric": b.get("metric").and_then(|m| m.parse::<u32>().ok()), "enabled": b.get("disabled") != Some("1"),
+            }));
+        }
+
+        let (mut start_ip, mut end_ip) = dhcp_lan::default_pool_for_lan(&lan_ip, lan_prefix);
         if let Some(dhcp) = read_first_uci(&["dhcp"]) {
+            (start_ip, end_ip) = derive_uci_dhcp_pool(&dhcp, &lan_ip, lan_prefix);
             for (i, b) in dhcp.iter().filter(|b| b.stype == "host").enumerate() {
                 if let (Some(mac), Some(ip)) = (b.get("mac"), b.get("ip")) {
                     reservations.push(json!({ "id": format!("uci-res-{i}"), "mac": mac, "ip": ip, "hostname": b.get("name").unwrap_or("") }));
@@ -145,7 +334,7 @@ pub fn run_one_shot_import() -> Vec<String> {
         }
         let doc = json!({
             "lanIface": lan_iface, "lanIp": lan_ip, "lanPrefix": lan_prefix, "dnsServers": dns, "staticRoutes": routes,
-            "dhcp": { "enabled": false, "startIp": "192.168.1.100", "endIp": "192.168.1.200", "leaseSecs": 43200, "dnsServers": [], "domain": "lan", "reservations": reservations },
+            "dhcp": { "enabled": false, "startIp": start_ip, "endIp": end_ip, "leaseSecs": 43200, "dnsServers": [], "domain": "lan", "reservations": reservations },
             "ippt": { "enabled": false, "mac": "auto", "leaseSecs": 90 },
         });
         if write_json_once("network.json", &doc) { imported.push("network.json".into()); }
@@ -156,20 +345,75 @@ pub fn run_one_shot_import() -> Vec<String> {
             if b.stype == "redirect" && b.get("target").unwrap_or("DNAT").eq_ignore_ascii_case("DNAT")
                 && let (Some(ext), Some(dip)) = (b.get("src_dport"), b.get("dest_ip"))
             {
-                let proto = match b.get("proto").unwrap_or("tcp") { "udp" => "udp", "tcp udp" | "both" => "both", _ => "tcp" };
-                pfs.push(json!({
-                    "id": format!("uci-pf-{i}"), "name": b.get("name").unwrap_or("Imported Forward"),
-                    "enabled": b.get("enabled") != Some("0"), "proto": proto, "srcCidr": b.get("src_ip"),
-                    "externalPort": ext, "internalIp": dip, "internalPort": b.get("dest_port"),
-                }));
+                let raw_p = raw_uci_proto(b);
+                let proto = match normalize_uci_rule_proto(&raw_p) {
+                    Some("udp") => "udp",
+                    Some("both") | Some("any") => "both",
+                    Some("tcp") => "tcp",
+                    _ => {
+                        eprintln!(
+                            "cellcored: legacy UCI import skipped firewall redirect {:?}: unsupported proto {:?}",
+                            b.get("name").unwrap_or("Imported Forward"),
+                            raw_p
+                        );
+                        continue;
+                    }
+                };
+                let pf = PortForward {
+                    id: format!("uci-pf-{i}"),
+                    name: b.get("name").unwrap_or("Imported Forward").to_string(),
+                    enabled: b.get("enabled") != Some("0"),
+                    proto: proto.to_string(),
+                    src_cidr: b.get("src_ip").map(str::to_string),
+                    external_port: ext.trim().to_string(),
+                    internal_ip: dip.trim().to_string(),
+                    internal_port: b.get("dest_port").map(|s| s.trim().to_string()),
+                };
+                if validate_port_forward(&pf).is_ok()
+                    && let Ok(v) = serde_json::to_value(&pf)
+                {
+                    pfs.push(v);
+                }
             } else if b.stype == "rule" && let Some(tgt) = b.get("target") {
+                let raw_p = raw_uci_proto(b);
+                let Some(mut proto) = normalize_uci_rule_proto(&raw_p) else {
+                    eprintln!(
+                        "cellcored: legacy UCI import skipped firewall rule {:?}: unsupported proto {:?}",
+                        b.get("name").unwrap_or("Imported Rule"),
+                        raw_p
+                    );
+                    continue;
+                };
+                let dst_port = b
+                    .get("dest_port")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if dst_port.is_some() && proto == "any" {
+                    proto = "both";
+                }
                 let action = match tgt.to_ascii_lowercase().as_str() { "accept" => "accept", "reject" => "reject", _ => "drop" };
-                rules.push(json!({
-                    "id": format!("uci-rule-{i}"), "name": b.get("name").unwrap_or("Imported Rule"),
-                    "enabled": b.get("enabled") != Some("0"), "direction": if b.get("dest").is_some() { "lan_forward" } else { "wan_in" },
-                    "proto": b.get("proto").unwrap_or("any"), "srcCidr": b.get("src_ip"),
-                    "dstCidr": b.get("dest_ip"), "dstPort": b.get("dest_port"), "action": action,
-                }));
+                let rule = FirewallRule {
+                    id: format!("uci-rule-{i}"),
+                    name: b.get("name").unwrap_or("Imported Rule").to_string(),
+                    enabled: b.get("enabled") != Some("0"),
+                    direction: if b.get("dest").is_some() { "lan_forward" } else { "wan_in" }.to_string(),
+                    proto: proto.to_string(),
+                    src_cidr: b.get("src_ip").map(|s| s.trim().to_string()),
+                    dst_cidr: b.get("dest_ip").map(|s| s.trim().to_string()),
+                    dst_port,
+                    action: action.to_string(),
+                };
+                if let Err(err) = validate_firewall_rule(&rule) {
+                    eprintln!(
+                        "cellcored: legacy UCI import skipped firewall rule {:?}: {err}",
+                        rule.name
+                    );
+                    continue;
+                }
+                if let Ok(v) = serde_json::to_value(&rule) {
+                    rules.push(v);
+                }
             }
         }
         let doc = json!({
@@ -198,6 +442,10 @@ pub fn run_one_shot_import() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dataplane::{
+        dhcp_lan::{NetworkConfig, validate_network_config},
+        firewall_nft::{FirewallConfig, validate_firewall_config},
+    };
 
     #[test]
     fn imports_all_legacy_uci_files_once_without_overwriting() {
@@ -216,8 +464,185 @@ mod tests {
         let net: Value = serde_json::from_str(&fs::read_to_string(sbx.root.join("etc/cellcore/network.json")).unwrap()).unwrap();
         assert_eq!(net["lanPrefix"], 22);
         assert_eq!(net["staticRoutes"][0]["target"], "10.20.0.0/16");
+        assert_eq!(net["staticRoutes"][0]["interface"], "br-lan");
+        assert_eq!(net["dhcp"]["enabled"], false);
+        assert_eq!(net["dhcp"]["startIp"], "192.168.100.100");
+        assert_eq!(net["dhcp"]["endIp"], "192.168.100.200");
         assert_eq!(net["dhcp"]["reservations"][0]["mac"], "02:aa:bb:cc:dd:ee");
         let fw: Value = serde_json::from_str(&fs::read_to_string(sbx.root.join("etc/cellcore/firewall.json")).unwrap()).unwrap();
         assert_eq!(fw["portForwards"][0]["externalPort"], "8443");
+    }
+
+    #[test]
+    fn skips_policy_tables_qcmap_wan_routes_fixes_v6_host_prefix_and_normalizes_firewall() {
+        let sbx = crate::paths::TestSandbox::new("legacy-uci-realistic");
+        sbx.write(
+            "/etc/config/network",
+            "\
+config route
+\toption interface 'lan'
+\toption target '10.20.0.0'
+\toption netmask '255.255.0.0'
+\toption gateway '192.168.100.2'
+
+config route
+\toption interface 'lan'
+\toption target '172.16.10.0/24'
+\toption gateway '192.168.100.2'
+\toption table 'main'
+
+config route
+\toption interface 'lan'
+\toption target '172.16.20.0/24'
+\toption gateway '192.168.100.2'
+\toption table '254'
+
+config route
+\toption interface 'lan'
+\toption target '10.99.0.0/16'
+\toption gateway '192.168.100.2'
+\toption table '301'
+
+config route
+\toption interface 'wan'
+\toption target '0.0.0.0'
+\toption netmask '0.0.0.0'
+
+config route
+\toption interface 'waneth0'
+\toption target '198.51.100.0/24'
+
+config route
+\toption interface 'mhi0'
+\toption target '198.51.100.1'
+
+config route6
+\toption interface 'wan_v6'
+\toption target '::/0'
+
+config route6
+\toption interface 'lan'
+\toption target '2001:db8::42'
+\toption gateway 'fe80::1'
+
+config route
+\toption interface 'logical_orphan'
+\toption target '10.44.0.0/24'
+
+config interface 'lan'
+\toption device 'br-lan'
+\toption ipaddr '192.168.100.1'
+\toption netmask '255.255.252.0'
+",
+        );
+        sbx.write(
+            "/etc/config/dhcp",
+            "\
+config dhcp 'lan'
+\toption interface 'lan'
+\toption start '150'
+\toption limit '51'
+
+config host
+\toption name 'host01'
+\toption mac '02:aa:bb:cc:dd:ee'
+\toption ip '192.168.100.10'
+",
+        );
+        sbx.write(
+            "/etc/config/firewall",
+            "\
+config rule
+\toption name 'Allow-DNS-Both'
+\toption proto 'tcp udp'
+\toption dest_port '53'
+\toption target 'ACCEPT'
+
+config rule
+\toption name 'Allow-Plus'
+\toption proto 'tcp+udp'
+\toption dest_port '123'
+\toption target 'ACCEPT'
+
+config rule
+\toption name 'Allow-All'
+\toption proto 'all'
+\toption target 'ACCEPT'
+
+config rule
+\toption name 'Allow-ICMPv6'
+\toption proto 'ipv6-icmp'
+\toption target 'ACCEPT'
+
+config rule
+\toption name 'Allow-IGMP'
+\toption proto 'igmp'
+\toption target 'ACCEPT'
+
+config rule
+\toption name 'Allow-ESP'
+\toption proto 'esp'
+\toption target 'ACCEPT'
+
+config rule
+\toption name 'Allow-GRE'
+\toption proto 'gre'
+\toption target 'ACCEPT'
+",
+        );
+
+        let imported = run_one_shot_import();
+        assert!(imported.contains(&"network.json".to_string()));
+        assert!(imported.contains(&"firewall.json".to_string()));
+
+        let net_cfg: NetworkConfig = serde_json::from_str(
+            &fs::read_to_string(sbx.root.join("etc/cellcore/network.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(validate_network_config(&net_cfg).is_ok(), "{net_cfg:?}");
+        assert_eq!(net_cfg.lan_iface, "br-lan");
+        assert_eq!(net_cfg.lan_ip, "192.168.100.1");
+        assert_eq!(net_cfg.lan_prefix, 22);
+        assert!(!net_cfg.dhcp.enabled);
+        // Honored UCI start=150, limit=51 relative to 192.168.100.0/22 -> .150..=.200
+        assert_eq!(net_cfg.dhcp.start_ip, "192.168.100.150");
+        assert_eq!(net_cfg.dhcp.end_ip, "192.168.100.200");
+        assert_eq!(net_cfg.dhcp.reservations.len(), 1);
+        assert_eq!(net_cfg.dhcp.reservations[0].hostname, "host01");
+
+        // Kept: 3 main-table LAN v4 routes + 1 bare IPv6 host route fixed to /128
+        let targets: Vec<&str> = net_cfg.static_routes.iter().map(|r| r.target.as_str()).collect();
+        assert_eq!(
+            targets,
+            vec![
+                "10.20.0.0/16",
+                "172.16.10.0/24",
+                "172.16.20.0/24",
+                "2001:db8::42/128",
+            ]
+        );
+        for r in &net_cfg.static_routes {
+            assert_eq!(r.interface.as_deref(), Some("br-lan"));
+        }
+
+        let fw_cfg: FirewallConfig = serde_json::from_str(
+            &fs::read_to_string(sbx.root.join("etc/cellcore/firewall.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(validate_firewall_config(&fw_cfg).is_ok(), "{fw_cfg:?}");
+        let rule_summary: Vec<(&str, &str)> = fw_cfg
+            .rules
+            .iter()
+            .map(|r| (r.name.as_str(), r.proto.as_str()))
+            .collect();
+        assert_eq!(
+            rule_summary,
+            vec![
+                ("Allow-DNS-Both", "both"),
+                ("Allow-Plus", "both"),
+                ("Allow-All", "any"),
+                ("Allow-ICMPv6", "icmpv6"),
+            ]
+        );
     }
 }

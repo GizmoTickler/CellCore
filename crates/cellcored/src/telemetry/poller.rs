@@ -103,6 +103,156 @@ fn cfun_from_qrtr_operating_mode(op: Option<&str>, fallback: i32) -> i32 {
     }
 }
 
+fn is_usable_bearer_ipv4(raw: &str) -> bool {
+    raw.trim()
+        .parse::<std::net::Ipv4Addr>()
+        .is_ok_and(|ip| !ip.is_unspecified() && !ip.is_loopback() && !ip.is_link_local() && !ip.is_multicast())
+}
+
+fn is_usable_bearer_ipv6(raw: &str) -> bool {
+    raw.trim()
+        .parse::<std::net::Ipv6Addr>()
+        .is_ok_and(|ip| {
+            !ip.is_unspecified()
+                && !ip.is_loopback()
+                && !ip.is_multicast()
+                && !ip.is_unicast_link_local()
+        })
+}
+
+/// Synthesize live cellular bearer state from `wds_v4`/`wds_v6` runtime settings
+/// merged with live kernel `rmnet_data*` addresses/routes in BOTH `Native` and
+/// `Coexist` modes (zero AT commands).
+pub(crate) fn synthesize_qrtr_bearers(
+    dp: &crate::dataplane::DataplaneSnapshot,
+) -> Option<Vec<crate::parsers::WwanBearerInfo>> {
+    let r4 = dp.wds_v4.runtime.as_ref();
+    let r6 = dp.wds_v6.runtime.as_ref();
+
+    // Find the best kernel `rmnet_data*` interface carrying an active global address.
+    let mut rmnet_links: Vec<&crate::netlink::NetlinkLink> = dp
+        .links
+        .iter()
+        .filter(|l| l.name.starts_with("rmnet_data"))
+        .collect();
+    rmnet_links.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let mut kern_iface: Option<String> = None;
+    let mut kern_ifindex: Option<i32> = None;
+    let mut kern_v4: Option<String> = None;
+    let mut kern_v6: Option<(String, u8)> = None;
+
+    for link in &rmnet_links {
+        let v4 = dp
+            .addrs
+            .iter()
+            .find(|a| a.ifindex == link.ifindex && a.family == libc::AF_INET as u8 && is_usable_bearer_ipv4(&a.address))
+            .map(|a| a.address.clone());
+        let v6 = dp
+            .addrs
+            .iter()
+            .find(|a| a.ifindex == link.ifindex && a.family == libc::AF_INET6 as u8 && is_usable_bearer_ipv6(&a.address))
+            .map(|a| (a.address.clone(), a.prefix_len));
+        if v4.is_some() || v6.is_some() {
+            if kern_iface.is_none() {
+                kern_iface = Some(link.name.clone());
+                kern_ifindex = Some(link.ifindex);
+            }
+            if kern_v4.is_none() {
+                kern_v4 = v4;
+            }
+            if kern_v6.is_none() {
+                kern_v6 = v6;
+            }
+            if kern_v4.is_some() && kern_v6.is_some() {
+                break;
+            }
+        }
+    }
+
+    let kern_gw_v4 = kern_ifindex.and_then(|idx| {
+        dp.routes
+            .iter()
+            .find(|r| r.family == libc::AF_INET as u8 && r.dst_len == 0 && r.oif == Some(idx))
+            .and_then(|r| r.gateway.clone())
+    });
+    let kern_gw_v6 = kern_ifindex.and_then(|idx| {
+        dp.routes
+            .iter()
+            .find(|r| r.family == libc::AF_INET6 as u8 && r.dst_len == 0 && r.oif == Some(idx))
+            .and_then(|r| r.gateway.clone())
+    });
+
+    let ipv4 = r4
+        .and_then(|r| r.ipv4_addr.clone())
+        .filter(|s| is_usable_bearer_ipv4(s))
+        .or(kern_v4);
+    let ipv6 = r6
+        .and_then(|r| r.ipv6_addr.clone())
+        .filter(|s| is_usable_bearer_ipv6(s))
+        .or_else(|| kern_v6.as_ref().map(|(a, _)| a.clone()));
+    let ipv6_prefix_length = r6
+        .and_then(|r| r.ipv6_prefix_len)
+        .or_else(|| kern_v6.as_ref().map(|(_, p)| *p));
+
+    let v4_dns_applied: Vec<String> = dp
+        .applied_dns
+        .iter()
+        .filter(|s| is_usable_bearer_ipv4(s))
+        .cloned()
+        .collect();
+    let v6_dns_applied: Vec<String> = dp
+        .applied_dns
+        .iter()
+        .filter(|s| is_usable_bearer_ipv6(s))
+        .cloned()
+        .collect();
+
+    let connected = dp.wds_v4.state == "connected"
+        || dp.wds_v6.state == "connected"
+        || dp.supervisor_state == "native-connected"
+        || ipv4.is_some()
+        || ipv6.is_some();
+
+    if !connected && ipv4.is_none() && ipv6.is_none() {
+        return dp
+            .nas_sys
+            .as_ref()
+            .is_some_and(|s| !s.registered)
+            .then(Vec::new);
+    }
+
+    let iface = kern_iface
+        .or_else(|| rmnet_links.first().map(|l| l.name.clone()))
+        .unwrap_or_else(|| "rmnet_data0".into());
+
+    let overlay = crate::dataplane::NativeBearerOverlay {
+        iface,
+        profile_index: 1,
+        connected,
+        ipv4,
+        ipv4_gateway: r4.and_then(|r| r.ipv4_gateway.clone()).or(kern_gw_v4),
+        ipv4_dns1: r4
+            .and_then(|r| r.ipv4_dns1.clone())
+            .or_else(|| v4_dns_applied.first().cloned()),
+        ipv4_dns2: r4
+            .and_then(|r| r.ipv4_dns2.clone())
+            .or_else(|| v4_dns_applied.get(1).cloned()),
+        ipv6,
+        ipv6_gateway: r6.and_then(|r| r.ipv6_gateway.clone()).or(kern_gw_v6),
+        ipv6_dns1: r6
+            .and_then(|r| r.ipv6_dns1.clone())
+            .or_else(|| v6_dns_applied.first().cloned()),
+        ipv6_dns2: r6
+            .and_then(|r| r.ipv6_dns2.clone())
+            .or_else(|| v6_dns_applied.get(1).cloned()),
+        ipv6_prefix_length,
+    };
+    let mut bearers = Vec::new();
+    overlay_native_bearer(&mut bearers, overlay);
+    Some(bearers)
+}
+
 /// Overlay fresh QRTR QMI NAS/DMS telemetry (including 4x4 MIMO `rx_chains`,
 /// CA `sccs`, serving cell identity, decoded bands/bandwidth, TX power, and
 /// timing advance) onto `ModemSnapshot` with zero AT commands.
@@ -156,9 +306,10 @@ pub(crate) fn apply_qrtr_snapshot_to_modem_with_ext(
         && sys.rat != "none"
     {
         let sc = modem.serving.get_or_insert_with(ServingCellInfo::default);
-        let in_traffic = ext.tx_rx.as_ref().is_some_and(|t| t.in_traffic);
-        if sc.state.is_empty() || sc.state.eq_ignore_ascii_case("SEARCH") {
-            sc.state = if in_traffic { "CONNECT" } else { "NOCONN" }.into();
+        if let Some(tr) = ext.tx_rx.as_ref() {
+            sc.state = if tr.in_traffic { "CONNECT" } else { "NOCONN" }.into();
+        } else if sc.state.is_empty() || sc.state.eq_ignore_ascii_case("SEARCH") {
+            sc.state = "NOCONN".into();
         }
         sc.rat = match sys.rat {
             "NR5G-NSA+SA" => "NR5G-SA".into(),
@@ -262,13 +413,43 @@ pub(crate) fn apply_qrtr_snapshot_to_modem_with_ext(
             }
         }
 
-        if let Some(tx) = dp
-            .qrtr_radio
-            .tx_power_dbm
-            .or_else(|| ext.tx_rx.as_ref().and_then(|t| t.tx_power_dbm))
-        {
+        if let Some(tr) = ext.tx_rx.as_ref() {
+            if tr.in_traffic {
+                sc.tx_power = dp
+                    .qrtr_radio
+                    .tx_power_dbm
+                    .or(tr.tx_power_dbm)
+                    .map(f64::from);
+            } else {
+                // RRC idle: explicitly clear stale TX power so UI never shows frozen dBm.
+                sc.tx_power = None;
+            }
+        } else if let Some(tx) = dp.qrtr_radio.tx_power_dbm {
             sc.tx_power = Some(f64::from(tx));
         }
+    }
+
+    // Populate carrier operator name directly from QRTR NAS serving system / PLMN
+    // lookup (zero AT+QSPN required).
+    if let Some(op) = ext.operator_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        modem.operator = op.to_string();
+    } else if let Some(sc) = modem.serving.as_ref().filter(|s| !s.mcc.is_empty()) {
+        if let Some(name) = crate::qmi::nas::plmn_operator_name(&sc.mcc, &sc.mnc) {
+            modem.operator = name.to_string();
+        } else if modem.operator.is_empty()
+            || modem.operator.eq_ignore_ascii_case("Searching")
+            || modem.operator.starts_with("PLMN ")
+        {
+            modem.operator = format!("PLMN {}-{}", sc.mcc, sc.mnc);
+        }
+    } else if dp.nas_sys.as_ref().is_some_and(|s| !s.registered) {
+        modem.operator = "Searching".into();
+    }
+
+    // Update bearers from WDS runtime settings + live kernel rmnet_data* addresses
+    // in BOTH Native and Coexist modes.
+    if let Some(bearers) = synthesize_qrtr_bearers(dp) {
+        modem.bearers = bearers;
     }
 
     if let Some(sig) = dp.nas_signal.as_ref()
@@ -972,7 +1153,7 @@ pub(crate) async fn refresh_modem_snapshot_tiered(
         if !sysfs_thermals.is_empty() {
             modem.thermals = sysfs_thermals;
         }
-        if let Some(bearers) = native_bearers {
+        if let Some(bearers) = native_bearers.filter(|b| !b.is_empty()) {
             modem.bearers = bearers;
         }
         let radio_changed = radio_fingerprint(modem.serving.as_ref(), &modem.carriers) != prev_fp;
@@ -1273,12 +1454,17 @@ pub(crate) async fn refresh_modem_snapshot_tiered(
     // Slow-tier fields: `None` on a fast tick, which leaves them as they
     // are in the snapshot. In native mode the bearers come from the kernel
     // (no AT reply involved), so every tick refreshes them.
-    let bearers = if full || native_mode {
+    let bearers = if full || native_mode || qrtr_fresh {
         let mut bearers = parse_active_wwan(&wwan_raw, &cgcontrdp_raw);
         if native_mode
             && let Some(ov) = crate::dataplane::native_bearer_overlay().await
         {
             overlay_native_bearer(&mut bearers, ov);
+        } else if bearers.is_empty()
+            && qrtr_fresh
+            && let Some(qrtr_bearers) = synthesize_qrtr_bearers(&dp_snap)
+        {
+            bearers = qrtr_bearers;
         }
         Some(bearers)
     } else {
@@ -2045,6 +2231,201 @@ mod qrtr_poller_tests {
         assert_eq!(modem.carriers[0].band, "n41");
         assert_eq!(modem.carriers[1].band, "n66");
         assert_eq!(modem.time_advance.lte_ta, Some(10));
+        assert_eq!(modem.operator, "T-Mobile");
+    }
+
+    #[test]
+    fn populates_operator_from_qrtr_description_and_mcc_mnc_fallback() {
+        let mut dp = crate::dataplane::DataplaneSnapshot::default();
+        dp.qrtr.available = true;
+        dp.nas_sys = Some(crate::qmi::nas::SysInfoSnapshot {
+            registered: true,
+            rat: "NR5G-SA",
+            ..Default::default()
+        });
+
+        // 1. Direct QMI_NAS serving system description wins.
+        let mut ext = crate::qmi::nas::QrtrExtendedRadio {
+            operator_name: Some("T-Mobile 5G".into()),
+            ..Default::default()
+        };
+        let mut modem = crate::state::ModemSnapshot::default();
+        apply_qrtr_snapshot_to_modem_with_ext(&mut modem, &dp, &ext);
+        assert_eq!(modem.operator, "T-Mobile 5G");
+
+        // 2. Empty description falls back to MCC-MNC lookup from cell location.
+        ext.operator_name = None;
+        ext.cell_location = Some(crate::qmi::nas::CellLocationInfo {
+            lte: None,
+            nr5g: Some(crate::qmi::nas::Nr5gCellLocation {
+                // PLMN 311-480 (Verizon): [0x13, 0x01, 0x84] -> mcc="311", mnc="480"
+                plmn: [0x13, 0x01, 0x84],
+                ..Default::default()
+            }),
+        });
+        let mut modem2 = crate::state::ModemSnapshot::default();
+        apply_qrtr_snapshot_to_modem_with_ext(&mut modem2, &dp, &ext);
+        assert_eq!(modem2.operator, "Verizon");
+
+        // 3. Unknown PLMN formats as "PLMN <mcc>-<mnc>".
+        ext.cell_location = Some(crate::qmi::nas::CellLocationInfo {
+            lte: None,
+            nr5g: Some(crate::qmi::nas::Nr5gCellLocation {
+                // PLMN 999-99: [0x99, 0xF9, 0x99] -> mcc="999", mnc="99"
+                plmn: [0x99, 0xF9, 0x99],
+                ..Default::default()
+            }),
+        });
+        let mut modem3 = crate::state::ModemSnapshot::default();
+        apply_qrtr_snapshot_to_modem_with_ext(&mut modem3, &dp, &ext);
+        assert_eq!(modem3.operator, "PLMN 999-99");
+    }
+
+    #[test]
+    fn synthesizes_bearers_in_coexist_mode_from_wds_and_kernel_rmnet() {
+        let mut dp = crate::dataplane::DataplaneSnapshot {
+            mode: crate::dataplane::DataplaneMode::Coexist,
+            nas_sys: Some(crate::qmi::nas::SysInfoSnapshot {
+                registered: true,
+                rat: "NR5G-SA",
+                ..Default::default()
+            }),
+            links: vec![crate::netlink::NetlinkLink {
+                ifindex: 8,
+                name: "rmnet_data1".into(),
+                up: true,
+                lower_up: true,
+                mtu: 1420,
+                kind: Some("rmnet".into()),
+                rmnet_mux_id: Some(2),
+                master_index: None,
+            }],
+            addrs: vec![
+                crate::netlink::NetlinkAddr {
+                    ifindex: 8,
+                    family: libc::AF_INET as u8,
+                    address: "192.0.0.2".into(),
+                    prefix_len: 32,
+                    scope: 0,
+                },
+                crate::netlink::NetlinkAddr {
+                    ifindex: 8,
+                    family: libc::AF_INET6 as u8,
+                    address: "2607:fb90:1234:5678::1".into(),
+                    prefix_len: 64,
+                    scope: 0,
+                },
+            ],
+            ..Default::default()
+        };
+        dp.qrtr.available = true;
+        dp.wds_v4.runtime = Some(crate::qmi::wds::WdsRuntimeSettings {
+            ipv4_dns1: Some("1.1.1.1".into()),
+            ..Default::default()
+        });
+
+        let mut modem = crate::state::ModemSnapshot::default();
+        let ext = crate::qmi::nas::QrtrExtendedRadio::default();
+        apply_qrtr_snapshot_to_modem_with_ext(&mut modem, &dp, &ext);
+        assert_eq!(modem.bearers.len(), 1);
+        assert_eq!(modem.bearers[0].iface, "rmnet_data1");
+        assert_eq!(modem.bearers[0].status, "CONNECTED");
+        assert_eq!(modem.bearers[0].ipv4.as_deref(), Some("192.0.0.2"));
+        assert_eq!(modem.bearers[0].ipv6.as_deref(), Some("2607:fb90:1234:5678::1"));
+        assert_eq!(modem.bearers[0].ipv6_prefix_length, Some(64));
+        assert_eq!(modem.bearers[0].ipv4_dns1.as_deref(), Some("1.1.1.1"));
+    }
+
+    #[test]
+    fn clears_stale_tx_power_when_rrc_idle() {
+        let mut dp = crate::dataplane::DataplaneSnapshot::default();
+        dp.qrtr.available = true;
+        dp.nas_sys = Some(crate::qmi::nas::SysInfoSnapshot {
+            registered: true,
+            rat: "NR5G-SA",
+            ..Default::default()
+        });
+
+        let mut modem = crate::state::ModemSnapshot::default();
+        let active_ext = crate::qmi::nas::QrtrExtendedRadio {
+            tx_rx: Some(crate::qmi::nas::TxRxInfo {
+                radio_if: crate::qmi::nas::RADIO_IF_NR5G,
+                in_traffic: true,
+                tx_power_dbm: Some(19.0),
+                rx_chains: Default::default(),
+            }),
+            ..Default::default()
+        };
+        apply_qrtr_snapshot_to_modem_with_ext(&mut modem, &dp, &active_ext);
+        assert_eq!(modem.serving.as_ref().unwrap().tx_power, Some(19.0));
+        assert_eq!(modem.serving.as_ref().unwrap().state, "CONNECT");
+
+        // Transition to RRC idle (in_traffic == false): stale TX power must be cleared.
+        let idle_ext = crate::qmi::nas::QrtrExtendedRadio {
+            tx_rx: Some(crate::qmi::nas::TxRxInfo {
+                radio_if: crate::qmi::nas::RADIO_IF_NR5G,
+                in_traffic: false,
+                tx_power_dbm: None,
+                rx_chains: Default::default(),
+            }),
+            ..Default::default()
+        };
+        apply_qrtr_snapshot_to_modem_with_ext(&mut modem, &dp, &idle_ext);
+        assert_eq!(modem.serving.as_ref().unwrap().tx_power, None);
+        assert_eq!(modem.serving.as_ref().unwrap().state, "NOCONN");
+    }
+
+    #[test]
+    fn surfaces_qrtr_neighbors_when_fresh_and_falls_back_when_stale() {
+        let mut dp = crate::dataplane::DataplaneSnapshot::default();
+        dp.qrtr.available = true;
+        dp.updated_at = 1000;
+        dp.nas_sys = Some(crate::qmi::nas::SysInfoSnapshot {
+            registered: true,
+            rat: "NR5G-SA",
+            ..Default::default()
+        });
+        let ext = crate::qmi::nas::QrtrExtendedRadio {
+            updated_at_ms: 50_000,
+            cell_location: Some(crate::qmi::nas::CellLocationInfo::default()),
+            nr5g_neighbors: vec![crate::qmi::nas::Nr5gNeighborCell {
+                pci: 589,
+                nr_arfcn: 521310,
+                rsrp_dbm: Some(-91.5),
+                rsrq_db: Some(-11.0),
+                sinr_db: Some(14.5),
+            }],
+            lte_intra_neighbors: vec![crate::qmi::nas::LteNeighborCell {
+                pci: 101,
+                earfcn: 66786,
+                rsrp_dbm: Some(-95.0),
+                rsrq_db: Some(-12.0),
+                rssi_dbm: Some(-66.0),
+                srxlev: Some(28),
+            }],
+            lte_inter_neighbors: vec![crate::qmi::nas::LteNeighborCell {
+                pci: 202,
+                earfcn: 5230,
+                rsrp_dbm: Some(-102.0),
+                rsrq_db: Some(-13.5),
+                rssi_dbm: None,
+                srxlev: Some(15),
+            }],
+            ..Default::default()
+        };
+
+        let fresh = crate::qmi::nas::fresh_qrtr_neighbors(&dp, &ext, 1010, 60_000).expect("fresh neighbors");
+        assert_eq!(fresh.len(), 3);
+        assert_eq!(fresh[0].rat, "NR5G");
+        assert_eq!(fresh[0].pci, Some(589));
+        assert_eq!(fresh[1].rat, "LTE");
+        assert_eq!(fresh[1].r#type, "intra");
+        assert_eq!(fresh[2].r#type, "inter");
+
+        // Stale extended radio falls back to None (AT fallback).
+        assert!(crate::qmi::nas::fresh_qrtr_neighbors(&dp, &ext, 1010, 90_000).is_none());
+        // Stale dataplane snapshot falls back to None.
+        assert!(crate::qmi::nas::fresh_qrtr_neighbors(&dp, &ext, 1050, 60_000).is_none());
     }
 }
 

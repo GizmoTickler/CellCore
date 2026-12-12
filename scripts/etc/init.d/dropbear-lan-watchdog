@@ -3,15 +3,15 @@
 # and while cellcored is in safe mode):
 # 1. Clears dropbear.@dropbear[0].Interface (avoiding OpenWrt S19dropbear BOOT=1 skip)
 #    and protects the cellular WAN with a firewall guard instead.
-# 2. Installs the cellular-WAN input guard: default deny on rmnet*/wwan*
-#    (see render_wan_guard), or only the SSH/80/443 drops when the owner opted
-#    out with /etc/cellcore/wan_default_deny.off.
+# 2. If `table inet cellcore` is active and enforces `cellcore:wan-mgmt-lock`,
+#    does nothing (never touches `table inet fw4`).
+#    Otherwise installs a minimal standalone `table inet cellcore_boot_guard`
+#    (removed by cellcored once `table inet cellcore` loads).
 # 3. Ensures dropbear is running on boot even if cellcored is stopped or absent.
 # 4. Self-heals /usr/sbin/cellcored from /etc/cellcore-rescue/cellcore.ipk if missing/0-byte.
 
 START=99
 
-WAN_GUARD_NFT=/etc/nftables.d/25-cellcore-ssh-lan.nft
 WAN_DENY_OFF=/etc/cellcore/wan_default_deny.off
 
 # The guard chain, byte for byte what cellcored writes
@@ -47,42 +47,30 @@ normalise_wan_guard() {
 		grep -v -e '^table ' -e '^chain ' -e '^}$' -e '^$'
 }
 
-# Load the guard into the running fw4 table in one nft transaction (no window
-# without rules), and keep the fw4 include in step so a later fw4 reload
-# brings back the same chain. An include fw4 refuses is never left behind.
-# The live chain is reloaded whenever its rules differ from the rendered ones
-# (compared rule by rule, not by a marker comment), so a chain an older build
-# left behind, or one edited or partly deleted by hand, is always replaced.
+# If `table inet cellcore` is already loaded and enforces `cellcore:wan-mgmt-lock`,
+# return immediately without touching `table inet fw4`.
+# Otherwise install a minimal standalone `table inet cellcore_boot_guard` in one
+# atomic nft transaction (which cellcored deletes once `table inet cellcore` loads).
 install_wan_guard() { # <port> <deny>
 	body=$(render_wan_guard "$1" "$2")
-	rewritten=0
-	if [ -d "$(dirname "$WAN_GUARD_NFT")" ]; then
-		cur=$(cat "$WAN_GUARD_NFT" 2>/dev/null)
-		if [ "$cur" != "$body" ]; then
-			prev=""
-			[ -f "$WAN_GUARD_NFT" ] && prev="$WAN_GUARD_NFT.prev.$$" && cp -p "$WAN_GUARD_NFT" "$prev"
-			printf '%s\n' "$body" > "$WAN_GUARD_NFT.tmp.$$" && mv -f "$WAN_GUARD_NFT.tmp.$$" "$WAN_GUARD_NFT"
-			if command -v fw4 >/dev/null 2>&1 && ! fw4 -q check >/dev/null 2>&1; then
-				if [ -n "$prev" ]; then mv -f "$prev" "$WAN_GUARD_NFT"; else rm -f "$WAN_GUARD_NFT"; fi
-				logger -t dropbear-lan-watchdog "fw4 refused the WAN guard include; previous include kept"
-				return 1
-			fi
-			rm -f "$prev"
-			rewritten=1
+	command -v nft >/dev/null 2>&1 || return 1
+	if nft list table inet cellcore >/dev/null 2>&1; then
+		if nft list chain inet cellcore input 2>/dev/null | grep -q 'cellcore:wan-mgmt-lock'; then
+			return 0
 		fi
+		logger -t dropbear-lan-watchdog "table inet cellcore active without cellcore:wan-mgmt-lock; installing boot guard"
 	fi
-	if command -v nft >/dev/null 2>&1 && nft list table inet fw4 >/dev/null 2>&1; then
-		live=$(nft list chain inet fw4 cellcore_ssh_wan_guard 2>/dev/null)
-		want=$(printf '%s\n' "$body" | normalise_wan_guard)
-		have=$(printf '%s\n' "$live" | normalise_wan_guard)
-		if [ "$rewritten" = 1 ] || [ -z "$live" ] || [ "$have" != "$want" ]; then
-			{
-				[ -n "$live" ] && echo "flush chain inet fw4 cellcore_ssh_wan_guard"
-				echo "table inet fw4 {"
-				printf '%s\n' "$body"
-				echo "}"
-			} | nft -f - 2>/dev/null || return 1
-		fi
+	live=$(nft list chain inet cellcore_boot_guard cellcore_ssh_wan_guard 2>/dev/null)
+	want=$(printf '%s\n' "$body" | normalise_wan_guard)
+	have=$(printf '%s\n' "$live" | normalise_wan_guard)
+	if [ -z "$live" ] || [ "$have" != "$want" ]; then
+		{
+			echo "table inet cellcore_boot_guard"
+			echo "flush table inet cellcore_boot_guard"
+			echo "table inet cellcore_boot_guard {"
+			printf '%s\n' "$body"
+			echo "}"
+		} | nft -f - 2>/dev/null || return 1
 	fi
 	return 0
 }
@@ -100,14 +88,19 @@ sanitize_port() {
 }
 
 enforce_wan_guard() {
-	port=$(sanitize_port "$(uci -q get dropbear.@dropbear[0].Port)")
+	port=22
+	if command -v uci >/dev/null 2>&1; then
+		port=$(sanitize_port "$(uci -q get dropbear.@dropbear[0].Port 2>/dev/null)")
+	fi
 	deny=1
 	[ -e "$WAN_DENY_OFF" ] && deny=0
-	if ! install_wan_guard "$port" "$deny" && [ "$deny" = 1 ]; then
-		# Never leave the cellular WAN without at least the port guard.
-		install_wan_guard "$port" 0 || true
+	if install_wan_guard "$port" "$deny"; then
+		return 0
 	fi
-	# Legacy firmware without fw4: the SSH/HTTP/HTTPS drops only.
+	if [ "$deny" = 1 ] && install_wan_guard "$port" 0; then
+		return 0
+	fi
+	# Legacy firmware without nftables: the SSH/HTTP/HTTPS drops only.
 	ports="$port"
 	for extra in 80 443; do
 		[ "$port" = "$extra" ] || ports="$ports $extra"
@@ -124,7 +117,7 @@ enforce_wan_guard() {
 }
 
 heal_once() {
-	if [ -n "$(uci -q get dropbear.@dropbear[0].Interface)" ]; then
+	if command -v uci >/dev/null 2>&1 && [ -n "$(uci -q get dropbear.@dropbear[0].Interface 2>/dev/null)" ]; then
 		uci -q delete dropbear.@dropbear[0].Interface
 		uci -q commit dropbear
 	fi

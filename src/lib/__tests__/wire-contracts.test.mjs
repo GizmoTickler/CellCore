@@ -1,0 +1,106 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
+import { join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const ROOT = resolve(fileURLToPath(import.meta.url), "../../../..");
+const SRC = join(ROOT, "src");
+const CONTRACTS = JSON.parse(readFileSync(join(ROOT, "tests/fixtures/wire-contracts.json"), "utf8"));
+
+function walkSrc(dir) {
+  const out = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const p = join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...walkSrc(p));
+    else if ((p.endsWith(".ts") || p.endsWith(".tsx")) && !p.includes("__tests__")) out.push(p);
+  }
+  return out;
+}
+
+test("UI response field accesses match Rust wire-contracts.json", () => {
+  assert.ok(Array.isArray(CONTRACTS.uiBindings) && CONTRACTS.uiBindings.length > 0);
+  for (const binding of CONTRACTS.uiBindings) {
+    const resp = CONTRACTS.responses[binding.endpoint];
+    assert.ok(resp, `Missing contract response for ${binding.endpoint}`);
+    const allowedTop = new Set(resp.keys);
+    const nested = resp.nestedKeys ?? {};
+    const txt = readFileSync(join(ROOT, binding.file), "utf8");
+    const esc = binding.expr.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const propRe = new RegExp(
+      `\\b${esc}(?:\\?\\.|\\.)([A-Za-z_][A-Za-z0-9_]*)(?:(?:\\?\\.|\\.)([A-Za-z_][A-Za-z0-9_]*))?`,
+      "g"
+    );
+    let hits = 0;
+    let m;
+    while ((m = propRe.exec(txt))) {
+      hits += 1;
+      const top = m[1];
+      const sub = m[2];
+      assert.ok(
+        allowedTop.has(top),
+        `${binding.file}: ${binding.expr}.${top} is not in ${binding.endpoint} keys [${[...allowedTop].join(", ")}]`
+      );
+      if (sub && Array.isArray(nested[top])) {
+        assert.ok(
+          nested[top].includes(sub),
+          `${binding.file}: ${binding.expr}.${top}.${sub} is not in ${binding.endpoint} nestedKeys.${top}`
+        );
+      }
+    }
+    assert.ok(hits > 0, `Expected at least one ${binding.expr}.* access in ${binding.file}`);
+  }
+});
+
+test("no v4.2.0 wire-schema drift regressions exist in src/", () => {
+  const files = walkSrc(SRC);
+  for (const rule of CONTRACTS.forbiddenPatterns) {
+    const re = new RegExp(rule.pattern);
+    for (const file of files) {
+      const txt = readFileSync(file, "utf8");
+      assert.equal(re.test(txt), false, `${relative(ROOT, file)}: ${rule.reason}`);
+    }
+  }
+});
+
+test("HTTP 428 confirmation flow accepts both confirm and requiredConfirm", () => {
+  const clientTxt = readFileSync(join(SRC, "lib/api/client.ts"), "utf8");
+  assert.match(clientTxt, /data\?\.confirm/);
+  assert.match(clientTxt, /data\?\.requiredConfirm/);
+});
+
+test("typed TypeScript API interfaces cover critical wire-contract fields", () => {
+  const sysApi = readFileSync(join(SRC, "lib/api/system.ts"), "utf8");
+  for (const key of ["installedVersion", "availableVersion", "daemonVersion", "updateAvailable", "zones", "ntp", "servers", "passwordAuth", "rootPasswordAuth"]) {
+    assert.ok(new RegExp(`\\b${key}\\b`).test(sysApi), `src/lib/api/system.ts missing typed field ${key}`);
+  }
+  const dpApi = readFileSync(join(SRC, "lib/api/dataplane.ts"), "utf8");
+  for (const key of ["ipv4", "ipv6", "rules", "interfaces", "staticRoutes", "action: \"up\" | \"down\" | \"renew\""]) {
+    assert.ok(dpApi.includes(key), `src/lib/api/dataplane.ts missing typed contract ${key}`);
+  }
+});
+
+test("dev mock fixtures match wire-contracts.json keys for covered endpoints", async () => {
+  const { viewRoutes } = await import("../../../scripts/dev/fixtures/views.mjs");
+  const { sysadminRoutes } = await import("../../../scripts/dev/fixtures/system-admin.mjs");
+  const ctx = { now: Date.now(), version: "4.2.0", scenario: "normal", url: new URL("http://localhost/") };
+  const evalRoute = (handler) => (typeof handler === "function" ? handler(ctx) : handler);
+
+  const pairs = [
+    ["GET /api/v1/system/ota", evalRoute(viewRoutes["/api/v1/system/ota"])],
+    ["GET /api/v1/admin/system", evalRoute(sysadminRoutes["/api/v1/admin/system"])],
+    ["GET /api/v1/admin/system/timezones", evalRoute(sysadminRoutes["/api/v1/admin/system/timezones"])],
+    ["GET /api/v1/admin/access", evalRoute(sysadminRoutes["/api/v1/admin/access"])],
+    ["GET /api/v1/admin/network/interfaces", evalRoute(sysadminRoutes["/api/v1/admin/network/interfaces"])],
+    ["GET /api/v1/admin/network/routes", evalRoute(sysadminRoutes["/api/v1/admin/network/routes"])],
+    ["GET /api/v1/admin/network/static-routes", evalRoute(sysadminRoutes["/api/v1/admin/network/static-routes"])],
+    ["GET /api/v1/security/audit", evalRoute(sysadminRoutes["/api/v1/security/audit"])],
+  ];
+
+  for (const [endpoint, payload] of pairs) {
+    const spec = CONTRACTS.responses[endpoint];
+    for (const k of spec.keys) {
+      assert.ok(k in payload, `Mock fixture for ${endpoint} missing key ${k}`);
+    }
+  }
+});
