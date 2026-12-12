@@ -4,6 +4,7 @@ import {
   Activity,
   Archive,
   Bell,
+  Compass,
   Cpu,
   FileText,
   HardDrive,
@@ -31,6 +32,7 @@ import {
 import { formatBinaryBytes, NO_DATA } from "@/lib/format";
 import { QueryErrorBanner } from "@/components/ui";
 import { MetricTile, StatusPill, StudioCard, StudioSplit } from "@/components/shell/OrbitalPrimitives";
+import { useGatewayStore } from "@/stores/gateway-store";
 import { useSubRoute } from "@/stores/route-store";
 import { useToastStore } from "@/stores/toast-store";
 import { AdminOsSheets, type AdminOsSheetMode } from "./vault/AdminOsSheets";
@@ -47,6 +49,7 @@ const n = (v: unknown): number | null => (typeof v === "number" && Number.isFini
 export function VaultOsPage() {
   const qc = useQueryClient();
   const push = useToastStore((st) => st.push);
+  const openWizard = useGatewayStore((st) => st.openWizard);
   const [subRoute] = useSubRoute(
     "/appliance",
     ["overview", "ota", "ab", "acme", "totp", "tokens", "security", "identity", "linkwatch", "alerts", "sms", "audit", "backup", "os", "admin", "prefs"] as const,
@@ -135,8 +138,12 @@ export function VaultOsPage() {
           </button>
         }
       >
-        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-          {checks.map((c) => {
+        <div className="grid min-h-[260px] grid-cols-1 gap-2 sm:grid-cols-2">
+          {secQ.isLoading && checks.length === 0
+            ? Array.from({ length: 8 }).map((_, i) => (
+                <div key={i} className="h-[62px] rounded-xl border border-rule bg-raised/40" aria-hidden />
+              ))
+            : checks.map((c) => {
             const id = s(c.id);
             const status = s(c.status, "warn");
             const fix = typeof c.fixAction === "string" && c.fixAction ? c.fixAction : null;
@@ -222,7 +229,7 @@ export function VaultOsPage() {
                 <span className="tabular">{n(activeCert.daysRemaining) != null ? `${activeCert.daysRemaining}d` : "Self"}</span>
               </StatusPill>
             </div>
-            <span className="mt-1 truncate font-mono text-[11px] text-muted">{s(activeCert.issuer, "Configure GTS / DNS-01")}</span>
+            <span className="mt-1 truncate font-mono text-[11px] text-muted">{s(activeCert.issuer, "Configure ACME / DNS-01")}</span>
           </button>
 
           <button type="button" onClick={() => setVaultSheet("totp")} className="og-card flex flex-col items-start p-3 text-left hover:border-rule-strong">
@@ -283,7 +290,7 @@ export function VaultOsPage() {
               </StatusPill>
             </div>
             <span className="mt-1 text-[11px] text-muted">
-              {notQ.data?.enabled ? "Webhooks active" : "Configure webhooks & SMS"}
+              {Boolean(rec(notQ.data?.config).enabled ?? notQ.data?.enabled) ? "Alert sinks active" : "Configure webhooks, ntfy, SMTP & SMS"}
             </span>
           </button>
         </div>
@@ -296,7 +303,7 @@ export function VaultOsPage() {
   const inspectorCol = (
     <StudioCard
       title="Appliance OS, Audit & Backup"
-      subtitle="OpenWrt system control, diagnostics, Prometheus metrics & config bundles"
+      subtitle="Appliance OS control, diagnostics, Prometheus metrics & config bundles"
       badge={safeMode.active ? <StatusPill tone="warn">SAFE MODE</StatusPill> : undefined}
     >
       <div className="mb-3 grid grid-cols-2 gap-2">
@@ -312,6 +319,12 @@ export function VaultOsPage() {
         />
       </div>
       <div className="space-y-2">
+        <button type="button" onClick={() => openWizard()} className="og-btn og-btn-primary w-full justify-between">
+          <span className="inline-flex items-center gap-2">
+            <Compass className="h-4 w-4" aria-hidden />
+            Run Setup Wizard
+          </span>
+        </button>
         <button type="button" onClick={() => setAdminSheet("audit")} className="og-btn w-full justify-between">
           <span className="inline-flex items-center gap-2">
             <FileText className="h-4 w-4 text-accent" aria-hidden />

@@ -73,6 +73,14 @@ impl ModemVendorHal for QuectelHal {
             None => Some(format!("AT+QNWCFG=\"{k}\"")),
         }
     }
+
+    fn ca_query_command(&self) -> Option<&'static str> {
+        Some("AT+QCAINFO")
+    }
+
+    fn parse_ca_response(&self, resp: &str) -> Vec<crate::parsers::CarrierComponent> {
+        crate::parsers::parse_carrier_aggregation(resp)
+    }
 }
 
 #[cfg(test)]
@@ -121,5 +129,6 @@ mod tests {
             hal.qnwcfg_command("event_a3_offset", Some("0")).as_deref(),
             Some("AT+QNWCFG=\"event_a3_offset\",0")
         );
+        assert_eq!(hal.ca_query_command(), Some("AT+QCAINFO"));
     }
 }

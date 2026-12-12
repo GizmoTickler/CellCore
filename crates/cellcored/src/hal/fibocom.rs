@@ -80,6 +80,14 @@ impl ModemVendorHal for FibocomHal {
         };
         Ok(vec![format!("AT+GTRAT={code}")])
     }
+
+    fn ca_query_command(&self) -> Option<&'static str> {
+        Some("AT+GTCCINFO?")
+    }
+
+    fn parse_ca_response(&self, resp: &str) -> Vec<crate::parsers::CarrierComponent> {
+        crate::parsers::parse_fibocom_gtccinfo_carriers(resp)
+    }
 }
 
 #[cfg(test)]
@@ -128,5 +136,6 @@ mod tests {
             FibocomHal::gtact_command(17, &[2, 66], &[41, 71]),
             "AT+GTACT=17,,,102,166,541,571"
         );
+        assert_eq!(hal.ca_query_command(), Some("AT+GTCCINFO?"));
     }
 }

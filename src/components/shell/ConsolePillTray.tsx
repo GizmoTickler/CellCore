@@ -28,11 +28,11 @@ import { StatusPill } from "./OrbitalPrimitives";
 
 export type TrayTab = "at" | "events" | "speedtest" | "diag";
 
-const TABS: Array<{ id: TrayTab; label: string; icon: typeof Terminal }> = [
-  { id: "at", label: "AT / QMI Console", icon: Terminal },
-  { id: "events", label: "RF Events & Syslog", icon: Activity },
-  { id: "speedtest", label: "Inline Speedtest", icon: Gauge },
-  { id: "diag", label: "Ping / MTR & LinkWatch", icon: Wifi },
+const TABS: Array<{ id: TrayTab; label: string; shortLabel: string; icon: typeof Terminal }> = [
+  { id: "at", label: "AT / QMI Console", shortLabel: "AT", icon: Terminal },
+  { id: "events", label: "RF Events & Syslog", shortLabel: "Logs", icon: Activity },
+  { id: "speedtest", label: "Inline Speedtest", shortLabel: "Speed", icon: Gauge },
+  { id: "diag", label: "Ping / MTR & LinkWatch", shortLabel: "Diag", icon: Wifi },
 ];
 
 export function ConsolePillTray({
@@ -187,11 +187,12 @@ export function ConsolePillTray({
   }
 
   return (
-    <div className="fixed inset-x-0 bottom-0 z-40 px-2 pb-2 sm:px-4">
-      <div className="og-glass mx-auto max-w-[1600px] overflow-hidden rounded-2xl">
+    <div className="og-bottom-mask pointer-events-none fixed inset-x-0 bottom-0 z-40 px-2 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] sm:px-4">
+      <div className="og-glass pointer-events-auto mx-auto max-w-[1600px] overflow-hidden rounded-2xl">
         {/* Persistent 52px Pill Bar */}
-        <div className="flex h-[52px] items-center justify-between gap-2 px-3">
-          <div className="no-scrollbar flex items-center gap-1 overflow-x-auto">
+        <div className="flex h-[52px] items-center justify-between gap-2 px-2.5 sm:px-3">
+          {/* Desktop 4-tab pill bar */}
+          <div className="no-scrollbar hidden items-center gap-1 overflow-x-auto sm:flex">
             {TABS.map((t) => {
               const Icon = t.icon;
               const active = open && activeTab === t.id;
@@ -214,8 +215,48 @@ export function ConsolePillTray({
               );
             })}
           </div>
-          <div className="flex shrink-0 items-center gap-2">
-            <span className="hidden text-[11px] text-muted md:inline font-mono">
+
+          {/* Mobile (<640px) non-clipping compact bar / 4-column expanded tab strip */}
+          {!open ? (
+            <button
+              type="button"
+              onClick={onToggle}
+              className="inline-flex min-w-0 flex-1 items-center gap-1.5 rounded-xl px-1.5 py-1.5 text-left text-xs font-medium text-ink transition hover:bg-fill sm:hidden"
+            >
+              <Terminal className="h-3.5 w-3.5 shrink-0 text-accent" aria-hidden />
+              <span className="truncate">Console, Speedtest &amp; Logs</span>
+            </button>
+          ) : (
+            <div className="grid flex-1 grid-cols-4 gap-1 sm:hidden">
+              {TABS.map((t) => {
+                const Icon = t.icon;
+                const active = activeTab === t.id;
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    title={t.label}
+                    onClick={() => onSelectTab(t.id)}
+                    className={cn(
+                      "inline-flex h-8 min-w-0 items-center justify-center gap-1 rounded-xl px-1 text-[11px] font-medium transition",
+                      active ? "bg-accent text-on-accent" : "text-ink-2 hover:bg-fill"
+                    )}
+                  >
+                    <Icon className="h-3 w-3 shrink-0" aria-hidden />
+                    <span className="truncate">{t.shortLabel}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+            {!open && (
+              <StatusPill tone="neutral" mono className="!px-2 !py-0.5 text-[10px] sm:hidden">
+                {modem?.serving?.rat ?? "—"}
+              </StatusPill>
+            )}
+            <span className="hidden font-mono text-[11px] text-muted md:inline">
               QRTR: {modem?.serving?.rat ?? "—"}
             </span>
             <button
@@ -223,7 +264,7 @@ export function ConsolePillTray({
               onClick={onToggle}
               aria-expanded={open}
               aria-label={open ? "Collapse Tray" : "Expand AT & RF Tray"}
-              className="og-btn og-btn-sm"
+              className="og-btn og-btn-sm !px-2 sm:!px-2.5"
             >
               <span className="hidden sm:inline">{open ? "Collapse Tray" : "Expand AT & RF Tray"}</span>
               {open ? <ChevronDown className="h-3.5 w-3.5" aria-hidden /> : <ChevronUp className="h-3.5 w-3.5" aria-hidden />}

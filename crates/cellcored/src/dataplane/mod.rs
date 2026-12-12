@@ -37,7 +37,10 @@ use crate::{
     netlink::{self, NetlinkAddr, NetlinkLink, NetlinkRoute},
     qmi::{
         ServiceEndpoint,
-        nas::{RfBandEntry, SignalInfoSnapshot, SysInfoSnapshot},
+        nas::{
+            CqiInfoSnapshot, LteCphyCaInfo, RfBandEntry, RrcStateSnapshot, SignalInfoSnapshot,
+            SysInfoSnapshot,
+        },
         uim::UimCardStatus,
         wda::{self, WdaDataFormat},
         wds::{PktSrvcStatus, WdsProfileSummary, WdsRuntimeSettings},
@@ -338,6 +341,10 @@ pub struct QrtrRadioSnapshot {
     pub nr5g_snr_db: Option<f32>,
     pub endc_available: Option<bool>,
     pub restrict_dcnr: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rrc_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cqi: Option<u8>,
 }
 
 /// Build a `QrtrRadioSnapshot` from live QMI `DMS`/`UIM`/`NAS` responses.
@@ -406,6 +413,8 @@ pub(crate) fn build_qrtr_radio_snapshot(
         nr5g_snr_db: nas_signal.and_then(|s| s.nr5g_snr_db),
         endc_available: nas_sys.and_then(|s| s.endc_available),
         restrict_dcnr: nas_sys.and_then(|s| s.restrict_dcnr),
+        rrc_state: None,
+        cqi: None,
     }
 }
 
@@ -457,6 +466,12 @@ pub struct DataplaneSnapshot {
     pub nas_sys: Option<SysInfoSnapshot>,
     pub nas_signal: Option<SignalInfoSnapshot>,
     pub nas_bands: Vec<RfBandEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nas_rrc_state: Option<RrcStateSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nas_cqi: Option<CqiInfoSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nas_lte_cphy_ca: Option<LteCphyCaInfo>,
     pub wda_format: Option<WdaDataFormat>,
     pub wds_v4: WdsFamilySnapshot,
     pub wds_v6: WdsFamilySnapshot,

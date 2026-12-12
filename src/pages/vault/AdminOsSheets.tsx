@@ -1,24 +1,18 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, Download, Trash2, Upload } from "lucide-react";
+import { Search, Trash2 } from "lucide-react";
 import {
   addAdminSshKey,
-  applyConfigBackup,
   completeSetup,
   deleteAdminSshKey,
-  exportConfigBackup,
   getAdminAccess,
   getAdminProcesses,
   getAdminSystem,
   getAdminTimezones,
-  getAuditLog,
-  getDiagnosticsSnapshot,
   getMaintenance,
-  getMetricsText,
   getSafeMode,
   getSystemInternals,
   getSystemSettings,
-  previewConfigBackup,
   rebootSystem,
   resetSetup,
   runReconcile,
@@ -28,13 +22,15 @@ import {
   saveSystemSettings,
   setUsbGadget,
   signalAdminProcess,
-  type ConfigBackupPreviewResponse,
 } from "@/lib/api";
 import { NO_DATA } from "@/lib/format";
-import { InspectorSheet, QueryErrorBanner } from "@/components/ui";
-import { InlineConfirmBox, StatusPill } from "@/components/shell/OrbitalPrimitives";
+import { CopyButton, InspectorSheet, QueryErrorBanner } from "@/components/ui";
+import { InlineConfirmBox } from "@/components/shell/OrbitalPrimitives";
 import { useReconnectStore } from "@/stores/reconnect-store";
 import { useToastStore } from "@/stores/toast-store";
+import { AdminAuditPanel } from "./AdminAuditPanel";
+import { AdminBackupPanel } from "./AdminBackupPanel";
+import { TimezoneCombobox } from "./TimezoneCombobox";
 
 export type AdminOsSheetMode = "audit" | "backup" | "internals" | "openwrt";
 type OsSub = "sys" | "ssh" | "proc";
@@ -51,14 +47,6 @@ export function AdminOsSheets({ open, mode, onClose }: { open: boolean; mode: Ad
   const [busy, setBusy] = useState<string | null>(null);
   const [osTab, setOsTab] = useState<OsSub>("sys");
 
-  const [metricsPreview, setMetricsPreview] = useState("");
-  const [diagPreview, setDiagPreview] = useState("");
-  const [includeIds, setIncludeIds] = useState(false);
-  const [bundleJson, setBundleJson] = useState<string>("");
-  const [bundleParsed, setBundleParsed] = useState<unknown>(null);
-  const [diffPreview, setDiffPreview] = useState<ConfigBackupPreviewResponse | null>(null);
-  const [selItems, setSelItems] = useState<string[]>([]);
-
   const [confirmReboot, setConfirmReboot] = useState(false);
   const [rebootPhrase, setRebootPhrase] = useState("");
   const [schedReboot, setSchedReboot] = useState(false);
@@ -69,8 +57,8 @@ export function AdminOsSheets({ open, mode, onClose }: { open: boolean; mode: Ad
   const [timezone, setTimezone] = useState("UTC");
   const [ntpEnabled, setNtpEnabled] = useState(true);
   const [sshKey, setSshKey] = useState("");
+  const [procQuery, setProcQuery] = useState("");
 
-  const audQ = useQuery({ queryKey: ["audit-log"], queryFn: () => getAuditLog<Rec>("?limit=40"), enabled: open && mode === "audit" });
   const intQ = useQuery({ queryKey: ["sys-internals"], queryFn: () => getSystemInternals<Rec>(), enabled: open && mode === "internals" });
   const maintQ = useQuery({ queryKey: ["sys-maint"], queryFn: () => getMaintenance<Rec>(), enabled: open && mode === "internals" });
   const safeQ = useQuery({ queryKey: ["sys-safemode"], queryFn: () => getSafeMode<Rec>(), enabled: open && mode === "internals" });
@@ -111,24 +99,14 @@ export function AdminOsSheets({ open, mode, onClose }: { open: boolean; mode: Ad
     }
   };
 
-  async function onUploadBundle(file: File | undefined) {
-    if (!file) return;
-    setBusy("preview-bak");
-    try {
-      const text = await file.text();
-      const parsed = JSON.parse(text) as unknown;
-      const preview = await previewConfigBackup(text);
-      setBundleJson(text);
-      setBundleParsed(parsed);
-      setDiffPreview(preview);
-      setSelItems(preview.items.filter((i) => i.present && i.changed && !i.isRadio).map((i) => i.id));
-      push("Bundle validated and diffed", "success");
-    } catch (e) {
-      push("Bundle preview failed", "error", e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(null);
-    }
-  }
+  const allProcs = arr(procQ.data?.processes);
+  const filteredProcs = useMemo(() => {
+    const q = procQuery.trim().toLowerCase();
+    if (!q) return allProcs;
+    return allProcs.filter((p) =>
+      [s(p.pid), s(p.name), s(p.cmd ?? p.command), s(p.user), s(p.state)].join(" ").toLowerCase().includes(q)
+    );
+  }, [allProcs, procQuery]);
 
   const titles: Record<AdminOsSheetMode, string> = {
     audit: "Audit Log, Diagnostics & Metrics",
@@ -141,177 +119,8 @@ export function AdminOsSheets({ open, mode, onClose }: { open: boolean; mode: Ad
 
   return (
     <InspectorSheet open={open} onClose={onClose} title={titles[mode]} widthClass="md:w-[560px] lg:w-[640px]">
-      {mode === "audit" && (
-        <div className="space-y-4">
-          <QueryErrorBanner title="Audit log unavailable" error={audQ.error} onRetry={() => void audQ.refetch()} />
-          <div className="flex flex-wrap gap-2">
-            <button
-              type="button"
-              disabled={busy != null}
-              onClick={async () => {
-                setBusy("metrics");
-                try {
-                  setMetricsPreview((await getMetricsText()).slice(0, 2400));
-                  push("Prometheus metrics fetched", "success");
-                } catch (e) {
-                  push("Metrics fetch failed", "error", e instanceof Error ? e.message : String(e));
-                } finally {
-                  setBusy(null);
-                }
-              }}
-              className="og-btn og-btn-sm"
-            >
-              Preview /metrics
-            </button>
-            <button
-              type="button"
-              disabled={busy != null}
-              onClick={async () => {
-                setBusy("diag");
-                try {
-                  setDiagPreview(JSON.stringify(await getDiagnosticsSnapshot<Rec>(), null, 2).slice(0, 2400));
-                  push("Diagnostics snapshot captured", "success");
-                } catch (e) {
-                  push("Snapshot failed", "error", e instanceof Error ? e.message : String(e));
-                } finally {
-                  setBusy(null);
-                }
-              }}
-              className="og-btn og-btn-sm"
-            >
-              Diagnostics Snapshot
-            </button>
-          </div>
-          {metricsPreview && <pre className="max-h-40 overflow-auto rounded-xl border border-rule bg-fill/60 p-2.5 font-mono text-[11px] text-ink-2">{metricsPreview}</pre>}
-          {diagPreview && <pre className="max-h-40 overflow-auto rounded-xl border border-rule bg-fill/60 p-2.5 font-mono text-[11px] text-ink-2">{diagPreview}</pre>}
-          <div className="space-y-1.5">
-            <div className="text-xs font-semibold text-ink">Recent Audit Entries ({arr(audQ.data?.entries).length})</div>
-            <div className="max-h-72 space-y-1 overflow-y-auto">
-              {arr(audQ.data?.entries).map((e, idx) => (
-                <div key={idx} className="rounded-lg border border-rule px-2.5 py-1.5 text-xs">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="truncate font-mono text-ink">{s(e.method)} {s(e.route)}</span>
-                    <StatusPill tone={Number(e.status) >= 400 ? "bad" : "good"} mono>{s(e.status, "200")}</StatusPill>
-                  </div>
-                  <div className="text-[11px] text-muted"><span className="font-mono">{s(e.peer)}</span> · {s(e.summary)}</div>
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
-      )}
-
-      {mode === "backup" && (
-        <div className="space-y-4 text-xs">
-          <div className="space-y-2 rounded-xl border border-rule bg-fill/50 p-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="font-semibold text-ink">Export Declarative JSON Bundle</span>
-              <button
-                type="button"
-                disabled={busy != null}
-                onClick={async () => {
-                  setBusy("dl-bak");
-                  try {
-                    const blob = await exportConfigBackup(includeIds);
-                    const url = URL.createObjectURL(blob);
-                    const a = document.createElement("a");
-                    a.href = url;
-                    a.download = `cellcore-config-${Date.now()}.json`;
-                    a.click();
-                    URL.revokeObjectURL(url);
-                    push("JSON config bundle exported", "success");
-                  } catch (e) {
-                    push("Export failed", "error", e instanceof Error ? e.message : String(e));
-                  } finally {
-                    setBusy(null);
-                  }
-                }}
-                className="og-btn og-btn-primary og-btn-sm"
-              >
-                <Download className="h-3.5 w-3.5" aria-hidden /> Export JSON
-              </button>
-            </div>
-            <label className="flex items-center gap-2 text-ink-2">
-              <input type="checkbox" checked={includeIds} onChange={(e) => setIncludeIds(e.target.checked)} />
-              Include SIM ICCID/IMEI identifiers in profile export (credentials are never exported)
-            </label>
-          </div>
-
-          <div className="space-y-2.5 rounded-xl border border-rule p-3">
-            <div className="flex items-center gap-1.5 font-semibold text-ink">
-              <Upload className="h-3.5 w-3.5 text-accent" aria-hidden /> Dry-Run Diff Preview &amp; Selective Restore
-            </div>
-            <input type="file" accept=".json,application/json" onChange={(e) => void onUploadBundle(e.target.files?.[0])} className="og-input" />
-            {diffPreview && (
-              <div className="space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-fill/60 px-2.5 py-1.5 font-mono text-[11px]">
-                  <span>v{diffPreview.bundle.appVersion} · {diffPreview.bundle.profiles} profiles</span>
-                  <StatusPill tone={diffPreview.failoverActive ? "warn" : "good"}>
-                    {diffPreview.failoverActive ? "Failover Active (Restore Blocked)" : "Ready"}
-                  </StatusPill>
-                </div>
-                {diffPreview.failoverActive && (
-                  <div className="flex items-center gap-2 rounded-lg border border-warn/50 bg-warn-soft p-2 text-warn-ink">
-                    <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden />
-                    Restore is refused while WAN failover is active.
-                  </div>
-                )}
-                <div className="max-h-56 space-y-1 overflow-y-auto">
-                  {diffPreview.items.map((item) => {
-                    const checked = selItems.includes(item.id);
-                    return (
-                      <label key={item.id} className="flex items-start justify-between gap-2 rounded-lg border border-rule px-2.5 py-1.5">
-                        <div className="flex items-start gap-2">
-                          <input
-                            type="checkbox"
-                            disabled={!item.present}
-                            checked={checked}
-                            onChange={() =>
-                              setSelItems((prev) => (prev.includes(item.id) ? prev.filter((x) => x !== item.id) : [...prev, item.id]))
-                            }
-                          />
-                          <div>
-                            <div className="font-medium text-ink">
-                              {item.label} {item.isRadio && <StatusPill tone="warn" mono>Radio</StatusPill>}
-                            </div>
-                            <div className="text-[11px] text-muted">{item.summary}</div>
-                          </div>
-                        </div>
-                        <StatusPill tone={item.changed ? "accent" : "neutral"}>{item.changed ? "Diff" : "Same"}</StatusPill>
-                      </label>
-                    );
-                  })}
-                </div>
-                <div className="flex justify-end">
-                  <button
-                    type="button"
-                    disabled={busy != null || selItems.length === 0 || !bundleJson || diffPreview.failoverActive}
-                    onClick={() =>
-                      void act(
-                        "apply-bak",
-                        async () => {
-                          await applyConfigBackup({ bundle: bundleParsed, items: selItems });
-                          if (selItems.some((id) => id.startsWith("radio.") || id === "network" || id === "dataplane")) {
-                            useReconnectStore.getState().begin({
-                              title: "Applying restored configuration",
-                              detail: "Reconciling restored network and radio sections.",
-                            });
-                          }
-                        },
-                        `Restored ${selItems.length} section(s)`,
-                        [["sys-settings"], ["dataplane-firewall"], ["dataplane-lan"]]
-                      )
-                    }
-                    className="og-btn og-btn-danger og-btn-sm"
-                  >
-                    Apply {selItems.length} Selected Section(s)
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
+      {mode === "audit" && <AdminAuditPanel open={open} />}
+      {mode === "backup" && <AdminBackupPanel />}
 
       {mode === "internals" && (
         <div className="space-y-4">
@@ -363,7 +172,10 @@ export function AdminOsSheets({ open, mode, onClose }: { open: boolean; mode: Ad
               </button>
             </div>
             <div className="flex gap-2 pt-1">
-              <select value={tempUnit} onChange={(e) => setTempUnit(e.target.value)} className="og-input"><option value="celsius">Celsius (°C)</option><option value="fahrenheit">Fahrenheit (°F)</option></select>
+              <select value={tempUnit} onChange={(e) => setTempUnit(e.target.value)} className="og-input">
+                <option value="celsius">Celsius (°C)</option>
+                <option value="fahrenheit">Fahrenheit (°F)</option>
+              </select>
               <button type="button" disabled={busy != null} onClick={() => void act("set", () => saveSystemSettings({ temperatureUnit: tempUnit }), "Preferences saved", [["sys-settings"]])} className="og-btn og-btn-sm shrink-0">Save Units</button>
             </div>
           </div>
@@ -407,18 +219,38 @@ export function AdminOsSheets({ open, mode, onClose }: { open: boolean; mode: Ad
           </div>
 
           {osTab === "sys" && (
-            <div className="space-y-2.5">
-              <QueryErrorBanner title="System config unavailable" error={sysQ.error} onRetry={() => void sysQ.refetch()} />
-              <input value={hostname} onChange={(e) => setHostname(e.target.value)} placeholder="Hostname" className="og-input font-mono" />
-              <select value={timezone} onChange={(e) => setTimezone(e.target.value)} className="og-input font-mono">
-                {!(tzQ.data?.zones ?? []).includes(timezone) && <option value={timezone}>{timezone}</option>}
-                {(tzQ.data?.zones ?? []).map((zone) => <option key={zone} value={zone}>{zone}</option>)}
-              </select>
-              <label className="flex items-center gap-2 text-xs text-ink"><input type="checkbox" checked={ntpEnabled} onChange={(e) => setNtpEnabled(e.target.checked)} />Enable NTP Client</label>
+            <div className="space-y-2.5 text-xs">
+              <QueryErrorBanner title="System config unavailable" error={sysQ.error ?? tzQ.error} onRetry={() => { void sysQ.refetch(); void tzQ.refetch(); }} />
+              <label className="block space-y-1">
+                <span className="text-muted">Hostname</span>
+                <input value={hostname} onChange={(e) => setHostname(e.target.value)} placeholder="cellcore-gw" className="og-input font-mono" />
+              </label>
+              <div className="space-y-1">
+                <span className="block text-muted">IANA Timezone ({tzQ.data?.zones?.length ?? 0} zones)</span>
+                <TimezoneCombobox value={timezone} zones={tzQ.data?.zones ?? []} onChange={setTimezone} />
+              </div>
+              <label className="flex items-center gap-2 text-ink">
+                <input type="checkbox" checked={ntpEnabled} onChange={(e) => setNtpEnabled(e.target.checked)} />
+                Enable NTP Client
+              </label>
               <button
                 type="button"
                 disabled={busy != null}
-                onClick={() => void act("ow-sys", () => saveAdminSystem({ hostname: hostname.trim(), zonename: timezone, ntpEnabled, ntpServer: Boolean(sysQ.data?.ntp?.server), ntpServers: sysQ.data?.ntp?.servers ?? [] }), "System settings saved", [["ow-sys"]])}
+                onClick={() =>
+                  void act(
+                    "ow-sys",
+                    () =>
+                      saveAdminSystem({
+                        hostname: hostname.trim(),
+                        zonename: timezone,
+                        ntpEnabled,
+                        ntpServer: Boolean(sysQ.data?.ntp?.server),
+                        ntpServers: sysQ.data?.ntp?.servers ?? [],
+                      }),
+                    "System settings saved",
+                    [["ow-sys"]]
+                  )
+                }
                 className="og-btn og-btn-primary og-btn-sm"
               >
                 Save Hostname &amp; Timezone
@@ -437,7 +269,14 @@ export function AdminOsSheets({ open, mode, onClose }: { open: boolean; mode: Ad
                     <button
                       type="button"
                       disabled={busy != null}
-                      onClick={() => void act("db", () => saveAdminDropbear({ id: inst.id, port: String(inst.port), passwordAuth: !pwOn, rootPasswordAuth: !pwOn, interface: inst.interface ?? "" }), "SSH config updated", [["ow-acc"]])}
+                      onClick={() =>
+                        void act(
+                          "db",
+                          () => saveAdminDropbear({ id: inst.id, port: String(inst.port), passwordAuth: !pwOn, rootPasswordAuth: !pwOn, interface: inst.interface ?? "" }),
+                          "SSH config updated",
+                          [["ow-acc"]]
+                        )
+                      }
                       className="og-btn og-btn-sm"
                     >
                       Toggle Password Auth
@@ -450,24 +289,79 @@ export function AdminOsSheets({ open, mode, onClose }: { open: boolean; mode: Ad
                 <button type="button" disabled={busy != null || !sshKey.trim()} onClick={() => void act("ssh-add", () => addAdminSshKey({ key: sshKey.trim() }), "SSH key added", [["ow-acc"]]).then(() => setSshKey(""))} className="og-btn og-btn-primary og-btn-sm shrink-0">Add Key</button>
               </div>
               {(accQ.data?.keys ?? []).map((k) => (
-                <div key={k.fingerprint || String(k.line)} className="flex items-center justify-between rounded-lg border border-rule px-2.5 py-1.5 text-xs">
+                <div key={k.fingerprint || String(k.line)} className="flex items-center justify-between gap-2 rounded-lg border border-rule px-2.5 py-1.5 text-xs">
                   <span className="truncate font-mono">{k.comment || k.fingerprint}</span>
-                  <button type="button" disabled={busy != null} onClick={() => void act(`ssh-del-${k.fingerprint}`, () => deleteAdminSshKey({ fingerprint: k.fingerprint }), "SSH key deleted", [["ow-acc"]])} className="og-btn og-btn-ghost og-btn-sm text-bad-ink"><Trash2 className="h-3.5 w-3.5" /></button>
+                  <div className="flex shrink-0 items-center gap-1">
+                    {k.fingerprint && <CopyButton value={k.fingerprint} label="FP" />}
+                    <button type="button" disabled={busy != null} onClick={() => void act(`ssh-del-${k.fingerprint}`, () => deleteAdminSshKey({ fingerprint: k.fingerprint }), "SSH key deleted", [["ow-acc"]])} className="og-btn og-btn-ghost og-btn-sm text-bad-ink" aria-label="Delete SSH key"><Trash2 className="h-3.5 w-3.5" /></button>
+                  </div>
                 </div>
               ))}
             </div>
           )}
 
           {osTab === "proc" && (
-            <div className="space-y-1.5">
+            <div className="space-y-2 text-xs">
               <QueryErrorBanner title="Processes unavailable" error={procQ.error} onRetry={() => void procQ.refetch()} />
-              <div className="max-h-72 space-y-1 overflow-y-auto">
-                {arr(procQ.data?.processes).slice(0, 30).map((p) => (
-                  <div key={s(p.pid)} className="flex items-center justify-between gap-2 rounded-lg border border-rule px-2.5 py-1.5 text-xs">
-                    <span className="truncate font-mono"><span className="tabular text-muted">{s(p.pid)}</span> {s(p.command ?? p.name)}</span>
-                    <button type="button" disabled={busy != null} onClick={() => void act(`sig-${s(p.pid)}`, () => signalAdminProcess({ pid: Number(p.pid), signal: "TERM", starttime: Number(p.starttime ?? 0) }), `Sent SIGTERM to ${s(p.pid)}`, [["ow-proc"]])} className="og-btn og-btn-danger og-btn-sm shrink-0">TERM</button>
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-ink">
+                  Processes (<span className="tabular">{filteredProcs.length}</span> / <span className="tabular">{allProcs.length}</span>)
+                </span>
+                {Array.isArray(procQ.data?.load) && (
+                  <span className="tabular font-mono text-[11px] text-muted">
+                    Load: {(procQ.data.load as string[]).join(" ")}
+                  </span>
+                )}
+              </div>
+              <div className="relative flex items-center">
+                <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-muted" aria-hidden />
+                <input
+                  value={procQuery}
+                  onChange={(e) => setProcQuery(e.target.value)}
+                  placeholder="Filter by PID, command, user…"
+                  className="og-input pl-8 font-mono text-xs"
+                />
+              </div>
+              <div className="max-h-96 space-y-1 overflow-y-auto">
+                {filteredProcs.map((p) => {
+                  const cmdText = s(p.cmd ?? p.command) || s(p.name);
+                  const copyVal = `${s(p.pid)} ${cmdText}`.trim();
+                  return (
+                    <div key={s(p.pid)} className="flex items-center justify-between gap-2 rounded-lg border border-rule px-2.5 py-1.5">
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate font-mono text-ink" title={cmdText}>
+                          <span className="tabular text-muted">{s(p.pid)}</span> {cmdText}
+                        </div>
+                        <div className="tabular font-mono text-[10px] text-muted">
+                          {s(p.user, "root")} · CPU {s(p.cpu, "0")}% · RSS {s(p.rssKb, "0")} KiB
+                        </div>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1">
+                        <CopyButton value={copyVal} label="PID" />
+                        <button
+                          type="button"
+                          disabled={busy != null || p.guard === "blocked"}
+                          onClick={() =>
+                            void act(
+                              `sig-${s(p.pid)}`,
+                              () => signalAdminProcess({ pid: Number(p.pid), signal: "TERM", starttime: Number(p.starttime ?? 0) }),
+                              `Sent SIGTERM to ${s(p.pid)}`,
+                              [["ow-proc"]]
+                            )
+                          }
+                          className="og-btn og-btn-danger og-btn-sm"
+                        >
+                          TERM
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+                {filteredProcs.length === 0 && (
+                  <div className="rounded-lg border border-rule bg-fill/40 p-3 text-center text-muted">
+                    No matching processes.
                   </div>
-                ))}
+                )}
               </div>
             </div>
           )}

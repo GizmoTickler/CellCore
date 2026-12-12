@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Plus, Trash2 } from "lucide-react";
+import { Plus, Search, Trash2 } from "lucide-react";
 import {
   deleteLanStaticRoute,
   getDataplaneLan,
@@ -10,17 +10,32 @@ import {
   getNetRoutes,
   runNetInterfaceAction,
   upsertLanStaticRoute,
+  type NetRoute,
 } from "@/lib/api";
-import { InspectorSheet, QueryErrorBanner } from "@/components/ui";
+import { formatBytes, NO_DATA } from "@/lib/format";
+import { CopyButton, InspectorSheet, QueryErrorBanner } from "@/components/ui";
 import { StatusPill } from "@/components/shell/OrbitalPrimitives";
 import { useToastStore } from "@/stores/toast-store";
 import { FirewallPanel } from "./FirewallPanel";
 import { LanDhcpPanel } from "./LanDhcpPanel";
 
 export type FirewallDhcpTab = "firewall" | "dhcp" | "net";
+type NetTableView = "routes" | "neighbours" | "conntrack";
+type RouteFamily = "all" | "ipv4" | "ipv6";
 type Rec = Record<string, unknown>;
 const arr = (v: unknown): Rec[] => (Array.isArray(v) ? (v as Rec[]) : []);
+const s = (v: unknown, fb = ""): string => (typeof v === "string" ? v : v != null ? String(v) : fb);
 const PROTECTED_DOWN_IFACES = new Set(["lan", "br-lan", "eth0", "lo", "loopback"]);
+
+function formatRouteLine(r: NetRoute, family: "v4" | "v6"): string {
+  const parts = [`[${family}]`, r.dst];
+  if (r.via) parts.push(`via ${r.via}`);
+  if (r.dev) parts.push(`dev ${r.dev}`);
+  if (r.table && r.table !== "main") parts.push(`table ${r.table}`);
+  if (r.proto) parts.push(`proto ${r.proto}`);
+  if (r.metric != null) parts.push(`metric ${r.metric}`);
+  return parts.join(" ");
+}
 
 export function FirewallDhcpSheet({
   open,
@@ -32,7 +47,7 @@ export function FirewallDhcpSheet({
   onClose: () => void;
 }) {
   const qc = useQueryClient();
-  const push = useToastStore((s) => s.push);
+  const push = useToastStore((st) => st.push);
   const [tab, setTab] = useState<FirewallDhcpTab>(initialTab);
   const [busy, setBusy] = useState<string | null>(null);
 
@@ -40,6 +55,10 @@ export function FirewallDhcpSheet({
   const [rtTarget, setRtTarget] = useState("");
   const [rtGw, setRtGw] = useState("");
   const [rtIface, setRtIface] = useState("br-lan");
+
+  const [netView, setNetView] = useState<NetTableView>("routes");
+  const [routeFamily, setRouteFamily] = useState<RouteFamily>("all");
+  const [tableQuery, setTableQuery] = useState("");
 
   useEffect(() => {
     if (open) setTab(initialTab);
@@ -54,6 +73,53 @@ export function FirewallDhcpSheet({
   const v4Routes = rtQ.data?.ipv4 ?? [];
   const v6Routes = rtQ.data?.ipv6 ?? [];
   const totalKernelRoutes = v4Routes.length + v6Routes.length;
+  const neighbours = arr(nbQ.data?.neighbours);
+  const connections = arr(cnQ.data?.connections);
+
+  const filteredRoutes = useMemo(() => {
+    const tagged = [
+      ...(routeFamily !== "ipv6" ? v4Routes.map((r) => ({ fam: "v4" as const, r })) : []),
+      ...(routeFamily !== "ipv4" ? v6Routes.map((r) => ({ fam: "v6" as const, r })) : []),
+    ];
+    const q = tableQuery.trim().toLowerCase();
+    if (!q) return tagged;
+    return tagged.filter(({ fam, r }) => formatRouteLine(r, fam).toLowerCase().includes(q));
+  }, [v4Routes, v6Routes, routeFamily, tableQuery]);
+
+  const filteredNeighbours = useMemo(() => {
+    const q = tableQuery.trim().toLowerCase();
+    if (!q) return neighbours;
+    return neighbours.filter((n) =>
+      [s(n.address), s(n.lladdr), s(n.dev), s(n.state), s(n.family)].join(" ").toLowerCase().includes(q)
+    );
+  }, [neighbours, tableQuery]);
+
+  const filteredConnections = useMemo(() => {
+    const q = tableQuery.trim().toLowerCase();
+    if (!q) return connections;
+    return connections.filter((c) =>
+      [s(c.proto), s(c.state), s(c.src), s(c.sport), s(c.dst), s(c.dport), s(c.replySrc), s(c.family)]
+        .join(" ")
+        .toLowerCase()
+        .includes(q)
+    );
+  }, [connections, tableQuery]);
+
+  const copyAllActive = useMemo(() => {
+    if (netView === "routes") return filteredRoutes.map(({ fam, r }) => formatRouteLine(r, fam)).join("\n");
+    if (netView === "neighbours") {
+      return filteredNeighbours
+        .map((n) => `${s(n.address)} dev ${s(n.dev)} lladdr ${s(n.lladdr, NO_DATA)} ${s(n.state)}`.trim())
+        .join("\n");
+    }
+    return filteredConnections
+      .map((c) => {
+        const src = c.sport != null ? `${s(c.src)}:${s(c.sport)}` : s(c.src);
+        const dst = c.dport != null ? `${s(c.dst)}:${s(c.dport)}` : s(c.dst);
+        return `${s(c.proto)} ${s(c.state, "-")} ${src} -> ${dst} bytes=${s(c.bytes, "0")}`;
+      })
+      .join("\n");
+  }, [netView, filteredRoutes, filteredNeighbours, filteredConnections]);
 
   const act = async (key: string, fn: () => Promise<unknown>, okMsg: string, keys: string[][]) => {
     setBusy(key);
@@ -74,7 +140,7 @@ export function FirewallDhcpSheet({
       onClose={onClose}
       title="Pure-Rust Firewall, DHCP & Kernel Netstat"
       subtitle="Atomic nftables, embedded RFC 2131 DHCPv4, Dynamic-MAC IPPT & netlink routes"
-      widthClass="md:w-[580px] lg:w-[660px]"
+      widthClass="md:w-[580px] lg:w-[680px]"
     >
       <div className="mb-4 flex gap-1.5 rounded-xl border border-rule bg-fill/60 p-1">
         {(
@@ -100,7 +166,17 @@ export function FirewallDhcpSheet({
 
       {tab === "net" && (
         <div className="space-y-4 text-xs">
-          <QueryErrorBanner title="Netstat unavailable" error={ifQ.error ?? rtQ.error ?? lanQ.error} onRetry={() => { void ifQ.refetch(); void rtQ.refetch(); void lanQ.refetch(); }} />
+          <QueryErrorBanner
+            title="Netstat unavailable"
+            error={ifQ.error ?? rtQ.error ?? lanQ.error ?? nbQ.error ?? cnQ.error}
+            onRetry={() => {
+              void ifQ.refetch();
+              void rtQ.refetch();
+              void lanQ.refetch();
+              void nbQ.refetch();
+              void cnQ.refetch();
+            }}
+          />
 
           <div className="space-y-2 rounded-xl border border-rule p-3">
             <div className="font-semibold text-ink">Static Routes ({lanQ.data?.config.staticRoutes.length ?? 0})</div>
@@ -148,63 +224,191 @@ export function FirewallDhcpSheet({
 
           <div className="space-y-1.5">
             <div className="font-semibold text-ink">Interfaces ({ifQ.data?.interfaces.length ?? 0})</div>
-            {(ifQ.data?.interfaces ?? []).slice(0, 8).map((i) => {
-              const name = i.name || i.device;
-              return (
-                <div key={name} className="flex items-center justify-between gap-2 rounded-lg border border-rule px-2.5 py-1.5">
-                  <span className="font-mono text-ink">{name} <StatusPill tone={i.up ? "good" : "neutral"}>{i.up ? "UP" : "DOWN"}</StatusPill></span>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      disabled={busy != null}
-                      onClick={() =>
-                        void act(
-                          `if-${name}`,
-                          () => runNetInterfaceAction({ name, action: i.up ? "renew" : "up" }),
-                          i.up ? `Renewed ${name}` : `Brought up ${name}`,
-                          [["net-if"], ["net-rt"]]
-                        )
-                      }
-                      className="og-btn og-btn-sm"
-                    >
-                      {i.up ? "Renew" : "Up"}
-                    </button>
-                    {i.up && !PROTECTED_DOWN_IFACES.has(name) && (
+            <div className="max-h-48 space-y-1.5 overflow-y-auto">
+              {(ifQ.data?.interfaces ?? []).map((i) => {
+                const name = i.name || i.device;
+                return (
+                  <div key={name} className="flex items-center justify-between gap-2 rounded-lg border border-rule px-2.5 py-1.5">
+                    <span className="font-mono text-ink">
+                      {name} <StatusPill tone={i.up ? "good" : "neutral"}>{i.up ? "UP" : "DOWN"}</StatusPill>
+                    </span>
+                    <div className="flex items-center gap-1.5">
                       <button
                         type="button"
                         disabled={busy != null}
                         onClick={() =>
                           void act(
-                            `if-down-${name}`,
-                            () => runNetInterfaceAction({ name, action: "down" }),
-                            `Brought down ${name}`,
+                            `if-${name}`,
+                            () => runNetInterfaceAction({ name, action: i.up ? "renew" : "up" }),
+                            i.up ? `Renewed ${name}` : `Brought up ${name}`,
                             [["net-if"], ["net-rt"]]
                           )
                         }
-                        className="og-btn og-btn-ghost og-btn-sm text-bad-ink"
+                        className="og-btn og-btn-sm"
                       >
-                        Down
+                        {i.up ? "Renew" : "Up"}
                       </button>
-                    )}
+                      {i.up && !PROTECTED_DOWN_IFACES.has(name) && (
+                        <button
+                          type="button"
+                          disabled={busy != null}
+                          onClick={() =>
+                            void act(
+                              `if-down-${name}`,
+                              () => runNetInterfaceAction({ name, action: "down" }),
+                              `Brought down ${name}`,
+                              [["net-if"], ["net-rt"]]
+                            )
+                          }
+                          className="og-btn og-btn-ghost og-btn-sm text-bad-ink"
+                        >
+                          Down
+                        </button>
+                      )}
+                    </div>
                   </div>
-                </div>
-              );
-            })}
+                );
+              })}
+            </div>
           </div>
 
           <div className="grid grid-cols-3 gap-2">
-            <div className="rounded-xl border border-rule bg-fill/40 p-2.5">
-              <div className="text-muted">Kernel Routes</div>
-              <div className="tabular font-mono text-base font-semibold text-ink">{totalKernelRoutes}</div>
-              <div className="tabular font-mono text-[10px] text-muted">{v4Routes.length} v4 · {v6Routes.length} v6</div>
+            {(
+              [
+                ["routes", "Kernel Routes", totalKernelRoutes, `${v4Routes.length} v4 · ${v6Routes.length} v6`],
+                ["neighbours", "ARP / NDP", neighbours.length, "Neighbours"],
+                ["conntrack", "Conntrack", connections.length, "Active flows"],
+              ] as const
+            ).map(([id, title, count, sub]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setNetView(id)}
+                className={`rounded-xl border p-2.5 text-left transition ${
+                  netView === id ? "border-accent bg-accent-soft/40" : "border-rule bg-fill/40 hover:border-rule-strong"
+                }`}
+              >
+                <div className="text-muted">{title}</div>
+                <div className="tabular font-mono text-base font-semibold text-ink">{count}</div>
+                <div className="tabular font-mono text-[10px] text-muted">{sub}</div>
+              </button>
+            ))}
+          </div>
+
+          <div className="space-y-2 rounded-xl border border-rule bg-fill/35 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <span className="font-semibold text-ink">
+                  {netView === "routes"
+                    ? `Kernel Routes (${filteredRoutes.length})`
+                    : netView === "neighbours"
+                      ? `ARP / NDP Neighbours (${filteredNeighbours.length})`
+                      : `Conntrack Flows (${filteredConnections.length})`}
+                </span>
+                {netView === "routes" && (
+                  <div className="flex gap-1">
+                    {(["all", "ipv4", "ipv6"] as const).map((fam) => (
+                      <button
+                        key={fam}
+                        type="button"
+                        onClick={() => setRouteFamily(fam)}
+                        className={`rounded-md border px-1.5 py-0.5 font-mono text-[10px] uppercase ${
+                          routeFamily === fam ? "border-accent bg-accent-soft text-accent-ink" : "border-rule text-muted"
+                        }`}
+                      >
+                        {fam}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+              {copyAllActive && <CopyButton value={copyAllActive} label="Copy Filtered" />}
             </div>
-            <div className="rounded-xl border border-rule bg-fill/40 p-2.5">
-              <div className="text-muted">ARP / NDP</div>
-              <div className="tabular font-mono text-base font-semibold text-ink">{arr(nbQ.data?.neighbours).length}</div>
+
+            <div className="relative flex items-center">
+              <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-muted" aria-hidden />
+              <input
+                value={tableQuery}
+                onChange={(e) => setTableQuery(e.target.value)}
+                placeholder={
+                  netView === "routes"
+                    ? "Filter routes by CIDR, gateway, interface, table…"
+                    : netView === "neighbours"
+                      ? "Filter neighbours by IP, MAC, interface, state…"
+                      : "Filter conntrack by proto, IP, port, state…"
+                }
+                className="og-input pl-8 font-mono text-xs"
+              />
             </div>
-            <div className="rounded-xl border border-rule bg-fill/40 p-2.5">
-              <div className="text-muted">Conntrack</div>
-              <div className="tabular font-mono text-base font-semibold text-ink">{arr(cnQ.data?.connections).length}</div>
+
+            <div className="max-h-72 space-y-1 overflow-y-auto">
+              {netView === "routes" &&
+                (filteredRoutes.length === 0 ? (
+                  <div className="p-3 text-center text-muted">No matching routes.</div>
+                ) : (
+                  filteredRoutes.map(({ fam, r }, idx) => {
+                    const line = formatRouteLine(r, fam);
+                    return (
+                      <div key={`${fam}-${r.dst}-${r.dev ?? ""}-${idx}`} className="flex items-center justify-between gap-2 rounded-lg border border-rule bg-raised/70 px-2.5 py-1.5 font-mono text-[11px]">
+                        <div className="min-w-0 truncate text-ink" title={line}>
+                          <StatusPill tone={fam === "v6" ? "accent" : "neutral"} mono>{fam}</StatusPill>{" "}
+                          <span>{r.dst}</span>
+                          {r.via && <span className="text-muted"> via {r.via}</span>}
+                          {r.dev && <span className="text-ink-2"> dev {r.dev}</span>}
+                          {r.table && r.table !== "main" && <span className="text-muted"> [{r.table}]</span>}
+                          {r.metric != null && <span className="text-muted"> m={r.metric}</span>}
+                        </div>
+                        <CopyButton value={line} label="Copy" />
+                      </div>
+                    );
+                  })
+                ))}
+
+              {netView === "neighbours" &&
+                (filteredNeighbours.length === 0 ? (
+                  <div className="p-3 text-center text-muted">No matching neighbours.</div>
+                ) : (
+                  filteredNeighbours.map((n, idx) => {
+                    const line = `${s(n.address)} dev ${s(n.dev)} lladdr ${s(n.lladdr, NO_DATA)} ${s(n.state)}`.trim();
+                    return (
+                      <div key={`${s(n.address)}-${idx}`} className="flex items-center justify-between gap-2 rounded-lg border border-rule bg-raised/70 px-2.5 py-1.5 font-mono text-[11px]">
+                        <div className="min-w-0 truncate text-ink" title={line}>
+                          <span>{s(n.address)}</span>
+                          <span className="text-muted"> · {s(n.lladdr, NO_DATA)}</span>
+                          <span className="text-ink-2"> · {s(n.dev)}</span>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1">
+                          <StatusPill tone={s(n.state) === "REACHABLE" ? "good" : "neutral"} mono>{s(n.state, "N/A")}</StatusPill>
+                          <CopyButton value={line} label="Copy" />
+                        </div>
+                      </div>
+                    );
+                  })
+                ))}
+
+              {netView === "conntrack" &&
+                (filteredConnections.length === 0 ? (
+                  <div className="p-3 text-center text-muted">No matching conntrack flows.</div>
+                ) : (
+                  filteredConnections.map((c, idx) => {
+                    const src = c.sport != null ? `${s(c.src)}:${s(c.sport)}` : s(c.src);
+                    const dst = c.dport != null ? `${s(c.dst)}:${s(c.dport)}` : s(c.dst);
+                    const line = `${s(c.proto)} ${s(c.state, "-")} ${src} -> ${dst} bytes=${s(c.bytes, "0")}`;
+                    return (
+                      <div key={idx} className="flex items-center justify-between gap-2 rounded-lg border border-rule bg-raised/70 px-2.5 py-1.5 font-mono text-[11px]">
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate text-ink" title={line}>
+                            <span className="uppercase text-accent">{s(c.proto)}</span> {src} → {dst}
+                          </div>
+                          <div className="tabular text-[10px] text-muted">
+                            {s(c.state, "STATELESS")} · {formatBytes(Number(c.bytes ?? 0))} · ttl {s(c.ttl, "0")}s
+                          </div>
+                        </div>
+                        <CopyButton value={line} label="Copy" />
+                      </div>
+                    );
+                  })
+                ))}
             </div>
           </div>
         </div>

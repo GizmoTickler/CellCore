@@ -83,17 +83,27 @@ function defaultMotion(): MotionQuality {
   return media("(prefers-reduced-motion: reduce)")?.matches ? "reduced" : "balanced";
 }
 
-function syncThemeColorMeta() {
+function resolveThemeColor(): string {
+  const root = document.documentElement;
+  if (root.dataset.sunlight === "1") return "#000000";
+  return root.classList.contains("dark") ? "#07090E" : "#F3F5F9";
+}
+
+export function syncThemeColorMeta() {
   if (typeof document === "undefined" || typeof window === "undefined") return;
-  const paper = window.getComputedStyle(document.documentElement).getPropertyValue("--og-bg").trim();
-  if (!paper) return;
-  let meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
-  if (!meta) {
-    meta = document.createElement("meta");
-    meta.name = "theme-color";
-    document.head.appendChild(meta);
+  const color = resolveThemeColor();
+  const metas = Array.from(document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]'));
+  let primary = metas[0];
+  if (!primary) {
+    primary = document.createElement("meta");
+    primary.name = "theme-color";
+    document.head.appendChild(primary);
   }
-  meta.content = paper;
+  primary.removeAttribute("media");
+  if (primary.content !== color) primary.content = color;
+  for (let i = 1; i < metas.length; i++) {
+    metas[i].remove();
+  }
 }
 
 function applyDom(theme: Theme, skin: Skin) {
@@ -191,6 +201,13 @@ export function useAppearance(): Appearance {
 
 if (typeof window !== "undefined") {
   window.addEventListener("load", syncThemeColorMeta, { once: true });
+  if (typeof MutationObserver !== "undefined" && typeof document !== "undefined") {
+    const mo = new MutationObserver(() => syncThemeColorMeta());
+    mo.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-sunlight", "class", "data-skin"],
+    });
+  }
   // Follow the OS while the mode is "auto", and the OS motion preference until one is chosen.
   media("(prefers-color-scheme: dark)")?.addEventListener("change", () => {
     const st = useThemeStore.getState();

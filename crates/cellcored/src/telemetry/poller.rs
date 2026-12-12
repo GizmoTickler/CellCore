@@ -253,6 +253,159 @@ pub(crate) fn synthesize_qrtr_bearers(
     Some(bearers)
 }
 
+/// Minimum interval between steady-state event-driven vendor-HAL CA queries
+/// (`AT+QCAINFO` / `AT+GTCCINFO?`) while actively in `RRC_CONNECTED` traffic.
+pub(crate) const HAL_CA_QUERY_MIN_INTERVAL_MS: u64 = 10_000;
+
+/// Pure decision predicate for event-driven vendor-HAL CA discovery on the QRTR-primary path.
+///
+/// Guarantees `0` AT commands during idle, standby (`IDLE_CAMPED` / `in_traffic == false`),
+/// or unregistered/no-SIM states.
+pub(crate) fn should_run_event_driven_ca_query(
+    registered: bool,
+    rrc_connected: bool,
+    prev_rrc_connected: bool,
+    speedtest_running: bool,
+    last_query_ms: u64,
+    now_ms: u64,
+) -> bool {
+    if !registered {
+        return false;
+    }
+    if !rrc_connected && !speedtest_running {
+        return false;
+    }
+    if rrc_connected && !prev_rrc_connected {
+        return last_query_ms == 0 || now_ms.saturating_sub(last_query_ms) >= 1_000;
+    }
+    last_query_ms == 0 || now_ms.saturating_sub(last_query_ms) >= HAL_CA_QUERY_MIN_INTERVAL_MS
+}
+
+fn pcc_matches_envelope(
+    env: &crate::state::VerifiedCaEnvelope,
+    cur_band: &str,
+    cur_arfcn: Option<i64>,
+    cur_pci: Option<i32>,
+) -> bool {
+    let Some(arfcn) = cur_arfcn.filter(|&a| a > 0) else {
+        return cur_pci.is_none() || env.pcc_pci.is_none() || env.pcc_pci == cur_pci;
+    };
+    if env.pcc_arfcn != arfcn {
+        return false;
+    }
+    if !cur_band.is_empty() && cur_band != "-" && !env.pcc_band.eq_ignore_ascii_case(cur_band) {
+        return false;
+    }
+    if let (Some(a), Some(b)) = (env.pcc_pci, cur_pci)
+        && a != b
+    {
+        return false;
+    }
+    true
+}
+
+pub(crate) fn record_verified_ca_envelope(
+    modem: &mut crate::state::ModemSnapshot,
+    carriers: &[crate::parsers::CarrierComponent],
+) {
+    if carriers.len() <= 1 {
+        return;
+    }
+    let Some(pcc) = carriers
+        .iter()
+        .find(|c| c.role.eq_ignore_ascii_case("PCC"))
+        .or_else(|| carriers.first())
+    else {
+        return;
+    };
+    if pcc.arfcn <= 0 || pcc.band.trim().is_empty() || pcc.band == "-" {
+        return;
+    }
+    modem.verified_ca = Some(crate::state::VerifiedCaEnvelope {
+        pcc_band: pcc.band.clone(),
+        pcc_arfcn: pcc.arfcn,
+        pcc_pci: pcc.pci.or_else(|| modem.serving.as_ref().and_then(|s| s.pci)),
+        carriers: carriers.to_vec(),
+    });
+}
+
+fn apply_standby_scc_states(
+    carriers: &mut [crate::parsers::CarrierComponent],
+    rrc_connected: bool,
+) {
+    let target_state = if rrc_connected { 2 } else { 1 };
+    for c in carriers.iter_mut() {
+        if !c.role.eq_ignore_ascii_case("PCC") && c.pcell_state != Some(0) {
+            c.pcell_state = Some(target_state);
+        }
+    }
+}
+
+/// Issue a single event-driven vendor-HAL carrier aggregation query
+/// (`AT+QCAINFO` on Quectel, `AT+GTCCINFO?` on Fibocom, no-op on generic QMI)
+/// and cache the verified multi-CC envelope in `state.modem`.
+pub(crate) async fn query_vendor_hal_ca(
+    state: &AppState,
+    priority: Priority,
+) -> Option<Vec<crate::parsers::CarrierComponent>> {
+    let ext = crate::qmi::nas::latest_extended_radio();
+    let (mfr, model) = {
+        let m = state.modem.read().await;
+        (
+            ext.device_mfr
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| m.identity.manufacturer.clone()),
+            ext.device_model
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| m.identity.model.clone()),
+        )
+    };
+    let hal = crate::hal::select_vendor_hal(&mfr, &model);
+    let cmd = hal.ca_query_command()?;
+    state.last_hal_ca_query_ms.store(mono_ms(), Ordering::Release);
+    let resp = state
+        .smd
+        .exec(cmd, priority, Duration::from_secs(3))
+        .await
+        .ok()
+        .filter(|r| r.ok)?;
+    let mut parsed = hal.parse_ca_response(&resp.body);
+    if parsed.is_empty() {
+        return None;
+    }
+
+    let mut modem = state.modem.write().await;
+    // Preserve any existing per-carrier DL/UL MIMO layer annotations.
+    for cc in &mut parsed {
+        if let Some(prev) = modem.carriers.iter().find(|p| {
+            p.arfcn == cc.arfcn && (p.pci == cc.pci || p.pci.is_none() || cc.pci.is_none())
+        }) {
+            if cc.dl_mimo_layers.is_none() {
+                cc.dl_mimo_layers = prev.dl_mimo_layers;
+            }
+            if cc.ul_mimo_layers.is_none() {
+                cc.ul_mimo_layers = prev.ul_mimo_layers;
+            }
+        }
+    }
+    if parsed.len() > 1 {
+        record_verified_ca_envelope(&mut modem, &parsed);
+        modem.carriers = parsed.clone();
+    } else if modem.carriers.is_empty() {
+        modem.carriers = parsed.clone();
+    } else if let Some(pcc) = parsed.first() {
+        // Only replace single-CC if the serving PCC actually changed.
+        let same_pcc = modem.verified_ca.as_ref().is_some_and(|env| {
+            pcc_matches_envelope(env, &pcc.band, Some(pcc.arfcn), pcc.pci)
+        });
+        if !same_pcc {
+            modem.verified_ca = None;
+            modem.carriers = parsed.clone();
+        }
+    }
+    Some(parsed)
+}
+
 /// Overlay fresh QRTR QMI NAS/DMS telemetry (including 4x4 MIMO `rx_chains`,
 /// CA `sccs`, serving cell identity, decoded bands/bandwidth, TX power, and
 /// timing advance) onto `ModemSnapshot` with zero AT commands.
@@ -301,12 +454,40 @@ pub(crate) fn apply_qrtr_snapshot_to_modem_with_ext(
         modem.identity.revision = rev.to_string();
     }
 
+    let prefer_nr_sys = dp.nas_sys.as_ref().is_some_and(|s| s.nr5g_ps_attached)
+        || modem
+            .serving
+            .as_ref()
+            .is_some_and(|s| s.rat.starts_with("NR5G"));
+    let nas_rrc_eff = ext
+        .rrc_state
+        .as_ref()
+        .or(dp.nas_rrc_state.as_ref())
+        .and_then(|r| r.effective(prefer_nr_sys));
+    let rrc_connected = if let Some(rrc) = nas_rrc_eff {
+        rrc == crate::qmi::nas::NasRrcState::Connected
+    } else if let Some(tr) = ext.tx_rx.as_ref() {
+        tr.in_traffic
+    } else {
+        modem
+            .serving
+            .as_ref()
+            .is_some_and(|s| s.state.eq_ignore_ascii_case("CONNECT"))
+    };
+
     if let Some(sys) = dp.nas_sys.as_ref()
         && sys.registered
         && sys.rat != "none"
     {
         let sc = modem.serving.get_or_insert_with(ServingCellInfo::default);
-        if let Some(tr) = ext.tx_rx.as_ref() {
+        if let Some(rrc) = nas_rrc_eff {
+            sc.state = if rrc == crate::qmi::nas::NasRrcState::Connected {
+                "CONNECT"
+            } else {
+                "NOCONN"
+            }
+            .into();
+        } else if let Some(tr) = ext.tx_rx.as_ref() {
             sc.state = if tr.in_traffic { "CONNECT" } else { "NOCONN" }.into();
         } else if sc.state.is_empty() || sc.state.eq_ignore_ascii_case("SEARCH") {
             sc.state = "NOCONN".into();
@@ -517,32 +698,100 @@ pub(crate) fn apply_qrtr_snapshot_to_modem_with_ext(
         };
     }
 
-    // Thread PCC + aggregated LTE/NR secondary carriers (sccs + multi-CC nas_bands).
-    if !dp.nas_bands.is_empty() || !ext.lte_sccs.is_empty() {
-        let mut carriers = Vec::new();
+    // Thread PCC + aggregated LTE/NR secondary carriers (sccs + lte_cphy_ca + multi-CC nas_bands),
+    // preserving a verified multi-CC envelope across 1-entry QMI refreshes and RRC_IDLE standby
+    // on the same serving PCC while immediately clearing stale SCCs on PCC handover or offline.
+    let is_unregistered = dp.nas_sys.as_ref().is_some_and(|s| !s.registered) || modem.identity.cfun != 1;
+    if is_unregistered {
+        modem.verified_ca = None;
+        modem.carriers.clear();
+    } else {
+        // Seed verified_ca from any existing multi-CC carrier list (e.g., populated via AT+QCAINFO).
+        if modem.carriers.len() > 1
+            && modem
+                .verified_ca
+                .as_ref()
+                .is_none_or(|v| v.carriers.len() < modem.carriers.len())
+        {
+            let existing = modem.carriers.clone();
+            record_verified_ca_envelope(modem, &existing);
+        }
+
+        let prefer_nr = modem
+            .serving
+            .as_ref()
+            .is_some_and(|s| s.rat.starts_with("NR5G"))
+            || prefer_nr_sys;
+        let primary_qmi_band = if prefer_nr {
+            dp.nas_bands
+                .iter()
+                .find(|b| b.radio_if == RADIO_IF_NR5G)
+                .or_else(|| dp.nas_bands.first())
+        } else {
+            dp.nas_bands
+                .iter()
+                .find(|b| b.radio_if == RADIO_IF_LTE)
+                .or_else(|| dp.nas_bands.first())
+        };
+        let cur_pcc_band = primary_qmi_band
+            .map(|b| b.band_label())
+            .or_else(|| modem.serving.as_ref().map(|s| s.band.clone()))
+            .unwrap_or_default();
+        let cur_pcc_arfcn = primary_qmi_band
+            .map(|b| i64::from(b.arfcn))
+            .filter(|&a| a > 0)
+            .or_else(|| modem.serving.as_ref().and_then(|s| s.arfcn));
+        let cur_pcc_pci = modem.serving.as_ref().and_then(|s| s.pci);
+
+        // Immediately clear cached SCCs if the serving PCC (ARFCN, band, or PCI) changed.
+        if let Some(env) = modem.verified_ca.as_ref()
+            && !pcc_matches_envelope(env, &cur_pcc_band, cur_pcc_arfcn, cur_pcc_pci)
+        {
+            modem.verified_ca = None;
+            modem.carriers.clear();
+        }
+
+        let lte_cphy = ext.lte_cphy_ca.as_ref().or(dp.nas_lte_cphy_ca.as_ref());
+        let mut qmi_carriers = Vec::new();
         for (idx, b) in dp.nas_bands.iter().enumerate() {
-            carriers.push(crate::parsers::CarrierComponent {
+            qmi_carriers.push(crate::parsers::CarrierComponent {
                 role: if idx == 0 { "PCC".into() } else { "SCC".into() },
                 arfcn: i64::from(b.arfcn),
                 bandwidth_code: b.bandwidth_raw.unwrap_or(0) as i32,
                 bandwidth_mhz: b.bandwidth_mhz(),
                 band: b.band_label(),
-                pci: if idx == 0 {
-                    modem.serving.as_ref().and_then(|s| s.pci)
-                } else {
-                    None
-                },
-                pcell_state: Some(2),
+                pci: if idx == 0 { cur_pcc_pci } else { None },
+                pcell_state: Some(if idx == 0 || rrc_connected { 2 } else { 1 }),
                 ul_configured: idx == 0,
                 ..Default::default()
             });
         }
+        if let Some(cphy) = lte_cphy {
+            for scc in &cphy.scells {
+                let dup = qmi_carriers
+                    .iter()
+                    .any(|c| c.arfcn == i64::from(scc.earfcn) && c.pci == Some(i32::from(scc.pci)));
+                if !dup {
+                    qmi_carriers.push(crate::parsers::CarrierComponent {
+                        role: "SCC".into(),
+                        arfcn: i64::from(scc.earfcn),
+                        bandwidth_code: 0,
+                        bandwidth_mhz: scc.dl_bandwidth_mhz,
+                        band: decode_active_band_label(RADIO_IF_LTE, scc.band),
+                        pci: Some(i32::from(scc.pci)),
+                        pcell_state: Some(i32::from(scc.state)),
+                        ul_configured: false,
+                        ..Default::default()
+                    });
+                }
+            }
+        }
         for scc in &ext.lte_sccs {
-            let dup = carriers
+            let dup = qmi_carriers
                 .iter()
                 .any(|c| c.arfcn == i64::from(scc.earfcn) && c.pci == Some(i32::from(scc.pci)));
             if !dup {
-                carriers.push(crate::parsers::CarrierComponent {
+                qmi_carriers.push(crate::parsers::CarrierComponent {
                     role: "SCC".into(),
                     arfcn: i64::from(scc.earfcn),
                     bandwidth_code: 0,
@@ -555,8 +804,41 @@ pub(crate) fn apply_qrtr_snapshot_to_modem_with_ext(
                 });
             }
         }
-        if !carriers.is_empty() {
-            modem.carriers = carriers;
+
+        if let Some(env) = modem.verified_ca.clone() {
+            if qmi_carriers.len() > env.carriers.len() {
+                apply_standby_scc_states(&mut qmi_carriers, rrc_connected);
+                record_verified_ca_envelope(modem, &qmi_carriers);
+                modem.carriers = qmi_carriers;
+            } else {
+                // Retain verified multi-CC envelope on the same serving PCC; mark SCCs as
+                // standby-configured (Some(1)) in IDLE_CAMPED vs activated (Some(2)) in CONNECTED.
+                let mut merged = env.carriers;
+                if let (Some(pcc_dst), Some(pcc_src)) = (merged.first_mut(), qmi_carriers.first()) {
+                    if pcc_dst.bandwidth_mhz.is_none() {
+                        pcc_dst.bandwidth_mhz = pcc_src.bandwidth_mhz;
+                    }
+                    if pcc_dst.pci.is_none() {
+                        pcc_dst.pci = pcc_src.pci;
+                    }
+                }
+                for extra in qmi_carriers.into_iter().skip(1) {
+                    let dup = merged.iter().any(|c| {
+                        c.arfcn == extra.arfcn
+                            && (c.pci == extra.pci || c.pci.is_none() || extra.pci.is_none())
+                    });
+                    if !dup {
+                        merged.push(extra);
+                    }
+                }
+                apply_standby_scc_states(&mut merged, rrc_connected);
+                modem.carriers = merged;
+            }
+        } else if !qmi_carriers.is_empty() {
+            if qmi_carriers.len() > 1 {
+                record_verified_ca_envelope(modem, &qmi_carriers);
+            }
+            modem.carriers = qmi_carriers;
         }
     }
 
@@ -1156,8 +1438,45 @@ pub(crate) async fn refresh_modem_snapshot_tiered(
         if let Some(bearers) = native_bearers.filter(|b| !b.is_empty()) {
             modem.bearers = bearers;
         }
+        let ext_now = crate::qmi::nas::latest_extended_radio();
+        let registered_now = dp_snap.nas_sys.as_ref().is_some_and(|s| s.registered)
+            && modem.identity.cfun == 1;
+        let prefer_nr_now = dp_snap.nas_sys.as_ref().is_some_and(|s| s.nr5g_ps_attached)
+            || modem
+                .serving
+                .as_ref()
+                .is_some_and(|s| s.rat.starts_with("NR5G"));
+        let rrc_connected_now = if let Some(rrc) = ext_now
+            .rrc_state
+            .as_ref()
+            .or(dp_snap.nas_rrc_state.as_ref())
+            .and_then(|r| r.effective(prefer_nr_now))
+        {
+            rrc == crate::qmi::nas::NasRrcState::Connected
+        } else {
+            ext_now.tx_rx.as_ref().is_some_and(|tr| tr.in_traffic)
+        };
+        drop(modem);
+
+        // Strictly event-driven vendor-HAL CA discovery: 0 AT commands in IDLE_CAMPED or unregistered.
+        let prev_rrc_connected = state
+            .last_rrc_connected
+            .swap(rrc_connected_now, Ordering::AcqRel);
+        let speedtest_running = state.speedtest_live.read().await.running;
+        let last_ca_ms = state.last_hal_ca_query_ms.load(Ordering::Acquire);
+        if should_run_event_driven_ca_query(
+            registered_now,
+            rrc_connected_now,
+            prev_rrc_connected,
+            speedtest_running,
+            last_ca_ms,
+            mono_ms(),
+        ) {
+            let _ = query_vendor_hal_ca(state, Priority::Telemetry).await;
+        }
+
+        let modem = state.modem.read().await;
         let radio_changed = radio_fingerprint(modem.serving.as_ref(), &modem.carriers) != prev_fp;
-        let modem = modem.downgrade();
         crate::obs::events::on_snapshot(&modem);
         let frame = (state.ws_tx.receiver_count() > 0)
             .then(|| broadcast_rf_frame(&modem))
@@ -1698,7 +2017,38 @@ pub(crate) async fn refresh_modem_snapshot_tiered(
     modem.answering = Some(answering);
     modem.operator = operator;
     modem.serving = serving;
-    modem.carriers = carriers;
+    if carriers.len() > 1 {
+        record_verified_ca_envelope(&mut modem, &carriers);
+        modem.carriers = carriers;
+    } else {
+        let is_idle_same_pcc = modem
+            .serving
+            .as_ref()
+            .is_some_and(|s| s.state.eq_ignore_ascii_case("NOCONN"))
+            && modem.verified_ca.as_ref().is_some_and(|env| {
+                let sc = modem.serving.as_ref();
+                pcc_matches_envelope(
+                    env,
+                    sc.map(|s| s.band.as_str()).unwrap_or(""),
+                    sc.and_then(|s| s.arfcn),
+                    sc.and_then(|s| s.pci),
+                )
+            });
+        if is_idle_same_pcc && let Some(env) = modem.verified_ca.clone() {
+            let mut retained = env.carriers;
+            apply_standby_scc_states(&mut retained, false);
+            modem.carriers = retained;
+        } else {
+            if let Some(sc) = modem.serving.as_ref()
+                && modem.verified_ca.as_ref().is_some_and(|env| {
+                    !pcc_matches_envelope(env, &sc.band, sc.arfcn, sc.pci)
+                })
+            {
+                modem.verified_ca = None;
+            }
+            modem.carriers = carriers;
+        }
+    }
     modem.mimo = mimo;
     if let Some(bearers) = bearers {
         modem.bearers = bearers;
@@ -2426,6 +2776,114 @@ mod qrtr_poller_tests {
         assert!(crate::qmi::nas::fresh_qrtr_neighbors(&dp, &ext, 1010, 90_000).is_none());
         // Stale dataplane snapshot falls back to None.
         assert!(crate::qmi::nas::fresh_qrtr_neighbors(&dp, &ext, 1050, 60_000).is_none());
+    }
+
+    #[test]
+    fn preserves_4cc_ca_envelope_across_single_band_qrtr_refresh_and_clears_on_pcc_change() {
+        let qcainfo_4cc = concat!(
+            "+QCAINFO: \"PCC\",501390,12,\"NR5G BAND 41\",589\r\n",
+            "+QCAINFO: \"SCC\",426530,0,\"NR5G BAND 66\",2,654,1,0,346500\r\n",
+            "+QCAINFO: \"SCC\",393410,0,\"NR5G BAND 25\",2,654,0,-,-\r\n",
+            "+QCAINFO: \"SCC\",521310,11,\"NR5G BAND 41\",2,589,0,-,-\r\n",
+        );
+        let mut modem = crate::state::ModemSnapshot::default();
+        modem.identity.cfun = 1;
+        modem.carriers = parse_carrier_aggregation(qcainfo_4cc);
+        assert_eq!(modem.carriers.len(), 4);
+
+        let mut dp = crate::dataplane::DataplaneSnapshot::default();
+        dp.qrtr.available = true;
+        dp.operating_mode = Some("online".into());
+        dp.nas_sys = Some(crate::qmi::nas::SysInfoSnapshot {
+            registered: true,
+            nr5g_ps_attached: true,
+            rat: "NR5G-SA",
+            ..Default::default()
+        });
+        // Single-entry QMI RF band info on the same serving PCC (n41 @ 501390, 100 MHz).
+        dp.nas_bands = vec![crate::qmi::nas::RfBandEntry {
+            radio_if: crate::qmi::nas::RADIO_IF_NR5G,
+            band: 259,
+            arfcn: 501390,
+            bandwidth_raw: Some(17),
+        }];
+
+        // 1. RRC_IDLE refresh on same serving PCC must NOT clobber 4CC; SCCs become standby (1).
+        let mut ext = crate::qmi::nas::QrtrExtendedRadio {
+            rrc_state: Some(crate::qmi::nas::RrcStateSnapshot {
+                lte: None,
+                nr5g: Some(crate::qmi::nas::NasRrcState::Idle),
+            }),
+            cell_location: Some(crate::qmi::nas::CellLocationInfo {
+                lte: None,
+                nr5g: Some(crate::qmi::nas::Nr5gCellLocation {
+                    pci: 589,
+                    nr_arfcn: 501390,
+                    band: Some(259),
+                    ..Default::default()
+                }),
+            }),
+            ..Default::default()
+        };
+        apply_qrtr_snapshot_to_modem_with_ext(&mut modem, &dp, &ext);
+        assert_eq!(modem.carriers.len(), 4, "1-entry dp.nas_bands must not clobber 4CC");
+        assert_eq!(modem.carriers[1].pcell_state, Some(1));
+        assert_eq!(modem.carriers[2].pcell_state, Some(1));
+        assert_eq!(modem.carriers[3].pcell_state, Some(1));
+        assert!(modem.carriers[1].ul_configured);
+        assert_eq!(modem.carriers[1].ul_arfcn, Some(346500));
+
+        // 2. Returning to RRC_CONNECTED on the same serving PCC marks SCCs activated (2).
+        ext.rrc_state = Some(crate::qmi::nas::RrcStateSnapshot {
+            lte: None,
+            nr5g: Some(crate::qmi::nas::NasRrcState::Connected),
+        });
+        apply_qrtr_snapshot_to_modem_with_ext(&mut modem, &dp, &ext);
+        assert_eq!(modem.carriers.len(), 4);
+        assert_eq!(modem.carriers[1].pcell_state, Some(2));
+        assert_eq!(modem.carriers[2].pcell_state, Some(2));
+        assert_eq!(modem.carriers[3].pcell_state, Some(2));
+
+        // 3. Changing serving PCC PCI on the same ARFCN clears stale SCCs immediately.
+        ext.cell_location.as_mut().unwrap().nr5g.as_mut().unwrap().pci = 777;
+        apply_qrtr_snapshot_to_modem_with_ext(&mut modem, &dp, &ext);
+        assert_eq!(modem.carriers.len(), 1, "PCI handover must clear stale cached SCCs");
+        assert!(modem.verified_ca.is_none());
+
+        // 4. Re-seed 4CC and verify ARFCN handover also clears stale cached SCCs immediately.
+        modem.carriers = parse_carrier_aggregation(qcainfo_4cc);
+        ext.cell_location.as_mut().unwrap().nr5g.as_mut().unwrap().pci = 589;
+        apply_qrtr_snapshot_to_modem_with_ext(&mut modem, &dp, &ext);
+        assert_eq!(modem.carriers.len(), 4);
+
+        dp.nas_bands[0].arfcn = 521310;
+        ext.cell_location.as_mut().unwrap().nr5g.as_mut().unwrap().nr_arfcn = 521310;
+        apply_qrtr_snapshot_to_modem_with_ext(&mut modem, &dp, &ext);
+        assert_eq!(modem.carriers.len(), 1, "ARFCN handover must clear stale cached SCCs");
+        assert_eq!(modem.carriers[0].arfcn, 521310);
+        assert!(modem.verified_ca.is_none());
+    }
+
+    #[test]
+    fn event_driven_ca_query_fires_zero_at_in_idle_standby_and_unregistered() {
+        // Unregistered / no SIM: never fires.
+        assert!(!should_run_event_driven_ca_query(false, false, false, false, 0, 50_000));
+        assert!(!should_run_event_driven_ca_query(false, true, false, true, 0, 50_000));
+
+        // Registered but IDLE_CAMPED (in_traffic == false) and no speedtest: 0 AT commands.
+        assert!(!should_run_event_driven_ca_query(true, false, false, false, 0, 50_000));
+        assert!(!should_run_event_driven_ca_query(true, false, true, false, 0, 50_000));
+
+        // Rising edge IDLE -> CONNECTED triggers immediately.
+        assert!(should_run_event_driven_ca_query(true, true, false, false, 0, 50_000));
+
+        // Steady-state CONNECTED throttles to at most once every 10s.
+        assert!(!should_run_event_driven_ca_query(true, true, true, false, 50_000, 59_999));
+        assert!(should_run_event_driven_ca_query(true, true, true, false, 50_000, 60_000));
+
+        // Active speedtest allows periodic CA refresh (10s throttle).
+        assert!(!should_run_event_driven_ca_query(true, false, false, true, 50_000, 55_000));
+        assert!(should_run_event_driven_ca_query(true, false, false, true, 50_000, 60_000));
     }
 }
 

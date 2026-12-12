@@ -103,6 +103,17 @@ impl CellLockBypassReason {
     }
 }
 
+/// Last verified multi-CC carrier aggregation envelope keyed by serving PCC identity.
+/// Retained across RRC_IDLE standby on the same serving cell so 1-entry QMI RF band
+/// reports never clobber verified 4CC/UL-CA SCCs; cleared immediately on PCC handover/offline.
+#[derive(Debug, Clone, Default)]
+pub struct VerifiedCaEnvelope {
+    pub pcc_band: String,
+    pub pcc_arfcn: i64,
+    pub pcc_pci: Option<i32>,
+    pub carriers: Vec<CarrierComponent>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ModemSnapshot {
@@ -117,6 +128,9 @@ pub struct ModemSnapshot {
     pub operator: String,
     pub serving: Option<ServingCellInfo>,
     pub carriers: Vec<CarrierComponent>,
+    /// Verified multi-CC envelope for the current serving PCC (in-memory only).
+    #[serde(skip)]
+    pub verified_ca: Option<VerifiedCaEnvelope>,
     pub mimo: MimoSignalData,
     pub bearers: Vec<WwanBearerInfo>,
     pub time_advance: TimeAdvanceInfo,
@@ -728,6 +742,10 @@ pub struct AppState {
     pub ab_flash: Arc<crate::firmware_ab::AbFlashState>,
     /// Synchronized watchdog grace window for in-flight console AT commands.
     pub console_at_window: Arc<std::sync::Mutex<ConsoleAtWindow>>,
+    /// Previous RRC_CONNECTED state for rising-edge event-driven HAL CA discovery.
+    pub last_rrc_connected: Arc<std::sync::atomic::AtomicBool>,
+    /// Monotonic timestamp (`mono_ms()`) of the last event-driven vendor-HAL CA query (`0` = never).
+    pub last_hal_ca_query_ms: Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -817,6 +835,8 @@ impl AppState {
             spn_cache: Default::default(),
             ab_flash: Arc::new(crate::firmware_ab::AbFlashState::new()),
             console_at_window: Arc::new(std::sync::Mutex::new(ConsoleAtWindow::default())),
+            last_rrc_connected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            last_hal_ca_query_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 

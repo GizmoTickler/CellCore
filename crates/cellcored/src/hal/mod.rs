@@ -161,6 +161,17 @@ pub trait ModemVendorHal: Send + Sync {
         None
     }
 
+    /// Event-driven vendor AT command to query full multi-CC carrier aggregation state
+    /// (`AT+QCAINFO` on Quectel, `AT+GTCCINFO?` on Fibocom, `None` on generic QMI-only).
+    fn ca_query_command(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Parse the response of [`Self::ca_query_command`] into [`crate::parsers::CarrierComponent`]s.
+    fn parse_ca_response(&self, _resp: &str) -> Vec<crate::parsers::CarrierComponent> {
+        Vec::new()
+    }
+
     /// Build a [`ModemCapabilities`] summary from live QMI DMS + system probes.
     #[allow(clippy::too_many_arguments)]
     fn capabilities(

@@ -421,7 +421,11 @@ pub fn parse_carrier_aggregation(resp: &str) -> Vec<CarrierComponent> {
             continue;
         };
         let band_raw = unquote_str(f.get(3));
-        let is_nr = band_raw.to_ascii_uppercase().contains("NR5G");
+        let band_upper = band_raw.to_ascii_uppercase();
+        let is_nr = band_upper.contains("NR5G")
+            || (band_upper.starts_with('N')
+                && band_upper[1..].bytes().all(|b| b.is_ascii_digit())
+                && band_upper.len() > 1);
         let bandwidth_mhz = if is_nr {
             decode_nr_bw_mhz(Some(bw_code), Some(arfcn), false)
         } else {
@@ -502,6 +506,104 @@ pub fn parse_carrier_aggregation(resp: &str) -> Vec<CarrierComponent> {
         });
     }
     out
+}
+
+/// Parse Fibocom `AT+GTCCINFO?` serving + secondary carrier aggregation lines.
+///
+/// Expected serving-cell block lines (`1` = PCC, `2` = SCC before any `neighbor cell:` header):
+/// `<mode>,<rat>,<mcc>,<mnc>,<tac>,<cell_id>,<arfcn>,<pci>,<band>,<bw>[,...]`
+/// where `rat == 9` (or `"NR5G"`) is 5G NR and `rat == 4` (or `"LTE"`) is LTE.
+pub fn parse_fibocom_gtccinfo_carriers(resp: &str) -> Vec<CarrierComponent> {
+    let mut out = Vec::new();
+    let mut in_neighbor_section = false;
+    for line in clean_at_lines_iter(resp) {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("neighbor") || lower.contains("neighbour") {
+            in_neighbor_section = true;
+            continue;
+        }
+        if lower.contains("service cell") || lower.starts_with("+gtccinfo:") {
+            in_neighbor_section = false;
+            if let Some(rest) = line
+                .strip_prefix("+GTCCINFO:")
+                .or_else(|| line.strip_prefix("+gtccinfo:"))
+            {
+                let trimmed = rest.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Some(cc) = parse_fibocom_gtccinfo_line(trimmed) {
+                    out.push(cc);
+                }
+            }
+            continue;
+        }
+        if in_neighbor_section {
+            continue;
+        }
+        if let Some(cc) = parse_fibocom_gtccinfo_line(line) {
+            out.push(cc);
+        }
+    }
+    out
+}
+
+fn parse_fibocom_gtccinfo_line(line: &str) -> Option<CarrierComponent> {
+    let f = CsvFields::parse(line);
+    if f.len() < 10 {
+        return None;
+    }
+    let mode = to_i32(f.first())?;
+    let role = match mode {
+        1 => "PCC".to_string(),
+        2 => "SCC".to_string(),
+        _ => return None,
+    };
+    let rat_raw = unquote_str(f.get(1));
+    let is_nr = rat_raw == "9" || rat_raw.eq_ignore_ascii_case("NR5G");
+    let is_lte = rat_raw == "4" || rat_raw.eq_ignore_ascii_case("LTE");
+    if !is_nr && !is_lte {
+        return None;
+    }
+    let arfcn = to_i64(f.get(6))?;
+    let pci = to_i32(f.get(7));
+    let band_num = to_i32(f.get(8))?;
+    let band = if is_nr {
+        let b = if band_num >= 500 { band_num - 500 } else { band_num };
+        format!("n{b}")
+    } else {
+        let b = if (100..500).contains(&band_num) {
+            band_num - 100
+        } else {
+            band_num
+        };
+        format!("B{b}")
+    };
+    let bw_raw = to_i32(f.get(9)).unwrap_or(0);
+    let bandwidth_mhz = if is_nr {
+        match bw_raw {
+            5 | 10 | 15 | 20 | 25 | 30 | 40 | 50 | 60 | 70 | 80 | 90 | 100 | 200 | 400 => {
+                Some(f64::from(bw_raw))
+            }
+            other => decode_nr_bw_mhz(Some(other), Some(arfcn), false),
+        }
+    } else {
+        match bw_raw {
+            5 | 10 | 15 | 20 => Some(f64::from(bw_raw)),
+            other => decode_lte_bw_mhz(Some(other)),
+        }
+    };
+    Some(CarrierComponent {
+        role: role.clone(),
+        arfcn,
+        bandwidth_code: bw_raw,
+        bandwidth_mhz,
+        band,
+        pci,
+        pcell_state: if role == "SCC" { Some(2) } else { None },
+        ul_configured: role == "PCC",
+        ..Default::default()
+    })
 }
 
 fn compact_band_name(band_raw: &str) -> String {
@@ -2035,5 +2137,76 @@ mod tests {
         cache.ensure_scanned(&base, std::time::Instant::now());
         assert_eq!(cache.zones.len(), 1);
         assert!(cache.read(&base, std::time::Instant::now()).is_empty());
+    }
+
+    #[test]
+    fn parses_quectel_4cc_nr5g_sa_with_bw_code_zero_and_ul_ca_plus_fibocom_gtccinfo() {
+        let qcainfo_4cc = concat!(
+            "+QCAINFO: \"PCC\",501390,12,\"NR5G BAND 41\",589\r\n",
+            "+QCAINFO: \"SCC\",426530,0,\"NR5G BAND 66\",2,654,1,0,346500\r\n",
+            "+QCAINFO: \"SCC\",393410,0,\"NR5G BAND 25\",2,654,0,-,-\r\n",
+            "+QCAINFO: \"SCC\",521310,11,\"NR5G BAND 41\",2,589,0,-,-\r\n",
+            "OK\r\n",
+        );
+        let ccs = parse_carrier_aggregation(qcainfo_4cc);
+        assert_eq!(ccs.len(), 4);
+        assert_eq!(ccs[0].role, "PCC");
+        assert_eq!(ccs[0].band, "n41");
+        assert_eq!(ccs[0].arfcn, 501390);
+        assert_eq!(ccs[0].bandwidth_mhz, Some(100.0));
+        assert_eq!(ccs[0].pci, Some(589));
+        assert!(ccs[0].ul_configured);
+
+        assert_eq!(ccs[1].role, "SCC");
+        assert_eq!(ccs[1].band, "n66");
+        assert_eq!(ccs[1].arfcn, 426530);
+        assert_eq!(ccs[1].bandwidth_code, 0);
+        assert_eq!(ccs[1].bandwidth_mhz, Some(5.0));
+        assert_eq!(ccs[1].pcell_state, Some(2));
+        assert_eq!(ccs[1].pci, Some(654));
+        assert!(ccs[1].ul_configured);
+        assert_eq!(ccs[1].ul_arfcn, Some(346500));
+        assert_eq!(ccs[1].ul_bandwidth_mhz, Some(5.0));
+
+        assert_eq!(ccs[2].role, "SCC");
+        assert_eq!(ccs[2].band, "n25");
+        assert_eq!(ccs[2].bandwidth_code, 0);
+        assert_eq!(ccs[2].bandwidth_mhz, Some(5.0));
+        assert!(!ccs[2].ul_configured);
+
+        assert_eq!(ccs[3].role, "SCC");
+        assert_eq!(ccs[3].band, "n41");
+        assert_eq!(ccs[3].bandwidth_code, 11);
+        assert_eq!(ccs[3].bandwidth_mhz, Some(90.0));
+
+        let total_bw: f64 = ccs.iter().filter_map(|c| c.bandwidth_mhz).sum();
+        assert!(total_bw >= 200.0, "expected >= 200 MHz, got {total_bw}");
+        let ul_ca_count = ccs.iter().filter(|c| c.ul_configured).count();
+        assert_eq!(ul_ca_count, 2);
+
+        // LTE RB counts remain distinct from NR5G bandwidth codes.
+        assert_eq!(decode_lte_bw_mhz(Some(6)), Some(1.4));
+        assert_eq!(decode_lte_bw_mhz(Some(100)), Some(20.0));
+        assert_eq!(decode_nr_bw_mhz(Some(0), Some(426530), false), Some(5.0));
+        assert_eq!(decode_nr_bw_mhz(Some(12), Some(501390), false), Some(100.0));
+
+        // Fibocom AT+GTCCINFO? serving + SCC lines (ignoring neighbor section).
+        let gtcc = concat!(
+            "+GTCCINFO:\r\n",
+            "service cell:\r\n",
+            "1,9,310,260,B0FB00,10250D138,501390,589,541,100,30,1,-84,-10,22\r\n",
+            "2,9,310,260,B0FB00,10250D138,521310,589,541,90,30,1,-86,-11,20\r\n",
+            "neighbor cell:\r\n",
+            "2,9,310,260,B0FB00,10250D139,393410,111,525,15,15,1,-102,-14,8\r\n",
+            "OK\r\n",
+        );
+        let fibo = parse_fibocom_gtccinfo_carriers(gtcc);
+        assert_eq!(fibo.len(), 2);
+        assert_eq!(fibo[0].role, "PCC");
+        assert_eq!(fibo[0].band, "n41");
+        assert_eq!(fibo[0].bandwidth_mhz, Some(100.0));
+        assert_eq!(fibo[1].role, "SCC");
+        assert_eq!(fibo[1].band, "n41");
+        assert_eq!(fibo[1].bandwidth_mhz, Some(90.0));
     }
 }

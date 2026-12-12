@@ -212,6 +212,25 @@
   box-shadow: var(--og-shadow);
 }
 
+/* Safe-area solid-to-transparent backdrop masks (no backdrop-filter) */
+.og-top-mask {
+  background: linear-gradient(
+    to bottom,
+    var(--og-bg) 0%,
+    var(--og-bg) 72%,
+    transparent 100%
+  );
+}
+
+.og-bottom-mask {
+  background: linear-gradient(
+    to top,
+    var(--og-bg) 0%,
+    var(--og-bg) 76%,
+    transparent 100%
+  );
+}
+
 /* Crisp studio card without backdrop-filter to preserve GPU frame budget */
 .og-card {
   background: var(--og-surface);

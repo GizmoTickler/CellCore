@@ -625,6 +625,9 @@ pub(super) async fn probe_readonly_qmi(
         let mut cell_loc = None;
         let mut tx_rx = None;
         let mut serving_plmn = None;
+        let mut rrc_state = None;
+        let mut cqi_info = None;
+        let mut lte_cphy_ca = None;
         let nas_was_none = ph_nas.as_ref().filter(|c| c.is_alive()).is_none();
         if let Some(nas_c) = ensure_probe_client(ph_nas, bus, SVC_NAS, "NAS", ind_tx, wait).await {
             if nas_was_none || !*nas_ind_registered {
@@ -645,6 +648,11 @@ pub(super) async fn probe_readonly_qmi(
                 cell_loc = nas::get_cell_location_info(nas_c.as_ref()).await.ok();
                 if sys_info.as_ref().is_some_and(|s| s.registered) {
                     serving_plmn = nas::get_serving_system_plmn(nas_c.as_ref()).await.ok().flatten();
+                    rrc_state = nas::get_rrc_state(nas_c.as_ref()).await.ok().flatten();
+                    cqi_info = nas::get_cqi_info(nas_c.as_ref()).await.ok().flatten();
+                    if sys_info.as_ref().is_some_and(|s| s.lte_ps_attached) {
+                        lte_cphy_ca = nas::get_lte_cphy_ca_info(nas_c.as_ref()).await.ok().flatten();
+                    }
                 }
                 let radio_if = if sys_info.as_ref().is_some_and(|s| s.rat.contains("NR")) {
                     nas::RADIO_IF_NR5G
@@ -654,7 +662,17 @@ pub(super) async fn probe_readonly_qmi(
                 tx_rx = nas::get_tx_rx_info(nas_c.as_ref(), radio_if).await.ok();
             }
         }
-        (sys_info, signal, bands, cell_loc, tx_rx, serving_plmn)
+        (
+            sys_info,
+            signal,
+            bands,
+            cell_loc,
+            tx_rx,
+            serving_plmn,
+            rrc_state,
+            cqi_info,
+            lte_cphy_ca,
+        )
     };
     let wda_fut = async {
         if (wda_format.is_none() || *wda_ep != Some(want_ep))
@@ -707,8 +725,13 @@ pub(super) async fn probe_readonly_qmi(
         (pkt_status, runtime)
     };
 
-    let ((dms_client, operating_mode), card, (sys_info, signal, bands, cell_loc, tx_rx, serving_plmn), (), (pkt_status, runtime)) =
-        tokio::join!(dms_fut, uim_fut, nas_fut, wda_fut, wds_fut);
+    let (
+        (dms_client, operating_mode),
+        card,
+        (sys_info, signal, bands, cell_loc, tx_rx, serving_plmn, rrc_state, cqi_info, lte_cphy_ca),
+        (),
+        (pkt_status, runtime),
+    ) = tokio::join!(dms_fut, uim_fut, nas_fut, wda_fut, wds_fut);
 
     if dms_client {
         snap.device_rev = ph.device_rev.clone();
@@ -728,6 +751,9 @@ pub(super) async fn probe_readonly_qmi(
     if let Some(bands) = bands {
         snap.nas_bands = bands;
     }
+    snap.nas_rrc_state = rrc_state.clone();
+    snap.nas_cqi = cqi_info.clone();
+    snap.nas_lte_cphy_ca = lte_cphy_ca.clone();
     snap.wda_format = ph.wda_format.clone();
     if let Some(st) = pkt_status {
         snap.wds_v4.state = if st.status == PktConnStatus::Connected {
@@ -772,6 +798,11 @@ pub(super) async fn probe_readonly_qmi(
     if let Some(b) = primary_band_entry {
         snap.qrtr_radio.band = Some(b.band_label());
     }
+    snap.qrtr_radio.rrc_state = rrc_state
+        .as_ref()
+        .and_then(|r| r.effective(prefer_nr))
+        .map(|s| s.as_str().to_string());
+    snap.qrtr_radio.cqi = cqi_info.as_ref().and_then(|c| c.primary_cqi(prefer_nr));
 
     let mut ext = nas::QrtrExtendedRadio {
         updated_at_ms: updated_ms,
@@ -791,6 +822,9 @@ pub(super) async fn probe_readonly_qmi(
             .map(|b| b.nr5g_bands.clone())
             .unwrap_or_default(),
         dl_bandwidth_mhz: primary_band_entry.and_then(|b| b.bandwidth_mhz()),
+        rrc_state,
+        cqi_info,
+        lte_cphy_ca,
         ..Default::default()
     };
 

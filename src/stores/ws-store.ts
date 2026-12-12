@@ -6,7 +6,14 @@ import { useAuthStore } from "./auth-store";
 import { useGatewayStore } from "./gateway-store";
 import { useObsStore } from "./obs-store";
 import { useRevertStore } from "./revert-store";
-import { applyBootstrapPayload, applyWsFrame, INITIAL_SPEEDTEST } from "./ws-merge";
+import {
+  applyBootstrapPayload,
+  applyWsFrame,
+  INITIAL_SPEEDTEST,
+  type AbFlashProgress,
+  type WsStoreWithAbFlash,
+} from "./ws-merge";
+export type { AbFlashProgress };
 import type {
   BootstrapPayload,
   SpeedtestLiveState,
@@ -52,7 +59,7 @@ const BACKOFF_STEPS_MS = [1_000, 2_000, 4_000, 10_000];
 export const STALE_AFTER_MS = 8_000;
 export const RECONNECT_AFTER_MS = 20_000;
 
-export const useWsStore = create<WsStoreState>((set, get) => ({
+export const useWsStore = create<WsStoreWithAbFlash>((set, get) => ({
   status: "disconnected",
   lastFrameAt: null,
   stale: false,
@@ -91,6 +98,7 @@ export const useWsStore = create<WsStoreState>((set, get) => ({
   settings: null,
   speedtest: { ...INITIAL_SPEEDTEST },
   speedtestHistory: [],
+  abFlash: null,
   antennaAlign: null,
   alerts: [],
   hydrated: false,
@@ -284,7 +292,7 @@ function clearHiddenPause() {
  * so the next visibility or pageshow event resumes the stream. The socket is detached before it is
  * closed, so its close handler does not count a failure or schedule a retry.
  */
-function pauseSocket(get: () => WsStoreState, set: (p: Partial<WsStoreState>) => void) {
+function pauseSocket(get: () => WsStoreWithAbFlash, set: (p: Partial<WsStoreWithAbFlash>) => void) {
   clearHiddenPause();
   if (reconnectTimer != null) {
     window.clearTimeout(reconnectTimer);
@@ -306,15 +314,15 @@ function pauseSocket(get: () => WsStoreState, set: (p: Partial<WsStoreState>) =>
   if (!get().paused) set({ status: "disconnected", stale: false, paused: true });
 }
 
-function backgroundWork(s: WsStoreState) {
+function backgroundWork(s: WsStoreWithAbFlash) {
   return {
     speedtestRunning: Boolean(s.speedtest?.running),
     alignActive: telemetryHolds > 0,
-    gatewayActionPending: false,
+    gatewayActionPending: Boolean(s.abFlash?.running),
   };
 }
 
-function handleWake(get: () => WsStoreState, set: (p: Partial<WsStoreState>) => void) {
+function handleWake(get: () => WsStoreWithAbFlash, set: (p: Partial<WsStoreWithAbFlash>) => void) {
   clearHiddenPause();
   if (!useAuthStore.getState().authenticated) return;
   if (reconnectTimer != null) {
@@ -354,7 +362,7 @@ function handleWake(get: () => WsStoreState, set: (p: Partial<WsStoreState>) => 
   void useObsStore.getState().load();
 }
 
-function attachWakeListeners(get: () => WsStoreState, set: (p: Partial<WsStoreState>) => void) {
+function attachWakeListeners(get: () => WsStoreWithAbFlash, set: (p: Partial<WsStoreWithAbFlash>) => void) {
   if (wakeVisibilityHandler || wakeOnlineHandler) return;
   wakeVisibilityHandler = () => {
     if (document.visibilityState === "visible") {
@@ -407,7 +415,7 @@ function detachWakeListeners() {
   }
 }
 
-function startWatchdog(get: () => WsStoreState, set: (p: Partial<WsStoreState>) => void) {
+function startWatchdog(get: () => WsStoreWithAbFlash, set: (p: Partial<WsStoreWithAbFlash>) => void) {
   if (watchdog != null) return;
   watchdog = window.setInterval(() => {
     const s = get();

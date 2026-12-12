@@ -43,6 +43,8 @@ mod tests {
         assert!(!hal.supports_cell_lock());
         assert!(!hal.supports_qnwcfg());
         assert!(hal.qnwcfg_command("nr5g_mimo_info", None).is_none());
+        assert!(hal.ca_query_command().is_none());
+        assert!(hal.parse_ca_response("+QCAINFO: \"PCC\",501390,12,\"NR5G BAND 41\",589").is_empty());
         assert!(hal.cell_unlock_commands("ALL").is_err());
         assert!(hal.rat_mode_commands(RatLockMode::Auto).is_err());
     }

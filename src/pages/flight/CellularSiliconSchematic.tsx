@@ -32,15 +32,31 @@ export const CellularSiliconSchematic = React.memo(function CellularSiliconSchem
 
   const ethSpeed = formatLinkSpeed(internals?.ethSpeed);
   const ethLabel = ethSpeed !== NO_DATA ? `${ethSpeed} RTK8125B` : "2.5GbE RTK8125B";
-  const offloadMode =
-    phy?.hwOffloadMode === "ipav5"
-      ? "IPAv5.5"
-      : phy?.hwOffloadMode === "sfe"
-        ? "SFE"
-        : phy?.hwOffloadMode
-          ? phy.hwOffloadMode.toUpperCase()
-          : "IPAv5.5 / SFE";
-  const offloadPct = phy?.hwOffloadPct != null ? `${Math.round(phy.hwOffloadPct)}%` : NO_DATA;
+  const offloadText = (() => {
+    switch (phy?.ipaState) {
+      case "ipa_active":
+        return `IPAv5.5 HW ${phy.hwOffloadPct != null ? `${Math.round(phy.hwOffloadPct)}%` : "Active"}`;
+      case "ipa_dma_ready":
+        return "IPAv5.5 DMA Ready";
+      case "sw_flowtable":
+        return "NFT Flowtable Fast-Path";
+      case "sw_routed":
+        return "Kernel Netfilter L3";
+      default: {
+        const mode =
+          phy?.hwOffloadMode === "ipav5"
+            ? "IPAv5.5"
+            : phy?.hwOffloadMode === "sfe"
+              ? "SFE"
+              : phy?.hwOffloadMode
+                ? phy.hwOffloadMode.toUpperCase()
+                : "IPAv5.5 / SFE";
+        const pct = phy?.hwOffloadPct != null ? `${Math.round(phy.hwOffloadPct)}%` : NO_DATA;
+        return `${mode} Offload ${pct}`;
+      }
+    }
+  })();
+  const carriers = modem?.carriers ?? [];
   const isOnline = Boolean(serving && serving.rat && serving.rat !== "UNKNOWN");
 
   return (
@@ -178,10 +194,41 @@ export const CellularSiliconSchematic = React.memo(function CellularSiliconSchem
             {ethLabel}
           </text>
           <text x="18" y="84" fill="var(--og-muted)" fontSize="11.5" fontFamily="var(--og-font-sans)" className="tabular">
-            {offloadMode} Offload {offloadPct}
+            {offloadText}
           </text>
         </g>
       </svg>
+
+      {carriers.length > 0 && (
+        <div className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-rule pt-2 text-[11px]">
+          <span className="font-semibold uppercase tracking-[0.05em] text-muted">CA Path</span>
+          {(() => {
+            let scc = 0;
+            return carriers.map((c, idx) => {
+              const isPcc = c.role === "PCC";
+              if (!isPcc) scc += 1;
+              const tag = isPcc ? "PCC" : `SCC${scc}`;
+              const bw = c.bandwidthMhz != null && c.bandwidthMhz > 0 ? ` ${Math.round(c.bandwidthMhz)}M` : "";
+              const ul = isPcc ? " ↑↓" : c.ulConfigured ? " ↑" : "";
+              const standby = !isPcc && c.pcellState === 1;
+              return (
+                <span
+                  key={`${tag}-${c.band}-${c.arfcn}-${idx}`}
+                  className={
+                    standby
+                      ? "inline-flex items-center rounded-md border border-accent/35 bg-accent-soft px-1.5 py-0.5 font-mono text-[10px] font-semibold text-accent-ink"
+                      : "inline-flex items-center rounded-md border border-good/35 bg-good-soft px-1.5 py-0.5 font-mono text-[10px] font-semibold text-good-ink"
+                  }
+                >
+                  {tag} {c.band || "—"}
+                  {bw}
+                  {ul}
+                </span>
+              );
+            });
+          })()}
+        </div>
+      )}
     </div>
   );
 });

@@ -67,7 +67,7 @@ export function OrbitalShell({ route, children }: { route: Section; children: Re
   const mfr = capsQ.data?.manufacturer || modem?.identity?.manufacturer || "";
   const rawModel = capsQ.data?.model || modem?.identity?.model || "Modem";
   const model = mfr && !rawModel.toLowerCase().includes(mfr.toLowerCase()) ? `${mfr} ${rawModel}` : rawModel;
-  const appVer = capsQ.data?.version || wsVersion || (typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "4.2.0");
+  const appVer = capsQ.data?.version || wsVersion || (typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "5.0.0");
   const verLabel = appVer.startsWith("v") ? appVer : `v${appVer}`;
   const rat = modem?.serving?.rat || (wsConnected ? "SEARCH" : "OFFLINE");
   const caCount = modem?.carriers?.length ?? 0;
@@ -92,7 +92,7 @@ export function OrbitalShell({ route, children }: { route: Section; children: Re
       </a>
 
       {/* Floating Top Glass Omnibar (Glass island #1) */}
-      <header className="sticky top-0 z-30 px-2 pt-2 sm:px-4 sm:pt-3">
+      <header className="og-top-mask sticky top-0 z-30 px-2 pt-[max(0.5rem,env(safe-area-inset-top))] pb-1 sm:px-4 sm:pt-[max(0.75rem,env(safe-area-inset-top))]">
         <div className="og-glass mx-auto flex max-w-[1600px] flex-col gap-2 rounded-2xl px-3 py-2 lg:flex-row lg:items-center lg:justify-between">
           <div className="flex items-center justify-between gap-2">
             <a
@@ -134,24 +134,27 @@ export function OrbitalShell({ route, children }: { route: Section; children: Re
           </div>
 
           {/* 6 Top-Level Studio Tabs */}
-          <nav aria-label="Primary studio tabs" className="no-scrollbar flex items-center gap-1 overflow-x-auto">
+          <nav aria-label="Primary studio tabs" className="grid grid-cols-6 gap-1 sm:flex sm:items-center sm:gap-1">
             {NAV.map((tab) => {
               const active = route === tab.route;
               return (
                 <a
                   key={tab.route}
                   href={tab.route === "/" ? "#/" : `#${tab.route}`}
+                  aria-label={tab.label}
+                  title={tab.label}
                   aria-current={active ? "page" : undefined}
                   onClick={(e) => {
                     e.preventDefault();
                     navigate(tab.route);
                   }}
                   className={cn(
-                    "inline-flex h-8 shrink-0 items-center rounded-xl px-3 text-xs font-medium transition",
+                    "inline-flex h-8 min-w-0 items-center justify-center rounded-xl px-1 text-[11px] font-medium transition sm:shrink-0 sm:px-3 sm:text-xs",
                     active ? "bg-accent text-on-accent shadow-xs" : "text-ink-2 hover:bg-fill hover:text-ink"
                   )}
                 >
-                  {tab.label}
+                  <span className="truncate sm:hidden">{tab.shortLabel}</span>
+                  <span className="hidden sm:inline">{tab.label}</span>
                 </a>
               );
             })}
@@ -239,8 +242,14 @@ export function OrbitalShell({ route, children }: { route: Section; children: Re
         <CommitConfirmBanner />
       </header>
 
-      {/* Main Studio Canvas with pb-24 clearance for bottom ConsolePillTray */}
-      <main id="main-content" className="mx-auto max-w-[1600px] px-2 pt-4 pb-24 sm:px-4">
+      {/* Main Studio Canvas with mobile clearance for bottom ConsolePillTray */}
+      <main
+        id="main-content"
+        className={cn(
+          "mx-auto max-w-[1600px] px-2 sm:px-4",
+          route === "/aim" ? "pt-3 pb-20 sm:pt-4 sm:pb-24" : "pt-4 pb-32 sm:pb-24"
+        )}
+      >
         {children}
       </main>
 

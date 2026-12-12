@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { KeyRound, Power, Shield, Trash2, Upload } from "lucide-react";
+import { KeyRound, Power, QrCode, Shield, Trash2, Upload } from "lucide-react";
 import { Checkbox, CopyButton, QueryErrorBanner } from "@/components/ui";
 import { StatusPill, StudioCard } from "@/components/shell/OrbitalPrimitives";
 import {
@@ -11,6 +11,7 @@ import {
   type WireGuardTunnelView,
 } from "@/lib/api";
 import { formatAgo, formatBytes, NO_DATA } from "@/lib/format";
+import { qrToSvgPath } from "@/lib/qr-svg";
 import { useToastStore } from "@/stores/toast-store";
 
 const DEFAULT_SLOTS = ["wg0", "wg1", "wg2", "wg3"];
@@ -32,6 +33,7 @@ export function WireGuardPanel() {
 
   const [busy, setBusy] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [expandedQrId, setExpandedQrId] = useState<string | null>(null);
   const [keygen, setKeygen] = useState<{ publicKey: string; privateKey: string } | null>(null);
 
   const [slotId, setSlotId] = useState("wg0");
@@ -179,6 +181,17 @@ export function WireGuardPanel() {
           {tunnels.map((t) => {
             const isFull = t.routingMode === "full_tunnel";
             const confirming = confirmDeleteId === t.id;
+            const qrExpanded = expandedQrId === t.id;
+            const qrSvg =
+              qrExpanded && t.exportedConf
+                ? (() => {
+                    try {
+                      return qrToSvgPath(t.exportedConf, "L", 4);
+                    } catch {
+                      return null;
+                    }
+                  })()
+                : null;
             return (
               <div key={t.id} className="rounded-xl border border-rule bg-raised/60 p-3 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -198,6 +211,17 @@ export function WireGuardPanel() {
                   </div>
 
                   <div className="flex items-center gap-1.5">
+                    {t.exportedConf && (
+                      <button
+                        type="button"
+                        onClick={() => setExpandedQrId((cur) => (cur === t.id ? null : t.id))}
+                        aria-expanded={qrExpanded}
+                        className={`og-btn og-btn-sm ${qrExpanded ? "og-btn-primary" : ""}`}
+                      >
+                        <QrCode className="h-3.5 w-3.5" aria-hidden />
+                        Client QR / Conf
+                      </button>
+                    )}
                     <button
                       type="button"
                       disabled={busy != null}
@@ -284,6 +308,40 @@ export function WireGuardPanel() {
                         </span>
                       </div>
                     ))}
+                  </div>
+                )}
+
+                {qrExpanded && t.exportedConf && (
+                  <div className="mt-2.5 grid grid-cols-1 gap-3 rounded-xl border border-rule bg-fill/45 p-3 sm:grid-cols-[176px_minmax(0,1fr)]">
+                    <div className="flex flex-col items-center justify-center">
+                      {qrSvg ? (
+                        <div className="w-40 rounded-lg border border-rule bg-white p-2 shadow-sm">
+                          <svg
+                            viewBox={qrSvg.viewBox}
+                            role="img"
+                            aria-label={`WireGuard client QR code for ${t.id}`}
+                            shapeRendering="crispEdges"
+                            className="block h-auto w-full"
+                          >
+                            <rect width="100%" height="100%" fill="#ffffff" />
+                            <path d={qrSvg.path} fill="#000000" />
+                          </svg>
+                        </div>
+                      ) : (
+                        <div className="rounded-lg border border-rule bg-raised p-3 text-center text-[11px] text-muted">
+                          Config exceeds QR v20 capacity; use Copy Conf.
+                        </div>
+                      )}
+                    </div>
+                    <div className="min-w-0 space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-ink">Exported wg-quick Config ({t.id})</span>
+                        <CopyButton value={t.exportedConf} label="Copy Conf" />
+                      </div>
+                      <pre className="max-h-44 overflow-auto rounded-lg border border-rule bg-raised p-2 font-mono text-[10px] text-ink-2">
+                        {t.exportedConf}
+                      </pre>
+                    </div>
                   </div>
                 )}
               </div>

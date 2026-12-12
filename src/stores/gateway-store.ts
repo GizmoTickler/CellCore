@@ -9,6 +9,10 @@ import { mergeSafeMode, readSafeMode, readSetupRequired, setupCompleteBody, type
 interface GatewayState {
   setupRequired: boolean | null;
   safeMode: SafeModeStatus | null;
+  wizardOpen: boolean;
+  wizardHandled: boolean;
+  openWizard: () => void;
+  closeWizard: () => void;
   /** Takes `setupRequired` / `safeMode` from any payload that carries them. */
   ingest: (payload: unknown) => void;
   markSafeModeStarted: () => void;
@@ -19,6 +23,10 @@ interface GatewayState {
 export const useGatewayStore = create<GatewayState>((set, get) => ({
   setupRequired: null,
   safeMode: null,
+  wizardOpen: false,
+  wizardHandled: false,
+  openWizard: () => set({ wizardOpen: true }),
+  closeWizard: () => set({ wizardOpen: false, wizardHandled: true }),
   ingest: (payload) => {
     const required = readSetupRequired(payload);
     const safe = readSafeMode(payload);

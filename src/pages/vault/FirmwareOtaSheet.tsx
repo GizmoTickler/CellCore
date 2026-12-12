@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { AlertCircle, CheckCircle2, RefreshCw } from "lucide-react";
 import {
   confirmFirmwareAbSlot,
   flashFirmwareAb,
@@ -13,12 +14,15 @@ import {
 } from "@/lib/api";
 import { formatBinaryBytes, NO_DATA } from "@/lib/format";
 import type { FirmwareAbInspectReport, FirmwareAbScope } from "@/types/cellcore";
-import { InspectorSheet, QueryErrorBanner } from "@/components/ui";
+import { CopyButton, InspectorSheet, QueryErrorBanner } from "@/components/ui";
 import { InlineConfirmBox, StatusPill } from "@/components/shell/OrbitalPrimitives";
 import { useReconnectStore } from "@/stores/reconnect-store";
 import { useToastStore } from "@/stores/toast-store";
+import { useWsStore } from "@/stores/ws-store";
 
 export type FirmwareSheetTab = "ab" | "ota";
+type Rec = Record<string, unknown>;
+const rec = (v: unknown): Rec => (v && typeof v === "object" ? (v as Rec) : {});
 const s = (v: unknown, fb = NO_DATA): string => (typeof v === "string" && v ? v : v != null ? String(v) : fb);
 
 export function FirmwareOtaSheet({
@@ -32,6 +36,7 @@ export function FirmwareOtaSheet({
 }) {
   const qc = useQueryClient();
   const push = useToastStore((st) => st.push);
+  const liveAbFlash = useWsStore((st) => st.abFlash);
   const [tab, setTab] = useState<FirmwareSheetTab>(initialTab);
   const [busy, setBusy] = useState<string | null>(null);
 
@@ -41,6 +46,7 @@ export function FirmwareOtaSheet({
   const [inspectReport, setInspectReport] = useState<FirmwareAbInspectReport | null>(null);
   const [confirmSwitch, setConfirmSwitch] = useState(false);
   const [confirmPhrase, setConfirmPhrase] = useState("");
+  const prevFlashRunning = useRef(false);
 
   useEffect(() => {
     if (open) {
@@ -50,9 +56,27 @@ export function FirmwareOtaSheet({
     }
   }, [open, initialTab]);
 
-  const abQ = useQuery({ queryKey: ["firmware-ab"], queryFn: getFirmwareAbStatus, enabled: open && tab === "ab", refetchInterval: 5_000 });
+  useEffect(() => {
+    const running = Boolean(liveAbFlash?.running);
+    if (prevFlashRunning.current && !running) {
+      void qc.invalidateQueries({ queryKey: ["firmware-ab"] });
+    }
+    prevFlashRunning.current = running;
+  }, [liveAbFlash?.running, qc]);
+
+  const abQ = useQuery({
+    queryKey: ["firmware-ab"],
+    queryFn: getFirmwareAbStatus,
+    enabled: open && tab === "ab",
+    refetchInterval: liveAbFlash?.running ? 2_000 : 5_000,
+  });
   const stagedQ = useQuery({ queryKey: ["firmware-ab-staged"], queryFn: getFirmwareAbStaged, enabled: open && tab === "ab" });
-  const otaQ = useQuery({ queryKey: ["system-ota"], queryFn: () => getSystemOta(), enabled: open && tab === "ota" });
+  const otaQ = useQuery({
+    queryKey: ["system-ota"],
+    queryFn: () => getSystemOta(),
+    enabled: open && tab === "ota",
+    refetchInterval: (q) => (rec(q.state.data?.upgrade).state === "running" ? 2_000 : false),
+  });
 
   const act = async (key: string, fn: () => Promise<unknown>, okMsg: string, invalidate: string[][]) => {
     setBusy(key);
@@ -86,6 +110,32 @@ export function FirmwareOtaSheet({
 
   const ab = abQ.data;
   const staged = stagedQ.data?.files ?? [];
+
+  const jobProgress = liveAbFlash ?? (ab?.job
+    ? {
+        running: ab.job.running,
+        phase: ab.job.phase,
+        currentPartition: ab.job.currentPartition ?? null,
+        completed: ab.job.completed,
+        total: ab.job.total,
+        ok: ab.job.ok ?? null,
+        error: ab.job.error ?? null,
+      }
+    : null);
+  const showJobProgress = Boolean(
+    jobProgress && (jobProgress.running || jobProgress.total > 0 || jobProgress.error || jobProgress.ok != null)
+  );
+  const jobPct =
+    jobProgress && jobProgress.total > 0
+      ? Math.min(100, Math.round((jobProgress.completed / jobProgress.total) * 100))
+      : jobProgress?.ok
+        ? 100
+        : 0;
+  const abJobLog = ab?.job?.log ?? [];
+
+  const otaUpgrade = rec(otaQ.data?.upgrade);
+  const otaUpgradeState = typeof otaUpgrade.state === "string" ? otaUpgrade.state : "idle";
+  const otaUpgradeLog = Array.isArray(otaQ.data?.upgradeLog) ? otaQ.data.upgradeLog : [];
 
   return (
     <InspectorSheet
@@ -136,6 +186,63 @@ export function FirmwareOtaSheet({
             </div>
           </div>
 
+          {showJobProgress && jobProgress && (
+            <div className="space-y-2 rounded-xl border border-rule bg-fill/50 p-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-ink">
+                  {jobProgress.running ? (
+                    <RefreshCw className="h-3.5 w-3.5 animate-spin text-accent" aria-hidden />
+                  ) : jobProgress.ok === false || jobProgress.error ? (
+                    <AlertCircle className="h-3.5 w-3.5 text-bad-ink" aria-hidden />
+                  ) : (
+                    <CheckCircle2 className="h-3.5 w-3.5 text-good-ink" aria-hidden />
+                  )}
+                  Live A/B Partition Flash
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <StatusPill
+                    tone={jobProgress.running ? "accent" : jobProgress.ok === false || jobProgress.error ? "bad" : "good"}
+                    mono
+                  >
+                    {jobProgress.phase || (jobProgress.running ? "flashing" : jobProgress.ok ? "done" : "idle")}
+                  </StatusPill>
+                  <span className="tabular font-mono text-[11px] text-ink">
+                    {jobProgress.completed}/{jobProgress.total} ({jobPct}%)
+                  </span>
+                </div>
+              </div>
+              <div className="h-2 w-full overflow-hidden rounded-full bg-raised">
+                <div
+                  className={`h-full transition-all duration-300 ${
+                    jobProgress.ok === false || jobProgress.error ? "bg-bad" : jobProgress.ok ? "bg-good" : "bg-accent"
+                  }`}
+                  style={{ width: `${jobPct}%` }}
+                />
+              </div>
+              {jobProgress.currentPartition && (
+                <div className="font-mono text-[11px] text-ink-2">
+                  Writing partition: <span className="font-semibold text-ink">{jobProgress.currentPartition}</span>
+                </div>
+              )}
+              {jobProgress.error && (
+                <div className="rounded-lg border border-bad/40 bg-bad-soft px-2.5 py-1.5 font-mono text-[11px] text-bad-ink">
+                  {jobProgress.error}
+                </div>
+              )}
+              {abJobLog.length > 0 && (
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] text-muted">Flash Log ({abJobLog.length} lines)</span>
+                    <CopyButton value={abJobLog.join("\n")} label="Copy Log" />
+                  </div>
+                  <pre className="max-h-32 overflow-auto rounded-lg bg-raised p-2 font-mono text-[10px] text-ink-2">
+                    {abJobLog.join("\n")}
+                  </pre>
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="space-y-2 rounded-xl border border-rule p-3 text-xs">
             <div className="font-semibold text-ink">Upload &amp; Inspect Firmware ZIP</div>
             <input type="file" accept=".zip" disabled={busy != null} onChange={(e) => void onFileUpload(e.target.files?.[0])} className="og-input" />
@@ -177,7 +284,7 @@ export function FirmwareOtaSheet({
               </button>
               <button
                 type="button"
-                disabled={busy != null || !selectedPath || !inspectReport}
+                disabled={busy != null || !selectedPath || !inspectReport || Boolean(jobProgress?.running)}
                 onClick={() =>
                   void act(
                     "flash",
@@ -254,6 +361,11 @@ export function FirmwareOtaSheet({
                 <div className="font-mono text-muted">
                   Installed: {s(otaQ.data?.installedVersion ?? otaQ.data?.daemonVersion)} · Available: {s(otaQ.data?.availableVersion)}
                 </div>
+                {otaQ.data?.signerKeyId && (
+                  <div className="font-mono text-[10px] text-muted">
+                    usign key: {otaQ.data.signerKeyId} · {otaQ.data.signatureVerified ? "verified" : "unverified"}
+                  </div>
+                )}
               </div>
               <StatusPill tone={otaQ.data?.updateAvailable ? "accent" : "good"} mono>
                 {otaQ.data?.updateAvailable ? "Update Available" : "Up to Date"}
@@ -262,7 +374,7 @@ export function FirmwareOtaSheet({
             <div className="flex flex-wrap gap-2">
               <button
                 type="button"
-                disabled={busy != null}
+                disabled={busy != null || otaUpgradeState === "running"}
                 onClick={() => void act("ota-check", () => runSystemOta({ action: "check" }), "OTA check complete", [["system-ota"]])}
                 className="og-btn og-btn-sm"
               >
@@ -270,12 +382,12 @@ export function FirmwareOtaSheet({
               </button>
               <button
                 type="button"
-                disabled={busy != null}
+                disabled={busy != null || otaUpgradeState === "running"}
                 onClick={() =>
                   void act(
                     "ota-apply",
                     async () => {
-                      await runSystemOta({ action: "upgrade" });
+                      await runSystemOta({ action: "upgrade", confirm: "UPGRADE" });
                       useReconnectStore.getState().begin({
                         title: "Applying signed OTA upgrade",
                         detail: "Installing verified CellCore release and restarting daemon.",
@@ -287,10 +399,50 @@ export function FirmwareOtaSheet({
                 }
                 className="og-btn og-btn-primary og-btn-sm"
               >
-                Install Signed Upgrade
+                {otaUpgradeState === "running" ? "Upgrade Running…" : "Install Signed Upgrade"}
               </button>
             </div>
           </div>
+
+          {(otaUpgradeState !== "idle" || otaUpgradeLog.length > 0) && (
+            <div className="space-y-2 rounded-xl border border-rule bg-fill/40 p-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-ink">
+                  {otaUpgradeState === "running" && <RefreshCw className="h-3.5 w-3.5 animate-spin text-accent" aria-hidden />}
+                  OTA Upgrade Stream
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <StatusPill
+                    tone={
+                      otaUpgradeState === "running"
+                        ? "accent"
+                        : otaUpgradeState === "succeeded"
+                          ? "good"
+                          : otaUpgradeState === "failed"
+                            ? "bad"
+                            : "neutral"
+                    }
+                    mono
+                  >
+                    {otaUpgradeState}
+                  </StatusPill>
+                  {otaUpgradeLog.length > 0 && <CopyButton value={otaUpgradeLog.join("\n")} label="Copy Log" />}
+                </div>
+              </div>
+              {Boolean(otaUpgrade.from || otaUpgrade.target) && (
+                <div className="font-mono text-[11px] text-muted">
+                  {s(otaUpgrade.from)} → {s(otaUpgrade.target)}
+                  {otaUpgrade.rollback ? ` · rollback: ${s(otaUpgrade.rollback)}` : ""}
+                </div>
+              )}
+              {Boolean(otaUpgrade.message) && <div className="text-ink-2">{s(otaUpgrade.message)}</div>}
+              {otaUpgradeLog.length > 0 && (
+                <pre className="max-h-52 overflow-auto rounded-lg border border-rule bg-raised p-2 font-mono text-[10px] text-ink-2">
+                  {otaUpgradeLog.join("\n")}
+                </pre>
+              )}
+            </div>
+          )}
         </div>
       )}
     </InspectorSheet>

@@ -23,7 +23,10 @@ import { useToastStore } from "@/stores/toast-store";
 import { useWsStore } from "@/stores/ws-store";
 import type { OverviewPulse } from "@/types/cellcore";
 import type { FailoverStatus, UsageCycle } from "@/types/obs";
+import { CaEnvelopeStrip } from "./flight/CaEnvelopeStrip";
 import { CellularSiliconSchematic } from "./flight/CellularSiliconSchematic";
+import { FlightHistoryCharts } from "./flight/FlightHistoryCharts";
+import { caTileMeta, congestionMeta, mimoTileMeta, offloadMeta, postureMeta } from "./flight/phy-format";
 import { TelemetryChart } from "./flight/TelemetryChart";
 
 interface DiagnosticsHealthCheck {
@@ -39,45 +42,12 @@ interface DiagnosticsHealthResp {
   atChannel?: Record<string, unknown>;
 }
 
-function postureMeta(posture: string | undefined, band: string | undefined): { label: string; tone: PillTone; detail: string } {
-  if (posture === "idle_lte_anchor_5g_ready") {
-    return {
-      label: `Idle LTE ${band || "Anchor"} · 5G Wake Ready`,
-      tone: "accent",
-      detail: "Camped on LTE anchor while idle; NR5G carriers wake automatically under load.",
-    };
-  }
-  if (posture === "active_5g_sa") return { label: "Active 5G Standalone (SA)", tone: "good", detail: "Direct 5G NR core session active." };
-  if (posture === "active_5g_endc") return { label: "Active 5G EN-DC (NSA)", tone: "good", detail: "LTE anchor paired with active NR5G carriers." };
-  if (posture === "lte_only") return { label: "LTE Only", tone: "warn", detail: "Connected on LTE without active NR5G carriers." };
-  if (posture === "offline") return { label: "Offline / Searching", tone: "bad", detail: "No active cellular data bearer." };
-  return { label: posture ? posture.replace(/_/g, " ") : "Evaluating posture", tone: "neutral", detail: "Waiting for PHY telemetry." };
-}
-
-function congestionMeta(sig: string | undefined): { label: string; tone: PillTone } {
-  switch (sig) {
-    case "none":
-    case undefined:
-      return { label: "Clear", tone: "good" };
-    case "scc_deactivated":
-      return { label: "SCC Deactivated", tone: "warn" };
-    case "mimo_rank_drop":
-      return { label: "MIMO Rank Drop", tone: "warn" };
-    case "ul_power_limited":
-      return { label: "UL Power Limited", tone: "warn" };
-    case "sinr_collapse":
-      return { label: "SINR Collapse", tone: "bad" };
-    case "thermal_throttle":
-      return { label: "Thermal Throttle", tone: "bad" };
-    default:
-      return { label: sig.replace(/_/g, " "), tone: "warn" };
-  }
-}
-
 export function FlightDeckPage() {
   const qc = useQueryClient();
   const modem = useWsStore((s) => s.modem);
-  const trafficHistory = useWsStore((s) => s.traffic.history);
+  const traffic = useWsStore((s) => s.traffic);
+  const trafficHistory = traffic.history;
+  const transitPps = (traffic.rxPps ?? 0) + (traffic.txPps ?? 0);
   const internals = useWsStore((s) => s.internals);
   const speedtest = useWsStore((s) => s.speedtest);
   const latestRun = useWsStore((s) => s.speedtestHistory[0] ?? null);
@@ -122,6 +92,9 @@ export function FlightDeckPage() {
   const serving = modem?.serving ?? null;
   const posture = postureMeta(phy?.rrcCampPosture, serving?.band);
   const congestion = congestionMeta(phy?.preCongestionSignal);
+  const offload = offloadMeta(phy, transitPps);
+  const caTile = caTileMeta(phy);
+  const mimoTile = mimoTileMeta(phy);
   const usage = usageQ.data ?? null;
   const failover = failoverQ.data ?? null;
   const pulse = pulseQ.data ?? null;
@@ -182,17 +155,35 @@ export function FlightDeckPage() {
           <MetricTile label="DL PHY Ceiling" value={phy ? Math.round(phy.dlPhyCeilingMbps) : NO_DATA} unit="Mbps" tone={phy && phy.dlPhyCeilingMbps >= 200 ? "good" : "neutral"} />
           <MetricTile label="UL PHY Ceiling" value={phy ? Math.round(phy.ulPhyCeilingMbps) : NO_DATA} unit="Mbps" />
           <MetricTile label="UL Power Headroom" value={phy?.ulPowerHeadroomDb != null ? fmtSigned(phy.ulPowerHeadroomDb, { decimals: 1 }) : NO_DATA} unit="dB" tone={phy?.ulPowerHeadroomDb != null && phy.ulPowerHeadroomDb < 3 ? "warn" : "neutral"} />
-          <MetricTile label="Active CA / BW" value={phy ? `${phy.activeCarriers}CA · ${phy.totalBwMhz}` : NO_DATA} unit={phy ? "MHz" : undefined} />
-          <MetricTile label="MIMO Rank" value={phy ? `${phy.mimoRank}×${phy.mimoRank}` : NO_DATA} hint={phy?.dlBlerPct != null ? `BLER ${phy.dlBlerPct.toFixed(1)}%` : undefined} />
+          <MetricTile label="Active CA / BW" value={caTile.value} unit={caTile.unit} hint={caTile.hint} />
+          <MetricTile label="MIMO Rank" value={mimoTile.value} hint={mimoTile.hint} />
           <MetricTile label="DL / UL MCS" value={phy?.dlMcs != null || phy?.ulMcs != null ? `${phy?.dlMcs ?? "—"} / ${phy?.ulMcs ?? "—"}` : NO_DATA} mono />
           <MetricTile label="Pre-Congestion" value={congestion.label} tone={congestion.tone} />
-          <MetricTile label="HW Offload" value={phy?.hwOffloadPct != null ? `${Math.round(phy.hwOffloadPct)}%` : NO_DATA} hint={phy?.hwOffloadMode?.toUpperCase()} />
+          <MetricTile label="HW Offload" value={offload.value} hint={offload.hint} tone={offload.tone} />
         </div>
+        <CaEnvelopeStrip
+          carriers={modem?.carriers ?? []}
+          rrcState={phy?.rrcState}
+          configuredCarriers={phy?.configuredCarriers}
+          configuredBwMhz={phy?.configuredBwMhz}
+          waking={busyAction === "wake"}
+          onWakeProbe={() =>
+            void runAction(
+              "wake",
+              async () => {
+                await triggerRrcWake();
+                useToastStore.getState().push("5G carrier wake & CA probe triggered", "success");
+                void qc.invalidateQueries({ queryKey: ["phy-capacity"] });
+              },
+              "5G wake failed"
+            )
+          }
+        />
       </StudioCard>
 
       <StudioCard
         title="Failover Readiness & Data-Cap"
-        subtitle="RRC camp posture, Route10 failover role, and billing-cycle usage"
+        subtitle="RRC camp posture, WAN failover role, and billing-cycle usage"
         badge={<StatusPill tone={posture.tone} dot>{posture.label}</StatusPill>}
       >
         <p className="mb-3 text-xs text-ink-2">{posture.detail}</p>
@@ -248,6 +239,8 @@ export function FlightDeckPage() {
           </div>
         )}
       </StudioCard>
+
+      <FlightHistoryCharts />
     </>
   );
 

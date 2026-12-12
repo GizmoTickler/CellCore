@@ -102,7 +102,8 @@ function seedScript(params) {
   lines.push(`document.cookie="mock_auth=${auth === "0" ? "0" : "1"};path=/";`);
   lines.push(auth === "0" ? `localStorage.removeItem("cellcore-session-hint");localStorage.removeItem("qm-session-hint");` : `localStorage.setItem("cellcore-session-hint","1");localStorage.setItem("qm-session-hint","1");`);
   lines.push(`document.cookie="mock_scenario=${encodeURIComponent(params.get("scenario") ?? "online")};path=/";`);
-  lines.push(`history.replaceState(null,"",location.pathname+location.hash);`);
+  const keepSearch = params.get("wizard") === "1" ? "?wizard=1" : "";
+  lines.push(`history.replaceState(null,"",location.pathname+${JSON.stringify(keepSearch)}+location.hash);`);
   return `<script>try{${lines.join("")}}catch(e){}</script>`;
 }
 
@@ -261,11 +262,18 @@ export function createMockServer({ dist = join(ROOT, "dist"), quiet = true } = {
           ulMimoLayers: scenario === "offline" ? 0 : scenario === "degraded" ? 1 : 2,
           hwOffloadMode: "ipav5",
           hwOffloadPct: 98.6,
-          activeCarriers: 3,
-          totalBwMhz: 160,
+          ipaState: scenario === "offline" ? "ipa_dma_ready" : "ipa_active",
+          activeCarriers: 4,
+          configuredCarriers: 4,
+          totalBwMhz: 210,
+          configuredBwMhz: 210,
           mimoRank: 4,
+          maxMimoLayers: 4,
+          scheduledMimoRank: 4,
           dlMcs: 24,
           ulMcs: 18,
+          scheduledDlMcs: 24,
+          scheduledUlMcs: 18,
           dlBlerPct: 1.2,
           sinrDb: scenario === "degraded" ? 2.5 : 19.4,
         });
@@ -286,11 +294,18 @@ export function createMockServer({ dist = join(ROOT, "dist"), quiet = true } = {
           ulMimoLayers: 2,
           hwOffloadMode: "ipav5",
           hwOffloadPct: 98.6,
-          activeCarriers: 3,
-          totalBwMhz: 160,
+          ipaState: "ipa_active",
+          activeCarriers: 4,
+          configuredCarriers: 4,
+          totalBwMhz: 210,
+          configuredBwMhz: 210,
           mimoRank: 4,
+          maxMimoLayers: 4,
+          scheduledMimoRank: 4,
           dlMcs: 24,
           ulMcs: 18,
+          scheduledDlMcs: 24,
+          scheduledUlMcs: 18,
           dlBlerPct: 1.2,
           sinrDb: 19.4,
         });

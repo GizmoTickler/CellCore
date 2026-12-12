@@ -46,10 +46,10 @@ export const AimPolarCompass = React.memo(function AimPolarCompass({
     return () => ro.disconnect();
   }, []);
 
-  const height = compact ? 186 : 240;
+  const height = compact ? 156 : 236;
   const cx = boxWidth / 2;
   const cy = height / 2;
-  const r = Math.max(48, Math.min(cx, cy) - 24);
+  const r = Math.max(44, Math.min(cx, cy) - 22);
   const headingPt = polarToCartesian(cx, cy, r * 0.92, headingDeg);
   const peakPt = peakDeg != null ? polarToCartesian(cx, cy, r * 0.96, peakDeg) : null;
   const targetPt = targetBearingDeg != null ? polarToCartesian(cx, cy, r * 0.98, targetBearingDeg) : null;
@@ -63,7 +63,9 @@ export const AimPolarCompass = React.memo(function AimPolarCompass({
         viewBox={`0 0 ${boxWidth} ${height}`}
         className="block w-full"
         role="img"
-        aria-label={`Polar aim compass. Heading ${Math.round(headingDeg)} degrees ${cardinalFromDeg(headingDeg)}`}
+        aria-label={`Polar aim compass. Heading ${Math.round(headingDeg)} degrees ${cardinalFromDeg(headingDeg)}${
+          targetBearingDeg != null ? `, target tower ${Math.round(targetBearingDeg)} degrees` : ""
+        }`}
       >
         {/* Concentric range rings */}
         {[0.33, 0.66, 1].map((frac) => (
@@ -118,7 +120,7 @@ export const AimPolarCompass = React.memo(function AimPolarCompass({
               x2={targetPt.x}
               y2={targetPt.y}
               stroke="var(--og-warn)"
-              strokeWidth="1.75"
+              strokeWidth="1.8"
               strokeDasharray="5 3"
             />
             <circle cx={targetPt.x} cy={targetPt.y} r="4.5" fill="var(--og-warn)" />
@@ -159,13 +161,29 @@ export const AimPolarCompass = React.memo(function AimPolarCompass({
         <circle cx={headingPt.x} cy={headingPt.y} r="4" fill="var(--og-accent)" />
         <circle cx={cx} cy={cy} r="3.5" fill="var(--og-ink)" />
 
+        {/* Top-right target bearing readout */}
+        {targetBearingDeg != null && (
+          <text
+            x={boxWidth - 10}
+            y="14"
+            textAnchor="end"
+            fill="var(--og-warn-ink)"
+            fontSize="10.5"
+            fontWeight="600"
+            fontFamily="var(--og-font-mono)"
+            className="tabular"
+          >
+            TGT {Math.round(targetBearingDeg)}° {cardinalFromDeg(targetBearingDeg)}
+          </text>
+        )}
+
         {/* Bottom-left readout */}
-        <text x="10" y={height - 8} fill="var(--og-ink)" fontSize="11" fontWeight="600" fontFamily="var(--og-font-mono)" className="tabular">
+        <text x="10" y={height - 6} fill="var(--og-ink)" fontSize="11" fontWeight="600" fontFamily="var(--og-font-mono)" className="tabular">
           HDG {Math.round(headingDeg)}° {cardinalFromDeg(headingDeg)}
         </text>
         <text
           x={boxWidth - 10}
-          y={height - 8}
+          y={height - 6}
           textAnchor="end"
           fill="var(--og-good-ink)"
           fontSize="11"

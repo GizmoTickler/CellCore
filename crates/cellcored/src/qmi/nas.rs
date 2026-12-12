@@ -28,6 +28,9 @@ pub const NAS_GET_SIGNAL_INFO: u16 = 0x004F;
 pub const NAS_SIG_INFO_IND: u16 = 0x0051;
 pub const NAS_GET_TX_RX_INFO: u16 = 0x005A;
 pub const NAS_CONFIG_SIG_INFO2: u16 = 0x0068;
+pub const NAS_GET_LTE_CPHY_CA_INFO: u16 = 0x00AC;
+pub const NAS_GET_RRC_STATE: u16 = 0x00D2;
+pub const NAS_GET_CQI_INFO: u16 = 0x0133;
 
 pub const RADIO_IF_LTE: u8 = 0x08;
 pub const RADIO_IF_NR5G: u8 = 0x0C;
@@ -628,20 +631,114 @@ pub fn parse_signal_info_tlvs(tlvs: &[(u8, Vec<u8>)]) -> SignalInfoSnapshot {
 
 pub fn parse_rf_band_info_tlvs(tlvs: &[(u8, Vec<u8>)]) -> Vec<RfBandEntry> {
     let mut bw_by_rat: HashMap<u8, Vec<u32>> = HashMap::new();
-    if let Some(bw) = find_tlv(tlvs, 0x12)
-        && !bw.is_empty()
-    {
-        let count = bw[0] as usize;
+    let parse_rat_bw_list = |raw: &[u8], dst: &mut HashMap<u8, Vec<u32>>| {
+        if raw.is_empty() {
+            return;
+        }
+        let count = raw[0] as usize;
         let mut pos = 1;
         for _ in 0..count {
-            if pos + 5 > bw.len() {
+            if pos + 5 > raw.len() {
                 break;
             }
-            bw_by_rat
-                .entry(bw[pos])
-                .or_default()
-                .push(u32::from_le_bytes([bw[pos + 1], bw[pos + 2], bw[pos + 3], bw[pos + 4]]));
+            dst.entry(raw[pos]).or_default().push(u32::from_le_bytes([
+                raw[pos + 1],
+                raw[pos + 2],
+                raw[pos + 3],
+                raw[pos + 4],
+            ]));
             pos += 5;
+        }
+    };
+    let parse_nr_bw_only_list = |raw: &[u8], dst: &mut HashMap<u8, Vec<u32>>| {
+        if raw.is_empty() {
+            return;
+        }
+        let count = raw[0] as usize;
+        let mut pos = 1;
+        for _ in 0..count {
+            if pos + 4 > raw.len() {
+                break;
+            }
+            dst.entry(RADIO_IF_NR5G).or_default().push(u32::from_le_bytes([
+                raw[pos],
+                raw[pos + 1],
+                raw[pos + 2],
+                raw[pos + 3],
+            ]));
+            pos += 4;
+        }
+    };
+
+    if let Some(bw) = find_tlv(tlvs, 0x12) {
+        parse_rat_bw_list(bw, &mut bw_by_rat);
+    }
+
+    // Extended NR5G RF bandwidth list TLVs (0x13, 0x14, 0x15) emitted by newer SDX65/X72/X75 firmware.
+    let mut extra_entries: Vec<RfBandEntry> = Vec::new();
+    for tag in [0x13u8, 0x14, 0x15] {
+        let Some(raw) = find_tlv(tlvs, tag) else {
+            continue;
+        };
+        if raw.len() < 2 {
+            continue;
+        }
+        let count = raw[0] as usize;
+        if count == 0 {
+            continue;
+        }
+        if raw.len() == 1 + count * 11 {
+            // [count: u8, (radio_if: u8, band: u16, arfcn: u32, bw: u32)*]
+            let mut pos = 1;
+            for _ in 0..count {
+                let radio_if = raw[pos];
+                let band = u16::from_le_bytes([raw[pos + 1], raw[pos + 2]]);
+                let arfcn = u32::from_le_bytes([
+                    raw[pos + 3],
+                    raw[pos + 4],
+                    raw[pos + 5],
+                    raw[pos + 6],
+                ]);
+                let bw = u32::from_le_bytes([
+                    raw[pos + 7],
+                    raw[pos + 8],
+                    raw[pos + 9],
+                    raw[pos + 10],
+                ]);
+                extra_entries.push(RfBandEntry {
+                    radio_if,
+                    band,
+                    arfcn,
+                    bandwidth_raw: Some(bw),
+                });
+                pos += 11;
+            }
+        } else if raw.len() == 1 + count * 7 {
+            // [count: u8, (radio_if: u8, band: u16, arfcn: u32)*]
+            let mut pos = 1;
+            for _ in 0..count {
+                let radio_if = raw[pos];
+                let band = u16::from_le_bytes([raw[pos + 1], raw[pos + 2]]);
+                let arfcn = u32::from_le_bytes([
+                    raw[pos + 3],
+                    raw[pos + 4],
+                    raw[pos + 5],
+                    raw[pos + 6],
+                ]);
+                extra_entries.push(RfBandEntry {
+                    radio_if,
+                    band,
+                    arfcn,
+                    bandwidth_raw: None,
+                });
+                pos += 7;
+            }
+        } else if raw.len() == 1 + count * 5 {
+            // [count: u8, (radio_if: u8, bw: u32)*]
+            parse_rat_bw_list(raw, &mut bw_by_rat);
+        } else if raw.len() == 1 + count * 4 {
+            // [count: u8, (nr5g_bw: u32)*]
+            parse_nr_bw_only_list(raw, &mut bw_by_rat);
         }
     }
 
@@ -676,10 +773,7 @@ pub fn parse_rf_band_info_tlvs(tlvs: &[(u8, Vec<u8>)]) -> Vec<RfBandEntry> {
             });
             pos += 7;
         }
-        return out;
-    }
-
-    if let Some(basic) = find_tlv(tlvs, 0x01)
+    } else if let Some(basic) = find_tlv(tlvs, 0x01)
         && !basic.is_empty()
     {
         let count = basic[0] as usize;
@@ -699,6 +793,23 @@ pub fn parse_rf_band_info_tlvs(tlvs: &[(u8, Vec<u8>)]) -> Vec<RfBandEntry> {
                 bandwidth_raw,
             });
             pos += 5;
+        }
+    }
+
+    // Merge any additional entries/bandwidths discovered in extended TLVs 0x13/0x14/0x15.
+    for mut entry in extra_entries {
+        if entry.bandwidth_raw.is_none() {
+            entry.bandwidth_raw = next_bw(entry.radio_if);
+        }
+        if let Some(existing) = out
+            .iter_mut()
+            .find(|e| e.radio_if == entry.radio_if && e.arfcn == entry.arfcn)
+        {
+            if existing.bandwidth_raw.is_none() {
+                existing.bandwidth_raw = entry.bandwidth_raw;
+            }
+        } else {
+            out.push(entry);
         }
     }
     out
@@ -1003,6 +1114,408 @@ pub async fn get_tx_rx_info(client: &dyn QmiClient, radio_if: u8) -> Result<TxRx
         .await?;
     check_result_tlv(&tlvs)?;
     Ok(parse_tx_rx_info_tlvs(radio_if, &tlvs))
+}
+
+// ---------------------------------------------------------------------------
+// RRC State (`0x00D2`), CQI Info (`0x0133`), and LTE CPHY CA Info (`0x00AC`)
+// ---------------------------------------------------------------------------
+
+/// Vendor-neutral 3GPP RRC state decoded from `QMI_NAS_GET_RRC_STATE` (`0x00D2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum NasRrcState {
+    Idle,
+    Inactive,
+    Connected,
+}
+
+impl NasRrcState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "IDLE",
+            Self::Inactive => "INACTIVE",
+            Self::Connected => "CONNECTED",
+        }
+    }
+}
+
+/// LTE & NR5G RRC state snapshot from `QMI_NAS_GET_RRC_STATE` (`0x00D2`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RrcStateSnapshot {
+    pub lte: Option<NasRrcState>,
+    pub nr5g: Option<NasRrcState>,
+}
+
+impl RrcStateSnapshot {
+    pub fn effective(&self, prefer_nr: bool) -> Option<NasRrcState> {
+        if prefer_nr {
+            self.nr5g.or(self.lte)
+        } else {
+            self.lte.or(self.nr5g)
+        }
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.nr5g == Some(NasRrcState::Connected) || self.lte == Some(NasRrcState::Connected)
+    }
+}
+
+fn decode_nas_rrc_state(raw: u32) -> Option<NasRrcState> {
+    // Qualcomm QMI NAS `nas_rrc_state_enum_v01`:
+    // 0 = IDLE, 1 = CONNECTED, 2 = INACTIVE.
+    match raw {
+        0 => Some(NasRrcState::Idle),
+        1 => Some(NasRrcState::Connected),
+        2 => Some(NasRrcState::Inactive),
+        _ => None,
+    }
+}
+
+fn read_tlv_u8_or_u32(tlvs: &[(u8, Vec<u8>)], tag: u8) -> Option<u32> {
+    let raw = find_tlv(tlvs, tag)?;
+    if raw.len() >= 4 {
+        Some(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
+    } else if !raw.is_empty() {
+        Some(u32::from(raw[0]))
+    } else {
+        None
+    }
+}
+
+/// Parse `QMI_NAS_GET_RRC_STATE` (`0x00D2`) TLVs (`0x10` LTE, `0x11` NR5G).
+pub fn parse_rrc_state_tlvs(tlvs: &[(u8, Vec<u8>)]) -> Option<RrcStateSnapshot> {
+    let lte = read_tlv_u8_or_u32(tlvs, 0x10).and_then(decode_nas_rrc_state);
+    let nr5g = read_tlv_u8_or_u32(tlvs, 0x11).and_then(decode_nas_rrc_state);
+    if lte.is_none() && nr5g.is_none() {
+        None
+    } else {
+        Some(RrcStateSnapshot { lte, nr5g })
+    }
+}
+
+/// Query vendor-neutral RRC state via `QMI_NAS_GET_RRC_STATE` (`0x00D2`).
+/// Returns `Ok(None)` cleanly on older firmware that rejects the message with `QmiError::Protocol`.
+pub async fn get_rrc_state(client: &dyn QmiClient) -> Result<Option<RrcStateSnapshot>, QmiError> {
+    let tlvs = client
+        .rpc(NAS_GET_RRC_STATE, Vec::new(), Duration::from_secs(3))
+        .await?;
+    match check_result_tlv(&tlvs) {
+        Ok(()) => Ok(parse_rrc_state_tlvs(&tlvs)),
+        Err(QmiError::Protocol { .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// 3GPP TS 38.214 Table 5.2.2.1-3 (4-bit CQI Table 2, 256QAM) spectral efficiency (`bits/s/Hz`).
+pub fn cqi_to_spectral_efficiency_256qam(cqi: u8) -> Option<f64> {
+    const TABLE: [f64; 15] = [
+        0.1523, // CQI 1  (QPSK,   78/1024)
+        0.3770, // CQI 2  (QPSK,  193/1024)
+        0.8770, // CQI 3  (QPSK,  449/1024)
+        1.4766, // CQI 4  (16QAM, 378/1024)
+        1.9141, // CQI 5  (16QAM, 490/1024)
+        2.4063, // CQI 6  (16QAM, 616/1024)
+        2.7305, // CQI 7  (64QAM, 466/1024)
+        3.3223, // CQI 8  (64QAM, 567/1024)
+        3.9023, // CQI 9  (64QAM, 666/1024)
+        4.5234, // CQI 10 (64QAM, 772/1024)
+        5.1152, // CQI 11 (64QAM, 873/1024)
+        5.5547, // CQI 12 (256QAM, 711/1024)
+        6.2266, // CQI 13 (256QAM, 797/1024)
+        6.9141, // CQI 14 (256QAM, 885/1024)
+        7.4063, // CQI 15 (256QAM, 948/1024)
+    ];
+    if (1..=15).contains(&cqi) {
+        Some(TABLE[usize::from(cqi - 1)])
+    } else {
+        None
+    }
+}
+
+/// Per-component-carrier NR5G CQI report from `QMI_NAS_GET_CQI_INFO` (`0x0133`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Nr5gCcCqi {
+    pub cc_index: u8,
+    pub cw0_cqi: Option<u8>,
+    pub cw1_cqi: Option<u8>,
+}
+
+impl Nr5gCcCqi {
+    pub fn best_cqi(&self) -> Option<u8> {
+        match (self.cw0_cqi, self.cw1_cqi) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
+    }
+}
+
+/// Per-CC LTE & NR5G CQI snapshot from `QMI_NAS_GET_CQI_INFO` (`0x0133`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CqiInfoSnapshot {
+    pub lte_cqi: Vec<u8>,
+    pub nr5g_cc_cqi: Vec<Nr5gCcCqi>,
+}
+
+impl CqiInfoSnapshot {
+    pub fn primary_cqi(&self, prefer_nr: bool) -> Option<u8> {
+        let nr = self.nr5g_cc_cqi.iter().find_map(Nr5gCcCqi::best_cqi);
+        let lte = self.lte_cqi.first().copied();
+        if prefer_nr { nr.or(lte) } else { lte.or(nr) }
+    }
+}
+
+fn valid_cqi(raw: u8) -> Option<u8> {
+    (1..=15).contains(&raw).then_some(raw)
+}
+
+/// Parse `QMI_NAS_GET_CQI_INFO` (`0x0133`) TLVs (`0x10` LTE CQI, `0x11` NR5G per-CC CQI).
+pub fn parse_cqi_info_tlvs(tlvs: &[(u8, Vec<u8>)]) -> Option<CqiInfoSnapshot> {
+    let mut lte_cqi = Vec::new();
+    if let Some(raw) = find_tlv(tlvs, 0x10) {
+        if raw.len() == 1 {
+            if let Some(c) = valid_cqi(raw[0]) {
+                lte_cqi.push(c);
+            }
+        } else if raw.len() >= 2 {
+            let count = raw[0] as usize;
+            let avail = raw.len().saturating_sub(1);
+            for &b in raw[1..1 + count.min(avail)].iter() {
+                if let Some(c) = valid_cqi(b) {
+                    lte_cqi.push(c);
+                }
+            }
+        }
+    }
+
+    let mut nr5g_cc_cqi = Vec::new();
+    if let Some(raw) = find_tlv(tlvs, 0x11) {
+        if raw.len() == 1 {
+            if let Some(c) = valid_cqi(raw[0]) {
+                nr5g_cc_cqi.push(Nr5gCcCqi {
+                    cc_index: 0,
+                    cw0_cqi: Some(c),
+                    cw1_cqi: None,
+                });
+            }
+        } else if raw.len() >= 2 {
+            let count = raw[0] as usize;
+            if count > 0 && raw.len() > count * 2 {
+                // [nr5g_cc_cqi_len: u8, (cw0_cqi: u8, cw1_cqi: u8)*]
+                for i in 0..count {
+                    let cw0 = valid_cqi(raw[1 + i * 2]);
+                    let cw1 = valid_cqi(raw[1 + i * 2 + 1]);
+                    if cw0.is_some() || cw1.is_some() {
+                        nr5g_cc_cqi.push(Nr5gCcCqi {
+                            cc_index: i as u8,
+                            cw0_cqi: cw0,
+                            cw1_cqi: cw1,
+                        });
+                    }
+                }
+            } else if count > 0 {
+                // [nr5g_cc_cqi_len: u8, (cw0_cqi: u8)*]
+                let avail = raw.len().saturating_sub(1);
+                for (i, &b) in raw[1..1 + count.min(avail)].iter().enumerate() {
+                    if let Some(cw0) = valid_cqi(b) {
+                        nr5g_cc_cqi.push(Nr5gCcCqi {
+                            cc_index: i as u8,
+                            cw0_cqi: Some(cw0),
+                            cw1_cqi: None,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if lte_cqi.is_empty() && nr5g_cc_cqi.is_empty() {
+        None
+    } else {
+        Some(CqiInfoSnapshot {
+            lte_cqi,
+            nr5g_cc_cqi,
+        })
+    }
+}
+
+/// Query per-CC LTE/NR5G CQI via `QMI_NAS_GET_CQI_INFO` (`0x0133`).
+/// Returns `Ok(None)` cleanly if unsupported (`QmiError::Protocol`).
+pub async fn get_cqi_info(client: &dyn QmiClient) -> Result<Option<CqiInfoSnapshot>, QmiError> {
+    let tlvs = client
+        .rpc(NAS_GET_CQI_INFO, Vec::new(), Duration::from_secs(3))
+        .await?;
+    match check_result_tlv(&tlvs) {
+        Ok(()) => Ok(parse_cqi_info_tlvs(&tlvs)),
+        Err(QmiError::Protocol { .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// LTE / EN-DC Primary Cell from `QMI_NAS_GET_LTE_CPHY_CA_INFO` (`0x00AC`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LteCphyCaPcell {
+    pub pci: u16,
+    pub earfcn: u32,
+    pub dl_bandwidth_mhz: Option<f64>,
+    pub band: u16,
+}
+
+/// LTE / EN-DC Secondary Cell from `QMI_NAS_GET_LTE_CPHY_CA_INFO` (`0x00AC`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LteCphyCaScell {
+    pub pci: u16,
+    pub earfcn: u32,
+    pub dl_bandwidth_mhz: Option<f64>,
+    pub band: u16,
+    /// `0` = deconfigured, `1` = configured/deactivated, `2` = configured/activated.
+    pub state: u8,
+    pub scell_index: Option<u8>,
+}
+
+/// LTE / EN-DC CPHY CA summary from `QMI_NAS_GET_LTE_CPHY_CA_INFO` (`0x00AC`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LteCphyCaInfo {
+    pub agg_dl_bandwidth_mhz: Option<f64>,
+    pub pcell: Option<LteCphyCaPcell>,
+    pub scells: Vec<LteCphyCaScell>,
+}
+
+/// Parse `QMI_NAS_GET_LTE_CPHY_CA_INFO` (`0x00AC`) TLVs (`0x10`..`0x16`).
+pub fn parse_lte_cphy_ca_info_tlvs(tlvs: &[(u8, Vec<u8>)]) -> Option<LteCphyCaInfo> {
+    let agg_dl_bandwidth_mhz = read_u32_le(tlvs, 0x10).and_then(decode_dl_bandwidth_mhz);
+
+    // Prefer extended 32-bit EARFCN PCell TLV 0x15 over legacy 16-bit EARFCN TLV 0x12.
+    let pcell = if let Some(v) = find_tlv(tlvs, 0x15)
+        && v.len() >= 12
+    {
+        let pci = u16::from_le_bytes([v[0], v[1]]);
+        let earfcn = u32::from_le_bytes([v[2], v[3], v[4], v[5]]);
+        let bw_raw = u32::from_le_bytes([v[6], v[7], v[8], v[9]]);
+        let band = u16::from_le_bytes([v[10], v[11]]);
+        Some(LteCphyCaPcell {
+            pci,
+            earfcn,
+            dl_bandwidth_mhz: decode_dl_bandwidth_mhz(bw_raw),
+            band,
+        })
+    } else if let Some(v) = find_tlv(tlvs, 0x12)
+        && v.len() >= 10
+    {
+        let pci = u16::from_le_bytes([v[0], v[1]]);
+        let earfcn = u32::from(u16::from_le_bytes([v[2], v[3]]));
+        let bw_raw = u32::from_le_bytes([v[4], v[5], v[6], v[7]]);
+        let band = u16::from_le_bytes([v[8], v[9]]);
+        Some(LteCphyCaPcell {
+            pci,
+            earfcn,
+            dl_bandwidth_mhz: decode_dl_bandwidth_mhz(bw_raw),
+            band,
+        })
+    } else {
+        None
+    };
+
+    // Prefer extended multi-SCell TLV 0x16 (17 B/entry) > legacy multi-SCell TLV 0x14 (15 B/entry) > single SCell TLV 0x11 (14 B).
+    let mut scells = Vec::new();
+    if let Some(v) = find_tlv(tlvs, 0x16)
+        && !v.is_empty()
+    {
+        let count = v[0] as usize;
+        let mut pos = 1usize;
+        for _ in 0..count {
+            if pos + 17 > v.len() {
+                break;
+            }
+            let pci = u16::from_le_bytes([v[pos], v[pos + 1]]);
+            let earfcn = u32::from_le_bytes([v[pos + 2], v[pos + 3], v[pos + 4], v[pos + 5]]);
+            let bw_raw = u32::from_le_bytes([v[pos + 6], v[pos + 7], v[pos + 8], v[pos + 9]]);
+            let band = u16::from_le_bytes([v[pos + 10], v[pos + 11]]);
+            let state = u32::from_le_bytes([v[pos + 12], v[pos + 13], v[pos + 14], v[pos + 15]])
+                .min(255) as u8;
+            let scell_index = Some(v[pos + 16]);
+            scells.push(LteCphyCaScell {
+                pci,
+                earfcn,
+                dl_bandwidth_mhz: decode_dl_bandwidth_mhz(bw_raw),
+                band,
+                state,
+                scell_index,
+            });
+            pos += 17;
+        }
+    } else if let Some(v) = find_tlv(tlvs, 0x14)
+        && !v.is_empty()
+    {
+        let count = v[0] as usize;
+        let mut pos = 1usize;
+        for _ in 0..count {
+            if pos + 15 > v.len() {
+                break;
+            }
+            let pci = u16::from_le_bytes([v[pos], v[pos + 1]]);
+            let earfcn = u32::from(u16::from_le_bytes([v[pos + 2], v[pos + 3]]));
+            let bw_raw = u32::from_le_bytes([v[pos + 4], v[pos + 5], v[pos + 6], v[pos + 7]]);
+            let band = u16::from_le_bytes([v[pos + 8], v[pos + 9]]);
+            let state = u32::from_le_bytes([v[pos + 10], v[pos + 11], v[pos + 12], v[pos + 13]])
+                .min(255) as u8;
+            let scell_index = Some(v[pos + 14]);
+            scells.push(LteCphyCaScell {
+                pci,
+                earfcn,
+                dl_bandwidth_mhz: decode_dl_bandwidth_mhz(bw_raw),
+                band,
+                state,
+                scell_index,
+            });
+            pos += 15;
+        }
+    } else if let Some(v) = find_tlv(tlvs, 0x11)
+        && v.len() >= 14
+    {
+        let pci = u16::from_le_bytes([v[0], v[1]]);
+        let earfcn = u32::from(u16::from_le_bytes([v[2], v[3]]));
+        let bw_raw = u32::from_le_bytes([v[4], v[5], v[6], v[7]]);
+        let band = u16::from_le_bytes([v[8], v[9]]);
+        let state = u32::from_le_bytes([v[10], v[11], v[12], v[13]]).min(255) as u8;
+        let scell_index = read_u8(tlvs, 0x13);
+        scells.push(LteCphyCaScell {
+            pci,
+            earfcn,
+            dl_bandwidth_mhz: decode_dl_bandwidth_mhz(bw_raw),
+            band,
+            state,
+            scell_index,
+        });
+    }
+
+    if agg_dl_bandwidth_mhz.is_none() && pcell.is_none() && scells.is_empty() {
+        None
+    } else {
+        Some(LteCphyCaInfo {
+            agg_dl_bandwidth_mhz,
+            pcell,
+            scells,
+        })
+    }
+}
+
+/// Query LTE / EN-DC CPHY carrier aggregation info via `QMI_NAS_GET_LTE_CPHY_CA_INFO` (`0x00AC`).
+/// Returns `Ok(None)` cleanly if unsupported (`QmiError::Protocol`).
+pub async fn get_lte_cphy_ca_info(client: &dyn QmiClient) -> Result<Option<LteCphyCaInfo>, QmiError> {
+    let tlvs = client
+        .rpc(NAS_GET_LTE_CPHY_CA_INFO, Vec::new(), Duration::from_secs(3))
+        .await?;
+    match check_result_tlv(&tlvs) {
+        Ok(()) => Ok(parse_lte_cphy_ca_info_tlvs(&tlvs)),
+        Err(QmiError::Protocol { .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Configure Hexagon DSP RF delta thresholds (`NAS_CONFIG_SIG_INFO2`, `0x0068`)
@@ -1405,6 +1918,9 @@ pub struct QrtrExtendedRadio {
     pub lte_intra_neighbors: Vec<LteNeighborCell>,
     pub lte_inter_neighbors: Vec<LteNeighborCell>,
     pub nr5g_neighbors: Vec<Nr5gNeighborCell>,
+    pub rrc_state: Option<RrcStateSnapshot>,
+    pub cqi_info: Option<CqiInfoSnapshot>,
+    pub lte_cphy_ca: Option<LteCphyCaInfo>,
 }
 
 static EXTENDED_RADIO: OnceLock<RwLock<QrtrExtendedRadio>> = OnceLock::new();
@@ -1999,5 +2515,127 @@ mod tests {
         assert_eq!(mode_pref_to_str(MODE_PREF_NR5G), "NR5G");
         assert_eq!(mode_pref_to_str(MODE_PREF_LTE), "LTE");
         assert_eq!(mode_pref_to_str(RatModePref::Auto.to_mode_mask()), "AUTO");
+    }
+
+    #[tokio::test]
+    async fn decodes_rrc_state_cqi_lte_cphy_ca_and_extended_rf_band_tlvs() {
+        let mock = MockQmiClient::new(|msg_id, _| {
+            let mut w = TlvWriter::new();
+            match msg_id {
+                NAS_GET_RRC_STATE => {
+                    w.push_u8(0x10, 0); // LTE IDLE
+                    w.push_u32(0x11, 1); // NR5G CONNECTED
+                }
+                NAS_GET_CQI_INFO => {
+                    // LTE CQI list: 1 entry (CQI 11)
+                    w.push_bytes(0x10, &[1, 11]).unwrap();
+                    // NR5G per-CC CQI list: 2 CCs, 2 codewords/CC: CC0=(14,13), CC1=(12,0)
+                    w.push_bytes(0x11, &[2, 14, 13, 12, 0]).unwrap();
+                }
+                NAS_GET_LTE_CPHY_CA_INFO => {
+                    w.push_u32(0x10, 5); // 20 MHz agg
+                    // TLV 0x15: PCell ext (pci=100, earfcn=66786, bw=5 (20MHz), band=161 (B66))
+                    let mut pc = Vec::new();
+                    pc.extend_from_slice(&100u16.to_le_bytes());
+                    pc.extend_from_slice(&66786u32.to_le_bytes());
+                    pc.extend_from_slice(&5u32.to_le_bytes());
+                    pc.extend_from_slice(&161u16.to_le_bytes());
+                    w.push_bytes(0x15, &pc).unwrap();
+                    // TLV 0x16: 1 SCell ext (pci=102, earfcn=900, bw=4 (15MHz), band=121 (B2), state=2, idx=1)
+                    let mut sc = vec![1u8];
+                    sc.extend_from_slice(&102u16.to_le_bytes());
+                    sc.extend_from_slice(&900u32.to_le_bytes());
+                    sc.extend_from_slice(&4u32.to_le_bytes());
+                    sc.extend_from_slice(&121u16.to_le_bytes());
+                    sc.extend_from_slice(&2u32.to_le_bytes());
+                    sc.push(1);
+                    w.push_bytes(0x16, &sc).unwrap();
+                }
+                NAS_GET_RF_BAND_INFO => {
+                    // TLV 0x11: 1 NR5G PCC n41 (259) @ 501390
+                    let mut ext = vec![1u8, RADIO_IF_NR5G];
+                    ext.extend_from_slice(&259u16.to_le_bytes());
+                    ext.extend_from_slice(&501390u32.to_le_bytes());
+                    w.push_bytes(0x11, &ext).unwrap();
+                    // TLV 0x14: NR5G BW-only list [1, 17 (100 MHz)]
+                    let mut bw14 = vec![1u8];
+                    bw14.extend_from_slice(&17u32.to_le_bytes());
+                    w.push_bytes(0x14, &bw14).unwrap();
+                    // TLV 0x15: extra NR5G SCC n41 (259) @ 521310, bw=16 (90 MHz)
+                    let mut ext15 = vec![1u8, RADIO_IF_NR5G];
+                    ext15.extend_from_slice(&259u16.to_le_bytes());
+                    ext15.extend_from_slice(&521310u32.to_le_bytes());
+                    ext15.extend_from_slice(&16u32.to_le_bytes());
+                    w.push_bytes(0x15, &ext15).unwrap();
+                }
+                other => return Err(QmiError::Malformed(format!("unexpected {other:#x}"))),
+            }
+            let mut out = parse_tlvs(&make_result_ok_tlv())?;
+            out.extend(parse_tlvs(&w.finish())?);
+            Ok(out)
+        });
+
+        let rrc = get_rrc_state(&mock).await.unwrap().expect("RRC state");
+        assert_eq!(rrc.lte, Some(NasRrcState::Idle));
+        assert_eq!(rrc.nr5g, Some(NasRrcState::Connected));
+        assert_eq!(rrc.effective(true), Some(NasRrcState::Connected));
+        assert_eq!(rrc.effective(false), Some(NasRrcState::Idle));
+        assert!(rrc.is_connected());
+
+        let cqi = get_cqi_info(&mock).await.unwrap().expect("CQI info");
+        assert_eq!(cqi.lte_cqi, vec![11]);
+        assert_eq!(cqi.nr5g_cc_cqi.len(), 2);
+        assert_eq!(cqi.nr5g_cc_cqi[0].cw0_cqi, Some(14));
+        assert_eq!(cqi.nr5g_cc_cqi[0].cw1_cqi, Some(13));
+        assert_eq!(cqi.nr5g_cc_cqi[1].cw0_cqi, Some(12));
+        assert_eq!(cqi.nr5g_cc_cqi[1].cw1_cqi, None);
+        assert_eq!(cqi.primary_cqi(true), Some(14));
+        assert_eq!(cqi_to_spectral_efficiency_256qam(0), None);
+        assert_eq!(cqi_to_spectral_efficiency_256qam(1), Some(0.1523));
+        assert_eq!(cqi_to_spectral_efficiency_256qam(14), Some(6.9141));
+        assert_eq!(cqi_to_spectral_efficiency_256qam(15), Some(7.4063));
+        assert_eq!(cqi_to_spectral_efficiency_256qam(16), None);
+
+        let ca = get_lte_cphy_ca_info(&mock).await.unwrap().expect("LTE CPHY CA");
+        assert_eq!(ca.agg_dl_bandwidth_mhz, Some(20.0));
+        let pc = ca.pcell.expect("pcell");
+        assert_eq!(pc.pci, 100);
+        assert_eq!(pc.earfcn, 66786);
+        assert_eq!(pc.dl_bandwidth_mhz, Some(20.0));
+        assert_eq!(ca.scells.len(), 1);
+        assert_eq!(ca.scells[0].pci, 102);
+        assert_eq!(ca.scells[0].earfcn, 900);
+        assert_eq!(ca.scells[0].dl_bandwidth_mhz, Some(15.0));
+        assert_eq!(ca.scells[0].state, 2);
+
+        let bands = get_rf_band_info(&mock).await.unwrap();
+        assert_eq!(bands.len(), 2);
+        assert_eq!(bands[0].arfcn, 501390);
+        assert_eq!(bands[0].bandwidth_mhz(), Some(100.0));
+        assert_eq!(bands[1].arfcn, 521310);
+        assert_eq!(bands[1].bandwidth_mhz(), Some(90.0));
+
+        // Empty / truncated TLVs must never panic and must degrade cleanly.
+        assert_eq!(parse_rrc_state_tlvs(&[]), None);
+        assert_eq!(parse_rrc_state_tlvs(&[(0x10, vec![]), (0x11, vec![99])]), None);
+        assert_eq!(parse_cqi_info_tlvs(&[]), None);
+        assert_eq!(parse_cqi_info_tlvs(&[(0x10, vec![0]), (0x11, vec![4, 0])]), None);
+        assert_eq!(parse_lte_cphy_ca_info_tlvs(&[]), None);
+        assert_eq!(
+            parse_lte_cphy_ca_info_tlvs(&[(0x15, vec![1, 2]), (0x16, vec![3, 1, 2])]),
+            None
+        );
+        assert!(parse_rf_band_info_tlvs(&[(0x13, vec![5, 1]), (0x14, vec![]), (0x15, vec![2])]).is_empty());
+
+        // Unsupported QMI protocol error returns Ok(None) cleanly instead of failing.
+        let unsupported = MockQmiClient::new(|_, _| {
+            let mut w = TlvWriter::new();
+            // Result TLV 0x02: failure (result=1, error=0x0047 Not Supported)
+            w.push_bytes(0x02, &[0x01, 0x00, 0x47, 0x00]).unwrap();
+            parse_tlvs(&w.finish())
+        });
+        assert_eq!(get_rrc_state(&unsupported).await.unwrap(), None);
+        assert_eq!(get_cqi_info(&unsupported).await.unwrap(), None);
+        assert_eq!(get_lte_cphy_ca_info(&unsupported).await.unwrap(), None);
     }
 }

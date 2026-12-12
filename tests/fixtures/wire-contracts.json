@@ -478,6 +478,37 @@
           "exportedConf"
         ]
       }
+    },
+    "GET /api/v1/dataplane/phy-capacity": {
+      "keys": [
+        "updatedAtMs",
+        "dlPhyCeilingMbps",
+        "ulPhyCeilingMbps",
+        "preCongestionSignal",
+        "rrcCampPosture",
+        "rrcState",
+        "ulPowerHeadroomDb",
+        "ulMaxTxDbm",
+        "ulPowerLimited",
+        "ulCaCarriers",
+        "ulMimoLayers",
+        "hwOffloadMode",
+        "hwOffloadPct",
+        "ipaState",
+        "activeCarriers",
+        "configuredCarriers",
+        "totalBwMhz",
+        "configuredBwMhz",
+        "mimoRank",
+        "maxMimoLayers",
+        "scheduledMimoRank",
+        "dlMcs",
+        "ulMcs",
+        "scheduledDlMcs",
+        "scheduledUlMcs",
+        "dlBlerPct",
+        "sinrDb"
+      ]
     }
   },
   "requests": {
@@ -576,6 +607,13 @@
     { "file": "src/pages/dataplane/FirewallDhcpSheet.tsx", "expr": "lanQ.data", "endpoint": "GET /api/v1/dataplane/lan" },
     { "file": "src/pages/dataplane/FirewallDhcpSheet.tsx", "expr": "ifQ.data", "endpoint": "GET /api/v1/admin/network/interfaces" },
     { "file": "src/pages/dataplane/FirewallDhcpSheet.tsx", "expr": "rtQ.data", "endpoint": "GET /api/v1/admin/network/routes" }
+  ],
+  "consumedFields": [
+    { "domain": "phy-capacity", "files": ["src/pages/FlightDeckPage.tsx", "src/pages/flight/phy-format.ts", "src/pages/flight/CellularSiliconSchematic.tsx"], "fields": ["ipaState", "maxMimoLayers", "configuredCarriers", "configuredBwMhz", "scheduledMimoRank"] },
+    { "domain": "notifications-3-sinks", "files": ["src/pages/vault/NotificationsPanel.tsx"], "fields": ["webhook", "ntfy", "email", "quiet", "kinds"] },
+    { "domain": "acme-providers", "files": ["src/pages/vault/AcmePanel.tsx"], "fields": ["dnsProvider", "dnsCredentials", "eabKid", "route53", "porkbun", "rfc2136", "zonecore", "cloudflare"] },
+    { "domain": "tower-finder", "files": ["src/pages/aim/AimSightlineMap.tsx", "src/pages/aim/TowerFinderControls.tsx"], "fields": ["activeTarget", "pinnedTowers", "serving", "bearingDeg", "cellmapperUrl"] },
+    { "domain": "data-usage-daily", "files": ["src/pages/flight/FlightHistoryCharts.tsx"], "fields": ["daily", "rxBytes", "txBytes"] }
   ],
   "forbiddenPatterns": [
     { "pattern": "otaQ\\.data\\??\\.(?:currentVersion|latestVersion)\\b", "reason": "GET /api/v1/system/ota returns installedVersion/availableVersion, not currentVersion/latestVersion" },

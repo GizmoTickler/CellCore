@@ -17,6 +17,21 @@ import type {
   WsStoreState,
 } from "@/types/cellcore";
 
+export interface AbFlashProgress {
+  running: boolean;
+  phase: string;
+  currentPartition: string | null;
+  completed: number;
+  total: number;
+  ok: boolean | null;
+  error: string | null;
+  updatedAt: number;
+}
+
+export type WsStoreWithAbFlash = WsStoreState & {
+  abFlash: AbFlashProgress | null;
+};
+
 export const INITIAL_SPEEDTEST: SpeedtestLiveState = {
   running: false,
   phase: "idle",
@@ -36,7 +51,7 @@ const SIGNAL_BUCKET_MS = 1_000;
 const SIGNAL_HISTORY_CAP = 180;
 
 export type WsSetState = (
-  partial: Partial<WsStoreState> | ((s: WsStoreState) => Partial<WsStoreState>)
+  partial: Partial<WsStoreWithAbFlash> | ((s: WsStoreWithAbFlash) => Partial<WsStoreWithAbFlash>)
 ) => void;
 
 function buildLiveSignalPoint(
@@ -195,7 +210,7 @@ export function applyBootstrapPayload(state: WsStoreState, boot: BootstrapPayloa
 export function applyWsFrame(
   msg: Record<string, unknown>,
   now: number,
-  get: () => WsStoreState,
+  get: () => WsStoreWithAbFlash,
   set: WsSetState
 ): void {
   const ch = String(msg?.channel ?? msg?.type ?? "");
@@ -290,6 +305,27 @@ export function applyWsFrame(
     const norm = normalizeUptime(msg as unknown as UptimeTelemetry);
     if (norm) set({ lastFrameAt: now, stale: false, deviceUptime: norm });
     else if (get().stale) set({ lastFrameAt: now, stale: false });
+    return;
+  }
+
+  if (ch === "ab_flash") {
+    const src = (msg.job && typeof msg.job === "object" ? (msg.job as Record<string, unknown>) : msg);
+    const cur = src.currentPartition;
+    const err = src.error;
+    set({
+      lastFrameAt: now,
+      stale: false,
+      abFlash: {
+        running: Boolean(src.running),
+        phase: typeof src.phase === "string" ? src.phase : "",
+        currentPartition: typeof cur === "string" && cur ? cur : null,
+        completed: Number(src.completed ?? 0) || 0,
+        total: Number(src.total ?? 0) || 0,
+        ok: typeof src.ok === "boolean" ? src.ok : null,
+        error: typeof err === "string" && err ? err : null,
+        updatedAt: now,
+      },
+    });
     return;
   }
 

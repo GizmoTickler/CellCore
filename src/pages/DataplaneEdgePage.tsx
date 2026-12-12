@@ -324,7 +324,7 @@ export function DataplaneEdgePage() {
     <>
       <StudioCard
         title="Upstream Router PHY Capacity Feed"
-        subtitle="Real-time ceiling & pre-congestion telemetry for Route10 / CAKE"
+        subtitle="Real-time ceiling & pre-congestion telemetry for upstream routers / CAKE"
         className="min-h-[340px]"
         badge={<StatusPill tone={phy?.preCongestionSignal && phy.preCongestionSignal !== "none" ? "warn" : "good"} dot>{phy?.preCongestionSignal ?? "loading"}</StatusPill>}
       >

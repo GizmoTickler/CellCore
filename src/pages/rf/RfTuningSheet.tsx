@@ -62,7 +62,7 @@ interface DspResp {
     anyThrottling?: boolean;
     sarRfState?: number | null;
     sarLabel?: string;
-    tmdDevices?: Array<{ name: string; level: number; maxLevel?: number }>;
+    tmdDevices?: Array<{ name: string; currentLevel?: number; level?: number; maxLevel?: number; throttling?: boolean }>;
   };
   tmdThrottling?: boolean;
   sarState?: number;
@@ -396,11 +396,15 @@ export function RfTuningSheet({ open, onClose, activeTab, onSelectTab, prefill }
                   )}
                 </div>
                 <div className="flex flex-wrap gap-1.5">
-                  {tmdDevices.map((d) => (
-                    <StatusPill key={d.name} tone={d.level > 0 ? "warn" : "good"} mono>
-                      {d.name}: L{d.level}{d.maxLevel != null ? `/${d.maxLevel}` : ""}
-                    </StatusPill>
-                  ))}
+                  {tmdDevices.map((d) => {
+                    const lvl = d.currentLevel ?? d.level ?? 0;
+                    const hot = Boolean(d.throttling || lvl > 0);
+                    return (
+                      <StatusPill key={d.name} tone={hot ? "warn" : "good"} mono>
+                        {d.name}: L{lvl}{d.maxLevel != null ? `/${d.maxLevel}` : ""}
+                      </StatusPill>
+                    );
+                  })}
                   {(thermals ?? []).slice(0, 4).map((t) => (
                     <StatusPill key={t.sensor} tone={t.celsius >= 75 ? "warn" : "neutral"} mono>
                       {t.sensor}: {t.celsius.toFixed(0)}°C

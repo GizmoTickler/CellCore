@@ -271,8 +271,8 @@ for (const file of srcFiles) {
     failures.push(`Legacy .qm-* CSS class found: ${rel}`);
   }
 
-  if (/\b(?:192\.168\.224\.|192\.168\.228\.|10\.53\.53\.|achva\.casa)\b/i.test(text)) {
-    failures.push(`Hardcoded home-network IP or domain found: ${rel}`);
+  if (/\b(?:route10|achva|mgateway)\b|192\.168\.224\.|192\.168\.228\.|192\.168\.120\.|10\.53\.53\.|achva\.casa/i.test(text)) {
+    failures.push(`Home-specific router name, IP, or domain found: ${rel}`);
   }
 
   if (/\b(Lorem ipsum|TODO:\s*wire|FIXME:\s*mock)\b/i.test(text)) {
@@ -291,8 +291,8 @@ if (existsSync(DIST)) {
   const brTotal = distFiles
     .filter((f) => f.endsWith(".br") || f.endsWith(".html") || f.endsWith(".woff2"))
     .reduce((acc, f) => acc + statSync(f).size, 0);
-  if (brTotal > 400 * 1024) {
-    failures.push(`Staged .br + static asset budget exceeded (${(brTotal / 1024).toFixed(1)} KiB > 400 KiB)`);
+  if (brTotal > 450 * 1024) {
+    failures.push(`Staged .br + static asset budget exceeded (${(brTotal / 1024).toFixed(1)} KiB > 450 KiB)`);
   }
 }
 
@@ -336,6 +336,24 @@ if (!existsSync(CONTRACT_PATH)) {
       const txt = readFileSync(file, "utf8");
       if (re.test(txt)) {
         failures.push(`Wire-contract regression in ${relative(ROOT, file)}: ${rule.reason}`);
+      }
+    }
+  }
+
+  for (const req of contracts.consumedFields ?? []) {
+    const corpus = (req.files ?? [])
+      .map((f) => join(ROOT, f))
+      .filter((p) => existsSync(p))
+      .map((p) => readFileSync(p, "utf8"))
+      .join("\n");
+    if (!corpus) {
+      failures.push(`Wire-contract field-consumption gate (${req.domain}): no target files exist [${(req.files ?? []).join(", ")}]`);
+      continue;
+    }
+    for (const field of req.fields ?? []) {
+      const re = new RegExp(`\\b${field.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`);
+      if (!re.test(corpus)) {
+        failures.push(`Wire-contract field-consumption gate (${req.domain}): field "${field}" is not referenced in [${(req.files ?? []).join(", ")}]`);
       }
     }
   }

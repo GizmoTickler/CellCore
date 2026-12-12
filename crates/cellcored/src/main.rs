@@ -496,6 +496,8 @@ async fn async_main() {
         spn_cache: Arc::new(RwLock::new((String::new(), String::new(), String::new()))),
         ab_flash: Arc::new(firmware_ab::AbFlashState::new()),
         console_at_window: Arc::new(std::sync::Mutex::new(state::ConsoleAtWindow::default())),
+        last_rrc_connected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        last_hal_ca_query_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
     };
     state.audit.spawn_flusher();
 

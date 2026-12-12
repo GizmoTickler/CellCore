@@ -1,41 +1,42 @@
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Compass, MapPin, Search } from "lucide-react";
 import { StatusPill } from "@/components/shell/OrbitalPrimitives";
 import { QueryErrorBanner } from "@/components/ui";
-import { getTowerFinder, lookupTowerFinder, saveTowerFinder } from "@/lib/api";
-import { NO_DATA } from "@/lib/format";
-import { parseLatLonInput } from "@/lib/rf";
+import { getTowerFinder, lookupTowerFinder } from "@/lib/api";
 import { useToastStore } from "@/stores/toast-store";
+import { useWsStore } from "@/stores/ws-store";
+import {
+  buildTargetFromTower,
+  decodeServingFallback,
+  fmtDistance,
+  type TowerFinderResp,
+  type TowerLookupResp,
+} from "./tower-geo";
+import { TowerFinderControls } from "./TowerFinderControls";
 
-export interface TowerFinderResp {
-  home?: { lat: number; lon: number; label?: string } | null;
-  hasOpencellidKey?: boolean;
-  activeTarget?: {
-    tower: { id: string; label: string; lat: number; lon: number; band?: string; pci?: number | null };
-    bearingDeg: number;
-    cardinal: string;
-    distanceMeters: number;
-    taMeters?: number | null;
-    taDeltaMeters?: number | null;
-  } | null;
-}
+export type { TowerFinderResp } from "./tower-geo";
 
 interface Props {
   taMeters: number | null;
   compact?: boolean;
-  onTargetBearing?: (deg: number | null) => void;
+  selectedTowerId?: string | null;
+  onSelectTower?: (towerId: string) => void;
+  onTargetBearing?: (deg: number | null, label?: string | null) => void;
 }
 
-function fmtDist(m: number | null | undefined): string {
-  if (m == null || !Number.isFinite(m) || m <= 0) return NO_DATA;
-  return m >= 1000 ? `${(m / 1000).toFixed(2)} km` : `${Math.round(m)} m`;
-}
-
-export function AimSightlineMap({ taMeters, compact = false }: Props) {
+export function AimSightlineMap({
+  taMeters,
+  compact = false,
+  selectedTowerId,
+  onSelectTower,
+  onTargetBearing,
+}: Props) {
   const qc = useQueryClient();
-  const [coordsInput, setCoordsInput] = useState("");
-  const [busy, setBusy] = useState<string | null>(null);
+  const modemServing = useWsStore((s) => s.modem?.serving ?? null);
+  const [localSelectedId, setLocalSelectedId] = useState<string | null>(null);
+  const [lastLookup, setLastLookup] = useState<TowerLookupResp | null>(null);
+  const [busyLookup, setBusyLookup] = useState(false);
 
   const q = useQuery({
     queryKey: ["tower-finder"],
@@ -43,43 +44,62 @@ export function AimSightlineMap({ taMeters, compact = false }: Props) {
     staleTime: 30_000,
   });
 
-  const target = q.data?.activeTarget ?? null;
-  const effectiveTa = target?.taMeters ?? taMeters;
+  const home = q.data?.home ?? null;
+  const origin = home ?? (q.data?.gnssOrigin ? { lat: q.data.gnssOrigin.lat, lon: q.data.gnssOrigin.lon, label: "GNSS" } : null);
+  const pinnedTowers = useMemo(() => q.data?.pinnedTowers ?? [], [q.data?.pinnedTowers]);
+  const effectiveSelectedId = selectedTowerId ?? localSelectedId;
 
-  async function onSaveHome() {
-    const parsed = parseLatLonInput(coordsInput);
-    if (!parsed) {
-      useToastStore.getState().push("Invalid coordinates", "error", "Enter lat, lon (e.g. 39.1234, -84.5678).");
-      return;
+  const target = useMemo(() => {
+    if (effectiveSelectedId) {
+      const picked = pinnedTowers.find((t) => t.id === effectiveSelectedId);
+      if (picked) {
+        const computed = buildTargetFromTower(origin, picked, taMeters);
+        if (computed) return computed;
+      }
     }
-    setBusy("home");
-    try {
-      await saveTowerFinder({ home: { lat: parsed.lat, lon: parsed.lon, label: "Rooftop" } });
-      setCoordsInput("");
-      void qc.invalidateQueries({ queryKey: ["tower-finder"] });
-      useToastStore.getState().push("Home location saved", "success");
-    } catch (e) {
-      useToastStore.getState().push("Save home failed", "error", e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(null);
-    }
+    return q.data?.activeTarget ?? buildTargetFromTower(origin, pinnedTowers[0], taMeters);
+  }, [effectiveSelectedId, pinnedTowers, origin, taMeters, q.data?.activeTarget]);
+
+  const serving = useMemo(
+    () => q.data?.serving ?? decodeServingFallback(modemServing, taMeters, home),
+    [q.data?.serving, modemServing, taMeters, home]
+  );
+
+  useEffect(() => {
+    if (!onTargetBearing) return;
+    const deg = target ? (target.trueNorthBearingDeg ?? target.bearingDeg) : null;
+    onTargetBearing(deg, target?.tower.label ?? null);
+  }, [onTargetBearing, target]);
+
+  function handleSelectTower(id: string) {
+    setLocalSelectedId(id);
+    onSelectTower?.(id);
   }
 
   async function onLookup() {
-    setBusy("lookup");
+    setBusyLookup(true);
     try {
-      await lookupTowerFinder({});
+      const res = (await lookupTowerFinder({})) as TowerLookupResp;
+      setLastLookup(res);
       void qc.invalidateQueries({ queryKey: ["tower-finder"] });
-      useToastStore.getState().push("Tower lookup completed", "success");
+      if (res?.found) {
+        useToastStore
+          .getState()
+          .push("Tower found", "success", `Located via ${res.source || "geolocate"} — click Pin to save.`);
+      } else {
+        useToastStore.getState().push("Tower not found in public DB", "info", "Use CellMapper link to pin manually.");
+      }
     } catch (e) {
       useToastStore.getState().push("Tower lookup failed", "error", e instanceof Error ? e.message : String(e));
     } finally {
-      setBusy(null);
+      setBusyLookup(false);
     }
   }
 
-  const bearingRad = target ? ((target.bearingDeg - 90) * Math.PI) / 180 : -Math.PI / 4;
-  const svgH = compact ? 132 : 176;
+  const effectiveTa = target?.taMeters ?? taMeters;
+  const bearingDeg = target ? (target.trueNorthBearingDeg ?? target.bearingDeg) : null;
+  const bearingRad = bearingDeg != null ? ((bearingDeg - 90) * Math.PI) / 180 : -Math.PI / 4;
+  const svgH = compact ? 132 : 172;
   const cx = 160;
   const cy = svgH / 2;
   const maxR = Math.min(cx, cy) - 18;
@@ -91,7 +111,7 @@ export function AimSightlineMap({ taMeters, compact = false }: Props) {
       : 0.62;
 
   return (
-    <div className="space-y-2">
+    <div className="space-y-2.5">
       {q.error && <QueryErrorBanner title="Tower Finder error" error={q.error} onRetry={() => void q.refetch()} />}
 
       <div className="rounded-xl border border-rule bg-raised/60 p-2">
@@ -133,21 +153,38 @@ export function AimSightlineMap({ taMeters, compact = false }: Props) {
           {/* Home marker */}
           <circle cx={cx} cy={cy} r="4.5" fill="var(--og-accent)" stroke="var(--og-surface-solid)" strokeWidth="1.5" />
 
-          <text x="10" y="16" fill="var(--og-ink)" fontSize="11" fontWeight="600" fontFamily="var(--og-font-mono)" className="tabular">
-            {target ? `${Math.round(target.bearingDeg)}° ${target.cardinal} · ${fmtDist(target.distanceMeters)}` : "No pinned tower"}
+          <text
+            x="10"
+            y="16"
+            fill="var(--og-ink)"
+            fontSize="11"
+            fontWeight="600"
+            fontFamily="var(--og-font-mono)"
+            className="tabular"
+          >
+            {target && bearingDeg != null
+              ? `${Math.round(bearingDeg)}° ${target.cardinal} · ${fmtDistance(target.distanceMeters)}`
+              : "No pinned tower"}
           </text>
-          <text x="10" y={svgH - 8} fill="var(--og-muted)" fontSize="10.5" fontFamily="var(--og-font-mono)" className="tabular">
-            TA Ring: {fmtDist(effectiveTa)}
+          <text
+            x="10"
+            y={svgH - 8}
+            fill="var(--og-muted)"
+            fontSize="10.5"
+            fontFamily="var(--og-font-mono)"
+            className="tabular"
+          >
+            TA Ring: {fmtDistance(effectiveTa)}
             {target?.taDeltaMeters != null ? ` (Δ ${Math.round(target.taDeltaMeters)} m)` : ""}
           </text>
         </svg>
       </div>
 
       <div className="flex flex-wrap items-center justify-between gap-1.5 text-xs">
-        <div className="flex items-center gap-1.5">
-          <StatusPill tone={q.data?.home ? "good" : "neutral"}>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <StatusPill tone={origin ? "good" : "neutral"}>
             <MapPin className="h-3 w-3" aria-hidden />
-            {q.data?.home ? `${q.data.home.lat.toFixed(3)}, ${q.data.home.lon.toFixed(3)}` : "Home unset"}
+            {origin ? `${origin.lat.toFixed(4)}, ${origin.lon.toFixed(4)}` : "Home unset"}
           </StatusPill>
           {target && (
             <StatusPill tone="accent" mono>
@@ -158,27 +195,26 @@ export function AimSightlineMap({ taMeters, compact = false }: Props) {
         </div>
         <button
           type="button"
-          disabled={busy !== null}
+          disabled={busyLookup}
           onClick={() => void onLookup()}
           className="og-btn og-btn-sm"
         >
           <Search className="h-3.5 w-3.5" aria-hidden />
-          {busy === "lookup" ? "Looking up…" : "Lookup"}
+          {busyLookup ? "Looking up…" : "Lookup Cell"}
         </button>
       </div>
 
       {!compact && (
-        <div className="flex items-center gap-2">
-          <input
-            value={coordsInput}
-            onChange={(e) => setCoordsInput(e.target.value)}
-            placeholder="Home lat, lon (e.g. 39.123, -84.567)"
-            className="og-input font-mono text-xs"
-          />
-          <button type="button" disabled={busy !== null} onClick={() => void onSaveHome()} className="og-btn og-btn-primary og-btn-sm shrink-0">
-            Save Home
-          </button>
-        </div>
+        <TowerFinderControls
+          home={home}
+          hasOpencellidKey={Boolean(q.data?.hasOpencellidKey)}
+          serving={serving}
+          pinnedTowers={pinnedTowers}
+          activeTowerId={target?.tower.id ?? null}
+          onSelectTower={handleSelectTower}
+          lastLookup={lastLookup}
+          onClearLookup={() => setLastLookup(null)}
+        />
       )}
     </div>
   );

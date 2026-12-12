@@ -19,14 +19,26 @@ export interface PhyCapacitySnapshot {
     | "lte_only"
     | "offline"
     | string;
+  rrcState?: "CONNECTED" | "IDLE_CAMPED" | string;
   ulPowerHeadroomDb: number | null;
+  ulMaxTxDbm?: number | null;
+  ulPowerLimited?: boolean;
+  ulCaCarriers?: number;
+  ulMimoLayers?: number;
   hwOffloadMode: "ipav5" | "sfe" | "software" | string;
   hwOffloadPct: number | null;
+  ipaState?: "ipa_active" | "ipa_dma_ready" | "sw_flowtable" | "sw_routed" | string;
   activeCarriers: number;
   totalBwMhz: number;
   mimoRank: number;
+  maxMimoLayers?: number;
+  scheduledMimoRank?: number | null;
   dlMcs: number | null;
   ulMcs: number | null;
+  scheduledDlMcs?: number | null;
+  scheduledUlMcs?: number | null;
+  configuredCarriers?: number;
+  configuredBwMhz?: number;
   dlBlerPct: number | null;
   sinrDb: number | null;
 }

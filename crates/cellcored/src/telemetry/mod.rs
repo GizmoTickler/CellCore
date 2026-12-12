@@ -77,7 +77,8 @@ pub(crate) use poller::{
     OneLineOutcome, RfRefreshOutcome, RfTier, ThermalPlan, at_error_means_silent,
     build_fast_tier_commands, build_telemetry_commands_full, classify_one_line_reply,
     fast_compound_allowed, has_serving_cell, modem_answered, next_rf_tier, parse_identity_value,
-    qeng_reports_cell, refresh_modem_snapshot_tiered, rf_refresh_is_recent, serves_nr,
+    qeng_reports_cell, query_vendor_hal_ca, refresh_modem_snapshot_tiered, rf_refresh_is_recent,
+    serves_nr,
     should_poll_atfwd, split_fast_compound, stabilize_idle_mimo_chains, static_identity_due,
     store_phone_number, strip_signal_queries, thermal_plan,
 };

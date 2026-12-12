@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { createMockServer } from "../scripts/dev/mock-server.mjs";
 
 const ROOT = resolve(process.cwd());
-const EVIDENCE_DIR = join(ROOT, "docs/evidence/v4.1.0");
+const EVIDENCE_DIR = join(ROOT, "docs/evidence/v5.0.0");
 const ROUTES = [
   { route: "/", slug: "flight-deck", label: "Flight Deck" },
   { route: "/radio", slug: "rf-studio", label: "RF Studio" },
@@ -31,7 +31,7 @@ test.beforeAll(async () => {
 
 test.afterAll(async () => {
   writeFileSync(
-    join(EVIDENCE_DIR, "orbital-v41-audit-receipt.json"),
+    join(EVIDENCE_DIR, "orbital-v50-audit-receipt.json"),
     JSON.stringify({ generatedAt: new Date().toISOString(), checks: auditRecords }, null, 2) + "\n"
   );
   if (server) {
@@ -64,6 +64,23 @@ async function measureScreen(page: import("@playwright/test").Page) {
       const sr = svg.getBoundingClientRect();
       return hr.width > 0 ? Math.round((sr.width / hr.width) * 1000) / 1000 : 1;
     };
+    const navLinks = Array.from(
+      document.querySelectorAll<HTMLElement>('nav[aria-label="Primary studio tabs"] a')
+    ).map((a) => {
+      const r = a.getBoundingClientRect();
+      return {
+        label: a.getAttribute("aria-label") || a.textContent?.trim() || "",
+        x: Math.round(r.x * 10) / 10,
+        right: Math.round((r.x + r.width) * 10) / 10,
+        width: Math.round(r.width * 10) / 10,
+        scrollWidth: a.scrollWidth,
+        clientWidth: a.clientWidth,
+      };
+    });
+    const trayHeader = document.querySelector<HTMLElement>('button[aria-label*="Tray"]')?.parentElement?.parentElement;
+    const trayMetrics = trayHeader
+      ? { scrollWidth: trayHeader.scrollWidth, clientWidth: trayHeader.clientWidth }
+      : null;
     return {
       blurCount,
       cls: Math.round(cls * 10000) / 10000,
@@ -73,6 +90,8 @@ async function measureScreen(page: import("@playwright/test").Page) {
       innerWidth: window.innerWidth,
       telemetryFillRatio: chartCheck('[data-testid="telemetry-chart"]'),
       mimoFillRatio: chartCheck('[data-testid="mimo-oscilloscope"]'),
+      navLinks,
+      trayMetrics,
     };
   });
 }
@@ -116,8 +135,9 @@ async function assertAxeZero(page: import("@playwright/test").Page, label: strin
   ).toEqual([]);
 }
 
-test("Desktop 1440x900 @2x — Obsidian Dark & Ceramic Quartz Light + Tray + InspectorSheet + Login", async ({ browser }) => {
-  for (const theme of ["dark", "light"] as const) {
+for (const theme of ["dark", "light"] as const) {
+  test(`Desktop 1440x900 @2x (${theme}) — All 6 Tabs + Wizard + Login${theme === "dark" ? " + Tray + InspectorSheet" : ""}`, async ({ browser }) => {
+    test.setTimeout(120_000);
     const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2 });
     const page = await context.newPage();
     const { errors, badHttp } = await attachGuards(page);
@@ -130,6 +150,16 @@ test("Desktop 1440x900 @2x — Obsidian Dark & Ceramic Quartz Light + Tray + Ins
     expect(loginMetrics.blurCount).toBeLessThanOrEqual(5);
     await page.screenshot({ path: join(EVIDENCE_DIR, `login-desktop-2x-${theme}.png`) });
     auditRecords.push({ screen: `login-desktop-${theme}`, ...loginMetrics });
+
+    // First-Boot Setup Wizard preview
+    await page.goto(`${baseUrl}/?theme=${theme}&auth=1&wizard=1#/`, { waitUntil: "networkidle" });
+    await page.waitForTimeout(700);
+    await assertAxeZero(page, `setup-wizard-desktop-${theme}`);
+    const wizM = await measureScreen(page);
+    expect(wizM.blurCount).toBeLessThanOrEqual(5);
+    expect(wizM.cls).toBeLessThanOrEqual(0.01);
+    await page.screenshot({ path: join(EVIDENCE_DIR, `setup-wizard-desktop-2x-${theme}.png`) });
+    auditRecords.push({ screen: `setup-wizard-desktop-${theme}`, ...wizM });
 
     // Authenticated 6 tabs
     await page.goto(`${baseUrl}/?theme=${theme}&auth=1#/`, { waitUntil: "networkidle" });
@@ -151,7 +181,7 @@ test("Desktop 1440x900 @2x — Obsidian Dark & Ceramic Quartz Light + Tray + Ins
       auditRecords.push({ screen: `${slug}-desktop-${theme}`, ...m });
     }
 
-    // Expanded ConsolePillTray + CommandIntentPalette InspectorSheet check in dark mode
+    // Expanded ConsolePillTray + CommandIntentPalette InspectorSheet + Firewall drawer in dark mode
     if (theme === "dark") {
       await page.evaluate(() => {
         window.location.hash = "#/";
@@ -173,7 +203,6 @@ test("Desktop 1440x900 @2x — Obsidian Dark & Ceramic Quartz Light + Tray + Ins
       await page.screenshot({ path: join(EVIDENCE_DIR, "inspector-sheet-desktop-2x-dark.png") });
       await page.keyboard.press("Escape");
 
-      // v4.2.0 Pure-Rust Firewall / DHCP / Netstat drawer & zero .qm-* DOM class check
       await page.evaluate(() => {
         window.location.hash = "#/network/firewall";
       });
@@ -191,53 +220,99 @@ test("Desktop 1440x900 @2x — Obsidian Dark & Ceramic Quartz Light + Tray + Ins
     expect(errors, `Console/page errors (${theme})`).toEqual([]);
     expect(badHttp, `HTTP >=400 responses (${theme})`).toEqual([]);
     await context.close();
-  }
-});
-
-test("Mobile 390x844 @3x Touch — All 6 tabs + /aim 21:1 Rooftop Sunlight Zero-Scroll Cockpit", async ({ browser }) => {
-  const context = await browser.newContext({
-    viewport: { width: 390, height: 844 },
-    deviceScaleFactor: 3,
-    isMobile: true,
-    hasTouch: true,
   });
-  const page = await context.newPage();
-  const { errors, badHttp } = await attachGuards(page);
+}
 
-  await page.goto(`${baseUrl}/?theme=dark&auth=1#/`, { waitUntil: "networkidle" });
-  await page.waitForTimeout(900);
+for (const theme of ["dark", "light"] as const) {
+  test(`Mobile 390x844 @3x Touch (${theme}) — All 6 Tabs + Wizard + Scrolled Axe + Non-Clipping Nav & Tray${theme === "dark" ? " + /aim Sunlight" : ""}`, async ({ browser }) => {
+    test.setTimeout(120_000);
+    const context = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      deviceScaleFactor: 3,
+      isMobile: true,
+      hasTouch: true,
+    });
+    const page = await context.newPage();
+    const { errors, badHttp } = await attachGuards(page);
 
-  for (const { route, slug } of ROUTES) {
-    await page.evaluate((r) => {
-      window.location.hash = `#${r}`;
-    }, route);
+    // Mobile First-Boot Setup Wizard check
+    await page.goto(`${baseUrl}/?theme=${theme}&auth=1&wizard=1#/`, { waitUntil: "networkidle" });
     await page.waitForTimeout(700);
-    await assertAxeZero(page, `${slug}-mobile-3x-dark`);
-    const m = await measureScreen(page);
-    expect(m.blurCount, `backdrop-filter count on mobile ${slug}`).toBeLessThanOrEqual(5);
-    if (route === "/aim") {
-      expect(m.scrollHeight, "Zero vertical scroll overflow on /aim 390x844 cockpit").toBeLessThanOrEqual(m.innerHeight + 2);
+    await assertAxeZero(page, `setup-wizard-mobile-${theme}`);
+    const wizM = await measureScreen(page);
+    expect(wizM.blurCount).toBeLessThanOrEqual(5);
+    expect(wizM.scrollWidth, `No horizontal overflow on mobile wizard (${theme})`).toBeLessThanOrEqual(390);
+    await page.screenshot({ path: join(EVIDENCE_DIR, `setup-wizard-mobile-3x-${theme}.png`) });
+    auditRecords.push({ screen: `setup-wizard-mobile-${theme}`, ...wizM });
+
+    await page.goto(`${baseUrl}/?theme=${theme}&auth=1#/`, { waitUntil: "networkidle" });
+    await page.waitForTimeout(900);
+
+    for (const { route, slug, label } of ROUTES) {
+      await page.evaluate(() => {
+        (window as unknown as { __cellcoreCls?: number }).__cellcoreCls = 0;
+        window.scrollTo(0, 0);
+      });
+      await page.getByRole("navigation", { name: "Primary studio tabs" }).getByRole("link", { name: label }).click();
+      await page.waitForTimeout(700);
+      await assertAxeZero(page, `${slug}-mobile-3x-${theme}`);
+      const m = await measureScreen(page);
+      expect(m.blurCount, `backdrop-filter count on mobile ${slug} (${theme})`).toBeLessThanOrEqual(5);
+      expect(m.cls, `CLS on mobile ${slug} (${theme})`).toBeLessThanOrEqual(0.01);
+      expect(m.scrollWidth, `No horizontal overflow on mobile ${slug} (${theme})`).toBeLessThanOrEqual(390);
+
+      // Assert all 6 primary studio tabs are simultaneously visible within 0..390px without clipping
+      expect(m.navLinks.length, `6 primary tabs rendered on ${slug}`).toBe(6);
+      for (const link of m.navLinks) {
+        expect(link.x, `Tab ${link.label} x >= 0 on ${slug}`).toBeGreaterThanOrEqual(0);
+        expect(link.right, `Tab ${link.label} right <= 390 on ${slug}`).toBeLessThanOrEqual(390);
+        expect(link.scrollWidth, `Tab ${link.label} not clipped on ${slug}`).toBeLessThanOrEqual(link.clientWidth + 1);
+      }
+
+      // Assert collapsed ConsolePillTray has zero horizontal clipping
+      expect(m.trayMetrics, `ConsolePillTray rendered on ${slug}`).not.toBeNull();
+      if (m.trayMetrics) {
+        expect(
+          m.trayMetrics.scrollWidth,
+          `ConsolePillTray non-clipping on mobile ${slug} (${theme})`
+        ).toBeLessThanOrEqual(m.trayMetrics.clientWidth + 1);
+      }
+
+      if (route === "/aim") {
+        expect(m.scrollHeight, `Zero vertical scroll overflow on /aim 390x844 (${theme})`).toBeLessThanOrEqual(m.innerHeight + 2);
+      } else {
+        // Scroll vertically and re-verify WCAG 2.2 AA & zero CLS
+        await page.evaluate(() => window.scrollTo(0, 360));
+        await page.waitForTimeout(200);
+        await assertAxeZero(page, `${slug}-mobile-3x-${theme}-scrolled`);
+        if (route === "/" && theme === "light") {
+          await page.screenshot({ path: join(EVIDENCE_DIR, `flight-deck-mobile-3x-light-scrolled.png`) });
+        }
+        await page.evaluate(() => window.scrollTo(0, 0));
+      }
+
+      await page.screenshot({ path: join(EVIDENCE_DIR, `${slug}-mobile-3x-${theme}.png`) });
+      auditRecords.push({ screen: `${slug}-mobile-${theme}`, ...m });
     }
-    await page.screenshot({ path: join(EVIDENCE_DIR, `${slug}-mobile-3x-dark.png`) });
-    auditRecords.push({ screen: `${slug}-mobile-3x-dark`, ...m });
-  }
 
-  // Toggle 21:1 Rooftop Sunlight High-Contrast Mode on /aim
-  await page.evaluate(() => {
-    window.location.hash = "#/aim";
+    // Toggle 21:1 Rooftop Sunlight High-Contrast Mode on /aim in dark session
+    if (theme === "dark") {
+      await page.evaluate(() => {
+        window.location.hash = "#/aim";
+      });
+      await page.waitForTimeout(500);
+      await page.getByRole("button", { name: /Sunlight/i }).click();
+      await page.waitForTimeout(300);
+      await assertAxeZero(page, "antenna-aim-mobile-3x-sunlight");
+      const sunM = await measureScreen(page);
+      expect(sunM.blurCount).toBeLessThanOrEqual(5);
+      expect(sunM.scrollHeight, "Zero vertical scroll overflow on /aim Sunlight 390x844").toBeLessThanOrEqual(sunM.innerHeight + 2);
+      await page.screenshot({ path: join(EVIDENCE_DIR, "antenna-aim-mobile-3x-sunlight.png") });
+      auditRecords.push({ screen: "antenna-aim-mobile-3x-sunlight", ...sunM });
+    }
+
+    expect(errors, `Mobile console/page errors (${theme})`).toEqual([]);
+    expect(badHttp, `Mobile HTTP >=400 responses (${theme})`).toEqual([]);
+    await context.close();
   });
-  await page.waitForTimeout(500);
-  const sunlightBtn = page.getByRole("button", { name: /Sunlight/i });
-  await sunlightBtn.click();
-  await page.waitForTimeout(300);
-  await assertAxeZero(page, "antenna-aim-mobile-3x-sunlight");
-  const sunM = await measureScreen(page);
-  expect(sunM.blurCount).toBeLessThanOrEqual(5);
-  expect(sunM.scrollHeight, "Zero vertical scroll overflow on /aim Sunlight 390x844").toBeLessThanOrEqual(sunM.innerHeight + 2);
-  await page.screenshot({ path: join(EVIDENCE_DIR, "antenna-aim-mobile-3x-sunlight.png") });
-  auditRecords.push({ screen: "antenna-aim-mobile-3x-sunlight", ...sunM });
-
-  expect(errors, "Mobile console/page errors").toEqual([]);
-  expect(badHttp, "Mobile HTTP >=400 responses").toEqual([]);
-  await context.close();
-});
+}
