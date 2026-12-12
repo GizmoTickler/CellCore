@@ -1,0 +1,840 @@
+status-phone-light.png (158695 B, sha256:f48f32fa3eff)
+radio-phone-light.png (186363 B, sha256:86db8f724492)
+aim-phone-light.png (137134 B, sha256:a6b619a67467)
+network-phone-light.png (169561 B, sha256:5cd3786ddd10)
+tunnels-phone-light.png (202761 B, sha256:e8e83a18c690)
+appliance-phone-light.png (230563 B, sha256:f7a63d16a2bd)
+status-phone-dark.png (161285 B, sha256:a52d61097dfb)
+radio-phone-dark.png (189839 B, sha256:560e07777818)
+aim-phone-dark.png (141765 B, sha256:d7d2c24a56b3)
+network-phone-dark.png (175946 B, sha256:a081c44df306)
+tunnels-phone-dark.png (208188 B, sha256:7fdffd0ebd1e)
+appliance-phone-dark.png (235655 B, sha256:b496b26c1d0b)
+status-desktop-light.png (144367 B, sha256:b419d6996039)
+radio-desktop-light.png (164601 B, sha256:02bd20c5cb96)
+aim-desktop-light.png (146624 B, sha256:2c2b592ac5e2)
+network-desktop-light.png (181607 B, sha256:7b1e9dce138e)
+tunnels-desktop-light.png (172571 B, sha256:2c0ae4d1c1df)
+appliance-desktop-light.png (203640 B, sha256:6ddc24474e47)
+status-desktop-dark.png (146823 B, sha256:bcb8a3ceeb80)
+radio-desktop-dark.png (167015 B, sha256:82f2af183c8c)
+aim-desktop-dark.png (149432 B, sha256:cfd35e638e94)
+network-desktop-dark.png (185672 B, sha256:3e78d354b130)
+tunnels-desktop-dark.png (175850 B, sha256:1d90ce3a2ae6)
+appliance-desktop-dark.png (207712 B, sha256:36c56d9a84a0)
+
+== perf
+{
+  "signInCold": {
+    "fcp_ms": 224,
+    "fcp_min_ms": 212,
+    "fcp_max_ms": 268,
+    "password_field_ms": 563.5,
+    "load_ms": 176.5,
+    "bytes": 190166,
+    "sw_controlling_after_load": 3,
+    "resources_first_sample": [
+      {
+        "path": "/",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "gzip",
+        "bytes": 1233
+      },
+      {
+        "path": "/assets/index-JMzG3JE3.css",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "br",
+        "bytes": 9323
+      },
+      {
+        "path": "/theme-init.js",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "br",
+        "bytes": 647
+      },
+      {
+        "path": "/assets/jetbrains-mono-latin-wght-normal-B9CIFXIH.woff2",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "",
+        "bytes": 40494
+      },
+      {
+        "path": "/assets/inter-latin-wght-normal-Dx4kXJAl.woff2",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "",
+        "bytes": 48336
+      },
+      {
+        "path": "/assets/index-UNjHAsJm.js",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "br",
+        "bytes": 14930
+      },
+      {
+        "path": "/manifest.webmanifest",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "br",
+        "bytes": 888
+      },
+      {
+        "path": "/assets/vendor-CYIcJgok.js",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "br",
+        "bytes": 60074
+      },
+      {
+        "path": "/assets/link-verdict-C3ZSPNuS.js",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "br",
+        "bytes": 2145
+      },
+      {
+        "path": "/assets/LoginPage-Cb0GAVVF.js",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "br",
+        "bytes": 2286
+      },
+      {
+        "path": "/assets/OrbitalPrimitives-9DqhQ303.js",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "br",
+        "bytes": 9829
+      },
+      {
+        "path": "/login-logo.svg",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "br",
+        "bytes": 814
+      },
+      {
+        "path": "/api/v1/auth/status",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "",
+        "bytes": 113
+      },
+      {
+        "path": "/login-logo.svg",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "br",
+        "bytes": 47
+      },
+      {
+        "path": "/api/v1/public/preview",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "",
+        "bytes": 64
+      }
+    ],
+    "n": 3
+  },
+  "signInWarm": {
+    "fcp_ms": 136,
+    "fcp_min_ms": 132,
+    "fcp_max_ms": 144,
+    "password_field_ms": 470.4,
+    "load_ms": 97.9,
+    "bytes": 325,
+    "sw_controlling_after_load": 3,
+    "resources_first_sample": [
+      {
+        "path": "/",
+        "status": 200,
+        "sw": true,
+        "cache": false,
+        "enc": "gzip",
+        "bytes": 0
+      },
+      {
+        "path": "/assets/index-JMzG3JE3.css",
+        "status": 200,
+        "sw": true,
+        "cache": true,
+        "enc": "br",
+        "bytes": 0
+      },
+      {
+        "path": "/assets/jetbrains-mono-latin-wght-normal-B9CIFXIH.woff2",
+        "status": 200,
+        "sw": true,
+        "cache": true,
+        "enc": "",
+        "bytes": 0
+      },
+      {
+        "path": "/assets/inter-latin-wght-normal-Dx4kXJAl.woff2",
+        "status": 200,
+        "sw": true,
+        "cache": true,
+        "enc": "",
+        "bytes": 0
+      },
+      {
+        "path": "/assets/index-UNjHAsJm.js",
+        "status": 200,
+        "sw": true,
+        "cache": true,
+        "enc": "br",
+        "bytes": 0
+      },
+      {
+        "path": "/assets/vendor-CYIcJgok.js",
+        "status": 200,
+        "sw": true,
+        "cache": true,
+        "enc": "br",
+        "bytes": 0
+      },
+      {
+        "path": "/theme-init.js",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "br",
+        "bytes": 47
+      },
+      {
+        "path": "/manifest.webmanifest",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "br",
+        "bytes": 69
+      },
+      {
+        "path": "/assets/LoginPage-Cb0GAVVF.js",
+        "status": 200,
+        "sw": true,
+        "cache": true,
+        "enc": "br",
+        "bytes": 0
+      },
+      {
+        "path": "/assets/link-verdict-C3ZSPNuS.js",
+        "status": 200,
+        "sw": true,
+        "cache": true,
+        "enc": "br",
+        "bytes": 0
+      },
+      {
+        "path": "/assets/OrbitalPrimitives-9DqhQ303.js",
+        "status": 200,
+        "sw": true,
+        "cache": true,
+        "enc": "br",
+        "bytes": 0
+      },
+      {
+        "path": "/api/v1/auth/status",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "",
+        "bytes": 75
+      },
+      {
+        "path": "/login-logo.svg",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "br",
+        "bytes": 47
+      },
+      {
+        "path": "/api/v1/public/preview",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "",
+        "bytes": 87
+      }
+    ],
+    "n": 3
+  },
+  "signIn": {
+    "submit_to_status_rendered_ms": 449.4,
+    "submit_to_first_rf_snapshot_ms_wallclock": 456,
+    "ws_open_to_first_frame_ms": 1.8,
+    "ws_open_to_first_rf_snapshot_ms": 1.8,
+    "status_http_bytes_first_3s": 20259,
+    "ws_frames_first_3s": 14,
+    "ws_payload_bytes_first_3s": 11780,
+    "ws_channels": [
+      "rf_snapshot",
+      "network-monitor",
+      "uptime",
+      "memory",
+      "device_uptime",
+      "ping"
+    ],
+    "status_resources": [
+      {
+        "path": "/api/v1/auth/login",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "",
+        "bytes": 240
+      },
+      {
+        "path": "/assets/overlay-SaXoJ7IA.js",
+        "status": 200,
+        "sw": true,
+        "cache": false,
+        "enc": "br",
+        "bytes": 0
+      },
+      {
+        "path": "/assets/AuthedApp-DkkDftWc.js",
+        "status": 200,
+        "sw": true,
+        "cache": false,
+        "enc": "br",
+        "bytes": 0
+      },
+      {
+        "path": "/api/v1/failover",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "",
+        "bytes": 375
+      },
+      {
+        "path": "/api/v1/bootstrap",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "gzip",
+        "bytes": 6756
+      },
+      {
+        "path": "/api/v1/events",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "gzip",
+        "bytes": 1520
+      },
+      {
+        "path": "/assets/format-Bv5JA5i0.js",
+        "status": 200,
+        "sw": true,
+        "cache": false,
+        "enc": "br",
+        "bytes": 0
+      },
+      {
+        "path": "/assets/FlightDeckPage-DTZ5xLW6.js",
+        "status": 200,
+        "sw": true,
+        "cache": false,
+        "enc": "br",
+        "bytes": 0
+      },
+      {
+        "path": "/api/v1/dataplane/firewall",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "",
+        "bytes": 2410
+      },
+      {
+        "path": "/api/v1/system/firmware-ab",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "gzip",
+        "bytes": 2833
+      },
+      {
+        "path": "/api/v1/network/data-usage",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "",
+        "bytes": 625
+      },
+      {
+        "path": "/api/v1/diagnostics/latency",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "",
+        "bytes": 2227
+      },
+      {
+        "path": "/api/v1/dataplane/phy-capacity",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "",
+        "bytes": 591
+      },
+      {
+        "path": "/api/v1/failover",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "",
+        "bytes": 375
+      },
+      {
+        "path": "/api/v1/overview/pulse",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "",
+        "bytes": 391
+      },
+      {
+        "path": "/api/v1/network/data-usage/cycle",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "",
+        "bytes": 785
+      },
+      {
+        "path": "/api/v1/cellular/capabilities",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "",
+        "bytes": 534
+      },
+      {
+        "path": "/api/v1/diagnostics/health",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "",
+        "bytes": 597
+      },
+      {
+        "path": "/assets/rf-BUPAgqbg.js",
+        "status": 200,
+        "sw": true,
+        "cache": false,
+        "enc": "br",
+        "bytes": 0
+      },
+      {
+        "path": "/assets/RfStudioPage-ZF2d5hkB.js",
+        "status": 200,
+        "sw": true,
+        "cache": false,
+        "enc": "br",
+        "bytes": 0
+      },
+      {
+        "path": "/assets/MimoOscilloscope-C8VLmydM.js",
+        "status": 200,
+        "sw": true,
+        "cache": false,
+        "enc": "br",
+        "bytes": 0
+      },
+      {
+        "path": "/assets/AntennaAimPage-6cZfncDr.js",
+        "status": 200,
+        "sw": true,
+        "cache": false,
+        "enc": "br",
+        "bytes": 0
+      },
+      {
+        "path": "/assets/sliders-vertical-CPDySmjh.js",
+        "status": 200,
+        "sw": true,
+        "cache": false,
+        "enc": "br",
+        "bytes": 0
+      },
+      {
+        "path": "/assets/lock-CbXto9sC.js",
+        "status": 200,
+        "sw": true,
+        "cache": false,
+        "enc": "br",
+        "bytes": 0
+      },
+      {
+        "path": "/assets/trash-2-2J35VYym.js",
+        "status": 200,
+        "sw": true,
+        "cache": false,
+        "enc": "br",
+        "bytes": 0
+      },
+      {
+        "path": "/assets/controls-DNTWXn99.js",
+        "status": 200,
+        "sw": true,
+        "cache": false,
+        "enc": "br",
+        "bytes": 0
+      },
+      {
+        "path": "/assets/smartphone-BWy4SaYz.js",
+        "status": 200,
+        "sw": true,
+        "cache": false,
+        "enc": "br",
+        "bytes": 0
+      },
+      {
+        "path": "/assets/compass-DECP2WvG.js",
+        "status": 200,
+        "sw": true,
+        "cache": false,
+        "enc": "br",
+        "bytes": 0
+      },
+      {
+        "path": "/assets/plus-BXubsvbH.js",
+        "status": 200,
+        "sw": true,
+        "cache": false,
+        "enc": "br",
+        "bytes": 0
+      },
+      {
+        "path": "/assets/pencil-DlaxXcmc.js",
+        "status": 200,
+        "sw": true,
+        "cache": false,
+        "enc": "br",
+        "bytes": 0
+      },
+      {
+        "path": "/assets/key-round-NYNnBnIv.js",
+        "status": 200,
+        "sw": true,
+        "cache": false,
+        "enc": "br",
+        "bytes": 0
+      },
+      {
+        "path": "/assets/power-CIsP3ylh.js",
+        "status": 200,
+        "sw": true,
+        "cache": false,
+        "enc": "br",
+        "bytes": 0
+      },
+      {
+        "path": "/assets/esim-DS1_xdxj.js",
+        "status": 200,
+        "sw": true,
+        "cache": false,
+        "enc": "br",
+        "bytes": 0
+      },
+      {
+        "path": "/assets/wrench-DtuVyjNp.js",
+        "status": 200,
+        "sw": true,
+        "cache": false,
+        "enc": "br",
+        "bytes": 0
+      },
+      {
+        "path": "/assets/shield-DEqz53Oj.js",
+        "status": 200,
+        "sw": true,
+        "cache": false,
+        "enc": "br",
+        "bytes": 0
+      },
+      {
+        "path": "/assets/circle-check-BPxf64gV.js",
+        "status": 200,
+        "sw": true,
+        "cache": false,
+        "enc": "br",
+        "bytes": 0
+      },
+      {
+        "path": "/assets/cpu-xOzVppCa.js",
+        "status": 200,
+        "sw": true,
+        "cache": false,
+        "enc": "br",
+        "bytes": 0
+      },
+      {
+        "path": "/assets/qr-svg-DNNa6uZ7.js",
+        "status": 200,
+        "sw": true,
+        "cache": false,
+        "enc": "br",
+        "bytes": 0
+      },
+      {
+        "path": "/assets/upload-DzkUNo6K.js",
+        "status": 200,
+        "sw": true,
+        "cache": false,
+        "enc": "br",
+        "bytes": 0
+      },
+      {
+        "path": "/assets/DataplaneEdgePage-DReX7MGl.js",
+        "status": 200,
+        "sw": true,
+        "cache": false,
+        "enc": "br",
+        "bytes": 0
+      },
+      {
+        "path": "/assets/MeshTunnelsPage-CHW6Spz2.js",
+        "status": 200,
+        "sw": true,
+        "cache": false,
+        "enc": "br",
+        "bytes": 0
+      },
+      {
+        "path": "/assets/VaultOsPage-DWF8Hjj9.js",
+        "status": 200,
+        "sw": true,
+        "cache": false,
+        "enc": "br",
+        "bytes": 0
+      },
+      {
+        "path": "/api/v1/diagnostics/latency",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "",
+        "bytes": 2598
+      },
+      {
+        "path": "/api/v1/failover",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "",
+        "bytes": 398
+      },
+      {
+        "path": "/api/v1/dataplane/firewall",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "",
+        "bytes": 2433
+      },
+      {
+        "path": "/api/v1/overview/pulse",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "",
+        "bytes": 391
+      },
+      {
+        "path": "/api/v1/diagnostics/latency",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "",
+        "bytes": 2923
+      },
+      {
+        "path": "/api/v1/failover",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "",
+        "bytes": 398
+      },
+      {
+        "path": "/api/v1/diagnostics/latency",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "",
+        "bytes": 3294
+      },
+      {
+        "path": "/api/v1/network/data-usage",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "",
+        "bytes": 648
+      },
+      {
+        "path": "/api/v1/network/data-usage/cycle",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "",
+        "bytes": 785
+      },
+      {
+        "path": "/api/v1/dataplane/firewall",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "",
+        "bytes": 2410
+      },
+      {
+        "path": "/api/v1/overview/pulse",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "",
+        "bytes": 391
+      },
+      {
+        "path": "/api/v1/failover",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "",
+        "bytes": 375
+      },
+      {
+        "path": "/api/v1/diagnostics/latency",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "",
+        "bytes": 3619
+      },
+      {
+        "path": "/api/v1/diagnostics/health",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "",
+        "bytes": 597
+      }
+    ],
+    "first_rf_snapshot": {
+      "operator": "Searching",
+      "rat": null,
+      "serving": {
+        "state": "SEARCH",
+        "rat": "UNKNOWN",
+        "duplexMode": "-",
+        "mcc": "",
+        "mnc": "",
+        "cellId": "",
+        "pci": null,
+        "tac": "",
+        "arfcn": null,
+        "band": "-",
+        "ulBandwidthMhz": null,
+        "dlBandwidthMhz": null,
+        "rsrp": null,
+        "rsrq": null,
+        "sinr": null,
+        "txPower": null,
+        "srxlev": null,
+        "raw": "+QENG: \"servingcell\",\"SEARCH\""
+      },
+      "identity": {
+        "manufacturer": "Quectel",
+        "model": "RM551E-GL",
+        "revision": "RM551EGL00AAR02A02M8G_01.001.01.001",
+        "rel": "3GPP Rel-17",
+        "maskedImei": "•••••••••••0694",
+        "maskedIccid": "••••••••••••••••657F",
+        "maskedImsi": "•••••••••••3765",
+        "phoneNumber": "•••••••8563",
+        "simSlot": 1,
+        "cfun": 1,
+        "hasPreviousImei": false
+      },
+      "bearers": 0,
+      "carriers": 0,
+      "mimo": {
+        "rsrp": [
+          null,
+          null,
+          null,
+          null
+        ],
+        "rsrq": [
+          null,
+          null,
+          null,
+          null
+        ],
+        "sinr": [
+          null,
+          null,
+          null,
+          null
+        ],
+        "rat": null
+      }
+    }
+  },
+  "hold": {
+    "seconds": 60,
+    "ws_frames": 143,
+    "ws_payload_bytes": 103650,
+    "daemon_pids": [
+      "25933"
+    ],
+    "cpu_ticks": 365,
+    "wall_s": 60.2,
+    "cpu_pct_one_core": 6.1,
+    "rss_kb_start": 12452,
+    "rss_kb_end": 12472,
+    "hwm_kb": 12536,
+    "threads": 9
+  }
+}
+
+== sign-out {"clicked":"clicked","hash":"#/login","loginShown":true,"status":{"authenticated":false,"state":"invalid"}}
+
+== issues (0)
+
+== view notes
+aim-phone-light.png: alert: Fast-RF alignment lease errorFailed to fetchRetry
+appliance-phone-light.png: text contains "null in "lar encryption RAT-9 · EEA0 (Null) (no null-cipher alert) SDX75 A/B Firmware Banks""
+aim-phone-dark.png: alert: Fast-RF alignment lease errorFailed to fetchRetry
+appliance-phone-dark.png: text contains "null in "lar encryption RAT-9 · EEA0 (Null) (no null-cipher alert) SDX75 A/B Firmware Banks""
+aim-desktop-light.png: alert: Fast-RF alignment lease errorFailed to fetchRetry
+appliance-desktop-light.png: text contains "null in "lar encryption RAT-9 · EEA0 (Null) (no null-cipher alert) SDX75 A/B Firmware Banks""
+aim-desktop-dark.png: alert: Fast-RF alignment lease errorFailed to fetchRetry
+appliance-desktop-dark.png: text contains "null in "lar encryption RAT-9 · EEA0 (Null) (no null-cipher alert) SDX75 A/B Firmware Banks""

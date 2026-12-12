@@ -1,0 +1,107 @@
+--- VERSION & VERIFY ---
+ok=1 version=5.0.0 pid=25933 wan_up=0 iface=none
+--- PROCESS RSS & THREADS ---
+Name:	cellcored
+Pid:	25933
+VmHWM:	   11196 kB
+VmRSS:	   11176 kB
+Threads:	8
+--- SECURITY AUDIT ---
+score=100% passed=11/11
+[PASS] dropbear_lan_only: Dropbear Interface unset (boot-safe) · WAN port 22 blocked in firewall · listening
+[PASS] dropbear_key_only: PasswordAuth=off, RootPasswordAuth=off
+[PASS] wan_firewall: Atomic table inet cellcore enforces WAN management guard and default-drop on rmnet*/wwan*
+[PASS] wan_fw4_policy: Atomic table inet cellcore enforces WAN default-drop on input & forward
+[PASS] usb_lockdown: USB gadget UDC 'a600000.dwc3' is active (ADB/serial recovery path; needs physical access). Lock it here if the unit sits somewhere others can reach
+[PASS] kernel_sysctls: kptr_restrict=2, dmesg_restrict=1, ASLR=2, syncookies=1, rp_filter=2, redirects=0 (in effect now; apply once to have them re-applied at every boot)
+[PASS] file_perms: All keys, API tokens, ACME/observability/WARP secrets, and authorized_keys are owner-only
+[PASS] tls_cert: Active ACME cert (CN = mgateway0.achva.casa) · 89 days remaining
+[PASS] tls_key: ECDSA P-384 (acme)
+[PASS] root_hash: root password is stored as sha512-crypt ($6$)
+[PASS] https_hsts: HTTP→HTTPS redirect, HSTS (1y), CSP, COOP, and Referrer-Policy enforced
+--- PHY CAPACITY ---
+{
+  "updatedAtMs": 47535,
+  "dlPhyCeilingMbps": 0.0,
+  "ulPhyCeilingMbps": 0.0,
+  "preCongestionSignal": "none",
+  "rrcCampPosture": "offline",
+  "rrcState": "IDLE_CAMPED",
+  "ulPowerHeadroomDb": null,
+  "ulMaxTxDbm": null,
+  "ulPowerLimited": false,
+  "ulCaCarriers": 0,
+  "ulMimoLayers": 0,
+  "hwOffloadMode": "ipav5",
+  "hwOffloadPct": 0.0,
+  "ipaState": "ipa_dma_ready",
+  "activeCarriers": 0,
+  "totalBwMhz": 0.0,
+  "configuredCarriers": 0,
+  "configuredBwMhz": 0.0,
+  "mimoRank": 0,
+  "maxMimoLayers": 0,
+  "scheduledMimoRank": null,
+  "dlMcs": null,
+  "ulMcs": null,
+  "scheduledDlMcs": null,
+  "scheduledUlMcs": null,
+  "dlBlerPct": null,
+  "sinrDb": null
+}
+--- 50x r10-modem-ctl status AT DELTA ---
+r10_50x_at_before=33 r10_50x_at_after=33 delta=0
+wan_up=0
+wan_uptime=0
+l3_device=rmnet_data1
+modem_uptime_s=86195
+at_token_ok=1
+cfun=1
+rsrp_dbm=
+rat=
+band=
+mode=
+lte_band=
+lte_rsrp_dbm=
+lte_rsrq_db=
+nr_band=
+nr_rsrp_dbm=
+nr_sinr_db=
+nr_rsrq_db=
+wan_v4_usable=0
+wan_v6_usable=0
+dl_phy_ceiling_mbps=0.0
+ul_phy_ceiling_mbps=0.0
+pre_congestion_signal=none
+ul_power_headroom_db=
+hw_offload_mode=ipav5
+hw_offload_pct=0.0
+--- LAN IP & STATIC ROUTES ---
+    inet 192.168.228.1/22 brd 192.168.231.255 scope global br-lan
+default via 192.168.228.2 dev br-lan proto static metric 500 
+10.0.0.0/8 via 192.168.228.2 dev br-lan proto static metric 20 
+192.168.0.0/16 via 192.168.228.2 dev br-lan proto static metric 10 
+--- FACTORY QUALCOMM DAEMONS ---
+ql_remotefs_service=9697
+ipacm=3514 3509
+ethagent=10767 10763
+ssreq_server=4105
+qmi_shutdown_modem=11675
+location_hal_daemon=29561
+loc_launcher=11147 11139
+--- /www STAGED SIZE & .map CHECK ---
+484	/www
+map_count=0
+br_count=40
+        Issuer: C=US, O=Google Trust Services, CN=WR1
+            Not Before: Dec 11 21:18:42 2026 GMT
+            Not After : Mar 11 21:18:41 2027 GMT
+        Subject: CN=mgateway0.achva.casa
+            Public Key Algorithm: id-ecPublicKey
+                ASN1 OID: secp384r1
+e2e_at_before=33 e2e_at_after=325 delta=292
+
+--- 60s WATCHED WEBSOCKET AT DELTA ---
+idle_15s_at_before=325 idle_15s_at_after=325 delta=0
+watched_ws_60s_frames=151
+watched_ws_60s_at_before=325 watched_ws_60s_at_after=325 delta=0

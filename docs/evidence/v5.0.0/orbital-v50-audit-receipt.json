@@ -1,0 +1,1916 @@
+{
+  "generatedAt": "2026-12-12T19:52:27.521Z",
+  "checks": [
+    {
+      "screen": "login-desktop-dark",
+      "blurCount": 0,
+      "cls": 0,
+      "scrollHeight": 900,
+      "innerHeight": 900,
+      "scrollWidth": 1425,
+      "innerWidth": 1440,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": null,
+      "navLinks": [],
+      "trayMetrics": null
+    },
+    {
+      "screen": "setup-wizard-desktop-dark",
+      "blurCount": 0,
+      "cls": 0.0006,
+      "scrollHeight": 1094,
+      "innerHeight": 900,
+      "scrollWidth": 1425,
+      "innerWidth": 1440,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": null,
+      "navLinks": [
+        {
+          "label": "Flight Deck",
+          "x": 332,
+          "right": 420.5,
+          "width": 88.4,
+          "scrollWidth": 88,
+          "clientWidth": 88
+        },
+        {
+          "label": "RF Studio",
+          "x": 424.5,
+          "right": 503.3,
+          "width": 78.8,
+          "scrollWidth": 79,
+          "clientWidth": 79
+        },
+        {
+          "label": "Antenna Aim",
+          "x": 507.3,
+          "right": 604.7,
+          "width": 97.4,
+          "scrollWidth": 97,
+          "clientWidth": 97
+        },
+        {
+          "label": "Dataplane & Edge",
+          "x": 608.7,
+          "right": 734,
+          "width": 125.3,
+          "scrollWidth": 125,
+          "clientWidth": 125
+        },
+        {
+          "label": "Mesh & Zero Trust",
+          "x": 738,
+          "right": 867.1,
+          "width": 129.1,
+          "scrollWidth": 129,
+          "clientWidth": 129
+        },
+        {
+          "label": "Vault & OS",
+          "x": 871.1,
+          "right": 955.5,
+          "width": 84.4,
+          "scrollWidth": 84,
+          "clientWidth": 84
+        }
+      ],
+      "trayMetrics": {
+        "scrollWidth": 1391,
+        "clientWidth": 1391
+      }
+    },
+    {
+      "screen": "flight-deck-desktop-dark",
+      "blurCount": 0,
+      "cls": 0,
+      "scrollHeight": 1914,
+      "innerHeight": 900,
+      "scrollWidth": 1425,
+      "innerWidth": 1440,
+      "telemetryFillRatio": 1,
+      "mimoFillRatio": null,
+      "navLinks": [
+        {
+          "label": "Flight Deck",
+          "x": 332,
+          "right": 420.5,
+          "width": 88.4,
+          "scrollWidth": 88,
+          "clientWidth": 88
+        },
+        {
+          "label": "RF Studio",
+          "x": 424.5,
+          "right": 503.3,
+          "width": 78.8,
+          "scrollWidth": 79,
+          "clientWidth": 79
+        },
+        {
+          "label": "Antenna Aim",
+          "x": 507.3,
+          "right": 604.7,
+          "width": 97.4,
+          "scrollWidth": 97,
+          "clientWidth": 97
+        },
+        {
+          "label": "Dataplane & Edge",
+          "x": 608.7,
+          "right": 734,
+          "width": 125.3,
+          "scrollWidth": 125,
+          "clientWidth": 125
+        },
+        {
+          "label": "Mesh & Zero Trust",
+          "x": 738,
+          "right": 867.1,
+          "width": 129.1,
+          "scrollWidth": 129,
+          "clientWidth": 129
+        },
+        {
+          "label": "Vault & OS",
+          "x": 871.1,
+          "right": 955.5,
+          "width": 84.4,
+          "scrollWidth": 84,
+          "clientWidth": 84
+        }
+      ],
+      "trayMetrics": {
+        "scrollWidth": 1391,
+        "clientWidth": 1391
+      }
+    },
+    {
+      "screen": "rf-studio-desktop-dark",
+      "blurCount": 0,
+      "cls": 0,
+      "scrollHeight": 1943,
+      "innerHeight": 900,
+      "scrollWidth": 1425,
+      "innerWidth": 1440,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": 1,
+      "navLinks": [
+        {
+          "label": "Flight Deck",
+          "x": 332,
+          "right": 420.5,
+          "width": 88.4,
+          "scrollWidth": 88,
+          "clientWidth": 88
+        },
+        {
+          "label": "RF Studio",
+          "x": 424.5,
+          "right": 503.3,
+          "width": 78.8,
+          "scrollWidth": 79,
+          "clientWidth": 79
+        },
+        {
+          "label": "Antenna Aim",
+          "x": 507.3,
+          "right": 604.7,
+          "width": 97.4,
+          "scrollWidth": 97,
+          "clientWidth": 97
+        },
+        {
+          "label": "Dataplane & Edge",
+          "x": 608.7,
+          "right": 734,
+          "width": 125.3,
+          "scrollWidth": 125,
+          "clientWidth": 125
+        },
+        {
+          "label": "Mesh & Zero Trust",
+          "x": 738,
+          "right": 867.1,
+          "width": 129.1,
+          "scrollWidth": 129,
+          "clientWidth": 129
+        },
+        {
+          "label": "Vault & OS",
+          "x": 871.1,
+          "right": 955.5,
+          "width": 84.4,
+          "scrollWidth": 84,
+          "clientWidth": 84
+        }
+      ],
+      "trayMetrics": {
+        "scrollWidth": 1391,
+        "clientWidth": 1391
+      }
+    },
+    {
+      "screen": "antenna-aim-desktop-dark",
+      "blurCount": 0,
+      "cls": 0,
+      "scrollHeight": 1558,
+      "innerHeight": 900,
+      "scrollWidth": 1425,
+      "innerWidth": 1440,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": null,
+      "navLinks": [
+        {
+          "label": "Flight Deck",
+          "x": 332,
+          "right": 420.5,
+          "width": 88.4,
+          "scrollWidth": 88,
+          "clientWidth": 88
+        },
+        {
+          "label": "RF Studio",
+          "x": 424.5,
+          "right": 503.3,
+          "width": 78.8,
+          "scrollWidth": 79,
+          "clientWidth": 79
+        },
+        {
+          "label": "Antenna Aim",
+          "x": 507.3,
+          "right": 604.7,
+          "width": 97.4,
+          "scrollWidth": 97,
+          "clientWidth": 97
+        },
+        {
+          "label": "Dataplane & Edge",
+          "x": 608.7,
+          "right": 734,
+          "width": 125.3,
+          "scrollWidth": 125,
+          "clientWidth": 125
+        },
+        {
+          "label": "Mesh & Zero Trust",
+          "x": 738,
+          "right": 867.1,
+          "width": 129.1,
+          "scrollWidth": 129,
+          "clientWidth": 129
+        },
+        {
+          "label": "Vault & OS",
+          "x": 871.1,
+          "right": 955.5,
+          "width": 84.4,
+          "scrollWidth": 84,
+          "clientWidth": 84
+        }
+      ],
+      "trayMetrics": {
+        "scrollWidth": 1391,
+        "clientWidth": 1391
+      }
+    },
+    {
+      "screen": "dataplane-edge-desktop-dark",
+      "blurCount": 0,
+      "cls": 0,
+      "scrollHeight": 1102,
+      "innerHeight": 900,
+      "scrollWidth": 1425,
+      "innerWidth": 1440,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": null,
+      "navLinks": [
+        {
+          "label": "Flight Deck",
+          "x": 332,
+          "right": 420.5,
+          "width": 88.4,
+          "scrollWidth": 88,
+          "clientWidth": 88
+        },
+        {
+          "label": "RF Studio",
+          "x": 424.5,
+          "right": 503.3,
+          "width": 78.8,
+          "scrollWidth": 79,
+          "clientWidth": 79
+        },
+        {
+          "label": "Antenna Aim",
+          "x": 507.3,
+          "right": 604.7,
+          "width": 97.4,
+          "scrollWidth": 97,
+          "clientWidth": 97
+        },
+        {
+          "label": "Dataplane & Edge",
+          "x": 608.7,
+          "right": 734,
+          "width": 125.3,
+          "scrollWidth": 125,
+          "clientWidth": 125
+        },
+        {
+          "label": "Mesh & Zero Trust",
+          "x": 738,
+          "right": 867.1,
+          "width": 129.1,
+          "scrollWidth": 129,
+          "clientWidth": 129
+        },
+        {
+          "label": "Vault & OS",
+          "x": 871.1,
+          "right": 955.5,
+          "width": 84.4,
+          "scrollWidth": 84,
+          "clientWidth": 84
+        }
+      ],
+      "trayMetrics": {
+        "scrollWidth": 1391,
+        "clientWidth": 1391
+      }
+    },
+    {
+      "screen": "mesh-tunnels-desktop-dark",
+      "blurCount": 0,
+      "cls": 0,
+      "scrollHeight": 1543,
+      "innerHeight": 900,
+      "scrollWidth": 1425,
+      "innerWidth": 1440,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": null,
+      "navLinks": [
+        {
+          "label": "Flight Deck",
+          "x": 332,
+          "right": 420.5,
+          "width": 88.4,
+          "scrollWidth": 88,
+          "clientWidth": 88
+        },
+        {
+          "label": "RF Studio",
+          "x": 424.5,
+          "right": 503.3,
+          "width": 78.8,
+          "scrollWidth": 79,
+          "clientWidth": 79
+        },
+        {
+          "label": "Antenna Aim",
+          "x": 507.3,
+          "right": 604.7,
+          "width": 97.4,
+          "scrollWidth": 97,
+          "clientWidth": 97
+        },
+        {
+          "label": "Dataplane & Edge",
+          "x": 608.7,
+          "right": 734,
+          "width": 125.3,
+          "scrollWidth": 125,
+          "clientWidth": 125
+        },
+        {
+          "label": "Mesh & Zero Trust",
+          "x": 738,
+          "right": 867.1,
+          "width": 129.1,
+          "scrollWidth": 129,
+          "clientWidth": 129
+        },
+        {
+          "label": "Vault & OS",
+          "x": 871.1,
+          "right": 955.5,
+          "width": 84.4,
+          "scrollWidth": 84,
+          "clientWidth": 84
+        }
+      ],
+      "trayMetrics": {
+        "scrollWidth": 1391,
+        "clientWidth": 1391
+      }
+    },
+    {
+      "screen": "vault-os-desktop-dark",
+      "blurCount": 0,
+      "cls": 0,
+      "scrollHeight": 1754,
+      "innerHeight": 900,
+      "scrollWidth": 1425,
+      "innerWidth": 1440,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": null,
+      "navLinks": [
+        {
+          "label": "Flight Deck",
+          "x": 332,
+          "right": 420.5,
+          "width": 88.4,
+          "scrollWidth": 88,
+          "clientWidth": 88
+        },
+        {
+          "label": "RF Studio",
+          "x": 424.5,
+          "right": 503.3,
+          "width": 78.8,
+          "scrollWidth": 79,
+          "clientWidth": 79
+        },
+        {
+          "label": "Antenna Aim",
+          "x": 507.3,
+          "right": 604.7,
+          "width": 97.4,
+          "scrollWidth": 97,
+          "clientWidth": 97
+        },
+        {
+          "label": "Dataplane & Edge",
+          "x": 608.7,
+          "right": 734,
+          "width": 125.3,
+          "scrollWidth": 125,
+          "clientWidth": 125
+        },
+        {
+          "label": "Mesh & Zero Trust",
+          "x": 738,
+          "right": 867.1,
+          "width": 129.1,
+          "scrollWidth": 129,
+          "clientWidth": 129
+        },
+        {
+          "label": "Vault & OS",
+          "x": 871.1,
+          "right": 955.5,
+          "width": 84.4,
+          "scrollWidth": 84,
+          "clientWidth": 84
+        }
+      ],
+      "trayMetrics": {
+        "scrollWidth": 1391,
+        "clientWidth": 1391
+      }
+    },
+    {
+      "screen": "login-desktop-light",
+      "blurCount": 0,
+      "cls": 0,
+      "scrollHeight": 900,
+      "innerHeight": 900,
+      "scrollWidth": 1425,
+      "innerWidth": 1440,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": null,
+      "navLinks": [],
+      "trayMetrics": null
+    },
+    {
+      "screen": "setup-wizard-desktop-light",
+      "blurCount": 0,
+      "cls": 0.0006,
+      "scrollHeight": 1094,
+      "innerHeight": 900,
+      "scrollWidth": 1425,
+      "innerWidth": 1440,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": null,
+      "navLinks": [
+        {
+          "label": "Flight Deck",
+          "x": 332,
+          "right": 420.5,
+          "width": 88.4,
+          "scrollWidth": 88,
+          "clientWidth": 88
+        },
+        {
+          "label": "RF Studio",
+          "x": 424.5,
+          "right": 503.3,
+          "width": 78.8,
+          "scrollWidth": 79,
+          "clientWidth": 79
+        },
+        {
+          "label": "Antenna Aim",
+          "x": 507.3,
+          "right": 604.7,
+          "width": 97.4,
+          "scrollWidth": 97,
+          "clientWidth": 97
+        },
+        {
+          "label": "Dataplane & Edge",
+          "x": 608.7,
+          "right": 734,
+          "width": 125.3,
+          "scrollWidth": 125,
+          "clientWidth": 125
+        },
+        {
+          "label": "Mesh & Zero Trust",
+          "x": 738,
+          "right": 867.1,
+          "width": 129.1,
+          "scrollWidth": 129,
+          "clientWidth": 129
+        },
+        {
+          "label": "Vault & OS",
+          "x": 871.1,
+          "right": 955.5,
+          "width": 84.4,
+          "scrollWidth": 84,
+          "clientWidth": 84
+        }
+      ],
+      "trayMetrics": {
+        "scrollWidth": 1391,
+        "clientWidth": 1391
+      }
+    },
+    {
+      "screen": "flight-deck-desktop-light",
+      "blurCount": 0,
+      "cls": 0,
+      "scrollHeight": 1914,
+      "innerHeight": 900,
+      "scrollWidth": 1425,
+      "innerWidth": 1440,
+      "telemetryFillRatio": 1,
+      "mimoFillRatio": null,
+      "navLinks": [
+        {
+          "label": "Flight Deck",
+          "x": 332,
+          "right": 420.5,
+          "width": 88.4,
+          "scrollWidth": 88,
+          "clientWidth": 88
+        },
+        {
+          "label": "RF Studio",
+          "x": 424.5,
+          "right": 503.3,
+          "width": 78.8,
+          "scrollWidth": 79,
+          "clientWidth": 79
+        },
+        {
+          "label": "Antenna Aim",
+          "x": 507.3,
+          "right": 604.7,
+          "width": 97.4,
+          "scrollWidth": 97,
+          "clientWidth": 97
+        },
+        {
+          "label": "Dataplane & Edge",
+          "x": 608.7,
+          "right": 734,
+          "width": 125.3,
+          "scrollWidth": 125,
+          "clientWidth": 125
+        },
+        {
+          "label": "Mesh & Zero Trust",
+          "x": 738,
+          "right": 867.1,
+          "width": 129.1,
+          "scrollWidth": 129,
+          "clientWidth": 129
+        },
+        {
+          "label": "Vault & OS",
+          "x": 871.1,
+          "right": 955.5,
+          "width": 84.4,
+          "scrollWidth": 84,
+          "clientWidth": 84
+        }
+      ],
+      "trayMetrics": {
+        "scrollWidth": 1391,
+        "clientWidth": 1391
+      }
+    },
+    {
+      "screen": "rf-studio-desktop-light",
+      "blurCount": 0,
+      "cls": 0,
+      "scrollHeight": 1943,
+      "innerHeight": 900,
+      "scrollWidth": 1425,
+      "innerWidth": 1440,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": 1,
+      "navLinks": [
+        {
+          "label": "Flight Deck",
+          "x": 332,
+          "right": 420.5,
+          "width": 88.4,
+          "scrollWidth": 88,
+          "clientWidth": 88
+        },
+        {
+          "label": "RF Studio",
+          "x": 424.5,
+          "right": 503.3,
+          "width": 78.8,
+          "scrollWidth": 79,
+          "clientWidth": 79
+        },
+        {
+          "label": "Antenna Aim",
+          "x": 507.3,
+          "right": 604.7,
+          "width": 97.4,
+          "scrollWidth": 97,
+          "clientWidth": 97
+        },
+        {
+          "label": "Dataplane & Edge",
+          "x": 608.7,
+          "right": 734,
+          "width": 125.3,
+          "scrollWidth": 125,
+          "clientWidth": 125
+        },
+        {
+          "label": "Mesh & Zero Trust",
+          "x": 738,
+          "right": 867.1,
+          "width": 129.1,
+          "scrollWidth": 129,
+          "clientWidth": 129
+        },
+        {
+          "label": "Vault & OS",
+          "x": 871.1,
+          "right": 955.5,
+          "width": 84.4,
+          "scrollWidth": 84,
+          "clientWidth": 84
+        }
+      ],
+      "trayMetrics": {
+        "scrollWidth": 1391,
+        "clientWidth": 1391
+      }
+    },
+    {
+      "screen": "antenna-aim-desktop-light",
+      "blurCount": 0,
+      "cls": 0,
+      "scrollHeight": 1558,
+      "innerHeight": 900,
+      "scrollWidth": 1425,
+      "innerWidth": 1440,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": null,
+      "navLinks": [
+        {
+          "label": "Flight Deck",
+          "x": 332,
+          "right": 420.5,
+          "width": 88.4,
+          "scrollWidth": 88,
+          "clientWidth": 88
+        },
+        {
+          "label": "RF Studio",
+          "x": 424.5,
+          "right": 503.3,
+          "width": 78.8,
+          "scrollWidth": 79,
+          "clientWidth": 79
+        },
+        {
+          "label": "Antenna Aim",
+          "x": 507.3,
+          "right": 604.7,
+          "width": 97.4,
+          "scrollWidth": 97,
+          "clientWidth": 97
+        },
+        {
+          "label": "Dataplane & Edge",
+          "x": 608.7,
+          "right": 734,
+          "width": 125.3,
+          "scrollWidth": 125,
+          "clientWidth": 125
+        },
+        {
+          "label": "Mesh & Zero Trust",
+          "x": 738,
+          "right": 867.1,
+          "width": 129.1,
+          "scrollWidth": 129,
+          "clientWidth": 129
+        },
+        {
+          "label": "Vault & OS",
+          "x": 871.1,
+          "right": 955.5,
+          "width": 84.4,
+          "scrollWidth": 84,
+          "clientWidth": 84
+        }
+      ],
+      "trayMetrics": {
+        "scrollWidth": 1391,
+        "clientWidth": 1391
+      }
+    },
+    {
+      "screen": "dataplane-edge-desktop-light",
+      "blurCount": 0,
+      "cls": 0,
+      "scrollHeight": 1102,
+      "innerHeight": 900,
+      "scrollWidth": 1425,
+      "innerWidth": 1440,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": null,
+      "navLinks": [
+        {
+          "label": "Flight Deck",
+          "x": 332,
+          "right": 420.5,
+          "width": 88.4,
+          "scrollWidth": 88,
+          "clientWidth": 88
+        },
+        {
+          "label": "RF Studio",
+          "x": 424.5,
+          "right": 503.3,
+          "width": 78.8,
+          "scrollWidth": 79,
+          "clientWidth": 79
+        },
+        {
+          "label": "Antenna Aim",
+          "x": 507.3,
+          "right": 604.7,
+          "width": 97.4,
+          "scrollWidth": 97,
+          "clientWidth": 97
+        },
+        {
+          "label": "Dataplane & Edge",
+          "x": 608.7,
+          "right": 734,
+          "width": 125.3,
+          "scrollWidth": 125,
+          "clientWidth": 125
+        },
+        {
+          "label": "Mesh & Zero Trust",
+          "x": 738,
+          "right": 867.1,
+          "width": 129.1,
+          "scrollWidth": 129,
+          "clientWidth": 129
+        },
+        {
+          "label": "Vault & OS",
+          "x": 871.1,
+          "right": 955.5,
+          "width": 84.4,
+          "scrollWidth": 84,
+          "clientWidth": 84
+        }
+      ],
+      "trayMetrics": {
+        "scrollWidth": 1391,
+        "clientWidth": 1391
+      }
+    },
+    {
+      "screen": "mesh-tunnels-desktop-light",
+      "blurCount": 0,
+      "cls": 0,
+      "scrollHeight": 1543,
+      "innerHeight": 900,
+      "scrollWidth": 1425,
+      "innerWidth": 1440,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": null,
+      "navLinks": [
+        {
+          "label": "Flight Deck",
+          "x": 332,
+          "right": 420.5,
+          "width": 88.4,
+          "scrollWidth": 88,
+          "clientWidth": 88
+        },
+        {
+          "label": "RF Studio",
+          "x": 424.5,
+          "right": 503.3,
+          "width": 78.8,
+          "scrollWidth": 79,
+          "clientWidth": 79
+        },
+        {
+          "label": "Antenna Aim",
+          "x": 507.3,
+          "right": 604.7,
+          "width": 97.4,
+          "scrollWidth": 97,
+          "clientWidth": 97
+        },
+        {
+          "label": "Dataplane & Edge",
+          "x": 608.7,
+          "right": 734,
+          "width": 125.3,
+          "scrollWidth": 125,
+          "clientWidth": 125
+        },
+        {
+          "label": "Mesh & Zero Trust",
+          "x": 738,
+          "right": 867.1,
+          "width": 129.1,
+          "scrollWidth": 129,
+          "clientWidth": 129
+        },
+        {
+          "label": "Vault & OS",
+          "x": 871.1,
+          "right": 955.5,
+          "width": 84.4,
+          "scrollWidth": 84,
+          "clientWidth": 84
+        }
+      ],
+      "trayMetrics": {
+        "scrollWidth": 1391,
+        "clientWidth": 1391
+      }
+    },
+    {
+      "screen": "vault-os-desktop-light",
+      "blurCount": 0,
+      "cls": 0,
+      "scrollHeight": 1754,
+      "innerHeight": 900,
+      "scrollWidth": 1425,
+      "innerWidth": 1440,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": null,
+      "navLinks": [
+        {
+          "label": "Flight Deck",
+          "x": 332,
+          "right": 420.5,
+          "width": 88.4,
+          "scrollWidth": 88,
+          "clientWidth": 88
+        },
+        {
+          "label": "RF Studio",
+          "x": 424.5,
+          "right": 503.3,
+          "width": 78.8,
+          "scrollWidth": 79,
+          "clientWidth": 79
+        },
+        {
+          "label": "Antenna Aim",
+          "x": 507.3,
+          "right": 604.7,
+          "width": 97.4,
+          "scrollWidth": 97,
+          "clientWidth": 97
+        },
+        {
+          "label": "Dataplane & Edge",
+          "x": 608.7,
+          "right": 734,
+          "width": 125.3,
+          "scrollWidth": 125,
+          "clientWidth": 125
+        },
+        {
+          "label": "Mesh & Zero Trust",
+          "x": 738,
+          "right": 867.1,
+          "width": 129.1,
+          "scrollWidth": 129,
+          "clientWidth": 129
+        },
+        {
+          "label": "Vault & OS",
+          "x": 871.1,
+          "right": 955.5,
+          "width": 84.4,
+          "scrollWidth": 84,
+          "clientWidth": 84
+        }
+      ],
+      "trayMetrics": {
+        "scrollWidth": 1391,
+        "clientWidth": 1391
+      }
+    },
+    {
+      "screen": "setup-wizard-mobile-dark",
+      "blurCount": 0,
+      "cls": 0,
+      "scrollHeight": 1990,
+      "innerHeight": 844,
+      "scrollWidth": 390,
+      "innerWidth": 390,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": null,
+      "navLinks": [
+        {
+          "label": "Flight Deck",
+          "x": 21,
+          "right": 75.7,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "RF Studio",
+          "x": 79.7,
+          "right": 134.3,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Antenna Aim",
+          "x": 138.3,
+          "right": 193,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Dataplane & Edge",
+          "x": 197,
+          "right": 251.7,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Mesh & Zero Trust",
+          "x": 255.7,
+          "right": 310.3,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Vault & OS",
+          "x": 314.3,
+          "right": 369,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        }
+      ],
+      "trayMetrics": {
+        "scrollWidth": 372,
+        "clientWidth": 372
+      }
+    },
+    {
+      "screen": "flight-deck-mobile-dark",
+      "blurCount": 0,
+      "cls": 0,
+      "scrollHeight": 3489,
+      "innerHeight": 844,
+      "scrollWidth": 390,
+      "innerWidth": 390,
+      "telemetryFillRatio": 1,
+      "mimoFillRatio": null,
+      "navLinks": [
+        {
+          "label": "Flight Deck",
+          "x": 21,
+          "right": 75.7,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "RF Studio",
+          "x": 79.7,
+          "right": 134.3,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Antenna Aim",
+          "x": 138.3,
+          "right": 193,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Dataplane & Edge",
+          "x": 197,
+          "right": 251.7,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Mesh & Zero Trust",
+          "x": 255.7,
+          "right": 310.3,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Vault & OS",
+          "x": 314.3,
+          "right": 369,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        }
+      ],
+      "trayMetrics": {
+        "scrollWidth": 372,
+        "clientWidth": 372
+      }
+    },
+    {
+      "screen": "rf-studio-mobile-dark",
+      "blurCount": 0,
+      "cls": 0,
+      "scrollHeight": 3271,
+      "innerHeight": 844,
+      "scrollWidth": 390,
+      "innerWidth": 390,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": 1,
+      "navLinks": [
+        {
+          "label": "Flight Deck",
+          "x": 21,
+          "right": 75.7,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "RF Studio",
+          "x": 79.7,
+          "right": 134.3,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Antenna Aim",
+          "x": 138.3,
+          "right": 193,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Dataplane & Edge",
+          "x": 197,
+          "right": 251.7,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Mesh & Zero Trust",
+          "x": 255.7,
+          "right": 310.3,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Vault & OS",
+          "x": 314.3,
+          "right": 369,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        }
+      ],
+      "trayMetrics": {
+        "scrollWidth": 372,
+        "clientWidth": 372
+      }
+    },
+    {
+      "screen": "antenna-aim-mobile-dark",
+      "blurCount": 0,
+      "cls": 0,
+      "scrollHeight": 844,
+      "innerHeight": 844,
+      "scrollWidth": 390,
+      "innerWidth": 390,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": null,
+      "navLinks": [
+        {
+          "label": "Flight Deck",
+          "x": 21,
+          "right": 75.7,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "RF Studio",
+          "x": 79.7,
+          "right": 134.3,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Antenna Aim",
+          "x": 138.3,
+          "right": 193,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Dataplane & Edge",
+          "x": 197,
+          "right": 251.7,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Mesh & Zero Trust",
+          "x": 255.7,
+          "right": 310.3,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Vault & OS",
+          "x": 314.3,
+          "right": 369,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        }
+      ],
+      "trayMetrics": {
+        "scrollWidth": 372,
+        "clientWidth": 372
+      }
+    },
+    {
+      "screen": "dataplane-edge-mobile-dark",
+      "blurCount": 0,
+      "cls": 0,
+      "scrollHeight": 2330,
+      "innerHeight": 844,
+      "scrollWidth": 390,
+      "innerWidth": 390,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": null,
+      "navLinks": [
+        {
+          "label": "Flight Deck",
+          "x": 21,
+          "right": 75.7,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "RF Studio",
+          "x": 79.7,
+          "right": 134.3,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Antenna Aim",
+          "x": 138.3,
+          "right": 193,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Dataplane & Edge",
+          "x": 197,
+          "right": 251.7,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Mesh & Zero Trust",
+          "x": 255.7,
+          "right": 310.3,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Vault & OS",
+          "x": 314.3,
+          "right": 369,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        }
+      ],
+      "trayMetrics": {
+        "scrollWidth": 372,
+        "clientWidth": 372
+      }
+    },
+    {
+      "screen": "mesh-tunnels-mobile-dark",
+      "blurCount": 0,
+      "cls": 0,
+      "scrollHeight": 2694,
+      "innerHeight": 844,
+      "scrollWidth": 390,
+      "innerWidth": 390,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": null,
+      "navLinks": [
+        {
+          "label": "Flight Deck",
+          "x": 21,
+          "right": 75.7,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "RF Studio",
+          "x": 79.7,
+          "right": 134.3,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Antenna Aim",
+          "x": 138.3,
+          "right": 193,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Dataplane & Edge",
+          "x": 197,
+          "right": 251.7,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Mesh & Zero Trust",
+          "x": 255.7,
+          "right": 310.3,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Vault & OS",
+          "x": 314.3,
+          "right": 369,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        }
+      ],
+      "trayMetrics": {
+        "scrollWidth": 372,
+        "clientWidth": 372
+      }
+    },
+    {
+      "screen": "vault-os-mobile-dark",
+      "blurCount": 0,
+      "cls": 0,
+      "scrollHeight": 3465,
+      "innerHeight": 844,
+      "scrollWidth": 390,
+      "innerWidth": 390,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": null,
+      "navLinks": [
+        {
+          "label": "Flight Deck",
+          "x": 21,
+          "right": 75.7,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "RF Studio",
+          "x": 79.7,
+          "right": 134.3,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Antenna Aim",
+          "x": 138.3,
+          "right": 193,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Dataplane & Edge",
+          "x": 197,
+          "right": 251.7,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Mesh & Zero Trust",
+          "x": 255.7,
+          "right": 310.3,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Vault & OS",
+          "x": 314.3,
+          "right": 369,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        }
+      ],
+      "trayMetrics": {
+        "scrollWidth": 372,
+        "clientWidth": 372
+      }
+    },
+    {
+      "screen": "antenna-aim-mobile-3x-sunlight",
+      "blurCount": 0,
+      "cls": 0.0042,
+      "scrollHeight": 844,
+      "innerHeight": 844,
+      "scrollWidth": 390,
+      "innerWidth": 390,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": null,
+      "navLinks": [
+        {
+          "label": "Flight Deck",
+          "x": 21,
+          "right": 75.7,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "RF Studio",
+          "x": 79.7,
+          "right": 134.3,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Antenna Aim",
+          "x": 138.3,
+          "right": 193,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Dataplane & Edge",
+          "x": 197,
+          "right": 251.7,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Mesh & Zero Trust",
+          "x": 255.7,
+          "right": 310.3,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Vault & OS",
+          "x": 314.3,
+          "right": 369,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        }
+      ],
+      "trayMetrics": {
+        "scrollWidth": 372,
+        "clientWidth": 372
+      }
+    },
+    {
+      "screen": "setup-wizard-mobile-light",
+      "blurCount": 0,
+      "cls": 0,
+      "scrollHeight": 1990,
+      "innerHeight": 844,
+      "scrollWidth": 390,
+      "innerWidth": 390,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": null,
+      "navLinks": [
+        {
+          "label": "Flight Deck",
+          "x": 21,
+          "right": 75.7,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "RF Studio",
+          "x": 79.7,
+          "right": 134.3,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Antenna Aim",
+          "x": 138.3,
+          "right": 193,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Dataplane & Edge",
+          "x": 197,
+          "right": 251.7,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Mesh & Zero Trust",
+          "x": 255.7,
+          "right": 310.3,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Vault & OS",
+          "x": 314.3,
+          "right": 369,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        }
+      ],
+      "trayMetrics": {
+        "scrollWidth": 372,
+        "clientWidth": 372
+      }
+    },
+    {
+      "screen": "flight-deck-mobile-light",
+      "blurCount": 0,
+      "cls": 0,
+      "scrollHeight": 3489,
+      "innerHeight": 844,
+      "scrollWidth": 390,
+      "innerWidth": 390,
+      "telemetryFillRatio": 1,
+      "mimoFillRatio": null,
+      "navLinks": [
+        {
+          "label": "Flight Deck",
+          "x": 21,
+          "right": 75.7,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "RF Studio",
+          "x": 79.7,
+          "right": 134.3,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Antenna Aim",
+          "x": 138.3,
+          "right": 193,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Dataplane & Edge",
+          "x": 197,
+          "right": 251.7,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Mesh & Zero Trust",
+          "x": 255.7,
+          "right": 310.3,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Vault & OS",
+          "x": 314.3,
+          "right": 369,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        }
+      ],
+      "trayMetrics": {
+        "scrollWidth": 372,
+        "clientWidth": 372
+      }
+    },
+    {
+      "screen": "rf-studio-mobile-light",
+      "blurCount": 0,
+      "cls": 0,
+      "scrollHeight": 3271,
+      "innerHeight": 844,
+      "scrollWidth": 390,
+      "innerWidth": 390,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": 1,
+      "navLinks": [
+        {
+          "label": "Flight Deck",
+          "x": 21,
+          "right": 75.7,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "RF Studio",
+          "x": 79.7,
+          "right": 134.3,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Antenna Aim",
+          "x": 138.3,
+          "right": 193,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Dataplane & Edge",
+          "x": 197,
+          "right": 251.7,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Mesh & Zero Trust",
+          "x": 255.7,
+          "right": 310.3,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Vault & OS",
+          "x": 314.3,
+          "right": 369,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        }
+      ],
+      "trayMetrics": {
+        "scrollWidth": 372,
+        "clientWidth": 372
+      }
+    },
+    {
+      "screen": "antenna-aim-mobile-light",
+      "blurCount": 0,
+      "cls": 0,
+      "scrollHeight": 844,
+      "innerHeight": 844,
+      "scrollWidth": 390,
+      "innerWidth": 390,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": null,
+      "navLinks": [
+        {
+          "label": "Flight Deck",
+          "x": 21,
+          "right": 75.7,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "RF Studio",
+          "x": 79.7,
+          "right": 134.3,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Antenna Aim",
+          "x": 138.3,
+          "right": 193,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Dataplane & Edge",
+          "x": 197,
+          "right": 251.7,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Mesh & Zero Trust",
+          "x": 255.7,
+          "right": 310.3,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Vault & OS",
+          "x": 314.3,
+          "right": 369,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        }
+      ],
+      "trayMetrics": {
+        "scrollWidth": 372,
+        "clientWidth": 372
+      }
+    },
+    {
+      "screen": "dataplane-edge-mobile-light",
+      "blurCount": 0,
+      "cls": 0,
+      "scrollHeight": 2330,
+      "innerHeight": 844,
+      "scrollWidth": 390,
+      "innerWidth": 390,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": null,
+      "navLinks": [
+        {
+          "label": "Flight Deck",
+          "x": 21,
+          "right": 75.7,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "RF Studio",
+          "x": 79.7,
+          "right": 134.3,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Antenna Aim",
+          "x": 138.3,
+          "right": 193,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Dataplane & Edge",
+          "x": 197,
+          "right": 251.7,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Mesh & Zero Trust",
+          "x": 255.7,
+          "right": 310.3,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Vault & OS",
+          "x": 314.3,
+          "right": 369,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        }
+      ],
+      "trayMetrics": {
+        "scrollWidth": 372,
+        "clientWidth": 372
+      }
+    },
+    {
+      "screen": "mesh-tunnels-mobile-light",
+      "blurCount": 0,
+      "cls": 0,
+      "scrollHeight": 2694,
+      "innerHeight": 844,
+      "scrollWidth": 390,
+      "innerWidth": 390,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": null,
+      "navLinks": [
+        {
+          "label": "Flight Deck",
+          "x": 21,
+          "right": 75.7,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "RF Studio",
+          "x": 79.7,
+          "right": 134.3,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Antenna Aim",
+          "x": 138.3,
+          "right": 193,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Dataplane & Edge",
+          "x": 197,
+          "right": 251.7,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Mesh & Zero Trust",
+          "x": 255.7,
+          "right": 310.3,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Vault & OS",
+          "x": 314.3,
+          "right": 369,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        }
+      ],
+      "trayMetrics": {
+        "scrollWidth": 372,
+        "clientWidth": 372
+      }
+    },
+    {
+      "screen": "vault-os-mobile-light",
+      "blurCount": 0,
+      "cls": 0,
+      "scrollHeight": 3465,
+      "innerHeight": 844,
+      "scrollWidth": 390,
+      "innerWidth": 390,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": null,
+      "navLinks": [
+        {
+          "label": "Flight Deck",
+          "x": 21,
+          "right": 75.7,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "RF Studio",
+          "x": 79.7,
+          "right": 134.3,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Antenna Aim",
+          "x": 138.3,
+          "right": 193,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Dataplane & Edge",
+          "x": 197,
+          "right": 251.7,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Mesh & Zero Trust",
+          "x": 255.7,
+          "right": 310.3,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        },
+        {
+          "label": "Vault & OS",
+          "x": 314.3,
+          "right": 369,
+          "width": 54.7,
+          "scrollWidth": 55,
+          "clientWidth": 55
+        }
+      ],
+      "trayMetrics": {
+        "scrollWidth": 372,
+        "clientWidth": 372
+      }
+    }
+  ]
+}
