@@ -65,13 +65,13 @@ export function TotpPanel({ open }: { open: boolean }) {
           </div>
           <div className="mt-0.5 font-mono text-[11px] text-muted">
             {st?.algorithm ?? "SHA1"} · {st?.digits ?? 6} digits · {st?.periodSecs ?? 30}s ·{" "}
-            <span className="tabular">{st?.recoveryRemaining ?? 0}</span> recovery left
+            <span className="tabular">{st?.recoveryCodesRemaining ?? 0}</span> recovery left
           </div>
         </div>
         <div className="flex items-center gap-1.5">
-          {st?.elevated && (
+          {st?.stepUpActive && (
             <StatusPill tone="accent" mono>
-              Elevated{st.elevatedRemainingSecs ? ` ${st.elevatedRemainingSecs}s` : ""}
+              Elevated{st.stepUpTtlSecs ? ` ${st.stepUpTtlSecs}s` : ""}
             </StatusPill>
           )}
           <StatusPill tone={st?.enabled ? "good" : "warn"} dot>

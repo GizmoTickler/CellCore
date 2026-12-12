@@ -60,7 +60,14 @@ function notify(ctx) {
       dedupeSecs: 600,
       ratePerHour: 12,
       quiet: { enabled: !off, start: "22:30", end: "07:00", allowCritical: true },
-      email: { enabled: !off },
+      email: {
+        enabled: !off,
+        recipient: off ? "" : "alerts@example.net",
+        smtpHost: "smtp.gmail.com",
+        smtpPort: 587,
+        smtpSender: off ? "" : "gateway@example.net",
+        smtpConfigured: !off,
+      },
       webhook: {
         enabled: !off,
         url: off ? "" : "https://alerts.example.net/hooks/cellcore",

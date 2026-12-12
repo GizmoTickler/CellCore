@@ -190,7 +190,15 @@ async fn post_usage_alerts(State(ctx): State<HttpCtx>, Json(b): Json<UsageAlerts
 }
 
 async fn get_notify() -> Response {
-    let view = lock(&obs().config).public_view();
+    let mut view = lock(&obs().config).public_view();
+    let email = notify::read_email_summary();
+    if let Some(em) = view["notify"]["email"].as_object_mut() {
+        em.insert("recipient".into(), serde_json::json!(email.recipient));
+        em.insert("smtpHost".into(), serde_json::json!(email.smtp_host));
+        em.insert("smtpPort".into(), serde_json::json!(email.smtp_port));
+        em.insert("smtpSender".into(), serde_json::json!(email.smtp_sender));
+        em.insert("smtpConfigured".into(), serde_json::json!(email.smtp_configured));
+    }
     ok(serde_json::json!({
         "config": view["notify"],
         "status": notify::status_json(),
@@ -243,10 +251,15 @@ pub struct SmsReq {
     interval_secs: Option<u64>,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, Clone)]
 #[serde(rename_all = "camelCase", default)]
-pub struct EnabledReq {
+pub struct EmailReq {
     enabled: Option<bool>,
+    recipient: Option<String>,
+    smtp_host: Option<String>,
+    smtp_port: Option<u16>,
+    smtp_sender: Option<String>,
+    smtp_password: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -257,10 +270,54 @@ pub struct NotifyReq {
     dedupe_secs: Option<u64>,
     rate_per_hour: Option<u32>,
     quiet: Option<QuietReq>,
-    email: Option<EnabledReq>,
+    email: Option<EmailReq>,
     webhook: Option<WebhookReq>,
     ntfy: Option<NtfyReq>,
     sms_forward: Option<SmsReq>,
+}
+
+/// Validated pending file writes for inline SMTP/recipient settings.
+#[derive(Debug, Default)]
+pub struct PendingEmailFiles {
+    pub recipient: Option<String>,
+    pub msmtprc: Option<String>,
+}
+
+pub fn prepare_email_files(e: &EmailReq) -> Result<PendingEmailFiles, String> {
+    let mut out = PendingEmailFiles::default();
+    if let Some(raw_recip) = e.recipient.as_deref() {
+        let trimmed = raw_recip.trim();
+        if !trimmed.is_empty() && !crate::handlers::is_plain_email(trimmed) {
+            return Err("Invalid email recipient address".into());
+        }
+        out.recipient = Some(trimmed.to_string());
+    }
+    let cur = notify::read_email_summary();
+    let wants_smtp_write = e.smtp_sender.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || e.smtp_password.as_deref().is_some_and(|s| !s.is_empty())
+        || (cur.smtp_configured && (e.smtp_host.as_deref().is_some_and(|s| !s.trim().is_empty()) || e.smtp_port.is_some()));
+    if wants_smtp_write {
+        let host = e
+            .smtp_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&cur.smtp_host);
+        let port = e.smtp_port.unwrap_or(cur.smtp_port);
+        let sender = e
+            .smtp_sender
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&cur.smtp_sender);
+        let password = match e.smtp_password.as_deref() {
+            Some(p) if !p.is_empty() => p.to_string(),
+            _ => notify::read_msmtprc_password()
+                .ok_or_else(|| "SMTP password is required when configuring SMTP for the first time".to_string())?,
+        };
+        out.msmtprc = Some(notify::build_msmtprc_custom(host, port, sender, &password)?);
+    }
+    Ok(out)
 }
 
 /// Apply a notify update to a copy of the config; nothing is stored unless
@@ -380,11 +437,39 @@ pub fn apply_notify(cur: &config::NotifyConfig, b: NotifyReq) -> Result<config::
 }
 
 async fn post_notify(Json(b): Json<NotifyReq>) -> Response {
+    let email_files = match b.email.as_ref() {
+        Some(e) => match prepare_email_files(e) {
+            Ok(f) => f,
+            Err(err) => return bad(err),
+        },
+        None => PendingEmailFiles::default(),
+    };
     let cur = lock(&obs().config).notify.clone();
     let next = match apply_notify(&cur, b) {
         Ok(n) => n,
         Err(e) => return bad(e),
     };
+    if let Some(cfg_txt) = email_files.msmtprc
+        && let Err(e) = crate::state::atomic_write(std::path::Path::new(notify::MSMTPRC), cfg_txt.as_bytes(), 0o600)
+    {
+        return server(e);
+    }
+    if let Some(recip) = email_files.recipient {
+        if recip.is_empty() {
+            let p = crate::paths::p(notify::RECIPIENT_FILE);
+            if let Err(e) = std::fs::remove_file(&p)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return server(format!("Failed to clear recipient: {e}"));
+            }
+        } else if let Err(e) = crate::state::atomic_write(
+            std::path::Path::new(notify::RECIPIENT_FILE),
+            format!("{recip}\n").as_bytes(),
+            0o600,
+        ) {
+            return server(e);
+        }
+    }
     if next.sms_forward.enabled && !cur.sms_forward.enabled {
         notify::sms_forward_enabled_changed(true);
     }
@@ -489,5 +574,71 @@ mod tests {
         assert!(good.enabled && good.webhook.enabled);
         assert_eq!(good.quiet.start, "07:30");
         assert_eq!(good.webhook.format, WebhookFormat::Alertmanager);
+    }
+
+    #[test]
+    fn inline_email_smtp_config_validates_and_preserves_password() {
+        let sbx = crate::paths::TestSandbox::new("notify-email");
+        crate::paths::TEST_ENV.sync_scope(sbx.env(), || {
+            // Invalid recipient rejected
+            let bad_recip: EmailReq = serde_json::from_value(serde_json::json!({
+                "enabled": true,
+                "recipient": "not-an-email"
+            }))
+            .unwrap();
+            assert!(prepare_email_files(&bad_recip).is_err());
+
+            // Injection in SMTP host rejected
+            let bad_host: EmailReq = serde_json::from_value(serde_json::json!({
+                "smtpHost": "smtp.example.com\npasswordeval id",
+                "smtpPort": 587,
+                "smtpSender": "alerts@example.com",
+                "smtpPassword": "secret"
+            }))
+            .unwrap();
+            assert!(prepare_email_files(&bad_host).is_err());
+
+            // Valid initial config writes msmtprc and recipient
+            let init: EmailReq = serde_json::from_value(serde_json::json!({
+                "enabled": true,
+                "recipient": "ops@example.com",
+                "smtpHost": "smtp.fastmail.com",
+                "smtpPort": 465,
+                "smtpSender": "gateway@example.com",
+                "smtpPassword": "app-password-123"
+            }))
+            .unwrap();
+            let files = prepare_email_files(&init).unwrap();
+            let cfg_txt = files.msmtprc.unwrap();
+            assert!(cfg_txt.contains("host smtp.fastmail.com"));
+            assert!(cfg_txt.contains("port 465"));
+            assert!(cfg_txt.contains("tls_starttls off"));
+            crate::state::atomic_write(std::path::Path::new(notify::MSMTPRC), cfg_txt.as_bytes(), 0o600).unwrap();
+            crate::state::atomic_write(
+                std::path::Path::new(notify::RECIPIENT_FILE),
+                format!("{}\n", files.recipient.unwrap()).as_bytes(),
+                0o600,
+            )
+            .unwrap();
+
+            let summary = notify::read_email_summary();
+            assert!(summary.smtp_configured);
+            assert_eq!(summary.recipient, "ops@example.com");
+            assert_eq!(summary.smtp_host, "smtp.fastmail.com");
+            assert_eq!(summary.smtp_port, 465);
+            assert_eq!(summary.smtp_sender, "gateway@example.com");
+
+            // Updating host/port without re-sending password preserves stored password
+            let update: EmailReq = serde_json::from_value(serde_json::json!({
+                "smtpHost": "smtp.example.net",
+                "smtpPort": 587
+            }))
+            .unwrap();
+            let updated = prepare_email_files(&update).unwrap().msmtprc.unwrap();
+            assert!(updated.contains("host smtp.example.net"));
+            assert!(updated.contains("port 587"));
+            assert!(updated.contains("password app-password-123"));
+            assert!(!updated.contains("tls_starttls off"));
+        });
     }
 }

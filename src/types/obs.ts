@@ -118,7 +118,14 @@ export interface NotifyConfigView {
   dedupeSecs: number;
   ratePerHour: number;
   quiet: { enabled: boolean; start: string; end: string; allowCritical: boolean };
-  email: { enabled: boolean };
+  email: {
+    enabled: boolean;
+    recipient?: string;
+    smtpHost?: string;
+    smtpPort?: number;
+    smtpSender?: string;
+    smtpConfigured?: boolean;
+  };
   webhook: { enabled: boolean; url: string; format: "json" | "alertmanager"; headers: Array<{ name: string; valueSet: boolean }> };
   ntfy: { enabled: boolean; url: string; tokenSet: boolean };
   smsForward: { enabled: boolean; intervalSecs: number };

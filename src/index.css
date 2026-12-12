@@ -312,6 +312,14 @@
   font-size: 0.8125rem;
 }
 
+@media (max-width: 639px) {
+  .og-input,
+  select.og-input,
+  textarea.og-input {
+    font-size: 16px;
+  }
+}
+
 .og-input:focus {
   border-color: var(--og-accent);
 }

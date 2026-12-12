@@ -281,6 +281,54 @@ pub(crate) fn should_run_event_driven_ca_query(
     last_query_ms == 0 || now_ms.saturating_sub(last_query_ms) >= HAL_CA_QUERY_MIN_INTERVAL_MS
 }
 
+/// Combine verified QMI `0x005A` (`tx_rx.in_traffic`), optional `0x00D2` (`nas_rrc_state`),
+/// and existing `serving.state` so `0x00D2` can never suppress `in_traffic == true` or
+/// override `in_traffic == false`.
+pub(crate) fn resolve_qrtr_rrc_connected(
+    tx_rx_in_traffic: Option<bool>,
+    nas_rrc_eff: Option<crate::qmi::nas::NasRrcState>,
+    serving_state_connected: bool,
+) -> bool {
+    let nas_rrc_connected = nas_rrc_eff.map(|r| r == crate::qmi::nas::NasRrcState::Connected);
+    match tx_rx_in_traffic {
+        Some(true) => true,
+        Some(false) => false,
+        None => nas_rrc_connected.unwrap_or(serving_state_connected),
+    }
+}
+
+/// Evaluate an event-driven vendor-HAL CA poll tick and return `(should_query, next_rrc_connected)`.
+///
+/// Only advances `last_rrc_connected` to `true` when `should_run_event_driven_ca_query`
+/// actually fires (or when multi-CC `carriers_len > 1` is already populated), so a
+/// `< 1,000 ms` cooldown never swallows a rising-edge `IDLE -> CONNECTED` CA probe.
+pub(crate) fn evaluate_event_driven_ca_step(
+    registered: bool,
+    rrc_connected: bool,
+    prev_rrc_connected: bool,
+    carriers_len: usize,
+    speedtest_running: bool,
+    last_query_ms: u64,
+    now_ms: u64,
+) -> (bool, bool) {
+    let run_query = should_run_event_driven_ca_query(
+        registered,
+        rrc_connected,
+        prev_rrc_connected,
+        speedtest_running,
+        last_query_ms,
+        now_ms,
+    );
+    let next_rrc_connected = if !rrc_connected {
+        false
+    } else if run_query || carriers_len > 1 {
+        true
+    } else {
+        prev_rrc_connected
+    };
+    (run_query, next_rrc_connected)
+}
+
 fn pcc_matches_envelope(
     env: &crate::state::VerifiedCaEnvelope,
     cur_band: &str,
@@ -464,31 +512,21 @@ pub(crate) fn apply_qrtr_snapshot_to_modem_with_ext(
         .as_ref()
         .or(dp.nas_rrc_state.as_ref())
         .and_then(|r| r.effective(prefer_nr_sys));
-    let rrc_connected = if let Some(rrc) = nas_rrc_eff {
-        rrc == crate::qmi::nas::NasRrcState::Connected
-    } else if let Some(tr) = ext.tx_rx.as_ref() {
-        tr.in_traffic
-    } else {
-        modem
-            .serving
-            .as_ref()
-            .is_some_and(|s| s.state.eq_ignore_ascii_case("CONNECT"))
-    };
+    let tx_rx_in_traffic = ext.tx_rx.as_ref().map(|tr| tr.in_traffic);
+    let serving_state_connected = modem
+        .serving
+        .as_ref()
+        .is_some_and(|s| s.state.eq_ignore_ascii_case("CONNECT"));
+    let rrc_connected =
+        resolve_qrtr_rrc_connected(tx_rx_in_traffic, nas_rrc_eff, serving_state_connected);
 
     if let Some(sys) = dp.nas_sys.as_ref()
         && sys.registered
         && sys.rat != "none"
     {
         let sc = modem.serving.get_or_insert_with(ServingCellInfo::default);
-        if let Some(rrc) = nas_rrc_eff {
-            sc.state = if rrc == crate::qmi::nas::NasRrcState::Connected {
-                "CONNECT"
-            } else {
-                "NOCONN"
-            }
-            .into();
-        } else if let Some(tr) = ext.tx_rx.as_ref() {
-            sc.state = if tr.in_traffic { "CONNECT" } else { "NOCONN" }.into();
+        if tx_rx_in_traffic.is_some() || nas_rrc_eff.is_some() {
+            sc.state = if rrc_connected { "CONNECT" } else { "NOCONN" }.into();
         } else if sc.state.is_empty() || sc.state.eq_ignore_ascii_case("SEARCH") {
             sc.state = "NOCONN".into();
         }
@@ -1446,32 +1484,40 @@ pub(crate) async fn refresh_modem_snapshot_tiered(
                 .serving
                 .as_ref()
                 .is_some_and(|s| s.rat.starts_with("NR5G"));
-        let rrc_connected_now = if let Some(rrc) = ext_now
+        let nas_rrc_eff_now = ext_now
             .rrc_state
             .as_ref()
             .or(dp_snap.nas_rrc_state.as_ref())
-            .and_then(|r| r.effective(prefer_nr_now))
-        {
-            rrc == crate::qmi::nas::NasRrcState::Connected
-        } else {
-            ext_now.tx_rx.as_ref().is_some_and(|tr| tr.in_traffic)
-        };
+            .and_then(|r| r.effective(prefer_nr_now));
+        let serving_connected_now = modem
+            .serving
+            .as_ref()
+            .is_some_and(|s| s.state.eq_ignore_ascii_case("CONNECT"));
+        let rrc_connected_now = resolve_qrtr_rrc_connected(
+            ext_now.tx_rx.as_ref().map(|tr| tr.in_traffic),
+            nas_rrc_eff_now,
+            serving_connected_now,
+        );
+        let carriers_len_now = modem.carriers.len();
         drop(modem);
 
         // Strictly event-driven vendor-HAL CA discovery: 0 AT commands in IDLE_CAMPED or unregistered.
-        let prev_rrc_connected = state
-            .last_rrc_connected
-            .swap(rrc_connected_now, Ordering::AcqRel);
+        let prev_rrc_connected = state.last_rrc_connected.load(Ordering::Acquire);
         let speedtest_running = state.speedtest_live.read().await.running;
         let last_ca_ms = state.last_hal_ca_query_ms.load(Ordering::Acquire);
-        if should_run_event_driven_ca_query(
+        let (run_ca_query, next_rrc_connected) = evaluate_event_driven_ca_step(
             registered_now,
             rrc_connected_now,
             prev_rrc_connected,
+            carriers_len_now,
             speedtest_running,
             last_ca_ms,
             mono_ms(),
-        ) {
+        );
+        state
+            .last_rrc_connected
+            .store(next_rrc_connected, Ordering::Release);
+        if run_ca_query {
             let _ = query_vendor_hal_ca(state, Priority::Telemetry).await;
         }
 
@@ -2884,6 +2930,111 @@ mod qrtr_poller_tests {
         // Active speedtest allows periodic CA refresh (10s throttle).
         assert!(!should_run_event_driven_ca_query(true, false, false, true, 50_000, 55_000));
         assert!(should_run_event_driven_ca_query(true, false, false, true, 50_000, 60_000));
+    }
+
+    #[test]
+    fn tx_rx_in_traffic_takes_precedence_over_0x00d2_rrc_state() {
+        use crate::qmi::nas::{NasRrcState, QrtrExtendedRadio, RrcStateSnapshot, TxRxInfo};
+
+        // 0x005A in_traffic=true MUST stay CONNECTED even when 0x00D2 reports Idle.
+        assert!(resolve_qrtr_rrc_connected(
+            Some(true),
+            Some(NasRrcState::Idle),
+            false
+        ));
+        // 0x005A in_traffic=false MUST stay IDLE even when 0x00D2 reports Connected.
+        assert!(!resolve_qrtr_rrc_connected(
+            Some(false),
+            Some(NasRrcState::Connected),
+            true
+        ));
+        // When 0x005A is absent, valid 0x00D2 or serving_state_connected applies cleanly.
+        assert!(resolve_qrtr_rrc_connected(
+            None,
+            Some(NasRrcState::Connected),
+            false
+        ));
+        assert!(resolve_qrtr_rrc_connected(None, None, true));
+
+        // End-to-end overlay check: 0x005A in_traffic=true overrides 0x00D2 Idle on ModemSnapshot.
+        let mut dp = crate::dataplane::DataplaneSnapshot::default();
+        dp.qrtr.available = true;
+        dp.operating_mode = Some("online".into());
+        dp.nas_sys = Some(crate::qmi::nas::SysInfoSnapshot {
+            registered: true,
+            nr5g_ps_attached: true,
+            rat: "NR5G-SA",
+            ..Default::default()
+        });
+        dp.nas_rrc_state = Some(RrcStateSnapshot {
+            lte: None,
+            nr5g: Some(NasRrcState::Idle),
+        });
+
+        let mut modem = crate::state::ModemSnapshot::default();
+        modem.identity.cfun = 1;
+        let ext_active = QrtrExtendedRadio {
+            tx_rx: Some(TxRxInfo {
+                radio_if: crate::qmi::nas::RADIO_IF_NR5G,
+                in_traffic: true,
+                tx_power_dbm: Some(18.0),
+                rx_chains: Default::default(),
+            }),
+            rrc_state: Some(RrcStateSnapshot {
+                lte: None,
+                nr5g: Some(NasRrcState::Idle),
+            }),
+            ..Default::default()
+        };
+        apply_qrtr_snapshot_to_modem_with_ext(&mut modem, &dp, &ext_active);
+        assert_eq!(modem.serving.as_ref().unwrap().state, "CONNECT");
+        assert_eq!(modem.serving.as_ref().unwrap().tx_power, Some(18.0));
+
+        // Conversely, 0x005A in_traffic=false overrides bogus 0x00D2 Connected.
+        let ext_idle = QrtrExtendedRadio {
+            tx_rx: Some(TxRxInfo {
+                radio_if: crate::qmi::nas::RADIO_IF_NR5G,
+                in_traffic: false,
+                tx_power_dbm: None,
+                rx_chains: Default::default(),
+            }),
+            rrc_state: Some(RrcStateSnapshot {
+                lte: None,
+                nr5g: Some(NasRrcState::Connected),
+            }),
+            ..Default::default()
+        };
+        apply_qrtr_snapshot_to_modem_with_ext(&mut modem, &dp, &ext_idle);
+        assert_eq!(modem.serving.as_ref().unwrap().state, "NOCONN");
+        assert_eq!(modem.serving.as_ref().unwrap().tx_power, None);
+    }
+
+    #[test]
+    fn rising_edge_rrc_connected_is_preserved_across_short_cooldown() {
+        // IDLE -> CONNECTED while 500 ms inside 1,000 ms cooldown with only 1 carrier:
+        // query is deferred AND last_rrc_connected stays false so the rising edge is not swallowed!
+        let (run1, next1) =
+            evaluate_event_driven_ca_step(true, true, false, 1, false, 50_000, 50_500);
+        assert!(!run1);
+        assert!(!next1, "cooldown must not swallow rising-edge IDLE -> CONNECTED");
+
+        // 600 ms later (1,100 ms since last query): rising edge fires immediately and advances latch.
+        let (run2, next2) =
+            evaluate_event_driven_ca_step(true, true, next1, 1, false, 50_000, 51_100);
+        assert!(run2, "rising-edge CA query must fire once 1s cooldown expires");
+        assert!(next2);
+
+        // Once multi-CC is already populated (carriers_len > 1), latch advances even inside cooldown.
+        let (run3, next3) =
+            evaluate_event_driven_ca_step(true, true, false, 4, false, 50_000, 50_500);
+        assert!(!run3);
+        assert!(next3);
+
+        // Returning to IDLE resets latch to false.
+        let (run4, next4) =
+            evaluate_event_driven_ca_step(true, false, true, 4, false, 50_000, 52_000);
+        assert!(!run4);
+        assert!(!next4);
     }
 }
 

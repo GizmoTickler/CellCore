@@ -45,7 +45,7 @@ const ACME_HTTP_TIMEOUT_SECS: u64 = 25;
 /// In-memory HTTP-01 challenge map (`token -> key_authorization`), read by port `:80`.
 static HTTP01_CHALLENGES: OnceLock<Arc<RwLock<HashMap<String, String>>>> = OnceLock::new();
 /// Prevents concurrent issuance runs from stepping on each other.
-static ISSUE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static ISSUE_LOCK: OnceLock<Arc<Mutex<()>>> = OnceLock::new();
 /// Serializes read-modify-write updates to `/etc/cellcore/acme.json` so background
 /// issuance never overwrites concurrent user config edits or resets.
 static CONFIG_LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
@@ -71,8 +71,8 @@ pub async fn lookup_http01_token(token: &str) -> Option<String> {
     http01_registry().read().await.get(token).cloned()
 }
 
-fn issue_lock() -> &'static Mutex<()> {
-    ISSUE_LOCK.get_or_init(|| Mutex::new(()))
+fn issue_lock() -> &'static Arc<Mutex<()>> {
+    ISSUE_LOCK.get_or_init(|| Arc::new(Mutex::new(())))
 }
 
 fn config_lock() -> &'static std::sync::Mutex<()> {
@@ -931,11 +931,25 @@ pub async fn preflight_http01_domain(domain: &str) -> Result<Vec<std::net::IpAdd
     Ok(ips)
 }
 
-pub async fn issue_certificate(mut cfg: AcmeConfig) -> Result<String, String> {
-    let _guard = issue_lock()
-        .try_lock()
-        .map_err(|_| "An ACME certificate operation is already in progress".to_string())?;
+async fn mark_run_started(domains: &[String]) {
+    let mut st = run_state().write().await;
+    st.running = true;
+    st.last_attempt_ts = Some(crate::auth::now_secs());
+    st.last_error = None;
+    st.last_message = Some(format!("Starting ACME issuance for {}", domains.join(", ")));
+    st.log.clear();
+}
 
+pub async fn issue_certificate(cfg: AcmeConfig) -> Result<String, String> {
+    let guard = issue_lock()
+        .clone()
+        .try_lock_owned()
+        .map_err(|_| "An ACME certificate operation is already in progress".to_string())?;
+    mark_run_started(&cfg.domains).await;
+    issue_certificate_with_guard(cfg, guard).await
+}
+
+async fn validate_and_issue(cfg: &mut AcmeConfig, start_reset_epoch: u64) -> Result<String, String> {
     if cfg.domains.is_empty() {
         return Err("Configure at least one domain name before issuing a certificate".into());
     }
@@ -958,17 +972,15 @@ pub async fn issue_certificate(mut cfg: AcmeConfig) -> Result<String, String> {
     }
 
     let dir_url = cfg.issuer.directory_url(&cfg.custom_directory_url)?;
-    {
-        let mut st = run_state().write().await;
-        st.running = true;
-        st.last_attempt_ts = Some(crate::auth::now_secs());
-        st.last_error = None;
-        st.last_message = Some(format!("Starting ACME issuance for {}", cfg.domains.join(", ")));
-        st.log.clear();
-    }
+    issue_inner(cfg, &dir_url, start_reset_epoch).await
+}
 
+async fn issue_certificate_with_guard(
+    mut cfg: AcmeConfig,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+) -> Result<String, String> {
     let start_reset_epoch = RESET_EPOCH.load(Ordering::Acquire);
-    let result = issue_inner(&mut cfg, &dir_url, start_reset_epoch).await;
+    let result = validate_and_issue(&mut cfg, start_reset_epoch).await;
     let mut st = run_state().write().await;
     st.running = false;
     match &result {
@@ -1482,7 +1494,7 @@ pub async fn post_acme_issue(State(ctx): State<HttpCtx>) -> Response {
         )
             .into_response();
     }
-    if issue_lock().try_lock().is_err() {
+    let Ok(guard) = issue_lock().clone().try_lock_owned() else {
         return (
             StatusCode::CONFLICT,
             Json(serde_json::json!({
@@ -1491,11 +1503,14 @@ pub async fn post_acme_issue(State(ctx): State<HttpCtx>) -> Response {
             })),
         )
             .into_response();
-    }
+    };
+    // Mark runState running synchronously before returning 200 OK so an immediate
+    // GET /api/v1/system/acme poll never observes a stale running=false state.
+    mark_run_started(&cfg.domains).await;
     // Spawn in background so long DNS-01 propagation doesn't hit browser HTTP timeouts; UI polls GET /api/v1/system/acme
     let app = ctx.app.clone();
     tokio::spawn(async move {
-        let res = issue_certificate(cfg).await;
+        let res = issue_certificate_with_guard(cfg, guard).await;
         match res {
             Ok(msg) => app.push_daemon_log(format!("ACME: {msg}")),
             Err(e) => app.push_daemon_log(format!("ACME failed: {e}")),
@@ -2247,5 +2262,46 @@ mod tests {
 
         // ZoneCore CLI provider parses cleanly.
         assert_eq!(parse_dns_provider_cli("zonecore"), Ok(DnsProvider::Zonecore));
+    }
+
+    #[tokio::test]
+    async fn post_acme_issue_sets_running_state_before_returning() {
+        let sbx = crate::paths::TestSandbox::new("acme-issue-race");
+        let ctx = crate::http::HttpCtx::for_tests(&sbx.root);
+        // Use Custom issuer with invalid http:// directory URL so the background task
+        // fails fast without touching the network, while verifying post_acme_issue
+        // synchronously flips runState.running=true before returning 200 OK.
+        let cfg = AcmeConfig {
+            enabled: true,
+            issuer: AcmeIssuer::Custom,
+            custom_directory_url: "http://invalid.local/acme".into(),
+            domains: vec!["gw.example.com".into()],
+            validation: ValidationMethod::Dns01,
+            ..Default::default()
+        };
+        crate::paths::TEST_ENV
+            .scope(sbx.env(), async {
+                save_config(&cfg).unwrap();
+                {
+                    let mut st = run_state().write().await;
+                    st.running = false;
+                    st.last_error = Some("stale error".into());
+                }
+                let resp = post_acme_issue(State(ctx.clone())).await;
+                assert_eq!(resp.status(), StatusCode::OK);
+                // Immediately after post_acme_issue returns (before yielding), run_state
+                // must already report running=true and cleared last_error.
+                {
+                    let st = run_state().read().await;
+                    assert!(st.running, "runState.running must be true immediately when post_acme_issue returns");
+                    assert!(st.last_error.is_none(), "stale last_error must be cleared before returning");
+                }
+                // Wait for the spawned background task to finish and release ISSUE_LOCK.
+                let _settled = issue_lock().lock().await;
+                let st = run_state().read().await;
+                assert!(!st.running, "runState.running must clear once background task completes");
+                assert!(st.last_error.as_deref().is_some_and(|e| e.contains("https://")));
+            })
+            .await;
     }
 }

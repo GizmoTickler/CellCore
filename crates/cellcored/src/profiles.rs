@@ -20,6 +20,7 @@ pub const PROFILES_PATH: &str = "/etc/cellcore/profiles.json";
 pub struct QuecProfileItem {
     pub index: usize,
     pub name: String,
+    #[serde(default)]
     pub iccid: String,
     #[serde(default)]
     pub imei: String,
@@ -39,6 +40,7 @@ pub struct QuecProfileItem {
 #[serde(rename_all = "camelCase")]
 pub struct ProfileInput {
     pub name: String,
+    #[serde(default)]
     pub iccid: String,
     #[serde(default)]
     pub imei: String,
@@ -106,7 +108,7 @@ pub async fn list_profiles_noting() -> (Vec<QuecProfileItem>, Vec<String>) {
     let mut out = Vec::with_capacity(raw_items.len());
     let mut warnings = Vec::new();
     for (index, mut item) in raw_items.into_iter().enumerate() {
-        if item.name.is_empty() || item.iccid.is_empty() || item.apn.is_empty() {
+        if item.name.is_empty() || item.apn.is_empty() {
             continue;
         }
         item.index = index;
@@ -324,8 +326,8 @@ pub fn validate_profile_input_noting(
 ) -> Result<(ProfileInput, Vec<String>), String> {
     p.iccid = p.iccid.trim().to_string();
     p.imei = p.imei.trim().to_string();
-    if p.name.trim().is_empty() || p.iccid.is_empty() || p.apn.trim().is_empty() {
-        return Err("Profile name, ICCID, and APN are required".into());
+    if p.name.trim().is_empty() || p.apn.trim().is_empty() {
+        return Err("Profile name and APN are required".into());
     }
     if p.name.contains(':') || p.apn.contains(':') {
         return Err("Profile name and APN cannot contain colons".into());
@@ -333,7 +335,9 @@ pub fn validate_profile_input_noting(
     p.name = clean_profile_name(&p.name)?;
     p.apn = validate_apn(&p.apn)?;
     p.pdp_type = validate_pdp_type(&p.pdp_type)?;
-    if !p.iccid.bytes().all(|b| b.is_ascii_digit()) || p.iccid.len() < 10 || p.iccid.len() > 20 {
+    if !p.iccid.is_empty()
+        && (!p.iccid.bytes().all(|b| b.is_ascii_digit()) || p.iccid.len() < 10 || p.iccid.len() > 20)
+    {
         return Err("ICCID must be 10..20 digits".into());
     }
     if !(p.imei.is_empty() || crate::parsers::validate_imei_luhn(&p.imei)) {
@@ -635,7 +639,12 @@ async fn sync_active_iccid_profile(state: &AppState, mono_now: u64) {
         return;
     }
     let profiles = list_profiles().await;
-    let Some(prof) = profiles.into_iter().find(|p| p.iccid == iccid && p.paused != "1") else {
+    let Some(prof) = profiles
+        .iter()
+        .find(|p| p.iccid == iccid && p.paused != "1")
+        .or_else(|| profiles.iter().find(|p| p.iccid.is_empty() && p.paused != "1"))
+        .cloned()
+    else {
         return;
     };
     // MBN select / APN rewrite: not in the middle of a radio change.

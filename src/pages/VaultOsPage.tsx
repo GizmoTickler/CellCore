@@ -118,11 +118,11 @@ export function VaultOsPage() {
 
       <StudioCard
         title="Appliance Hardening Posture"
-        subtitle="8-check embedded security baseline (TLS, auth, SSH, firewall, tokens, secrets)"
+        subtitle="11-check embedded security baseline (TLS, auth, SSH, firewall, tokens, secrets)"
         badge={
           <StatusPill tone={scorePct === 100 ? "good" : scorePct >= 75 ? "warn" : "bad"} dot>
             <span className="tabular">
-              {passed}/{total || 8} ({scorePct}%)
+              {passed}/{total || 11} ({scorePct}%)
             </span>
           </StatusPill>
         }
@@ -176,7 +176,7 @@ export function VaultOsPage() {
 
       <StudioCard
         title="SDX75 A/B Firmware Banks & Signed OTA"
-        subtitle="22-partition SLOT-A / SLOT-B UBIFS images & usign-verified opkg feed"
+        subtitle="22-partition SLOT-A / SLOT-B UBIFS images & Ed25519-signed standalone bundle & OTA feed"
         badge={
           <StatusPill tone={fw?.trialBootActive ? "warn" : "good"} dot mono>
             {fw?.activeSlot ? `ACTIVE ${fw.activeSlot.toUpperCase()}` : "SLOT N/A"}
@@ -243,7 +243,7 @@ export function VaultOsPage() {
               </StatusPill>
             </div>
             <span className="mt-1 text-[11px] text-muted">
-              <span className="tabular">{totpQ.data?.recoveryRemaining ?? 0}</span> recovery codes left
+              <span className="tabular">{totpQ.data?.recoveryCodesRemaining ?? 0}</span> recovery codes left
             </span>
           </button>
 

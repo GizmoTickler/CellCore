@@ -4,19 +4,9 @@ import { Check, Network, Radio, Router, Shield, Sliders } from "lucide-react";
 import { StatusPill, StudioCard } from "@/components/shell/OrbitalPrimitives";
 import { QueryErrorBanner, Switch } from "@/components/ui";
 import {
-  applyCellularMbn,
-  getCellularMode,
-  getCellularProfiles,
-  getClatStatus,
-  getDataplaneLan,
-  getUlShaperStatus,
-  saveCellularProfile,
-  saveClatConfig,
-  saveDataplaneLan,
-  saveUlShaperConfig,
-  type ClatConfig,
-  type LanNetworkConfig,
-  type UlShaperConfig,
+  applyCellularMbn, applyCellularMode, getCellularMode, getCellularProfiles, getClatStatus,
+  getDataplaneLan, getModemSecrets, getUlShaperStatus, saveCellularProfile, saveClatConfig,
+  saveDataplaneLan, saveUlShaperConfig, type ClatConfig, type LanNetworkConfig, type UlShaperConfig,
 } from "@/lib/api";
 import { ingestRadioChange } from "@/stores/revert-store";
 import { useToastStore } from "@/stores/toast-store";
@@ -36,34 +26,12 @@ interface ModeResp {
 }
 
 const DEFAULT_LAN: LanNetworkConfig = {
-  lanIface: "eth0",
-  lanIp: "192.168.100.1",
-  lanPrefix: 24,
-  dnsServers: ["1.1.1.1", "9.9.9.9"],
-  staticRoutes: [],
-  dhcp: {
-    enabled: true,
-    startIp: "192.168.100.50",
-    endIp: "192.168.100.200",
-    leaseSecs: 43200,
-    dnsServers: ["1.1.1.1", "9.9.9.9"],
-    domain: "lan",
-    reservations: [],
-  },
+  lanIface: "eth0", lanIp: "192.168.100.1", lanPrefix: 24, dnsServers: ["1.1.1.1", "9.9.9.9"], staticRoutes: [],
+  dhcp: { enabled: true, startIp: "192.168.100.50", endIp: "192.168.100.200", leaseSecs: 43200, dnsServers: ["1.1.1.1", "9.9.9.9"], domain: "lan", reservations: [] },
   ippt: { enabled: true, mac: "auto", leaseSecs: 90 },
 };
-
 const DEFAULT_CLAT: ClatConfig = { mode: "auto", iface: "clat0", fallbackNat64Prefix: "64:ff9b::/96" };
-const DEFAULT_SHAPER: UlShaperConfig = {
-  mode: "off",
-  iface: null,
-  staticUlMbps: 50,
-  minUlMbps: 5,
-  maxUlMbps: 150,
-  headroomFactor: 0.85,
-  rttInflationMs: 18,
-  ecn: true,
-};
+const DEFAULT_SHAPER: UlShaperConfig = { mode: "off", iface: null, staticUlMbps: 50, minUlMbps: 5, maxUlMbps: 150, headroomFactor: 0.85, rttInflationMs: 18, ecn: true };
 
 export function WizardStepTopology() {
   const qc = useQueryClient();
@@ -76,6 +44,7 @@ export function WizardStepTopology() {
   const shaperQ = useQuery({ queryKey: ["dataplane-shaper"], queryFn: getUlShaperStatus, retry: false });
   const profQ = useQuery({ queryKey: ["cellular-profiles"], queryFn: () => getCellularProfiles<CellularProfilesResp>(), retry: false });
   const modeQ = useQuery({ queryKey: ["cellular-mode"], queryFn: () => getCellularMode<ModeResp>(), retry: false });
+  const secretsQ = useQuery({ queryKey: ["modem-secrets"], queryFn: () => getModemSecrets<{ iccid?: string }>(), retry: false });
 
   const [topology, setTopology] = useState<TopologyMode>("ippt");
   const [ipptMac, setIpptMac] = useState("auto");
@@ -87,6 +56,7 @@ export function WizardStepTopology() {
   const [pdpType, setPdpType] = useState("IPV4V6");
   const [netType, setNetType] = useState("LTE:NR5G");
   const [profileLabel, setProfileLabel] = useState("Primary Carrier");
+  const [profileIccid, setProfileIccid] = useState("");
 
   useEffect(() => {
     if (lanQ.data?.config) {
@@ -111,14 +81,20 @@ export function WizardStepTopology() {
     const first = profQ.data?.profiles?.[0];
     if (first) {
       if (first.apn) setApnName((cur) => cur || first.apn);
-      if (first.pdp_type) setPdpType(first.pdp_type.toUpperCase());
+      if (first.pdp_type) {
+        const up = first.pdp_type.toUpperCase();
+        setPdpType(up === "IPV4" ? "IP" : up === "IP" || up === "IPV6" || up === "IPV4V6" ? up : "IPV4V6");
+      }
       if (first.name) setProfileLabel(first.name);
+      if (first.iccid && first.iccid !== "*") setProfileIccid((cur) => cur || first.iccid);
     } else if (modem?.bearers?.[0]?.apn) {
       setApnName((cur) => cur || modem.bearers[0].apn);
     }
+    const liveIccid = secretsQ.data?.iccid?.trim();
+    if (liveIccid) setProfileIccid((cur) => cur || liveIccid);
     const active = profQ.data?.mbnProfiles?.find((m) => m.activated || m.selected);
     if (active?.name) setMbnName((cur) => cur || active.name);
-  }, [profQ.data, modem?.bearers]);
+  }, [profQ.data, modem?.bearers, secretsQ.data?.iccid]);
 
   useEffect(() => {
     if (modeQ.data?.modePref) setNetType(modeQ.data.modePref);
@@ -198,18 +174,30 @@ export function WizardStepTopology() {
     setBusy("apn");
     try {
       const existing = profQ.data?.profiles?.[0];
+      const normalizedPdp = pdpType === "IPV4" ? "IP" : pdpType;
+      const cleanIccid = profileIccid.trim();
       await saveCellularProfile({
         ...(existing?.index != null ? { index: Number(existing.index) } : {}),
         name: profileLabel.trim() || apnName.trim(),
-        iccid: existing?.iccid || "*",
+        ...(cleanIccid ? { iccid: cleanIccid } : { iccid: "" }),
         apn: apnName.trim(),
-        pdpType,
+        pdpType: normalizedPdp,
         networkType: netType,
         ttl: existing?.ttl || "0",
         mbnProfile: mbnName.trim(),
       });
-      push("Carrier APN profile saved", "success", `${apnName.trim()} (${pdpType})`);
+      let detail = `${apnName.trim()} (${normalizedPdp})`;
+      try {
+        await applyCellularMode({ apn: apnName.trim(), pdpType: normalizedPdp, ...(netType ? { modePref: netType } : {}) });
+      } catch {
+        if (netType && netType !== modeQ.data?.modePref) {
+          try { await applyCellularMode({ modePref: netType }); } catch { /* best-effort on SIM-less / locked units */ }
+        }
+        detail = `${apnName.trim()} (${normalizedPdp}) · stored for SIM attach`;
+      }
+      push("Carrier APN profile saved", "success", detail);
       void qc.invalidateQueries({ queryKey: ["cellular-profiles"] });
+      void qc.invalidateQueries({ queryKey: ["cellular-mode"] });
       void qc.invalidateQueries({ queryKey: ["dataplane-profiles"] });
     } catch (e) {
       push("APN save failed", "error", e instanceof Error ? e.message : String(e));
@@ -436,7 +424,7 @@ export function WizardStepTopology() {
                 <span className="text-muted">PDP Type</span>
                 <select value={pdpType} onChange={(e) => setPdpType(e.target.value)} className="og-input font-mono">
                   <option value="IPV4V6">IPv4v6 (Dual-Stack)</option>
-                  <option value="IPV4">IPv4 Only</option>
+                  <option value="IP">IPv4 Only</option>
                   <option value="IPV6">IPv6 Only</option>
                 </select>
               </label>
@@ -453,14 +441,13 @@ export function WizardStepTopology() {
               </label>
               <label className="space-y-1">
                 <span className="text-muted">Profile Label</span>
-                <input
-                  value={profileLabel}
-                  onChange={(e) => setProfileLabel(e.target.value)}
-                  placeholder="Primary Carrier"
-                  className="og-input"
-                />
+                <input value={profileLabel} onChange={(e) => setProfileLabel(e.target.value)} placeholder="Primary Carrier" className="og-input" />
               </label>
             </div>
+            <label className="block space-y-1">
+              <span className="text-muted">SIM ICCID (optional — leave blank for default profile)</span>
+              <input value={profileIccid} onChange={(e) => setProfileIccid(e.target.value)} placeholder={secretsQ.data?.iccid || "10–20 digit ICCID or blank for all SIMs"} className="og-input font-mono" />
+            </label>
             <div className="flex items-center justify-between gap-2 pt-1">
               <span className="inline-flex items-center gap-1.5 text-muted">
                 <Radio className="h-3.5 w-3.5 text-accent" aria-hidden />

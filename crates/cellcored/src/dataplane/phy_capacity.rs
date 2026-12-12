@@ -15,7 +15,8 @@ use std::{
     collections::VecDeque,
     convert::Infallible,
     fmt::Write as _,
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    os::fd::AsRawFd,
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -36,6 +37,7 @@ use tokio::net::UdpSocket;
 use crate::{
     dataplane::DataplaneSnapshot,
     http::HttpCtx,
+    netlink::{self, NetlinkAddr, NetlinkLink},
     parsers::CarrierComponent,
     qmi::dsp::DspTelemetrySnapshot,
     radio_tuning::{McsDetail, PhyDiagnostics},
@@ -69,6 +71,10 @@ const RRC_WAKE_PACKET: [u8; 12] = [
     0x00, 0x00, // NSCOUNT = 0
     0x00, 0x00, // ARCOUNT = 0
 ];
+/// Stage 1 RRC-wake delay before initial CA probe (`250 ms`).
+const RRC_WAKE_STAGE1_DELAY: Duration = Duration::from_millis(250);
+/// Stage 2 additional delay after second UDP pulse (`+400 ms` = `650 ms` total).
+const RRC_WAKE_STAGE2_DELAY: Duration = Duration::from_millis(400);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -471,6 +477,7 @@ fn derive_rrc_state(
     modem: &ModemSnapshot,
     dp: &DataplaneSnapshot,
     phy: Option<&PhyDiagnostics>,
+    tx_rx_in_traffic: Option<bool>,
     registered: bool,
 ) -> &'static str {
     if !registered {
@@ -485,26 +492,29 @@ fn derive_rrc_state(
             return "CONNECTED";
         }
     }
+    let tx_rx_in_traffic_true = tx_rx_in_traffic == Some(true);
+    let serving_state_connected = modem.serving.as_ref().is_some_and(|s| {
+        let st = s.state.trim();
+        st.eq_ignore_ascii_case("CONNECT") || st.eq_ignore_ascii_case("CONNECTED")
+    });
     let prefer_nr = modem
         .serving
         .as_ref()
         .is_some_and(|s| s.rat.starts_with("NR5G"))
         || dp.nas_sys.as_ref().is_some_and(|s| s.nr5g_ps_attached);
-    if let Some(nas_rrc) = dp.nas_rrc_state.as_ref().and_then(|r| r.effective(prefer_nr)) {
-        return match nas_rrc {
-            crate::qmi::nas::NasRrcState::Connected => "CONNECTED",
-            crate::qmi::nas::NasRrcState::Idle | crate::qmi::nas::NasRrcState::Inactive => {
-                "IDLE_CAMPED"
-            }
-        };
+    let nas_rrc_connected = dp
+        .nas_rrc_state
+        .as_ref()
+        .and_then(|r| r.effective(prefer_nr))
+        .map(|r| r == crate::qmi::nas::NasRrcState::Connected);
+    let rrc_connected = tx_rx_in_traffic_true
+        || serving_state_connected
+        || (nas_rrc_connected == Some(true) && tx_rx_in_traffic != Some(false));
+    if rrc_connected {
+        "CONNECTED"
+    } else {
+        "IDLE_CAMPED"
     }
-    if let Some(s) = modem.serving.as_ref() {
-        let st = s.state.trim().to_ascii_uppercase();
-        if st == "CONNECT" || st == "CONNECTED" {
-            return "CONNECTED";
-        }
-    }
-    "IDLE_CAMPED"
 }
 
 fn extract_ul_power_metrics(
@@ -689,9 +699,34 @@ fn compute_with_tracker(
     tracker: &mut PhyCapacityTracker,
     now: Instant,
 ) -> PhyCapacitySnapshot {
+    compute_with_tracker_tx_rx(
+        modem,
+        dp,
+        phy,
+        dsp,
+        None,
+        hw_offload_mode,
+        hw_offload_pct,
+        tracker,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_with_tracker_tx_rx(
+    modem: &ModemSnapshot,
+    dp: &DataplaneSnapshot,
+    phy: Option<&PhyDiagnostics>,
+    dsp: Option<&DspTelemetrySnapshot>,
+    tx_rx_in_traffic: Option<bool>,
+    hw_offload_mode: &str,
+    hw_offload_pct: Option<f64>,
+    tracker: &mut PhyCapacityTracker,
+    now: Instant,
+) -> PhyCapacitySnapshot {
     let posture = derive_rrc_camp_posture(modem, dp, phy);
     let registered = posture != "offline";
-    let rrc_state = derive_rrc_state(modem, dp, phy, registered);
+    let rrc_state = derive_rrc_state(modem, dp, phy, tx_rx_in_traffic, registered);
     let sinr_db = extract_sinr_db(modem, dp);
     let mimo_rank = extract_mimo_rank(modem, phy, registered);
     let max_mimo_layers = extract_max_mimo_layers(modem, phy, registered);
@@ -720,8 +755,12 @@ fn compute_with_tracker(
     let cqi_se = extract_cqi_spectral_efficiency(modem, dp, phy);
     let sinr_se = sinr_db.map(sinr_spectral_efficiency);
     let channel_se = match (cqi_se, sinr_se) {
-        (Some(c), Some(s)) if rrc_state == "IDLE_CAMPED" => Some(c.max(s)),
-        (Some(c), _) => Some(c),
+        (Some(c), Some(s)) if rrc_state != "CONNECTED" => Some(c.max(s)),
+        // Never let an uncorroborated CQI collapse CONNECTED spectral efficiency below
+        // 0.65 * sinr_se when live scheduled MCS is absent; confirmed low MCS under load
+        // bypasses `channel_se` via `scheduled_dl_se`.
+        (Some(c), Some(s)) => Some(c.max(0.65 * s)),
+        (Some(c), None) => Some(c),
         (None, Some(s)) => Some(s),
         (None, None) => None,
     };
@@ -1000,8 +1039,22 @@ pub async fn current_phy_capacity(app: &AppState) -> PhyCapacitySnapshot {
     let dp = crate::dataplane::current_snapshot().await;
     let phy = app.phy_diag.read().await.clone();
     let dsp = app.dsp_telemetry.read().await.clone();
+    let tx_rx_in_traffic = crate::qmi::nas::latest_extended_radio()
+        .tx_rx
+        .map(|tr| tr.in_traffic);
     let (mode, pct) = resolve_hw_offload(&dp);
-    compute_phy_capacity_with_diag(&modem, &dp, Some(&phy), Some(&dsp), mode, pct)
+    let mut tracker = PHY_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+    compute_with_tracker_tx_rx(
+        &modem,
+        &dp,
+        Some(&phy),
+        Some(&dsp),
+        tx_rx_in_traffic,
+        mode,
+        pct,
+        &mut tracker,
+        Instant::now(),
+    )
 }
 
 /// Append the 6 PHY capacity & hardware offload keys to `r10-modem-ctl status` output.
@@ -1090,31 +1143,216 @@ pub async fn stream_phy_capacity(State(ctx): State<HttpCtx>) -> impl IntoRespons
     )
 }
 
-async fn send_rrc_wake_udp(ipv6_only: bool) -> Result<SocketAddr, String> {
-    let (bind_addr, target): (SocketAddr, SocketAddr) = if ipv6_only {
-        (
-            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
-            SocketAddr::from((Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111), 53)),
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CellularWanBinding {
+    iface: String,
+    ipv4: Option<Ipv4Addr>,
+    ipv6: Option<Ipv6Addr>,
+}
+
+#[derive(Serialize)]
+struct WakeRfSnapshotFrame<'a> {
+    channel: &'static str,
+    modem: &'a ModemSnapshot,
+}
+
+fn is_cellular_wan_iface(name: &str) -> bool {
+    name.starts_with("rmnet_data") || name.starts_with("wwan") || name.starts_with("ccmni")
+}
+
+fn parse_routable_wan_v4(a: &NetlinkAddr) -> Option<Ipv4Addr> {
+    if a.scope != 0 && a.scope != 200 {
+        return None;
+    }
+    let ip = a.address.parse::<Ipv4Addr>().ok()?;
+    (!ip.is_unspecified() && !ip.is_loopback() && !ip.is_link_local() && !ip.is_multicast())
+        .then_some(ip)
+}
+
+fn parse_routable_wan_v6(a: &NetlinkAddr) -> Option<Ipv6Addr> {
+    if a.scope != 0 && a.scope != 200 {
+        return None;
+    }
+    let ip = a.address.parse::<Ipv6Addr>().ok()?;
+    (!ip.is_unspecified()
+        && !ip.is_loopback()
+        && !ip.is_unicast_link_local()
+        && !ip.is_multicast())
+    .then_some(ip)
+}
+
+/// Resolve the active L3 cellular WAN interface (`rmnet_data*` / `wwan*` / `ccmni*`)
+/// that is `UP + LOWER_UP` with at least one routable WAN IPv4/IPv6 address.
+fn resolve_active_cellular_wan(
+    links: &[NetlinkLink],
+    addrs: &[NetlinkAddr],
+) -> Option<CellularWanBinding> {
+    let mut candidates: Vec<&NetlinkLink> = links
+        .iter()
+        .filter(|l| is_cellular_wan_iface(&l.name) && l.up && l.lower_up)
+        .collect();
+    candidates.sort_by(|a, b| a.name.cmp(&b.name));
+    candidates.into_iter().find_map(|link| {
+        let mut ipv4 = None;
+        let mut ipv6 = None;
+        for addr in addrs.iter().filter(|a| a.ifindex == link.ifindex) {
+            if ipv4.is_none() {
+                ipv4 = parse_routable_wan_v4(addr);
+            }
+            if ipv6.is_none() {
+                ipv6 = parse_routable_wan_v6(addr);
+            }
+        }
+        (ipv4.is_some() || ipv6.is_some()).then(|| CellularWanBinding {
+            iface: link.name.clone(),
+            ipv4,
+            ipv6,
+        })
+    })
+}
+
+fn detect_active_cellular_wan(dp: &DataplaneSnapshot) -> Option<CellularWanBinding> {
+    if let (Ok(links), Ok(addrs)) = (netlink::list_links(), netlink::list_addrs())
+        && let Some(binding) = resolve_active_cellular_wan(&links, &addrs)
+    {
+        return Some(binding);
+    }
+    resolve_active_cellular_wan(&dp.links, &dp.addrs)
+}
+
+fn setsockopt_bindtodevice(fd: libc::c_int, iface: &str) -> std::io::Result<()> {
+    let c_if = std::ffi::CString::new(iface).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid cellular WAN interface name: {iface}"),
         )
-    } else {
-        (
-            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
-            SocketAddr::from((Ipv4Addr::new(1, 1, 1, 1), 53)),
+    })?;
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_BINDTODEVICE,
+            c_if.as_ptr() as *const libc::c_void,
+            c_if.as_bytes_with_nul().len() as libc::socklen_t,
         )
     };
-    let sock = UdpSocket::bind(bind_addr)
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Bind a UDP wake socket strictly to the active cellular WAN interface via
+/// `SO_BINDTODEVICE`. If `SO_BINDTODEVICE` returns `EPERM`/`PermissionDenied` in
+/// unprivileged sandboxes, fall back to binding the cellular interface's own source IP;
+/// NEVER fall back to an unbound `0.0.0.0` / `[::]` socket that could route out `br-lan`.
+async fn bind_rrc_wake_socket_with<F>(
+    binding: &CellularWanBinding,
+    bind_to_dev: F,
+) -> Result<(UdpSocket, SocketAddr), String>
+where
+    F: FnOnce(libc::c_int, &str) -> std::io::Result<()>,
+{
+    let (source_ip, unspecified, target): (IpAddr, SocketAddr, SocketAddr) =
+        if let Some(v4) = binding.ipv4 {
+            (
+                IpAddr::V4(v4),
+                SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+                SocketAddr::from((Ipv4Addr::new(1, 1, 1, 1), 53)),
+            )
+        } else if let Some(v6) = binding.ipv6 {
+            (
+                IpAddr::V6(v6),
+                SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+                SocketAddr::from((Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111), 53)),
+            )
+        } else {
+            return Err(format!(
+                "Cellular WAN interface {} has no routable IP address",
+                binding.iface
+            ));
+        };
+
+    let sock = UdpSocket::bind(unspecified)
         .await
         .map_err(|e| format!("UDP bind failed: {e}"))?;
+    match bind_to_dev(sock.as_raw_fd(), &binding.iface) {
+        Ok(()) => Ok((sock, target)),
+        Err(err)
+            if err.kind() == std::io::ErrorKind::PermissionDenied
+                || err.raw_os_error() == Some(libc::EPERM) =>
+        {
+            drop(sock);
+            let src_sock = UdpSocket::bind(SocketAddr::new(source_ip, 0))
+                .await
+                .map_err(|e| {
+                    format!(
+                        "SO_BINDTODEVICE({}) EPERM and cellular source IP {} bind failed: {e}",
+                        binding.iface, source_ip
+                    )
+                })?;
+            Ok((src_sock, target))
+        }
+        Err(err) => Err(format!("SO_BINDTODEVICE({}) failed: {err}", binding.iface)),
+    }
+}
+
+async fn send_rrc_wake_pulse(sock: &UdpSocket, target: SocketAddr) -> Result<usize, String> {
     tokio::time::timeout(Duration::from_secs(1), sock.send_to(&RRC_WAKE_PACKET, target))
         .await
         .map_err(|_| "UDP wake packet timed out".to_string())?
-        .map_err(|e| format!("UDP send failed: {e}"))?;
-    Ok(target)
+        .map_err(|e| format!("UDP send failed: {e}"))
 }
 
-/// `POST /api/v1/dataplane/rrc-wake`: non-disruptive 12-byte UDP wake packet to DNS/anycast
-/// target + 5G carrier re-sample. Refuses with `409 Conflict` if failover is active and
-/// the modem is already on active 5G.
+/// 2-stage `[250 ms, 650 ms]` RRC-wake & CA discovery orchestration.
+///
+/// Stage 1 sends the initial UDP pulse, waits `stage1_delay` (`250 ms`), and probes CA.
+/// If `carriers <= 1`, Stage 2 sends a second small UDP pulse on the bound cellular socket,
+/// waits `stage2_delay` (`+400 ms`, `650 ms` total), and probes CA once more.
+async fn execute_two_stage_rrc_wake<FSend, FutSend, FProbe, FutProbe>(
+    stage1_delay: Duration,
+    stage2_delay: Duration,
+    mut send_pulse: FSend,
+    mut probe_ca: FProbe,
+) -> Result<(usize, u8, usize), String>
+where
+    FSend: FnMut() -> FutSend,
+    FutSend: std::future::Future<Output = Result<usize, String>>,
+    FProbe: FnMut() -> FutProbe,
+    FutProbe: std::future::Future<Output = usize>,
+{
+    let mut sent_bytes = send_pulse().await?;
+    if !stage1_delay.is_zero() {
+        tokio::time::sleep(stage1_delay).await;
+    }
+    let mut carriers = probe_ca().await;
+    let mut stages = 1u8;
+    if carriers <= 1 {
+        if let Ok(extra) = send_pulse().await {
+            sent_bytes += extra;
+        }
+        if !stage2_delay.is_zero() {
+            tokio::time::sleep(stage2_delay).await;
+        }
+        carriers = probe_ca().await;
+        stages = 2;
+    }
+    Ok((sent_bytes, stages, carriers))
+}
+
+fn broadcast_wake_rf_snapshot(app: &AppState, modem: &ModemSnapshot) {
+    app.broadcast_frame(&WakeRfSnapshotFrame {
+        channel: "rf_snapshot",
+        modem,
+    });
+}
+
+/// `POST /api/v1/dataplane/rrc-wake`: non-disruptive 12-byte UDP wake packet bound strictly
+/// to the active cellular WAN interface + 2-stage `[250 ms, 650 ms]` 5G CA re-sample and
+/// immediate `rf_snapshot` WebSocket broadcast. Refuses with `409 Conflict` if failover is
+/// active on 5G, or `503 Service Unavailable` (`wanUp: false`) when no active cellular WAN
+/// interface with a routable address exists (never routes wake packets out `br-lan`).
 pub async fn post_rrc_wake(State(ctx): State<HttpCtx>) -> impl IntoResponse {
     let current = current_phy_capacity(&ctx.app).await;
     let on_active_5g = matches!(
@@ -1134,26 +1372,32 @@ pub async fn post_rrc_wake(State(ctx): State<HttpCtx>) -> impl IntoResponse {
             .into_response();
     }
 
-    let ipv6_only = {
-        let m = ctx.app.modem.read().await;
-        let has_v4 = m
-            .bearers
-            .iter()
-            .any(|b| b.ipv4.as_deref().is_some_and(|ip| !ip.is_empty() && ip != "0.0.0.0"));
-        let has_v6 = m
-            .bearers
-            .iter()
-            .any(|b| b.ipv6.as_deref().is_some_and(|ip| !ip.is_empty() && ip != "::"));
-        has_v6 && !has_v4
+    let dp = crate::dataplane::current_snapshot().await;
+    let Some(binding) = detect_active_cellular_wan(&dp) else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "status": "error",
+                "code": "wan_down",
+                "woke": false,
+                "wanUp": false,
+                "error": "RRC wake refused: no active cellular WAN interface with routable IP",
+                "capacity": current,
+            })),
+        )
+            .into_response();
     };
 
-    let target = match send_rrc_wake_udp(ipv6_only).await {
-        Ok(addr) => addr.to_string(),
+    let (sock, target) = match bind_rrc_wake_socket_with(&binding, setsockopt_bindtodevice).await {
+        Ok(pair) => pair,
         Err(e) => {
             return (
                 StatusCode::BAD_GATEWAY,
                 Json(serde_json::json!({
                     "status": "error",
+                    "woke": false,
+                    "wanUp": true,
+                    "iface": binding.iface,
                     "error": e,
                     "capacity": current,
                 })),
@@ -1162,18 +1406,69 @@ pub async fn post_rrc_wake(State(ctx): State<HttpCtx>) -> impl IntoResponse {
         }
     };
 
-    ctx.app.wake_rf_loop();
-    #[cfg(not(test))]
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    let _ = crate::telemetry::query_vendor_hal_ca(&ctx.app, crate::smd::Priority::Interactive).await;
+    let stage1_delay = if cfg!(test) {
+        Duration::ZERO
+    } else {
+        RRC_WAKE_STAGE1_DELAY
+    };
+    let stage2_delay = if cfg!(test) {
+        Duration::ZERO
+    } else {
+        RRC_WAKE_STAGE2_DELAY
+    };
+
+    let (sent_bytes, probe_stages, _) = match execute_two_stage_rrc_wake(
+        stage1_delay,
+        stage2_delay,
+        || {
+            let sock_ref = &sock;
+            let app = &ctx.app;
+            async move {
+                let n = send_rrc_wake_pulse(sock_ref, target).await?;
+                app.wake_rf_loop();
+                Ok(n)
+            }
+        },
+        || async {
+            crate::telemetry::query_vendor_hal_ca(&ctx.app, crate::smd::Priority::Interactive)
+                .await
+                .map_or(0, |c| c.len())
+        },
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({
+                    "status": "error",
+                    "woke": false,
+                    "wanUp": true,
+                    "iface": binding.iface,
+                    "error": e,
+                    "capacity": current,
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    {
+        let modem = ctx.app.modem.read().await;
+        broadcast_wake_rf_snapshot(&ctx.app, &modem);
+    }
     let refreshed = current_phy_capacity(&ctx.app).await;
     (
         StatusCode::OK,
         Json(serde_json::json!({
             "status": "ok",
             "woke": true,
-            "sentBytes": RRC_WAKE_PACKET.len(),
-            "target": target,
+            "wanUp": true,
+            "iface": binding.iface,
+            "sentBytes": sent_bytes,
+            "probeStages": probe_stages,
+            "target": target.to_string(),
             "capacity": refreshed,
         })),
     )
@@ -1679,5 +1974,342 @@ mod tests {
         // 4. "sw_routed": plain software kernel routing with no IPA / SFE / flowtable
         let dp_sw = DataplaneSnapshot::default();
         assert_eq!(resolve_ipa_state(&dp_sw, "software", None), "sw_routed");
+    }
+
+    #[test]
+    fn tx_rx_in_traffic_and_serving_connect_override_0x00d2_idle() {
+        use crate::qmi::nas::{NasRrcState, RrcStateSnapshot};
+
+        let mut dp = DataplaneSnapshot {
+            nas_rrc_state: Some(RrcStateSnapshot {
+                lte: None,
+                nr5g: Some(NasRrcState::Idle),
+            }),
+            ..Default::default()
+        };
+
+        let mut m = nr_sa_modem("n41", "TDD", 100.0, 22.0, 4);
+        m.serving.as_mut().unwrap().state = "NOCONN".into();
+
+        // 0x005A in_traffic == Some(true) MUST yield CONNECTED even when 0x00D2 says Idle.
+        assert_eq!(derive_rrc_state(&m, &dp, None, Some(true), true), "CONNECTED");
+
+        // Verified serving state CONNECT MUST yield CONNECTED even when 0x00D2 says Idle.
+        m.serving.as_mut().unwrap().state = "CONNECT".into();
+        assert_eq!(derive_rrc_state(&m, &dp, None, None, true), "CONNECTED");
+
+        // 0x005A in_traffic == Some(false) blocks bogus 0x00D2 Connected when serving is NOCONN.
+        m.serving.as_mut().unwrap().state = "NOCONN".into();
+        dp.nas_rrc_state = Some(RrcStateSnapshot {
+            lte: None,
+            nr5g: Some(NasRrcState::Connected),
+        });
+        assert_eq!(derive_rrc_state(&m, &dp, None, Some(false), true), "IDLE_CAMPED");
+        // Without 0x005A, valid 0x00D2 Connected still promotes to CONNECTED.
+        assert_eq!(derive_rrc_state(&m, &dp, None, None, true), "CONNECTED");
+    }
+
+    #[test]
+    fn uncorroborated_qmi_cqi_is_bounded_in_idle_and_connected_while_mcs_under_load_applies() {
+        use crate::qmi::nas::{CqiInfoSnapshot, Nr5gCcCqi};
+
+        let now = Instant::now();
+        let mut tr = PhyCapacityTracker::default();
+        // Low uncorroborated QMI CQI=1 (0.1523 bps/Hz) at high SINR=22.0 dB (sinr_se ≈ 5.50).
+        let dp = DataplaneSnapshot {
+            nas_cqi: Some(CqiInfoSnapshot {
+                lte_cqi: vec![],
+                nr5g_cc_cqi: vec![Nr5gCcCqi {
+                    cc_index: 0,
+                    cw0_cqi: Some(1),
+                    cw1_cqi: None,
+                }],
+            }),
+            ..Default::default()
+        };
+
+        let sinr_se = sinr_spectral_efficiency(22.0);
+        // 1. IDLE_CAMPED with dl_mcs_detail == None: uses cqi_se.max(sinr_se) == sinr_se.
+        let mut m_idle = nr_sa_modem("n41", "TDD", 100.0, 22.0, 4);
+        m_idle.serving.as_mut().unwrap().state = "NOCONN".into();
+        let cap_idle =
+            compute_with_tracker(&m_idle, &dp, None, None, "ipav5", Some(95.0), &mut tr, now);
+        let expected_idle = round1(100.0 * 0.75 * 4.0 * sinr_se * NR_DL_OVERHEAD);
+        assert_eq!(cap_idle.rrc_state, "IDLE_CAMPED");
+        assert!(
+            (cap_idle.dl_phy_ceiling_mbps - expected_idle).abs() < 1.0,
+            "idle ceiling {} should match sinr_se ceiling {}",
+            cap_idle.dl_phy_ceiling_mbps,
+            expected_idle
+        );
+
+        // 2. CONNECTED with dl_mcs_detail == None: floor is >= 0.65 * sinr_se.
+        let m_conn = nr_sa_modem("n41", "TDD", 100.0, 22.0, 4);
+        let cap_conn =
+            compute_with_tracker(&m_conn, &dp, None, None, "ipav5", Some(95.0), &mut tr, now);
+        let expected_floor = round1(100.0 * 0.75 * 4.0 * (0.65 * sinr_se) * NR_DL_OVERHEAD);
+        assert_eq!(cap_conn.rrc_state, "CONNECTED");
+        assert!(
+            (cap_conn.dl_phy_ceiling_mbps - expected_floor).abs() < 1.0,
+            "connected ceiling {} should respect 0.65 * sinr_se floor {}",
+            cap_conn.dl_phy_ceiling_mbps,
+            expected_floor
+        );
+
+        // 3. CONNECTED with confirmed dl_mcs_detail under load (MCS 10 = 2.5703 bps/Hz < 0.65 * sinr_se):
+        // confirmed MCS under load IS allowed below 0.65 * sinr_se.
+        let phy_load = PhyDiagnostics {
+            nr5g_active_rank: Some(4),
+            nr5g_dl_mcs: Some(McsDetail {
+                mcs: 10,
+                mod_order: 1,
+                modulation: "16QAM".into(),
+            }),
+            ..Default::default()
+        };
+        let cap_load = compute_with_tracker(
+            &m_conn,
+            &dp,
+            Some(&phy_load),
+            None,
+            "ipav5",
+            Some(95.0),
+            &mut tr,
+            now,
+        );
+        let expected_load = round1(100.0 * 0.75 * 4.0 * 2.5703 * NR_DL_OVERHEAD);
+        assert!(
+            (cap_load.dl_phy_ceiling_mbps - expected_load).abs() < 1.0,
+            "confirmed MCS under load {} should match {}",
+            cap_load.dl_phy_ceiling_mbps,
+            expected_load
+        );
+        assert!(cap_load.dl_phy_ceiling_mbps < expected_floor);
+    }
+
+    #[test]
+    fn resolves_only_up_cellular_wan_interfaces_and_rejects_lan_or_simless() {
+        let mk_link = |ifindex: i32, name: &str, up: bool, lower_up: bool| NetlinkLink {
+            ifindex,
+            name: name.into(),
+            up,
+            lower_up,
+            mtu: 1420,
+            kind: None,
+            rmnet_mux_id: None,
+            master_index: None,
+        };
+        let mk_addr = |ifindex: i32, family: u8, addr: &str, scope: u8| NetlinkAddr {
+            ifindex,
+            family,
+            address: addr.into(),
+            prefix_len: if family == libc::AF_INET as u8 { 24 } else { 64 },
+            scope,
+        };
+
+        // SIM-less / LAN-only host (`br-lan` + down `rmnet_data0`): MUST return None (never br-lan!).
+        let lan_only_links = vec![
+            mk_link(2, "br-lan", true, true),
+            mk_link(3, "eth0", true, true),
+            mk_link(8, "rmnet_data0", false, false),
+        ];
+        let lan_only_addrs = vec![
+            mk_addr(2, libc::AF_INET as u8, "192.168.1.1", 0),
+            mk_addr(8, libc::AF_INET as u8, "10.0.0.2", 0),
+        ];
+        assert_eq!(resolve_active_cellular_wan(&lan_only_links, &lan_only_addrs), None);
+
+        // Link-local-only cellular interface does not count as routable WAN.
+        let ll_links = vec![mk_link(8, "rmnet_data0", true, true)];
+        let ll_addrs = vec![mk_addr(8, libc::AF_INET6 as u8, "fe80::1", 253)];
+        assert_eq!(resolve_active_cellular_wan(&ll_links, &ll_addrs), None);
+
+        // Active UP+LOWER_UP rmnet_data1 / wwan0 / ccmni0 with routable IPv4/IPv6 resolves cleanly.
+        let cell_links = vec![
+            mk_link(2, "br-lan", true, true),
+            mk_link(9, "rmnet_data1", true, true),
+        ];
+        let cell_addrs = vec![
+            mk_addr(2, libc::AF_INET as u8, "192.168.10.1", 0),
+            mk_addr(9, libc::AF_INET as u8, "192.0.0.2", 0),
+            mk_addr(9, libc::AF_INET6 as u8, "2001:db8:1::1", 0),
+        ];
+        let bound = resolve_active_cellular_wan(&cell_links, &cell_addrs).expect("active rmnet");
+        assert_eq!(bound.iface, "rmnet_data1");
+        assert_eq!(bound.ipv4, Some(Ipv4Addr::new(192, 0, 0, 2)));
+        assert_eq!(bound.ipv6, Some("2001:db8:1::1".parse().unwrap()));
+
+        for iface in ["rmnet_data0", "wwan0", "ccmni0"] {
+            assert!(is_cellular_wan_iface(iface));
+        }
+        for non_cell in ["br-lan", "eth0", "lo", "wg0"] {
+            assert!(!is_cellular_wan_iface(non_cell));
+        }
+    }
+
+    #[tokio::test]
+    async fn rrc_wake_socket_binding_handles_so_bindtodevice_eperm_and_never_falls_back_to_any() {
+        // 1. Successful SO_BINDTODEVICE binds and returns target.
+        let binding = CellularWanBinding {
+            iface: "rmnet_data0".into(),
+            ipv4: Some(Ipv4Addr::new(192, 0, 0, 2)),
+            ipv6: None,
+        };
+        let mut called_iface = String::new();
+        let (_sock, target) = bind_rrc_wake_socket_with(&binding, |_fd, iface| {
+            called_iface = iface.to_string();
+            Ok(())
+        })
+        .await
+        .expect("bindtodevice ok");
+        assert_eq!(called_iface, "rmnet_data0");
+        assert_eq!(target, SocketAddr::from((Ipv4Addr::new(1, 1, 1, 1), 53)));
+
+        // 2. EPERM falls back to binding the cellular source IP directly (simulated with local 127.0.0.1).
+        let local_binding = CellularWanBinding {
+            iface: "rmnet_data0".into(),
+            ipv4: Some(Ipv4Addr::LOCALHOST),
+            ipv6: None,
+        };
+        let (fallback_sock, _) = bind_rrc_wake_socket_with(&local_binding, |_fd, _iface| {
+            Err(std::io::Error::from_raw_os_error(libc::EPERM))
+        })
+        .await
+        .expect("EPERM should bind cellular source IP");
+        assert_eq!(
+            fallback_sock.local_addr().unwrap().ip(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            "fallback socket must bind cellular source IP, never 0.0.0.0"
+        );
+
+        // 3. EPERM with non-local cellular IP fails closed instead of falling back to 0.0.0.0.
+        let non_local = CellularWanBinding {
+            iface: "rmnet_data0".into(),
+            ipv4: Some(Ipv4Addr::new(203, 0, 113, 9)),
+            ipv6: None,
+        };
+        assert!(
+            bind_rrc_wake_socket_with(&non_local, |_fd, _iface| {
+                Err(std::io::Error::from_raw_os_error(libc::EPERM))
+            })
+            .await
+            .is_err()
+        );
+
+        // 4. Non-EPERM SO_BINDTODEVICE error (e.g., ENODEV) fails closed immediately.
+        assert!(
+            bind_rrc_wake_socket_with(&local_binding, |_fd, _iface| {
+                Err(std::io::Error::from_raw_os_error(libc::ENODEV))
+            })
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn two_stage_rrc_wake_runs_stage2_only_when_stage1_has_at_most_one_carrier() {
+        assert_eq!(RRC_WAKE_STAGE1_DELAY, Duration::from_millis(250));
+        assert_eq!(
+            RRC_WAKE_STAGE1_DELAY + RRC_WAKE_STAGE2_DELAY,
+            Duration::from_millis(650)
+        );
+
+        // Case A: Stage 1 sees 1 carrier -> Stage 2 pulse + second probe run and discover 4CC.
+        let mut pulses_a = 0usize;
+        let mut probes_a = 0usize;
+        let (bytes_a, stages_a, carriers_a) = execute_two_stage_rrc_wake(
+            Duration::ZERO,
+            Duration::ZERO,
+            || {
+                pulses_a += 1;
+                async { Ok(RRC_WAKE_PACKET.len()) }
+            },
+            || {
+                probes_a += 1;
+                let n = if probes_a == 1 { 1 } else { 4 };
+                async move { n }
+            },
+        )
+        .await
+        .expect("2-stage wake ok");
+        assert_eq!(pulses_a, 2);
+        assert_eq!(probes_a, 2);
+        assert_eq!(stages_a, 2);
+        assert_eq!(bytes_a, 24);
+        assert_eq!(carriers_a, 4);
+
+        // Case B: Stage 1 already discovers 3CC -> stops after 1 stage (12 bytes, 1 probe).
+        let mut pulses_b = 0usize;
+        let mut probes_b = 0usize;
+        let (bytes_b, stages_b, carriers_b) = execute_two_stage_rrc_wake(
+            Duration::ZERO,
+            Duration::ZERO,
+            || {
+                pulses_b += 1;
+                async { Ok(RRC_WAKE_PACKET.len()) }
+            },
+            || {
+                probes_b += 1;
+                async { 3 }
+            },
+        )
+        .await
+        .expect("1-stage wake ok");
+        assert_eq!(pulses_b, 1);
+        assert_eq!(probes_b, 1);
+        assert_eq!(stages_b, 1);
+        assert_eq!(bytes_b, 12);
+        assert_eq!(carriers_b, 3);
+    }
+
+    #[tokio::test]
+    async fn broadcast_wake_rf_snapshot_emits_rf_snapshot_frame() {
+        let dir = std::env::temp_dir().join(format!(
+            "cellcore-rrc-wake-ws-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let auth = crate::auth::AuthStore::new(dir.join("sessions"));
+        let app = AppState::for_tests(dir.clone(), auth);
+        let mut rx = app.ws_tx.subscribe();
+        let modem = nr_sa_modem("n41", "TDD", 100.0, 21.0, 4);
+        broadcast_wake_rf_snapshot(&app, &modem);
+        let raw = rx.recv().await.expect("rf_snapshot frame broadcast");
+        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid json");
+        assert_eq!(parsed["channel"], "rf_snapshot");
+        assert_eq!(parsed["modem"]["carriers"].as_array().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn post_rrc_wake_returns_wan_down_without_sending_when_no_cellular_wan() {
+        use axum::response::IntoResponse;
+
+        let dir = std::env::temp_dir().join(format!(
+            "cellcore-rrc-wake-nowan-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let auth = crate::auth::AuthStore::new(dir.join("sessions"));
+        let app = AppState::for_tests(dir.clone(), auth);
+        let ctx = HttpCtx {
+            app,
+            proxy: hyper_util::client::legacy::Client::builder(
+                hyper_util::rt::TokioExecutor::new(),
+            )
+            .build_http(),
+            enforce_uhttpd_loopback: false,
+        };
+        let resp = post_rrc_wake(State(ctx)).await.into_response();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(resp.into_body(), 16 * 1024)
+            .await
+            .expect("body bytes");
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("json response");
+        assert_eq!(json["status"], "error");
+        assert_eq!(json["code"], "wan_down");
+        assert_eq!(json["wanUp"], false);
+        assert_eq!(json["woke"], false);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

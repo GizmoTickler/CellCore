@@ -462,6 +462,95 @@ async fn curl_post(url: &str, headers: &[(String, String)], body: &str) -> Resul
     if out.ok() { Ok(()) } else { Err(out.err_summary("curl")) }
 }
 
+pub struct EmailSummary {
+    pub smtp_configured: bool,
+    pub recipient: String,
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub smtp_sender: String,
+}
+
+fn read_msmtprc_raw() -> Option<String> {
+    std::fs::read_to_string(crate::paths::p(MSMTPRC)).ok()
+}
+
+pub fn read_email_summary() -> EmailSummary {
+    let recipient = std::fs::read_to_string(crate::paths::p(RECIPIENT_FILE))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| crate::handlers::is_plain_email(s))
+        .unwrap_or_default();
+    let mut smtp_host = String::from("smtp.gmail.com");
+    let mut smtp_port = 587u16;
+    let mut smtp_sender = String::new();
+    let raw = read_msmtprc_raw();
+    let smtp_configured = raw.is_some();
+    if let Some(txt) = raw {
+        for line in txt.lines() {
+            let trimmed = line.trim();
+            if let Some(v) = trimmed.strip_prefix("host ") {
+                let h = v.trim();
+                if !h.is_empty() {
+                    smtp_host = h.to_string();
+                }
+            } else if let Some(v) = trimmed.strip_prefix("port ") {
+                if let Ok(p) = v.trim().parse::<u16>()
+                    && p > 0
+                {
+                    smtp_port = p;
+                }
+            } else if let Some(v) = trimmed.strip_prefix("from ") {
+                let f = v.trim();
+                if !f.is_empty() {
+                    smtp_sender = f.to_string();
+                }
+            }
+        }
+    }
+    EmailSummary { smtp_configured, recipient, smtp_host, smtp_port, smtp_sender }
+}
+
+pub fn read_msmtprc_password() -> Option<String> {
+    let txt = read_msmtprc_raw()?;
+    for line in txt.lines() {
+        if let Some(v) = line.trim().strip_prefix("password ") {
+            let p = v.trim();
+            if !p.is_empty() {
+                return Some(p.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn build_msmtprc_custom(host: &str, port: u16, sender: &str, password: &str) -> Result<String, String> {
+    let host = host.trim();
+    if host.is_empty()
+        || host.len() > 253
+        || host.chars().any(|c| c.is_whitespace() || c.is_control())
+        || !(crate::admin::validate::is_hostname(host) || host.parse::<std::net::IpAddr>().is_ok())
+    {
+        return Err("Invalid SMTP host (must be a hostname or IP address)".into());
+    }
+    if port == 0 {
+        return Err("SMTP port must be between 1 and 65535".into());
+    }
+    let sender = sender.trim();
+    if !crate::handlers::is_plain_email(sender) {
+        return Err("Invalid SMTP sender address".into());
+    }
+    if password.is_empty() || password.len() > 256 || password.chars().any(|c| c.is_control()) {
+        return Err("Invalid SMTP password".into());
+    }
+    if password != password.trim() {
+        return Err("SMTP password must not start or end with whitespace".into());
+    }
+    let starttls = if port == 465 { "tls_starttls off\n" } else { "" };
+    Ok(format!(
+        "defaults\nauth on\ntls on\n{starttls}tls_trust_file /etc/ssl/certs/ca-certificates.crt\n\naccount default\nhost {host}\nport {port}\nfrom {sender}\nuser {sender}\npassword {password}\n"
+    ))
+}
+
 pub fn email_ready() -> Option<String> {
     if !Path::new(&crate::paths::p(MSMTPRC)).exists() {
         return None;
@@ -471,7 +560,7 @@ pub fn email_ready() -> Option<String> {
 }
 
 async fn send_email(n: &Notice, host: &str) -> Result<(), String> {
-    let recip = email_ready().ok_or("Email is not configured (set the sender and recipient under Alerts first)")?;
+    let recip = email_ready().ok_or("Email is not configured (set SMTP server, sender, password, and recipient first)")?;
     let msg = email_message(&recip, n, host);
     let out = run("msmtp", &["-C", &crate::paths::p(MSMTPRC), "--", &recip], ExecOpts::new(SINK_TIMEOUT_SECS + 15, 16 * KIB).stdin(msg.into_bytes())).await?;
     if out.ok() { Ok(()) } else { Err(out.err_summary("msmtp")) }

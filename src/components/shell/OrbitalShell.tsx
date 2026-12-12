@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Command, LogOut, Moon, RefreshCw, ShieldAlert, Sun } from "lucide-react";
+import { Command, LogOut, Moon, RefreshCw, ShieldAlert, Sun, User } from "lucide-react";
 import { BrandMark, Menu } from "@/components/ui";
 import { exitSafeMode, getCellularCapabilities, logoutSession, refreshModem } from "@/lib/api";
 import { NAV } from "@/lib/nav";
@@ -85,6 +85,33 @@ export function OrbitalShell({ route, children }: { route: Section; children: Re
     }
   }
 
+  const sessionMenuHeader = (
+    <div className="space-y-0.5">
+      <div className="truncate font-semibold text-ink">CellCore {verLabel}</div>
+      <div className="truncate font-mono text-[10px] text-muted">
+        {hostname} · {model}
+      </div>
+    </div>
+  );
+
+  const sessionMenuItems = [
+    {
+      label: "Refresh Modem Telemetry",
+      icon: <RefreshCw className="h-3.5 w-3.5" aria-hidden />,
+      onSelect: () => {
+        void refreshModem()
+          .then(() => pushToast("Modem refresh triggered", "success"))
+          .catch((e) => pushToast("Refresh failed", "error", String(e)));
+      },
+    },
+    {
+      label: "Sign out",
+      icon: <LogOut className="h-3.5 w-3.5" aria-hidden />,
+      danger: true,
+      onSelect: () => void onSignOut(),
+    },
+  ];
+
   return (
     <div className="min-h-dvh bg-paper text-ink">
       <a href="#main-content" className="sr-only-focusable fixed left-3 top-3 z-[100] rounded-lg bg-accent px-3 py-1.5 text-xs font-semibold text-on-accent">
@@ -92,33 +119,34 @@ export function OrbitalShell({ route, children }: { route: Section; children: Re
       </a>
 
       {/* Floating Top Glass Omnibar (Glass island #1) */}
-      <header className="og-top-mask sticky top-0 z-30 px-2 pt-[max(0.5rem,env(safe-area-inset-top))] pb-1 sm:px-4 sm:pt-[max(0.75rem,env(safe-area-inset-top))]">
-        <div className="og-glass mx-auto flex max-w-[1600px] flex-col gap-2 rounded-2xl px-3 py-2 lg:flex-row lg:items-center lg:justify-between">
-          <div className="flex items-center justify-between gap-2">
+      <header className="og-top-mask pointer-events-none sticky top-0 z-30 px-2 pt-[max(0.5rem,env(safe-area-inset-top))] pb-1 sm:px-4 sm:pt-[max(0.75rem,env(safe-area-inset-top))]">
+        <div className="og-glass pointer-events-auto mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-x-2 gap-y-1.5 rounded-2xl px-3 py-1.5 sm:gap-y-2 sm:py-2 xl:flex-nowrap">
+          <div className="order-1 flex w-full min-w-0 items-center justify-between gap-2 lg:w-auto lg:shrink">
             <a
               href="#/"
+              title={`CellCore ${verLabel} · ${hostname} · ${model}`}
               onClick={(e) => {
                 e.preventDefault();
                 navigate("/");
               }}
               className="flex min-w-0 items-center gap-2 text-left"
             >
-              <BrandMark className="h-5 w-5" />
-              <span className="truncate text-xs font-semibold tracking-[-0.01em] text-ink">
-                CellCore {verLabel}
-                <span className="hidden text-muted sm:inline"> · {hostname} · {model}</span>
+              <BrandMark className="h-5 w-5 shrink-0" />
+              <span className="flex min-w-0 items-center text-xs font-semibold tracking-[-0.01em] text-ink">
+                <span className="truncate whitespace-nowrap lg:shrink-0">CellCore {verLabel}</span>
+                <span className="ml-1 hidden min-w-0 truncate text-muted 2xl:inline">· {hostname} · {model}</span>
               </span>
             </a>
 
-            <div className="flex items-center gap-1.5 lg:hidden">
-              <StatusPill tone={wsConnected ? "accent" : "bad"} dot mono>
+            <div className="flex shrink-0 items-center gap-1 lg:hidden">
+              <StatusPill tone={wsConnected ? "accent" : "bad"} dot mono className="max-w-[104px] truncate !px-2 !py-0.5 text-[10px]">
                 {rat}{caCount > 1 ? ` ${caCount}CA` : ""}
               </StatusPill>
               <button
                 type="button"
                 onClick={() => setPaletteOpen(true)}
                 aria-label="Open command palette"
-                className="og-btn og-btn-ghost og-btn-sm !px-2"
+                className="og-btn og-btn-ghost og-btn-sm !min-h-9 !min-w-9 !px-0"
               >
                 <Command className="h-3.5 w-3.5" aria-hidden />
               </button>
@@ -126,15 +154,25 @@ export function OrbitalShell({ route, children }: { route: Section; children: Re
                 type="button"
                 onClick={toggleTheme}
                 aria-label="Toggle theme"
-                className="og-btn og-btn-ghost og-btn-sm !px-2"
+                className="og-btn og-btn-ghost og-btn-sm !min-h-9 !min-w-9 !px-0"
               >
                 {themeMode === "light" ? <Moon className="h-3.5 w-3.5" aria-hidden /> : <Sun className="h-3.5 w-3.5" aria-hidden />}
               </button>
+              <Menu
+                label="Session menu"
+                header={sessionMenuHeader}
+                trigger={<User className="h-3.5 w-3.5" aria-hidden />}
+                className="og-btn og-btn-ghost og-btn-sm !min-h-9 !min-w-9 !px-0"
+                items={sessionMenuItems}
+              />
             </div>
           </div>
 
           {/* 6 Top-Level Studio Tabs */}
-          <nav aria-label="Primary studio tabs" className="grid grid-cols-6 gap-1 sm:flex sm:items-center sm:gap-1">
+          <nav
+            aria-label="Primary studio tabs"
+            className="order-3 grid w-full grid-cols-6 gap-1 md:flex md:items-center md:gap-1 xl:order-2 xl:w-auto xl:shrink-0"
+          >
             {NAV.map((tab) => {
               const active = route === tab.route;
               return (
@@ -149,26 +187,29 @@ export function OrbitalShell({ route, children }: { route: Section; children: Re
                     navigate(tab.route);
                   }}
                   className={cn(
-                    "inline-flex h-8 min-w-0 items-center justify-center rounded-xl px-1 text-[11px] font-medium transition sm:shrink-0 sm:px-3 sm:text-xs",
+                    "inline-flex h-8 min-w-0 items-center justify-center whitespace-nowrap rounded-xl px-1 text-[11px] font-medium transition md:shrink-0 md:px-2.5 md:text-xs xl:px-3",
                     active ? "bg-accent text-on-accent shadow-xs" : "text-ink-2 hover:bg-fill hover:text-ink"
                   )}
                 >
-                  <span className="truncate sm:hidden">{tab.shortLabel}</span>
-                  <span className="hidden sm:inline">{tab.label}</span>
+                  <span className="truncate md:hidden">{tab.shortLabel}</span>
+                  <span className="hidden md:inline">{tab.label}</span>
                 </a>
               );
             })}
           </nav>
 
           {/* Desktop Right Status Pills & Actions */}
-          <div className="hidden shrink-0 items-center gap-1.5 lg:flex">
+          <div className="order-2 hidden shrink-0 items-center gap-1.5 lg:flex xl:order-3">
             <button
               type="button"
               onClick={() => setPaletteOpen(true)}
-              aria-label="Run intent or AT… ⌘K (Open command palette)"
-              className="og-btn og-btn-sm gap-2 text-xs text-muted"
+              title="Run intent or AT… (⌘K)"
+              className="og-btn og-btn-sm gap-1.5 text-xs text-muted xl:gap-2"
             >
-              <span>Run intent or AT…</span>
+              <Command className="h-3.5 w-3.5 xl:hidden" aria-hidden />
+              <span className="hidden xl:inline 2xl:hidden">Intent…</span>
+              <span className="hidden 2xl:inline">Run intent or AT…</span>
+              <span className="sr-only"> Open command palette</span>
               <kbd className="rounded border border-rule bg-fill px-1.5 py-0.5 font-mono text-[10px] text-ink-2">⌘K</kbd>
             </button>
             <StatusPill tone={wsConnected ? "accent" : "bad"} dot mono>
@@ -187,32 +228,17 @@ export function OrbitalShell({ route, children }: { route: Section; children: Re
             </button>
             <Menu
               label="Session menu"
+              header={sessionMenuHeader}
               trigger={<span className="text-xs font-semibold">Session</span>}
               className="og-btn og-btn-sm"
-              items={[
-                {
-                  label: "Refresh Modem Telemetry",
-                  icon: <RefreshCw className="h-3.5 w-3.5" aria-hidden />,
-                  onSelect: () => {
-                    void refreshModem()
-                      .then(() => pushToast("Modem refresh triggered", "success"))
-                      .catch((e) => pushToast("Refresh failed", "error", String(e)));
-                  },
-                },
-                {
-                  label: "Sign out",
-                  icon: <LogOut className="h-3.5 w-3.5" aria-hidden />,
-                  danger: true,
-                  onSelect: () => void onSignOut(),
-                },
-              ]}
+              items={sessionMenuItems}
             />
           </div>
         </div>
 
         {/* Safe Mode Notice */}
         {safeMode?.active && (
-          <div className="mx-auto mt-2 flex max-w-[1600px] items-center justify-between gap-2 rounded-xl border border-bad/40 bg-bad-soft px-4 py-2 text-xs text-bad-ink">
+          <div className="pointer-events-auto mx-auto mt-2 flex max-w-[1600px] items-center justify-between gap-2 rounded-xl border border-bad/40 bg-bad-soft px-4 py-2 text-xs text-bad-ink">
             <span className="flex items-center gap-2 font-medium">
               <ShieldAlert className="h-4 w-4 shrink-0" aria-hidden />
               Safe mode is active — automatic radio mutations are paused.
@@ -239,7 +265,9 @@ export function OrbitalShell({ route, children }: { route: Section; children: Re
         )}
 
         {/* Single Unified Top CommitConfirmBanner (Glass island #2 when active) */}
-        <CommitConfirmBanner />
+        <div className="contents [&>*]:pointer-events-auto">
+          <CommitConfirmBanner />
+        </div>
       </header>
 
       {/* Main Studio Canvas with mobile clearance for bottom ConsolePillTray */}

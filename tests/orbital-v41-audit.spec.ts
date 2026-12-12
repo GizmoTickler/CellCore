@@ -64,10 +64,26 @@ async function measureScreen(page: import("@playwright/test").Page) {
       const sr = svg.getBoundingClientRect();
       return hr.width > 0 ? Math.round((sr.width / hr.width) * 1000) / 1000 : 1;
     };
+    const navEl = document.querySelector<HTMLElement>('nav[aria-label="Primary studio tabs"]');
+    const navRect = navEl?.getBoundingClientRect();
+    const navMetrics = navEl && navRect
+      ? {
+          x: Math.round(navRect.x * 10) / 10,
+          right: Math.round(navRect.right * 10) / 10,
+          scrollWidth: navEl.scrollWidth,
+          clientWidth: navEl.clientWidth,
+        }
+      : null;
     const navLinks = Array.from(
       document.querySelectorAll<HTMLElement>('nav[aria-label="Primary studio tabs"] a')
     ).map((a) => {
       const r = a.getBoundingClientRect();
+      const midY = r.top + r.height / 2;
+      const hitCenter = document.elementFromPoint(r.left + r.width / 2, midY);
+      const hitRight = document.elementFromPoint(Math.max(r.left + 1, r.right - 4), midY);
+      const occluded =
+        !(hitCenter && (a === hitCenter || a.contains(hitCenter))) ||
+        !(hitRight && (a === hitRight || a.contains(hitRight)));
       return {
         label: a.getAttribute("aria-label") || a.textContent?.trim() || "",
         x: Math.round(r.x * 10) / 10,
@@ -75,6 +91,7 @@ async function measureScreen(page: import("@playwright/test").Page) {
         width: Math.round(r.width * 10) / 10,
         scrollWidth: a.scrollWidth,
         clientWidth: a.clientWidth,
+        occluded,
       };
     });
     const trayHeader = document.querySelector<HTMLElement>('button[aria-label*="Tray"]')?.parentElement?.parentElement;
@@ -90,6 +107,7 @@ async function measureScreen(page: import("@playwright/test").Page) {
       innerWidth: window.innerWidth,
       telemetryFillRatio: chartCheck('[data-testid="telemetry-chart"]'),
       mimoFillRatio: chartCheck('[data-testid="mimo-oscilloscope"]'),
+      navMetrics,
       navLinks,
       trayMetrics,
     };
@@ -175,6 +193,25 @@ for (const theme of ["dark", "light"] as const) {
       const m = await measureScreen(page);
       expect(m.blurCount, `backdrop-filter count on ${slug} (${theme})`).toBeLessThanOrEqual(5);
       expect(m.cls, `CLS on ${slug} (${theme})`).toBeLessThanOrEqual(0.01);
+      expect(m.scrollWidth, `No horizontal overflow on desktop ${slug} (${theme})`).toBeLessThanOrEqual(1440);
+      expect(m.navMetrics, `Primary studio tabs nav rendered on desktop ${slug}`).not.toBeNull();
+      if (m.navMetrics) {
+        expect(
+          m.navMetrics.scrollWidth,
+          `Desktop nav non-overflow on ${slug} (${theme})`
+        ).toBeLessThanOrEqual(m.navMetrics.clientWidth);
+      }
+      expect(m.navLinks.length, `6 primary tabs rendered on desktop ${slug}`).toBe(6);
+      for (const link of m.navLinks) {
+        expect(link.x, `Desktop tab ${link.label} x >= 0 on ${slug}`).toBeGreaterThanOrEqual(0);
+        expect(link.right, `Desktop tab ${link.label} right <= 1440 on ${slug}`).toBeLessThanOrEqual(1440);
+        if (m.navMetrics) {
+          expect(link.x, `Desktop tab ${link.label} inside nav left on ${slug}`).toBeGreaterThanOrEqual(m.navMetrics.x - 1);
+          expect(link.right, `Desktop tab ${link.label} inside nav right on ${slug}`).toBeLessThanOrEqual(m.navMetrics.right + 1);
+        }
+        expect(link.scrollWidth, `Desktop tab ${link.label} not text-clipped on ${slug}`).toBeLessThanOrEqual(link.clientWidth + 1);
+        expect(link.occluded, `Desktop tab ${link.label} not occluded by sibling on ${slug}`).toBe(false);
+      }
       if (m.telemetryFillRatio !== null) expect(m.telemetryFillRatio).toBeGreaterThanOrEqual(0.98);
       if (m.mimoFillRatio !== null) expect(m.mimoFillRatio).toBeGreaterThanOrEqual(0.98);
       await page.screenshot({ path: join(EVIDENCE_DIR, `${slug}-desktop-2x-${theme}.png`) });
@@ -262,11 +299,23 @@ for (const theme of ["dark", "light"] as const) {
       expect(m.scrollWidth, `No horizontal overflow on mobile ${slug} (${theme})`).toBeLessThanOrEqual(390);
 
       // Assert all 6 primary studio tabs are simultaneously visible within 0..390px without clipping
+      expect(m.navMetrics, `Primary studio tabs nav rendered on mobile ${slug}`).not.toBeNull();
+      if (m.navMetrics) {
+        expect(
+          m.navMetrics.scrollWidth,
+          `Mobile nav non-overflow on ${slug} (${theme})`
+        ).toBeLessThanOrEqual(m.navMetrics.clientWidth);
+      }
       expect(m.navLinks.length, `6 primary tabs rendered on ${slug}`).toBe(6);
       for (const link of m.navLinks) {
         expect(link.x, `Tab ${link.label} x >= 0 on ${slug}`).toBeGreaterThanOrEqual(0);
         expect(link.right, `Tab ${link.label} right <= 390 on ${slug}`).toBeLessThanOrEqual(390);
+        if (m.navMetrics) {
+          expect(link.x, `Mobile tab ${link.label} inside nav left on ${slug}`).toBeGreaterThanOrEqual(m.navMetrics.x - 1);
+          expect(link.right, `Mobile tab ${link.label} inside nav right on ${slug}`).toBeLessThanOrEqual(m.navMetrics.right + 1);
+        }
         expect(link.scrollWidth, `Tab ${link.label} not clipped on ${slug}`).toBeLessThanOrEqual(link.clientWidth + 1);
+        expect(link.occluded, `Mobile tab ${link.label} not occluded on ${slug}`).toBe(false);
       }
 
       // Assert collapsed ConsolePillTray has zero horizontal clipping
@@ -294,6 +343,43 @@ for (const theme of ["dark", "light"] as const) {
       await page.screenshot({ path: join(EVIDENCE_DIR, `${slug}-mobile-3x-${theme}.png`) });
       auditRecords.push({ screen: `${slug}-mobile-${theme}`, ...m });
     }
+
+    // Mobile < 1024px Session / Sign-out menu & ToastViewport 0..390px bounds check
+    await page.evaluate(() => {
+      window.location.hash = "#/";
+      window.scrollTo(0, 0);
+    });
+    await page.waitForTimeout(300);
+    const mobileSessionBtn = page.locator('header button[aria-label="Session menu"]:visible').first();
+    await expect(mobileSessionBtn, `Mobile Session menu trigger visible (${theme})`).toBeVisible();
+    await mobileSessionBtn.click();
+    await page.waitForTimeout(200);
+    await expect(page.getByRole("menuitem", { name: "Sign out" }), `Mobile Sign out menuitem visible (${theme})`).toBeVisible();
+    await page.getByRole("menuitem", { name: "Refresh Modem Telemetry" }).click();
+    await page.waitForTimeout(300);
+    const toastBounds = await page.evaluate(() => {
+      const statusHost = document.querySelector<HTMLElement>('[role="status"]');
+      const viewport = statusHost?.parentElement;
+      const toastCard = statusHost?.firstElementChild as HTMLElement | null;
+      const vr = viewport?.getBoundingClientRect();
+      const cr = toastCard?.getBoundingClientRect();
+      return {
+        viewport: vr ? { x: Math.round(vr.x * 10) / 10, right: Math.round(vr.right * 10) / 10 } : null,
+        card: cr ? { x: Math.round(cr.x * 10) / 10, right: Math.round(cr.right * 10) / 10 } : null,
+      };
+    });
+    expect(toastBounds.viewport, `ToastViewport present on mobile (${theme})`).not.toBeNull();
+    expect(toastBounds.card, `Rendered toast card present on mobile (${theme})`).not.toBeNull();
+    if (toastBounds.viewport) {
+      expect(toastBounds.viewport.x, `ToastViewport x >= 0 (${theme})`).toBeGreaterThanOrEqual(0);
+      expect(toastBounds.viewport.right, `ToastViewport right <= 390 (${theme})`).toBeLessThanOrEqual(390);
+    }
+    if (toastBounds.card) {
+      expect(toastBounds.card.x, `Toast card x >= 0 (${theme})`).toBeGreaterThanOrEqual(0);
+      expect(toastBounds.card.right, `Toast card right <= 390 (${theme})`).toBeLessThanOrEqual(390);
+    }
+    const dismissBtn = page.getByRole("button", { name: "Dismiss notification" }).first();
+    if (await dismissBtn.isVisible()) await dismissBtn.click();
 
     // Toggle 21:1 Rooftop Sunlight High-Contrast Mode on /aim in dark session
     if (theme === "dark") {

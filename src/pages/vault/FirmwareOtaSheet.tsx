@@ -57,6 +57,10 @@ export function FirmwareOtaSheet({
   }, [open, initialTab]);
 
   useEffect(() => {
+    setInspectReport(null);
+  }, [selectedPath, scope]);
+
+  useEffect(() => {
     const running = Boolean(liveAbFlash?.running);
     if (prevFlashRunning.current && !running) {
       void qc.invalidateQueries({ queryKey: ["firmware-ab"] });

@@ -17,6 +17,7 @@ interface ProviderField {
   key: string;
   label: string;
   placeholder: string;
+  help?: string;
   secret?: boolean;
   multiline?: boolean;
   optional?: boolean;
@@ -39,7 +40,13 @@ const DNS_PROVIDERS: ReadonlyArray<{ id: string; label: string; fields: Readonly
       { key: "apiUrl", label: "API URL", placeholder: "https://dns.example.local:8443" },
       { key: "apiToken", label: "API Bearer Token", placeholder: "zc_token_...", secret: true },
       { key: "zone", label: "DNS Zone", placeholder: "example.com", optional: true },
-      { key: "tlsSni", label: "TLS SNI Hostname", placeholder: "dns.example.local", optional: true },
+      {
+        key: "tlsSni",
+        label: "TLS SNI Hostname",
+        placeholder: "Only when API URL is a raw IP (e.g. https://192.0.2.53:8443)",
+        help: "Optional — only used when API URL is a raw IP literal (e.g. https://192.0.2.53:8443).",
+        optional: true,
+      },
       { key: "caPem", label: "Custom CA PEM", placeholder: "-----BEGIN CERTIFICATE-----", multiline: true, optional: true },
     ],
   },
@@ -130,13 +137,25 @@ export function AcmePanel({ open }: { open: boolean }) {
   const [credValues, setCredValues] = useState<Record<string, string>>({});
   const [propSecs, setPropSecs] = useState("30");
   const [renewDays, setRenewDays] = useState("30");
+  const [pollGraceUntil, setPollGraceUntil] = useState(0);
 
   const acmeQ = useQuery({
     queryKey: ["acme-status"],
     queryFn: () => getAcmeStatus<Rec>(),
     enabled: open,
-    refetchInterval: (q) => (rec(q.state.data?.runState).running ? 2_500 : false),
+    refetchInterval: (q) => (rec(q.state.data?.runState).running || Date.now() < pollGraceUntil ? 2_000 : false),
   });
+
+  useEffect(() => {
+    if (pollGraceUntil <= 0) return;
+    const rem = pollGraceUntil - Date.now();
+    if (rem <= 0) {
+      setPollGraceUntil(0);
+      return;
+    }
+    const id = window.setTimeout(() => setPollGraceUntil(0), rem);
+    return () => window.clearTimeout(id);
+  }, [pollGraceUntil]);
 
   useEffect(() => {
     if (!open || !acmeQ.data) return;
@@ -381,6 +400,7 @@ export function AcmePanel({ open }: { open: boolean }) {
                       className="og-input font-mono text-xs"
                     />
                   )}
+                  {f.help && <span className="block text-[10px] text-muted">{f.help}</span>}
                 </label>
               );
             })}
@@ -411,7 +431,16 @@ export function AcmePanel({ open }: { open: boolean }) {
           <button
             type="button"
             disabled={busy != null || Boolean(runState.running)}
-            onClick={() => void act("acme-issue", () => issueAcmeCert({}), "Certificate issuance started")}
+            onClick={() =>
+              void act(
+                "acme-issue",
+                async () => {
+                  await issueAcmeCert({});
+                  setPollGraceUntil(Date.now() + 10_000);
+                },
+                "Certificate issuance started"
+              )
+            }
             className="og-btn og-btn-sm"
           >
             {runState.running ? "Issuing…" : "Issue / Renew"}

@@ -179,12 +179,14 @@ export function Menu({
   label,
   trigger,
   items,
+  header,
   align = "right",
   className,
 }: {
   label: string;
   trigger: React.ReactNode;
   items: MenuItem[];
+  header?: React.ReactNode;
   align?: "left" | "right";
   className?: string;
 }) {
@@ -230,33 +232,37 @@ export function Menu({
       </button>
       {open && (
         <div
-          ref={listRef}
-          role="menu"
-          aria-label={label}
           className={cn(
-            "og-panel absolute top-full z-50 mt-1.5 min-w-[210px] p-1 shadow-float",
+            "og-panel absolute top-full z-50 mt-1.5 min-w-[210px] max-w-[calc(100vw-1.5rem)] p-1 shadow-float",
             align === "right" ? "right-0" : "left-0"
           )}
         >
-          {items.map((it) => (
-            <button
-              key={it.label}
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                setOpen(false);
-                it.onSelect();
-              }}
-              className={cn(
-                "flex h-9 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-xs font-medium hover:bg-fill focus-visible:bg-fill",
-                it.danger ? "text-bad-ink" : "text-ink"
-              )}
-            >
-              {it.icon}
-              <span className="flex-1">{it.label}</span>
-              {it.hint && <span className="text-[11px] text-muted">{it.hint}</span>}
-            </button>
-          ))}
+          {header && (
+            <div className="border-b border-rule px-2.5 py-1.5 text-[11px] text-muted">
+              {header}
+            </div>
+          )}
+          <div ref={listRef} role="menu" aria-label={label} className={header ? "pt-1" : undefined}>
+            {items.map((it) => (
+              <button
+                key={it.label}
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setOpen(false);
+                  it.onSelect();
+                }}
+                className={cn(
+                  "flex h-9 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-xs font-medium hover:bg-fill focus-visible:bg-fill",
+                  it.danger ? "text-bad-ink" : "text-ink"
+                )}
+              >
+                {it.icon}
+                <span className="flex-1">{it.label}</span>
+                {it.hint && <span className="text-[11px] text-muted">{it.hint}</span>}
+              </button>
+            ))}
+          </div>
         </div>
       )}
     </div>
@@ -341,7 +347,7 @@ export function ToastViewport() {
       </div>
     ));
   return (
-    <div className="pointer-events-none fixed bottom-16 right-4 z-[95] w-full max-w-sm">
+    <div className="pointer-events-none fixed inset-x-3 bottom-20 z-[95] sm:inset-x-auto sm:right-4 sm:bottom-16 sm:w-full sm:max-w-sm">
       <div role="alert" aria-live="assertive" className="flex flex-col gap-2">
         {render(toasts.filter((t) => t.tone === "error"))}
       </div>

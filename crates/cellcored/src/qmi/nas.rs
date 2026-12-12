@@ -629,6 +629,109 @@ pub fn parse_signal_info_tlvs(tlvs: &[(u8, Vec<u8>)]) -> SignalInfoSnapshot {
     out
 }
 
+fn is_known_active_band(radio_if: u8, band: u16) -> bool {
+    matches!(
+        (radio_if, decode_active_band(band)),
+        (RADIO_IF_LTE, Some(("B", 1..=88))) | (RADIO_IF_NR5G, Some(("n", 1..=261)))
+    )
+}
+
+enum ExtBandTlv {
+    Entries(Vec<RfBandEntry>),
+    RatBw(Vec<(u8, u32)>),
+}
+
+/// Strictly parse extended RF band/bandwidth list TLVs (`0x13`, `0x14`, `0x15`) from
+/// `QMI_NAS_GET_RF_BAND_INFO` (`0x0031`). Rejects the entire TLV if ANY entry has an
+/// unsupported RAT, zero ARFCN, unknown/fallback band ID, or invalid bandwidth enum.
+fn parse_ext_band_list_tlv(raw: &[u8]) -> Option<ExtBandTlv> {
+    if raw.len() < 2 {
+        return None;
+    }
+    let count = raw[0] as usize;
+    if !(1..=16).contains(&count) {
+        return None;
+    }
+    if raw.len() == 1 + count * 11 {
+        // [count: u8, (radio_if: u8, band: u16, arfcn: u32, bw: u32)*]
+        let mut entries = Vec::with_capacity(count);
+        let mut pos = 1;
+        for _ in 0..count {
+            let radio_if = raw[pos];
+            let band = u16::from_le_bytes([raw[pos + 1], raw[pos + 2]]);
+            let arfcn = u32::from_le_bytes([raw[pos + 3], raw[pos + 4], raw[pos + 5], raw[pos + 6]]);
+            let bw = u32::from_le_bytes([raw[pos + 7], raw[pos + 8], raw[pos + 9], raw[pos + 10]]);
+            if (radio_if != RADIO_IF_LTE && radio_if != RADIO_IF_NR5G)
+                || arfcn == 0
+                || !is_known_active_band(radio_if, band)
+                || decode_dl_bandwidth_mhz(bw).is_none()
+            {
+                return None;
+            }
+            entries.push(RfBandEntry {
+                radio_if,
+                band,
+                arfcn,
+                bandwidth_raw: Some(bw),
+            });
+            pos += 11;
+        }
+        Some(ExtBandTlv::Entries(entries))
+    } else if raw.len() == 1 + count * 7 {
+        // [count: u8, (radio_if: u8, band: u16, arfcn: u32)*]
+        let mut entries = Vec::with_capacity(count);
+        let mut pos = 1;
+        for _ in 0..count {
+            let radio_if = raw[pos];
+            let band = u16::from_le_bytes([raw[pos + 1], raw[pos + 2]]);
+            let arfcn = u32::from_le_bytes([raw[pos + 3], raw[pos + 4], raw[pos + 5], raw[pos + 6]]);
+            if (radio_if != RADIO_IF_LTE && radio_if != RADIO_IF_NR5G)
+                || arfcn == 0
+                || !is_known_active_band(radio_if, band)
+            {
+                return None;
+            }
+            entries.push(RfBandEntry {
+                radio_if,
+                band,
+                arfcn,
+                bandwidth_raw: None,
+            });
+            pos += 7;
+        }
+        Some(ExtBandTlv::Entries(entries))
+    } else if raw.len() == 1 + count * 5 {
+        // [count: u8, (radio_if: u8, bw: u32)*]
+        let mut bws = Vec::with_capacity(count);
+        let mut pos = 1;
+        for _ in 0..count {
+            let radio_if = raw[pos];
+            let bw = u32::from_le_bytes([raw[pos + 1], raw[pos + 2], raw[pos + 3], raw[pos + 4]]);
+            if (radio_if != RADIO_IF_LTE && radio_if != RADIO_IF_NR5G)
+                || decode_dl_bandwidth_mhz(bw).is_none()
+            {
+                return None;
+            }
+            bws.push((radio_if, bw));
+            pos += 5;
+        }
+        Some(ExtBandTlv::RatBw(bws))
+    } else if raw.len() == 1 + count * 4 {
+        // [count: u8, (nr5g_bw: u32)*]
+        let mut bws = Vec::with_capacity(count);
+        let mut pos = 1;
+        for _ in 0..count {
+            let bw = u32::from_le_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]);
+            decode_dl_bandwidth_mhz(bw)?;
+            bws.push((RADIO_IF_NR5G, bw));
+            pos += 4;
+        }
+        Some(ExtBandTlv::RatBw(bws))
+    } else {
+        None
+    }
+}
+
 pub fn parse_rf_band_info_tlvs(tlvs: &[(u8, Vec<u8>)]) -> Vec<RfBandEntry> {
     let mut bw_by_rat: HashMap<u8, Vec<u32>> = HashMap::new();
     let parse_rat_bw_list = |raw: &[u8], dst: &mut HashMap<u8, Vec<u32>>| {
@@ -650,25 +753,6 @@ pub fn parse_rf_band_info_tlvs(tlvs: &[(u8, Vec<u8>)]) -> Vec<RfBandEntry> {
             pos += 5;
         }
     };
-    let parse_nr_bw_only_list = |raw: &[u8], dst: &mut HashMap<u8, Vec<u32>>| {
-        if raw.is_empty() {
-            return;
-        }
-        let count = raw[0] as usize;
-        let mut pos = 1;
-        for _ in 0..count {
-            if pos + 4 > raw.len() {
-                break;
-            }
-            dst.entry(RADIO_IF_NR5G).or_default().push(u32::from_le_bytes([
-                raw[pos],
-                raw[pos + 1],
-                raw[pos + 2],
-                raw[pos + 3],
-            ]));
-            pos += 4;
-        }
-    };
 
     if let Some(bw) = find_tlv(tlvs, 0x12) {
         parse_rat_bw_list(bw, &mut bw_by_rat);
@@ -680,65 +764,14 @@ pub fn parse_rf_band_info_tlvs(tlvs: &[(u8, Vec<u8>)]) -> Vec<RfBandEntry> {
         let Some(raw) = find_tlv(tlvs, tag) else {
             continue;
         };
-        if raw.len() < 2 {
-            continue;
-        }
-        let count = raw[0] as usize;
-        if count == 0 {
-            continue;
-        }
-        if raw.len() == 1 + count * 11 {
-            // [count: u8, (radio_if: u8, band: u16, arfcn: u32, bw: u32)*]
-            let mut pos = 1;
-            for _ in 0..count {
-                let radio_if = raw[pos];
-                let band = u16::from_le_bytes([raw[pos + 1], raw[pos + 2]]);
-                let arfcn = u32::from_le_bytes([
-                    raw[pos + 3],
-                    raw[pos + 4],
-                    raw[pos + 5],
-                    raw[pos + 6],
-                ]);
-                let bw = u32::from_le_bytes([
-                    raw[pos + 7],
-                    raw[pos + 8],
-                    raw[pos + 9],
-                    raw[pos + 10],
-                ]);
-                extra_entries.push(RfBandEntry {
-                    radio_if,
-                    band,
-                    arfcn,
-                    bandwidth_raw: Some(bw),
-                });
-                pos += 11;
+        match parse_ext_band_list_tlv(raw) {
+            Some(ExtBandTlv::Entries(entries)) => extra_entries.extend(entries),
+            Some(ExtBandTlv::RatBw(bws)) => {
+                for (radio_if, bw) in bws {
+                    bw_by_rat.entry(radio_if).or_default().push(bw);
+                }
             }
-        } else if raw.len() == 1 + count * 7 {
-            // [count: u8, (radio_if: u8, band: u16, arfcn: u32)*]
-            let mut pos = 1;
-            for _ in 0..count {
-                let radio_if = raw[pos];
-                let band = u16::from_le_bytes([raw[pos + 1], raw[pos + 2]]);
-                let arfcn = u32::from_le_bytes([
-                    raw[pos + 3],
-                    raw[pos + 4],
-                    raw[pos + 5],
-                    raw[pos + 6],
-                ]);
-                extra_entries.push(RfBandEntry {
-                    radio_if,
-                    band,
-                    arfcn,
-                    bandwidth_raw: None,
-                });
-                pos += 7;
-            }
-        } else if raw.len() == 1 + count * 5 {
-            // [count: u8, (radio_if: u8, bw: u32)*]
-            parse_rat_bw_list(raw, &mut bw_by_rat);
-        } else if raw.len() == 1 + count * 4 {
-            // [count: u8, (nr5g_bw: u32)*]
-            parse_nr_bw_only_list(raw, &mut bw_by_rat);
+            None => {}
         }
     }
 
@@ -1172,21 +1205,21 @@ fn decode_nas_rrc_state(raw: u32) -> Option<NasRrcState> {
     }
 }
 
-fn read_tlv_u8_or_u32(tlvs: &[(u8, Vec<u8>)], tag: u8) -> Option<u32> {
+fn read_rrc_state_u32(tlvs: &[(u8, Vec<u8>)], tag: u8) -> Option<u32> {
     let raw = find_tlv(tlvs, tag)?;
-    if raw.len() >= 4 {
-        Some(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
-    } else if !raw.is_empty() {
-        Some(u32::from(raw[0]))
-    } else {
-        None
+    // Require Qualcomm's exact `[rrc_state: u32]` (4-byte enum, val <= 3) so a
+    // 1-byte `0x01` boolean (`valid = true`) is never misparsed as `Connected`.
+    if raw.len() != 4 {
+        return None;
     }
+    let val = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    (val <= 3).then_some(val)
 }
 
 /// Parse `QMI_NAS_GET_RRC_STATE` (`0x00D2`) TLVs (`0x10` LTE, `0x11` NR5G).
 pub fn parse_rrc_state_tlvs(tlvs: &[(u8, Vec<u8>)]) -> Option<RrcStateSnapshot> {
-    let lte = read_tlv_u8_or_u32(tlvs, 0x10).and_then(decode_nas_rrc_state);
-    let nr5g = read_tlv_u8_or_u32(tlvs, 0x11).and_then(decode_nas_rrc_state);
+    let lte = read_rrc_state_u32(tlvs, 0x10).and_then(decode_nas_rrc_state);
+    let nr5g = read_rrc_state_u32(tlvs, 0x11).and_then(decode_nas_rrc_state);
     if lte.is_none() && nr5g.is_none() {
         None
     } else {
@@ -1272,60 +1305,52 @@ fn valid_cqi(raw: u8) -> Option<u8> {
 }
 
 /// Parse `QMI_NAS_GET_CQI_INFO` (`0x0133`) TLVs (`0x10` LTE CQI, `0x11` NR5G per-CC CQI).
+///
+/// Requires exact struct validation: `count` in `1..=8`, exact `1 + count` or `1 + count * 2`
+/// byte length, with every CQI value in `1..=15` (rejects the entire TLV if any CQI is outside
+/// `1..=15` or the length does not match).
 pub fn parse_cqi_info_tlvs(tlvs: &[(u8, Vec<u8>)]) -> Option<CqiInfoSnapshot> {
     let mut lte_cqi = Vec::new();
-    if let Some(raw) = find_tlv(tlvs, 0x10) {
-        if raw.len() == 1 {
-            if let Some(c) = valid_cqi(raw[0]) {
-                lte_cqi.push(c);
-            }
-        } else if raw.len() >= 2 {
-            let count = raw[0] as usize;
-            let avail = raw.len().saturating_sub(1);
-            for &b in raw[1..1 + count.min(avail)].iter() {
-                if let Some(c) = valid_cqi(b) {
-                    lte_cqi.push(c);
+    if let Some(raw) = find_tlv(tlvs, 0x10)
+        && raw.len() >= 2
+    {
+        let count = raw[0] as usize;
+        let payload = &raw[1..];
+        if (1..=8).contains(&count) && payload.iter().all(|&b| valid_cqi(b).is_some()) {
+            if raw.len() == 1 + count {
+                lte_cqi.extend_from_slice(payload);
+            } else if raw.len() == 1 + count * 2 {
+                for i in 0..count {
+                    lte_cqi.push(payload[i * 2].max(payload[i * 2 + 1]));
                 }
             }
         }
     }
 
     let mut nr5g_cc_cqi = Vec::new();
-    if let Some(raw) = find_tlv(tlvs, 0x11) {
-        if raw.len() == 1 {
-            if let Some(c) = valid_cqi(raw[0]) {
-                nr5g_cc_cqi.push(Nr5gCcCqi {
-                    cc_index: 0,
-                    cw0_cqi: Some(c),
-                    cw1_cqi: None,
-                });
-            }
-        } else if raw.len() >= 2 {
-            let count = raw[0] as usize;
-            if count > 0 && raw.len() > count * 2 {
+    if let Some(raw) = find_tlv(tlvs, 0x11)
+        && raw.len() >= 2
+    {
+        let count = raw[0] as usize;
+        let payload = &raw[1..];
+        if (1..=8).contains(&count) && payload.iter().all(|&b| valid_cqi(b).is_some()) {
+            if raw.len() == 1 + count * 2 {
                 // [nr5g_cc_cqi_len: u8, (cw0_cqi: u8, cw1_cqi: u8)*]
                 for i in 0..count {
-                    let cw0 = valid_cqi(raw[1 + i * 2]);
-                    let cw1 = valid_cqi(raw[1 + i * 2 + 1]);
-                    if cw0.is_some() || cw1.is_some() {
-                        nr5g_cc_cqi.push(Nr5gCcCqi {
-                            cc_index: i as u8,
-                            cw0_cqi: cw0,
-                            cw1_cqi: cw1,
-                        });
-                    }
+                    nr5g_cc_cqi.push(Nr5gCcCqi {
+                        cc_index: i as u8,
+                        cw0_cqi: Some(payload[i * 2]),
+                        cw1_cqi: Some(payload[i * 2 + 1]),
+                    });
                 }
-            } else if count > 0 {
+            } else if raw.len() == 1 + count {
                 // [nr5g_cc_cqi_len: u8, (cw0_cqi: u8)*]
-                let avail = raw.len().saturating_sub(1);
-                for (i, &b) in raw[1..1 + count.min(avail)].iter().enumerate() {
-                    if let Some(cw0) = valid_cqi(b) {
-                        nr5g_cc_cqi.push(Nr5gCcCqi {
-                            cc_index: i as u8,
-                            cw0_cqi: Some(cw0),
-                            cw1_cqi: None,
-                        });
-                    }
+                for (i, &cw0) in payload.iter().enumerate() {
+                    nr5g_cc_cqi.push(Nr5gCcCqi {
+                        cc_index: i as u8,
+                        cw0_cqi: Some(cw0),
+                        cw1_cqi: None,
+                    });
                 }
             }
         }
@@ -2523,14 +2548,14 @@ mod tests {
             let mut w = TlvWriter::new();
             match msg_id {
                 NAS_GET_RRC_STATE => {
-                    w.push_u8(0x10, 0); // LTE IDLE
+                    w.push_u32(0x10, 0); // LTE IDLE
                     w.push_u32(0x11, 1); // NR5G CONNECTED
                 }
                 NAS_GET_CQI_INFO => {
                     // LTE CQI list: 1 entry (CQI 11)
                     w.push_bytes(0x10, &[1, 11]).unwrap();
-                    // NR5G per-CC CQI list: 2 CCs, 2 codewords/CC: CC0=(14,13), CC1=(12,0)
-                    w.push_bytes(0x11, &[2, 14, 13, 12, 0]).unwrap();
+                    // NR5G per-CC CQI list: 2 CCs, 2 codewords/CC: CC0=(14,13), CC1=(12,11)
+                    w.push_bytes(0x11, &[2, 14, 13, 12, 11]).unwrap();
                 }
                 NAS_GET_LTE_CPHY_CA_INFO => {
                     w.push_u32(0x10, 5); // 20 MHz agg
@@ -2588,7 +2613,7 @@ mod tests {
         assert_eq!(cqi.nr5g_cc_cqi[0].cw0_cqi, Some(14));
         assert_eq!(cqi.nr5g_cc_cqi[0].cw1_cqi, Some(13));
         assert_eq!(cqi.nr5g_cc_cqi[1].cw0_cqi, Some(12));
-        assert_eq!(cqi.nr5g_cc_cqi[1].cw1_cqi, None);
+        assert_eq!(cqi.nr5g_cc_cqi[1].cw1_cqi, Some(11));
         assert_eq!(cqi.primary_cqi(true), Some(14));
         assert_eq!(cqi_to_spectral_efficiency_256qam(0), None);
         assert_eq!(cqi_to_spectral_efficiency_256qam(1), Some(0.1523));
@@ -2637,5 +2662,139 @@ mod tests {
         assert_eq!(get_rrc_state(&unsupported).await.unwrap(), None);
         assert_eq!(get_cqi_info(&unsupported).await.unwrap(), None);
         assert_eq!(get_lte_cphy_ca_info(&unsupported).await.unwrap(), None);
+    }
+
+    #[test]
+    fn rrc_state_rejects_one_byte_valid_boolean_and_accepts_u32_enum() {
+        // Generic 1-byte `0x01` (`valid = true`) in TLV 0x10/0x11 must NEVER decode as Connected.
+        assert_eq!(
+            parse_rrc_state_tlvs(&[(0x10, vec![0x01]), (0x11, vec![0x01])]),
+            None
+        );
+        // Wrong lengths (2, 3, 5 bytes) and out-of-range u32 values (> 3) are rejected.
+        assert_eq!(
+            parse_rrc_state_tlvs(&[
+                (0x10, vec![1, 0]),
+                (0x11, vec![1, 0, 0, 0, 0]),
+            ]),
+            None
+        );
+        assert_eq!(
+            parse_rrc_state_tlvs(&[(0x11, 4u32.to_le_bytes().to_vec())]),
+            None
+        );
+        // Unknown/unmapped enum value 3 does not produce Connected.
+        assert_eq!(
+            parse_rrc_state_tlvs(&[(0x11, 3u32.to_le_bytes().to_vec())]),
+            None
+        );
+        // Exact 4-byte u32 values 0 (Idle), 1 (Connected), 2 (Inactive) decode cleanly.
+        let snap = parse_rrc_state_tlvs(&[
+            (0x10, 2u32.to_le_bytes().to_vec()),
+            (0x11, 1u32.to_le_bytes().to_vec()),
+        ])
+        .expect("valid 4-byte RRC state");
+        assert_eq!(snap.lte, Some(NasRrcState::Inactive));
+        assert_eq!(snap.nr5g, Some(NasRrcState::Connected));
+    }
+
+    #[test]
+    fn cqi_info_enforces_exact_length_count_and_value_bounds() {
+        // 1-byte boolean `0x01` must be rejected (never treated as CQI=1).
+        assert_eq!(
+            parse_cqi_info_tlvs(&[(0x10, vec![1]), (0x11, vec![1])]),
+            None
+        );
+        // Count 0 or > 8 rejected.
+        assert_eq!(parse_cqi_info_tlvs(&[(0x10, vec![0])]), None);
+        assert_eq!(
+            parse_cqi_info_tlvs(&[(0x11, vec![9, 10, 10, 10, 10, 10, 10, 10, 10, 10])]),
+            None
+        );
+        // Any CQI outside 1..=15 (including 0 or 16) rejects the entire TLV.
+        assert_eq!(
+            parse_cqi_info_tlvs(&[(0x11, vec![2, 14, 13, 12, 0])]),
+            None
+        );
+        assert_eq!(
+            parse_cqi_info_tlvs(&[(0x10, vec![2, 11, 16])]),
+            None
+        );
+        // Mismatched length (neither 1 + count nor 1 + count * 2) rejects the entire TLV.
+        assert_eq!(
+            parse_cqi_info_tlvs(&[(0x11, vec![2, 14, 13, 12])]),
+            None
+        );
+        assert_eq!(
+            parse_cqi_info_tlvs(&[(0x11, vec![1, 14, 13, 12])]),
+            None
+        );
+        // Single-codeword 1 + count format with all values in 1..=15 succeeds.
+        let single = parse_cqi_info_tlvs(&[(0x11, vec![2, 15, 13])]).expect("valid 1+count");
+        assert_eq!(single.nr5g_cc_cqi.len(), 2);
+        assert_eq!(single.nr5g_cc_cqi[0].cw0_cqi, Some(15));
+        assert_eq!(single.nr5g_cc_cqi[0].cw1_cqi, None);
+        assert_eq!(single.nr5g_cc_cqi[1].cw0_cqi, Some(13));
+    }
+
+    #[test]
+    fn ext_rf_band_list_tlv_rejects_invalid_rat_zero_arfcn_and_unknown_bands() {
+        // Base valid PCC in TLV 0x11: NR5G n41 (259) @ 501390 + valid TLV 0x12 BW 100 MHz (17).
+        let mut base = Vec::new();
+        let mut tlv11 = vec![1u8, RADIO_IF_NR5G];
+        tlv11.extend_from_slice(&259u16.to_le_bytes());
+        tlv11.extend_from_slice(&501390u32.to_le_bytes());
+        base.push((0x11u8, tlv11));
+        let mut tlv12 = vec![1u8, RADIO_IF_NR5G];
+        tlv12.extend_from_slice(&17u32.to_le_bytes());
+        base.push((0x12u8, tlv12));
+
+        // 1. Invalid radio_if (0x05) in TLV 0x15 must be rejected cleanly.
+        let mut bad_rat = vec![1u8, 0x05];
+        bad_rat.extend_from_slice(&259u16.to_le_bytes());
+        bad_rat.extend_from_slice(&521310u32.to_le_bytes());
+        bad_rat.extend_from_slice(&16u32.to_le_bytes());
+        assert!(parse_ext_band_list_tlv(&bad_rat).is_none());
+
+        // 2. Zero ARFCN in TLV 0x15 must be rejected cleanly.
+        let mut zero_arfcn = vec![1u8, RADIO_IF_NR5G];
+        zero_arfcn.extend_from_slice(&259u16.to_le_bytes());
+        zero_arfcn.extend_from_slice(&0u32.to_le_bytes());
+        zero_arfcn.extend_from_slice(&16u32.to_le_bytes());
+        assert!(parse_ext_band_list_tlv(&zero_arfcn).is_none());
+
+        // 3. Unknown/raw fallback band ID (999) or mismatched RAT/band (LTE + n41=259) rejected.
+        let mut unknown_band = vec![1u8, RADIO_IF_NR5G];
+        unknown_band.extend_from_slice(&999u16.to_le_bytes());
+        unknown_band.extend_from_slice(&521310u32.to_le_bytes());
+        assert!(parse_ext_band_list_tlv(&unknown_band).is_none());
+
+        let mut mismatched_rat_band = vec![1u8, RADIO_IF_LTE];
+        mismatched_rat_band.extend_from_slice(&259u16.to_le_bytes());
+        mismatched_rat_band.extend_from_slice(&521310u32.to_le_bytes());
+        assert!(parse_ext_band_list_tlv(&mismatched_rat_band).is_none());
+
+        // 4. Whole TLV is rejected if the second entry is invalid (no partial phantom SCCs).
+        let mut partial_bad = vec![2u8, RADIO_IF_NR5G];
+        partial_bad.extend_from_slice(&259u16.to_le_bytes());
+        partial_bad.extend_from_slice(&521310u32.to_le_bytes());
+        partial_bad.push(RADIO_IF_NR5G);
+        partial_bad.extend_from_slice(&999u16.to_le_bytes());
+        partial_bad.extend_from_slice(&525000u32.to_le_bytes());
+        assert!(parse_ext_band_list_tlv(&partial_bad).is_none());
+
+        // 5. Garbage 5-byte TLV 0x13 must NOT pollute bw_by_rat for valid PCC.
+        let mut garbage_bw = vec![1u8];
+        garbage_bw.extend_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        assert!(parse_ext_band_list_tlv(&garbage_bw).is_none());
+
+        let mut tlvs = base;
+        tlvs.push((0x13, garbage_bw));
+        tlvs.push((0x14, unknown_band));
+        tlvs.push((0x15, partial_bad));
+        let parsed = parse_rf_band_info_tlvs(&tlvs);
+        assert_eq!(parsed.len(), 1, "phantom SCCs must never be injected");
+        assert_eq!(parsed[0].arfcn, 501390);
+        assert_eq!(parsed[0].bandwidth_mhz(), Some(100.0));
     }
 }

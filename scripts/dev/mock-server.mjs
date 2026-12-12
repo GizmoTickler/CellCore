@@ -318,7 +318,18 @@ export function createMockServer({ dist = join(ROOT, "dist"), quiet = true } = {
         return;
       }
       if (path === "/api/v1/auth/totp/status") {
-        return json(res, 200, { enabled: false, pending: false, algorithm: "SHA1", digits: 6, periodSecs: 30, recoveryRemaining: 0, enrolledAt: null, elevated: false });
+        return json(res, 200, {
+          status: "ok",
+          enabled: false,
+          pending: false,
+          algorithm: "SHA1",
+          digits: 6,
+          periodSecs: 30,
+          recoveryCodesRemaining: 0,
+          enrolledAt: null,
+          stepUpActive: false,
+          stepUpTtlSecs: 600,
+        });
       }
       if (path === "/api/v1/cellular/capabilities") {
         return json(res, 200, {

@@ -2,15 +2,16 @@ import type { AuthStateResponse } from "@/types/cellcore";
 import { apiDeleteJson, apiFetch, apiPostJson, apiPutJson } from "./client";
 
 export interface TotpStatusResponse {
+  status?: string;
   enabled: boolean;
   pending: boolean;
   algorithm: string;
   digits: number;
   periodSecs: number;
-  recoveryRemaining: number;
+  recoveryCodesRemaining: number;
   enrolledAt: number | null;
-  elevated: boolean;
-  elevatedRemainingSecs?: number;
+  stepUpActive: boolean;
+  stepUpTtlSecs: number;
 }
 
 export interface TotpSetupResponse {
@@ -33,12 +34,15 @@ export const getTotpStatus = () => apiFetch<TotpStatusResponse>("/api/v1/auth/to
 export const setupTotp = (body: { algorithm?: "SHA1" | "SHA256" } = {}) =>
   apiPostJson<TotpSetupResponse>("/api/v1/auth/totp/setup", body);
 export const verifyTotp = (code: string) =>
-  apiPostJson<{ ok: boolean; enabled: boolean; elevated: boolean; usedRecoveryCode?: boolean }>(
-    "/api/v1/auth/totp/verify",
-    { code }
-  );
+  apiPostJson<{
+    status?: string;
+    enabled: boolean;
+    stepUpActive: boolean;
+    usedRecoveryCode?: boolean;
+    recoveryCodesRemaining?: number;
+  }>("/api/v1/auth/totp/verify", { code });
 export const disableTotp = (body: { code: string; confirm?: string }) =>
-  apiPostJson<{ ok: boolean; enabled: boolean }>("/api/v1/auth/totp/disable", body);
+  apiPostJson<{ status?: string; enabled: boolean }>("/api/v1/auth/totp/disable", body);
 
 export const getAcmeStatus = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/system/acme");
 export const saveAcmeConfig = (body: Record<string, unknown>) => apiPutJson<Record<string, unknown>>("/api/v1/system/acme", body);

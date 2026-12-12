@@ -509,6 +509,20 @@
         "dlBlerPct",
         "sinrDb"
       ]
+    },
+    "GET /api/v1/auth/totp/status": {
+      "keys": [
+        "status",
+        "enabled",
+        "pending",
+        "algorithm",
+        "digits",
+        "periodSecs",
+        "recoveryCodesRemaining",
+        "enrolledAt",
+        "stepUpActive",
+        "stepUpTtlSecs"
+      ]
     }
   },
   "requests": {
@@ -606,14 +620,17 @@
     { "file": "src/pages/vault/AdminOsSheets.tsx", "expr": "accQ.data", "endpoint": "GET /api/v1/admin/access" },
     { "file": "src/pages/dataplane/FirewallDhcpSheet.tsx", "expr": "lanQ.data", "endpoint": "GET /api/v1/dataplane/lan" },
     { "file": "src/pages/dataplane/FirewallDhcpSheet.tsx", "expr": "ifQ.data", "endpoint": "GET /api/v1/admin/network/interfaces" },
-    { "file": "src/pages/dataplane/FirewallDhcpSheet.tsx", "expr": "rtQ.data", "endpoint": "GET /api/v1/admin/network/routes" }
+    { "file": "src/pages/dataplane/FirewallDhcpSheet.tsx", "expr": "rtQ.data", "endpoint": "GET /api/v1/admin/network/routes" },
+    { "file": "src/pages/VaultOsPage.tsx", "expr": "totpQ.data", "endpoint": "GET /api/v1/auth/totp/status" },
+    { "file": "src/pages/wizard/WizardStepSecurity.tsx", "expr": "totpQ.data", "endpoint": "GET /api/v1/auth/totp/status" }
   ],
   "consumedFields": [
     { "domain": "phy-capacity", "files": ["src/pages/FlightDeckPage.tsx", "src/pages/flight/phy-format.ts", "src/pages/flight/CellularSiliconSchematic.tsx"], "fields": ["ipaState", "maxMimoLayers", "configuredCarriers", "configuredBwMhz", "scheduledMimoRank"] },
     { "domain": "notifications-3-sinks", "files": ["src/pages/vault/NotificationsPanel.tsx"], "fields": ["webhook", "ntfy", "email", "quiet", "kinds"] },
     { "domain": "acme-providers", "files": ["src/pages/vault/AcmePanel.tsx"], "fields": ["dnsProvider", "dnsCredentials", "eabKid", "route53", "porkbun", "rfc2136", "zonecore", "cloudflare"] },
     { "domain": "tower-finder", "files": ["src/pages/aim/AimSightlineMap.tsx", "src/pages/aim/TowerFinderControls.tsx"], "fields": ["activeTarget", "pinnedTowers", "serving", "bearingDeg", "cellmapperUrl"] },
-    { "domain": "data-usage-daily", "files": ["src/pages/flight/FlightHistoryCharts.tsx"], "fields": ["daily", "rxBytes", "txBytes"] }
+    { "domain": "data-usage-daily", "files": ["src/pages/flight/FlightHistoryCharts.tsx"], "fields": ["daily", "rxBytes", "txBytes"] },
+    { "domain": "totp-status", "files": ["src/lib/api/security.ts", "src/pages/vault/TotpPanel.tsx", "src/pages/VaultOsPage.tsx", "src/pages/wizard/WizardStepSecurity.tsx"], "fields": ["enabled", "recoveryCodesRemaining", "stepUpActive", "stepUpTtlSecs"] }
   ],
   "forbiddenPatterns": [
     { "pattern": "otaQ\\.data\\??\\.(?:currentVersion|latestVersion)\\b", "reason": "GET /api/v1/system/ota returns installedVersion/availableVersion, not currentVersion/latestVersion" },
@@ -621,6 +638,7 @@
     { "pattern": "sysQ\\.data\\??\\.(?:ntpEnabled|ntpServer|ntpServers)\\b", "reason": "GET /api/v1/admin/system nests NTP settings under sysQ.data.ntp.{enabled,server,servers}" },
     { "pattern": "rtQ\\.data\\??\\.routes\\b", "reason": "GET /api/v1/admin/network/routes returns { ipv4, ipv6, rules }, not { routes }" },
     { "pattern": "runNetInterfaceAction\\s*\\(\\s*\\{[^}]*\\binterface\\s*:", "reason": "POST /api/v1/admin/network/interfaces/action expects { name, action }, not { interface, action }" },
-    { "pattern": "runNetInterfaceAction\\s*\\(\\s*\\{[^}]*\\baction\\s*:\\s*[\"']restart[\"']", "reason": "POST /api/v1/admin/network/interfaces/action only accepts action 'up' | 'down' | 'renew', not 'restart'" }
+    { "pattern": "runNetInterfaceAction\\s*\\(\\s*\\{[^}]*\\baction\\s*:\\s*[\"']restart[\"']", "reason": "POST /api/v1/admin/network/interfaces/action only accepts action 'up' | 'down' | 'renew', not 'restart'" },
+    { "pattern": "\\.(?:recoveryRemaining|elevatedRemainingSecs)\\b", "reason": "GET /api/v1/auth/totp/status returns recoveryCodesRemaining, stepUpActive, and stepUpTtlSecs" }
   ]
 }

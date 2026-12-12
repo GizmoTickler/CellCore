@@ -25,9 +25,20 @@ export const sendSmsMessage = (body: Record<string, unknown>) => apiPostJson<Rec
 export const deleteSmsMessage = (body: Record<string, unknown>) => apiDeleteJson<Record<string, unknown>>("/api/v1/sms", body);
 
 export const getEvents = <T = Record<string, unknown>>(params = "") => apiFetch<T>(`/api/v1/events${params}`);
+export interface NotifyTestResult {
+  sink: string;
+  ok: boolean;
+  error?: string | null;
+}
+
+export interface NotifyTestResponse {
+  status?: string;
+  results?: NotifyTestResult[];
+}
+
 export const getNotifyConfig = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/notify");
 export const saveNotifyConfig = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/notify", body);
-export const testNotify = (body: Record<string, unknown> = {}) => apiPostJson<Record<string, unknown>>("/api/v1/notify/test", body);
+export const testNotify = (body: Record<string, unknown> = {}) => apiPostJson<NotifyTestResponse>("/api/v1/notify/test", body);
 
 export const startDiagJob = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/admin/diag/run", body);
 export const getDiagJob = <T = Record<string, unknown>>(id: string) =>

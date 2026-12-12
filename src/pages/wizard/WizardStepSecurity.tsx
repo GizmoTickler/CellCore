@@ -322,7 +322,7 @@ export function WizardStepSecurity() {
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-good/35 bg-good-soft/50 px-3.5 py-2.5 text-xs">
             <span className="inline-flex items-center gap-2 font-semibold text-good-ink">
               <ShieldCheck className="h-4 w-4" aria-hidden />
-              TOTP MFA is enrolled ({totpQ.data.recoveryRemaining} recovery codes remaining).
+              TOTP MFA is enrolled ({totpQ.data.recoveryCodesRemaining} recovery codes remaining).
             </span>
             <span className="text-muted">Manage or rotate credentials anytime in Vault &amp; OS.</span>
           </div>

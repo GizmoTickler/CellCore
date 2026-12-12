@@ -39,6 +39,8 @@ function formatVendor(vendor?: string, manufacturer?: string): string {
 export function WizardStepSilicon() {
   const qc = useQueryClient();
   const push = useToastStore((s) => s.push);
+  const setupRequired = useGatewayStore((s) => s.setupRequired);
+  const completeSetup = useGatewayStore((s) => s.completeSetup);
   const closeWizard = useGatewayStore((s) => s.closeWizard);
   const modem = useWsStore((s) => s.modem);
 
@@ -130,6 +132,27 @@ export function WizardStepSilicon() {
       }
     } catch (e) {
       push("SIM PIN unlock failed", "error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function onOpenEsimManager() {
+    if (busy != null) return;
+    setBusy("esim-nav");
+    try {
+      if (setupRequired === true) {
+        await completeSetup(false);
+      }
+      if (typeof window !== "undefined") {
+        const url = new URL(window.location.href);
+        if (url.searchParams.has("wizard")) {
+          url.searchParams.delete("wizard");
+          window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
+        }
+      }
+      closeWizard();
+      navigate("/network", "esim");
     } finally {
       setBusy(null);
     }
@@ -318,10 +341,8 @@ export function WizardStepSilicon() {
           action={
             <button
               type="button"
-              onClick={() => {
-                closeWizard();
-                navigate("/network", "esim");
-              }}
+              disabled={busy != null}
+              onClick={() => void onOpenEsimManager()}
               className="og-btn og-btn-ghost og-btn-sm"
             >
               <ExternalLink className="h-3.5 w-3.5" aria-hidden />

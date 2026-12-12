@@ -788,6 +788,30 @@ async fn profile_names_and_network_types_accept_benign_text() {
     let (s, v) = send(&t, Method::GET, "/api/v1/cellular/profiles", Value::Null).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["profiles"][0]["name"], "Mom's SIM", "{v}");
+
+    // Default SIM-less profiles (omitted or empty iccid) succeed with valid 3GPP PDP types,
+    // while non-empty invalid iccid ("*", short digits) and non-3GPP PDP ("IPV4") are refused.
+    for ok_body in [
+        json!({ "name": "Default SIM-less", "apn": "internet", "pdpType": "IPV4V6" }),
+        json!({ "name": "Default IPv4", "iccid": "", "apn": "fast.t-mobile.com", "pdpType": "IP" }),
+        json!({ "name": "Default IPv6", "iccid": "   ", "apn": "ims", "pdpType": "IPV6" }),
+    ] {
+        let (s, v) = post(&t, "/api/v1/cellular/profiles", ok_body.clone()).await;
+        assert_eq!(s, StatusCode::OK, "{ok_body}: {v}");
+    }
+    let (s, v) = send(&t, Method::GET, "/api/v1/cellular/profiles", Value::Null).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let names: Vec<&str> = v["profiles"].as_array().unwrap().iter().filter_map(|p| p["name"].as_str()).collect();
+    assert!(names.contains(&"Default SIM-less"), "{names:?}");
+    assert!(names.contains(&"Default IPv4"), "{names:?}");
+    for bad_body in [
+        json!({ "name": "Wildcard", "iccid": "*", "apn": "internet", "pdpType": "IPV4V6" }),
+        json!({ "name": "Short", "iccid": "12345", "apn": "internet", "pdpType": "IPV4V6" }),
+        json!({ "name": "BadPdp", "iccid": "", "apn": "internet", "pdpType": "IPV4" }),
+    ] {
+        let (s, v) = post(&t, "/api/v1/cellular/profiles", bad_body.clone()).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad_body}: {v}");
+    }
 }
 
 #[tokio::test]
