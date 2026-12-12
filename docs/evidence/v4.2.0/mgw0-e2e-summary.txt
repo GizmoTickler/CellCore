@@ -1,38 +1,38 @@
-status-desktop-dark.png
-rf-desktop-dark.png
-aim-desktop-dark.png
-dataplane-desktop-dark.png
-tunnels-desktop-dark.png
-vault-desktop-dark.png
-status-desktop-light.png
-rf-desktop-light.png
-aim-desktop-light.png
-dataplane-desktop-light.png
-tunnels-desktop-light.png
-vault-desktop-light.png
-status-phone-dark.png
-rf-phone-dark.png
-aim-phone-dark.png
-dataplane-phone-dark.png
-tunnels-phone-dark.png
-vault-phone-dark.png
-status-phone-light.png
-rf-phone-light.png
-aim-phone-light.png
-dataplane-phone-light.png
-tunnels-phone-light.png
-vault-phone-light.png
+status-phone-light.png (159760 B, sha256:374ca8190584)
+radio-phone-light.png (154022 B, sha256:4793067825ca)
+aim-phone-light.png (130626 B, sha256:03046eafa4f1)
+network-phone-light.png (179836 B, sha256:d4b97daffb46)
+tunnels-phone-light.png (199895 B, sha256:c2216b4065bf)
+appliance-phone-light.png (233256 B, sha256:ee4907e8fea6)
+status-phone-dark.png (166330 B, sha256:b03218e8218b)
+radio-phone-dark.png (159844 B, sha256:85f8d3b90c25)
+aim-phone-dark.png (136338 B, sha256:03a37ce04689)
+network-phone-dark.png (188860 B, sha256:10d855d61ccb)
+tunnels-phone-dark.png (206899 B, sha256:3105232606f1)
+appliance-phone-dark.png (242275 B, sha256:4b5c40f9d3ca)
+status-desktop-light.png (144631 B, sha256:20fd7e1cc945)
+radio-desktop-light.png (109504 B, sha256:7ee05f3ae9c7)
+aim-desktop-light.png (80078 B, sha256:dbe03c3c4903)
+network-desktop-light.png (190681 B, sha256:9749277b17b5)
+tunnels-desktop-light.png (170483 B, sha256:fa01b72e76a9)
+appliance-desktop-light.png (205823 B, sha256:e30308de556d)
+status-desktop-dark.png (148239 B, sha256:d536e151696d)
+radio-desktop-dark.png (111383 B, sha256:99546a6bc778)
+aim-desktop-dark.png (82001 B, sha256:cbbb70e7fad0)
+network-desktop-dark.png (195646 B, sha256:8f72904ddfcc)
+tunnels-desktop-dark.png (175004 B, sha256:d8dc2fcf0207)
+appliance-desktop-dark.png (210968 B, sha256:fb925987c9b9)
 
 == perf
 {
   "signInCold": {
-    "fcp_ms": 244,
-    "fcp_min_ms": 236,
-    "fcp_max_ms": 284,
-    "password_field_ms": 576.9,
-    "load_ms": 181.8,
-    "bytes": 188821,
-    "sw_controlling_after_load": 3,
+    "fcp_ms": 248,
+    "fcp_min_ms": 212,
+    "fcp_max_ms": 436,
+    "password_field_ms": 603.9,
+    "load_ms": 198.9,
+    "bytes": 188861,
+    "sw_controlling_after_load": 5,
     "resources_first_sample": [
       {
         "path": "/",
@@ -43,12 +43,12 @@ vault-phone-light.png
         "bytes": 1226
       },
       {
-        "path": "/assets/index-D1kWpxZZ.css",
+        "path": "/assets/index-EgIimB1C.css",
         "status": 200,
         "sw": false,
         "cache": false,
         "enc": "br",
-        "bytes": 8509
+        "bytes": 8538
       },
       {
         "path": "/theme-init.js",
@@ -64,7 +64,7 @@ vault-phone-light.png
         "sw": false,
         "cache": false,
         "enc": "",
-        "bytes": 48345
+        "bytes": 48336
       },
       {
         "path": "/assets/jetbrains-mono-latin-wght-normal-B9CIFXIH.woff2",
@@ -72,7 +72,15 @@ vault-phone-light.png
         "sw": false,
         "cache": false,
         "enc": "",
-        "bytes": 40484
+        "bytes": 40494
+      },
+      {
+        "path": "/assets/index-BE0Yb9Ym.js",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "br",
+        "bytes": 14525
       },
       {
         "path": "/manifest.webmanifest",
@@ -83,14 +91,6 @@ vault-phone-light.png
         "bytes": 888
       },
       {
-        "path": "/assets/index-D6Kzv6o-.js",
-        "status": 200,
-        "sw": false,
-        "cache": false,
-        "enc": "br",
-        "bytes": 14515
-      },
-      {
         "path": "/assets/vendor-CYIcJgok.js",
         "status": 200,
         "sw": false,
@@ -99,20 +99,20 @@ vault-phone-light.png
         "bytes": 60074
       },
       {
-        "path": "/assets/LoginPage-C7gUsyZe.js",
-        "status": 200,
-        "sw": false,
-        "cache": false,
-        "enc": "br",
-        "bytes": 2287
-      },
-      {
         "path": "/assets/link-verdict-DIviEFEd.js",
         "status": 200,
         "sw": false,
         "cache": false,
         "enc": "br",
-        "bytes": 2147
+        "bytes": 2170
+      },
+      {
+        "path": "/assets/LoginPage-goLKLkYJ.js",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "br",
+        "bytes": 2287
       },
       {
         "path": "/assets/OrbitalPrimitives-DtiGkDBE.js",
@@ -155,16 +155,16 @@ vault-phone-light.png
         "bytes": 64
       }
     ],
-    "n": 3
+    "n": 5
   },
   "signInWarm": {
     "fcp_ms": 144,
-    "fcp_min_ms": 136,
-    "fcp_max_ms": 148,
-    "password_field_ms": 478.6,
-    "load_ms": 103.1,
+    "fcp_min_ms": 140,
+    "fcp_max_ms": 152,
+    "password_field_ms": 474.1,
+    "load_ms": 105.2,
     "bytes": 302,
-    "sw_controlling_after_load": 3,
+    "sw_controlling_after_load": 5,
     "resources_first_sample": [
       {
         "path": "/",
@@ -175,7 +175,7 @@ vault-phone-light.png
         "bytes": 0
       },
       {
-        "path": "/assets/index-D1kWpxZZ.css",
+        "path": "/assets/index-EgIimB1C.css",
         "status": 200,
         "sw": true,
         "cache": true,
@@ -199,7 +199,7 @@ vault-phone-light.png
         "bytes": 0
       },
       {
-        "path": "/assets/index-D6Kzv6o-.js",
+        "path": "/assets/index-BE0Yb9Ym.js",
         "status": 200,
         "sw": true,
         "cache": true,
@@ -231,7 +231,7 @@ vault-phone-light.png
         "bytes": 47
       },
       {
-        "path": "/assets/LoginPage-C7gUsyZe.js",
+        "path": "/assets/LoginPage-goLKLkYJ.js",
         "status": 200,
         "sw": true,
         "cache": true,
@@ -268,7 +268,7 @@ vault-phone-light.png
         "sw": false,
         "cache": false,
         "enc": "",
-        "bytes": 98
+        "bytes": 75
       },
       {
         "path": "/api/v1/public/preview",
@@ -279,24 +279,23 @@ vault-phone-light.png
         "bytes": 64
       }
     ],
-    "n": 3
+    "n": 5
   },
   "signIn": {
-    "submit_to_status_rendered_ms": 455.2,
-    "submit_to_first_rf_snapshot_ms_wallclock": 466,
-    "ws_open_to_first_frame_ms": 0.9,
-    "ws_open_to_first_rf_snapshot_ms": 0.9,
-    "status_http_bytes_first_3s": 17177,
-    "ws_frames_first_3s": 16,
-    "ws_payload_bytes_first_3s": 11641,
+    "submit_to_status_rendered_ms": 451.4,
+    "submit_to_first_rf_snapshot_ms_wallclock": 459,
+    "ws_open_to_first_frame_ms": 2,
+    "ws_open_to_first_rf_snapshot_ms": 2,
+    "status_http_bytes_first_3s": 17202,
+    "ws_frames_first_3s": 14,
+    "ws_payload_bytes_first_3s": 11743,
     "ws_channels": [
       "rf_snapshot",
       "network-monitor",
       "uptime",
       "memory",
       "device_uptime",
-      "ping",
-      "failover"
+      "ping"
     ],
     "status_resources": [
       {
@@ -308,7 +307,7 @@ vault-phone-light.png
         "bytes": 219
       },
       {
-        "path": "/assets/overlay-CT2H7cm_.js",
+        "path": "/assets/overlay-DRYDnFgx.js",
         "status": 200,
         "sw": true,
         "cache": false,
@@ -316,12 +315,20 @@ vault-phone-light.png
         "bytes": 0
       },
       {
-        "path": "/assets/AuthedApp-BzfRahvG.js",
+        "path": "/assets/AuthedApp-BuuEroHP.js",
         "status": 200,
         "sw": true,
         "cache": false,
         "enc": "br",
         "bytes": 0
+      },
+      {
+        "path": "/api/v1/bootstrap",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "gzip",
+        "bytes": 6815
       },
       {
         "path": "/api/v1/failover",
@@ -332,20 +339,12 @@ vault-phone-light.png
         "bytes": 375
       },
       {
-        "path": "/api/v1/bootstrap",
-        "status": 200,
-        "sw": false,
-        "cache": false,
-        "enc": "gzip",
-        "bytes": 6766
-      },
-      {
         "path": "/api/v1/events",
         "status": 200,
         "sw": false,
         "cache": false,
         "enc": "gzip",
-        "bytes": 1617
+        "bytes": 1593
       },
       {
         "path": "/assets/format-DwwUR8V9.js",
@@ -356,7 +355,7 @@ vault-phone-light.png
         "bytes": 0
       },
       {
-        "path": "/assets/FlightDeckPage-DwIjZVhe.js",
+        "path": "/assets/FlightDeckPage-Clxwo4or.js",
         "status": 200,
         "sw": true,
         "cache": false,
@@ -369,7 +368,7 @@ vault-phone-light.png
         "sw": false,
         "cache": false,
         "enc": "",
-        "bytes": 2385
+        "bytes": 2408
       },
       {
         "path": "/api/v1/system/firmware-ab",
@@ -377,7 +376,15 @@ vault-phone-light.png
         "sw": false,
         "cache": false,
         "enc": "gzip",
-        "bytes": 2856
+        "bytes": 2833
+      },
+      {
+        "path": "/api/v1/failover",
+        "status": 200,
+        "sw": false,
+        "cache": false,
+        "enc": "",
+        "bytes": 375
       },
       {
         "path": "/api/v1/dataplane/phy-capacity",
@@ -394,14 +401,6 @@ vault-phone-light.png
         "cache": false,
         "enc": "",
         "bytes": 391
-      },
-      {
-        "path": "/api/v1/failover",
-        "status": 200,
-        "sw": false,
-        "cache": false,
-        "enc": "",
-        "bytes": 375
       },
       {
         "path": "/api/v1/network/data-usage/cycle",
@@ -428,31 +427,7 @@ vault-phone-light.png
         "bytes": 597
       },
       {
-        "path": "/assets/lock-CVkxQqhX.js",
-        "status": 200,
-        "sw": true,
-        "cache": false,
-        "enc": "br",
-        "bytes": 0
-      },
-      {
-        "path": "/assets/RfStudioPage-CPU5o0GQ.js",
-        "status": 200,
-        "sw": true,
-        "cache": false,
-        "enc": "br",
-        "bytes": 0
-      },
-      {
-        "path": "/assets/MimoOscilloscope-w2vY1BWg.js",
-        "status": 200,
-        "sw": true,
-        "cache": false,
-        "enc": "br",
-        "bytes": 0
-      },
-      {
-        "path": "/assets/AntennaAimPage-DReJR8UQ.js",
+        "path": "/assets/RfStudioPage-KdyhEvOi.js",
         "status": 200,
         "sw": true,
         "cache": false,
@@ -461,6 +436,22 @@ vault-phone-light.png
       },
       {
         "path": "/assets/sliders-vertical-NMRIztkn.js",
+        "status": 200,
+        "sw": true,
+        "cache": false,
+        "enc": "br",
+        "bytes": 0
+      },
+      {
+        "path": "/assets/MimoOscilloscope-DtAY_nCR.js",
+        "status": 200,
+        "sw": true,
+        "cache": false,
+        "enc": "br",
+        "bytes": 0
+      },
+      {
+        "path": "/assets/lock-CVkxQqhX.js",
         "status": 200,
         "sw": true,
         "cache": false,
@@ -484,7 +475,7 @@ vault-phone-light.png
         "bytes": 0
       },
       {
-        "path": "/assets/DataplaneEdgePage-3amsgHS5.js",
+        "path": "/assets/DataplaneEdgePage-Dkd7YyEa.js",
         "status": 200,
         "sw": true,
         "cache": false,
@@ -492,7 +483,7 @@ vault-phone-light.png
         "bytes": 0
       },
       {
-        "path": "/assets/MeshTunnelsPage-2LxlvDMB.js",
+        "path": "/assets/AntennaAimPage-CV1TOLdw.js",
         "status": 200,
         "sw": true,
         "cache": false,
@@ -500,7 +491,15 @@ vault-phone-light.png
         "bytes": 0
       },
       {
-        "path": "/assets/VaultOsPage-B_K_-aU9.js",
+        "path": "/assets/MeshTunnelsPage-CvJ75QGB.js",
+        "status": 200,
+        "sw": true,
+        "cache": false,
+        "enc": "br",
+        "bytes": 0
+      },
+      {
+        "path": "/assets/VaultOsPage-D2OxpT_1.js",
         "status": 200,
         "sw": true,
         "cache": false,
@@ -568,6 +567,21 @@ vault-phone-light.png
         "rat": null
       }
     }
+  },
+  "hold": {
+    "seconds": 10,
+    "ws_frames": 24,
+    "ws_payload_bytes": 17559,
+    "daemon_pids": [
+      "29347"
+    ],
+    "cpu_ticks": 49,
+    "wall_s": 10.2,
+    "cpu_pct_one_core": 4.8,
+    "rss_kb_start": 11856,
+    "rss_kb_end": 11888,
+    "hwm_kb": 11960,
+    "threads": 8
   }
 }
 
@@ -576,7 +590,11 @@ vault-phone-light.png
 == issues (0)
 
 == view notes
-aim-desktop-dark.png: alert: Fast-RF alignment lease errorFailed to fetchRetry
-aim-desktop-light.png: alert: Fast-RF alignment lease errorFailed to fetchRetry
-aim-phone-dark.png: alert: Fast-RF alignment lease errorFailed to fetchRetry
 aim-phone-light.png: alert: Fast-RF alignment lease errorFailed to fetchRetry
+appliance-phone-light.png: text contains "null in "lar encryption RAT-9 · EEA0 (Null) (no null-cipher alert) SDX75 A/B Firmware Banks""
+aim-phone-dark.png: alert: Fast-RF alignment lease errorFailed to fetchRetry
+appliance-phone-dark.png: text contains "null in "lar encryption RAT-9 · EEA0 (Null) (no null-cipher alert) SDX75 A/B Firmware Banks""
+aim-desktop-light.png: alert: Fast-RF alignment lease errorFailed to fetchRetry
+appliance-desktop-light.png: text contains "null in "lar encryption RAT-9 · EEA0 (Null) (no null-cipher alert) SDX75 A/B Firmware Banks""
+aim-desktop-dark.png: alert: Fast-RF alignment lease errorFailed to fetchRetry
+appliance-desktop-dark.png: text contains "null in "lar encryption RAT-9 · EEA0 (Null) (no null-cipher alert) SDX75 A/B Firmware Banks""
