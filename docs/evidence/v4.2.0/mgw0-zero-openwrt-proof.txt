@@ -1,0 +1,299 @@
+=== 1. NETWORK.JSON & STATIC ROUTES ACROSS RESTART ===
+{
+  "dhcp": {
+    "dnsServers": [],
+    "domain": "lan",
+    "enabled": false,
+    "endIp": "192.168.1.200",
+    "leaseSecs": 43200,
+    "reservations": [
+      {
+        "hostname": "sc01",
+        "id": "uci-res-0",
+        "ip": "192.168.228.2",
+        "mac": "70:E4:22:84:F9:7A"
+      }
+    ],
+    "startIp": "192.168.1.100"
+  },
+  "dnsServers": [
+    "10.53.53.53",
+    "10.53.53.54"
+  ],
+  "ippt": {
+    "enabled": false,
+    "leaseSecs": 90,
+    "mac": "auto"
+  },
+  "lanIface": "br-lan",
+  "lanIp": "192.168.228.1",
+  "lanPrefix": 22,
+  "staticRoutes": [
+    {
+      "enabled": true,
+      "gateway": null,
+      "id": "uci-rt-17",
+      "interface": "wan",
+      "metric": null,
+      "name": "Imported 0.0.0.0/0",
+      "target": "0.0.0.0/0"
+    },
+    {
+      "enabled": true,
+      "gateway": null,
+      "id": "uci-rt-18",
+      "interface": "wan",
+      "metric": null,
+      "name": "Imported 192.0.0.30",
+      "target": "192.0.0.30/32"
+    },
+    {
+      "enabled": true,
+      "gateway": null,
+      "id": "uci-rt-22",
+      "interface": "wan_v6",
+      "metric": null,
+      "name": "Imported ::/0",
+      "target": "::/0"
+    },
+    {
+      "enabled": true,
+      "gateway": null,
+      "id": "uci-rt-23",
+      "interface": "wan_v6",
+      "metric": null,
+      "name": "Imported fd00:976a::9",
+      "target": "fd00:976a::9/32"
+    },
+    {
+      "enabled": true,
+      "gateway": null,
+      "id": "uci-rt-24",
+      "interface": "wan_v6",
+      "metric": null,
+      "name": "Imported fd00:976a::10",
+      "target": "fd00:976a::10/32"
+    },
+    {
+      "enabled": true,
+      "gateway": "192.168.228.2",
+      "id": "uci-rt-25",
+      "interface": "lan",
+      "metric": 10,
+      "name": "Imported 192.168.0.0",
+      "target": "192.168.0.0/16"
+    },
+    {
+      "enabled": true,
+      "gateway": "192.168.228.2",
+      "id": "uci-rt-26",
+      "interface": "lan",
+      "metric": 20,
+      "name": "Imported 10.0.0.0",
+      "target": "10.0.0.0/8"
+    },
+    {
+      "enabled": true,
+      "gateway": "192.168.228.2",
+      "id": "uci-rt-27",
+      "interface": "lan",
+      "metric": 500,
+      "name": "Imported 0.0.0.0",
+      "target": "0.0.0.0/0"
+    }
+  ]
+}--- BEFORE RESTART ---
+default via 192.168.228.2 dev br-lan proto static metric 500 
+10.0.0.0/8 via 192.168.228.2 dev br-lan proto static metric 20 
+169.254.21.0/24 dev ecm0 proto kernel scope link src 169.254.21.1 linkdown 
+169.254.22.0/24 dev eth0 proto kernel scope link src 169.254.22.1 
+192.168.0.0/16 via 192.168.228.2 dev br-lan proto static metric 10 
+192.168.228.0/22 dev br-lan proto kernel scope link src 192.168.228.1 
+ok=1 version=4.2.0 pid=4657 wan_up=0 iface=none
+--- AFTER RESTART ---
+default via 192.168.228.2 dev br-lan proto static metric 500 
+10.0.0.0/8 via 192.168.228.2 dev br-lan proto static metric 20 
+169.254.21.0/24 dev ecm0 proto kernel scope link src 169.254.21.1 linkdown 
+169.254.22.0/24 dev eth0 proto kernel scope link src 169.254.22.1 
+192.168.0.0/16 via 192.168.228.2 dev br-lan proto static metric 10 
+192.168.228.0/22 dev br-lan proto kernel scope link src 192.168.228.1 
+=== 2. HTTPS & GTS ECDSA P-384 TLS CERT ===
+        Issuer: C=US, O=Google Trust Services, CN=WR1
+            Not Before: Dec 11 21:18:42 2026 GMT
+            Not After : Mar 11 21:18:41 2027 GMT
+        Subject: CN=mgateway0.achva.casa
+            Public Key Algorithm: id-ecPublicKey
+                ASN1 OID: secp384r1
+{"authenticated":false,"state":"invalid"}
+=== 3. NFTABLES, STOPPED UHTTPD/RPCD, QUALCOMM DAEMONS, SFE==0 ===
+--- NFT TABLES ---
+table inet fw4
+table ip nat
+table ip filter
+table ip mangle
+table ip6 nat
+table ip6 filter
+table ip6 mangle
+table inet cellcore
+--- TABLE INET CELLCORE ---
+table inet cellcore {
+	chain input {
+		type filter hook input priority filter; policy drop;
+		iifname "lo" accept
+		ct state invalid drop
+		ct state { established, related } accept
+		iifname { "br-lan*", "eth0", "eth1" } meta l4proto { icmp, ipv6-icmp } accept comment "cellcore:lan-icmp"
+		iifname { "br-lan*", "eth0", "eth1" } udp dport { 53, 67, 68 } accept comment "cellcore:lan-dns-dhcp"
+		iifname { "br-lan*", "eth0", "eth1" } tcp dport { 53, 80, 443 } accept comment "cellcore:lan-mgmt"
+		iifname { "br-lan*", "eth0", "eth1" } tcp dport 22 accept comment "cellcore:lan-ssh"
+		iifname { "br-lan*", "eth0", "eth1" } accept comment "cellcore:lan-default"
+		iifname { "ccmni*", "rmnet_data*", "usb_rmnet*", "wwan*" } icmp type { destination-unreachable, time-exceeded, parameter-problem } accept
+		iifname { "ccmni*", "rmnet_data*", "usb_rmnet*", "wwan*" } icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept
+		iifname { "ccmni*", "rmnet_data*", "usb_rmnet*", "wwan*" } meta nfproto ipv6 udp sport 547 udp dport 546 accept
+		iifname { "ccmni*", "rmnet_data*", "usb_rmnet*", "wwan*" } drop comment "cellcore:wan-default-drop"
+	}
+
+	chain forward {
+		type filter hook forward priority filter; policy drop;
+		ct state invalid drop
+		oifname { "ccmni*", "rmnet_data*", "usb_rmnet*", "wwan*" } tcp flags syn tcp option maxseg size set rt mtu comment "cellcore:mss-clamp-out"
+		iifname { "ccmni*", "rmnet_data*", "usb_rmnet*", "wwan*" } tcp flags syn tcp option maxseg size set rt mtu comment "cellcore:mss-clamp-in"
+		ct state { established, related } accept
+		ct status dnat accept comment "cellcore:allow-dnat"
+		iifname { "br-lan*", "eth0", "eth1" } oifname { "ccmni*", "rmnet_data*", "usb_rmnet*", "wwan*" } accept comment "cellcore:lan-to-wan"
+	}
+
+	chain output {
+		type filter hook output priority filter; policy accept;
+	}
+
+	chain prerouting {
+		type nat hook prerouting priority dstnat; policy accept;
+	}
+
+	chain postrouting {
+		type nat hook postrouting priority srcnat; policy accept;
+		oifname { "ccmni*", "rmnet_data*", "usb_rmnet*", "wwan*" } masquerade comment "cellcore:wan-masquerade"
+	}
+}
+--- UHTTPD / RPCD (expect 0) ---
+NONE_RUNNING_OK
+--- QUALCOMM BASEBAND DAEMONS ---
+ 3509 root     {ipacm} /sbin/ujail -t 5 -n ipacm -U radio -G radio -C /etc/capabilities/ipacm.json -- /usr/bin/ipacm
+ 3514 radio    /usr/bin/ipacm
+ 3567 radio    /usr/bin/ipacmdiag
+ 4105 root     /usr/bin/ssreq_server
+ 9697 root     /usr/bin/ql_remotefs_service
+10763 root     {ethagent} /sbin/ujail -t 5 -n ethagent -U radio -G radio -C /etc/capabilities/ethagent.json -- /usr/bin/ethagent
+10767 radio    /usr/bin/ethagent
+11675 root     /usr/bin/qmi_shutdown_modem
+--- SFE MODULES ---
+sfe_modules=0
+=== 4. ZERO /SBIN/UCI & UBUS + 50x R10-MODEM-CTL STATUS (0 AT DELTA) ===
+--- CELLCTL FIREWALL / LAN / DHCP ---
+{"config":{"dmzIp":null,"enabled":true,"hwOffloadMode":"ipa","lanSafeGuard":true,"natMasquerade":true,"portForwards":[],"rules":[{"action":"accept","direction":"wan_in","dstCidr":null,"dstPort":null,"enabled":false,"id":"uci-rule-7","name":"Allow-ICMP-Input","proto":"icmp","srcCidr":null},{"action":"accept","direction":"lan_forward","dstCidr":null,"dstPort":null,"enabled":false,"id":"uci-rule-8","name":"Allow-ICMP-Forward","proto":"icmp","srcCidr":null},{"action":"accept","direction":"wan_in","dstCidr":null,"dstPort":null,"enabled":false,"id":"uci-rule-9","name":"Allow-ICMPv6-Input","proto":"icmp","srcCidr":null},{"action":"accept","direction":"lan_forward","dstCidr":null,"dstPort":null,"enabled":false,"id":"uci-rule-10","name":"Allow-ICMPv6-Forward","proto":"icmp","srcCidr":null},{"action":"accept","direction":"wan_in","dstCidr":null,"dstPort":null,"enabled":false,"id":"uci-rule-11","name":"Allow-TCP-Input","proto":"tcp","srcCidr":null},{"action":"accept","direction":"lan_forward","dstCidr":null,"dstPort":null,"enabled":false,"id":"uci-rule-12","name":"Allow-TCP-Forward","proto":"tcp","srcCidr":null},{"action":"accept","direction":"wan_in","dstCidr":null,"dstPort":null,"enabled":false,"id":"uci-rule-13","name":"Allow-TCP-v6-Input","proto":"tcp","srcCidr":null},{"action":"accept","direction":"lan_forward","dstCidr":null,"dstPort":null,"enabled":false,"id":"uci-rule-14","name":"Allow-TCP-v6-Forward","proto":"tcp","srcCidr":null},{"action":"accept","direction":"wan_in","dstCidr":null,"dstPort":null,"enabled":false,"id":"uci-rule-15","name":"Allow-UDP-Input","proto":"udp","srcCidr":null},{"action":"accept","direction":"lan_forward","dstCidr":null,"dstPort":null,"enabled":false,"id":"uci-rule-16","name":"Allow-UDP-Forward","proto":"udp","srcCidr":null},{"action":"accept","direction":"wan_in","dstCidr":null,"dstPort":null,"enabled":false,"id":"uci-rule-17","name":"Allow-UDP-V6-Input","proto":"udp","srcCidr":null},{"action":"accept","direction":"lan_forward","dstCidr":null,"dstPort":null,"enabled":false,"id":"uci-rule-18","name":"Allow-UDP-V6-Forward","proto":"udp","srcCidr":null}],"sshAllowLan":true,"sshPort":22,"tcpMssClamp":true,"wanDefaultDrop":true},"ok":true,"pendingRevert":{"expiresAt":null,"pending":false,"remainingSecs":0},"table":"inet cellcore"}
+{"dnsServers":["10.53.53.53","10.53.53.54"],"ippt":{"enabled":false,"leaseSecs":90,"mac":"auto"},"lanIface":"br-lan","lanIp":"192.168.228.1","lanPrefix":22,"learnedIpptMac":null,"ok":true,"staticRoutes":[{"enabled":true,"gateway":null,"id":"uci-rt-17","interface":"wan","metric":null,"name":"Imported 0.0.0.0/0","target":"0.0.0.0/0"},{"enabled":true,"gateway":null,"id":"uci-rt-18","interface":"wan","metric":null,"name":"Imported 192.0.0.30","target":"192.0.0.30/32"},{"enabled":true,"gateway":null,"id":"uci-rt-22","interface":"wan_v6","metric":null,"name":"Imported ::/0","target":"::/0"},{"enabled":true,"gateway":null,"id":"uci-rt-23","interface":"wan_v6","metric":null,"name":"Imported fd00:976a::9","target":"fd00:976a::9/32"},{"enabled":true,"gateway":null,"id":"uci-rt-24","interface":"wan_v6","metric":null,"name":"Imported fd00:976a::10","target":"fd00:976a::10/32"},{"enabled":true,"gateway":"192.168.228.2","id":"uci-rt-25","interface":"lan","metric":10,"name":"Imported 192.168.0.0","target":"192.168.0.0/16"},{"enabled":true,"gateway":"192.168.228.2","id":"uci-rt-26","interface":"lan","metric":20,"name":"Imported 10.0.0.0","target":"10.0.0.0/8"},{"enabled":true,"gateway":"192.168.228.2","id":"uci-rt-27","interface":"lan","metric":500,"name":"Imported 0.0.0.0","target":"0.0.0.0/0"}]}
+{"dhcp":{"dnsServers":[],"domain":"lan","enabled":false,"endIp":"192.168.1.200","leaseSecs":43200,"reservations":[{"hostname":"sc01","id":"uci-res-0","ip":"192.168.228.2","mac":"70:E4:22:84:F9:7A"}],"startIp":"192.168.1.100"},"leases":[],"ok":true}
+--- 50x r10-modem-ctl status AT DELTA ---
+at_before= at_after= at_delta=0
+--- VmRSS ---
+VmSize:	   29116 kB
+VmRSS:	   10716 kB
+Threads:	9
+
+=== 5. LIVE QMI_DMS / QMI_UIM / QMI_PDC + 50x STATUS & 60s WATCHED WS AT DELTA ===
+
+=== 5. LIVE QMI_DMS / QMI_UIM / QMI_PDC + 50x STATUS & 60s WATCHED WS AT DELTA ===
+QMI_DMS_CAPABILITIES: {
+  "atPort": "/dev/smd11",
+  "firmwareRev": "RM551EGL00AAR02A02M8G",
+  "imei": "351366*********94",
+  "manufacturer": "Quectel",
+  "model": "RM551E-GL",
+  "supportedLteBands": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    7,
+    8,
+    12,
+    13,
+    14,
+    17,
+    18,
+    19,
+    20,
+    25,
+    26,
+    28,
+    29,
+    30,
+    32,
+    34,
+    38,
+    39,
+    40,
+    41,
+    42,
+    43,
+    46,
+    48,
+    66,
+    70,
+    71
+  ],
+  "supportedNr5gBands": [
+    1,
+    2,
+    3,
+    5,
+    7,
+    8,
+    12,
+    13,
+    14,
+    18,
+    20,
+    25,
+    26,
+    28,
+    29,
+    30,
+    38,
+    40,
+    41,
+    48,
+    53,
+    66,
+    70,
+    71,
+    75,
+    77,
+    78,
+    79,
+    91,
+    92,
+    93,
+    94,
+    257,
+    258,
+    260,
+    261
+  ],
+  "supportsAbSlots": true,
+  "supportsCellLock": true,
+  "supportsPdcMbn": true,
+  "supportsQnwcfg": true,
+  "vendor": "quectel",
+  "version": "4.2.0"
+}
+QMI_UIM_QRTR_RADIO: {}
+QMI_PDC_MBN_COUNT: 25
+QMI_PDC_SAMPLE: [{"activated":true,"date":"","index":0,"name":"Commercial-TMO","selected":true,"version":"0x0A01050F"},{"activated":false,"date":"","index":1,"name":"ROW_Commercial","selected":false,"version":"0x0A010809"},{"activated":false,"date":"","index":2,"name":"TEF_Spain_Commercial","selected":false,"version":"0x0A010C00"},{"activated":false,"date":"","index":3,"name":"FirstNet","selected":false,"version":"0x0A015300"},{"activated":false,"date":"","index":4,"name":"Rogers_Canada","selected":false,"version":"0x0A014800"}]
+STATUS_50X_AT_DELTA: before=42 after=42 delta=0
+WATCHED_WS_60S_AT_DELTA: frames=153 before=45 after=90 delta=45
+
+=== 6. FINAL POST-FIX 60s WATCHED WS AT DELTA ===
+FINAL_WATCHED_WS_60S_AT_DELTA: frames=158 before=33 after=33 delta=0
