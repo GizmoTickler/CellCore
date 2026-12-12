@@ -1,15 +1,15 @@
 {
   "base": "https://mgateway0.achva.casa",
-  "startedAt": "2026-12-12T20:05:49.865Z",
+  "startedAt": "2026-12-12T21:38:23.609Z",
   "perf": {
     "signInCold": {
-      "fcp_ms": 224,
-      "fcp_min_ms": 212,
-      "fcp_max_ms": 268,
-      "password_field_ms": 563.5,
-      "load_ms": 176.5,
-      "bytes": 190166,
-      "sw_controlling_after_load": 3,
+      "fcp_ms": 248,
+      "fcp_min_ms": 216,
+      "fcp_max_ms": 276,
+      "password_field_ms": 587.2,
+      "load_ms": 183.1,
+      "bytes": 190448,
+      "sw_controlling_after_load": 5,
       "resources_first_sample": [
         {
           "path": "/",
@@ -17,15 +17,15 @@
           "sw": false,
           "cache": false,
           "enc": "gzip",
-          "bytes": 1233
+          "bytes": 1232
         },
         {
-          "path": "/assets/index-JMzG3JE3.css",
+          "path": "/assets/index-Cdyxsu1D.css",
           "status": 200,
           "sw": false,
           "cache": false,
           "enc": "br",
-          "bytes": 9323
+          "bytes": 9532
         },
         {
           "path": "/theme-init.js",
@@ -36,12 +36,20 @@
           "bytes": 647
         },
         {
+          "path": "/assets/index-BIK-LsD_.js",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "br",
+          "bytes": 14981
+        },
+        {
           "path": "/assets/jetbrains-mono-latin-wght-normal-B9CIFXIH.woff2",
           "status": 200,
           "sw": false,
           "cache": false,
           "enc": "",
-          "bytes": 40494
+          "bytes": 40493
         },
         {
           "path": "/assets/inter-latin-wght-normal-Dx4kXJAl.woff2",
@@ -50,14 +58,6 @@
           "cache": false,
           "enc": "",
           "bytes": 48336
-        },
-        {
-          "path": "/assets/index-UNjHAsJm.js",
-          "status": 200,
-          "sw": false,
-          "cache": false,
-          "enc": "br",
-          "bytes": 14930
         },
         {
           "path": "/manifest.webmanifest",
@@ -81,15 +81,15 @@
           "sw": false,
           "cache": false,
           "enc": "br",
-          "bytes": 2145
+          "bytes": 2168
         },
         {
-          "path": "/assets/LoginPage-Cb0GAVVF.js",
+          "path": "/assets/LoginPage-rRLqG81z.js",
           "status": 200,
           "sw": false,
           "cache": false,
           "enc": "br",
-          "bytes": 2286
+          "bytes": 2287
         },
         {
           "path": "/assets/OrbitalPrimitives-9DqhQ303.js",
@@ -100,6 +100,14 @@
           "bytes": 9829
         },
         {
+          "path": "/api/v1/auth/status",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "",
+          "bytes": 113
+        },
+        {
           "path": "/login-logo.svg",
           "status": 200,
           "sw": false,
@@ -108,12 +116,12 @@
           "bytes": 814
         },
         {
-          "path": "/api/v1/auth/status",
+          "path": "/login-logo.svg",
           "status": 200,
           "sw": false,
           "cache": false,
-          "enc": "",
-          "bytes": 113
+          "enc": "br",
+          "bytes": 47
         },
         {
           "path": "/login-logo.svg",
@@ -132,16 +140,16 @@
           "bytes": 64
         }
       ],
-      "n": 3
+      "n": 5
     },
     "signInWarm": {
       "fcp_ms": 136,
-      "fcp_min_ms": 132,
-      "fcp_max_ms": 144,
-      "password_field_ms": 470.4,
-      "load_ms": 97.9,
-      "bytes": 325,
-      "sw_controlling_after_load": 3,
+      "fcp_min_ms": 124,
+      "fcp_max_ms": 160,
+      "password_field_ms": 469.6,
+      "load_ms": 99.2,
+      "bytes": 302,
+      "sw_controlling_after_load": 5,
       "resources_first_sample": [
         {
           "path": "/",
@@ -152,7 +160,7 @@
           "bytes": 0
         },
         {
-          "path": "/assets/index-JMzG3JE3.css",
+          "path": "/assets/index-Cdyxsu1D.css",
           "status": 200,
           "sw": true,
           "cache": true,
@@ -176,7 +184,7 @@
           "bytes": 0
         },
         {
-          "path": "/assets/index-UNjHAsJm.js",
+          "path": "/assets/index-BIK-LsD_.js",
           "status": 200,
           "sw": true,
           "cache": true,
@@ -192,14 +200,6 @@
           "bytes": 0
         },
         {
-          "path": "/theme-init.js",
-          "status": 200,
-          "sw": false,
-          "cache": false,
-          "enc": "br",
-          "bytes": 47
-        },
-        {
           "path": "/manifest.webmanifest",
           "status": 200,
           "sw": false,
@@ -208,7 +208,15 @@
           "bytes": 69
         },
         {
-          "path": "/assets/LoginPage-Cb0GAVVF.js",
+          "path": "/theme-init.js",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "br",
+          "bytes": 47
+        },
+        {
+          "path": "/assets/LoginPage-rRLqG81z.js",
           "status": 200,
           "sw": true,
           "cache": true,
@@ -232,14 +240,6 @@
           "bytes": 0
         },
         {
-          "path": "/api/v1/auth/status",
-          "status": 200,
-          "sw": false,
-          "cache": false,
-          "enc": "",
-          "bytes": 75
-        },
-        {
           "path": "/login-logo.svg",
           "status": 200,
           "sw": false,
@@ -248,24 +248,32 @@
           "bytes": 47
         },
         {
+          "path": "/api/v1/auth/status",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "",
+          "bytes": 75
+        },
+        {
           "path": "/api/v1/public/preview",
           "status": 200,
           "sw": false,
           "cache": false,
           "enc": "",
-          "bytes": 87
+          "bytes": 64
         }
       ],
-      "n": 3
+      "n": 5
     },
     "signIn": {
-      "submit_to_status_rendered_ms": 449.4,
-      "submit_to_first_rf_snapshot_ms_wallclock": 456,
-      "ws_open_to_first_frame_ms": 1.8,
-      "ws_open_to_first_rf_snapshot_ms": 1.8,
-      "status_http_bytes_first_3s": 20259,
-      "ws_frames_first_3s": 14,
-      "ws_payload_bytes_first_3s": 11780,
+      "submit_to_status_rendered_ms": 464.9,
+      "submit_to_first_rf_snapshot_ms_wallclock": 477,
+      "ws_open_to_first_frame_ms": 2.1,
+      "ws_open_to_first_rf_snapshot_ms": 2.1,
+      "status_http_bytes_first_3s": 18630,
+      "ws_frames_first_3s": 13,
+      "ws_payload_bytes_first_3s": 9884,
       "ws_channels": [
         "rf_snapshot",
         "network-monitor",
@@ -281,23 +289,7 @@
           "sw": false,
           "cache": false,
           "enc": "",
-          "bytes": 240
-        },
-        {
-          "path": "/assets/overlay-SaXoJ7IA.js",
-          "status": 200,
-          "sw": true,
-          "cache": false,
-          "enc": "br",
-          "bytes": 0
-        },
-        {
-          "path": "/assets/AuthedApp-DkkDftWc.js",
-          "status": 200,
-          "sw": true,
-          "cache": false,
-          "enc": "br",
-          "bytes": 0
+          "bytes": 218
         },
         {
           "path": "/api/v1/failover",
@@ -308,12 +300,28 @@
           "bytes": 375
         },
         {
+          "path": "/assets/overlay-BJsN82qN.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/AuthedApp-Bg85csv6.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
           "path": "/api/v1/bootstrap",
           "status": 200,
           "sw": false,
           "cache": false,
           "enc": "gzip",
-          "bytes": 6756
+          "bytes": 6936
         },
         {
           "path": "/api/v1/events",
@@ -321,7 +329,7 @@
           "sw": false,
           "cache": false,
           "enc": "gzip",
-          "bytes": 1520
+          "bytes": 1507
         },
         {
           "path": "/assets/format-Bv5JA5i0.js",
@@ -332,7 +340,7 @@
           "bytes": 0
         },
         {
-          "path": "/assets/FlightDeckPage-DTZ5xLW6.js",
+          "path": "/assets/FlightDeckPage-yo_2Ylbj.js",
           "status": 200,
           "sw": true,
           "cache": false,
@@ -353,7 +361,15 @@
           "sw": false,
           "cache": false,
           "enc": "gzip",
-          "bytes": 2833
+          "bytes": 2856
+        },
+        {
+          "path": "/api/v1/diagnostics/latency",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "gzip",
+          "bytes": 429
         },
         {
           "path": "/api/v1/network/data-usage",
@@ -364,28 +380,12 @@
           "bytes": 625
         },
         {
-          "path": "/api/v1/diagnostics/latency",
-          "status": 200,
-          "sw": false,
-          "cache": false,
-          "enc": "",
-          "bytes": 2227
-        },
-        {
           "path": "/api/v1/dataplane/phy-capacity",
           "status": 200,
           "sw": false,
           "cache": false,
           "enc": "",
-          "bytes": 591
-        },
-        {
-          "path": "/api/v1/failover",
-          "status": 200,
-          "sw": false,
-          "cache": false,
-          "enc": "",
-          "bytes": 375
+          "bytes": 592
         },
         {
           "path": "/api/v1/overview/pulse",
@@ -394,6 +394,14 @@
           "cache": false,
           "enc": "",
           "bytes": 391
+        },
+        {
+          "path": "/api/v1/failover",
+          "status": 200,
+          "sw": false,
+          "cache": false,
+          "enc": "",
+          "bytes": 375
         },
         {
           "path": "/api/v1/network/data-usage/cycle",
@@ -420,39 +428,15 @@
           "bytes": 597
         },
         {
+          "path": "/assets/RfStudioPage-JApJ7L_d.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
           "path": "/assets/rf-BUPAgqbg.js",
-          "status": 200,
-          "sw": true,
-          "cache": false,
-          "enc": "br",
-          "bytes": 0
-        },
-        {
-          "path": "/assets/RfStudioPage-ZF2d5hkB.js",
-          "status": 200,
-          "sw": true,
-          "cache": false,
-          "enc": "br",
-          "bytes": 0
-        },
-        {
-          "path": "/assets/MimoOscilloscope-C8VLmydM.js",
-          "status": 200,
-          "sw": true,
-          "cache": false,
-          "enc": "br",
-          "bytes": 0
-        },
-        {
-          "path": "/assets/AntennaAimPage-6cZfncDr.js",
-          "status": 200,
-          "sw": true,
-          "cache": false,
-          "enc": "br",
-          "bytes": 0
-        },
-        {
-          "path": "/assets/sliders-vertical-CPDySmjh.js",
           "status": 200,
           "sw": true,
           "cache": false,
@@ -476,7 +460,23 @@
           "bytes": 0
         },
         {
-          "path": "/assets/controls-DNTWXn99.js",
+          "path": "/assets/MimoOscilloscope-Bwe43IHe.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/sliders-vertical-CPDySmjh.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
+          "path": "/assets/controls-B2pvFilj.js",
           "status": 200,
           "sw": true,
           "cache": false,
@@ -492,7 +492,7 @@
           "bytes": 0
         },
         {
-          "path": "/assets/compass-DECP2WvG.js",
+          "path": "/assets/key-round-NYNnBnIv.js",
           "status": 200,
           "sw": true,
           "cache": false,
@@ -508,6 +508,14 @@
           "bytes": 0
         },
         {
+          "path": "/assets/compass-DECP2WvG.js",
+          "status": 200,
+          "sw": true,
+          "cache": false,
+          "enc": "br",
+          "bytes": 0
+        },
+        {
           "path": "/assets/pencil-DlaxXcmc.js",
           "status": 200,
           "sw": true,
@@ -516,7 +524,7 @@
           "bytes": 0
         },
         {
-          "path": "/assets/key-round-NYNnBnIv.js",
+          "path": "/assets/AntennaAimPage-bfEnxlWO.js",
           "status": 200,
           "sw": true,
           "cache": false,
@@ -524,7 +532,7 @@
           "bytes": 0
         },
         {
-          "path": "/assets/power-CIsP3ylh.js",
+          "path": "/assets/shield-DEqz53Oj.js",
           "status": 200,
           "sw": true,
           "cache": false,
@@ -532,7 +540,7 @@
           "bytes": 0
         },
         {
-          "path": "/assets/esim-DS1_xdxj.js",
+          "path": "/assets/esim--fKgKR1h.js",
           "status": 200,
           "sw": true,
           "cache": false,
@@ -548,7 +556,7 @@
           "bytes": 0
         },
         {
-          "path": "/assets/shield-DEqz53Oj.js",
+          "path": "/assets/power-CIsP3ylh.js",
           "status": 200,
           "sw": true,
           "cache": false,
@@ -588,7 +596,7 @@
           "bytes": 0
         },
         {
-          "path": "/assets/DataplaneEdgePage-DReX7MGl.js",
+          "path": "/assets/DataplaneEdgePage-JptZvh2T.js",
           "status": 200,
           "sw": true,
           "cache": false,
@@ -596,7 +604,7 @@
           "bytes": 0
         },
         {
-          "path": "/assets/MeshTunnelsPage-CHW6Spz2.js",
+          "path": "/assets/MeshTunnelsPage-GMsV82UH.js",
           "status": 200,
           "sw": true,
           "cache": false,
@@ -604,124 +612,12 @@
           "bytes": 0
         },
         {
-          "path": "/assets/VaultOsPage-DWF8Hjj9.js",
+          "path": "/assets/VaultOsPage-DD3wapPU.js",
           "status": 200,
           "sw": true,
           "cache": false,
           "enc": "br",
           "bytes": 0
-        },
-        {
-          "path": "/api/v1/diagnostics/latency",
-          "status": 200,
-          "sw": false,
-          "cache": false,
-          "enc": "",
-          "bytes": 2598
-        },
-        {
-          "path": "/api/v1/failover",
-          "status": 200,
-          "sw": false,
-          "cache": false,
-          "enc": "",
-          "bytes": 398
-        },
-        {
-          "path": "/api/v1/dataplane/firewall",
-          "status": 200,
-          "sw": false,
-          "cache": false,
-          "enc": "",
-          "bytes": 2433
-        },
-        {
-          "path": "/api/v1/overview/pulse",
-          "status": 200,
-          "sw": false,
-          "cache": false,
-          "enc": "",
-          "bytes": 391
-        },
-        {
-          "path": "/api/v1/diagnostics/latency",
-          "status": 200,
-          "sw": false,
-          "cache": false,
-          "enc": "",
-          "bytes": 2923
-        },
-        {
-          "path": "/api/v1/failover",
-          "status": 200,
-          "sw": false,
-          "cache": false,
-          "enc": "",
-          "bytes": 398
-        },
-        {
-          "path": "/api/v1/diagnostics/latency",
-          "status": 200,
-          "sw": false,
-          "cache": false,
-          "enc": "",
-          "bytes": 3294
-        },
-        {
-          "path": "/api/v1/network/data-usage",
-          "status": 200,
-          "sw": false,
-          "cache": false,
-          "enc": "",
-          "bytes": 648
-        },
-        {
-          "path": "/api/v1/network/data-usage/cycle",
-          "status": 200,
-          "sw": false,
-          "cache": false,
-          "enc": "",
-          "bytes": 785
-        },
-        {
-          "path": "/api/v1/dataplane/firewall",
-          "status": 200,
-          "sw": false,
-          "cache": false,
-          "enc": "",
-          "bytes": 2410
-        },
-        {
-          "path": "/api/v1/overview/pulse",
-          "status": 200,
-          "sw": false,
-          "cache": false,
-          "enc": "",
-          "bytes": 391
-        },
-        {
-          "path": "/api/v1/failover",
-          "status": 200,
-          "sw": false,
-          "cache": false,
-          "enc": "",
-          "bytes": 375
-        },
-        {
-          "path": "/api/v1/diagnostics/latency",
-          "status": 200,
-          "sw": false,
-          "cache": false,
-          "enc": "",
-          "bytes": 3619
-        },
-        {
-          "path": "/api/v1/diagnostics/health",
-          "status": 200,
-          "sw": false,
-          "cache": false,
-          "enc": "",
-          "bytes": 597
         }
       ],
       "first_rf_snapshot": {
@@ -763,42 +659,12 @@
         "bearers": 0,
         "carriers": 0,
         "mimo": {
-          "rsrp": [
-            null,
-            null,
-            null,
-            null
-          ],
-          "rsrq": [
-            null,
-            null,
-            null,
-            null
-          ],
-          "sinr": [
-            null,
-            null,
-            null,
-            null
-          ],
+          "rsrp": [],
+          "rsrq": [],
+          "sinr": [],
           "rat": null
         }
       }
-    },
-    "hold": {
-      "seconds": 60,
-      "ws_frames": 143,
-      "ws_payload_bytes": 103650,
-      "daemon_pids": [
-        "25933"
-      ],
-      "cpu_ticks": 365,
-      "wall_s": 60.2,
-      "cpu_pct_one_core": 6.1,
-      "rss_kb_start": 12452,
-      "rss_kb_end": 12472,
-      "hwm_kb": 12536,
-      "threads": 9
     }
   },
   "views": [
@@ -867,9 +733,9 @@
       "size": "phone",
       "theme": "light",
       "file": "status-phone-light.png",
-      "bytes": 158695,
-      "sha256": "f48f32fa3eff1293b6676d67beb7e983f3c319abdd24dfa893417b71a14e60bf",
-      "settle_ms": 6106,
+      "bytes": 159125,
+      "sha256": "3f98230068e5f72c898e1caf5400c7fc15b1f71f815c04b1c322a2779621a737",
+      "settle_ms": 6054,
       "hash": "#/",
       "activeNav": "DeckFlight Deck",
       "h1": "Cellular Silicon Datapath",
@@ -882,9 +748,9 @@
       "size": "phone",
       "theme": "light",
       "file": "radio-phone-light.png",
-      "bytes": 186363,
-      "sha256": "86db8f724492d1bbbfb26c83ec771fff16f057d462e18ea06269d9a2aa2d17f5",
-      "settle_ms": 1369,
+      "bytes": 186587,
+      "sha256": "dabbb5cb58dc019c462bb5682f5b169fbc2b4d571a2cade406e7192e671515aa",
+      "settle_ms": 1979,
       "hash": "#/radio",
       "activeNav": "RFRF Studio",
       "h1": "Carrier Aggregation Spectrum X-Ray",
@@ -897,8 +763,8 @@
       "size": "phone",
       "theme": "light",
       "file": "aim-phone-light.png",
-      "bytes": 137134,
-      "sha256": "a6b619a674674874482ece5aabc747884b1299c14a892ab54497406a664cce98",
+      "bytes": 138342,
+      "sha256": "9fd55c18fb2d8d587eb3ad7e5a1e0471b3d3560c885288a82931d0c11f798089",
       "settle_ms": 1369,
       "hash": "#/aim",
       "activeNav": "AimAntenna Aim",
@@ -914,9 +780,9 @@
       "size": "phone",
       "theme": "light",
       "file": "network-phone-light.png",
-      "bytes": 169561,
-      "sha256": "5cd3786ddd104bf4297007adb2857b5a43f7f39f00e6b716ad1615bfe58ad348",
-      "settle_ms": 1367,
+      "bytes": 173883,
+      "sha256": "9cc9d9ec2e52f196eae43188a43f1d72a14c0b67abcdc1fc80b53b9cb232a86d",
+      "settle_ms": 1370,
       "hash": "#/network",
       "activeNav": "EdgeDataplane & Edge",
       "h1": "Hardware Offload Pipeline",
@@ -929,9 +795,9 @@
       "size": "phone",
       "theme": "light",
       "file": "tunnels-phone-light.png",
-      "bytes": 202761,
-      "sha256": "e8e83a18c6901a909e60f17071430716217e407700905e726ceac198a20073c1",
-      "settle_ms": 1368,
+      "bytes": 209244,
+      "sha256": "2b26469bc343d8670627d92d05c8b2c4acdda0bfe650cb21425da8882af4fdaf",
+      "settle_ms": 1369,
       "hash": "#/tunnels",
       "activeNav": "MeshMesh & Zero Trust",
       "h1": "Default-Route & Hardware-Offload Mutual-Exclusion Matrix",
@@ -944,9 +810,9 @@
       "size": "phone",
       "theme": "light",
       "file": "appliance-phone-light.png",
-      "bytes": 230563,
-      "sha256": "f7a63d16a2bda00637ebbbd0e475b3e4bb2788019be0dbed0ce7fb1ac0d4e4a4",
-      "settle_ms": 1368,
+      "bytes": 231261,
+      "sha256": "96189249ca7c93ce79f8d83df8c6edf803ad6f0865919fde4da841766a3eb2ba",
+      "settle_ms": 1370,
       "hash": "#/appliance",
       "activeNav": "VaultVault & OS",
       "h1": "Appliance Hardening Posture",
@@ -961,9 +827,9 @@
       "size": "phone",
       "theme": "dark",
       "file": "status-phone-dark.png",
-      "bytes": 161285,
-      "sha256": "a52d61097dfbad25679791168cb56e5c453cdf2fffdb204ac14eccb20f3a3c92",
-      "settle_ms": 6120,
+      "bytes": 161174,
+      "sha256": "7e0856c27e746ece6debba83d81ad58e7c660a6cd2b5a0fd7bd642372ff45bb7",
+      "settle_ms": 6113,
       "hash": "#/",
       "activeNav": "DeckFlight Deck",
       "h1": "Cellular Silicon Datapath",
@@ -976,9 +842,9 @@
       "size": "phone",
       "theme": "dark",
       "file": "radio-phone-dark.png",
-      "bytes": 189839,
-      "sha256": "560e07777818a92f0082d24728cbe8da99821d138f44408e610171a64b71396e",
-      "settle_ms": 2289,
+      "bytes": 189370,
+      "sha256": "3894efeb6ce60c633860f36d3eac49640ffef61e4324e4b05f891155b6aa8325",
+      "settle_ms": 1978,
       "hash": "#/radio",
       "activeNav": "RFRF Studio",
       "h1": "Carrier Aggregation Spectrum X-Ray",
@@ -991,9 +857,9 @@
       "size": "phone",
       "theme": "dark",
       "file": "aim-phone-dark.png",
-      "bytes": 141765,
-      "sha256": "d7d2c24a56b34f8ed9cb9860d973b3fe392540428f6db54546c597166bad0a5a",
-      "settle_ms": 1367,
+      "bytes": 142795,
+      "sha256": "2db2a5ba947a8f2712f0ab08eab2b9dd79149ba159c48fd5ebbffd36bd9c4a79",
+      "settle_ms": 1366,
       "hash": "#/aim",
       "activeNav": "AimAntenna Aim",
       "h1": "Tower Finder & Sightline",
@@ -1008,9 +874,9 @@
       "size": "phone",
       "theme": "dark",
       "file": "network-phone-dark.png",
-      "bytes": 175946,
-      "sha256": "a081c44df306a91e12c4dc79a6ec7a43c0e2af36c785c06a8b249ede620afa56",
-      "settle_ms": 1368,
+      "bytes": 178812,
+      "sha256": "aaf4baddb3b46324ee36e8ad37c74098440f2a20f246c6487bb706c935394581",
+      "settle_ms": 1367,
       "hash": "#/network",
       "activeNav": "EdgeDataplane & Edge",
       "h1": "Hardware Offload Pipeline",
@@ -1023,8 +889,8 @@
       "size": "phone",
       "theme": "dark",
       "file": "tunnels-phone-dark.png",
-      "bytes": 208188,
-      "sha256": "7fdffd0ebd1e6b8d6e110d063d9737eba08b647bebc2b4387c64a1b324be70e1",
+      "bytes": 214007,
+      "sha256": "fbf2dc23784177af168a6787a82b21160e64cc7c5167c7c819f4d994306be5df",
       "settle_ms": 1368,
       "hash": "#/tunnels",
       "activeNav": "MeshMesh & Zero Trust",
@@ -1038,8 +904,8 @@
       "size": "phone",
       "theme": "dark",
       "file": "appliance-phone-dark.png",
-      "bytes": 235655,
-      "sha256": "b496b26c1d0b1f203c42e0b6ce5ebc62b4926b810534b9e29fe019ad3e90d147",
+      "bytes": 235730,
+      "sha256": "a63b0f25b957bfabf80be627a98b51dfc91cdd33044fc668b3704e85b32c6c29",
       "settle_ms": 1368,
       "hash": "#/appliance",
       "activeNav": "VaultVault & OS",
@@ -1055,9 +921,9 @@
       "size": "desktop",
       "theme": "light",
       "file": "status-desktop-light.png",
-      "bytes": 144367,
-      "sha256": "b419d699603987f52328d07fbd039518484187af60a9dc7d3e77dfe9635cecb9",
-      "settle_ms": 6105,
+      "bytes": 140145,
+      "sha256": "005fe44b84372d9892a9db01bdc5eabb4c7d7400fbac65d341b153cb78efa984",
+      "settle_ms": 6097,
       "hash": "#/",
       "activeNav": "DeckFlight Deck",
       "h1": "Cellular Silicon Datapath",
@@ -1070,9 +936,9 @@
       "size": "desktop",
       "theme": "light",
       "file": "radio-desktop-light.png",
-      "bytes": 164601,
-      "sha256": "02bd20c5cb96769a79d45f803accc855cf6c912f1ad5c26c9e1ef1c572f17945",
-      "settle_ms": 1984,
+      "bytes": 160296,
+      "sha256": "28d9d0fd9d8081c95ea66e8747467702207dc0e008fe78f8720f5b331da00685",
+      "settle_ms": 1674,
       "hash": "#/radio",
       "activeNav": "RFRF Studio",
       "h1": "Carrier Aggregation Spectrum X-Ray",
@@ -1085,9 +951,9 @@
       "size": "desktop",
       "theme": "light",
       "file": "aim-desktop-light.png",
-      "bytes": 146624,
-      "sha256": "2c2b592ac5e24f90abf4623908e772b01e420154a0c874c40d87f019938c5060",
-      "settle_ms": 1369,
+      "bytes": 138270,
+      "sha256": "b9d2b02eca0078962af452ccd92f3cd828cc90a18f215c73d0a773d50cc98144",
+      "settle_ms": 1367,
       "hash": "#/aim",
       "activeNav": "AimAntenna Aim",
       "h1": "Tower Finder & Sightline",
@@ -1102,9 +968,9 @@
       "size": "desktop",
       "theme": "light",
       "file": "network-desktop-light.png",
-      "bytes": 181607,
-      "sha256": "7b1e9dce138ee376757ed32f5d4882310a25f8b18baa3441377c8d6e04b18926",
-      "settle_ms": 1369,
+      "bytes": 178106,
+      "sha256": "174ced9f4d4b6b3674a9875fb2f9b167f44a0471ddfe66431903900c88ebb515",
+      "settle_ms": 1519,
       "hash": "#/network",
       "activeNav": "EdgeDataplane & Edge",
       "h1": "Hardware Offload Pipeline",
@@ -1117,9 +983,9 @@
       "size": "desktop",
       "theme": "light",
       "file": "tunnels-desktop-light.png",
-      "bytes": 172571,
-      "sha256": "2c0ae4d1c1dfc608fea6a012be9053bd74e2e2e0ed01ab36b7f551e13a76fc7d",
-      "settle_ms": 1368,
+      "bytes": 169002,
+      "sha256": "8b15dfd08341b43a65e314353de1c725eb33d26b8d593c822c8e79c18bf19cbb",
+      "settle_ms": 1367,
       "hash": "#/tunnels",
       "activeNav": "MeshMesh & Zero Trust",
       "h1": "Default-Route & Hardware-Offload Mutual-Exclusion Matrix",
@@ -1132,9 +998,9 @@
       "size": "desktop",
       "theme": "light",
       "file": "appliance-desktop-light.png",
-      "bytes": 203640,
-      "sha256": "6ddc24474e47a7b1852ace01a8cdca8a4a7b307d6131b86cab336d598e0c0d34",
-      "settle_ms": 1367,
+      "bytes": 201391,
+      "sha256": "5f39edfb6926d3a9be577872d390d2ecd276e8ee6eaa0b74b4479b4a8ed1c645",
+      "settle_ms": 1370,
       "hash": "#/appliance",
       "activeNav": "VaultVault & OS",
       "h1": "Appliance Hardening Posture",
@@ -1149,9 +1015,9 @@
       "size": "desktop",
       "theme": "dark",
       "file": "status-desktop-dark.png",
-      "bytes": 146823,
-      "sha256": "bcb8a3ceeb80a2ed668bdf30a3a64c75b16ac0f8a910514621e975fcc4dfe8ad",
-      "settle_ms": 6102,
+      "bytes": 142562,
+      "sha256": "4fafdbfd193a00aa42733156280c801ad4f45a0fd97d6b42db8c3c7c13d2832c",
+      "settle_ms": 6112,
       "hash": "#/",
       "activeNav": "DeckFlight Deck",
       "h1": "Cellular Silicon Datapath",
@@ -1164,9 +1030,9 @@
       "size": "desktop",
       "theme": "dark",
       "file": "radio-desktop-dark.png",
-      "bytes": 167015,
-      "sha256": "82f2af183c8ce511cf2cfcd400162b77ece81b3bd93642711e3d544084c72607",
-      "settle_ms": 2137,
+      "bytes": 162925,
+      "sha256": "8e8b8f12839b51b1bb8c6ef9a9ca79fa2a1199195180b614d8f308c18b82e885",
+      "settle_ms": 1830,
       "hash": "#/radio",
       "activeNav": "RFRF Studio",
       "h1": "Carrier Aggregation Spectrum X-Ray",
@@ -1179,9 +1045,9 @@
       "size": "desktop",
       "theme": "dark",
       "file": "aim-desktop-dark.png",
-      "bytes": 149432,
-      "sha256": "cfd35e638e946655f1b417b65db9b33a688f0afabccd32d37f805bec007781e9",
-      "settle_ms": 1368,
+      "bytes": 140520,
+      "sha256": "4958bf998fb8bfa7bf8a6dc30fc6bb7cd2d5a2654721b76e3915b20821deb46a",
+      "settle_ms": 1372,
       "hash": "#/aim",
       "activeNav": "AimAntenna Aim",
       "h1": "Tower Finder & Sightline",
@@ -1196,9 +1062,9 @@
       "size": "desktop",
       "theme": "dark",
       "file": "network-desktop-dark.png",
-      "bytes": 185672,
-      "sha256": "3e78d354b130b1a443b2364b2647ef64b0cab492193c9961349338c5f534d367",
-      "settle_ms": 1521,
+      "bytes": 182035,
+      "sha256": "fd0d620bf8026bfa12af7f89894e9cbe07f012b10e1c86eb480022078fc704e1",
+      "settle_ms": 1367,
       "hash": "#/network",
       "activeNav": "EdgeDataplane & Edge",
       "h1": "Hardware Offload Pipeline",
@@ -1211,9 +1077,9 @@
       "size": "desktop",
       "theme": "dark",
       "file": "tunnels-desktop-dark.png",
-      "bytes": 175850,
-      "sha256": "1d90ce3a2ae61d27c2596a5552787344f8d0a7706dafdb06683ebec6c4046fd9",
-      "settle_ms": 1372,
+      "bytes": 172214,
+      "sha256": "2e65f14f7ca195ab1e452148233bb3deafb8aa0c26d6104301c8a213ec1e1c2c",
+      "settle_ms": 1366,
       "hash": "#/tunnels",
       "activeNav": "MeshMesh & Zero Trust",
       "h1": "Default-Route & Hardware-Offload Mutual-Exclusion Matrix",
@@ -1226,9 +1092,9 @@
       "size": "desktop",
       "theme": "dark",
       "file": "appliance-desktop-dark.png",
-      "bytes": 207712,
-      "sha256": "36c56d9a84a009b4a78cb89d10da3d68d6c10f0d5870d8927217af37eeb65882",
-      "settle_ms": 1370,
+      "bytes": 205362,
+      "sha256": "6853b4c8c9f9e23ae0c1b17c28a940f40cdbe7f6644bd6ad25ec6a33bd2b8e67",
+      "settle_ms": 1368,
       "hash": "#/appliance",
       "activeNav": "VaultVault & OS",
       "h1": "Appliance Hardening Posture",
@@ -1326,5 +1192,5 @@
     }
   },
   "duplicateScreenshots": [],
-  "finishedAt": "2026-12-12T20:09:20.810Z"
+  "finishedAt": "2026-12-12T21:41:01.761Z"
 }
