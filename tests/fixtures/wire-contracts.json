@@ -413,6 +413,10 @@
           "routeTable",
           "rulePriority",
           "active",
+          "vlanUp",
+          "bearerState",
+          "ipv4",
+          "ipv6",
           "lastError",
           "updatedAtMs"
         ]
@@ -466,6 +470,7 @@
           "liveListenPort",
           "fwmark",
           "routingMode",
+          "masquerade",
           "up",
           "rxBytes",
           "txBytes",

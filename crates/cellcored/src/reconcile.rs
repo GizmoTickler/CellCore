@@ -216,7 +216,8 @@ pub fn run_boot_reconcile(enforce_uhttpd_loopback: bool) -> ReconcileReport {
     // 6. Disable unused noisy vendor services (preserving mwan3!)
     disable_unused_services(&mut actions, &mut warnings);
 
-    // 7. Bind USB ConfigFS gadget g1 when adb is excluded and not user-disabled
+    // 7. Re-apply persisted USB gadget personality and bind USB ConfigFS gadget g1 when eligible
+    reapply_usb_gadget_mode(&mut actions, &mut warnings);
     let usb_udc = ensure_usb_gadget_bound(&mut actions, &mut warnings);
 
     // 8. Re-apply Ethernet link speed limit, TTL/HL, and MTU if persisted
@@ -729,6 +730,44 @@ pub fn set_usb_gadget_enabled(enable: bool) -> Result<String, String> {
             fs::write(udc_path, "\n").map_err(|e| format!("Failed to unbind USB UDC: {e}"))?;
         }
         Ok(String::new())
+    }
+}
+
+fn read_usb_gadget_mode_from_settings() -> Option<String> {
+    let raw = fs::read_to_string(crate::paths::p(&format!(
+        "{}/settings.json",
+        crate::state::ETC_QM_DIR
+    )))
+    .ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    v.get("usbGadgetMode")
+        .and_then(|x| x.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn reapply_usb_gadget_mode(actions: &mut Vec<String>, warnings: &mut Vec<String>) {
+    let Some(desired) = read_usb_gadget_mode_from_settings() else {
+        return;
+    };
+    if !crate::dataplane::usb_gadget::SWITCHABLE_MODES.contains(&desired.as_str()) {
+        warnings.push(format!("Ignoring unsupported persisted usbGadgetMode {desired:?}"));
+        return;
+    }
+    let status = crate::dataplane::usb_gadget::inspect_usb_gadget();
+    if !status.present || status.active_mode == desired {
+        return;
+    }
+    match crate::dataplane::usb_gadget::switch_usb_gadget_mode_fs(&desired) {
+        Ok(updated) => {
+            actions.push(format!(
+                "Applied persisted USB gadget mode {} (was {})",
+                updated.active_mode, status.active_mode
+            ));
+        }
+        Err(e) => {
+            warnings.push(format!("Failed to apply persisted USB gadget mode {desired}: {e}"));
+        }
     }
 }
 
@@ -1485,5 +1524,57 @@ Settings for eth0:
         let err = res.unwrap_err();
         assert!(err.contains("timed out"), "{err}");
         assert!(t0.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn reconcile_reapplies_persisted_usb_gadget_mode_idempotently_preserving_adb() {
+        let env = crate::paths::TestSandbox::new("reconcile-usb-mode");
+        env.write("/sys/class/udc/a600000.dwc3/uevent", "");
+        env.write("/sys/kernel/config/usb_gadget/g1/UDC", "a600000.dwc3\n");
+        env.write("/proc/4242/comm", "adbd\n");
+        for func in ["gsi.ecm", "gsi.mbim", "ffs.adb"] {
+            std::fs::create_dir_all(
+                env.root
+                    .join(format!("sys/kernel/config/usb_gadget/g1/functions/{func}")),
+            )
+            .unwrap();
+        }
+        let cfg = env.root.join("sys/kernel/config/usb_gadget/g1/configs/c.1");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::os::unix::fs::symlink(
+            "../../../../usb_gadget/g1/functions/gsi.ecm",
+            cfg.join("f1"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "../../../../usb_gadget/g1/functions/ffs.adb",
+            cfg.join("f5"),
+        )
+        .unwrap();
+        env.write("/etc/cellcore/settings.json", r#"{"usbGadgetMode":"gsi.mbim"}"#);
+
+        crate::paths::TEST_ENV.sync_scope(env.env(), || {
+            let rep1 = run_boot_reconcile(false);
+            assert!(
+                rep1.actions
+                    .iter()
+                    .any(|a| a.contains("Applied persisted USB gadget mode gsi.mbim (was gsi.ecm)")),
+                "{:?}",
+                rep1.actions
+            );
+            assert!(rep1.warnings.is_empty(), "{:?}", rep1.warnings);
+            assert_eq!(rep1.usb_udc, "a600000.dwc3");
+            let st = crate::dataplane::usb_gadget::inspect_usb_gadget();
+            assert_eq!(st.active_mode, "gsi.mbim");
+            assert!(st.adb_enabled, "ffs.adb must be preserved across boot mode restore");
+
+            // Second run must be an idempotent no-op.
+            let rep2 = run_boot_reconcile(false);
+            assert!(
+                !rep2.actions.iter().any(|a| a.contains("USB gadget mode")),
+                "{:?}",
+                rep2.actions
+            );
+        });
     }
 }

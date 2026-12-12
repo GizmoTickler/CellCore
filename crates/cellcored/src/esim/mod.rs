@@ -24,7 +24,7 @@ use axum::{
     routing::{delete, get, post},
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, OwnedMutexGuard, mpsc};
 
 use crate::{
     http::HttpCtx,
@@ -37,10 +37,12 @@ use self::{
     smdp::{DownloadOutcome, SmdpClient, SmdpError, parse_activation_code, validate_smdp_host},
 };
 
-static ESIM_OP_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static ESIM_OP_LOCK: OnceLock<Arc<Mutex<()>>> = OnceLock::new();
 
-async fn esim_op_lock() -> tokio::sync::MutexGuard<'static, ()> {
-    ESIM_OP_LOCK.get_or_init(|| Mutex::new(())).lock().await
+async fn esim_op_lock() -> OwnedMutexGuard<()> {
+    Arc::clone(ESIM_OP_LOCK.get_or_init(|| Arc::new(Mutex::new(()))))
+        .lock_owned()
+        .await
 }
 
 fn default_true() -> bool {
@@ -344,7 +346,7 @@ fn map_smdp_err(err: SmdpError) -> EsimOpError {
 /// with an explanatory `reason`.
 pub async fn esim_status(slot: Option<u8>) -> Result<EsimStatusResponse, EsimOpError> {
     let slot = validate_slot_opt(slot)?;
-    let _guard = esim_op_lock().await;
+    let op_guard = esim_op_lock().await;
     let client = match open_uim_client().await {
         Ok(c) => c,
         Err(e) => {
@@ -354,19 +356,28 @@ pub async fn esim_status(slot: Option<u8>) -> Result<EsimStatusResponse, EsimOpE
             ));
         }
     };
-    Ok(esim_status_with_client(client, slot).await)
+    Ok(esim_status_inner(client, slot, Some(op_guard)).await)
 }
 
+#[allow(dead_code)]
 pub async fn esim_status_with_client(
     client: Arc<dyn QmiClient>,
     requested_slot: Option<u8>,
+) -> EsimStatusResponse {
+    esim_status_inner(client, requested_slot, None).await
+}
+
+async fn esim_status_inner(
+    client: Arc<dyn QmiClient>,
+    requested_slot: Option<u8>,
+    op_guard: Option<OwnedMutexGuard<()>>,
 ) -> EsimStatusResponse {
     let (slot, absent_reason) = resolve_target_slot(client.as_ref(), requested_slot).await;
     if let Some(reason) = absent_reason {
         return EsimStatusResponse::absent(slot, reason);
     }
 
-    let session = match Es10Session::open(client, slot).await {
+    let session = match Es10Session::open_with_guard(client, slot, op_guard).await {
         Ok(s) => s,
         Err(e) => return EsimStatusResponse::absent(slot, describe_open_failure(slot, &e)),
     };
@@ -438,22 +449,24 @@ pub async fn esim_download_with_imei(
         ));
     }
 
-    let _guard = esim_op_lock().await;
+    let op_guard = esim_op_lock().await;
     let client = open_uim_client()
         .await
         .map_err(|e| EsimOpError::Unavailable(format!("QMI UIM unavailable: {e}")))?;
     let smdp = SmdpClient::new();
-    esim_download_with_client(
+    esim_download_inner(
         client,
         slot_opt,
         &code,
         req.confirmation_code.as_deref(),
         imei,
         &smdp,
+        Some(op_guard),
     )
     .await
 }
 
+#[allow(dead_code)]
 pub async fn esim_download_with_client(
     client: Arc<dyn QmiClient>,
     requested_slot: Option<u8>,
@@ -462,11 +475,32 @@ pub async fn esim_download_with_client(
     imei: Option<&str>,
     smdp_client: &SmdpClient,
 ) -> Result<EsimDownloadResponse, EsimOpError> {
+    esim_download_inner(
+        client,
+        requested_slot,
+        code,
+        confirmation_code,
+        imei,
+        smdp_client,
+        None,
+    )
+    .await
+}
+
+async fn esim_download_inner(
+    client: Arc<dyn QmiClient>,
+    requested_slot: Option<u8>,
+    code: &smdp::ActivationCode,
+    confirmation_code: Option<&str>,
+    imei: Option<&str>,
+    smdp_client: &SmdpClient,
+    op_guard: Option<OwnedMutexGuard<()>>,
+) -> Result<EsimDownloadResponse, EsimOpError> {
     let (slot, absent_reason) = resolve_target_slot(client.as_ref(), requested_slot).await;
     if let Some(reason) = absent_reason {
         return Err(EsimOpError::Unavailable(reason));
     }
-    let session = Es10Session::open(client, slot)
+    let session = Es10Session::open_with_guard(client, slot, op_guard)
         .await
         .map_err(|e| EsimOpError::Unavailable(describe_open_failure(slot, &e)))?;
 
@@ -492,13 +526,14 @@ pub async fn esim_download_with_client(
 pub async fn esim_enable(req: EsimToggleReq) -> Result<EsimActionResponse, EsimOpError> {
     let slot_opt = validate_slot_opt(req.slot)?;
     let iccid = validate_iccid(&req.iccid)?;
-    let _guard = esim_op_lock().await;
+    let op_guard = esim_op_lock().await;
     let client = open_uim_client()
         .await
         .map_err(|e| EsimOpError::Unavailable(format!("QMI UIM unavailable: {e}")))?;
-    esim_enable_with_client(client, slot_opt, &iccid, req.refresh, true).await
+    esim_enable_inner(client, slot_opt, &iccid, req.refresh, true, Some(op_guard)).await
 }
 
+#[allow(dead_code)]
 pub async fn esim_enable_with_client(
     client: Arc<dyn QmiClient>,
     requested_slot: Option<u8>,
@@ -506,12 +541,31 @@ pub async fn esim_enable_with_client(
     refresh: bool,
     flush_remote_notifications: bool,
 ) -> Result<EsimActionResponse, EsimOpError> {
+    esim_enable_inner(
+        client,
+        requested_slot,
+        iccid,
+        refresh,
+        flush_remote_notifications,
+        None,
+    )
+    .await
+}
+
+async fn esim_enable_inner(
+    client: Arc<dyn QmiClient>,
+    requested_slot: Option<u8>,
+    iccid: &str,
+    refresh: bool,
+    flush_remote_notifications: bool,
+    op_guard: Option<OwnedMutexGuard<()>>,
+) -> Result<EsimActionResponse, EsimOpError> {
     let (slot, absent_reason) = resolve_target_slot(client.as_ref(), requested_slot).await;
     if let Some(reason) = absent_reason {
         return Err(EsimOpError::Unavailable(reason));
     }
     let cmd = asn1::encode_enable_profile_req(iccid, refresh).map_err(map_asn1_err)?;
-    let session = Es10Session::open(client, slot)
+    let session = Es10Session::open_with_guard(client, slot, op_guard)
         .await
         .map_err(|e| EsimOpError::Unavailable(describe_open_failure(slot, &e)))?;
 
@@ -544,13 +598,14 @@ pub async fn esim_enable_with_client(
 pub async fn esim_disable(req: EsimToggleReq) -> Result<EsimActionResponse, EsimOpError> {
     let slot_opt = validate_slot_opt(req.slot)?;
     let iccid = validate_iccid(&req.iccid)?;
-    let _guard = esim_op_lock().await;
+    let op_guard = esim_op_lock().await;
     let client = open_uim_client()
         .await
         .map_err(|e| EsimOpError::Unavailable(format!("QMI UIM unavailable: {e}")))?;
-    esim_disable_with_client(client, slot_opt, &iccid, req.refresh, true).await
+    esim_disable_inner(client, slot_opt, &iccid, req.refresh, true, Some(op_guard)).await
 }
 
+#[allow(dead_code)]
 pub async fn esim_disable_with_client(
     client: Arc<dyn QmiClient>,
     requested_slot: Option<u8>,
@@ -558,12 +613,31 @@ pub async fn esim_disable_with_client(
     refresh: bool,
     flush_remote_notifications: bool,
 ) -> Result<EsimActionResponse, EsimOpError> {
+    esim_disable_inner(
+        client,
+        requested_slot,
+        iccid,
+        refresh,
+        flush_remote_notifications,
+        None,
+    )
+    .await
+}
+
+async fn esim_disable_inner(
+    client: Arc<dyn QmiClient>,
+    requested_slot: Option<u8>,
+    iccid: &str,
+    refresh: bool,
+    flush_remote_notifications: bool,
+    op_guard: Option<OwnedMutexGuard<()>>,
+) -> Result<EsimActionResponse, EsimOpError> {
     let (slot, absent_reason) = resolve_target_slot(client.as_ref(), requested_slot).await;
     if let Some(reason) = absent_reason {
         return Err(EsimOpError::Unavailable(reason));
     }
     let cmd = asn1::encode_disable_profile_req(iccid, refresh).map_err(map_asn1_err)?;
-    let session = Es10Session::open(client, slot)
+    let session = Es10Session::open_with_guard(client, slot, op_guard)
         .await
         .map_err(|e| EsimOpError::Unavailable(describe_open_failure(slot, &e)))?;
 
@@ -601,25 +675,36 @@ pub async fn esim_set_nickname(req: EsimNicknameReq) -> Result<EsimActionRespons
             "nickname must be at most 64 UTF-8 bytes".into(),
         ));
     }
-    let _guard = esim_op_lock().await;
+    let op_guard = esim_op_lock().await;
     let client = open_uim_client()
         .await
         .map_err(|e| EsimOpError::Unavailable(format!("QMI UIM unavailable: {e}")))?;
-    esim_set_nickname_with_client(client, slot_opt, &iccid, &req.nickname).await
+    esim_set_nickname_inner(client, slot_opt, &iccid, &req.nickname, Some(op_guard)).await
 }
 
+#[allow(dead_code)]
 pub async fn esim_set_nickname_with_client(
     client: Arc<dyn QmiClient>,
     requested_slot: Option<u8>,
     iccid: &str,
     nickname: &str,
 ) -> Result<EsimActionResponse, EsimOpError> {
+    esim_set_nickname_inner(client, requested_slot, iccid, nickname, None).await
+}
+
+async fn esim_set_nickname_inner(
+    client: Arc<dyn QmiClient>,
+    requested_slot: Option<u8>,
+    iccid: &str,
+    nickname: &str,
+    op_guard: Option<OwnedMutexGuard<()>>,
+) -> Result<EsimActionResponse, EsimOpError> {
     let (slot, absent_reason) = resolve_target_slot(client.as_ref(), requested_slot).await;
     if let Some(reason) = absent_reason {
         return Err(EsimOpError::Unavailable(reason));
     }
     let cmd = asn1::encode_set_nickname_req(iccid, nickname).map_err(map_asn1_err)?;
-    let session = Es10Session::open(client, slot)
+    let session = Es10Session::open_with_guard(client, slot, op_guard)
         .await
         .map_err(|e| EsimOpError::Unavailable(describe_open_failure(slot, &e)))?;
 
@@ -647,25 +732,43 @@ pub async fn esim_set_nickname_with_client(
 pub async fn esim_delete(iccid: &str, slot: Option<u8>) -> Result<EsimActionResponse, EsimOpError> {
     let slot_opt = validate_slot_opt(slot)?;
     let iccid = validate_iccid(iccid)?;
-    let _guard = esim_op_lock().await;
+    let op_guard = esim_op_lock().await;
     let client = open_uim_client()
         .await
         .map_err(|e| EsimOpError::Unavailable(format!("QMI UIM unavailable: {e}")))?;
-    esim_delete_with_client(client, slot_opt, &iccid, true).await
+    esim_delete_inner(client, slot_opt, &iccid, true, Some(op_guard)).await
 }
 
+#[allow(dead_code)]
 pub async fn esim_delete_with_client(
     client: Arc<dyn QmiClient>,
     requested_slot: Option<u8>,
     iccid: &str,
     flush_remote_notifications: bool,
 ) -> Result<EsimActionResponse, EsimOpError> {
+    esim_delete_inner(
+        client,
+        requested_slot,
+        iccid,
+        flush_remote_notifications,
+        None,
+    )
+    .await
+}
+
+async fn esim_delete_inner(
+    client: Arc<dyn QmiClient>,
+    requested_slot: Option<u8>,
+    iccid: &str,
+    flush_remote_notifications: bool,
+    op_guard: Option<OwnedMutexGuard<()>>,
+) -> Result<EsimActionResponse, EsimOpError> {
     let (slot, absent_reason) = resolve_target_slot(client.as_ref(), requested_slot).await;
     if let Some(reason) = absent_reason {
         return Err(EsimOpError::Unavailable(reason));
     }
     let cmd = asn1::encode_delete_profile_req(iccid).map_err(map_asn1_err)?;
-    let session = Es10Session::open(client, slot)
+    let session = Es10Session::open_with_guard(client, slot, op_guard)
         .await
         .map_err(|e| EsimOpError::Unavailable(describe_open_failure(slot, &e)))?;
 

@@ -2099,6 +2099,7 @@ fn dispatch_clat_set(
     if let Err(e) = crate::dataplane::clat::save_clat_config(&cfg) {
         return err_ipc(e);
     }
+    crate::dataplane::clat::notify_wake();
     state.audit.event(
         "ipc",
         "clat/set",

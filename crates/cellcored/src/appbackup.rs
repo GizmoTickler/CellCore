@@ -364,6 +364,33 @@ impl Item {
     }
 }
 
+/// Items whose direct API endpoints are `SESSION_ONLY_MUTATE` (interactive
+/// login session required; API tokens including `rw` may not restore them).
+pub(crate) fn item_is_session_only(item: Item) -> bool {
+    match item {
+        Item::Wireguard => true,
+        Item::Preferences
+        | Item::Latency
+        | Item::Quecwatch
+        | Item::Maintenance
+        | Item::DataUsage
+        | Item::Policy
+        | Item::Profiles
+        | Item::CellLockSchedule
+        | Item::RadioMbn
+        | Item::RadioMode
+        | Item::RadioBands
+        | Item::RadioCellLock
+        | Item::Dataplane
+        | Item::RadioTuning
+        | Item::Firewall
+        | Item::Network
+        | Item::UlShaper
+        | Item::Clat
+        | Item::Slices => false,
+    }
+}
+
 /// The selected items in apply order (duplicates collapsed).
 pub fn plan(selected: &[Item]) -> Vec<Item> {
     APPLY_ORDER.into_iter().filter(|i| selected.contains(i)).collect()
@@ -1420,21 +1447,25 @@ impl Applier for HandlerApplier {
                 let shaper = b.ul_shaper.as_ref().ok_or("no ulShaper section")?;
                 crate::dataplane::ul_shaper::validate_ul_shaper_config(shaper)?;
                 crate::dataplane::ul_shaper::save_ul_shaper_config(shaper)?;
+                crate::dataplane::ul_shaper::notify_wake();
             }
             Item::Clat => {
                 let clat = b.clat.as_ref().ok_or("no clat section")?;
                 crate::dataplane::clat::validate_clat_config(clat)?;
                 crate::dataplane::clat::save_clat_config(clat)?;
+                crate::dataplane::clat::notify_wake();
             }
             Item::Slices => {
                 let slices = b.slices.as_ref().ok_or("no slices section")?;
                 crate::dataplane::multipdn::validate_slices_config(slices)?;
                 crate::dataplane::multipdn::save_slices_config(slices)?;
+                let _ = crate::dataplane::multipdn::reconcile_from_disk().await;
             }
             Item::Wireguard => {
                 let wg = b.wireguard.clone().ok_or("no wireguard section")?;
                 validate_wireguard_store(&wg)?;
                 crate::vpn::wireguard::import_from_backup(wg)?;
+                let _ = crate::vpn::wireguard::reconcile_all().await;
             }
             Item::Dataplane => {
                 let dp = b.dataplane.clone().ok_or("no dataplane section")?;
@@ -1598,7 +1629,11 @@ struct ApplyReq {
     confirm: Option<String>,
 }
 
-async fn post_apply(State(ctx): State<HttpCtx>, body: Bytes) -> Response {
+async fn post_apply(
+    State(ctx): State<HttpCtx>,
+    who: Option<axum::Extension<crate::http::AuthCtx>>,
+    body: Bytes,
+) -> Response {
     if body.len() > MAX_BUNDLE_BYTES + 4096 {
         return fail(StatusCode::PAYLOAD_TOO_LARGE, "Bundle too large", None);
     }
@@ -1615,6 +1650,22 @@ async fn post_apply(State(ctx): State<HttpCtx>, body: Bytes) -> Response {
     }
     if items.is_empty() {
         return fail(StatusCode::BAD_REQUEST, "Select at least one item", None);
+    }
+    if let Some(tok) = who.as_ref().and_then(|w| w.token.as_ref()) {
+        if tok.kind == crate::tokens::TokenKind::Read {
+            return fail(
+                StatusCode::FORBIDDEN,
+                "Read-only tokens cannot restore configuration backups",
+                None,
+            );
+        }
+        if items.iter().copied().any(item_is_session_only) {
+            return fail(
+                StatusCode::FORBIDDEN,
+                "API tokens cannot restore session-only security or VPN tunnel configurations",
+                None,
+            );
+        }
     }
     let bundle = match bundle_from_value(r.bundle) {
         Ok(b) => b,
@@ -2211,7 +2262,7 @@ pub mod tests {
                 "confirm": CONFIRM_PHRASE,
             });
             let apply_body = Bytes::from(serde_json::to_vec(&apply_payload).unwrap());
-            let apply_resp = post_apply(State(ctx.clone()), apply_body).await;
+            let apply_resp = post_apply(State(ctx.clone()), None, apply_body).await;
             assert_eq!(
                 apply_resp.status(),
                 StatusCode::BAD_REQUEST,
@@ -2330,6 +2381,7 @@ pub mod tests {
                 listen_port: 51820,
                 fwmark: 0,
                 routing_mode: crate::vpn::wireguard::WgRoutingMode::Split,
+                masquerade: true,
                 peers: vec![crate::vpn::wireguard::WgPeerConfig {
                     public_key: peer_pub.clone(),
                     preshared_key: Some(psk_key.clone()),
@@ -2453,6 +2505,7 @@ pub mod tests {
         });
         let apply_resp = post_apply(
             State(ctx.clone()),
+            None,
             Bytes::from(serde_json::to_vec(&apply_payload).unwrap()),
         )
         .await;
@@ -2505,6 +2558,7 @@ pub mod tests {
             assert_eq!(prev.status(), StatusCode::BAD_REQUEST, "v4.3.0 preview bad case {idx}");
             let app_r = post_apply(
                 State(ctx.clone()),
+                None,
                 Bytes::from(serde_json::to_vec(&json!({
                     "bundle": bad_b,
                     "items": ["policy", "ulShaper", "clat", "slices", "wireguard"],
@@ -2514,6 +2568,160 @@ pub mod tests {
             .await;
             assert_eq!(app_r.status(), StatusCode::BAD_REQUEST, "v4.3.0 apply bad case {idx}");
         }
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn rw_token_cannot_apply_session_only_items_and_live_reconcile_hooks_run() {
+        use axum::http::StatusCode;
+        use hyper_util::{client::legacy::Client, rt::TokioExecutor};
+
+        let sbx = crate::paths::TestSandbox::new("appbackup-token-rbac-reconcile");
+        crate::paths::TEST_ENV
+            .scope(sbx.env(), async {
+                let auth = crate::auth::AuthStore::new(sbx.root.join("sessions"));
+                let app = AppState::for_tests(sbx.root.clone(), auth);
+                let ctx = HttpCtx {
+                    app: app.clone(),
+                    proxy: Client::builder(TokioExecutor::new()).build_http(),
+                    enforce_uhttpd_loopback: true,
+                };
+
+                let rw_auth = axum::Extension(crate::http::AuthCtx {
+                    token: Some(crate::tokens::TokenAuth {
+                        id: "1122334455667788".into(),
+                        name: "ops-rw".into(),
+                        kind: crate::tokens::TokenKind::Rw,
+                    }),
+                    peer: None,
+                });
+                let read_auth = axum::Extension(crate::http::AuthCtx {
+                    token: Some(crate::tokens::TokenAuth {
+                        id: "8877665544332211".into(),
+                        name: "mon-ro".into(),
+                        kind: crate::tokens::TokenKind::Read,
+                    }),
+                    peer: None,
+                });
+
+                let (priv_key, pub_key) = crate::vpn::wireguard::wg_keygen();
+                let (_, peer_pub) = crate::vpn::wireguard::wg_keygen();
+                let mut bundle = sample();
+                bundle.ul_shaper = Some(crate::dataplane::ul_shaper::UlShaperConfig {
+                    mode: "static".into(),
+                    static_ul_mbps: 45.0,
+                    ..Default::default()
+                });
+                bundle.clat = Some(crate::dataplane::clat::ClatConfig {
+                    mode: "auto".into(),
+                    ..Default::default()
+                });
+                bundle.slices = Some(crate::dataplane::multipdn::PdnSlicesConfig::default());
+                bundle.wireguard = Some(crate::vpn::wireguard::WireGuardStore {
+                    tunnels: vec![crate::vpn::wireguard::WgTunnelConfig {
+                        id: "wg0".into(),
+                        name: "Injected".into(),
+                        enabled: false,
+                        private_key: priv_key,
+                        public_key: pub_key,
+                        addresses: vec!["10.90.0.2/32".into()],
+                        mtu: 1420,
+                        listen_port: 0,
+                        fwmark: 0,
+                        routing_mode: crate::vpn::wireguard::WgRoutingMode::Split,
+                        masquerade: true,
+                        peers: vec![crate::vpn::wireguard::WgPeerConfig {
+                            public_key: peer_pub,
+                            preshared_key: None,
+                            endpoint: Some("198.51.100.5:51820".into()),
+                            allowed_ips: vec!["10.90.0.0/24".into()],
+                            persistent_keepalive: 25,
+                        }],
+                    }],
+                });
+
+                // 1. rw token MUST be refused (403 Forbidden) when restoring WireGuard (alone or mixed).
+                for selected in [vec!["wireguard"], vec!["ulShaper", "wireguard"]] {
+                    let payload = json!({
+                        "bundle": bundle,
+                        "items": selected,
+                        "confirm": CONFIRM_PHRASE,
+                    });
+                    let resp = post_apply(
+                        State(ctx.clone()),
+                        Some(rw_auth.clone()),
+                        Bytes::from(serde_json::to_vec(&payload).unwrap()),
+                    )
+                    .await;
+                    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+                    let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(
+                        v["error"],
+                        "API tokens cannot restore session-only security or VPN tunnel configurations"
+                    );
+                }
+                assert!(
+                    crate::vpn::wireguard::load_store().tunnels.is_empty(),
+                    "rejected rw token apply must not write wireguard.json"
+                );
+                assert_ne!(
+                    crate::dataplane::ul_shaper::load_ul_shaper_config().mode,
+                    "static",
+                    "mixed selection containing session-only item must fail atomically"
+                );
+
+                // 2. read token MUST be refused (403 Forbidden) even on non-session-only items.
+                let ro_resp = post_apply(
+                    State(ctx.clone()),
+                    Some(read_auth),
+                    Bytes::from(
+                        serde_json::to_vec(&json!({
+                            "bundle": bundle,
+                            "items": ["ulShaper"],
+                            "confirm": CONFIRM_PHRASE,
+                        }))
+                        .unwrap(),
+                    ),
+                )
+                .await;
+                assert_eq!(ro_resp.status(), StatusCode::FORBIDDEN);
+
+                // 3. rw token succeeds on non-session-only items and exercises live reconcile hooks cleanly.
+                let rw_ok = post_apply(
+                    State(ctx.clone()),
+                    Some(rw_auth),
+                    Bytes::from(
+                        serde_json::to_vec(&json!({
+                            "bundle": bundle,
+                            "items": ["ulShaper", "clat", "slices"],
+                            "confirm": CONFIRM_PHRASE,
+                        }))
+                        .unwrap(),
+                    ),
+                )
+                .await;
+                assert_eq!(rw_ok.status(), StatusCode::OK);
+                assert_eq!(crate::dataplane::ul_shaper::load_ul_shaper_config().mode, "static");
+                assert_eq!(crate::dataplane::clat::load_clat_config().mode, "auto");
+
+                // 4. Interactive admin session (who = None) CAN restore WireGuard and runs reconcile_all().
+                let session_ok = post_apply(
+                    State(ctx.clone()),
+                    None,
+                    Bytes::from(
+                        serde_json::to_vec(&json!({
+                            "bundle": bundle,
+                            "items": ["wireguard"],
+                            "confirm": CONFIRM_PHRASE,
+                        }))
+                        .unwrap(),
+                    ),
+                )
+                .await;
+                assert_eq!(session_ok.status(), StatusCode::OK);
+                assert_eq!(crate::vpn::wireguard::load_store().tunnels.len(), 1);
             })
             .await;
     }

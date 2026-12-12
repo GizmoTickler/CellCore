@@ -57,6 +57,11 @@ fn wake_handle() -> &'static Notify {
     SHAPER_WAKE.get_or_init(Notify::new)
 }
 
+/// Wake the background UL shaper control loop immediately (e.g. after backup restore).
+pub fn notify_wake() {
+    wake_handle().notify_one();
+}
+
 fn runtime_slot() -> &'static Mutex<UlShaperRuntime> {
     SHAPER_RUNTIME.get_or_init(|| Mutex::new(UlShaperRuntime::default()))
 }

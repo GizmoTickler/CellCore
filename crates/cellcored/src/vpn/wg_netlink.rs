@@ -414,6 +414,7 @@ const RTM_NEWADDR: u16 = 20;
 const RTM_DELADDR: u16 = 21;
 const RTM_NEWROUTE: u16 = 24;
 const RTM_DELROUTE: u16 = 25;
+const RTM_GETROUTE: u16 = 26;
 const RTM_NEWRULE: u16 = 32;
 const RTM_DELRULE: u16 = 33;
 
@@ -439,6 +440,7 @@ const RT_TABLE_COMPAT: u8 = 252;
 
 const FR_ACT_TO_TBL: u8 = 1;
 const FIB_RULE_INVERT: u32 = 0x0000_0002;
+const FRA_DST: u16 = 1;
 const FRA_PRIORITY: u16 = 6;
 const FRA_FWMARK: u16 = 10;
 const FRA_SUPPRESS_PREFIXLEN: u16 = 14;
@@ -1236,18 +1238,46 @@ pub fn add_wg_addr(ifname: &str, ip: IpAddr, prefix_len: u8) -> Result<(), Strin
         .map_err(|(_, m)| format!("add addr {ip}/{prefix_len} on {ifname}: {m}"))
 }
 
+/// Zero host bits beyond `prefix_len` so `RTA_DST` / `FRA_DST` are canonical network prefixes.
+pub(crate) fn mask_ip_prefix(ip: IpAddr, prefix_len: u8) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => {
+            let mask = if prefix_len == 0 {
+                0u32
+            } else if prefix_len >= 32 {
+                u32::MAX
+            } else {
+                !0u32 << (32 - prefix_len)
+            };
+            IpAddr::V4(Ipv4Addr::from(u32::from(v4) & mask))
+        }
+        IpAddr::V6(v6) => {
+            let mask = if prefix_len == 0 {
+                0u128
+            } else if prefix_len >= 128 {
+                u128::MAX
+            } else {
+                !0u128 << (128 - prefix_len)
+            };
+            IpAddr::V6(Ipv6Addr::from(u128::from(v6) & mask))
+        }
+    }
+}
+
 /// Add/replace a device-only unicast route (`dst/prefix_len dev <ifname> table <table>`) via `RTM_NEWROUTE`.
 pub fn replace_wg_route(ifname: &str, dst: IpAddr, prefix_len: u8, table: u32) -> Result<(), String> {
     validate_wg_ifname(ifname)?;
     let ifindex = get_wg_ifindex(ifname)?
         .ok_or_else(|| format!("wireguard interface {ifname} not found"))?;
-    let (family, octets): (u8, Vec<u8>) = match dst {
-        IpAddr::V4(v4) => (libc::AF_INET as u8, v4.octets().to_vec()),
-        IpAddr::V6(v6) => (libc::AF_INET6 as u8, v6.octets().to_vec()),
+    let masked = mask_ip_prefix(dst, prefix_len);
+    let (family, max_prefix, octets): (u8, u8, Vec<u8>) = match masked {
+        IpAddr::V4(v4) => (libc::AF_INET as u8, 32, v4.octets().to_vec()),
+        IpAddr::V6(v6) => (libc::AF_INET6 as u8, 128, v6.octets().to_vec()),
     };
+    let dst_len = prefix_len.min(max_prefix);
     let msg = RtMsg {
         rtm_family: family,
-        rtm_dst_len: prefix_len,
+        rtm_dst_len: dst_len,
         rtm_src_len: 0,
         rtm_tos: 0,
         rtm_table: if table <= 255 { table as u8 } else { RT_TABLE_COMPAT },
@@ -1270,17 +1300,16 @@ pub fn replace_wg_route(ifname: &str, dst: IpAddr, prefix_len: u8, table: u32) -
         bytes,
     );
     push_nla(&mut buf, RTA_TABLE, &table.to_ne_bytes());
-    if prefix_len > 0 {
+    if dst_len > 0 {
         push_nla(&mut buf, RTA_DST, &octets);
     }
     push_nla(&mut buf, RTA_OIF, &ifindex.to_ne_bytes());
     nl_roundtrip(libc::NETLINK_ROUTE, &finish_nlmsg(buf))
         .map(|_| ())
-        .map_err(|(_, m)| format!("replace route {dst}/{prefix_len} dev {ifname} table {table}: {m}"))
+        .map_err(|(_, m)| format!("replace route {masked}/{dst_len} dev {ifname} table {table}: {m}"))
 }
 
 /// Install an IPv6 `unreachable ::/0` route in `table` via `RTM_NEWROUTE` (used to prevent silent IPv6 leaks).
-#[allow(dead_code)]
 pub fn replace_wg_unreachable_route_v6(table: u32) -> Result<(), String> {
     let msg = RtMsg {
         rtm_family: libc::AF_INET6 as u8,
@@ -1308,47 +1337,182 @@ pub fn replace_wg_unreachable_route_v6(table: u32) -> Result<(), String> {
         .map_err(|(_, m)| format!("replace unreachable ::/0 table {table}: {m}"))
 }
 
-/// Flush all routes in a dedicated WireGuard routing table (`table >= 51820`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WgTableRouteEntry {
+    pub family: u8,
+    pub dst_len: u8,
+    pub table: u32,
+    pub rtm_type: u8,
+    pub dst: Option<Vec<u8>>,
+    pub oif: Option<i32>,
+}
+
+pub(crate) fn parse_wg_table_route_payload(payload: &[u8]) -> Option<WgTableRouteEntry> {
+    let hdr_len = mem::size_of::<RtMsg>();
+    if payload.len() < hdr_len {
+        return None;
+    }
+    let family = payload[0];
+    let dst_len = payload[1];
+    let rtm_table = u32::from(payload[4]);
+    let rtm_type = payload[7];
+    if !matches!(rtm_type, RTN_UNICAST | RTN_UNREACHABLE) {
+        return None;
+    }
+    let mut table = rtm_table;
+    let mut dst: Option<Vec<u8>> = None;
+    let mut oif: Option<i32> = None;
+    for (t, v) in parse_nlas(&payload[hdr_len..]) {
+        match t {
+            RTA_TABLE if v.len() >= 4 => {
+                table = u32::from_ne_bytes([v[0], v[1], v[2], v[3]]);
+            }
+            RTA_DST => {
+                dst = Some(v.to_vec());
+            }
+            RTA_OIF if v.len() >= 4 => {
+                oif = Some(i32::from_ne_bytes([v[0], v[1], v[2], v[3]]));
+            }
+            _ => {}
+        }
+    }
+    Some(WgTableRouteEntry {
+        family,
+        dst_len,
+        table,
+        rtm_type,
+        dst,
+        oif,
+    })
+}
+
+pub(crate) fn build_del_wg_route_msg(entry: &WgTableRouteEntry) -> Vec<u8> {
+    let msg = RtMsg {
+        rtm_family: entry.family,
+        rtm_dst_len: entry.dst_len,
+        rtm_src_len: 0,
+        rtm_tos: 0,
+        rtm_table: if entry.table <= 255 {
+            entry.table as u8
+        } else {
+            RT_TABLE_COMPAT
+        },
+        rtm_protocol: 0,
+        rtm_scope: 0,
+        rtm_type: entry.rtm_type,
+        rtm_flags: 0,
+    };
+    let bytes = unsafe {
+        std::slice::from_raw_parts(&msg as *const RtMsg as *const u8, mem::size_of::<RtMsg>())
+    };
+    let mut buf = start_nlmsg(RTM_DELROUTE, NLM_F_REQUEST | NLM_F_ACK, 17, bytes);
+    push_nla(&mut buf, RTA_TABLE, &entry.table.to_ne_bytes());
+    if entry.dst_len > 0
+        && let Some(ref octets) = entry.dst
+    {
+        push_nla(&mut buf, RTA_DST, octets);
+    }
+    if entry.rtm_type == RTN_UNICAST
+        && let Some(oif) = entry.oif
+    {
+        push_nla(&mut buf, RTA_OIF, &oif.to_ne_bytes());
+    }
+    finish_nlmsg(buf)
+}
+
+/// Flush all `RTN_UNICAST` and `RTN_UNREACHABLE` routes in a dedicated WireGuard
+/// routing table (`table >= 51820`).
 pub fn flush_wg_table_routes(table: u32, family: Option<u8>) -> Result<(), String> {
     if table < 51820 {
         return Err(format!("refusing to flush non-WireGuard routing table {table}"));
     }
-    let routes = crate::netlink::list_routes(Some(table))?;
-    for r in routes {
-        if family.is_some_and(|f| r.family != f) {
+    let dump_hdr = RtMsg {
+        rtm_family: family.unwrap_or(libc::AF_UNSPEC as u8),
+        rtm_dst_len: 0,
+        rtm_src_len: 0,
+        rtm_tos: 0,
+        rtm_table: 0,
+        rtm_protocol: 0,
+        rtm_scope: 0,
+        rtm_type: 0,
+        rtm_flags: 0,
+    };
+    let dump_bytes = unsafe {
+        std::slice::from_raw_parts(
+            &dump_hdr as *const RtMsg as *const u8,
+            mem::size_of::<RtMsg>(),
+        )
+    };
+    let dump_req = finish_nlmsg(start_nlmsg(
+        RTM_GETROUTE,
+        NLM_F_REQUEST | NLM_F_DUMP,
+        21,
+        dump_bytes,
+    ));
+    let frames = nl_roundtrip(libc::NETLINK_ROUTE, &dump_req).map_err(|(_, m)| m)?;
+    for (msg_type, payload) in frames {
+        if msg_type != RTM_NEWROUTE {
             continue;
         }
-        let msg = RtMsg {
-            rtm_family: r.family,
-            rtm_dst_len: r.dst_len,
-            rtm_src_len: 0,
-            rtm_tos: 0,
-            rtm_table: RT_TABLE_COMPAT,
-            rtm_protocol: 0,
-            rtm_scope: 0,
-            rtm_type: RTN_UNICAST,
-            rtm_flags: 0,
+        let Some(entry) = parse_wg_table_route_payload(&payload) else {
+            continue;
         };
-        let bytes = unsafe {
-            std::slice::from_raw_parts(&msg as *const RtMsg as *const u8, mem::size_of::<RtMsg>())
-        };
-        let mut buf = start_nlmsg(RTM_DELROUTE, NLM_F_REQUEST | NLM_F_ACK, 17, bytes);
-        push_nla(&mut buf, RTA_TABLE, &table.to_ne_bytes());
-        if r.dst_len > 0
-            && let Some((ip_s, _)) = r.dst.split_once('/')
-            && let Ok(ip) = ip_s.parse::<IpAddr>()
-        {
-            match ip {
-                IpAddr::V4(v4) => push_nla(&mut buf, RTA_DST, &v4.octets()),
-                IpAddr::V6(v6) => push_nla(&mut buf, RTA_DST, &v6.octets()),
-            }
+        if entry.table != table || family.is_some_and(|f| entry.family != f) {
+            continue;
         }
-        if let Some(oif) = r.oif {
-            push_nla(&mut buf, RTA_OIF, &oif.to_ne_bytes());
-        }
-        let _ = nl_roundtrip(libc::NETLINK_ROUTE, &finish_nlmsg(buf));
+        let del_req = build_del_wg_route_msg(&entry);
+        let _ = nl_roundtrip(libc::NETLINK_ROUTE, &del_req);
     }
     Ok(())
+}
+
+pub(crate) fn build_wg_dst_rule_msg(
+    dst: IpAddr,
+    prefix_len: u8,
+    priority: u32,
+    table: u32,
+) -> Vec<u8> {
+    let masked = mask_ip_prefix(dst, prefix_len);
+    let (family, max_prefix, octets): (u8, u8, Vec<u8>) = match masked {
+        IpAddr::V4(v4) => (libc::AF_INET as u8, 32, v4.octets().to_vec()),
+        IpAddr::V6(v6) => (libc::AF_INET6 as u8, 128, v6.octets().to_vec()),
+    };
+    let dst_len = prefix_len.min(max_prefix);
+    let hdr = FibRuleHdr {
+        family,
+        dst_len,
+        src_len: 0,
+        tos: 0,
+        table: if table <= 255 { table as u8 } else { RT_TABLE_COMPAT },
+        res1: 0,
+        res2: 0,
+        action: FR_ACT_TO_TBL,
+        flags: 0,
+    };
+    let bytes = unsafe {
+        std::slice::from_raw_parts(&hdr as *const FibRuleHdr as *const u8, mem::size_of::<FibRuleHdr>())
+    };
+    let mut buf = start_nlmsg(
+        RTM_NEWRULE,
+        NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
+        22,
+        bytes,
+    );
+    push_nla(&mut buf, FRA_PRIORITY, &priority.to_ne_bytes());
+    if dst_len > 0 {
+        push_nla(&mut buf, FRA_DST, &octets);
+    }
+    push_nla(&mut buf, FRA_TABLE, &table.to_ne_bytes());
+    finish_nlmsg(buf)
+}
+
+/// Add a destination policy rule `pref <priority> to <dst>/<prefix_len> lookup <table>` via `RTM_NEWRULE`.
+pub fn add_wg_dst_rule(dst: IpAddr, prefix_len: u8, priority: u32, table: u32) -> Result<(), String> {
+    let req = build_wg_dst_rule_msg(dst, prefix_len, priority, table);
+    match nl_roundtrip(libc::NETLINK_ROUTE, &req) {
+        Ok(_) | Err((Some(libc::EEXIST), _)) => Ok(()),
+        Err((_, m)) => Err(format!("add dst rule pref {priority} to {dst}/{prefix_len}: {m}")),
+    }
 }
 
 /// Add a policy rule `pref <priority> [not] fwmark <fwmark>/<fwmark> lookup <table>` via `RTM_NEWRULE`.
@@ -1420,7 +1584,7 @@ pub fn add_wg_suppress_main_rule(family: u8, priority: u32) -> Result<(), String
     }
 }
 
-/// Delete a policy rule by priority via `RTM_DELRULE`. Idempotent on `ENOENT`.
+/// Delete all policy rules at `priority` for `family` via `RTM_DELRULE`. Idempotent on `ENOENT`.
 pub fn del_wg_rule_by_priority(family: u8, priority: u32) -> Result<(), String> {
     let hdr = FibRuleHdr {
         family,
@@ -1438,10 +1602,17 @@ pub fn del_wg_rule_by_priority(family: u8, priority: u32) -> Result<(), String> 
     };
     let mut buf = start_nlmsg(RTM_DELRULE, NLM_F_REQUEST | NLM_F_ACK, 20, bytes);
     push_nla(&mut buf, FRA_PRIORITY, &priority.to_ne_bytes());
-    match nl_roundtrip(libc::NETLINK_ROUTE, &finish_nlmsg(buf)) {
-        Ok(_) | Err((Some(libc::ENOENT), _)) => Ok(()),
-        Err((_, m)) => Err(format!("del rule pref {priority}: {m}")),
+    let req = finish_nlmsg(buf);
+    // Split tunnels can install multiple `to <cidr>` rules sharing the slot's base priority;
+    // keep deleting at this priority until the kernel reports ENOENT.
+    for _ in 0..256 {
+        match nl_roundtrip(libc::NETLINK_ROUTE, &req) {
+            Ok(_) => continue,
+            Err((Some(libc::ENOENT), _)) => return Ok(()),
+            Err((_, m)) => return Err(format!("del rule pref {priority}: {m}")),
+        }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1649,5 +1820,87 @@ mod tests {
         let linkinfo = attrs.iter().find(|(t, _)| *t == IFLA_LINKINFO).unwrap().1;
         let sub = parse_nlas(linkinfo);
         assert!(sub.iter().any(|(t, v)| *t == IFLA_INFO_KIND && *v == b"wireguard\0"));
+    }
+
+    #[test]
+    fn wg_dst_rule_binary_encoding_v4_and_v6() {
+        // Host bits in 10.66.1.99/24 must be masked to 10.66.1.0/24.
+        let v4_msg = build_wg_dst_rule_msg(IpAddr::V4(Ipv4Addr::new(10, 66, 1, 99)), 24, 1430, 51830);
+        assert_eq!(u32::from_ne_bytes(v4_msg[0..4].try_into().unwrap()) as usize, v4_msg.len());
+        assert_eq!(u16::from_ne_bytes(v4_msg[4..6].try_into().unwrap()), RTM_NEWRULE);
+        let hdr_off = mem::size_of::<NlMsgHdr>();
+        assert_eq!(v4_msg[hdr_off], libc::AF_INET as u8);
+        assert_eq!(v4_msg[hdr_off + 1], 24);
+        assert_eq!(v4_msg[hdr_off + 4], RT_TABLE_COMPAT);
+        assert_eq!(v4_msg[hdr_off + 7], FR_ACT_TO_TBL);
+        let attrs = parse_nlas(&v4_msg[hdr_off + mem::size_of::<FibRuleHdr>()..]);
+        assert!(attrs.iter().any(|(t, v)| *t == FRA_PRIORITY && *v == 1430u32.to_ne_bytes()));
+        assert!(attrs.iter().any(|(t, v)| *t == FRA_DST && *v == [10, 66, 1, 0]));
+        assert!(attrs.iter().any(|(t, v)| *t == FRA_TABLE && *v == 51830u32.to_ne_bytes()));
+
+        let v6_ip: Ipv6Addr = "fd00:10:20::1234".parse().unwrap();
+        let v6_expected: Ipv6Addr = "fd00:10:20::".parse().unwrap();
+        let v6_msg = build_wg_dst_rule_msg(IpAddr::V6(v6_ip), 48, 1440, 51831);
+        assert_eq!(v6_msg[hdr_off], libc::AF_INET6 as u8);
+        assert_eq!(v6_msg[hdr_off + 1], 48);
+        let v6_attrs = parse_nlas(&v6_msg[hdr_off + mem::size_of::<FibRuleHdr>()..]);
+        assert!(v6_attrs.iter().any(|(t, v)| *t == FRA_DST && *v == v6_expected.octets()));
+        assert!(v6_attrs.iter().any(|(t, v)| *t == FRA_TABLE && *v == 51831u32.to_ne_bytes()));
+    }
+
+    #[test]
+    fn flush_route_parser_and_delete_builder_handle_unicast_and_unreachable() {
+        let make_rt_payload = |family: u8, dst_len: u8, rtm_type: u8, table: u32, dst: Option<&[u8]>, oif: Option<i32>| -> Vec<u8> {
+            let hdr = RtMsg {
+                rtm_family: family,
+                rtm_dst_len: dst_len,
+                rtm_src_len: 0,
+                rtm_tos: 0,
+                rtm_table: RT_TABLE_COMPAT,
+                rtm_protocol: RTPROT_STATIC,
+                rtm_scope: RT_SCOPE_UNIVERSE,
+                rtm_type,
+                rtm_flags: 0,
+            };
+            let mut payload = unsafe {
+                std::slice::from_raw_parts(&hdr as *const RtMsg as *const u8, mem::size_of::<RtMsg>())
+            }
+            .to_vec();
+            push_nla(&mut payload, RTA_TABLE, &table.to_ne_bytes());
+            if let Some(d) = dst {
+                push_nla(&mut payload, RTA_DST, d);
+            }
+            if let Some(i) = oif {
+                push_nla(&mut payload, RTA_OIF, &i.to_ne_bytes());
+            }
+            payload
+        };
+
+        // 1. Unicast route in table 51830
+        let uni_payload = make_rt_payload(libc::AF_INET as u8, 24, RTN_UNICAST, 51830, Some(&[10, 77, 0, 0]), Some(9));
+        let uni = parse_wg_table_route_payload(&uni_payload).expect("unicast parsed");
+        assert_eq!(uni.rtm_type, RTN_UNICAST);
+        assert_eq!(uni.table, 51830);
+        let uni_del = build_del_wg_route_msg(&uni);
+        let rt_off = mem::size_of::<NlMsgHdr>();
+        assert_eq!(u16::from_ne_bytes(uni_del[4..6].try_into().unwrap()), RTM_DELROUTE);
+        assert_eq!(uni_del[rt_off + 7], RTN_UNICAST);
+        let uni_attrs = parse_nlas(&uni_del[rt_off + mem::size_of::<RtMsg>()..]);
+        assert!(uni_attrs.iter().any(|(t, v)| *t == RTA_TABLE && *v == 51830u32.to_ne_bytes()));
+        assert!(uni_attrs.iter().any(|(t, v)| *t == RTA_DST && *v == [10, 77, 0, 0]));
+        assert!(uni_attrs.iter().any(|(t, v)| *t == RTA_OIF && *v == 9i32.to_ne_bytes()));
+
+        // 2. IPv6 unreachable ::/0 leak-block route in table 51830
+        let unreach_payload = make_rt_payload(libc::AF_INET6 as u8, 0, RTN_UNREACHABLE, 51830, None, Some(1));
+        let unreach = parse_wg_table_route_payload(&unreach_payload).expect("unreachable parsed");
+        assert_eq!(unreach.rtm_type, RTN_UNREACHABLE);
+        assert_eq!(unreach.dst_len, 0);
+        let unreach_del = build_del_wg_route_msg(&unreach);
+        assert_eq!(unreach_del[rt_off], libc::AF_INET6 as u8);
+        assert_eq!(unreach_del[rt_off + 1], 0);
+        assert_eq!(unreach_del[rt_off + 7], RTN_UNREACHABLE);
+        let unreach_attrs = parse_nlas(&unreach_del[rt_off + mem::size_of::<RtMsg>()..]);
+        assert!(unreach_attrs.iter().any(|(t, v)| *t == RTA_TABLE && *v == 51830u32.to_ne_bytes()));
+        assert!(!unreach_attrs.iter().any(|(t, _)| *t == RTA_OIF), "unreachable delete must not pin RTA_OIF");
     }
 }

@@ -1419,7 +1419,7 @@ pub(super) async fn flush_stale_wan_conntrack_and_reload_odhcpd(
     prev_v6_key: Option<&(String, u8)>,
     prev_v6_ip: Option<&str>,
     v6_changed: bool,
-) {
+) -> bool {
     let cmds = build_conntrack_eviction_args(prev_v4, v4_changed, prev_v6_key, prev_v6_ip, v6_changed);
     if !cmds.is_empty() {
         for bin in ["/usr/sbin/conntrack", "/sbin/conntrack"] {
@@ -1435,7 +1435,9 @@ pub(super) async fn flush_stale_wan_conntrack_and_reload_odhcpd(
     // Reload `odhcpd` on both initial Native IPv6 prefix attach (`prev_v6_key.is_none()`)
     // and subsequent prefix changes so LAN clients receive RA/DHCPv6 immediately.
     if v6_changed {
-        let _ = reload_odhcpd_if_present().await;
+        reload_odhcpd_if_present().await
+    } else {
+        false
     }
 }
 

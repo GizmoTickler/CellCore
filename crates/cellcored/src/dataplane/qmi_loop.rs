@@ -70,6 +70,8 @@ pub(super) struct NativeHandles {
     pub(super) last_applied_v6_ip: Option<String>,
     pub(super) last_applied_v6_key: Option<(String, u8)>,
     pub(super) prev_v6_prefix: Option<Ipv6Addr>,
+    /// Last timestamp a pure-Rust RFC 7278 RA was multicast on `br-lan` (Yocto fallback when `odhcpd` is absent).
+    pub(super) last_rfc7278_ra_at: Option<std::time::Instant>,
     pub(super) v4_usable: Option<bool>,
     pub(super) v6_usable: Option<bool>,
     pub(super) v4_probe_failures: u8,
@@ -139,6 +141,7 @@ impl NativeHandles {
             last_applied_v6_ip: None,
             last_applied_v6_key: None,
             prev_v6_prefix: None,
+            last_rfc7278_ra_at: None,
             v4_usable: None,
             v6_usable: None,
             v4_probe_failures: 0,
@@ -375,6 +378,7 @@ pub(super) async fn teardown_native_handles(
     nh.wds_tx_overflows = None;
     nh.wds_rx_overflows = None;
     nh.prev_v6_prefix = None;
+    nh.last_rfc7278_ra_at = None;
     let iface = nh
         .last_resolved_iface
         .clone()
@@ -1198,6 +1202,7 @@ pub(super) fn handle_modem_ssr(
     nh.v6_client = None;
     nh.v4_handle = None;
     nh.v6_handle = None;
+    nh.last_rfc7278_ra_at = None;
     nh.last_v4_ip = None;
     nh.last_v6_ip = None;
     nh.last_v6_key = None;
@@ -1306,6 +1311,7 @@ pub(super) async fn apply_qmi_indication(
                 } else if ind.tag == "WDS_V6" && !stale(&nh.v6_client) {
                     nh.v6_client = None;
                     nh.v6_handle = None;
+                    nh.last_rfc7278_ra_at = None;
                     nh.last_v6_ip = None;
                     nh.last_v6_key = None;
                     nh.v6_usable = None;
@@ -1694,6 +1700,7 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                         nh.v6_client = None;
                         nh.v4_handle = None;
                         nh.v6_handle = None;
+                        nh.last_rfc7278_ra_at = None;
                         nh.last_v4_ip = None;
                         nh.last_v6_ip = None;
                         nh.last_v6_key = None;
@@ -1746,6 +1753,7 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                     if nh.v6_client.as_ref().is_some_and(|c| !c.is_alive()) {
                         nh.v6_client = None;
                         nh.v6_handle = None;
+                        nh.last_rfc7278_ra_at = None;
                         nh.last_v6_ip = None;
                         nh.last_v6_key = None;
                         nh.v6_zombie_pending = false;
@@ -1912,6 +1920,7 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                                     Err(e) => {
                                         nh.v6_client = None;
                                         nh.v6_handle = None;
+                                        nh.last_rfc7278_ra_at = None;
                                         nh.last_v6_ip = None;
                                         nh.last_v6_key = None;
                                         NATIVE_WDS_V6_CONNECTED.store(false, Ordering::Release);
@@ -1931,6 +1940,7 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                             } else {
                                 nh.v6_client = None;
                                 nh.v6_handle = None;
+                                nh.last_rfc7278_ra_at = None;
                                 nh.last_v6_ip = None;
                                 nh.last_v6_key = None;
                                 NATIVE_WDS_V6_CONNECTED.store(false, Ordering::Release);
@@ -1942,6 +1952,7 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                         } else {
                             nh.v6_client = None;
                             nh.v6_handle = None;
+                            nh.last_rfc7278_ra_at = None;
                             nh.last_v6_ip = None;
                             nh.last_v6_key = None;
                             NATIVE_WDS_V6_CONNECTED.store(false, Ordering::Release);
@@ -2285,7 +2296,7 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                                 nh.last_applied_sig = Some(cur_sig);
                                 nh.last_resolved_iface = Some(resolved_iface.clone());
 
-                                flush_stale_wan_conntrack_and_reload_odhcpd(
+                                let odhcpd_reloaded = flush_stale_wan_conntrack_and_reload_odhcpd(
                                     prev_v4_for_ct.as_deref(),
                                     v4_changed && applied.v4_ip.is_some(),
                                     prev_v6_key_for_ct.as_ref(),
@@ -2293,6 +2304,36 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                                     v6_changed && applied.v6_addr_str.is_some(),
                                 )
                                 .await;
+
+                                if apply_v6
+                                    && cfg.ipv6_prefix_sharing
+                                    && !cfg.ippt
+                                    && !odhcpd_reloaded
+                                    && let Some(new_prefix) = nh.prev_v6_prefix
+                                {
+                                    let ndp_iface = resolved_iface.clone();
+                                    if let Ok(Err(e)) = tokio::task::spawn_blocking(move || {
+                                        ipv6::enable_proxy_ndp(&ndp_iface, true)
+                                    })
+                                    .await
+                                    {
+                                        snap.warnings.push(format!("RFC 7278 proxy_ndp: {e}"));
+                                    }
+                                    let ra_cfg = ipv6::Rfc7278RaConfig::for_prefix64(
+                                        new_prefix,
+                                        nh.v6_dns_routes.clone(),
+                                        Some(applied.link_mtu),
+                                    );
+                                    match ipv6::send_rfc7278_ra_on_lan("br-lan", ra_cfg).await {
+                                        Ok(()) => {
+                                            nh.last_rfc7278_ra_at = Some(std::time::Instant::now());
+                                            state.push_daemon_log(format!(
+                                                "dataplane: advertised RFC 7278 IPv6 prefix {new_prefix}/64 on br-lan (odhcpd absent)"
+                                            ));
+                                        }
+                                        Err(e) => snap.warnings.push(format!("RFC 7278 RA on br-lan: {e}")),
+                                    }
+                                }
 
                                 // Tuning is per interface, not per bearer: a reconnect on the same
                                 // interface keeps it (the 60 s drift check re-applies anything lost).
@@ -2454,7 +2495,25 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                     if v6_rt.is_none() {
                         nh.v6_usable = None;
                         nh.v6_probe_failures = 0;
+                        nh.last_rfc7278_ra_at = None;
                         set_wds_family_usable(true, None);
+                    } else if cfg.ipv6_prefix_sharing
+                        && !cfg.ippt
+                        && !Path::new(&crate::paths::p("/etc/init.d/odhcpd")).exists()
+                        && let Some(prefix) = nh.prev_v6_prefix
+                        && nh
+                            .last_rfc7278_ra_at
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(300))
+                    {
+                        let ra_cfg = ipv6::Rfc7278RaConfig::for_prefix64(
+                            prefix,
+                            nh.v6_dns_routes.clone(),
+                            Some(nh.last_link_mtu),
+                        );
+                        match ipv6::send_rfc7278_ra_on_lan("br-lan", ra_cfg).await {
+                            Ok(()) => nh.last_rfc7278_ra_at = Some(std::time::Instant::now()),
+                            Err(e) => snap.warnings.push(format!("RFC 7278 periodic RA on br-lan: {e}")),
+                        }
                     }
 
                     // 3. Poll QMI WDS hardware packet statistics (drops/overflows) every 30 s.

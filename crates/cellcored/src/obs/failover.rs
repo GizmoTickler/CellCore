@@ -814,10 +814,11 @@ pub fn disruptive_action(method: &Method, path: &str) -> Option<&'static str> {
         ("DELETE", p) if p.starts_with("/api/v1/cellular/esim/profiles/") => Some("eSIM profile delete"),
         ("POST", "/api/v1/admin/software/self-upgrade") => Some("CellCore self-upgrade"),
         ("POST", "/api/v1/system/reboot") => Some("reboot"),
-        ("PUT", "/api/v1/system/usb-gadget") => Some("USB gadget mode switch"),
+        ("PUT" | "POST", "/api/v1/system/usb-gadget") => Some("USB gadget mode switch"),
         ("POST", "/api/v1/vpn/warp/policy") => Some("WARP routing change"),
         ("POST", "/api/v1/vpn/warp/connection") => Some("WARP tunnel up/down"),
         ("POST", "/api/v1/vpn/warp/remove") => Some("WARP removal"),
+        ("POST", "/api/v1/vpn/wireguard") => Some("WireGuard tunnel configuration"),
         ("POST", p) if p.starts_with("/api/v1/vpn/wireguard/") && p.ends_with("/toggle") => Some("WireGuard tunnel toggle"),
         ("DELETE", p) if p.starts_with("/api/v1/vpn/wireguard/") => Some("WireGuard tunnel delete"),
         ("POST", "/api/v1/vpn/tailscale/settings") => Some("Tailscale exit node change"),
@@ -826,6 +827,8 @@ pub fn disruptive_action(method: &Method, path: &str) -> Option<&'static str> {
         ("PUT", "/api/v1/dataplane/shaper") => Some("UL shaper change"),
         ("PUT", "/api/v1/dataplane/clat") => Some("464XLAT CLAT change"),
         ("PUT", "/api/v1/dataplane/slices") => Some("Multi-PDN slices change"),
+        ("POST", p) if p.starts_with("/api/v1/dataplane/slices/") => Some("Multi-PDN slice update"),
+        ("DELETE", p) if p.starts_with("/api/v1/dataplane/slices/") => Some("Multi-PDN slice delete"),
         ("POST", "/api/v1/network/lan") => Some("network/LAN change"),
         ("POST", "/api/v1/modem/at") => Some("raw AT command"),
         _ => None,
@@ -862,6 +865,12 @@ pub fn guard_verdict(active: bool, action: Option<&str>, path: &str, body: &serd
     }
     // Only the exit node moves traffic among the Tailscale settings.
     if path == "/api/v1/vpn/tailscale/settings" && body.get("exitNode").is_none() {
+        return GuardVerdict::Pass;
+    }
+    // Generating a local X25519 keypair does not touch kernel interfaces or routing.
+    if path == "/api/v1/vpn/wireguard"
+        && body.get("action").and_then(|a| a.as_str()) == Some("generate_keypair")
+    {
         return GuardVerdict::Pass;
     }
     // Changing the lock *schedule* settings does not touch the radio.
@@ -1350,6 +1359,34 @@ mod tests {
             assert_eq!(guard_verdict(false, act, path, &null, None), GuardVerdict::Pass, "{path}");
             assert!(disruptive_action(&Method::GET, path).is_none(), "GET {path} must not be gated");
         }
+        // v4.3.0: WireGuard POST, per-slice POST/DELETE, and USB gadget POST are gated while active
+        let wg_post = disruptive_action(&Method::POST, "/api/v1/vpn/wireguard");
+        assert_eq!(wg_post, Some("WireGuard tunnel configuration"));
+        assert_eq!(guard_verdict(true, wg_post, "/api/v1/vpn/wireguard", &null, None), GuardVerdict::Block);
+        assert_eq!(guard_verdict(true, wg_post, "/api/v1/vpn/wireguard", &serde_json::json!({"id":"wg0","enabled":true}), None), GuardVerdict::Block);
+        assert_eq!(guard_verdict(true, wg_post, "/api/v1/vpn/wireguard", &serde_json::json!({"id":"wg0","enabled":true,"force":true}), None), GuardVerdict::Forced);
+        assert_eq!(guard_verdict(true, wg_post, "/api/v1/vpn/wireguard", &serde_json::json!({"action":"generate_keypair"}), None), GuardVerdict::Pass);
+        assert_eq!(guard_verdict(false, wg_post, "/api/v1/vpn/wireguard", &null, None), GuardVerdict::Pass);
+        assert!(disruptive_action(&Method::GET, "/api/v1/vpn/wireguard").is_none());
+
+        let slice_post = disruptive_action(&Method::POST, "/api/v1/dataplane/slices/iot");
+        assert_eq!(slice_post, Some("Multi-PDN slice update"));
+        assert_eq!(guard_verdict(true, slice_post, "/api/v1/dataplane/slices/iot", &null, None), GuardVerdict::Block);
+        assert_eq!(guard_verdict(true, slice_post, "/api/v1/dataplane/slices/iot", &serde_json::json!({"force":true}), None), GuardVerdict::Forced);
+        assert_eq!(guard_verdict(false, slice_post, "/api/v1/dataplane/slices/iot", &null, None), GuardVerdict::Pass);
+
+        let slice_del = disruptive_action(&Method::DELETE, "/api/v1/dataplane/slices/iot");
+        assert_eq!(slice_del, Some("Multi-PDN slice delete"));
+        assert_eq!(guard_verdict(true, slice_del, "/api/v1/dataplane/slices/iot", &null, None), GuardVerdict::Block);
+        assert_eq!(guard_verdict(true, slice_del, "/api/v1/dataplane/slices/iot", &null, Some("force=true")), GuardVerdict::Forced);
+        assert_eq!(guard_verdict(false, slice_del, "/api/v1/dataplane/slices/iot", &null, None), GuardVerdict::Pass);
+
+        let usb_post = disruptive_action(&Method::POST, "/api/v1/system/usb-gadget");
+        assert_eq!(usb_post, Some("USB gadget mode switch"));
+        assert_eq!(guard_verdict(true, usb_post, "/api/v1/system/usb-gadget", &serde_json::json!({"enabled":false}), None), GuardVerdict::Block);
+        assert_eq!(guard_verdict(true, usb_post, "/api/v1/system/usb-gadget", &serde_json::json!({"enabled":false,"force":true}), None), GuardVerdict::Forced);
+        assert_eq!(guard_verdict(false, usb_post, "/api/v1/system/usb-gadget", &null, None), GuardVerdict::Pass);
+        assert!(disruptive_action(&Method::GET, "/api/v1/system/usb-gadget").is_none());
     }
 
     static GLOBAL_ACTIVE_TEST_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();

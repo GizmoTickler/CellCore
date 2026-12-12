@@ -521,9 +521,14 @@ async fn async_main() {
         dataplane::start(&state);
         dataplane::ul_shaper::spawn_ul_shaper_loop(state.clone());
         dataplane::clat::spawn_clat_supervisor(state.clone());
-        tokio::spawn(async {
+        let boot_app = state.clone();
+        tokio::spawn(async move {
             let _ = dataplane::multipdn::reconcile_from_disk().await;
-            let _ = vpn::wireguard::reconcile_all_enabled().await;
+            let wg_errs = vpn::wireguard::reconcile_all().await;
+            for err in wg_errs {
+                boot_app.push_daemon_log(format!("WireGuard boot reconcile warning: {err}"));
+            }
+            qmi::loc::ensure_started_from_settings(&boot_app).await;
         });
         acme::spawn_renewal_task();
         firmware_ab::spawn_boot_auto_confirm(state.clone());

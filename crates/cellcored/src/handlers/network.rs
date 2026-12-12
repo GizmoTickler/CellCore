@@ -2,6 +2,7 @@ use std::{
     fs,
     net::Ipv4Addr,
     path::Path,
+    sync::{Mutex, OnceLock},
     time::Duration,
 };
 
@@ -26,6 +27,25 @@ use crate::{
 };
 
 use super::{SETTINGS_JSON_PATH, TAILSCALE_INIT, bootstrap::is_read_token, err_resp};
+
+/// Hardware-fixed `eth0` supported link modes cached after the first successful
+/// non-empty `ethtool eth0` read so `GET /api/v1/network/lan` never forks on polls.
+static ETH0_SUPPORTED_SPEEDS: OnceLock<Mutex<Option<Vec<&'static str>>>> = OnceLock::new();
+
+async fn cached_eth0_supported_speeds() -> Vec<&'static str> {
+    let slot = ETH0_SUPPORTED_SPEEDS.get_or_init(|| Mutex::new(None));
+    if let Some(cached) = slot.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        return cached;
+    }
+    let speeds = run_cmd("ethtool", &["eth0"], Duration::from_secs(2))
+        .await
+        .map(|out| parse_supported_link_modes(&out))
+        .unwrap_or_default();
+    if !speeds.is_empty() {
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(speeds.clone());
+    }
+    speeds
+}
 
 pub async fn get_network_lan(
     State(ctx): State<HttpCtx>,
@@ -97,10 +117,7 @@ pub async fn get_network_lan(
         live_mtu_opt.unwrap_or(1500)
     };
     let (eth_speed, _) = crate::telemetry::read_eth0_speed_and_duplex();
-    let eth_supported_speeds = run_cmd("ethtool", &["eth0"], Duration::from_secs(2))
-        .await
-        .map(|out| parse_supported_link_modes(&out))
-        .unwrap_or_default();
+    let eth_supported_speeds = cached_eth0_supported_speeds().await;
     let net_cfg = load_network_config();
     let dns_list = if !net_cfg.dhcp.dns_servers.is_empty() {
         &net_cfg.dhcp.dns_servers

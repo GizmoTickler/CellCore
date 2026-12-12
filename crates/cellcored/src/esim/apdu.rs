@@ -193,8 +193,23 @@ pub struct Es10Session {
 
 impl Es10Session {
     /// Open an `ISD-R` logical channel on `slot` (`1` or `2`).
+    #[allow(dead_code)]
     pub async fn open(client: Arc<dyn QmiClient>, slot: u8) -> Result<Self, ApduError> {
-        let guard = LogicalChannelGuard::open_raw(client, slot, GSMA_ISDR_AID).await?;
+        Self::open_with_guard(client, slot, None).await
+    }
+
+    /// Open an `ISD-R` logical channel on `slot` (`1` or `2`) and attach an
+    /// optional owned operation mutex guard so abrupt cancellation holds the
+    /// mutex until `QMI_UIM_CLOSE_LOGICAL_CHANNEL` completes.
+    pub async fn open_with_guard(
+        client: Arc<dyn QmiClient>,
+        slot: u8,
+        op_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    ) -> Result<Self, ApduError> {
+        let mut guard = LogicalChannelGuard::open_raw(client, slot, GSMA_ISDR_AID).await?;
+        if let Some(g) = op_guard {
+            guard = guard.with_op_guard(g);
+        }
         if let Some([sw1, sw2]) = guard.card_result()
             && !(sw1 == 0x90 && sw2 == 0x00)
             && sw1 != 0x61

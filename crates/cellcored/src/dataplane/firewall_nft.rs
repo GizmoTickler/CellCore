@@ -7,6 +7,7 @@
 use std::{
     collections::HashSet,
     fs,
+    net::Ipv6Addr,
     path::Path,
     sync::{Mutex, OnceLock},
     time::Duration,
@@ -37,7 +38,7 @@ const DEFAULT_REVERT_SECS: u64 = 60;
 const WAN_IFACES_NFT: &str = "{ \"rmnet_data*\", \"wwan*\", \"ccmni*\", \"usb_rmnet*\", \"clat*\" }";
 const WAN_MGMT_GUARD_IFACES_NFT: &str = "{ \"rmnet*\", \"wwan*\", \"ccmni*\", \"usb_rmnet*\", \"clat*\" }";
 const LAN_IFACES_NFT: &str =
-    "{ \"br-lan\", \"br-lan*\", \"eth0\", \"eth1\", \"eth2\", \"rndis0\", \"ecm0\" }";
+    "{ \"br-lan\", \"br-lan*\", \"eth0\", \"eth0.*\", \"eth1\", \"eth1.*\", \"eth2\", \"eth2.*\", \"rndis0\", \"ecm0\" }";
 const TUNNEL_IFACES_NFT: &str = "{ \"tailscale0\", \"wg*\", \"warp*\" }";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,11 +130,54 @@ impl Default for FirewallConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ApplyRuntimeContext {
     pub ippt_active: bool,
     pub ipa_offload_active: bool,
     pub wan_mtu: Option<u16>,
+    /// Live CLAT local IPv6 address whose inbound packets are handled exclusively
+    /// via `AF_PACKET` and MUST be dropped before host IPv6 input/forward so the
+    /// Linux kernel never emits TCP RST / ICMPv6 Port Unreachable.
+    pub active_clat_v6: Option<Ipv6Addr>,
+    /// Active generic WireGuard tunnel interfaces (`wg0`..`wg3`) with `masquerade: true`.
+    pub wg_masquerade_ifaces: Vec<String>,
+}
+
+static ACTIVE_CLAT_V6: OnceLock<Mutex<Option<Ipv6Addr>>> = OnceLock::new();
+static ACTIVE_WG_MASQUERADE: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
+fn active_clat_v6_slot() -> &'static Mutex<Option<Ipv6Addr>> {
+    ACTIVE_CLAT_V6.get_or_init(|| Mutex::new(None))
+}
+
+fn active_wg_masquerade_slot() -> &'static Mutex<Vec<String>> {
+    ACTIVE_WG_MASQUERADE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+pub fn set_active_clat_v6(v6: Option<Ipv6Addr>) {
+    if let Ok(mut g) = active_clat_v6_slot().lock() {
+        *g = v6;
+    }
+}
+
+pub fn get_active_clat_v6() -> Option<Ipv6Addr> {
+    active_clat_v6_slot().lock().ok().and_then(|g| *g)
+}
+
+pub fn set_wg_masquerade_ifaces(mut ifaces: Vec<String>) {
+    ifaces.sort();
+    ifaces.dedup();
+    if let Ok(mut g) = active_wg_masquerade_slot().lock() {
+        *g = ifaces;
+    }
+}
+
+pub fn get_wg_masquerade_ifaces() -> Vec<String> {
+    active_wg_masquerade_slot()
+        .lock()
+        .ok()
+        .map(|g| g.clone())
+        .unwrap_or_default()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -475,6 +519,11 @@ pub fn render_nft_ruleset(cfg: &FirewallConfig, rt: ApplyRuntimeContext) -> Stri
         "        type filter hook input priority 0; policy {input_policy};\n"
     ));
     out.push_str("        iifname \"lo\" accept\n");
+    if let Some(clat_v6) = rt.active_clat_v6 {
+        out.push_str(&format!(
+            "        ip6 daddr {clat_v6} drop comment \"cellcore:clat-kernel-suppress\"\n"
+        ));
+    }
     out.push_str("        ct state invalid drop\n");
     out.push_str("        ct state { established, related } accept\n");
 
@@ -548,6 +597,11 @@ pub fn render_nft_ruleset(cfg: &FirewallConfig, rt: ApplyRuntimeContext) -> Stri
         "        type filter hook forward priority 0; policy {fwd_policy};\n"
     ));
     out.push_str("        ct state invalid drop\n");
+    if let Some(clat_v6) = rt.active_clat_v6 {
+        out.push_str(&format!(
+            "        ip6 daddr {clat_v6} drop comment \"cellcore:clat-kernel-suppress\"\n"
+        ));
+    }
     if use_sw_flowtable {
         out.push_str("        ip protocol { tcp, udp } flow add @f\n");
     }
@@ -684,6 +738,27 @@ pub fn render_nft_ruleset(cfg: &FirewallConfig, rt: ApplyRuntimeContext) -> Stri
             "        oifname {WAN_IFACES_NFT} meta nfproto ipv4 masquerade comment \"cellcore:wan-masquerade\"\n"
         ));
     }
+    let wg_masq: Vec<&str> = rt
+        .wg_masquerade_ifaces
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| {
+            s.starts_with("wg")
+                && s.len() <= 15
+                && s.chars().all(|c| c.is_ascii_alphanumeric())
+        })
+        .collect();
+    if cfg.enabled && !wg_masq.is_empty() {
+        let set = wg_masq
+            .iter()
+            .map(|i| format!("\"{i}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!(
+            "        oifname {{ {set} }} meta nfproto ipv4 masquerade comment \"cellcore:wg-masquerade\"\n"
+        ));
+    }
     out.push_str("    }\n");
     out.push_str("}\n");
     out
@@ -747,7 +822,8 @@ pub(crate) fn detect_live_wan_mtu() -> Option<u16> {
     best
 }
 
-/// Detect live runtime context (unified IPPT active, IPA hardware offload active, live WAN MTU).
+/// Detect live runtime context (unified IPPT active, IPA hardware offload active,
+/// live WAN MTU, active CLAT v6 address, and active masqueraded WireGuard interfaces).
 pub fn current_runtime_context() -> ApplyRuntimeContext {
     let dp = crate::dataplane::load_config();
     let net_cfg = crate::dataplane::dhcp_lan::load_network_config();
@@ -756,7 +832,16 @@ pub fn current_runtime_context() -> ApplyRuntimeContext {
         ippt_active: dp.ippt || net_cfg.ippt.enabled,
         ipa_offload_active: ipa_active,
         wan_mtu: detect_live_wan_mtu(),
+        active_clat_v6: get_active_clat_v6(),
+        wg_masquerade_ifaces: get_wg_masquerade_ifaces(),
     }
+}
+
+/// Re-apply the persisted declarative firewall ruleset using the latest live runtime context.
+pub async fn reapply_live_firewall() -> Result<(), String> {
+    let cfg = load_firewall_config();
+    let rt = current_runtime_context();
+    apply_firewall_atomic(&cfg, rt).await
 }
 
 /// Validate via `nft -c -f -`, apply atomically via `nft -f -`, and delete legacy
@@ -1126,6 +1211,7 @@ mod tests {
                 ippt_active: false,
                 ipa_offload_active: true,
                 wan_mtu: None,
+                ..Default::default()
             },
         );
         assert!(nft_ipa.contains("table inet cellcore\nflush table inet cellcore\n"));
@@ -1133,7 +1219,7 @@ mod tests {
         assert!(nft_ipa.contains("tcp dport { 53, 80, 443 } accept"));
         assert!(nft_ipa.contains("tcp dport 22 accept"));
         assert!(nft_ipa.contains("udp dport { 53, 67, 68 } accept"));
-        assert!(nft_ipa.contains("\"eth2\", \"rndis0\", \"ecm0\""));
+        assert!(nft_ipa.contains("\"eth0\", \"eth0.*\", \"eth1\", \"eth1.*\", \"eth2\", \"eth2.*\", \"rndis0\", \"ecm0\""));
         assert!(nft_ipa.contains("iifname { \"tailscale0\", \"wg*\", \"warp*\" } accept comment \"cellcore:tunnel-in\""));
         assert!(nft_ipa.contains("oifname { \"tailscale0\", \"wg*\", \"warp*\" } accept comment \"cellcore:lan-to-tunnel\""));
         assert!(nft_ipa.contains("iifname { \"tailscale0\", \"wg*\", \"warp*\" } oifname"));
@@ -1170,6 +1256,7 @@ mod tests {
                 ippt_active: false,
                 ipa_offload_active: false,
                 wan_mtu: Some(1428),
+                ..Default::default()
             },
         );
         assert!(nft_sw.contains("flowtable f {"));
@@ -1184,6 +1271,7 @@ mod tests {
                 ippt_active: true,
                 ipa_offload_active: true,
                 wan_mtu: Some(1492),
+                ..Default::default()
             },
         );
         assert!(!nft_ippt.contains("masquerade"));
@@ -1191,6 +1279,26 @@ mod tests {
         assert!(nft_ippt.contains("cellcore:ippt-forward"));
         assert!(nft_ippt.contains("tcp option maxseg size > 1452 tcp option maxseg size set 1452"));
         assert!(nft_ippt.contains("tcp option maxseg size > 1432 tcp option maxseg size set 1432"));
+
+        // CLAT kernel-suppress + WireGuard masquerade runtime rules
+        let clat_v6: Ipv6Addr = "2001:db8:4300::c1a7".parse().unwrap();
+        let nft_rt = render_nft_ruleset(
+            &cfg,
+            ApplyRuntimeContext {
+                active_clat_v6: Some(clat_v6),
+                wg_masquerade_ifaces: vec!["wg0".into(), "wg3".into()],
+                ..Default::default()
+            },
+        );
+        let suppress = format!("ip6 daddr {clat_v6} drop comment \"cellcore:clat-kernel-suppress\"");
+        assert_eq!(
+            nft_rt.matches(&suppress).count(),
+            2,
+            "CLAT kernel suppress must appear in both input and forward chains"
+        );
+        assert!(nft_rt.contains(
+            "oifname { \"wg0\", \"wg3\" } meta nfproto ipv4 masquerade comment \"cellcore:wg-masquerade\""
+        ));
     }
 
     #[tokio::test]

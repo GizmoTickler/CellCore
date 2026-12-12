@@ -50,6 +50,7 @@ export interface WireGuardTunnelView {
   liveListenPort?: number | null;
   fwmark: number;
   routingMode: "split" | "full_tunnel" | string;
+  masquerade?: boolean;
   up: boolean;
   rxBytes: number;
   txBytes: number;

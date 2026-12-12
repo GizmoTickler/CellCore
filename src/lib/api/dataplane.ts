@@ -360,6 +360,10 @@ export interface PdnSliceRuntime {
   routeTable: number;
   rulePriority: number;
   active: boolean;
+  vlanUp: boolean;
+  bearerState: "connected" | "connecting" | "no_sim_or_rf" | "disabled" | "error" | string;
+  ipv4?: string | null;
+  ipv6?: string | null;
   lastError: string | null;
   updatedAtMs: number;
 }

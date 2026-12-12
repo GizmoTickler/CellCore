@@ -38,6 +38,7 @@ export function WireGuardPanel() {
   const [tunnelName, setTunnelName] = useState("");
   const [confText, setConfText] = useState("");
   const [enableOnImport, setEnableOnImport] = useState(false);
+  const [masqueradeOnImport, setMasqueradeOnImport] = useState(true);
 
   const data = wgQ.data;
   const validIds = data?.validIds?.length ? data.validIds : DEFAULT_SLOTS;
@@ -100,6 +101,7 @@ export function WireGuardPanel() {
         name: tunnelName.trim() || undefined,
         conf: trimmed,
         enabled: enableOnImport,
+        masquerade: masqueradeOnImport,
       });
       push(`Imported ${res.tunnel?.id ?? slotId}`, "success");
       setConfText("");
@@ -189,6 +191,9 @@ export function WireGuardPanel() {
                     </StatusPill>
                     <StatusPill tone={isFull ? "warn" : "accent"} mono>
                       {isFull ? "full_tunnel" : "split"}
+                    </StatusPill>
+                    <StatusPill tone={t.masquerade === false ? "neutral" : "accent"} mono>
+                      {t.masquerade === false ? "Routed" : "NAT"}
                     </StatusPill>
                   </div>
 
@@ -336,10 +341,16 @@ export function WireGuardPanel() {
           />
         </div>
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-ink-2">
-            <Checkbox checked={enableOnImport} onChange={(e) => setEnableOnImport(e.target.checked)} />
-            Bring tunnel up immediately after import
-          </label>
+          <div className="flex flex-wrap items-center gap-4">
+            <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-ink-2">
+              <Checkbox checked={enableOnImport} onChange={(e) => setEnableOnImport(e.target.checked)} />
+              Bring tunnel up immediately after import
+            </label>
+            <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-ink-2">
+              <Checkbox checked={masqueradeOnImport} onChange={(e) => setMasqueradeOnImport(e.target.checked)} />
+              NAT Masquerade (LAN → wg*)
+            </label>
+          </div>
           <button type="submit" disabled={busy != null || !confText.trim()} className="og-btn og-btn-primary og-btn-sm">
             <Upload className="h-3.5 w-3.5" aria-hidden />
             {busy === "import" ? "Importing…" : "Import Tunnel"}

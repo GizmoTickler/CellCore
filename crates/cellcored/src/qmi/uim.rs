@@ -573,6 +573,7 @@ pub struct LogicalChannelGuard {
     card_result: Option<[u8; 2]>,
     select_response: Vec<u8>,
     closed: bool,
+    op_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 impl LogicalChannelGuard {
@@ -592,7 +593,17 @@ impl LogicalChannelGuard {
             card_result: res.card_result,
             select_response: res.select_response,
             closed: false,
+            op_guard: None,
         })
+    }
+
+    /// Attach an owned operation mutex guard so that if this channel guard is
+    /// dropped without calling [`LogicalChannelGuard::close`] (e.g. abrupt
+    /// future cancellation), the mutex remains strictly held across the spawned
+    /// `QMI_UIM_CLOSE_LOGICAL_CHANNEL` cleanup task until it completes.
+    pub fn with_op_guard(mut self, guard: tokio::sync::OwnedMutexGuard<()>) -> Self {
+        self.op_guard = Some(guard);
+        self
     }
 
     /// Open a logical channel and verify `card_result` reports success (`90 00` or `61 XX`).
@@ -653,8 +664,10 @@ impl LogicalChannelGuard {
         if self.closed {
             return Ok(());
         }
+        let res = close_logical_channel(self.client.as_ref(), self.slot, self.channel_id).await;
         self.closed = true;
-        close_logical_channel(self.client.as_ref(), self.slot, self.channel_id).await
+        drop(self.op_guard.take());
+        res
     }
 }
 
@@ -668,8 +681,10 @@ impl Drop for LogicalChannelGuard {
         let client = Arc::clone(&self.client);
         let slot = self.slot;
         let channel_id = self.channel_id;
+        let op_guard = self.op_guard.take();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
+                let _op_guard = op_guard;
                 let _ = close_logical_channel(client.as_ref(), slot, channel_id).await;
             });
         }
@@ -901,5 +916,60 @@ mod tests {
         assert_eq!(err, QmiError::Protocol { code: 0x6A82 });
         let ids: Vec<u16> = mock.calls.lock().unwrap().iter().map(|(id, _)| *id).collect();
         assert_eq!(ids, vec![UIM_OPEN_LOGICAL_CHANNEL, UIM_CLOSE_LOGICAL_CHANNEL]);
+    }
+
+    #[tokio::test]
+    async fn logical_channel_guard_drop_holds_op_guard_until_close_completes() {
+        let op_mutex = Arc::new(tokio::sync::Mutex::new(()));
+        let mutex_for_mock = Arc::clone(&op_mutex);
+        let close_saw_locked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let close_saw_locked_mock = Arc::clone(&close_saw_locked);
+        let closed_tx = Arc::new(tokio::sync::Notify::new());
+        let closed_rx = Arc::clone(&closed_tx);
+
+        let mock = Arc::new(MockQmiClient::new(move |msg_id, _| {
+            let mut w = TlvWriter::new();
+            match msg_id {
+                UIM_OPEN_LOGICAL_CHANNEL => {
+                    w.push_u8(0x10, 4);
+                    w.push_bytes(0x11, &[0x90, 0x00]).unwrap();
+                }
+                UIM_CLOSE_LOGICAL_CHANNEL => {
+                    // Must still be locked while UIM_CLOSE_LOGICAL_CHANNEL executes!
+                    close_saw_locked_mock
+                        .store(mutex_for_mock.try_lock().is_err(), Ordering::SeqCst);
+                    closed_tx.notify_one();
+                }
+                other => return Err(QmiError::Malformed(format!("unexpected msg {other:#x}"))),
+            }
+            let mut out = parse_tlvs(&make_result_ok_tlv())?;
+            out.extend(parse_tlvs(&w.finish())?);
+            Ok(out)
+        }));
+
+        {
+            let op_guard = Arc::clone(&op_mutex).lock_owned().await;
+            let guard = LogicalChannelGuard::open(mock.clone(), 1, GSMA_ISDR_AID)
+                .await
+                .unwrap()
+                .with_op_guard(op_guard);
+            assert_eq!(guard.channel_id(), 4);
+            // Drop abruptly without close().await
+        }
+        // Immediately after drop, mutex must remain held until the background close finishes
+        tokio::time::timeout(Duration::from_secs(2), closed_rx.notified())
+            .await
+            .expect("Drop fallback must invoke UIM_CLOSE_LOGICAL_CHANNEL");
+        assert!(
+            close_saw_locked.load(Ordering::SeqCst),
+            "op_guard mutex must remain held across UIM_CLOSE_LOGICAL_CHANNEL"
+        );
+        // Once the spawned task finishes, the next caller can acquire the mutex cleanly
+        let _next_guard = tokio::time::timeout(
+            Duration::from_secs(2),
+            Arc::clone(&op_mutex).lock_owned(),
+        )
+        .await
+        .expect("op_guard mutex must be released after UIM_CLOSE_LOGICAL_CHANNEL finishes");
     }
 }

@@ -102,8 +102,10 @@ pub const SESSION_ONLY_MUTATE: &[&str] = &[
     "/api/v1/vpn/warp/teams",
     // where WARP carries traffic (modem only, or the whole LAN)
     "/api/v1/vpn/warp/policy",
-    // Generic WireGuard tunnel peer/key enrollment
+    // Generic WireGuard tunnel peer/key enrollment and lifecycle
     "/api/v1/vpn/wireguard",
+    "/api/v1/vpn/wireguard/{id}/toggle",
+    "/api/v1/vpn/wireguard/{id}",
 ];
 
 /// The WebSocket authenticates with the session cookie and is re-validated
@@ -190,8 +192,6 @@ pub const RW_MUTATE: &[&str] = &[
     "/api/v1/vpn/tailscale/logout",
     "/api/v1/vpn/cloudflared/service",
     "/api/v1/vpn/cloudflared/remove",
-    "/api/v1/vpn/wireguard/{id}/toggle",
-    "/api/v1/vpn/wireguard/{id}",
 ];
 
 /// Every GET a `read` token may make: status and telemetry for monitoring
@@ -999,13 +999,18 @@ mod tests {
             "/api/v1/vpn/warp/license",
             "/api/v1/vpn/warp/teams",
             "/api/v1/vpn/warp/policy",
+            "/api/v1/vpn/wireguard",
+            "/api/v1/vpn/wireguard/{id}/toggle",
+            "/api/v1/vpn/wireguard/{id}",
         ] {
             assert!(SESSION_ONLY_MUTATE.contains(&p), "{p}");
             assert!(!RW_MUTATE.contains(&p), "{p}");
             for k in [TokenKind::Read, TokenKind::Rw] {
-                let e = token_may_access(k, &Method::POST, p, None).unwrap_err();
-                if k == TokenKind::Rw {
-                    assert!(e.contains("interactive login session"), "{p}: {e}");
+                for m in [Method::POST, Method::DELETE] {
+                    let e = token_may_access(k, &m, p, None).unwrap_err();
+                    if k == TokenKind::Rw {
+                        assert!(e.contains("interactive login session"), "{m} {p}: {e}");
+                    }
                 }
             }
         }
@@ -1016,6 +1021,7 @@ mod tests {
         // status stays readable
         assert!(token_may_access(TokenKind::Read, &Method::GET, "/api/v1/vpn/cloudflared", None).is_ok());
         assert!(token_may_access(TokenKind::Read, &Method::GET, "/api/v1/vpn/warp", None).is_ok());
+        assert!(token_may_access(TokenKind::Read, &Method::GET, "/api/v1/vpn/wireguard", None).is_ok());
     }
 
     #[test]

@@ -355,7 +355,6 @@ pub const IPV6_ALL_NODES_MULTICAST: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0,
 
 /// Configuration for an RFC 4861 / RFC 7278 / RFC 8106 ICMPv6 Router Advertisement.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub struct Rfc7278RaConfig {
     pub prefix: Ipv6Addr,
     pub prefix_len: u8,
@@ -368,7 +367,6 @@ pub struct Rfc7278RaConfig {
 }
 
 impl Rfc7278RaConfig {
-    #[allow(dead_code)]
     pub fn for_prefix64(prefix: Ipv6Addr, rdnss: Vec<Ipv6Addr>, mtu: Option<u32>) -> Self {
         Self {
             prefix: mask_ipv6_prefix(prefix, 64),
@@ -385,7 +383,7 @@ impl Rfc7278RaConfig {
 
 /// Compute RFC 4443 / RFC 8200 ICMPv6 checksum over IPv6 pseudo-header + ICMPv6 payload
 /// (with checksum field at bytes `2..4` treated as zero).
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn compute_icmpv6_checksum(src: Ipv6Addr, dst: Ipv6Addr, icmpv6: &[u8]) -> u16 {
     let mut sum = 0u32;
     let add_slice = |s: &mut u32, data: &[u8]| {
@@ -429,7 +427,6 @@ pub fn compute_icmpv6_checksum(src: Ipv6Addr, dst: Ipv6Addr, icmpv6: &[u8]) -> u
 ///
 /// Checksum bytes `2..4` are zeroed so the Linux kernel fills the ICMPv6 checksum on
 /// `AF_INET6` / `SOCK_RAW` / `IPPROTO_ICMPV6`.
-#[allow(dead_code)]
 pub fn build_rfc7278_ra(cfg: &Rfc7278RaConfig) -> Vec<u8> {
     let plen = cfg.prefix_len.min(128);
     let masked = mask_ipv6_prefix(cfg.prefix, plen);
@@ -478,7 +475,7 @@ pub fn build_rfc7278_ra(cfg: &Rfc7278RaConfig) -> Vec<u8> {
 }
 
 /// Build an RFC 7278 RA packet with an explicit ICMPv6 checksum filled for `src -> ff02::1`.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn build_rfc7278_ra_with_checksum(src: Ipv6Addr, cfg: &Rfc7278RaConfig) -> Vec<u8> {
     let mut pkt = build_rfc7278_ra(cfg);
     let ck = compute_icmpv6_checksum(src, IPV6_ALL_NODES_MULTICAST, &pkt);
@@ -488,7 +485,6 @@ pub fn build_rfc7278_ra_with_checksum(src: Ipv6Addr, cfg: &Rfc7278RaConfig) -> V
 
 /// Multicast an RFC 7278 Router Advertisement to `ff02::1` on `lan_iface` (typically `"br-lan"`)
 /// via raw `AF_INET6`/`SOCK_RAW`/`IPPROTO_ICMPV6` (zero external binaries).
-#[allow(dead_code)]
 pub async fn send_rfc7278_ra_on_lan(
     lan_iface: &str,
     cfg: Rfc7278RaConfig,
@@ -576,7 +572,6 @@ pub async fn send_rfc7278_ra_on_lan(
 }
 
 /// Toggle `net.ipv6.conf.<wan_iface>.proxy_ndp` via procfs (zero external binaries).
-#[allow(dead_code)]
 pub fn enable_proxy_ndp(wan_iface: &str, enabled: bool) -> Result<(), String> {
     netlink::validate_managed_iface(wan_iface)?;
     let path = crate::paths::p(&format!("/proc/sys/net/ipv6/conf/{wan_iface}/proxy_ndp"));

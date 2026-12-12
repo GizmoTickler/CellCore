@@ -613,11 +613,11 @@ pub async fn get_ussd(State(_ctx): State<HttpCtx>) -> Response {
     Json(ussd_status().await).into_response()
 }
 
-pub async fn post_ussd(State(_ctx): State<HttpCtx>, Json(req): Json<PostUssdReq>) -> Response {
+pub async fn post_ussd(State(ctx): State<HttpCtx>, Json(req): Json<PostUssdReq>) -> Response {
     let action = req.action.as_deref().map(str::trim).unwrap_or("");
-    let res = match action {
-        "send" => ussd_send(&req.code).await,
-        "reply" => ussd_reply(&req.code).await,
+    let (effective_action, res) = match action {
+        "send" => ("send", ussd_send(&req.code).await),
+        "reply" => ("reply", ussd_reply(&req.code).await),
         "" => {
             let awaiting = {
                 let mut s = hub().session.write().await;
@@ -625,16 +625,32 @@ pub async fn post_ussd(State(_ctx): State<HttpCtx>, Json(req): Json<PostUssdReq>
                 s.state == UssdSessionState::AwaitingReply
             };
             if awaiting {
-                ussd_reply(&req.code).await
+                ("reply", ussd_reply(&req.code).await)
             } else {
-                ussd_send(&req.code).await
+                ("send", ussd_send(&req.code).await)
             }
         }
-        other => Err(format!("Unsupported USSD action {other:?}; expected \"send\" or \"reply\"")),
+        other => (
+            "invalid",
+            Err(format!(
+                "Unsupported USSD action {other:?}; expected \"send\" or \"reply\""
+            )),
+        ),
     };
 
     match res {
-        Ok(resp) => Json(resp).into_response(),
+        Ok(resp) => {
+            let code_len = req.code.trim().chars().count();
+            ctx.app.audit.event(
+                "cellular",
+                "ussd.send",
+                format!(
+                    "USSD {effective_action} ({code_len} chars, state={:?})",
+                    resp.state
+                ),
+            );
+            Json(resp).into_response()
+        }
         Err(e) => {
             let code = if e.contains("cannot be empty")
                 || e.contains("control characters")
@@ -652,9 +668,12 @@ pub async fn post_ussd(State(_ctx): State<HttpCtx>, Json(req): Json<PostUssdReq>
     }
 }
 
-pub async fn delete_ussd(State(_ctx): State<HttpCtx>) -> Response {
+pub async fn delete_ussd(State(ctx): State<HttpCtx>) -> Response {
     match ussd_cancel().await {
-        Ok(resp) => Json(resp).into_response(),
+        Ok(resp) => {
+            ctx.app.audit.event("cellular", "ussd.cancel", "USSD session cancelled");
+            Json(resp).into_response()
+        }
         Err(e) => (
             StatusCode::BAD_GATEWAY,
             Json(serde_json::json!({ "status": "error", "error": e })),

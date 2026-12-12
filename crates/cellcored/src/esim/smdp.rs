@@ -263,9 +263,14 @@ impl SmdpEndpoint {
 
 /// Returns `true` for any IP address prohibited for outbound SM-DP+ connections:
 /// loopback (`127/8`, `::1`), RFC 1918 (`10/8`, `172.16/12`, `192.168/16`),
-/// link-local (`169.254/16`, `fe80::/10`), CGNAT (`100.64/10`), ULA (`fc00::/7`),
+/// link-local (`169.254/16`, `fe80::/10`), deprecated site-local (`fec0::/10`),
+/// CGNAT (`100.64/10`), ULA (`fc00::/7`), IETF protocol assignments (`192.0.0/24`
+/// incl. local CLAT `192.0.0.2`), benchmarking (`198.18/15`), documentation
+/// TEST-NETs (`192.0.2/24`, `198.51.100/24`, `203.0.113/24`), discard (`100::/64`),
 /// unspecified (`0/8`, `::`), multicast (`224/4`, `ff00::/8`), reserved/broadcast
-/// (`240/4`), and IPv4-mapped IPv6 encodings of any of the above.
+/// (`240/4`), IPv4-compatible (`::/96`), IPv4-mapped (`::ffff:0:0/96`),
+/// NAT64 well-known (`64:ff9b::/96`) targeting any forbidden IPv4, and
+/// NAT64 local-use (`64:ff9b:1::/48`, RFC 8215).
 pub fn is_forbidden_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_forbidden_ipv4(v4),
@@ -274,14 +279,19 @@ pub fn is_forbidden_ip(ip: IpAddr) -> bool {
 }
 
 fn is_forbidden_ipv4(ip: Ipv4Addr) -> bool {
-    let [a, b, _, _] = ip.octets();
+    let [a, b, c, _] = ip.octets();
     a == 0 // 0.0.0.0/8 (unspecified / this-network)
         || a == 10 // 10.0.0.0/8 (RFC 1918)
         || (a == 100 && (64..=127).contains(&b)) // 100.64.0.0/10 (CGNAT RFC 6598)
         || a == 127 // 127.0.0.0/8 (loopback)
         || (a == 169 && b == 254) // 169.254.0.0/16 (link-local)
         || (a == 172 && (16..=31).contains(&b)) // 172.16.0.0/12 (RFC 1918)
+        || (a == 192 && b == 0 && c == 0) // 192.0.0.0/24 (IETF protocol assignments incl. clat0 192.0.0.2)
+        || (a == 192 && b == 0 && c == 2) // 192.0.2.0/24 (TEST-NET-1 RFC 5737)
         || (a == 192 && b == 168) // 192.168.0.0/16 (RFC 1918)
+        || (a == 198 && (b & 0xfe) == 18) // 198.18.0.0/15 (benchmarking RFC 2544)
+        || (a == 198 && b == 51 && c == 100) // 198.51.100.0/24 (TEST-NET-2 RFC 5737)
+        || (a == 203 && b == 0 && c == 113) // 203.0.113.0/24 (TEST-NET-3 RFC 5737)
         || a >= 224 // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved/broadcast
 }
 
@@ -290,11 +300,26 @@ fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
         return is_forbidden_ipv4(v4);
     }
     let segs = ip.segments();
+    // IPv4-compatible IPv6 (::/96, deprecated RFC 4291; also covers :: and ::1)
+    if segs[0..6] == [0, 0, 0, 0, 0, 0] {
+        return true;
+    }
+    // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052): inspect embedded trailing IPv4
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0] {
+        let embedded = Ipv4Addr::from(((segs[6] as u32) << 16) | (segs[7] as u32));
+        return is_forbidden_ipv4(embedded);
+    }
+    // NAT64 local-use prefix 64:ff9b:1::/48 (RFC 8215): strictly private/local translation
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001 {
+        return true;
+    }
     ip.is_unspecified()
         || ip.is_loopback()
         || ip.is_multicast()
         || (segs[0] & 0xFFC0) == 0xFE80 // fe80::/10 link-local
+        || (segs[0] & 0xFFC0) == 0xFEC0 // fec0::/10 deprecated site-local
         || (segs[0] & 0xFE00) == 0xFC00 // fc00::/7 ULA
+        || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0) // 100::/64 discard
 }
 
 /// Strictly validate an SM-DP+ address before DNS resolution or connection.
@@ -982,11 +1007,12 @@ pub async fn download_profile(
             break;
         }
     }
-    let install_result = if !install_resp.is_empty() {
-        Some(asn1::decode_profile_installation_result(&install_resp)?)
-    } else {
-        None
-    };
+    if install_resp.is_empty() {
+        return Err(SmdpError::Protocol(
+            "eUICC did not return ProfileInstallationResult (BF37)".into(),
+        ));
+    }
+    let install_result = asn1::decode_profile_installation_result(&install_resp)?;
 
     // Step 8: Best-effort notification flush
     let flush = flush_notifications(session, Some(client))
@@ -1001,7 +1027,7 @@ pub async fn download_profile(
         service_provider_name: preview
             .as_ref()
             .and_then(|p| p.service_provider_name.clone()),
-        isdp_aid: install_result.and_then(|r| r.aid),
+        isdp_aid: install_result.aid,
         notifications_flushed: flush.flushed,
         notifications_pending: flush.remaining,
     })
@@ -1117,7 +1143,13 @@ mod tests {
             "10.1.2.3",
             "172.16.0.1",
             "172.31.255.254",
+            "192.0.0.2",
+            "192.0.2.1",
             "192.168.0.1",
+            "198.18.0.1",
+            "198.19.255.254",
+            "198.51.100.1",
+            "203.0.113.1",
             "169.254.169.254",
             "100.64.0.1",
             "100.127.255.254",
@@ -1125,19 +1157,38 @@ mod tests {
             "255.255.255.255",
             "::",
             "::1",
+            "::127.0.0.1",
+            "::192.168.1.1",
+            "100::1",
             "fe80::1",
+            "fec0::1",
             "fc00::1",
             "fd12:3456::1",
             "ff02::1",
             "::ffff:127.0.0.1",
             "::ffff:192.168.1.1",
             "::ffff:10.0.0.1",
+            "::ffff:192.0.0.2",
+            "64:ff9b::192.168.1.1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b::192.0.0.2",
+            "64:ff9b::198.18.0.1",
+            "64:ff9b:1::10.0.0.1",
+            "64:ff9b:1::1.1.1.1",
         ] {
             let ip: IpAddr = bad_ip.parse().unwrap();
             assert!(is_forbidden_ip(ip), "expected {bad_ip} to be forbidden");
         }
 
-        for good_ip in ["1.1.1.1", "8.8.8.8", "172.32.0.1", "100.128.0.1", "2606:4700:4700::1111"] {
+        for good_ip in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "172.32.0.1",
+            "100.128.0.1",
+            "2606:4700::1",
+            "2606:4700:4700::1111",
+            "64:ff9b::1.1.1.1",
+        ] {
             let ip: IpAddr = good_ip.parse().unwrap();
             assert!(!is_forbidden_ip(ip), "expected {good_ip} to be allowed");
         }
@@ -1355,5 +1406,172 @@ mod tests {
         assert_eq!(outcome.notifications_pending, 0);
         assert_eq!(notif_count.load(Ordering::Relaxed), 1);
         assert_eq!(bpp_seen.load(Ordering::Relaxed), expected_bpp_segments);
+    }
+
+    async fn run_mock_bpp_download(final_bpp_resp: Vec<u8>) -> Result<DownloadOutcome, SmdpError> {
+        let bf23 = asn1::encode_tlv(asn1::TAG_INIT_SECURE_CHANNEL, &[0x11; 16]);
+        let a0 = asn1::encode_tlv(0xA0, &asn1::encode_tlv(0x87, &[0x22; 8]));
+        let a1 = asn1::encode_tlv(0xA1, &asn1::encode_tlv(0x88, &[0x33; 8]));
+        let a3 = asn1::encode_tlv(0xA3, &asn1::encode_tlv(0x86, &[0x44; 16]));
+        let mut bpp_body = Vec::new();
+        bpp_body.extend_from_slice(&bf23);
+        bpp_body.extend_from_slice(&a0);
+        bpp_body.extend_from_slice(&a1);
+        bpp_body.extend_from_slice(&a3);
+        let bpp_der = asn1::encode_tlv(asn1::TAG_BOUND_PROFILE_PACKAGE, &bpp_body);
+        let bpp_b64 = b64_encode(&bpp_der);
+        let expected_bpp_segments = asn1::split_bpp_segments(&bpp_der).unwrap().len();
+
+        let app = Router::new()
+            .route(
+                PATH_INITIATE_AUTH,
+                post(|| async move {
+                    Json(serde_json::json!({
+                        "header": { "functionExecutionStatus": { "status": "Executed-Success" } },
+                        "transactionId": "01020304",
+                        "serverSigned1": b64_encode(&asn1::encode_tlv(0x30, &[1, 2])),
+                        "serverSignature1": b64_encode(&asn1::encode_tlv(0x5F37, &[3, 4])),
+                        "euiccCiPKIdToBeUsed": b64_encode(&asn1::encode_tlv(0x04, &[5, 6])),
+                        "serverCertificate": b64_encode(&asn1::encode_tlv(0x30, &[7, 8])),
+                    }))
+                }),
+            )
+            .route(
+                PATH_AUTHENTICATE_CLIENT,
+                post(|| async move {
+                    let signed2 = asn1::encode_tlv(0x80, &[1, 2, 3, 4]);
+                    Json(serde_json::json!({
+                        "header": { "functionExecutionStatus": { "status": "Executed-Success" } },
+                        "transactionId": "01020304",
+                        "smdpSigned2": b64_encode(&asn1::encode_tlv(0x30, &signed2)),
+                        "smdpSignature2": b64_encode(&asn1::encode_tlv(0x5F37, &[9, 10])),
+                        "smdpCertificate": b64_encode(&asn1::encode_tlv(0x30, &[11, 12])),
+                    }))
+                }),
+            )
+            .route(
+                PATH_GET_BPP,
+                post(move || {
+                    let bpp_b64 = bpp_b64.clone();
+                    async move {
+                        Json(serde_json::json!({
+                            "header": { "functionExecutionStatus": { "status": "Executed-Success" } },
+                            "transactionId": "01020304",
+                            "boundProfilePackage": bpp_b64,
+                        }))
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let bpp_seen = Arc::new(AtomicUsize::new(0));
+        let bpp_seen_mock = Arc::clone(&bpp_seen);
+        let mock_qmi = Arc::new(MockQmiClient::new(move |msg_id, req| {
+            let wrap = |resp: &[u8]| -> Result<Vec<(u8, Vec<u8>)>, QmiError> {
+                let mut r = resp.to_vec();
+                r.extend_from_slice(&[0x90, 0x00]);
+                let mut w = TlvWriter::new();
+                let mut buf = Vec::with_capacity(2 + r.len());
+                buf.extend_from_slice(&(r.len() as u16).to_le_bytes());
+                buf.extend_from_slice(&r);
+                w.push_bytes(0x10, &buf)?;
+                let mut out = parse_tlvs(&make_result_ok_tlv())?;
+                out.extend(parse_tlvs(&w.finish())?);
+                Ok(out)
+            };
+            match msg_id {
+                UIM_OPEN_LOGICAL_CHANNEL => {
+                    let mut w = TlvWriter::new();
+                    w.push_u8(0x10, 1);
+                    w.push_bytes(0x11, &[0x90, 0x00])?;
+                    let mut out = parse_tlvs(&make_result_ok_tlv())?;
+                    out.extend(parse_tlvs(&w.finish())?);
+                    Ok(out)
+                }
+                UIM_CLOSE_LOGICAL_CHANNEL => parse_tlvs(&make_result_ok_tlv()),
+                UIM_SEND_APDU => {
+                    let parsed = parse_tlvs(req)?;
+                    let raw = find_tlv(&parsed, 0x02).unwrap();
+                    let len = u16::from_le_bytes([raw[0], raw[1]]) as usize;
+                    let data = &raw[2 + 5..2 + len];
+                    if data.starts_with(&[0xBF, 0x2E]) {
+                        wrap(&asn1::encode_tlv(
+                            asn1::TAG_GET_EUICC_CHALLENGE,
+                            &asn1::encode_tlv(0x80, &[0x55; 16]),
+                        ))
+                    } else if data.starts_with(&[0xBF, 0x20]) {
+                        wrap(&asn1::encode_tlv(
+                            asn1::TAG_GET_EUICC_INFO1,
+                            &asn1::encode_tlv(0x82, &[2, 2, 0]),
+                        ))
+                    } else if data.starts_with(&[0xBF, 0x38]) {
+                        wrap(&asn1::encode_tlv(
+                            asn1::TAG_AUTHENTICATE_SERVER,
+                            &asn1::encode_tlv(0xA0, &[0x01]),
+                        ))
+                    } else if data.starts_with(&[0xBF, 0x21]) {
+                        wrap(&asn1::encode_tlv(
+                            asn1::TAG_PREPARE_DOWNLOAD,
+                            &asn1::encode_tlv(0xA0, &[0x02]),
+                        ))
+                    } else {
+                        let n = bpp_seen_mock.fetch_add(1, Ordering::Relaxed) + 1;
+                        if n < expected_bpp_segments {
+                            wrap(&[])
+                        } else {
+                            wrap(&final_bpp_resp)
+                        }
+                    }
+                }
+                other => Err(QmiError::Malformed(format!("unexpected msg {other:#x}"))),
+            }
+        }));
+
+        let session = Es10Session::open(mock_qmi, 1).await.unwrap();
+        let code = parse_activation_code("LPA:1$smdp.example.com$MATCH-FAILCLOSED").unwrap();
+        let smdp_client = SmdpClient::for_test_loopback(addr, "smdp.example.com");
+        let res = download_profile(&session, &code, None, None, &smdp_client).await;
+        let _ = session.close().await;
+        srv.abort();
+        res
+    }
+
+    #[tokio::test]
+    async fn download_fails_closed_when_bf37_missing_or_error() {
+        // Missing BF37 (all segments return empty 90 00) -> MUST fail closed with Protocol error
+        let missing_err = run_mock_bpp_download(Vec::new()).await.unwrap_err();
+        assert!(
+            matches!(missing_err, SmdpError::Protocol(ref m) if m.contains("BF37")),
+            "expected SmdpError::Protocol mentioning BF37, got {missing_err:?}"
+        );
+
+        // Error BF37 (errorResult 0xA1 reason 9 = iccidAlreadyExistsOnEuicc) -> MUST return Err
+        let err_bf37 = asn1::encode_tlv(
+            asn1::TAG_PROFILE_INSTALL_RESULT,
+            &asn1::encode_tlv(
+                asn1::TAG_INSTALL_RESULT_DATA,
+                &asn1::encode_tlv(
+                    0xA2,
+                    &asn1::encode_tlv(0xA1, &asn1::encode_uint(0x81, 9)),
+                ),
+            ),
+        );
+        let euicc_err = run_mock_bpp_download(err_bf37).await.unwrap_err();
+        assert!(
+            matches!(
+                euicc_err,
+                SmdpError::Asn1(Asn1Error::EuiccError {
+                    op: "LoadBoundProfilePackage",
+                    code: 9,
+                    ..
+                })
+            ),
+            "expected EuiccError code 9, got {euicc_err:?}"
+        );
     }
 }

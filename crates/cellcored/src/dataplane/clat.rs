@@ -6,11 +6,11 @@
 
 use std::{
     fs, io, mem,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, UdpSocket},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     path::Path,
     sync::{Mutex, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::{Json, Router, extract::State, response::Response, routing::get};
@@ -36,6 +36,25 @@ const IFF_TUN: u16 = 0x0001;
 const IFF_NO_PI: u16 = 0x1000;
 const TUNSETIFF_REQ: u32 = 0x4004_54ca;
 
+const ETH_P_IPV6: u16 = 0x86DD;
+const ARPHRD_RAWIP: u16 = 519;
+const PACKET_OUTGOING: u32 = 4;
+
+// Classic BPF opcodes (`<linux/filter.h>`) for `AF_PACKET` `SOCK_DGRAM` L3 IPv6 filtering.
+const BPF_LD: u16 = 0x00;
+const BPF_W: u16 = 0x00;
+const BPF_B: u16 = 0x10;
+const BPF_ABS: u16 = 0x20;
+const BPF_ALU: u16 = 0x04;
+const BPF_AND: u16 = 0x50;
+const BPF_K: u16 = 0x00;
+const BPF_JMP: u16 = 0x05;
+const BPF_JEQ: u16 = 0x10;
+const BPF_RET: u16 = 0x06;
+const SKF_AD_OFF: u32 = (-0x1000i32) as u32;
+const SKF_AD_PKTTYPE: u32 = 4;
+const CLAT_BPF_SNAPLEN: u32 = 0x0004_0000;
+
 const PROTO_ICMPV4: u8 = 1;
 const PROTO_TCP: u8 = 6;
 const PROTO_UDP: u8 = 17;
@@ -50,6 +69,11 @@ static CLAT_RUNTIME: OnceLock<Mutex<ClatRuntime>> = OnceLock::new();
 
 fn wake_handle() -> &'static Notify {
     CLAT_WAKE.get_or_init(Notify::new)
+}
+
+/// Wake the background CLAT supervisor immediately (e.g. after CLI/IPC config update or backup restore).
+pub fn notify_wake() {
+    wake_handle().notify_one();
 }
 
 fn runtime_slot() -> &'static Mutex<ClatRuntime> {
@@ -132,6 +156,10 @@ pub struct ClatSelfTestReceipt {
     pub tcp_roundtrip_ok: bool,
     pub udp_roundtrip_ok: bool,
     pub icmp_roundtrip_ok: bool,
+    pub wire_roundtrip_ok: bool,
+    pub rx_v6_to_v4_packets: u64,
+    pub kernel_tcp_rsts: u64,
+    pub wire_detail: Option<String>,
 }
 
 pub fn load_clat_config() -> ClatConfig {
@@ -895,7 +923,129 @@ pub fn open_tun(name: &str) -> Result<(OwnedFd, String), String> {
     Ok((fd, actual))
 }
 
-fn open_raw_v6_socket(clat_v6: Ipv6Addr) -> Result<OwnedFd, String> {
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SockFilter {
+    pub code: u16,
+    pub jt: u8,
+    pub jf: u8,
+    pub k: u32,
+}
+
+#[repr(C)]
+struct SockFprog {
+    len: u16,
+    filter: *const SockFilter,
+}
+
+/// Build a classic BPF filter for an `AF_PACKET` (`SOCK_DGRAM`, `ETH_P_IPV6`) CLAT RX socket:
+/// 1. Rejects `PACKET_OUTGOING` frames (`SKF_AD_OFF + SKF_AD_PKTTYPE == 4`) so our own TX never loops back.
+/// 2. Checks IPv6 version nibble (`pkt[0] & 0xF0 == 0x60`).
+/// 3. Exact-matches `ip6.dst == clat_v6` across L3 word offsets `24, 28, 32, 36`.
+pub(crate) fn build_clat_rx_bpf(clat_v6: Ipv6Addr) -> [SockFilter; 15] {
+    let oct = clat_v6.octets();
+    let w0 = u32::from_be_bytes([oct[0], oct[1], oct[2], oct[3]]);
+    let w1 = u32::from_be_bytes([oct[4], oct[5], oct[6], oct[7]]);
+    let w2 = u32::from_be_bytes([oct[8], oct[9], oct[10], oct[11]]);
+    let w3 = u32::from_be_bytes([oct[12], oct[13], oct[14], oct[15]]);
+    let ld_w = BPF_LD | BPF_W | BPF_ABS;
+    let ld_b = BPF_LD | BPF_B | BPF_ABS;
+    let jeq_k = BPF_JMP | BPF_JEQ | BPF_K;
+    let and_k = BPF_ALU | BPF_AND | BPF_K;
+    let ret_k = BPF_RET | BPF_K;
+    [
+        // [0] A = skb->pkt_type
+        SockFilter { code: ld_w, jt: 0, jf: 0, k: SKF_AD_OFF.wrapping_add(SKF_AD_PKTTYPE) },
+        // [1] if A == PACKET_OUTGOING (4) -> jump +12 to [14] (drop)
+        SockFilter { code: jeq_k, jt: 12, jf: 0, k: PACKET_OUTGOING },
+        // [2] A = pkt[0] (IPv6 version/TC byte)
+        SockFilter { code: ld_b, jt: 0, jf: 0, k: 0 },
+        // [3] A &= 0xF0
+        SockFilter { code: and_k, jt: 0, jf: 0, k: 0xF0 },
+        // [4] if A != 0x60 -> jump +9 to [14] (drop)
+        SockFilter { code: jeq_k, jt: 0, jf: 9, k: 0x60 },
+        // [5] A = ip6.dst[0..4] (offset 24)
+        SockFilter { code: ld_w, jt: 0, jf: 0, k: 24 },
+        // [6] if A != w0 -> jump +7 to [14] (drop)
+        SockFilter { code: jeq_k, jt: 0, jf: 7, k: w0 },
+        // [7] A = ip6.dst[4..8] (offset 28)
+        SockFilter { code: ld_w, jt: 0, jf: 0, k: 28 },
+        // [8] if A != w1 -> jump +5 to [14] (drop)
+        SockFilter { code: jeq_k, jt: 0, jf: 5, k: w1 },
+        // [9] A = ip6.dst[8..12] (offset 32)
+        SockFilter { code: ld_w, jt: 0, jf: 0, k: 32 },
+        // [10] if A != w2 -> jump +3 to [14] (drop)
+        SockFilter { code: jeq_k, jt: 0, jf: 3, k: w2 },
+        // [11] A = ip6.dst[12..16] (offset 36)
+        SockFilter { code: ld_w, jt: 0, jf: 0, k: 36 },
+        // [12] if A != w3 -> jump +1 to [14] (drop)
+        SockFilter { code: jeq_k, jt: 0, jf: 1, k: w3 },
+        // [13] accept full frame
+        SockFilter { code: ret_k, jt: 0, jf: 0, k: CLAT_BPF_SNAPLEN },
+        // [14] drop
+        SockFilter { code: ret_k, jt: 0, jf: 0, k: 0 },
+    ]
+}
+
+fn open_packet_v6_rx_socket(wan_ifindex: i32, clat_v6: Ipv6Addr) -> Result<OwnedFd, String> {
+    let proto_be = ETH_P_IPV6.to_be();
+    let raw_fd = unsafe {
+        libc::socket(
+            libc::AF_PACKET,
+            libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            libc::c_int::from(proto_be),
+        )
+    };
+    if raw_fd < 0 {
+        return Err(format!(
+            "socket(AF_PACKET, SOCK_DGRAM, ETH_P_IPV6): {}",
+            io::Error::last_os_error()
+        ));
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+    let prog = build_clat_rx_bpf(clat_v6);
+    let fprog = SockFprog {
+        len: prog.len() as u16,
+        filter: prog.as_ptr(),
+    };
+    let rc_bpf = unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_ATTACH_FILTER,
+            (&fprog as *const SockFprog).cast::<libc::c_void>(),
+            mem::size_of::<SockFprog>() as libc::socklen_t,
+        )
+    };
+    if rc_bpf < 0 {
+        return Err(format!(
+            "setsockopt(SO_ATTACH_FILTER) for {clat_v6}: {}",
+            io::Error::last_os_error()
+        ));
+    }
+
+    let mut sll: libc::sockaddr_ll = unsafe { mem::zeroed() };
+    sll.sll_family = libc::AF_PACKET as libc::sa_family_t;
+    sll.sll_protocol = proto_be;
+    sll.sll_ifindex = wan_ifindex;
+    let rc_bind = unsafe {
+        libc::bind(
+            fd.as_raw_fd(),
+            (&sll as *const libc::sockaddr_ll).cast::<libc::sockaddr>(),
+            mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t,
+        )
+    };
+    if rc_bind < 0 {
+        return Err(format!(
+            "bind(AF_PACKET ifindex={wan_ifindex}): {}",
+            io::Error::last_os_error()
+        ));
+    }
+    Ok(fd)
+}
+
+fn open_raw_v6_tx_socket(wan_iface: &str) -> Result<OwnedFd, String> {
     let raw_fd = unsafe {
         libc::socket(
             libc::AF_INET6,
@@ -904,11 +1054,14 @@ fn open_raw_v6_socket(clat_v6: Ipv6Addr) -> Result<OwnedFd, String> {
         )
     };
     if raw_fd < 0 {
-        return Err(format!("socket(AF_INET6, IPPROTO_RAW): {}", io::Error::last_os_error()));
+        return Err(format!(
+            "socket(AF_INET6, IPPROTO_RAW): {}",
+            io::Error::last_os_error()
+        ));
     }
     let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
     let one: libc::c_int = 1;
-    let _ = unsafe {
+    let rc_hdr = unsafe {
         libc::setsockopt(
             fd.as_raw_fd(),
             libc::IPPROTO_IPV6,
@@ -917,25 +1070,584 @@ fn open_raw_v6_socket(clat_v6: Ipv6Addr) -> Result<OwnedFd, String> {
             mem::size_of::<libc::c_int>() as libc::socklen_t,
         )
     };
-    let mut sa: libc::sockaddr_in6 = unsafe { mem::zeroed() };
-    sa.sin6_family = libc::AF_INET6 as libc::sa_family_t;
-    sa.sin6_addr.s6_addr = clat_v6.octets();
-    let rc = unsafe {
-        libc::bind(
+    if rc_hdr < 0 {
+        return Err(format!(
+            "setsockopt(IPV6_HDRINCL): {}",
+            io::Error::last_os_error()
+        ));
+    }
+    let mut dev = Vec::with_capacity(wan_iface.len() + 1);
+    dev.extend_from_slice(wan_iface.as_bytes());
+    dev.push(0);
+    let rc_dev = unsafe {
+        libc::setsockopt(
             fd.as_raw_fd(),
-            (&sa as *const libc::sockaddr_in6).cast::<libc::sockaddr>(),
-            mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+            libc::SOL_SOCKET,
+            libc::SO_BINDTODEVICE,
+            dev.as_ptr().cast::<libc::c_void>(),
+            dev.len() as libc::socklen_t,
         )
     };
-    if rc < 0 {
-        return Err(format!("bind(raw IPv6 {clat_v6}): {}", io::Error::last_os_error()));
+    if rc_dev < 0 {
+        return Err(format!(
+            "setsockopt(SO_BINDTODEVICE, {wan_iface}): {}",
+            io::Error::last_os_error()
+        ));
     }
     Ok(fd)
 }
 
-/// Live `/dev/net/tun` + RFC 7915 loopback self-test: creates a temporary TUN device,
-/// confirms it is visible via netlink, validates TCP/UDP/ICMP Echo v4<->v6 round-trip
-/// translation, and closes the fd cleanly so no residual device remains.
+fn wan_iface_is_rawip(wan_iface: &str) -> bool {
+    let path = crate::paths::p(&format!("/sys/class/net/{wan_iface}/type"));
+    fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .is_some_and(|t| t == ARPHRD_RAWIP)
+}
+
+fn set_clat_wan_proxy_ndp(wan_iface: &str, enabled: bool) -> Result<(), String> {
+    if netlink::validate_managed_iface(wan_iface).is_ok() {
+        return crate::dataplane::ipv6::enable_proxy_ndp(wan_iface, enabled);
+    }
+    // Allow non-rawip virtual/Ethernet interfaces (e.g. `clatw0` during wire selftest)
+    // while never touching protected system interfaces.
+    if matches!(wan_iface, "lo" | "eth0" | "br-lan" | "rmnet_ipa0") {
+        return Err(format!("refusing proxy_ndp toggle on protected interface {wan_iface}"));
+    }
+    let path = crate::paths::p(&format!("/proc/sys/net/ipv6/conf/{wan_iface}/proxy_ndp"));
+    fs::write(&path, if enabled { "1\n" } else { "0\n" })
+        .map_err(|e| format!("write {path}: {e}"))
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct WireSelfTestResult {
+    pub wire_roundtrip_ok: bool,
+    pub rx_v6_to_v4_packets: u64,
+    pub kernel_tcp_rsts: u64,
+}
+
+fn write_proc_net_ipv6_opt(iface: &str, key: &str, val: &str) {
+    let path = format!("/proc/sys/net/ipv6/conf/{iface}/{key}");
+    let _ = fs::write(path, val);
+}
+
+fn read_iface_mac(iface: &str) -> Result<[u8; 6], String> {
+    let raw = fs::read_to_string(format!("/sys/class/net/{iface}/address"))
+        .map_err(|e| format!("read MAC for {iface}: {e}"))?;
+    let parts: Vec<&str> = raw.trim().split(':').collect();
+    if parts.len() != 6 {
+        return Err(format!("invalid MAC {raw:?} on {iface}"));
+    }
+    let mut mac = [0u8; 6];
+    for (i, p) in parts.iter().enumerate() {
+        mac[i] = u8::from_str_radix(p, 16)
+            .map_err(|_| format!("invalid MAC octet {p:?} on {iface}"))?;
+    }
+    Ok(mac)
+}
+
+fn build_test_v6_packet(src: Ipv6Addr, dst: Ipv6Addr, next_hdr: u8, l4_payload: &[u8]) -> Vec<u8> {
+    let mut l4 = l4_payload.to_vec();
+    match next_hdr {
+        PROTO_UDP if l4.len() >= 8 => {
+            l4[6] = 0;
+            l4[7] = 0;
+            let c = full_l4_checksum_v6(src, dst, PROTO_UDP, &l4);
+            let final_ck = if c == 0 { 0xFFFF } else { c };
+            l4[6..8].copy_from_slice(&final_ck.to_be_bytes());
+        }
+        PROTO_TCP if l4.len() >= 20 => {
+            l4[16] = 0;
+            l4[17] = 0;
+            let c = full_l4_checksum_v6(src, dst, PROTO_TCP, &l4);
+            l4[16..18].copy_from_slice(&c.to_be_bytes());
+        }
+        _ => {}
+    }
+    let mut pkt = Vec::with_capacity(40 + l4.len());
+    pkt.extend_from_slice(&(6u32 << 28).to_be_bytes());
+    pkt.extend_from_slice(&(l4.len() as u16).to_be_bytes());
+    pkt.push(next_hdr);
+    pkt.push(64);
+    pkt.extend_from_slice(&src.octets());
+    pkt.extend_from_slice(&dst.octets());
+    pkt.extend_from_slice(&l4);
+    pkt
+}
+
+fn poll_readable(fd: libc::c_int, timeout_ms: i32) -> bool {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+    rc > 0 && (pfd.revents & libc::POLLIN) != 0
+}
+
+fn send_packet_v6_on_veth(
+    tap_fd: libc::c_int,
+    ifindex: i32,
+    dst_mac: [u8; 6],
+    v6_pkt: &[u8],
+) -> Result<(), String> {
+    let mut dst_sll: libc::sockaddr_ll = unsafe { mem::zeroed() };
+    dst_sll.sll_family = libc::AF_PACKET as libc::sa_family_t;
+    dst_sll.sll_protocol = ETH_P_IPV6.to_be();
+    dst_sll.sll_ifindex = ifindex;
+    dst_sll.sll_halen = 6;
+    dst_sll.sll_addr[..6].copy_from_slice(&dst_mac);
+    let sent = unsafe {
+        libc::sendto(
+            tap_fd,
+            v6_pkt.as_ptr().cast::<libc::c_void>(),
+            v6_pkt.len(),
+            0,
+            (&dst_sll as *const libc::sockaddr_ll).cast::<libc::sockaddr>(),
+            mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t,
+        )
+    };
+    if sent < 0 {
+        return Err(format!("sendto(AF_PACKET tap): {}", io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+/// Real-kernel bidirectional wire loopback test over an ephemeral `veth` pair (`clatw0` <-> `clatw1`)
+/// and `/dev/net/tun` (`clat-test`), exercising the exact `AF_PACKET` + cBPF RX socket, `IPPROTO_RAW`
+/// TX socket, Proxy NDP helper, and verifying 0 host-kernel TCP RST / ICMPv6 Unreachable frames.
+pub(crate) fn run_wire_loopback_selftest() -> Result<WireSelfTestResult, String> {
+    const VETH_A: &str = "clatw0";
+    const VETH_B: &str = "clatw1";
+    const TUN_NAME: &str = "clat-test";
+    const SELFTEST_CLAT_V4: Ipv4Addr = Ipv4Addr::new(192, 0, 0, 6);
+    const REMOTE_V4: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 1);
+    const REMOTE_PORT: u16 = 4646;
+
+    let veth_a_v6: Ipv6Addr = "fd43:c1a7::1".parse().unwrap();
+    let veth_b_v6: Ipv6Addr = "fd43:c1a7::2".parse().unwrap();
+    let clat_v6: Ipv6Addr = "fd43:c1a7::c1a7".parse().unwrap();
+    let remote_nat64_v6 = synthesize_nat64_v6(&WELL_KNOWN_NAT64_PREFIX, REMOTE_V4);
+
+    struct WireCleanupGuard {
+        veth_created: bool,
+        v4_route_oif: Option<i32>,
+        v6_route_oif: Option<i32>,
+        v6_gw: Ipv6Addr,
+        remote_nat64_v6: Ipv6Addr,
+        proxy_ndp_ifindex: Option<i32>,
+        clat_v6: Ipv6Addr,
+    }
+
+    impl Drop for WireCleanupGuard {
+        fn drop(&mut self) {
+            if let Some(oif) = self.v4_route_oif {
+                let _ = netlink::del_static_route_v4(
+                    REMOTE_V4,
+                    32,
+                    None,
+                    Some(oif),
+                    TABLE_MAIN,
+                    Some(50),
+                );
+            }
+            if let Some(oif) = self.v6_route_oif {
+                let _ = netlink::del_static_route_v6(
+                    self.remote_nat64_v6,
+                    128,
+                    Some(self.v6_gw),
+                    Some(oif),
+                    TABLE_MAIN,
+                    Some(50),
+                );
+            }
+            if let Some(ifindex) = self.proxy_ndp_ifindex {
+                let _ = netlink::del_proxy_ndp_neigh(ifindex, self.clat_v6);
+            }
+            if self.veth_created {
+                let _ = netlink::delete_link_by_name(VETH_A);
+            }
+        }
+    }
+
+    // Clear any stale test veth from a previously killed process.
+    let _ = netlink::delete_link_by_name(VETH_A);
+
+    let mut guard = WireCleanupGuard {
+        veth_created: false,
+        v4_route_oif: None,
+        v6_route_oif: None,
+        v6_gw: veth_b_v6,
+        remote_nat64_v6,
+        proxy_ndp_ifindex: None,
+        clat_v6,
+    };
+
+    netlink::create_veth_pair(VETH_A, VETH_B)?;
+    guard.veth_created = true;
+
+    // Disable IPv6 DAD and forwarding on ephemeral test veths so addresses come up immediately
+    // with zero tentative delay and no unsolicited forwarding loops.
+    for iface in [VETH_A, VETH_B] {
+        write_proc_net_ipv6_opt(iface, "disable_ipv6", "0\n");
+        write_proc_net_ipv6_opt(iface, "accept_dad", "0\n");
+        write_proc_net_ipv6_opt(iface, "dad_transmits", "0\n");
+        write_proc_net_ipv6_opt(iface, "autoconf", "0\n");
+        write_proc_net_ipv6_opt(iface, "accept_ra", "0\n");
+        write_proc_net_ipv6_opt(iface, "forwarding", "0\n");
+    }
+
+    let links = netlink::list_links()?;
+    let link_a = links
+        .iter()
+        .find(|l| l.name == VETH_A)
+        .ok_or_else(|| format!("{VETH_A} missing after create_veth_pair"))?;
+    let link_b = links
+        .iter()
+        .find(|l| l.name == VETH_B)
+        .ok_or_else(|| format!("{VETH_B} missing after create_veth_pair"))?;
+
+    netlink::set_virtual_link_up(VETH_A, link_a.ifindex, true)
+        .map_err(|e| format!("selftest set {VETH_A} up: {e}"))?;
+    netlink::set_virtual_link_up(VETH_B, link_b.ifindex, true)
+        .map_err(|e| format!("selftest set {VETH_B} up: {e}"))?;
+    netlink::replace_virtual_addr(VETH_A, link_a.ifindex, IpAddr::V6(veth_a_v6), 64)?;
+    // Do NOT assign `veth_b_v6` to `clatw1` in the same netns: Linux IPv6 forbids a route's
+    // gateway from being a local host address (`EINVAL`). Instead install a permanent neighbor
+    // entry on `clatw0` pointing `veth_b_v6` -> `clatw1` MAC so `IPPROTO_RAW` TX resolves L2
+    // immediately without NDP delay while `clatw1` taps the raw wire via `AF_PACKET`.
+    let clatw1_mac = read_iface_mac(VETH_B)?;
+    netlink::replace_neigh_v6(link_a.ifindex, veth_b_v6, clatw1_mac)?;
+
+    // Route the single RFC 5737 NAT64 test destination via clatw1 on clatw0 (never touches /96).
+    netlink::replace_static_route_v6(
+        remote_nat64_v6,
+        128,
+        Some(veth_b_v6),
+        Some(link_a.ifindex),
+        TABLE_MAIN,
+        Some(50),
+    )
+    .map_err(|e| format!("selftest replace_static_route_v6: {e}"))?;
+    guard.v6_route_oif = Some(link_a.ifindex);
+
+    // Exercise Proxy NDP on non-rawip veth (clat_v6 is NEVER assigned locally to clatw0!).
+    if !wan_iface_is_rawip(VETH_A) {
+        let _ = set_clat_wan_proxy_ndp(VETH_A, true);
+        netlink::add_proxy_ndp_neigh(link_a.ifindex, clat_v6)?;
+        guard.proxy_ndp_ifindex = Some(link_a.ifindex);
+    }
+
+    // Open ephemeral CLAT TUN, assign isolated RFC 7335 test IPv4, and route 198.51.100.1/32 into it.
+    let (tun_fd, actual_tun) = open_tun(TUN_NAME)?;
+    let tun_link = netlink::list_links()?
+        .into_iter()
+        .find(|l| l.name == actual_tun)
+        .ok_or_else(|| format!("TUN {actual_tun} missing after open"))?;
+    netlink::set_virtual_link_mtu(&actual_tun, tun_link.ifindex, 1452)
+        .map_err(|e| format!("selftest set TUN mtu: {e}"))?;
+    netlink::replace_virtual_addr(&actual_tun, tun_link.ifindex, IpAddr::V4(SELFTEST_CLAT_V4), 32)?;
+    netlink::set_virtual_link_up(&actual_tun, tun_link.ifindex, true)
+        .map_err(|e| format!("selftest set TUN up: {e}"))?;
+    netlink::replace_static_route_v4(
+        REMOTE_V4,
+        32,
+        None,
+        Some(tun_link.ifindex),
+        TABLE_MAIN,
+        Some(50),
+    )
+    .map_err(|e| format!("selftest replace_static_route_v4: {e}"))?;
+    guard.v4_route_oif = Some(tun_link.ifindex);
+
+    // Open the REAL CLAT AF_PACKET+BPF RX socket and IPPROTO_RAW TX socket on clatw0.
+    let clat_rx = open_packet_v6_rx_socket(link_a.ifindex, clat_v6)?;
+    let clat_tx = open_raw_v6_tx_socket(VETH_A)?;
+
+    // Open an AF_PACKET SOCK_DGRAM tap on clatw1 to observe wire TX and inject simulated NAT64 replies.
+    let proto_be = ETH_P_IPV6.to_be();
+    let tap_raw = unsafe {
+        libc::socket(
+            libc::AF_PACKET,
+            libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            libc::c_int::from(proto_be),
+        )
+    };
+    if tap_raw < 0 {
+        return Err(format!("socket(AF_PACKET tap): {}", io::Error::last_os_error()));
+    }
+    let tap_fd = unsafe { OwnedFd::from_raw_fd(tap_raw) };
+    let mut tap_sll: libc::sockaddr_ll = unsafe { mem::zeroed() };
+    tap_sll.sll_family = libc::AF_PACKET as libc::sa_family_t;
+    tap_sll.sll_protocol = proto_be;
+    tap_sll.sll_ifindex = link_b.ifindex;
+    if unsafe {
+        libc::bind(
+            tap_fd.as_raw_fd(),
+            (&tap_sll as *const libc::sockaddr_ll).cast::<libc::sockaddr>(),
+            mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t,
+        )
+    } < 0
+    {
+        return Err(format!("bind(AF_PACKET tap): {}", io::Error::last_os_error()));
+    }
+
+    let clatw0_mac = read_iface_mac(VETH_A)?;
+
+    // Phase 1: Real IPv4 UDP socket -> kernel routes out clat-test -> CLAT v4->v6 -> IPPROTO_RAW -> clatw1.
+    let udp_sock = UdpSocket::bind(SocketAddrV4::new(SELFTEST_CLAT_V4, 0))
+        .map_err(|e| format!("bind test UDP socket: {e}"))?;
+    udp_sock
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .map_err(|e| format!("set UDP read timeout: {e}"))?;
+    let local_port = match udp_sock.local_addr().map_err(|e| e.to_string())? {
+        SocketAddr::V4(a) => a.port(),
+        SocketAddr::V6(_) => return Err("expected IPv4 local addr".into()),
+    };
+    let ping_body = b"cellcore-clat-wire-ping";
+    udp_sock
+        .send_to(ping_body, SocketAddrV4::new(REMOTE_V4, REMOTE_PORT))
+        .map_err(|e| format!("send test UDP packet into TUN: {e}"))?;
+
+    // Pump TUN -> translate_v4_to_v6 -> clat_tx until we translate our IPv4 UDP packet.
+    let mut buf = [0u8; 2048];
+    let mut tx_translated = false;
+    let tx_deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < tx_deadline {
+        if !poll_readable(tun_fd.as_raw_fd(), 50) {
+            continue;
+        }
+        let n = unsafe {
+            libc::read(
+                tun_fd.as_raw_fd(),
+                buf.as_mut_ptr().cast::<libc::c_void>(),
+                buf.len(),
+            )
+        };
+        if n <= 0 {
+            continue;
+        }
+        let pkt = &buf[..n as usize];
+        if pkt.len() < 28 || (pkt[0] >> 4) != 4 || pkt[9] != PROTO_UDP {
+            continue;
+        }
+        let v6_pkt = translate_v4_to_v6(pkt, clat_v6, WELL_KNOWN_NAT64_PREFIX)
+            .map_err(|e| format!("selftest translate_v4_to_v6: {e}"))?;
+        let mut dst6: libc::sockaddr_in6 = unsafe { mem::zeroed() };
+        dst6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+        dst6.sin6_addr.s6_addr.copy_from_slice(&v6_pkt[24..40]);
+        let sent = unsafe {
+            libc::sendto(
+                clat_tx.as_raw_fd(),
+                v6_pkt.as_ptr().cast::<libc::c_void>(),
+                v6_pkt.len(),
+                0,
+                (&dst6 as *const libc::sockaddr_in6).cast::<libc::sockaddr>(),
+                mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+            )
+        };
+        if sent < 0 {
+            return Err(format!("selftest raw6 sendto: {}", io::Error::last_os_error()));
+        }
+        tx_translated = true;
+        break;
+    }
+    if !tx_translated {
+        return Err("timed out waiting for IPv4 UDP packet on CLAT TUN".into());
+    }
+
+    // Observe the translated IPv6 UDP packet arriving on clatw1.
+    let mut observed_tx_v6 = false;
+    let obs_deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < obs_deadline {
+        if !poll_readable(tap_fd.as_raw_fd(), 50) {
+            continue;
+        }
+        let mut src_sll: libc::sockaddr_ll = unsafe { mem::zeroed() };
+        let mut slen = mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t;
+        let n = unsafe {
+            libc::recvfrom(
+                tap_fd.as_raw_fd(),
+                buf.as_mut_ptr().cast::<libc::c_void>(),
+                buf.len(),
+                0,
+                (&mut src_sll as *mut libc::sockaddr_ll).cast::<libc::sockaddr>(),
+                &mut slen,
+            )
+        };
+        if n < 48 || u32::from(src_sll.sll_pkttype) == PACKET_OUTGOING {
+            continue;
+        }
+        let pkt = &buf[..n as usize];
+        if (pkt[0] >> 4) == 6
+            && pkt[6] == PROTO_UDP
+            && pkt[8..24] == clat_v6.octets()
+            && pkt[24..40] == remote_nat64_v6.octets()
+            && u16::from_be_bytes([pkt[40], pkt[41]]) == local_port
+            && u16::from_be_bytes([pkt[42], pkt[43]]) == REMOTE_PORT
+            && &pkt[48..] == ping_body
+        {
+            observed_tx_v6 = true;
+            break;
+        }
+    }
+    if !observed_tx_v6 {
+        return Err("translated IPv6 UDP packet did not arrive on veth peer clatw1".into());
+    }
+
+    // Phase 2: Inject a real NAT64 IPv6 UDP reply on clatw1 -> clatw0 AF_PACKET+BPF -> TUN -> IPv4 UdpSocket!
+    let pong_body = b"cellcore-clat-wire-pong";
+    let mut udp_reply_l4 = Vec::with_capacity(8 + pong_body.len());
+    udp_reply_l4.extend_from_slice(&REMOTE_PORT.to_be_bytes());
+    udp_reply_l4.extend_from_slice(&local_port.to_be_bytes());
+    udp_reply_l4.extend_from_slice(&((8 + pong_body.len()) as u16).to_be_bytes());
+    udp_reply_l4.extend_from_slice(&[0, 0]);
+    udp_reply_l4.extend_from_slice(pong_body);
+    let reply_v6 = build_test_v6_packet(remote_nat64_v6, clat_v6, PROTO_UDP, &udp_reply_l4);
+    send_packet_v6_on_veth(tap_fd.as_raw_fd(), link_b.ifindex, clatw0_mac, &reply_v6)?;
+
+    let mut rx_v6_to_v4_packets = 0u64;
+    let rx_deadline = Instant::now() + Duration::from_millis(500);
+    let mut rx_udp_injected = false;
+    while Instant::now() < rx_deadline {
+        if !poll_readable(clat_rx.as_raw_fd(), 50) {
+            continue;
+        }
+        let n = unsafe {
+            libc::recv(
+                clat_rx.as_raw_fd(),
+                buf.as_mut_ptr().cast::<libc::c_void>(),
+                buf.len(),
+                0,
+            )
+        };
+        if n < 40 {
+            continue;
+        }
+        let v4_pkt = translate_v6_to_v4(&buf[..n as usize], SELFTEST_CLAT_V4, WELL_KNOWN_NAT64_PREFIX)
+            .map_err(|e| format!("selftest translate_v6_to_v4 (UDP): {e}"))?;
+        let written = unsafe {
+            libc::write(
+                tun_fd.as_raw_fd(),
+                v4_pkt.as_ptr().cast::<libc::c_void>(),
+                v4_pkt.len(),
+            )
+        };
+        if written < 0 {
+            return Err(format!("selftest tun write: {}", io::Error::last_os_error()));
+        }
+        rx_v6_to_v4_packets += 1;
+        rx_udp_injected = true;
+        break;
+    }
+    if !rx_udp_injected {
+        return Err("AF_PACKET BPF RX socket did not receive NAT64 IPv6 UDP reply".into());
+    }
+
+    let mut udp_recv_buf = [0u8; 128];
+    let (rlen, from_addr) = udp_sock
+        .recv_from(&mut udp_recv_buf)
+        .map_err(|e| format!("IPv4 UDP socket did not receive translated reply: {e}"))?;
+    if &udp_recv_buf[..rlen] != pong_body
+        || from_addr != SocketAddr::V4(SocketAddrV4::new(REMOTE_V4, REMOTE_PORT))
+    {
+        return Err(format!(
+            "unexpected IPv4 UDP reply payload/peer (len={rlen}, from={from_addr})"
+        ));
+    }
+
+    // Phase 3: Inject a NAT64 IPv6 TCP SYN-ACK addressed to clat_v6 on clatw1 -> clatw0,
+    // confirm AF_PACKET+BPF receives & translates it, AND sniff clatw1 for 120 ms to prove
+    // 0 host-kernel TCP RST and 0 ICMPv6 Destination Unreachable packets are emitted!
+    let tcp_syn_ack = [
+        0x01, 0xbb, 0xd4, 0x31, // sport 443, dport 54321
+        0x10, 0x20, 0x30, 0x40, // seq
+        0x00, 0x00, 0x00, 0x02, // ack
+        0x50, 0x12, 0xfa, 0xf0, // data offset 5, SYN|ACK, window
+        0x00, 0x00, 0x00, 0x00, // cksum, urg
+    ];
+    let syn_ack_v6 = build_test_v6_packet(remote_nat64_v6, clat_v6, PROTO_TCP, &tcp_syn_ack);
+    send_packet_v6_on_veth(tap_fd.as_raw_fd(), link_b.ifindex, clatw0_mac, &syn_ack_v6)?;
+
+    let mut rx_tcp_ok = false;
+    let tcp_deadline = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < tcp_deadline {
+        if !poll_readable(clat_rx.as_raw_fd(), 50) {
+            continue;
+        }
+        let n = unsafe {
+            libc::recv(
+                clat_rx.as_raw_fd(),
+                buf.as_mut_ptr().cast::<libc::c_void>(),
+                buf.len(),
+                0,
+            )
+        };
+        if n < 60 {
+            continue;
+        }
+        let v4_pkt = translate_v6_to_v4(&buf[..n as usize], SELFTEST_CLAT_V4, WELL_KNOWN_NAT64_PREFIX)
+            .map_err(|e| format!("selftest translate_v6_to_v4 (TCP): {e}"))?;
+        if v4_pkt.len() >= 40 && v4_pkt[9] == PROTO_TCP && (v4_pkt[33] & 0x12) == 0x12 {
+            rx_v6_to_v4_packets += 1;
+            rx_tcp_ok = true;
+            break;
+        }
+    }
+    if !rx_tcp_ok {
+        return Err("AF_PACKET BPF RX socket did not receive NAT64 IPv6 TCP SYN-ACK".into());
+    }
+
+    // Sniff clatw1 for 120 ms to confirm the host IPv6 stack emitted 0 TCP RSTs and 0 ICMPv6 Unreachables.
+    let mut kernel_tcp_rsts = 0u64;
+    let sniff_deadline = Instant::now() + Duration::from_millis(120);
+    while Instant::now() < sniff_deadline {
+        if !poll_readable(tap_fd.as_raw_fd(), 25) {
+            continue;
+        }
+        let mut src_sll: libc::sockaddr_ll = unsafe { mem::zeroed() };
+        let mut slen = mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t;
+        let n = unsafe {
+            libc::recvfrom(
+                tap_fd.as_raw_fd(),
+                buf.as_mut_ptr().cast::<libc::c_void>(),
+                buf.len(),
+                0,
+                (&mut src_sll as *mut libc::sockaddr_ll).cast::<libc::sockaddr>(),
+                &mut slen,
+            )
+        };
+        if n < 48 || u32::from(src_sll.sll_pkttype) == PACKET_OUTGOING {
+            continue;
+        }
+        let pkt = &buf[..n as usize];
+        if (pkt[0] >> 4) != 6 {
+            continue;
+        }
+        let is_tcp_rst = pkt[6] == PROTO_TCP && pkt.len() >= 60 && (pkt[53] & 0x04) != 0;
+        let is_icmp6_unreach = pkt[6] == PROTO_ICMPV6 && pkt[40] == 1;
+        if is_tcp_rst || is_icmp6_unreach {
+            kernel_tcp_rsts += 1;
+        }
+    }
+
+    drop(udp_sock);
+    drop(tap_fd);
+    drop(clat_rx);
+    drop(clat_tx);
+    drop(tun_fd);
+    drop(guard);
+
+    Ok(WireSelfTestResult {
+        wire_roundtrip_ok: rx_v6_to_v4_packets >= 2 && kernel_tcp_rsts == 0,
+        rx_v6_to_v4_packets,
+        kernel_tcp_rsts,
+    })
+}
+
+/// Live `/dev/net/tun` + RFC 7915 + real-kernel bidirectional wire loopback self-test:
+/// validates TUN creation/cleanup, TCP/UDP/ICMP Echo v4<->v6 round-trip translation,
+/// and real `veth` + `AF_PACKET`/BPF RX + `IPPROTO_RAW` TX + 0 kernel TCP RST proof.
 pub fn run_tun_loopback_selftest() -> Result<ClatSelfTestReceipt, String> {
     let (fd, actual_name) = open_tun("clat-test")?;
     let tun_created = netlink::list_links()
@@ -962,8 +1674,20 @@ pub fn run_tun_loopback_selftest() -> Result<ClatSelfTestReceipt, String> {
     let icmp_roundtrip_ok = verify_roundtrip_v4(&icmp_v4, clat_v6, WELL_KNOWN_NAT64_PREFIX);
 
     drop(fd);
+
+    let (wire_roundtrip_ok, rx_v6_to_v4_packets, kernel_tcp_rsts, wire_detail) =
+        match run_wire_loopback_selftest() {
+            Ok(w) => (
+                w.wire_roundtrip_ok,
+                w.rx_v6_to_v4_packets,
+                w.kernel_tcp_rsts,
+                None,
+            ),
+            Err(e) => (false, 0, 0, Some(e)),
+        };
+
     let tun_cleaned_up = netlink::list_links()
-        .map(|links| !links.iter().any(|l| l.name == actual_name))
+        .map(|links| !links.iter().any(|l| l.name == actual_name || l.name == "clatw0"))
         .unwrap_or(true);
 
     Ok(ClatSelfTestReceipt {
@@ -973,6 +1697,10 @@ pub fn run_tun_loopback_selftest() -> Result<ClatSelfTestReceipt, String> {
         tcp_roundtrip_ok,
         udp_roundtrip_ok,
         icmp_roundtrip_ok,
+        wire_roundtrip_ok,
+        rx_v6_to_v4_packets,
+        kernel_tcp_rsts,
+        wire_detail,
     })
 }
 
@@ -1089,8 +1817,9 @@ struct ClatSessionParams {
     nat64_source: &'static str,
 }
 
-/// Run the CLAT packet pump until `cancel` is notified or a fatal socket error occurs.
-/// Cleanly removes proxy NDP, default route, and TUN device on exit.
+/// Run the CLAT packet pump until `cancel` is notified, WAN IPv6 state changes, or a fatal
+/// socket error occurs. Cleanly removes kernel RST suppression, proxy NDP, default route,
+/// and TUN device on exit.
 async fn run_clat_session(
     cfg: &ClatConfig,
     params: ClatSessionParams,
@@ -1104,6 +1833,7 @@ async fn run_clat_session(
         nat64_prefix,
         nat64_source,
     } = params;
+    let initial_wan_prefix = crate::dataplane::ipv6::mask_ipv6_prefix(wan_v6, 64);
     let clat_v6 = derive_clat_ipv6(wan_v6);
     let mtu = compute_clat_mtu(Some(wan_mtu));
     let iface_name = cfg.iface.trim().to_string();
@@ -1130,24 +1860,96 @@ async fn run_clat_session(
         TABLE_MAIN,
         Some(512),
     )?;
-    // Assign dedicated /128 CLAT IPv6 on WAN + enable proxy NDP so upstream routes return packets.
-    let _ = crate::dataplane::ipv6::enable_proxy_ndp(&wan_iface, true);
-    let _ = netlink::add_proxy_ndp_neigh(wan_ifindex, clat_v6);
-    let _ = netlink::replace_addr(&wan_iface, wan_ifindex, IpAddr::V6(clat_v6), 128);
 
-    let raw_v6 = open_raw_v6_socket(clat_v6)?;
-    // SAFETY: `tun_fd` and `raw_v6` are valid non-blocking OwnedFds owned exclusively by AsyncFd.
-    let tun_afd = unsafe { tokio::io::unix::AsyncFd::register(tun_fd) }
-        .map_err(|e| format!("AsyncFd(clat tun): {e}"))?;
-    let v6_afd = unsafe { tokio::io::unix::AsyncFd::register(raw_v6) }
-        .map_err(|e| format!("AsyncFd(clat raw6): {e}"))?;
+    // NEVER assign `clat_v6/128` as a local host address on `wan_iface`.
+    // Only configure Proxy NDP on non-rawip (Ethernet/veth) WAN links; ARPHRD_RAWIP (519)
+    // cellular rmnet links route the entire /64 directly without L2 Neighbor Discovery.
+    let installed_proxy_ndp = if !wan_iface_is_rawip(&wan_iface) {
+        let _ = set_clat_wan_proxy_ndp(&wan_iface, true);
+        netlink::add_proxy_ndp_neigh(wan_ifindex, clat_v6).is_ok()
+    } else {
+        false
+    };
+
+    // Suppress host kernel IPv6 input/forward for `clat_v6` so Linux never emits TCP RST or
+    // ICMPv6 Destination Unreachable while our AF_PACKET socket handles return traffic.
+    crate::dataplane::firewall_nft::set_active_clat_v6(Some(clat_v6));
+    let _ = crate::dataplane::firewall_nft::reapply_live_firewall().await;
+
+    let setup_sockets = || -> Result<(OwnedFd, OwnedFd), String> {
+        let rx_fd = open_packet_v6_rx_socket(wan_ifindex, clat_v6)?;
+        let tx_fd = open_raw_v6_tx_socket(&wan_iface)?;
+        Ok((rx_fd, tx_fd))
+    };
+
+    let (rx_fd, tx_fd) = match setup_sockets() {
+        Ok(pair) => pair,
+        Err(e) => {
+            if installed_proxy_ndp {
+                let _ = netlink::del_proxy_ndp_neigh(wan_ifindex, clat_v6);
+            }
+            crate::dataplane::firewall_nft::set_active_clat_v6(None);
+            let _ = crate::dataplane::firewall_nft::reapply_live_firewall().await;
+            let _ = netlink::del_static_route_v4(
+                Ipv4Addr::UNSPECIFIED,
+                0,
+                None,
+                Some(tun_link.ifindex),
+                TABLE_MAIN,
+                Some(512),
+            );
+            drop(tun_fd);
+            return Err(e);
+        }
+    };
+
+    // SAFETY: `tun_fd` and `rx_fd` are valid non-blocking OwnedFds owned exclusively by AsyncFd.
+    let tun_afd = match unsafe { tokio::io::unix::AsyncFd::register(tun_fd) } {
+        Ok(afd) => afd,
+        Err(e) => {
+            if installed_proxy_ndp {
+                let _ = netlink::del_proxy_ndp_neigh(wan_ifindex, clat_v6);
+            }
+            crate::dataplane::firewall_nft::set_active_clat_v6(None);
+            let _ = crate::dataplane::firewall_nft::reapply_live_firewall().await;
+            let _ = netlink::del_static_route_v4(
+                Ipv4Addr::UNSPECIFIED,
+                0,
+                None,
+                Some(tun_link.ifindex),
+                TABLE_MAIN,
+                Some(512),
+            );
+            return Err(format!("AsyncFd(clat tun): {e}"));
+        }
+    };
+    let rx_afd = match unsafe { tokio::io::unix::AsyncFd::register(rx_fd) } {
+        Ok(afd) => afd,
+        Err(e) => {
+            if installed_proxy_ndp {
+                let _ = netlink::del_proxy_ndp_neigh(wan_ifindex, clat_v6);
+            }
+            crate::dataplane::firewall_nft::set_active_clat_v6(None);
+            let _ = crate::dataplane::firewall_nft::reapply_live_firewall().await;
+            let _ = netlink::del_static_route_v4(
+                Ipv4Addr::UNSPECIFIED,
+                0,
+                None,
+                Some(tun_link.ifindex),
+                TABLE_MAIN,
+                Some(512),
+            );
+            drop(tun_afd);
+            return Err(format!("AsyncFd(clat packet rx): {e}"));
+        }
+    };
 
     {
         let mut rt = runtime_slot().lock().unwrap_or_else(|e| e.into_inner());
         *rt = ClatRuntime {
             active: true,
             iface: actual_name.clone(),
-            wan_iface: Some(wan_iface),
+            wan_iface: Some(wan_iface.clone()),
             local_v4: Some(format!("{CLAT_LOCAL_V4}/{CLAT_LOCAL_V4_PREFIX}")),
             local_v6: Some(format!("{clat_v6}/128")),
             nat64_prefix: Some(format_nat64_prefix_96(&nat64_prefix)),
@@ -1161,10 +1963,38 @@ async fn run_clat_session(
     let mut tun_buf = vec![0u8; 2048];
     let mut v6_buf = vec![0u8; 2048];
     let mut session_res: Result<(), String> = Ok(());
+    let mut wan_poll = tokio::time::interval(Duration::from_secs(3));
+    wan_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    wan_poll.tick().await;
 
     loop {
         tokio::select! {
             () = cancel.notified() => break,
+            _ = wan_poll.tick() => {
+                let cur_cfg = load_clat_config();
+                if cur_cfg.mode == "off" || cur_cfg.iface.trim() != actual_name {
+                    break;
+                }
+                let wan_state = tokio::task::spawn_blocking(detect_wan_ipv6_state)
+                    .await
+                    .ok()
+                    .flatten();
+                match wan_state {
+                    None => break,
+                    Some((cur_wan, cur_ifindex, _, cur_v6, cur_is_v6_only)) => {
+                        if cur_cfg.mode == "auto" && !cur_is_v6_only {
+                            break;
+                        }
+                        let cur_prefix = crate::dataplane::ipv6::mask_ipv6_prefix(cur_v6, 64);
+                        if cur_wan != wan_iface
+                            || cur_ifindex != wan_ifindex
+                            || cur_prefix != initial_wan_prefix
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
             rd = tun_afd.readable() => {
                 let Ok(mut guard) = rd else { break };
                 loop {
@@ -1195,9 +2025,9 @@ async fn run_clat_session(
                             let mut dst: libc::sockaddr_in6 = unsafe { mem::zeroed() };
                             dst.sin6_family = libc::AF_INET6 as libc::sa_family_t;
                             dst.sin6_addr.s6_addr.copy_from_slice(&v6_pkt[24..40]);
-                            let _ = unsafe {
+                            let sent = unsafe {
                                 libc::sendto(
-                                    v6_afd.get_ref().as_raw_fd(),
+                                    tx_fd.as_raw_fd(),
                                     v6_pkt.as_ptr().cast::<libc::c_void>(),
                                     v6_pkt.len(),
                                     0,
@@ -1206,12 +2036,21 @@ async fn run_clat_session(
                                 )
                             };
                             let mut rt = runtime_slot().lock().unwrap_or_else(|e| e.into_inner());
-                            rt.tx_v4_to_v6_packets = rt.tx_v4_to_v6_packets.saturating_add(1);
+                            if sent < 0 {
+                                rt.translate_errors = rt.translate_errors.saturating_add(1);
+                                rt.last_error = Some(format!(
+                                    "clat raw6 sendto: {}",
+                                    io::Error::last_os_error()
+                                ));
+                            } else {
+                                rt.tx_v4_to_v6_packets = rt.tx_v4_to_v6_packets.saturating_add(1);
+                            }
                             rt.updated_at_ms = mono_ms();
                         }
                         _ => {
                             let mut rt = runtime_slot().lock().unwrap_or_else(|e| e.into_inner());
                             rt.translate_errors = rt.translate_errors.saturating_add(1);
+                            rt.updated_at_ms = mono_ms();
                         }
                     }
                 }
@@ -1219,12 +2058,12 @@ async fn run_clat_session(
                     break;
                 }
             }
-            rd = v6_afd.readable() => {
+            rd = rx_afd.readable() => {
                 let Ok(mut guard) = rd else { break };
                 loop {
                     let n = unsafe {
                         libc::recv(
-                            v6_afd.get_ref().as_raw_fd(),
+                            rx_afd.get_ref().as_raw_fd(),
                             v6_buf.as_mut_ptr().cast::<libc::c_void>(),
                             v6_buf.len(),
                             0,
@@ -1239,23 +2078,38 @@ async fn run_clat_session(
                         if e.raw_os_error() == Some(libc::EINTR) {
                             continue;
                         }
-                        session_res = Err(format!("clat raw6 recv: {e}"));
+                        session_res = Err(format!("clat packet rx recv: {e}"));
                         break;
                     }
                     if n == 0 {
                         break;
                     }
-                    if let Ok(v4_pkt) = translate_v6_to_v4(&v6_buf[..n as usize], CLAT_LOCAL_V4, nat64_prefix) {
-                        let _ = unsafe {
-                            libc::write(
-                                tun_afd.get_ref().as_raw_fd(),
-                                v4_pkt.as_ptr().cast::<libc::c_void>(),
-                                v4_pkt.len(),
-                            )
-                        };
-                        let mut rt = runtime_slot().lock().unwrap_or_else(|e| e.into_inner());
-                        rt.rx_v6_to_v4_packets = rt.rx_v6_to_v4_packets.saturating_add(1);
-                        rt.updated_at_ms = mono_ms();
+                    match translate_v6_to_v4(&v6_buf[..n as usize], CLAT_LOCAL_V4, nat64_prefix) {
+                        Ok(v4_pkt) => {
+                            let written = unsafe {
+                                libc::write(
+                                    tun_afd.get_ref().as_raw_fd(),
+                                    v4_pkt.as_ptr().cast::<libc::c_void>(),
+                                    v4_pkt.len(),
+                                )
+                            };
+                            let mut rt = runtime_slot().lock().unwrap_or_else(|e| e.into_inner());
+                            if written < 0 {
+                                rt.translate_errors = rt.translate_errors.saturating_add(1);
+                                rt.last_error = Some(format!(
+                                    "clat tun write: {}",
+                                    io::Error::last_os_error()
+                                ));
+                            } else {
+                                rt.rx_v6_to_v4_packets = rt.rx_v6_to_v4_packets.saturating_add(1);
+                            }
+                            rt.updated_at_ms = mono_ms();
+                        }
+                        Err(_) => {
+                            let mut rt = runtime_slot().lock().unwrap_or_else(|e| e.into_inner());
+                            rt.translate_errors = rt.translate_errors.saturating_add(1);
+                            rt.updated_at_ms = mono_ms();
+                        }
                     }
                 }
                 if session_res.is_err() {
@@ -1265,7 +2119,13 @@ async fn run_clat_session(
         }
     }
 
-    // Clean teardown: delete default route + proxy NDP; dropping `tun_afd` destroys `clat0`.
+    // Clean teardown: remove proxy NDP, clear firewall RST suppression, delete default route,
+    // and drop `tun_afd` so `clat0` is destroyed in the kernel.
+    if installed_proxy_ndp {
+        let _ = netlink::del_proxy_ndp_neigh(wan_ifindex, clat_v6);
+    }
+    crate::dataplane::firewall_nft::set_active_clat_v6(None);
+    let _ = crate::dataplane::firewall_nft::reapply_live_firewall().await;
     let _ = netlink::del_static_route_v4(
         Ipv4Addr::UNSPECIFIED,
         0,
@@ -1274,8 +2134,8 @@ async fn run_clat_session(
         TABLE_MAIN,
         Some(512),
     );
-    let _ = netlink::del_proxy_ndp_neigh(wan_ifindex, clat_v6);
-    drop(v6_afd);
+    drop(rx_afd);
+    drop(tx_fd);
     drop(tun_afd);
     {
         let mut rt = runtime_slot().lock().unwrap_or_else(|e| e.into_inner());
@@ -1379,7 +2239,7 @@ pub fn spawn_clat_supervisor(_app: AppState) -> tokio::task::JoinHandle<()> {
     })
 }
 
-// ── HTTP routes (`/api/v1/dataplane/clat`) ───────────────────────────────────
+// ── HTTP routes (`/api/v1/dataplane/clat*`) ──────────────────────────────────
 
 pub fn routes() -> Router<HttpCtx> {
     Router::new().route("/api/v1/dataplane/clat", get(get_clat).put(put_clat))
@@ -1596,5 +2456,98 @@ mod tests {
             derive_clat_ipv6("2001:db8:abcd:ef01::1234".parse().unwrap()),
             "2001:db8:abcd:ef01::464c:2".parse::<Ipv6Addr>().unwrap()
         );
+    }
+
+    fn eval_test_bpf(prog: &[SockFilter], pkt: &[u8], pkt_type: u32) -> u32 {
+        let mut pc = 0usize;
+        let mut acc = 0u32;
+        while pc < prog.len() {
+            let insn = prog[pc];
+            pc += 1;
+            match insn.code {
+                c if c == (BPF_LD | BPF_W | BPF_ABS) => {
+                    if insn.k == SKF_AD_OFF.wrapping_add(SKF_AD_PKTTYPE) {
+                        acc = pkt_type;
+                    } else {
+                        let off = insn.k as usize;
+                        if off + 4 > pkt.len() {
+                            return 0;
+                        }
+                        acc = u32::from_be_bytes([pkt[off], pkt[off + 1], pkt[off + 2], pkt[off + 3]]);
+                    }
+                }
+                c if c == (BPF_LD | BPF_B | BPF_ABS) => {
+                    let off = insn.k as usize;
+                    if off >= pkt.len() {
+                        return 0;
+                    }
+                    acc = u32::from(pkt[off]);
+                }
+                c if c == (BPF_ALU | BPF_AND | BPF_K) => acc &= insn.k,
+                c if c == (BPF_JMP | BPF_JEQ | BPF_K) => {
+                    pc += usize::from(if acc == insn.k { insn.jt } else { insn.jf });
+                }
+                c if c == (BPF_RET | BPF_K) => return insn.k,
+                other => panic!("unexpected BPF opcode {other:#x}"),
+            }
+        }
+        0
+    }
+
+    #[test]
+    fn builds_and_executes_clat_rx_bpf_filter_accurately() {
+        let clat_v6: Ipv6Addr = "2607:fb90:1234:5678::464c:2".parse().unwrap();
+        let prog = build_clat_rx_bpf(clat_v6);
+        assert_eq!(mem::size_of::<SockFilter>(), 8);
+        assert_eq!(prog[0].k, SKF_AD_OFF.wrapping_add(SKF_AD_PKTTYPE));
+        assert_eq!(prog[1].k, PACKET_OUTGOING);
+        assert_eq!(prog[5].k, 24);
+        assert_eq!(prog[6].k, 0x2607_fb90);
+        assert_eq!(prog[7].k, 28);
+        assert_eq!(prog[8].k, 0x1234_5678);
+        assert_eq!(prog[9].k, 32);
+        assert_eq!(prog[10].k, 0x0000_0000);
+        assert_eq!(prog[11].k, 36);
+        assert_eq!(prog[12].k, 0x464c_0002);
+        assert_eq!(prog[13].k, CLAT_BPF_SNAPLEN);
+        assert_eq!(prog[14].k, 0);
+
+        let src: Ipv6Addr = "64:ff9b::c633:6401".parse().unwrap();
+        let matching = build_test_v6_packet(src, clat_v6, PROTO_UDP, &[0; 12]);
+        assert_eq!(eval_test_bpf(&prog, &matching, 0), CLAT_BPF_SNAPLEN);
+        // Outgoing packet must be rejected to prevent TX loopback.
+        assert_eq!(eval_test_bpf(&prog, &matching, PACKET_OUTGOING), 0);
+
+        // Wrong destination IPv6 rejected.
+        let other_dst: Ipv6Addr = "2607:fb90:1234:5678::1".parse().unwrap();
+        let wrong_dst = build_test_v6_packet(src, other_dst, PROTO_UDP, &[0; 12]);
+        assert_eq!(eval_test_bpf(&prog, &wrong_dst, 0), 0);
+
+        // Non-IPv6 version nibble rejected.
+        let mut bad_ver = matching.clone();
+        bad_ver[0] = 0x45;
+        assert_eq!(eval_test_bpf(&prog, &bad_ver, 0), 0);
+
+        // Truncated packet (< 40 bytes) rejected.
+        assert_eq!(eval_test_bpf(&prog, &matching[..36], 0), 0);
+    }
+
+    #[test]
+    fn wire_loopback_selftest_passes_or_skips_when_unprivileged() {
+        match run_wire_loopback_selftest() {
+            Ok(res) => {
+                assert!(res.wire_roundtrip_ok, "expected bidirectional wire roundtrip to pass");
+                assert!(res.rx_v6_to_v4_packets >= 2);
+                assert_eq!(res.kernel_tcp_rsts, 0);
+            }
+            Err(e)
+                if e.contains("Operation not permitted")
+                    || e.contains("Permission denied")
+                    || e.contains("No such file or directory") =>
+            {
+                // Unprivileged build/test environment cannot create veth/TUN/AF_PACKET sockets.
+            }
+            Err(e) => panic!("unexpected wire loopback selftest error: {e}"),
+        }
     }
 }

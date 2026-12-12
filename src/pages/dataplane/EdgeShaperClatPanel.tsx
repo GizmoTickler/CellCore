@@ -18,6 +18,23 @@ const DEFAULT_SLICE: PdnSliceConfig = {
 
 const formatBackend = (b?: string) => (b === "tbf_fq_codel" ? "tbf+fq_codel" : b === "cake" ? "cake" : "inactive");
 
+const bearerTone = (state?: string, enabled?: boolean): "good" | "accent" | "warn" | "bad" | "neutral" => {
+  switch (state) {
+    case "connected":
+      return "good";
+    case "connecting":
+      return "accent";
+    case "no_sim_or_rf":
+      return "warn";
+    case "error":
+      return "bad";
+    case "disabled":
+      return "neutral";
+    default:
+      return enabled ? "warn" : "neutral";
+  }
+};
+
 export function EdgeShaperClatPanel() {
   const qc = useQueryClient();
   const push = useToastStore((s) => s.push);
@@ -150,7 +167,7 @@ export function EdgeShaperClatPanel() {
               </button>
             ))}
           </div>
-          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
             <div className="space-y-1">
               <label htmlFor="shaper-static" className="block text-muted">Static UL (Mbps)</label>
               <input id="shaper-static" type="number" step="0.5" min="1" max="2000" value={shaper.staticUlMbps} onChange={(e) => setShaper({ ...shaper, staticUlMbps: Number(e.target.value) })} className="og-input font-mono tabular" />
@@ -166,6 +183,14 @@ export function EdgeShaperClatPanel() {
             <div className="space-y-1">
               <label htmlFor="shaper-headroom" className="block text-muted">Headroom (0.50–1.00)</label>
               <input id="shaper-headroom" type="number" step="0.01" min="0.5" max="1" value={shaper.headroomFactor} onChange={(e) => setShaper({ ...shaper, headroomFactor: Number(e.target.value) })} className="og-input font-mono tabular" />
+            </div>
+            <div className="space-y-1">
+              <label htmlFor="shaper-rtt" className="block text-muted">RTT Inflation (ms)</label>
+              <input id="shaper-rtt" type="number" step="1" min="1" max="500" value={shaper.rttInflationMs} onChange={(e) => setShaper({ ...shaper, rttInflationMs: Number(e.target.value) })} className="og-input font-mono tabular" />
+            </div>
+            <div className="space-y-1">
+              <label htmlFor="shaper-iface" className="block text-muted">WAN Iface (opt)</label>
+              <input id="shaper-iface" type="text" value={shaper.iface ?? ""} onChange={(e) => setShaper({ ...shaper, iface: e.target.value })} placeholder="auto" maxLength={32} className="og-input font-mono" />
             </div>
           </div>
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
@@ -251,20 +276,25 @@ export function EdgeShaperClatPanel() {
               {slices.map((sl, idx) => {
                 const rt = sliceRtMap.get(sl.id);
                 const isArmed = armedSlice === sl.id;
+                const bearerLabel = rt?.bearerState ?? (rt?.active ? "connected" : sl.enabled ? "pending" : "disabled");
+                const sliceIps = [rt?.ipv4, rt?.ipv6].filter(Boolean).join(" · ");
                 return (
                   <div key={sl.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rule bg-raised/60 p-2.5">
                     <div className="min-w-0 flex-1 space-y-0.5">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span className="font-semibold text-ink">{sl.name}</span>
-                        <StatusPill tone={rt?.active ? "good" : sl.enabled ? "warn" : "neutral"} dot mono>
-                          {rt?.active ? "active" : sl.enabled ? "pending" : "disabled"}
+                        <StatusPill tone={bearerTone(rt?.bearerState, sl.enabled)} dot mono>
+                          {bearerLabel}
                         </StatusPill>
-                        <StatusPill tone="accent" mono>VLAN {sl.vlanId}</StatusPill>
+                        <StatusPill tone={rt?.vlanUp ? "accent" : "neutral"} mono>
+                          VLAN {sl.vlanId}{rt ? (rt.vlanUp ? " up" : " down") : ""}
+                        </StatusPill>
                         <StatusPill tone="neutral" mono>{sl.forwardingMode}</StatusPill>
                       </div>
                       <div className="font-mono text-[11px] text-muted">
                         id:{sl.id} · {sl.parentIface}.{sl.vlanId} · mux {sl.muxId} · profile #{sl.profileIndex} · {sl.ipFamily}{rt ? ` · table ${rt.routeTable}` : ""}
                       </div>
+                      {sliceIps && <div className="font-mono text-[11px] text-ink-2">{sliceIps}</div>}
                       {rt?.lastError && <div className="text-[11px] text-warn-ink">{rt.lastError}</div>}
                     </div>
                     <div className="flex flex-wrap items-center gap-1">
@@ -291,7 +321,7 @@ export function EdgeShaperClatPanel() {
 
           <form onSubmit={onUpsertSlice} className="space-y-2.5 rounded-xl border border-rule bg-fill/40 p-3">
             <div className="font-semibold text-ink">{editingSlice ? `Edit Slice (${draft.id})` : "Add / Update PDN Slice"}</div>
-            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
               <div className="space-y-1">
                 <label htmlFor="sl-id" className="block text-muted">Slug ID</label>
                 <input id="sl-id" value={draft.id} disabled={editingSlice} onChange={(e) => setDraft({ ...draft, id: e.target.value })} placeholder="iot" className="og-input font-mono" />
@@ -311,6 +341,14 @@ export function EdgeShaperClatPanel() {
               <div className="space-y-1">
                 <label htmlFor="sl-prof" className="block text-muted">Profile Index (1–24)</label>
                 <input id="sl-prof" type="number" min="1" max="24" value={draft.profileIndex} onChange={(e) => setDraft({ ...draft, profileIndex: Number(e.target.value) })} className="og-input font-mono tabular" />
+              </div>
+              <div className="space-y-1">
+                <label htmlFor="sl-family" className="block text-muted">IP Family</label>
+                <select id="sl-family" value={draft.ipFamily} onChange={(e) => setDraft({ ...draft, ipFamily: e.target.value })} className="og-input font-mono">
+                  <option value="ipv4v6">ipv4v6</option>
+                  <option value="ipv4">ipv4</option>
+                  <option value="ipv6">ipv6</option>
+                </select>
               </div>
               <div className="space-y-1">
                 <label htmlFor="sl-parent" className="block text-muted">Parent Interface</label>

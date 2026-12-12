@@ -67,6 +67,7 @@ const IFLA_RMNET_MUX_ID_ATTR: u16 = 1;
 #[cfg_attr(not(test), allow(dead_code))]
 const IFLA_RMNET_FLAGS_ATTR: u16 = 2;
 const IFLA_VLAN_ID_ATTR: u16 = 1;
+const VETH_INFO_PEER_ATTR: u16 = 1;
 
 // Traffic control (qdisc) constants from `<linux/rtnetlink.h>`, `<linux/pkt_sched.h>`, `<linux/gen_stats.h>`.
 #[allow(dead_code)]
@@ -277,7 +278,8 @@ pub fn validate_passthrough_bridge(name: &str) -> Result<(), String> {
     Err(format!("refusing passthrough route on non-LAN bridge {n}"))
 }
 
-/// Allowlist for LAN management interfaces (`br-lan`, `br-lan<digits>`, `eth0`, `eth1`, `lan*`).
+/// Allowlist for LAN management interfaces (`br-lan`, `br-lan<digits>`, `eth0`..`eth2`, `lan*`,
+/// and 802.1Q VLAN slice interfaces `<eth0|eth1|eth2|br-lan>.<1..=4094>`).
 /// Refuses loopback and cellular interfaces.
 pub fn validate_lan_iface(name: &str) -> Result<(), String> {
     let n = name.trim();
@@ -290,7 +292,17 @@ pub fn validate_lan_iface(name: &str) -> Result<(), String> {
     if matches!(n, "lo" | "rmnet_ipa0") || is_cellular_iface_name(n) {
         return Err(format!("refusing LAN operation on non-LAN interface {n}"));
     }
-    if n == "eth0" || n == "eth1" || n.starts_with("br-lan") || n.starts_with("lan") {
+    if let Some((base, vid)) = n.split_once('.') {
+        if matches!(base, "eth0" | "eth1" | "eth2" | "br-lan")
+            && !vid.is_empty()
+            && vid.bytes().all(|b| b.is_ascii_digit())
+            && vid.parse::<u16>().is_ok_and(|v| (1..=4094).contains(&v))
+        {
+            return Ok(());
+        }
+        return Err(format!("unsupported LAN VLAN interface {n}"));
+    }
+    if matches!(n, "eth0" | "eth1" | "eth2") || n.starts_with("br-lan") || n.starts_with("lan") {
         return Ok(());
     }
     Err(format!("unsupported LAN interface {n}"))
@@ -1583,6 +1595,66 @@ pub fn del_passthrough_host_route_v4(
     Ok(())
 }
 
+/// Install or replace a `/32` link-scoped IPv4 host route (`<ip>/32 dev <iface> table <table>`)
+/// on a validated LAN or VLAN slice interface (`eth0.<vid>`, `br-lan`, etc.).
+pub fn replace_host_route_v4_in_table(
+    iface: &str,
+    ip: Ipv4Addr,
+    table: u32,
+) -> Result<(), String> {
+    validate_lan_iface(iface)?;
+    validate_managed_table(table)?;
+    let link = list_links()?
+        .into_iter()
+        .find(|l| l.name == iface.trim())
+        .ok_or_else(|| format!("interface {iface} not found in kernel netlink"))?;
+    replace_static_route_v4(ip, 32, None, Some(link.ifindex), table, None)
+}
+
+/// Flush all unicast IPv4 and IPv6 routes from a dedicated slice routing table (`table >= 260`).
+/// Refuses `TABLE_MAIN`, `TABLE_LOCAL`, `TABLE_WARP`, and any table `< 260`.
+pub fn flush_table_routes(table: u32) -> Result<(), String> {
+    validate_managed_table(table)?;
+    if table < 260 {
+        return Err(format!(
+            "refusing to flush non-slice routing table {table} (expected >= 260)"
+        ));
+    }
+    let routes = list_routes(Some(table))?;
+    let mut first_err: Option<String> = None;
+    for r in routes {
+        let Some((ip_str, _)) = r.dst.split_once('/') else {
+            continue;
+        };
+        let res = match r.family as i32 {
+            libc::AF_INET => match ip_str.parse::<Ipv4Addr>() {
+                Ok(dst) => {
+                    let gw = r.gateway.as_deref().and_then(|s| s.parse::<Ipv4Addr>().ok());
+                    del_static_route_v4(dst, r.dst_len, gw, r.oif, table, r.priority)
+                }
+                Err(_) => Ok(()),
+            },
+            libc::AF_INET6 => match ip_str.parse::<Ipv6Addr>() {
+                Ok(dst) => {
+                    let gw = r.gateway.as_deref().and_then(|s| s.parse::<Ipv6Addr>().ok());
+                    del_static_route_v6(dst, r.dst_len, gw, r.oif, table, r.priority)
+                }
+                Err(_) => Ok(()),
+            },
+            _ => Ok(()),
+        };
+        if let Err(e) = res
+            && first_err.is_none()
+        {
+            first_err = Some(e);
+        }
+    }
+    match first_err {
+        Some(e) => Err(format!("flush_table_routes({table}): {e}")),
+        None => Ok(()),
+    }
+}
+
 pub(crate) fn build_del_default_route_msg(family: u8, ifindex: i32, table: u32) -> Vec<u8> {
     let msg = RtMsg {
         rtm_family: family,
@@ -1999,7 +2071,6 @@ struct FibRuleHdr {
 
 /// Parse `ns_per_tick` (column 1 = `PSCHED_TICKS2NS(1)`) from `/proc/net/psched`
 /// (`<t2us_hex> <us2t_hex> <clock_res_hex> <ticks_per_sec_hex>`), defaulting to `64`.
-#[allow(dead_code)]
 pub(crate) fn parse_psched_ns_per_tick(raw: &str) -> u64 {
     let mut parts = raw.split_whitespace();
     let _t2us = parts.next();
@@ -2012,7 +2083,6 @@ pub(crate) fn parse_psched_ns_per_tick(raw: &str) -> u64 {
     64
 }
 
-#[allow(dead_code)]
 pub(crate) fn read_psched_ns_per_tick() -> u64 {
     std::fs::read_to_string(crate::paths::p("/proc/net/psched"))
         .ok()
@@ -2022,7 +2092,6 @@ pub(crate) fn read_psched_ns_per_tick() -> u64 {
 
 /// Convert a TBF `(rate_bytes_per_sec, burst_bytes)` pair into Linux `psched` ticks
 /// matching `psched_l2t_ns(&rate, burst) / PSCHED_TICKS2NS(1)`.
-#[allow(dead_code)]
 pub(crate) fn psched_l2t_ticks(rate_bytes_per_sec: u64, burst_bytes: u32, ns_per_tick: u64) -> u32 {
     let rate = rate_bytes_per_sec.max(1) as u128;
     let burst = burst_bytes.max(1) as u128;
@@ -2032,7 +2101,6 @@ pub(crate) fn psched_l2t_ticks(rate_bytes_per_sec: u64, burst_bytes: u32, ns_per
     u32::try_from(ticks).unwrap_or(u32::MAX)
 }
 
-#[allow(dead_code)]
 pub(crate) fn build_replace_qdisc_cake_msg(
     ifindex: i32,
     handle: u32,
@@ -2082,7 +2150,6 @@ pub(crate) fn build_replace_qdisc_cake_msg(
 
 /// Replace/attach a `cake` qdisc via `RTM_NEWQDISC`, preserving kernel errno so callers
 /// can fall back cleanly on `EOPNOTSUPP` / `ENOENT` when `sch_cake` is absent.
-#[allow(dead_code)]
 pub fn replace_qdisc_cake_errno(
     ifindex: i32,
     handle: u32,
@@ -2115,7 +2182,6 @@ pub fn replace_qdisc_cake(
         .map_err(|(_, msg)| msg)
 }
 
-#[allow(dead_code)]
 pub(crate) fn build_replace_qdisc_tbf_msg(
     ifindex: i32,
     handle: u32,
@@ -2180,7 +2246,6 @@ pub(crate) fn build_replace_qdisc_tbf_msg(
     b.finish()
 }
 
-#[allow(dead_code)]
 pub fn replace_qdisc_tbf(
     ifindex: i32,
     handle: u32,
@@ -2202,7 +2267,6 @@ pub fn replace_qdisc_tbf(
     send_recv_netlink(&req).map(|_| ())
 }
 
-#[allow(dead_code)]
 pub(crate) fn build_replace_qdisc_fq_codel_msg(
     ifindex: i32,
     handle: u32,
@@ -2253,7 +2317,6 @@ pub(crate) fn build_replace_qdisc_fq_codel_msg(
     b.finish()
 }
 
-#[allow(dead_code)]
 pub fn replace_qdisc_fq_codel(
     ifindex: i32,
     handle: u32,
@@ -2275,7 +2338,6 @@ pub fn replace_qdisc_fq_codel(
     send_recv_netlink(&req).map(|_| ())
 }
 
-#[allow(dead_code)]
 pub(crate) fn build_del_root_qdisc_msg(ifindex: i32) -> Vec<u8> {
     let msg = TcMsg {
         tcm_family: libc::AF_UNSPEC as u8,
@@ -2292,7 +2354,6 @@ pub(crate) fn build_del_root_qdisc_msg(ifindex: i32) -> Vec<u8> {
     NlBuilder::new(RTM_DELQDISC_OP, NLM_F_REQUEST_BIT | NLM_F_ACK_BIT, 43, bytes).finish()
 }
 
-#[allow(dead_code)]
 pub fn del_root_qdisc(ifindex: i32) -> Result<(), String> {
     let req = build_del_root_qdisc_msg(ifindex);
     match send_recv_netlink_errno(&req) {
@@ -2301,7 +2362,6 @@ pub fn del_root_qdisc(ifindex: i32) -> Result<(), String> {
     }
 }
 
-#[allow(dead_code)]
 pub(crate) fn parse_qdisc_payload(payload: &[u8]) -> Option<QdiscInfo> {
     let hdr_len = mem::size_of::<TcMsg>();
     if payload.len() < hdr_len {
@@ -2381,7 +2441,6 @@ pub(crate) fn parse_qdisc_payload(payload: &[u8]) -> Option<QdiscInfo> {
     })
 }
 
-#[allow(dead_code)]
 pub fn get_qdiscs(ifindex: i32) -> Result<Vec<QdiscInfo>, String> {
     let msg = TcMsg {
         tcm_family: libc::AF_UNSPEC as u8,
@@ -2406,7 +2465,6 @@ pub fn get_qdiscs(ifindex: i32) -> Result<Vec<QdiscInfo>, String> {
 
 // ── 802.1Q VLAN & WireGuard virtual link creation / deletion ─────────────────
 
-#[allow(dead_code)]
 fn validate_virtual_ifname(name: &str) -> Result<(), String> {
     let n = name.trim();
     if n.is_empty() || n.len() > 15 {
@@ -2424,7 +2482,6 @@ fn validate_virtual_ifname(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[allow(dead_code)]
 pub(crate) fn build_create_vlan_link_msg(parent_ifindex: i32, name: &str, vlan_id: u16) -> Vec<u8> {
     let msg = IfInfoMsg {
         ifi_family: libc::AF_UNSPEC as u8,
@@ -2466,7 +2523,6 @@ pub(crate) fn build_create_vlan_link_msg(parent_ifindex: i32, name: &str, vlan_i
 
 /// Create an 802.1Q VLAN interface `<name>` on `parent_ifindex` with `vlan_id` (`1..=4094`).
 /// Idempotent if `<name>` already exists.
-#[allow(dead_code)]
 pub fn create_vlan_link(
     parent_ifindex: i32,
     name: &str,
@@ -2535,8 +2591,72 @@ pub fn create_wireguard_link(name: &str) -> Result<NetlinkLink, String> {
         .ok_or_else(|| format!("WireGuard link {name} missing after RTM_NEWLINK"))
 }
 
-/// Delete a virtual link by name (`vlan`, `wireguard`, `clat*`, etc.); refuses protected links.
-#[allow(dead_code)]
+/// Build a pure-Rust `RTM_NEWLINK` message creating a `veth` pair (`iface_a` <-> `iface_b`).
+pub(crate) fn build_create_veth_pair_msg(iface_a: &str, iface_b: &str) -> Vec<u8> {
+    let msg = IfInfoMsg {
+        ifi_family: libc::AF_UNSPEC as u8,
+        _pad: 0,
+        ifi_type: 0,
+        ifi_index: 0,
+        ifi_flags: 0,
+        ifi_change: 0,
+    };
+    let if_bytes = unsafe {
+        std::slice::from_raw_parts(&msg as *const IfInfoMsg as *const u8, mem::size_of::<IfInfoMsg>())
+    };
+    let mut b = NlBuilder::new(
+        RTM_NEWLINK_OP,
+        NLM_F_REQUEST_BIT | NLM_F_ACK_BIT | NLM_F_CREATE_BIT | NLM_F_EXCL_BIT,
+        52,
+        if_bytes,
+    );
+    let mut name_a = Vec::with_capacity(iface_a.len() + 1);
+    name_a.extend_from_slice(iface_a.as_bytes());
+    name_a.push(0);
+    b.push_attr(IFLA_IFNAME_ATTR, &name_a);
+
+    let mut peer_payload = Vec::with_capacity(mem::size_of::<IfInfoMsg>() + iface_b.len() + 8);
+    peer_payload.extend_from_slice(if_bytes);
+    let mut name_b = Vec::with_capacity(iface_b.len() + 1);
+    name_b.extend_from_slice(iface_b.as_bytes());
+    name_b.push(0);
+    push_attr_bytes(&mut peer_payload, IFLA_IFNAME_ATTR, &name_b);
+
+    let mut info_data = Vec::new();
+    push_attr_bytes(
+        &mut info_data,
+        VETH_INFO_PEER_ATTR | NLA_F_NESTED_BIT,
+        &peer_payload,
+    );
+
+    let mut link_info = Vec::new();
+    push_attr_bytes(&mut link_info, IFLA_INFO_KIND_ATTR, b"veth\0");
+    push_attr_bytes(
+        &mut link_info,
+        IFLA_INFO_DATA_ATTR | NLA_F_NESTED_BIT,
+        &info_data,
+    );
+
+    b.push_attr(IFLA_LINKINFO_ATTR | NLA_F_NESTED_BIT, &link_info);
+    b.finish()
+}
+
+/// Create a `veth` interface pair (`iface_a` <-> `iface_b`) via pure-Rust `RTM_NEWLINK`.
+pub fn create_veth_pair(iface_a: &str, iface_b: &str) -> Result<(), String> {
+    let a = iface_a.trim();
+    let b = iface_b.trim();
+    validate_virtual_ifname(a)?;
+    validate_virtual_ifname(b)?;
+    if a == b {
+        return Err(format!("veth pair endpoints must differ ({a})"));
+    }
+    let req = build_create_veth_pair_msg(a, b);
+    send_recv_netlink(&req)
+        .map(|_| ())
+        .map_err(|e| format!("create_veth_pair({a}, {b}): {e}"))
+}
+
+/// Delete a virtual link by name (`vlan`, `wireguard`, `clat*`, `veth`, etc.); refuses protected links.
 pub fn delete_link_by_name(name: &str) -> Result<(), String> {
     validate_virtual_ifname(name)?;
     let links = list_links()?;
@@ -2551,7 +2671,6 @@ pub fn delete_link_by_name(name: &str) -> Result<(), String> {
 }
 
 /// Bring a virtual interface (e.g. `clat0`, VLAN slice) UP or DOWN by `ifindex`.
-#[allow(dead_code)]
 pub fn set_virtual_link_up(name: &str, ifindex: i32, up: bool) -> Result<(), String> {
     validate_virtual_ifname(name)?;
     let msg = IfInfoMsg {
@@ -2570,7 +2689,6 @@ pub fn set_virtual_link_up(name: &str, ifindex: i32, up: bool) -> Result<(), Str
 }
 
 /// Set MTU on a virtual interface (e.g. `clat0`, VLAN slice).
-#[allow(dead_code)]
 pub fn set_virtual_link_mtu(name: &str, ifindex: i32, mtu: u32) -> Result<(), String> {
     validate_virtual_ifname(name)?;
     if !(576..=9216).contains(&mtu) {
@@ -2593,7 +2711,6 @@ pub fn set_virtual_link_mtu(name: &str, ifindex: i32, mtu: u32) -> Result<(), St
 }
 
 /// Replace/add an IPv4 or IPv6 address on a virtual interface (`clat0`, VLAN slice, etc.).
-#[allow(dead_code)]
 pub fn replace_virtual_addr(
     name: &str,
     ifindex: i32,
@@ -2631,7 +2748,6 @@ pub fn replace_virtual_addr(
 
 // ── Policy routing rules (`RTM_NEWRULE` / `RTM_DELRULE`) ─────────────────────
 
-#[allow(dead_code)]
 pub(crate) fn build_iif_rule_msg(
     op: u16,
     flags: u16,
@@ -2672,7 +2788,6 @@ pub(crate) fn build_iif_rule_msg(
 }
 
 /// Add a policy routing rule `iif <iif_name> lookup <table> pref <priority>`.
-#[allow(dead_code)]
 pub fn add_iif_rule(family: u8, iif_name: &str, table: u32, priority: u32) -> Result<(), String> {
     validate_managed_table(table)?;
     let n = iif_name.trim();
@@ -2697,7 +2812,6 @@ pub fn add_iif_rule(family: u8, iif_name: &str, table: u32, priority: u32) -> Re
 }
 
 /// Delete a policy routing rule `iif <iif_name> lookup <table> pref <priority>`.
-#[allow(dead_code)]
 pub fn del_iif_rule(family: u8, iif_name: &str, table: u32, priority: u32) -> Result<(), String> {
     validate_managed_table(table)?;
     let n = iif_name.trim();
@@ -2723,7 +2837,6 @@ pub fn del_iif_rule(family: u8, iif_name: &str, table: u32, priority: u32) -> Re
 
 // ── Proxy NDP (`RTM_NEWNEIGH` / `RTM_DELNEIGH` with `NTF_PROXY`) ─────────────
 
-#[allow(dead_code)]
 pub(crate) fn build_proxy_ndp_neigh_msg(op: u16, flags: u16, ifindex: i32, addr: Ipv6Addr) -> Vec<u8> {
     let msg = NdMsg {
         ndm_family: libc::AF_INET6 as u8,
@@ -2742,8 +2855,37 @@ pub(crate) fn build_proxy_ndp_neigh_msg(op: u16, flags: u16, ifindex: i32, addr:
     b.finish()
 }
 
+/// Install or refresh a permanent IPv6 neighbour entry on `ifindex` (used by CLAT wire loopback selftest).
+pub fn replace_neigh_v6(ifindex: i32, addr: Ipv6Addr, mac: [u8; 6]) -> Result<(), String> {
+    if ifindex <= 0 {
+        return Err(format!("invalid ifindex {ifindex}"));
+    }
+    let msg = NdMsg {
+        ndm_family: libc::AF_INET6 as u8,
+        _pad1: 0,
+        _pad2: 0,
+        ndm_ifindex: ifindex,
+        ndm_state: NUD_PERMANENT_VAL,
+        ndm_flags: 0,
+        ndm_type: RTN_UNICAST_VAL,
+    };
+    let bytes = unsafe {
+        std::slice::from_raw_parts(&msg as *const NdMsg as *const u8, mem::size_of::<NdMsg>())
+    };
+    let mut b = NlBuilder::new(
+        RTM_NEWNEIGH_OP,
+        NLM_F_REQUEST_BIT | NLM_F_ACK_BIT | NLM_F_CREATE_BIT | NLM_F_REPLACE_BIT,
+        53,
+        bytes,
+    );
+    b.push_attr(NDA_DST_ATTR, &addr.octets());
+    b.push_attr(NDA_LLADDR_ATTR, &mac);
+    send_recv_netlink(&b.finish())
+        .map(|_| ())
+        .map_err(|e| format!("replace_neigh_v6(ifindex={ifindex}, {addr}): {e}"))
+}
+
 /// Install a Proxy NDP neighbor entry (`NTF_PROXY`, `NUD_PERMANENT`) for `addr` on `ifindex`.
-#[allow(dead_code)]
 pub fn add_proxy_ndp_neigh(ifindex: i32, addr: Ipv6Addr) -> Result<(), String> {
     if ifindex <= 0 {
         return Err(format!("invalid ifindex {ifindex}"));
@@ -2761,7 +2903,6 @@ pub fn add_proxy_ndp_neigh(ifindex: i32, addr: Ipv6Addr) -> Result<(), String> {
 }
 
 /// Remove a Proxy NDP neighbor entry for `addr` on `ifindex`.
-#[allow(dead_code)]
 pub fn del_proxy_ndp_neigh(ifindex: i32, addr: Ipv6Addr) -> Result<(), String> {
     if ifindex <= 0 {
         return Err(format!("invalid ifindex {ifindex}"));
@@ -3382,5 +3523,36 @@ mod tests {
         assert!(delete_link_by_name("lo").is_err());
         assert!(create_vlan_link(2, "eth0.0", 0).is_err());
         assert!(add_iif_rule(libc::AF_INET as u8, "eth0.100", TABLE_WARP, 2600).is_err());
+
+        // Veth pair encoding & guards
+        let veth = build_create_veth_pair_msg("clatw0", "clatw1");
+        assert_eq!(veth.len() % 4, 0);
+        assert_eq!(u16::from_ne_bytes(veth[4..6].try_into().unwrap()), RTM_NEWLINK_OP);
+        let ve_attrs = parse_attrs(&veth[nl_hdr + if_hdr..]);
+        assert_eq!(ve_attrs.iter().find(|(t, _)| *t == IFLA_IFNAME_ATTR).unwrap().1, b"clatw0\0");
+        let ve_li = parse_attrs(ve_attrs.iter().find(|(t, _)| *t == IFLA_LINKINFO_ATTR).unwrap().1);
+        assert_eq!(ve_li.iter().find(|(t, _)| *t == IFLA_INFO_KIND_ATTR).unwrap().1, b"veth\0");
+        let ve_ld = parse_attrs(ve_li.iter().find(|(t, _)| *t == IFLA_INFO_DATA_ATTR).unwrap().1);
+        let peer_raw = ve_ld.iter().find(|(t, _)| *t == VETH_INFO_PEER_ATTR).unwrap().1;
+        assert!(peer_raw.len() > if_hdr);
+        let peer_attrs = parse_attrs(&peer_raw[if_hdr..]);
+        assert_eq!(peer_attrs.iter().find(|(t, _)| *t == IFLA_IFNAME_ATTR).unwrap().1, b"clatw1\0");
+        assert!(create_veth_pair("eth0", "clatw1").is_err());
+        assert!(create_veth_pair("clatw0", "clatw0").is_err());
+
+        // VLAN LAN interface allowlist & slice table flush guards
+        for ok_lan in ["eth0.100", "eth1.200", "eth2.4094", "br-lan.50", "eth2"] {
+            assert!(validate_lan_iface(ok_lan).is_ok(), "{ok_lan}");
+        }
+        for bad_lan in ["eth0.0", "eth0.4095", "eth0.abc", "eth3.10", "rmnet_data0.10"] {
+            assert!(validate_lan_iface(bad_lan).is_err(), "{bad_lan}");
+        }
+        assert!(flush_table_routes(TABLE_MAIN).is_err());
+        assert!(flush_table_routes(TABLE_LOCAL).is_err());
+        assert!(flush_table_routes(TABLE_WARP).is_err());
+        assert!(flush_table_routes(0).is_err());
+        assert!(flush_table_routes(259).is_err());
+        assert!(replace_host_route_v4_in_table("rmnet_data0", Ipv4Addr::new(10, 0, 0, 1), 260).is_err());
+        assert!(replace_host_route_v4_in_table("eth0.100", Ipv4Addr::new(10, 0, 0, 1), TABLE_WARP).is_err());
     }
 }

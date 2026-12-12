@@ -225,29 +225,6 @@ pub struct GnssStatusResponse {
     pub snapshot: GnssSnapshot,
 }
 
-/// Produce a privacy-redacted copy of a `GnssSnapshot` with all coordinates,
-/// altitude, uncertainty, motion vectors, DOP, and timestamps stripped.
-pub fn redact_gnss_snapshot(snap: &GnssSnapshot) -> GnssSnapshot {
-    GnssSnapshot {
-        fix_status: "no_fix".into(),
-        session_status: None,
-        latitude: None,
-        longitude: None,
-        hor_unc_circular_m: None,
-        altitude_wrt_ellipsoid_m: None,
-        speed_horizontal_mps: None,
-        heading_deg: None,
-        timestamp_utc_ms: None,
-        dop: None,
-        constellations: snap.constellations.clone(),
-        satellites_visible: snap.satellites_visible,
-        satellites_used: snap.satellites_used,
-        peak_cn0_db_hz: snap.peak_cn0_db_hz,
-        updated_at: snap.updated_at,
-        redacted: true,
-    }
-}
-
 // ───────────────────────────── TLV Codecs ─────────────────────────────
 
 fn read_f32_le(tlvs: &[(u8, Vec<u8>)], tag: u8) -> Option<f32> {
@@ -697,6 +674,20 @@ async fn run_indication_loop(mut ind_rx: mpsc::Receiver<QmiIndication>) {
 
 // ───────────────────────────── CLI & HTTP API ─────────────────────────────
 
+/// Start the `QMI_LOC` GNSS indication session on daemon boot when persisted
+/// `DaemonSettings::gnss_enabled` is `true` (opt-in; no-op when disabled).
+pub async fn ensure_started_from_settings(app: &AppState) {
+    let (enabled, auto_sync) = {
+        let s = app.settings.read().await;
+        (s.gnss_enabled, s.gnss_auto_sync)
+    };
+    let h = hub();
+    h.set_auto_sync(auto_sync);
+    if enabled {
+        let _ = h.ensure_started().await;
+    }
+}
+
 pub async fn get_gnss_snapshot_for_cli(app: &AppState) -> GnssStatusResponse {
     let (enabled, auto_sync) = {
         let s = app.settings.read().await;
@@ -790,7 +781,18 @@ pub async fn get_gnss(State(ctx): State<HttpCtx>) -> Response {
 
 pub async fn put_gnss(State(ctx): State<HttpCtx>, Json(req): Json<PutGnssReq>) -> Response {
     match set_gnss_enabled(&ctx.app, req.enabled, req.auto_sync_origin).await {
-        Ok(resp) => Json(resp).into_response(),
+        Ok(resp) => {
+            ctx.app.audit.event(
+                "cellular",
+                "gnss.update",
+                format!(
+                    "GNSS {} (autoSyncOrigin={})",
+                    if resp.enabled { "enabled" } else { "disabled" },
+                    resp.auto_sync_origin
+                ),
+            );
+            Json(resp).into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "status": "error", "error": e })),
@@ -961,44 +963,5 @@ mod tests {
         assert!((rep.latitude.unwrap() - 39.1031).abs() < 1e-6);
         assert!((rep.longitude.unwrap() + 84.5120).abs() < 1e-6);
         assert!((rep.altitude_wrt_ellipsoid_m.unwrap() - 165.0).abs() < 1e-4);
-    }
-
-    #[test]
-    fn redact_gnss_snapshot_strips_all_location_pii() {
-        let mut snap = GnssSnapshot::default();
-        snap.apply_position(
-            GnssPositionReport {
-                session_status: 0,
-                session_status_label: "success".into(),
-                fix_status: "3d".into(),
-                latitude: Some(37.7749),
-                longitude: Some(-122.4194),
-                hor_unc_circular_m: Some(3.1),
-                altitude_wrt_ellipsoid_m: Some(45.0),
-                speed_horizontal_mps: Some(1.2),
-                heading_deg: Some(180.0),
-                timestamp_utc_ms: Some(1_750_000_000_000),
-                dop: Some(DopSnapshot { pdop: 1.5, hdop: 0.8, vdop: 1.2 }),
-            },
-            1_750_000_000,
-        );
-        snap.satellites_visible = 14;
-        snap.satellites_used = 9;
-        snap.peak_cn0_db_hz = Some(43.2);
-
-        let red = redact_gnss_snapshot(&snap);
-        assert_eq!(red.fix_status, "no_fix");
-        assert!(red.redacted);
-        assert_eq!(red.latitude, None);
-        assert_eq!(red.longitude, None);
-        assert_eq!(red.altitude_wrt_ellipsoid_m, None);
-        assert_eq!(red.hor_unc_circular_m, None);
-        assert_eq!(red.speed_horizontal_mps, None);
-        assert_eq!(red.heading_deg, None);
-        assert_eq!(red.timestamp_utc_ms, None);
-        assert_eq!(red.dop, None);
-        // Non-PII RF/SV counts remain intact
-        assert_eq!(red.satellites_visible, 14);
-        assert_eq!(red.satellites_used, 9);
     }
 }

@@ -71,6 +71,10 @@ pub struct WgPeerConfig {
     pub persistent_keepalive: u16,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct WgTunnelConfig {
@@ -84,6 +88,8 @@ pub struct WgTunnelConfig {
     pub listen_port: u16,
     pub fwmark: u32,
     pub routing_mode: WgRoutingMode,
+    #[serde(default = "default_true")]
+    pub masquerade: bool,
     pub peers: Vec<WgPeerConfig>,
 }
 
@@ -100,6 +106,7 @@ impl Default for WgTunnelConfig {
             listen_port: 0,
             fwmark: 0,
             routing_mode: WgRoutingMode::Split,
+            masquerade: true,
             peers: Vec::new(),
         }
     }
@@ -142,6 +149,7 @@ pub struct WgTunnelView {
     pub live_listen_port: Option<u16>,
     pub fwmark: u32,
     pub routing_mode: WgRoutingMode,
+    pub masquerade: bool,
     pub up: bool,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
@@ -174,7 +182,6 @@ pub fn save_store(store: &WireGuardStore) -> Result<(), String> {
 
 /// Export WireGuard tunnel configuration for `appbackup.rs`.
 /// When `include_secrets` is `false`, `private_key` and peer `preshared_key` are stripped.
-#[allow(dead_code)]
 pub fn export_for_backup(include_secrets: bool) -> WireGuardStore {
     let mut store = load_store();
     if !include_secrets {
@@ -190,7 +197,6 @@ pub fn export_for_backup(include_secrets: bool) -> WireGuardStore {
 
 /// Restore WireGuard tunnel configuration from `appbackup.rs`.
 /// Preserves existing local secrets when a redacted backup leaves `private_key` or `preshared_key` empty.
-#[allow(dead_code)]
 pub fn import_from_backup(mut incoming: WireGuardStore) -> Result<WireGuardStore, String> {
     if incoming.tunnels.len() > MAX_TUNNELS {
         return Err(format!("at most {MAX_TUNNELS} WireGuard tunnels are allowed"));
@@ -554,6 +560,90 @@ async fn resolve_endpoint_addr(ep: &str) -> Result<SocketAddr, String> {
         .ok_or_else(|| format!("DNS resolution returned no addresses for endpoint {ep}"))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WgRoutingPlan {
+    pub table: u32,
+    pub pref: u32,
+    pub fwmark: u32,
+    pub v4_default: bool,
+    pub v6_default: bool,
+    pub v6_unreachable_leak_block: bool,
+    pub v4_suppress_and_fwmark_rules: bool,
+    pub v6_suppress_and_fwmark_rules: bool,
+    pub table_routes: Vec<WgAllowedIp>,
+    pub dst_rules: Vec<WgAllowedIp>,
+}
+
+pub(crate) fn plan_tunnel_routing(
+    slot: usize,
+    mode: WgRoutingMode,
+    fwmark: u32,
+    all_allowed: &[WgAllowedIp],
+) -> WgRoutingPlan {
+    let table = slot_table(slot);
+    let pref = slot_rule_pref(slot);
+
+    let mut specific: Vec<WgAllowedIp> = Vec::new();
+    for a in all_allowed {
+        if a.cidr == 0 {
+            continue;
+        }
+        let canon = WgAllowedIp {
+            ip: wg_netlink::mask_ip_prefix(a.ip, a.cidr),
+            cidr: a.cidr,
+        };
+        if !specific.contains(&canon) {
+            specific.push(canon);
+        }
+    }
+
+    match mode {
+        WgRoutingMode::Split => WgRoutingPlan {
+            table,
+            pref,
+            fwmark,
+            v4_default: false,
+            v6_default: false,
+            v6_unreachable_leak_block: false,
+            v4_suppress_and_fwmark_rules: false,
+            v6_suppress_and_fwmark_rules: false,
+            table_routes: specific.clone(),
+            dst_rules: specific,
+        },
+        WgRoutingMode::FullTunnel => {
+            let v4_default = all_allowed
+                .iter()
+                .any(|a| matches!(a.ip, IpAddr::V4(_)) && a.cidr == 0);
+            let v6_default = all_allowed
+                .iter()
+                .any(|a| matches!(a.ip, IpAddr::V6(_)) && a.cidr == 0);
+            let v6_unreachable_leak_block = v4_default && !v6_default;
+            let v4_suppress_and_fwmark_rules = v4_default;
+            let v6_suppress_and_fwmark_rules = v6_default || v6_unreachable_leak_block;
+            let dst_rules = specific
+                .iter()
+                .filter(|a| match a.ip {
+                    IpAddr::V4(_) => !v4_suppress_and_fwmark_rules,
+                    IpAddr::V6(_) => !v6_suppress_and_fwmark_rules,
+                })
+                .cloned()
+                .collect();
+            WgRoutingPlan {
+                table,
+                pref,
+                fwmark,
+                v4_default,
+                v6_default,
+                v6_unreachable_leak_block,
+                v4_suppress_and_fwmark_rules,
+                v6_suppress_and_fwmark_rules,
+                table_routes: specific,
+                dst_rules,
+            }
+        }
+    }
+}
+
 pub async fn apply_tunnel_up(tunnel: &WgTunnelConfig) -> Result<(), String> {
     let slot = tunnel_slot_index(&tunnel.id)?;
     let priv_key = key_from_base64(&tunnel.private_key)?;
@@ -622,43 +712,46 @@ pub async fn apply_tunnel_up(tunnel: &WgTunnelConfig) -> Result<(), String> {
         }
         wg_netlink::set_wg_link_mtu_and_up(&id, mtu, true)?;
 
-        let table = slot_table(slot);
-        let pref = slot_rule_pref(slot);
-        // Clean any prior slot policy rules/routes before applying fresh routing.
+        let plan = plan_tunnel_routing(slot, mode, fwmark, &all_allowed);
+        // Clean any prior slot policy rules and dedicated-table routes (both Split and FullTunnel)
+        // before installing the fresh plan so TABLE_MAIN is never polluted and no stale routes remain.
         teardown_slot_policy_blocking(slot);
 
-        match mode {
-            WgRoutingMode::Split => {
-                for aip in &all_allowed {
-                    if aip.cidr == 0 {
-                        continue;
-                    }
-                    let _ = wg_netlink::replace_wg_route(&id, aip.ip, aip.cidr, crate::netlink::TABLE_MAIN);
-                }
-            }
-            WgRoutingMode::FullTunnel => {
-                let has_v4_default = all_allowed
-                    .iter()
-                    .any(|a| matches!(a.ip, IpAddr::V4(_)) && a.cidr == 0);
-                let has_v6_default = all_allowed
-                    .iter()
-                    .any(|a| matches!(a.ip, IpAddr::V6(_)) && a.cidr == 0);
-                if has_v4_default {
-                    wg_netlink::replace_wg_route(&id, IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0, table)?;
-                    wg_netlink::add_wg_suppress_main_rule(libc::AF_INET as u8, pref)?;
-                    wg_netlink::add_wg_fwmark_rule(libc::AF_INET as u8, pref + 1, fwmark, table, true)?;
-                }
-                if has_v6_default {
-                    wg_netlink::replace_wg_route(&id, IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0, table)?;
-                    wg_netlink::add_wg_suppress_main_rule(libc::AF_INET6 as u8, pref)?;
-                    wg_netlink::add_wg_fwmark_rule(libc::AF_INET6 as u8, pref + 1, fwmark, table, true)?;
-                }
-                for aip in &all_allowed {
-                    if aip.cidr > 0 {
-                        let _ = wg_netlink::replace_wg_route(&id, aip.ip, aip.cidr, table);
-                    }
-                }
-            }
+        if plan.v4_default {
+            wg_netlink::replace_wg_route(&id, IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0, plan.table)?;
+        }
+        if plan.v4_suppress_and_fwmark_rules {
+            wg_netlink::add_wg_suppress_main_rule(libc::AF_INET as u8, plan.pref)?;
+            wg_netlink::add_wg_fwmark_rule(
+                libc::AF_INET as u8,
+                plan.pref + 1,
+                plan.fwmark,
+                plan.table,
+                true,
+            )?;
+        }
+        if plan.v6_default {
+            wg_netlink::replace_wg_route(&id, IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0, plan.table)?;
+        } else if plan.v6_unreachable_leak_block {
+            // IPv4-only full-tunnel peer: block IPv6 default egress via unreachable ::/0 so
+            // dual-stack LAN hosts cannot silently leak IPv6 out rmnet_data*.
+            wg_netlink::replace_wg_unreachable_route_v6(plan.table)?;
+        }
+        if plan.v6_suppress_and_fwmark_rules {
+            wg_netlink::add_wg_suppress_main_rule(libc::AF_INET6 as u8, plan.pref)?;
+            wg_netlink::add_wg_fwmark_rule(
+                libc::AF_INET6 as u8,
+                plan.pref + 1,
+                plan.fwmark,
+                plan.table,
+                true,
+            )?;
+        }
+        for aip in &plan.table_routes {
+            let _ = wg_netlink::replace_wg_route(&id, aip.ip, aip.cidr, plan.table);
+        }
+        for aip in &plan.dst_rules {
+            let _ = wg_netlink::add_wg_dst_rule(aip.ip, aip.cidr, plan.pref, plan.table);
         }
         Ok(())
     })
@@ -687,18 +780,45 @@ pub async fn apply_tunnel_down(id: &str) -> Result<(), String> {
     .map_err(|e| format!("wireguard down join error: {e}"))?
 }
 
-/// Reconcile all enabled WireGuard tunnels on daemon boot (returns any per-tunnel error messages).
-#[allow(dead_code)]
-pub async fn reconcile_all_enabled() -> Vec<String> {
+/// Synchronize active `masquerade: true` WireGuard tunnel interfaces (`wg0`..`wg3`)
+/// into `table inet cellcore` NAT masquerade rules.
+pub async fn sync_wg_firewall_masquerade() {
+    let mut ifaces: Vec<String> = load_store()
+        .tunnels
+        .into_iter()
+        .filter(|t| t.enabled && t.masquerade)
+        .map(|t| t.id)
+        .collect();
+    ifaces.sort();
+    ifaces.dedup();
+    let prev = crate::dataplane::firewall_nft::get_wg_masquerade_ifaces();
+    crate::dataplane::firewall_nft::set_wg_masquerade_ifaces(ifaces.clone());
+    if prev != ifaces || !ifaces.is_empty() {
+        let _ = crate::dataplane::firewall_nft::reapply_live_firewall().await;
+    }
+}
+
+/// Reconcile all WireGuard slots (`wg0`..`wg3`) against persisted state:
+/// brings UP enabled tunnels, tears down disabled or absent slots, and syncs
+/// `table inet cellcore` NAT masquerade rules.
+pub async fn reconcile_all() -> Vec<String> {
     let store = load_store();
     let mut errs = Vec::new();
-    for t in store.tunnels {
-        if t.enabled
-            && let Err(e) = apply_tunnel_up(&t).await
-        {
-            errs.push(format!("{}: {e}", t.id));
+    for slot_id in VALID_TUNNEL_IDS {
+        match store.tunnels.iter().find(|t| t.id == slot_id) {
+            Some(t) if t.enabled => {
+                if let Err(e) = apply_tunnel_up(t).await {
+                    errs.push(format!("{slot_id}: {e}"));
+                }
+            }
+            _ => {
+                if let Err(e) = apply_tunnel_down(slot_id).await {
+                    errs.push(format!("{slot_id}: {e}"));
+                }
+            }
         }
     }
+    sync_wg_firewall_masquerade().await;
     errs
 }
 
@@ -759,6 +879,7 @@ fn build_tunnel_view(tunnel: &WgTunnelConfig, live: Option<&WgDeviceInfo>, now: 
         live_listen_port: live.map(|d| d.listen_port).filter(|&p| p > 0),
         fwmark: tunnel.fwmark,
         routing_mode: tunnel.routing_mode,
+        masquerade: tunnel.masquerade,
         up: live.is_some(),
         rx_bytes: total_rx,
         tx_bytes: total_tx,
@@ -790,6 +911,7 @@ pub struct WgUpsertInput {
     pub listen_port: Option<u16>,
     pub fwmark: Option<u32>,
     pub routing_mode: Option<WgRoutingMode>,
+    pub masquerade: Option<bool>,
     pub peers: Vec<WgPeerConfig>,
 }
 
@@ -881,6 +1003,9 @@ pub async fn wg_upsert(input: WgUpsertInput) -> Result<WgTunnelView, String> {
         routing_mode: input
             .routing_mode
             .unwrap_or_else(|| existing.as_ref().map_or(WgRoutingMode::Split, |e| e.routing_mode)),
+        masquerade: input
+            .masquerade
+            .unwrap_or_else(|| existing.as_ref().is_none_or(|e| e.masquerade)),
         peers,
     };
 
@@ -899,15 +1024,16 @@ pub async fn wg_upsert(input: WgUpsertInput) -> Result<WgTunnelView, String> {
         store.tunnels.sort_by(|a, b| a.id.cmp(&b.id));
     }
     save_store(&store)?;
+    sync_wg_firewall_masquerade().await;
     Ok(query_tunnel_view(&tunnel).await)
 }
 
-/// Import a `wg-quick` `.conf` text as a new or updated WireGuard tunnel.
-pub async fn wg_import_conf(
+async fn wg_import_conf_inner(
     id: Option<String>,
     name: Option<String>,
     conf: &str,
     enabled: bool,
+    masquerade: Option<bool>,
 ) -> Result<WgTunnelView, String> {
     let store = load_store();
     let chosen_id = match id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -932,9 +1058,20 @@ pub async fn wg_import_conf(
         listen_port: Some(parsed.listen_port),
         fwmark: Some(parsed.fwmark),
         routing_mode: Some(parsed.routing_mode),
+        masquerade: Some(masquerade.unwrap_or(parsed.masquerade)),
         peers: parsed.peers,
     })
     .await
+}
+
+/// Import a `wg-quick` `.conf` text as a new or updated WireGuard tunnel.
+pub async fn wg_import_conf(
+    id: Option<String>,
+    name: Option<String>,
+    conf: &str,
+    enabled: bool,
+) -> Result<WgTunnelView, String> {
+    wg_import_conf_inner(id, name, conf, enabled, None).await
 }
 
 /// Enable or disable an existing WireGuard tunnel.
@@ -956,6 +1093,7 @@ pub async fn wg_toggle(id: &str, enabled: bool) -> Result<WgTunnelView, String> 
     }
     store.tunnels[pos] = updated.clone();
     save_store(&store)?;
+    sync_wg_firewall_masquerade().await;
     Ok(query_tunnel_view(&updated).await)
 }
 
@@ -971,6 +1109,7 @@ pub async fn wg_delete(id: &str) -> Result<(), String> {
     }
     let _ = apply_tunnel_down(canonical).await;
     save_store(&store)?;
+    sync_wg_firewall_masquerade().await;
     Ok(())
 }
 
@@ -1001,6 +1140,8 @@ pub struct PostWireGuardReq {
     fwmark: Option<u32>,
     #[serde(default)]
     routing_mode: Option<WgRoutingMode>,
+    #[serde(default)]
+    masquerade: Option<bool>,
     #[serde(default)]
     peers: Vec<WgPeerConfig>,
 }
@@ -1035,7 +1176,15 @@ pub async fn post_wireguard(State(ctx): State<HttpCtx>, Json(req): Json<PostWire
                     return bad("conf field is required for import_conf");
                 };
                 let _g = mutate_lock().await;
-                return match wg_import_conf(req.id, req.name, conf, req.enabled.unwrap_or(false)).await {
+                return match wg_import_conf_inner(
+                    req.id,
+                    req.name,
+                    conf,
+                    req.enabled.unwrap_or(false),
+                    req.masquerade,
+                )
+                .await
+                {
                     Ok(view) => {
                         audit(&ctx, format!("vpn: imported WireGuard tunnel {}", view.id));
                         ok(serde_json::json!({ "status": "ok", "tunnel": view }))
@@ -1058,6 +1207,7 @@ pub async fn post_wireguard(State(ctx): State<HttpCtx>, Json(req): Json<PostWire
         listen_port: req.listen_port,
         fwmark: req.fwmark,
         routing_mode: req.routing_mode,
+        masquerade: req.masquerade,
         peers: req.peers,
     })
     .await
@@ -1241,6 +1391,7 @@ mod tests {
                     listen_port: Some(0),
                     fwmark: Some(0),
                     routing_mode: Some(WgRoutingMode::Split),
+                    masquerade: None,
                     peers: vec![WgPeerConfig {
                         public_key: peer_pub.clone(),
                         preshared_key: Some(psk_b64.clone()),
@@ -1278,5 +1429,112 @@ mod tests {
                 assert!(load_store().tunnels.is_empty());
             })
             .await;
+    }
+
+    #[test]
+    fn full_tunnel_ipv4_only_emits_ipv6_unreachable_leak_block() {
+        let allowed_v4_only = vec![
+            WgAllowedIp::parse_cidr("0.0.0.0/0").unwrap(),
+            WgAllowedIp::parse_cidr("10.99.0.0/16").unwrap(),
+        ];
+        let plan = plan_tunnel_routing(0, WgRoutingMode::FullTunnel, WG_FWMARK_BASE, &allowed_v4_only);
+        assert_eq!(plan.table, 51830);
+        assert_eq!(plan.pref, 1430);
+        assert!(plan.v4_default);
+        assert!(!plan.v6_default);
+        assert!(
+            plan.v6_unreachable_leak_block,
+            "IPv4-only full tunnel must install IPv6 unreachable ::/0 leak block"
+        );
+        assert!(plan.v4_suppress_and_fwmark_rules);
+        assert!(
+            plan.v6_suppress_and_fwmark_rules,
+            "IPv4-only full tunnel must install IPv6 suppress_prefixlength + not-fwmark rules"
+        );
+        assert_eq!(plan.table_routes, vec![WgAllowedIp::parse_cidr("10.99.0.0/16").unwrap()]);
+        assert!(plan.dst_rules.is_empty());
+
+        // Dual-stack full tunnel routes ::/0 via wg instead of unreachable leak block.
+        let allowed_dual = vec![
+            WgAllowedIp::parse_cidr("0.0.0.0/0").unwrap(),
+            WgAllowedIp::parse_cidr("::/0").unwrap(),
+        ];
+        let dual_plan = plan_tunnel_routing(1, WgRoutingMode::FullTunnel, WG_FWMARK_BASE + 1, &allowed_dual);
+        assert_eq!(dual_plan.table, 51831);
+        assert_eq!(dual_plan.pref, 1440);
+        assert!(dual_plan.v4_default && dual_plan.v6_default);
+        assert!(!dual_plan.v6_unreachable_leak_block);
+        assert!(dual_plan.v4_suppress_and_fwmark_rules && dual_plan.v6_suppress_and_fwmark_rules);
+    }
+
+    #[test]
+    fn split_tunnel_uses_dedicated_table_never_table_main_and_transitions_cleanly() {
+        let split_allowed = vec![
+            WgAllowedIp::parse_cidr("10.20.1.55/24").unwrap(),
+            WgAllowedIp::parse_cidr("fd00:20::1/48").unwrap(),
+            WgAllowedIp::parse_cidr("0.0.0.0/0").unwrap(),
+        ];
+        let split = plan_tunnel_routing(2, WgRoutingMode::Split, 0, &split_allowed);
+        assert_eq!(split.table, 51832);
+        assert_ne!(split.table, crate::netlink::TABLE_MAIN);
+        assert_eq!(split.pref, 1450);
+        assert!(!split.v4_default && !split.v6_default && !split.v6_unreachable_leak_block);
+        assert!(!split.v4_suppress_and_fwmark_rules && !split.v6_suppress_and_fwmark_rules);
+        let expected_routes = vec![
+            WgAllowedIp::parse_cidr("10.20.1.0/24").unwrap(),
+            WgAllowedIp::parse_cidr("fd00:20::/48").unwrap(),
+        ];
+        assert_eq!(split.table_routes, expected_routes);
+        assert_eq!(split.dst_rules, expected_routes);
+
+        // Transitioning the same slot to FullTunnel reuses table 51832 / pref 1450,
+        // so teardown_slot_policy_blocking(2) removes all prior split rules and table routes.
+        let full = plan_tunnel_routing(
+            2,
+            WgRoutingMode::FullTunnel,
+            slot_default_fwmark(2),
+            &[WgAllowedIp::parse_cidr("0.0.0.0/0").unwrap()],
+        );
+        assert_eq!(full.table, split.table);
+        assert_eq!(full.pref, split.pref);
+        assert!(full.v4_default && full.v6_unreachable_leak_block);
+        assert!(full.dst_rules.is_empty());
+    }
+
+    #[test]
+    fn masquerade_defaults_true_serializes_and_renders_firewall_nft_rule() {
+        let (priv_b64, _) = wg_keygen();
+        let (_, peer_pub) = wg_keygen();
+        // Legacy JSON omitting `masquerade` must deserialize with `masquerade: true`.
+        let legacy_json = serde_json::json!({
+            "id": "wg0",
+            "name": "Legacy",
+            "enabled": true,
+            "privateKey": priv_b64,
+            "addresses": ["10.88.0.2/32"],
+            "peers": [{
+                "publicKey": peer_pub,
+                "allowedIps": ["10.88.0.0/24"]
+            }]
+        });
+        let parsed: WgTunnelConfig = serde_json::from_value(legacy_json).unwrap();
+        assert!(parsed.masquerade, "masquerade must default to true");
+
+        let view = build_tunnel_view(&parsed, None, 1_790_000_000);
+        assert!(view.masquerade);
+        let view_val = serde_json::to_value(&view).unwrap();
+        assert_eq!(view_val["masquerade"], serde_json::json!(true));
+
+        // Verify firewall_nft renders the wg-masquerade NAT rule for enabled masqueraded tunnels.
+        let fw_cfg = crate::dataplane::firewall_nft::FirewallConfig::default();
+        let rt = crate::dataplane::firewall_nft::ApplyRuntimeContext {
+            wg_masquerade_ifaces: vec!["wg0".into(), "wg2".into()],
+            ..Default::default()
+        };
+        let nft = crate::dataplane::firewall_nft::render_nft_ruleset(&fw_cfg, rt);
+        assert!(
+            nft.contains("oifname { \"wg0\", \"wg2\" } meta nfproto ipv4 masquerade comment \"cellcore:wg-masquerade\""),
+            "expected wg-masquerade rule in rendered nftables script:\n{nft}"
+        );
     }
 }

@@ -1799,6 +1799,7 @@ use super::*;
                     ippt_active: false,
                     ipa_offload_active: false,
                     wan_mtu,
+                    ..Default::default()
                 },
             );
             assert!(!ruleset.contains("set rt mtu"), "must not use upward-clamping set rt mtu: {ruleset}");

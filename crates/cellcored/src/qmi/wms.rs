@@ -47,7 +47,13 @@ pub const WMS_RAW_SEND: u16 = 0x0020;
 pub const WMS_RAW_READ: u16 = 0x0022;
 pub const WMS_DELETE: u16 = 0x0024;
 pub const WMS_LIST_MESSAGES: u16 = 0x0031;
+/// `QMI_WMS_SEND_ACK` (`0x0037` per upstream `libqmi/data/qmi-service-wms.json`).
+pub const WMS_SEND_ACK: u16 = 0x0037;
 
+/// `QMI_WMS_ACK_INDICATOR_SEND_ACK` (`0x00`): modem expects a `WMS_SEND_ACK` for transfer-route MT SMS.
+pub const WMS_ACK_INDICATOR_SEND: u8 = 0x00;
+/// `QMI_WMS_MESSAGE_PROTOCOL_WCDMA` (`0x01`): 3GPP GSM/WCDMA/LTE/NR message protocol.
+pub const WMS_PROTOCOL_3GPP: u8 = 0x01;
 /// 3GPP GSM/WCDMA/LTE/NR point-to-point raw format.
 pub const WMS_FORMAT_3GPP: u8 = 0x06;
 /// 3GPP GW message mode (`0x01`).
@@ -226,6 +232,18 @@ pub fn encode_delete(storage: WmsStorage, memory_index: u32) -> Vec<u8> {
     w.finish()
 }
 
+/// Encode `WMS_SEND_ACK` (`0x0037`, libqmi `qmi-service-wms.json`) request TLV `0x01` (6 bytes):
+/// `[transaction_id: u32 LE, message_protocol: u8, success: u8]`.
+pub fn encode_send_ack(transaction_id: u32, protocol: u8, success: bool) -> Vec<u8> {
+    let mut payload = [0u8; 6];
+    payload[0..4].copy_from_slice(&transaction_id.to_le_bytes());
+    payload[4] = protocol;
+    payload[5] = u8::from(success);
+    let mut w = TlvWriter::new();
+    let _ = w.push_bytes(0x01, &payload);
+    w.finish()
+}
+
 /// Decode `WMS_EVENT_REPORT_IND` (`0x0001`) TLVs (`0x10` stored MT or `0x11` transfer-route MT).
 pub fn parse_event_report_ind(tlvs: &[(u8, Vec<u8>)]) -> Option<WmsEventReport> {
     if let Some(mt) = find_tlv(tlvs, 0x10)
@@ -328,6 +346,23 @@ pub async fn delete_message(
     check_result_tlv(&tlvs)
 }
 
+/// Acknowledge a transfer-route MT SMS (`WMS_SEND_ACK`, `0x0037`) so the carrier
+/// SMSC marks the message delivered and does not redeliver duplicates.
+pub async fn send_ack(
+    client: &dyn QmiClient,
+    transaction_id: u32,
+    success: bool,
+) -> Result<(), QmiError> {
+    let tlvs = client
+        .rpc(
+            WMS_SEND_ACK,
+            encode_send_ack(transaction_id, WMS_PROTOCOL_3GPP, success),
+            QMI_TIMEOUT,
+        )
+        .await?;
+    check_result_tlv(&tlvs)
+}
+
 /// Read and reassemble all messages across UIM and NV storages over a `QmiClient`.
 pub async fn read_all_messages_from_client(
     client: &dyn QmiClient,
@@ -419,7 +454,8 @@ impl WmsHub {
         let _ = set_event_report(client.as_ref(), true).await;
         self.dirty.store(true, Ordering::Release);
 
-        let ind_task = tokio::spawn(run_wms_ind_loop(ind_rx));
+        let ind_client: Arc<dyn QmiClient> = Arc::clone(&client) as Arc<dyn QmiClient>;
+        let ind_task = tokio::spawn(run_wms_ind_loop(ind_rx, ind_client));
         let ret = Arc::clone(&client);
         *g = Some(ActiveWmsClient {
             ssr_epoch,
@@ -453,7 +489,7 @@ impl WmsHub {
     }
 }
 
-async fn run_wms_ind_loop(mut ind_rx: mpsc::Receiver<QmiIndication>) {
+async fn run_wms_ind_loop(mut ind_rx: mpsc::Receiver<QmiIndication>, client: Arc<dyn QmiClient>) {
     let h = hub();
     while let Some(ind) = ind_rx.recv().await {
         if ind.msg_id != WMS_EVENT_REPORT_IND {
@@ -464,9 +500,10 @@ async fn run_wms_ind_loop(mut ind_rx: mpsc::Receiver<QmiIndication>) {
                 h.dirty.store(true, Ordering::Release);
             }
             Some(WmsEventReport::TransferRouteMtMessage {
+                ack_indicator,
+                transaction_id,
                 format: WMS_FORMAT_3GPP,
                 raw_data,
-                ..
             }) => {
                 if let Some(seg) = decode_tpdu_bytes(-1, &raw_data, STORAGE_NV, TRANSPORT_QMI_WMS) {
                     let mut q = h.direct_segments.write().await;
@@ -475,6 +512,12 @@ async fn run_wms_ind_loop(mut ind_rx: mpsc::Receiver<QmiIndication>) {
                     }
                     q.push_back(seg);
                     h.dirty.store(true, Ordering::Release);
+                }
+                if ack_indicator == WMS_ACK_INDICATOR_SEND {
+                    let ack_client = Arc::clone(&client);
+                    tokio::spawn(async move {
+                        let _ = send_ack(ack_client.as_ref(), transaction_id, true).await;
+                    });
                 }
             }
             _ => {}
@@ -784,5 +827,62 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn encodes_and_dispatches_wms_send_ack_0x0037() {
+        assert_eq!(WMS_SEND_ACK, 0x0037);
+        assert_eq!(WMS_ACK_INDICATOR_SEND, 0x00);
+        assert_eq!(WMS_PROTOCOL_3GPP, 0x01);
+
+        let encoded = encode_send_ack(0x1020_3040, WMS_PROTOCOL_3GPP, true);
+        assert_eq!(
+            encoded,
+            vec![0x01, 0x06, 0x00, 0x40, 0x30, 0x20, 0x10, 0x01, 0x01]
+        );
+        let encoded_fail = encode_send_ack(0x0000_0007, WMS_PROTOCOL_3GPP, false);
+        assert_eq!(
+            encoded_fail,
+            vec![0x01, 0x06, 0x00, 0x07, 0x00, 0x00, 0x00, 0x01, 0x00]
+        );
+
+        let acked = Arc::new(tokio::sync::Notify::new());
+        let acked_tx = Arc::clone(&acked);
+        let mock = Arc::new(MockQmiClient::new(move |msg_id, req_bytes| {
+            assert_eq!(msg_id, WMS_SEND_ACK);
+            let req = parse_tlvs(req_bytes)?;
+            let tlv = find_tlv(&req, 0x01).expect("TLV 0x01");
+            assert_eq!(tlv, &[0x40, 0x30, 0x20, 0x10, WMS_PROTOCOL_3GPP, 1]);
+            acked_tx.notify_one();
+            parse_tlvs(&make_result_ok_tlv())
+        }));
+
+        send_ack(mock.as_ref(), 0x1020_3040, true).await.unwrap();
+
+        // Verify indication loop asynchronously sends WMS_SEND_ACK when ack_indicator == 0x00
+        let (tx, rx) = mpsc::channel(4);
+        let loop_handle = tokio::spawn(run_wms_ind_loop(rx, Arc::clone(&mock) as Arc<dyn QmiClient>));
+        let pdu = make_deliver_pdu_bytes("15550001111", "Ack test", None);
+        let mut tr = vec![WMS_ACK_INDICATOR_SEND];
+        tr.extend_from_slice(&0x1020_3040u32.to_le_bytes());
+        tr.push(WMS_FORMAT_3GPP);
+        tr.extend_from_slice(&(pdu.len() as u16).to_le_bytes());
+        tr.extend_from_slice(&pdu);
+        let mut w = TlvWriter::new();
+        w.push_bytes(0x11, &tr).unwrap();
+        tx.send(QmiIndication {
+            service: SVC_WMS,
+            tag: "WMS",
+            client_port: 1,
+            msg_id: WMS_EVENT_REPORT_IND,
+            tlvs: parse_tlvs(&w.finish()).unwrap(),
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), acked.notified())
+            .await
+            .expect("transfer-route MT indication must trigger WMS_SEND_ACK");
+        drop(tx);
+        let _ = loop_handle.await;
     }
 }
