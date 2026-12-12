@@ -1,0 +1,19 @@
+[Unit]
+Description=CellCore Cellular Gateway Daemon
+Documentation=https://github.com/GizmoTickler/CellCore
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=/bin/mkdir -p /etc/cellcore /tmp/cellcore/signal_graphs /var/run
+ExecStart=/usr/sbin/cellcored
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+KillMode=mixed
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

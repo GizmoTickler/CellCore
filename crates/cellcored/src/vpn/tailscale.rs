@@ -1,7 +1,6 @@
 //! Tailscale manager for the `tailscale-tiny` package.
 //!
-//! Settings are mirrored in `/etc/config/tailscale` (`settings` section, the
-//! schema luci-app-tailscale-community-tiny uses, so both UIs agree) and
+//! Settings are persisted atomically in `/etc/cellcore/tailscale.json` and
 //! applied live with `tailscale set`, which changes only the flags given.
 //! tailscaled persists its prefs itself, so they survive a reboot either way.
 //!
@@ -27,12 +26,15 @@ use crate::{
         audit, bad, conflict,
         exec::{ExecOpts, KIB, run, run_ok},
         fail, mutate_lock, ok, require_confirm, server,
-        ucicfg::{self, Op, of_type},
     },
     http::{AuthCtx, HttpCtx},
     obs::failover,
+    state::save_json_atomic,
     tokens::TokenKind,
 };
+
+#[allow(dead_code)]
+pub const SETTINGS_PATH: &str = "/etc/cellcore/tailscale.json";
 
 pub const INIT: &str = "/etc/init.d/tailscale";
 pub const CONFIRM_EXIT: &str = "USE EXIT NODE";
@@ -119,9 +121,9 @@ async fn ts_status() -> Result<TsStatus, String> {
     parse::parse_ts_status(&t)
 }
 
-/// Desired settings as mirrored in uci.
-#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+/// Desired Tailscale settings persisted in `/etc/cellcore/tailscale.json`.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     pub hostname: String,
     pub accept_routes: bool,
@@ -132,19 +134,17 @@ pub struct Settings {
     pub shields_up: bool,
 }
 
-pub fn settings_from_uci(sections: &[ucicfg::UciSection]) -> Settings {
-    let Some(s) = sections.iter().find(|s| s.id == "settings").or_else(|| of_type(sections, "settings").into_iter().next()) else {
-        return Settings::default();
-    };
-    Settings {
-        hostname: s.get_or("hostname", "").to_string(),
-        accept_routes: s.flag("accept_routes", false),
-        advertise_routes: s.list("advertise_routes"),
-        advertise_exit_node: s.flag("advertise_exit_node", false),
-        exit_node: s.get_or("exit_node", "").to_string(),
-        ssh: s.flag("ssh", false),
-        shields_up: s.flag("shields_up", false),
-    }
+pub fn load_settings() -> Settings {
+    let p = super::etc_cellcore_path("tailscale.json");
+    std::fs::read_to_string(&p)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_settings(s: &Settings) -> Result<(), String> {
+    let p = super::etc_cellcore_path("tailscale.json");
+    save_json_atomic(&p, s, 0o600)
 }
 
 async fn lan_cidr() -> Option<String> {
@@ -172,7 +172,7 @@ pub async fn get_tailscale(auth: Option<Extension<AuthCtx>>) -> Response {
         // A login link adopts this node into whoever opens it: not for monitoring tokens.
         s.auth_url = None;
     }
-    let settings = ucicfg::show("tailscale").await.map(|s| settings_from_uci(&s)).unwrap_or_default();
+    let settings = load_settings();
     let flags = if have("tailscale") { set_flags().await } else { Vec::new() };
     let wanted = ["hostname", "accept-routes", "advertise-routes", "advertise-exit-node", "exit-node", "ssh", "shields-up"];
     let unsupported: Vec<&str> = if flags.is_empty() { Vec::new() } else { wanted.iter().copied().filter(|w| !flags.iter().any(|f| f == w)).collect() };
@@ -344,7 +344,7 @@ pub async fn post_login(
     };
     let secrets: Vec<&str> = key.iter().map(String::as_str).collect();
     // `--reset` cleared prefs: put the mirrored settings back.
-    let settings = ucicfg::show("tailscale").await.map(|s| settings_from_uci(&s)).unwrap_or_default();
+    let settings = load_settings();
     let flags = set_flags().await;
     let fields: Vec<&str> = ALL_FIELDS.iter().copied().filter(|f| flags.is_empty() || flags.iter().any(|x| x == f)).collect();
     let reapply = apply_live(&settings, &fields).await.err();
@@ -498,24 +498,9 @@ pub fn merge_settings(cur: &Settings, req: &SettingsReq) -> Result<(Settings, Ve
     Ok((s, fields))
 }
 
-pub fn uci_ops(s: &Settings) -> Vec<Op> {
-    let b = |v: bool| if v { "1" } else { "0" };
-    vec![
-        Op::Section { section: "settings".into(), stype: "settings".into() },
-        Op::set_or_clear("settings", "hostname", &s.hostname),
-        Op::set("settings", "accept_routes", b(s.accept_routes)),
-        Op::SetList { section: "settings".into(), option: "advertise_routes".into(), values: s.advertise_routes.clone() },
-        Op::set("settings", "advertise_exit_node", b(s.advertise_exit_node)),
-        Op::set_or_clear("settings", "exit_node", &s.exit_node),
-        Op::set("settings", "ssh", b(s.ssh)),
-        Op::set("settings", "shields_up", b(s.shields_up)),
-    ]
-}
-
 pub async fn post_settings(State(ctx): State<HttpCtx>, Json(req): Json<SettingsReq>) -> Response {
     let _g = mutate_lock().await;
-    let sections = ucicfg::show("tailscale").await.unwrap_or_default();
-    let cur = settings_from_uci(&sections);
+    let cur = load_settings();
     let (new, fields) = match merge_settings(&cur, &req) {
         Ok(x) => x,
         Err(e) => return bad(e),
@@ -553,14 +538,11 @@ pub async fn post_settings(State(ctx): State<HttpCtx>, Json(req): Json<SettingsR
             }
         }
     }
-    let snapshot = ucicfg::export("tailscale").await.ok();
-    if let Err(e) = ucicfg::apply("tailscale", None, uci_ops(&new)).await {
+    if let Err(e) = save_settings(&new) {
         return server(e);
     }
     if running && let Err(e) = apply_live(&new, &fields).await {
-        if let Some(snap) = snapshot {
-            let _ = ucicfg::restore_snapshot("tailscale", &snap).await;
-        }
+        let _ = save_settings(&cur);
         return fail(StatusCode::BAD_GATEWAY, format!("tailscale refused the change (nothing saved): {e}"));
     }
     audit(&ctx, format!("vpn: tailscale settings changed: {}", fields.join(",")));
@@ -610,12 +592,21 @@ mod tests {
     }
 
     #[test]
-    fn uci_settings_round_trip() {
-        let text = "tailscale.settings=settings\ntailscale.settings.accept_routes='1'\ntailscale.settings.advertise_routes='192.168.224.0/22' '10.9.0.0/16'\ntailscale.settings.exit_node='nas01'\ntailscale.settings.ssh='1'\n";
-        let s = settings_from_uci(&ucicfg::parse_uci_show("tailscale", text));
-        assert!(s.accept_routes && s.ssh && !s.shields_up);
-        assert_eq!(s.advertise_routes, vec!["192.168.224.0/22", "10.9.0.0/16"]);
-        assert_eq!(s.exit_node, "nas01");
-        assert_eq!(settings_from_uci(&[]), Settings::default());
+    fn json_settings_round_trip() {
+        let sbx = crate::paths::TestSandbox::new("ts-settings-json");
+        crate::paths::TEST_ENV.sync_scope(sbx.env(), || {
+            assert_eq!(load_settings(), Settings::default());
+            let want = Settings {
+                hostname: "mgateway1".into(),
+                accept_routes: true,
+                advertise_routes: vec!["192.168.224.0/22".into(), "10.9.0.0/16".into()],
+                advertise_exit_node: false,
+                exit_node: "nas01".into(),
+                ssh: true,
+                shields_up: false,
+            };
+            save_settings(&want).unwrap();
+            assert_eq!(load_settings(), want);
+        });
     }
 }

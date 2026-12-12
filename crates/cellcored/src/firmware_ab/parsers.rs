@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    AbLayout, BASEBAND_BASES, BOOTLOADER_BASES, FlashPlan, FlashScope, MtdPartition,
-    PlannedPartition, ROOTFS_BASES, RawProgramEntry, RawProgramManifest, RciInfo, Slot,
+    AbLayout, FlashPlan, FlashScope, MtdPartition,
+    PlannedPartition, RawProgramEntry, RawProgramManifest, RciInfo, Slot,
     is_known_ab_base, is_never_touch_partition, write_order_rank,
 };
 
@@ -54,7 +54,28 @@ pub fn parse_proc_mtd(content: &str) -> Vec<MtdPartition> {
     out
 }
 
-/// Verify dual-slot A/B MTD layout (requires `boot`/`boot_b`, `system`/`system_b`, `modem`/`modem_b`).
+/// Dynamically discover all `<base>` + `<base>_b` dual-slot partition pairs in `/proc/mtd`
+/// (excluding any partition on `NEVER_TOUCH_PARTITIONS`). Works across OpenWrt, Yocto,
+/// and custom vendor NAND layouts without hardcoding partition counts or indices.
+pub fn discover_dynamic_ab_bases(mtds: &[MtdPartition]) -> Vec<String> {
+    let names: HashSet<&str> = mtds.iter().map(|m| m.name.as_str()).collect();
+    let mut bases: Vec<String> = mtds
+        .iter()
+        .filter_map(|m| {
+            let base = m.name.strip_suffix("_b")?;
+            if base.is_empty() || !names.contains(base) || is_never_touch_partition(base) {
+                return None;
+            }
+            Some(base.to_string())
+        })
+        .collect();
+    bases.sort();
+    bases.dedup();
+    bases
+}
+
+/// Verify dual-slot A/B MTD layout dynamically from `/proc/mtd`
+/// (requires `boot`/`boot_b`, `system`/`system_b`, `modem`/`modem_b`).
 pub fn detect_ab_layout(mtds: &[MtdPartition]) -> Result<AbLayout, String> {
     let mut partitions = HashMap::with_capacity(mtds.len());
     for m in mtds {
@@ -73,16 +94,7 @@ pub fn detect_ab_layout(mtds: &[MtdPartition]) -> Result<AbLayout, String> {
             missing.join(", ")
         ));
     }
-    let mut ab_bases = Vec::new();
-    for &base in ROOTFS_BASES
-        .iter()
-        .chain(BASEBAND_BASES.iter())
-        .chain(BOOTLOADER_BASES.iter())
-    {
-        if partitions.contains_key(base) && partitions.contains_key(&format!("{base}_b")) {
-            ab_bases.push(base.to_string());
-        }
-    }
+    let ab_bases = discover_dynamic_ab_bases(mtds);
     Ok(AbLayout {
         partitions,
         total_mtds: mtds.len(),

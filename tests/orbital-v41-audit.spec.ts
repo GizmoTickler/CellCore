@@ -172,6 +172,20 @@ test("Desktop 1440x900 @2x — Obsidian Dark & Ceramic Quartz Light + Tray + Ins
       expect(sheetM.blurCount).toBeLessThanOrEqual(5);
       await page.screenshot({ path: join(EVIDENCE_DIR, "inspector-sheet-desktop-2x-dark.png") });
       await page.keyboard.press("Escape");
+
+      // v4.2.0 Pure-Rust Firewall / DHCP / Netstat drawer & zero .qm-* DOM class check
+      await page.evaluate(() => {
+        window.location.hash = "#/network/firewall";
+      });
+      await page.waitForTimeout(500);
+      await assertAxeZero(page, "firewall-sheet-desktop-dark");
+      const qmDomCount = await page.evaluate(() =>
+        Array.from(document.querySelectorAll("[class]")).filter((el) =>
+          typeof el.className === "string" && /\bqm-/.test(el.className)
+        ).length
+      );
+      expect(qmDomCount, "Zero legacy .qm-* classes in live DOM").toBe(0);
+      await page.keyboard.press("Escape");
     }
 
     expect(errors, `Console/page errors (${theme})`).toEqual([]);

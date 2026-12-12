@@ -150,7 +150,7 @@ async fn locate() -> Result<Vec<Target>, String> {
         args.extend(["--interface", dev]);
     }
     args.push(&url);
-    let body = crate::uci::run_cmd("curl", &args, Duration::from_secs(10))
+    let body = crate::proc_exec::run_cmd("curl", &args, Duration::from_secs(10))
         .await
         .map_err(|e| format!("Couldn't reach the M-Lab locate service: {e}"))?;
     let list = parse_locate(body.as_bytes())?;

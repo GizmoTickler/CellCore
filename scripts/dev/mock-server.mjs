@@ -232,8 +232,128 @@ export function createMockServer({ dist = join(ROOT, "dist"), quiet = true } = {
       if (path === "/api/v1/auth/totp/status") {
         return json(res, 200, { enabled: false, pending: false, algorithm: "SHA1", digits: 6, periodSecs: 30, recoveryRemaining: 0, enrolledAt: null, elevated: false });
       }
+      if (path === "/api/v1/cellular/capabilities") {
+        return json(res, 200, {
+          vendor: "quectel",
+          manufacturer: "Quectel",
+          model: "RM551E-GL",
+          firmwareRev: "RM551EGLAAR01A04M4G",
+          imei: "860000000000001",
+          supportedLteBands: [1, 2, 3, 4, 5, 7, 12, 13, 14, 20, 25, 28, 30, 41, 48, 66, 71],
+          supportedNr5gBands: [1, 2, 3, 5, 7, 25, 28, 41, 48, 66, 70, 71, 77, 78],
+          supportsCellLock: true,
+          supportsQnwcfg: true,
+          supportsPdcMbn: true,
+          supportsAbSlots: true,
+          atPort: "/dev/smd11",
+          version: pkg.version,
+        });
+      }
+      if (path === "/api/v1/cellular/dsp") {
+        return json(res, 200, {
+          status: "ok",
+          dsp: {
+            anyThrottling: false,
+            sarRfState: 0,
+            sarLabel: "Default (no backoff)",
+            tmdDevices: [
+              { name: "pa", level: 0, maxLevel: 3 },
+              { name: "modem", level: 0, maxLevel: 4 },
+            ],
+          },
+        });
+      }
+      if (path === "/api/v1/dataplane/firewall") {
+        if (req.method === "PUT") {
+          const body = await readBody(req);
+          return json(res, 200, { status: "ok", config: body, revert: { pending: false, expiresAt: null, remainingSecs: 0 } });
+        }
+        return json(res, 200, {
+          status: "ok",
+          config: {
+            enabled: true,
+            wanDefaultDrop: true,
+            lanSafeGuard: true,
+            sshAllowLan: true,
+            sshPort: 22,
+            tcpMssClamp: true,
+            natMasquerade: true,
+            dmzIp: null,
+            hwOffloadMode: "ipa",
+            portForwards: [
+              { id: "pf-1", name: "WireGuard", enabled: true, proto: "udp", externalPort: "51820", internalIp: "192.168.1.10", internalPort: "51820" },
+            ],
+            rules: [
+              { id: "rule-1", name: "Allow ICMP", enabled: true, direction: "wan_in", proto: "icmp", dstPort: null, action: "accept" },
+            ],
+          },
+          runtime: { ipptActive: false, ipaOffloadActive: true, softwareFlowtableActive: false },
+          revert: { pending: false, expiresAt: null, remainingSecs: 0 },
+        });
+      }
+      if (path === "/api/v1/dataplane/lan") {
+        if (req.method === "PUT") {
+          const body = await readBody(req);
+          return json(res, 200, { status: "ok", config: body, notes: [] });
+        }
+        return json(res, 200, {
+          status: "ok",
+          config: {
+            lanIface: "br-lan",
+            lanIp: "192.168.1.1",
+            lanPrefix: 24,
+            dnsServers: ["1.1.1.1", "9.9.9.9"],
+            staticRoutes: [
+              { id: "rt-1", name: "Lab VLAN", target: "10.20.0.0/16", gateway: "192.168.1.2", interface: "br-lan", enabled: true },
+            ],
+            dhcp: {
+              enabled: true,
+              startIp: "192.168.1.100",
+              endIp: "192.168.1.200",
+              leaseSecs: 43200,
+              dnsServers: ["1.1.1.1", "9.9.9.9"],
+              domain: "lan",
+              reservations: [
+                { id: "res-1", mac: "aa:bb:cc:dd:ee:01", ip: "192.168.1.10", hostname: "router" },
+              ],
+            },
+            ippt: { enabled: false, mac: "auto", leaseSecs: 90 },
+          },
+          leases: [
+            { mac: "aa:bb:cc:dd:ee:02", ip: "192.168.1.101", hostname: "workstation", expiresAt: Math.floor(Date.now() / 1000) + 3600 },
+          ],
+          ipptStatus: { enabled: false, configuredMac: "auto", learnedMac: null, wanIpv4: "100.64.0.1" },
+        });
+      }
       if (path === "/api/v1/diagnostics/linkwatch") {
-        return json(res, 200, { enabled: true, status: "healthy", host: "1.1.1.1", intervalSecs: 30 });
+        return json(res, 200, {
+          enabled: true,
+          config: {
+            pingTarget: "1.1.1.1",
+            pingInterval: 30,
+            pingFailures: 3,
+            maxRetries: 5,
+            connectionRefresh: true,
+            autoSimFailover: false,
+            highLatencyMonitoring: false,
+            latencyCeiling: 250,
+          },
+          runtime: { status: "healthy", failures: 0 },
+        });
+      }
+      if (path === "/api/v1/system/config-backup/export") {
+        return json(res, 200, { format: "cellcore-config", version: 1, createdAt: Math.floor(Date.now() / 1000), appVersion: pkg.version, includesIdentifiers: false, profiles: [] });
+      }
+      if (path === "/api/v1/system/config-backup/preview" && req.method === "POST") {
+        await readBody(req);
+        return json(res, 200, {
+          status: "success",
+          bundle: { createdAt: Math.floor(Date.now() / 1000), appVersion: pkg.version, includesIdentifiers: false, hasRadio: false, hasDataplane: true, profiles: 1 },
+          failoverActive: false,
+          items: [
+            { id: "firewall", label: "Atomic nftables Firewall", group: "network", isRadio: false, present: true, changed: true, summary: "1 port forward changed" },
+          ],
+        });
       }
       if (path === "/api/v1/speedtest/servers") {
         return json(res, 200, { servers: [] });

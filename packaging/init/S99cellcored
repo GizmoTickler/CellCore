@@ -1,0 +1,78 @@
+#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          cellcored
+# Required-Start:    $network $local_fs
+# Required-Stop:     $network $local_fs
+# Default-Start:     2 3 4 5
+# Default-Stop:      0 1 6
+# Short-Description: CellCore cellular gateway daemon
+### END INIT INFO
+
+DAEMON=/usr/sbin/cellcored
+PIDFILE=/var/run/cellcored.pid
+STOP_TIMEOUT=30
+
+is_running() {
+    [ -f "$PIDFILE" ] || return 1
+    pid=$(cat "$PIDFILE" 2>/dev/null)
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+start_daemon() {
+    mkdir -p /etc/cellcore /tmp/cellcore/signal_graphs /var/run
+    if is_running; then
+        echo "cellcored is already running (pid $(cat "$PIDFILE"))"
+        return 0
+    fi
+    if command -v start-stop-daemon >/dev/null 2>&1; then
+        start-stop-daemon -S -b -m -p "$PIDFILE" -x "$DAEMON"
+    else
+        "$DAEMON" >/var/log/cellcored.log 2>&1 &
+        echo "$!" > "$PIDFILE"
+    fi
+}
+
+stop_daemon() {
+    if ! is_running; then
+        rm -f "$PIDFILE"
+        return 0
+    fi
+    pid=$(cat "$PIDFILE")
+    kill -TERM "$pid" 2>/dev/null || true
+    i=0
+    while [ "$i" -lt "$STOP_TIMEOUT" ]; do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 1
+        i=$((i + 1))
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+        kill -KILL "$pid" 2>/dev/null || true
+    fi
+    rm -f "$PIDFILE"
+}
+
+case "${1:-}" in
+    start)
+        start_daemon
+        ;;
+    stop)
+        stop_daemon
+        ;;
+    restart|reload)
+        stop_daemon
+        start_daemon
+        ;;
+    status)
+        if is_running; then
+            echo "cellcored is running (pid $(cat "$PIDFILE"))"
+            exit 0
+        else
+            echo "cellcored is not running"
+            exit 3
+        fi
+        ;;
+    *)
+        echo "Usage: $0 {start|stop|restart|status}" >&2
+        exit 2
+        ;;
+esac

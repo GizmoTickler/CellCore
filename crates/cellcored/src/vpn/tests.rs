@@ -83,6 +83,8 @@ case "$1 $2" in
   "route show") [ -s "$M/st/route_$4" ] && cat "$M/st/route_$4"; exit 0;;
   "route replace") [ -e "$M/sysnet/$5" ] || { echo "Cannot find device $5" >&2; exit 1; }; echo "default dev $5 scope link" > "$M/st/route_$7"; exit 0;;
   "route flush") : > "$M/st/route_$4"; exit 0;;
+  "link add") mkdir -p "$M/sysnet/$4"; exit 0;;
+  "link del") rm -rf "$M/sysnet/$4"; : > "$M/st/hs"; : > "$M/st/route_51820"; exit 0;;
   "-o addr") echo "5: br-lan    inet 192.168.224.1/22 brd 192.168.227.255 scope global br-lan"; exit 0;;
 esac
 exit 0
@@ -234,6 +236,7 @@ async fn setup(tag: &str) -> Env {
     .unwrap();
     // The modem's own wan section, which nothing here may touch.
     std::fs::write(dir.join("st/uci.db"), "network.wan=interface\nnetwork.wan.proto='qmi'\nfirewall.lanz=zone\nfirewall.lanz.name='lan'\n").unwrap();
+    std::fs::create_dir_all(dir.join("etc_cellcore")).unwrap();
     *BIN_OVERRIDE.write().unwrap() = Some(dir.join("bin"));
     set_paths(Some(Paths {
         state: dir.join("state"),
@@ -366,32 +369,16 @@ async fn consumer_warp_register_license_install() {
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
     let (s, v) = e.call(Method::POST, "/api/v1/vpn/warp/install", r#"{"mtu":1280,"keepalive":25,"endpoint":"162.159.192.1:2408"}"#).await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    let db = e.read("st/uci.db");
-    for want in [
-        "network.warp=interface",
-        "network.warp.proto='wireguard'",
-        "network.warp.addresses='172.16.0.2/32'",
-        "network.warp.mtu='1280'",
-        "network.warp.fwmark='0x1000000'",
-        "network.warp_peer=wireguard_warp",
-        "network.warp_peer.route_allowed_ips='0'",
-        "network.warp_peer.allowed_ips='0.0.0.0/0'",
-        "network.warp_peer.endpoint_host='162.159.192.1'",
-        "network.warp_peer.endpoint_port='2408'",
-        "network.warp_peer.persistent_keepalive='25'",
-        "firewall.warp_zone=zone",
-        "firewall.warp_zone.masq='1'",
-        "firewall.warp_zone.mtu_fix='1'",
-        "firewall.warp_zone.input='REJECT'",
-        "firewall.warp_fwd.src='lan'",
-        "network.wan.proto='qmi'",
-    ] {
-        assert!(db.contains(want), "missing {want} in\n{db}");
-    }
-    assert!(!db.contains("wireguard_WARP") && !db.contains("go-wireguard"), "no ROOter sections");
+    let wg_cfg: serde_json::Value = serde_json::from_str(&e.read("etc_cellcore/warp.json")).unwrap();
+    assert_eq!(wg_cfg["addressV4"], "172.16.0.2/32", "{wg_cfg}");
+    assert_eq!(wg_cfg["mtu"], 1280, "{wg_cfg}");
+    assert_eq!(wg_cfg["endpointHost"], "162.159.192.1", "{wg_cfg}");
+    assert_eq!(wg_cfg["endpointPort"], 2408, "{wg_cfg}");
+    assert_eq!(wg_cfg["keepalive"], 25, "{wg_cfg}");
+    assert_eq!(wg_cfg["autostart"], true, "{wg_cfg}");
     let calls = e.calls();
-    assert!(calls.contains("ubus call network reload") && calls.contains("fw4 reload") && calls.contains("ifup warp"), "{calls}");
-    assert!(!calls.contains("uci set network.wan"), "wan untouched");
+    assert!(calls.contains("ip link add dev warp type wireguard"), "{calls}");
+    assert!(!calls.contains("uci "), "zero uci calls expected: {calls}");
     assert!(!calls.lines().any(|l| l.starts_with("ip") && l.contains("route") && !l.contains("table")), "main table untouched: {calls}");
 
     // status: live tunnel numbers, never the private key / tokens / license
@@ -581,8 +568,9 @@ async fn zero_trust_enrollment_with_team_and_service_tokens() {
     // install builds the peer from the enrollment
     let (s, v) = e.call(Method::POST, "/api/v1/vpn/warp/install", "{}").await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    let db = e.read("st/uci.db");
-    assert!(db.contains("network.warp.addresses='172.16.0.7/32'") && db.contains("network.warp_peer.endpoint_host='162.159.193.5'"), "{db}");
+    let wg_cfg: serde_json::Value = serde_json::from_str(&e.read("etc_cellcore/warp.json")).unwrap();
+    assert_eq!(wg_cfg["addressV4"], "172.16.0.7/32", "{wg_cfg}");
+    assert_eq!(wg_cfg["endpointHost"], "162.159.193.5", "{wg_cfg}");
 
     // replacing needs the typed confirmation; the service-token path fetches
     // the enrollment token from the team's /warp page first
@@ -676,8 +664,9 @@ async fn tailscale_full_manager() {
     let (s, v) = e.call(Method::POST, "/api/v1/vpn/tailscale/settings", r#"{"advertiseRoutes":["192.168.224.0/22"],"acceptRoutes":true,"ssh":true,"hostname":"mgateway1"}"#).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert!(e.calls().contains("tailscale set --hostname=mgateway1 --accept-routes=true --advertise-routes=192.168.224.0/22 --ssh=true"), "{}", e.calls());
-    let db = e.read("st/uci.db");
-    assert!(db.contains("tailscale.settings.advertise_routes='192.168.224.0/22'") && db.contains("tailscale.settings.ssh='1'"), "{db}");
+    let ts_cfg: serde_json::Value = serde_json::from_str(&e.read("etc_cellcore/tailscale.json")).unwrap();
+    assert_eq!(ts_cfg["advertiseRoutes"], serde_json::json!(["192.168.224.0/22"]), "{ts_cfg}");
+    assert_eq!(ts_cfg["ssh"], true, "{ts_cfg}");
 
     // exit node: typed confirmation with the backup-WAN warning
     let (s, v) = e.call(Method::POST, "/api/v1/vpn/tailscale/settings", r#"{"exitNode":"nas01"}"#).await;

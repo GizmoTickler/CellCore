@@ -459,3 +459,41 @@ mtd36: 11200000 00040000 "usrdata"
         let procs = detect_conflicting_vendor_ab_procs();
         assert_eq!(procs, vec!["mirror_copy (pid 4321)".to_string()]);
     }
+
+    #[test]
+    fn dynamic_proc_mtd_and_optional_abctl_capability() {
+        let yocto_ab = r#"dev:    size   erasesize  name
+mtd0: 00100000 00040000 "boot"
+mtd1: 00100000 00040000 "boot_b"
+mtd2: 04000000 00040000 "modem"
+mtd3: 04000000 00040000 "modem_b"
+mtd4: 05000000 00040000 "system"
+mtd5: 05000000 00040000 "system_b"
+mtd6: 00200000 00040000 "custom_dsp"
+mtd7: 00200000 00040000 "custom_dsp_b"
+mtd8: 00600000 00040000 "efs2"
+mtd9: 00600000 00040000 "efs2_b"
+"#;
+        let mtds = parse_proc_mtd(yocto_ab);
+        let bases = discover_dynamic_ab_bases(&mtds);
+        // Dynamically includes custom_dsp while excluding NEVER_TOUCH efs2
+        assert_eq!(bases, vec!["boot", "custom_dsp", "modem", "system"]);
+        let layout = detect_ab_layout(&mtds).expect("dynamic Yocto A/B layout");
+        assert_eq!(layout.ab_bases, bases);
+
+        // Single-bank layout without /sbin/abctl never panics and reports ab_supported=false
+        let sbx = crate::paths::TestSandbox::new("fw-ab-dynamic");
+        sbx.write("/proc/mtd", PROC_MTD_R01A04_SINGLE_SLOT);
+        let st = probe_ab_status(AbJobProgress::default());
+        assert!(!st.ab_supported);
+        assert!(!st.supported);
+        assert!(!st.abctl_available);
+        assert!(st.unsupported_reason.is_some());
+
+        // Dual-slot MTD without /sbin/abctl cleanly sets ab_supported=false
+        sbx.write("/proc/mtd", yocto_ab);
+        let st2 = probe_ab_status(AbJobProgress::default());
+        assert!(!st2.ab_supported);
+        assert!(!st2.abctl_available);
+        assert_eq!(st2.ab_base_count, 4);
+    }

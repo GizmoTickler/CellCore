@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowRight, Cpu, Gauge, Network, Plus, RefreshCw, Shield, Sliders, Wrench } from "lucide-react";
 import {
@@ -8,7 +8,9 @@ import {
 import { formatBytes, formatMbps, NO_DATA } from "@/lib/format";
 import { QueryErrorBanner } from "@/components/ui";
 import { MetricTile, ScrollTableWrap, StatusPill, StudioCard, StudioSplit } from "@/components/shell/OrbitalPrimitives";
+import { useReconnectStore } from "@/stores/reconnect-store";
 import { ingestRadioChange } from "@/stores/revert-store";
+import { useSubRoute } from "@/stores/route-store";
 import { useToastStore } from "@/stores/toast-store";
 import { DataplaneInspectorSheet, type DataplaneSheetMode } from "./dataplane/DataplaneInspectorSheet";
 import { FirewallDhcpSheet, type FirewallDhcpTab } from "./dataplane/FirewallDhcpSheet";
@@ -22,9 +24,23 @@ const num = (v: unknown): number | null => (typeof v === "number" && Number.isFi
 export function DataplaneEdgePage() {
   const qc = useQueryClient();
   const pushToast = useToastStore((s) => s.push);
+  const [subRoute] = useSubRoute(
+    "/network",
+    ["overview", "profiles", "lan", "usage", "dataplane", "firewall", "dhcp", "routes"] as const,
+    "overview"
+  );
   const [busy, setBusy] = useState<string | null>(null);
   const [sheet, setSheet] = useState<{ mode: DataplaneSheetMode; profile?: Rec | null } | null>(null);
   const [edgeSheet, setEdgeSheet] = useState<FirewallDhcpTab | null>(null);
+
+  useEffect(() => {
+    if (subRoute === "profiles") setSheet({ mode: "profile", profile: null });
+    else if (subRoute === "lan" || subRoute === "dataplane") setSheet({ mode: "lan" });
+    else if (subRoute === "usage") setSheet({ mode: "usage" });
+    else if (subRoute === "firewall") setEdgeSheet("firewall");
+    else if (subRoute === "dhcp") setEdgeSheet("dhcp");
+    else if (subRoute === "routes") setEdgeSheet("net");
+  }, [subRoute]);
 
   const dpQ = useQuery({ queryKey: ["dataplane-status"], queryFn: () => getDataplaneStatus<Rec>(), refetchInterval: 10_000 });
   const dpProfQ = useQuery({ queryKey: ["dataplane-profiles"], queryFn: () => getDataplaneProfiles<Rec>() });
@@ -181,7 +197,13 @@ export function DataplaneEdgePage() {
               onClick={() =>
                 void runAction(
                   "mbn",
-                  async () => ingestRadioChange(await applyCellularMbn({ action: "autosel", enabled: true, commitConfirm: true })),
+                  async () => {
+                    ingestRadioChange(await applyCellularMbn({ action: "autosel", enabled: true, commitConfirm: true }));
+                    useReconnectStore.getState().begin({
+                      title: "Modem MBN switch & reboot",
+                      detail: "Switching carrier MBN triggers a full SDX75 reboot (~75s to API).",
+                    });
+                  },
                   "MBN auto-select trial started",
                   [["cellular-profiles"]]
                 )
@@ -329,18 +351,18 @@ export function DataplaneEdgePage() {
         </div>
       </StudioCard>
 
-      <StudioCard title="Edge Firewall, DHCP & Routing" subtitle="OpenWrt UCI firewall, dnsmasq, routes & MWAN3">
+      <StudioCard title="Pure-Rust Firewall, DHCP & Routing" subtitle="Atomic nftables, embedded DHCPv4 / Dynamic-MAC IPPT & kernel netstat">
         <div className="grid grid-cols-1 gap-2">
           <button type="button" onClick={() => setEdgeSheet("firewall")} className="og-btn justify-between">
-            <span className="inline-flex items-center gap-2"><Shield className="h-4 w-4 text-accent" aria-hidden />Firewall Zones, Forwards &amp; Rules</span>
+            <span className="inline-flex items-center gap-2"><Shield className="h-4 w-4 text-accent" aria-hidden />Atomic nftables Firewall, Port-Forwards &amp; DMZ</span>
             <ArrowRight className="h-3.5 w-3.5 text-muted" aria-hidden />
           </button>
           <button type="button" onClick={() => setEdgeSheet("dhcp")} className="og-btn justify-between">
-            <span className="inline-flex items-center gap-2"><Network className="h-4 w-4 text-accent" aria-hidden />DHCP Leases, Domains &amp; Dnsmasq</span>
+            <span className="inline-flex items-center gap-2"><Network className="h-4 w-4 text-accent" aria-hidden />Embedded DHCPv4, Leases &amp; Dynamic-MAC IPPT</span>
             <ArrowRight className="h-3.5 w-3.5 text-muted" aria-hidden />
           </button>
           <button type="button" onClick={() => setEdgeSheet("net")} className="og-btn justify-between">
-            <span className="inline-flex items-center gap-2"><Cpu className="h-4 w-4 text-accent" aria-hidden />Interfaces, Routes, Neighbours &amp; MWAN3</span>
+            <span className="inline-flex items-center gap-2"><Cpu className="h-4 w-4 text-accent" aria-hidden />LAN Static Routes, Neighbours &amp; Conntrack</span>
             <ArrowRight className="h-3.5 w-3.5 text-muted" aria-hidden />
           </button>
         </div>

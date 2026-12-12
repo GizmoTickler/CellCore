@@ -66,7 +66,7 @@ export class ErrorBoundary extends React.Component<Props, State> {
             </div>
           )}
           <h1 className="flex items-center gap-2.5 text-lg font-semibold tracking-[-0.02em] text-ink">
-            <span className="qm-dot" data-tone="bad" aria-hidden />
+            <span className="og-dot" data-tone="bad" aria-hidden />
             {stale ? "Part of the console did not load" : page ? "The console hit a problem" : "This view hit a problem"}
           </h1>
           <p className="mt-2 text-ink-2">
@@ -75,21 +75,21 @@ export class ErrorBoundary extends React.Component<Props, State> {
               : "Something in the page failed to render. The gateway itself is not affected. Reloading usually clears it."}
           </p>
           <div className="mt-5 flex flex-wrap gap-2">
-            <button type="button" onClick={() => window.location.reload()} className="qm-btn qm-btn-primary">
+            <button type="button" onClick={() => window.location.reload()} className="og-btn og-btn-primary">
               Reload
             </button>
             {!page && (
-              <a href="#/" className="qm-btn">
+              <a href="#/" className="og-btn">
                 Go to Status
               </a>
             )}
-            <button type="button" onClick={this.copy} className="qm-btn">
+            <button type="button" onClick={this.copy} className="og-btn">
               {copied ? "Copied" : "Copy details"}
             </button>
           </div>
           <details className="mt-5 border-t border-rule pt-3 text-xs text-muted">
             <summary className="cursor-pointer font-[550]">Technical details</summary>
-            <pre className="qm-fig mt-2 max-h-48 select-text overflow-auto whitespace-pre-wrap break-words rounded-ctl bg-fill p-3 text-2xs font-normal text-ink-2">
+            <pre className="og-fig mt-2 max-h-48 select-text overflow-auto whitespace-pre-wrap break-words rounded-ctl bg-fill p-3 text-2xs font-normal text-ink-2">
               {error.stack ?? error.message}
             </pre>
           </details>

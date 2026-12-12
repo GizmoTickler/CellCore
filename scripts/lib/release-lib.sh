@@ -5,6 +5,7 @@
 
 RL_PKG="sdxpinn-cellcore"
 RL_ARCH="sdxpinn"
+RL_BUNDLE_ARCH="aarch64-musl"
 RL_REPO_RAW="https://raw.githubusercontent.com/GizmoTickler/CellCore"
 RL_USIGN_X64_SHA="961aacc9dc143c3e14bd04732e7917ff2801c2b705131ba9416c38e1022bf169"
 
@@ -232,4 +233,26 @@ rl_stage_package() { # <root> <binary> <dist dir> <out pkg dir>
   ln -s ../sbin/cellcored "$out/root/usr/bin/cellctl"
   ln -s ../sbin/cellcored "$out/root/usr/bin/quecctl"
   ln -s ../sbin/cellcored "$out/root/usr/bin/menu"
+}
+
+rl_bundle_name() { # <pkg-version>
+  printf 'cellcore-%s-%s.tar.gz\n' "$1" "$RL_BUNDLE_ARCH"
+}
+
+# Verify the embedded manifest.json.sig inside a universal .tar.gz bundle.
+rl_verify_bundle_sig() { # <bundle.tar.gz> <usign-bin> <usign.pub>
+  local bundle="$1" usign="$2" pub="$3" tmp
+  [ -s "$bundle" ] || { rl_die "missing bundle: $bundle"; return 1; }
+  tmp="$(mktemp -d)"
+  if ! tar -xzf "$bundle" -C "$tmp" manifest.json manifest.json.sig 2>/dev/null; then
+    rm -rf "$tmp"
+    rl_die "$bundle does not contain manifest.json and manifest.json.sig"
+    return 1
+  fi
+  if ! "$usign" -V -m "$tmp/manifest.json" -x "$tmp/manifest.json.sig" -p "$pub" >/dev/null 2>&1; then
+    rm -rf "$tmp"
+    rl_die "$bundle manifest.json.sig does not verify against $pub"
+    return 1
+  fi
+  rm -rf "$tmp"
 }

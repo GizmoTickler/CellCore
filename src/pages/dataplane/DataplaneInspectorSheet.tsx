@@ -291,7 +291,7 @@ export function DataplaneInspectorSheet({ open, mode, profile, dpConfig, lanData
             )}
             <label className="block space-y-1 text-xs">
               <span className="text-muted">Native Routed DMZ Host IPv4 (empty disables)</span>
-              <input value={dmzIp} onChange={(e) => setDmzIp(e.target.value)} placeholder="192.168.224.2" className="og-input font-mono" />
+              <input value={dmzIp} onChange={(e) => setDmzIp(e.target.value)} placeholder="192.168.1.2" className="og-input font-mono" />
             </label>
             <div className="flex justify-end">
               <button
@@ -360,7 +360,7 @@ export function DataplaneInspectorSheet({ open, mode, profile, dpConfig, lanData
               </div>
             </div>
             <div className="flex gap-1.5">
-              <input value={customDns} onChange={(e) => setCustomDns(e.target.value)} placeholder="DHCP Option 6 DNS (e.g. 10.53.53.53, 1.1.1.1)" className="og-input font-mono" />
+              <input value={customDns} onChange={(e) => setCustomDns(e.target.value)} placeholder="DHCP Option 6 DNS (e.g. 1.1.1.1, 9.9.9.9)" className="og-input font-mono" />
               <button
                 type="button"
                 disabled={busy}

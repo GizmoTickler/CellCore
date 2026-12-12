@@ -1,4 +1,4 @@
-import { apiDeleteJson, apiFetch, apiPostJson, openApiEventSource } from "./client";
+import { apiDeleteJson, apiFetch, apiPostJson, apiPutJson, openApiEventSource } from "./client";
 
 export interface PhyCapacitySnapshot {
   updatedAtMs: number;
@@ -31,6 +31,118 @@ export interface PhyCapacitySnapshot {
   sinrDb: number | null;
 }
 
+export interface PortForward {
+  id: string;
+  name: string;
+  enabled: boolean;
+  proto: "tcp" | "udp" | "both" | string;
+  srcCidr?: string | null;
+  externalPort: string;
+  internalIp: string;
+  internalPort?: string | null;
+}
+
+export interface FirewallRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  direction: "wan_in" | "lan_forward" | "wan_out" | string;
+  proto: "tcp" | "udp" | "both" | "icmp" | "icmpv6" | "any" | string;
+  srcCidr?: string | null;
+  dstCidr?: string | null;
+  dstPort?: string | null;
+  action: "accept" | "drop" | "reject" | string;
+}
+
+export interface FirewallConfig {
+  enabled: boolean;
+  wanDefaultDrop: boolean;
+  lanSafeGuard: boolean;
+  sshAllowLan: boolean;
+  sshPort: number;
+  tcpMssClamp: boolean;
+  natMasquerade: boolean;
+  dmzIp: string | null;
+  hwOffloadMode: "ipa" | "software" | "none" | string;
+  portForwards: PortForward[];
+  rules: FirewallRule[];
+}
+
+export interface FirewallRevertStatus {
+  pending: boolean;
+  expiresAt: number | null;
+  remainingSecs: number;
+}
+
+export interface FirewallResponse {
+  status: string;
+  config: FirewallConfig;
+  runtime: {
+    ipptActive: boolean;
+    ipaOffloadActive: boolean;
+    softwareFlowtableActive: boolean;
+  };
+  revert: FirewallRevertStatus;
+}
+
+export interface StaticRouteEntry {
+  id: string;
+  name: string;
+  target: string;
+  gateway?: string | null;
+  interface?: string | null;
+  metric?: number | null;
+  enabled: boolean;
+}
+
+export interface DhcpReservation {
+  id: string;
+  mac: string;
+  ip: string;
+  hostname: string;
+}
+
+export interface DhcpLease {
+  mac: string;
+  ip: string;
+  hostname: string;
+  expiresAt: number;
+}
+
+export interface LanNetworkConfig {
+  lanIface: string;
+  lanIp: string;
+  lanPrefix: number;
+  dnsServers: string[];
+  staticRoutes: StaticRouteEntry[];
+  dhcp: {
+    enabled: boolean;
+    startIp: string;
+    endIp: string;
+    leaseSecs: number;
+    dnsServers: string[];
+    domain: string;
+    reservations: DhcpReservation[];
+  };
+  ippt: {
+    enabled: boolean;
+    mac: string;
+    leaseSecs: number;
+  };
+}
+
+export interface LanResponse {
+  status: string;
+  config: LanNetworkConfig;
+  leases: DhcpLease[];
+  ipptStatus: {
+    enabled: boolean;
+    configuredMac: string;
+    learnedMac: string | null;
+    wanIpv4: string | null;
+  };
+}
+
 export const getDataplaneStatus = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/dataplane/status");
 export const getDataplaneProfiles = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/dataplane/profiles");
 export const saveDataplaneConfig = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/dataplane/config", body);
@@ -52,19 +164,39 @@ export const saveDataUsageAlerts = (body: Record<string, unknown>) => apiPostJso
 export const getFailover = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/failover");
 export const saveFailoverConfig = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/failover/config", body);
 
-// Admin networking, firewall, DHCP, mwan3
-export const getFirewall = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/admin/firewall");
-export const saveFirewallZone = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/admin/firewall/zone", body);
-export const saveFirewallForwarding = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/admin/firewall/forwarding", body);
-export const deleteFirewallForwarding = (body: Record<string, unknown>) => apiDeleteJson<Record<string, unknown>>("/api/v1/admin/firewall/forwarding", body);
-export const saveFirewallRedirect = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/admin/firewall/redirect", body);
-export const deleteFirewallRedirect = (body: Record<string, unknown>) => apiDeleteJson<Record<string, unknown>>("/api/v1/admin/firewall/redirect", body);
-export const saveFirewallRule = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/admin/firewall/rule", body);
-export const deleteFirewallRule = (body: Record<string, unknown>) => apiDeleteJson<Record<string, unknown>>("/api/v1/admin/firewall/rule", body);
-export const confirmFirewall = (token: string) => apiPostJson<Record<string, unknown>>("/api/v1/admin/firewall/confirm", { token });
-export const revertFirewall = (token: string) => apiPostJson<Record<string, unknown>>("/api/v1/admin/firewall/revert", { token });
+// Pure-Rust atomic nftables firewall (/api/v1/dataplane/firewall*)
+export const getDataplaneFirewall = () => apiFetch<FirewallResponse>("/api/v1/dataplane/firewall");
+export const saveDataplaneFirewall = (body: FirewallConfig & { safeApply?: boolean; revertSecs?: number }) =>
+  apiPutJson<FirewallResponse>("/api/v1/dataplane/firewall", body);
+export const upsertPortForward = (pf: PortForward) =>
+  apiPostJson<Record<string, unknown>>("/api/v1/dataplane/firewall/port-forwards", pf);
+export const deletePortForward = (id: string) =>
+  apiDeleteJson<Record<string, unknown>>(`/api/v1/dataplane/firewall/port-forwards/${encodeURIComponent(id)}`);
+export const upsertFirewallRule = (rule: FirewallRule) =>
+  apiPostJson<Record<string, unknown>>("/api/v1/dataplane/firewall/rules", rule);
+export const deleteFirewallRule = (id: string) =>
+  apiDeleteJson<Record<string, unknown>>(`/api/v1/dataplane/firewall/rules/${encodeURIComponent(id)}`);
+export const confirmDataplaneFirewall = () => apiPostJson<Record<string, unknown>>("/api/v1/dataplane/firewall/confirm", {});
+export const revertDataplaneFirewall = () => apiPostJson<Record<string, unknown>>("/api/v1/dataplane/firewall/revert", {});
 
-export const getMwan3 = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/admin/mwan3");
+// Pure-Rust LAN / Static Routes / Embedded DHCPv4 / Dynamic-MAC IPPT (/api/v1/dataplane/lan*)
+export const getDataplaneLan = () => apiFetch<LanResponse>("/api/v1/dataplane/lan");
+export const saveDataplaneLan = (cfg: LanNetworkConfig) =>
+  apiPutJson<Record<string, unknown>>("/api/v1/dataplane/lan", cfg);
+export const upsertLanStaticRoute = (route: StaticRouteEntry) =>
+  apiPostJson<Record<string, unknown>>("/api/v1/dataplane/lan/static-routes", route);
+export const deleteLanStaticRoute = (id: string) =>
+  apiDeleteJson<Record<string, unknown>>(`/api/v1/dataplane/lan/static-routes/${encodeURIComponent(id)}`);
+export const upsertLanReservation = (res: DhcpReservation) =>
+  apiPostJson<Record<string, unknown>>("/api/v1/dataplane/lan/reservations", res);
+export const deleteLanReservation = (id: string) =>
+  apiDeleteJson<Record<string, unknown>>(`/api/v1/dataplane/lan/reservations/${encodeURIComponent(id)}`);
+export const promoteLanLease = (body: { mac: string; hostname?: string }) =>
+  apiPostJson<Record<string, unknown>>("/api/v1/dataplane/lan/leases/promote", body);
+export const resetIpptLearnedMac = () =>
+  apiPostJson<Record<string, unknown>>("/api/v1/dataplane/lan/ippt/reset-mac", {});
+
+// Pure-Rust kernel netstat (/proc + netlink)
 export const getNetInterfaces = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/admin/network/interfaces");
 export const runNetInterfaceAction = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/admin/network/interfaces/action", body);
 export const getNetRoutes = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/admin/network/routes");
@@ -73,10 +205,3 @@ export const saveNetStaticRoute = (body: Record<string, unknown>) => apiPostJson
 export const deleteNetStaticRoute = (body: Record<string, unknown>) => apiDeleteJson<Record<string, unknown>>("/api/v1/admin/network/static-route", body);
 export const getNetNeighbours = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/admin/network/neighbours");
 export const getNetConnections = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/admin/network/connections");
-
-export const getDhcp = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/admin/dhcp");
-export const saveDhcpHost = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/admin/dhcp/host", body);
-export const deleteDhcpHost = (body: Record<string, unknown>) => apiDeleteJson<Record<string, unknown>>("/api/v1/admin/dhcp/host", body);
-export const saveDhcpDomain = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/admin/dhcp/domain", body);
-export const deleteDhcpDomain = (body: Record<string, unknown>) => apiDeleteJson<Record<string, unknown>>("/api/v1/admin/dhcp/domain", body);
-export const saveDhcpDnsmasq = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/admin/dhcp/dnsmasq", body);

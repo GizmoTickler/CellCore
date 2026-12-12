@@ -16,7 +16,7 @@ use crate::{
     http::HttpCtx,
     reconcile::{run_boot_reconcile, set_usb_gadget_enabled},
     state::{ETC_QM_DIR, redact_sensitive, save_json_atomic_async},
-    uci::run_cmd,
+    proc_exec::run_cmd,
 };
 
 use super::{SETTINGS_JSON_PATH, err_resp};
@@ -59,8 +59,21 @@ pub struct LogsQuery {
 pub async fn get_logs(State(ctx): State<HttpCtx>, Query(q): Query<LogsQuery>) -> Response {
     let limit = q.lines.unwrap_or(100).clamp(10, 500);
     let src = q.source.as_deref().unwrap_or("system");
-    let raw_lines: Vec<String> = if src == "quecmanager" {
-        ctx.app.daemon_logs.read().await.iter().cloned().collect()
+    let src_lower = src.to_ascii_lowercase();
+    let raw_lines: Vec<String> = if matches!(src_lower.as_str(), "cellcore" | "daemon" | "quecmanager") {
+        let mut lines: Vec<String> = ctx.app.daemon_logs.read().await.iter().cloned().collect();
+        if let Ok(syslog) = run_cmd("logread", &["-l", &limit.to_string()], Duration::from_secs(3)).await {
+            for l in syslog.lines() {
+                let low = l.to_ascii_lowercase();
+                if low.contains("cellcore") || low.contains("cellcored") {
+                    let red = redact_sensitive(l);
+                    if !lines.contains(&red) {
+                        lines.push(red);
+                    }
+                }
+            }
+        }
+        lines
     } else {
         run_cmd("logread", &["-l", &limit.to_string()], Duration::from_secs(4))
             .await
@@ -265,16 +278,30 @@ pub async fn post_ota(State(ctx): State<HttpCtx>, Json(body): Json<OtaReq>) -> R
                 (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "status": "error", "error": msg, "info": info }))).into_response()
             }
         }
-        // Same gate as POST /api/v1/admin/software/self-upgrade.
+        // Native verified self-upgrade (Ed25519 + SHA-256).
         "upgrade" => {
-            let req = crate::admin::opkg::SelfUpgradeRequest {
-                confirm: body.confirm,
-                version: body.version,
-                allow_downgrade: body.allow_downgrade,
-            };
-            match crate::admin::opkg::start_self_upgrade(&ctx, req).await {
-                Ok((_, st)) => (StatusCode::ACCEPTED, Json(serde_json::json!({ "status": "started", "upgrade": st }))).into_response(),
-                Err(resp) => resp,
+            if body.confirm.as_deref() != Some("UPGRADE") {
+                return (
+                    StatusCode::PRECONDITION_REQUIRED,
+                    Json(serde_json::json!({
+                        "status": "error",
+                        "error": "Confirmation required: pass confirm: \"UPGRADE\"",
+                        "code": "confirm_required",
+                        "requiredConfirm": "UPGRADE",
+                    })),
+                )
+                    .into_response();
+            }
+            let (pkg, _) = crate::ota::find_qm_package_status();
+            match crate::ota::trigger_verified_self_upgrade(
+                &pkg,
+                body.version.as_deref(),
+                body.allow_downgrade,
+            )
+            .await
+            {
+                Ok(st) => (StatusCode::ACCEPTED, Json(serde_json::json!({ "status": "started", "upgrade": st }))).into_response(),
+                Err(e) => err_resp(StatusCode::CONFLICT, &e),
             }
         }
         _ => err_resp(StatusCode::BAD_REQUEST, "Unknown OTA action"),

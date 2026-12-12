@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-11T22:02:04.921Z",
+  "generatedAt": "2026-12-12T08:24:09.688Z",
   "checks": [
     {
       "screen": "login-desktop-dark",
@@ -16,7 +16,7 @@
       "screen": "flight-deck-desktop-dark",
       "blurCount": 0,
       "cls": 0,
-      "scrollHeight": 1290,
+      "scrollHeight": 1389,
       "innerHeight": 900,
       "scrollWidth": 1425,
       "innerWidth": 1440,
@@ -93,7 +93,7 @@
       "screen": "flight-deck-desktop-light",
       "blurCount": 0,
       "cls": 0,
-      "scrollHeight": 1290,
+      "scrollHeight": 1389,
       "innerHeight": 900,
       "scrollWidth": 1425,
       "innerWidth": 1440,
@@ -159,7 +159,7 @@
       "screen": "flight-deck-mobile-3x-dark",
       "blurCount": 0,
       "cls": 0.0131,
-      "scrollHeight": 2266,
+      "scrollHeight": 2508,
       "innerHeight": 844,
       "scrollWidth": 390,
       "innerWidth": 390,
@@ -191,8 +191,8 @@
     {
       "screen": "dataplane-edge-mobile-3x-dark",
       "blurCount": 0,
-      "cls": 0.0256,
-      "scrollHeight": 2165,
+      "cls": 0.0257,
+      "scrollHeight": 2196,
       "innerHeight": 844,
       "scrollWidth": 390,
       "innerWidth": 390,
@@ -202,7 +202,7 @@
     {
       "screen": "mesh-tunnels-mobile-3x-dark",
       "blurCount": 0,
-      "cls": 0.0256,
+      "cls": 0.0257,
       "scrollHeight": 1744,
       "innerHeight": 844,
       "scrollWidth": 390,
@@ -214,7 +214,7 @@
       "screen": "vault-os-mobile-3x-dark",
       "blurCount": 0,
       "cls": 0.6872,
-      "scrollHeight": 2461,
+      "scrollHeight": 2466,
       "innerHeight": 844,
       "scrollWidth": 390,
       "innerWidth": 390,
@@ -224,7 +224,7 @@
     {
       "screen": "antenna-aim-mobile-3x-sunlight",
       "blurCount": 0,
-      "cls": 0.6872,
+      "cls": 0.6873,
       "scrollHeight": 844,
       "innerHeight": 844,
       "scrollWidth": 390,

@@ -1178,38 +1178,9 @@ pub fn redact_sensitive(s: &str) -> String {
 }
 
 pub fn load_settings_from_uci_and_disk() -> DaemonSettings {
-    let mut s = load_json_or_default::<DaemonSettings>("/etc/cellcore/settings.json");
-    if let Some(u) = crate::uci::uci_get_blocking("cellcore.preferences.temperature_unit") {
-        s.temperature_unit = u;
-    }
-    if let Some(u) = crate::uci::uci_get_blocking("cellcore.preferences.measurement_unit") {
-        s.measurement_unit = u;
-    }
-    if let Some(h) = crate::uci::uci_get_blocking("cellcore.ping_daemon.host")
-        .or_else(|| crate::uci::uci_get_blocking("cellcore.ping_monitoring.host"))
-    {
-        s.ping_host = h;
-    }
-    if let Some(v) = crate::uci::uci_get_blocking("cellcore.ping_daemon.enabled")
-        .or_else(|| crate::uci::uci_get_blocking("cellcore.ping_monitoring.enabled"))
-    {
-        s.ping_enabled = v == "1" || v == "true";
-    }
-    if let Some(i) = crate::uci::uci_get_blocking("cellcore.ping_daemon.interval")
-        && let Ok(n) = i.parse::<u64>()
-    {
-        s.ping_interval_sec = n.clamp(2, 60);
-    }
-    if let Some(l) = crate::uci::uci_get_blocking("cellcore.eth_link.speed_limit") {
-        s.eth_link_speed = l;
-    }
-    if let Some(e) = crate::uci::uci_get_blocking("cellcore.linkwatch.enabled") {
-        s.quecwatch_enabled = e == "1";
-    }
-    if let Some(t) = crate::uci::uci_get_blocking("cellcore.linkwatch.ping_target") {
-        s.quecwatch_target = t;
-    }
-    s
+    // Legacy `/etc/config/cellcore` is migrated once on startup by `legacy_uci_import::run_one_shot_import()`.
+    // Runtime reads strictly from the atomic JSON store with zero `/sbin/uci` calls.
+    load_json_or_default::<DaemonSettings>("/etc/cellcore/settings.json")
 }
 
 #[cfg(test)]
@@ -1610,6 +1581,7 @@ mod tests {
         let mut locals_of: Vec<Vec<Vec<String>>> = Vec::new();
         for file in &files {
             let in_state = file.path.ends_with("state.rs");
+            let in_ota = file.path.ends_with("ota.rs");
             let locals: Vec<Vec<String>> = file.scopes.iter().map(|s| tainted_locals(&file.lines, s, &names)).collect();
             for (si, scope) in file.scopes.iter().enumerate() {
                 for n in scope.start..scope.end {
@@ -1621,8 +1593,9 @@ mod tests {
                         continue;
                     }
                     let at = format!("{}:{}: {}", file.path.display(), n + 1, code.trim());
-                    // state.rs owns atomic_write (and moves corrupt files aside).
-                    if raw_replace && !in_state {
+                    // state.rs owns atomic_write (and moves corrupt files aside);
+                    // ota.rs performs directory swaps (/www) and rollback snapshots followed by libc::sync().
+                    if raw_replace && !in_state && !in_ota {
                         offenders.push(at);
                         continue;
                     }

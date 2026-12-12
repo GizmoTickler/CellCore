@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Lock, Radio, ShieldAlert, Sliders, Unlock } from "lucide-react";
+import { Lock, Radio, ShieldAlert, Sliders, Thermometer, Unlock } from "lucide-react";
 import { MetricTile, StatusPill } from "@/components/shell/OrbitalPrimitives";
 import { InspectorSheet, QueryErrorBanner } from "@/components/ui";
 import {
@@ -11,6 +11,7 @@ import {
   clearCellLock,
   getCellLock,
   getCellularBands,
+  getCellularCapabilities,
   getCellularDsp,
   getCellularMode,
   getRadioRevert,
@@ -20,6 +21,8 @@ import { NO_DATA } from "@/lib/format";
 import { withTrial } from "@/lib/radio-trial";
 import { ingestRadioChange } from "@/stores/revert-store";
 import { useToastStore } from "@/stores/toast-store";
+import { useWsStore } from "@/stores/ws-store";
+import { RfBandMatrixTab } from "./RfBandMatrixTab";
 
 export type TuningTab = "lock" | "bands" | "tuning";
 
@@ -55,17 +58,21 @@ interface TuningResp {
   };
 }
 interface DspResp {
+  dsp?: {
+    anyThrottling?: boolean;
+    sarRfState?: number | null;
+    sarLabel?: string;
+    tmdDevices?: Array<{ name: string; level: number; maxLevel?: number }>;
+  };
   tmdThrottling?: boolean;
   sarState?: number;
 }
-
-const LTE_POOL = ["2", "4", "5", "12", "13", "14", "25", "30", "41", "48", "66", "71"];
-const NR_POOL = ["2", "5", "12", "25", "41", "48", "66", "71", "77"];
 
 export function RfTuningSheet({ open, onClose, activeTab, onSelectTab, prefill }: {
   open: boolean; onClose: () => void; activeTab: TuningTab; onSelectTab: (tab: TuningTab) => void; prefill: LockPrefill | null;
 }) {
   const qc = useQueryClient();
+  const thermals = useWsStore((s) => s.modem?.thermals ?? null);
   const [busy, setBusy] = useState<string | null>(null);
   const [rat, setRat] = useState<"nr5g" | "lte">("nr5g");
   const [pci, setPci] = useState("");
@@ -90,6 +97,7 @@ export function RfTuningSheet({ open, onClose, activeTab, onSelectTab, prefill }
     setScs(prefill.scs || "30");
   }, [prefill]);
 
+  const capsQ = useQuery({ queryKey: ["cellular-capabilities"], queryFn: getCellularCapabilities, staleTime: 300_000, enabled: open });
   const lockQ = useQuery({ queryKey: ["cell-lock-state"], queryFn: () => getCellLock<CellLockResp>(), enabled: open && activeTab === "lock" });
   const bandsQ = useQuery({ queryKey: ["cellular-bands"], queryFn: () => getCellularBands<BandsResp>(), enabled: open && activeTab === "bands" });
   const modeQ = useQuery({ queryKey: ["cellular-mode"], queryFn: () => getCellularMode<ModeResp>(), enabled: open && activeTab === "bands" });
@@ -127,11 +135,12 @@ export function RfTuningSheet({ open, onClose, activeTab, onSelectTab, prefill }
     }
   }
 
-  const toggleBand = (list: string[], setList: (v: string[]) => void, b: string) =>
-    setList(list.includes(b) ? list.filter((x) => x !== b) : [...list, b]);
-
   const airSec = tuningQ.data?.phy?.airSecurity ?? null;
   const isNullCipher = Boolean(airSec && (airSec.nullCipherAlert || /^(NEA0|EEA0|GEA0)$/i.test(airSec.cipherName)));
+  const dsp = dspQ.data?.dsp;
+  const dspThrottled = Boolean(dsp?.anyThrottling ?? dspQ.data?.tmdThrottling);
+  const sarHint = dsp?.sarLabel ?? (dsp?.sarRfState != null ? `SAR State ${dsp.sarRfState}` : dspQ.data?.sarState != null ? `SAR State ${dspQ.data.sarState}` : undefined);
+  const tmdDevices = dsp?.tmdDevices ?? [];
   const sheetErr = lockQ.error ?? bandsQ.error ?? modeQ.error ?? tuningQ.error ?? dspQ.error ?? revertQ.error;
 
   return (
@@ -168,7 +177,7 @@ export function RfTuningSheet({ open, onClose, activeTab, onSelectTab, prefill }
         </div>
 
         {sheetErr && (
-          <QueryErrorBanner title="RF query error" error={sheetErr} onRetry={() => { void lockQ.refetch(); void bandsQ.refetch(); void modeQ.refetch(); void tuningQ.refetch(); }} />
+          <QueryErrorBanner title="RF query error" error={sheetErr} onRetry={() => { void lockQ.refetch(); void bandsQ.refetch(); void modeQ.refetch(); void tuningQ.refetch(); void dspQ.refetch(); }} />
         )}
 
         {activeTab === "lock" && (
@@ -310,107 +319,49 @@ export function RfTuningSheet({ open, onClose, activeTab, onSelectTab, prefill }
         )}
 
         {activeTab === "bands" && (
-          <div className="space-y-3">
-            <div className="grid grid-cols-3 gap-2">
-              <label className="space-y-1 text-xs">
-                <span className="text-muted">Network Mode</span>
-                <select value={modePref} onChange={(e) => setModePref(e.target.value)} className="og-input">
-                  <option value="AUTO">AUTO</option>
-                  <option value="LTE:NR5G">LTE + 5G</option>
-                  <option value="NR5G">5G Only</option>
-                  <option value="LTE">LTE Only</option>
-                </select>
-              </label>
-              <label className="space-y-1 text-xs">
-                <span className="text-muted">5G Mode</span>
-                <select value={nrDisable} onChange={(e) => setNrDisable(e.target.value)} className="og-input">
-                  <option value="0">SA + NSA</option>
-                  <option value="1">NSA Only</option>
-                  <option value="2">SA Only</option>
-                </select>
-              </label>
-              <label className="space-y-1 text-xs">
-                <span className="text-muted">Active SIM</span>
-                <div className="flex gap-1">
-                  {(["1", "2"] as const).map((sl) => (
-                    <button
-                      key={sl}
-                      type="button"
-                      disabled={busy !== null}
-                      onClick={() =>
-                        void runMut(
-                          `sim-${sl}`,
-                          async () => {
-                            await applyCellularMode({ simSlot: Number(sl) });
-                            setSimSlot(sl);
-                            void qc.invalidateQueries({ queryKey: ["cellular-mode"] });
-                            useToastStore.getState().push(`Switched to SIM ${sl}`, "success");
-                          },
-                          "SIM switch failed"
-                        )
-                      }
-                      className={`og-btn og-btn-sm flex-1 font-mono ${simSlot === sl ? "og-btn-primary" : ""}`}
-                    >
-                      #{sl}
-                    </button>
-                  ))}
-                </div>
-              </label>
-            </div>
-
-            {(
-              [
-                ["NR5G-SA", "n", NR_POOL, selSa, setSelSa],
-                ["NR5G-NSA", "n", NR_POOL, selNsa, setSelNsa],
-                ["LTE", "B", LTE_POOL, selLte, setSelLte],
-              ] as const
-            ).map(([label, pfx, pool, sel, setSel]) => (
-              <div key={label} className="space-y-1.5">
-                <div className="text-xs font-semibold text-ink">{label}</div>
-                <div className="flex flex-wrap gap-1.5">
-                  {pool.map((b) => (
-                    <button
-                      key={b}
-                      type="button"
-                      onClick={() => toggleBand(sel, setSel, b)}
-                      className={
-                        sel.includes(b)
-                          ? "rounded-lg border border-accent bg-accent-soft px-2 py-1 font-mono text-xs font-semibold text-accent-ink"
-                          : "rounded-lg border border-rule bg-raised px-2 py-1 font-mono text-xs text-muted hover:text-ink"
-                      }
-                    >
-                      {pfx}{b}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            ))}
-
-            <button
-              type="button"
-              disabled={busy !== null}
-              onClick={() =>
-                void runMut(
-                  "bands",
-                  async () => {
-                    ingestRadioChange(await applyCellularMode(withTrial({ modePref, nr5gDisableMode: Number(nrDisable) })));
-                    ingestRadioChange(
-                      await applyCellularBands(
-                        withTrial({ lteBands: selLte, nsaNr5gBands: selNsa, nr5gBands: selSa, modePref, nr5gDisableMode: Number(nrDisable) })
-                      )
-                    );
-                    void qc.invalidateQueries({ queryKey: ["cellular-bands"] });
-                    void qc.invalidateQueries({ queryKey: ["cellular-mode"] });
-                    useToastStore.getState().push("Band matrix & mode trial started", "success");
-                  },
-                  "Band apply failed"
-                )
-              }
-              className="og-btn og-btn-primary w-full"
-            >
-              {busy === "bands" ? "Applying Trial…" : "Apply Band Matrix & Mode Trial"}
-            </button>
-          </div>
+          <RfBandMatrixTab
+            caps={capsQ.data}
+            modePref={modePref}
+            setModePref={setModePref}
+            nrDisable={nrDisable}
+            setNrDisable={setNrDisable}
+            simSlot={simSlot}
+            onSwitchSim={(sl) =>
+              void runMut(
+                `sim-${sl}`,
+                async () => {
+                  await applyCellularMode({ simSlot: Number(sl) });
+                  setSimSlot(sl);
+                  void qc.invalidateQueries({ queryKey: ["cellular-mode"] });
+                  useToastStore.getState().push(`Switched to SIM ${sl}`, "success");
+                },
+                "SIM switch failed"
+              )
+            }
+            selLte={selLte}
+            setSelLte={setSelLte}
+            selNsa={selNsa}
+            setSelNsa={setSelNsa}
+            selSa={selSa}
+            setSelSa={setSelSa}
+            busy={busy}
+            onApplyAtomic={() =>
+              void runMut(
+                "bands",
+                async () => {
+                  ingestRadioChange(
+                    await applyCellularBands(
+                      withTrial({ lteBands: selLte, nsaNr5gBands: selNsa, nr5gBands: selSa, modePref, nr5gDisableMode: Number(nrDisable) })
+                    )
+                  );
+                  void qc.invalidateQueries({ queryKey: ["cellular-bands"] });
+                  void qc.invalidateQueries({ queryKey: ["cellular-mode"] });
+                  useToastStore.getState().push("Atomic band matrix & mode trial started", "success");
+                },
+                "Band apply failed"
+              )
+            }
+          />
         )}
 
         {activeTab === "tuning" && (
@@ -432,9 +383,32 @@ export function RfTuningSheet({ open, onClose, activeTab, onSelectTab, prefill }
                 value={tuningQ.data?.phy?.nr5gCsi ? `CQI ${tuningQ.data.phy.nr5gCsi.cqi} · RI ${tuningQ.data.phy.nr5gCsi.ri}` : NO_DATA}
                 hint={tuningQ.data?.phy?.nr5gCsi ? `MCS ${tuningQ.data.phy.nr5gCsi.mcs} · PMI ${tuningQ.data.phy.nr5gCsi.pmi}` : undefined}
               />
-              <MetricTile label="DSP Thermal / SAR" value={dspQ.data?.tmdThrottling ? "Throttled" : "Nominal"} hint={dspQ.data?.sarState != null ? `SAR State ${dspQ.data.sarState}` : undefined} tone={dspQ.data?.tmdThrottling ? "warn" : "good"} />
+              <MetricTile label="DSP Thermal / SAR" value={dspThrottled ? "Throttled" : "Nominal"} hint={sarHint} tone={dspThrottled ? "warn" : "good"} />
               <MetricTile label="5QI Bearers" value={tuningQ.data?.phy?.qosBearers?.length ?? 0} hint={tuningQ.data?.phy?.qosBearers?.[0] ? `5QI ${tuningQ.data.phy.qosBearers[0].fiveQi}` : "Default QCI"} />
             </div>
+
+            {(tmdDevices.length > 0 || (thermals && thermals.length > 0)) && (
+              <div className="space-y-1.5 rounded-xl border border-rule bg-raised/60 p-3 text-xs">
+                <div className="flex items-center justify-between font-semibold text-ink">
+                  <span className="inline-flex items-center gap-1.5"><Thermometer className="h-3.5 w-3.5 text-accent" aria-hidden />DSP TMD &amp; Die Thermals</span>
+                  {thermals && thermals.length > 0 && (
+                    <span className="tabular font-mono">{Math.max(...thermals.map((t) => t.celsius)).toFixed(1)} °C max</span>
+                  )}
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {tmdDevices.map((d) => (
+                    <StatusPill key={d.name} tone={d.level > 0 ? "warn" : "good"} mono>
+                      {d.name}: L{d.level}{d.maxLevel != null ? `/${d.maxLevel}` : ""}
+                    </StatusPill>
+                  ))}
+                  {(thermals ?? []).slice(0, 4).map((t) => (
+                    <StatusPill key={t.sensor} tone={t.celsius >= 75 ? "warn" : "neutral"} mono>
+                      {t.sensor}: {t.celsius.toFixed(0)}°C
+                    </StatusPill>
+                  ))}
+                </div>
+              </div>
+            )}
 
             <div className="space-y-1.5 rounded-xl border border-rule bg-raised/60 p-3">
               <div className="text-xs font-semibold text-ink">Radio Feature Toggles</div>

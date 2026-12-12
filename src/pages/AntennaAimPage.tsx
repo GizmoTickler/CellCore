@@ -1,12 +1,14 @@
 import { useEffect, useState } from "react";
 import { QueryErrorBanner } from "@/components/ui";
 import { controlAntennaAlign, getAntennaAlign } from "@/lib/api";
+import { useSubRoute } from "@/stores/route-store";
 import { useToastStore } from "@/stores/toast-store";
 import { holdTelemetry, useWsStore } from "@/stores/ws-store";
 import type { AntennaAlignState } from "@/types/cellcore";
 import { RooftopAimCockpit } from "./aim/RooftopAimCockpit";
 
 export function AntennaAimPage() {
+  const [aimSub] = useSubRoute("/aim", ["compass", "map"] as const, "compass");
   const align = useWsStore((s) => s.antennaAlign);
   const setAntennaAlign = useWsStore((s) => s.setAntennaAlign);
   const sendWsCommand = useWsStore((s) => s.sendWsCommand);
@@ -88,7 +90,9 @@ export function AntennaAimPage() {
           }}
         />
       )}
-      <RooftopAimCockpit align={align} onResetPeaks={onResetPeaks} busyReset={busyReset} />
+      <div data-aim-mode={aimSub}>
+        <RooftopAimCockpit align={align} onResetPeaks={onResetPeaks} busyReset={busyReset} />
+      </div>
     </div>
   );
 }

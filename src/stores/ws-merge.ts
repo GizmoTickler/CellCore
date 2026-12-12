@@ -32,7 +32,7 @@ export const INITIAL_SPEEDTEST: SpeedtestLiveState = {
   samples: [],
 };
 
-const SIGNAL_BUCKET_MS = 60_000;
+const SIGNAL_BUCKET_MS = 1_000;
 const SIGNAL_HISTORY_CAP = 180;
 
 export type WsSetState = (
@@ -144,12 +144,29 @@ export function applyBootstrapPayload(state: WsStoreState, boot: BootstrapPayloa
     : state.pingHistory;
   const ifaces = Array.isArray(boot.traffic?.interfaces) ? boot.traffic.interfaces : [];
   const hist = Array.isArray(boot.traffic?.history) ? boot.traffic.history : state.traffic.history;
+  const now = Date.now();
+  const label = new Date(now).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+  const mergedModem = boot.modem ? mergeModemFrame(state.modem, boot.modem) : state.modem;
+  const rawSig = boot.signalHistory ?? state.signalHistory;
+  const rawRsrq = boot.rsrqHistory ?? state.rsrqHistory;
+  const seededRsrp =
+    rawSig.rsrp.length > 0
+      ? rawSig.rsrp
+      : appendSignalBucket([], buildLiveSignalPoint(mergedModem?.mimo?.rsrp, mergedModem?.serving?.rsrp, now, label));
+  const seededSinr =
+    rawSig.sinr.length > 0
+      ? rawSig.sinr
+      : appendSignalBucket([], buildLiveSignalPoint(mergedModem?.mimo?.sinr, mergedModem?.serving?.sinr, now, label));
+  const seededRsrq =
+    rawRsrq.length > 0
+      ? rawRsrq
+      : appendSignalBucket([], buildLiveSignalPoint(mergedModem?.mimo?.rsrq, mergedModem?.serving?.rsrq, now, label));
   return {
     hydrated: true,
     version: boot.version || state.version,
-    modem: boot.modem ? mergeModemFrame(state.modem, boot.modem) : state.modem,
-    signalHistory: boot.signalHistory ?? state.signalHistory,
-    rsrqHistory: boot.rsrqHistory ?? state.rsrqHistory,
+    modem: mergedModem,
+    signalHistory: { rsrp: seededRsrp, sinr: seededSinr },
+    rsrqHistory: seededRsrq,
     traffic: buildTrafficState(
       ifaces,
       hist,
@@ -187,7 +204,7 @@ export function applyWsFrame(
     // A frame may omit identity/thermals/bearers/timeAdvance when unchanged; merge it onto the
     // previous snapshot and share unchanged sub-trees so untouched selectors do not re-render.
     const nextModem = mergeModemFrame(get().modem, msg.modem as Partial<ModemSnapshot>);
-    const label = new Date(now).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+    const label = new Date(now).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
     const rsrpPt = buildLiveSignalPoint(nextModem.mimo?.rsrp, nextModem.serving?.rsrp, now, label);
     const sinrPt = buildLiveSignalPoint(nextModem.mimo?.sinr, nextModem.serving?.sinr, now, label);
     const rsrqPt = buildLiveSignalPoint(nextModem.mimo?.rsrq, nextModem.serving?.rsrq, now, label);

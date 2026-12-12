@@ -209,6 +209,7 @@ pub fn body_with_deadline(body: Body, deadline: tokio::time::Instant) -> Body {
 /// (see [`upload_deadline_middleware`]).
 #[derive(Clone)]
 pub struct BodyDeadline {
+    #[allow(dead_code)]
     started: tokio::time::Instant,
     at: Arc<std::sync::Mutex<tokio::time::Instant>>,
 }
@@ -221,6 +222,7 @@ impl BodyDeadline {
         *self.at.lock().unwrap_or_else(|p| p.into_inner())
     }
     /// Move the deadline to `started + total` if that is later (never shortens it).
+    #[allow(dead_code)]
     pub fn extend_to(&self, total: Duration) {
         let want = self.started + total;
         let mut g = self.at.lock().unwrap_or_else(|p| p.into_inner());
@@ -247,10 +249,12 @@ pub(super) fn body_with_deadline_cell(body: Body, deadline: BodyDeadline) -> Bod
 }
 
 /// Slowest upload rate a large-upload route must tolerate (~1 Mbit/s).
+#[allow(dead_code)]
 pub const UPLOAD_MIN_RATE_BYTES_PER_SEC: u64 = 128 * 1024;
 
 /// Body deadline for an upload of `bytes`: the generic deadline plus the time
 /// the body takes at [`UPLOAD_MIN_RATE_BYTES_PER_SEC`], capped at the large-upload deadline.
+#[allow(dead_code)]
 pub fn upload_body_deadline(bytes: u64) -> Duration {
     let transfer = Duration::from_secs(bytes.div_ceil(UPLOAD_MIN_RATE_BYTES_PER_SEC));
     (BODY_DEADLINE + transfer).min(BODY_DEADLINE_LARGE)
@@ -260,6 +264,7 @@ pub fn upload_body_deadline(bytes: u64) -> Duration {
 /// extends this request's body deadline to fit its declared size, up to `max`
 /// bytes. Mounted per route, inside the auth layer, so it never runs for an
 /// unauthenticated request and no other route gets a longer deadline.
+#[allow(dead_code)]
 pub async fn upload_deadline_middleware(max: u64, req: Request, next: Next) -> Response {
     let declared = req
         .headers()

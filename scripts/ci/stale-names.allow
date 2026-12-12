@@ -9,7 +9,6 @@ packaging/sdxpinn-cellcore/CONTROL/preinst      stops and removes the old servic
 packaging/sdxpinn-cellcore/CONTROL/postinst     moves /etc/quecmanager to /etc/cellcore
 feed/Packages                                   copy of the control fields above
 crates/cellcored/src/reconcile.rs               prunes the old cron entry; existing backup path
-crates/cellcored/src/admin/services.rs          old daemon name stays on the blocked-service list
 crates/cellcored/src/http/tests.rs              test that the old CGI paths are not served
 
 # Interfaces other systems or saved files depend on (renaming needs a migration).

@@ -21,7 +21,7 @@ export function Badge({
 }) {
   const tone = toTone(variant);
   return (
-    <span className={cn("qm-badge", className)} data-tone={tone}>
+    <span className={cn("og-badge", className)} data-tone={tone}>
       {dot && <span className="h-1.5 w-1.5 rounded-full bg-current" aria-hidden />}
       {children}
     </span>
@@ -31,7 +31,7 @@ export function Badge({
 /** A mono tag for a role or a short code: PCC, SCC, IPv6. `solid` marks the primary one. */
 export function Tag({ children, solid = false, className }: { children: React.ReactNode; solid?: boolean; className?: string }) {
   return (
-    <span className={cn("qm-tag", className)} data-solid={solid ? "" : undefined}>
+    <span className={cn("og-tag", className)} data-solid={solid ? "" : undefined}>
       {children}
     </span>
   );
@@ -54,8 +54,8 @@ export function StateWord({
 }) {
   const t = toTone(tone);
   return (
-    <span className={cn("qm-state", className)} data-tone={t}>
-      <span className="qm-dot" data-tone={t} data-hollow={hollow ? "" : undefined} aria-hidden />
+    <span className={cn("og-state", className)} data-tone={t}>
+      <span className="og-dot" data-tone={t} data-hollow={hollow ? "" : undefined} aria-hidden />
       {children}
     </span>
   );
@@ -63,7 +63,7 @@ export function StateWord({
 
 /** The dot alone, for a place that already carries the word. It does not pulse. */
 export function LiveDot({ tone = "good", stale = false, className }: { tone?: Tone; stale?: boolean; className?: string }) {
-  return <span className={cn("qm-dot inline-block", className)} data-tone={toTone(tone)} data-hollow={stale ? "" : undefined} aria-hidden />;
+  return <span className={cn("og-dot inline-block", className)} data-tone={toTone(tone)} data-hollow={stale ? "" : undefined} aria-hidden />;
 }
 
 /* ───────── Callout ───────── */
@@ -92,7 +92,7 @@ export function Callout({
 }) {
   const Icon = CALLOUT_ICON[tone];
   return (
-    <div className={cn("qm-callout", className)} data-tone={tone} role={role ?? (tone === "bad" ? "alert" : undefined)}>
+    <div className={cn("og-callout", className)} data-tone={tone} role={role ?? (tone === "bad" ? "alert" : undefined)}>
       <Icon className={cn("mt-0.5 h-4 w-4 shrink-0", CALLOUT_INK[tone])} aria-hidden />
       <div className="min-w-0 flex-1">
         {title && <div className="font-[550]">{title}</div>}
@@ -128,7 +128,7 @@ export function Meter({
   const t = tone === "accent" ? "accent" : tone === "warn" || tone === "bad" ? tone : "muted";
   return (
     <div
-      className={cn("qm-meter", className)}
+      className={cn("og-meter", className)}
       data-tone={t}
       data-thin={thin ? "" : undefined}
       style={{ "--v": clamped / 100 } as React.CSSProperties}
@@ -143,7 +143,7 @@ export function Meter({
 
 /** A static block the size of what is loading. It does not animate. */
 export function Skeleton({ className }: { className?: string }) {
-  return <div className={cn("qm-skel", className)} aria-hidden />;
+  return <div className={cn("og-skel", className)} aria-hidden />;
 }
 
 /** What is missing and, when there is one, what to do about it. Left-aligned, no box. */
@@ -177,7 +177,7 @@ export function LoadError({
       title={title}
       action={
         onRetry && (
-          <button type="button" className="qm-btn qm-btn-sm" onClick={onRetry}>
+          <button type="button" className="og-btn og-btn-sm" onClick={onRetry}>
             <RefreshCw className="h-3.5 w-3.5" aria-hidden /> Retry
           </button>
         )

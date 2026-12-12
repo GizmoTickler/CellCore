@@ -30,7 +30,7 @@ use crate::{
     state::{
         AppState, PingPoint, UptimeTelemetry, format_now_hms, format_today_ymd, mono_ms,
     },
-    uci::run_cmd,
+    proc_exec::run_cmd,
 };
 
 #[allow(unused_imports)]
@@ -1048,7 +1048,7 @@ pub fn spawn_background_tasks(state: AppState, rf_refresh_rx: mpsc::Receiver<()>
                 last_phy = Some(now_inst);
                 let dp_snap = crate::dataplane::current_snapshot().await;
                 let qrtr_fresh = poller::qrtr_snapshot_is_fresh(&dp_snap);
-                if poller::should_poll_proprietary_phy(watched, qrtr_fresh) {
+                if has_cell && poller::should_poll_proprietary_phy(watched, qrtr_fresh) {
                     let _ = crate::radio_tuning::poll_phy_telemetry(&st_prof).await;
                 }
                 let dsp = crate::qmi::dsp::probe_dsp_telemetry().await;

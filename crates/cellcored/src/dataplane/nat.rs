@@ -29,7 +29,7 @@ pub(super) struct NativeNatState {
     pub(super) ip6t_mss_in_arg: Option<String>,
 }
 
-/// Validate a `Native`-mode routed DMZ IPv4 target (e.g. `192.168.224.2` for `Route10`).
+/// Validate a `Native`-mode routed DMZ IPv4 target (e.g. `192.168.1.2` for a downstream router).
 pub(crate) fn validate_dmz_ip(raw: &str) -> Result<Ipv4Addr, String> {
     let ip: Ipv4Addr = raw
         .trim()

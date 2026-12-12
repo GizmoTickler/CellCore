@@ -137,6 +137,18 @@ pub fn paths() -> Paths {
     PATHS.read().ok().and_then(|g| g.clone()).unwrap_or_default()
 }
 
+/// Resolve `/etc/cellcore/<file>`, honoring `vpn::set_paths` in tests when active,
+/// otherwise falling back to `crate::paths::p("/etc/cellcore/<file>")`.
+pub(super) fn etc_cellcore_path(file: &str) -> String {
+    if let Ok(g) = PATHS.read()
+        && let Some(ref p) = *g
+        && let Some(parent) = p.state.parent()
+    {
+        return parent.join("etc_cellcore").join(file).display().to_string();
+    }
+    crate::paths::p(&format!("/etc/cellcore/{file}"))
+}
+
 #[cfg(test)]
 pub fn set_paths(p: Option<Paths>) {
     if let Ok(mut g) = PATHS.write() {
@@ -159,11 +171,8 @@ pub fn have(prog: &str) -> bool {
     paths().bin_dirs.iter().any(|d| d.join(prog).is_file())
 }
 
-/// WireGuard interface / device name and uci section ids.
+/// WireGuard interface / device name.
 pub const WG_IF: &str = "warp";
-pub const WG_PEER: &str = "warp_peer";
-pub const FW_ZONE: &str = "warp_zone";
-pub const FW_FWD: &str = "warp_fwd";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

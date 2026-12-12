@@ -501,8 +501,11 @@ mod tests {
         assert!(p.episode.is_none());
     }
 
-    #[test]
-    fn flush_now_skips_nand_write_when_state_not_dirty() {
+    static OBS_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn flush_now_skips_nand_write_when_state_not_dirty() {
+        let _guard = OBS_TEST_LOCK.lock().await;
         let env = crate::paths::TestSandbox::new("obs-dirty-flush");
         env.write("/etc/cellcore/.keep", "");
         let state_file = env.root.join("etc/cellcore/obs_state.json");
@@ -593,6 +596,7 @@ mod tests {
 
     #[tokio::test]
     async fn periodic_writes_tmpfs_only_and_flush_events_to_flash_persists_ubifs() {
+        let _guard = OBS_TEST_LOCK.lock().await;
         let env = crate::paths::TestSandbox::new("obs-tiered-flush");
         let sbx_env = env.env();
         let tmp_file = env.root.join("tmp/cellcore/events.json");
@@ -615,6 +619,17 @@ mod tests {
                 assert!(tmp_file.exists(), "periodic flush must update tmpfs events.json");
                 assert!(!flash_file.exists(), "periodic flush must not touch UBIFS events.json");
 
+                // Re-mark dirty in case a parallel test's critical emit flushed the global OBS singleton.
+                {
+                    let mut ev = lock(&OBS.events);
+                    ev.push(
+                        EventKind::CaChange,
+                        Severity::Info,
+                        "routine ca flush".into(),
+                        serde_json::json!({}),
+                        301,
+                    );
+                }
                 flush_events_to_flash().await.unwrap();
                 assert!(flash_file.exists(), "explicit flash flush must write UBIFS events.json");
             })

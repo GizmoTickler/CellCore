@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Activity,
@@ -23,7 +23,6 @@ import {
   getNotifyConfig,
   getSafeMode,
   getSecurityAudit,
-  getSelfUpgradeStatus,
   getSmsInbox,
   getSystemInternals,
   getSystemOta,
@@ -32,6 +31,7 @@ import {
 import { formatBinaryBytes, NO_DATA } from "@/lib/format";
 import { QueryErrorBanner } from "@/components/ui";
 import { MetricTile, StatusPill, StudioCard, StudioSplit } from "@/components/shell/OrbitalPrimitives";
+import { useSubRoute } from "@/stores/route-store";
 import { useToastStore } from "@/stores/toast-store";
 import { AdminOsSheets, type AdminOsSheetMode } from "./vault/AdminOsSheets";
 import { FirmwareOtaSheet, type FirmwareSheetTab } from "./vault/FirmwareOtaSheet";
@@ -46,15 +46,34 @@ const n = (v: unknown): number | null => (typeof v === "number" && Number.isFini
 export function VaultOsPage() {
   const qc = useQueryClient();
   const push = useToastStore((st) => st.push);
+  const [subRoute] = useSubRoute(
+    "/appliance",
+    ["overview", "ota", "ab", "acme", "totp", "tokens", "security", "identity", "linkwatch", "alerts", "sms", "audit", "backup", "os", "admin", "prefs"] as const,
+    "overview"
+  );
   const [busy, setBusy] = useState<string | null>(null);
   const [fwTab, setFwTab] = useState<FirmwareSheetTab | null>(null);
   const [vaultSheet, setVaultSheet] = useState<VaultSheetMode | null>(null);
   const [adminSheet, setAdminSheet] = useState<AdminOsSheetMode | null>(null);
 
+  useEffect(() => {
+    if (subRoute === "ota") setFwTab("ota");
+    else if (subRoute === "ab") setFwTab("ab");
+    else if (subRoute === "acme") setVaultSheet("acme");
+    else if (subRoute === "totp") setVaultSheet("totp");
+    else if (subRoute === "tokens") setVaultSheet("tokens");
+    else if (subRoute === "security" || subRoute === "identity") setVaultSheet("identity");
+    else if (subRoute === "linkwatch") setVaultSheet("linkwatch");
+    else if (subRoute === "alerts" || subRoute === "sms") setVaultSheet("notify");
+    else if (subRoute === "audit") setAdminSheet("audit");
+    else if (subRoute === "backup") setAdminSheet("backup");
+    else if (subRoute === "os" || subRoute === "prefs") setAdminSheet("internals");
+    else if (subRoute === "admin") setAdminSheet("openwrt");
+  }, [subRoute]);
+
   const secQ = useQuery({ queryKey: ["security-audit"], queryFn: () => getSecurityAudit<Rec>() });
   const fwQ = useQuery({ queryKey: ["firmware-ab"], queryFn: () => getFirmwareAbStatus() });
   const otaQ = useQuery({ queryKey: ["system-ota"], queryFn: () => getSystemOta<Rec>() });
-  const selfQ = useQuery({ queryKey: ["self-upgrade"], queryFn: () => getSelfUpgradeStatus<Rec>() });
   const acmeQ = useQuery({ queryKey: ["acme-status"], queryFn: () => getAcmeStatus<Rec>() });
   const totpQ = useQuery({ queryKey: ["totp-status"], queryFn: () => getTotpStatus() });
   const tokQ = useQuery({ queryKey: ["api-tokens"], queryFn: () => getApiTokens<Rec>() });
@@ -184,7 +203,7 @@ export function VaultOsPage() {
           <MetricTile label="A/B Partitions" value={fw?.abBaseCount ?? 22} hint={`${fw?.totalMtds ?? 0} total MTDs`} />
           <MetricTile
             label="OTA Feed"
-            value={s(selfQ.data?.availableVersion ?? otaQ.data?.latestVersion ?? otaQ.data?.currentVersion, "Up to date")}
+            value={s(otaQ.data?.latestVersion ?? otaQ.data?.currentVersion, "Up to date")}
             mono
           />
         </div>
@@ -312,7 +331,7 @@ export function VaultOsPage() {
         <button type="button" onClick={() => setAdminSheet("openwrt")} className="og-btn w-full justify-between">
           <span className="inline-flex items-center gap-2">
             <Terminal className="h-4 w-4 text-accent" aria-hidden />
-            OpenWrt OS (SSH, Services, Cron, Proc)
+            System OS (Hostname, SSH Keys &amp; Processes)
           </span>
         </button>
       </div>

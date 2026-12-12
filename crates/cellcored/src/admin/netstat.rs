@@ -1,21 +1,26 @@
-//! Network status › interfaces (`ubus call network.interface dump` + sysfs
-//! counters), routing tables (`ip route show table all`), neighbours (`ip neigh`)
-//! and connection tracking (`/proc/net/nf_conntrack`, fallback `conntrack -L`).
+//! Network status: interfaces (`AF_NETLINK` + sysfs counters), routing tables
+//! (`AF_NETLINK` + `/proc/net/{route,ipv6_route}`), neighbours (`/proc/net/arp`
+//! and `ip neigh`), connection tracking (`/proc/net/nf_conntrack`), and static
+//! route CRUD persisted in `/etc/cellcore/network.json`. Zero `uci`/`ubus`.
 
-use std::{collections::HashMap, net::Ipv6Addr};
+use std::{
+    collections::HashMap,
+    fs,
+    net::{Ipv4Addr, Ipv6Addr},
+    path::Path,
+};
 
 use axum::{Json, extract::State, response::Response};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-    audit, bad, conflict,
-    exec::{ExecOpts, KIB, MIB, run, run_ok},
+    audit, bad,
+    exec::{ExecOpts, MIB, run, run_ok},
     forbidden, mutate_lock, ok, require_confirm, server,
-    ucicfg::{self, Op, UciSection},
     validate::{is_ip_or_cidr, is_ipv4_cidr, is_safe_name, parse_ipv4},
 };
-use crate::http::HttpCtx;
+use crate::{http::HttpCtx, netlink};
 
 const MAX_CONNTRACK_BYTES: usize = 4 * MIB;
 const MAX_CONN_ROWS: usize = 300;
@@ -40,6 +45,7 @@ pub struct Iface {
     pub tx_packets: Option<u64>,
 }
 
+#[allow(dead_code)]
 fn addrs(v: &Value, key: &str) -> Vec<String> {
     v.get(key)
         .and_then(Value::as_array)
@@ -58,6 +64,7 @@ fn addrs(v: &Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+#[allow(dead_code)]
 pub fn parse_iface_dump(json: &str) -> Vec<Iface> {
     let Ok(v) = serde_json::from_str::<Value>(json) else { return Vec::new() };
     let s = |x: &Value, k: &str| x.get(k).and_then(Value::as_str).unwrap_or("").to_string();
@@ -111,17 +118,45 @@ fn sysfs_stat(dev: &str, name: &str) -> Option<u64> {
 }
 
 pub async fn get_interfaces() -> Response {
-    let out = match run_ok("ubus", &["call", "network.interface", "dump"], 10, 4 * MIB).await {
-        Ok(o) => o,
-        Err(e) => return server(e),
+    let links = match tokio::task::spawn_blocking(netlink::list_links).await {
+        Ok(Ok(l)) => l,
+        Ok(Err(e)) => return server(e),
+        Err(e) => return server(format!("netlink list_links: {e}")),
     };
-    let mut ifaces = parse_iface_dump(&out);
-    for i in &mut ifaces {
-        let dev = if i.l3_device.is_empty() { i.device.clone() } else { i.l3_device.clone() };
-        i.rx_bytes = sysfs_stat(&dev, "rx_bytes");
-        i.tx_bytes = sysfs_stat(&dev, "tx_bytes");
-        i.rx_packets = sysfs_stat(&dev, "rx_packets");
-        i.tx_packets = sysfs_stat(&dev, "tx_packets");
+    let addrs = tokio::task::spawn_blocking(netlink::list_addrs)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+
+    let mut ifaces = Vec::with_capacity(links.len());
+    for l in links {
+        let mut ipv4 = Vec::new();
+        let mut ipv6 = Vec::new();
+        for a in addrs.iter().filter(|a| a.ifindex == l.ifindex) {
+            let cidr = format!("{}/{}", a.address, a.prefix_len);
+            if a.family as i32 == libc::AF_INET {
+                ipv4.push(cidr);
+            } else if a.family as i32 == libc::AF_INET6 {
+                ipv6.push(cidr);
+            }
+        }
+        let proto = l.kind.clone().unwrap_or_else(|| "static".into());
+        ifaces.push(Iface {
+            name: l.name.clone(),
+            up: l.up,
+            proto,
+            device: l.name.clone(),
+            l3_device: l.name.clone(),
+            uptime: 0,
+            ipv4,
+            ipv6,
+            dns: Vec::new(),
+            rx_bytes: sysfs_stat(&l.name, "rx_bytes"),
+            tx_bytes: sysfs_stat(&l.name, "tx_bytes"),
+            rx_packets: sysfs_stat(&l.name, "rx_packets"),
+            tx_packets: sysfs_stat(&l.name, "tx_packets"),
+        });
     }
     ok(serde_json::json!({ "interfaces": ifaces }))
 }
@@ -145,9 +180,11 @@ pub struct Route {
     pub flags: Vec<String>,
 }
 
+#[allow(dead_code)]
 const ROUTE_TYPES: &[&str] = &["unicast", "local", "broadcast", "anycast", "multicast", "unreachable", "blackhole", "prohibit", "throw", "nat"];
 
 /// Parse `ip [-6] route show table all` text.
+#[allow(dead_code)]
 pub fn parse_routes(text: &str) -> Vec<Route> {
     text.lines()
         .filter_map(|l| {
@@ -188,19 +225,54 @@ pub fn parse_routes(text: &str) -> Vec<Route> {
 }
 
 pub async fn get_routes() -> Response {
-    let (v4, v6, rules) = tokio::join!(
-        run_ok("ip", &["-4", "route", "show", "table", "all"], 10, 2 * MIB),
-        run_ok("ip", &["-6", "route", "show", "table", "all"], 10, 2 * MIB),
-        run_ok("ip", &["rule", "show"], 10, MIB),
-    );
-    let rules = rules.unwrap_or_default();
-    match (v4, v6) {
-        (Ok(a), Ok(b)) => ok(serde_json::json!({
-            "ipv4": parse_routes(&a),
-            "ipv6": parse_routes(&b),
-            "rules": rules.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>(),
+    let res = tokio::task::spawn_blocking(|| -> Result<(Vec<Route>, Vec<Route>), String> {
+        let links = netlink::list_links()?;
+        let routes = netlink::list_routes(None)?;
+        let ifname: HashMap<i32, String> = links.into_iter().map(|l| (l.ifindex, l.name)).collect();
+        let mut v4 = Vec::new();
+        let mut v6 = Vec::new();
+        for r in routes {
+            let table = match r.table {
+                254 => "main".to_string(),
+                255 => "local".to_string(),
+                253 => "default".to_string(),
+                t => t.to_string(),
+            };
+            let row = Route {
+                kind: "unicast".into(),
+                dst: if r.dst == "0.0.0.0/0" || r.dst == "::/0" {
+                    "default".into()
+                } else {
+                    r.dst
+                },
+                via: r.gateway,
+                dev: r.oif.and_then(|o| ifname.get(&o).cloned()),
+                table,
+                proto: None,
+                scope: None,
+                src: None,
+                metric: r.priority,
+                mtu: None,
+                flags: Vec::new(),
+            };
+            if r.family as i32 == libc::AF_INET6 {
+                v6.push(row);
+            } else {
+                v4.push(row);
+            }
+        }
+        Ok((v4, v6))
+    })
+    .await;
+
+    match res {
+        Ok(Ok((ipv4, ipv6))) => ok(serde_json::json!({
+            "ipv4": ipv4,
+            "ipv6": ipv6,
+            "rules": Vec::<String>::new(),
         })),
-        (Err(e), _) | (_, Err(e)) => server(e),
+        Ok(Err(e)) => server(e),
+        Err(e) => server(format!("netlink list_routes: {e}")),
     }
 }
 
@@ -254,11 +326,43 @@ pub fn parse_neigh(text: &str) -> Vec<Neighbour> {
         .collect()
 }
 
+/// Parse `/proc/net/arp` into IPv4 [`Neighbour`] rows (zero subprocess forks).
+pub fn parse_proc_arp(text: &str) -> Vec<Neighbour> {
+    text.lines()
+        .skip(1)
+        .filter_map(|l| {
+            let cols: Vec<&str> = l.split_whitespace().collect();
+            if cols.len() < 6 {
+                return None;
+            }
+            let address = cols[0].to_string();
+            let flags = u32::from_str_radix(cols[2].trim_start_matches("0x"), 16).unwrap_or(0);
+            let mac = cols[3];
+            let dev = cols[5].to_string();
+            let lladdr = (mac != "00:00:00:00:00:00").then(|| mac.to_string());
+            let state = if (flags & 0x2) != 0 {
+                "REACHABLE".to_string()
+            } else {
+                "INCOMPLETE".to_string()
+            };
+            Some(Neighbour {
+                address,
+                dev,
+                lladdr,
+                state,
+                router: false,
+                family: "ipv4",
+            })
+        })
+        .collect()
+}
+
 pub async fn get_neighbours() -> Response {
-    match run_ok("ip", &["neigh", "show"], 10, MIB).await {
-        Ok(o) => ok(serde_json::json!({ "neighbours": parse_neigh(&o) })),
-        Err(e) => server(e),
+    if let Ok(o) = run_ok("ip", &["neigh", "show"], 10, MIB).await {
+        return ok(serde_json::json!({ "neighbours": parse_neigh(&o) }));
     }
+    let arp = fs::read_to_string(crate::paths::p("/proc/net/arp")).unwrap_or_default();
+    ok(serde_json::json!({ "neighbours": parse_proc_arp(&arp) }))
 }
 
 // ── conntrack ───────────────────────────────────────────────────────────────
@@ -496,9 +600,11 @@ pub async fn get_connections() -> Response {
     }))
 }
 
-// ── static routes (UCI network) + interface actions ─────────────────────────
+// ── static routes (`/etc/cellcore/network.json` + `AF_NETLINK`) + interface actions ──
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
+const NETWORK_JSON_PATH: &str = "/etc/cellcore/network.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct StaticRoute {
     pub id: String,
@@ -510,24 +616,6 @@ pub struct StaticRoute {
     pub metric: Option<u32>,
     pub table: Option<u32>,
     pub disabled: bool,
-}
-
-pub fn parse_static_routes(sections: &[UciSection]) -> Vec<StaticRoute> {
-    sections
-        .iter()
-        .filter(|s| matches!(s.stype.as_str(), "route" | "route6"))
-        .map(|s| StaticRoute {
-            id: s.id.clone(),
-            family: if s.stype == "route6" { "ipv6" } else { "ipv4" }.to_string(),
-            interface: s.get_or("interface", "").to_string(),
-            target: s.get_or("target", "").to_string(),
-            netmask: s.get("netmask").filter(|x| !x.is_empty()).map(str::to_string),
-            gateway: s.get("gateway").filter(|x| !x.is_empty()).map(str::to_string),
-            metric: s.get("metric").and_then(|x| x.parse::<u32>().ok()),
-            table: s.get("table").and_then(|x| x.parse::<u32>().ok()),
-            disabled: s.flag("disabled", false),
-        })
-        .collect()
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -553,11 +641,54 @@ fn is_default_target(family: &str, target: &str, netmask: &str) -> bool {
     }
 }
 
-pub fn static_route_ops(
+fn mask_to_prefix(mask: &str) -> u8 {
+    mask.parse::<Ipv4Addr>()
+        .map(|ip| u32::from(ip).leading_ones() as u8)
+        .unwrap_or(32)
+}
+
+fn read_network_json() -> Value {
+    fs::read_to_string(crate::paths::p(NETWORK_JSON_PATH))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .unwrap_or_else(|| serde_json::json!({ "staticRoutes": [] }))
+}
+
+fn write_network_json(v: &Value) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(v).map_err(|e| format!("serialize network.json: {e}"))?;
+    let path = crate::paths::p(NETWORK_JSON_PATH);
+    crate::state::atomic_write(Path::new(&path), &bytes, 0o600)
+}
+
+fn static_routes_from_network_json(doc: &Value) -> Vec<StaticRoute> {
+    doc.get("staticRoutes")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| {
+                    let target = x.get("target")?.as_str()?.to_string();
+                    let family = if target.contains(':') { "ipv6" } else { "ipv4" }.to_string();
+                    Some(StaticRoute {
+                        id: x.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
+                        family,
+                        interface: x.get("interface").and_then(Value::as_str).unwrap_or("").to_string(),
+                        target,
+                        netmask: None,
+                        gateway: x.get("gateway").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string),
+                        metric: x.get("metric").and_then(Value::as_u64).map(|m| m as u32),
+                        table: Some(netlink::TABLE_MAIN),
+                        disabled: !x.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn validate_static_route_req(
     r: &StaticRouteReq,
     ifaces: &[String],
-    sid: &str,
-) -> Result<(Vec<Op>, bool), String> {
+) -> Result<(String, bool), String> {
     let fam = r.family.trim();
     if !matches!(fam, "ipv4" | "ipv6") {
         return Err("Family must be ipv4 or ipv6".into());
@@ -573,7 +704,7 @@ pub fn static_route_ops(
     let nm = r.netmask.as_deref().unwrap_or("").trim();
     let gw = r.gateway.as_deref().unwrap_or("").trim();
 
-    if fam == "ipv4" {
+    let canonical_target = if fam == "ipv4" {
         if !is_ipv4_cidr(target) {
             return Err("Target must be an IPv4 address or CIDR (e.g. 10.0.0.0/24)".into());
         }
@@ -588,6 +719,13 @@ pub fn static_route_ops(
         if !gw.is_empty() && parse_ipv4(gw).is_none() {
             return Err("Gateway must be a valid IPv4 address".into());
         }
+        if target.contains('/') {
+            target.to_string()
+        } else if !nm.is_empty() {
+            format!("{target}/{}", mask_to_prefix(nm))
+        } else {
+            format!("{target}/32")
+        }
     } else {
         if !target.contains(':') || !is_ip_or_cidr(target) {
             return Err("Target must be an IPv6 address or CIDR (e.g. fd00::/64)".into());
@@ -598,7 +736,12 @@ pub fn static_route_ops(
         if !gw.is_empty() && gw.parse::<Ipv6Addr>().is_err() {
             return Err("Gateway must be a valid IPv6 address".into());
         }
-    }
+        if target.contains('/') {
+            target.to_string()
+        } else {
+            format!("{target}/128")
+        }
+    };
 
     if let Some(m) = r.metric
         && m > 65535
@@ -610,78 +753,23 @@ pub fn static_route_ops(
     {
         return Err("Route table must be 1..65535 (excluding reserved tables 255 and 51820)".into());
     }
-
-    let is_default = is_default_target(fam, target, nm);
-    let mut ops = vec![
-        Op::set(sid, "interface", iface),
-        Op::set(sid, "target", target),
-        if fam == "ipv4" {
-            Op::set_or_clear(sid, "netmask", nm)
-        } else {
-            Op::Delete {
-                section: sid.into(),
-                option: Some("netmask".into()),
-            }
-        },
-        Op::set_or_clear(sid, "gateway", gw),
-    ];
-    ops.push(match r.metric {
-        Some(m) => Op::set(sid, "metric", m.to_string()),
-        None => Op::Delete {
-            section: sid.into(),
-            option: Some("metric".into()),
-        },
-    });
-    ops.push(match r.table {
-        Some(t) => Op::set(sid, "table", t.to_string()),
-        None => Op::Delete {
-            section: sid.into(),
-            option: Some("table".into()),
-        },
-    });
-    ops.push(if r.disabled {
-        Op::set(sid, "disabled", "1")
-    } else {
-        Op::Delete {
-            section: sid.into(),
-            option: Some("disabled".into()),
-        }
-    });
-    Ok((ops, is_default))
-}
-
-async fn network_reload() -> Option<String> {
-    run_ok("ubus", &["call", "network", "reload"], 10, 16 * KIB).await.err()
+    Ok((canonical_target, is_default_target(fam, target, nm)))
 }
 
 pub async fn get_static_routes() -> Response {
-    match ucicfg::show("network").await {
-        Ok(sections) => ok(serde_json::json!({ "routes": parse_static_routes(&sections) })),
-        Err(e) => server(e),
-    }
+    let doc = read_network_json();
+    ok(serde_json::json!({ "routes": static_routes_from_network_json(&doc) }))
 }
 
 pub async fn post_static_route(State(ctx): State<HttpCtx>, Json(req): Json<StaticRouteReq>) -> Response {
     let _g = mutate_lock().await;
-    let sections = match ucicfg::show("network").await {
-        Ok(s) => s,
-        Err(e) => return server(e),
-    };
-    let ifaces: Vec<String> = run_ok("ubus", &["call", "network.interface", "dump"], 10, 4 * MIB)
+    let links = tokio::task::spawn_blocking(netlink::list_links)
         .await
-        .map(|out| parse_iface_dump(&out).into_iter().map(|i| i.name).collect())
+        .ok()
+        .and_then(Result::ok)
         .unwrap_or_default();
-
-    let sid = req.id.clone().unwrap_or_default();
-    let expected_type = if req.family.trim() == "ipv6" { "route6" } else { "route" };
-    if !sid.is_empty()
-        && !parse_static_routes(&sections)
-            .iter()
-            .any(|sr| sr.id == sid && (if sr.family == "ipv6" { "route6" } else { "route" }) == expected_type)
-    {
-        return bad("No such static route section");
-    }
-    let (ops, is_default) = match static_route_ops(&req, &ifaces, &sid) {
+    let ifaces: Vec<String> = links.iter().map(|l| l.name.clone()).collect();
+    let (canonical_target, is_default) = match validate_static_route_req(&req, &ifaces) {
         Ok(x) => x,
         Err(e) => return bad(e),
     };
@@ -694,22 +782,68 @@ pub async fn post_static_route(State(ctx): State<HttpCtx>, Json(req): Json<Stati
     {
         return r;
     }
-    let new_id = match ucicfg::apply("network", sid.is_empty().then_some(expected_type), ops).await {
-        Ok(id) => id,
-        Err(e) => return if e.contains("uncommitted") { conflict(e) } else { server(e) },
-    };
-    let note = network_reload().await;
+
+    let id = req
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("rt-{}", crate::auth::now_secs()));
+    let oif = links.iter().find(|l| l.name == req.interface.trim()).map(|l| l.ifindex);
+    let table = req.table.unwrap_or(netlink::TABLE_MAIN);
+
+    if !req.disabled {
+        let apply_res = if req.family.trim() == "ipv6" {
+            let (ip_s, p_s) = canonical_target.split_once('/').unwrap_or((&canonical_target, "128"));
+            let dst = ip_s.parse::<Ipv6Addr>().map_err(|_| "invalid IPv6 target".to_string());
+            let plen = p_s.parse::<u8>().unwrap_or(128);
+            let gw = req.gateway.as_deref().map(str::trim).filter(|s| !s.is_empty()).and_then(|s| s.parse::<Ipv6Addr>().ok());
+            dst.and_then(|d| netlink::replace_static_route_v6(d, plen, gw, oif, table, req.metric))
+        } else {
+            let (ip_s, p_s) = canonical_target.split_once('/').unwrap_or((&canonical_target, "32"));
+            let dst = ip_s.parse::<Ipv4Addr>().map_err(|_| "invalid IPv4 target".to_string());
+            let plen = p_s.parse::<u8>().unwrap_or(32);
+            let gw = req.gateway.as_deref().map(str::trim).filter(|s| !s.is_empty()).and_then(|s| s.parse::<Ipv4Addr>().ok());
+            dst.and_then(|d| netlink::replace_static_route_v4(d, plen, gw, oif, table, req.metric))
+        };
+        if let Err(e) = apply_res {
+            return server(format!("netlink route apply failed: {e}"));
+        }
+    }
+
+    let mut doc = read_network_json();
+    let entry = serde_json::json!({
+        "id": id,
+        "name": format!("Static {canonical_target}"),
+        "target": canonical_target,
+        "gateway": req.gateway.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        "interface": req.interface.trim(),
+        "metric": req.metric,
+        "enabled": !req.disabled,
+    });
+    if let Some(arr) = doc.get_mut("staticRoutes").and_then(Value::as_array_mut) {
+        if let Some(slot) = arr.iter_mut().find(|x| x.get("id").and_then(Value::as_str) == Some(id.as_str())) {
+            *slot = entry;
+        } else {
+            arr.push(entry);
+        }
+    } else if let Some(obj) = doc.as_object_mut() {
+        obj.insert("staticRoutes".into(), Value::Array(vec![entry]));
+    }
+    if let Err(e) = write_network_json(&doc) {
+        return server(e);
+    }
     audit(
         &ctx,
         format!(
-            "static route {} {} dev {} -> {}",
-            if sid.is_empty() { "added" } else { "updated" },
-            req.target.trim(),
+            "static route saved {} dev {} -> {}",
+            canonical_target,
             req.interface.trim(),
             req.gateway.as_deref().unwrap_or("-").trim()
         ),
     );
-    ok(serde_json::json!({ "status": "ok", "id": new_id.unwrap_or(sid), "note": note }))
+    ok(serde_json::json!({ "status": "ok", "id": id, "note": Value::Null }))
 }
 
 #[derive(Deserialize)]
@@ -721,18 +855,12 @@ pub struct DeleteRouteReq {
 
 pub async fn delete_static_route(State(ctx): State<HttpCtx>, Json(req): Json<DeleteRouteReq>) -> Response {
     let _g = mutate_lock().await;
-    let sections = match ucicfg::show("network").await {
-        Ok(s) => s,
-        Err(e) => return server(e),
-    };
-    let Some(existing) = parse_static_routes(&sections).into_iter().find(|r| r.id == req.id) else {
+    let mut doc = read_network_json();
+    let routes = static_routes_from_network_json(&doc);
+    let Some(existing) = routes.into_iter().find(|r| r.id == req.id) else {
         return bad("No such static route");
     };
-    let is_def = is_default_target(
-        &existing.family,
-        &existing.target,
-        existing.netmask.as_deref().unwrap_or(""),
-    );
+    let is_def = is_default_target(&existing.family, &existing.target, "");
     if is_def
         && let Err(r) = require_confirm(
             req.confirm.as_deref(),
@@ -742,19 +870,44 @@ pub async fn delete_static_route(State(ctx): State<HttpCtx>, Json(req): Json<Del
     {
         return r;
     }
-    if let Err(e) = ucicfg::apply("network", None, vec![Op::Delete { section: req.id.clone(), option: None }]).await {
-        return if e.contains("uncommitted") { conflict(e) } else { server(e) };
+
+    let links = tokio::task::spawn_blocking(netlink::list_links)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    let oif = links.iter().find(|l| l.name == existing.interface).map(|l| l.ifindex);
+    if existing.family == "ipv6" {
+        if let Some((ip_s, p_s)) = existing.target.split_once('/')
+            && let Ok(dst) = ip_s.parse::<Ipv6Addr>()
+        {
+            let plen = p_s.parse::<u8>().unwrap_or(128);
+            let gw = existing.gateway.as_deref().and_then(|s| s.parse::<Ipv6Addr>().ok());
+            let _ = netlink::del_static_route_v6(dst, plen, gw, oif, netlink::TABLE_MAIN, existing.metric);
+        }
+    } else if let Some((ip_s, p_s)) = existing.target.split_once('/')
+        && let Ok(dst) = ip_s.parse::<Ipv4Addr>()
+    {
+        let plen = p_s.parse::<u8>().unwrap_or(32);
+        let gw = existing.gateway.as_deref().and_then(|s| s.parse::<Ipv4Addr>().ok());
+        let _ = netlink::del_static_route_v4(dst, plen, gw, oif, netlink::TABLE_MAIN, existing.metric);
     }
-    let note = network_reload().await;
+
+    if let Some(arr) = doc.get_mut("staticRoutes").and_then(Value::as_array_mut) {
+        arr.retain(|x| x.get("id").and_then(Value::as_str) != Some(req.id.as_str()));
+    }
+    if let Err(e) = write_network_json(&doc) {
+        return server(e);
+    }
     audit(&ctx, format!("static route deleted {} ({})", existing.target, existing.interface));
-    ok(serde_json::json!({ "status": "ok", "note": note }))
+    ok(serde_json::json!({ "status": "ok", "note": Value::Null }))
 }
 
 pub fn interface_action_gate(name: &str, action: &str) -> Result<bool, &'static str> {
-    if action == "down" && matches!(name, "lan" | "loopback") {
+    if action == "down" && matches!(name, "lan" | "br-lan" | "eth0" | "lo" | "loopback") {
         return Err("Taking the LAN or loopback interface down is blocked to prevent losing access");
     }
-    Ok(action == "down" || name == "lan")
+    Ok(action == "down" || matches!(name, "lan" | "br-lan" | "eth0"))
 }
 
 #[derive(Deserialize)]
@@ -778,13 +931,14 @@ pub async fn post_interface_action(State(ctx): State<HttpCtx>, Json(req): Json<I
         Ok(c) => c,
         Err(why) => return forbidden(why),
     };
-    let dump = match run_ok("ubus", &["call", "network.interface", "dump"], 10, 4 * MIB).await {
-        Ok(o) => o,
-        Err(e) => return server(e),
+    let links = match tokio::task::spawn_blocking(netlink::list_links).await {
+        Ok(Ok(l)) => l,
+        Ok(Err(e)) => return server(e),
+        Err(e) => return server(format!("netlink list_links: {e}")),
     };
-    if !parse_iface_dump(&dump).into_iter().any(|i| i.name == name) {
+    let Some(link) = links.into_iter().find(|l| l.name == name) else {
         return bad(format!("No such network interface '{name}'"));
-    }
+    };
     if needs_confirm
         && let Err(r) = require_confirm(
             req.confirm.as_deref(),
@@ -795,13 +949,17 @@ pub async fn post_interface_action(State(ctx): State<HttpCtx>, Json(req): Json<I
         return r;
     }
     let _g = mutate_lock().await;
-    let obj = format!("network.interface.{name}");
-    match run("ubus", &["call", &obj, &action], ExecOpts::new(15, 64 * KIB)).await {
-        Ok(o) if o.ok() => {
+    let up = action != "down";
+    let res = if netlink::is_cellular_iface_name(&name) {
+        netlink::set_link_up(&name, link.ifindex, up)
+    } else {
+        netlink::set_lan_link_up(&name, link.ifindex, up)
+    };
+    match res {
+        Ok(()) => {
             audit(&ctx, format!("interface {name} {action}"));
             ok(serde_json::json!({ "status": "ok" }))
         }
-        Ok(o) => server(o.err_summary(&format!("ubus call {obj} {action}"))),
         Err(e) => server(e),
     }
 }
@@ -904,47 +1062,53 @@ mod tests {
 
     #[test]
     fn static_routes_and_interface_action_gates() {
-        let uci = "network.@route[0]=route\nnetwork.@route[0].interface='lan'\nnetwork.@route[0].target='198.51.100.0'\nnetwork.@route[0].netmask='255.255.255.0'\nnetwork.@route[0].gateway='192.168.228.254'\nnetwork.@route[0].metric='10'\n\nnetwork.@route6[0]=route6\nnetwork.@route6[0].interface='wan6'\nnetwork.@route6[0].target='fd00:1::/64'\nnetwork.@route6[0].disabled='1'\n";
-        let secs = ucicfg::parse_uci_show("network", uci);
-        let parsed = parse_static_routes(&secs);
+        let doc = serde_json::json!({
+            "staticRoutes": [
+                { "id": "r1", "target": "198.51.100.0/24", "gateway": "192.168.100.254", "interface": "br-lan", "metric": 10, "enabled": true },
+                { "id": "r2", "target": "fd00:1::/64", "interface": "rmnet_data0", "enabled": false }
+            ]
+        });
+        let parsed = static_routes_from_network_json(&doc);
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].family, "ipv4");
         assert_eq!(parsed[0].metric, Some(10));
         assert_eq!(parsed[1].family, "ipv6");
         assert!(parsed[1].disabled);
 
-        let ifaces = vec!["lan".to_string(), "wan".to_string()];
+        let ifaces = vec!["br-lan".to_string(), "rmnet_data0".to_string()];
         let good = StaticRouteReq {
             family: "ipv4".into(),
-            interface: "lan".into(),
+            interface: "br-lan".into(),
             target: "198.51.100.42/32".into(),
-            gateway: Some("192.168.228.2".into()),
+            gateway: Some("192.168.100.2".into()),
             ..Default::default()
         };
-        let (ops, is_def) = static_route_ops(&good, &ifaces, "").unwrap();
-        assert!(!ops.is_empty() && !is_def);
+        let (target, is_def) = validate_static_route_req(&good, &ifaces).unwrap();
+        assert_eq!(target, "198.51.100.42/32");
+        assert!(!is_def);
 
         let def_v4 = StaticRouteReq { target: "0.0.0.0/0".into(), ..good.clone() };
-        assert!(static_route_ops(&def_v4, &ifaces, "").unwrap().1);
+        assert!(validate_static_route_req(&def_v4, &ifaces).unwrap().1);
         let def_v6 = StaticRouteReq {
             family: "ipv6".into(),
-            interface: "wan".into(),
+            interface: "rmnet_data0".into(),
             target: "::/0".into(),
             ..Default::default()
         };
-        assert!(static_route_ops(&def_v6, &ifaces, "").unwrap().1);
+        assert!(validate_static_route_req(&def_v6, &ifaces).unwrap().1);
 
         // Forbidden table 51820, bad target, unknown interface
-        assert!(static_route_ops(&StaticRouteReq { table: Some(51820), ..good.clone() }, &ifaces, "").is_err());
-        assert!(static_route_ops(&StaticRouteReq { table: Some(255), ..good.clone() }, &ifaces, "").is_err());
-        assert!(static_route_ops(&StaticRouteReq { target: "not-an-ip".into(), ..good.clone() }, &ifaces, "").is_err());
-        assert!(static_route_ops(&StaticRouteReq { interface: "nope".into(), ..good }, &ifaces, "").is_err());
+        assert!(validate_static_route_req(&StaticRouteReq { table: Some(51820), ..good.clone() }, &ifaces).is_err());
+        assert!(validate_static_route_req(&StaticRouteReq { table: Some(255), ..good.clone() }, &ifaces).is_err());
+        assert!(validate_static_route_req(&StaticRouteReq { target: "not-an-ip".into(), ..good.clone() }, &ifaces).is_err());
+        assert!(validate_static_route_req(&StaticRouteReq { interface: "nope".into(), ..good }, &ifaces).is_err());
 
         assert!(interface_action_gate("lan", "down").is_err());
+        assert!(interface_action_gate("br-lan", "down").is_err());
         assert!(interface_action_gate("loopback", "down").is_err());
-        assert_eq!(interface_action_gate("lan", "renew"), Ok(true));
-        assert_eq!(interface_action_gate("wan", "down"), Ok(true));
-        assert_eq!(interface_action_gate("wan", "renew"), Ok(false));
+        assert_eq!(interface_action_gate("br-lan", "renew"), Ok(true));
+        assert_eq!(interface_action_gate("rmnet_data0", "down"), Ok(true));
+        assert_eq!(interface_action_gate("rmnet_data0", "renew"), Ok(false));
     }
     #[test]
     fn conntrack_summary_streams_with_bounded_rows_and_flags_truncation() {

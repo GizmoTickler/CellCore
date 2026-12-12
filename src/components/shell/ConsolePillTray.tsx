@@ -66,7 +66,7 @@ export function ConsolePillTray({
   });
   const logsQ = useQuery({
     queryKey: ["tray-logs"],
-    queryFn: () => getSystemLogs<{ lines?: string[]; logs?: string[] }>("?source=daemon&lines=40"),
+    queryFn: () => getSystemLogs<{ lines?: string[]; logs?: string[] }>("?source=cellcore&lines=40"),
     enabled: open && activeTab === "events" && logMode === "syslog",
   });
 
@@ -97,12 +97,20 @@ export function ConsolePillTray({
 
   const linkwatchQ = useQuery({
     queryKey: ["tray-linkwatch"],
-    queryFn: () => getLinkwatch<{ enabled?: boolean; status?: string; pingTarget?: string }>(),
+    queryFn: () =>
+      getLinkwatch<{
+        enabled?: boolean;
+        config?: { pingTarget?: string };
+        runtime?: { status?: string; state?: string; failures?: number };
+      }>(),
     enabled: open && activeTab === "diag",
   });
   const latencyQ = useQuery({
     queryKey: ["tray-latency"],
-    queryFn: () => getLatency<{ keepAlive?: boolean; keepalive?: boolean; host?: string }>(),
+    queryFn: () =>
+      getLatency<{
+        config?: { enabled?: boolean; host?: string; interval?: number; keepAlive?: boolean };
+      }>(),
     enabled: open && activeTab === "diag",
   });
 
@@ -408,17 +416,20 @@ export function ConsolePillTray({
                   <button
                     type="button"
                     onClick={() => {
-                      const cur = Boolean(latencyQ.data?.keepAlive ?? latencyQ.data?.keepalive);
+                      const cur = Boolean(latencyQ.data?.config?.keepAlive);
                       void saveLatencyConfig({ keepAlive: !cur })
                         .then(() => latencyQ.refetch())
                         .catch((e) => pushToast("Keepalive update failed", "error", String(e)));
                     }}
                     className="og-btn og-btn-sm"
                   >
-                    Keepalive: {latencyQ.data?.keepAlive ?? latencyQ.data?.keepalive ? "ON" : "OFF"}
+                    Keepalive: {latencyQ.data?.config?.keepAlive ? "ON" : "OFF"}
                   </button>
                   <StatusPill tone={linkwatchQ.data?.enabled ? "good" : "neutral"}>
-                    LinkWatch: {linkwatchQ.data?.enabled ? linkwatchQ.data.status ?? "Armed" : "Idle"}
+                    LinkWatch:{" "}
+                    {linkwatchQ.data?.enabled
+                      ? linkwatchQ.data.runtime?.status ?? linkwatchQ.data.runtime?.state ?? "Armed"
+                      : "Idle"}
                   </StatusPill>
                 </div>
                 {diagOutput && (

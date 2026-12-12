@@ -67,7 +67,7 @@ export function DataTable<T>({
   if (rows.length === 0 && empty) return <>{empty}</>;
   return (
     <table className={cn("w-full border-collapse text-xs", dense && "leading-tight", className)}>
-      <caption className="qm-sr-only">{caption}</caption>
+      <caption className="sr-only">{caption}</caption>
       <thead data-solo={solo ? "" : undefined}>
         <tr>
           {columns.map((c) => {
@@ -94,7 +94,7 @@ export function DataTable<T>({
           })}
           {rowActions && (
             <th scope="col" data-align="right">
-              <span className="qm-sr-only">Actions</span>
+              <span className="sr-only">Actions</span>
             </th>
           )}
         </tr>

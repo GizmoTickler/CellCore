@@ -42,6 +42,11 @@ const RTM_GETADDR_OP: u16 = 22;
 const RTM_NEWROUTE_OP: u16 = 24;
 const RTM_DELROUTE_OP: u16 = 25;
 const RTM_GETROUTE_OP: u16 = 26;
+const RTM_NEWNEIGH_OP: u16 = 28;
+
+const NDA_DST_ATTR: u16 = 1;
+const NDA_LLADDR_ATTR: u16 = 2;
+const NUD_REACHABLE_VAL: u16 = 0x02;
 
 const IFLA_IFNAME_ATTR: u16 = 3;
 const IFLA_MTU_ATTR: u16 = 4;
@@ -222,6 +227,25 @@ pub fn validate_passthrough_bridge(name: &str) -> Result<(), String> {
         return Ok(());
     }
     Err(format!("refusing passthrough route on non-LAN bridge {n}"))
+}
+
+/// Allowlist for LAN management interfaces (`br-lan`, `br-lan<digits>`, `eth0`, `eth1`, `lan*`).
+/// Refuses loopback and cellular interfaces.
+pub fn validate_lan_iface(name: &str) -> Result<(), String> {
+    let n = name.trim();
+    if n.is_empty() || n.len() > 15 {
+        return Err(format!("invalid LAN interface {name:?}"));
+    }
+    if !n.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')) {
+        return Err(format!("invalid characters in LAN interface {name:?}"));
+    }
+    if matches!(n, "lo" | "rmnet_ipa0") || is_cellular_iface_name(n) {
+        return Err(format!("refusing LAN operation on non-LAN interface {n}"));
+    }
+    if n == "eth0" || n == "eth1" || n.starts_with("br-lan") || n.starts_with("lan") {
+        return Ok(());
+    }
+    Err(format!("unsupported LAN interface {n}"))
 }
 
 pub fn resolve_rmnet_link<'a>(
@@ -1566,6 +1590,301 @@ pub fn del_default_routes(iface: &str, ifindex: i32, table: u32) -> Result<(), S
     del_default_routes_family(iface, ifindex, table, None)
 }
 
+// ── LAN-safe diff-only address, static route & neighbour helpers ─────────────
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NdMsg {
+    ndm_family: u8,
+    _pad1: u8,
+    _pad2: u16,
+    ndm_ifindex: i32,
+    ndm_state: u16,
+    ndm_flags: u8,
+    ndm_type: u8,
+}
+
+/// Diff-only LAN IPv4 address reconciler: adds `ip/prefix_len` on `iface` ONLY if
+/// not already present. NEVER flushes existing LAN addresses or static routes.
+pub fn ensure_lan_addr_v4(
+    iface: &str,
+    ifindex: i32,
+    ip: Ipv4Addr,
+    prefix_len: u8,
+) -> Result<bool, String> {
+    validate_lan_iface(iface)?;
+    if prefix_len == 0 || prefix_len > 32 {
+        return Err(format!("invalid IPv4 prefix length /{prefix_len}"));
+    }
+    let addrs = list_addrs()?;
+    let target = ip.to_string();
+    if addrs
+        .iter()
+        .any(|a| a.ifindex == ifindex && a.family as i32 == libc::AF_INET && a.address == target && a.prefix_len == prefix_len)
+    {
+        return Ok(false);
+    }
+    let msg = IfAddrMsg {
+        ifa_family: libc::AF_INET as u8,
+        ifa_prefixlen: prefix_len,
+        ifa_flags: 0,
+        ifa_scope: RT_SCOPE_UNIVERSE_VAL,
+        ifa_index: ifindex as u32,
+    };
+    let bytes = unsafe {
+        std::slice::from_raw_parts(&msg as *const IfAddrMsg as *const u8, mem::size_of::<IfAddrMsg>())
+    };
+    let mut b = NlBuilder::new(
+        RTM_NEWADDR_OP,
+        NLM_F_REQUEST_BIT | NLM_F_ACK_BIT | NLM_F_CREATE_BIT | NLM_F_REPLACE_BIT,
+        30,
+        bytes,
+    );
+    b.push_attr(IFA_LOCAL_ATTR, &ip.octets());
+    b.push_attr(IFA_ADDRESS_ATTR, &ip.octets());
+    match send_recv_netlink_errno(&b.finish()) {
+        Ok(_) | Err((Some(libc::EEXIST), _)) => Ok(true),
+        Err((_, e)) => Err(format!("ensure_lan_addr_v4({iface}, {ip}/{prefix_len}): {e}")),
+    }
+}
+
+pub fn set_lan_link_up(iface: &str, ifindex: i32, up: bool) -> Result<(), String> {
+    validate_lan_iface(iface)?;
+    let msg = IfInfoMsg {
+        ifi_family: libc::AF_UNSPEC as u8,
+        _pad: 0,
+        ifi_type: 0,
+        ifi_index: ifindex,
+        ifi_flags: if up { IFF_UP_BIT } else { 0 },
+        ifi_change: IFF_UP_BIT,
+    };
+    let bytes = unsafe {
+        std::slice::from_raw_parts(&msg as *const IfInfoMsg as *const u8, mem::size_of::<IfInfoMsg>())
+    };
+    let req = NlBuilder::new(RTM_NEWLINK_OP, NLM_F_REQUEST_BIT | NLM_F_ACK_BIT, 31, bytes).finish();
+    send_recv_netlink(&req).map(|_| ())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_static_route_v4_msg(
+    op: u16,
+    flags: u16,
+    dst: Ipv4Addr,
+    prefix_len: u8,
+    gateway: Option<Ipv4Addr>,
+    oif: Option<i32>,
+    table: u32,
+    metric: Option<u32>,
+) -> Vec<u8> {
+    let msg = RtMsg {
+        rtm_family: libc::AF_INET as u8,
+        rtm_dst_len: prefix_len.min(32),
+        rtm_src_len: 0,
+        rtm_tos: 0,
+        rtm_table: if table <= 255 { table as u8 } else { RT_TABLE_COMPAT_VAL },
+        rtm_protocol: if op == RTM_NEWROUTE_OP { RTPROT_STATIC_VAL } else { 0 },
+        rtm_scope: if op == RTM_NEWROUTE_OP {
+            if gateway.is_some() { RT_SCOPE_UNIVERSE_VAL } else { RT_SCOPE_LINK_VAL }
+        } else {
+            0
+        },
+        rtm_type: RTN_UNICAST_VAL,
+        rtm_flags: 0,
+    };
+    let bytes = unsafe {
+        std::slice::from_raw_parts(&msg as *const RtMsg as *const u8, mem::size_of::<RtMsg>())
+    };
+    let mut b = NlBuilder::new(op, flags, 32, bytes);
+    b.push_u32(RTA_TABLE_ATTR, table);
+    if prefix_len > 0 {
+        b.push_attr(RTA_DST_ATTR, &dst.octets());
+    }
+    if let Some(gw) = gateway {
+        b.push_attr(RTA_GATEWAY_ATTR, &gw.octets());
+    }
+    if let Some(idx) = oif {
+        b.push_i32(RTA_OIF_ATTR, idx);
+    }
+    if let Some(m) = metric {
+        b.push_u32(RTA_PRIORITY_ATTR, m);
+    }
+    b.finish()
+}
+
+pub fn replace_static_route_v4(
+    dst: Ipv4Addr,
+    prefix_len: u8,
+    gateway: Option<Ipv4Addr>,
+    oif: Option<i32>,
+    table: u32,
+    metric: Option<u32>,
+) -> Result<(), String> {
+    validate_managed_table(table)?;
+    let req = build_static_route_v4_msg(
+        RTM_NEWROUTE_OP,
+        NLM_F_REQUEST_BIT | NLM_F_ACK_BIT | NLM_F_CREATE_BIT | NLM_F_REPLACE_BIT,
+        dst,
+        prefix_len,
+        gateway,
+        oif,
+        table,
+        metric,
+    );
+    send_recv_netlink(&req).map(|_| ())
+}
+
+pub fn del_static_route_v4(
+    dst: Ipv4Addr,
+    prefix_len: u8,
+    gateway: Option<Ipv4Addr>,
+    oif: Option<i32>,
+    table: u32,
+    metric: Option<u32>,
+) -> Result<(), String> {
+    validate_managed_table(table)?;
+    let req = build_static_route_v4_msg(
+        RTM_DELROUTE_OP,
+        NLM_F_REQUEST_BIT | NLM_F_ACK_BIT,
+        dst,
+        prefix_len,
+        gateway,
+        oif,
+        table,
+        metric,
+    );
+    match send_recv_netlink_errno(&req) {
+        Ok(_) | Err((Some(libc::ESRCH | libc::ENOENT | libc::ENODEV), _)) => Ok(()),
+        Err((_, e)) => Err(e),
+    }
+}
+
+pub fn replace_static_route_v6(
+    dst: Ipv6Addr,
+    prefix_len: u8,
+    gateway: Option<Ipv6Addr>,
+    oif: Option<i32>,
+    table: u32,
+    metric: Option<u32>,
+) -> Result<(), String> {
+    validate_managed_table(table)?;
+    let msg = RtMsg {
+        rtm_family: libc::AF_INET6 as u8,
+        rtm_dst_len: prefix_len.min(128),
+        rtm_src_len: 0,
+        rtm_tos: 0,
+        rtm_table: if table <= 255 { table as u8 } else { RT_TABLE_COMPAT_VAL },
+        rtm_protocol: RTPROT_STATIC_VAL,
+        rtm_scope: RT_SCOPE_UNIVERSE_VAL,
+        rtm_type: RTN_UNICAST_VAL,
+        rtm_flags: 0,
+    };
+    let bytes = unsafe {
+        std::slice::from_raw_parts(&msg as *const RtMsg as *const u8, mem::size_of::<RtMsg>())
+    };
+    let mut b = NlBuilder::new(
+        RTM_NEWROUTE_OP,
+        NLM_F_REQUEST_BIT | NLM_F_ACK_BIT | NLM_F_CREATE_BIT | NLM_F_REPLACE_BIT,
+        33,
+        bytes,
+    );
+    b.push_u32(RTA_TABLE_ATTR, table);
+    if prefix_len > 0 {
+        b.push_attr(RTA_DST_ATTR, &dst.octets());
+    }
+    if let Some(gw) = gateway {
+        b.push_attr(RTA_GATEWAY_ATTR, &gw.octets());
+    }
+    if let Some(idx) = oif {
+        b.push_i32(RTA_OIF_ATTR, idx);
+    }
+    if let Some(m) = metric {
+        b.push_u32(RTA_PRIORITY_ATTR, m);
+    }
+    send_recv_netlink(&b.finish()).map(|_| ())
+}
+
+pub fn del_static_route_v6(
+    dst: Ipv6Addr,
+    prefix_len: u8,
+    gateway: Option<Ipv6Addr>,
+    oif: Option<i32>,
+    table: u32,
+    metric: Option<u32>,
+) -> Result<(), String> {
+    validate_managed_table(table)?;
+    let msg = RtMsg {
+        rtm_family: libc::AF_INET6 as u8,
+        rtm_dst_len: prefix_len.min(128),
+        rtm_src_len: 0,
+        rtm_tos: 0,
+        rtm_table: if table <= 255 { table as u8 } else { RT_TABLE_COMPAT_VAL },
+        rtm_protocol: 0,
+        rtm_scope: 0,
+        rtm_type: RTN_UNICAST_VAL,
+        rtm_flags: 0,
+    };
+    let bytes = unsafe {
+        std::slice::from_raw_parts(&msg as *const RtMsg as *const u8, mem::size_of::<RtMsg>())
+    };
+    let mut b = NlBuilder::new(RTM_DELROUTE_OP, NLM_F_REQUEST_BIT | NLM_F_ACK_BIT, 34, bytes);
+    b.push_u32(RTA_TABLE_ATTR, table);
+    if prefix_len > 0 {
+        b.push_attr(RTA_DST_ATTR, &dst.octets());
+    }
+    if let Some(gw) = gateway {
+        b.push_attr(RTA_GATEWAY_ATTR, &gw.octets());
+    }
+    if let Some(idx) = oif {
+        b.push_i32(RTA_OIF_ATTR, idx);
+    }
+    if let Some(m) = metric {
+        b.push_u32(RTA_PRIORITY_ATTR, m);
+    }
+    match send_recv_netlink_errno(&b.finish()) {
+        Ok(_) | Err((Some(libc::ESRCH | libc::ENOENT | libc::ENODEV), _)) => Ok(()),
+        Err((_, e)) => Err(e),
+    }
+}
+
+pub(crate) fn build_neigh_v4_msg(ifindex: i32, ip: Ipv4Addr, mac: [u8; 6]) -> Vec<u8> {
+    let msg = NdMsg {
+        ndm_family: libc::AF_INET as u8,
+        _pad1: 0,
+        _pad2: 0,
+        ndm_ifindex: ifindex,
+        ndm_state: NUD_REACHABLE_VAL,
+        ndm_flags: 0,
+        ndm_type: RTN_UNICAST_VAL,
+    };
+    let bytes = unsafe {
+        std::slice::from_raw_parts(&msg as *const NdMsg as *const u8, mem::size_of::<NdMsg>())
+    };
+    let mut b = NlBuilder::new(
+        RTM_NEWNEIGH_OP,
+        NLM_F_REQUEST_BIT | NLM_F_ACK_BIT | NLM_F_CREATE_BIT | NLM_F_REPLACE_BIT,
+        35,
+        bytes,
+    );
+    b.push_attr(NDA_DST_ATTR, &ip.octets());
+    b.push_attr(NDA_LLADDR_ATTR, &mac);
+    b.finish()
+}
+
+/// Install or refresh a reachable IPv4 ARP neighbour entry on a LAN interface (used for IPPT `/32`).
+pub fn replace_neigh_v4(iface: &str, ifindex: i32, ip: Ipv4Addr, mac: [u8; 6]) -> Result<(), String> {
+    validate_lan_iface(iface)?;
+    let req = build_neigh_v4_msg(ifindex, ip, mac);
+    send_recv_netlink(&req).map(|_| ())
+}
+
+/// Enable or disable `proxy_arp` on a LAN interface via procfs (zero subprocess forks).
+pub fn set_proxy_arp(iface: &str, enabled: bool) -> Result<(), String> {
+    validate_lan_iface(iface)?;
+    let path = crate::paths::p(&format!("/proc/sys/net/ipv4/conf/{iface}/proxy_arp"));
+    std::fs::write(&path, if enabled { "1\n" } else { "0\n" })
+        .map_err(|e| format!("write {path}: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1957,5 +2276,33 @@ mod tests {
             update_msg[mem::size_of::<NlMsgHdr>() + 7],
         ]);
         assert_eq!(ifindex, 17);
+    }
+
+    #[test]
+    fn lan_iface_guard_and_static_route_neigh_builders() {
+        assert!(validate_lan_iface("br-lan").is_ok());
+        assert!(validate_lan_iface("eth0").is_ok());
+        assert!(validate_lan_iface("lo").is_err());
+        assert!(validate_lan_iface("rmnet_data0").is_err());
+        assert!(validate_lan_iface("rmnet_ipa0").is_err());
+
+        let rt = build_static_route_v4_msg(
+            RTM_NEWROUTE_OP,
+            NLM_F_REQUEST_BIT | NLM_F_ACK_BIT | NLM_F_CREATE_BIT | NLM_F_REPLACE_BIT,
+            Ipv4Addr::new(10, 20, 0, 0),
+            16,
+            Some(Ipv4Addr::new(192, 168, 1, 2)),
+            Some(5),
+            TABLE_MAIN,
+            Some(10),
+        );
+        let parsed = parse_route_payload(&rt[mem::size_of::<NlMsgHdr>()..]).unwrap();
+        assert_eq!(parsed.dst, "10.20.0.0/16");
+        assert_eq!(parsed.gateway.as_deref(), Some("192.168.1.2"));
+        assert_eq!(parsed.oif, Some(5));
+        assert_eq!(parsed.priority, Some(10));
+
+        let neigh = build_neigh_v4_msg(5, Ipv4Addr::new(198, 51, 100, 10), [0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        assert!(neigh.len() > mem::size_of::<NlMsgHdr>() + mem::size_of::<NdMsg>());
     }
 }

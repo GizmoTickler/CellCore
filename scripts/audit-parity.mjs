@@ -72,6 +72,7 @@ function extractBackendRouteTuples() {
     const txt = readFileSync(file, "utf8");
     const mainTxt = txt.split("#[cfg(test)]")[0];
     const isAdmin = file.endsWith("admin/mod.rs");
+    const isAppBackup = file.endsWith("appbackup.rs");
     const re = /\.route\s*\(/g;
     let m;
     while ((m = re.exec(mainTxt))) {
@@ -79,7 +80,9 @@ function extractBackendRouteTuples() {
       const args = extractBalancedCallArgs(mainTxt, openIdx);
       const pm = /^\s*(?:&r\(\s*"([^"]+)"\s*\)|"([^"]+)")\s*,\s*([\s\S]+)$/.exec(args);
       if (!pm) continue;
-      const rawPath = pm[1] ? (isAdmin ? `/api/v1/admin${pm[1]}` : pm[1]) : pm[2];
+      const rawPath = pm[1]
+        ? (isAdmin ? `/api/v1/admin${pm[1]}` : isAppBackup ? `/api/v1/system/config-backup${pm[1]}` : pm[1])
+        : pm[2];
       if (!rawPath.startsWith("/api/v1/")) continue;
       const normPath = normalizeRoutePath(rawPath);
       const chain = pm[3];
@@ -258,6 +261,14 @@ for (const file of srcFiles) {
     failures.push(`Legacy --qm-* CSS variable found: ${rel}`);
   }
 
+  if ((file.endsWith(".tsx") || file.endsWith(".css")) && /\bqm-[a-z0-9-]+/i.test(text)) {
+    failures.push(`Legacy .qm-* CSS class found: ${rel}`);
+  }
+
+  if (/\b(?:192\.168\.224\.|192\.168\.228\.|10\.53\.53\.|achva\.casa)\b/i.test(text)) {
+    failures.push(`Hardcoded home-network IP or domain found: ${rel}`);
+  }
+
   if (/\b(Lorem ipsum|TODO:\s*wire|FIXME:\s*mock)\b/i.test(text)) {
     failures.push(`Placeholder text found: ${rel}`);
   }
@@ -286,5 +297,5 @@ if (failures.length > 0) {
 }
 
 console.log(
-  `audit-parity OK: ${backendTuples.size - ROUTE_ALIASES.size} (METHOD, PATH) tuples wired, ${exportsList.length} API exports live, ${srcFiles.length} reachable src files <= ${MAX_LOC} LOC, 0 orphans, 0 modals, 0 --qm-* tokens.`
+  `audit-parity OK: ${backendTuples.size - ROUTE_ALIASES.size} (METHOD, PATH) tuples wired, ${exportsList.length} API exports live, ${srcFiles.length} reachable src files <= ${MAX_LOC} LOC, 0 orphans, 0 modals, 0 --qm-*/.qm-* tokens.`
 );

@@ -18,12 +18,69 @@ use crate::{
     profiles::{ProfileInput, delete_profile as remove_profile, toggle_profile_pause, upsert_profile_noting},
     smd::Priority,
     sms::{encode_submit_pdus, parse_cmgl_response},
-    state::AppState,
+    state::{AppState, save_json_atomic},
     telemetry::refresh_modem_snapshot,
-    uci::{ensure_uci_config_file, uci_commit, uci_set},
 };
 
+const IMEI_BACKUP_PATH: &str = "/etc/cellcore/imei_backup.json";
+
 use super::{auth::check_root_password, err_resp, radio::{note_raw_at_command, reported_bands}};
+
+pub async fn get_capabilities(State(ctx): State<HttpCtx>) -> Response {
+    let ext = crate::qmi::nas::latest_extended_radio();
+    let modem = ctx.app.modem.read().await.clone();
+    let sec_imei = ctx.app.secrets.read().await.imei.clone();
+
+    let mfr = ext
+        .device_mfr
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| modem.identity.manufacturer.clone());
+    let model = ext
+        .device_model
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| modem.identity.model.clone());
+    let firmware_rev = ext
+        .device_rev
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| modem.identity.revision.clone());
+    let imei = ext
+        .device_imei
+        .filter(|s| !s.is_empty())
+        .or_else(|| (!sec_imei.is_empty()).then_some(sec_imei))
+        .unwrap_or_else(|| modem.identity.masked_imei.clone());
+
+    let hal = crate::hal::select_vendor_hal(&mfr, &model);
+    let at_port = crate::hal::probe_at_port();
+    let supports_ab_slots = crate::firmware_ab::is_abctl_available();
+    let supports_pdc_mbn = ext.updated_at_ms > 0 || crate::dataplane::is_native_mode();
+    let caps = hal.capabilities(
+        &model,
+        &firmware_rev,
+        &imei,
+        ext.supported_lte_bands,
+        ext.supported_nr5g_bands,
+        supports_pdc_mbn,
+        supports_ab_slots,
+        at_port,
+    );
+
+    Json(serde_json::json!({
+        "vendor": caps.vendor,
+        "manufacturer": mfr,
+        "model": caps.model,
+        "firmwareRev": caps.firmware_rev,
+        "imei": caps.imei,
+        "supportedLteBands": caps.supported_lte_bands,
+        "supportedNr5gBands": caps.supported_nr5g_bands,
+        "supportsCellLock": caps.supports_cell_lock,
+        "supportsQnwcfg": caps.supports_qnwcfg,
+        "supportsPdcMbn": caps.supports_pdc_mbn,
+        "supportsAbSlots": caps.supports_ab_slots,
+        "atPort": caps.at_port,
+        "version": ctx.app.version,
+    }))
+    .into_response()
+}
 
 pub async fn post_modem_refresh(State(ctx): State<HttpCtx>) -> Response {
     refresh_modem_snapshot(&ctx.app, Priority::Interactive, false).await;
@@ -198,10 +255,8 @@ pub async fn post_modem_imei(
 
     let current_imei = ctx.app.secrets.read().await.imei.clone();
     if !current_imei.is_empty() && validate_imei_luhn(&current_imei) && current_imei != imei {
-        ensure_uci_config_file("cellcore").await;
-        let _ = uci_set("cellcore.imei", "imei").await;
-        let _ = uci_set("cellcore.imei.previous", &current_imei).await;
-        let _ = uci_commit("cellcore").await;
+        let backup = serde_json::json!({ "previousImei": &current_imei });
+        let _ = save_json_atomic(IMEI_BACKUP_PATH, &backup, 0o600);
         ctx.app.secrets.write().await.previous_imei = Some(current_imei);
     }
 
@@ -251,7 +306,10 @@ pub async fn get_profiles(State(ctx): State<HttpCtx>) -> Response {
             .unwrap_or_default()
     };
     let (mbn_raw, autosel_raw, apn_raw) = (body(0), body(1), body(2));
-    let mbn_profiles = parse_mbn_list(&mbn_raw);
+    let mbn_profiles = match crate::mbn_trial::list_profiles_pdc().await {
+        Ok(list) if !list.is_empty() => list,
+        _ => parse_mbn_list(&mbn_raw),
+    };
     let mbn_auto_sel = parse_scalar_at_value(&autosel_raw, "+QMBNCFG:")
         .split(',')
         .next_back()
@@ -361,10 +419,10 @@ pub async fn post_mbn(State(ctx): State<HttpCtx>, Json(body): Json<MbnActionReq>
     if let Err(e) = crate::revert::refuse_while_pending(&ctx.app, None, crate::revert::TrialKind::Mbn) {
         return err_resp(StatusCode::CONFLICT, e);
     }
-    match ctx.app.smd.exec(action.command(), Priority::Interactive, Duration::from_secs(8)).await {
-        Ok(r) if r.ok => Json(serde_json::json!({ "status": "success", "response": r.body })).into_response(),
-        Ok(r) => err_resp(StatusCode::BAD_REQUEST, r.body),
-        Err(e) => err_resp(StatusCode::BAD_GATEWAY, e),
+    match crate::mbn_trial::apply_action(&ctx.app, &action).await {
+        Ok(body) => Json(serde_json::json!({ "status": "success", "response": body })).into_response(),
+        Err((true, e)) => err_resp(StatusCode::BAD_GATEWAY, e),
+        Err((false, e)) => err_resp(StatusCode::BAD_REQUEST, e),
     }
 }
 
@@ -405,15 +463,15 @@ pub(super) async fn post_mbn_trial(app: &AppState, action: crate::mbn_trial::Mbn
         }
     };
     let cmd = action.command();
-    let reply = match app.smd.exec(cmd.clone(), Priority::Interactive, Duration::from_secs(8)).await {
-        Ok(r) if r.ok => r.body,
-        Ok(r) => {
+    let reply = match crate::mbn_trial::apply_action(app, &action).await {
+        Ok(r) => r,
+        Err((false, msg)) => {
             if prepared {
                 crate::revert::abandon(app).await;
             }
-            return err_resp(StatusCode::BAD_REQUEST, format!("The modem refused {cmd}: {}. Nothing was changed", r.body.trim()));
+            return err_resp(StatusCode::BAD_REQUEST, format!("{msg}. Nothing was changed"));
         }
-        Err(e) => {
+        Err((true, msg)) => {
             // The reply was lost: the command may have taken effect. Keep it
             // on trial (without a restart) so the countdown puts the previous
             // selection back unless it is kept.
@@ -422,7 +480,7 @@ pub(super) async fn post_mbn_trial(app: &AppState, action: crate::mbn_trial::Mbn
                 t.partial = true;
             }
             let pending = crate::revert::arm(app, &["mbn"], secs, p, Stage::Window).await.unwrap_or_else(|_| crate::revert::pending_value(app));
-            let mut v = serde_json::json!({ "status": "error", "error": format!("{cmd} was not confirmed by the modem: {e}") });
+            let mut v = serde_json::json!({ "status": "error", "error": msg });
             v["pendingRevert"] = pending;
             return (StatusCode::BAD_GATEWAY, Json(v)).into_response();
         }

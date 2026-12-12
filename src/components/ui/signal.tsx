@@ -35,7 +35,7 @@ export function Figure({ value, decimals = 0 }: { value: number | null | undefin
   if (text.startsWith("−")) {
     return (
       <>
-        <span className="qm-neg">{"−"}</span>
+        <span className="og-neg">{"−"}</span>
         {text.slice(1)}
       </>
     );
@@ -72,7 +72,7 @@ export function Scale({
   const marks = [min, ...[...bounds].reverse(), max];
   return (
     <div
-      className={cn("qm-scale", !ticks && "!pb-0", className)}
+      className={cn("og-scale", !ticks && "!pb-0", className)}
       data-tone={tone}
       data-size={size}
       role="meter"
@@ -83,24 +83,24 @@ export function Scale({
       aria-valuetext={has ? `${value} ${unit}${tier ? `, ${TIER_LABEL[tier]}` : ""}` : "No reading"}
       style={{ "--v": fraction(metric, value) } as React.CSSProperties}
     >
-      <div className="qm-scale-track">
-        <div className="qm-scale-fill" />
+      <div className="og-scale-track">
+        <div className="og-scale-fill" />
         {bounds.map((b) => (
-          <i key={b} className="qm-scale-cut" style={{ left: pos(b) }} />
+          <i key={b} className="og-scale-cut" style={{ left: pos(b) }} />
         ))}
         {has && (
-          <div className="qm-scale-mark">
-            <i className="qm-scale-needle" />
+          <div className="og-scale-mark">
+            <i className="og-scale-needle" />
           </div>
         )}
         {peak != null && Number.isFinite(peak) && (
-          <div className="qm-scale-mark" style={{ "--v": fraction(metric, peak) } as React.CSSProperties}>
-            <i className="qm-scale-peak" />
+          <div className="og-scale-mark" style={{ "--v": fraction(metric, peak) } as React.CSSProperties}>
+            <i className="og-scale-peak" />
           </div>
         )}
       </div>
       {ticks && (
-        <div className="qm-scale-ticks" aria-hidden>
+        <div className="og-scale-ticks" aria-hidden>
           {marks.map((m) => (
             <span key={m} style={{ left: pos(m) }}>
               {fmtSigned(m)}
@@ -148,9 +148,9 @@ export function Readout({
           </span>
           <span className="ml-auto text-xs">{state}</span>
         </div>
-        <div className={cn("qm-fig qm-fig-md", missing && "text-muted")}>
+        <div className={cn("og-fig og-fig-md", missing && "text-muted")}>
           <Figure value={value} />
-          {!missing && <span className="qm-unit ml-1 text-xs">{unit}</span>}
+          {!missing && <span className="og-unit ml-1 text-xs">{unit}</span>}
         </div>
         <Scale metric={metric} value={value} peak={peak} className="mt-3" />
       </div>
@@ -159,9 +159,9 @@ export function Readout({
   return (
     <div className={className}>
       <div className="flex items-end gap-4">
-        <div className={cn("qm-fig", size === "2xl" ? "qm-fig-2xl" : "qm-fig-xl", missing && "text-muted")}>
+        <div className={cn("og-fig", size === "2xl" ? "og-fig-2xl" : "og-fig-xl", missing && "text-muted")}>
           <Figure value={value} />
-          {!missing && <span className={cn("qm-unit ml-2", size === "2xl" && "text-lg")}>{unit}</span>}
+          {!missing && <span className={cn("og-unit ml-2", size === "2xl" && "text-lg")}>{unit}</span>}
         </div>
         <div className="ml-auto grid justify-items-end gap-0.5 pb-0.5 text-right text-xs text-muted">
           <span className={size === "2xl" ? "text-md" : "text-sm"}>{state}</span>
@@ -170,7 +170,7 @@ export function Readout({
           </span>
           {peak != null && Number.isFinite(peak) && (
             <span>
-              Peak <span className="qm-fig text-ink">{fmtSigned(peak)}</span>
+              Peak <span className="og-fig text-ink">{fmtSigned(peak)}</span>
             </span>
           )}
           {trend && <span>{trend}</span>}
@@ -184,7 +184,7 @@ export function Readout({
 /** One antenna port as a thin bar on the RSRP range. `weak` marks the chain that lags the others. */
 export function PortBar({ rsrp, weak = false, className }: { rsrp: number | null | undefined; weak?: boolean; className?: string }) {
   return (
-    <div className={cn("qm-meter", className)} data-thin="" data-tone={rsrp == null ? "muted" : weak ? "warn" : "good"} style={{ "--v": fraction("rsrp", rsrp) } as React.CSSProperties} aria-hidden>
+    <div className={cn("og-meter", className)} data-thin="" data-tone={rsrp == null ? "muted" : weak ? "warn" : "good"} style={{ "--v": fraction("rsrp", rsrp) } as React.CSSProperties} aria-hidden>
       <i />
     </div>
   );

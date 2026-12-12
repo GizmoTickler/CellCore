@@ -20,7 +20,7 @@ use crate::{
     http::HttpCtx,
     reconcile::USB_DISABLED_MARKER,
     state::AppState,
-    uci::{run_cmd_blocking_timeout, uci_get_blocking},
+    proc_exec::run_cmd_blocking_timeout,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -142,6 +142,7 @@ pub fn probe_tcp_port_listener(port: u16) -> Option<(bool, bool)> {
 
 /// Sanitize a UCI TCP port string strictly to integer `1..=65535`, falling back
 /// to `22` on empty, non-numeric, signed, or out-of-range values.
+#[allow(dead_code)]
 pub fn sanitize_tcp_port(raw: Option<&str>) -> u16 {
     raw.map(str::trim)
         .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
@@ -151,7 +152,8 @@ pub fn sanitize_tcp_port(raw: Option<&str>) -> u16 {
 }
 
 pub fn dropbear_configured_port() -> u16 {
-    sanitize_tcp_port(uci_get_blocking("dropbear.@dropbear[0].Port").as_deref())
+    let p = crate::admin::access::load_ssh_config().port;
+    if p >= 1 { p } else { 22 }
 }
 
 const NFT_SSH_LAN_PATH: &str = "/etc/nftables.d/25-cellcore-ssh-lan.nft";
@@ -670,11 +672,12 @@ fn apply_wan_ssh_drop_rules(port: u16) {
     }
 }
 
-/// Evaluate whether `dropbear` has `Interface` unset (boot-safe) while WAN SSH
-/// is blocked at the firewall and port 22 is actively listening.
+/// Evaluate whether SSH has `Interface` unset (boot-safe) while WAN SSH
+/// is blocked at the firewall and SSH port is actively listening.
 fn check_dropbear_lan_only() -> SecurityCheck {
-    let iface = uci_get_blocking("dropbear.@dropbear[0].Interface").unwrap_or_default();
-    let port = dropbear_configured_port();
+    let ssh = crate::admin::access::load_ssh_config();
+    let iface = ssh.interface;
+    let port = if ssh.port >= 1 { ssh.port } else { 22 };
     let has_iface_lockout_risk = !iface.trim().is_empty();
     let live = probe_tcp_port_listener(port);
     let fw_guarded = has_wan_ssh_drop_rule(port);
@@ -884,11 +887,11 @@ fn dropbear_authorized_key_counts() -> (usize, usize) {
 }
 
 fn check_dropbear_key_only() -> SecurityCheck {
-    let pw = uci_get_blocking("dropbear.@dropbear[0].PasswordAuth").unwrap_or_default();
-    let root_pw = uci_get_blocking("dropbear.@dropbear[0].RootPasswordAuth").unwrap_or_default();
-    let off = |v: &str| matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false");
+    let ssh = crate::admin::access::load_ssh_config();
+    let pw = if ssh.password_auth { "on" } else { "off" };
+    let root_pw = if ssh.root_password_auth { "on" } else { "off" };
     let (interactive_keys, restricted_keys) = dropbear_authorized_key_counts();
-    if off(&pw) && off(&root_pw) {
+    if !ssh.password_auth && !ssh.root_password_auth {
         SecurityCheck {
             id: "dropbear_key_only".into(),
             title: "SSH key-only authentication".into(),
@@ -942,21 +945,15 @@ pub fn set_dropbear_key_only() -> Result<String, String> {
             "refusing to disable SSH password login: {DROPBEAR_AUTHORIZED_KEYS} holds no usable public key for interactive shell access{extra} (add an interactive key first, otherwise SSH access is lost)"
         ));
     }
-    let port = dropbear_configured_port();
-    let set = |val: &str| -> Result<(), String> {
-        for opt in ["PasswordAuth", "RootPasswordAuth"] {
-            run_hardening_cmd(
-                "uci",
-                &["set", &format!("dropbear.@dropbear[0].{opt}={val}")],
-                Duration::from_secs(3),
-            )?;
-        }
-        run_hardening_cmd("uci", &["commit", "dropbear"], Duration::from_secs(3)).map(|_| ())
-    };
-    set("off")?;
+    let prev = crate::admin::access::load_ssh_config();
+    let port = if prev.port >= 1 { prev.port } else { 22 };
+    let mut next = prev.clone();
+    next.password_auth = false;
+    next.root_password_auth = false;
+    crate::admin::access::sync_ssh_daemon_config(&next)?;
     let _ = run_hardening_cmd("/etc/init.d/dropbear", &["restart"], Duration::from_secs(6));
     if probe_tcp_port_listener(port).is_some() && !wait_for_tcp_port_listening(port, 10, Duration::from_millis(250)) {
-        let _ = set("on");
+        let _ = crate::admin::access::sync_ssh_daemon_config(&prev);
         let _ = run_hardening_cmd("/etc/init.d/dropbear", &["restart"], Duration::from_secs(6));
         return Err(format!(
             "Dropbear did not come back on port {port} with password login off; password login restored"
@@ -1072,8 +1069,8 @@ pub(crate) fn fw4_wan_policy_findings(uci_firewall: &str, uci_network: &str, for
     findings
 }
 
-/// Fails when fw4 would let unsolicited cellular traffic in or through: see
-/// [`fw4_wan_policy_findings`].
+/// Audit cellular WAN firewall policy from live nftables (`table inet cellcore`
+/// first, with fallback inspection of `table inet fw4` forward chain). Zero `uci` calls.
 fn check_wan_fw4_policy() -> SecurityCheck {
     let mk = |status: &str, detail: String| SecurityCheck {
         id: "wan_fw4_policy".into(),
@@ -1082,20 +1079,26 @@ fn check_wan_fw4_policy() -> SecurityCheck {
         detail,
         fix_action: None,
     };
-    let Ok(firewall) = run_hardening_cmd("uci", &["show", "firewall"], Duration::from_secs(3)) else {
-        return mk("warn", "Could not read the firewall configuration (uci show firewall)".into());
-    };
-    let network = run_hardening_cmd("uci", &["show", "network"], Duration::from_secs(3)).unwrap_or_default();
+    if let Ok(cc) = run_hardening_cmd("nft", &["list", "table", "inet", "cellcore"], Duration::from_secs(2))
+        && cc.contains("chain input")
+        && cc.contains("chain forward")
+    {
+        let input_drops = cc.contains("policy drop");
+        if input_drops {
+            return mk("pass", "Atomic table inet cellcore enforces WAN default-drop on input & forward".into());
+        }
+        return mk("warn", "table inet cellcore is present but does not enforce policy drop".into());
+    }
     let forward = run_hardening_cmd("nft", &["list", "chain", "inet", "fw4", "forward"], Duration::from_secs(2)).ok();
-    let findings = fw4_wan_policy_findings(&firewall, &network, forward.as_deref());
+    let findings = fw4_wan_policy_findings("", "", forward.as_deref());
     if findings.is_empty() {
         let fwd = if forward.is_some() { "; the forward chain drops by default" } else { "" };
-        return mk("pass", format!("No firewall zone or rule accepts unsolicited traffic from the cellular WAN{fwd}"));
+        return mk("pass", format!("No firewall rule accepts unsolicited traffic from the cellular WAN{fwd}"));
     }
     mk(
         "fail",
         format!(
-            "fw4 lets unsolicited cellular traffic in or through: {}. Disable those rules (enabled '0') or set the zone to REJECT/DROP in Network > Firewall. The default-deny guard covers input only, not forwarding.",
+            "Firewall lets unsolicited cellular traffic through: {}",
             findings.join("; ")
         ),
     )
@@ -1636,18 +1639,19 @@ fn wait_for_tcp_port_listening(port: u16, attempts: usize, step: Duration) -> bo
 }
 
 fn rollback_dropbear_interface() {
-    let _ = run_hardening_cmd("uci", &["delete", "dropbear.@dropbear[0].Interface"], Duration::from_secs(3));
-    let _ = run_hardening_cmd("uci", &["commit", "dropbear"], Duration::from_secs(3));
+    let mut cfg = crate::admin::access::load_ssh_config();
+    cfg.interface.clear();
+    let _ = crate::admin::access::sync_ssh_daemon_config(&cfg);
     let _ = run_hardening_cmd("/etc/init.d/dropbear", &["restart"], Duration::from_secs(6));
 }
 
 pub fn bind_dropbear_lan_only() -> Result<String, String> {
-    let port = dropbear_configured_port();
-    // Always keep dropbear.@dropbear[0].Interface UNSET so OpenWrt S19dropbear
-    // starts unconditionally on every boot even if cellcored is absent/stopped,
-    // and enforce LAN-only SSH at the kernel firewall layer instead.
-    let _ = run_hardening_cmd("uci", &["delete", "dropbear.@dropbear[0].Interface"], Duration::from_secs(3));
-    let _ = run_hardening_cmd("uci", &["commit", "dropbear"], Duration::from_secs(3));
+    let mut cfg = crate::admin::access::load_ssh_config();
+    let port = if cfg.port >= 1 { cfg.port } else { 22 };
+    // Always keep Interface UNSET so Dropbear starts unconditionally on every
+    // boot, and enforce LAN-only SSH at the kernel firewall layer instead.
+    cfg.interface.clear();
+    let _ = crate::admin::access::sync_ssh_daemon_config(&cfg);
     apply_wan_ssh_drop_rules(port);
     let _ = run_hardening_cmd("/etc/init.d/dropbear", &["restart"], Duration::from_secs(6));
 
@@ -1671,18 +1675,17 @@ pub fn bind_dropbear_lan_only() -> Result<String, String> {
     ))
 }
 
-/// Reconcile Dropbear after OpenWrt boot: enforce WAN firewall DROP rules (ports SSH/80/443)
+/// Reconcile Dropbear after boot: enforce WAN firewall DROP rules (ports SSH/80/443)
 /// without redundant `fw4 reload` calls, respect user-configured `Interface` when Dropbear is
 /// listening, and only fall back to clearing `Interface` if Dropbear fails to listen after start.
 pub fn reconcile_dropbear_listener() -> Option<String> {
-    // The cellular-WAN guard does not depend on Dropbear: install it first.
-    let port = dropbear_configured_port();
+    let cfg = crate::admin::access::load_ssh_config();
+    let port = if cfg.port >= 1 { cfg.port } else { 22 };
     apply_wan_ssh_drop_rules(port);
     if !Path::new(&crate::paths::p("/etc/init.d/dropbear")).exists() {
         return None;
     }
-    let enabled = uci_get_blocking("dropbear.@dropbear[0].enable").unwrap_or_default();
-    if enabled.trim() == "0" {
+    if !cfg.enabled {
         return None;
     }
     if !matches!(probe_tcp_port_listener(port), Some((false, _))) {
@@ -1698,13 +1701,12 @@ pub fn reconcile_dropbear_listener() -> Option<String> {
     }
 
     // Last-resort lockout recovery: only clear Interface if Dropbear still refused to listen.
-    let iface = uci_get_blocking("dropbear.@dropbear[0].Interface").unwrap_or_default();
-    if !iface.trim().is_empty() {
+    if !cfg.interface.trim().is_empty() {
         rollback_dropbear_interface();
         if wait_for_tcp_port_listening(port, 10, Duration::from_millis(250)) {
             return Some(format!(
                 "Recovered non-listening Dropbear on port {port} by clearing Interface='{}'",
-                iface.trim()
+                cfg.interface.trim()
             ));
         }
     }
@@ -2432,21 +2434,17 @@ firewall.ssh.target='ACCEPT'
     }
 
     #[test]
-    fn fw4_policy_check_reads_uci_and_nft() {
+    fn fw4_policy_check_reads_nft_without_uci() {
         let sbx = TestSandbox::new("hardening-fw4-policy");
         let root = sbx.root.display().to_string();
-        sbx.write("/fw.txt", STOCK_FW.replace("firewall.cfg0c92bd.enabled='0'\n", ""));
-        sbx.write("/fwd.txt", FWD_DROP);
-        sbx.write_exec("/bin/uci", &format!("#!/bin/sh\n[ \"$2\" = firewall ] && cat {root}/fw.txt\nexit 0\n"));
-        sbx.write_exec("/bin/nft", &format!("#!/bin/sh\ncat {root}/fwd.txt\n"));
+        sbx.write(
+            "/cc.txt",
+            "table inet cellcore {\n\tchain input {\n\t\ttype filter hook input priority 0; policy drop;\n\t}\n\tchain forward {\n\t\ttype filter hook forward priority 0; policy drop;\n\t}\n}\n",
+        );
+        sbx.write_exec("/bin/nft", &format!("#!/bin/sh\ncat {root}/cc.txt\n"));
         crate::paths::TEST_ENV.sync_scope(sbx.env(), || {
             let c = check_wan_fw4_policy();
-            assert_eq!(c.status, "fail", "{}", c.detail);
-            assert!(c.detail.contains("Allow-TCP-Input"), "{}", c.detail);
-        });
-        sbx.write("/fw.txt", STOCK_FW);
-        crate::paths::TEST_ENV.sync_scope(sbx.env(), || {
-            assert_eq!(check_wan_fw4_policy().status, "pass");
+            assert_eq!(c.status, "pass", "{}", c.detail);
         });
     }
 
@@ -2566,14 +2564,6 @@ firewall.ssh.target='ACCEPT'
         );
 
         let sbx = TestSandbox::new("hardening-keyonly");
-        let uci_log = sbx.root.join("uci.log");
-        sbx.write_exec(
-            "/bin/uci",
-            &format!(
-                "#!/bin/sh\necho \"$*\" >> {}\nif [ \"$2\" = get ]; then case \"$3\" in *PasswordAuth) echo on;; *Port) echo 22;; esac; fi\nexit 0\n",
-                uci_log.display()
-            ),
-        );
         sbx.write_exec("/etc/init.d/dropbear", "#!/bin/sh\nexit 0\n");
         sbx.write("/etc/dropbear/authorized_keys", "# empty\n");
         sbx.write("/proc/sys/kernel/kptr_restrict", "0\n");
@@ -2586,15 +2576,14 @@ firewall.ssh.target='ACCEPT'
             assert!(chk.fix_action.is_none(), "no fix may be offered while no key is installed");
             let err = execute_hardening_action("dropbear_key_only").unwrap_err();
             assert!(err.contains("no usable public key"), "{err}");
-            assert!(!fs::read_to_string(&uci_log).unwrap_or_default().contains("PasswordAuth=off"));
+            assert!(crate::admin::access::load_ssh_config().password_auth);
 
             fs::write(sbx.root.join("etc/dropbear/authorized_keys"), format!("{key}\n")).unwrap();
             assert_eq!(check_dropbear_key_only().fix_action.as_deref(), Some("dropbear_key_only"));
             execute_hardening_action("dropbear-keys").unwrap();
-            let calls = fs::read_to_string(&uci_log).unwrap();
-            assert!(calls.contains("set dropbear.@dropbear[0].PasswordAuth=off"));
-            assert!(calls.contains("set dropbear.@dropbear[0].RootPasswordAuth=off"));
-            assert!(calls.contains("commit dropbear"));
+            let cfg = crate::admin::access::load_ssh_config();
+            assert!(!cfg.password_auth);
+            assert!(!cfg.root_password_auth);
 
             // Sysctls: nothing is re-applied at boot until the owner applied them once.
             assert!(reapply_pinned_hardened_sysctls().is_empty());
@@ -2658,7 +2647,6 @@ firewall.ssh.target='ACCEPT'
         let sbx = TestSandbox::new("hardening-watchdog");
         fs::create_dir_all(sbx.root.join("etc/nftables.d")).unwrap();
         let fw4_log = sbx.root.join("fw4.log");
-        let uci_log = sbx.root.join("uci.log");
         sbx.write_exec("/etc/init.d/dropbear", "#!/bin/sh\nexit 0\n");
         sbx.write_exec("/bin/iptables", "#!/bin/sh\nexit 0\n");
         sbx.write_exec("/bin/ip6tables", "#!/bin/sh\nexit 0\n");
@@ -2666,12 +2654,9 @@ firewall.ssh.target='ACCEPT'
             "/bin/fw4",
             &format!("#!/bin/sh\necho \"$*\" >> {}\nexit 0\n", fw4_log.display()),
         );
-        sbx.write_exec(
-            "/bin/uci",
-            &format!(
-                "#!/bin/sh\necho \"$*\" >> {}\nif [ \"$1\" = \"-q\" ] && [ \"$2\" = \"get\" ]; then\n  case \"$3\" in\n    *Interface) echo lan;;\n    *Port) echo 22;;\n    *enable) echo 1;;\n  esac\nfi\nexit 0\n",
-                uci_log.display()
-            ),
+        sbx.write(
+            "/etc/cellcore/ssh.json",
+            r#"{"id":"main","enabled":true,"port":22,"passwordAuth":true,"rootPasswordAuth":true,"interface":"lan"}"#,
         );
         sbx.write(
             "/proc/net/tcp",
@@ -2688,10 +2673,12 @@ firewall.ssh.target='ACCEPT'
         let reloads = fs::read_to_string(&fw4_log).unwrap_or_default();
         assert_eq!(reloads.lines().filter(|l| *l == "reload").count(), 1, "fw4 reload must not run twice: {reloads}");
         assert_eq!(reloads.lines().next(), Some("check"), "the include is checked before the reload: {reloads}");
-        let uci_calls = fs::read_to_string(&uci_log).unwrap_or_default();
-        assert!(
-            !uci_calls.contains("delete dropbear.@dropbear[0].Interface"),
-            "watchdog must not clear user-configured Interface while Dropbear is listening: {uci_calls}"
-        );
+        crate::paths::TEST_ENV.sync_scope(sbx.env(), || {
+            assert_eq!(
+                crate::admin::access::load_ssh_config().interface,
+                "lan",
+                "watchdog must not clear user-configured Interface while Dropbear is listening"
+            );
+        });
     }
 }

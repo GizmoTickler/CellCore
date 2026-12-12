@@ -8,9 +8,11 @@ mod auth;
 mod cli;
 mod dataplane;
 mod firmware_ab;
+mod hal;
 mod handlers;
 mod hardening;
 mod http;
+mod legacy_uci_import;
 mod mbn_trial;
 mod ipc;
 mod netlink;
@@ -19,6 +21,7 @@ mod ota;
 mod overlay;
 mod parsers;
 mod paths;
+mod proc_exec;
 mod profiles;
 mod qmi;
 mod reconcile;
@@ -34,7 +37,6 @@ mod tokens;
 mod totp;
 mod tower_finder;
 mod tz;
-mod uci;
 #[cfg(test)]
 mod fakeat;
 mod radio;
@@ -161,10 +163,14 @@ fn detect_loopback_mgmt_ipv4s() -> Vec<std::net::Ipv4Addr> {
 }
 
 fn detect_lan_ipv4() -> Option<std::net::Ipv4Addr> {
-    netlink::get_iface_ipv4("br-lan").or_else(|| {
-        uci::uci_get_blocking("network.lan.ipaddr")
-            .and_then(|s| s.trim().parse::<std::net::Ipv4Addr>().ok())
-    })
+    netlink::get_iface_ipv4("br-lan")
+        .or_else(|| netlink::get_iface_ipv4("eth0"))
+        .or_else(|| {
+            dataplane::dhcp_lan::load_network_config()
+                .lan_ip
+                .parse::<std::net::Ipv4Addr>()
+                .ok()
+        })
 }
 
 fn resolve_listen_addrs(
@@ -369,10 +375,35 @@ async fn async_main() {
     let http_addrs = resolve_listen_addrs("QM_HTTP_ADDR", detected_lan, &loopback_mgmt, 80);
     let enforce_uhttpd_loopback = https_addrs.iter().any(|a| a.port() == 443);
 
+    // 0. One-shot pure-Rust migration from legacy /etc/config/* (if present and JSON stores missing),
+    //    followed by non-destructive kernel LAN/static-route snapshot & diff-only AF_NETLINK reconcile.
+    let imported = tokio::task::spawn_blocking(|| {
+        let imported = legacy_uci_import::run_one_shot_import();
+        let net_cfg = dataplane::dhcp_lan::ensure_network_snapshot();
+        if let Err(e) = dataplane::dhcp_lan::reconcile_lan_netlink(&net_cfg) {
+            eprintln!("cellcored: LAN netlink reconcile warning: {e}");
+        }
+        imported
+    })
+    .await
+    .unwrap_or_default();
+    if !imported.is_empty() {
+        eprintln!("cellcored: migrated legacy UCI configs to /etc/cellcore/*.json: {}", imported.join(", "));
+    }
+
     let report = tokio::task::spawn_blocking(move || run_boot_reconcile(enforce_uhttpd_loopback))
         .await
         .unwrap_or_default();
-    let _ = handlers::repair_qcmap_wwan_uci_for_existing_xml_profiles().await;
+
+    // Activate atomic `table inet cellcore` firewall and embedded pure-Rust DHCPv4 server.
+    {
+        let fw_cfg = dataplane::firewall_nft::load_firewall_config();
+        let fw_rt = dataplane::firewall_nft::current_runtime_context();
+        if let Err(e) = dataplane::firewall_nft::apply_firewall_atomic(&fw_cfg, fw_rt).await {
+            eprintln!("cellcored: initial firewall apply warning: {e}");
+        }
+        let _dhcp_task = dataplane::dhcp_lan::spawn_dhcpv4_server();
+    }
 
     let smd_dev = paths::smd_device();
     let www_dir = PathBuf::from(env::var("QM_WWW_DIR").unwrap_or_else(|_| paths::p("/www")));

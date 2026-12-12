@@ -9,6 +9,7 @@ library only; nothing outside a temp directory is written.
 import gzip
 import hashlib
 import io
+import json
 import os
 import subprocess
 import sys
@@ -20,6 +21,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 FEED_TOOLS = os.path.join(HERE, "..", "feed")
 BUILD_IPK = os.path.join(FEED_TOOLS, "build_ipk.py")
 BUILD_FEED = os.path.join(FEED_TOOLS, "build_feed.py")
+BUILD_BUNDLE = os.path.join(FEED_TOOLS, "build_bundle.py")
+USIGN_X64 = os.path.join(FEED_TOOLS, "usign_x64")
+INIT_DIR = os.path.normpath(os.path.join(HERE, "..", "..", "packaging", "init"))
 
 
 def run(*args, env=None):
@@ -230,6 +234,94 @@ class FeedTools(unittest.TestCase):
         res = run(BUILD_FEED, feed, bad)
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("unsafe ipk filename", res.stderr)
+
+    def _make_cellcore_pkg(self, base, version="4.2.0-1"):
+        os.makedirs(os.path.join(base, "CONTROL"))
+        os.makedirs(os.path.join(base, "root", "usr", "sbin"))
+        os.makedirs(os.path.join(base, "root", "usr", "bin"))
+        os.makedirs(os.path.join(base, "root", "etc", "init.d"))
+        os.makedirs(os.path.join(base, "root", "www"))
+        with open(os.path.join(base, "CONTROL", "control"), "w") as fh:
+            fh.write("Package: sdxpinn-cellcore\nVersion: %s\nArchitecture: sdxpinn\nDescription: CellCore\n" % version)
+        with open(os.path.join(base, "root", "usr", "sbin", "cellcored"), "wb") as fh:
+            fh.write(b"\x7fELF" + version.encode() + b"\0" * 32)
+        os.symlink("../sbin/cellcored", os.path.join(base, "root", "usr", "bin", "cellctl"))
+        os.symlink("cellcored", os.path.join(base, "root", "usr", "sbin", "r10-modem-ctl"))
+        with open(os.path.join(base, "root", "etc", "init.d", "cellcored"), "wb") as fh:
+            fh.write(b"#!/bin/sh /etc/rc.common\r\nSTART=95\r\n")
+        with open(os.path.join(base, "root", "www", "login.html"), "wb") as fh:
+            fh.write(b"<html>CellCore</html>\n")
+
+    def test_universal_bundle_is_reproducible_signed_and_contains_multi_init(self):
+        pkg = os.path.join(self.dir, "cc-pkg")
+        self._make_cellcore_pkg(pkg, "4.2.0-1")
+
+        # Generate an ephemeral usign keypair if usign_x64 is runnable on this host.
+        key_sec = os.path.join(self.dir, "test.sec")
+        key_pub = os.path.join(self.dir, "test.pub")
+        sign_args = []
+        can_sign = os.path.isfile(USIGN_X64) and os.access(USIGN_X64, os.X_OK)
+        if can_sign:
+            kg = subprocess.run([USIGN_X64, "-G", "-s", key_sec, "-p", key_pub], capture_output=True, text=True)
+            if kg.returncode == 0:
+                sign_args = ["--usign", USIGN_X64, "--usign-key", key_sec]
+            else:
+                can_sign = False
+
+        out_a = os.path.join(self.dir, "bundle-a")
+        out_b = os.path.join(self.dir, "bundle-b")
+        for out_dir in (out_a, out_b):
+            res = run(
+                BUILD_BUNDLE, pkg, "--out", out_dir, "--init-dir", INIT_DIR,
+                *sign_args, env={"SOURCE_DATE_EPOCH": "1700000000"},
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+        ba = os.path.join(out_a, "cellcore-4.2.0-1-aarch64-musl.tar.gz")
+        bb = os.path.join(out_b, "cellcore-4.2.0-1-aarch64-musl.tar.gz")
+        with open(ba, "rb") as fa, open(bb, "rb") as fb:
+            self.assertEqual(fa.read(), fb.read(), "bundle must be byte-identical for identical inputs")
+
+        with tarfile.open(ba, "r:gz") as tar:
+            names = tar.getnames()
+            self.assertIn("manifest.json", names)
+            self.assertIn("usr/sbin/cellcored", names)
+            self.assertIn("usr/bin/cellctl", names)
+            self.assertIn("usr/sbin/r10-modem-ctl", names)
+            self.assertIn("etc/init.d/cellcored", names)
+            self.assertIn("etc/systemd/system/cellcored.service", names)
+            self.assertIn("etc/init.d/S99cellcored", names)
+            self.assertIn("www/login.html", names)
+
+            manifest_bytes = tar.extractfile("manifest.json").read()
+            manifest = json.loads(manifest_bytes.decode("utf-8"))
+            self.assertEqual(manifest["schema"], 1)
+            self.assertEqual(manifest["version"], "4.2.0-1")
+            self.assertEqual(manifest["arch"], "aarch64-musl")
+            bin_bytes = tar.extractfile("usr/sbin/cellcored").read()
+            self.assertEqual(manifest["binarySha256"], hashlib.sha256(bin_bytes).hexdigest())
+            self.assertNotIn(b"\r", tar.extractfile("etc/init.d/cellcored").read())
+
+            if can_sign:
+                self.assertIn("manifest.json.sig", names)
+                sig_bytes = tar.extractfile("manifest.json.sig").read()
+                m_file = os.path.join(self.dir, "m.json")
+                s_file = os.path.join(self.dir, "m.json.sig")
+                with open(m_file, "wb") as fh:
+                    fh.write(manifest_bytes)
+                with open(s_file, "wb") as fh:
+                    fh.write(sig_bytes)
+                vr = subprocess.run([USIGN_X64, "-V", "-m", m_file, "-x", s_file, "-p", key_pub], capture_output=True, text=True)
+                self.assertEqual(vr.returncode, 0, vr.stderr)
+
+        # Stage into a feed with build_feed.py --bundle and verify N-1 retention.
+        feed = os.path.join(self.dir, "bundle-feed")
+        os.makedirs(feed)
+        with open(os.path.join(feed, "Packages"), "w") as fh:
+            fh.write("")
+        res = run(BUILD_FEED, "--bundle", ba, feed)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue(os.path.isfile(os.path.join(feed, "cellcore-4.2.0-1-aarch64-musl.tar.gz")))
 
 
 if __name__ == "__main__":

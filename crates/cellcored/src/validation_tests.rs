@@ -178,10 +178,9 @@ async fn ping_targets_cannot_inject_arguments() {
 
 #[tokio::test]
 async fn profile_delete_of_a_missing_index_is_404() {
-    // A fake `uci` that knows exactly one profile (index 0): index 999 is
-    // missing because the tool says so, not because uci is absent on the host.
+    // Seed profiles.json with one profile (index 0): index 999 is missing -> 404.
     let (t, sbx) = setup_sandboxed("prof", None).await;
-    sbx.show(PROFILE0);
+    sbx.seed_profiles(&profile0());
     let (s, v) = send(&t, Method::DELETE, "/api/v1/cellular/profiles?index=999", Value::Null).await;
     assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
     // Valid fields + missing index -> 404
@@ -256,136 +255,55 @@ async fn empty_at_command_is_a_client_error() {
     assert!(s.is_client_error(), "missing command: {s} {v}");
 }
 
-/// Streams `total` bytes: the first chunk now, the rest after `pause`.
-fn slow_body(total: usize, pause: Duration) -> Body {
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(2);
-    tokio::spawn(async move {
-        let first = 64 * 1024;
-        let _ = tx.send(Ok(vec![0u8; first].into())).await;
-        tokio::time::sleep(pause).await;
-        let _ = tx.send(Ok(vec![0u8; total - first].into())).await;
-    });
-    Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|v| (v, rx)) }))
-}
-
-/// The archive-upload slot is one process-wide permit: tests that upload
-/// archives take this lock so they never see each other's upload as busy.
-static ARCHIVE_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-async fn send_slow(t: &T, uri: &str, total: usize, pause: Duration, authed: bool) -> (StatusCode, Value) {
-    let req = request(t, Method::POST, uri, slow_body(total, pause), Some(total), authed);
-    let resp = tower::ServiceExt::oneshot(t.router.clone(), req).await.unwrap();
-    let status = resp.status();
-    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
-    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
-}
-
-#[tokio::test(start_paused = true)]
-async fn archive_upload_gets_a_size_appropriate_body_deadline() {
-    let _serial = ARCHIVE_TESTS.lock().await;
-    let t = setup("upload").await;
-    // 3 MiB arriving over 20 s (~1.3 Mbit/s): longer than the generic 15 s body
-    // deadline, well within a deadline sized for 3 MiB. The body is read in full
-    // and judged on its content (not gzip), not cut off.
-    let total = 3 * 1024 * 1024;
-    let (s, v) = send_slow(&t, "/api/v1/admin/backup/inspect", total, Duration::from_secs(20), true).await;
-    assert_eq!(s, StatusCode::BAD_REQUEST);
-    assert_eq!(v["error"], "Not a .tar.gz backup", "upload was cut off by the body deadline: {v}");
-    let (s, v) = send_slow(&t, "/api/v1/admin/backup/restore?confirm=RESTORE", total, Duration::from_secs(20), true).await;
-    assert_eq!(v["error"], "Not a .tar.gz backup", "{s} {v}");
-
-    // other routes keep the generic deadline
-    let (s, v) = send_slow(&t, "/api/v1/system/settings", 128 * 1024, Duration::from_secs(20), true).await;
-    assert!(s.is_client_error() && v["status"] != "success", "slow body on a generic route was accepted: {s} {v}");
-    // unauthenticated requests never get the longer deadline (refused before the body is read)
-    let (s, _) = send_slow(&t, "/api/v1/admin/backup/inspect", total, Duration::from_secs(20), false).await;
-    assert_eq!(s, StatusCode::UNAUTHORIZED);
-}
-
-#[tokio::test]
-async fn archive_uploads_are_capped_at_4_mib_and_run_one_at_a_time() {
-    let _serial = ARCHIVE_TESTS.lock().await;
-    let t = setup("upload-mem").await;
-    assert_eq!(crate::admin::backup::MAX_ARCHIVE, 4 * 1024 * 1024);
-    // Over the cap: refused, never buffered.
-    let total = crate::admin::backup::MAX_ARCHIVE + 1;
-    let (s, _) = send_slow(&t, "/api/v1/admin/backup/inspect", total, Duration::from_millis(1), true).await;
-    assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
-    // While another upload holds the slot, a second one is refused before its body is read.
-    {
-        let _busy = crate::admin::backup::ARCHIVE_UPLOADS.try_acquire().unwrap();
-        for uri in ["/api/v1/admin/backup/inspect", "/api/v1/admin/backup/restore?confirm=RESTORE"] {
-            let (s, v) = send_slow(&t, uri, 128 * 1024, Duration::from_millis(1), true).await;
-            assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{uri}: {v}");
-        }
-    }
-    // The slot is released after each request.
-    let (s, v) = send_slow(&t, "/api/v1/admin/backup/inspect", 128 * 1024, Duration::from_millis(1), true).await;
-    assert_eq!((s, v["error"].as_str()), (StatusCode::BAD_REQUEST, Some("Not a .tar.gz backup")));
-    let (s, v) = send_slow(&t, "/api/v1/admin/backup/inspect", 128 * 1024, Duration::from_millis(1), true).await;
-    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
-}
-
-#[tokio::test(start_paused = true)]
-async fn archive_upload_deadline_is_still_bounded() {
-    let _serial = ARCHIVE_TESTS.lock().await;
-    let t = setup("upload-cap").await;
-    // 1 MiB declared, but the client stalls for 10 minutes: cut off
-    let (s, v) = send_slow(&t, "/api/v1/admin/backup/inspect", 1024 * 1024, Duration::from_secs(600), true).await;
-    assert!(s.is_client_error(), "{s}");
-    assert_ne!(v["error"], "Not a .tar.gz backup", "a stalled upload must hit the deadline: {v}");
-}
+// Raw /etc tarball upload tests removed in v4.2.0: admin/backup.rs was replaced by
+// appbackup.rs declarative JSON backup/preview/apply under /api/v1/system/config-backup/*.
 
 // ─────────────── radio safety, profiles, cell lock (4.1.1 re-review) ───────────────
 
 use crate::fakeat::{Fail, FakeModem, Radio};
 
-/// Per-test sandbox: a file root and a bin dir holding a fake `uci`.
+/// Per-test sandbox: a file root and a bin dir.
 struct Sandbox {
     dir: std::path::PathBuf,
 }
 
-const PROFILE0: &str = "cellprofiles.@profile[0]=profile\n\
-cellprofiles.@profile[0].name='TMO'\n\
-cellprofiles.@profile[0].iccid='89012600000000000017'\n\
-cellprofiles.@profile[0].apn='fast.t-mobile.com'\n";
+fn profile0() -> Value {
+    json!([{
+        "index": 0,
+        "name": "TMO",
+        "iccid": "89012600000000000017",
+        "imei": "",
+        "apn": "fast.t-mobile.com",
+        "pdp_type": "IPV4V6",
+        "lte_bands": "",
+        "sa_nr5g_bands": "",
+        "nsa_nr5g_bands": "",
+        "network_type": "LTE:NR5G",
+        "ttl": "0",
+        "mobile_provider": "Other",
+        "mbn_profile": "",
+        "paused": "0"
+    }])
+}
 
 impl Sandbox {
     fn new(tag: &str) -> (Sandbox, TestEnv) {
         let dir = std::env::temp_dir().join(format!("qm-sbx-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("root/etc/config")).unwrap();
+        std::fs::create_dir_all(dir.join("root/etc/cellcore")).unwrap();
         std::fs::create_dir_all(dir.join("bin")).unwrap();
-        let d = dir.display();
-        // `uci show` answers from show.txt; show_mode makes it fail like the
-        // real tool ("Entry not found" for a missing config, anything else is
-        // an error). Every call is logged one per line.
-        let script = format!(
-            "#!/bin/sh\nD='{d}'\nprintf '%s\\n' \"$*\" >> \"$D/uci.log\"\n[ \"$1\" = -q ] && shift\n\
-case \"$1\" in\n\
-  show) case \"$(cat \"$D/show_mode\" 2>/dev/null)\" in\n\
-          notfound) echo 'uci: Entry not found' >&2; exit 1;;\n\
-          ioerror) echo 'uci: I/O error' >&2; exit 1;;\n\
-        esac\n\
-        cat \"$D/show.txt\" 2>/dev/null; exit 0;;\n\
-  add) echo cfg0a1b2c; exit 0;;\n\
-  get) exit 1;;\n\
-  *) exit 0;;\n\
-esac\n"
-        );
-        let uci = dir.join("bin/uci");
-        crate::paths::write_executable(&uci, &script);
         let env = TestEnv { root: Some(dir.join("root").display().to_string()), bin: Some(dir.join("bin").display().to_string()) };
         (Sandbox { dir }, env)
     }
-    fn show(&self, text: &str) {
-        std::fs::write(self.dir.join("show.txt"), text).unwrap();
+    fn seed_profiles(&self, items: &Value) {
+        let p = self.root().join("etc/cellcore/profiles.json");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, serde_json::to_vec_pretty(items).unwrap()).unwrap();
     }
-    fn show_mode(&self, mode: &str) {
-        std::fs::write(self.dir.join("show_mode"), mode).unwrap();
-    }
-    fn uci_log(&self) -> Vec<String> {
-        std::fs::read_to_string(self.dir.join("uci.log")).unwrap_or_default().lines().map(str::to_string).collect()
+    fn read_profiles(&self) -> Vec<Value> {
+        let p = self.root().join("etc/cellcore/profiles.json");
+        let raw = std::fs::read_to_string(&p).unwrap_or_else(|_| "[]".into());
+        serde_json::from_str(&raw).unwrap()
     }
     fn root(&self) -> std::path::PathBuf {
         self.dir.join("root")
@@ -818,7 +736,7 @@ const ICCID: &str = "89012600000000000017";
 #[tokio::test]
 async fn profile_names_and_network_types_accept_benign_text() {
     let (t, sbx) = setup_sandboxed("prof-text", None).await;
-    sbx.show(PROFILE0);
+    sbx.seed_profiles(&profile0());
     // (WCDMA:LTE was accepted as new input before 4.1.1 round 3; new input is
     // now the canonical set, so it moved to the refused list below and the
     // stored-verbatim check moved to a canonical combination.)
@@ -826,12 +744,12 @@ async fn profile_names_and_network_types_accept_benign_text() {
         let (s, v) = post(&t, "/api/v1/cellular/profiles", json!({ "name": name, "iccid": ICCID, "apn": "fast.t-mobile.com", "networkType": net })).await;
         assert_eq!(s, StatusCode::OK, "{name:?} / {net:?}: {v}");
     }
-    let log = sbx.uci_log();
-    assert!(log.iter().any(|l| l == "set cellprofiles.cfg0a1b2c.name=Mom's SIM"), "{log:?}");
-    assert!(log.iter().any(|l| l == "set cellprofiles.cfg0a1b2c.network_type=NR5G"), "known values are normalised: {log:?}");
-    assert!(log.iter().any(|l| l == "set cellprofiles.cfg0a1b2c.network_type=NR5G:LTE"), "{log:?}");
-    assert!(!log.iter().any(|l| l.contains("network_type=WCDMA")), "{log:?}");
-    assert!(log.iter().any(|l| l == "set cellprofiles.cfg0a1b2c.network_type="), "{log:?}");
+    let stored = sbx.read_profiles();
+    assert!(stored.iter().any(|p| p["name"] == "Mom's SIM" && p["network_type"] == "LTE:NR5G"), "{stored:?}");
+    assert!(stored.iter().any(|p| p["name"] == "Café ✓" && p["network_type"] == "NR5G"), "known values are normalised: {stored:?}");
+    assert!(stored.iter().any(|p| p["name"] == "x`y" && p["network_type"] == "NR5G:LTE"), "{stored:?}");
+    assert!(!stored.iter().any(|p| p["network_type"].as_str().unwrap_or_default().contains("WCDMA")), "{stored:?}");
+    assert!(stored.iter().any(|p| p["name"] == "Work (backup) #2 & co." && p["network_type"] == ""), "{stored:?}");
     // still refused: control characters, double quotes, backslashes, colons in
     // names; anything in a network type that is not a mode token list
     for body in [
@@ -850,8 +768,23 @@ async fn profile_names_and_network_types_accept_benign_text() {
         let (s, v) = post(&t, "/api/v1/cellular/profiles", body.clone()).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{body}: {v}");
     }
-    // a stored name with an apostrophe reads back intact (uci show escapes it as '\'')
-    sbx.show("cellprofiles.@profile[0]=profile\ncellprofiles.@profile[0].name='Mom'\\''s SIM'\ncellprofiles.@profile[0].iccid='89012600000000000017'\ncellprofiles.@profile[0].apn='a'\n");
+    // a stored name with an apostrophe reads back intact from profiles.json
+    sbx.seed_profiles(&json!([{
+        "index": 0,
+        "name": "Mom's SIM",
+        "iccid": ICCID,
+        "imei": "",
+        "apn": "a",
+        "pdp_type": "IPV4V6",
+        "lte_bands": "",
+        "sa_nr5g_bands": "",
+        "nsa_nr5g_bands": "",
+        "network_type": "LTE:NR5G",
+        "ttl": "0",
+        "mobile_provider": "Other",
+        "mbn_profile": "",
+        "paused": "0"
+    }]));
     let (s, v) = send(&t, Method::GET, "/api/v1/cellular/profiles", Value::Null).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["profiles"][0]["name"], "Mom's SIM", "{v}");
@@ -860,7 +793,7 @@ async fn profile_names_and_network_types_accept_benign_text() {
 #[tokio::test]
 async fn profile_bands_and_ttl_are_strict() {
     let (t, m, sbx) = setup_modem("prof-num", Radio::new("2", "41", "41", "AUTO", 0)).await;
-    sbx.show(PROFILE0);
+    sbx.seed_profiles(&profile0());
     let base = |k: &str, v: &str| {
         let mut b = json!({ "name": "x", "iccid": ICCID, "apn": "a" });
         b[k] = json!(v);
@@ -913,9 +846,9 @@ async fn profile_bands_and_ttl_are_strict() {
             "saNr5gBands" => "sa_nr5g_bands",
             _ => "ttl",
         };
-        let prefix = format!("set cellprofiles.cfg0a1b2c.{key}=");
-        let last = sbx.uci_log().into_iter().rev().find(|l| l.starts_with(&prefix));
-        assert_eq!(last, Some(format!("{prefix}{stored}")), "{k}={v:?}");
+        let items = sbx.read_profiles();
+        let last = items.last().expect("saved profile");
+        assert_eq!(last[key], stored, "{k}={v:?}: {last}");
     }
     // legacy "0,2,66" as new POST input is refused with 400 (band 0 invalid)
     let (s, r) = post(&t, "/api/v1/cellular/profiles", base("lteBands", "0,2,66")).await;
@@ -931,27 +864,29 @@ async fn profile_bands_and_ttl_are_strict() {
 #[tokio::test]
 async fn profile_lookup_errors_are_not_reported_as_missing() {
     let (t, sbx) = setup_sandboxed("prof-err", None).await;
-    sbx.show(PROFILE0);
+    sbx.seed_profiles(&profile0());
     let (s, v) = send(&t, Method::DELETE, "/api/v1/cellular/profiles?index=0", Value::Null).await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    // no cellprofiles config at all: nothing exists -> 404
-    sbx.show_mode("notfound");
+    // no profiles.json at all: nothing exists -> 404
+    let path = sbx.root().join("etc/cellcore/profiles.json");
+    let _ = std::fs::remove_file(&path);
     let (s, v) = send(&t, Method::DELETE, "/api/v1/cellular/profiles?index=0", Value::Null).await;
     assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
-    // uci fails: a server error carrying the tool's message, not 404
-    sbx.show_mode("ioerror");
+    // corrupt profiles.json: a server error, not 404
+    std::fs::write(&path, "{not valid json").unwrap();
     let (s, v) = send(&t, Method::DELETE, "/api/v1/cellular/profiles?index=0", Value::Null).await;
     assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
-    assert!(v["error"].as_str().unwrap().contains("I/O error"), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("Corrupt profiles store"), "{v}");
     let (s, v) = post(&t, "/api/v1/cellular/profiles", json!({ "index": 0, "name": "x", "iccid": ICCID, "apn": "a" })).await;
     assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
     let (s, v) = post(&t, "/api/v1/cellular/profiles/pause", json!({ "index": 0, "paused": true })).await;
     assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
-    // uci cannot be run at all
-    std::fs::remove_file(sbx.dir.join("bin/uci")).unwrap();
+    // unreadable profiles.json (directory instead of file): I/O error -> 500
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
     let (s, v) = send(&t, Method::DELETE, "/api/v1/cellular/profiles?index=0", Value::Null).await;
     assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
-    assert!(v["error"].as_str().unwrap().contains("uci"), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("Could not read profiles"), "{v}");
 }
 
 // ───────────── radio safety: lost replies, repair, serialization (round 3) ─────────────
@@ -1320,20 +1255,29 @@ async fn network_mode_reads_any_lte_nr5g_combination() {
     assert_eq!(m.radio(), Radio::new("2", "41", "41", "AUTO", 0));
 }
 
-const LEGACY_PROFILE: &str = "cellprofiles.@profile[0]=profile\n\
-cellprofiles.@profile[0].name='Legacy'\n\
-cellprofiles.@profile[0].iccid='89012600000000000017'\n\
-cellprofiles.@profile[0].apn='fast.t-mobile.com'\n\
-cellprofiles.@profile[0].ttl='064'\n\
-cellprofiles.@profile[0].lte_bands='2:0:66'\n\
-cellprofiles.@profile[0].sa_nr5g_bands='0'\n\
-cellprofiles.@profile[0].nsa_nr5g_bands='0,41'\n\
-cellprofiles.@profile[0].network_type='WCDMA:LTE'\n";
+fn legacy_profile() -> Value {
+    json!([{
+        "index": 0,
+        "name": "Legacy",
+        "iccid": "89012600000000000017",
+        "imei": "",
+        "apn": "fast.t-mobile.com",
+        "pdp_type": "IPV4V6",
+        "lte_bands": "2:0:66",
+        "sa_nr5g_bands": "0",
+        "nsa_nr5g_bands": "0,41",
+        "network_type": "WCDMA:LTE",
+        "ttl": "064",
+        "mobile_provider": "Other",
+        "mbn_profile": "",
+        "paused": "0"
+    }])
+}
 
 #[tokio::test]
 async fn legacy_profile_values_are_normalised_on_read() {
     let (t, sbx) = setup_sandboxed("prof-legacy", None).await;
-    sbx.show(LEGACY_PROFILE);
+    sbx.seed_profiles(&legacy_profile());
     let (s, v) = send(&t, Method::GET, "/api/v1/cellular/profiles", Value::Null).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     let p = &v["profiles"][0];
@@ -1348,14 +1292,22 @@ async fn legacy_profile_values_are_normalised_on_read() {
     assert!(warnings.iter().any(|w| w.as_str().unwrap().contains("','")), "comma-separated 0,41 warning: {v}");
 
     // Verify GET warnings for both "2,66" (comma only) and "0,2,66" (band 0 + comma)
-    sbx.show(
-        "cellprofiles.@profile[0]=profile\n\
-         cellprofiles.@profile[0].name='CommaOnly'\n\
-         cellprofiles.@profile[0].iccid='89012600000000000017'\n\
-         cellprofiles.@profile[0].apn='a'\n\
-         cellprofiles.@profile[0].lte_bands='2,66'\n\
-         cellprofiles.@profile[0].nsa_nr5g_bands='0,2,66'\n",
-    );
+    sbx.seed_profiles(&json!([{
+        "index": 0,
+        "name": "CommaOnly",
+        "iccid": ICCID,
+        "imei": "",
+        "apn": "a",
+        "pdp_type": "IPV4V6",
+        "lte_bands": "2,66",
+        "sa_nr5g_bands": "",
+        "nsa_nr5g_bands": "0,2,66",
+        "network_type": "LTE:NR5G",
+        "ttl": "0",
+        "mobile_provider": "Other",
+        "mbn_profile": "",
+        "paused": "0"
+    }]));
     let (s, v2) = send(&t, Method::GET, "/api/v1/cellular/profiles", Value::Null).await;
     assert_eq!(s, StatusCode::OK, "{v2}");
     assert_eq!(v2["profiles"][0]["lte_bands"], "2:66", "{v2}");
@@ -1365,7 +1317,7 @@ async fn legacy_profile_values_are_normalised_on_read() {
     assert!(w2.iter().any(|w| w.as_str().unwrap().contains("\"0,2,66\"") && w.as_str().unwrap().contains("band 0")), "{v2}");
 
     // Restore legacy profile for editing test below
-    sbx.show(LEGACY_PROFILE);
+    sbx.seed_profiles(&legacy_profile());
     // editing it as read back works (the legacy network type unchanged included)
     let mut edit = json!({ "index": 0, "name": "Legacy", "iccid": ICCID, "apn": "fast.t-mobile.com" });
     for (k, f) in [("ttl", "ttl"), ("lteBands", "lte_bands"), ("saNr5gBands", "sa_nr5g_bands"), ("nsaNr5gBands", "nsa_nr5g_bands"), ("networkType", "network_type")] {
@@ -1373,10 +1325,10 @@ async fn legacy_profile_values_are_normalised_on_read() {
     }
     let (s, r) = post(&t, "/api/v1/cellular/profiles", edit.clone()).await;
     assert_eq!(s, StatusCode::OK, "{edit}: {r}");
-    let log = sbx.uci_log();
-    for want in ["set cellprofiles.@profile[0].ttl=64", "set cellprofiles.@profile[0].lte_bands=2:66", "set cellprofiles.@profile[0].network_type=WCDMA:LTE"] {
-        assert!(log.iter().any(|l| l == want), "{want}: {log:?}");
-    }
+    let saved = sbx.read_profiles();
+    assert_eq!(saved[0]["ttl"], "64", "{saved:?}");
+    assert_eq!(saved[0]["lte_bands"], "2:66", "{saved:?}");
+    assert_eq!(saved[0]["network_type"], "WCDMA:LTE", "{saved:?}");
     // the same legacy values as NEW input are still refused
     for (k, bad) in [("ttl", "064"), ("lteBands", "2:0:66"), ("lteBands", "0,2,66"), ("saNr5gBands", "0")] {
         let mut b = json!({ "name": "New", "iccid": ICCID, "apn": "a" });
@@ -1396,21 +1348,22 @@ async fn legacy_profile_values_are_normalised_on_read() {
     let msg = r["results"][0]["message"].as_str().unwrap_or_default();
     assert!(msg.contains("064"), "the normalisation is reported: {r}");
     assert!(msg.contains("','"), "comma conversion is reported: {r}");
-    let log = sbx.uci_log();
-    for want in ["set cellprofiles.@profile[0].ttl=64", "set cellprofiles.@profile[0].lte_bands=", "set cellprofiles.@profile[0].sa_nr5g_bands=41"] {
-        assert!(log.iter().rev().any(|l| l == want), "{want}: {log:?}");
-    }
+    let restored = sbx.read_profiles();
+    assert_eq!(restored[0]["ttl"], "64", "{restored:?}");
+    assert_eq!(restored[0]["lte_bands"], "", "{restored:?}");
+    assert_eq!(restored[0]["sa_nr5g_bands"], "41", "{restored:?}");
 }
 
 #[tokio::test]
 async fn new_network_types_are_canonical() {
     let (t, sbx) = setup_sandboxed("prof-net", None).await;
-    sbx.show(PROFILE0);
+    sbx.seed_profiles(&profile0());
     for (net, stored) in [("AUTO", "AUTO"), ("lte", "LTE"), ("Nr5g", "NR5G"), ("lte:nr5g", "LTE:NR5G"), ("NR5G:LTE", "NR5G:LTE"), ("", "")] {
         let (s, v) = post(&t, "/api/v1/cellular/profiles", json!({ "name": "x", "iccid": ICCID, "apn": "a", "networkType": net })).await;
         assert_eq!(s, StatusCode::OK, "{net:?}: {v}");
-        let last = sbx.uci_log().into_iter().rev().find(|l| l.starts_with("set cellprofiles.cfg0a1b2c.network_type="));
-        assert_eq!(last, Some(format!("set cellprofiles.cfg0a1b2c.network_type={stored}")), "{net:?}");
+        let items = sbx.read_profiles();
+        let last = items.last().expect("saved profile");
+        assert_eq!(last["network_type"], stored, "{net:?}: {last}");
     }
     for net in ["WCDMA:LTE", "GSM", "LTE:LTE", "LTE:", ":NR5G", "AUTO:LTE", "5G", "LTE1"] {
         let (s, v) = post(&t, "/api/v1/cellular/profiles", json!({ "name": "x", "iccid": ICCID, "apn": "a", "networkType": net })).await;

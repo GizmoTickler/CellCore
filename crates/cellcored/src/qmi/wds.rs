@@ -21,6 +21,8 @@ pub const WDS_PKT_SRVC_STATUS_IND: u16 = 0x0022;
 #[allow(dead_code)]
 pub const WDS_GET_CURRENT_CHANNEL_RATE: u16 = 0x0023;
 pub const WDS_GET_PKT_STATISTICS: u16 = 0x0024;
+pub const WDS_CREATE_PROFILE: u16 = 0x0027;
+pub const WDS_MODIFY_PROFILE_SETTINGS: u16 = 0x0028;
 pub const WDS_GET_PROFILE_LIST: u16 = 0x002A;
 pub const WDS_GET_PROFILE_SETTINGS: u16 = 0x002B;
 pub const WDS_GET_RUNTIME_SETTINGS: u16 = 0x002D;
@@ -453,6 +455,75 @@ pub async fn list_profiles(client: &dyn QmiClient) -> Result<Vec<WdsProfileSumma
     Ok(out)
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct WdsProfileParams<'a> {
+    pub name: Option<&'a str>,
+    /// `0` = IPv4, `2` = IPv6, `3` = IPv4v6.
+    pub pdp_type: Option<u8>,
+    pub apn: Option<&'a str>,
+    pub username: Option<&'a str>,
+    pub password: Option<&'a str>,
+    /// `0` = None, `1` = PAP, `2` = CHAP, `3` = PAP or CHAP.
+    pub auth: Option<u8>,
+}
+
+fn write_profile_param_tlvs(w: &mut TlvWriter, p: &WdsProfileParams<'_>) -> Result<(), QmiError> {
+    if let Some(name) = p.name {
+        w.push_str(0x10, name)?;
+    }
+    if let Some(pdp) = p.pdp_type {
+        w.push_u8(0x11, pdp);
+    }
+    if let Some(apn) = p.apn {
+        w.push_str(0x14, apn)?;
+    }
+    if let Some(user) = p.username {
+        w.push_str(0x1B, user)?;
+    }
+    if let Some(pass) = p.password {
+        w.push_str(0x1C, pass)?;
+    }
+    if let Some(auth) = p.auth {
+        w.push_u8(0x1D, auth);
+    }
+    Ok(())
+}
+
+/// Create a new 3GPP APN profile (`WDS_CREATE_PROFILE`, `0x0027`) and return its profile index.
+pub async fn create_profile(
+    client: &dyn QmiClient,
+    params: &WdsProfileParams<'_>,
+) -> Result<u8, QmiError> {
+    let mut w = TlvWriter::new();
+    w.push_u8(0x01, 0); // 0 = 3GPP profile type
+    write_profile_param_tlvs(&mut w, params)?;
+    let tlvs = client
+        .rpc(WDS_CREATE_PROFILE, w.finish(), Duration::from_secs(5))
+        .await?;
+    check_result_tlv(&tlvs)?;
+    let raw = find_tlv(&tlvs, 0x01)
+        .ok_or_else(|| QmiError::Malformed("WDS create_profile missing TLV 0x01".into()))?;
+    if raw.len() < 2 {
+        return Err(QmiError::Malformed("WDS create_profile TLV 0x01 too short".into()));
+    }
+    Ok(raw[1])
+}
+
+/// Modify an existing 3GPP APN profile (`WDS_MODIFY_PROFILE_SETTINGS`, `0x0028`).
+pub async fn modify_profile_settings(
+    client: &dyn QmiClient,
+    profile_index: u8,
+    params: &WdsProfileParams<'_>,
+) -> Result<(), QmiError> {
+    let mut w = TlvWriter::new();
+    w.push_bytes(0x01, &[0u8, profile_index])?; // type=0 (3GPP), profile_index
+    write_profile_param_tlvs(&mut w, params)?;
+    let tlvs = client
+        .rpc(WDS_MODIFY_PROFILE_SETTINGS, w.finish(), Duration::from_secs(5))
+        .await?;
+    check_result_tlv(&tlvs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -624,5 +695,56 @@ mod tests {
         assert_eq!(stats.rx_dropped, None);
         assert_eq!(stats.tx_bytes_ok, None);
         assert_eq!(stats.rx_bytes_ok, Some(42));
+    }
+
+    #[tokio::test]
+    async fn create_and_modify_3gpp_apn_profiles() {
+        let mock = MockQmiClient::new(|msg_id, req| {
+            let parsed = parse_tlvs(req)?;
+            let mut w = TlvWriter::new();
+            match msg_id {
+                WDS_CREATE_PROFILE => {
+                    assert_eq!(read_u8(&parsed, 0x01), Some(0));
+                    assert_eq!(find_tlv(&parsed, 0x10), Some(b"carrier-5g".as_slice()));
+                    assert_eq!(read_u8(&parsed, 0x11), Some(3));
+                    assert_eq!(find_tlv(&parsed, 0x14), Some(b"fast.t-mobile.com".as_slice()));
+                    w.push_bytes(0x01, &[0u8, 4u8]).unwrap();
+                }
+                WDS_MODIFY_PROFILE_SETTINGS => {
+                    assert_eq!(find_tlv(&parsed, 0x01), Some(&[0u8, 4u8][..]));
+                    assert_eq!(find_tlv(&parsed, 0x14), Some(b"internet".as_slice()));
+                    assert_eq!(read_u8(&parsed, 0x1D), Some(1));
+                }
+                other => return Err(QmiError::Malformed(format!("unexpected {other:#x}"))),
+            }
+            let mut out = parse_tlvs(&make_result_ok_tlv())?;
+            out.extend(parse_tlvs(&w.finish())?);
+            Ok(out)
+        });
+
+        let idx = create_profile(
+            &mock,
+            &WdsProfileParams {
+                name: Some("carrier-5g"),
+                pdp_type: Some(3),
+                apn: Some("fast.t-mobile.com"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(idx, 4);
+
+        modify_profile_settings(
+            &mock,
+            4,
+            &WdsProfileParams {
+                apn: Some("internet"),
+                auth: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     }
 }

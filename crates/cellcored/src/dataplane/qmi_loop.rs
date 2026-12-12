@@ -467,7 +467,11 @@ pub(super) struct ProbeHandles {
     pub(super) wda: Option<Arc<QrtrServiceClient>>,
     pub(super) wds_probe: Option<Arc<QrtrServiceClient>>,
     pub(super) nas_ind_registered: bool,
+    pub(super) device_mfr: Option<String>,
+    pub(super) device_model: Option<String>,
     pub(super) device_rev: Option<String>,
+    pub(super) device_imei: Option<String>,
+    pub(super) band_capability: Option<dms::BandCapability>,
     pub(super) wda_format: Option<WdaDataFormat>,
     pub(super) wda_ep: Option<(u32, u32)>,
     pub(super) profiles: Vec<WdsProfileSummary>,
@@ -483,7 +487,11 @@ impl ProbeHandles {
         self.wda = None;
         self.wds_probe = None;
         self.nas_ind_registered = false;
+        self.device_mfr = None;
+        self.device_model = None;
         self.device_rev = None;
+        self.device_imei = None;
+        self.band_capability = None;
         self.wda_format = None;
         self.wda_ep = None;
         self.profiles_fetched_at = 0;
@@ -530,7 +538,11 @@ pub(super) async fn probe_readonly_qmi(
         wda: ph_wda,
         wds_probe: ph_wds,
         nas_ind_registered,
+        device_mfr,
+        device_model,
         device_rev,
+        device_imei,
+        band_capability,
         wda_format,
         wda_ep,
         profiles,
@@ -546,9 +558,37 @@ pub(super) async fn probe_readonly_qmi(
         let mut operating_mode = None;
         if let Some(dms_c) = ensure_probe_client(ph_dms, bus, SVC_DMS, "DMS", ind_tx, wait).await {
             have_client = true;
-            if device_rev.is_none() {
+            if device_mfr.is_none() {
+                match dms::get_device_mfr(dms_c.as_ref()).await {
+                    Ok(mfr) => *device_mfr = Some(mfr),
+                    Err(ref e) if is_transport_err(e) => *ph_dms = None,
+                    Err(_) => {}
+                }
+            }
+            if ph_dms.is_some() && device_model.is_none() {
+                match dms::get_device_model_id(dms_c.as_ref()).await {
+                    Ok(mdl) => *device_model = Some(mdl),
+                    Err(ref e) if is_transport_err(e) => *ph_dms = None,
+                    Err(_) => {}
+                }
+            }
+            if ph_dms.is_some() && device_rev.is_none() {
                 match dms::get_device_rev_id(dms_c.as_ref()).await {
                     Ok(rev) => *device_rev = Some(rev),
+                    Err(ref e) if is_transport_err(e) => *ph_dms = None,
+                    Err(_) => {}
+                }
+            }
+            if ph_dms.is_some() && device_imei.is_none() {
+                match dms::get_device_serial_numbers(dms_c.as_ref()).await {
+                    Ok(sn) => *device_imei = sn.imei,
+                    Err(ref e) if is_transport_err(e) => *ph_dms = None,
+                    Err(_) => {}
+                }
+            }
+            if ph_dms.is_some() && band_capability.is_none() {
+                match dms::get_band_capability(dms_c.as_ref()).await {
+                    Ok(bc) => *band_capability = Some(bc),
                     Err(ref e) if is_transport_err(e) => *ph_dms = None,
                     Err(_) => {}
                 }
@@ -700,8 +740,9 @@ pub(super) async fn probe_readonly_qmi(
     }
     snap.profiles = ph.profiles.clone();
     snap.profiles_source = ph.profiles_source.clone();
+    let updated_ms = crate::state::mono_ms();
     snap.qrtr_radio = build_qrtr_radio_snapshot(
-        crate::state::mono_ms(),
+        updated_ms,
         snap.qrtr.available,
         snap.operating_mode.as_deref(),
         snap.uim.as_ref(),
@@ -709,24 +750,90 @@ pub(super) async fn probe_readonly_qmi(
         snap.nas_signal.as_ref(),
         &snap.nas_bands,
     );
+    // Decode primary band with canonical libqmi QmiNasActiveBand table (e.g. 259 -> "n41").
+    let prefer_nr = snap.nas_sys.as_ref().is_some_and(|s| s.nr5g_ps_attached)
+        || snap.nas_signal.as_ref().is_some_and(|s| s.nr5g_rsrp_dbm.is_some());
+    let primary_band_entry = if prefer_nr {
+        snap.nas_bands
+            .iter()
+            .find(|b| b.radio_if == nas::RADIO_IF_NR5G)
+            .or_else(|| snap.nas_bands.first())
+    } else {
+        snap.nas_bands.first()
+    };
+    if let Some(b) = primary_band_entry {
+        snap.qrtr_radio.band = Some(b.band_label());
+    }
+
+    let mut ext = nas::QrtrExtendedRadio {
+        updated_at_ms: updated_ms,
+        device_mfr: ph.device_mfr.clone(),
+        device_model: ph.device_model.clone(),
+        device_rev: ph.device_rev.clone(),
+        device_imei: ph.device_imei.clone(),
+        supported_lte_bands: ph
+            .band_capability
+            .as_ref()
+            .map(|b| b.lte_bands.clone())
+            .unwrap_or_default(),
+        supported_nr5g_bands: ph
+            .band_capability
+            .as_ref()
+            .map(|b| b.nr5g_bands.clone())
+            .unwrap_or_default(),
+        dl_bandwidth_mhz: primary_band_entry.and_then(|b| b.bandwidth_mhz()),
+        ..Default::default()
+    };
+
     if let Some(loc) = cell_loc {
-        if let Some(nr) = loc.nr5g {
+        if let Some(nr) = loc.nr5g.as_ref() {
             snap.qrtr_radio.pci = Some(nr.pci);
             snap.qrtr_radio.arfcn = Some(nr.nr_arfcn);
             snap.qrtr_radio.tac = Some(nr.tac);
             snap.qrtr_radio.cell_id = Some(nr.global_cell_id);
-        } else if let Some(lte) = loc.lte {
-            snap.qrtr_radio.pci = Some(lte.pci);
-            snap.qrtr_radio.arfcn = Some(lte.earfcn);
-            snap.qrtr_radio.tac = Some(lte.tac as u32);
-            snap.qrtr_radio.cell_id = Some(lte.global_cell_id as u64);
+            if snap.qrtr_radio.band.is_none()
+                && let Some(b) = nr.band
+            {
+                snap.qrtr_radio.band = Some(nas::decode_active_band_label(nas::RADIO_IF_NR5G, b));
+            }
+            let (gnb_id, sector_id) = nas::decode_nr_nci(nr.global_cell_id, 28);
+            ext.gnb_id = Some(gnb_id);
+            ext.sector_id = Some(sector_id);
+            ext.ssb_index = nr.ssb_index;
+            ext.nr5g_neighbors = nr.neighbors.clone();
         }
+        if let Some(lte) = loc.lte.as_ref() {
+            if snap.qrtr_radio.pci.is_none() {
+                snap.qrtr_radio.pci = Some(lte.pci);
+                snap.qrtr_radio.arfcn = Some(lte.earfcn);
+                snap.qrtr_radio.tac = Some(lte.tac as u32);
+                snap.qrtr_radio.cell_id = Some(lte.global_cell_id as u64);
+                if snap.qrtr_radio.band.is_none()
+                    && let Some(b) = lte.band
+                {
+                    snap.qrtr_radio.band = Some(nas::decode_active_band_label(nas::RADIO_IF_LTE, b));
+                }
+            }
+            let (enb_id, sector_id) = nas::decode_lte_eci(lte.global_cell_id);
+            ext.enb_id = Some(enb_id);
+            if ext.sector_id.is_none() {
+                ext.sector_id = Some(u32::from(sector_id));
+            }
+            ext.timing_advance = lte.timing_advance;
+            ext.lte_sccs = lte.sccs.clone();
+            ext.lte_intra_neighbors = lte.intra_neighbors.clone();
+            ext.lte_inter_neighbors = lte.inter_neighbors.clone();
+        }
+        ext.cell_location = Some(loc);
     }
-    if let Some(tr) = tx_rx
-        && tr.in_traffic
-    {
-        snap.qrtr_radio.tx_power_dbm = tr.tx_power_dbm;
+    if let Some(tr) = tx_rx {
+        if tr.in_traffic {
+            snap.qrtr_radio.tx_power_dbm = tr.tx_power_dbm;
+        }
+        ext.rx_chains = tr.rx_chains.clone();
+        ext.tx_rx = Some(tr);
     }
+    nas::publish_extended_radio(ext);
 }
 
 pub(super) async fn resolve_effective_mux_id(cfg: &DataplaneConfig) -> u8 {
@@ -2233,6 +2340,20 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                                         Ok(false) => {}
                                         Err(e) => snap.warnings.push(e),
                                     }
+                                }
+
+                                // Keep embedded RFC 2131 Dynamic-MAC IPPT server synced with live cellular WAN IPv4/DNS.
+                                {
+                                    let wan_v4 = v4_rt
+                                        .as_ref()
+                                        .and_then(|r| r.ipv4_addr.as_deref())
+                                        .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok());
+                                    let wan_dns: Vec<std::net::Ipv4Addr> =
+                                        collect_runtime_dns(v4_rt.as_ref(), v6_rt.as_ref())
+                                            .into_iter()
+                                            .filter_map(|s| s.parse::<std::net::Ipv4Addr>().ok())
+                                            .collect();
+                                    super::dhcp_lan::update_live_ippt_wan(wan_v4, wan_dns);
                                 }
 
                                 if cfg.manage_dns {

@@ -70,8 +70,6 @@ pub const SESSION_ONLY: &[&str] = &[
     "/api/v1/security/tokens",
     // root SSH: dropbear settings and authorized keys
     "/api/v1/admin/access",
-    // the /etc archive (holds /etc/shadow and the token store) and its restore
-    "/api/v1/admin/backup",
 ];
 
 /// Routes whose mutations are session-only (their GET, where one exists, is
@@ -80,12 +78,6 @@ pub const SESSION_ONLY: &[&str] = &[
 pub const SESSION_ONLY_MUTATE: &[&str] = &[
     "/api/v1/auth/logout",
     "/api/v1/modem/imei",
-    "/api/v1/admin/cron",
-    "/api/v1/admin/services/rc-local",
-    "/api/v1/admin/software/feeds",
-    "/api/v1/admin/software/install",
-    "/api/v1/admin/software/remove",
-    "/api/v1/admin/software/self-upgrade",
     "/api/v1/system/ota",
     "/api/v1/system/firmware-ab/upload",
     "/api/v1/system/firmware-ab/inspect",
@@ -159,22 +151,24 @@ pub const RW_MUTATE: &[&str] = &[
     "/api/v1/dataplane/config",
     "/api/v1/dataplane/reconnect",
     "/api/v1/dataplane/rrc-wake",
+    "/api/v1/dataplane/firewall",
+    "/api/v1/dataplane/firewall/port-forwards",
+    "/api/v1/dataplane/firewall/port-forwards/{id}",
+    "/api/v1/dataplane/firewall/rules",
+    "/api/v1/dataplane/firewall/rules/{id}",
+    "/api/v1/dataplane/firewall/confirm",
+    "/api/v1/dataplane/firewall/revert",
+    "/api/v1/dataplane/lan",
+    "/api/v1/dataplane/lan/static-routes",
+    "/api/v1/dataplane/lan/static-routes/{id}",
+    "/api/v1/dataplane/lan/reservations",
+    "/api/v1/dataplane/lan/reservations/{id}",
+    "/api/v1/dataplane/lan/leases/promote",
+    "/api/v1/dataplane/lan/ippt/reset-mac",
     "/api/v1/admin/system",
-    "/api/v1/admin/services/action",
-    "/api/v1/admin/cron/validate",
     "/api/v1/admin/processes/signal",
-    "/api/v1/admin/software/update",
-    "/api/v1/admin/firewall/zone",
-    "/api/v1/admin/firewall/forwarding",
-    "/api/v1/admin/firewall/redirect",
-    "/api/v1/admin/firewall/rule",
-    "/api/v1/admin/firewall/confirm",
-    "/api/v1/admin/firewall/revert",
     "/api/v1/admin/network/interfaces/action",
     "/api/v1/admin/network/static-route",
-    "/api/v1/admin/dhcp/host",
-    "/api/v1/admin/dhcp/domain",
-    "/api/v1/admin/dhcp/dnsmasq",
     "/api/v1/admin/diag/run",
     "/api/v1/admin/diag/jobs/{id}",
     "/api/v1/vpn/warp/connection",
@@ -195,6 +189,7 @@ pub const READ_ALLOW: &[&str] = &[
     "/api/v1/bootstrap",
     "/api/v1/overview/pulse",
     "/api/v1/failover",
+    "/api/v1/cellular/capabilities",
     "/api/v1/cellular/bands",
     "/api/v1/cellular/mode",
     "/api/v1/cellular/cell-lock",
@@ -230,13 +225,6 @@ pub const READ_ALLOW: &[&str] = &[
     "/api/v1/vpn/packages",
     "/api/v1/admin/system",
     "/api/v1/admin/system/timezones",
-    "/api/v1/admin/services",
-    "/api/v1/admin/software",
-    "/api/v1/admin/software/available",
-    "/api/v1/admin/software/info",
-    "/api/v1/admin/software/update-check",
-    "/api/v1/admin/firewall",
-    "/api/v1/admin/mwan3",
     "/api/v1/admin/network/interfaces",
     "/api/v1/admin/network/routes",
     "/api/v1/admin/network/static-routes",
@@ -252,16 +240,13 @@ pub const READ_DENY: &[&str] = &[
     "/api/v1/admin/processes",
     "/api/v1/admin/network/connections",
     "/api/v1/admin/network/neighbours",
-    "/api/v1/admin/dhcp",
     "/api/v1/admin/diag/jobs/{id}",
     "/api/v1/dataplane/profiles",
+    "/api/v1/dataplane/firewall",
+    "/api/v1/dataplane/lan",
     "/api/v1/sms",
     "/api/v1/events",
     "/api/v1/notify",
-    "/api/v1/admin/cron",
-    "/api/v1/admin/services/rc-local",
-    "/api/v1/admin/software/feeds",
-    "/api/v1/admin/software/self-upgrade",
     "/api/v1/system/ota",
     "/api/v1/system/logs",
     "/api/v1/system/maintenance",
@@ -961,19 +946,20 @@ mod tests {
         assert!(token_may_access(r, &get, "/api/v1/admin/network/connections", None).is_err());
         assert!(token_may_access(r, &get, "/api/v1/admin/network/neighbours", None).is_err());
         assert!(token_may_access(r, &get, "/api/v1/dataplane/profiles", None).is_err());
-        assert!(token_may_access(r, &get, "/api/v1/admin/backup/subpath", None).is_err());
+        assert!(token_may_access(r, &get, "/api/v1/dataplane/firewall", None).is_err());
+        assert!(token_may_access(r, &get, "/api/v1/dataplane/lan", None).is_err());
+        assert!(token_may_access(r, &get, "/api/v1/admin/access/subpath", None).is_err());
         assert!(token_may_access(r, &get, "/api/v1/sms/123", None).is_err());
+        assert!(token_may_access(r, &get, "/api/v1/cellular/capabilities", None).is_ok());
         assert!(token_may_access(r, &get, "/api/v1/cellular/bands", None).is_ok());
         assert!(token_may_access(r, &get, "/api/v1/cellular/tower-finder", None).is_ok());
         assert!(token_may_access(r, &get, "/api/v1/vpn/cloudflared", None).is_ok());
         assert!(token_may_access(r, &get, "/api/v1/system/ota", None).is_err());
         assert!(token_may_access(r, &get, "/api/v1/events", None).is_err());
         assert!(token_may_access(r, &get, "/api/v1/notify", None).is_err());
-        assert!(token_may_access(r, &get, "/api/v1/admin/services/rc-local", None).is_err());
-        assert!(token_may_access(r, &get, "/api/v1/admin/software/feeds", None).is_err());
         assert!(token_may_access(r, &post, "/api/v1/cellular/bands", None).is_err());
         assert!(token_may_access(r, &del, "/api/v1/cellular/cell-lock", None).is_err());
-        assert!(token_may_access(r, &put, "/api/v1/admin/cron", None).is_err());
+        assert!(token_may_access(r, &put, "/api/v1/dataplane/lan", None).is_err());
         // A/B firmware status is readable; installing firmware needs a login session.
         assert!(token_may_access(r, &get, "/api/v1/system/firmware-ab", None).is_ok());
         assert!(token_may_access(r, &get, "/api/v1/system/firmware-ab/staged", None).is_ok());
@@ -983,7 +969,6 @@ mod tests {
         }
         // default deny: a GET nobody classified is closed to read tokens
         assert!(token_may_access(r, &get, "/api/v1/brand/new", None).is_err());
-        assert!(token_may_access(r, &get, "/api/v1/admin/dhcp", None).is_err());
         for p in READ_DENY {
             assert!(token_may_access(r, &get, p, None).is_err(), "{p}");
             assert!(token_may_access(w, &get, p, None).is_ok(), "rw reads {p}");
@@ -1005,10 +990,12 @@ mod tests {
         for (m, p) in [
             (&post, "/api/v1/modem/at"),
             (&post, "/api/v1/cellular/bands"),
-            (&post, "/api/v1/admin/firewall/rule"),
+            (&post, "/api/v1/dataplane/firewall/rules"),
+            (&put, "/api/v1/dataplane/lan"),
             (&post, "/api/v1/system/config-backup/apply"),
             (&post, "/api/v1/system/reboot"),
-            (&get, "/api/v1/admin/cron"),
+            (&get, "/api/v1/dataplane/lan"),
+            (&get, "/api/v1/dataplane/firewall"),
         ] {
             assert!(token_may_access(w, m, p, None).is_ok(), "{m} {p}");
         }
@@ -1021,7 +1008,7 @@ mod tests {
             }
             assert!(!RW_MUTATE.contains(p), "{p} is both rw and session-only");
         }
-        for (m, p) in [(&post, "/api/v1/brand/new"), (&post, "/api/v1/admin/access/keys"), (&post, "/api/v1/admin/backup/restore"), (&get, "/api/v1/admin/backup"), (&get, "/api/v1/admin/access")] {
+        for (m, p) in [(&post, "/api/v1/brand/new"), (&post, "/api/v1/admin/access/keys"), (&get, "/api/v1/admin/access")] {
             for k in [r, w] {
                 assert!(token_may_access(k, m, p, None).is_err(), "{k:?} {m} {p}");
             }

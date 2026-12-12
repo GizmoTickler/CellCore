@@ -13,7 +13,7 @@ import { Button } from "./controls";
  */
 export function Card({ children, className, ...rest }: React.HTMLAttributes<HTMLElement>) {
   return (
-    <section className={cn("qm-section", className)} {...rest}>
+    <section className={cn("og-section", className)} {...rest}>
       {children}
     </section>
   );
@@ -38,9 +38,9 @@ export function CardHeader({
 }) {
   return (
     <div className={cn("mb-3", className)}>
-      <div className="qm-sec-h !mb-0 flex-wrap">
-        <h2 className="qm-eyebrow">{title}</h2>
-        {meta && <div className="qm-meta">{meta}</div>}
+      <div className="og-sec-h !mb-0 flex-wrap">
+        <h2 className="og-eyebrow">{title}</h2>
+        {meta && <div className="og-meta">{meta}</div>}
         {action && <div className={cn("flex shrink-0 flex-wrap items-center gap-2", !meta && "ml-auto")}>{action}</div>}
       </div>
       {subtitle && <p className="mt-1 max-w-prose text-xs text-muted">{subtitle}</p>}
@@ -51,7 +51,7 @@ export function CardHeader({
 /** A bordered group: a set of controls that act together, or content that must read as one object. */
 export function Group({ children, className, ...rest }: React.HTMLAttributes<HTMLDivElement>) {
   return (
-    <div className={cn("qm-group", className)} {...rest}>
+    <div className={cn("og-group", className)} {...rest}>
       {children}
     </div>
   );
@@ -109,7 +109,7 @@ export function Cols({
   className?: string;
 }) {
   return (
-    <div className={cn("qm-cols", className)} data-ratio={ratio} data-first={first ? "" : undefined} data-flush={flush ? "" : undefined}>
+    <div className={cn("og-cols", className)} data-ratio={ratio} data-first={first ? "" : undefined} data-flush={flush ? "" : undefined}>
       {children}
     </div>
   );
@@ -127,9 +127,9 @@ export function Fig({ children, unit, className }: { children: React.ReactNode; 
   let u = unit ?? "";
   if (!u && typeof children === "string") ({ value, unit: u } = splitUnit(children));
   return (
-    <span className={cn("qm-fig", className)}>
+    <span className={cn("og-fig", className)}>
       {value}
-      {u && <span className="qm-unit">{u}</span>}
+      {u && <span className="og-unit">{u}</span>}
     </span>
   );
 }
@@ -141,7 +141,7 @@ export function withUnitMark(node: React.ReactNode): React.ReactNode {
   return unit ? (
     <>
       {value}
-      <span className="qm-unit">{unit}</span>
+      <span className="og-unit">{unit}</span>
     </>
   ) : (
     node
@@ -153,7 +153,7 @@ export function withUnitMark(node: React.ReactNode): React.ReactNode {
 /** A list of label/value rows. `cols` lays the rows out in columns from 640 px. */
 export function KVGrid({ children, cols = 1, flush = false, className }: { children: React.ReactNode; cols?: 1 | 2 | 3 | 4; flush?: boolean; className?: string }) {
   return (
-    <dl className={cn("qm-kv", className)} data-cols={cols} data-flush={flush ? "" : undefined}>
+    <dl className={cn("og-kv", className)} data-cols={cols} data-flush={flush ? "" : undefined}>
       {children}
     </dl>
   );
@@ -172,7 +172,7 @@ export function KV({ label, children, text = false, className }: { label: React.
 /** A grid of small facts (label above value), two per row on phones, `cols` from 640 px. */
 export function Facts({ children, cols = 3, className }: { children: React.ReactNode; cols?: 2 | 3; className?: string }) {
   return (
-    <dl className={cn("qm-facts", className)} data-cols={cols}>
+    <dl className={cn("og-facts", className)} data-cols={cols}>
       {children}
     </dl>
   );
@@ -218,7 +218,7 @@ export function StatTile({
         <div className="text-xs text-muted">{label}</div>
         {rightAction}
       </div>
-      <div className="qm-fig qm-fig-md mt-1.5 truncate text-ink">{withUnitMark(value)}</div>
+      <div className="og-fig og-fig-md mt-1.5 truncate text-ink">{withUnitMark(value)}</div>
       {sub && <div className="mt-1 text-xs text-muted">{sub}</div>}
     </div>
   );
@@ -251,7 +251,7 @@ export function SaveBar({
 }) {
   if (!open) return null;
   return (
-    <div className="qm-savebar" role="region" aria-label="Unsaved changes">
+    <div className="og-savebar" role="region" aria-label="Unsaved changes">
       <div className="min-w-0 flex-1">
         <span className="font-[550]">{message}</span>
         {detail && <span className="ml-2 text-xs text-muted max-sm:hidden">{detail}</span>}

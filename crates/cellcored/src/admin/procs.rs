@@ -106,9 +106,10 @@ fn status_uid(status: &str) -> Option<u32> {
 /// Process names whose loss takes down the modem, the data path, the LAN or this
 /// UI. Matched against comm (≤15 chars, so prefixes).
 const CRITICAL_COMM: &[&str] = &[
-    "procd", "ubusd", "netifd", "rpcd", "logd", "QCMAP_", "netmgrd", "ipacm", "cellular_device", "cellcored",
-    "dnsmasq", "odhcpd", "dropbear", "uhttpd", "ql_", "quectel", "qrtr", "rmt_storage", "qseecomd", "atfwd",
-    "time_daemon", "servicemanager", "diag",
+    "procd", "ubusd", "netifd", "logd", "QCMAP_", "netmgrd", "ipacm", "ethagent", "ssreq_server",
+    "qmi_shutdown", "location_hal", "loc_launcher", "cellular_device", "cellcored",
+    "dnsmasq", "odhcpd", "dropbear", "sshd", "ql_", "quectel", "qrtr", "rmt_storage", "qseecomd",
+    "atfwd", "time_daemon", "servicemanager", "diag",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

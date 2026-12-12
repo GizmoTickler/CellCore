@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Clean-room native Rust QRTR (`AF_QIPCRTR`) + QMI service codecs for
 //! Snapdragon X75 / RM55x modems.
 
@@ -5,6 +6,7 @@ pub mod codec;
 pub mod dms;
 pub mod dsp;
 pub mod nas;
+pub mod pdc;
 pub mod qrtr;
 pub mod uim;
 pub mod wda;
@@ -24,6 +26,7 @@ pub const SVC_SAR: u32 = 0x11;
 pub const SVC_TS: u32 = 0x17;
 pub const SVC_TMD: u32 = 0x18;
 pub const SVC_WDA: u32 = 0x1A;
+pub const SVC_PDC: u32 = 0x24;
 pub const SVC_DSD: u32 = 0x2A;
 pub const SVC_DPM: u32 = 0x2F;
 pub const SVC_IPA: u32 = 0x31;
@@ -49,7 +52,7 @@ pub fn service_name(id: u32) -> &'static str {
         SVC_WDA => "WDA",
         0x21 => "IMSA",
         0x22 => "COEX",
-        0x24 => "PDC",
+        SVC_PDC => "PDC",
         SVC_DSD => "DSD",
         0x2B => "SSCTL",
         SVC_DPM => "DPM",

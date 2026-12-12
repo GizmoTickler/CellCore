@@ -20,7 +20,7 @@ pub use auth::{LoginReq, PasswordChangeReq, SETUP_STATE_PATH, SetupCompleteReq, 
 #[allow(unused_imports)]
 pub use bootstrap::{get_bootstrap, get_overview_pulse, get_public_preview};
 #[allow(unused_imports)]
-pub use cellular::{AtExecReq, DeleteSmsReq, EditImeiReq, IndexQuery, MAX_CONSOLE_AT_TIMEOUT_SECS, MAX_CONSOLE_SCAN_TIMEOUT_SECS, MbnActionReq, PauseProfileReq, ProfileMutateReq, SendSmsReq, delete_profile, delete_sms, get_modem_secrets, get_profiles, get_sms_inbox, post_mbn, post_modem_at, post_modem_imei, post_modem_refresh, post_profile, post_profile_pause, post_sim_slot, post_sms_send};
+pub use cellular::{AtExecReq, DeleteSmsReq, EditImeiReq, IndexQuery, MAX_CONSOLE_AT_TIMEOUT_SECS, MAX_CONSOLE_SCAN_TIMEOUT_SECS, MbnActionReq, PauseProfileReq, ProfileMutateReq, SendSmsReq, delete_profile, delete_sms, get_capabilities, get_modem_secrets, get_profiles, get_sms_inbox, post_mbn, post_modem_at, post_modem_imei, post_modem_refresh, post_profile, post_profile_pause, post_sim_slot, post_sms_send};
 #[allow(unused_imports)]
 pub use diagnostics::{LatencyCfgReq, LinkWatchUpdateReq, SpeedtestStartReq, WindowQuery, clean_ping_target, delete_speedtest_history, get_diagnostics_snapshot, get_health, get_latency, get_quecwatch, get_speedtest_history, get_speedtest_servers, post_latency, post_quecwatch, post_speedtest_start, post_speedtest_stop};
 #[allow(unused_imports)]

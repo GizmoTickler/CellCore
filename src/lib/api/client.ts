@@ -1,4 +1,5 @@
 import { useAuthStore } from "@/stores/auth-store";
+import { useFailoverOverrideStore } from "@/stores/failover-override-store";
 import { useTotpStore } from "@/stores/totp-store";
 import { useWsStore } from "@/stores/ws-store";
 
@@ -17,11 +18,12 @@ export type ApiRequestOptions = RequestInit & {
   skipAuthRedirect?: boolean;
   skipTotpPrompt?: boolean;
   skipConfirmPrompt?: boolean;
+  skipFailoverPrompt?: boolean;
   totpCode?: string;
 };
 
 async function executeFetch<T>(path: string, options: ApiRequestOptions): Promise<T> {
-  const { skipAuthRedirect, skipTotpPrompt, skipConfirmPrompt, totpCode, headers: extraHeaders, ...rest } = options;
+  const { skipAuthRedirect, skipTotpPrompt, skipConfirmPrompt, skipFailoverPrompt, totpCode, headers: extraHeaders, ...rest } = options;
   const { csrfToken } = useAuthStore.getState();
 
   const headers = new Headers(extraHeaders);
@@ -95,6 +97,37 @@ async function executeFetch<T>(path: string, options: ApiRequestOptions): Promis
         return executeFetch<T>(`${path}${sep}confirm=${encodeURIComponent(phrase)}`, {
           ...options,
           skipConfirmPrompt: true,
+        });
+      }
+    }
+
+    if (res.status === 409 && data?.code === "failover_active" && !skipFailoverPrompt) {
+      const failover =
+        data.failover && typeof data.failover === "object"
+          ? (data.failover as Record<string, unknown>)
+          : undefined;
+      const confirmed = await useFailoverOverrideStore.getState().requestOverride(path, msg, failover);
+      if (confirmed) {
+        if (typeof rest.body === "string") {
+          let nextBody: Record<string, unknown> = {};
+          try {
+            const parsedBody = JSON.parse(rest.body) as unknown;
+            if (parsedBody && typeof parsedBody === "object" && !Array.isArray(parsedBody)) {
+              nextBody = parsedBody as Record<string, unknown>;
+            }
+          } catch {
+            // default empty object
+          }
+          return executeFetch<T>(path, {
+            ...options,
+            body: JSON.stringify({ ...nextBody, force: true }),
+            skipFailoverPrompt: true,
+          });
+        }
+        const sep = path.includes("?") ? "&" : "?";
+        return executeFetch<T>(`${path}${sep}force=true`, {
+          ...options,
+          skipFailoverPrompt: true,
         });
       }
     }

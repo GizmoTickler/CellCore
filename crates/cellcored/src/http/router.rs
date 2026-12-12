@@ -164,6 +164,7 @@ pub(crate) fn build_router(ctx: HttpCtx) -> Router {
         .route("/api/v1/modem/at", post(handlers::post_modem_at))
         .route("/api/v1/modem/secrets", get(handlers::get_modem_secrets))
         .route("/api/v1/modem/imei", post(handlers::post_modem_imei))
+        .route("/api/v1/cellular/capabilities", get(handlers::get_capabilities))
         .route("/api/v1/cellular/profiles", get(handlers::get_profiles).post(handlers::post_profile).delete(handlers::delete_profile))
         .route("/api/v1/cellular/profiles/pause", post(handlers::post_profile_pause))
         .route("/api/v1/cellular/mbn", post(handlers::post_mbn))
@@ -223,6 +224,8 @@ pub(crate) fn build_router(ctx: HttpCtx) -> Router {
         .merge(crate::secroutes::routes())
         .merge(crate::vpn::routes())
         .merge(crate::dataplane::routes())
+        .merge(crate::dataplane::firewall_nft::routes())
+        .merge(crate::dataplane::dhcp_lan::routes())
         .merge(crate::obs::routes())
         .merge(crate::obs::metrics_routes())
         // order (outer -> inner): auth -> audit -> failover guard -> handler.

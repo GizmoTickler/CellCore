@@ -9,7 +9,7 @@ use crate::{
     parsers::{clean_at_lines, parse_scalar_at_value},
     smd::Priority,
     state::{AppState, CellLockBypassReason, format_now_hms},
-    uci::run_cmd,
+    proc_exec::run_cmd,
 };
 
 use super::*;

@@ -1,5 +1,5 @@
 //! Input validators shared by the admin endpoints. Everything that ends up in an
-//! argv slot or a UCI value passes through one of these first.
+//! argv slot or persisted config passes through one of these first.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -82,8 +82,7 @@ pub fn parse_port(s: &str) -> Option<u16> {
     s.parse::<u16>().ok().filter(|&p| p > 0)
 }
 
-/// Free-text label stored in UCI (rule names etc.): printable, no quotes or
-/// backslashes, 1–64 chars.
+/// Free-text label (rule names etc.): printable, no quotes or backslashes, 1–64 chars.
 pub fn is_label(s: &str) -> bool {
     !s.is_empty()
         && s.chars().count() <= 64
@@ -101,6 +100,7 @@ pub fn is_safe_name(s: &str, max: usize) -> bool {
 }
 
 /// DHCP lease time: "12h", "30m", "1d", "3600", or "infinite".
+#[allow(dead_code)]
 pub fn is_leasetime(s: &str) -> bool {
     if s == "infinite" {
         return true;
@@ -116,6 +116,7 @@ pub fn is_leasetime(s: &str) -> bool {
 }
 
 /// Is `ip` inside `net/prefix`?
+#[allow(dead_code)]
 pub fn ipv4_in_subnet(ip: Ipv4Addr, net: Ipv4Addr, prefix: u8) -> bool {
     if prefix == 0 {
         return true;
@@ -159,15 +160,15 @@ mod tests {
 
     #[test]
     fn ips_and_cidrs() {
-        assert!(is_ipv4_cidr("192.168.224.0/22"));
+        assert!(is_ipv4_cidr("192.168.100.0/22"));
         assert!(is_ipv4_cidr("10.0.0.1"));
         assert!(!is_ipv4_cidr("10.0.0.1/33"));
         assert!(!is_ipv4_cidr("10.0.0.1/+8"));
         assert!(!is_ipv4_cidr("010.0.0.1"));
         assert!(is_ip_or_cidr("2001:db8::/32"));
         assert!(!is_ip_or_cidr("2001:db8::/129"));
-        assert!(ipv4_in_subnet("192.168.227.200".parse().unwrap(), "192.168.224.1".parse().unwrap(), 22));
-        assert!(!ipv4_in_subnet("192.168.228.1".parse().unwrap(), "192.168.224.1".parse().unwrap(), 22));
+        assert!(ipv4_in_subnet("192.168.103.200".parse().unwrap(), "192.168.100.1".parse().unwrap(), 22));
+        assert!(!ipv4_in_subnet("192.168.104.1".parse().unwrap(), "192.168.100.1".parse().unwrap(), 22));
     }
 
     #[test]

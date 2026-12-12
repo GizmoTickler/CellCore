@@ -12,7 +12,7 @@ use crate::{
     ipc::{IpcRequest, IpcResponse, detect_first_up_rmnet, format_r10_status_lines, ipc_socket_path, read_proc_uptime_secs},
     reconcile::run_boot_reconcile,
     smd::DirectSession,
-    uci::{run_cmd_blocking, run_cmd_blocking_timeout},
+    proc_exec::{run_cmd_blocking, run_cmd_blocking_timeout},
 };
 
 pub const DAEMON_LOCK_PATH: &str = "/var/run/cellcored.lock";
@@ -819,6 +819,8 @@ pub fn run_cellctl(args: &[String]) -> i32 {
         "totp" => run_totp_cmd(rest, json),
         "sms" => run_sms_cmd(rest, json),
         "backup" => run_backup_cmd(rest, json),
+        "firewall" => run_firewall_cmd(rest, json),
+        "dhcp" => run_dhcp_cmd(rest, json),
         "safe-mode" => run_safe_mode_cmd(rest, json),
         "wan-restart" => print_ipc_output(&IpcRequest::R10WanRestart, IPC_ACTION_TIMEOUT),
         "modem-reset" => print_ipc_output(&IpcRequest::R10ModemReset, IPC_ACTION_TIMEOUT),
@@ -916,25 +918,7 @@ pub fn run_cellctl(args: &[String]) -> i32 {
             }
             speedtest_cmd(&st_args)
         }
-        "lan" => {
-            let req = IpcRequest::QuectelAt {
-                command: "AT+QMAP=\"LANIP\"".into(),
-                timeout_secs: Some(4),
-            };
-            let lanip = match call_daemon_sync(&req) {
-                Ok(resp) => resp.output,
-                Err(_) => direct_exec("AT+QMAP=\"LANIP\"", Duration::from_secs(4))
-                    .and_then(|r| r.ok())
-                    .map(|r| r.body)
-                    .unwrap_or_default(),
-            };
-            if json {
-                println!("{}", serde_json::json!({ "lan": lanip.trim() }));
-            } else {
-                println!("{lanip}");
-            }
-            0
-        }
+        "lan" => run_lan_cmd(rest, json),
         "verify" => run_verify(rest),
         "upgrade" => run_upgrade(rest),
         "acme" => crate::acme::run_cli(rest),
@@ -1740,6 +1724,8 @@ struct UpgradeArgs {
     /// `--version V`: install exactly this version from the verified index
     /// (with `--allow-downgrade`, any older version the index lists).
     version: Option<String>,
+    /// `--bundle PATH`: install from a local signed `.tar.gz` standalone bundle.
+    bundle: Option<String>,
 }
 
 fn parse_upgrade_args(args: &[String]) -> Result<UpgradeArgs, String> {
@@ -1757,11 +1743,18 @@ fn parse_upgrade_args(args: &[String]) -> Result<UpgradeArgs, String> {
                 }
                 out.version = Some(v.clone());
             }
+            "--bundle" => {
+                let p = it.next().ok_or("--bundle needs a file path")?;
+                if p.is_empty() || p.len() > 512 {
+                    return Err(format!("invalid --bundle path {p:?}"));
+                }
+                out.bundle = Some(p.clone());
+            }
             other => return Err(format!("unknown upgrade flag: {other}")),
         }
     }
-    if out.check && (out.allow_downgrade || out.version.is_some()) {
-        return Err("--allow-downgrade and --version only apply to an install (--yes)".into());
+    if out.check && (out.allow_downgrade || out.version.is_some() || out.bundle.is_some()) {
+        return Err("--allow-downgrade, --version, and --bundle only apply to an install (--yes)".into());
     }
     Ok(out)
 }
@@ -1828,6 +1821,163 @@ fn run_verify(args: &[String]) -> i32 {
     0
 }
 
+fn run_firewall_cmd(args: &[String], json: bool) -> i32 {
+    let sub = args.first().map(String::as_str).unwrap_or("status");
+    let cfg = crate::dataplane::firewall_nft::load_firewall_config();
+    let revert = crate::dataplane::firewall_nft::pending_revert_status();
+    match sub {
+        "status" => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": true,
+                        "table": "inet cellcore",
+                        "config": cfg,
+                        "pendingRevert": revert,
+                    })
+                );
+            } else {
+                println!(
+                    "table=inet cellcore enabled={} forwards={} rules={} dmz={} pending_revert={}",
+                    cfg.enabled,
+                    cfg.port_forwards.len(),
+                    cfg.rules.len(),
+                    cfg.dmz_ip.as_deref().unwrap_or("none"),
+                    revert.pending
+                );
+            }
+            0
+        }
+        "render" => {
+            let script = crate::dataplane::firewall_nft::render_nft_ruleset(
+                &cfg,
+                crate::dataplane::firewall_nft::current_runtime_context(),
+            );
+            if json {
+                println!("{}", serde_json::json!({ "ok": true, "ruleset": script }));
+            } else {
+                print!("{script}");
+            }
+            0
+        }
+        _ => {
+            emit_cli_error(json, "Usage: cellctl firewall [status|render] [--json]");
+            2
+        }
+    }
+}
+
+fn run_lan_cmd(args: &[String], json: bool) -> i32 {
+    let sub = args.first().map(String::as_str).unwrap_or("status");
+    let cfg = crate::dataplane::dhcp_lan::load_network_config();
+    match sub {
+        "status" => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": true,
+                        "lanIface": cfg.lan_iface,
+                        "lanIp": cfg.lan_ip,
+                        "lanPrefix": cfg.lan_prefix,
+                        "dnsServers": cfg.dns_servers,
+                        "staticRoutes": cfg.static_routes,
+                        "ippt": cfg.ippt,
+                        "learnedIpptMac": crate::dataplane::dhcp_lan::learned_ippt_mac(),
+                    })
+                );
+            } else {
+                println!(
+                    "iface={} ip={}/{} routes={} dhcp_enabled={} ippt_mac={}",
+                    cfg.lan_iface,
+                    cfg.lan_ip,
+                    cfg.lan_prefix,
+                    cfg.static_routes.len(),
+                    cfg.dhcp.enabled,
+                    crate::dataplane::dhcp_lan::learned_ippt_mac().as_deref().unwrap_or("none"),
+                );
+            }
+            0
+        }
+        "routes" => {
+            if json {
+                println!("{}", serde_json::json!({ "ok": true, "staticRoutes": cfg.static_routes }));
+            } else {
+                for r in &cfg.static_routes {
+                    println!(
+                        "{} via {} dev {} metric {}",
+                        r.target,
+                        r.gateway.as_deref().unwrap_or("direct"),
+                        r.interface.as_deref().unwrap_or(&cfg.lan_iface),
+                        r.metric.unwrap_or(0)
+                    );
+                }
+            }
+            0
+        }
+        "ippt-reset" => {
+            let prev = crate::dataplane::dhcp_lan::reset_learned_ippt_mac();
+            if json {
+                println!("{}", serde_json::json!({ "ok": true, "clearedMac": prev }));
+            } else {
+                println!("cleared_ippt_mac={}", prev.as_deref().unwrap_or("none"));
+            }
+            0
+        }
+        _ => {
+            emit_cli_error(json, "Usage: cellctl lan [status|routes|ippt-reset] [--json]");
+            2
+        }
+    }
+}
+
+fn run_dhcp_cmd(args: &[String], json: bool) -> i32 {
+    let sub = args.first().map(String::as_str).unwrap_or("status");
+    let cfg = crate::dataplane::dhcp_lan::load_network_config();
+    let leases: Vec<serde_json::Value> =
+        crate::state::load_json_or_default("/tmp/cellcore/dhcp_leases.json");
+    match sub {
+        "status" | "leases" => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": true,
+                        "dhcp": cfg.dhcp,
+                        "leases": leases,
+                    })
+                );
+            } else {
+                println!(
+                    "enabled={} pool={}..{} lease_secs={} reservations={} active_leases={}",
+                    cfg.dhcp.enabled,
+                    cfg.dhcp.start_ip,
+                    cfg.dhcp.end_ip,
+                    cfg.dhcp.lease_secs,
+                    cfg.dhcp.reservations.len(),
+                    leases.len()
+                );
+            }
+            0
+        }
+        "reservations" => {
+            if json {
+                println!("{}", serde_json::json!({ "ok": true, "reservations": cfg.dhcp.reservations }));
+            } else {
+                for r in &cfg.dhcp.reservations {
+                    println!("{} {} {}", r.mac, r.ip, r.hostname);
+                }
+            }
+            0
+        }
+        _ => {
+            emit_cli_error(json, "Usage: cellctl dhcp [status|leases|reservations] [--json]");
+            2
+        }
+    }
+}
+
 fn run_upgrade(args: &[String]) -> i32 {
     let parsed = match parse_upgrade_args(args) {
         Ok(p) => p,
@@ -1836,6 +1986,9 @@ fn run_upgrade(args: &[String]) -> i32 {
             return 2;
         }
     };
+    if let Some(bundle_path) = parsed.bundle.as_deref() {
+        return crate::ota::run_verified_bundle_upgrade(bundle_path, parsed.yes, parsed.allow_downgrade);
+    }
     crate::ota::run_verified_cli_upgrade(parsed.check, parsed.yes, parsed.allow_downgrade, parsed.version.as_deref())
 }
 

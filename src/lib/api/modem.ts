@@ -29,6 +29,24 @@ export async function classifyAtCommand(command: string): Promise<AtClassificati
   return apiFetch<AtClassification>(`/api/v1/modem/at/classify?command=${encodeURIComponent(command)}`);
 }
 
+export interface CellularCapabilities {
+  vendor: string;
+  manufacturer: string;
+  model: string;
+  firmwareRev: string;
+  imei: string;
+  supportedLteBands: number[];
+  supportedNr5gBands: number[];
+  supportsCellLock: boolean;
+  supportsQnwcfg: boolean;
+  supportsPdcMbn: boolean;
+  supportsAbSlots: boolean;
+  atPort: string | null;
+  version: string;
+}
+
+export const getCellularCapabilities = () => apiFetch<CellularCapabilities>("/api/v1/cellular/capabilities");
+
 export const getCellularProfiles = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/cellular/profiles");
 export const saveCellularProfile = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/cellular/profiles", body);
 export const deleteCellularProfile = (index: number) =>

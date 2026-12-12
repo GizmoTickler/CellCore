@@ -14,15 +14,15 @@ use axum::{
 use serde::Deserialize;
 
 use crate::{
+    dataplane::dhcp_lan::{
+        NETWORK_CONFIG_PATH, load_network_config, reconcile_lan_netlink, save_network_config,
+    },
     http::HttpCtx,
     parsers::{MpdnRule, QmapLanIpInfo, is_valid_mac, parse_mpdn_rules, parse_qmap_lan_ip},
+    proc_exec::{detect_wan_rmnet_ifaces_blocking, run_cmd, run_cmd_blocking},
     smd::Priority,
     state::{save_json_atomic_async, save_json_compact_atomic_async, save_json_compact_tmpfs_async},
     telemetry::{DATA_USAGE_PATH, DATA_USAGE_TMP_PATH},
-    uci::{
-        detect_wan_rmnet_ifaces_blocking, ensure_uci_config_file, is_valid_uci_ident, run_cmd,
-        uci_add_section, uci_commit, uci_get, uci_set, uci_show,
-    },
 };
 
 use super::{SETTINGS_JSON_PATH, TAILSCALE_INIT, bootstrap::is_read_token, err_resp};
@@ -55,13 +55,7 @@ pub async fn get_network_lan(
         (resolve_live_lan_ip(None).await, Vec::new(), String::new(), get_b(0))
     } else {
         let lan_ip = resolve_live_lan_ip(parse_qmap_lan_ip(&get_b(0))).await;
-        let mut mpdn_rules = parse_mpdn_rules(&get_b(1));
-        if mpdn_rules.iter().any(|r| r.mode != "0" && r.mac.is_empty())
-            && Path::new(&crate::paths::p("/etc/config/qcmap_lan")).exists()
-        {
-            let qcmap_show = uci_show("qcmap_lan").await;
-            enrich_mpdn_rules_from_qcmap_lan(&mut mpdn_rules, &qcmap_show);
-        }
+        let mpdn_rules = parse_mpdn_rules(&get_b(1));
         (lan_ip, mpdn_rules, get_b(2), get_b(3))
     };
     // LAN client MACs are household inventory: not for monitoring tokens.
@@ -103,7 +97,17 @@ pub async fn get_network_lan(
         live_mtu_opt.unwrap_or(1500)
     };
     let (eth_speed, _) = crate::telemetry::read_eth0_speed_and_duplex();
-    let dns_uci = uci_get("dhcp.lan.dhcp_option").await.unwrap_or_default();
+    let net_cfg = load_network_config();
+    let dns_list = if !net_cfg.dhcp.dns_servers.is_empty() {
+        &net_cfg.dhcp.dns_servers
+    } else {
+        &net_cfg.dns_servers
+    };
+    let dns_opt = if dns_list.is_empty() {
+        String::new()
+    } else {
+        format!("6,{}", dns_list.join(","))
+    };
     let tailscale = query_tailscale_status().await;
 
     Json(serde_json::json!({
@@ -126,7 +130,7 @@ pub async fn get_network_lan(
             "value": live_mtu,
         },
         "dns": {
-            "uciOption": dns_uci,
+            "uciOption": dns_opt,
             "custom": settings.custom_dns,
         },
         "tailscale": tailscale,
@@ -143,7 +147,8 @@ pub(super) fn parse_ubus_lan_ipv4(status_json: &str) -> Option<(Ipv4Addr, u8)> {
     (1..=32).contains(&mask).then_some((ip, mask))
 }
 
-/// Parse UCI `network.lan` IPv4 gateway + CIDR prefix length.
+/// Parse IPv4 gateway + CIDR prefix length (e.g. `192.168.1.1/24` or ip + dotted netmask).
+#[allow(dead_code)]
 pub(super) fn parse_uci_lan_ipv4(ipaddr_raw: &str, netmask_raw: Option<&str>) -> Option<(Ipv4Addr, u8)> {
     let raw = ipaddr_raw.trim();
     if let Some((ip_s, pfx_s)) = raw.split_once('/') {
@@ -212,7 +217,8 @@ pub(super) fn read_dnsmasq_lan_dhcp_range(gw: Ipv4Addr, mask_u32: u32) -> Option
     untagged_fallback
 }
 
-/// Compute the DHCPv4 pool start/end from UCI `dhcp.lan` options (`start`, `limit`, `ignore`, `dhcpv4`).
+/// Compute the DHCPv4 pool start/end from legacy key/value options (`start`, `limit`, `ignore`, `dhcpv4`).
+#[allow(dead_code)]
 pub(super) fn pool_from_uci_dhcp_lan(
     gw: Ipv4Addr,
     prefix: u8,
@@ -261,16 +267,22 @@ pub(super) async fn resolve_lan_gateway_cidr() -> Option<(Ipv4Addr, u8)> {
     {
         return Some(pair);
     }
-    let net_raw = uci_show("network.lan").await;
-    let net_secs = parse_uci_sections(&net_raw, "network");
-    let lan_sec = net_secs.get("lan")?;
-    let ipaddr = lan_sec.opts.get("ipaddr").map(String::as_str)?;
-    parse_uci_lan_ipv4(ipaddr, lan_sec.opts.get("netmask").map(String::as_str))
+    if Path::new(&crate::paths::p(NETWORK_CONFIG_PATH)).exists() {
+        let cfg = load_network_config();
+        if let Ok(ip) = cfg.lan_ip.trim().parse::<Ipv4Addr>()
+            && (1..=32).contains(&cfg.lan_prefix)
+        {
+            return Some((ip, cfg.lan_prefix));
+        }
+    }
+    None
 }
 
-/// Prefer OpenWrt's live LAN interface (`ubus`/`network.lan`) and `dnsmasq`/`dhcp.lan` pool over stale `AT+QMAP="LANIP"`.
+/// Prefer `/etc/cellcore/network.json` or live LAN interface (`ubus` / `dnsmasq`) over stale `AT+QMAP="LANIP"`.
 pub(super) async fn resolve_live_lan_ip(qmap_fallback: Option<QmapLanIpInfo>) -> Option<QmapLanIpInfo> {
-    if !Path::new(&crate::paths::p("/etc/config/network")).exists() {
+    let has_native_cfg = Path::new(&crate::paths::p(NETWORK_CONFIG_PATH)).exists();
+    let has_legacy_cfg = Path::new(&crate::paths::p("/etc/config/network")).exists();
+    if !has_native_cfg && !has_legacy_cfg {
         return qmap_fallback;
     }
     let Some((gw_ip, prefix)) = resolve_lan_gateway_cidr().await else {
@@ -281,15 +293,15 @@ pub(super) async fn resolve_live_lan_ip(qmap_fallback: Option<QmapLanIpInfo>) ->
     let dotted = Ipv4Addr::from(mask_u32);
     let netmask = format!("{dotted} (/{prefix})");
 
-    let (pool_start, pool_end) = if let Some(pair) = read_dnsmasq_lan_dhcp_range(gw_ip, mask_u32) {
-        pair
-    } else {
-        let dhcp_raw = uci_show("dhcp.lan").await;
-        let dhcp_secs = parse_uci_sections(&dhcp_raw, "dhcp");
-        match dhcp_secs.get("lan") {
-            Some(sec) => pool_from_uci_dhcp_lan(gw_ip, prefix, &sec.opts),
-            None => (String::new(), String::new()),
+    let (pool_start, pool_end) = if has_native_cfg {
+        let cfg = load_network_config();
+        if cfg.dhcp.enabled && !cfg.dhcp.start_ip.is_empty() && !cfg.dhcp.end_ip.is_empty() {
+            (cfg.dhcp.start_ip, cfg.dhcp.end_ip)
+        } else {
+            read_dnsmasq_lan_dhcp_range(gw_ip, mask_u32).unwrap_or_default()
         }
+    } else {
+        read_dnsmasq_lan_dhcp_range(gw_ip, mask_u32).unwrap_or_default()
     };
 
     let raw = if pool_start.is_empty() {
@@ -342,7 +354,7 @@ pub(super) fn read_arp_macs() -> Vec<serde_json::Value> {
 }
 
 pub(super) fn read_live_mangle_val(bin: &str, flag: &str) -> Option<u8> {
-    let out = crate::uci::run_cmd_blocking(bin, &["-t", "mangle", "-S", "POSTROUTING"]).ok()?;
+    let out = run_cmd_blocking(bin, &["-t", "mangle", "-S", "POSTROUTING"]).ok()?;
     for tok in out.split_whitespace().collect::<Vec<_>>().windows(2) {
         if tok[0] == flag
             && let Ok(n) = tok[1].parse::<u8>()
@@ -792,11 +804,13 @@ pub(super) fn mpdn_slot_is_empty(body: &str, slot: i32) -> bool {
 }
 
 #[derive(Default)]
+#[allow(dead_code)]
 pub(super) struct UciSection {
     sec_type: String,
     opts: std::collections::BTreeMap<String, String>,
 }
 
+#[allow(dead_code)]
 pub(super) fn trim_uci_quotes(s: &str) -> &str {
     let t = s.trim();
     t.strip_prefix('\'')
@@ -805,6 +819,7 @@ pub(super) fn trim_uci_quotes(s: &str) -> &str {
         .unwrap_or(t)
 }
 
+#[allow(dead_code)]
 pub(super) fn parse_uci_sections(uci_show_out: &str, config: &str) -> std::collections::BTreeMap<String, UciSection> {
     let mut sections: std::collections::BTreeMap<String, UciSection> = std::collections::BTreeMap::new();
     let prefix = format!("{config}.");
@@ -827,7 +842,8 @@ pub(super) fn parse_uci_sections(uci_show_out: &str, config: &str) -> std::colle
 }
 
 /// On SDX75 (RM551E-GL), `AT+QMAP="MPDN_rule"` only outputs 5 integer fields and
-/// omits `<IPPT_info>`. QCMAP persists the active passthrough MAC in `qcmap_lan`.
+/// omits `<IPPT_info>`. Kept for unit-test compatibility; no live `uci` calls occur.
+#[allow(dead_code)]
 pub(super) fn enrich_mpdn_rules_from_qcmap_lan(rules: &mut [MpdnRule], qcmap_show: &str) {
     let sections = parse_uci_sections(qcmap_show, "qcmap_lan");
     let profiles: Vec<&UciSection> = sections
@@ -852,6 +868,7 @@ pub(super) fn enrich_mpdn_rules_from_qcmap_lan(rules: &mut [MpdnRule], qcmap_sho
     }
 }
 
+#[allow(dead_code)]
 pub(super) fn qmap_has_any_secondary_vlan_enabled(body: &str) -> bool {
     for line in body.lines() {
         let Some(parts) = parse_qmap_csv(line) else {
@@ -878,38 +895,12 @@ pub(super) async fn prepare_qcmap_ipa_vlan_disable() {
     prepare_qcmap_ipa_vlan_min(2).await;
 }
 
-pub(super) async fn prepare_qcmap_ipa_vlan_min(min_count: i32) {
-    if !Path::new(&crate::paths::p("/etc/config/qcmap_lan")).exists() {
-        return;
-    }
-    let cur = uci_get("qcmap_lan.@ipa_vlan_phy_config[0].eth_vlan_count")
-        .await
-        .and_then(|v| v.parse::<i32>().ok())
-        .unwrap_or(0);
-    if cur < min_count {
-        let _ = uci_set(
-            "qcmap_lan.@ipa_vlan_phy_config[0].eth_vlan_count",
-            &min_count.to_string(),
-        )
-        .await;
-        let _ = uci_commit("qcmap_lan").await;
-    }
+pub(super) async fn prepare_qcmap_ipa_vlan_min(_min_count: i32) {
+    // Zero-UCI native dataplane: QCMAP UCI manipulation is retired.
 }
 
-pub(super) async fn reconcile_qcmap_ipa_vlan_count(smd: &crate::smd::SmdClient) {
-    if !Path::new(&crate::paths::p("/etc/config/qcmap_lan")).exists() {
-        return;
-    }
-    if let Ok(vr) = smd
-        .exec("AT+QMAP=\"VLAN\"", Priority::Interactive, Duration::from_secs(6))
-        .await
-        && vr.ok
-        && vr.body.to_ascii_uppercase().contains("+QMAP:")
-        && !qmap_has_any_secondary_vlan_enabled(&vr.body)
-    {
-        let _ = uci_set("qcmap_lan.@ipa_vlan_phy_config[0].eth_vlan_count", "0").await;
-        let _ = uci_commit("qcmap_lan").await;
-    }
+pub(super) async fn reconcile_qcmap_ipa_vlan_count(_smd: &crate::smd::SmdClient) {
+    // Zero-UCI native dataplane: QCMAP UCI manipulation is retired.
 }
 
 pub(super) async fn disable_qcmap_vlan_non_rebooting(smd: &crate::smd::SmdClient, vlan_id: i32) {
@@ -929,165 +920,14 @@ pub(super) fn qcmap_policy_lock() -> &'static tokio::sync::Mutex<()> {
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
-pub(super) async fn repair_qcmap_wwan_uci_inner(profiles: &std::collections::BTreeSet<u32>) -> Result<bool, String> {
-    if !Path::new(&crate::paths::p("/etc/config/qcmap_lan")).exists() {
-        return Ok(false);
-    }
-    let bind_val = uci_get("ql_cust_config.@qcmap_configs[0].bind_when_create_wwan")
-        .await
-        .filter(|v| v == "0" || v == "1")
-        .unwrap_or_else(|| "1".into());
-    let qcmap_show = uci_show("qcmap_lan").await;
-    let qcmap_secs = parse_uci_sections(&qcmap_show, "qcmap_lan");
-    let existing_qcmap_profiles: Vec<&UciSection> = qcmap_secs
-        .iter()
-        .filter(|(k, s)| s.sec_type == "profile" || k.starts_with("@profile["))
-        .map(|(_, s)| s)
-        .collect();
-    let mut profile_count = existing_qcmap_profiles.len();
-    let existing_profile_ids: std::collections::BTreeSet<u32> = existing_qcmap_profiles
-        .iter()
-        .filter_map(|s| s.opts.get("profile_id").and_then(|v| v.parse::<u32>().ok()))
-        .collect();
-
-    let fw_show = uci_show("firewall").await;
-    let fw_secs = parse_uci_sections(&fw_show, "firewall");
-
-    let mut changed_dhcp = false;
-    let mut changed_net = false;
-    let mut changed_qcmap = false;
-    let mut changed_fw = false;
-
-    for p in (2u32..=4).filter(|p| profiles.contains(p)) {
-        let wan = format!("wan{p}");
-        let wan_v6 = format!("wan{p}_v6");
-        let lan_wan = format!("lan_wan{p}");
-        let p_str = p.to_string();
-
-        if uci_get(&format!("dhcp.{wan}")).await.is_none() {
-            uci_set(&format!("dhcp.{wan}"), "dhcp").await?;
-            uci_set(&format!("dhcp.{wan}.interface"), &wan).await?;
-            uci_set(&format!("dhcp.{wan}.ignore"), "1").await?;
-            changed_dhcp = true;
-        }
-
-        if uci_get(&format!("network.{wan}")).await.is_none() {
-            uci_set(&format!("network.{wan}"), "interface").await?;
-            uci_set(&format!("network.{wan}.proto"), "rmnet").await?;
-            uci_set(&format!("network.{wan}.profile"), &p_str).await?;
-            uci_set(&format!("network.{wan}.type"), "internet").await?;
-            uci_set(&format!("network.{wan}.bind"), &bind_val).await?;
-            uci_set(&format!("network.{wan}.ipv6"), "0").await?;
-            uci_set(&format!("network.{wan}.defaultroute"), "0").await?;
-            changed_net = true;
-        }
-
-        if uci_get(&format!("network.{wan_v6}")).await.is_none() {
-            uci_set(&format!("network.{wan_v6}"), "interface").await?;
-            uci_set(&format!("network.{wan_v6}.proto"), "rmnet").await?;
-            uci_set(&format!("network.{wan_v6}.profile"), &p_str).await?;
-            uci_set(&format!("network.{wan_v6}.type"), "internet").await?;
-            uci_set(&format!("network.{wan_v6}.bind"), &bind_val).await?;
-            uci_set(&format!("network.{wan_v6}.ipv6"), "1").await?;
-            uci_set(&format!("network.{wan_v6}.defaultroute"), "0").await?;
-            changed_net = true;
-        }
-
-        if !existing_profile_ids.contains(&p) {
-            let sec = uci_add_section("qcmap_lan", "profile").await?;
-            uci_set(&format!("qcmap_lan.{sec}.profile_id"), &p_str).await?;
-            uci_set(&format!("qcmap_lan.{sec}.nat_type"), "SYM").await?;
-            uci_set(&format!("qcmap_lan.{sec}.firewall_enabled"), "0").await?;
-            uci_set(&format!("qcmap_lan.{sec}.pkts_allowed"), "0").await?;
-            uci_set(&format!("qcmap_lan.{sec}.no_of_snat_rules"), "0").await?;
-            uci_set(&format!("qcmap_lan.{sec}.no_of_v4_fw_rules"), "0").await?;
-            uci_set(&format!("qcmap_lan.{sec}.no_of_v6_fw_rules"), "0").await?;
-            uci_set(&format!("qcmap_lan.{sec}.ip_type"), "10").await?;
-            uci_set(&format!("qcmap_lan.{sec}.ipv4_nat_disable"), "0").await?;
-            uci_set(&format!("qcmap_lan.{sec}.bh_present"), "wan").await?;
-            uci_set(&format!("qcmap_lan.{sec}.bh_present_v6"), "wan").await?;
-            profile_count += 1;
-            changed_qcmap = true;
-        }
-
-        let has_wan_zone = fw_secs
-            .values()
-            .any(|s| s.sec_type == "zone" && s.opts.get("name").map(String::as_str) == Some(&wan));
-        if !has_wan_zone {
-            let z = uci_add_section("firewall", "zone").await?;
-            uci_set(&format!("firewall.{z}.name"), &wan).await?;
-            uci_set(&format!("firewall.{z}.network"), &wan).await?;
-            uci_set(&format!("firewall.{z}.input"), "REJECT").await?;
-            uci_set(&format!("firewall.{z}.output"), "ACCEPT").await?;
-            uci_set(&format!("firewall.{z}.forward"), "REJECT").await?;
-            uci_set(&format!("firewall.{z}.masq"), "1").await?;
-            changed_fw = true;
-        }
-
-        let has_lan_wan_zone = fw_secs
-            .values()
-            .any(|s| s.sec_type == "zone" && s.opts.get("name").map(String::as_str) == Some(&lan_wan));
-        if !has_lan_wan_zone {
-            let lz = uci_add_section("firewall", "zone").await?;
-            uci_set(&format!("firewall.{lz}.name"), &lan_wan).await?;
-            uci_set(&format!("firewall.{lz}.input"), "ACCEPT").await?;
-            uci_set(&format!("firewall.{lz}.output"), "ACCEPT").await?;
-            uci_set(&format!("firewall.{lz}.forward"), "ACCEPT").await?;
-            changed_fw = true;
-        }
-
-        let has_fwd = fw_secs.values().any(|s| {
-            s.sec_type == "forwarding"
-                && s.opts.get("src").map(String::as_str) == Some(&lan_wan)
-                && s.opts.get("dest").map(String::as_str) == Some(&wan)
-        });
-        if !has_fwd {
-            let f = uci_add_section("firewall", "forwarding").await?;
-            uci_set(&format!("firewall.{f}.src"), &lan_wan).await?;
-            uci_set(&format!("firewall.{f}.dest"), &wan).await?;
-            changed_fw = true;
-        }
-    }
-
-    if changed_qcmap {
-        uci_set(
-            "qcmap_lan.@no_of_configs[0].no_of_profiles",
-            &profile_count.to_string(),
-        )
-        .await?;
-        uci_commit("qcmap_lan").await?;
-    }
-    if changed_dhcp {
-        uci_commit("dhcp").await?;
-    }
-    if changed_net {
-        uci_commit("network").await?;
-    }
-    if changed_fw {
-        uci_commit("firewall").await?;
-    }
-    if changed_net || changed_fw || changed_dhcp {
-        let _ = run_cmd("ubus", &["call", "network", "reload"], Duration::from_secs(5)).await;
-        let _ = run_cmd("/etc/init.d/firewall", &["reload"], Duration::from_secs(10)).await;
-        crate::dataplane::request_native_firewall_heal();
-        let _ = run_cmd("/etc/init.d/dnsmasq", &["reload"], Duration::from_secs(5)).await;
-    }
-
-    Ok(changed_dhcp || changed_net || changed_qcmap || changed_fw)
+pub(super) async fn repair_qcmap_wwan_uci_inner(_profiles: &std::collections::BTreeSet<u32>) -> Result<bool, String> {
+    Ok(false)
 }
 
-/// Repair missing `wan{2..4}` UCI entries for QCMAP profiles already in `/etc/data/mobileap_cfg.xml`.
+/// Zero-UCI no-op retained for boot caller compatibility.
+#[allow(dead_code)]
 pub(crate) async fn repair_qcmap_wwan_uci_for_existing_xml_profiles() -> Result<bool, String> {
-    let _guard = qcmap_policy_lock().lock().await;
-    let xml_path = crate::paths::p("/etc/data/mobileap_cfg.xml");
-    if !Path::new(&xml_path).exists() || !Path::new(&crate::paths::p("/etc/config/qcmap_lan")).exists() {
-        return Ok(false);
-    }
-    let xml = tokio::fs::read_to_string(&xml_path)
-        .await
-        .map_err(|e| format!("read {xml_path}: {e}"))?;
-    let (profiles, _) = parse_mobileap_wwan_profiles(&xml);
-    repair_qcmap_wwan_uci_inner(&profiles).await
+    Ok(false)
 }
 
 /// Prevent `libql_atcop.so::ql_get_vlan_wwan_profile_id` from entering an unbounded
@@ -1307,10 +1147,6 @@ pub async fn post_network_lan(State(ctx): State<HttpCtx>, Json(body): Json<Netwo
                 return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
             }
             let _ = run_cmd("ethtool", &["-r", "eth0"], Duration::from_secs(3)).await;
-            ensure_uci_config_file("cellcore").await;
-            let _ = uci_set("cellcore.eth_link", "eth_link").await;
-            let _ = uci_set("cellcore.eth_link.speed_limit", &limit).await;
-            let _ = uci_commit("cellcore").await;
             let snap = {
                 let mut s = ctx.app.settings.write().await;
                 s.eth_link_speed = limit;
@@ -1405,24 +1241,37 @@ pub async fn post_network_lan(State(ctx): State<HttpCtx>, Json(body): Json<Netwo
         }
         NetworkMutateReq::Dns { enabled, nic, servers } => {
             let iface = nic.unwrap_or_else(|| "lan".into());
-            if !is_valid_uci_ident(&iface) {
+            let valid_iface = !iface.is_empty()
+                && iface.len() <= 32
+                && iface
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+            if !valid_iface {
                 return err_resp(StatusCode::BAD_REQUEST, "Invalid interface name");
             }
-            if enabled {
+            let mut net_cfg = load_network_config();
+            let snap = if enabled {
                 let list = servers.unwrap_or_default();
                 if list.is_empty() || !list.iter().all(|ip| ip.parse::<Ipv4Addr>().is_ok()) {
                     return err_resp(StatusCode::BAD_REQUEST, "Valid IPv4 DNS server(s) required");
                 }
-                let opt = format!("6,{}", list.join(","));
-                let _ = uci_set(&format!("dhcp.{iface}.dhcp_option"), &opt).await;
-                let _ = uci_commit("dhcp").await;
-                ctx.app.settings.write().await.custom_dns = Some(list);
+                net_cfg.dns_servers = list.clone();
+                net_cfg.dhcp.dns_servers = list.clone();
+                let mut s = ctx.app.settings.write().await;
+                s.custom_dns = Some(list);
+                s.clone()
             } else {
-                let _ = run_cmd("uci", &["-q", "delete", &format!("dhcp.{iface}.dhcp_option")], Duration::from_secs(3)).await;
-                let _ = uci_commit("dhcp").await;
-                ctx.app.settings.write().await.custom_dns = None;
+                net_cfg.dns_servers.clear();
+                net_cfg.dhcp.dns_servers.clear();
+                let mut s = ctx.app.settings.write().await;
+                s.custom_dns = None;
+                s.clone()
+            };
+            if let Err(e) = save_network_config(&net_cfg) {
+                return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
             }
-            let _ = run_cmd("/etc/init.d/dnsmasq", &["restart"], Duration::from_secs(5)).await;
+            let _ = reconcile_lan_netlink(&net_cfg);
+            let _ = save_json_atomic_async(SETTINGS_JSON_PATH, snap, 0o600).await;
             Json(serde_json::json!({ "status": "success" })).into_response()
         }
         NetworkMutateReq::TailscaleToggle { enabled } => {

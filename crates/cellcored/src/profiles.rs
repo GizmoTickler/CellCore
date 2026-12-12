@@ -8,10 +8,12 @@ use serde::{Deserialize, Serialize};
 use crate::{
     auth::now_secs,
     parsers::parse_mbn_list,
+    proc_exec::run_cmd,
     smd::Priority,
     state::AppState,
-    uci::{ensure_uci_config_file, run_cmd, uci_add_section, uci_commit, uci_delete, uci_set, uci_show, uci_show_checked},
 };
+
+pub const PROFILES_PATH: &str = "/etc/cellcore/profiles.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -64,14 +66,33 @@ fn def_net() -> String { "LTE:NR5G".into() }
 fn def_zero() -> String { "0".into() }
 fn def_provider() -> String { "Other".into() }
 
-/// A value as `uci show` prints it: single-quoted, with each `'` inside
-/// written as `'\''`.
-pub fn uci_show_value(raw: &str) -> String {
-    let t = raw.trim();
-    match t.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')) {
-        Some(inner) => inner.replace("'\\''", "'"),
-        None => t.to_string(),
+fn load_profiles_raw() -> Result<Vec<QuecProfileItem>, ProfileError> {
+    let path = crate::paths::p(PROFILES_PATH);
+    let raw = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(ProfileError::Tool(format!("Could not read profiles: {e}"))),
+    };
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
     }
+    let mut items: Vec<QuecProfileItem> = serde_json::from_str(&raw)
+        .map_err(|e| ProfileError::Tool(format!("Corrupt profiles store: {e}")))?;
+    for (i, item) in items.iter_mut().enumerate() {
+        item.index = i;
+    }
+    Ok(items)
+}
+
+fn save_profiles_raw(items: &mut [QuecProfileItem]) -> Result<(), ProfileError> {
+    for (i, item) in items.iter_mut().enumerate() {
+        item.index = i;
+    }
+    let bytes = serde_json::to_vec_pretty(items)
+        .map_err(|e| ProfileError::Tool(format!("Serialize profiles: {e}")))?;
+    let path = crate::paths::p(PROFILES_PATH);
+    crate::state::atomic_write(std::path::Path::new(&path), &bytes, 0o600)
+        .map_err(|e| ProfileError::Tool(format!("Write profiles: {e}")))
 }
 
 pub async fn list_profiles() -> Vec<QuecProfileItem> {
@@ -81,61 +102,48 @@ pub async fn list_profiles() -> Vec<QuecProfileItem> {
 /// The stored profiles, with legacy values normalised (see
 /// [`normalize_stored`]), and a warning for each value that was.
 pub async fn list_profiles_noting() -> (Vec<QuecProfileItem>, Vec<String>) {
-    let raw = uci_show("cellprofiles").await;
-    let mut by_idx: std::collections::BTreeMap<usize, std::collections::HashMap<String, String>> =
-        std::collections::BTreeMap::new();
-
-    for line in raw.lines() {
-        let Some(rest) = line.strip_prefix("cellprofiles.@profile[") else {
-            continue;
-        };
-        let Some((idx_str, field_part)) = rest.split_once("].") else {
-            continue;
-        };
-        let Ok(idx) = idx_str.parse::<usize>() else {
-            continue;
-        };
-        let Some((k, v_raw)) = field_part.split_once('=') else {
-            continue;
-        };
-        let val = uci_show_value(v_raw);
-        by_idx.entry(idx).or_default().insert(k.to_string(), val);
-    }
-
-    let mut out = Vec::new();
+    let raw_items = load_profiles_raw().unwrap_or_default();
+    let mut out = Vec::with_capacity(raw_items.len());
     let mut warnings = Vec::new();
-    for (index, mut map) in by_idx {
-        let name = map.get("name").cloned().unwrap_or_default();
-        let iccid = map.get("iccid").cloned().unwrap_or_default();
-        let apn = map.get("apn").cloned().unwrap_or_default();
-        if name.is_empty() || iccid.is_empty() || apn.is_empty() {
+    for (index, mut item) in raw_items.into_iter().enumerate() {
+        if item.name.is_empty() || item.iccid.is_empty() || item.apn.is_empty() {
             continue;
         }
-        for (key, label) in [("ttl", "TTL"), ("lte_bands", "LTE"), ("sa_nr5g_bands", "NR5G-SA"), ("nsa_nr5g_bands", "NR5G-NSA")] {
-            if let Some(v) = map.get_mut(key) {
-                let (clean, note) = if key == "ttl" { normalize_stored_ttl(v) } else { normalize_stored_bands(label, v) };
+        item.index = index;
+        if item.pdp_type.is_empty() {
+            item.pdp_type = def_pdp();
+        }
+        if item.network_type.is_empty() {
+            item.network_type = def_net();
+        }
+        if item.ttl.is_empty() {
+            item.ttl = def_zero();
+        }
+        if item.mobile_provider.is_empty() {
+            item.mobile_provider = def_provider();
+        }
+        if item.paused.is_empty() {
+            item.paused = def_zero();
+        }
+        let (clean_ttl, note_ttl) = normalize_stored_ttl(&item.ttl);
+        if let Some(n) = note_ttl {
+            warnings.push(format!("profile {:?}: {n}", item.name));
+        }
+        item.ttl = clean_ttl;
+        for (label, field) in [
+            ("LTE", &mut item.lte_bands),
+            ("NR5G-SA", &mut item.sa_nr5g_bands),
+            ("NR5G-NSA", &mut item.nsa_nr5g_bands),
+        ] {
+            if !field.is_empty() {
+                let (clean, note) = normalize_stored_bands(label, field);
                 if let Some(n) = note {
-                    warnings.push(format!("profile {name:?}: {n}"));
+                    warnings.push(format!("profile {:?}: {n}", item.name));
                 }
-                *v = clean;
+                *field = clean;
             }
         }
-        out.push(QuecProfileItem {
-            index,
-            name,
-            iccid,
-            imei: map.get("imei").cloned().unwrap_or_default(),
-            apn,
-            pdp_type: map.get("pdp_type").cloned().unwrap_or_else(def_pdp),
-            lte_bands: map.get("lte_bands").cloned().unwrap_or_default(),
-            sa_nr5g_bands: map.get("sa_nr5g_bands").cloned().unwrap_or_default(),
-            nsa_nr5g_bands: map.get("nsa_nr5g_bands").cloned().unwrap_or_default(),
-            network_type: map.get("network_type").cloned().unwrap_or_else(def_net),
-            ttl: map.get("ttl").cloned().unwrap_or_else(def_zero),
-            mobile_provider: map.get("mobile_provider").cloned().unwrap_or_else(def_provider),
-            mbn_profile: map.get("mbn_profile").cloned().unwrap_or_default(),
-            paused: map.get("paused").cloned().unwrap_or_else(def_zero),
-        });
+        out.push(item);
     }
     (out, warnings)
 }
@@ -359,32 +367,6 @@ pub fn validate_profile_input_noting(
     Ok((p, warnings))
 }
 
-/// Does UCI section `@profile[index]` exist? A missing `cellprofiles`
-/// config means no profiles; a failing `uci` is an error, not "missing".
-async fn profile_exists(index: usize) -> Result<bool, ProfileError> {
-    Ok(stored_profile(index).await?.is_some())
-}
-
-/// The `key=value` lines of section `@profile[index]` (None: no such section).
-async fn stored_profile(index: usize) -> Result<Option<std::collections::HashMap<String, String>>, ProfileError> {
-    let needle = format!("cellprofiles.@profile[{index}]");
-    let shown = uci_show_checked("cellprofiles")
-        .await
-        .map_err(|e| ProfileError::Tool(format!("Could not read the profiles: {e}")))?;
-    let mut found = false;
-    let mut fields = std::collections::HashMap::new();
-    for l in shown.lines() {
-        let Some(rest) = l.strip_prefix(&needle) else { continue };
-        if rest.starts_with('=') {
-            found = true;
-        } else if let Some((k, v)) = rest.strip_prefix('.').and_then(|r| r.split_once('=')) {
-            found = true;
-            fields.insert(k.to_string(), uci_show_value(v));
-        }
-    }
-    Ok(found.then_some(fields))
-}
-
 /// Where a profile written by [`upsert_profile`] comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProfileOrigin {
@@ -397,7 +379,7 @@ pub enum ProfileOrigin {
 }
 
 /// Why a profile operation failed: the index does not exist, the input is
-/// invalid, or the profile store (uci) could not be read.
+/// invalid, or the profile store could not be read.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ProfileError {
     NotFound(usize),
@@ -426,8 +408,15 @@ impl From<ProfileError> for String {
     }
 }
 
-pub async fn upsert_profile(edit_index: Option<usize>, p: ProfileInput, reported: &str, origin: ProfileOrigin) -> Result<(), ProfileError> {
-    upsert_profile_noting(edit_index, p, reported, origin).await.map(|_| ())
+pub async fn upsert_profile(
+    edit_index: Option<usize>,
+    p: ProfileInput,
+    reported: &str,
+    origin: ProfileOrigin,
+) -> Result<(), ProfileError> {
+    upsert_profile_noting(edit_index, p, reported, origin)
+        .await
+        .map(|_| ())
 }
 
 pub async fn upsert_profile_noting(
@@ -436,16 +425,19 @@ pub async fn upsert_profile_noting(
     reported: &str,
     origin: ProfileOrigin,
 ) -> Result<Vec<String>, ProfileError> {
-    // Validate field and network-type syntax before touching UCI.
+    // Validate field and network-type syntax before touching disk.
     let pre_net = p.network_type.clone();
     validate_profile_input(p.clone(), reported, Some(&pre_net))?;
+    let mut items = load_profiles_raw()?;
     let current = match edit_index {
-        Some(idx) => stored_profile(idx).await?,
+        Some(idx) => items.get(idx).cloned(),
         None => None,
     };
     let stored_net = match origin {
         ProfileOrigin::Stored => Some(p.network_type.clone()),
-        ProfileOrigin::Api => current.as_ref().map(|c| c.get("network_type").cloned().unwrap_or_else(def_net)),
+        ProfileOrigin::Api => current
+            .as_ref()
+            .map(|c| if c.network_type.is_empty() { def_net() } else { c.network_type.clone() }),
     };
     let (p, warnings) = validate_profile_input_noting(p, reported, stored_net.as_deref())?;
     if let Some(idx) = edit_index
@@ -453,55 +445,47 @@ pub async fn upsert_profile_noting(
     {
         return Err(ProfileError::NotFound(idx));
     }
-    ensure_uci_config_file("cellprofiles").await;
 
-    let prefix = match edit_index {
-        Some(idx) => format!("cellprofiles.@profile[{idx}]"),
-        None => {
-            let sec = uci_add_section("cellprofiles", "profile").await?;
-            format!("cellprofiles.{sec}")
-        }
+    let next = QuecProfileItem {
+        index: edit_index.unwrap_or(items.len()),
+        name: p.name,
+        iccid: p.iccid,
+        imei: p.imei,
+        apn: p.apn,
+        pdp_type: p.pdp_type,
+        lte_bands: p.lte_bands,
+        sa_nr5g_bands: p.sa_nr5g_bands,
+        nsa_nr5g_bands: p.nsa_nr5g_bands,
+        network_type: p.network_type,
+        ttl: p.ttl,
+        mobile_provider: p.mobile_provider,
+        mbn_profile: p.mbn_profile,
+        paused: "0".into(),
     };
-
-    for (k, v) in [
-        ("name", p.name.as_str()),
-        ("iccid", p.iccid.as_str()),
-        ("imei", p.imei.as_str()),
-        ("apn", p.apn.as_str()),
-        ("pdp_type", p.pdp_type.as_str()),
-        ("lte_bands", p.lte_bands.as_str()),
-        ("sa_nr5g_bands", p.sa_nr5g_bands.as_str()),
-        ("nsa_nr5g_bands", p.nsa_nr5g_bands.as_str()),
-        ("network_type", p.network_type.as_str()),
-        ("ttl", p.ttl.as_str()),
-        ("mobile_provider", p.mobile_provider.as_str()),
-        ("mbn_profile", p.mbn_profile.as_str()),
-        ("paused", "0"),
-    ] {
-        uci_set(&format!("{prefix}.{k}"), v).await?;
+    match edit_index {
+        Some(idx) => items[idx] = next,
+        None => items.push(next),
     }
-    uci_commit("cellprofiles").await?;
+    save_profiles_raw(&mut items)?;
     Ok(warnings)
 }
 
 pub async fn delete_profile(index: usize) -> Result<(), ProfileError> {
-    if !profile_exists(index).await? {
+    let mut items = load_profiles_raw()?;
+    if index >= items.len() {
         return Err(ProfileError::NotFound(index));
     }
-    uci_delete(&format!("cellprofiles.@profile[{index}]")).await;
-    Ok(uci_commit("cellprofiles").await?)
+    items.remove(index);
+    save_profiles_raw(&mut items)
 }
 
 pub async fn toggle_profile_pause(index: usize, paused: bool) -> Result<(), ProfileError> {
-    if !profile_exists(index).await? {
+    let mut items = load_profiles_raw()?;
+    let Some(item) = items.get_mut(index) else {
         return Err(ProfileError::NotFound(index));
-    }
-    uci_set(
-        &format!("cellprofiles.@profile[{index}].paused"),
-        if paused { "1" } else { "0" },
-    )
-    .await?;
-    Ok(uci_commit("cellprofiles").await?)
+    };
+    item.paused = if paused { "1".into() } else { "0".into() };
+    save_profiles_raw(&mut items)
 }
 
 static LAST_DRIFT_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1219,25 +1203,7 @@ mod tests {
 
     #[tokio::test]
     async fn upsert_validates_fields_before_index_lookup() {
-        let dir = std::env::temp_dir().join(format!("qm-prof-order-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("root/etc/config")).unwrap();
-        std::fs::create_dir_all(dir.join("bin")).unwrap();
-        let uci = dir.join("bin/uci");
-        // Fake uci that returns "Entry not found" (no profiles exist) and logs every call.
-        let log = dir.join("uci.log");
-        let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n[ \"$1\" = -q ] && shift\n\
-             if [ \"$1\" = show ]; then echo 'uci: Entry not found' >&2; exit 1; fi\nexit 0\n",
-            log.display()
-        );
-        std::fs::write(&uci, script).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&uci, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let env = crate::paths::TestEnv {
-            root: Some(dir.join("root").display().to_string()),
-            bin: Some(dir.join("bin").display().to_string()),
-        };
+        let sbx = crate::paths::TestSandbox::new("prof-order");
         let valid = || ProfileInput {
             name: "TMO".into(),
             iccid: "89012600000000000017".into(),
@@ -1254,13 +1220,12 @@ mod tests {
         };
 
         crate::paths::TEST_ENV
-            .scope(env, async {
-                // Invalid fields + missing index -> Invalid (400), without running uci show
+            .scope(sbx.env(), async {
+                // Invalid fields + missing index -> Invalid (400)
                 let mut bad_apn = valid();
                 bad_apn.apn = "bad\"apn".into();
                 let err = upsert_profile_noting(Some(999), bad_apn, "", ProfileOrigin::Api).await.unwrap_err();
                 assert!(matches!(err, ProfileError::Invalid(_)), "{err:?}");
-                assert!(!log.exists(), "uci must not be called when field validation fails");
 
                 // Legacy / unsupported networkType on a missing index -> Invalid (400)
                 for net in ["WCDMA:LTE", "GSM"] {
@@ -1273,6 +1238,16 @@ mod tests {
                 // Valid fields + missing index -> NotFound (404)
                 let err = upsert_profile_noting(Some(999), valid(), "", ProfileOrigin::Api).await.unwrap_err();
                 assert_eq!(err, ProfileError::NotFound(999));
+
+                // Create, pause, edit, delete roundtrip on JSON store
+                upsert_profile(None, valid(), "", ProfileOrigin::Api).await.unwrap();
+                let list = list_profiles().await;
+                assert_eq!(list.len(), 1);
+                assert_eq!(list[0].name, "TMO");
+                toggle_profile_pause(0, true).await.unwrap();
+                assert_eq!(list_profiles().await[0].paused, "1");
+                delete_profile(0).await.unwrap();
+                assert!(list_profiles().await.is_empty());
             })
             .await;
     }

@@ -30,7 +30,7 @@ use crate::{
     admin::exec::{ExecOpts, KIB, run as exec_run},
     auth::now_secs,
     state::atomic_write_tmpfs,
-    uci::run_cmd,
+    proc_exec::run_cmd,
 };
 
 pub const FEED_NAME: &str = "CellCore-repo";
@@ -45,6 +45,12 @@ pub const UPGRADE_STATUS_PATH: &str = "/tmp/cellcore/ota-upgrade.json";
 pub const UPGRADE_LOG_PATH: &str = "/tmp/cellcore/ota-upgrade.log";
 /// `flock`ed for the whole of a self-upgrade (see [`UpgradeLock`]).
 pub const UPGRADE_LOCK_PATH: &str = "/tmp/cellcore/ota.lock";
+pub const EXTRA_USIGN_PUB_PATH: &str = "/etc/cellcore/usign.pub";
+pub const CELLCORE_FEED_CONF: &str = "/etc/cellcore/feed.conf";
+pub const DEFAULT_FEED_URL: &str = "https://raw.githubusercontent.com/GizmoTickler/CellCore/main/feed";
+#[allow(dead_code)]
+pub const RESCUE_BUNDLE_PATH: &str = "/etc/cellcore-rescue/cellcore-bundle.tar.gz";
+pub const RESCUE_VERSION_PATH: &str = "/etc/cellcore-rescue/cellcore.version";
 #[cfg(test)]
 pub const RESCUE_IPK_PATH: &str = "/etc/cellcore-rescue/cellcore.ipk";
 /// Lists directory of the feed-only opkg config. Private to the daemon: the
@@ -218,6 +224,23 @@ pub fn verify_usign(message: &[u8], sig_text: &str, pubkey_b64: &str) -> Result<
     Ok(key_id)
 }
 
+/// Verify a detached usign signature against the compiled-in pinned key, or
+/// (when explicitly provisioned by root) `/etc/cellcore/usign.pub`.
+pub fn verify_usign_trusted(message: &[u8], sig_text: &str) -> Result<String, String> {
+    match verify_usign(message, sig_text, FEED_PUBKEY_B64) {
+        Ok(id) => Ok(id),
+        Err(pinned_err) => {
+            let extra_path = crate::paths::p(EXTRA_USIGN_PUB_PATH);
+            if let Ok(extra_pub) = fs::read_to_string(&extra_path)
+                && let Ok(id) = verify_usign(message, sig_text, &extra_pub)
+            {
+                return Ok(id);
+            }
+            Err(pinned_err)
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Feed-only opkg config
 // ---------------------------------------------------------------------------
@@ -370,8 +393,54 @@ fn conf_dir_arch_lines(dir: &Path) -> String {
     out
 }
 
+fn load_cellcore_feed_url() -> Result<String, String> {
+    let conf_path = crate::paths::p(CELLCORE_FEED_CONF);
+    if let Ok(text) = fs::read_to_string(&conf_path) {
+        if let Some(line) = feed_src_line(&text, FEED_NAME)
+            && let Some(url) = line.split_whitespace().nth(2)
+        {
+            validate_feed_url(url)?;
+            return Ok(url.to_string());
+        }
+        for line in text.lines().map(str::trim) {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let candidate = line
+                .strip_prefix("FEED_URL=")
+                .or_else(|| line.strip_prefix("feed_url="))
+                .unwrap_or(line)
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'');
+            if !candidate.is_empty() {
+                validate_feed_url(candidate)?;
+                return Ok(candidate.to_string());
+            }
+        }
+    }
+    validate_feed_url(DEFAULT_FEED_URL)?;
+    Ok(DEFAULT_FEED_URL.to_string())
+}
+
 fn load_feed_conf() -> Result<FeedConf, String> {
-    let mut base = fs::read_to_string(crate::paths::p(OPKG_CONF)).map_err(|e| format!("read {OPKG_CONF}: {e}"))?;
+    let opkg_path = crate::paths::p(OPKG_CONF);
+    let mut base = match fs::read_to_string(&opkg_path) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Standalone / Yocto system without opkg: use /etc/cellcore/feed.conf or default feed URL.
+            let feed_url = load_cellcore_feed_url()?;
+            let lists_dir = crate::paths::p(OTA_LISTS_DIR);
+            return Ok(FeedConf {
+                conf: String::new(),
+                lists_dir,
+                feed_line: format!("src/gz {FEED_NAME} {feed_url}"),
+                feed_url,
+                check_signature: true,
+            });
+        }
+        Err(e) => return Err(format!("read {OPKG_CONF}: {e}")),
+    };
     if !base.ends_with('\n') {
         base.push('\n');
     }
@@ -864,8 +933,26 @@ fn log_tail(path: &str, n: usize) -> Vec<String> {
 }
 
 pub async fn installed_version(pkg: &str) -> Result<Option<String>, String> {
-    let out = run_cmd("opkg", &["list-installed", pkg], Duration::from_secs(10)).await?;
-    Ok(newest(&parse_opkg_versions(&out, pkg)))
+    if let Ok(out) = run_cmd("opkg", &["list-installed", pkg], Duration::from_secs(10)).await {
+        let versions = parse_opkg_versions(&out, pkg);
+        if !versions.is_empty() {
+            return Ok(newest(&versions));
+        }
+    }
+    // Zero-opkg fallback: read /usr/lib/opkg/status directly, then rescue version, then compiled version.
+    if let Ok(status) = fs::read_to_string(crate::paths::p("/usr/lib/opkg/status")) {
+        let versions = index_versions(&status, pkg);
+        if !versions.is_empty() {
+            return Ok(newest(&versions));
+        }
+    }
+    if let Ok(ver) = fs::read_to_string(crate::paths::p(RESCUE_VERSION_PATH)) {
+        let v = ver.trim();
+        if !v.is_empty() {
+            return Ok(Some(v.to_string()));
+        }
+    }
+    Ok(Some(env!("CARGO_PKG_VERSION").to_string()))
 }
 
 /// Everything the OTA view needs. The available version comes from the last
@@ -938,10 +1025,55 @@ async fn check_feed_for(pkg: &str) -> (CheckRecord, Result<VerifiedIndex, String
     (rec, result)
 }
 
+pub const MIN_SELF_UPGRADE_BYTES: u64 = 12 * 1024 * 1024;
+
+/// Locate the installed CellCore package name and version from `/usr/lib/opkg/status`
+/// when present on OpenWrt, or default cleanly to `sdxpinn-cellcore` on non-opkg hosts.
+pub fn find_qm_package_status() -> (String, Option<String>) {
+    let path = crate::paths::p("/usr/lib/opkg/status");
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        let mut cur_pkg = String::new();
+        let mut cur_ver: Option<String> = None;
+        for line in text.lines() {
+            if line.trim().is_empty() {
+                if cur_pkg == "sdxpinn-cellcore" {
+                    return (cur_pkg, cur_ver);
+                }
+                cur_pkg.clear();
+                cur_ver = None;
+            } else if let Some(v) = line.strip_prefix("Package:") {
+                cur_pkg = v.trim().to_string();
+            } else if let Some(v) = line.strip_prefix("Version:") {
+                cur_ver = Some(v.trim().to_string());
+            }
+        }
+        if cur_pkg == "sdxpinn-cellcore" {
+            return (cur_pkg, cur_ver);
+        }
+    }
+    ("sdxpinn-cellcore".into(), None)
+}
+
+/// Free bytes on `/overlay` (OpenWrt) or `/` (Yocto / standalone Linux) via `statvfs`.
+pub fn overlay_free_bytes() -> Option<u64> {
+    for candidate in ["/overlay", "/"] {
+        let p = crate::paths::p(candidate);
+        let Ok(cpath) = std::ffi::CString::new(p) else {
+            continue;
+        };
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(cpath.as_ptr(), &mut st) } == 0 {
+            let frsize = if st.f_frsize > 0 { st.f_frsize as u64 } else { st.f_bsize as u64 };
+            return Some((st.f_bavail as u64).saturating_mul(frsize));
+        }
+    }
+    None
+}
+
 /// Refresh the signed CellCore feed. `ok` only when the index verifies
 /// against the key pinned in this binary.
 pub async fn check_feed() -> CheckRecord {
-    let (pkg, _) = crate::admin::opkg::find_qm_package_status();
+    let (pkg, _) = find_qm_package_status();
     check_feed_for(&pkg).await.0
 }
 
@@ -1562,13 +1694,13 @@ fn parse_pkg_size(stanzas: &str, pkg: &str, target_version: &str) -> Option<u64>
 }
 
 fn overlay_space_check() -> Result<(), String> {
-    if let Some(free) = crate::admin::opkg::overlay_free_bytes()
-        && free < crate::admin::opkg::MIN_SELF_UPGRADE_BYTES
+    if let Some(free) = overlay_free_bytes()
+        && free < MIN_SELF_UPGRADE_BYTES
     {
         return Err(format!(
             "Insufficient overlay space: {} MiB free, at least {} MiB required",
             free / (1024 * 1024),
-            crate::admin::opkg::MIN_SELF_UPGRADE_BYTES / (1024 * 1024)
+            MIN_SELF_UPGRADE_BYTES / (1024 * 1024)
         ));
     }
     Ok(())
@@ -1619,6 +1751,35 @@ pub async fn trigger_verified_self_upgrade(
         ..Default::default()
     };
     let status_path = crate::paths::p(UPGRADE_STATUS_PATH);
+    // On systems without opkg (e.g. Yocto), use the native Rust universal bundle path.
+    if !has_opkg() {
+        let bundle_name = format!("cellcore-{}-aarch64-musl.tar.gz", plan.target);
+        let feed_base = plan
+            .ipk_url
+            .rsplit_once('/')
+            .map(|(b, _)| b)
+            .unwrap_or(DEFAULT_FEED_URL);
+        let bundle_url = format!("{feed_base}/{bundle_name}");
+        let bundle_bytes = fetch_bytes(&bundle_url, MAX_BUNDLE_DOWNLOAD_BYTES)
+            .await
+            .map_err(|e| format!("Bundle download failed: {e}"))?;
+        // Fail closed upfront: verify Ed25519 signature + SHA-256 before spawning detached worker.
+        let _verified = verify_and_unpack_bundle(&bundle_bytes)?;
+        let staged_path = crate::paths::p("/tmp/cellcore/ota-staged-bundle.tar.gz");
+        atomic_write_tmpfs(Path::new(&staged_path), &bundle_bytes, 0o600)?;
+        let _ = atomic_write_tmpfs(Path::new(&status_path), &serde_json::to_vec(&st).unwrap_or_default(), 0o644);
+        let pid = spawn_detached_bundle_worker(
+            &staged_path,
+            allow_downgrade,
+            Path::new(&crate::paths::p(UPGRADE_LOG_PATH)),
+            Some(installer_stdin),
+        )?;
+        st.pid = Some(pid);
+        if read_upgrade_status().is_some_and(|s| s.state == "running") {
+            let _ = atomic_write_tmpfs(Path::new(&status_path), &serde_json::to_vec(&st).unwrap_or_default(), 0o644);
+        }
+        return Ok(st);
+    }
     // Record "running" before launching so a fast installer's final write wins.
     let _ = atomic_write_tmpfs(Path::new(&status_path), &serde_json::to_vec(&st).unwrap_or_default(), 0o644);
     let args = plan.installer_args(&status_path, started, &installer_root());
@@ -1652,7 +1813,7 @@ pub fn run_verified_cli_upgrade(check_only: bool, yes: bool, allow_downgrade: bo
             return 1;
         }
     };
-    let (pkg, status_installed) = crate::admin::opkg::find_qm_package_status();
+    let (pkg, status_installed) = find_qm_package_status();
 
     if check_only {
         let (rec, _) = rt.block_on(check_feed_for(&pkg));
@@ -1726,6 +1887,47 @@ pub fn run_verified_cli_upgrade(check_only: bool, yes: bool, allow_downgrade: bo
     unsafe {
         libc::signal(libc::SIGHUP, libc::SIG_IGN);
     }
+    if !has_opkg() {
+        let bundle_name = format!("cellcore-{}-aarch64-musl.tar.gz", plan.target);
+        let feed_base = plan
+            .ipk_url
+            .rsplit_once('/')
+            .map(|(b, _)| b)
+            .unwrap_or(DEFAULT_FEED_URL);
+        let bundle_url = format!("{feed_base}/{bundle_name}");
+        let bundle_bytes = match rt.block_on(fetch_bytes(&bundle_url, MAX_BUNDLE_DOWNLOAD_BYTES)) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("error=bundle_download_failed detail={e}");
+                return 1;
+            }
+        };
+        let res = execute_bundle_upgrade(&bundle_bytes, allow_downgrade, None);
+        drop(lock);
+        return match res {
+            Ok(st) if st.state == "succeeded" => {
+                println!(
+                    "ok=1 package={pkg} upgraded_from={} target={} manifest_sha256={}",
+                    st.from,
+                    st.target,
+                    st.index_sha256.as_deref().unwrap_or("none")
+                );
+                0
+            }
+            Ok(st) => {
+                eprintln!(
+                    "error=upgrade_failed rollback={} detail={}",
+                    st.rollback.as_deref().unwrap_or("unknown"),
+                    st.message.as_deref().unwrap_or("upgrade failed")
+                );
+                1
+            }
+            Err(e) => {
+                eprintln!("error=upgrade_refused detail={e}");
+                1
+            }
+        };
+    }
     let status = std::process::Command::new(crate::paths::p("/bin/sh"))
         .arg("-c")
         .arg(INSTALL_SCRIPT)
@@ -1757,6 +1959,1207 @@ pub fn run_verified_cli_upgrade(check_only: bool, yes: bool, allow_downgrade: bo
         }
         Err(e) => {
             eprintln!("error=exec_failed detail={e}");
+            1
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Universal standalone bundle (.tar.gz) — pure-Rust verification & OTA
+// ---------------------------------------------------------------------------
+
+const MAX_BUNDLE_DOWNLOAD_BYTES: usize = 32 * 1024 * 1024;
+const MAX_BUNDLE_UNPACKED_BYTES: usize = 64 * 1024 * 1024;
+const MAX_BUNDLE_ENTRIES: usize = 2048;
+const BUNDLE_HEALTH_NEED: usize = 5;
+const BUNDLE_HEALTH_INTERVAL: Duration = Duration::from_secs(4);
+const BUNDLE_HEALTH_DEADLINE: Duration = Duration::from_secs(120);
+const BUNDLE_HEALTH_DEADLINE_WAN: Duration = Duration::from_secs(180);
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BundleFileEntry {
+    pub path: String,
+    pub sha256: String,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BundleSymlinkEntry {
+    pub path: String,
+    pub target: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BundleManifest {
+    pub schema: u32,
+    pub package: String,
+    pub version: String,
+    pub arch: String,
+    pub binary: String,
+    pub binary_sha256: String,
+    #[serde(default)]
+    pub files: Vec<BundleFileEntry>,
+    #[serde(default)]
+    pub symlinks: Vec<BundleSymlinkEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TarEntryKind {
+    File(Vec<u8>),
+    Dir,
+    Symlink(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TarEntry {
+    pub path: String,
+    pub mode: u32,
+    pub kind: TarEntryKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedBundle {
+    pub manifest: BundleManifest,
+    pub signer_key_id: String,
+    pub manifest_sha256: String,
+    pub entries: Vec<TarEntry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InitSystem {
+    Procd,
+    Systemd,
+    SysVinit,
+}
+
+impl InitSystem {
+    #[allow(dead_code)]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Procd => "procd",
+            Self::Systemd => "systemd",
+            Self::SysVinit => "sysvinit",
+        }
+    }
+}
+
+fn has_opkg() -> bool {
+    let bin_paths = ["/bin/opkg", "/usr/bin/opkg", "/sbin/opkg", "/usr/sbin/opkg"];
+    bin_paths.iter().any(|p| Path::new(&crate::paths::p(p)).exists())
+}
+
+/// Detect the active init system under `root` (`/` in production).
+pub fn detect_init_system(root: &Path) -> InitSystem {
+    if root.join("etc/rc.common").exists() {
+        return InitSystem::Procd;
+    }
+    if root.join("run/systemd/system").exists()
+        || root.join("etc/systemd/system/cellcored.service").exists()
+        || root.join("usr/lib/systemd/system").exists()
+        || root.join("lib/systemd/system").exists()
+    {
+        return InitSystem::Systemd;
+    }
+    InitSystem::SysVinit
+}
+
+/// Sanitize a tar archive entry path, rejecting traversal (`..`), absolute
+/// paths, backslashes, and control characters.
+pub fn sanitize_tar_path(raw: &str) -> Result<String, String> {
+    let mut s = raw;
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    let s = s.trim_end_matches('/');
+    if s.is_empty() || s == "." {
+        return Err("empty tar path".into());
+    }
+    if s.starts_with('/') || s.contains('\\') || s.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(format!("unsafe tar path: {raw:?}"));
+    }
+    let mut parts = Vec::new();
+    for comp in s.split('/') {
+        if comp.is_empty() || comp == "." {
+            continue;
+        }
+        if comp == ".." {
+            return Err(format!("path traversal rejected in tar path: {raw:?}"));
+        }
+        parts.push(comp);
+    }
+    if parts.is_empty() {
+        return Err(format!("empty normalized tar path: {raw:?}"));
+    }
+    Ok(parts.join("/"))
+}
+
+/// Validate that a symlink target is relative and cannot escape the root
+/// directory when resolved from `link_path`.
+pub fn validate_symlink_target(link_path: &str, target: &str) -> Result<(), String> {
+    if target.is_empty()
+        || target.starts_with('/')
+        || target.contains('\\')
+        || target.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(format!("unsafe symlink target {target:?} for {link_path:?}"));
+    }
+    let mut depth: isize = link_path.split('/').count().saturating_sub(1) as isize;
+    for comp in target.split('/') {
+        match comp {
+            "" | "." => {}
+            ".." => {
+                depth -= 1;
+                if depth < 0 {
+                    return Err(format!("symlink target {target:?} for {link_path:?} escapes root"));
+                }
+            }
+            _ => depth += 1,
+        }
+    }
+    Ok(())
+}
+
+fn parse_tar_octal(field: &[u8]) -> Result<u64, String> {
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    let s = std::str::from_utf8(&field[..end])
+        .map_err(|_| "invalid UTF-8 in tar octal field".to_string())?
+        .trim();
+    if s.is_empty() {
+        return Ok(0);
+    }
+    u64::from_str_radix(s, 8).map_err(|_| format!("invalid octal value in tar header: {s:?}"))
+}
+
+fn parse_tar_cstr(field: &[u8]) -> Result<String, String> {
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    std::str::from_utf8(&field[..end])
+        .map(str::to_string)
+        .map_err(|_| "invalid UTF-8 in tar header string".to_string())
+}
+
+fn verify_tar_checksum(hdr: &[u8; 512]) -> Result<(), String> {
+    let want = parse_tar_octal(&hdr[148..156])?;
+    let mut unsigned_sum: u64 = 0;
+    for (i, &b) in hdr.iter().enumerate() {
+        let v = if (148..156).contains(&i) { b' ' } else { b };
+        unsigned_sum += u64::from(v);
+    }
+    if unsigned_sum == want {
+        return Ok(());
+    }
+    // Some legacy tar writers compute signed-byte checksums.
+    let mut signed_sum: i64 = 0;
+    for (i, &b) in hdr.iter().enumerate() {
+        let v = if (148..156).contains(&i) { b' ' as i8 } else { b as i8 };
+        signed_sum += i64::from(v);
+    }
+    if signed_sum >= 0 && signed_sum as u64 == want {
+        return Ok(());
+    }
+    Err(format!("tar header checksum mismatch (expected {want}, got {unsigned_sum})"))
+}
+
+/// Pure-Rust gzip + POSIX/USTAR tar extractor using `flate2`.
+/// Rejects path traversal (`..`), absolute paths, unsafe symlinks, special
+/// device/FIFO nodes, and oversized archives.
+pub fn extract_tar_gz_entries(gz_bytes: &[u8]) -> Result<Vec<TarEntry>, String> {
+    use std::io::Read;
+
+    let mut decoder = flate2::read::GzDecoder::new(gz_bytes);
+    let mut entries = Vec::new();
+    let mut total_bytes: usize = 0;
+    let mut next_long_name: Option<String> = None;
+
+    loop {
+        let mut hdr = [0u8; 512];
+        let mut read = 0usize;
+        while read < 512 {
+            let n = decoder
+                .read(&mut hdr[read..])
+                .map_err(|e| format!("gzip/tar read error: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            read += n;
+        }
+        if read == 0 {
+            break;
+        }
+        if read < 512 {
+            return Err("truncated tar header".into());
+        }
+        if hdr.iter().all(|&b| b == 0) {
+            // End-of-archive zero block.
+            break;
+        }
+        verify_tar_checksum(&hdr)?;
+
+        let mode = parse_tar_octal(&hdr[100..108])? as u32 & 0o7777;
+        let size = parse_tar_octal(&hdr[124..136])? as usize;
+        let typeflag = hdr[156];
+
+        if total_bytes.saturating_add(size) > MAX_BUNDLE_UNPACKED_BYTES {
+            return Err(format!(
+                "tar archive exceeds maximum unpacked size ({MAX_BUNDLE_UNPACKED_BYTES} bytes)"
+            ));
+        }
+        total_bytes = total_bytes.saturating_add(size);
+
+        let mut payload = vec![0u8; size];
+        if size > 0 {
+            decoder
+                .read_exact(&mut payload)
+                .map_err(|e| format!("truncated tar payload: {e}"))?;
+        }
+        let pad = (512 - (size % 512)) % 512;
+        if pad > 0 {
+            let mut sink = [0u8; 512];
+            decoder
+                .read_exact(&mut sink[..pad])
+                .map_err(|e| format!("truncated tar padding: {e}"))?;
+        }
+
+        // GNU longname extension ('L')
+        if typeflag == b'L' {
+            let end = payload.iter().position(|&b| b == 0).unwrap_or(payload.len());
+            let name = std::str::from_utf8(&payload[..end])
+                .map_err(|_| "invalid UTF-8 in GNU longname".to_string())?
+                .to_string();
+            next_long_name = Some(name);
+            continue;
+        }
+        // PAX extended headers ('x' / 'g'): skip metadata blocks cleanly.
+        if typeflag == b'x' || typeflag == b'g' {
+            continue;
+        }
+
+        let raw_name = if let Some(long) = next_long_name.take() {
+            long
+        } else {
+            let name = parse_tar_cstr(&hdr[0..100])?;
+            let prefix = parse_tar_cstr(&hdr[345..500])?;
+            if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            }
+        };
+
+        // Skip root directory entry "./" if present.
+        if raw_name == "." || raw_name == "./" {
+            continue;
+        }
+
+        let path = sanitize_tar_path(&raw_name)?;
+        if entries.len() >= MAX_BUNDLE_ENTRIES {
+            return Err(format!("tar archive exceeds maximum entry count ({MAX_BUNDLE_ENTRIES})"));
+        }
+
+        let kind = match typeflag {
+            b'0' | 0 => TarEntryKind::File(payload),
+            b'5' => TarEntryKind::Dir,
+            b'2' => {
+                let target = parse_tar_cstr(&hdr[157..257])?;
+                validate_symlink_target(&path, &target)?;
+                TarEntryKind::Symlink(target)
+            }
+            other => {
+                return Err(format!(
+                    "unsupported tar entry type '{}' for {path}",
+                    other as char
+                ));
+            }
+        };
+        entries.push(TarEntry { path, mode, kind });
+    }
+
+    Ok(entries)
+}
+
+/// Unpack a `.tar.gz` bundle, verify `manifest.json.sig` with Ed25519 `usign`
+/// (`pubkey_b64` if supplied, else pinned + `/etc/cellcore/usign.pub`), and
+/// verify every file's SHA-256 and every symlink against `manifest.json`.
+pub fn verify_and_unpack_bundle_with_key(
+    gz_bytes: &[u8],
+    pubkey_b64: Option<&str>,
+) -> Result<VerifiedBundle, String> {
+    let entries = extract_tar_gz_entries(gz_bytes)?;
+    let mut manifest_bytes: Option<&[u8]> = None;
+    let mut sig_text: Option<String> = None;
+
+    for e in &entries {
+        if let TarEntryKind::File(data) = &e.kind {
+            if e.path == "manifest.json" {
+                manifest_bytes = Some(data.as_slice());
+            } else if e.path == "manifest.json.sig" {
+                sig_text = Some(String::from_utf8_lossy(data).into_owned());
+            }
+        }
+    }
+
+    let manifest_raw = manifest_bytes.ok_or_else(|| "bundle is missing manifest.json".to_string())?;
+    let sig = sig_text.ok_or_else(|| "bundle is missing manifest.json.sig".to_string())?;
+
+    let signer_key_id = match pubkey_b64 {
+        Some(pk) => verify_usign(manifest_raw, &sig, pk)?,
+        None => verify_usign_trusted(manifest_raw, &sig)?,
+    };
+
+    let manifest: BundleManifest = serde_json::from_slice(manifest_raw)
+        .map_err(|e| format!("invalid manifest.json: {e}"))?;
+    if manifest.schema != 1 {
+        return Err(format!("unsupported bundle manifest schema {}", manifest.schema));
+    }
+    if manifest.version.trim().is_empty() {
+        return Err("bundle manifest has empty version".into());
+    }
+    if manifest.binary != "usr/sbin/cellcored" {
+        return Err(format!("unexpected bundle binary path: {}", manifest.binary));
+    }
+    if !is_valid_sha256_hex(&manifest.binary_sha256) {
+        return Err("bundle manifest has invalid binarySha256".into());
+    }
+
+    // Index expected files and symlinks from the signed manifest.
+    let mut expected_files = std::collections::BTreeMap::<String, String>::new();
+    for f in &manifest.files {
+        let clean = sanitize_tar_path(&f.path)?;
+        if !is_valid_sha256_hex(&f.sha256) {
+            return Err(format!("manifest has invalid sha256 for {clean}"));
+        }
+        expected_files.insert(clean, f.sha256.to_ascii_lowercase());
+    }
+    let mut expected_links = std::collections::BTreeMap::<String, String>::new();
+    for l in &manifest.symlinks {
+        let clean = sanitize_tar_path(&l.path)?;
+        validate_symlink_target(&clean, &l.target)?;
+        expected_links.insert(clean, l.target.clone());
+    }
+
+    let mut seen_files = std::collections::BTreeSet::<String>::new();
+    let mut seen_links = std::collections::BTreeSet::<String>::new();
+    let mut binary_verified = false;
+
+    for e in &entries {
+        if e.path == "manifest.json" || e.path == "manifest.json.sig" {
+            continue;
+        }
+        match &e.kind {
+            TarEntryKind::File(data) => {
+                let want_sha = expected_files
+                    .get(&e.path)
+                    .ok_or_else(|| format!("unlisted file in bundle: {}", e.path))?;
+                let got_sha = hex::encode(Sha256::digest(data));
+                if &got_sha != want_sha {
+                    return Err(format!(
+                        "SHA-256 mismatch for {} (expected {}, got {})",
+                        e.path, want_sha, got_sha
+                    ));
+                }
+                if e.path == manifest.binary {
+                    if got_sha != manifest.binary_sha256.to_ascii_lowercase() {
+                        return Err("binary SHA-256 does not match manifest binarySha256".into());
+                    }
+                    binary_verified = true;
+                }
+                seen_files.insert(e.path.clone());
+            }
+            TarEntryKind::Symlink(target) => {
+                let want_target = expected_links
+                    .get(&e.path)
+                    .ok_or_else(|| format!("unlisted symlink in bundle: {}", e.path))?;
+                if target != want_target {
+                    return Err(format!(
+                        "symlink target mismatch for {} (expected {}, got {})",
+                        e.path, want_target, target
+                    ));
+                }
+                seen_links.insert(e.path.clone());
+            }
+            TarEntryKind::Dir => {}
+        }
+    }
+
+    if !binary_verified {
+        return Err(format!("bundle is missing binary {}", manifest.binary));
+    }
+    for path in expected_files.keys() {
+        if !seen_files.contains(path) {
+            return Err(format!("manifest file missing from bundle archive: {path}"));
+        }
+    }
+    for path in expected_links.keys() {
+        if !seen_links.contains(path) {
+            return Err(format!("manifest symlink missing from bundle archive: {path}"));
+        }
+    }
+
+    Ok(VerifiedBundle {
+        manifest,
+        signer_key_id,
+        manifest_sha256: hex::encode(Sha256::digest(manifest_raw)),
+        entries,
+    })
+}
+
+/// Verify a `.tar.gz` bundle against the pinned key (or `/etc/cellcore/usign.pub`).
+pub fn verify_and_unpack_bundle(gz_bytes: &[u8]) -> Result<VerifiedBundle, String> {
+    verify_and_unpack_bundle_with_key(gz_bytes, None)
+}
+
+/// Update the `Version:` field of package `pkg` inside an opkg status file
+/// without calling `opkg`. Preserves every other stanza and field verbatim.
+/// Returns `None` if `pkg` is not present in `status_text`.
+pub fn update_opkg_status_version(status_text: &str, pkg: &str, new_version: &str) -> Option<String> {
+    let mut out = Vec::new();
+    let mut found = false;
+    let mut cur_lines: Vec<String> = Vec::new();
+    let mut cur_pkg = String::new();
+
+    let flush = |cur_lines: &mut Vec<String>, cur_pkg: &mut String, out: &mut Vec<String>, found: &mut bool| {
+        if cur_lines.is_empty() {
+            return;
+        }
+        if cur_pkg == pkg {
+            *found = true;
+            let mut replaced_ver = false;
+            for line in cur_lines.iter_mut() {
+                if line.starts_with("Version:") {
+                    *line = format!("Version: {new_version}");
+                    replaced_ver = true;
+                    break;
+                }
+            }
+            if !replaced_ver {
+                cur_lines.insert(1.min(cur_lines.len()), format!("Version: {new_version}"));
+            }
+        }
+        out.append(cur_lines);
+        cur_pkg.clear();
+    };
+
+    for raw in status_text.lines() {
+        if raw.trim().is_empty() {
+            flush(&mut cur_lines, &mut cur_pkg, &mut out, &mut found);
+            out.push(String::new());
+        } else {
+            if let Some(rest) = raw.strip_prefix("Package:") {
+                cur_pkg = rest.trim().to_string();
+            }
+            cur_lines.push(raw.to_string());
+        }
+    }
+    flush(&mut cur_lines, &mut cur_pkg, &mut out, &mut found);
+
+    if !found {
+        return None;
+    }
+    let mut text = out.join("\n");
+    if status_text.ends_with('\n') && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    Some(text)
+}
+
+/// Update `<root>/usr/lib/opkg/status` in place if it exists and lists `pkg`.
+/// Returns `Ok(true)` if updated, `Ok(false)` if the status file is absent or
+/// does not contain `pkg`.
+pub fn sync_opkg_status_file(root: &Path, pkg: &str, new_version: &str) -> Result<bool, String> {
+    let path = root.join("usr/lib/opkg/status");
+    let text = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("read {}: {e}", path.display())),
+    };
+    let Some(updated) = update_opkg_status_version(&text, pkg, new_version) else {
+        return Ok(false);
+    };
+    if updated == text {
+        return Ok(false);
+    }
+    atomic_write_fsync(&path, updated.as_bytes(), 0o644)?;
+    Ok(true)
+}
+
+fn atomic_write_fsync(dest: &Path, data: &[u8], mode: u32) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    let tmp = dest.with_file_name(format!(
+        "{}.new",
+        dest.file_name().and_then(|n| n.to_str()).unwrap_or("tmp")
+    ));
+    let mut f = fs::File::create(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
+    f.write_all(data).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    f.set_permissions(fs::Permissions::from_mode(mode))
+        .map_err(|e| format!("chmod {}: {e}", tmp.display()))?;
+    f.sync_all().map_err(|e| format!("fsync {}: {e}", tmp.display()))?;
+    drop(f);
+    fs::rename(&tmp, dest).map_err(|e| format!("rename {} -> {}: {e}", tmp.display(), dest.display()))?;
+    Ok(())
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("mkdir {}: {e}", dst.display()))?;
+    for entry in fs::read_dir(src).map_err(|e| format!("readdir {}: {e}", src.display()))? {
+        let entry = entry.map_err(|e| format!("readdir entry: {e}"))?;
+        let sp = entry.path();
+        let dp = dst.join(entry.file_name());
+        let meta = fs::symlink_metadata(&sp).map_err(|e| format!("stat {}: {e}", sp.display()))?;
+        if meta.file_type().is_dir() {
+            copy_dir_recursive(&sp, &dp)?;
+        } else if meta.file_type().is_symlink() {
+            let target = fs::read_link(&sp).map_err(|e| format!("readlink {}: {e}", sp.display()))?;
+            let _ = fs::remove_file(&dp);
+            std::os::unix::fs::symlink(&target, &dp).map_err(|e| format!("symlink {}: {e}", dp.display()))?;
+        } else {
+            fs::copy(&sp, &dp).map_err(|e| format!("copy {} -> {}: {e}", sp.display(), dp.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn sync_dir_in_place(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("mkdir {}: {e}", dst.display()))?;
+    let mut keep = std::collections::HashSet::new();
+    for ent in fs::read_dir(src).map_err(|e| format!("readdir {}: {e}", src.display()))? {
+        let ent = ent.map_err(|e| format!("readdir entry {}: {e}", src.display()))?;
+        let name = ent.file_name();
+        let sp = ent.path();
+        let dp = dst.join(&name);
+        keep.insert(name);
+        let meta = fs::symlink_metadata(&sp).map_err(|e| format!("stat {}: {e}", sp.display()))?;
+        if meta.file_type().is_dir() {
+            sync_dir_in_place(&sp, &dp)?;
+        } else if meta.file_type().is_symlink() {
+            let target = fs::read_link(&sp).map_err(|e| format!("readlink {}: {e}", sp.display()))?;
+            let _ = fs::remove_file(&dp);
+            std::os::unix::fs::symlink(target, &dp).map_err(|e| format!("symlink {}: {e}", dp.display()))?;
+        } else {
+            let data = fs::read(&sp).map_err(|e| format!("read {}: {e}", sp.display()))?;
+            atomic_write_fsync(&dp, &data, 0o644)?;
+        }
+    }
+    if let Ok(existing) = fs::read_dir(dst) {
+        for ent in existing.flatten() {
+            let name = ent.file_name();
+            if !keep.contains(&name) {
+                let p = ent.path();
+                if p.is_dir() {
+                    let _ = fs::remove_dir_all(&p);
+                } else {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn replace_dir_atomic_or_overlay_sync(new_dir: &Path, dst_dir: &Path, prev_dir: &Path) -> Result<(), String> {
+    if !dst_dir.exists() {
+        return fs::rename(new_dir, dst_dir)
+            .map_err(|e| format!("swap {} -> {}: {e}", new_dir.display(), dst_dir.display()));
+    }
+    match fs::rename(dst_dir, prev_dir) {
+        Ok(()) => {
+            if let Err(e) = fs::rename(new_dir, dst_dir) {
+                if prev_dir.exists() {
+                    let _ = fs::rename(prev_dir, dst_dir);
+                }
+                return Err(format!("swap {} -> {}: {e}", new_dir.display(), dst_dir.display()));
+            }
+            let _ = fs::remove_dir_all(prev_dir);
+            Ok(())
+        }
+        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+            // OverlayFS merged directory (e.g. OpenWrt /www over /rom/www) refuses rename(2)
+            // with EXDEV. Sync files atomically in place and clean up the staging directory.
+            sync_dir_in_place(new_dir, dst_dir)?;
+            let _ = fs::remove_dir_all(new_dir);
+            Ok(())
+        }
+        Err(e) => Err(format!("swap {} -> {}: {e}", dst_dir.display(), prev_dir.display())),
+    }
+}
+
+/// Atomically apply a verified bundle to `root` (`/` in production):
+/// - `/usr/sbin/cellcored.new` (`fsync` + `rename`)
+/// - `/www` (staged in `/www.new`, swapped atomically, `login.html` -> `index.html`)
+/// - CLI symlinks + init service template for `init`
+/// - `/usr/lib/opkg/status` `Version:` update when present
+/// - `libc::sync()` before returning
+pub fn apply_bundle_files(root: &Path, bundle: &VerifiedBundle, init: InitSystem) -> Result<(), String> {
+    // 1. Stage /www.new first so the new binary always has matching assets ready.
+    let www_new = root.join("www.new");
+    let www_dst = root.join("www");
+    let www_prev = root.join("www.prev");
+    let _ = fs::remove_dir_all(&www_new);
+    let _ = fs::remove_dir_all(&www_prev);
+    let mut has_www = false;
+
+    for e in &bundle.entries {
+        if e.path == "manifest.json" || e.path == "manifest.json.sig" {
+            continue;
+        }
+        if let Some(rel_www) = e.path.strip_prefix("www/") {
+            has_www = true;
+            let dest = www_new.join(rel_www);
+            match &e.kind {
+                TarEntryKind::Dir => {
+                    fs::create_dir_all(&dest).map_err(|err| format!("mkdir {}: {err}", dest.display()))?;
+                }
+                TarEntryKind::File(data) => {
+                    atomic_write_fsync(&dest, data, e.mode.max(0o644))?;
+                }
+                TarEntryKind::Symlink(target) => {
+                    if let Some(p) = dest.parent() {
+                        fs::create_dir_all(p).map_err(|err| format!("mkdir {}: {err}", p.display()))?;
+                    }
+                    let _ = fs::remove_file(&dest);
+                    std::os::unix::fs::symlink(target, &dest)
+                        .map_err(|err| format!("symlink {}: {err}", dest.display()))?;
+                }
+            }
+        }
+    }
+    if has_www {
+        let login_html = www_new.join("login.html");
+        if login_html.is_file() {
+            let index_html = www_new.join("index.html");
+            let data = fs::read(&login_html).map_err(|e| format!("read login.html: {e}"))?;
+            atomic_write_fsync(&index_html, &data, 0o644)?;
+        }
+        // Preserve stock non-CellCore /www/index.html.old if present.
+        let old_saved = www_dst.join("index.html.old");
+        if old_saved.is_file() {
+            let _ = fs::copy(&old_saved, www_new.join("index.html.old"));
+        }
+        replace_dir_atomic_or_overlay_sync(&www_new, &www_dst, &www_prev)?;
+    }
+
+    // 2. Atomically stage /usr/sbin/cellcored (.new -> fsync -> rename) and matching init script.
+    for e in &bundle.entries {
+        if e.path == "manifest.json" || e.path == "manifest.json.sig" || e.path.starts_with("www/") {
+            continue;
+        }
+        let keep_init = match e.path.as_str() {
+            "etc/init.d/cellcored" | "etc/init.d/dropbear-lan-watchdog" => init == InitSystem::Procd,
+            "etc/systemd/system/cellcored.service" => init == InitSystem::Systemd,
+            "etc/init.d/S99cellcored" => init == InitSystem::SysVinit,
+            _ => true,
+        };
+        if !keep_init {
+            continue;
+        }
+        let dest = root.join(&e.path);
+        match &e.kind {
+            TarEntryKind::Dir => {
+                fs::create_dir_all(&dest).map_err(|err| format!("mkdir {}: {err}", dest.display()))?;
+            }
+            TarEntryKind::File(data) => {
+                let mode = if e.path == "usr/sbin/cellcored" || e.path.starts_with("etc/init.d/") {
+                    0o755
+                } else {
+                    e.mode
+                };
+                atomic_write_fsync(&dest, data, mode)?;
+            }
+            TarEntryKind::Symlink(target) => {
+                if let Some(p) = dest.parent() {
+                    fs::create_dir_all(p).map_err(|err| format!("mkdir {}: {err}", p.display()))?;
+                }
+                let _ = fs::remove_file(&dest);
+                std::os::unix::fs::symlink(target, &dest)
+                    .map_err(|err| format!("symlink {}: {err}", dest.display()))?;
+            }
+        }
+    }
+
+    // 3. Keep /usr/lib/opkg/status in sync on OpenWrt without invoking opkg.
+    let _ = sync_opkg_status_file(root, &bundle.manifest.package, &bundle.manifest.version)?;
+
+    // 4. Commit UBIFS/ext4 writes to flash before restarting the daemon.
+    unsafe {
+        libc::sync();
+    }
+    Ok(())
+}
+
+/// Restart `cellcored` via the detected init system.
+pub fn restart_service(init: InitSystem, root: &Path) -> Result<(), String> {
+    let run = |prog: &str, args: &[&str]| -> Result<(), String> {
+        let st = std::process::Command::new(prog)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| format!("exec {prog}: {e}"))?;
+        if st.success() {
+            Ok(())
+        } else {
+            Err(format!("{prog} {} exited with {:?}", args.join(" "), st.code()))
+        }
+    };
+    match init {
+        InitSystem::Procd => {
+            let initd = root.join("etc/init.d/cellcored");
+            let initd_s = initd.to_string_lossy().into_owned();
+            run(&initd_s, &["restart"]).or_else(|_| run(&initd_s, &["start"]))
+        }
+        InitSystem::Systemd => {
+            let _ = run("systemctl", &["daemon-reload"]);
+            run("systemctl", &["restart", "cellcored.service"])
+                .or_else(|_| run("systemctl", &["start", "cellcored.service"]))
+        }
+        InitSystem::SysVinit => {
+            let s99 = root.join("etc/init.d/S99cellcored");
+            let script = if s99.exists() {
+                s99
+            } else {
+                root.join("etc/init.d/cellcored")
+            };
+            let s = script.to_string_lossy().into_owned();
+            run(&s, &["restart"]).or_else(|_| run(&s, &["start"]))
+        }
+    }
+}
+
+fn probe_daemon_native(root: &Path, want_version: &str, expect_wan: bool) -> Option<String> {
+    let daemon = root.join("usr/sbin/cellcored");
+    let mut cmd = std::process::Command::new(&daemon);
+    cmd.args([
+        "verify",
+        "--expect-wan",
+        if expect_wan { "1" } else { "0" },
+        "--timeout",
+        "3",
+    ]);
+    if !want_version.is_empty() {
+        cmd.args(["--expect-version", want_version]);
+    }
+    let out = cmd.stdin(Stdio::null()).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for tok in stdout.split_whitespace() {
+        if let Some(pid) = tok.strip_prefix("pid=")
+            && !pid.is_empty()
+            && pid.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Some(pid.to_string());
+        }
+    }
+    None
+}
+
+fn run_health_gate_native(
+    root: &Path,
+    want_version: &str,
+    expect_wan: bool,
+    need: usize,
+    interval: Duration,
+    deadline: Duration,
+) -> Result<String, String> {
+    let end = std::time::Instant::now() + deadline;
+    let mut streak = 0usize;
+    let mut last_pid = String::new();
+    while std::time::Instant::now() < end {
+        if let Some(pid) = probe_daemon_native(root, want_version, expect_wan) {
+            if pid == last_pid {
+                streak += 1;
+            } else {
+                streak = 1;
+                last_pid = pid;
+            }
+            if streak >= need {
+                return Ok(last_pid);
+            }
+        } else {
+            streak = 0;
+            last_pid.clear();
+        }
+        std::thread::sleep(interval);
+    }
+    Err(format!(
+        "health gate failed: no {need} consecutive healthy answers{} within {}s",
+        if expect_wan { " with WAN up" } else { "" },
+        deadline.as_secs()
+    ))
+}
+
+fn snapshot_for_bundle_rollback(root: &Path, rb_dir: &Path) -> Result<(), String> {
+    let _ = fs::remove_dir_all(rb_dir);
+    fs::create_dir_all(rb_dir).map_err(|e| format!("mkdir {}: {e}", rb_dir.display()))?;
+    let daemon = root.join("usr/sbin/cellcored");
+    if daemon.exists() {
+        fs::copy(&daemon, rb_dir.join("cellcored"))
+            .map_err(|e| format!("snapshot cellcored: {e}"))?;
+    }
+    let www = root.join("www");
+    if www.is_dir() {
+        copy_dir_recursive(&www, &rb_dir.join("www"))?;
+    }
+    let opkg_status = root.join("usr/lib/opkg/status");
+    if opkg_status.is_file() {
+        fs::copy(&opkg_status, rb_dir.join("opkg-status"))
+            .map_err(|e| format!("snapshot opkg status: {e}"))?;
+    }
+    for (rel, dst_name) in [
+        ("etc/init.d/cellcored", "init-procd"),
+        ("etc/systemd/system/cellcored.service", "init-systemd"),
+        ("etc/init.d/S99cellcored", "init-sysv"),
+    ] {
+        let p = root.join(rel);
+        if p.is_file() {
+            let _ = fs::copy(&p, rb_dir.join(dst_name));
+        }
+    }
+    Ok(())
+}
+
+fn restore_bundle_snapshot(root: &Path, rb_dir: &Path) -> Result<(), String> {
+    let snap_bin = rb_dir.join("cellcored");
+    if !snap_bin.is_file() {
+        return Err("rollback snapshot has no cellcored binary".into());
+    }
+    let bin_data = fs::read(&snap_bin).map_err(|e| format!("read snapshot binary: {e}"))?;
+    atomic_write_fsync(&root.join("usr/sbin/cellcored"), &bin_data, 0o755)?;
+    let snap_www = rb_dir.join("www");
+    if snap_www.is_dir() {
+        let www_restore = root.join("www.restore");
+        let www_prev = root.join("www.restore.prev");
+        let www_dst = root.join("www");
+        let _ = fs::remove_dir_all(&www_restore);
+        let _ = fs::remove_dir_all(&www_prev);
+        copy_dir_recursive(&snap_www, &www_restore)?;
+        replace_dir_atomic_or_overlay_sync(&www_restore, &www_dst, &www_prev)?;
+    }
+    let snap_status = rb_dir.join("opkg-status");
+    if snap_status.is_file() {
+        let data = fs::read(&snap_status).map_err(|e| format!("read snapshot opkg status: {e}"))?;
+        atomic_write_fsync(&root.join("usr/lib/opkg/status"), &data, 0o644)?;
+    }
+    for (snap_name, rel, mode) in [
+        ("init-procd", "etc/init.d/cellcored", 0o755),
+        ("init-systemd", "etc/systemd/system/cellcored.service", 0o644),
+        ("init-sysv", "etc/init.d/S99cellcored", 0o755),
+    ] {
+        let sp = rb_dir.join(snap_name);
+        if sp.is_file()
+            && let Ok(data) = fs::read(&sp)
+        {
+            let _ = atomic_write_fsync(&root.join(rel), &data, mode);
+        }
+    }
+    unsafe {
+        libc::sync();
+    }
+    Ok(())
+}
+
+fn spawn_detached_bundle_worker(
+    bundle_path: &str,
+    allow_downgrade: bool,
+    log: &Path,
+    stdin: Option<Stdio>,
+) -> Result<u32, String> {
+    use std::os::unix::process::CommandExt;
+    if let Some(parent) = log.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let out = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+        .map_err(|e| format!("open {}: {e}", log.display()))?;
+    let err = out.try_clone().map_err(|e| e.to_string())?;
+    let mut cmd = std::process::Command::new(crate::paths::p("/usr/sbin/cellcored"));
+    cmd.args(["upgrade", "--bundle", bundle_path, "--yes"]);
+    if allow_downgrade {
+        cmd.arg("--allow-downgrade");
+    }
+    cmd.stdin(stdin.unwrap_or_else(Stdio::null)).stdout(out).stderr(err);
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("spawn bundle worker: {e}"))?;
+    let pid = child.id();
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(pid)
+}
+
+fn current_installed_version_sync(root: &Path, pkg: &str) -> String {
+    if let Ok(status) = fs::read_to_string(root.join("usr/lib/opkg/status"))
+        && let Some(v) = newest(&index_versions(&status, pkg))
+    {
+        return v;
+    }
+    if let Ok(ver) = fs::read_to_string(root.join("etc/cellcore-rescue/cellcore.version")) {
+        let v = ver.trim();
+        if !v.is_empty() {
+            return v.to_string();
+        }
+    }
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+/// Execute a verified standalone bundle upgrade natively in Rust (zero `opkg`):
+/// verify Ed25519 signature + SHA-256 -> snapshot -> atomic stage (`fsync` + `rename`) ->
+/// `sync` -> restart via detected init system -> 5-probe health gate -> auto-rollback on failure.
+pub fn execute_bundle_upgrade(
+    bundle_bytes: &[u8],
+    allow_downgrade: bool,
+    pubkey_override: Option<&str>,
+) -> Result<UpgradeStatus, String> {
+    let root_str = installer_root();
+    let root = if root_str.is_empty() {
+        Path::new("/")
+    } else {
+        Path::new(&root_str)
+    };
+    let verified = verify_and_unpack_bundle_with_key(bundle_bytes, pubkey_override)?;
+    let target = verified.manifest.version.clone();
+    let pkg = verified.manifest.package.clone();
+    let from = current_installed_version_sync(root, &pkg);
+
+    match compare_versions(&target, &from) {
+        Ordering::Greater => {}
+        Ordering::Equal if !allow_downgrade => {
+            return Err(format!("Refusing to install {target}: it is already installed"));
+        }
+        Ordering::Less if !allow_downgrade => {
+            return Err(format!(
+                "Refusing to install {target}: it is not newer than the installed {from} (use --allow-downgrade)"
+            ));
+        }
+        _ => {}
+    }
+
+    let started = now_secs();
+    let status_path = crate::paths::p(UPGRADE_STATUS_PATH);
+    let mut st = UpgradeStatus {
+        state: "running".into(),
+        target: target.clone(),
+        from: from.clone(),
+        started_at: started,
+        pid: Some(std::process::id()),
+        index_sha256: Some(verified.manifest_sha256.clone()),
+        ..Default::default()
+    };
+    let _ = atomic_write_tmpfs(Path::new(&status_path), &serde_json::to_vec(&st).unwrap_or_default(), 0o644);
+
+    let init = detect_init_system(root);
+    let wan_before = probe_daemon_native(root, "", true).is_some();
+    let rb_dir = root.join(format!("tmp/cellcore-ota-rb.{}", std::process::id()));
+    snapshot_for_bundle_rollback(root, &rb_dir)?;
+
+    if let Err(apply_err) = apply_bundle_files(root, &verified, init) {
+        let _ = restore_bundle_snapshot(root, &rb_dir);
+        let _ = restart_service(init, root);
+        let _ = fs::remove_dir_all(&rb_dir);
+        st.state = "failed".into();
+        st.finished_at = Some(now_secs());
+        st.exit_code = Some(1);
+        st.installed_after = Some(current_installed_version_sync(root, &pkg));
+        st.rollback = Some("ok".into());
+        st.message = Some(format!("bundle apply failed ({apply_err}); rolled back to {from}"));
+        let _ = atomic_write_tmpfs(Path::new(&status_path), &serde_json::to_vec(&st).unwrap_or_default(), 0o644);
+        return Ok(st);
+    }
+
+    let _ = restart_service(init, root);
+    let deadline = if wan_before {
+        BUNDLE_HEALTH_DEADLINE_WAN
+    } else {
+        BUNDLE_HEALTH_DEADLINE
+    };
+    let target_run = upstream_version(&target);
+    let gate_res = run_health_gate_native(
+        root,
+        target_run,
+        wan_before,
+        BUNDLE_HEALTH_NEED,
+        BUNDLE_HEALTH_INTERVAL,
+        deadline,
+    );
+
+    match gate_res {
+        Ok(_pid) => {
+            // Stage verified rescue bundle only after the 5-probe health gate passes.
+            let rescue_dir = root.join("etc/cellcore-rescue");
+            let rescue_ver = rescue_dir.join("cellcore.version");
+            let rescue_bundle = rescue_dir.join("cellcore-bundle.tar.gz");
+            let _ = fs::remove_file(&rescue_ver);
+            if atomic_write_fsync(&rescue_bundle, bundle_bytes, 0o644).is_ok() {
+                let _ = atomic_write_fsync(&rescue_ver, format!("{target}\n").as_bytes(), 0o644);
+                unsafe {
+                    libc::sync();
+                }
+            }
+            let _ = fs::remove_dir_all(&rb_dir);
+            st.state = "succeeded".into();
+            st.finished_at = Some(now_secs());
+            st.exit_code = Some(0);
+            st.installed_after = Some(target);
+            st.rollback = Some("none".into());
+            let _ = atomic_write_tmpfs(Path::new(&status_path), &serde_json::to_vec(&st).unwrap_or_default(), 0o644);
+            Ok(st)
+        }
+        Err(gate_err) => {
+            let rb_applied = restore_bundle_snapshot(root, &rb_dir).is_ok();
+            let _ = restart_service(init, root);
+            let _ = fs::remove_dir_all(&rb_dir);
+            let from_run = upstream_version(&from);
+            let rb_healthy = rb_applied
+                && run_health_gate_native(
+                    root,
+                    from_run,
+                    false,
+                    BUNDLE_HEALTH_NEED,
+                    BUNDLE_HEALTH_INTERVAL,
+                    BUNDLE_HEALTH_DEADLINE,
+                )
+                .is_ok();
+            st.state = "failed".into();
+            st.finished_at = Some(now_secs());
+            st.exit_code = Some(1);
+            st.installed_after = Some(current_installed_version_sync(root, &pkg));
+            if rb_healthy {
+                st.rollback = Some("ok".into());
+                st.message = Some(format!(
+                    "{target} did not pass the health gate ({gate_err}); rolled back to {from}, which is healthy"
+                ));
+            } else {
+                st.rollback = Some("failed".into());
+                st.message = Some(format!(
+                    "{target} did not pass the health gate ({gate_err}) and ROLLBACK FAILED"
+                ));
+            }
+            let _ = atomic_write_tmpfs(Path::new(&status_path), &serde_json::to_vec(&st).unwrap_or_default(), 0o644);
+            Ok(st)
+        }
+    }
+}
+
+/// Async HTTP-compatible entrypoint to trigger a detached native bundle upgrade.
+#[allow(dead_code)]
+pub async fn trigger_verified_bundle_upgrade(
+    bundle_path: &str,
+    allow_downgrade: bool,
+) -> Result<UpgradeStatus, String> {
+    let lock = acquire_upgrade_lock().await?;
+    overlay_space_check()?;
+    let bytes = fs::read(bundle_path).map_err(|e| format!("read bundle {bundle_path}: {e}"))?;
+    let tmp_dir = crate::paths::p("/tmp");
+    let _ = fs::create_dir_all(&tmp_dir);
+    check_tmpfs_headroom(Path::new(&tmp_dir), bytes.len() as u64)?;
+    let verified = verify_and_unpack_bundle(&bytes)?;
+    let installer_stdin = lock.for_installer()?;
+    let started = now_secs();
+    let root_str = installer_root();
+    let root = if root_str.is_empty() {
+        Path::new("/")
+    } else {
+        Path::new(&root_str)
+    };
+    let from = current_installed_version_sync(root, &verified.manifest.package);
+    let mut st = UpgradeStatus {
+        state: "running".into(),
+        target: verified.manifest.version.clone(),
+        from,
+        started_at: started,
+        index_sha256: Some(verified.manifest_sha256.clone()),
+        ..Default::default()
+    };
+    let status_path = crate::paths::p(UPGRADE_STATUS_PATH);
+    let _ = atomic_write_tmpfs(Path::new(&status_path), &serde_json::to_vec(&st).unwrap_or_default(), 0o644);
+    let pid = spawn_detached_bundle_worker(
+        bundle_path,
+        allow_downgrade,
+        Path::new(&crate::paths::p(UPGRADE_LOG_PATH)),
+        Some(installer_stdin),
+    )?;
+    st.pid = Some(pid);
+    if read_upgrade_status().is_some_and(|s| s.state == "running") {
+        let _ = atomic_write_tmpfs(Path::new(&status_path), &serde_json::to_vec(&st).unwrap_or_default(), 0o644);
+    }
+    Ok(st)
+}
+
+/// CLI entrypoint for `cellctl upgrade --bundle <path> --yes [--allow-downgrade]`.
+pub fn run_verified_bundle_upgrade(bundle_path: &str, yes: bool, allow_downgrade: bool) -> i32 {
+    if !yes {
+        eprintln!("Usage: cellctl upgrade --bundle <path.tar.gz> --yes [--allow-downgrade]");
+        return 2;
+    }
+    let lock = match acquire_upgrade_lock_blocking() {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("error=upgrade_refused detail={e}");
+            return 1;
+        }
+    };
+    if let Err(e) = overlay_space_check() {
+        eprintln!("error=upgrade_refused detail={e}");
+        return 1;
+    }
+    let bytes = match fs::read(bundle_path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("error=bundle_read_failed detail={e}");
+            return 1;
+        }
+    };
+    let tmp_dir = crate::paths::p("/tmp");
+    let _ = fs::create_dir_all(&tmp_dir);
+    if let Err(e) = check_tmpfs_headroom(Path::new(&tmp_dir), bytes.len() as u64) {
+        eprintln!("error=upgrade_refused detail={e}");
+        return 1;
+    }
+
+    unsafe {
+        libc::signal(libc::SIGHUP, libc::SIG_IGN);
+    }
+    let res = execute_bundle_upgrade(&bytes, allow_downgrade, None);
+    drop(lock);
+
+    match res {
+        Ok(st) if st.state == "succeeded" => {
+            println!(
+                "ok=1 upgraded_from={} target={} manifest_sha256={}",
+                st.from,
+                st.target,
+                st.index_sha256.as_deref().unwrap_or("none")
+            );
+            0
+        }
+        Ok(st) => {
+            let rollback = st.rollback.as_deref().unwrap_or("unknown");
+            let detail = st.message.as_deref().unwrap_or("upgrade failed");
+            eprintln!("error=upgrade_failed rollback={rollback} detail={detail}");
+            1
+        }
+        Err(e) => {
+            eprintln!("error=upgrade_refused detail={e}");
             1
         }
     }
@@ -2897,5 +4300,330 @@ echo "ok=1 version=$run pid=$(cat "$st/pid") wan_up=$wan iface=rmnet_data0"
         // Live statvfs on /tmp succeeds for a small archive and rejects an impossible one.
         assert!(check_tmpfs_headroom(Path::new("/tmp"), 1024).is_ok());
         assert!(check_tmpfs_headroom(Path::new("/tmp"), u64::MAX / 2).is_err());
+    }
+
+    // -- Universal standalone bundle (.tar.gz) & multi-init tests ------------
+
+    fn build_ustar_entry(name: &str, typeflag: u8, mode: u32, linkname: &str, data: &[u8]) -> Vec<u8> {
+        let mut hdr = [0u8; 512];
+        let nb = name.as_bytes();
+        hdr[..nb.len().min(100)].copy_from_slice(&nb[..nb.len().min(100)]);
+        let mode_s = format!("{mode:07o}\0");
+        hdr[100..108].copy_from_slice(mode_s.as_bytes());
+        hdr[108..116].copy_from_slice(b"0000000\0");
+        hdr[116..124].copy_from_slice(b"0000000\0");
+        let size_s = format!("{:011o}\0", data.len());
+        hdr[124..136].copy_from_slice(size_s.as_bytes());
+        hdr[136..148].copy_from_slice(b"14524702400\0");
+        hdr[148..156].copy_from_slice(b"        ");
+        hdr[156] = typeflag;
+        let lb = linkname.as_bytes();
+        hdr[157..157 + lb.len().min(100)].copy_from_slice(&lb[..lb.len().min(100)]);
+        hdr[257..263].copy_from_slice(b"ustar\0");
+        hdr[263..265].copy_from_slice(b"00");
+        let sum: u64 = hdr.iter().map(|&b| u64::from(b)).sum();
+        let chk = format!("{sum:06o}\0 ");
+        hdr[148..156].copy_from_slice(chk.as_bytes());
+
+        let mut out = Vec::with_capacity(512 + data.len() + 512);
+        out.extend_from_slice(&hdr);
+        out.extend_from_slice(data);
+        let rem = data.len() % 512;
+        if rem != 0 {
+            out.extend(std::iter::repeat_n(0u8, 512 - rem));
+        }
+        out
+    }
+
+    fn gzip_tar(raw_entries: Vec<Vec<u8>>) -> Vec<u8> {
+        use std::io::Write;
+        let mut tar = Vec::new();
+        for e in raw_entries {
+            tar.extend_from_slice(&e);
+        }
+        tar.extend_from_slice(&[0u8; 1024]);
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(&tar).unwrap();
+        enc.finish().unwrap()
+    }
+
+    fn make_test_usign_keypair() -> (ring::signature::Ed25519KeyPair, [u8; 8], String) {
+        use ring::signature::KeyPair;
+        let seed = [0x42u8; 32];
+        let kp = ring::signature::Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+        let key_id = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let mut pub_blob = Vec::with_capacity(USIGN_PUBKEY_LEN);
+        pub_blob.extend_from_slice(b"Ed");
+        pub_blob.extend_from_slice(&key_id);
+        pub_blob.extend_from_slice(kp.public_key().as_ref());
+        let pub_text = format!("untrusted comment: test key\n{}\n", b64_encode(&pub_blob));
+        (kp, key_id, pub_text)
+    }
+
+    fn sign_usign_test(kp: &ring::signature::Ed25519KeyPair, key_id: &[u8; 8], msg: &[u8]) -> String {
+        let sig = kp.sign(msg);
+        let mut blob = Vec::with_capacity(USIGN_SIG_LEN);
+        blob.extend_from_slice(b"Ed");
+        blob.extend_from_slice(key_id);
+        blob.extend_from_slice(sig.as_ref());
+        format!("untrusted comment: test sig\n{}\n", b64_encode(&blob))
+    }
+
+    fn make_signed_test_bundle(
+        kp: &ring::signature::Ed25519KeyPair,
+        key_id: &[u8; 8],
+        version: &str,
+        bin_bytes: &[u8],
+    ) -> Vec<u8> {
+        let login_bytes = b"<html>CellCore</html>";
+        let procd_bytes = b"#!/bin/sh /etc/rc.common\nSTART=95\n";
+        let systemd_bytes = b"[Unit]\nDescription=CellCore\n";
+        let sysv_bytes = b"#!/bin/sh\nexit 0\n";
+
+        let files = vec![
+            ("etc/init.d/S99cellcored", sysv_bytes.as_slice(), 0o755),
+            ("etc/init.d/cellcored", procd_bytes.as_slice(), 0o755),
+            ("etc/systemd/system/cellcored.service", systemd_bytes.as_slice(), 0o644),
+            ("usr/sbin/cellcored", bin_bytes, 0o755),
+            ("www/login.html", login_bytes.as_slice(), 0o644),
+        ];
+        let manifest = BundleManifest {
+            schema: 1,
+            package: PKG.into(),
+            version: version.into(),
+            arch: "aarch64-musl".into(),
+            binary: "usr/sbin/cellcored".into(),
+            binary_sha256: hex::encode(Sha256::digest(bin_bytes)),
+            files: files
+                .iter()
+                .map(|(p, d, m)| BundleFileEntry {
+                    path: (*p).into(),
+                    sha256: hex::encode(Sha256::digest(d)),
+                    mode: Some(format!("{m:04o}")),
+                    size: Some(d.len() as u64),
+                })
+                .collect(),
+            symlinks: vec![
+                BundleSymlinkEntry {
+                    path: "usr/bin/cellctl".into(),
+                    target: "../sbin/cellcored".into(),
+                },
+                BundleSymlinkEntry {
+                    path: "usr/sbin/r10-modem-ctl".into(),
+                    target: "cellcored".into(),
+                },
+            ],
+        };
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+        let sig_text = sign_usign_test(kp, key_id, &manifest_bytes);
+
+        let mut raw = vec![
+            build_ustar_entry("manifest.json", b'0', 0o644, "", &manifest_bytes),
+            build_ustar_entry("manifest.json.sig", b'0', 0o644, "", sig_text.as_bytes()),
+        ];
+        for (p, d, m) in files {
+            raw.push(build_ustar_entry(p, b'0', m, "", d));
+        }
+        raw.push(build_ustar_entry("usr/bin/cellctl", b'2', 0o777, "../sbin/cellcored", b""));
+        raw.push(build_ustar_entry("usr/sbin/r10-modem-ctl", b'2', 0o777, "cellcored", b""));
+        gzip_tar(raw)
+    }
+
+    #[test]
+    fn bundle_ed25519_and_sha256_verification_passes_and_fails_closed() {
+        let (kp, key_id, pub_text) = make_test_usign_keypair();
+        let bin = b"\x7fELFcellcored-4.2.0";
+        let gz = make_signed_test_bundle(&kp, &key_id, "4.2.0-1", bin);
+
+        // 1. Valid signed bundle verifies cleanly.
+        let verified = verify_and_unpack_bundle_with_key(&gz, Some(&pub_text)).unwrap();
+        assert_eq!(verified.manifest.version, "4.2.0-1");
+        assert_eq!(verified.signer_key_id, hex::encode(key_id));
+        assert_eq!(verified.manifest.binary_sha256, hex::encode(Sha256::digest(bin)));
+
+        // 2. Wrong public key (pinned key) refuses the test-signed bundle.
+        let err = verify_and_unpack_bundle_with_key(&gz, Some(FEED_PUBKEY_B64)).unwrap_err();
+        assert!(err.contains("not by the pinned CellCore key"), "{err}");
+
+        // 3. Provisioning /etc/cellcore/usign.pub allows verify_and_unpack_bundle() to trust it.
+        let sbx = crate::paths::TestSandbox::new("ota-extra-pub");
+        sbx.write(EXTRA_USIGN_PUB_PATH, &pub_text);
+        let verified_extra = verify_and_unpack_bundle(&gz).unwrap();
+        assert_eq!(verified_extra.manifest.version, "4.2.0-1");
+
+        // 4. Tampered binary payload fails SHA-256 check even with valid manifest signature.
+        let manifest_entry = verified
+            .entries
+            .iter()
+            .find(|e| e.path == "manifest.json")
+            .unwrap();
+        let sig_entry = verified
+            .entries
+            .iter()
+            .find(|e| e.path == "manifest.json.sig")
+            .unwrap();
+        let TarEntryKind::File(m_bytes) = &manifest_entry.kind else { unreachable!() };
+        let TarEntryKind::File(s_bytes) = &sig_entry.kind else { unreachable!() };
+        let mut tampered_raw = vec![
+            build_ustar_entry("manifest.json", b'0', 0o644, "", m_bytes),
+            build_ustar_entry("manifest.json.sig", b'0', 0o644, "", s_bytes),
+            build_ustar_entry("usr/sbin/cellcored", b'0', 0o755, "", b"\x7fELFTAMPERED"),
+        ];
+        for e in &verified.entries {
+            if matches!(e.path.as_str(), "manifest.json" | "manifest.json.sig" | "usr/sbin/cellcored") {
+                continue;
+            }
+            match &e.kind {
+                TarEntryKind::File(d) => tampered_raw.push(build_ustar_entry(&e.path, b'0', e.mode, "", d)),
+                TarEntryKind::Symlink(t) => tampered_raw.push(build_ustar_entry(&e.path, b'2', 0o777, t, b"")),
+                TarEntryKind::Dir => {}
+            }
+        }
+        let tampered_gz = gzip_tar(tampered_raw);
+        let err = verify_and_unpack_bundle_with_key(&tampered_gz, Some(&pub_text)).unwrap_err();
+        assert!(err.contains("SHA-256 mismatch"), "{err}");
+
+        // 5. Corrupted signature fails Ed25519 verification.
+        let mut bad_sig = s_bytes.clone();
+        let idx = bad_sig.len().saturating_sub(4);
+        if let Some(b) = bad_sig.get_mut(idx) {
+            *b = if *b == b'A' { b'B' } else { b'A' };
+        }
+        let bad_sig_gz = gzip_tar(vec![
+            build_ustar_entry("manifest.json", b'0', 0o644, "", m_bytes),
+            build_ustar_entry("manifest.json.sig", b'0', 0o644, "", &bad_sig),
+        ]);
+        assert!(verify_and_unpack_bundle_with_key(&bad_sig_gz, Some(&pub_text)).is_err());
+    }
+
+    #[test]
+    fn tar_gz_extraction_rejects_path_traversal_and_unsafe_symlinks() {
+        // Traversal in file path
+        let gz_trav = gzip_tar(vec![build_ustar_entry("../etc/passwd", b'0', 0o644, "", b"x")]);
+        let err = extract_tar_gz_entries(&gz_trav).unwrap_err();
+        assert!(err.contains("traversal"), "{err}");
+
+        // Leading slash in file path
+        let gz_abs = gzip_tar(vec![build_ustar_entry("/etc/shadow", b'0', 0o644, "", b"x")]);
+        assert!(extract_tar_gz_entries(&gz_abs).is_err());
+
+        // Mid-path traversal
+        let gz_mid = gzip_tar(vec![build_ustar_entry("www/../../etc/passwd", b'0', 0o644, "", b"x")]);
+        assert!(extract_tar_gz_entries(&gz_mid).is_err());
+
+        // Symlink escaping root
+        let gz_sym_esc = gzip_tar(vec![build_ustar_entry("usr/bin/evil", b'2', 0o777, "../../../etc/passwd", b"")]);
+        let err = extract_tar_gz_entries(&gz_sym_esc).unwrap_err();
+        assert!(err.contains("escapes root"), "{err}");
+
+        // Absolute symlink target
+        let gz_sym_abs = gzip_tar(vec![build_ustar_entry("usr/bin/evil", b'2', 0o777, "/etc/passwd", b"")]);
+        assert!(extract_tar_gz_entries(&gz_sym_abs).is_err());
+
+        // Unsupported special device node (char device '3')
+        let gz_dev = gzip_tar(vec![build_ustar_entry("dev/null", b'3', 0o666, "", b"")]);
+        assert!(extract_tar_gz_entries(&gz_dev).is_err());
+
+        // Safe relative symlink inside root succeeds
+        let gz_ok = gzip_tar(vec![build_ustar_entry("./usr/bin/cellctl", b'2', 0o777, "../sbin/cellcored", b"")]);
+        let entries = extract_tar_gz_entries(&gz_ok).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, "usr/bin/cellctl");
+        assert_eq!(entries[0].kind, TarEntryKind::Symlink("../sbin/cellcored".into()));
+    }
+
+    #[test]
+    fn init_system_detection_covers_procd_systemd_and_sysvinit() {
+        let base = std::env::temp_dir().join(format!("cc-init-det-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        // OpenWrt procd
+        let r_procd = base.join("procd");
+        fs::create_dir_all(r_procd.join("etc")).unwrap();
+        fs::write(r_procd.join("etc/rc.common"), "#!/bin/sh\n").unwrap();
+        assert_eq!(detect_init_system(&r_procd), InitSystem::Procd);
+
+        // systemd
+        let r_sysd = base.join("systemd");
+        fs::create_dir_all(r_sysd.join("run/systemd/system")).unwrap();
+        assert_eq!(detect_init_system(&r_sysd), InitSystem::Systemd);
+
+        // SysVinit fallback
+        let r_sysv = base.join("sysv");
+        fs::create_dir_all(r_sysv.join("etc/init.d")).unwrap();
+        assert_eq!(detect_init_system(&r_sysv), InitSystem::SysVinit);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn opkg_status_version_update_preserves_other_stanzas_and_skips_non_opkg_roots() {
+        let status = "Package: busybox\nVersion: 1.36.1-1\nStatus: install ok installed\n\n\
+                      Package: sdxpinn-cellcore\nVersion: 4.1.1-1\nStatus: install user installed\nArchitecture: sdxpinn\n\n\
+                      Package: ca-bundle\nVersion: 20240203-1\nStatus: install ok installed\n";
+        let updated = update_opkg_status_version(status, "sdxpinn-cellcore", "4.2.0-1").unwrap();
+        assert!(updated.contains("Package: busybox\nVersion: 1.36.1-1\n"));
+        assert!(updated.contains("Package: sdxpinn-cellcore\nVersion: 4.2.0-1\nStatus: install user installed\n"));
+        assert!(updated.contains("Package: ca-bundle\nVersion: 20240203-1\n"));
+        assert!(!updated.contains("4.1.1-1"));
+        assert!(update_opkg_status_version(status, "nonexistent-pkg", "4.2.0-1").is_none());
+
+        // File-level helper on a temp root
+        let base = std::env::temp_dir().join(format!("cc-opkg-st-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        // Absent /usr/lib/opkg/status (Yocto) returns Ok(false).
+        assert_eq!(sync_opkg_status_file(&base, "sdxpinn-cellcore", "4.2.0-1"), Ok(false));
+
+        fs::create_dir_all(base.join("usr/lib/opkg")).unwrap();
+        fs::write(base.join("usr/lib/opkg/status"), status).unwrap();
+        assert_eq!(sync_opkg_status_file(&base, "sdxpinn-cellcore", "4.2.0-1"), Ok(true));
+        let disk = fs::read_to_string(base.join("usr/lib/opkg/status")).unwrap();
+        assert!(disk.contains("Version: 4.2.0-1"));
+        // Idempotent second call
+        assert_eq!(sync_opkg_status_file(&base, "sdxpinn-cellcore", "4.2.0-1"), Ok(false));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn apply_bundle_files_and_snapshot_rollback_work_atomically() {
+        let (kp, key_id, pub_text) = make_test_usign_keypair();
+        let gz = make_signed_test_bundle(&kp, &key_id, "4.2.0-1", b"\x7fELFnew-4.2.0");
+        let verified = verify_and_unpack_bundle_with_key(&gz, Some(&pub_text)).unwrap();
+
+        let root = std::env::temp_dir().join(format!("cc-apply-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("usr/sbin")).unwrap();
+        fs::create_dir_all(root.join("www")).unwrap();
+        fs::create_dir_all(root.join("usr/lib/opkg")).unwrap();
+        fs::write(root.join("usr/sbin/cellcored"), b"\x7fELFold-4.1.1").unwrap();
+        fs::write(root.join("www/index.html"), b"<html>old</html>").unwrap();
+        fs::write(
+            root.join("usr/lib/opkg/status"),
+            "Package: sdxpinn-cellcore\nVersion: 4.1.1-1\nStatus: install user installed\n",
+        )
+        .unwrap();
+
+        let rb = root.join("tmp/rb");
+        snapshot_for_bundle_rollback(&root, &rb).unwrap();
+
+        apply_bundle_files(&root, &verified, InitSystem::Systemd).unwrap();
+        assert_eq!(fs::read(root.join("usr/sbin/cellcored")).unwrap(), b"\x7fELFnew-4.2.0");
+        assert_eq!(fs::read(root.join("www/index.html")).unwrap(), b"<html>CellCore</html>");
+        assert!(root.join("etc/systemd/system/cellcored.service").is_file());
+        assert!(!root.join("etc/init.d/S99cellcored").exists());
+        assert!(fs::read_to_string(root.join("usr/lib/opkg/status")).unwrap().contains("4.2.0-1"));
+        assert_eq!(
+            fs::read_link(root.join("usr/bin/cellctl")).unwrap(),
+            std::path::PathBuf::from("../sbin/cellcored")
+        );
+
+        // Rollback restores previous binary, www, and opkg status cleanly.
+        restore_bundle_snapshot(&root, &rb).unwrap();
+        assert_eq!(fs::read(root.join("usr/sbin/cellcored")).unwrap(), b"\x7fELFold-4.1.1");
+        assert_eq!(fs::read(root.join("www/index.html")).unwrap(), b"<html>old</html>");
+        assert!(fs::read_to_string(root.join("usr/lib/opkg/status")).unwrap().contains("4.1.1-1"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -7,6 +7,7 @@ import type { MimoSignalData, SignalHistoryPoint } from "@/types/cellcore";
 interface Props {
   rsrpHistory: SignalHistoryPoint[];
   sinrHistory: SignalHistoryPoint[];
+  rsrqHistory?: SignalHistoryPoint[];
   liveMimo: MimoSignalData | null;
   height?: number;
   compact?: boolean;
@@ -18,6 +19,10 @@ const CHAIN_COLORS = [
   "var(--og-warn)",
   "var(--og-violet)",
 ] as const;
+
+const CHAIN_LABELS = ["PRX", "DRX", "RX2", "RX3"] as const;
+
+type ScopeMode = "rsrp" | "sinr" | "rsrq";
 
 function buildPolyline(
   points: SignalHistoryPoint[],
@@ -33,7 +38,7 @@ function buildPolyline(
   if (n === 0) return "";
   const segs: string[] = [];
   for (let i = 0; i < n; i++) {
-    const v = points[i].chains?.[chainIdx];
+    const v = points[i].chains?.[chainIdx] ?? (chainIdx === 0 ? points[i].value : null);
     if (v == null || !Number.isFinite(v)) continue;
     const x = padLeft + (n <= 1 ? plotW : (i / (n - 1)) * plotW);
     const frac = Math.max(0, Math.min(1, (v - minVal) / Math.max(1, maxVal - minVal)));
@@ -46,13 +51,14 @@ function buildPolyline(
 export const MimoOscilloscope = React.memo(function MimoOscilloscope({
   rsrpHistory,
   sinrHistory,
+  rsrqHistory = [],
   liveMimo,
   height = 200,
   compact = false,
 }: Props) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(640);
-  const [mode, setMode] = useState<"rsrp" | "sinr">("rsrp");
+  const [mode, setMode] = useState<ScopeMode>("rsrp");
 
   useEffect(() => {
     const el = wrapRef.current;
@@ -70,6 +76,7 @@ export const MimoOscilloscope = React.memo(function MimoOscilloscope({
 
   const rsrpVals = liveMimo?.rsrp ?? [];
   const sinrVals = liveMimo?.sinr ?? [];
+  const rsrqVals = liveMimo?.rsrq ?? [];
   const skew01 =
     rsrpVals[0] != null && rsrpVals[1] != null ? Math.abs(rsrpVals[0] - rsrpVals[1]) : null;
   const skew23 =
@@ -81,10 +88,11 @@ export const MimoOscilloscope = React.memo(function MimoOscilloscope({
   const plotW = Math.max(40, width - pad.left - pad.right);
   const plotH = Math.max(40, height - pad.top - pad.bottom);
 
-  const { paths, minVal, maxVal, ticks, unit } = useMemo(() => {
-    const src = (mode === "rsrp" ? rsrpHistory : sinrHistory).slice(-60);
-    const lo = mode === "rsrp" ? -125 : -10;
-    const hi = mode === "rsrp" ? -60 : 35;
+  const { paths, minVal, maxVal, ticks, unit, sampleCount } = useMemo(() => {
+    const rawSrc = mode === "rsrp" ? rsrpHistory : mode === "sinr" ? sinrHistory : rsrqHistory;
+    const src = rawSrc.slice(-180);
+    const lo = mode === "rsrp" ? -125 : mode === "sinr" ? -10 : -22;
+    const hi = mode === "rsrp" ? -60 : mode === "sinr" ? 35 : -3;
     const built = [0, 1, 2, 3].map((idx) =>
       buildPolyline(src, idx, pad.left, pad.top, plotW, plotH, lo, hi)
     );
@@ -92,15 +100,24 @@ export const MimoOscilloscope = React.memo(function MimoOscilloscope({
       val: lo + (hi - lo) * f,
       y: pad.top + plotH * (1 - f),
     }));
-    return { paths: built, minVal: lo, maxVal: hi, ticks: tks, unit: mode === "rsrp" ? "dBm" : "dB" };
-  }, [mode, rsrpHistory, sinrHistory, pad.left, pad.top, plotW, plotH]);
+    return {
+      paths: built,
+      minVal: lo,
+      maxVal: hi,
+      ticks: tks,
+      unit: mode === "rsrp" ? "dBm" : "dB",
+      sampleCount: src.length,
+    };
+  }, [mode, rsrpHistory, sinrHistory, rsrqHistory, pad.left, pad.top, plotW, plotH]);
+
+  const activeVals = mode === "rsrp" ? rsrpVals : mode === "sinr" ? sinrVals : rsrqVals;
 
   return (
     <div className="space-y-2">
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
         <div className="flex flex-wrap items-center gap-2">
           {[0, 1, 2, 3].map((i) => {
-            const v = mode === "rsrp" ? rsrpVals[i] : sinrVals[i];
+            const v = activeVals[i];
             return (
               <span key={i} className="inline-flex items-center gap-1 font-mono text-[11px] text-ink-2">
                 <span
@@ -108,7 +125,7 @@ export const MimoOscilloscope = React.memo(function MimoOscilloscope({
                   style={{ background: CHAIN_COLORS[i] }}
                   aria-hidden
                 />
-                RX{i}: <strong className="tabular text-ink">{v != null ? fmtSigned(v) : NO_DATA}</strong>
+                {CHAIN_LABELS[i]}: <strong className="tabular text-ink">{v != null ? fmtSigned(v) : NO_DATA}</strong>
               </span>
             );
           })}
@@ -128,7 +145,7 @@ export const MimoOscilloscope = React.memo(function MimoOscilloscope({
             </span>
           )}
           <div className="inline-flex rounded-lg border border-rule bg-raised p-0.5">
-            {(["rsrp", "sinr"] as const).map((m) => (
+            {(["rsrp", "sinr", "rsrq"] as const).map((m) => (
               <button
                 key={m}
                 type="button"
@@ -154,7 +171,7 @@ export const MimoOscilloscope = React.memo(function MimoOscilloscope({
           viewBox={`0 0 ${width} ${height}`}
           className="block w-full"
           role="img"
-          aria-label={`4-chain MIMO ${mode.toUpperCase()} oscilloscope over 60 seconds (${minVal} to ${maxVal} ${unit})`}
+          aria-label={`4-chain MIMO ${mode.toUpperCase()} oscilloscope at 1s resolution (${minVal} to ${maxVal} ${unit})`}
         >
           {ticks.map((t, i) => (
             <g key={i}>
@@ -202,7 +219,7 @@ export const MimoOscilloscope = React.memo(function MimoOscilloscope({
             fontSize="10"
             fontFamily="var(--og-font-mono)"
           >
-            60s RX0–RX3 ({unit})
+            1s live · {sampleCount}/180s PRX/DRX/RX2/RX3 ({unit})
           </text>
         </svg>
       </div>

@@ -105,12 +105,13 @@ export function VaultInspectorSheets({ open, mode, onClose }: { open: boolean; m
       setZcCaPem("");
       setGenCredVal("");
     } else if (mode === "linkwatch" && lwQ.data) {
+      const cfg = rec(lwQ.data.config);
       setLwEnabled(Boolean(lwQ.data.enabled));
-      setLwTarget(s(lwQ.data.pingTarget ?? lwQ.data.target, "1.1.1.1"));
-      setLwInterval(s(lwQ.data.pingInterval ?? lwQ.data.intervalSec, "30"));
-      setLwFailures(s(lwQ.data.pingFailures ?? lwQ.data.failures, "3"));
-      setLwRefresh(lwQ.data.connectionRefresh !== false);
-      setLwSimFailover(Boolean(lwQ.data.autoSimFailover));
+      setLwTarget(s(cfg.pingTarget ?? lwQ.data.pingTarget, "1.1.1.1"));
+      setLwInterval(s(cfg.pingInterval ?? lwQ.data.pingInterval, "30"));
+      setLwFailures(s(cfg.pingFailures ?? lwQ.data.pingFailures, "3"));
+      setLwRefresh((cfg.connectionRefresh ?? lwQ.data.connectionRefresh) !== false);
+      setLwSimFailover(Boolean(cfg.autoSimFailover ?? lwQ.data.autoSimFailover));
     } else if (mode === "notify" && notQ.data) {
       const wh = rec(notQ.data.webhook);
       setNotEnabled(Boolean(notQ.data.enabled));
@@ -166,7 +167,7 @@ export function VaultInspectorSheets({ open, mode, onClose }: { open: boolean; m
             </label>
           </div>
           <div className="grid grid-cols-2 gap-2">
-            <label className="space-y-1 text-xs"><span className="text-muted">Domains (comma-separated)</span><input value={acmeDomains} onChange={(e) => setAcmeDomains(e.target.value)} placeholder="mgateway1.achva.casa" className="og-input font-mono" /></label>
+            <label className="space-y-1 text-xs"><span className="text-muted">Domains (comma-separated)</span><input value={acmeDomains} onChange={(e) => setAcmeDomains(e.target.value)} placeholder="gateway.example.com" className="og-input font-mono" /></label>
             <label className="space-y-1 text-xs"><span className="text-muted">Account Email</span><input value={acmeEmail} onChange={(e) => setAcmeEmail(e.target.value)} className="og-input" /></label>
           </div>
           <div className="grid grid-cols-2 gap-2">
@@ -195,8 +196,8 @@ export function VaultInspectorSheets({ open, mode, onClose }: { open: boolean; m
                     <input type="password" value={zcToken} onChange={(e) => setZcToken(e.target.value)} placeholder="ZoneCore Bearer apiToken" className="og-input font-mono text-xs" />
                   </div>
                   <div className="grid grid-cols-2 gap-2">
-                    <input value={zcZone} onChange={(e) => setZcZone(e.target.value)} placeholder="Zone (e.g. achva.casa)" className="og-input font-mono text-xs" />
-                    <input value={zcSni} onChange={(e) => setZcSni(e.target.value)} placeholder="TLS SNI (zonecore.achva.casa)" className="og-input font-mono text-xs" />
+                    <input value={zcZone} onChange={(e) => setZcZone(e.target.value)} placeholder="Zone (e.g. example.com)" className="og-input font-mono text-xs" />
+                    <input value={zcSni} onChange={(e) => setZcSni(e.target.value)} placeholder="TLS SNI (dns.example.com)" className="og-input font-mono text-xs" />
                   </div>
                   <textarea value={zcCaPem} onChange={(e) => setZcCaPem(e.target.value)} rows={2} placeholder="Optional custom CA PEM (-----BEGIN CERTIFICATE-----)" className="og-input font-mono text-[11px]" />
                 </div>
@@ -401,6 +402,14 @@ export function VaultInspectorSheets({ open, mode, onClose }: { open: boolean; m
       {mode === "linkwatch" && (
         <div className="space-y-3">
           <QueryErrorBanner title="LinkWatch unavailable" error={lwQ.error} onRetry={() => void lwQ.refetch()} />
+          {lwQ.data?.runtime != null && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rule bg-fill/50 px-3 py-2 text-xs">
+              <span className="text-muted">Runtime State</span>
+              <StatusPill tone={lwEnabled ? "good" : "neutral"} mono>
+                {s(rec(lwQ.data.runtime).status ?? rec(lwQ.data.runtime).state, lwEnabled ? "Armed" : "Idle")}
+              </StatusPill>
+            </div>
+          )}
           <label className="flex items-center gap-2 text-xs text-ink"><input type="checkbox" checked={lwEnabled} onChange={(e) => setLwEnabled(e.target.checked)} />Enable LinkWatch Self-Healing Ladder</label>
           <label className="block space-y-1 text-xs"><span className="text-muted">Probe Target IP / Host</span><input value={lwTarget} onChange={(e) => setLwTarget(e.target.value)} className="og-input font-mono" /></label>
           <div className="grid grid-cols-2 gap-2">
@@ -412,29 +421,7 @@ export function VaultInspectorSheets({ open, mode, onClose }: { open: boolean; m
             <label className="flex items-center gap-2"><input type="checkbox" checked={lwSimFailover} onChange={(e) => setLwSimFailover(e.target.checked)} />Auto Dual-SIM Failover</label>
           </div>
           <div className="flex justify-end">
-            <button
-              type="button"
-              disabled={busy != null}
-              onClick={() =>
-                void act(
-                  "lw",
-                  () =>
-                    saveLinkwatch({
-                      enabled: lwEnabled,
-                      pingTarget: lwTarget.trim(),
-                      pingInterval: Number(lwInterval) || 30,
-                      pingFailures: Number(lwFailures) || 3,
-                      connectionRefresh: lwRefresh,
-                      autoSimFailover: lwSimFailover,
-                    }),
-                  "LinkWatch saved",
-                  [["linkwatch"], ["tray-linkwatch"]]
-                )
-              }
-              className="og-btn og-btn-primary og-btn-sm"
-            >
-              Save LinkWatch
-            </button>
+            <button type="button" disabled={busy != null} onClick={() => void act("lw", () => saveLinkwatch({ enabled: lwEnabled, pingTarget: lwTarget.trim(), pingInterval: Number(lwInterval) || 30, pingFailures: Number(lwFailures) || 3, connectionRefresh: lwRefresh, autoSimFailover: lwSimFailover }), "LinkWatch saved", [["linkwatch"], ["tray-linkwatch"]])} className="og-btn og-btn-primary og-btn-sm">Save LinkWatch</button>
           </div>
         </div>
       )}

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Cloud, Globe, Layers, Package, Power, ShieldAlert, Sliders } from "lucide-react";
 import {
@@ -14,6 +14,7 @@ import {
 import { formatBytes, NO_DATA } from "@/lib/format";
 import { QueryErrorBanner } from "@/components/ui";
 import { MetricTile, ScrollTableWrap, StatusPill, StudioCard, StudioSplit } from "@/components/shell/OrbitalPrimitives";
+import { useSubRoute } from "@/stores/route-store";
 import { useToastStore } from "@/stores/toast-store";
 import { TunnelInspectorSheet, type TunnelMode } from "./tunnels/TunnelInspectorSheet";
 
@@ -26,8 +27,15 @@ const n = (v: unknown): number | null => (typeof v === "number" && Number.isFini
 export function MeshTunnelsPage() {
   const qc = useQueryClient();
   const push = useToastStore((st) => st.push);
+  const [subRoute] = useSubRoute("/tunnels", ["overview", "tailscale", "cloudflared", "warp"] as const, "overview");
   const [busy, setBusy] = useState<string | null>(null);
   const [sheet, setSheet] = useState<TunnelMode | null>(null);
+
+  useEffect(() => {
+    if (subRoute === "tailscale" || subRoute === "cloudflared" || subRoute === "warp") {
+      setSheet(subRoute);
+    }
+  }, [subRoute]);
 
   const tsQ = useQuery({ queryKey: ["vpn-tailscale"], queryFn: () => getTailscaleStatus<Rec>(), refetchInterval: 15_000 });
   const cfQ = useQuery({ queryKey: ["vpn-cloudflared"], queryFn: () => getCloudflaredStatus<Rec>(), refetchInterval: 15_000 });

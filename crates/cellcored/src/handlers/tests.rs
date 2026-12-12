@@ -319,7 +319,7 @@ async fn eth_limit_refuses_unadvertised_speed_and_auto_falls_back() {
             let log10 = std::fs::read_to_string(&calls).unwrap();
             assert_eq!(log10.lines().collect::<Vec<_>>(), vec!["ethtool eth0"]);
 
-            // 2. Allowed 100 Mb/s -> succeeds
+            // 2. Allowed 100 Mb/s -> succeeds, persisted in /etc/cellcore/settings.json (zero uci)
             std::fs::write(&calls, "").unwrap();
             let resp100 = post_network_lan(
                 State(ctx.clone()),
@@ -329,7 +329,10 @@ async fn eth_limit_refuses_unadvertised_speed_and_auto_falls_back() {
             assert_eq!(resp100.status(), StatusCode::OK);
             let log100 = std::fs::read_to_string(&calls).unwrap();
             assert!(log100.contains("ethtool -s eth0 advertise 0x00f autoneg on"), "{log100}");
-            assert!(log100.contains("uci set cellcore.eth_link.speed_limit=100"), "{log100}");
+            assert!(!log100.contains("uci "), "zero uci calls expected: {log100}");
+            let saved = std::fs::read_to_string(env.root.join("etc/cellcore/settings.json")).unwrap();
+            let saved_v: serde_json::Value = serde_json::from_str(&saved).unwrap();
+            assert_eq!(saved_v["ethLinkSpeed"], "100", "{saved}");
 
             // 3. Auto tries 0x80000000002f first and falls back to `autoneg on`
             std::fs::write(&calls, "").unwrap();
@@ -342,6 +345,10 @@ async fn eth_limit_refuses_unadvertised_speed_and_auto_falls_back() {
             let log_auto = std::fs::read_to_string(&calls).unwrap();
             assert!(log_auto.contains("ethtool -s eth0 autoneg on advertise 0x80000000002f"), "{log_auto}");
             assert!(log_auto.contains("ethtool -s eth0 autoneg on\n"), "{log_auto}");
+            assert!(!log_auto.contains("uci "), "zero uci calls expected: {log_auto}");
+            let saved_auto = std::fs::read_to_string(env.root.join("etc/cellcore/settings.json")).unwrap();
+            let saved_auto_v: serde_json::Value = serde_json::from_str(&saved_auto).unwrap();
+            assert_eq!(saved_auto_v["ethLinkSpeed"], "auto", "{saved_auto}");
         })
         .await;
 }
@@ -801,17 +808,12 @@ async fn mpdn_rule_repairs_uci_guards_eth_vlan_count_overwrites_and_rolls_back_v
 
     crate::paths::TEST_ENV
         .scope(env.env(), async {
-            // 1. Boot repair populates dhcp/network/qcmap_lan/firewall for profiles 2..=4
+            // 1. Boot repair is a zero-UCI no-op returning Ok(false)
             let repaired = repair_qcmap_wwan_uci_for_existing_xml_profiles().await.unwrap();
-            assert!(repaired);
-            let kv = fs::read_to_string(&uci_kv).unwrap();
-            assert!(kv.contains("network.wan4=interface"), "{kv}");
-            assert!(kv.contains("network.wan4_v6=interface"), "{kv}");
-            assert!(kv.contains("dhcp.wan4=dhcp"), "{kv}");
-            assert!(kv.contains("firewall.cfg"), "{kv}");
-            assert!(kv.contains("profile_id=4"), "{kv}");
+            assert!(!repaired);
+            assert!(!uci_log.exists(), "repair must not invoke uci");
 
-            // 2. Failed MPDN_rule rolls back newly enabled VLAN 4 with 2 -> 0 eth_vlan_count guards
+            // 2. Failed MPDN_rule rolls back newly enabled VLAN 4
             fail_mpdn_write.store(true, Ordering::SeqCst);
             let err_res = post_network_lan(
                 State(ctx.clone()),
@@ -826,10 +828,8 @@ async fn mpdn_rule_repairs_uci_guards_eth_vlan_count_overwrites_and_rolls_back_v
             assert!(!vlan4_active.load(Ordering::SeqCst));
             let cmds = seen.lock().unwrap().clone();
             assert!(cmds.contains(&"AT+QMAP=\"VLAN\",4,\"disable\"".to_string()), "{cmds:?}");
-            let kv_after_fail = fs::read_to_string(&uci_kv).unwrap();
-            assert!(kv_after_fail.contains("eth_vlan_count=0"), "{kv_after_fail}");
 
-            // 3. Successful enable, then overwrite active slot clears first, then disable resets count=0
+            // 3. Successful enable, then overwrite active slot clears first, then disable disables VLAN 4
             fail_mpdn_write.store(false, Ordering::SeqCst);
             let ok1 = post_network_lan(
                 State(ctx.clone()),
@@ -841,7 +841,7 @@ async fn mpdn_rule_repairs_uci_guards_eth_vlan_count_overwrites_and_rolls_back_v
             )
             .await;
             assert_eq!(ok1.status(), StatusCode::OK);
-            assert!(fs::read_to_string(&uci_log).unwrap().contains("eth_vlan_count=1"));
+            assert!(vlan4_active.load(Ordering::SeqCst));
 
             seen.lock().unwrap().clear();
             let ok2 = post_network_lan(
@@ -868,6 +868,7 @@ async fn mpdn_rule_repairs_uci_guards_eth_vlan_count_overwrites_and_rolls_back_v
             .await;
             assert_eq!(off.status(), StatusCode::OK);
             assert!(!vlan4_active.load(Ordering::SeqCst));
+            assert!(!uci_log.exists(), "mpdn_rule must not invoke uci");
             assert!(fs::read_to_string(&uci_kv).unwrap().contains("eth_vlan_count=0"));
         })
         .await;
@@ -909,37 +910,25 @@ async fn resolve_live_lan_ip_prefers_ubus_and_dnsmasq_over_stale_qmap() {
 
 #[tokio::test]
 async fn resolve_live_lan_ip_falls_back_to_uci_network_and_dhcp_lan() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let env = crate::paths::TestSandbox::new("lan-live-uci-fallback");
-    fs::create_dir_all(env.root.join("etc/config")).unwrap();
-    fs::write(env.root.join("etc/config/network"), "config interface 'lan'\n").unwrap();
-
-    let fake_uci = env.root.join("bin/uci");
-    fs::write(
-        &fake_uci,
-        "#!/bin/sh\n\
-         [ \"$1\" = \"-q\" ] && shift\n\
-         case \"$1:$2\" in\n\
-           show:network.lan)\n\
-             printf \"network.lan=interface\\nnetwork.lan.ipaddr='192.168.228.1'\\nnetwork.lan.netmask='255.255.252.0'\\n\"\n\
-             ;;\n\
-           show:dhcp.lan)\n\
-             printf \"dhcp.lan=dhcp\\ndhcp.lan.dhcpv4='server'\\ndhcp.lan.start='2'\\ndhcp.lan.limit='2'\\n\"\n\
-             ;;\n\
-         esac\n",
-    )
-    .unwrap();
-    fs::set_permissions(&fake_uci, fs::Permissions::from_mode(0o755)).unwrap();
-
-    let stale = parse_qmap_lan_ip("+QMAP: \"LANIP\",192.168.224.100,192.168.227.99,192.168.224.1");
+    let env = crate::paths::TestSandbox::new("lan-live-native-fallback");
+    let stale = parse_qmap_lan_ip("+QMAP: \"LANIP\",192.168.99.100,192.168.99.200,192.168.99.1");
     crate::paths::TEST_ENV
         .scope(env.env(), async {
+            let mut cfg = crate::dataplane::dhcp_lan::NetworkConfig {
+                lan_ip: "192.168.50.1".into(),
+                lan_prefix: 24,
+                ..Default::default()
+            };
+            cfg.dhcp.enabled = true;
+            cfg.dhcp.start_ip = "192.168.50.10".into();
+            cfg.dhcp.end_ip = "192.168.50.50".into();
+            crate::dataplane::dhcp_lan::save_network_config(&cfg).unwrap();
+
             let got = resolve_live_lan_ip(stale).await.unwrap();
-            assert_eq!(got.gateway_ip, "192.168.228.1");
-            assert_eq!(got.pool_start, "192.168.228.2");
-            assert_eq!(got.pool_end, "192.168.228.3");
-            assert_eq!(got.netmask, "255.255.252.0 (/22)");
+            assert_eq!(got.gateway_ip, "192.168.50.1");
+            assert_eq!(got.pool_start, "192.168.50.10");
+            assert_eq!(got.pool_end, "192.168.50.50");
+            assert_eq!(got.netmask, "255.255.255.0 (/24)");
         })
         .await;
 }

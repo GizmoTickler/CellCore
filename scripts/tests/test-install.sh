@@ -217,6 +217,68 @@ check "ipk /www omits raw main.js when .br exists" bash -c "! grep -Eq '^(\./)?w
 check "ipk /www omits .gz duplicates" bash -c "! grep -q '\.gz$' <<< '$DATA_LIST'"
 check "ipk /www keeps < 256 B small.js uncompressed" grep -Eq '^(\./)?www/assets/small\.js$' <<< "$DATA_LIST"
 
+echo "install.sh: standalone universal bundle (Yocto systemd & SysVinit, zero opkg/uci/uhttpd)"
+# Build a real standalone .tar.gz bundle using build_bundle.py + fake manifest.json.sig
+BTEST="$WORK/bundle-test"
+mkdir -p "$BTEST/out"
+printf 'fake-sig\n' > "$BTEST/fake.sig"
+SOURCE_DATE_EPOCH=1700000000 python3 "$ROOT/scripts/feed/build_bundle.py" \
+  "$BRW/pkg" --out "$BTEST/out" --init-dir "$ROOT/packaging/init" --sig-file "$BTEST/fake.sig" >/dev/null
+BVER="$(rl_control_version "$ROOT")"
+BUNDLE_FILE="$BTEST/out/cellcore-${BVER}-aarch64-musl.tar.gz"
+check "build_bundle.py produced universal bundle" test -s "$BUNDLE_FILE"
+
+# Case A: Yocto systemd remote install (no opkg, no uci, no uhttpd)
+new_case yocto_systemd
+rm -f "$C/bin/opkg" "$C/bin/uci"
+mkdir -p "$C/root/run/systemd/system"
+cp "$BUNDLE_FILE" "$C/feed/cellcore-${BVER}-aarch64-musl.tar.gz"
+cat > "$C/feed/Packages" <<PKG
+Package: sdxpinn-cellcore
+Version: ${BVER}
+Filename: sdxpinn-cellcore_${BVER}_sdxpinn.ipk
+SHA256sum: ${IPK_SHA}
+PKG
+fake systemctl 'echo "systemctl $*" >> "'"$C"'/log"; exit 0'
+# Note: PATH contains no opkg/uci/uhttpd (use a clean bin dir with only POSIX tools + fakes)
+YBIN="$C/ybin"
+mkdir -p "$YBIN"
+for t in sh awk grep sed cp mv rm mkdir chmod ln cat cmp mktemp sync tar gzip touch sha256sum; do
+  ln -sf "$(command -v "$t")" "$YBIN/$t"
+done
+set +e
+env -i PATH="$C/bin:$YBIN" CELLCORE_INSTALL_ROOT="$C/root" \
+  CELLCORE_FEED_URL="https://feed.test/feed" sh "$INSTALL" > "$C/out" 2>&1
+RC=$?
+set -e
+check "Yocto systemd (no opkg/uci): exits 0" [ "$RC" -eq 0 ]
+check "Yocto systemd: installs /usr/sbin/cellcored" test -x "$C/root/usr/sbin/cellcored"
+check "Yocto systemd: installs cellcored.service" test -f "$C/root/etc/systemd/system/cellcored.service"
+check "Yocto systemd: enables and restarts via systemctl" grep -q '^systemctl restart cellcored\.service' "$C/log"
+check "Yocto systemd: creates cellctl symlink" test -L "$C/root/usr/bin/cellctl"
+check "Yocto systemd: stages /www/index.html" test -f "$C/root/www/index.html"
+check "Yocto systemd: stages rescue bundle" test -s "$C/root/etc/cellcore-rescue/cellcore-bundle.tar.gz"
+check "Yocto systemd: writes /etc/cellcore/feed.conf" grep -q '^FEED_URL=https://feed\.test/feed$' "$C/root/etc/cellcore/feed.conf"
+
+# Case B: Yocto SysVinit local --bundle install (no opkg, no uci, no curl)
+new_case yocto_sysv
+rm -f "$C/bin/opkg" "$C/bin/uci" "$C/bin/curl"
+YBIN2="$C/ybin"
+mkdir -p "$YBIN2"
+for t in sh awk grep sed cp mv rm mkdir chmod ln cat cmp mktemp sync tar gzip touch sha256sum; do
+  ln -sf "$(command -v "$t")" "$YBIN2/$t"
+done
+# Stub S99cellcored execution cleanly inside scratch root by overriding the script's daemon launch
+set +e
+env -i PATH="$C/bin:$YBIN2" CELLCORE_INSTALL_ROOT="$C/root" \
+  sh "$INSTALL" --bundle "$BUNDLE_FILE" > "$C/out" 2>&1
+RC=$?
+set -e
+check "Yocto SysVinit --bundle: exits 0" [ "$RC" -eq 0 ]
+check "Yocto SysVinit --bundle: installs /etc/init.d/S99cellcored" test -x "$C/root/etc/init.d/S99cellcored"
+check "Yocto SysVinit --bundle: does not install systemd unit" test ! -e "$C/root/etc/systemd/system/cellcored.service"
+check "Yocto SysVinit --bundle: stages rescue bundle" test -s "$C/root/etc/cellcore-rescue/cellcore-bundle.tar.gz"
+
 echo
 echo "install.sh tests: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

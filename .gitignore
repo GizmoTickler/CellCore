@@ -27,3 +27,6 @@ CLAUDE.md
 
 packaging/sdxpinn-cellcore/root/
 /shots/
+__pycache__/
+*.pyc
+/test-results/

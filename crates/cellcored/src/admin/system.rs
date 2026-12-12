@@ -1,21 +1,124 @@
-//! System › hostname, timezone and NTP (uci `system`), plus time-sync status.
+//! System › hostname, timezone and NTP (pure-Rust: `/proc/sys/kernel/hostname`,
+//! `/etc/hostname`, `/etc/TZ`, `/etc/localtime`, `/etc/cellcore/system.json`).
+
+use std::{fs, path::Path};
 
 use axum::{Json, extract::State, response::Response};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::{
-    audit, bad, exec::{KIB, run_ok}, mutate_lock, ok, server,
-    services::service_state,
-    ucicfg::{self, Op, of_type},
+    audit, bad,
+    exec::{KIB, run_ok},
+    mutate_lock, ok, server,
     validate::{is_host_label, is_net_target},
 };
 use crate::http::HttpCtx;
 
 const ZONEINFO: &str = include_str!("zoneinfo.tsv");
 const TIME_VALID_MARKER: &str = "/var/state/dnsmasqsec";
+pub const SYSTEM_CONFIG_PATH: &str = "/etc/cellcore/system.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SystemConfig {
+    pub hostname: String,
+    pub zonename: String,
+    pub timezone: String,
+    pub ntp_enabled: bool,
+    pub ntp_server: bool,
+    pub ntp_servers: Vec<String>,
+}
+
+impl Default for SystemConfig {
+    fn default() -> Self {
+        Self {
+            hostname: "cellcore".into(),
+            zonename: "UTC".into(),
+            timezone: "UTC0".into(),
+            ntp_enabled: true,
+            ntp_server: false,
+            ntp_servers: vec![
+                "0.pool.ntp.org".into(),
+                "1.pool.ntp.org".into(),
+                "time.cloudflare.com".into(),
+            ],
+        }
+    }
+}
+
+pub fn load_system_config() -> SystemConfig {
+    let mut cfg = fs::read_to_string(crate::paths::p(SYSTEM_CONFIG_PATH))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<SystemConfig>(&raw).ok())
+        .unwrap_or_default();
+
+    // Live kernel /etc/hostname & /etc/TZ take precedence if system.json wasn't written yet.
+    if !Path::new(&crate::paths::p(SYSTEM_CONFIG_PATH)).exists() {
+        if let Some(h) = read_live_hostname() {
+            cfg.hostname = h;
+        }
+        if let Some(tz) = read_live_tz() {
+            cfg.timezone = tz.clone();
+            if let Some((z, _)) = ZONEINFO
+                .lines()
+                .filter_map(|l| l.split_once('\t'))
+                .find(|(_, t)| *t == tz)
+            {
+                cfg.zonename = z.to_string();
+            }
+        }
+    }
+    cfg
+}
+
+pub fn save_system_config(cfg: &SystemConfig) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(cfg).map_err(|e| format!("serialize system.json: {e}"))?;
+    let path = crate::paths::p(SYSTEM_CONFIG_PATH);
+    crate::state::atomic_write(Path::new(&path), &bytes, 0o600)
+}
+
+fn read_live_hostname() -> Option<String> {
+    for p in ["/proc/sys/kernel/hostname", "/etc/hostname"] {
+        if let Ok(s) = fs::read_to_string(crate::paths::p(p)) {
+            let t = s.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn read_live_tz() -> Option<String> {
+    for p in ["/etc/TZ", "/tmp/TZ"] {
+        if let Ok(s) = fs::read_to_string(crate::paths::p(p)) {
+            let t = s.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Scan `/proc/<pid>/comm` for a running NTP daemon (`ntpd`, `chronyd`, `systemd-timesyncd`).
+fn find_ntpd_pid() -> Option<u32> {
+    let entries = fs::read_dir(crate::paths::p("/proc")).ok()?;
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let Some(pid_s) = name.to_str() else { continue };
+        let Ok(pid) = pid_s.parse::<u32>() else { continue };
+        let Ok(comm) = fs::read_to_string(e.path().join("comm")) else { continue };
+        let c = comm.trim();
+        if matches!(c, "ntpd" | "chronyd" | "systemd-timesyn") {
+            return Some(pid);
+        }
+    }
+    None
+}
 
 /// Zone name (normalizing spaces and underscores, e.g. `"America/New_York"`
-/// and `"America/New York"`) → `(canonical_zonename, posix_tz)` (LuCI's table).
+/// and `"America/New York"`) → `(canonical_zonename, posix_tz)`.
 pub fn resolve_zone(zone: &str) -> Option<(&'static str, &'static str)> {
     let trimmed = zone.trim();
     if trimmed.is_empty() {
@@ -28,13 +131,16 @@ pub fn resolve_zone(zone: &str) -> Option<(&'static str, &'static str)> {
     })
 }
 
-/// Zone name → POSIX TZ string (LuCI's table, captured from the device).
+/// Zone name → POSIX TZ string.
 pub fn tz_for_zone(zone: &str) -> Option<&'static str> {
     resolve_zone(zone).map(|(_, tz)| tz)
 }
 
 pub fn zone_names() -> Vec<&'static str> {
-    ZONEINFO.lines().filter_map(|l| l.split_once('\t').map(|(z, _)| z)).collect()
+    ZONEINFO
+        .lines()
+        .filter_map(|l| l.split_once('\t').map(|(z, _)| z))
+        .collect()
 }
 
 pub async fn get_timezones() -> Response {
@@ -42,14 +148,12 @@ pub async fn get_timezones() -> Response {
 }
 
 pub async fn get_system() -> Response {
-    let sections = match ucicfg::show("system").await {
-        Ok(s) => s,
-        Err(e) => return server(e),
-    };
-    let sys = of_type(&sections, "system").into_iter().next().cloned();
-    let ntp = sections.iter().find(|s| s.stype == "timeserver").cloned();
-    let local = run_ok("date", &["+%Y-%m-%d %H:%M:%S %Z"], 3, KIB).await.unwrap_or_default();
-    let uptime = std::fs::read_to_string("/proc/uptime")
+    let cfg = load_system_config();
+    let hostname = read_live_hostname().unwrap_or_else(|| cfg.hostname.clone());
+    let local = run_ok("date", &["+%Y-%m-%d %H:%M:%S %Z"], 3, KIB)
+        .await
+        .unwrap_or_default();
+    let uptime = fs::read_to_string(crate::paths::p("/proc/uptime"))
         .ok()
         .and_then(|s| s.split_whitespace().next().and_then(|x| x.parse::<f64>().ok()))
         .unwrap_or(0.0);
@@ -57,25 +161,27 @@ pub async fn get_system() -> Response {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let ntpd = service_state("sysntpd").await;
+    let ntpd_pid = find_ntpd_pid();
+    let stratum_seen = Path::new(&crate::paths::p(TIME_VALID_MARKER)).exists()
+        || epoch >= crate::state::MIN_VALID_WALL_CLOCK_SECS;
     ok(serde_json::json!({
-        "hostname": sys.as_ref().and_then(|s| s.get("hostname")).unwrap_or("OpenWrt"),
-        "zonename": sys.as_ref().and_then(|s| s.get("zonename")).unwrap_or("UTC"),
-        "timezone": sys.as_ref().and_then(|s| s.get("timezone")).unwrap_or("UTC0"),
+        "hostname": hostname,
+        "zonename": cfg.zonename,
+        "timezone": cfg.timezone,
         "ntp": {
-            "present": ntp.is_some(),
-            "enabled": ntp.as_ref().map(|n| n.flag("enabled", true)).unwrap_or(false),
-            "server": ntp.as_ref().map(|n| n.flag("enable_server", false)).unwrap_or(false),
-            "servers": ntp.as_ref().map(|n| n.list("server")).unwrap_or_default(),
+            "present": true,
+            "enabled": cfg.ntp_enabled,
+            "server": cfg.ntp_server,
+            "servers": cfg.ntp_servers,
         },
         "time": {
             "epoch": epoch,
             "local": local.trim(),
             "uptime": uptime as u64,
-            "ntpdRunning": ntpd.running,
-            "ntpdExitCode": ntpd.exit_code,
-            "ntpdPid": ntpd.pid,
-            "stratumSeen": std::path::Path::new(TIME_VALID_MARKER).exists(),
+            "ntpdRunning": ntpd_pid.is_some(),
+            "ntpdExitCode": serde_json::Value::Null,
+            "ntpdPid": ntpd_pid,
+            "stratumSeen": stratum_seen,
         },
     }))
 }
@@ -83,18 +189,21 @@ pub async fn get_system() -> Response {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemReq {
-    hostname: String,
-    zonename: String,
-    ntp_enabled: bool,
+    pub hostname: String,
+    pub zonename: String,
+    pub ntp_enabled: bool,
     #[serde(default)]
-    ntp_server: bool,
+    pub ntp_server: bool,
     #[serde(default)]
-    ntp_servers: Vec<String>,
+    pub ntp_servers: Vec<String>,
 }
 
 pub fn validate_system(req: &SystemReq) -> Result<&'static str, String> {
     if !is_host_label(&req.hostname) {
-        return Err("Hostname must be 1–63 letters, digits or hyphens (no dots, no leading/trailing hyphen)".into());
+        return Err(
+            "Hostname must be 1–63 letters, digits or hyphens (no dots, no leading/trailing hyphen)"
+                .into(),
+        );
     }
     let tz = tz_for_zone(&req.zonename).ok_or_else(|| format!("Unknown timezone {}", req.zonename))?;
     if req.ntp_servers.len() > 8 {
@@ -120,53 +229,80 @@ pub async fn post_system(State(ctx): State<HttpCtx>, Json(req): Json<SystemReq>)
         Ok(tz) => tz,
         Err(e) => return bad(e),
     };
-    let canonical_zone = resolve_zone(&req.zonename).map(|(z, _)| z).unwrap_or(req.zonename.as_str());
+    let canonical_zone = resolve_zone(&req.zonename)
+        .map(|(z, _)| z)
+        .unwrap_or(req.zonename.as_str());
     let _g = mutate_lock().await;
-    let sections = match ucicfg::show("system").await {
-        Ok(s) => s,
-        Err(e) => return server(e),
+    let prev = load_system_config();
+    let ntp_changed = prev.ntp_servers != req.ntp_servers
+        || prev.ntp_enabled != req.ntp_enabled
+        || prev.ntp_server != req.ntp_server;
+
+    let next = SystemConfig {
+        hostname: req.hostname.clone(),
+        zonename: canonical_zone.to_string(),
+        timezone: tz.to_string(),
+        ntp_enabled: req.ntp_enabled,
+        ntp_server: req.ntp_server,
+        ntp_servers: req.ntp_servers.clone(),
     };
-    let Some(sys) = of_type(&sections, "system").into_iter().next() else {
-        return server("No system section in /etc/config/system");
-    };
-    let Some(ntp) = sections.iter().find(|s| s.stype == "timeserver") else {
-        return server("No timeserver section (system.ntp) in /etc/config/system");
-    };
-    let old_servers = ntp.list("server");
-    let ntp_changed = old_servers != req.ntp_servers
-        || ntp.flag("enabled", true) != req.ntp_enabled
-        || ntp.flag("enable_server", false) != req.ntp_server;
-    let ops = vec![
-        Op::set(&sys.id, "hostname", &req.hostname),
-        Op::set(&sys.id, "zonename", canonical_zone),
-        Op::set(&sys.id, "timezone", tz),
-        Op::set(&ntp.id, "enabled", if req.ntp_enabled { "1" } else { "0" }),
-        Op::set(&ntp.id, "enable_server", if req.ntp_server { "1" } else { "0" }),
-        Op::SetList { section: ntp.id.clone(), option: "server".into(), values: req.ntp_servers.clone() },
-    ];
-    if let Err(e) = ucicfg::apply("system", None, ops).await {
+    if let Err(e) = save_system_config(&next) {
         return server(e);
     }
+
     let mut notes = Vec::new();
+    // Persist /etc/hostname and update live kernel hostname via /proc/sys/kernel/hostname
+    let etc_hostname = crate::paths::p("/etc/hostname");
     if let Err(e) = crate::state::atomic_write(
-        std::path::Path::new("/tmp/TZ"),
-        format!("{tz}\n").as_bytes(),
+        Path::new(&etc_hostname),
+        format!("{}\n", req.hostname).as_bytes(),
         0o644,
     ) {
-        notes.push(format!("write /tmp/TZ: {e}"));
+        notes.push(format!("write /etc/hostname: {e}"));
     }
-    crate::tz::invalidate_cache();
-    if let Err(e) = run_ok("/etc/init.d/system", &["reload"], 20, 16 * KIB).await {
-        notes.push(format!("system reload: {e}"));
-    }
-    // The reload rewrites /etc/TZ: resolve again from the new files.
-    crate::tz::invalidate_cache();
-    if ntp_changed
-        && let Err(e) = run_ok("/etc/init.d/sysntpd", &["restart"], 20, 16 * KIB).await
+    let proc_hostname = crate::paths::p("/proc/sys/kernel/hostname");
+    if Path::new(&proc_hostname).exists()
+        && let Err(e) = fs::write(&proc_hostname, format!("{}\n", req.hostname))
     {
-        notes.push(format!("sysntpd restart: {e}"));
+        notes.push(format!("write /proc/sys/kernel/hostname: {e}"));
     }
-    audit(&ctx, format!("system: hostname={} zone={} ntp={} servers={}", req.hostname, canonical_zone, req.ntp_enabled, req.ntp_servers.join(",")));
+
+    // Write /etc/TZ and /tmp/TZ
+    for tz_path in ["/etc/TZ", "/tmp/TZ"] {
+        let p = crate::paths::p(tz_path);
+        if let Err(e) = crate::state::atomic_write(Path::new(&p), format!("{tz}\n").as_bytes(), 0o644) {
+            notes.push(format!("write {tz_path}: {e}"));
+        }
+    }
+    // Update /etc/localtime if matching zoneinfo file exists (Yocto / standard Linux)
+    let zi_rel = canonical_zone.replace(' ', "_");
+    let zi_path = crate::paths::p(&format!("/usr/share/zoneinfo/{zi_rel}"));
+    if Path::new(&zi_path).exists() {
+        let lt = crate::paths::p("/etc/localtime");
+        let _ = fs::remove_file(&lt);
+        if let Err(e) = std::os::unix::fs::symlink(&zi_path, &lt) {
+            notes.push(format!("symlink /etc/localtime: {e}"));
+        }
+    }
+    crate::tz::invalidate_cache();
+
+    if ntp_changed && Path::new(&crate::paths::p("/etc/init.d/sysntpd")).exists() {
+        let action = if req.ntp_enabled { "restart" } else { "stop" };
+        if let Err(e) = run_ok("/etc/init.d/sysntpd", &[action], 20, 16 * KIB).await {
+            notes.push(format!("sysntpd {action}: {e}"));
+        }
+    }
+
+    audit(
+        &ctx,
+        format!(
+            "system: hostname={} zone={} ntp={} servers={}",
+            req.hostname,
+            canonical_zone,
+            req.ntp_enabled,
+            req.ntp_servers.join(",")
+        ),
+    );
     ok(serde_json::json!({ "status": "ok", "notes": notes }))
 }
 
@@ -185,29 +321,29 @@ mod tests {
     }
 
     #[test]
-    fn zone_table_matches_device() {
-        // The device's current setting (fixture) must round-trip through the table.
-        let sys = ucicfg::parse_uci_show("system", include_str!("fixtures/uci_system.txt"));
-        let s = of_type(&sys, "system")[0];
-        assert_eq!(tz_for_zone(s.get("zonename").unwrap()), s.get("timezone"));
+    fn zone_table_resolves_standard_zones() {
         assert_eq!(tz_for_zone("UTC"), Some("UTC0"));
+        assert_eq!(tz_for_zone("America/New_York"), Some("EST5EDT,M3.2.0,M11.1.0"));
         assert!(tz_for_zone("Mars/Olympus").is_none());
         assert!(zone_names().len() > 400);
-        let ntp = sys.iter().find(|x| x.stype == "timeserver").unwrap();
-        assert_eq!(ntp.list("server").len(), 4);
     }
 
     #[test]
     fn validates_system_request() {
-        assert_eq!(validate_system(&req("gateway-test", "America/New York", true, &["0.openwrt.pool.ntp.org", "time.cloudflare.com", "162.159.200.1"])).unwrap(), "EST5EDT,M3.2.0,M11.1.0");
-        assert_eq!(validate_system(&req("gateway-test", "America/New_York", true, &["time.cloudflare.com"])).unwrap(), "EST5EDT,M3.2.0,M11.1.0");
         assert_eq!(
-            resolve_zone("America/New_York"),
-            Some(("America/New York", "EST5EDT,M3.2.0,M11.1.0"))
+            validate_system(&req(
+                "gateway-test",
+                "America/New York",
+                true,
+                &["0.pool.ntp.org", "time.cloudflare.com", "162.159.200.1"]
+            ))
+            .unwrap(),
+            "EST5EDT,M3.2.0,M11.1.0"
         );
         assert_eq!(
-            resolve_zone("America/New York"),
-            Some(("America/New York", "EST5EDT,M3.2.0,M11.1.0"))
+            validate_system(&req("gateway-test", "America/New_York", true, &["time.cloudflare.com"]))
+                .unwrap(),
+            "EST5EDT,M3.2.0,M11.1.0"
         );
         assert!(validate_system(&req("bad.name", "UTC", false, &[])).is_err());
         assert!(validate_system(&req("-x", "UTC", false, &[])).is_err());
@@ -219,51 +355,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_system_normalizes_zonename_and_writes_tmp_tz() {
-        let env = crate::paths::TestSandbox::new("system-tz");
-        let uci_log = env.root.join("uci.log");
-        let fixture = include_str!("fixtures/uci_system.txt");
-        env.write("/uci_show.txt", fixture);
-        env.write_exec(
-            "/bin/uci",
-            &format!(
-                "#!/bin/sh\n\
-                 echo \"$*\" >> {}\n\
-                 if [ \"$1\" = \"-X\" ] && [ \"$2\" = \"show\" ]; then\n\
-                   cat {}\n\
-                 fi\n\
-                 exit 0\n",
-                uci_log.display(),
-                env.root.join("uci_show.txt").display()
-            ),
-        );
-        env.write_exec("/etc/init.d/system", "#!/bin/sh\nexit 0\n");
-        env.write_exec("/etc/init.d/sysntpd", "#!/bin/sh\nexit 0\n");
-
+    async fn post_system_persists_json_hostname_and_tz_without_uci() {
+        let env = crate::paths::TestSandbox::new("system-pure-rust");
+        env.write("/proc/sys/kernel/hostname", "old-host\n");
         let ctx = HttpCtx::for_tests(&env.root);
-        let r = req(
-            "gateway-test",
-            "America/New_York",
-            true,
-            &["0.openwrt.pool.ntp.org"],
-        );
+        let r = req("gateway-test", "America/New_York", true, &["time.cloudflare.com"]);
         crate::paths::TEST_ENV
             .scope(env.env(), async {
                 let resp = post_system(State(ctx), Json(r)).await;
                 assert_eq!(resp.status(), axum::http::StatusCode::OK);
-                let tmp_tz = std::fs::read_to_string(crate::paths::p("/tmp/TZ")).unwrap();
-                assert_eq!(tmp_tz, "EST5EDT,M3.2.0,M11.1.0\n");
+                assert_eq!(
+                    fs::read_to_string(crate::paths::p("/etc/hostname")).unwrap(),
+                    "gateway-test\n"
+                );
+                assert_eq!(
+                    fs::read_to_string(crate::paths::p("/proc/sys/kernel/hostname")).unwrap(),
+                    "gateway-test\n"
+                );
+                assert_eq!(
+                    fs::read_to_string(crate::paths::p("/etc/TZ")).unwrap(),
+                    "EST5EDT,M3.2.0,M11.1.0\n"
+                );
+                assert_eq!(
+                    fs::read_to_string(crate::paths::p("/tmp/TZ")).unwrap(),
+                    "EST5EDT,M3.2.0,M11.1.0\n"
+                );
+                let cfg = load_system_config();
+                assert_eq!(cfg.hostname, "gateway-test");
+                assert_eq!(cfg.zonename, "America/New York");
+                assert_eq!(cfg.ntp_servers, vec!["time.cloudflare.com"]);
             })
             .await;
-
-        let log = std::fs::read_to_string(&uci_log).unwrap();
-        assert!(
-            log.contains("set system.cfg01e48a.zonename=America/New York"),
-            "expected canonical zonename in UCI log:\n{log}"
-        );
-        assert!(
-            log.contains("set system.cfg01e48a.timezone=EST5EDT,M3.2.0,M11.1.0"),
-            "expected POSIX timezone in UCI log:\n{log}"
-        );
     }
 }

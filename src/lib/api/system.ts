@@ -9,7 +9,33 @@ import type {
   FirmwareUploadResponse,
   StagedFirmwareFile,
 } from "@/types/cellcore";
-import { ApiError, apiDeleteJson, apiFetch, apiFetchBlob, apiPostJson, apiPutJson } from "./client";
+import { ApiError, apiDeleteJson, apiFetch, apiFetchBlob, apiPostJson } from "./client";
+
+export interface ConfigBackupDiffItem {
+  id: string;
+  label: string;
+  group: string;
+  isRadio: boolean;
+  present: boolean;
+  changed: boolean;
+  summary: string;
+  currentSummary?: string;
+  bundleSummary?: string;
+}
+
+export interface ConfigBackupPreviewResponse {
+  status: string;
+  bundle: {
+    createdAt: number;
+    appVersion: string;
+    includesIdentifiers: boolean;
+    hasRadio: boolean;
+    hasDataplane: boolean;
+    profiles: number;
+  };
+  failoverActive: boolean;
+  items: ConfigBackupDiffItem[];
+}
 
 export const getSystemInternals = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/system/internals");
 export const setUsbGadget = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/system/usb-gadget", body);
@@ -26,6 +52,22 @@ export const getSystemOta = <T = Record<string, unknown>>() => apiFetch<T>("/api
 export const runSystemOta = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/system/ota", body);
 export const getSystemSettings = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/system/settings");
 export const saveSystemSettings = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/system/settings", body);
+
+// Declarative pure-Rust JSON config backup & diff-restore (appbackup.rs)
+export const exportConfigBackup = (includeIdentifiers = false) =>
+  apiFetchBlob(
+    includeIdentifiers
+      ? "/api/v1/system/config-backup/export?identifiers=1"
+      : "/api/v1/system/config-backup/export"
+  );
+export const previewConfigBackup = (bundleJson: string) =>
+  apiFetch<ConfigBackupPreviewResponse>("/api/v1/system/config-backup/preview", {
+    method: "POST",
+    body: bundleJson,
+    headers: { "Content-Type": "application/json" },
+  });
+export const applyConfigBackup = (body: { bundle: unknown; items: string[]; confirm?: string }) =>
+  apiPostJson<Record<string, unknown>>("/api/v1/system/config-backup/apply", body);
 
 export const getFirmwareAbStatus = () => apiFetch<FirmwareAbStatus>("/api/v1/system/firmware-ab");
 export const getFirmwareAbStaged = () => apiFetch<{ files: StagedFirmwareFile[] }>("/api/v1/system/firmware-ab/staged");
@@ -100,7 +142,7 @@ export function uploadFirmwareAbZip(
   });
 }
 
-// Admin system, services, cron, processes, software, backup
+// Pure-Rust admin endpoints (system, SSH access, processes)
 export const getAdminSystem = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/admin/system");
 export const saveAdminSystem = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/admin/system", body);
 export const getAdminTimezones = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/admin/system/timezones");
@@ -108,36 +150,5 @@ export const getAdminAccess = <T = Record<string, unknown>>() => apiFetch<T>("/a
 export const saveAdminDropbear = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/admin/access/dropbear", body);
 export const addAdminSshKey = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/admin/access/keys", body);
 export const deleteAdminSshKey = (body: Record<string, unknown>) => apiDeleteJson<Record<string, unknown>>("/api/v1/admin/access/keys", body);
-
-export const getAdminServices = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/admin/services");
-export const runAdminServiceAction = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/admin/services/action", body);
-export const getAdminRcLocal = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/admin/services/rc-local");
-export const saveAdminRcLocal = (body: Record<string, unknown>) => apiPutJson<Record<string, unknown>>("/api/v1/admin/services/rc-local", body);
-
-export const getAdminCron = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/admin/cron");
-export const saveAdminCron = (body: Record<string, unknown>) => apiPutJson<Record<string, unknown>>("/api/v1/admin/cron", body);
-export const validateAdminCron = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/admin/cron/validate", body);
-
 export const getAdminProcesses = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/admin/processes");
 export const signalAdminProcess = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/admin/processes/signal", body);
-
-export const getAdminSoftware = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/admin/software");
-export const getAdminSoftwareAvailable = <T = Record<string, unknown>>(params = "") =>
-  apiFetch<T>(`/api/v1/admin/software/available${params}`);
-export const getAdminSoftwareInfo = <T = Record<string, unknown>>(name: string) =>
-  apiFetch<T>(`/api/v1/admin/software/info?name=${encodeURIComponent(name)}`);
-export const getAdminSoftwareFeeds = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/admin/software/feeds");
-export const saveAdminSoftwareFeeds = (body: Record<string, unknown>) => apiPutJson<Record<string, unknown>>("/api/v1/admin/software/feeds", body);
-export const updateAdminSoftwareLists = () => apiPostJson<Record<string, unknown>>("/api/v1/admin/software/update", {});
-export const checkAdminSoftwareUpdates = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/admin/software/update-check");
-export const getSelfUpgradeStatus = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/admin/software/self-upgrade");
-export const runSelfUpgrade = (body: Record<string, unknown> = {}) => apiPostJson<Record<string, unknown>>("/api/v1/admin/software/self-upgrade", body);
-export const installAdminPackage = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/admin/software/install", body);
-export const removeAdminPackage = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/admin/software/remove", body);
-
-export const getAdminBackup = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/admin/backup");
-export const downloadAdminBackup = () => apiFetchBlob("/api/v1/admin/backup/download");
-export const inspectAdminBackup = (body: BodyInit, headers?: HeadersInit) =>
-  apiFetch<Record<string, unknown>>("/api/v1/admin/backup/inspect", { method: "POST", body, headers });
-export const restoreAdminBackup = (body: BodyInit, headers?: HeadersInit) =>
-  apiFetch<Record<string, unknown>>("/api/v1/admin/backup/restore", { method: "POST", body, headers });

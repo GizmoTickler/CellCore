@@ -70,6 +70,10 @@ verify_local_feed() { # <version>: feed/ holds this release, signed by the feed 
   want="$(rl_index_sha256 "$ROOT/feed/Packages" "${ipk##*/}")"
   got="$(rl_sha256 "$ipk")"
   [ -n "$want" ] && [ "$want" = "$got" ] || rl_die "feed/Packages does not record the SHA-256 of ${ipk##*/}"
+  local bundle="$ROOT/feed/$(rl_bundle_name "$version")"
+  if [ -f "$bundle" ]; then
+    rl_verify_bundle_sig "$bundle" "$usign" "$ROOT/feed/usign.pub" || return 1
+  fi
 }
 
 staging_runs() { # <version>: the QA modem answers healthy on this version
@@ -152,9 +156,17 @@ cmd_build() {
   chmod 600 "$keyfile"
   op read "$SIGNING_KEY_REF" > "$keyfile"
   "$usign" -S -m "$work/feed/Packages" -s "$keyfile" -x "$work/feed/Packages.sig"
+  local bundle_name bundle
+  bundle_name="$(rl_bundle_name "$version")"
+  python3 scripts/feed/build_bundle.py "$work/pkg" --out "$work/out" --init-dir "$ROOT/packaging/init" --usign "$usign" --usign-key "$keyfile"
   shred -u "$keyfile" 2>/dev/null || rm -f "$keyfile"
+  bundle="$work/out/$bundle_name"
+  [ -s "$bundle" ] || rl_die "build_bundle.py did not produce $bundle_name"
   "$usign" -V -m "$work/feed/Packages" -x "$work/feed/Packages.sig" -p "$ROOT/feed/usign.pub" ||
     rl_die "the new index does not verify against feed/usign.pub; feed/ was not changed"
+  rl_verify_bundle_sig "$bundle" "$usign" "$ROOT/feed/usign.pub" ||
+    rl_die "the new universal bundle does not verify against feed/usign.pub; feed/ was not changed"
+  python3 scripts/feed/build_feed.py --keep-previous "$RL_PKG" --bundle "$bundle" "$work/feed"
   [ "$(rl_index_version "$work/feed/Packages")" = "$version" ] ||
     rl_die "the new index does not offer $version; feed/ was not changed"
   echo "Signed index offers ${RL_PKG}: $(rl_index_versions "$work/feed/Packages" | tr '\n' ' ')"

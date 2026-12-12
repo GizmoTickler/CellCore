@@ -1,5 +1,5 @@
-//! CellCore configuration backup / restore (app level; the admin module's
-//! `sysupgrade -b` archive covers OpenWrt's /etc).
+//! CellCore configuration backup / restore (pure-Rust JSON bundle covering
+//! settings, profiles, firewall, network/LAN/DHCP, dataplane, and radio).
 //!
 //! * **Export** a versioned JSON bundle of CellCore settings, APN profiles,
 //!   data-usage plan, monitoring/maintenance settings, the cell-lock schedule,
@@ -71,6 +71,12 @@ pub struct Bundle {
     /// Live RF/CA/MIMO/C-DRX tuning toggles; absent in legacy exports or when radio skipped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radio_tuning: Option<crate::radio_tuning::RadioTuningState>,
+    /// Native nftables firewall configuration (`/etc/cellcore/firewall.json`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firewall: Option<Value>,
+    /// Native LAN / static-route / DHCP / IPPT configuration (`/etc/cellcore/network.json`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<Value>,
     /// Legacy profile values normalised when the bundle was read (not part of
     /// the file): reported with the restore.
     #[serde(skip)]
@@ -236,17 +242,21 @@ pub enum Item {
     RadioCellLock,
     Dataplane,
     RadioTuning,
+    Firewall,
+    Network,
 }
 
 /// Apply order: non-radio first, radio-affecting next, raw radio last
 /// (carrier firmware, then mode, then bands, then cell lock, then dataplane & tuning).
-pub const APPLY_ORDER: [Item; 14] = [
+pub const APPLY_ORDER: [Item; 16] = [
     Item::Preferences,
     Item::Latency,
     Item::Quecwatch,
     Item::Maintenance,
     Item::DataUsage,
     Item::Policy,
+    Item::Firewall,
+    Item::Network,
     Item::Profiles,
     Item::CellLockSchedule,
     Item::RadioMbn,
@@ -266,6 +276,8 @@ impl Item {
             Item::Maintenance => "maintenance",
             Item::DataUsage => "dataUsage",
             Item::Policy => "policy",
+            Item::Firewall => "firewall",
+            Item::Network => "network",
             Item::Profiles => "profiles",
             Item::CellLockSchedule => "cellLockSchedule",
             Item::RadioMbn => "radio.mbn",
@@ -289,6 +301,8 @@ impl Item {
             Item::Maintenance => "Scheduled reboot & alert recipient",
             Item::DataUsage => "Data plan (cycle day, quota)",
             Item::Policy => "TTL · MTU · DNS policy",
+            Item::Firewall => "Firewall (nftables rules & port forwards)",
+            Item::Network => "LAN · static routes · DHCP",
             Item::Profiles => "APN profiles",
             Item::CellLockSchedule => "Cell-lock schedule",
             Item::RadioMbn => "Carrier firmware (MBN) selection",
@@ -643,6 +657,12 @@ pub async fn collect(app: &AppState, include_identifiers: bool, with_radio: bool
         .collect();
     let radio = if with_radio { read_radio(app).await } else { None };
     let dataplane = Some(crate::dataplane::load_config());
+    let firewall = fs::read_to_string(crate::paths::p(&format!("{ETC_QM_DIR}/firewall.json")))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+    let network = fs::read_to_string(crate::paths::p(&format!("{ETC_QM_DIR}/network.json")))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
     let radio_tuning = if with_radio {
         crate::radio_tuning::read_tuning_snapshot(app)
             .await
@@ -715,6 +735,8 @@ pub async fn collect(app: &AppState, include_identifiers: bool, with_radio: bool
         radio,
         dataplane,
         radio_tuning,
+        firewall,
+        network,
         legacy_notes: Vec::new(),
     }
 }
@@ -747,6 +769,8 @@ pub fn item_value(b: &Bundle, item: Item) -> Option<Value> {
         Item::RadioCellLock => json!({ "lte": r?.lte_lock, "nr5g": r?.nr5g_lock }),
         Item::Dataplane => json!(b.dataplane.as_ref()?),
         Item::RadioTuning => json!(b.radio_tuning.as_ref()?),
+        Item::Firewall => b.firewall.clone()?,
+        Item::Network => b.network.clone()?,
     })
 }
 
@@ -1029,7 +1053,7 @@ impl Applier for HandlerApplier {
                             .filter(|s| s.parse::<std::net::Ipv4Addr>().is_ok())
                             .cloned()
                             .collect();
-                        let v6_only: Vec<String> = servers
+                        let _v6_only: Vec<String> = servers
                             .iter()
                             .filter(|s| s.parse::<std::net::Ipv6Addr>().is_ok())
                             .cloned()
@@ -1038,13 +1062,6 @@ impl Applier for HandlerApplier {
                             let dns = json!({ "action": "dns", "enabled": true, "servers": v4_only });
                             outcome(handlers::post_network_lan(st(), req(dns)?).await).await?;
                         }
-                        if !v6_only.is_empty() {
-                            let _ = crate::uci::run_cmd("uci", &["-q", "delete", "dhcp.lan.dns"], Duration::from_secs(3)).await;
-                            for ip6 in &v6_only {
-                                let _ = crate::uci::run_cmd("uci", &["add_list", &format!("dhcp.lan.dns={ip6}")], Duration::from_secs(3)).await;
-                            }
-                            let _ = crate::uci::uci_commit("dhcp").await;
-                        }
                         let mut s = self.ctx.app.settings.write().await;
                         s.custom_dns = Some(servers.clone());
                         let _ = save_json_atomic(&format!("{ETC_QM_DIR}/settings.json"), &*s, 0o600);
@@ -1052,8 +1069,6 @@ impl Applier for HandlerApplier {
                     None => {
                         let dns = json!({ "action": "dns", "enabled": false, "servers": Value::Null });
                         outcome(handlers::post_network_lan(st(), req(dns)?).await).await?;
-                        let _ = crate::uci::run_cmd("uci", &["-q", "delete", "dhcp.lan.dns"], Duration::from_secs(3)).await;
-                        let _ = crate::uci::uci_commit("dhcp").await;
                     }
                 }
                 if let Some(ref limit) = p.eth_link_speed {
@@ -1199,6 +1214,14 @@ impl Applier for HandlerApplier {
                     }
                     None => outcome(handlers::delete_cell_lock(st(), Query(rat_query("nr5g")?)).await).await?,
                 }
+            }
+            Item::Firewall => {
+                let fw = b.firewall.as_ref().ok_or("no firewall section")?;
+                save_json_atomic(&format!("{ETC_QM_DIR}/firewall.json"), fw, 0o600)?;
+            }
+            Item::Network => {
+                let net = b.network.as_ref().ok_or("no network section")?;
+                save_json_atomic(&format!("{ETC_QM_DIR}/network.json"), net, 0o600)?;
             }
             Item::Dataplane => {
                 let dp = b.dataplane.clone().ok_or("no dataplane section")?;
@@ -1498,6 +1521,8 @@ pub mod tests {
             }),
             dataplane: None,
             radio_tuning: None,
+            firewall: None,
+            network: None,
             legacy_notes: Vec::new(),
         }
     }

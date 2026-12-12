@@ -88,7 +88,7 @@ pub(super) fn run_tool_timeout(prog: &str, args: &[&str], timeout: Duration) -> 
                 let _ = child.wait();
                 break None;
             }
-            Ok(None) => std::thread::sleep(crate::uci::child_poll_nap(&mut nap_step)),
+            Ok(None) => std::thread::sleep(crate::proc_exec::child_poll_nap(&mut nap_step)),
             Err(e) => return Err(format!("wait {prog}: {e}")),
         }
     };
@@ -110,10 +110,20 @@ pub(super) fn run_tool_timeout(prog: &str, args: &[&str], timeout: Duration) -> 
     }
 }
 
+/// Check whether `/sbin/abctl` is present on this platform (optional capability;
+/// absent on single-bank or non-Quectel Yocto/Fibocom Linux modems).
+pub fn is_abctl_available() -> bool {
+    Path::new(&crate::paths::program("/sbin/abctl")).exists()
+}
+
 pub fn detect_active_slot() -> Result<Slot, String> {
-    let from_abctl = run_tool_timeout("/sbin/abctl", &["--boot_slot"], Duration::from_secs(5))
-        .ok()
-        .and_then(|s| Slot::parse(&s));
+    let from_abctl = if is_abctl_available() {
+        run_tool_timeout("/sbin/abctl", &["--boot_slot"], Duration::from_secs(5))
+            .ok()
+            .and_then(|s| Slot::parse(&s))
+    } else {
+        None
+    };
     let from_cmdline = fs::read_to_string(crate::paths::p("/proc/cmdline"))
         .ok()
         .and_then(|s| parse_cmdline_slot(&s));
@@ -134,6 +144,9 @@ pub fn detect_active_slot() -> Result<Slot, String> {
 }
 
 pub fn read_ab_unbootable(slot: Slot) -> Option<bool> {
+    if !is_abctl_available() {
+        return None;
+    }
     let idx = slot.index().to_string();
     let out = run_tool_timeout("/sbin/abctl", &["--get_unbootable", &idx], Duration::from_secs(5)).ok()?;
     match out.trim() {
@@ -144,6 +157,9 @@ pub fn read_ab_unbootable(slot: Slot) -> Option<bool> {
 }
 
 pub fn read_trialboot_status() -> Option<bool> {
+    if !is_abctl_available() {
+        return None;
+    }
     let out = run_tool_timeout("/sbin/abctl", &["--get_trialboot_status"], Duration::from_secs(5)).ok()?;
     match out.trim() {
         "0" => Some(false),
@@ -153,6 +169,9 @@ pub fn read_trialboot_status() -> Option<bool> {
 }
 
 pub fn read_rci_info() -> Option<RciInfo> {
+    if !is_abctl_available() {
+        return None;
+    }
     let out = run_tool_timeout("/sbin/abctl", &["--print_rci"], Duration::from_secs(5)).ok()?;
     Some(parse_rci_output(&out))
 }
@@ -244,12 +263,15 @@ pub fn probe_ab_status(job: AbJobProgress) -> AbStatusResponse {
     let tmp_avail_mib = statvfs_avail_mib("/tmp");
     let (ab_updater_enabled, mirror_copy_enabled) = detect_vendor_ab_init_enabled();
     let last_state = load_persisted_state();
+    let abctl_available = is_abctl_available();
 
     let mtds = match read_proc_mtd() {
         Ok(m) => m,
         Err(e) => {
             return AbStatusResponse {
                 supported: false,
+                ab_supported: false,
+                abctl_available,
                 unsupported_reason: Some(e),
                 total_mtds: 0,
                 ab_base_count: 0,
@@ -274,11 +296,14 @@ pub fn probe_ab_status(job: AbJobProgress) -> AbStatusResponse {
         Ok(l) => l,
         Err(reason) => {
             let active = detect_active_slot().ok();
+            let dyn_bases = discover_dynamic_ab_bases(&mtds);
             return AbStatusResponse {
                 supported: false,
+                ab_supported: false,
+                abctl_available,
                 unsupported_reason: Some(reason),
                 total_mtds: mtds.len(),
-                ab_base_count: 0,
+                ab_base_count: dyn_bases.len(),
                 active_slot: active,
                 inactive_slot: active.map(Slot::other),
                 slot_a_unbootable: read_ab_unbootable(Slot::A),
@@ -297,9 +322,15 @@ pub fn probe_ab_status(job: AbJobProgress) -> AbStatusResponse {
     };
 
     let active_slot = detect_active_slot().ok();
+    let ab_supported = abctl_available;
+    let unsupported_reason = (!ab_supported).then(|| {
+        "Dual-slot MTD partitions detected, but /sbin/abctl is not present on this platform (A/B slot switching disabled)".to_string()
+    });
     AbStatusResponse {
-        supported: true,
-        unsupported_reason: None,
+        supported: ab_supported,
+        ab_supported,
+        abctl_available,
+        unsupported_reason,
         total_mtds: layout.total_mtds,
         ab_base_count: layout.ab_bases.len(),
         active_slot,

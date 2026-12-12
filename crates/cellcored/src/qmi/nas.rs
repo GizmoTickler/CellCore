@@ -1,20 +1,27 @@
 //! QMI Network Access Service (`NAS`, `0x03`) client helpers and indication parsers.
 
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{OnceLock, RwLock},
+    time::Duration,
+};
 
 use serde::Serialize;
 
 use super::{
     QmiClient, QmiError,
-    codec::{TlvWriter, check_result_tlv, find_tlv, read_u8, read_u16_le, read_u32_le},
+    codec::{TlvWriter, check_result_tlv, find_tlv, read_u8, read_u16_le, read_u32_le, read_u64_le},
 };
 
 pub const NAS_INDICATION_REGISTER: u16 = 0x0003;
+pub const NAS_PERFORM_NETWORK_SCAN: u16 = 0x0021;
 #[allow(dead_code)]
 pub const NAS_GET_SERVING_SYSTEM: u16 = 0x0024;
 #[allow(dead_code)]
 pub const NAS_SERVING_SYSTEM_IND: u16 = 0x0024;
 pub const NAS_GET_RF_BAND_INFO: u16 = 0x0031;
+pub const NAS_SET_SYSTEM_SELECTION_PREFERENCE: u16 = 0x0033;
+pub const NAS_GET_SYSTEM_SELECTION_PREFERENCE: u16 = 0x0034;
 pub const NAS_GET_CELL_LOCATION_INFO: u16 = 0x0043;
 pub const NAS_GET_SYS_INFO: u16 = 0x004D;
 pub const NAS_SYS_INFO_IND: u16 = 0x004E;
@@ -25,6 +32,229 @@ pub const NAS_CONFIG_SIG_INFO2: u16 = 0x0068;
 
 pub const RADIO_IF_LTE: u8 = 0x08;
 pub const RADIO_IF_NR5G: u8 = 0x0C;
+
+/// Mode preference bitmask bits for `QMI_NAS_{GET,SET}_SYSTEM_SELECTION_PREFERENCE` (TLV `0x11`).
+pub const MODE_PREF_GSM: u16 = 0x0004;
+pub const MODE_PREF_UMTS: u16 = 0x0008;
+pub const MODE_PREF_LTE: u16 = 0x0010;
+pub const MODE_PREF_NR5G: u16 = 0x0040;
+
+/// Decode a canonical `libqmi` `QmiNasActiveBand` enum value into `(prefix, 3GPP band number)`.
+///
+/// Covers all canonical E-UTRA (LTE, `120..=168`) and 5G NR (`250..=316`) enum values
+/// from `libqmi` `qmi-enums-nas.h`. For example, `259 -> Some(("n", 41))` (`n41`),
+/// `161 -> Some(("B", 66))` (`B66`), `268 -> Some(("n", 77))` (`n77`).
+pub fn decode_active_band(raw: u16) -> Option<(&'static str, u16)> {
+    match raw {
+        // Canonical libqmi QMI_NAS_ACTIVE_BAND_EUTRAN_* (120..=168)
+        120 => Some(("B", 1)),
+        121 => Some(("B", 2)),
+        122 => Some(("B", 3)),
+        123 => Some(("B", 4)),
+        124 => Some(("B", 5)),
+        125 => Some(("B", 6)),
+        126 => Some(("B", 7)),
+        127 => Some(("B", 8)),
+        128 => Some(("B", 9)),
+        129 => Some(("B", 10)),
+        130 => Some(("B", 11)),
+        131 => Some(("B", 12)),
+        132 => Some(("B", 13)),
+        133 => Some(("B", 14)),
+        134 => Some(("B", 17)),
+        135 => Some(("B", 33)),
+        136 => Some(("B", 34)),
+        137 => Some(("B", 35)),
+        138 => Some(("B", 36)),
+        139 => Some(("B", 37)),
+        140 => Some(("B", 38)),
+        141 => Some(("B", 39)),
+        142 => Some(("B", 40)),
+        143 => Some(("B", 18)),
+        144 => Some(("B", 19)),
+        145 => Some(("B", 20)),
+        146 => Some(("B", 21)),
+        147 => Some(("B", 24)),
+        148 => Some(("B", 25)),
+        149 => Some(("B", 41)),
+        150 => Some(("B", 42)),
+        151 => Some(("B", 43)),
+        152 => Some(("B", 23)),
+        153 => Some(("B", 26)),
+        154 => Some(("B", 32)),
+        155 => Some(("B", 125)),
+        156 => Some(("B", 126)),
+        157 => Some(("B", 127)),
+        158 => Some(("B", 28)),
+        159 => Some(("B", 29)),
+        160 => Some(("B", 30)),
+        161 => Some(("B", 66)),
+        162 => Some(("B", 250)),
+        163 => Some(("B", 46)),
+        164 => Some(("B", 27)),
+        165 => Some(("B", 31)),
+        166 => Some(("B", 47)),
+        167 => Some(("B", 48)),
+        168 => Some(("B", 71)),
+        // Extended Qualcomm E-UTRA enum values beyond 168
+        169 => Some(("B", 70)),
+        170 => Some(("B", 65)),
+        171 => Some(("B", 67)),
+        172 => Some(("B", 68)),
+        173 => Some(("B", 69)),
+        174 => Some(("B", 72)),
+        175 => Some(("B", 73)),
+        176 => Some(("B", 74)),
+        177 => Some(("B", 75)),
+        178 => Some(("B", 76)),
+        179 => Some(("B", 85)),
+        180 => Some(("B", 87)),
+        181 => Some(("B", 88)),
+
+        // Canonical libqmi QMI_NAS_ACTIVE_BAND_NR5G_* (250..=316)
+        250 => Some(("n", 1)),
+        251 => Some(("n", 2)),
+        252 => Some(("n", 3)),
+        253 => Some(("n", 5)),
+        254 => Some(("n", 7)),
+        255 => Some(("n", 8)),
+        256 => Some(("n", 20)),
+        257 => Some(("n", 28)),
+        258 => Some(("n", 38)),
+        259 => Some(("n", 41)),
+        260 => Some(("n", 50)),
+        261 => Some(("n", 51)),
+        262 => Some(("n", 66)),
+        263 => Some(("n", 70)),
+        264 => Some(("n", 71)),
+        265 => Some(("n", 74)),
+        266 => Some(("n", 75)),
+        267 => Some(("n", 76)),
+        268 => Some(("n", 77)),
+        269 => Some(("n", 78)),
+        270 => Some(("n", 79)),
+        271 => Some(("n", 80)),
+        272 => Some(("n", 81)),
+        273 => Some(("n", 82)),
+        274 => Some(("n", 83)),
+        275 => Some(("n", 84)),
+        276 => Some(("n", 85)),
+        277 => Some(("n", 257)),
+        278 => Some(("n", 258)),
+        279 => Some(("n", 259)),
+        280 => Some(("n", 260)),
+        281 => Some(("n", 261)),
+        282 => Some(("n", 12)),
+        283 => Some(("n", 25)),
+        284 => Some(("n", 34)),
+        285 => Some(("n", 39)),
+        286 => Some(("n", 40)),
+        287 => Some(("n", 65)),
+        288 => Some(("n", 86)),
+        289 => Some(("n", 48)),
+        290 => Some(("n", 14)),
+        291 => Some(("n", 13)),
+        292 => Some(("n", 18)),
+        293 => Some(("n", 26)),
+        294 => Some(("n", 30)),
+        295 => Some(("n", 29)),
+        296 => Some(("n", 53)),
+        297 => Some(("n", 46)),
+        298 => Some(("n", 91)),
+        299 => Some(("n", 92)),
+        300 => Some(("n", 93)),
+        301 => Some(("n", 94)),
+        315 => Some(("n", 100)),
+        316 => Some(("n", 101)),
+        _ => None,
+    }
+}
+
+/// Format a QMI NAS active band enum (or direct 3GPP band number on firmware quirks)
+/// as a human-readable band label (`"n41"`, `"B66"`, `"n77"`, etc.).
+pub fn decode_active_band_label(radio_if: u8, raw: u16) -> String {
+    if let Some((prefix, num)) = decode_active_band(raw) {
+        return format!("{prefix}{num}");
+    }
+    match radio_if {
+        RADIO_IF_NR5G => format!("n{raw}"),
+        RADIO_IF_LTE => format!("B{raw}"),
+        _ => format!("{raw}"),
+    }
+}
+
+/// Decode `QmiNasDLBandwidth` enum value (TLV `0x12` of `NAS_GET_RF_BAND_INFO`)
+/// into MHz. Also accepts direct MHz values (`>= 25`) when reported verbatim.
+pub fn decode_dl_bandwidth_mhz(raw: u32) -> Option<f64> {
+    match raw {
+        0 => Some(1.4),
+        1 => Some(3.0),
+        2 => Some(5.0),
+        3 => Some(10.0),
+        4 => Some(15.0),
+        5 => Some(20.0),
+        6 => Some(5.0),
+        7 => Some(10.0),
+        8 => Some(15.0),
+        9 => Some(20.0),
+        10 => Some(25.0),
+        11 => Some(30.0),
+        12 => Some(40.0),
+        13 => Some(50.0),
+        14 => Some(60.0),
+        15 => Some(80.0),
+        16 => Some(90.0),
+        17 => Some(100.0),
+        18 => Some(200.0),
+        19 => Some(400.0),
+        20 => Some(0.2),
+        21 => Some(1.6),
+        22 => Some(5.0),
+        25 | 30 | 35 | 40 | 45 | 50 | 60 | 70 | 80 | 90 | 100 | 200 | 400 => Some(f64::from(raw)),
+        _ => None,
+    }
+}
+
+/// Split a 36-bit 5G NR Global Cell Identity (NCI) into `(gNB ID, sector/cell ID)`.
+/// `gnb_id_bits` is clamped to `22..=32` (3GPP TS 38.300; default `28` bits -> 8-bit sector ID).
+pub fn decode_nr_nci(global_cell_id: u64, gnb_id_bits: u8) -> (u64, u32) {
+    let nci = global_cell_id & ((1u64 << 36) - 1);
+    let bits = gnb_id_bits.clamp(22, 32);
+    let cell_bits = 36 - bits;
+    let gnb_id = nci >> cell_bits;
+    let sector_id = (nci & ((1u64 << cell_bits) - 1)) as u32;
+    (gnb_id, sector_id)
+}
+
+/// Split a 28-bit E-UTRAN Cell Identity (ECI) into `(20-bit eNB ID, 8-bit sector ID)`.
+pub fn decode_lte_eci(global_cell_id: u32) -> (u32, u8) {
+    let eci = global_cell_id & 0x0FFF_FFFF;
+    (eci >> 8, (eci & 0xFF) as u8)
+}
+
+/// Decode a 3-byte 3GPP BCD-encoded PLMN (`[mcc2|mcc1, mnc3|mcc3, mnc2|mnc1]`) into `(mcc, mnc)`.
+pub fn decode_bcd_plmn(plmn: [u8; 3]) -> (String, String) {
+    let d = |n: u8| -> Option<char> {
+        (n <= 9).then(|| char::from(b'0' + n))
+    };
+    let mut mcc = String::with_capacity(3);
+    for nib in [plmn[0] & 0x0F, plmn[0] >> 4, plmn[1] & 0x0F] {
+        if let Some(c) = d(nib) {
+            mcc.push(c);
+        }
+    }
+    let mut mnc = String::with_capacity(3);
+    for nib in [plmn[2] & 0x0F, plmn[2] >> 4] {
+        if let Some(c) = d(nib) {
+            mnc.push(c);
+        }
+    }
+    let mnc3 = plmn[1] >> 4;
+    if let Some(c) = d(mnc3) {
+        mnc.push(c);
+    }
+    (mcc, mnc)
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -58,6 +288,25 @@ pub struct RfBandEntry {
     pub band: u16,
     pub arfcn: u32,
     pub bandwidth_raw: Option<u32>,
+}
+
+impl RfBandEntry {
+    /// Human-readable 3GPP band label (`"n41"`, `"B66"`, etc.) decoded via canonical `QmiNasActiveBand`.
+    pub fn band_label(&self) -> String {
+        decode_active_band_label(self.radio_if, self.band)
+    }
+
+    /// 3GPP band number (`41` for `259`, `66` for `161`, etc.).
+    pub fn band_number(&self) -> Option<u16> {
+        decode_active_band(self.band)
+            .map(|(_, num)| num)
+            .or_else(|| (self.band > 0).then_some(self.band))
+    }
+
+    /// Decoded downlink channel bandwidth in MHz.
+    pub fn bandwidth_mhz(&self) -> Option<f64> {
+        self.bandwidth_raw.and_then(decode_dl_bandwidth_mhz)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -647,6 +896,286 @@ pub async fn register_sig_indications(
     config_sig_info2(client, rsrp_delta_db, snr_delta_db).await
 }
 
+// ---------------------------------------------------------------------------
+// System Selection Preference (`0x0033` / `0x0034`) & Network Scan (`0x0021`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RatModePref {
+    Auto,
+    LteOnly,
+    Nr5gSaOnly,
+    Nr5gNsaLte,
+}
+
+impl RatModePref {
+    pub const fn to_mode_mask(self) -> u16 {
+        match self {
+            Self::Auto => MODE_PREF_GSM | MODE_PREF_UMTS | MODE_PREF_LTE | MODE_PREF_NR5G,
+            Self::LteOnly => MODE_PREF_LTE,
+            Self::Nr5gSaOnly => MODE_PREF_NR5G,
+            Self::Nr5gNsaLte => MODE_PREF_LTE | MODE_PREF_NR5G,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemSelectionPreference {
+    pub mode_pref: Option<u16>,
+    pub lte_band_pref: Option<u64>,
+    pub ext_lte_band_pref: Vec<u16>,
+    pub nr5g_band_pref: Vec<u16>,
+    pub ue_usage_setting: Option<u32>,
+    /// `0` = power cycle only, `1` = persistent across power cycles.
+    pub change_duration: u8,
+}
+
+fn encode_band_bitmask_u64(bands: &[u16]) -> u64 {
+    let mut mask = 0u64;
+    for &b in bands {
+        if (1..=64).contains(&b) {
+            mask |= 1u64 << (b - 1);
+        }
+    }
+    mask
+}
+
+fn decode_band_bitmask_u64(mask: u64) -> Vec<u16> {
+    let mut out = Vec::new();
+    for bit in 0u16..64 {
+        if (mask & (1u64 << bit)) != 0 {
+            out.push(bit + 1);
+        }
+    }
+    out
+}
+
+fn encode_ext_band_mask_4xu64(bands: &[u16]) -> [u8; 32] {
+    let mut words = [0u64; 4];
+    for &b in bands {
+        if (1..=256).contains(&b) {
+            let idx = (b - 1) as usize;
+            words[idx / 64] |= 1u64 << (idx % 64);
+        }
+    }
+    let mut out = [0u8; 32];
+    for (i, w) in words.iter().enumerate() {
+        out[i * 8..(i + 1) * 8].copy_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+fn decode_ext_band_mask_bytes(raw: &[u8]) -> Vec<u16> {
+    let mut out = Vec::new();
+    for (word_idx, chunk) in raw.as_chunks::<8>().0.iter().enumerate() {
+        let word = u64::from_le_bytes(*chunk);
+        for bit in 0u16..64 {
+            if (word & (1u64 << bit)) != 0 {
+                out.push((word_idx as u16) * 64 + bit + 1);
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_system_selection_preference_tlvs(tlvs: &[(u8, Vec<u8>)]) -> SystemSelectionPreference {
+    let mode_pref = read_u16_le(tlvs, 0x11);
+    let lte_band_pref = read_u64_le(tlvs, 0x15);
+    let ext_lte_band_pref = find_tlv(tlvs, 0x29)
+        .map(decode_ext_band_mask_bytes)
+        .unwrap_or_else(|| lte_band_pref.map(decode_band_bitmask_u64).unwrap_or_default());
+    let nr5g_band_pref = find_tlv(tlvs, 0x2E)
+        .or_else(|| find_tlv(tlvs, 0x2F))
+        .map(decode_ext_band_mask_bytes)
+        .unwrap_or_default();
+    let ue_usage_setting = read_u32_le(tlvs, 0x23);
+    SystemSelectionPreference {
+        mode_pref,
+        lte_band_pref,
+        ext_lte_band_pref,
+        nr5g_band_pref,
+        ue_usage_setting,
+        change_duration: 1,
+    }
+}
+
+pub async fn get_system_selection_preference(
+    client: &dyn QmiClient,
+) -> Result<SystemSelectionPreference, QmiError> {
+    let tlvs = client
+        .rpc(NAS_GET_SYSTEM_SELECTION_PREFERENCE, Vec::new(), Duration::from_secs(3))
+        .await?;
+    check_result_tlv(&tlvs)?;
+    Ok(parse_system_selection_preference_tlvs(&tlvs))
+}
+
+pub async fn set_system_selection_preference(
+    client: &dyn QmiClient,
+    pref: &SystemSelectionPreference,
+) -> Result<(), QmiError> {
+    let mut w = TlvWriter::new();
+    if let Some(mode) = pref.mode_pref {
+        w.push_u16(0x11, mode);
+    }
+    if let Some(lte_mask) = pref.lte_band_pref {
+        w.push_u64(0x15, lte_mask);
+    } else if !pref.ext_lte_band_pref.is_empty() {
+        w.push_u64(0x15, encode_band_bitmask_u64(&pref.ext_lte_band_pref));
+    }
+    w.push_u8(0x17, pref.change_duration);
+    if let Some(usage) = pref.ue_usage_setting {
+        w.push_u32(0x23, usage);
+    }
+    if !pref.ext_lte_band_pref.is_empty() {
+        let mask = encode_ext_band_mask_4xu64(&pref.ext_lte_band_pref);
+        w.push_bytes(0x29, &mask)?;
+    }
+    if !pref.nr5g_band_pref.is_empty() {
+        let mask = encode_ext_band_mask_4xu64(&pref.nr5g_band_pref);
+        // TLV 0x2E: NR5G SA/NSA band preference (32-byte 256-bit mask)
+        w.push_bytes(0x2E, &mask)?;
+    }
+    let tlvs = client
+        .rpc(NAS_SET_SYSTEM_SELECTION_PREFERENCE, w.finish(), Duration::from_secs(10))
+        .await?;
+    check_result_tlv(&tlvs)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkScanEntry {
+    pub mcc: u16,
+    pub mnc: u16,
+    pub status: u8,
+    pub description: String,
+    pub rat: Option<&'static str>,
+}
+
+fn scan_rat_str(raw: u8) -> &'static str {
+    match raw {
+        0x04 => "GSM",
+        0x05 => "UMTS",
+        0x08 => "LTE",
+        0x0C => "NR5G",
+        _ => "UNKNOWN",
+    }
+}
+
+pub fn parse_network_scan_tlvs(tlvs: &[(u8, Vec<u8>)]) -> Vec<NetworkScanEntry> {
+    let mut rats: HashMap<(u16, u16), &'static str> = HashMap::new();
+    // TLV 0x11: 3GPP Network RAT list ([count: u16 LE, (mcc: u16, mnc: u16, rat: u8)*])
+    if let Some(rraw) = find_tlv(tlvs, 0x11)
+        && rraw.len() >= 2
+    {
+        let count = u16::from_le_bytes([rraw[0], rraw[1]]) as usize;
+        let mut pos = 2usize;
+        for _ in 0..count {
+            if pos + 5 > rraw.len() {
+                break;
+            }
+            let mcc = u16::from_le_bytes([rraw[pos], rraw[pos + 1]]);
+            let mnc = u16::from_le_bytes([rraw[pos + 2], rraw[pos + 3]]);
+            let rat = scan_rat_str(rraw[pos + 4]);
+            rats.insert((mcc, mnc), rat);
+            pos += 5;
+        }
+    }
+
+    let mut out = Vec::new();
+    // TLV 0x10: 3GPP Network Info ([count: u16 LE, (mcc: u16, mnc: u16, status: u8, desc_len: u8, desc)*])
+    if let Some(raw) = find_tlv(tlvs, 0x10)
+        && raw.len() >= 2
+    {
+        let count = u16::from_le_bytes([raw[0], raw[1]]) as usize;
+        let mut pos = 2usize;
+        for _ in 0..count {
+            if pos + 6 > raw.len() {
+                break;
+            }
+            let mcc = u16::from_le_bytes([raw[pos], raw[pos + 1]]);
+            let mnc = u16::from_le_bytes([raw[pos + 2], raw[pos + 3]]);
+            let status = raw[pos + 4];
+            let desc_len = raw[pos + 5] as usize;
+            pos += 6;
+            if pos + desc_len > raw.len() {
+                break;
+            }
+            let description = String::from_utf8_lossy(&raw[pos..pos + desc_len])
+                .trim_end_matches('\0')
+                .trim()
+                .to_string();
+            pos += desc_len;
+            out.push(NetworkScanEntry {
+                mcc,
+                mnc,
+                status,
+                description,
+                rat: rats.get(&(mcc, mnc)).copied(),
+            });
+        }
+    }
+    out
+}
+
+/// Async non-disruptive PLMN network scan (`NAS_PERFORM_NETWORK_SCAN`, `0x0021`).
+pub async fn perform_network_scan(client: &dyn QmiClient) -> Result<Vec<NetworkScanEntry>, QmiError> {
+    let mut w = TlvWriter::new();
+    // TLV 0x10: Network Type bitmask (LTE = 0x04, NR5G = 0x10, UMTS = 0x02, GSM = 0x01)
+    w.push_u8(0x10, 0x17);
+    let tlvs = client
+        .rpc(NAS_PERFORM_NETWORK_SCAN, w.finish(), Duration::from_secs(45))
+        .await?;
+    check_result_tlv(&tlvs)?;
+    Ok(parse_network_scan_tlvs(&tlvs))
+}
+
+/// Rich QMI NAS/DMS telemetry snapshot published by the dataplane QRTR loop
+/// and consumed directly by `telemetry::poller` (eliminating AT fallback
+/// chatter while preserving 4x4 MIMO `rx_chains`, CA `sccs`, `ssb_index`,
+/// `timing_advance`, decoded `gnb_id`/`enb_id`/`sector_id`, and `neighbors`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QrtrExtendedRadio {
+    pub updated_at_ms: u64,
+    pub device_mfr: Option<String>,
+    pub device_model: Option<String>,
+    pub device_rev: Option<String>,
+    pub device_imei: Option<String>,
+    pub supported_lte_bands: Vec<u16>,
+    pub supported_nr5g_bands: Vec<u16>,
+    pub cell_location: Option<CellLocationInfo>,
+    pub tx_rx: Option<TxRxInfo>,
+    pub dl_bandwidth_mhz: Option<f64>,
+    pub gnb_id: Option<u64>,
+    pub enb_id: Option<u32>,
+    pub sector_id: Option<u32>,
+    pub ssb_index: Option<u8>,
+    pub timing_advance: Option<u32>,
+    pub rx_chains: [Option<RxChainInfo>; 4],
+    pub lte_sccs: Vec<LteCaSccInfo>,
+    pub lte_intra_neighbors: Vec<LteNeighborCell>,
+    pub lte_inter_neighbors: Vec<LteNeighborCell>,
+    pub nr5g_neighbors: Vec<Nr5gNeighborCell>,
+}
+
+static EXTENDED_RADIO: OnceLock<RwLock<QrtrExtendedRadio>> = OnceLock::new();
+
+pub fn publish_extended_radio(ext: QrtrExtendedRadio) {
+    let lock = EXTENDED_RADIO.get_or_init(|| RwLock::new(QrtrExtendedRadio::default()));
+    if let Ok(mut g) = lock.write() {
+        *g = ext;
+    }
+}
+
+pub fn latest_extended_radio() -> QrtrExtendedRadio {
+    EXTENDED_RADIO
+        .get()
+        .and_then(|lock| lock.read().ok().map(|g| g.clone()))
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -945,5 +1474,129 @@ mod tests {
         assert_eq!(sig.nr5g_rsrp_dbm, Some(-84));
         assert_eq!(sig.nr5g_snr_db, Some(21.0));
         assert_eq!(sig.nr5g_rsrq_db, Some(-10));
+    }
+
+    #[test]
+    fn decodes_canonical_libqmi_active_bands_us_eu_apac() {
+        // US + EU + APAC 5G NR bands
+        assert_eq!(decode_active_band_label(RADIO_IF_NR5G, 250), "n1");
+        assert_eq!(decode_active_band_label(RADIO_IF_NR5G, 251), "n2");
+        assert_eq!(decode_active_band_label(RADIO_IF_NR5G, 252), "n3");
+        assert_eq!(decode_active_band_label(RADIO_IF_NR5G, 253), "n5");
+        assert_eq!(decode_active_band_label(RADIO_IF_NR5G, 254), "n7");
+        assert_eq!(decode_active_band_label(RADIO_IF_NR5G, 255), "n8");
+        assert_eq!(decode_active_band_label(RADIO_IF_NR5G, 256), "n20");
+        assert_eq!(decode_active_band_label(RADIO_IF_NR5G, 257), "n28");
+        assert_eq!(decode_active_band_label(RADIO_IF_NR5G, 258), "n38");
+        assert_eq!(decode_active_band_label(RADIO_IF_NR5G, 259), "n41");
+        assert_eq!(decode_active_band_label(RADIO_IF_NR5G, 262), "n66");
+        assert_eq!(decode_active_band_label(RADIO_IF_NR5G, 264), "n71");
+        assert_eq!(decode_active_band_label(RADIO_IF_NR5G, 268), "n77");
+        assert_eq!(decode_active_band_label(RADIO_IF_NR5G, 269), "n78");
+        assert_eq!(decode_active_band_label(RADIO_IF_NR5G, 270), "n79");
+        assert_eq!(decode_active_band_label(RADIO_IF_NR5G, 277), "n257");
+        assert_eq!(decode_active_band_label(RADIO_IF_NR5G, 278), "n258");
+        assert_eq!(decode_active_band_label(RADIO_IF_NR5G, 280), "n260");
+        assert_eq!(decode_active_band_label(RADIO_IF_NR5G, 281), "n261");
+        assert_eq!(decode_active_band_label(RADIO_IF_NR5G, 282), "n12");
+        assert_eq!(decode_active_band_label(RADIO_IF_NR5G, 283), "n25");
+        assert_eq!(decode_active_band_label(RADIO_IF_NR5G, 289), "n48");
+
+        // US + EU + APAC E-UTRA (LTE) bands
+        assert_eq!(decode_active_band_label(RADIO_IF_LTE, 120), "B1");
+        assert_eq!(decode_active_band_label(RADIO_IF_LTE, 121), "B2");
+        assert_eq!(decode_active_band_label(RADIO_IF_LTE, 122), "B3");
+        assert_eq!(decode_active_band_label(RADIO_IF_LTE, 123), "B4");
+        assert_eq!(decode_active_band_label(RADIO_IF_LTE, 124), "B5");
+        assert_eq!(decode_active_band_label(RADIO_IF_LTE, 126), "B7");
+        assert_eq!(decode_active_band_label(RADIO_IF_LTE, 127), "B8");
+        assert_eq!(decode_active_band_label(RADIO_IF_LTE, 131), "B12");
+        assert_eq!(decode_active_band_label(RADIO_IF_LTE, 132), "B13");
+        assert_eq!(decode_active_band_label(RADIO_IF_LTE, 133), "B14");
+        assert_eq!(decode_active_band_label(RADIO_IF_LTE, 145), "B20");
+        assert_eq!(decode_active_band_label(RADIO_IF_LTE, 148), "B25");
+        assert_eq!(decode_active_band_label(RADIO_IF_LTE, 149), "B41");
+        assert_eq!(decode_active_band_label(RADIO_IF_LTE, 158), "B28");
+        assert_eq!(decode_active_band_label(RADIO_IF_LTE, 160), "B30");
+        assert_eq!(decode_active_band_label(RADIO_IF_LTE, 161), "B66");
+        assert_eq!(decode_active_band_label(RADIO_IF_LTE, 167), "B48");
+        assert_eq!(decode_active_band_label(RADIO_IF_LTE, 168), "B71");
+
+        // DL bandwidth enum decoding
+        assert_eq!(decode_dl_bandwidth_mhz(5), Some(20.0));
+        assert_eq!(decode_dl_bandwidth_mhz(16), Some(90.0));
+        assert_eq!(decode_dl_bandwidth_mhz(17), Some(100.0));
+        assert_eq!(decode_dl_bandwidth_mhz(100), Some(100.0));
+
+        // Cell ID & BCD PLMN decoding
+        assert_eq!(decode_lte_eci(0x01A2_B3C4), (0x01A2B3, 0xC4));
+        assert_eq!(decode_nr_nci(0x0001_060F_4137, 28), (0x01060F41, 0x37));
+        assert_eq!(decode_bcd_plmn([0x13, 0x00, 0x62]), ("310".into(), "260".into()));
+    }
+
+    #[tokio::test]
+    async fn system_selection_preference_and_network_scan_roundtrip() {
+        let mock = MockQmiClient::new(|msg_id, req| {
+            let mut w = TlvWriter::new();
+            match msg_id {
+                NAS_SET_SYSTEM_SELECTION_PREFERENCE => {
+                    let parsed = parse_tlvs(req)?;
+                    assert_eq!(read_u16_le(&parsed, 0x11), Some(RatModePref::Nr5gSaOnly.to_mode_mask()));
+                    assert_eq!(read_u8(&parsed, 0x17), Some(1));
+                    assert!(find_tlv(&parsed, 0x2E).is_some());
+                }
+                NAS_GET_SYSTEM_SELECTION_PREFERENCE => {
+                    w.push_u16(0x11, RatModePref::Nr5gNsaLte.to_mode_mask());
+                    w.push_u64(0x15, encode_band_bitmask_u64(&[2, 12, 41]));
+                    w.push_bytes(0x29, &encode_ext_band_mask_4xu64(&[2, 12, 41, 66, 71])).unwrap();
+                    w.push_bytes(0x2E, &encode_ext_band_mask_4xu64(&[25, 41, 71])).unwrap();
+                    w.push_u32(0x23, 1);
+                }
+                NAS_PERFORM_NETWORK_SCAN => {
+                    let mut info = Vec::new();
+                    info.extend_from_slice(&1u16.to_le_bytes());
+                    info.extend_from_slice(&310u16.to_le_bytes());
+                    info.extend_from_slice(&260u16.to_le_bytes());
+                    info.push(0x01); // current/available
+                    info.push(8);
+                    info.extend_from_slice(b"T-Mobile");
+                    w.push_bytes(0x10, &info).unwrap();
+
+                    let mut rats = Vec::new();
+                    rats.extend_from_slice(&1u16.to_le_bytes());
+                    rats.extend_from_slice(&310u16.to_le_bytes());
+                    rats.extend_from_slice(&260u16.to_le_bytes());
+                    rats.push(RADIO_IF_NR5G);
+                    w.push_bytes(0x11, &rats).unwrap();
+                }
+                other => return Err(QmiError::Malformed(format!("unexpected {other:#x}"))),
+            }
+            let mut out = parse_tlvs(&make_result_ok_tlv())?;
+            out.extend(parse_tlvs(&w.finish())?);
+            Ok(out)
+        });
+
+        let pref = SystemSelectionPreference {
+            mode_pref: Some(RatModePref::Nr5gSaOnly.to_mode_mask()),
+            lte_band_pref: None,
+            ext_lte_band_pref: vec![],
+            nr5g_band_pref: vec![41, 71],
+            ue_usage_setting: Some(1),
+            change_duration: 1,
+        };
+        set_system_selection_preference(&mock, &pref).await.unwrap();
+
+        let got = get_system_selection_preference(&mock).await.unwrap();
+        assert_eq!(got.mode_pref, Some(MODE_PREF_LTE | MODE_PREF_NR5G));
+        assert_eq!(got.ext_lte_band_pref, vec![2, 12, 41, 66, 71]);
+        assert_eq!(got.nr5g_band_pref, vec![25, 41, 71]);
+        assert_eq!(got.ue_usage_setting, Some(1));
+
+        let scan = perform_network_scan(&mock).await.unwrap();
+        assert_eq!(scan.len(), 1);
+        assert_eq!(scan[0].mcc, 310);
+        assert_eq!(scan[0].mnc, 260);
+        assert_eq!(scan[0].description, "T-Mobile");
+        assert_eq!(scan[0].rat, Some("NR5G"));
     }
 }

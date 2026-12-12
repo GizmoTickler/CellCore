@@ -19,7 +19,7 @@ use crate::{
         format_now_hms, format_today_ymd, load_json_or_default, save_json_compact_atomic,
         save_json_compact_tmpfs,
     },
-    uci::run_cmd,
+    proc_exec::run_cmd,
 };
 
 use super::*;

@@ -1,29 +1,45 @@
-//! Access › dropbear settings (uci `dropbear`) and `/etc/dropbear/authorized_keys`.
+//! Access › Dropbear/OpenSSH settings (`/etc/cellcore/ssh.json`) and `authorized_keys`.
 //!
 //! Lock-out guards:
 //! - password login can only be turned off while at least one key without a
 //!   forced command exists, and the last such key cannot be removed while
 //!   password login is off;
-//! - dropbear changes are applied, then verified (running and listening on the new
-//!   port); on failure the previous config is restored and dropbear restarted.
+//! - SSH changes are applied, then verified (running and listening on the new
+//!   port); on failure the previous config is restored and SSH restarted.
 
-use std::time::Duration;
+use std::{fs, path::Path, time::Duration};
 
 use axum::{Json, extract::State, response::Response};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
-    audit, bad, conflict, exec::{KIB, run_ok}, mutate_lock, ok, require_confirm, server,
-    services::service_state,
-    ucicfg::{self, Op, of_type},
+    audit, bad, conflict,
+    exec::{KIB, run_ok},
+    mutate_lock, ok, require_confirm, server,
     validate::parse_port,
 };
 use crate::http::HttpCtx;
 
 pub const AUTH_KEYS_PATH: &str = "/etc/dropbear/authorized_keys";
+pub const OPENSSH_KEYS_PATH: &str = "/root/.ssh/authorized_keys";
+pub const SSH_CONFIG_PATH: &str = "/etc/cellcore/ssh.json";
 const MAX_KEYS_FILE: usize = 64 * 1024;
 const MAX_KEYS: usize = 50;
+
+pub fn active_auth_keys_path() -> &'static str {
+    if Path::new(&crate::paths::p("/etc/dropbear")).exists()
+        || Path::new(&crate::paths::p(AUTH_KEYS_PATH)).exists()
+    {
+        AUTH_KEYS_PATH
+    } else if Path::new(&crate::paths::p("/root/.ssh")).exists()
+        || Path::new(&crate::paths::p(OPENSSH_KEYS_PATH)).exists()
+    {
+        OPENSSH_KEYS_PATH
+    } else {
+        AUTH_KEYS_PATH
+    }
+}
 
 // ── base64 (standard alphabet) ──────────────────────────────────────────────
 
@@ -243,9 +259,10 @@ pub fn ssh_access_ok(keys: &[AuthKey], password_login: bool) -> bool {
 }
 
 /// The crash-safe writer: unique 0600 temp file, fsync, rename, fsync of
-/// /etc/dropbear (a lost rename here can lock the owner out of SSH).
+/// parent dir (a lost rename here can lock the owner out of SSH).
 fn write_keys_atomic(content: &str) -> Result<(), String> {
-    crate::state::atomic_write(std::path::Path::new(AUTH_KEYS_PATH), content.as_bytes(), 0o600)
+    let target = crate::paths::p(active_auth_keys_path());
+    crate::state::atomic_write(Path::new(&target), content.as_bytes(), 0o600)
 }
 
 /// authorized_keys as text, and whether that is the whole file. At most
@@ -275,14 +292,16 @@ fn load_keys(path: &std::path::Path) -> Result<(String, bool), String> {
 
 /// For display and for the lock-out guards: what could be read, possibly partial.
 fn read_keys_file() -> String {
-    load_keys(std::path::Path::new(&crate::paths::p(AUTH_KEYS_PATH))).map(|(t, _)| t).unwrap_or_default()
+    load_keys(Path::new(&crate::paths::p(active_auth_keys_path())))
+        .map(|(t, _)| t)
+        .unwrap_or_default()
 }
 
 /// For a rewrite: the whole file or a refusal. Rewriting from a partial or
 /// failed read would silently drop the keys that were not seen.
 #[allow(clippy::result_large_err)]
 fn read_keys_for_rewrite() -> Result<String, Response> {
-    match load_keys(std::path::Path::new(&crate::paths::p(AUTH_KEYS_PATH))) {
+    match load_keys(Path::new(&crate::paths::p(active_auth_keys_path()))) {
         Ok((text, true)) => Ok(text),
         Ok((_, false)) => Err(conflict(format!(
             "authorized_keys is larger than {} KiB and cannot be edited here; edit it over SSH.",
@@ -335,18 +354,49 @@ fn listening_ports() -> Vec<u16> {
     v
 }
 
-// ── dropbear config ─────────────────────────────────────────────────────────
+// ── pure-Rust SSH / Dropbear config ─────────────────────────────────────────
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DropbearCfg {
+    #[serde(default = "default_ssh_id")]
     pub id: String,
+    #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default = "default_ssh_port")]
     pub port: u16,
+    #[serde(default = "default_true")]
     pub password_auth: bool,
+    #[serde(default = "default_true")]
     pub root_password_auth: bool,
+    #[serde(default)]
     pub interface: String,
+    #[serde(default)]
     pub max_auth_tries: Option<String>,
+}
+
+fn default_ssh_id() -> String {
+    "main".into()
+}
+fn default_true() -> bool {
+    true
+}
+fn default_ssh_port() -> u16 {
+    22
+}
+
+impl Default for DropbearCfg {
+    fn default() -> Self {
+        Self {
+            id: default_ssh_id(),
+            enabled: true,
+            port: 22,
+            password_auth: true,
+            root_password_auth: true,
+            interface: String::new(),
+            max_auth_tries: None,
+        }
+    }
 }
 
 impl DropbearCfg {
@@ -357,42 +407,162 @@ impl DropbearCfg {
     }
 }
 
-pub fn dropbear_instances(sections: &[ucicfg::UciSection]) -> Vec<DropbearCfg> {
-    of_type(sections, "dropbear")
-        .into_iter()
-        .map(|s| DropbearCfg {
-            id: s.id.clone(),
-            enabled: s.flag("enable", true),
-            port: s.get("Port").and_then(|p| p.parse().ok()).unwrap_or(22),
-            password_auth: s.flag("PasswordAuth", true),
-            root_password_auth: s.flag("RootPasswordAuth", true),
-            interface: s.get_or("Interface", "").to_string(),
-            max_auth_tries: s.get("MaxAuthTries").map(str::to_string),
-        })
-        .collect()
+pub fn load_ssh_config() -> DropbearCfg {
+    let path = crate::paths::p(SSH_CONFIG_PATH);
+    if let Ok(raw) = fs::read_to_string(&path)
+        && let Ok(cfg) = serde_json::from_str::<DropbearCfg>(&raw)
+    {
+        return cfg;
+    }
+    // Fallback: parse /etc/config/dropbear in pure Rust (zero uci fork) if present.
+    if let Ok(raw) = fs::read_to_string(crate::paths::p("/etc/config/dropbear")) {
+        return parse_dropbear_file(&raw);
+    }
+    DropbearCfg::default()
 }
 
-async fn network_interfaces() -> Vec<String> {
-    ucicfg::show("network")
-        .await
-        .map(|s| of_type(&s, "interface").into_iter().map(|i| i.id.clone()).collect())
+pub fn save_ssh_config(cfg: &DropbearCfg) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(cfg).map_err(|e| format!("serialize ssh.json: {e}"))?;
+    let path = crate::paths::p(SSH_CONFIG_PATH);
+    crate::state::atomic_write(Path::new(&path), &bytes, 0o600)
+}
+
+/// Pure-Rust parser for `/etc/config/dropbear` (used only as read-only fallback
+/// before `/etc/cellcore/ssh.json` is written).
+pub fn parse_dropbear_file(raw: &str) -> DropbearCfg {
+    let mut cfg = DropbearCfg::default();
+    let mut in_section = false;
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if t.starts_with("config dropbear") {
+            if in_section {
+                break;
+            }
+            in_section = true;
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("option ") {
+            let mut parts = rest.splitn(2, char::is_whitespace);
+            let Some(key) = parts.next() else { continue };
+            let val = parts
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_matches('\'')
+                .trim_matches('"');
+            let flag = |v: &str| !matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no");
+            match key {
+                "enable" => cfg.enabled = flag(val),
+                "Port" => {
+                    if let Some(p) = parse_port(val) {
+                        cfg.port = p;
+                    }
+                }
+                "PasswordAuth" => cfg.password_auth = flag(val),
+                "RootPasswordAuth" => cfg.root_password_auth = flag(val),
+                "Interface" => cfg.interface = val.to_string(),
+                "MaxAuthTries" => cfg.max_auth_tries = Some(val.to_string()),
+                _ => {}
+            }
+        }
+    }
+    cfg
+}
+
+/// Write native daemon config file(s) directly (atomic write, zero `uci` fork).
+pub fn sync_ssh_daemon_config(cfg: &DropbearCfg) -> Result<(), String> {
+    save_ssh_config(cfg)?;
+    let dropbear_cfg = crate::paths::p("/etc/config/dropbear");
+    if Path::new(&dropbear_cfg).exists() || Path::new(&crate::paths::p("/etc/init.d/dropbear")).exists() {
+        let mut out = String::from("# Managed by CellCore (/etc/cellcore/ssh.json)\nconfig dropbear 'main'\n");
+        out.push_str(&format!("\toption enable '{}'\n", if cfg.enabled { "1" } else { "0" }));
+        out.push_str(&format!("\toption Port '{}'\n", cfg.port));
+        out.push_str(&format!(
+            "\toption PasswordAuth '{}'\n",
+            if cfg.password_auth { "on" } else { "off" }
+        ));
+        out.push_str(&format!(
+            "\toption RootPasswordAuth '{}'\n",
+            if cfg.root_password_auth { "on" } else { "off" }
+        ));
+        if !cfg.interface.trim().is_empty() {
+            out.push_str(&format!("\toption Interface '{}'\n", cfg.interface.trim()));
+        }
+        if let Some(ref m) = cfg.max_auth_tries
+            && !m.trim().is_empty()
+        {
+            out.push_str(&format!("\toption MaxAuthTries '{}'\n", m.trim()));
+        }
+        crate::state::atomic_write(Path::new(&dropbear_cfg), out.as_bytes(), 0o644)?;
+    }
+    let sshd_dir = crate::paths::p("/etc/ssh/sshd_config.d");
+    if Path::new(&sshd_dir).is_dir() {
+        let conf = format!(
+            "# Managed by CellCore (/etc/cellcore/ssh.json)\nPort {}\nPasswordAuthentication {}\nPermitRootLogin {}\n",
+            cfg.port,
+            if cfg.password_auth { "yes" } else { "no" },
+            if cfg.root_password_auth { "yes" } else { "prohibit-password" },
+        );
+        let target = format!("{sshd_dir}/90-cellcore.conf");
+        crate::state::atomic_write(Path::new(&target), conf.as_bytes(), 0o644)?;
+    }
+    Ok(())
+}
+
+fn find_ssh_daemon_pid() -> Option<u32> {
+    let entries = fs::read_dir(crate::paths::p("/proc")).ok()?;
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let Some(pid_s) = name.to_str() else { continue };
+        let Ok(pid) = pid_s.parse::<u32>() else { continue };
+        let Ok(comm) = fs::read_to_string(e.path().join("comm")) else { continue };
+        if matches!(comm.trim(), "dropbear" | "sshd") {
+            return Some(pid);
+        }
+    }
+    None
+}
+
+async fn restart_ssh_daemon() -> Result<(), String> {
+    if Path::new(&crate::paths::p("/etc/init.d/dropbear")).exists() {
+        run_ok("/etc/init.d/dropbear", &["restart"], 20, 16 * KIB)
+            .await
+            .map(|_| ())
+    } else if Path::new(&crate::paths::p("/etc/init.d/sshd")).exists() {
+        run_ok("/etc/init.d/sshd", &["restart"], 20, 16 * KIB)
+            .await
+            .map(|_| ())
+    } else {
+        Ok(())
+    }
+}
+
+fn network_interfaces() -> Vec<String> {
+    crate::netlink::list_links()
+        .map(|links| links.into_iter().map(|l| l.name).collect())
         .unwrap_or_default()
 }
 
 pub async fn get_access() -> Response {
-    let sections = match ucicfg::show("dropbear").await {
-        Ok(s) => s,
-        Err(e) => return server(e),
-    };
+    let cfg = load_ssh_config();
     let text = read_keys_file();
     let (keys, errors) = parse_authorized_keys(&text);
-    let instances = dropbear_instances(&sections);
-    let state = service_state("dropbear").await;
+    let pid = find_ssh_daemon_pid();
     ok(serde_json::json!({
-        "instances": instances,
-        "service": state,
+        "instances": [cfg],
+        "service": {
+            "running": pid.is_some(),
+            "pid": pid,
+            "exitCode": serde_json::Value::Null,
+        },
         "listening": listening_ports(),
-        "interfaces": network_interfaces().await,
+        "interfaces": network_interfaces(),
         "keys": keys,
         "keyErrors": errors.into_iter().map(|(l, e)| serde_json::json!({ "line": l, "error": e })).collect::<Vec<_>>(),
         "shellKeys": keys.iter().filter(|k| k.grants_shell()).count(),
@@ -402,6 +572,7 @@ pub async fn get_access() -> Response {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DropbearReq {
+    #[serde(default = "default_ssh_id")]
     id: String,
     port: String,
     password_auth: bool,
@@ -417,20 +588,15 @@ pub async fn post_dropbear(State(ctx): State<HttpCtx>, Json(req): Json<DropbearR
         return bad("Port must be 1–65535");
     };
     let _g = mutate_lock().await;
-    let sections = match ucicfg::show("dropbear").await {
-        Ok(s) => s,
-        Err(e) => return server(e),
-    };
-    let instances = dropbear_instances(&sections);
-    let Some(cur) = instances.iter().find(|i| i.id == req.id).cloned() else {
-        return bad("Unknown dropbear instance");
-    };
-    if !req.interface.is_empty() && !network_interfaces().await.contains(&req.interface) {
-        return bad("Unknown network interface");
+    let cur = load_ssh_config();
+    if !req.interface.is_empty() && !super::validate::is_safe_name(&req.interface, 15) {
+        return bad("Invalid network interface name");
     }
     let (keys, _) = parse_authorized_keys(&read_keys_file());
     if !ssh_access_ok(&keys, req.password_auth && req.root_password_auth) {
-        return conflict("Password login cannot be turned off: there is no authorized key that can open a shell. Add one first.");
+        return conflict(
+            "Password login cannot be turned off: there is no authorized key that can open a shell. Add one first.",
+        );
     }
     let risky = port != cur.port || req.interface != cur.interface;
     if risky
@@ -446,38 +612,46 @@ pub async fn post_dropbear(State(ctx): State<HttpCtx>, Json(req): Json<DropbearR
         return conflict(format!("Port {port} is already in use by another service"));
     }
 
-    let snapshot = match ucicfg::export("dropbear").await {
-        Ok(s) => s,
-        Err(e) => return server(e),
+    let next = DropbearCfg {
+        id: if req.id.is_empty() { cur.id.clone() } else { req.id.clone() },
+        enabled: true,
+        port,
+        password_auth: req.password_auth,
+        root_password_auth: req.root_password_auth,
+        interface: req.interface.clone(),
+        max_auth_tries: cur.max_auth_tries.clone(),
     };
-    let ops = vec![
-        Op::set(&cur.id, "Port", port.to_string()),
-        Op::set(&cur.id, "PasswordAuth", if req.password_auth { "on" } else { "off" }),
-        Op::set(&cur.id, "RootPasswordAuth", if req.root_password_auth { "on" } else { "off" }),
-        Op::set_or_clear(&cur.id, "Interface", &req.interface),
-    ];
-    if let Err(e) = ucicfg::apply("dropbear", None, ops).await {
+    if let Err(e) = sync_ssh_daemon_config(&next) {
         return server(e);
     }
-    let restart = run_ok("/etc/init.d/dropbear", &["restart"], 20, 16 * KIB).await;
+    let restart = restart_ssh_daemon().await;
 
-    // Verify: dropbear running and listening on the new port.
-    let mut verified = false;
-    if restart.is_ok() {
+    // Verify SSH is running and listening on the new port if an init script exists.
+    let has_daemon = Path::new(&crate::paths::p("/etc/init.d/dropbear")).exists()
+        || Path::new(&crate::paths::p("/etc/init.d/sshd")).exists();
+    let mut verified = !has_daemon;
+    if has_daemon && restart.is_ok() {
         for _ in 0..12 {
             tokio::time::sleep(Duration::from_millis(500)).await;
-            if service_state("dropbear").await.running && listening_ports().contains(&port) {
+            if find_ssh_daemon_pid().is_some() && listening_ports().contains(&port) {
                 verified = true;
                 break;
             }
         }
     }
     if !verified {
-        let rb = ucicfg::restore_snapshot("dropbear", &snapshot).await;
-        let rs = run_ok("/etc/init.d/dropbear", &["restart"], 20, 16 * KIB).await;
-        audit(&ctx, format!("dropbear change failed verification; rolled back (restore {:?}, restart {:?})", rb.is_ok(), rs.is_ok()));
+        let rb = sync_ssh_daemon_config(&cur);
+        let rs = restart_ssh_daemon().await;
+        audit(
+            &ctx,
+            format!(
+                "ssh change failed verification; rolled back (restore {:?}, restart {:?})",
+                rb.is_ok(),
+                rs.is_ok()
+            ),
+        );
         return server(format!(
-            "dropbear did not come back on port {port}; the previous settings were restored.{}",
+            "SSH daemon did not come back on port {port}; the previous settings were restored.{}",
             restart.err().map(|e| format!(" ({e})")).unwrap_or_default()
         ));
     }
@@ -488,7 +662,13 @@ pub async fn post_dropbear(State(ctx): State<HttpCtx>, Json(req): Json<DropbearR
         })
         .await;
     }
-    audit(&ctx, format!("dropbear: port={port} password={} root_password={} iface={:?}", req.password_auth, req.root_password_auth, req.interface));
+    audit(
+        &ctx,
+        format!(
+            "ssh: port={port} password={} root_password={} iface={:?}",
+            req.password_auth, req.root_password_auth, req.interface
+        ),
+    );
     ok(serde_json::json!({ "status": "ok", "port": port }))
 }
 
@@ -550,11 +730,8 @@ pub async fn delete_key(State(ctx): State<HttpCtx>, Json(req): Json<DeleteKeyReq
         return bad("No such key");
     };
     let remaining: Vec<AuthKey> = keys.into_iter().filter(|k| k.fingerprint != req.fingerprint).collect();
-    let sections = match ucicfg::show("dropbear").await {
-        Ok(s) => s,
-        Err(e) => return server(e),
-    };
-    let pw = password_login_available(&dropbear_instances(&sections));
+    let cfg = load_ssh_config();
+    let pw = password_login_available(&[cfg]);
     if !ssh_access_ok(&remaining, pw) {
         return conflict("This is the last key that can open a shell and password login is off; removing it would lock you out of SSH.");
     }
@@ -674,32 +851,27 @@ mod tests {
 
     #[test]
     fn dropbear_defaults_and_password_login() {
-        let s = ucicfg::parse_uci_show("dropbear", include_str!("fixtures/uci_dropbear.txt"));
-        let d = dropbear_instances(&s);
-        assert_eq!(d.len(), 1);
-        assert_eq!(d[0].port, 22);
-        assert!(!d[0].password_auth);
-        assert!(!d[0].password_login());
-        assert!(d[0].enabled);
-        let s2 = ucicfg::parse_uci_show("dropbear", "dropbear.x=dropbear\n");
-        assert!(dropbear_instances(&s2)[0].password_login());
+        let d = parse_dropbear_file("config dropbear 'main'\n\toption Port '22'\n\toption PasswordAuth 'off'\n\toption RootPasswordAuth 'off'\n");
+        assert_eq!(d.port, 22);
+        assert!(!d.password_auth);
+        assert!(!d.password_login());
+        assert!(d.enabled);
+        let d2 = parse_dropbear_file("config dropbear 'x'\n");
+        assert!(d2.password_login());
     }
 
     /// A disabled instance accepts no logins, so its password setting must
     /// not make the last shell key look removable.
     #[test]
     fn a_disabled_instance_does_not_count_as_password_login() {
-        let both = ucicfg::parse_uci_show(
-            "dropbear",
-            "dropbear.main=dropbear\ndropbear.main.PasswordAuth='off'\ndropbear.spare=dropbear\ndropbear.spare.enable='0'\n",
-        );
-        let d = dropbear_instances(&both);
-        assert_eq!(d.len(), 2);
+        let d = vec![
+            DropbearCfg { password_auth: false, ..DropbearCfg::default() },
+            DropbearCfg { id: "spare".into(), enabled: false, ..DropbearCfg::default() },
+        ];
         assert!(d.iter().any(|i| !i.enabled && i.password_login()));
         assert!(!password_login_available(&d));
         assert!(!ssh_access_ok(&[], password_login_available(&d)));
-        let on = ucicfg::parse_uci_show("dropbear", "dropbear.main=dropbear\n");
-        assert!(password_login_available(&dropbear_instances(&on)));
+        assert!(password_login_available(&[DropbearCfg::default()]));
     }
 
     /// A rewrite is only ever based on the whole file: an oversized file is

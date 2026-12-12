@@ -730,7 +730,7 @@ pub(super) fn tune_nic_offloads_and_irqs(active_iface: Option<&str>) {
             continue;
         }
         if !known_saved.contains(iface)
-            && let Ok(stdout) = crate::uci::run_cmd_blocking_timeout(
+            && let Ok(stdout) = crate::proc_exec::run_cmd_blocking_timeout(
                 &crate::paths::program("ethtool"),
                 &["-k", iface],
                 Duration::from_secs(2),
@@ -741,7 +741,7 @@ pub(super) fn tune_nic_offloads_and_irqs(active_iface: Option<&str>) {
                 captured.push((iface.to_string(), feats));
             }
         }
-        let _ = crate::uci::run_cmd_blocking_timeout(
+        let _ = crate::proc_exec::run_cmd_blocking_timeout(
             &crate::paths::program("ethtool"),
             &["-K", iface, "rx-gro-list", "off", "rx-udp-gro-forwarding", "on"],
             Duration::from_secs(2),
@@ -838,7 +838,7 @@ pub(super) fn restore_nic_offloads_and_irqs(warnings: &mut Vec<String>) {
             args.push(if v { "on" } else { "off" });
         }
         if args.len() > 2 {
-            let _ = crate::uci::run_cmd_blocking_timeout(
+            let _ = crate::proc_exec::run_cmd_blocking_timeout(
                 &crate::paths::program("ethtool"),
                 &args,
                 Duration::from_secs(2),

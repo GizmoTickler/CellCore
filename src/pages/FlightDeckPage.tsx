@@ -18,6 +18,7 @@ import {
 } from "@/lib/api";
 import { fmtSigned, formatBytes, formatMbps, formatPlan, NO_DATA } from "@/lib/format";
 import { useLinkVerdict } from "@/lib/use-link-verdict";
+import { useSubRoute } from "@/stores/route-store";
 import { useToastStore } from "@/stores/toast-store";
 import { useWsStore } from "@/stores/ws-store";
 import type { OverviewPulse } from "@/types/cellcore";
@@ -25,9 +26,17 @@ import type { FailoverStatus, UsageCycle } from "@/types/obs";
 import { CellularSiliconSchematic } from "./flight/CellularSiliconSchematic";
 import { TelemetryChart } from "./flight/TelemetryChart";
 
+interface DiagnosticsHealthCheck {
+  label: string;
+  ok: boolean;
+  detail: string;
+}
+
 interface DiagnosticsHealthResp {
-  score?: number;
-  status?: string;
+  checks?: DiagnosticsHealthCheck[];
+  passed?: number;
+  total?: number;
+  atChannel?: Record<string, unknown>;
 }
 
 function postureMeta(posture: string | undefined, band: string | undefined): { label: string; tone: PillTone; detail: string } {
@@ -73,6 +82,7 @@ export function FlightDeckPage() {
   const speedtest = useWsStore((s) => s.speedtest);
   const latestRun = useWsStore((s) => s.speedtestHistory[0] ?? null);
   const hydrateBootstrap = useWsStore((s) => s.hydrateBootstrap);
+  const [flightSub] = useSubRoute("/", ["overview", "tray-at", "tray-events", "tray-speedtest", "tray-diag"] as const, "overview");
   const verdict = useLinkVerdict();
 
   const [ssePhy, setSsePhy] = useState<PhyCapacitySnapshot | null>(null);
@@ -200,11 +210,32 @@ export function FlightDeckPage() {
           />
           <MetricTile
             label="Health & LinkWatch"
-            value={health?.score != null ? `${health.score}/100` : pulse?.linkWatch?.state ?? NO_DATA}
-            tone={health?.score != null && health.score < 70 ? "warn" : "good"}
+            value={
+              health?.passed != null && health?.total != null
+                ? `${health.passed}/${health.total}`
+                : pulse?.linkWatch?.state ?? NO_DATA
+            }
+            tone={
+              health?.passed != null && health?.total != null
+                ? health.passed === health.total
+                  ? "good"
+                  : health.passed >= Math.ceil(health.total / 2)
+                    ? "warn"
+                    : "bad"
+                : "good"
+            }
             hint={pulse ? `Cell Lock: ${pulse.cellLock.active ? (pulse.cellLock.bypassed ? "Bypassed" : "Active") : "Off"}` : undefined}
           />
         </div>
+        {Array.isArray(health?.checks) && health.checks.length > 0 && (
+          <div className="mt-3 flex flex-wrap gap-1.5">
+            {health.checks.map((c) => (
+              <StatusPill key={c.label} tone={c.ok ? "good" : "warn"} dot>
+                {c.label}: {c.detail}
+              </StatusPill>
+            ))}
+          </div>
+        )}
         {usage?.usedPct != null && (
           <div className="mt-3 space-y-1">
             <div className="flex items-center justify-between text-[11px] text-muted">
@@ -371,5 +402,5 @@ export function FlightDeckPage() {
     </StudioCard>
   );
 
-  return <StudioSplit main={mainCol} inspector={inspectorCol} />;
+  return <div data-flight-sub={flightSub}><StudioSplit main={mainCol} inspector={inspectorCol} /></div>;
 }

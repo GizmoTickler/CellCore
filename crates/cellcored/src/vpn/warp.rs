@@ -1,5 +1,6 @@
-//! WARP handlers: consumer account (wgcf), Zero Trust enrollment, the native
-//! `proto wireguard` interface, and the routing policy + fail-back monitor.
+//! WARP handlers: consumer account (wgcf), Zero Trust enrollment, pure-Rust
+//! `/etc/cellcore/warp.json` WireGuard interface management, and the routing
+//! policy + fail-back monitor.
 
 use std::{
     path::PathBuf,
@@ -7,26 +8,29 @@ use std::{
 };
 
 use axum::{Json, extract::State, response::Response};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::{
-    FW_FWD, FW_ZONE, Mode, RUNTIME, WG_IF, WG_PEER, WarpKind, WarpState, chmod_600, ensure_state_dir, have, load_state,
+    Mode, RUNTIME, WG_IF, WarpKind, WarpState, chmod_600, ensure_state_dir, have, load_state,
     parse::{self, WgProfile},
     paths,
     policy::{self, Health, RouteAction},
-    redact, save_state, teams, validate,
+    redact, save_state, teams, validate, write_secret,
 };
 use crate::{
     admin::{
         audit, bad, conflict,
         exec::{ExecOpts, KIB, MIB, run, run_ok},
         fail, mutate_lock, ok, require_confirm, server,
-        ucicfg::{self, Op},
     },
     auth::now_secs,
     http::HttpCtx,
     obs::{EventKind, Severity, emit, failover},
+    state::save_json_atomic,
 };
+
+#[allow(dead_code)]
+pub const WARP_WG_CONFIG_PATH: &str = "/etc/cellcore/warp.json";
 
 pub const CONFIRM_REPLACE: &str = "REPLACE WARP ACCOUNT";
 pub const CONFIRM_LAN: &str = "ROUTE LAN VIA WARP";
@@ -79,11 +83,8 @@ async fn live_rules() -> Result<Vec<(u32, String)>, String> {
 }
 
 async fn iface_status() -> serde_json::Value {
-    let path = format!("network.interface.{WG_IF}");
-    match run_ok("ubus", &["call", &path, "status"], 5, 64 * KIB).await {
-        Ok(t) => serde_json::from_str(&t).unwrap_or(serde_json::Value::Null),
-        Err(_) => serde_json::Value::Null,
-    }
+    let up = device_present();
+    serde_json::json!({ "up": up })
 }
 
 /// Bring the ip rules in our range in line with the stored policy.
@@ -104,13 +105,32 @@ pub async fn reconcile_rules(st: &WarpState) -> Result<policy::RuleDiff, String>
 
 static STEADY_TICKS: AtomicU64 = AtomicU64::new(0);
 
-/// Restrict `/etc/config/network` to owner-only `0600` whenever it carries the
-/// WARP WireGuard `private_key` (OpenWrt `uci commit` otherwise leaves `0644`).
-pub(crate) fn tighten_network_config_perms() {
-    let p = PathBuf::from(crate::paths::p("/etc/config/network"));
-    if p.is_file() {
-        chmod_600(&p);
-    }
+/// Persisted WireGuard interface configuration at `/etc/cellcore/warp.json` (`0600`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WarpWgConfig {
+    pub private_key: String,
+    pub address_v4: String,
+    pub mtu: u16,
+    pub fwmark: u32,
+    pub peer_public_key: String,
+    pub endpoint_host: String,
+    pub endpoint_port: u16,
+    pub keepalive: u16,
+    pub autostart: bool,
+}
+
+pub fn load_wg_config() -> WarpWgConfig {
+    let p = super::etc_cellcore_path("warp.json");
+    std::fs::read_to_string(&p)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_wg_config(cfg: &WarpWgConfig) -> Result<(), String> {
+    let p = super::etc_cellcore_path("warp.json");
+    save_json_atomic(&p, cfg, 0o600)
 }
 
 pub(crate) fn tick_needs_route_poll(
@@ -589,68 +609,77 @@ pub fn build_profile(st: &WarpState) -> Result<WgProfile, String> {
     }
 }
 
-/// uci ops for /etc/config/network. IPv4 only: the backup path is IPv4.
-pub fn network_ops(st: &WarpState, p: &WgProfile) -> Result<Vec<Op>, String> {
+/// Build the pure-Rust WireGuard interface config (IPv4 only).
+pub fn build_wg_config(st: &WarpState, p: &WgProfile) -> Result<WarpWgConfig, String> {
     let (host, port) = match st.endpoint.as_deref() {
         Some(e) => validate::endpoint(e).ok_or("invalid endpoint override")?,
         None => validate::endpoint(&p.endpoint).ok_or("profile endpoint invalid")?,
     };
     let addr = p.v4_address().ok_or("no IPv4 address")?;
     let addr = if addr.contains('/') { addr.to_string() } else { format!("{addr}/32") };
-    Ok(vec![
-        Op::Section { section: WG_IF.into(), stype: "interface".into() },
-        Op::set(WG_IF, "proto", "wireguard"),
-        Op::set(WG_IF, "private_key", p.private_key.clone()),
-        Op::SetList { section: WG_IF.into(), option: "addresses".into(), values: vec![addr] },
-        Op::set(WG_IF, "mtu", st.mtu.to_string()),
-        Op::set(WG_IF, "fwmark", format!("{:#x}", policy::BYPASS_MARK)),
-        Op::set(WG_IF, "auto", if st.autostart { "1" } else { "0" }),
-        Op::set(WG_IF, "ipv6", "0"),
-        Op::Section { section: WG_PEER.into(), stype: format!("wireguard_{WG_IF}") },
-        Op::set(WG_PEER, "description", "Cloudflare WARP (CellCore)"),
-        Op::set(WG_PEER, "public_key", p.peer_public_key.clone()),
-        Op::set(WG_PEER, "endpoint_host", host),
-        Op::set(WG_PEER, "endpoint_port", port.to_string()),
-        Op::set(WG_PEER, "persistent_keepalive", st.keepalive.to_string()),
-        // Never let netifd add 0.0.0.0/0 to the main table: steering is ours.
-        Op::set(WG_PEER, "route_allowed_ips", "0"),
-        Op::SetList { section: WG_PEER.into(), option: "allowed_ips".into(), values: vec!["0.0.0.0/0".into()] },
-    ])
+    Ok(WarpWgConfig {
+        private_key: p.private_key.clone(),
+        address_v4: addr,
+        mtu: st.mtu,
+        fwmark: policy::BYPASS_MARK,
+        peer_public_key: p.peer_public_key.clone(),
+        endpoint_host: host,
+        endpoint_port: port,
+        keepalive: st.keepalive,
+        autostart: st.autostart,
+    })
 }
 
-/// uci ops for /etc/config/firewall: an outbound-only zone with masquerade
-/// and MSS clamping, plus lan→warp forwarding (it only matters once policy
-/// `lan` actually routes LAN traffic into the tunnel).
-pub fn firewall_ops() -> Vec<Op> {
-    vec![
-        Op::Section { section: FW_ZONE.into(), stype: "zone".into() },
-        Op::set(FW_ZONE, "name", WG_IF),
-        Op::SetList { section: FW_ZONE.into(), option: "network".into(), values: vec![WG_IF.into()] },
-        Op::set(FW_ZONE, "input", "REJECT"),
-        Op::set(FW_ZONE, "output", "ACCEPT"),
-        Op::set(FW_ZONE, "forward", "REJECT"),
-        Op::set(FW_ZONE, "masq", "1"),
-        Op::set(FW_ZONE, "mtu_fix", "1"),
-        Op::Section { section: FW_FWD.into(), stype: "forwarding".into() },
-        Op::set(FW_FWD, "src", "lan"),
-        Op::set(FW_FWD, "dest", WG_IF),
-    ]
+async fn apply_wg_interface_up(cfg: &WarpWgConfig) -> Result<(), String> {
+    if cfg.private_key.is_empty() || cfg.peer_public_key.is_empty() || cfg.address_v4.is_empty() {
+        return Err("WARP WireGuard configuration is incomplete; install WARP first".into());
+    }
+    if !device_present() {
+        run_ok("ip", &["link", "add", "dev", WG_IF, "type", "wireguard"], 10, KIB).await?;
+    }
+    let keyfile = paths().run.join("warp-privkey");
+    write_secret(&keyfile, cfg.private_key.as_bytes())?;
+    let keyfile_s = s(&keyfile);
+    let fwmark_s = format!("{:#x}", cfg.fwmark);
+    let endpoint_s = format!("{}:{}", cfg.endpoint_host, cfg.endpoint_port);
+    let keepalive_s = cfg.keepalive.to_string();
+    let wg_res = run_ok(
+        "wg",
+        &[
+            "set",
+            WG_IF,
+            "private-key",
+            &keyfile_s,
+            "fwmark",
+            &fwmark_s,
+            "peer",
+            &cfg.peer_public_key,
+            "endpoint",
+            &endpoint_s,
+            "allowed-ips",
+            "0.0.0.0/0",
+            "persistent-keepalive",
+            &keepalive_s,
+        ],
+        10,
+        16 * KIB,
+    )
+    .await;
+    let _ = std::fs::remove_file(&keyfile);
+    wg_res.map_err(|e| redact(&e, &[&cfg.private_key]))?;
+
+    let _ = run("ip", &["-4", "addr", "flush", "dev", WG_IF], ExecOpts::new(5, KIB)).await;
+    run_ok("ip", &["-4", "addr", "add", &cfg.address_v4, "dev", WG_IF], 5, KIB).await?;
+    let mtu_s = cfg.mtu.to_string();
+    run_ok("ip", &["link", "set", "dev", WG_IF, "mtu", &mtu_s, "up"], 5, KIB).await?;
+    Ok(())
 }
 
-async fn reload_network() -> Result<(), String> {
-    run_ok("ubus", &["call", "network", "reload"], 30, 64 * KIB).await.map(|_| ())
-}
-
-async fn reload_firewall() -> Result<(), String> {
-    let res = match run_ok("fw4", &["reload"], 60, 64 * KIB).await {
-        Ok(_) => Ok(()),
-        Err(e) if e.starts_with("spawn fw4:") => {
-            run_ok("fw3", &["reload"], 60, 64 * KIB).await.map(|_| ())
-        }
-        Err(e) => Err(e),
-    };
-    crate::dataplane::request_native_firewall_heal();
-    res
+async fn apply_wg_interface_down() -> Result<(), String> {
+    if !device_present() {
+        return Ok(());
+    }
+    run_ok("ip", &["link", "del", "dev", WG_IF], 10, KIB).await.map(|_| ())
 }
 
 pub async fn post_install(
@@ -699,37 +728,26 @@ pub async fn post_install(
         Ok(p) => p,
         Err(e) => return conflict(e),
     };
-    if crate::admin::firewall::change_pending() {
+    if crate::dataplane::firewall_nft::pending_revert_status().pending {
         return conflict("A firewall change is waiting for confirmation in Admin › Firewall; confirm or revert it first");
     }
-    let net_ops = match network_ops(&st, &profile) {
-        Ok(o) => o,
+    let wg_cfg = match build_wg_config(&st, &profile) {
+        Ok(c) => c,
         Err(e) => return bad(e),
     };
-    let net_snapshot = ucicfg::export("network").await.ok();
-    if let Err(e) = ucicfg::apply("network", None, net_ops).await {
+    if let Err(e) = save_wg_config(&wg_cfg) {
         return server(redact(&e, &[&profile.private_key]));
     }
-    tighten_network_config_perms();
-    if let Err(e) = ucicfg::apply("firewall", None, firewall_ops()).await {
-        if let Some(snap) = net_snapshot {
-            let _ = ucicfg::restore_snapshot("network", &snap).await;
-        }
-        return server(e);
-    }
-    let mut errors = Vec::new();
-    if let Err(e) = reload_network().await {
-        errors.push(e);
-    }
-    if let Err(e) = reload_firewall().await {
-        errors.push(e);
-    }
+    crate::dataplane::request_native_firewall_heal();
     st.installed = true;
     if let Err(e) = save_state(&st) {
         return server(e);
     }
-    if st.autostart {
-        let _ = run("ifup", &[WG_IF], ExecOpts::new(20, 16 * KIB)).await;
+    let mut errors = Vec::new();
+    if st.autostart
+        && let Err(e) = apply_wg_interface_up(&wg_cfg).await
+    {
+        errors.push(e);
     }
     audit(&ctx, format!("vpn: WARP interface installed (mtu {}, keepalive {}, autostart {})", st.mtu, st.keepalive, st.autostart));
     ok(serde_json::json!({ "status": "ok", "errors": errors }))
@@ -741,21 +759,33 @@ pub struct ConnReq {
 }
 
 pub async fn post_connection(State(ctx): State<HttpCtx>, Json(req): Json<ConnReq>) -> Response {
-    let prog = match req.action.as_str() {
-        "up" => "ifup",
-        "down" => "ifdown",
-        _ => return bad("action must be up or down"),
-    };
     let _g = mutate_lock().await;
-    if !load_state().installed {
+    let st = load_state();
+    if !st.installed {
         return conflict("Install the WARP interface first");
     }
-    let out = match run(prog, &[WG_IF], ExecOpts::new(20, 16 * KIB)).await {
-        Ok(o) => o,
-        Err(e) => return server(e),
-    };
-    if !out.ok() {
-        return server(out.err_summary(prog));
+    match req.action.as_str() {
+        "up" => {
+            let mut wg_cfg = load_wg_config();
+            if wg_cfg.private_key.is_empty() {
+                match build_profile(&st).and_then(|p| build_wg_config(&st, &p)) {
+                    Ok(c) => {
+                        let _ = save_wg_config(&c);
+                        wg_cfg = c;
+                    }
+                    Err(e) => return server(e),
+                }
+            }
+            if let Err(e) = apply_wg_interface_up(&wg_cfg).await {
+                return server(e);
+            }
+        }
+        "down" => {
+            if let Err(e) = apply_wg_interface_down().await {
+                return server(e);
+            }
+        }
+        _ => return bad("action must be up or down"),
     }
     // Withdraw/restore the steering route right away instead of on the next tick.
     let _ = tick(now_secs()).await;
@@ -778,14 +808,12 @@ higher latency, a Cloudflare egress IP instead of the carrier's (some sites and 
 carrier CGNAT/QoS no longer applies to individual flows, and inbound port forwards stop working for that traffic. \
 If the tunnel fails, traffic falls back to the normal cellular path within about 3 minutes.";
 
-/// Exit node configured in Tailscale (uci mirror); WARP `lan` and a
+/// Exit node configured in `/etc/cellcore/tailscale.json`; WARP `lan` and a
 /// Tailscale exit node both claim the default route.
 async fn tailscale_exit_node() -> Option<String> {
-    run_ok("uci", &["-q", "get", "tailscale.settings.exit_node"], 5, KIB)
-        .await
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    let node = super::tailscale::load_settings().exit_node;
+    let trimmed = node.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 pub async fn post_policy(State(ctx): State<HttpCtx>, Json(req): Json<PolicyReq>) -> Response {
@@ -867,7 +895,7 @@ pub async fn post_remove(
         return r;
     }
     let _g = mutate_lock().await;
-    if crate::admin::firewall::change_pending() {
+    if crate::dataplane::firewall_nft::pending_revert_status().pending {
         return conflict("A firewall change is waiting for confirmation in Admin › Firewall; confirm or revert it first");
     }
     let mut st = load_state();
@@ -879,16 +907,11 @@ pub async fn post_remove(
     }
     let table = st.table.to_string();
     let _ = run("ip", &["-4", "route", "flush", "table", &table], ExecOpts::new(5, KIB)).await;
-    let _ = run("ifdown", &[WG_IF], ExecOpts::new(20, 16 * KIB)).await;
-    let del = |sec: &str| Op::Delete { section: sec.into(), option: None };
-    if let Err(e) = ucicfg::apply("network", None, vec![del(WG_IF), del(WG_PEER)]).await {
+    if let Err(e) = apply_wg_interface_down().await {
         errors.push(e);
     }
-    if let Err(e) = ucicfg::apply("firewall", None, vec![del(FW_ZONE), del(FW_FWD)]).await {
-        errors.push(e);
-    }
-    let _ = reload_network().await;
-    let _ = reload_firewall().await;
+    let _ = std::fs::remove_file(super::etc_cellcore_path("warp.json"));
+    crate::dataplane::request_native_firewall_heal();
     st.installed = false;
     if req.delete_account {
         if let Some(d) = st.teams.as_ref()
@@ -914,17 +937,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tightens_etc_config_network_to_0600_for_warp_private_key() {
+    fn persists_warp_wg_config_at_0600_json() {
         use std::os::unix::fs::PermissionsExt;
-        let sbx = crate::paths::TestSandbox::new("warp-net-perms");
-        let p = sbx.write("/etc/config/network", "config interface 'warp'\n\toption private_key 'secret'\n");
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
-
+        let sbx = crate::paths::TestSandbox::new("warp-wg-json");
+        let cfg = WarpWgConfig {
+            private_key: "secret-key".into(),
+            address_v4: "172.16.0.2/32".into(),
+            mtu: 1280,
+            fwmark: policy::BYPASS_MARK,
+            peer_public_key: "peer-pub".into(),
+            endpoint_host: "engage.cloudflareclient.com".into(),
+            endpoint_port: 2408,
+            keepalive: 25,
+            autostart: true,
+        };
         crate::paths::TEST_ENV.sync_scope(sbx.env(), || {
-            tighten_network_config_perms();
+            save_wg_config(&cfg).unwrap();
+            assert_eq!(load_wg_config(), cfg);
+            let p = crate::paths::p(WARP_WG_CONFIG_PATH);
+            let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "/etc/cellcore/warp.json must be 0600");
         });
-        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "/etc/config/network with WARP private_key must be 0600");
     }
 
     #[test]

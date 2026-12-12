@@ -180,10 +180,8 @@ mod tests {
         for (m, p) in [
             (Method::POST, "/api/v1/system/password"),
             (Method::POST, "/api/v1/modem/imei"),
-            (Method::PUT, "/api/v1/admin/cron"),
-            (Method::POST, "/api/v1/admin/software/install"),
+            (Method::GET, "/api/v1/admin/access"),
             (Method::POST, "/api/v1/admin/access/keys"),
-            (Method::GET, "/api/v1/admin/backup"),
             (Method::POST, "/api/v1/system/ota"),
             (Method::POST, "/api/v1/vpn/tailscale/settings"),
             (Method::GET, "/api/v1/security/tokens"),
@@ -232,6 +230,8 @@ mod tests {
             ("/api/v1/system/config-backup", include_str!("appbackup.rs")),
             ("", include_str!("vpn/mod.rs")),
             ("", include_str!("dataplane/config.rs")),
+            ("", include_str!("dataplane/firewall_nft.rs")),
+            ("", include_str!("dataplane/dhcp_lan.rs")),
         ];
         let mut out = Vec::new();
         for (prefix, src) in sources {
@@ -253,6 +253,7 @@ mod tests {
                 };
                 let body = chunk.split(".route(").next().unwrap_or(chunk);
                 let body = body.split("\n        .").next().unwrap_or(body);
+                let body = body.split("\n}").next().unwrap_or(body);
                 for (needle, m) in [
                     ("get(", Method::GET),
                     ("post(", Method::POST),
@@ -275,7 +276,7 @@ mod tests {
         use crate::tokens::{READ_ALLOW, READ_DENY, RW_MUTATE, SESSION_ONLY, SESSION_ONLY_MUTATE, is_session_only, token_may_access};
         let routes = declared_routes();
         assert!(routes.len() > 80, "route scan found only {}", routes.len());
-        for must in ["/api/v1/metrics", "/api/v1/notify", "/api/v1/failover/config", "/api/v1/admin/cron", "/api/v1/admin/software/install", "/api/v1/modem/at", "/api/v1/system/config-backup/apply", "/api/v1/security/tokens/{id}", "/api/v1/system/password", "/api/v1/vpn/warp", "/api/v1/vpn/warp/teams", "/api/v1/vpn/warp/policy", "/api/v1/vpn/tailscale/settings", "/api/v1/vpn/packages"] {
+        for must in ["/api/v1/metrics", "/api/v1/notify", "/api/v1/failover/config", "/api/v1/cellular/capabilities", "/api/v1/dataplane/firewall", "/api/v1/dataplane/lan", "/api/v1/admin/access", "/api/v1/modem/at", "/api/v1/system/config-backup/apply", "/api/v1/security/tokens/{id}", "/api/v1/system/password", "/api/v1/vpn/warp", "/api/v1/vpn/warp/teams", "/api/v1/vpn/warp/policy", "/api/v1/vpn/tailscale/settings", "/api/v1/vpn/packages"] {
             assert!(routes.iter().any(|(_, p)| p == must), "scan missed {must}");
         }
         let is_get = |p: &str| routes.iter().any(|(m, rp)| *m == Method::GET && rp == p);
@@ -360,6 +361,7 @@ mod tests {
             "/api/v1/bootstrap",
             "/api/v1/metrics",
             "/api/v1/failover",
+            "/api/v1/cellular/capabilities",
             "/api/v1/cellular/tower-finder",
             "/api/v1/vpn/cloudflared",
             "/api/v1/modem/at/classify?command=AT%2BCSQ",
@@ -371,8 +373,9 @@ mod tests {
             "/api/v1/modem/secrets",
             "/api/v1/events",
             "/api/v1/notify",
-            "/api/v1/admin/services/rc-local",
-            "/api/v1/admin/software/feeds",
+            "/api/v1/dataplane/lan",
+            "/api/v1/dataplane/firewall",
+            "/api/v1/admin/access",
             "/api/v1/system/ota",
         ] {
             assert_eq!(
@@ -385,6 +388,8 @@ mod tests {
         assert_eq!(send(&t, Method::GET, "/api/v1/modem/secrets", &[("authorization", &h(&rw))], "", PEER).await.0, StatusCode::OK);
         assert_eq!(send(&t, Method::GET, "/api/v1/events", &[("authorization", &h(&rw))], "", PEER).await.0, StatusCode::OK);
         assert_eq!(send(&t, Method::GET, "/api/v1/notify", &[("authorization", &h(&rw))], "", PEER).await.0, StatusCode::OK);
+        assert_eq!(send(&t, Method::GET, "/api/v1/dataplane/lan", &[("authorization", &h(&rw))], "", PEER).await.0, StatusCode::OK);
+        assert_eq!(send(&t, Method::GET, "/api/v1/dataplane/firewall", &[("authorization", &h(&rw))], "", PEER).await.0, StatusCode::OK);
 
         // Creating an rw token without expiresInDays via HTTP defaults to 90 days.
         let sess = t.auth.create_session().await.unwrap();
@@ -590,7 +595,7 @@ mod tests {
                     (Method::POST, "/api/v1/security/tokens"),
                     (Method::DELETE, "/api/v1/security/tokens/0123456789abcdef"),
                     (Method::POST, "/api/v1/modem/refresh"),
-                    (Method::PUT, "/api/v1/admin/cron"),
+                    (Method::PUT, "/api/v1/dataplane/lan"),
                 ] {
                     let (status, v) = send(
                         &t,

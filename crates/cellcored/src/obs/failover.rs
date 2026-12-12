@@ -784,8 +784,8 @@ pub async fn check_deferred_reboot(state: &AppState, now: u64) {
             state.push_daemon_log("Running deferred scheduled reboot (link back in standby)");
             super::set_boot_reason("deferred scheduled reboot");
             crate::telemetry::flush_persistent_state(state).await;
-            let _ = crate::uci::run_cmd("sync", &[], Duration::from_secs(3)).await;
-            let _ = crate::uci::run_cmd("/sbin/reboot", &[], Duration::from_secs(3)).await;
+            let _ = crate::proc_exec::run_cmd("sync", &[], Duration::from_secs(3)).await;
+            let _ = crate::proc_exec::run_cmd("/sbin/reboot", &[], Duration::from_secs(3)).await;
         }
     }
 }

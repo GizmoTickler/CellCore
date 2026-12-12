@@ -8,11 +8,11 @@ type ButtonVariant = "primary" | "secondary" | "ghost" | "danger" | "link";
 type ButtonSize = "sm" | "md" | "lg";
 
 const BTN: Record<ButtonVariant, string> = {
-  primary: "qm-btn-primary",
+  primary: "og-btn-primary",
   secondary: "",
-  ghost: "qm-btn-ghost",
-  danger: "qm-btn-danger",
-  link: "qm-btn-link",
+  ghost: "og-btn-ghost",
+  danger: "og-btn-danger",
+  link: "og-btn-link",
 };
 
 /**
@@ -39,7 +39,7 @@ export function Button({
       disabled={disabled || loading}
       aria-busy={loading || undefined}
       data-danger={destructive ? "" : undefined}
-      className={cn("qm-btn", BTN[variant], size === "sm" && "qm-btn-sm", size === "lg" && "qm-btn-lg", iconOnly && "qm-btn-icon", className)}
+      className={cn("og-btn", BTN[variant], size === "sm" && "og-btn-sm", size === "lg" && "og-btn-lg", iconOnly && "og-btn-icon", className)}
       {...rest}
     >
       {loading && <Loader2 className="h-4 w-4 animate-spin" aria-hidden />}
@@ -51,19 +51,19 @@ export function Button({
 /* ───────── Text inputs ───────── */
 
 export function Input({ className, ...rest }: React.InputHTMLAttributes<HTMLInputElement>) {
-  return <input className={cn("qm-input", className)} {...rest} />;
+  return <input className={cn("og-input", className)} {...rest} />;
 }
 
 export function Select({ className, children, ...rest }: React.SelectHTMLAttributes<HTMLSelectElement>) {
   return (
-    <select className={cn("qm-input", className)} {...rest}>
+    <select className={cn("og-input", className)} {...rest}>
       {children}
     </select>
   );
 }
 
 export function Textarea({ className, ...rest }: React.TextareaHTMLAttributes<HTMLTextAreaElement>) {
-  return <textarea className={cn("qm-input", className)} {...rest} />;
+  return <textarea className={cn("og-input", className)} {...rest} />;
 }
 
 /**
@@ -91,18 +91,18 @@ export function Field({
 }) {
   const Label = htmlFor ? "label" : "div";
   return (
-    <div className={cn("qm-field", className)}>
+    <div className={cn("og-field", className)}>
       <div>
-        <Label {...(htmlFor ? { htmlFor } : {})} className="qm-field-label block">
+        <Label {...(htmlFor ? { htmlFor } : {})} className="og-field-label block">
           {label}
-          {edited && <span className="qm-badge ml-2 align-[1px]" data-tone="info">Edited</span>}
+          {edited && <span className="og-badge ml-2 align-[1px]" data-tone="info">Edited</span>}
         </Label>
-        {hint && <div className="qm-field-hint">{hint}</div>}
+        {hint && <div className="og-field-hint">{hint}</div>}
       </div>
       <div className="min-w-0">
         {children}
         {error && (
-          <div className="qm-field-error" id={htmlFor ? `${htmlFor}-error` : undefined} role="alert">
+          <div className="og-field-error" id={htmlFor ? `${htmlFor}-error` : undefined} role="alert">
             {error}
           </div>
         )}
@@ -139,7 +139,7 @@ export function Switch({
       aria-describedby={description ? `${id}-d` : undefined}
       disabled={disabled}
       onClick={() => !disabled && onChange(!checked)}
-      className="qm-switch qm-hit"
+      className="og-switch og-hit"
     />
   );
   if (!label && !description) return control;
@@ -163,14 +163,14 @@ export function Switch({
 }
 
 export function Checkbox({ className, ...rest }: Omit<React.InputHTMLAttributes<HTMLInputElement>, "type">) {
-  return <input type="checkbox" className={cn("qm-check", className)} {...rest} />;
+  return <input type="checkbox" className={cn("og-check", className)} {...rest} />;
 }
 
 /** A checkbox drawn as a labelled key, for sets like radio bands. */
 export function Chip({ children, className, ...rest }: Omit<React.InputHTMLAttributes<HTMLInputElement>, "type">) {
   return (
-    <label className={cn("qm-chip", className)}>
-      <input type="checkbox" className="qm-check" {...rest} />
+    <label className={cn("og-chip", className)}>
+      <input type="checkbox" className="og-check" {...rest} />
       {children}
     </label>
   );
@@ -216,7 +216,7 @@ export function SegmentedTabs<T extends string>({
 }) {
   const { refs, onKeyDown, tabIndex } = useRoving(options, value, onChange);
   return (
-    <div role="radiogroup" aria-label={ariaLabel} className={cn("qm-seg", className)} data-stretch={stretch ? "" : undefined}>
+    <div role="radiogroup" aria-label={ariaLabel} className={cn("og-seg", className)} data-stretch={stretch ? "" : undefined}>
       {options.map((o, i) => (
         <button
           key={o.id}
@@ -232,7 +232,7 @@ export function SegmentedTabs<T extends string>({
         >
           {o.icon}
           {o.label}
-          {o.badge != null && <span className="qm-fig text-2xs opacity-80">{o.badge}</span>}
+          {o.badge != null && <span className="og-fig text-2xs opacity-80">{o.badge}</span>}
         </button>
       ))}
     </div>
@@ -256,7 +256,7 @@ export function Tabs<T extends string>({
   const { refs, onKeyDown, tabIndex } = useRoving(options, value, onChange);
   return (
     <ScrollRow className={className}>
-      <div role="tablist" aria-label={ariaLabel} className="qm-tabs">
+      <div role="tablist" aria-label={ariaLabel} className="og-tabs">
       {options.map((o, i) => (
         <button
           key={o.id}
@@ -271,7 +271,7 @@ export function Tabs<T extends string>({
           onKeyDown={(e) => onKeyDown(e, i)}
         >
           {o.label}
-          {o.badge != null && <span className="qm-fig ml-1.5 text-2xs text-muted">{o.badge}</span>}
+          {o.badge != null && <span className="og-fig ml-1.5 text-2xs text-muted">{o.badge}</span>}
         </button>
       ))}
       </div>
@@ -305,7 +305,7 @@ export function ScrollRow({ children, className }: { children: React.ReactElemen
     };
   }, []);
   return (
-    <div ref={ref} className={cn("qm-scrollrow", className)} data-more-l={more.l ? "" : undefined} data-more-r={more.r ? "" : undefined}>
+    <div ref={ref} className={cn("og-scrollrow", className)} data-more-l={more.l ? "" : undefined} data-more-r={more.r ? "" : undefined}>
       {children}
     </div>
   );
@@ -332,7 +332,7 @@ export function CopyButton({ value, label, className }: { value: string; label?:
       onClick={handleCopy}
       title={copied ? "Copied" : `Copy ${label ?? "value"}`}
       aria-label={copied ? "Copied" : `Copy ${label ?? "value"}`}
-      className={cn("qm-hit inline-flex shrink-0 items-center gap-1 rounded-tag px-1 py-0.5 text-2xs font-medium text-muted hover:bg-fill hover:text-ink", className)}
+      className={cn("og-hit inline-flex shrink-0 items-center gap-1 rounded-tag px-1 py-0.5 text-2xs font-medium text-muted hover:bg-fill hover:text-ink", className)}
     >
       {copied ? <Check className="h-3.5 w-3.5 text-good-ink" aria-hidden /> : <Copy className="h-3.5 w-3.5" aria-hidden />}
       {label && <span>{copied ? "Copied" : label}</span>}

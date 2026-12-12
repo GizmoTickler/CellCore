@@ -1,24 +1,28 @@
 import React, { useEffect, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { Command, LogOut, Moon, RefreshCw, ShieldAlert, Sun } from "lucide-react";
 import { BrandMark, Menu } from "@/components/ui";
-import { exitSafeMode, logoutSession, refreshModem } from "@/lib/api";
+import { exitSafeMode, getCellularCapabilities, logoutSession, refreshModem } from "@/lib/api";
 import { NAV } from "@/lib/nav";
 import { cn } from "@/lib/utils";
 import { useAuthStore } from "@/stores/auth-store";
 import { useGatewayStore } from "@/stores/gateway-store";
 import { useObsStore } from "@/stores/obs-store";
-import { navigate, type Section } from "@/stores/route-store";
+import { useReconnectStore } from "@/stores/reconnect-store";
+import { navigate, useRouteStore, type Section } from "@/stores/route-store";
 import { useThemeStore } from "@/stores/theme-store";
 import { useToastStore } from "@/stores/toast-store";
 import { useWsStore } from "@/stores/ws-store";
 import { CommandIntentPalette } from "./CommandIntentPalette";
 import { CommitConfirmBanner } from "./CommitConfirmBanner";
 import { ConsolePillTray, type TrayTab } from "./ConsolePillTray";
+import { FailoverOverrideSheet } from "./FailoverOverrideSheet";
 import { StatusPill } from "./OrbitalPrimitives";
 import { TotpStepUpSheet } from "./TotpStepUpSheet";
 
 export function OrbitalShell({ route, children }: { route: Section; children: React.ReactNode }) {
   const modem = useWsStore((s) => s.modem);
+  const wsVersion = useWsStore((s) => s.version);
   const wsConnected = useWsStore((s) => s.status === "connected");
   const failover = useObsStore((s) => s.failover);
   const safeMode = useGatewayStore((s) => s.safeMode);
@@ -27,10 +31,26 @@ export function OrbitalShell({ route, children }: { route: Section; children: Re
   const themeMode = useThemeStore((s) => s.theme);
   const toggleTheme = useThemeStore((s) => s.toggleTheme);
   const pushToast = useToastStore((s) => s.push);
+  const routeSub = useRouteStore((s) => s.sub);
 
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [trayOpen, setTrayOpen] = useState(false);
   const [trayTab, setTrayTab] = useState<TrayTab>("at");
+
+  const capsQ = useQuery({
+    queryKey: ["cellular-capabilities"],
+    queryFn: getCellularCapabilities,
+    staleTime: 300_000,
+    retry: false,
+  });
+
+  useEffect(() => {
+    if (route !== "/" || !routeSub) return;
+    if (routeSub === "tray-at") { setTrayTab("at"); setTrayOpen(true); }
+    else if (routeSub === "tray-events") { setTrayTab("events"); setTrayOpen(true); }
+    else if (routeSub === "tray-speedtest") { setTrayTab("speedtest"); setTrayOpen(true); }
+    else if (routeSub === "tray-diag") { setTrayTab("diag"); setTrayOpen(true); }
+  }, [route, routeSub]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -44,7 +64,11 @@ export function OrbitalShell({ route, children }: { route: Section; children: Re
   }, []);
 
   const hostname = typeof window !== "undefined" ? window.location.hostname : "cellcore";
-  const model = modem?.identity?.model || "RM551E-GL";
+  const mfr = capsQ.data?.manufacturer || modem?.identity?.manufacturer || "";
+  const rawModel = capsQ.data?.model || modem?.identity?.model || "Modem";
+  const model = mfr && !rawModel.toLowerCase().includes(mfr.toLowerCase()) ? `${mfr} ${rawModel}` : rawModel;
+  const appVer = capsQ.data?.version || wsVersion || (typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "4.2.0");
+  const verLabel = appVer.startsWith("v") ? appVer : `v${appVer}`;
   const rat = modem?.serving?.rat || (wsConnected ? "SEARCH" : "OFFLINE");
   const caCount = modem?.carriers?.length ?? 0;
   const failoverRole = failover?.active ? "ACTIVE" : "STANDBY";
@@ -81,7 +105,7 @@ export function OrbitalShell({ route, children }: { route: Section; children: Re
             >
               <BrandMark className="h-5 w-5" />
               <span className="truncate text-xs font-semibold tracking-[-0.01em] text-ink">
-                CellCore v4.1
+                CellCore {verLabel}
                 <span className="hidden text-muted sm:inline"> · {hostname} · {model}</span>
               </span>
             </a>
@@ -196,6 +220,10 @@ export function OrbitalShell({ route, children }: { route: Section; children: Re
                 void exitSafeMode()
                   .then((res) => {
                     useGatewayStore.getState().ingest({ safeMode: { ...safeMode, active: false }, ...res });
+                    useReconnectStore.getState().begin({
+                      title: "Exiting safe mode",
+                      detail: "Re-enabling full daemon telemetry and radio control loops.",
+                    });
                     pushToast("Exited safe mode", "success");
                   })
                   .catch((e) => pushToast("Could not exit safe mode", "error", String(e)))
@@ -234,6 +262,7 @@ export function OrbitalShell({ route, children }: { route: Section; children: Re
         }}
       />
       <TotpStepUpSheet />
+      <FailoverOverrideSheet />
     </div>
   );
 }

@@ -66,6 +66,13 @@ impl TlvWriter {
         self
     }
 
+    pub fn push_u64(&mut self, tag: u8, v: u64) -> &mut Self {
+        self.buf.push(tag);
+        self.buf.extend_from_slice(&8u16.to_le_bytes());
+        self.buf.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+
     pub fn push_str(&mut self, tag: u8, s: &str) -> Result<&mut Self, QmiError> {
         self.push_bytes(tag, s.as_bytes())
     }
@@ -160,6 +167,13 @@ pub fn read_u16_le(tlvs: &[(u8, Vec<u8>)], tag: u8) -> Option<u16> {
 pub fn read_u32_le(tlvs: &[(u8, Vec<u8>)], tag: u8) -> Option<u32> {
     find_tlv(tlvs, tag).and_then(|v| {
         (v.len() >= 4).then(|| u32::from_le_bytes([v[0], v[1], v[2], v[3]]))
+    })
+}
+
+pub fn read_u64_le(tlvs: &[(u8, Vec<u8>)], tag: u8) -> Option<u64> {
+    find_tlv(tlvs, tag).and_then(|v| {
+        (v.len() >= 8)
+            .then(|| u64::from_le_bytes([v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]]))
     })
 }
 

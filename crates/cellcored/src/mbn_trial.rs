@@ -16,7 +16,13 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{parsers::parse_mbn_list, revert::Trial, smd::Priority, state::AppState};
+use crate::{
+    parsers::{MbnProfile, parse_mbn_list},
+    qmi::{SVC_PDC, pdc, qrtr},
+    revert::Trial,
+    smd::Priority,
+    state::AppState,
+};
 
 /// The MBN state that a trial records and restores.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -73,9 +79,197 @@ impl MbnAction {
     }
 }
 
-/// Read the MBN list and AutoSel. `Err` when the modem does not answer both,
-/// or reports no profiles at all (a modem that is still starting up).
+async fn open_pdc_client() -> Result<(std::sync::Arc<qrtr::QrtrServiceClient>, tokio::sync::mpsc::Receiver<crate::qmi::QmiIndication>), String> {
+    let bus = qrtr::shared_bus().map_err(|e| format!("QRTR bus unavailable: {e}"))?;
+    let (ind_tx, ind_rx) = tokio::sync::mpsc::channel(16);
+    let client = bus
+        .open_service(SVC_PDC, "PDC-mbn", ind_tx, Duration::from_secs(3))
+        .await
+        .map_err(|e| format!("QMI PDC service unavailable: {e}"))?;
+    Ok((client, ind_rx))
+}
+
+async fn resolve_pdc_config_name(
+    client: &dyn crate::qmi::QmiClient,
+    ind_rx: &mut tokio::sync::mpsc::Receiver<crate::qmi::QmiIndication>,
+    id: &[u8],
+    fallback_hex: &str,
+    token: u32,
+) -> (String, String) {
+    match pdc::get_config_info(client, ind_rx, pdc::PDC_CONFIG_TYPE_SOFTWARE, id, token).await {
+        Ok(info) => {
+            let name = info
+                .description
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| fallback_hex.to_string());
+            let version = info
+                .version
+                .map(|v| format!("0x{v:08X}"))
+                .unwrap_or_default();
+            (name, version)
+        }
+        Err(_) => (fallback_hex.to_string(), String::new()),
+    }
+}
+
+/// List software MBN profiles over pure-Rust `AF_QIPCRTR` `QMI_PDC` (`0x24`).
+/// Returns `Err` when `QMI_PDC` is unavailable so callers can fall back to `AT+QMBNCFG`.
+pub async fn list_profiles_pdc() -> Result<Vec<MbnProfile>, String> {
+    let (client, mut ind_rx) = open_pdc_client().await?;
+    let listed = pdc::list_configs(client.as_ref(), &mut ind_rx, pdc::PDC_CONFIG_TYPE_SOFTWARE, 1)
+        .await
+        .map_err(|e| format!("PDC list_configs: {e}"))?;
+    if listed.is_empty() {
+        return Err("QMI PDC reported no software MBN configs".into());
+    }
+    let selected = pdc::get_selected_config(client.as_ref(), &mut ind_rx, pdc::PDC_CONFIG_TYPE_SOFTWARE, 2)
+        .await
+        .map_err(|e| format!("PDC get_selected_config: {e}"))?;
+    let mut profiles = Vec::with_capacity(listed.len());
+    for (idx, cfg) in listed.iter().enumerate() {
+        let token = 10u32.saturating_add(idx as u32);
+        let (name, version) = resolve_pdc_config_name(
+            client.as_ref(),
+            &mut ind_rx,
+            &cfg.id,
+            &cfg.id_hex,
+            token,
+        )
+        .await;
+        let is_active = selected.active_id.as_deref() == Some(cfg.id.as_slice());
+        let is_selected = selected.pending_id.as_deref() == Some(cfg.id.as_slice())
+            || (selected.pending_id.is_none() && is_active);
+        profiles.push(MbnProfile {
+            index: idx as i32,
+            selected: is_selected,
+            activated: is_active,
+            name,
+            version,
+            date: String::new(),
+        });
+    }
+    Ok(profiles)
+}
+
+async fn pdc_read_snapshot(app: &AppState) -> Result<MbnSnapshot, String> {
+    let (client, mut ind_rx) = open_pdc_client().await?;
+    let listed = pdc::list_configs(client.as_ref(), &mut ind_rx, pdc::PDC_CONFIG_TYPE_SOFTWARE, 1)
+        .await
+        .map_err(|e| format!("PDC list_configs: {e}"))?;
+    if listed.is_empty() {
+        return Err("QMI PDC reported no MBN profiles".into());
+    }
+    let sel = pdc::get_selected_config(client.as_ref(), &mut ind_rx, pdc::PDC_CONFIG_TYPE_SOFTWARE, 2)
+        .await
+        .map_err(|e| format!("PDC get_selected_config: {e}"))?;
+
+    let activated = match (sel.active_id.as_deref(), sel.active_id_hex.as_deref()) {
+        (Some(id), Some(hex_id)) => {
+            resolve_pdc_config_name(client.as_ref(), &mut ind_rx, id, hex_id, 3)
+                .await
+                .0
+        }
+        _ => String::new(),
+    };
+    let selected = match (sel.pending_id.as_deref(), sel.pending_id_hex.as_deref()) {
+        (Some(id), Some(hex_id)) => {
+            resolve_pdc_config_name(client.as_ref(), &mut ind_rx, id, hex_id, 4)
+                .await
+                .0
+        }
+        _ => activated.clone(),
+    };
+    // AutoSel is a Quectel AT-only knob; query it best-effort without failing PDC reads.
+    let auto_sel = app
+        .smd
+        .exec("AT+QMBNCFG=\"AutoSel\"", Priority::Interactive, Duration::from_secs(3))
+        .await
+        .ok()
+        .filter(|r| r.ok)
+        .and_then(|r| parse_autosel(&r.body))
+        .unwrap_or(false);
+
+    Ok(MbnSnapshot {
+        auto_sel,
+        selected,
+        activated,
+    })
+}
+
+async fn pdc_select_and_activate(name: &str) -> Result<String, String> {
+    let (client, mut ind_rx) = open_pdc_client().await?;
+    let listed = pdc::list_configs(client.as_ref(), &mut ind_rx, pdc::PDC_CONFIG_TYPE_SOFTWARE, 1)
+        .await
+        .map_err(|e| format!("PDC list_configs: {e}"))?;
+
+    let mut matched_id: Option<Vec<u8>> = None;
+    for (idx, cfg) in listed.iter().enumerate() {
+        if cfg.id_hex.eq_ignore_ascii_case(name) {
+            matched_id = Some(cfg.id.clone());
+            break;
+        }
+        let token = 10u32.saturating_add(idx as u32);
+        let (desc, _) = resolve_pdc_config_name(
+            client.as_ref(),
+            &mut ind_rx,
+            &cfg.id,
+            &cfg.id_hex,
+            token,
+        )
+        .await;
+        if desc.eq_ignore_ascii_case(name) {
+            matched_id = Some(cfg.id.clone());
+            break;
+        }
+    }
+    let id = matched_id.ok_or_else(|| format!("PDC config '{name}' not found"))?;
+    pdc::set_selected_config(client.as_ref(), pdc::PDC_CONFIG_TYPE_SOFTWARE, &id, 100)
+        .await
+        .map_err(|e| format!("PDC set_selected_config: {e}"))?;
+    pdc::activate_config(client.as_ref(), pdc::PDC_CONFIG_TYPE_SOFTWARE, 101)
+        .await
+        .map_err(|e| format!("PDC activate_config: {e}"))?;
+    Ok(format!("QMI PDC selected and activated {name}"))
+}
+
+async fn pdc_deactivate() -> Result<String, String> {
+    let (client, _ind_rx) = open_pdc_client().await?;
+    pdc::deactivate_config(client.as_ref(), pdc::PDC_CONFIG_TYPE_SOFTWARE, 102)
+        .await
+        .map_err(|e| format!("PDC deactivate_config: {e}"))?;
+    Ok("QMI PDC deactivated software config".into())
+}
+
+/// Apply an MBN action, preferring pure-Rust `QMI_PDC` over `AF_QIPCRTR` and
+/// falling back to `AT+QMBNCFG` only when `QMI_PDC` is unavailable.
+pub async fn apply_action(app: &AppState, action: &MbnAction) -> Result<String, (bool, String)> {
+    match action {
+        MbnAction::Select(name) => {
+            if let Ok(msg) = pdc_select_and_activate(name).await {
+                return Ok(msg);
+            }
+        }
+        MbnAction::Deactivate => {
+            if let Ok(msg) = pdc_deactivate().await {
+                return Ok(msg);
+            }
+        }
+        MbnAction::AutoSel(_) => {}
+    }
+    let cmd = action.command();
+    match app.smd.exec(cmd.clone(), Priority::Interactive, Duration::from_secs(8)).await {
+        Ok(r) if r.ok => Ok(r.body),
+        Ok(r) => Err((false, format!("The modem refused {cmd}: {}", r.body.trim()))),
+        Err(e) => Err((true, format!("{cmd} was not confirmed by the modem: {e}"))),
+    }
+}
+
+/// Read the MBN list and AutoSel, preferring `QMI_PDC` over `AF_QIPCRTR` and
+/// falling back to `AT+QMBNCFG` when `QMI_PDC` is unavailable.
 pub async fn read(app: &AppState) -> Result<MbnSnapshot, String> {
+    if let Ok(snap) = pdc_read_snapshot(app).await {
+        return Ok(snap);
+    }
     let list = app
         .smd
         .exec("AT+QMBNCFG=\"List\"", Priority::Interactive, Duration::from_secs(5))
@@ -192,10 +386,9 @@ pub async fn revert_send(app: &AppState, trial: &Trial<MbnSnapshot>) -> MbnRever
     let mut sent = Vec::new();
     for a in cmds {
         let cmd = a.command();
-        match app.smd.exec(cmd.clone(), Priority::Interactive, Duration::from_secs(8)).await {
-            Ok(r) if r.ok => sent.push(cmd),
-            Ok(r) => return MbnRevert::Failed(format!("the modem refused {cmd}: {}", r.body.trim())),
-            Err(e) => return MbnRevert::Failed(format!("{cmd} was not confirmed by the modem: {e}")),
+        match apply_action(app, &a).await {
+            Ok(_) => sent.push(cmd),
+            Err((_, msg)) => return MbnRevert::Failed(msg),
         }
     }
     if cur.activated == want.activated {

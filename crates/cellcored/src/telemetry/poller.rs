@@ -14,7 +14,6 @@ use crate::{
     },
     smd::{AtResponse, Priority},
     state::{AppState, SignalHistoryPoint, format_now_hms, mono_ms},
-    uci::uci_get_blocking,
 };
 
 use super::*;
@@ -30,6 +29,9 @@ pub fn reset_compound_rf_cache() {
 /// Maximum age (seconds) of a QRTR `DataplaneSnapshot` for it to replace
 /// redundant `/dev/smd11` AT polling.
 pub(crate) const QRTR_FRESH_WINDOW_SECS: u64 = 30;
+/// Maximum age (milliseconds) of a `QrtrRadioSnapshot` for `AF_QIPCRTR` QMI
+/// to remain the primary source of truth even when a WebSocket UI viewer is attached.
+pub(crate) const QRTR_PRIMARY_FRESH_WINDOW_MS: u64 = 5_000;
 /// Active-watcher window (milliseconds) for UI / metrics / PHY requests.
 pub(crate) const UNWATCHED_WATCH_WINDOW_MS: u64 = 60_000;
 
@@ -47,6 +49,25 @@ pub(crate) fn qrtr_snapshot_is_fresh_at(
 
 pub(crate) fn qrtr_snapshot_is_fresh(dp: &crate::dataplane::DataplaneSnapshot) -> bool {
     qrtr_snapshot_is_fresh_at(dp, now_secs())
+}
+
+/// True when `QrtrRadioSnapshot` was updated within [`QRTR_PRIMARY_FRESH_WINDOW_MS`] (`< 5 s`)
+/// and carries live NAS telemetry, allowing QMI to serve as the primary source of truth
+/// even when `watched == true` (`0` AT commands/min for core RF/CA/4x4-MIMO polling).
+pub(crate) fn qrtr_radio_is_primary_fresh_at(
+    dp: &crate::dataplane::DataplaneSnapshot,
+    now_mono_ms: u64,
+    now_epoch_secs: u64,
+) -> bool {
+    if !dp.qrtr.available || (dp.nas_sys.is_none() && dp.nas_signal.is_none()) {
+        return false;
+    }
+    if dp.qrtr_radio.updated_at_ms > 0
+        && now_mono_ms.saturating_sub(dp.qrtr_radio.updated_at_ms) <= QRTR_PRIMARY_FRESH_WINDOW_MS
+    {
+        return true;
+    }
+    dp.updated_at > 0 && now_epoch_secs.saturating_sub(dp.updated_at) <= 5
 }
 
 /// True when a WebSocket viewer is connected or a metrics/UI/PHY scrape arrived
@@ -82,12 +103,27 @@ fn cfun_from_qrtr_operating_mode(op: Option<&str>, fallback: i32) -> i32 {
     }
 }
 
-/// Overlay fresh QRTR QMI NAS/DMS telemetry onto the cached `ModemSnapshot`
-/// when unwatched idle AT polling is skipped (`~0 AT/min`).
+/// Overlay fresh QRTR QMI NAS/DMS telemetry (including 4x4 MIMO `rx_chains`,
+/// CA `sccs`, serving cell identity, decoded bands/bandwidth, TX power, and
+/// timing advance) onto `ModemSnapshot` with zero AT commands.
 pub(crate) fn apply_qrtr_snapshot_to_modem(
     modem: &mut crate::state::ModemSnapshot,
     dp: &crate::dataplane::DataplaneSnapshot,
 ) {
+    let ext = crate::qmi::nas::latest_extended_radio();
+    apply_qrtr_snapshot_to_modem_with_ext(modem, dp, &ext);
+}
+
+pub(crate) fn apply_qrtr_snapshot_to_modem_with_ext(
+    modem: &mut crate::state::ModemSnapshot,
+    dp: &crate::dataplane::DataplaneSnapshot,
+    ext: &crate::qmi::nas::QrtrExtendedRadio,
+) {
+    use crate::qmi::nas::{
+        RADIO_IF_LTE, RADIO_IF_NR5G, decode_active_band_label, decode_bcd_plmn,
+        decode_dl_bandwidth_mhz,
+    };
+
     modem.updated_at = now_secs();
     modem.updated_mono_ms = mono_ms();
     modem.answering = Some(true);
@@ -95,20 +131,143 @@ pub(crate) fn apply_qrtr_snapshot_to_modem(
         dp.operating_mode.as_deref(),
         modem.identity.cfun,
     );
+    if modem.identity.manufacturer.is_empty()
+        && let Some(mfr) = ext.device_mfr.as_deref().filter(|s| !s.is_empty())
+    {
+        modem.identity.manufacturer = mfr.to_string();
+    }
+    if modem.identity.model.is_empty()
+        && let Some(mdl) = ext.device_model.as_deref().filter(|s| !s.is_empty())
+    {
+        modem.identity.model = mdl.to_string();
+    }
+    if modem.identity.revision.is_empty()
+        && let Some(rev) = ext
+            .device_rev
+            .as_deref()
+            .or(dp.device_rev.as_deref())
+            .filter(|s| !s.is_empty())
+    {
+        modem.identity.revision = rev.to_string();
+    }
 
     if let Some(sys) = dp.nas_sys.as_ref()
         && sys.registered
         && sys.rat != "none"
     {
         let sc = modem.serving.get_or_insert_with(ServingCellInfo::default);
+        let in_traffic = ext.tx_rx.as_ref().is_some_and(|t| t.in_traffic);
         if sc.state.is_empty() || sc.state.eq_ignore_ascii_case("SEARCH") {
-            sc.state = "NOCONN".into();
+            sc.state = if in_traffic { "CONNECT" } else { "NOCONN" }.into();
         }
-        if sc.rat.is_empty() || sc.rat == "UNKNOWN" {
-            sc.rat = match sys.rat {
-                "NR5G-NSA+SA" => "NR5G-SA".into(),
-                other => other.into(),
-            };
+        sc.rat = match sys.rat {
+            "NR5G-NSA+SA" => "NR5G-SA".into(),
+            other => other.into(),
+        };
+    }
+
+    // Populate serving cell identity, canonical band, bandwidth, and TX power.
+    if let Some(sc) = modem.serving.as_mut() {
+        let prefer_nr = sc.rat.starts_with("NR5G");
+        let primary_band = if prefer_nr {
+            dp.nas_bands
+                .iter()
+                .find(|b| b.radio_if == RADIO_IF_NR5G)
+                .or_else(|| dp.nas_bands.first())
+        } else {
+            dp.nas_bands
+                .iter()
+                .find(|b| b.radio_if == RADIO_IF_LTE)
+                .or_else(|| dp.nas_bands.first())
+        };
+        if let Some(b) = primary_band {
+            sc.band = b.band_label();
+            if sc.arfcn.is_none() || b.arfcn > 0 {
+                sc.arfcn = Some(i64::from(b.arfcn));
+            }
+            if let Some(bw) = b.bandwidth_mhz() {
+                sc.dl_bandwidth_mhz = Some(bw);
+            }
+        } else if let Some(band_str) = dp.qrtr_radio.band.as_deref().filter(|s| !s.is_empty()) {
+            sc.band = band_str.to_string();
+        }
+        if sc.dl_bandwidth_mhz.is_none() {
+            sc.dl_bandwidth_mhz = ext
+                .dl_bandwidth_mhz
+                .or_else(|| dp.qrtr_radio.bandwidth_raw.and_then(decode_dl_bandwidth_mhz));
+        }
+
+        if let Some(loc) = ext.cell_location.as_ref() {
+            if prefer_nr
+                && let Some(nr) = loc.nr5g.as_ref()
+            {
+                let (mcc, mnc) = decode_bcd_plmn(nr.plmn);
+                if !mcc.is_empty() {
+                    sc.mcc = mcc;
+                    sc.mnc = mnc;
+                }
+                sc.pci = Some(i32::from(nr.pci));
+                sc.arfcn = Some(i64::from(nr.nr_arfcn));
+                sc.tac = format!("{:06X}", nr.tac);
+                sc.cell_id = format!("{:X}", nr.global_cell_id);
+                if sc.band.is_empty()
+                    && let Some(b) = nr.band
+                {
+                    sc.band = decode_active_band_label(RADIO_IF_NR5G, b);
+                }
+                if let Some(v) = nr.rsrp_dbm {
+                    sc.rsrp = Some(f64::from(v));
+                }
+                if let Some(v) = nr.rsrq_db {
+                    sc.rsrq = Some(f64::from(v));
+                }
+                if let Some(v) = nr.sinr_db {
+                    sc.sinr = Some(f64::from(v));
+                }
+            } else if let Some(lte) = loc.lte.as_ref() {
+                let (mcc, mnc) = decode_bcd_plmn(lte.plmn);
+                if !mcc.is_empty() {
+                    sc.mcc = mcc;
+                    sc.mnc = mnc;
+                }
+                sc.pci = Some(i32::from(lte.pci));
+                sc.arfcn = Some(i64::from(lte.earfcn));
+                sc.tac = format!("{:04X}", lte.tac);
+                sc.cell_id = format!("{:X}", lte.global_cell_id);
+                if sc.band.is_empty()
+                    && let Some(b) = lte.band
+                {
+                    sc.band = decode_active_band_label(RADIO_IF_LTE, b);
+                }
+                if let Some(nr) = loc.nr5g.as_ref() {
+                    sc.nsa_nr5g_pci = Some(i32::from(nr.pci));
+                    sc.nsa_nr5g_arfcn = Some(i64::from(nr.nr_arfcn));
+                    if let Some(b) = nr.band {
+                        sc.nsa_nr5g_band = Some(decode_active_band_label(RADIO_IF_NR5G, b));
+                    }
+                }
+            }
+        } else {
+            if let Some(pci) = dp.qrtr_radio.pci {
+                sc.pci = Some(i32::from(pci));
+            }
+            if let Some(arfcn) = dp.qrtr_radio.arfcn {
+                sc.arfcn = Some(i64::from(arfcn));
+            }
+            if let Some(tac) = dp.qrtr_radio.tac {
+                sc.tac = format!("{tac:X}");
+            }
+            if let Some(cid) = dp.qrtr_radio.cell_id {
+                sc.cell_id = format!("{cid:X}");
+            }
+        }
+
+        if let Some(tx) = dp
+            .qrtr_radio
+            .tx_power_dbm
+            .or_else(|| ext.tx_rx.as_ref().and_then(|t| t.tx_power_dbm))
+        {
+            sc.tx_power = Some(f64::from(tx));
         }
     }
 
@@ -144,6 +303,90 @@ pub(crate) fn apply_qrtr_snapshot_to_modem(
             if let Some(v) = sig.nr5g_snr_db.filter(|&v| (-30.0..=60.0).contains(&v)) {
                 sc.nsa_nr5g_sinr = Some(f64::from(v));
             }
+        }
+    }
+
+    // Thread 4x4 MIMO per-antenna rx_chains[0..4] into MimoSignalData.
+    if ext.rx_chains.iter().any(|c| c.as_ref().is_some_and(|x| x.tuned)) {
+        let mut rsrp = Vec::with_capacity(4);
+        let mut rsrq = Vec::with_capacity(4);
+        let mut sinr = Vec::with_capacity(4);
+        for slot in &ext.rx_chains {
+            if let Some(ch) = slot.as_ref().filter(|x| x.tuned) {
+                rsrp.push(ch.rsrp_dbm.map(f64::from));
+                rsrq.push(ch.rsrq_db.map(f64::from));
+                sinr.push(ch.sinr_db.map(f64::from));
+            } else {
+                rsrp.push(None);
+                rsrq.push(None);
+                sinr.push(None);
+            }
+        }
+        modem.mimo = MimoSignalData {
+            rsrp,
+            rsrq,
+            sinr,
+            rat: ext.tx_rx.as_ref().map(|t| {
+                if t.radio_if == RADIO_IF_NR5G {
+                    "NR5G".to_string()
+                } else {
+                    "LTE".to_string()
+                }
+            }),
+        };
+    }
+
+    // Thread PCC + aggregated LTE/NR secondary carriers (sccs + multi-CC nas_bands).
+    if !dp.nas_bands.is_empty() || !ext.lte_sccs.is_empty() {
+        let mut carriers = Vec::new();
+        for (idx, b) in dp.nas_bands.iter().enumerate() {
+            carriers.push(crate::parsers::CarrierComponent {
+                role: if idx == 0 { "PCC".into() } else { "SCC".into() },
+                arfcn: i64::from(b.arfcn),
+                bandwidth_code: b.bandwidth_raw.unwrap_or(0) as i32,
+                bandwidth_mhz: b.bandwidth_mhz(),
+                band: b.band_label(),
+                pci: if idx == 0 {
+                    modem.serving.as_ref().and_then(|s| s.pci)
+                } else {
+                    None
+                },
+                pcell_state: Some(2),
+                ul_configured: idx == 0,
+                ..Default::default()
+            });
+        }
+        for scc in &ext.lte_sccs {
+            let dup = carriers
+                .iter()
+                .any(|c| c.arfcn == i64::from(scc.earfcn) && c.pci == Some(i32::from(scc.pci)));
+            if !dup {
+                carriers.push(crate::parsers::CarrierComponent {
+                    role: "SCC".into(),
+                    arfcn: i64::from(scc.earfcn),
+                    bandwidth_code: 0,
+                    bandwidth_mhz: None,
+                    band: decode_active_band_label(RADIO_IF_LTE, scc.band),
+                    pci: Some(i32::from(scc.pci)),
+                    pcell_state: Some(i32::from(scc.state)),
+                    ul_configured: false,
+                    ..Default::default()
+                });
+            }
+        }
+        if !carriers.is_empty() {
+            modem.carriers = carriers;
+        }
+    }
+
+    // Thread Timing Advance into TimeAdvanceInfo.
+    if let Some(ta) = ext.timing_advance {
+        let ta_i64 = i64::from(ta);
+        let meters = ta_i64.saturating_mul(78);
+        modem.time_advance.lte_ta = Some(ta_i64);
+        modem.time_advance.lte_meters = Some(meters);
+        if modem.time_advance.active_meters.is_none() {
+            modem.time_advance.active_meters = Some(meters);
         }
     }
 }
@@ -701,13 +944,12 @@ pub(crate) async fn refresh_modem_snapshot_tiered(
     let watched = has_active_watcher(state);
     let thermal_src = sysfs_thermal_source(watched).await;
     let sysfs_thermals_empty = thermal_src.is_empty();
+    let qrtr_primary_fresh = qrtr_radio_is_primary_fresh_at(&dp_snap, mono_ms(), now_secs());
 
-    // When native QRTR QMI telemetry is fresh and nobody is actively watching
-    // (ws_clients == 0 and no metrics/UI/PHY scrape within 60s), skip idle
-    // `/dev/smd11` AT polling completely (~0 AT/min) and update cached state
-    // directly from QRTR NAS/DMS + sysfs thermals.
-    if qrtr_fresh
-        && !watched
+    // Keep AF_QIPCRTR QMI as the primary source of truth whenever QrtrRadioSnapshot
+    // is healthy/fresh — EVEN WHEN `watched == true` (reducing watched-UI AT chatter
+    // to 0 AT commands/min for core RF/CA/4x4-MIMO telemetry).
+    if (qrtr_primary_fresh || qrtr_fresh)
         && priority == Priority::Telemetry
         && !init_urcs
         && !need_static
@@ -725,6 +967,7 @@ pub(crate) async fn refresh_modem_snapshot_tiered(
             None
         };
         let mut modem = state.modem.write().await;
+        let prev_fp = radio_fingerprint(modem.serving.as_ref(), &modem.carriers);
         apply_qrtr_snapshot_to_modem(&mut modem, &dp_snap);
         if !sysfs_thermals.is_empty() {
             modem.thermals = sysfs_thermals;
@@ -732,13 +975,20 @@ pub(crate) async fn refresh_modem_snapshot_tiered(
         if let Some(bearers) = native_bearers {
             modem.bearers = bearers;
         }
+        let radio_changed = radio_fingerprint(modem.serving.as_ref(), &modem.carriers) != prev_fp;
         let modem = modem.downgrade();
         crate::obs::events::on_snapshot(&modem);
+        let frame = (state.ws_tx.receiver_count() > 0)
+            .then(|| broadcast_rf_frame(&modem))
+            .flatten();
         drop(modem);
         state.rf_last_refresh_ms.store(mono_ms(), Ordering::Release);
+        if let Some(frame) = frame {
+            let _ = state.ws_tx.send(frame);
+        }
         return RfRefreshOutcome {
             tier: Some(tier),
-            radio_changed: false,
+            radio_changed,
         };
     }
 
@@ -1147,10 +1397,17 @@ pub(crate) async fn refresh_modem_snapshot_tiered(
     }
 
     if need_static {
-        let prev_imei = tokio::task::spawn_blocking(|| uci_get_blocking("cellcore.imei.previous"))
-            .await
-            .ok()
-            .flatten();
+        let prev_imei = tokio::task::spawn_blocking(|| {
+            let v: serde_json::Value = crate::state::load_json_or_default("/etc/cellcore/imei_backup.json");
+            v.get("previousImei")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        })
+        .await
+        .ok()
+        .flatten();
         let mut sec = state.secrets.write().await;
         let cgsn = parse_scalar_at_value(&get_resp("CGSN"), "+CGSN:");
         let imei_val = if cgsn.is_empty() {
@@ -1634,6 +1891,160 @@ mod qrtr_poller_tests {
         assert_eq!(sc.rsrp, Some(-86.0));
         assert_eq!(sc.rsrq, Some(-10.0));
         assert_eq!(sc.sinr, Some(21.5));
+    }
+
+    #[test]
+    fn qrtr_primary_fresh_5s_window_and_full_extended_telemetry_threading() {
+        let mut dp = crate::dataplane::DataplaneSnapshot::default();
+        dp.qrtr.available = true;
+        dp.updated_at = 1000;
+        dp.qrtr_radio.updated_at_ms = 50_000;
+        dp.operating_mode = Some("online".into());
+        dp.nas_sys = Some(crate::qmi::nas::SysInfoSnapshot {
+            registered: true,
+            nr5g_ps_attached: true,
+            rat: "NR5G-SA",
+            ..Default::default()
+        });
+        dp.nas_signal = Some(crate::qmi::nas::SignalInfoSnapshot {
+            nr5g_rsrp_dbm: Some(-84),
+            nr5g_rsrq_db: Some(-10),
+            nr5g_snr_db: Some(22.5),
+            ..Default::default()
+        });
+        // Canonical libqmi QmiNasActiveBand: 259 -> n41, 262 -> n66; DL BW 16 -> 90 MHz, 9 -> 20 MHz
+        dp.nas_bands = vec![
+            crate::qmi::nas::RfBandEntry {
+                radio_if: crate::qmi::nas::RADIO_IF_NR5G,
+                band: 259,
+                arfcn: 521310,
+                bandwidth_raw: Some(16),
+            },
+            crate::qmi::nas::RfBandEntry {
+                radio_if: crate::qmi::nas::RADIO_IF_NR5G,
+                band: 262,
+                arfcn: 426530,
+                bandwidth_raw: Some(9),
+            },
+        ];
+
+        assert!(qrtr_radio_is_primary_fresh_at(&dp, 54_999, 1004));
+        assert!(!qrtr_radio_is_primary_fresh_at(&dp, 55_001, 1006));
+
+        let ext = crate::qmi::nas::QrtrExtendedRadio {
+            updated_at_ms: 50_000,
+            device_mfr: Some("Quectel".into()),
+            device_model: Some("RM551E-GL".into()),
+            device_rev: Some("RM551EGL00AAR02A02M8G".into()),
+            dl_bandwidth_mhz: Some(90.0),
+            timing_advance: Some(10),
+            cell_location: Some(crate::qmi::nas::CellLocationInfo {
+                lte: None,
+                nr5g: Some(crate::qmi::nas::Nr5gCellLocation {
+                    plmn: [0x13, 0x00, 0x62],
+                    tac: 0x00B0_FB00,
+                    global_cell_id: 0x0001_060F_4137,
+                    pci: 589,
+                    nr_arfcn: 521310,
+                    band: Some(259),
+                    ssb_index: Some(4),
+                    rsrp_dbm: Some(-84.5),
+                    rsrq_db: Some(-10.5),
+                    sinr_db: Some(22.5),
+                    neighbors: vec![],
+                }),
+            }),
+            tx_rx: Some(crate::qmi::nas::TxRxInfo {
+                radio_if: crate::qmi::nas::RADIO_IF_NR5G,
+                in_traffic: true,
+                tx_power_dbm: Some(17.5),
+                rx_chains: [
+                    Some(crate::qmi::nas::RxChainInfo {
+                        chain: 0,
+                        tuned: true,
+                        rsrp_dbm: Some(-84.0),
+                        rsrq_db: Some(-10.0),
+                        sinr_db: Some(22.5),
+                        ..Default::default()
+                    }),
+                    Some(crate::qmi::nas::RxChainInfo {
+                        chain: 1,
+                        tuned: true,
+                        rsrp_dbm: Some(-85.0),
+                        rsrq_db: Some(-10.5),
+                        sinr_db: Some(21.0),
+                        ..Default::default()
+                    }),
+                    Some(crate::qmi::nas::RxChainInfo {
+                        chain: 2,
+                        tuned: true,
+                        rsrp_dbm: Some(-86.5),
+                        rsrq_db: Some(-11.0),
+                        sinr_db: Some(19.5),
+                        ..Default::default()
+                    }),
+                    Some(crate::qmi::nas::RxChainInfo {
+                        chain: 3,
+                        tuned: true,
+                        rsrp_dbm: Some(-88.0),
+                        rsrq_db: Some(-11.5),
+                        sinr_db: Some(18.0),
+                        ..Default::default()
+                    }),
+                ],
+            }),
+            rx_chains: [
+                Some(crate::qmi::nas::RxChainInfo {
+                    chain: 0,
+                    tuned: true,
+                    rsrp_dbm: Some(-84.0),
+                    rsrq_db: Some(-10.0),
+                    sinr_db: Some(22.5),
+                    ..Default::default()
+                }),
+                Some(crate::qmi::nas::RxChainInfo {
+                    chain: 1,
+                    tuned: true,
+                    rsrp_dbm: Some(-85.0),
+                    rsrq_db: Some(-10.5),
+                    sinr_db: Some(21.0),
+                    ..Default::default()
+                }),
+                Some(crate::qmi::nas::RxChainInfo {
+                    chain: 2,
+                    tuned: true,
+                    rsrp_dbm: Some(-86.5),
+                    rsrq_db: Some(-11.0),
+                    sinr_db: Some(19.5),
+                    ..Default::default()
+                }),
+                Some(crate::qmi::nas::RxChainInfo {
+                    chain: 3,
+                    tuned: true,
+                    rsrp_dbm: Some(-88.0),
+                    rsrq_db: Some(-11.5),
+                    sinr_db: Some(18.0),
+                    ..Default::default()
+                }),
+            ],
+            ..Default::default()
+        };
+
+        let mut modem = crate::state::ModemSnapshot::default();
+        apply_qrtr_snapshot_to_modem_with_ext(&mut modem, &dp, &ext);
+        let sc = modem.serving.expect("serving cell");
+        assert_eq!(sc.band, "n41");
+        assert_eq!(sc.pci, Some(589));
+        assert_eq!(sc.arfcn, Some(521310));
+        assert_eq!(sc.dl_bandwidth_mhz, Some(90.0));
+        assert_eq!(sc.tx_power, Some(17.5));
+        assert_eq!(sc.mcc, "310");
+        assert_eq!(sc.mnc, "260");
+        assert_eq!(modem.mimo.rsrp, vec![Some(-84.0), Some(-85.0), Some(-86.5), Some(-88.0)]);
+        assert_eq!(modem.carriers.len(), 2);
+        assert_eq!(modem.carriers[0].band, "n41");
+        assert_eq!(modem.carriers[1].band, "n66");
+        assert_eq!(modem.time_advance.lte_ta, Some(10));
     }
 }
 

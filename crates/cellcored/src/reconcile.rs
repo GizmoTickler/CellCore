@@ -6,7 +6,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::uci::{detect_wan_rmnet_ifaces_blocking, run_cmd_blocking_timeout, uci_get_blocking};
+use crate::proc_exec::{detect_wan_rmnet_ifaces_blocking, run_cmd_blocking_timeout};
 
 const RECONCILE_CMD_TIMEOUT: Duration = Duration::from_secs(5);
 const VENDOR_SCRIPT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -227,8 +227,8 @@ pub fn run_boot_reconcile(enforce_uhttpd_loopback: bool) -> ReconcileReport {
         ensure_uhttpd_loopback(&mut actions, &mut warnings);
     }
 
-    // 9b. Auto-restore any unconfirmed firewall commit-confirm rollback left across a crash/reboot
-    crate::admin::firewall::restore_pending_rollback_blocking(&mut actions, &mut warnings);
+    // 9b. Pure-Rust atomic firewall (`table inet cellcore`) manages its own revert window in-memory/JSON
+    let _ = crate::dataplane::firewall_nft::pending_revert_status();
 
     // 9c. Prune legacy QuecManager keep_alive_worker.sh entries from /etc/crontabs/root
     prune_legacy_crontabs(&mut actions, &mut warnings);
@@ -408,15 +408,6 @@ fn reconcile_qualcomm_scripts(actions: &mut Vec<String>, warnings: &mut Vec<Stri
                 Err(e) => warnings.push(e),
             }
         }
-    }
-
-    // 4. QCMAP log level suppression (avoid excessive syslog flood)
-    if let Some(level) = uci_get_blocking("ql_cust_config.@qcmap_configs[0].log_config")
-        && (level == "5" || level == "6")
-    {
-        let _ = run_reconcile_cmd("uci", &["set", "ql_cust_config.@qcmap_configs[0].log_config=2"], RECONCILE_CMD_TIMEOUT);
-        let _ = run_reconcile_cmd("uci", &["commit", "ql_cust_config"], RECONCILE_CMD_TIMEOUT);
-        actions.push(format!("Quiet QCMAP log_config=2 (was {level})"));
     }
 }
 
@@ -797,9 +788,18 @@ pub fn build_mtu_firewall_script(ifaces: &[String], mtu_val: u32) -> String {
     out
 }
 
+fn read_eth_link_speed_from_settings() -> Option<String> {
+    let raw = fs::read_to_string(crate::paths::p(&format!("{}/settings.json", crate::state::ETC_QM_DIR))).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    v.get("ethLinkSpeed")
+        .and_then(|x| x.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 fn reapply_network_policies(actions: &mut Vec<String>, warnings: &mut Vec<String>) {
     // Ethernet PHY speed limit
-    if let Some(limit) = uci_get_blocking("cellcore.eth_link.speed_limit")
+    if let Some(limit) = read_eth_link_speed_from_settings()
         && limit != "auto"
     {
         let adv = match limit.as_str() {
@@ -944,41 +944,31 @@ pub(crate) fn prune_legacy_crontabs(actions: &mut Vec<String>, warnings: &mut Ve
     }
 }
 
+/// Stop and disable idle legacy OpenWrt `uhttpd` and `rpcd` init services when
+/// `cellcored` owns `:80`/`:443`. Never fails if absent (e.g. Yocto Linux).
 pub fn ensure_uhttpd_loopback(actions: &mut Vec<String>, warnings: &mut Vec<String>) {
-    if !Path::new(&crate::paths::p("/etc/init.d/uhttpd")).exists()
-        && !Path::new(&crate::paths::p("/etc/config/uhttpd")).exists()
-    {
-        return;
-    }
-    let http = uci_get_blocking("uhttpd.main.listen_http").unwrap_or_default();
-    let https = uci_get_blocking("uhttpd.main.listen_https").unwrap_or_default();
-    let redir = uci_get_blocking("uhttpd.main.redirect_https").unwrap_or_default();
-
-    if http.trim() == "127.0.0.1:8080" && https.trim().is_empty() && redir.trim() == "0" {
-        return;
-    }
-
-    let cmds = [
-        &["set", "uhttpd.main.redirect_https=0"][..],
-        &["-q", "delete", "uhttpd.main.listen_https"][..],
-        &["-q", "delete", "uhttpd.main.listen_http"][..],
-        &["add_list", "uhttpd.main.listen_http=127.0.0.1:8080"][..],
-        &["commit", "uhttpd"][..],
-    ];
-    for args in cmds {
-        if let Err(e) = run_reconcile_cmd("uci", args, RECONCILE_CMD_TIMEOUT)
-            && !args.contains(&"delete")
-        {
-            warnings.push(format!("uci {}: {e}", args.join(" ")));
-            return;
+    for svc in ["uhttpd", "rpcd"] {
+        let init_path = format!("/etc/init.d/{svc}");
+        if !Path::new(&crate::paths::p(&init_path)).exists() {
+            continue;
+        }
+        let mut touched = false;
+        if run_reconcile_cmd(&init_path, &["enabled"], RECONCILE_CMD_TIMEOUT).is_ok() {
+            match run_reconcile_cmd(&init_path, &["disable"], VENDOR_SCRIPT_TIMEOUT) {
+                Ok(_) => touched = true,
+                Err(e) => warnings.push(format!("{svc} disable: {e}")),
+            }
+        }
+        if run_reconcile_cmd(&init_path, &["running"], RECONCILE_CMD_TIMEOUT).is_ok() {
+            match run_reconcile_cmd(&init_path, &["stop"], VENDOR_SCRIPT_TIMEOUT) {
+                Ok(_) => touched = true,
+                Err(e) => warnings.push(format!("{svc} stop: {e}")),
+            }
+        }
+        if touched {
+            actions.push(format!("Stopped/disabled legacy {svc} (cellcored owns :80/:443)"));
         }
     }
-    if Path::new(&crate::paths::p("/etc/init.d/uhttpd")).exists()
-        && let Err(e) = run_reconcile_cmd("/etc/init.d/uhttpd", &["restart"], VENDOR_SCRIPT_TIMEOUT)
-    {
-        warnings.push(format!("uhttpd restart: {e}"));
-    }
-    actions.push("Rebound uhttpd (LuCI-only) to 127.0.0.1:8080".into());
 }
 
 #[cfg(test)]
@@ -1074,10 +1064,7 @@ mod tests {
             "/sc01.txt",
             "Settings for eth0:\n\tLink partner advertised link modes:  100baseT/Full\n\t                                     1000baseT/Full\n",
         );
-        env.write_exec(
-            "/bin/uci",
-            "#!/bin/sh\nif [ \"$1\" = \"-q\" ] && [ \"$2\" = \"get\" ] && [ \"$3\" = \"cellcore.eth_link.speed_limit\" ]; then\n  echo \"10\"\nfi\nexit 0\n",
-        );
+        env.write("/etc/cellcore/settings.json", r#"{"ethLinkSpeed":"10"}"#);
         env.write_exec(
             "/bin/ethtool",
             &format!(
@@ -1093,6 +1080,26 @@ mod tests {
         assert!(warnings.iter().any(|w| w.contains("Skipped eth0 speed limit 10M")), "{warnings:?}");
         assert!(actions.is_empty(), "{actions:?}");
         assert_eq!(std::fs::read_to_string(&calls).unwrap().trim(), "eth0");
+    }
+
+    #[test]
+    fn ensure_uhttpd_loopback_stops_and_disables_idle_openwrt_daemons() {
+        let env = crate::paths::TestSandbox::new("reconcile-uhttpd-rpcd");
+        let log = env.root.join("svc.log");
+        for svc in ["uhttpd", "rpcd"] {
+            env.write_exec(
+                &format!("/etc/init.d/{svc}"),
+                &format!("#!/bin/sh\necho \"{svc} $*\" >> {}\nexit 0\n", log.display()),
+            );
+        }
+        let mut actions = Vec::new();
+        let mut warnings = Vec::new();
+        ensure_uhttpd_loopback(&mut actions, &mut warnings);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(actions.len(), 2, "{actions:?}");
+        let calls = fs::read_to_string(&log).unwrap();
+        assert!(calls.contains("uhttpd disable") && calls.contains("uhttpd stop"));
+        assert!(calls.contains("rpcd disable") && calls.contains("rpcd stop"));
     }
 
     #[test]

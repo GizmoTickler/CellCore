@@ -2,25 +2,21 @@ import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, Check, RotateCcw } from "lucide-react";
 import {
-  confirmFirewall,
+  confirmDataplaneFirewall,
   confirmFirmwareAbSlot,
-  getFirewall,
+  getDataplaneFirewall,
   getFirmwareAbStatus,
-  revertFirewall,
+  revertDataplaneFirewall,
 } from "@/lib/api";
 import { trialSubject } from "@/lib/radio-trial";
 import { useRevertStore } from "@/stores/revert-store";
 import { useToastStore } from "@/stores/toast-store";
 
-interface FirewallPending {
-  pending?: { token?: string; secondsLeft?: number; summary?: string } | null;
-}
-
 /**
  * Single unified translucent amber top banner directly under the Floating Omnibar.
  * Displays all active dead-man countdowns concurrently:
- * - Radio / Band / Cell-Lock / MBN Trial
- * - Firewall Trial
+ * - Radio / Band / Cell-Lock / MBN Trial (with error / keepBlocked Force Keep override)
+ * - Atomic nftables Firewall Trial
  * - Unblessed A/B Firmware Slot
  */
 export function CommitConfirmBanner() {
@@ -28,6 +24,8 @@ export function CommitConfirmBanner() {
   const pushToast = useToastStore((s) => s.push);
   const radioPending = useRevertStore((s) => s.pending);
   const radioReceivedAt = useRevertStore((s) => s.receivedAt);
+  const radioError = useRevertStore((s) => s.error);
+  const radioKeepBlocked = useRevertStore((s) => s.keepBlocked);
   const keepRadio = useRevertStore((s) => s.keep);
   const revertRadio = useRevertStore((s) => s.revert);
 
@@ -36,22 +34,21 @@ export function CommitConfirmBanner() {
 
   const fwQ = useQuery({
     queryKey: ["banner-firewall"],
-    queryFn: () => getFirewall<FirewallPending>(),
+    queryFn: getDataplaneFirewall,
     refetchInterval: 30_000,
     retry: false,
   });
 
   const abQ = useQuery({
     queryKey: ["banner-firmware-ab"],
-    queryFn: () => getFirmwareAbStatus(),
+    queryFn: getFirmwareAbStatus,
     refetchInterval: 120_000,
     retry: false,
   });
 
-  const fwPending = fwQ.data?.pending ?? null;
+  const fwRevert = fwQ.data?.revert?.pending ? fwQ.data.revert : null;
   const abUnblessed = Boolean(abQ.data?.trialBootActive);
-
-  const hasAny = Boolean(radioPending || fwPending || abUnblessed);
+  const hasAny = Boolean(radioPending || fwRevert || abUnblessed);
 
   useEffect(() => {
     if (!hasAny) return;
@@ -65,10 +62,25 @@ export function CommitConfirmBanner() {
     ? Math.max(0, Math.round((radioPending.remainingSecs ?? 0) - (now - radioReceivedAt) / 1000))
     : 0;
 
-  async function onKeepRadio() {
-    setBusyKey("radio-keep");
+  async function invalidateSettled() {
+    for (const queryKey of [
+      ["cellular-bands"],
+      ["cellular-mode"],
+      ["cell-lock-state"],
+      ["cellular-tuning"],
+      ["dataplane-status"],
+      ["dataplane-firewall"],
+      ["banner-firewall"],
+    ]) {
+      await qc.invalidateQueries({ queryKey });
+    }
+  }
+
+  async function onKeepRadio(force = false) {
+    setBusyKey(force ? "radio-force" : "radio-keep");
     try {
-      await keepRadio();
+      await keepRadio(force);
+      await invalidateSettled();
     } finally {
       setBusyKey(null);
     }
@@ -78,18 +90,17 @@ export function CommitConfirmBanner() {
     setBusyKey("radio-revert");
     try {
       await revertRadio();
+      await invalidateSettled();
     } finally {
       setBusyKey(null);
     }
   }
 
   async function onKeepFirewall() {
-    if (!fwPending?.token) return;
     setBusyKey("fw-keep");
     try {
-      await confirmFirewall(fwPending.token);
-      await qc.invalidateQueries({ queryKey: ["banner-firewall"] });
-      await qc.invalidateQueries({ queryKey: ["admin-fw"] });
+      await confirmDataplaneFirewall();
+      await invalidateSettled();
       pushToast("Firewall changes committed", "success");
     } catch (e) {
       pushToast("Could not confirm firewall", "error", e instanceof Error ? e.message : String(e));
@@ -99,12 +110,10 @@ export function CommitConfirmBanner() {
   }
 
   async function onRevertFirewall() {
-    if (!fwPending?.token) return;
     setBusyKey("fw-revert");
     try {
-      await revertFirewall(fwPending.token);
-      await qc.invalidateQueries({ queryKey: ["banner-firewall"] });
-      await qc.invalidateQueries({ queryKey: ["admin-fw"] });
+      await revertDataplaneFirewall();
+      await invalidateSettled();
       pushToast("Firewall changes reverted", "info");
     } catch (e) {
       pushToast("Could not revert firewall", "error", e instanceof Error ? e.message : String(e));
@@ -134,47 +143,65 @@ export function CommitConfirmBanner() {
       className="og-glass mx-auto mt-2 flex max-w-[1600px] flex-col gap-2 rounded-2xl border-warn/50 bg-warn-soft px-4 py-2.5 text-xs text-warn-ink"
     >
       {radioPending && (
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2 font-medium">
-            <AlertTriangle className="h-4 w-4 shrink-0 text-warn" aria-hidden />
-            <span className="text-ink">
-              {trialSubject(radioPending.what)} pending confirmation
-            </span>
-            <span className="tabular font-mono text-warn-ink">({radioRemSecs}s remaining)</span>
+        <div className="space-y-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 font-medium">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-warn" aria-hidden />
+              <span className="text-ink">{trialSubject(radioPending.what)} pending confirmation</span>
+              <span className="tabular font-mono text-warn-ink">({radioRemSecs}s remaining)</span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              {radioKeepBlocked ? (
+                <button
+                  type="button"
+                  disabled={busyKey !== null}
+                  onClick={() => void onKeepRadio(true)}
+                  className="og-btn og-btn-danger og-btn-sm"
+                >
+                  <Check className="h-3.5 w-3.5" aria-hidden />
+                  Force Keep Anyway
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={busyKey !== null}
+                  onClick={() => void onKeepRadio(false)}
+                  className="og-btn og-btn-primary og-btn-sm"
+                >
+                  <Check className="h-3.5 w-3.5" aria-hidden />
+                  Keep ✓
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={busyKey !== null}
+                onClick={() => void onRevertRadio()}
+                className="og-btn og-btn-danger og-btn-sm"
+              >
+                <RotateCcw className="h-3.5 w-3.5" aria-hidden />
+                Revert Now
+              </button>
+            </div>
           </div>
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              disabled={busyKey !== null}
-              onClick={() => void onKeepRadio()}
-              className="og-btn og-btn-primary og-btn-sm"
-            >
-              <Check className="h-3.5 w-3.5" aria-hidden />
-              Keep ✓
-            </button>
-            <button
-              type="button"
-              disabled={busyKey !== null}
-              onClick={() => void onRevertRadio()}
-              className="og-btn og-btn-danger og-btn-sm"
-            >
-              <RotateCcw className="h-3.5 w-3.5" aria-hidden />
-              Revert Now
-            </button>
-          </div>
+          {radioKeepBlocked && (
+            <div className="rounded-lg border border-bad/40 bg-bad-soft px-2.5 py-1.5 text-[11px] text-bad-ink">
+              Keep blocked: {radioKeepBlocked}
+            </div>
+          )}
+          {radioError && (
+            <div className="rounded-lg border border-bad/40 bg-bad-soft px-2.5 py-1.5 text-[11px] text-bad-ink">
+              {radioError}
+            </div>
+          )}
         </div>
       )}
 
-      {fwPending && (
+      {fwRevert && (
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 font-medium">
             <AlertTriangle className="h-4 w-4 shrink-0 text-warn" aria-hidden />
-            <span className="text-ink">
-              Firewall Trial active{fwPending.summary ? ` (${fwPending.summary})` : " — auto-rollback armed"}
-            </span>
-            {typeof fwPending.secondsLeft === "number" && (
-              <span className="tabular font-mono text-warn-ink">({fwPending.secondsLeft}s)</span>
-            )}
+            <span className="text-ink">Atomic nftables Firewall Trial active — auto-rollback armed</span>
+            <span className="tabular font-mono text-warn-ink">({fwRevert.remainingSecs}s)</span>
           </div>
           <div className="flex items-center gap-1.5">
             <button

@@ -209,7 +209,7 @@ fn prepare_single_image(
                         let _ = child.wait();
                         break None;
                     }
-                    Ok(None) => std::thread::sleep(crate::uci::child_poll_nap(&mut nap_step)),
+                    Ok(None) => std::thread::sleep(crate::proc_exec::child_poll_nap(&mut nap_step)),
                     Err(e) => {
                         let _ = child.kill();
                         let _ = child.wait();

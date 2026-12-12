@@ -1,4 +1,7 @@
-use std::{path::Path, process::Stdio, time::Duration};
+//! Bounded subprocess execution helpers (argv-only, no shell) and network
+//! interface discovery.
+
+use std::{process::Stdio, time::Duration};
 
 use tokio::process::Command;
 
@@ -27,15 +30,12 @@ pub async fn run_cmd(prog: &str, args: &[&str], timeout: Duration) -> Result<Str
         } else {
             stderr.trim().to_string()
         };
-        Err(format!(
-            "{prog} exited {:?}: {msg}",
-            output.status.code()
-        ))
+        Err(format!("{prog} exited {:?}: {msg}", output.status.code()))
     }
 }
 
 /// Sleep between `try_wait` checks of a blocking child wait: 1 ms, doubling
-/// up to 25 ms. Most tools (`abctl`, `uci`, `nft`) exit within a few ms, so a
+/// up to 25 ms. Most tools (`abctl`, `nft`) exit within a few ms, so a
 /// fixed 20–25 ms nap made every call cost at least that much.
 pub(crate) fn child_poll_nap(step: &mut u32) -> Duration {
     let ms = (1u64 << (*step).min(5)).min(25);
@@ -46,9 +46,18 @@ pub(crate) fn child_poll_nap(step: &mut u32) -> Duration {
 /// Blocking variant with a hard deadline: the child is killed and reaped
 /// when it overruns (used by the CLI, which must finish inside Route10's
 /// 25 s SSH budget).
-pub fn run_cmd_blocking_timeout(prog: &str, args: &[&str], timeout: Duration) -> Result<String, String> {
+pub fn run_cmd_blocking_timeout(
+    prog: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<String, String> {
     use std::io::Read;
-    let mut child = std::process::Command::new(prog)
+    let resolved = if prog.contains('/') {
+        prog.to_string()
+    } else {
+        crate::paths::program(prog)
+    };
+    let mut child = std::process::Command::new(&resolved)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -102,75 +111,6 @@ pub fn run_cmd_blocking(prog: &str, args: &[&str]) -> Result<String, String> {
             stderr.trim().to_string()
         })
     }
-}
-
-pub async fn uci_get(path: &str) -> Option<String> {
-    run_cmd("uci", &["-q", "get", path], Duration::from_secs(3))
-        .await
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
-pub fn uci_get_blocking(path: &str) -> Option<String> {
-    run_cmd_blocking("uci", &["-q", "get", path])
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
-pub async fn uci_show(target: &str) -> String {
-    run_cmd("uci", &["-q", "show", target], Duration::from_secs(3))
-        .await
-        .unwrap_or_default()
-}
-
-/// `uci show` that tells a missing config (uci: "Entry not found" -> empty)
-/// apart from a failure (spawn error, timeout, parse/I-O error -> Err).
-pub async fn uci_show_checked(target: &str) -> Result<String, String> {
-    match run_cmd("uci", &["show", target], Duration::from_secs(3)).await {
-        Ok(out) => Ok(out),
-        Err(e) if e.contains("Entry not found") => Ok(String::new()),
-        Err(e) => Err(e),
-    }
-}
-
-pub async fn uci_set(path: &str, value: &str) -> Result<(), String> {
-    let arg = format!("{path}={value}");
-    run_cmd("uci", &["set", &arg], Duration::from_secs(3)).await?;
-    Ok(())
-}
-
-pub async fn uci_add_section(config: &str, section_type: &str) -> Result<String, String> {
-    let out = run_cmd("uci", &["add", config, section_type], Duration::from_secs(3)).await?;
-    Ok(out.trim().to_string())
-}
-
-#[allow(dead_code)]
-pub async fn uci_add_list(path: &str, value: &str) -> Result<(), String> {
-    let arg = format!("{path}={value}");
-    run_cmd("uci", &["add_list", &arg], Duration::from_secs(3)).await?;
-    Ok(())
-}
-
-pub async fn uci_delete(path: &str) {
-    let _ = run_cmd("uci", &["-q", "delete", path], Duration::from_secs(3)).await;
-}
-
-pub async fn uci_commit(config: &str) -> Result<(), String> {
-    run_cmd("uci", &["commit", config], Duration::from_secs(3)).await?;
-    Ok(())
-}
-
-pub async fn ensure_uci_config_file(config: &str) {
-    let path = crate::paths::p(&format!("/etc/config/{config}"));
-    if !Path::new(&path).exists() {
-        let _ = crate::state::atomic_write(Path::new(&path), b"", 0o644);
-    }
-}
-
-pub fn is_valid_uci_ident(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 pub fn detect_wan_rmnet_ifaces_blocking() -> Vec<String> {
@@ -232,6 +172,9 @@ mod tests {
         let res = run_cmd_blocking_timeout("sleep", &["30"], Duration::from_millis(200));
         assert!(res.unwrap_err().contains("timed out"));
         assert!(t0.elapsed() < Duration::from_secs(3));
-        assert_eq!(run_cmd_blocking_timeout("echo", &["hi"], Duration::from_secs(2)).unwrap(), "hi\n");
+        assert_eq!(
+            run_cmd_blocking_timeout("echo", &["hi"], Duration::from_secs(2)).unwrap(),
+            "hi\n"
+        );
     }
 }

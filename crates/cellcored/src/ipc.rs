@@ -18,7 +18,7 @@ use crate::{
     reconcile::run_boot_reconcile,
     smd::Priority,
     state::AppState,
-    uci::run_cmd,
+    proc_exec::run_cmd,
 };
 
 pub const IPC_SOCKET_PATH: &str = "/var/run/cellcored.sock";

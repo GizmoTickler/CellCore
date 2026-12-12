@@ -630,7 +630,7 @@ async fn read_tokens_get_telemetry_without_identifiers_or_client_lists() {
     assert_eq!(json(r).await["phoneNumber"], "+15551234567");
 
     // household inventory and logs are closed, Prometheus is open
-    for p in ["/api/v1/admin/dhcp", "/api/v1/admin/network/neighbours", "/api/v1/system/logs", "/api/v1/events", "/api/v1/modem/secrets"] {
+    for p in ["/api/v1/dataplane/lan", "/api/v1/admin/network/neighbours", "/api/v1/system/logs", "/api/v1/events", "/api/v1/modem/secrets"] {
         assert_eq!(send(&router, Method::GET, p, &[("authorization", &hr)], "").await.status(), StatusCode::FORBIDDEN, "{p}");
     }
     assert_eq!(send(&router, Method::GET, "/api/v1/metrics", &[("authorization", &hr)], "").await.status(), StatusCode::OK);

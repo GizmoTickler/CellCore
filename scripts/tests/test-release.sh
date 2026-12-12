@@ -223,6 +223,19 @@ if SOURCE_DATE_EPOCH=1700000000 python3 "$ROOT/scripts/feed/build_ipk.py" "$WORK
 else
   bad "the staged tree builds into an ipk named after CONTROL/control"
 fi
+if [ "$(rl_bundle_name "4.2.0-1")" = "cellcore-4.2.0-1-aarch64-musl.tar.gz" ]; then
+  ok "rl_bundle_name formats universal bundle filename"
+else
+  bad "rl_bundle_name formats universal bundle filename"
+fi
+if "$ROOT/scripts/feed/usign_x64" -G -s "$WORK/test.sec" -p "$WORK/test.pub" >/dev/null 2>&1 &&
+  SOURCE_DATE_EPOCH=1700000000 python3 "$ROOT/scripts/feed/build_bundle.py" "$WORK/pkg" --out "$WORK/out" \
+    --init-dir "$ROOT/packaging/init" --usign "$ROOT/scripts/feed/usign_x64" --usign-key "$WORK/test.sec" >/dev/null 2>&1 &&
+  rl_verify_bundle_sig "$WORK/out/$(rl_bundle_name "$(rl_control_version "$ROOT")")" "$ROOT/scripts/feed/usign_x64" "$WORK/test.pub" >/dev/null 2>&1; then
+  ok "the staged tree builds into a signed universal bundle verified by rl_verify_bundle_sig"
+else
+  bad "the staged tree builds into a signed universal bundle verified by rl_verify_bundle_sig"
+fi
 refuses "refuses to stage without a frontend build" rl_stage_package "$ROOT" "$WORK/bin-ok" "$WORK/nodist" "$WORK/pkg2"
 refuses "refuses to stage without a binary" rl_stage_package "$ROOT" "$WORK/bin-absent" "$WORK/dist" "$WORK/pkg3"
 
@@ -235,6 +248,7 @@ passes "cargo runs with --locked" bash -c "! grep -E '^ *cargo (test|clippy|buil
 passes "installs frontend deps from the lockfile" grep -q '^  npm ci$' "$REL"
 passes "runs the frontend tests" grep -q '^  npm test$' "$REL"
 passes "keeps the previous release in the signed index" grep -q -- '--keep-previous "\$RL_PKG"' "$REL"
+passes "builds and signs universal bundle alongside ipk" bash -c "grep -q 'build_bundle.py' '$REL' && grep -q 'rl_verify_bundle_sig' '$REL'"
 passes "audits dependencies" bash -c "grep -q 'cargo deny' '$REL' && grep -q 'npm audit' '$REL'"
 refuses "never rewrites CONTROL/control" grep -q 'sed -i' "$REL"
 # Signing happens on the scratch copy, and the checkout's feed/ is replaced

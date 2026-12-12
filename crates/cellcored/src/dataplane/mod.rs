@@ -3,6 +3,8 @@
 
 
 mod config;
+pub mod dhcp_lan;
+pub mod firewall_nft;
 mod ipa;
 mod ipv6;
 mod liveness;
@@ -214,7 +216,7 @@ pub struct DataplaneConfig {
     /// offload, SFE or IP Passthrough, and dropped automatically if the kernel refuses it.
     #[serde(default)]
     pub flow_offload: bool,
-    /// Optional `Native`-mode routed DMZ DNAT IPv4 target (e.g. `192.168.224.2` for `Route10`),
+    /// Optional `Native`-mode routed DMZ DNAT IPv4 target (e.g. `192.168.1.2` for a downstream router),
     /// matching `Coexist` DMZ parity. Ignored when `ippt` is enabled.
     #[serde(default)]
     pub dmz_ip: Option<String>,
@@ -362,11 +364,7 @@ pub(crate) fn build_qrtr_radio_snapshot(
     } else {
         nas_bands.first()
     };
-    let band_label = primary_band.map(|b| match b.radio_if {
-        0x0C => format!("n{}", b.band),
-        0x08 => format!("B{}", b.band),
-        _ => format!("{}", b.band),
-    });
+    let band_label = primary_band.map(|b| b.band_label());
 
     QrtrRadioSnapshot {
         updated_at_ms,

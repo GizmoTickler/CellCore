@@ -330,8 +330,8 @@ pub async fn post_firmware_ab_flash(
                     app.push_daemon_log("firmware-ab: rebooting into activated slot in 1s");
                     crate::telemetry::flush_persistent_state(&app).await;
                     tokio::time::sleep(Duration::from_millis(1000)).await;
-                    let _ = crate::uci::run_cmd("sync", &[], Duration::from_secs(10)).await;
-                    let _ = crate::uci::run_cmd("/sbin/reboot", &[], Duration::from_secs(10)).await;
+                    let _ = crate::proc_exec::run_cmd("sync", &[], Duration::from_secs(10)).await;
+                    let _ = crate::proc_exec::run_cmd("/sbin/reboot", &[], Duration::from_secs(10)).await;
                 }
             }
             Ok(Err(e)) => {
@@ -456,8 +456,8 @@ pub async fn post_firmware_ab_switch(
                 tokio::spawn(async move {
                     crate::telemetry::flush_persistent_state(&app).await;
                     tokio::time::sleep(Duration::from_millis(500)).await;
-                    let _ = crate::uci::run_cmd("sync", &[], Duration::from_secs(10)).await;
-                    let _ = crate::uci::run_cmd("/sbin/reboot", &[], Duration::from_secs(10)).await;
+                    let _ = crate::proc_exec::run_cmd("sync", &[], Duration::from_secs(10)).await;
+                    let _ = crate::proc_exec::run_cmd("/sbin/reboot", &[], Duration::from_secs(10)).await;
                 });
             }
             (

@@ -99,7 +99,7 @@ pub async fn list_servers() -> Vec<SpeedtestServer> {
         args.extend(["--interface", dev]);
     }
     args.push(&url);
-    if let Ok(body) = crate::uci::run_cmd("curl", &args, Duration::from_secs(6)).await
+    if let Ok(body) = crate::proc_exec::run_cmd("curl", &args, Duration::from_secs(6)).await
         && let Ok(targets) = mlab::parse_locate(body.as_bytes())
     {
         for (idx, t) in targets.into_iter().take(4).enumerate() {

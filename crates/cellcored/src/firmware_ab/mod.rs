@@ -29,9 +29,10 @@ use tokio::sync::{Mutex, RwLock};
 
 #[allow(unused_imports)]
 pub use abctl::{
-    detect_active_slot, detect_conflicting_vendor_ab_procs, load_persisted_state, probe_ab_status,
-    read_ab_unbootable, read_attached_ubi_mtds, read_device_project_info, read_proc_mtd,
-    read_rci_info, read_trialboot_status, save_persisted_state,
+    detect_active_slot, detect_conflicting_vendor_ab_procs, is_abctl_available,
+    load_persisted_state, probe_ab_status, read_ab_unbootable, read_attached_ubi_mtds,
+    read_device_project_info, read_proc_mtd, read_rci_info, read_trialboot_status,
+    save_persisted_state,
 };
 pub use cli::run_cli;
 pub use flash::{confirm_current_slot, execute_flash, spawn_boot_auto_confirm, switch_slot};
@@ -44,8 +45,9 @@ pub use http::{
 };
 #[allow(unused_imports)]
 pub use parsers::{
-    build_flash_plan, detect_ab_layout, parse_cmdline_slot, parse_md5_txt, parse_proc_mtd,
-    parse_project_version_file, parse_rawprogram_xml, parse_rci_output,
+    build_flash_plan, detect_ab_layout, discover_dynamic_ab_bases, parse_cmdline_slot,
+    parse_md5_txt, parse_proc_mtd, parse_project_version_file, parse_rawprogram_xml,
+    parse_rci_output,
 };
 #[allow(unused_imports)]
 pub use verify::{
@@ -403,6 +405,10 @@ pub struct AbJobProgress {
 #[serde(rename_all = "camelCase")]
 pub struct AbStatusResponse {
     pub supported: bool,
+    #[serde(default)]
+    pub ab_supported: bool,
+    #[serde(default)]
+    pub abctl_available: bool,
     pub unsupported_reason: Option<String>,
     pub total_mtds: usize,
     pub ab_base_count: usize,

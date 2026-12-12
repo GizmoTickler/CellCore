@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Lock, Radio, Radar, ShieldAlert, Sliders, Trash2 } from "lucide-react";
 import {
@@ -11,6 +11,7 @@ import { QueryErrorBanner } from "@/components/ui";
 import { clearCellScan, getCellScan, getRadioTuning, startCellScan } from "@/lib/api";
 import { fmtSigned, NO_DATA } from "@/lib/format";
 import { describeChannel } from "@/lib/rf";
+import { useSubRoute } from "@/stores/route-store";
 import { useToastStore } from "@/stores/toast-store";
 import { useWsStore } from "@/stores/ws-store";
 import type { NeighborCellInfo } from "@/types/cellcore";
@@ -66,12 +67,20 @@ export function RfStudioPage() {
   const qc = useQueryClient();
   const modem = useWsStore((s) => s.modem);
   const signalHistory = useWsStore((s) => s.signalHistory);
+  const rsrqHistory = useWsStore((s) => s.rsrqHistory);
   const align = useWsStore((s) => s.antennaAlign);
 
+  const [subRoute] = useSubRoute("/radio", ["overview", "lock", "bands", "phy", "scan"] as const, "overview");
   const [sheetOpen, setSheetOpen] = useState(false);
   const [sheetTab, setSheetTab] = useState<TuningTab>("lock");
   const [prefill, setPrefill] = useState<LockPrefill | null>(null);
   const [busyScan, setBusyScan] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (subRoute === "lock") { setSheetTab("lock"); setSheetOpen(true); }
+    else if (subRoute === "bands") { setSheetTab("bands"); setSheetOpen(true); }
+    else if (subRoute === "phy") { setSheetTab("tuning"); setSheetOpen(true); }
+  }, [subRoute]);
 
   const scanQ = useQuery({
     queryKey: ["cellular-scan"],
@@ -262,11 +271,12 @@ export function RfStudioPage() {
 
       <StudioCard
         title="4-Chain MIMO Oscilloscope"
-        subtitle="60s rolling RX0–RX3 RSRP and SINR traces with live cross-polarization skew detection"
+        subtitle="1s live rolling PRX/DRX/RX2/RX3 RSRP, SINR & RSRQ traces with cross-polarization skew detection"
       >
         <MimoOscilloscope
           rsrpHistory={signalHistory.rsrp}
           sinrHistory={signalHistory.sinr}
+          rsrqHistory={rsrqHistory}
           liveMimo={modem?.mimo ?? null}
         />
       </StudioCard>

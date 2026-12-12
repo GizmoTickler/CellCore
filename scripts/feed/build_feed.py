@@ -61,6 +61,7 @@ DROP_FIELDS = ("LicenseFiles",)
 CARRY_OVER = ("Section", "License")
 DEFAULT_SEP = b"\n\n\n"
 SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+~-]*\.ipk$")
+SAFE_BUNDLE_NAME = re.compile(r"^cellcore-([0-9][A-Za-z0-9._+~-]*)-([A-Za-z0-9._-]+)\.tar\.gz$")
 
 
 def fail(msg):
@@ -286,9 +287,11 @@ def main():
     ap.add_argument("--bumps", help="plan_build.py bumps.txt (marks auto-bumps)")
     ap.add_argument("--summary", help="write a unified diff of Packages here")
     ap.add_argument("--export", help="copy the signer's inputs into this dir")
+    ap.add_argument("--bundle", action="append", default=[], metavar="TAR_GZ",
+                    help="universal standalone .tar.gz bundle(s) to stage alongside the ipk feed")
     args = ap.parse_args()
-    if not args.ipks and not args.remove_package and not args.prune_missing:
-        fail("nothing to do: give ipks, --remove-package, and/or --prune-missing")
+    if not args.ipks and not args.remove_package and not args.prune_missing and not args.bundle:
+        fail("nothing to do: give ipks, --bundle, --remove-package, and/or --prune-missing")
     to_remove = set(args.remove_package)
 
     feed = args.feed_dir
@@ -415,6 +418,34 @@ def main():
             os.remove(os.path.join(feed, fname))
             removed.append(fname)
 
+    # 3b. Stage universal standalone .tar.gz bundle(s) alongside the ipk feed,
+    # keeping at most the current + previous (N-1) bundle when --keep-previous is set.
+    staged_bundles = []
+    removed_bundles = []
+    if args.bundle:
+        keep_bundle_files = set()
+        for bpath in args.bundle:
+            bname = os.path.basename(bpath)
+            if not SAFE_BUNDLE_NAME.match(bname):
+                fail("unsafe bundle filename: " + bname)
+            if not os.path.isfile(bpath):
+                fail("bundle not found: " + bpath)
+            dst = os.path.join(feed, bname)
+            if os.path.abspath(dst) != os.path.abspath(bpath):
+                shutil.copyfile(bpath, dst)
+            keep_bundle_files.add(bname)
+            staged_bundles.append(bname)
+        if keep_prev:
+            kept_versions = set(ver for ver, _, _ in previous.values())
+            for fname in sorted(os.listdir(feed)):
+                m = SAFE_BUNDLE_NAME.match(fname)
+                if m and m.group(1) in kept_versions:
+                    keep_bundle_files.add(fname)
+        for fname in sorted(os.listdir(feed)):
+            if SAFE_BUNDLE_NAME.match(fname) and fname not in keep_bundle_files:
+                os.remove(os.path.join(feed, fname))
+                removed_bundles.append(fname)
+
     # 4. Write the index.
     changed = new_data != old_data
     if changed:
@@ -493,6 +524,10 @@ def main():
         print("- removed `%s` %s from the index" % (pkg, ver or "?"))
     for fn in removed:
         print("- removed superseded `%s`" % fn)
+    for fn in staged_bundles:
+        print("- staged universal bundle `%s`" % fn)
+    for fn in removed_bundles:
+        print("- removed superseded bundle `%s`" % fn)
     for pkg, (ver, _chunk, fn) in sorted(previous.items()):
         print("- kept previous `%s` %s (`%s`) for rollback" % (pkg, ver, fn))
     for pkg in dropped_dups:
