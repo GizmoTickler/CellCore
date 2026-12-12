@@ -1,0 +1,640 @@
+=== CellCore v4.3.0 SDX75 Silicon & Edge-Dataplane Live Proof (mgateway0) ===
+Date: 2026-12-12T16:35:46Z
+Kernel: Linux mgateway0 5.15.170-perf #1 SMP PREEMPT Fri Oct 31 02:55:47 UTC 2025 aarch64 GNU/Linux
+Version: ok=1 version=4.3.0 pid=7570 wan_up=0 iface=none
+Binary absence: tc=ABSENT wg=ABSENT uci_calls=0
+
+=== BASELINE ROUTES & LAN IP (BEFORE DRILLS) ===
+16: br-lan: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default qlen 1000
+    inet 192.168.228.1/22 brd 192.168.231.255 scope global br-lan
+       valid_lft forever preferred_lft forever
+default via 192.168.228.2 dev br-lan proto static metric 500 
+10.0.0.0/8 via 192.168.228.2 dev br-lan proto static metric 20 
+169.254.21.0/24 dev ecm0 proto kernel scope link src 169.254.21.1 linkdown 
+169.254.22.0/24 dev eth0 proto kernel scope link src 169.254.22.1 
+192.168.0.0/16 via 192.168.228.2 dev br-lan proto static metric 10 
+192.168.228.0/22 dev br-lan proto kernel scope link src 192.168.228.1 
+GTS TLS cert:
+-rw-------    1 root     root           672 Dec 11 17:17 /etc/cellcore/acme.json
+
+/etc/cellcore/acme:
+total 4
+drwxr-xr-x    2 root     root           240 Dec 11 17:17 .
+drwxr-xr-x    6 root     root          1800 Dec 12 11:35 ..
+-rw-------    1 root     root           227 Dec 11 17:17 account_google.key
+
+/etc/ssl/acme:
+total 12
+drwx------    2 root     root           304 Dec 11 17:18 .
+drwxr-xr-x    6 root     root           568 Jun 11  2025 ..
+-rw-r--r--    1 root     root          5318 Dec 11 17:18 fullchain.pem
+-rw-------    1 root     root           288 Dec 11 17:18 privkey.pem
+
+=== DRILL 1: LIVE AF_NETLINK TBF + FQ_CODEL SHAPER (ZERO /sbin/tc) ===
+-- Initial shaper status (opt-in default mode=off) --
+{
+  "config": {
+    "ecn": true,
+    "headroomFactor": 0.85,
+    "iface": null,
+    "maxUlMbps": 150.0,
+    "minUlMbps": 5.0,
+    "mode": "off",
+    "rttInflationMs": 18.0,
+    "staticUlMbps": 50.0
+  },
+  "runtime": {
+    "active": false,
+    "appliedUlMbps": 0.0,
+    "backedOff": false,
+    "backend": "none",
+    "iface": null,
+    "lastError": null,
+    "lastPhyCeilingMbps": 0.0,
+    "lastPreCongestionSignal": "",
+    "lastRttInflationMs": null,
+    "qdiscs": [],
+    "targetUlMbps": 0.0,
+    "updatedAtMs": 60019
+  },
+  "status": "ok"
+}
+-- Attach 50 Mbps TBF + child fq_codel on rmnet_data15 --
+{
+  "receipt": {
+    "appliedMbps": 50.0,
+    "backend": "tbf_fq_codel",
+    "burstBytes": 25000,
+    "iface": "rmnet_data15",
+    "ifindex": 23,
+    "limitBytes": 65536,
+    "qdiscs": [
+      {
+        "backlog": 0,
+        "bytes": 0,
+        "drops": 0,
+        "handle": 65536,
+        "ifindex": 23,
+        "kind": "tbf",
+        "overlimits": 0,
+        "packets": 0,
+        "parent": 4294967295,
+        "qlen": 0
+      },
+      {
+        "backlog": 0,
+        "bytes": 0,
+        "drops": 0,
+        "handle": 1048576,
+        "ifindex": 23,
+        "kind": "fq_codel",
+        "overlimits": 0,
+        "packets": 0,
+        "parent": 65537,
+        "qlen": 0
+      }
+    ],
+    "rateBytesPerSec": 6250000
+  },
+  "status": "ok"
+}
+-- Hot rate-update to 75 Mbps --
+{
+  "receipt": {
+    "appliedMbps": 75.0,
+    "backend": "tbf_fq_codel",
+    "burstBytes": 37500,
+    "iface": "rmnet_data15",
+    "ifindex": 23,
+    "limitBytes": 75000,
+    "qdiscs": [
+      {
+        "backlog": 0,
+        "bytes": 0,
+        "drops": 0,
+        "handle": 65536,
+        "ifindex": 23,
+        "kind": "tbf",
+        "overlimits": 0,
+        "packets": 0,
+        "parent": 4294967295,
+        "qlen": 0
+      },
+      {
+        "backlog": 0,
+        "bytes": 0,
+        "drops": 0,
+        "handle": 1048576,
+        "ifindex": 23,
+        "kind": "fq_codel",
+        "overlimits": 0,
+        "packets": 0,
+        "parent": 65537,
+        "qlen": 0
+      }
+    ],
+    "rateBytesPerSec": 9375000
+  },
+  "status": "ok"
+}
+-- Detach cleanly back to kernel default --
+{
+  "detached": "rmnet_data15",
+  "status": "ok"
+}
+{
+  "config": {
+    "ecn": true,
+    "headroomFactor": 0.85,
+    "iface": null,
+    "maxUlMbps": 150.0,
+    "minUlMbps": 5.0,
+    "mode": "off",
+    "rttInflationMs": 18.0,
+    "staticUlMbps": 50.0
+  },
+  "runtime": {
+    "active": false,
+    "appliedUlMbps": 0.0,
+    "backedOff": false,
+    "backend": "none",
+    "iface": null,
+    "lastError": null,
+    "lastPhyCeilingMbps": 0.0,
+    "lastPreCongestionSignal": "",
+    "lastRttInflationMs": null,
+    "qdiscs": [],
+    "targetUlMbps": 0.0,
+    "updatedAtMs": 60019
+  },
+  "status": "ok"
+}
+
+=== DRILL 2: LIVE NETLINK_GENERIC KERNEL WIREGUARD wg3 (ZERO /usr/bin/wg) ===
+-- Initial wg status (default empty) --
+{
+  "kernelAvailable": true,
+  "maxTunnels": 4,
+  "status": "ok",
+  "tunnels": [],
+  "validIds": [
+    "wg0",
+    "wg1",
+    "wg2",
+    "wg3"
+  ]
+}
+-- Generated X25519 keypairs (private keys redacted): local_pub=g8PetzWbxN1eOSJf5v+g4KqtGuRLgFQaSeZbFTYIIXA= peer_pub=B+E+j/Nv8xTgUKR7QivUKUX/cFk5gA7nGLB42lQ8XDY= --
+-- Import & bring up wg3 via NETLINK_GENERIC --
+{
+  "status": "ok",
+  "tunnel": {
+    "addresses": [
+      "10.200.43.2/30",
+      "fd43:4343::2/126"
+    ],
+    "enabled": true,
+    "exportedConf": "[Interface]\nPrivateKey = <REDACTED>\nAddress = 10.200.43.2/30, fd43:4343::2/126\nMTU = 1420\n\n[Peer]\nPublicKey = B+E+j/Nv8xTgUKR7QivUKUX/cFk5gA7nGLB42lQ8XDY=\nEndpoint = 198.51.100.1:51820\nAllowedIPs = 10.200.43.0/30, fd43:4343::/126\nPersistentKeepalive = 25\n",
+    "fwmark": 0,
+    "hasPrivateKey": true,
+    "id": "wg3",
+    "listenPort": 0,
+    "liveListenPort": 50032,
+    "mtu": 1420,
+    "name": "silicon-drill",
+    "peers": [
+      {
+        "allowedIps": [
+          "10.200.43.0/30",
+          "fd43:4343::/126"
+        ],
+        "endpoint": "198.51.100.1:51820",
+        "handshakeAge": null,
+        "hasPresharedKey": false,
+        "lastHandshake": null,
+        "liveEndpoint": "198.51.100.1:51820",
+        "persistentKeepalive": 25,
+        "publicKey": "B+E+j/Nv8xTgUKR7QivUKUX/cFk5gA7nGLB42lQ8XDY=",
+        "rxBytes": 0,
+        "txBytes": 148
+      }
+    ],
+    "publicKey": "g8PetzWbxN1eOSJf5v+g4KqtGuRLgFQaSeZbFTYIIXA=",
+    "routingMode": "split",
+    "rxBytes": 0,
+    "txBytes": 148,
+    "up": true
+  }
+}
+-- Live kernel ip link/addr show wg3 --
+160: wg3: <POINTOPOINT,NOARP,UP,LOWER_UP> mtu 1420 qdisc noqueue state UNKNOWN mode DEFAULT group default qlen 1000
+    link/none 
+160: wg3: <POINTOPOINT,NOARP,UP,LOWER_UP> mtu 1420 qdisc noqueue state UNKNOWN group default qlen 1000
+    link/none 
+    inet 10.200.43.2/30 scope global wg3
+       valid_lft forever preferred_lft forever
+    inet6 fd43:4343::2/126 scope global 
+       valid_lft forever preferred_lft forever
+-- Live WG_CMD_GET_DEVICE readback via cellctl wg status --json --
+{
+  "kernelAvailable": true,
+  "maxTunnels": 4,
+  "status": "ok",
+  "tunnels": [
+    {
+      "addresses": [
+        "10.200.43.2/30",
+        "fd43:4343::2/126"
+      ],
+      "enabled": true,
+      "exportedConf": "[Interface]\nPrivateKey = <REDACTED>\nAddress = 10.200.43.2/30, fd43:4343::2/126\nMTU = 1420\n\n[Peer]\nPublicKey = B+E+j/Nv8xTgUKR7QivUKUX/cFk5gA7nGLB42lQ8XDY=\nEndpoint = 198.51.100.1:51820\nAllowedIPs = 10.200.43.0/30, fd43:4343::/126\nPersistentKeepalive = 25\n",
+      "fwmark": 0,
+      "hasPrivateKey": true,
+      "id": "wg3",
+      "listenPort": 0,
+      "liveListenPort": 50032,
+      "mtu": 1420,
+      "name": "silicon-drill",
+      "peers": [
+        {
+          "allowedIps": [
+            "10.200.43.0/30",
+            "fd43:4343::/126"
+          ],
+          "endpoint": "198.51.100.1:51820",
+          "handshakeAge": null,
+          "hasPresharedKey": false,
+          "lastHandshake": null,
+          "liveEndpoint": "198.51.100.1:51820",
+          "persistentKeepalive": 25,
+          "publicKey": "B+E+j/Nv8xTgUKR7QivUKUX/cFk5gA7nGLB42lQ8XDY=",
+          "rxBytes": 0,
+          "txBytes": 148
+        }
+      ],
+      "publicKey": "g8PetzWbxN1eOSJf5v+g4KqtGuRLgFQaSeZbFTYIIXA=",
+      "routingMode": "split",
+      "rxBytes": 0,
+      "txBytes": 148,
+      "up": true
+    }
+  ],
+  "validIds": [
+    "wg0",
+    "wg1",
+    "wg2",
+    "wg3"
+  ]
+}
+-- Clean delete wg3 --
+{
+  "deleted": "wg3",
+  "status": "ok"
+}
+Device "wg3" does not exist.
+wg3 cleanly removed
+{
+  "kernelAvailable": true,
+  "maxTunnels": 4,
+  "status": "ok",
+  "tunnels": [],
+  "validIds": [
+    "wg0",
+    "wg1",
+    "wg2",
+    "wg3"
+  ]
+}
+
+=== DRILL 3: LIVE /dev/net/tun 464XLAT CLAT & 802.1Q VLAN NETLINK ===
+-- Initial CLAT status (opt-in default mode=off) --
+{
+  "config": {
+    "fallbackNat64Prefix": "64:ff9b::/96",
+    "iface": "clat0",
+    "mode": "off"
+  },
+  "runtime": {
+    "active": false,
+    "iface": "clat0",
+    "lastError": null,
+    "localV4": null,
+    "localV6": null,
+    "mtu": null,
+    "nat64Prefix": null,
+    "nat64Source": "none",
+    "rxV6ToV4Packets": 0,
+    "translateErrors": 0,
+    "txV4ToV6Packets": 0,
+    "updatedAtMs": 60019,
+    "wanIface": null
+  },
+  "status": "ok"
+}
+-- Live /dev/net/tun RFC 7915 IPv4<->IPv6 packet translation selftest --
+{
+  "receipt": {
+    "icmpRoundtripOk": true,
+    "tcpRoundtripOk": true,
+    "tunCleanedUp": true,
+    "tunCreated": true,
+    "tunIface": "clat-test",
+    "udpRoundtripOk": true
+  },
+  "status": "ok"
+}
+-- Temporary 802.1Q VLAN slice drill (eth0.4090, mux_id=2, table=260) --
+{
+  "runtime": [
+    {
+      "active": true,
+      "enabled": true,
+      "id": "drill-v43",
+      "lastError": null,
+      "rmnetIface": "rmnet_data1",
+      "routeTable": 260,
+      "rulePriority": 2600,
+      "updatedAtMs": 87574,
+      "vlanIface": "eth0.4090"
+    }
+  ],
+  "status": "ok"
+}
+-- Live kernel VLAN link & policy rule --
+162: eth0.4090@eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UNKNOWN mode DEFAULT group default qlen 1000
+    link/ether 6a:1f:d5:ef:be:a1 brd ff:ff:ff:ff:ff:ff promiscuity 0 minmtu 0 maxmtu 65535 
+    vlan protocol 802.1Q id 4090 <REORDER_HDR> addrgenmode eui64 numtxqueues 1 numrxqueues 1 gso_max_size 64000 gso_max_segs 64 
+2600:	from all iif eth0.4090 lookup 260
+-- Clean delete drill slice --
+{
+  "deleted": "drill-v43",
+  "runtime": [],
+  "status": "ok"
+}
+Device "eth0.4090" does not exist.
+eth0.4090 cleanly removed
+drill policy rule cleanly removed
+{
+  "config": {
+    "slices": []
+  },
+  "runtime": [],
+  "status": "ok"
+}
+
+=== DRILL 4: LIVE AF_QIPCRTR eUICC/GNSS/WMS/USSD, CONFIGFS USB3 & MULTI-GIG ETHTOOL ===
+-- QMI_UIM eSIM / eUICC probe (SIM-less graceful) --
+{
+  "status": "ok",
+  "supported": true,
+  "euiccPresent": false,
+  "slot": 2,
+  "eid": null,
+  "svn": null,
+  "reason": "Unable to open eUICC ISD-R channel on slot 2 (QMI UIM 0x005e)",
+  "profiles": [],
+  "pendingNotifications": 0
+}
+-- QMI_LOC GNSS status (opt-in passive default) --
+{
+  "status": "ok",
+  "supported": true,
+  "serviceAvailable": true,
+  "enabled": false,
+  "autoSyncOrigin": false,
+  "fixStatus": "no_fix",
+  "constellations": {
+    "gps": {
+      "visible": 0,
+      "used": 0
+    },
+    "glonass": {
+      "visible": 0,
+      "used": 0
+    },
+    "galileo": {
+      "visible": 0,
+      "used": 0
+    },
+    "beidou": {
+      "visible": 0,
+      "used": 0
+    }
+  },
+  "satellitesVisible": 0,
+  "satellitesUsed": 0,
+  "updatedAt": 0
+}
+-- QMI_WMS SMS store read (zero AT) --
+{
+  "messages": [],
+  "status": "ok",
+  "transport": "qmi_wms"
+}
+-- QMI_VOICE USSD status --
+{
+  "status": "ok",
+  "supported": true,
+  "serviceAvailable": true,
+  "state": "idle",
+  "awaitingReply": false,
+  "updatedAt": 0,
+  "history": []
+}
+-- ConfigFS USB3 Gadget live status --
+{
+  "status": "ok",
+  "usbGadget": {
+    "activeFunctions": [
+      "ffs.diag",
+      "gser.0",
+      "gsi.ecm",
+      "cser.dun.0",
+      "cser.dun.2"
+    ],
+    "activeMode": "gsi.ecm",
+    "adbEnabled": false,
+    "availableFunctions": [
+      "cser.dun.0",
+      "cser.dun.2",
+      "cser.nmea.1",
+      "diag.diag",
+      "diag.diag_mdm",
+      "ecm.ecm",
+      "ffs.adb",
+      "ffs.diag",
+      "gser.0",
+      "gser.1",
+      "gsi.dpl",
+      "gsi.ecm",
+      "gsi.gps",
+      "gsi.mbim",
+      "gsi.rmnet",
+      "gsi.rndis",
+      "hid.usb0",
+      "mass_storage.0",
+      "mass_storage.1",
+      "ncm.0",
+      "qdss.qdss",
+      "qdss.qdss_mdm",
+      "qdss.qdss_sw",
+      "rndis.rndis",
+      "uac2.0"
+    ],
+    "present": true,
+    "preservedSlots": [
+      "ffs.diag",
+      "gser.0",
+      "cser.dun.0",
+      "cser.dun.2"
+    ],
+    "supportedModes": [
+      "gsi.ecm",
+      "gsi.mbim",
+      "gsi.rndis",
+      "ncm.0"
+    ],
+    "udc": "a600000.dwc3"
+  }
+}
+-- Rel-17/18 PHY capacity snapshot --
+{
+  "updatedAtMs": 87651,
+  "dlPhyCeilingMbps": 0.0,
+  "ulPhyCeilingMbps": 0.0,
+  "preCongestionSignal": "none",
+  "rrcCampPosture": "offline",
+  "rrcState": "IDLE_CAMPED",
+  "ulPowerHeadroomDb": null,
+  "ulMaxTxDbm": null,
+  "ulPowerLimited": false,
+  "ulCaCarriers": 0,
+  "ulMimoLayers": 0,
+  "hwOffloadMode": "software",
+  "hwOffloadPct": 0.0,
+  "activeCarriers": 0,
+  "totalBwMhz": 0.0,
+  "mimoRank": 0,
+  "dlMcs": null,
+  "ulMcs": null,
+  "dlBlerPct": null,
+  "sinrDb": null
+}
+-- Ethtool eth0 Supported link modes --
+	Supported link modes:   10baseT/Half 10baseT/Full 
+	                        100baseT/Half 100baseT/Full 
+	                        1000baseT/Full 
+	                        2500baseT/Full 
+	Supported pause frame use: Symmetric Receive-only
+	Supports auto-negotiation: Yes
+	Supported FEC modes: Not reported
+	Advertised link modes:  10baseT/Half 10baseT/Full 
+	                        100baseT/Half 100baseT/Full 
+	                        1000baseT/Full 
+	                        2500baseT/Full 
+	Advertised pause frame use: Symmetric Receive-only
+	Advertised auto-negotiation: Yes
+	Advertised FEC modes: Not reported
+	Link partner advertised link modes:  100baseT/Half 100baseT/Full 
+
+=== DRILL 5A: ROUTES PRESERVATION, VmRSS, 50x r10-modem-ctl AT DELTA & SECURITY AUDIT ===
+-- Post-drill routes & br-lan (must match baseline identically) --
+16: br-lan: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default qlen 1000
+    inet 192.168.228.1/22 brd 192.168.231.255 scope global br-lan
+       valid_lft forever preferred_lft forever
+default via 192.168.228.2 dev br-lan proto static metric 500 
+10.0.0.0/8 via 192.168.228.2 dev br-lan proto static metric 20 
+169.254.21.0/24 dev ecm0 proto kernel scope link src 169.254.21.1 linkdown 
+169.254.22.0/24 dev eth0 proto kernel scope link src 169.254.22.1 
+192.168.0.0/16 via 192.168.228.2 dev br-lan proto static metric 10 
+192.168.228.0/22 dev br-lan proto kernel scope link src 192.168.228.1 
+-- Daemon VmRSS --
+Name:	cellcored
+Pid:	7570
+VmSize:	   30472 kB
+VmRSS:	   11524 kB
+Threads:	8
+
+=== DRILL 4B: LIVE GET /api/v1/network/lan MULTI-GIG ETHTOOL PARSE ===
+{
+  "ethLink": {
+    "actualSpeed": "2500Mb/s",
+    "currentLimit": "auto",
+    "supportedSpeeds": [
+      "10",
+      "100",
+      "1000",
+      "2500"
+    ]
+  },
+  "ethSupportedSpeeds": [
+    "10",
+    "100",
+    "1000",
+    "2500"
+  ]
+}
+
+=== DRILL 5B: ISOLATED 60s WATCHED WEBSOCKET AT DELTA ===
+start: at_commands=317 ws_clients=1 frames=13
+end:   at_commands=317 ws_clients=1 frames=154 at_delta=0
+
+=== DRILL 5C: 50x r10-modem-ctl STATUS AT DELTA, 11/11 CLI SECURITY AUDIT, VmRSS & FINAL STATE ===
+50x r10-modem-ctl status: at_before=317 at_after=317 at_delta=0
+-- Sample r10-modem-ctl status --
+wan_up=0
+wan_uptime=0
+l3_device=rmnet_data1
+modem_uptime_s=73977
+at_token_ok=1
+cfun=1
+rsrp_dbm=
+rat=
+band=
+mode=
+lte_band=
+lte_rsrp_dbm=
+lte_rsrq_db=
+nr_band=
+nr_rsrp_dbm=
+nr_sinr_db=
+nr_rsrq_db=
+wan_v4_usable=0
+wan_v6_usable=0
+dl_phy_ceiling_mbps=0.0
+ul_phy_ceiling_mbps=0.0
+pre_congestion_signal=none
+ul_power_headroom_db=
+hw_offload_mode=software
+hw_offload_pct=0.0
+-- CLI Security Audit --
+score=100% passed=11/11
+[PASS] dropbear_lan_only: Dropbear Interface unset (boot-safe) · WAN port 22 blocked in firewall · listening
+[PASS] dropbear_key_only: PasswordAuth=off, RootPasswordAuth=off
+[PASS] wan_firewall: Atomic table inet cellcore enforces WAN management guard and default-drop on rmnet*/wwan*
+[PASS] wan_fw4_policy: Atomic table inet cellcore enforces WAN default-drop on input & forward
+[PASS] usb_lockdown: USB gadget UDC 'a600000.dwc3' is active (ADB/serial recovery path; needs physical access). Lock it here if the unit sits somewhere others can reach
+[PASS] kernel_sysctls: kptr_restrict=2, dmesg_restrict=1, ASLR=2, syncookies=1, rp_filter=2, redirects=0 (in effect now; apply once to have them re-applied at every boot)
+[PASS] file_perms: All keys, API tokens, ACME/observability/WARP secrets, and authorized_keys are owner-only
+[PASS] tls_cert: Active ACME cert (CN = mgateway0.achva.casa) · 89 days remaining
+[PASS] tls_key: ECDSA P-384 (acme)
+[PASS] root_hash: root password is stored as sha512-crypt ($6$)
+[PASS] https_hsts: HTTP→HTTPS redirect, HSTS (1y), CSP, COOP, and Referrer-Policy enforced
+-- Daemon VmRSS --
+Name:	cellcored
+Pid:	7570
+VmSize:	   30536 kB
+VmHWM:	   13448 kB
+VmRSS:	   12668 kB
+Threads:	8
+-- Final clean state check (no leftover wg3, eth0.4090, clat0; routes & br-lan intact) --
+16: br-lan: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default qlen 1000
+    inet 192.168.228.1/22 brd 192.168.231.255 scope global br-lan
+       valid_lft forever preferred_lft forever
+default via 192.168.228.2 dev br-lan proto static metric 500 
+10.0.0.0/8 via 192.168.228.2 dev br-lan proto static metric 20 
+169.254.21.0/24 dev ecm0 proto kernel scope link src 169.254.21.1 linkdown 
+169.254.22.0/24 dev eth0 proto kernel scope link src 169.254.22.1 
+192.168.0.0/16 via 192.168.228.2 dev br-lan proto static metric 10 
+192.168.228.0/22 dev br-lan proto kernel scope link src 192.168.228.1 
+CLEAN: zero leftover drill interfaces

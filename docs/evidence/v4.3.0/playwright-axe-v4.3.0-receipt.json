@@ -1,0 +1,236 @@
+{
+  "generatedAt": "2026-12-12T16:33:23.813Z",
+  "checks": [
+    {
+      "screen": "login-desktop-dark",
+      "blurCount": 0,
+      "cls": 0,
+      "scrollHeight": 900,
+      "innerHeight": 900,
+      "scrollWidth": 1425,
+      "innerWidth": 1440,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": null
+    },
+    {
+      "screen": "flight-deck-desktop-dark",
+      "blurCount": 0,
+      "cls": 0,
+      "scrollHeight": 1389,
+      "innerHeight": 900,
+      "scrollWidth": 1425,
+      "innerWidth": 1440,
+      "telemetryFillRatio": 1,
+      "mimoFillRatio": null
+    },
+    {
+      "screen": "rf-studio-desktop-dark",
+      "blurCount": 0,
+      "cls": 0,
+      "scrollHeight": 1775,
+      "innerHeight": 900,
+      "scrollWidth": 1425,
+      "innerWidth": 1440,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": 1
+    },
+    {
+      "screen": "antenna-aim-desktop-dark",
+      "blurCount": 0,
+      "cls": 0,
+      "scrollHeight": 1048,
+      "innerHeight": 900,
+      "scrollWidth": 1425,
+      "innerWidth": 1440,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": null
+    },
+    {
+      "screen": "dataplane-edge-desktop-dark",
+      "blurCount": 0,
+      "cls": 0,
+      "scrollHeight": 1098,
+      "innerHeight": 900,
+      "scrollWidth": 1425,
+      "innerWidth": 1440,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": null
+    },
+    {
+      "screen": "mesh-tunnels-desktop-dark",
+      "blurCount": 0,
+      "cls": 0,
+      "scrollHeight": 1539,
+      "innerHeight": 900,
+      "scrollWidth": 1425,
+      "innerWidth": 1440,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": null
+    },
+    {
+      "screen": "vault-os-desktop-dark",
+      "blurCount": 0,
+      "cls": 0,
+      "scrollHeight": 1750,
+      "innerHeight": 900,
+      "scrollWidth": 1425,
+      "innerWidth": 1440,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": null
+    },
+    {
+      "screen": "login-desktop-light",
+      "blurCount": 0,
+      "cls": 0,
+      "scrollHeight": 900,
+      "innerHeight": 900,
+      "scrollWidth": 1425,
+      "innerWidth": 1440,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": null
+    },
+    {
+      "screen": "flight-deck-desktop-light",
+      "blurCount": 0,
+      "cls": 0,
+      "scrollHeight": 1389,
+      "innerHeight": 900,
+      "scrollWidth": 1425,
+      "innerWidth": 1440,
+      "telemetryFillRatio": 1,
+      "mimoFillRatio": null
+    },
+    {
+      "screen": "rf-studio-desktop-light",
+      "blurCount": 0,
+      "cls": 0,
+      "scrollHeight": 1775,
+      "innerHeight": 900,
+      "scrollWidth": 1425,
+      "innerWidth": 1440,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": 1
+    },
+    {
+      "screen": "antenna-aim-desktop-light",
+      "blurCount": 0,
+      "cls": 0,
+      "scrollHeight": 1048,
+      "innerHeight": 900,
+      "scrollWidth": 1425,
+      "innerWidth": 1440,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": null
+    },
+    {
+      "screen": "dataplane-edge-desktop-light",
+      "blurCount": 0,
+      "cls": 0,
+      "scrollHeight": 1098,
+      "innerHeight": 900,
+      "scrollWidth": 1425,
+      "innerWidth": 1440,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": null
+    },
+    {
+      "screen": "mesh-tunnels-desktop-light",
+      "blurCount": 0,
+      "cls": 0,
+      "scrollHeight": 1539,
+      "innerHeight": 900,
+      "scrollWidth": 1425,
+      "innerWidth": 1440,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": null
+    },
+    {
+      "screen": "vault-os-desktop-light",
+      "blurCount": 0,
+      "cls": 0,
+      "scrollHeight": 1750,
+      "innerHeight": 900,
+      "scrollWidth": 1425,
+      "innerWidth": 1440,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": null
+    },
+    {
+      "screen": "flight-deck-mobile-3x-dark",
+      "blurCount": 0,
+      "cls": 0.013,
+      "scrollHeight": 2508,
+      "innerHeight": 844,
+      "scrollWidth": 390,
+      "innerWidth": 390,
+      "telemetryFillRatio": 1,
+      "mimoFillRatio": null
+    },
+    {
+      "screen": "rf-studio-mobile-3x-dark",
+      "blurCount": 0,
+      "cls": 0.0245,
+      "scrollHeight": 2362,
+      "innerHeight": 844,
+      "scrollWidth": 390,
+      "innerWidth": 390,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": 1
+    },
+    {
+      "screen": "antenna-aim-mobile-3x-dark",
+      "blurCount": 0,
+      "cls": 0.0245,
+      "scrollHeight": 844,
+      "innerHeight": 844,
+      "scrollWidth": 390,
+      "innerWidth": 390,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": null
+    },
+    {
+      "screen": "dataplane-edge-mobile-3x-dark",
+      "blurCount": 0,
+      "cls": 0.0256,
+      "scrollHeight": 2294,
+      "innerHeight": 844,
+      "scrollWidth": 390,
+      "innerWidth": 390,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": null
+    },
+    {
+      "screen": "mesh-tunnels-mobile-3x-dark",
+      "blurCount": 0,
+      "cls": 0.0256,
+      "scrollHeight": 2622,
+      "innerHeight": 844,
+      "scrollWidth": 390,
+      "innerWidth": 390,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": null
+    },
+    {
+      "screen": "vault-os-mobile-3x-dark",
+      "blurCount": 0,
+      "cls": 0.6872,
+      "scrollHeight": 3385,
+      "innerHeight": 844,
+      "scrollWidth": 390,
+      "innerWidth": 390,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": null
+    },
+    {
+      "screen": "antenna-aim-mobile-3x-sunlight",
+      "blurCount": 0,
+      "cls": 0.6872,
+      "scrollHeight": 844,
+      "innerHeight": 844,
+      "scrollWidth": 390,
+      "innerWidth": 390,
+      "telemetryFillRatio": null,
+      "mimoFillRatio": null
+    }
+  ]
+}
