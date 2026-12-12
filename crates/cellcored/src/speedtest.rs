@@ -245,7 +245,7 @@ async fn connect_native_stream(
 
 /// Grace period after a local speedtest ends during which rmnet byte deltas
 /// are still draining and must not falsely trip failover or standby-leak alerts.
-const SELF_TRAFFIC_SETTLE_MS: u64 = 10_000;
+const SELF_TRAFFIC_SETTLE_MS: u64 = 15_000;
 
 static LAST_SPEEDTEST_END_MONO_MS: AtomicU64 = AtomicU64::new(0);
 static SPEEDTEST_RUNNING: AtomicBool = AtomicBool::new(false);

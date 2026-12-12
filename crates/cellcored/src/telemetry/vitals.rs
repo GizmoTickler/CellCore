@@ -150,6 +150,161 @@ pub(crate) fn operstate_refresh_due(
     }
 }
 
+/// Zero-fork persistent reader for `/proc/net/snmp` (`Ip: ForwDatagrams`) and
+/// `/proc/net/snmp6` (`Ip6OutForwDatagrams`) so transit/forwarded packet rates
+/// exclude modem-local `INPUT`/`OUTPUT` sockets (built-in speedtests, embedded
+/// Zero Trust/WireGuard tunnels, Web UI/SSH, and health probes) on any Linux
+/// cellular modem (Quectel, Fibocom, etc.).
+#[derive(Default)]
+pub(super) struct SnmpForwardReader {
+    v4_file: Option<(String, fs::File)>,
+    v6_file: Option<(String, fs::File)>,
+    buf: Vec<u8>,
+    prev_fwd_pkts: Option<u64>,
+}
+
+impl SnmpForwardReader {
+    fn read_slot<'a>(slot: &mut Option<(String, fs::File)>, buf: &'a mut Vec<u8>, rel: &str) -> Option<&'a str> {
+        use std::os::unix::fs::FileExt;
+        const MAX: usize = 64 * 1024;
+        let path = crate::paths::p(rel);
+        if slot.as_ref().is_none_or(|(p, _)| *p != path) {
+            *slot = Some((path.clone(), fs::File::open(&path).ok()?));
+        }
+        if buf.len() < 4096 {
+            buf.resize(4096, 0);
+        }
+        let mut len = 0usize;
+        loop {
+            if len == buf.len() {
+                if len >= MAX {
+                    break;
+                }
+                buf.resize((len * 2).min(MAX), 0);
+            }
+            let (_, file) = slot.as_ref()?;
+            match file.read_at(&mut buf[len..], len as u64) {
+                Ok(0) => break,
+                Ok(n) => len += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    *slot = None;
+                    return None;
+                }
+            }
+        }
+        std::str::from_utf8(&buf[..len]).ok()
+    }
+
+    /// Sample cumulative IPv4 + IPv6 kernel-forwarded datagrams and return the
+    /// delta since the previous tick (`None` on the initial baseline tick or
+    /// when `/proc/net/snmp` is absent).
+    pub(super) fn sample_delta(&mut self) -> Option<u64> {
+        let v4 = Self::read_slot(&mut self.v4_file, &mut self.buf, "/proc/net/snmp")
+            .and_then(parse_ipv4_forw_datagrams)?;
+        let v6 = Self::read_slot(&mut self.v6_file, &mut self.buf, "/proc/net/snmp6")
+            .and_then(parse_ipv6_forw_datagrams)
+            .unwrap_or(0);
+        let total = v4.wrapping_add(v6);
+        let delta = self.prev_fwd_pkts.map(|prev| total.saturating_sub(prev));
+        self.prev_fwd_pkts = Some(total);
+        delta
+    }
+}
+
+pub(super) fn parse_ipv4_forw_datagrams(snmp: &str) -> Option<u64> {
+    let mut lines = snmp.lines();
+    while let Some(hdr) = lines.next() {
+        let Some(hdr_cols) = hdr.strip_prefix("Ip:") else {
+            continue;
+        };
+        let col_idx = hdr_cols
+            .split_whitespace()
+            .position(|c| c == "ForwDatagrams")?;
+        let val_line = lines.next()?;
+        let val_cols = val_line.strip_prefix("Ip:")?;
+        return val_cols.split_whitespace().nth(col_idx)?.parse::<u64>().ok();
+    }
+    None
+}
+
+pub(super) fn parse_ipv6_forw_datagrams(snmp6: &str) -> Option<u64> {
+    for line in snmp6.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("Ip6OutForwDatagrams") {
+            return rest.split_whitespace().next()?.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+/// True for cellular WAN bearer / QMAP interfaces across Quectel & Fibocom
+/// SDX75/X72/X62/X65 Linux stacks (`rmnet*`, `wwan*`, `ccmni*`, `usb_rmnet*`).
+pub(super) fn is_cellular_wan_iface(name: &str) -> bool {
+    name.starts_with("rmnet")
+        || name.starts_with("wwan")
+        || name.starts_with("ccmni")
+        || name.starts_with("usb_rmnet")
+}
+
+/// True for raw Qualcomm IPA / MHI QMAP multiplex parent buses (`rmnet_ipa*`,
+/// `rmnet_mhi0`, `rmnet_usb0`) that carry IMS/SOS/QMI control frames alongside
+/// child L3 PDN bearers (`rmnet_data*`, `rmnet_mhi0.*`).
+pub(super) fn is_cellular_mux_parent(name: &str) -> bool {
+    name.starts_with("rmnet_ipa") || name == "rmnet_mhi0" || name == "rmnet_usb0"
+}
+
+/// True for downstream host / LAN interfaces across RJ45 2.5G/10G sleds
+/// (`eth*`, `br-lan`), USB 3.x enclosures (`usb*`, `ecm*`, `rndis*`, `ncm*`),
+/// and PCIe MHI host boards (`mhi_swip*`, `pcie*`).
+pub(super) fn is_downstream_host_iface(name: &str) -> bool {
+    name == "br-lan"
+        || name.starts_with("eth")
+        || (name.starts_with("usb") && !name.starts_with("usb_rmnet"))
+        || name.starts_with("ecm")
+        || name.starts_with("rndis")
+        || name.starts_with("ncm")
+        || name.starts_with("mhi_swip")
+        || name.starts_with("pcie")
+}
+
+/// Pure transit-rate estimator separating genuine downstream↔cellular forwarded
+/// failover traffic from modem-local `INPUT`/`OUTPUT` traffic:
+/// - In Linux software routing (`!hw_offload_active`), `/proc/net/snmp{,6}`
+///   `ForwDatagrams` bounds transit packet count (`0` forwarded packets => `0`
+///   transit bytes/bps, even during a 1+ Gbps local speedtest or tunnel burst).
+/// - When hardware offload (`IPAv5` / `SFE`) bypasses Linux `ip_forward` (or
+///   when `/proc/net/snmp` is unavailable), `min(wan, lan)` bounds transit by
+///   conservation of flow across downstream host and cellular WAN ports.
+pub(super) fn compute_transit_delta(
+    wan_dbytes: u64,
+    wan_dpkts: u64,
+    lan_dbytes: u64,
+    lan_dpkts: u64,
+    sw_fwd_dpkts: Option<u64>,
+    hw_offload_active: bool,
+    elapsed_secs: f64,
+) -> (u64, u64, u64) {
+    let dt = elapsed_secs.max(0.2);
+    let max_phys_bytes = wan_dbytes.min(lan_dbytes);
+    let max_phys_pkts = wan_dpkts.min(lan_dpkts);
+    if !hw_offload_active
+        && let Some(fwd_pkts) = sw_fwd_dpkts
+    {
+        if fwd_pkts == 0 {
+            return (0, 0, 0);
+        }
+        let eff_pkts = fwd_pkts.min(max_phys_pkts);
+        let eff_bytes = max_phys_bytes;
+        let bps = ((eff_bytes as f64 * 8.0) / dt) as u64;
+        let pps = (eff_pkts as f64 / dt) as u64;
+        return (bps, pps, eff_bytes);
+    }
+    let bps = ((max_phys_bytes as f64 * 8.0) / dt) as u64;
+    let pps = (max_phys_pkts as f64 / dt) as u64;
+    (bps, pps, max_phys_bytes)
+}
+
 /// `/proc/net/dev`, kept open and re-read from offset 0 on every tick. The
 /// read is a memory copy out of the kernel (no I/O), so it runs on the async
 /// worker: the once-a-second sample used to cost an open, a close and a
@@ -160,6 +315,8 @@ pub(super) struct NetDevReader {
     buf: Vec<u8>,
     /// Last `operstate` read per interface (not re-read on every tick).
     operstate: HashMap<String, String>,
+    /// Persistent `/proc/net/snmp{,6}` forwarded-datagram counter reader.
+    snmp: SnmpForwardReader,
 }
 
 impl NetDevReader {
@@ -205,7 +362,7 @@ pub(super) fn read_net_dev_samples(reader: &mut NetDevReader, read_operstate: bo
             continue;
         };
         let name = name_raw.trim();
-        if !(name.starts_with("rmnet") || name == "eth0" || name == "br-lan") {
+        if !(is_cellular_wan_iface(name) || is_downstream_host_iface(name)) {
             continue;
         }
         let mut cols = [0u64; 12];
@@ -260,7 +417,9 @@ pub(super) async fn poll_network_and_usage(
     let Some(rows) = read_net_dev_samples(net_dev, read_oper) else {
         return;
     };
+    let sw_fwd_dpkts = net_dev.snmp.sample_delta();
     let mut ifaces = Vec::with_capacity(rows.len());
+    let mut deltas: Vec<(String, u64, u64)> = Vec::with_capacity(rows.len());
     for row in rows {
         let NetDevRow {
             name,
@@ -284,7 +443,7 @@ pub(super) async fn poll_network_and_usage(
                 .cloned()
                 .unwrap_or_else(|| "unknown".into()),
         };
-        let (rx_bps, tx_bps, rx_pps, tx_pps) =
+        let (rx_bps, tx_bps, rx_pps, tx_pps, dbytes, dpkts) =
             if let Some(&(pr_b, pr_p, pt_b, pt_p)) = prev.get(&name) {
                 let drx_b = rx_bytes.saturating_sub(pr_b);
                 let dtx_b = tx_bytes.saturating_sub(pt_b);
@@ -295,11 +454,14 @@ pub(super) async fn poll_network_and_usage(
                     ((dtx_b as f64 * 8.0) / elapsed_secs) as u64,
                     (drx_p as f64 / elapsed_secs) as u64,
                     (dtx_p as f64 / elapsed_secs) as u64,
+                    drx_b.saturating_add(dtx_b),
+                    drx_p.saturating_add(dtx_p),
                 )
             } else {
-                (0, 0, 0, 0)
+                (0, 0, 0, 0, 0, 0)
             };
         prev.insert(name.clone(), (rx_bytes, rx_pkts, tx_bytes, tx_pkts));
+        deltas.push((name.clone(), dbytes, dpkts));
 
         ifaces.push(TrafficInterfaceStats {
             name,
@@ -325,12 +487,54 @@ pub(super) async fn poll_network_and_usage(
     let lan = ifaces
         .iter()
         .find(|i| i.name == "eth0")
-        .or_else(|| ifaces.iter().find(|i| i.name.starts_with("eth")));
+        .or_else(|| ifaces.iter().find(|i| i.name.starts_with("eth")))
+        .or_else(|| ifaces.iter().find(|i| is_downstream_host_iface(&i.name)));
 
     let primary_name = primary.map(|p| p.name.clone());
     let lan_name = lan.map(|l| l.name.clone());
     let rx_bps = primary.map(|p| p.rx.bps).unwrap_or(0);
     let tx_bps = primary.map(|p| p.tx.bps).unwrap_or(0);
+
+    let dp_snap = crate::dataplane::current_snapshot().await;
+    let dp_hw_offload = !matches!(dp_snap.hw_offload_mode.as_str(), "" | "software" | "none");
+    let l3_has_bytes = ifaces.iter().any(|i| {
+        is_cellular_wan_iface(&i.name)
+            && !is_cellular_mux_parent(&i.name)
+            && (i.rx.bytes_total > 0 || i.tx.bytes_total > 0)
+    });
+    let mux_has_bytes = ifaces.iter().any(|i| {
+        is_cellular_mux_parent(&i.name) && (i.rx.bytes_total > 0 || i.tx.bytes_total > 0)
+    });
+    let hw_offload_active = dp_hw_offload || (!l3_has_bytes && mux_has_bytes);
+
+    let (wan_dbytes, wan_dpkts) = if hw_offload_active {
+        deltas
+            .iter()
+            .filter(|(n, _, _)| is_cellular_wan_iface(n))
+            .fold((0u64, 0u64), |(mb, mp), &(_, b, p)| (mb.max(b), mp.max(p)))
+    } else if let Some(ref p_name) = primary_name {
+        deltas
+            .iter()
+            .find(|(n, _, _)| n == p_name)
+            .map(|&(_, b, p)| (b, p))
+            .unwrap_or((0, 0))
+    } else {
+        (0, 0)
+    };
+    let (lan_dbytes, lan_dpkts) = deltas
+        .iter()
+        .filter(|(n, _, _)| is_downstream_host_iface(n))
+        .fold((0u64, 0u64), |(mb, mp), &(_, b, p)| (mb.max(b), mp.max(p)));
+    let (transit_bps, transit_pps, transit_dbytes) = compute_transit_delta(
+        wan_dbytes,
+        wan_dpkts,
+        lan_dbytes,
+        lan_dpkts,
+        sw_fwd_dpkts,
+        hw_offload_active,
+        elapsed_secs,
+    );
+
     let wall_now = now_secs();
     let now_ms_val = wall_now * 1000;
     // One local-date computation per tick, shared by the usage accounting
@@ -371,6 +575,9 @@ pub(super) async fn poll_network_and_usage(
         if let Some(l_name) = lan_name {
             tr.lan_iface = l_name;
         }
+        tr.transit_bps = transit_bps;
+        tr.transit_pps = transit_pps;
+        tr.transit_bytes_total = tr.transit_bytes_total.wrapping_add(transit_dbytes);
         tr.interfaces = ifaces;
         if tr.history.len() >= 90 {
             tr.history.pop_front();
@@ -388,22 +595,57 @@ pub(super) async fn poll_network_and_usage(
 }
 
 pub(super) fn pick_primary_rmnet(ifaces: &[TrafficInterfaceStats]) -> Option<&TrafficInterfaceStats> {
-    let rmnets: Vec<&TrafficInterfaceStats> = ifaces
+    fn pick_from_pool<'a>(pool: &[&'a TrafficInterfaceStats]) -> Option<&'a TrafficInterfaceStats> {
+        pool.iter()
+            .copied()
+            .filter(|i| {
+                !i.state.eq_ignore_ascii_case("down")
+                    && (i.rx.bps > 0
+                        || i.tx.bps > 0
+                        || i.rx.bytes_total > 0
+                        || i.tx.bytes_total > 0)
+            })
+            .max_by_key(|i| {
+                (
+                    u8::from(i.state.eq_ignore_ascii_case("up")),
+                    u8::from(i.rx.bps > 0 || i.tx.bps > 0),
+                    i.rx.bytes_total.saturating_add(i.tx.bytes_total),
+                )
+            })
+            .or_else(|| pool.iter().copied().find(|i| i.state.eq_ignore_ascii_case("up")))
+    }
+
+    let wan_ifaces: Vec<&TrafficInterfaceStats> = ifaces
         .iter()
-        .filter(|i| i.name.starts_with("rmnet"))
+        .filter(|i| is_cellular_wan_iface(&i.name))
         .collect();
-    if rmnets.is_empty() {
+    if wan_ifaces.is_empty() {
         return None;
     }
-    rmnets
+    // Prefer L3 PDN data bearers (`rmnet_data*`, `rmnet_mhi*.*`, `wwan*`, `ccmni*`)
+    // over raw QMAP multiplex parent buses (`rmnet_ipa0`, `rmnet_mhi0`). Qualcomm's
+    // `rmnet` kernel driver reports `operstate = "unknown"` even when active, so
+    // an unadorned `max_by_key(rx.bytes_total)` fallback would otherwise select
+    // `rmnet_ipa0` (which aggregates IMS/SOS/QMI control frames alongside data).
+    let l3_bearers: Vec<&TrafficInterfaceStats> = wan_ifaces
         .iter()
         .copied()
-        .find(|i| {
-            i.state.eq_ignore_ascii_case("up")
-                && (i.rx.bps > 0 || i.tx.bps > 0 || i.rx.bytes_total > 0)
+        .filter(|i| !is_cellular_mux_parent(&i.name))
+        .collect();
+    pick_from_pool(&l3_bearers)
+        .or_else(|| pick_from_pool(&wan_ifaces))
+        .or_else(|| {
+            l3_bearers
+                .iter()
+                .copied()
+                .max_by_key(|i| i.rx.bytes_total.saturating_add(i.tx.bytes_total))
         })
-        .or_else(|| rmnets.iter().copied().find(|i| i.state.eq_ignore_ascii_case("up")))
-        .or_else(|| rmnets.iter().copied().max_by_key(|i| i.rx.bytes_total))
+        .or_else(|| {
+            wan_ifaces
+                .iter()
+                .copied()
+                .max_by_key(|i| i.rx.bytes_total.saturating_add(i.tx.bytes_total))
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1276,5 +1518,125 @@ pub(super) async fn refresh_public_ip(state: &AppState) -> bool {
     }
     state.modem.write().await.public_ip = Some(ip);
     true
+}
+
+#[cfg(test)]
+mod transit_tests {
+    use super::*;
+    use crate::state::TrafficDirectionStats;
+
+    fn mk_iface(name: &str, state: &str, rx_bytes: u64, tx_bytes: u64, rx_bps: u64, tx_bps: u64) -> TrafficInterfaceStats {
+        TrafficInterfaceStats {
+            name: name.into(),
+            state: state.into(),
+            rx: TrafficDirectionStats {
+                bytes_total: rx_bytes,
+                bps: rx_bps,
+                packets_per_sec: 0,
+                errors: 0,
+                drops: 0,
+            },
+            tx: TrafficDirectionStats {
+                bytes_total: tx_bytes,
+                bps: tx_bps,
+                packets_per_sec: 0,
+                errors: 0,
+                drops: 0,
+            },
+        }
+    }
+
+    #[test]
+    fn parses_linux_snmp_ipv4_and_ipv6_forw_datagrams() {
+        let snmp = "\
+Ip: Forwarding DefaultTTL InReceives InHdrErrors InAddrErrors ForwDatagrams InUnknownProtos InDiscards InDelivers OutRequests OutDiscards OutNoRoutes
+Ip: 1 64 6520085 0 0 4074895 0 0 2445003 4963792 2 28
+Icmp: InMsgs InErrors
+Icmp: 10 0
+";
+        let snmp6 = "\
+Ip6InReceives                   \t12040
+Ip6InHdrErrors                  \t0
+Ip6OutForwDatagrams             \t31415
+Ip6InDelivers                   \t8899
+";
+        assert_eq!(parse_ipv4_forw_datagrams(snmp), Some(4_074_895));
+        assert_eq!(parse_ipv6_forw_datagrams(snmp6), Some(31_415));
+    }
+
+    #[test]
+    fn pick_primary_bearer_prefers_l3_data_over_qmap_mux_parent_across_quectel_and_fibocom() {
+        // Real SDX75 Quectel RM551E-GL case: both rmnet_ipa0 and rmnet_data1 report
+        // operstate="unknown", and rmnet_ipa0 has higher raw aggregate bytes.
+        let quectel = vec![
+            mk_iface("rmnet_ipa0", "unknown", 3_358_857_121, 2_055_137_034, 60_000, 40_000),
+            mk_iface("rmnet_data15", "unknown", 0, 0, 0, 0),
+            mk_iface("rmnet_data1", "unknown", 1_705_519_928, 300_695_690, 8_000, 12_000),
+        ];
+        assert_eq!(pick_primary_rmnet(&quectel).unwrap().name, "rmnet_data1");
+
+        // Pure hardware-offloaded raw IP fallback when all rmnet_data* stay 0.
+        let ipa_only = vec![
+            mk_iface("rmnet_ipa0", "unknown", 500_000_000, 100_000_000, 1_000_000, 500_000),
+            mk_iface("rmnet_data0", "unknown", 0, 0, 0, 0),
+        ];
+        assert_eq!(pick_primary_rmnet(&ipa_only).unwrap().name, "rmnet_ipa0");
+
+        // Fibocom FM190W / MBIM / MediaTek wwan0 + usb0/ecm0/mhi_swip0 support.
+        let fibocom = vec![mk_iface("wwan0", "unknown", 90_000_000, 20_000_000, 500_000, 100_000)];
+        assert_eq!(pick_primary_rmnet(&fibocom).unwrap().name, "wwan0");
+        assert!(is_downstream_host_iface("eth0"));
+        assert!(is_downstream_host_iface("br-lan"));
+        assert!(is_downstream_host_iface("usb0"));
+        assert!(is_downstream_host_iface("ecm0"));
+        assert!(is_downstream_host_iface("rndis0"));
+        assert!(is_downstream_host_iface("mhi_swip0"));
+        assert!(!is_downstream_host_iface("usb_rmnet0"));
+        assert!(is_cellular_wan_iface("usb_rmnet0"));
+    }
+
+    #[test]
+    fn transit_delta_rejects_local_speedtest_and_tunnels_while_preserving_gro_and_hw_offload() {
+        // 1) 1.07 Gbps modem-local speedtest + embedded tunnel (0 forwarded pkts):
+        assert_eq!(
+            compute_transit_delta(135_000_000, 95_000, 25_000, 35, Some(0), false, 1.0),
+            (0, 0, 0)
+        );
+
+        // 2) 1.07 Gbps modem-local speedtest + tunnel (55 pps) + LAN Web UI (25 KB/s, 35 pps)
+        //    while upstream router sends 9 pps standby probes:
+        let (bps, pps, bytes) =
+            compute_transit_delta(135_000_000, 95_055, 25_000, 44, Some(9), false, 1.0);
+        assert_eq!(pps, 9, "must report only the 9 forwarded packets/s, not 95k speedtest or 55 tunnel pps");
+        assert_eq!(bps, 200_000, "bounded by 25 KB/s LAN traffic << 2 Mbps failover baseline");
+        assert_eq!(bytes, 25_000);
+
+        // 3) Real light failover (90 pps, 250 kbps forwarded across host <-> cellular):
+        let (bps, pps, bytes) =
+            compute_transit_delta(31_250, 140, 31_250, 95, Some(90), false, 1.0);
+        assert_eq!(bps, 250_000);
+        assert_eq!(pps, 90);
+        assert_eq!(bytes, 31_250);
+
+        // 4) Real heavy GRO failover (400 Mbps where GRO coalesced to 200 super-skbs):
+        let (bps, pps, bytes) =
+            compute_transit_delta(50_000_000, 35_000, 50_000_000, 35_000, Some(200), false, 1.0);
+        assert_eq!(bps, 400_000_000, "GRO super-packets must never clip forwarded byte throughput");
+        assert_eq!(pps, 200);
+        assert_eq!(bytes, 50_000_000);
+
+        // 5) Hardware offload active (IPAv5 / SFE bypasses ip_forward -> sw_fwd_dpkts = 0):
+        //    Local speedtest still has near-zero LAN bytes, while real offloaded failover has high LAN+WAN.
+        let (st_bps, st_pps, _) =
+            compute_transit_delta(135_000_000, 95_000, 730, 9, Some(0), true, 1.0);
+        assert_eq!(st_bps, 5_840);
+        assert_eq!(st_pps, 9);
+
+        let (fo_bps, fo_pps, fo_bytes) =
+            compute_transit_delta(100_000_000, 70_000, 100_000_000, 70_000, Some(0), true, 1.0);
+        assert_eq!(fo_bps, 800_000_000);
+        assert_eq!(fo_pps, 70_000);
+        assert_eq!(fo_bytes, 100_000_000);
+    }
 }
 

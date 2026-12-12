@@ -601,6 +601,14 @@ pub struct AlertLogEntry {
 pub struct TrafficRuntime {
     pub primary_iface: String,
     pub lan_iface: String,
+    /// Forwarded transit bit/s between downstream host interface(s) and the
+    /// cellular WAN bearer (excludes modem-local `INPUT`/`OUTPUT` sockets such
+    /// as built-in speedtests, embedded tunnels, Web UI/SSH, and health pings).
+    pub transit_bps: u64,
+    /// Forwarded transit packets/s between downstream host and cellular bearer.
+    pub transit_pps: u64,
+    /// Monotonically increasing cumulative forwarded transit bytes.
+    pub transit_bytes_total: u64,
     pub interfaces: Vec<TrafficInterfaceStats>,
     pub history: VecDeque<TrafficHistoryPoint>,
 }
@@ -610,6 +618,9 @@ impl Default for TrafficRuntime {
         Self {
             primary_iface: "rmnet_data1".into(),
             lan_iface: "eth0".into(),
+            transit_bps: 0,
+            transit_pps: 0,
+            transit_bytes_total: 0,
             interfaces: Vec::new(),
             history: VecDeque::with_capacity(96),
         }

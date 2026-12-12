@@ -256,10 +256,15 @@ impl ThroughputDetector {
 
     /// Freeze sustain/release timers while local self-traffic (speedtest) is
     /// running so an active failover episode is never prematurely released and
-    /// an idle link never accumulates sustain time from test traffic.
+    /// an idle standby link purges any pre/during-test sliding-window samples.
     pub fn freeze(&mut self) {
         self.above_since = None;
         self.below_since = None;
+        if !self.active {
+            self.window.clear();
+            self.avg_bps = 0;
+            self.avg_pps = 0;
+        }
     }
 }
 
@@ -1458,6 +1463,39 @@ mod tests {
         let tr = f.tick_with_self_traffic(165, at(165), 0, 100_000, true, &c);
         assert!(matches!(tr, Some(Transition::Ended(_))));
         assert!(!f.active);
+    }
+
+    #[test]
+    fn speedtest_on_standby_purges_window_and_never_trips_failover() {
+        let c = FailoverConfig::default();
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut f = FailoverRuntime::default();
+
+        // Pre-speedtest brief spike (< sustain_secs) followed by a 1 Gbps local speedtest:
+        for t in 0..8 {
+            assert!(
+                f.tick_with_activity(t, at(t), 50_000_000, 4_000, 6_250_000, false, &c)
+                    .is_none()
+            );
+        }
+        for t in 8..35 {
+            assert!(
+                f.tick_with_activity(t, at(t), 1_000_000_000, 90_000, 125_000_000, true, &c)
+                    .is_none()
+            );
+            assert!(!f.active);
+            assert_eq!(f.throughput.avg_bps, 0, "standby freeze must purge window avg_bps");
+            assert_eq!(f.throughput.avg_pps, 0, "standby freeze must purge window avg_pps");
+        }
+        // Post-settle normal standby probes (9 pps, 6 kbps):
+        for t in 35..80 {
+            assert!(
+                f.tick_with_activity(t, at(t), 6_000, 9, 750, false, &c)
+                    .is_none()
+            );
+            assert!(!f.active);
+        }
     }
 
     #[test]

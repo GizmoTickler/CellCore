@@ -402,30 +402,30 @@ async fn run_obs_loop(state: AppState) {
     let mut last_flush_ms = mono_ms();
     let mut last_sms_ms = 0u64;
     let mut usage_probe = usage_cycle::DeltaProbe::default();
+    let mut prev_transit_total: Option<u64> = None;
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
         tick = tick.wrapping_add(1);
         let now = now_secs();
         let now_m = mono_ms();
 
-        // 1 s: byte deltas + failover state machine
-        let (iface, rx, tx, bps, pps) = {
+        // 1 s: carrier WAN byte deltas (SIM billing) + forwarded transit failover state machine
+        let (iface, rx, tx, transit_bps, transit_pps, transit_total) = {
             let tr = state.traffic.read().await;
             let p = tr.interfaces.iter().find(|i| i.name == tr.primary_iface);
-            match p {
-                Some(p) => (
-                    p.name.clone(),
-                    p.rx.bytes_total,
-                    p.tx.bytes_total,
-                    p.rx.bps.saturating_add(p.tx.bps),
-                    p.rx.packets_per_sec.saturating_add(p.tx.packets_per_sec),
-                ),
-                None => (String::new(), 0, 0, 0, 0),
-            }
+            let (name, rx_b, tx_b) = match p {
+                Some(p) => (p.name.clone(), p.rx.bytes_total, p.tx.bytes_total),
+                None => (String::new(), 0, 0),
+            };
+            (name, rx_b, tx_b, tr.transit_bps, tr.transit_pps, tr.transit_bytes_total)
         };
         let (drx, dtx) = if iface.is_empty() { (0, 0) } else { usage_probe.observe(&iface, rx, tx) };
+        let d_transit = prev_transit_total
+            .map(|prev| transit_total.wrapping_sub(prev))
+            .unwrap_or(0);
+        prev_transit_total = Some(transit_total);
         let st_active = crate::speedtest::is_self_traffic_active();
-        failover::on_tick_with_activity(now, bps, pps, drx.saturating_add(dtx), st_active);
+        failover::on_tick_with_activity(now, transit_bps, transit_pps, d_transit, st_active);
         usage_cycle::on_bytes(drx, dtx, failover::is_active() || st_active);
 
         if tick.is_multiple_of(15) {
