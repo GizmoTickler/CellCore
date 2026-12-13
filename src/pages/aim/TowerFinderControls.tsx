@@ -10,7 +10,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { ScrollTableWrap, StatusPill } from "@/components/shell/OrbitalPrimitives";
-import { getGnssStatus, saveTowerFinder } from "@/lib/api";
+import { getGnssStatus, saveTowerFinder, setGnssConfig } from "@/lib/api";
 import { NO_DATA } from "@/lib/format";
 import { buildCellMapperUrl, cardinalFromDeg, parseLatLonInput } from "@/lib/rf";
 import { useToastStore } from "@/stores/toast-store";
@@ -85,13 +85,34 @@ export function TowerFinderControls({
   async function onUseGnssFix() {
     setBusy("gnss");
     try {
-      const gnss = await getGnssStatus();
+      let gnss = await getGnssStatus();
       if (gnss.redacted) {
         useToastStore.getState().push("GNSS coordinates redacted", "info", "Sign in with full access to sync GNSS fix.");
         return;
       }
+      const wasEnabled = Boolean(gnss.enabled);
+      if (!wasEnabled && gnss.latitude == null) {
+        gnss = await setGnssConfig({ enabled: true, autoSyncOrigin: Boolean(gnss.autoSyncOrigin) });
+        qc.setQueryData(["cellular-gnss"], gnss);
+        for (let i = 0; i < 2 && gnss.latitude == null; i += 1) {
+          await new Promise((r) => window.setTimeout(r, 2_000));
+          gnss = await getGnssStatus();
+          qc.setQueryData(["cellular-gnss"], gnss);
+        }
+      }
       if (gnss.latitude == null || gnss.longitude == null) {
-        useToastStore.getState().push("No QMI_LOC GNSS fix yet", "info", "Enable Built-In GNSS and wait for a 2D/3D fix.");
+        const vis = gnss.satellitesVisible ?? 0;
+        if (!wasEnabled && vis === 0) {
+          const reverted = await setGnssConfig({ enabled: false, autoSyncOrigin: Boolean(gnss.autoSyncOrigin) });
+          qc.setQueryData(["cellular-gnss"], reverted);
+        }
+        useToastStore.getState().push(
+          vis > 0 ? `Acquiring GNSS (${vis} sat visible)` : "0 satellites on ANT_GNSS",
+          "info",
+          vis > 0
+            ? "QMI_LOC is active — wait ~15–30s for a 2D/3D lock and tap again, or check the GNSS tab."
+            : "No GPS signal on dedicated 5th ANT_GNSS port (returned to standby). Tap Browser GPS on mobile."
+        );
         return;
       }
       await saveHomeCoords(gnss.latitude, gnss.longitude, "QMI_LOC GNSS", gnss.altitudeWrtEllipsoidM ?? null);
@@ -282,15 +303,20 @@ export function TowerFinderControls({
       {/* Home Origin Coordinates */}
       <div className="space-y-1.5">
         <div className="flex flex-wrap items-center justify-between gap-1.5 text-xs">
-          <span className="font-semibold text-ink">Home Coordinates</span>
+          <div className="flex items-center gap-1.5">
+            <span className="font-semibold text-ink">Home Coordinates</span>
+            <StatusPill tone={home ? "good" : "neutral"} mono>
+              {home ? `${home.lat.toFixed(4)}, ${home.lon.toFixed(4)}` : "Not set"}
+            </StatusPill>
+          </div>
           <div className="flex flex-wrap items-center gap-1.5">
-            <button type="button" disabled={busy !== null} onClick={() => void onUseGnssFix()} className="og-btn og-btn-sm">
-              <Satellite className="h-3.5 w-3.5" aria-hidden />
-              {busy === "gnss" ? "Reading…" : "Use QMI_LOC GNSS Fix"}
-            </button>
             <button type="button" disabled={busy !== null} onClick={onUseBrowserGps} className="og-btn og-btn-sm">
               <LocateFixed className="h-3.5 w-3.5" aria-hidden />
-              {busy === "gps" ? "Locating…" : "Use Browser GPS"}
+              {busy === "gps" ? "Locating…" : "Browser GPS"}
+            </button>
+            <button type="button" disabled={busy !== null} onClick={() => void onUseGnssFix()} className="og-btn og-btn-sm">
+              <Satellite className="h-3.5 w-3.5" aria-hidden />
+              {busy === "gnss" ? "Sampling…" : "QMI_LOC GNSS"}
             </button>
           </div>
         </div>
@@ -299,7 +325,7 @@ export function TowerFinderControls({
             aria-label="Home latitude and longitude or map URL"
             value={coordsInput}
             onChange={(e) => setCoordsInput(e.target.value)}
-            placeholder="lat, lon or Google Maps / CellMapper URL"
+            placeholder="lat, lon or Maps URL"
             className="og-input font-mono text-xs"
           />
           <button
@@ -330,7 +356,7 @@ export function TowerFinderControls({
             aria-label="OpenCelliD API key"
             value={apiKeyInput}
             onChange={(e) => setApiKeyInput(e.target.value)}
-            placeholder={hasOpencellidKey ? "Enter new key to replace…" : "pk.xxxxxxxx (stored mode 0600)"}
+            placeholder={hasOpencellidKey ? "New key to replace…" : "pk.xxxx (mode 0600)"}
             className="og-input font-mono text-xs"
           />
           <button type="button" disabled={busy !== null} onClick={() => void onSaveApiKey()} className="og-btn og-btn-sm shrink-0">
@@ -346,9 +372,9 @@ export function TowerFinderControls({
 
       {/* Multi-Tower Pin Table & Manual Pin Form */}
       <div className="space-y-2">
-        <div className="flex items-center justify-between text-xs">
-          <span className="font-semibold text-ink">Pinned Towers ({pinnedTowers.length})</span>
-          <span className="text-[11px] text-muted">Select a tower to lock its bearing on the Polar Compass</span>
+        <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 text-xs">
+          <span className="shrink-0 font-semibold text-ink">Pinned Towers ({pinnedTowers.length})</span>
+          <span className="text-[11px] text-muted">Tap Aim to lock bearing on Polar Compass</span>
         </div>
 
         <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)_auto]">

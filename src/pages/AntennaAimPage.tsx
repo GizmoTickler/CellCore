@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Cable, MapPin } from "lucide-react";
+import { Cable, MapPin, Satellite } from "lucide-react";
 import { StudioCard } from "@/components/shell/OrbitalPrimitives";
 import { InspectorSheet, QueryErrorBanner } from "@/components/ui";
 import { controlAntennaAlign, getAntennaAlign, getTowerFinder } from "@/lib/api";
@@ -23,9 +23,8 @@ export function AntennaAimPage() {
 
   const [leaseError, setLeaseError] = useState<unknown>(null);
   const [busyReset, setBusyReset] = useState(false);
-  const [gnssOpen, setGnssOpen] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(false);
-  const [toolsTab, setToolsTab] = useState<"towers" | "jacks">("towers");
+  const [toolsTab, setToolsTab] = useState<"towers" | "jacks" | "gnss">("towers");
   const [selectedTowerId, setSelectedTowerId] = useState<string | null>(null);
 
   const towerQ = useQuery({
@@ -150,7 +149,10 @@ export function AntennaAimPage() {
             setToolsTab("towers");
             setToolsOpen(true);
           }}
-          onOpenGnss={() => setGnssOpen(true)}
+          onOpenGnss={() => {
+            setToolsTab("gnss");
+            setToolsOpen(true);
+          }}
         />
 
         <div className="hidden md:block">
@@ -174,38 +176,50 @@ export function AntennaAimPage() {
         <GnssCard />
       </div>
 
-      {/* Mobile Drawer: Tower Finder + 4-Port JackMapper (keeps 390x844 /aim strictly zero-scroll) */}
+      {/* Unified Mobile Drawer: Tower Finder + 4-Port JackMapper + Built-In GNSS */}
       <InspectorSheet
         open={toolsOpen}
         onClose={() => setToolsOpen(false)}
-        title="Tower Finder & 4-Port JackMapper"
-        subtitle="Cell sightline, OpenCelliD / CellMapper & physical coax diagnostics"
+        title="Tower Finder, Jacks & GNSS"
+        subtitle="Cell sightline, 4-port coax balance & QMI_LOC satellite receiver"
       >
         <div className="space-y-4">
-          <div className="grid grid-cols-2 gap-1 rounded-xl border border-rule bg-raised p-1">
+          <div className="grid grid-cols-3 gap-1 rounded-xl border border-rule bg-raised p-1">
             <button
               type="button"
               onClick={() => setToolsTab("towers")}
               className={
                 toolsTab === "towers"
-                  ? "inline-flex items-center justify-center gap-1.5 rounded-lg bg-accent px-2.5 py-1.5 text-xs font-semibold text-on-accent"
-                  : "inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-ink-2 hover:bg-fill"
+                  ? "inline-flex items-center justify-center gap-1 rounded-lg bg-accent px-2 py-1.5 text-xs font-semibold text-on-accent"
+                  : "inline-flex items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium text-ink-2 hover:bg-fill"
               }
             >
-              <MapPin className="h-3.5 w-3.5" aria-hidden />
-              Tower Finder
+              <MapPin className="h-3.5 w-3.5 shrink-0" aria-hidden />
+              Towers
             </button>
             <button
               type="button"
               onClick={() => setToolsTab("jacks")}
               className={
                 toolsTab === "jacks"
-                  ? "inline-flex items-center justify-center gap-1.5 rounded-lg bg-accent px-2.5 py-1.5 text-xs font-semibold text-on-accent"
-                  : "inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-ink-2 hover:bg-fill"
+                  ? "inline-flex items-center justify-center gap-1 rounded-lg bg-accent px-2 py-1.5 text-xs font-semibold text-on-accent"
+                  : "inline-flex items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium text-ink-2 hover:bg-fill"
               }
             >
-              <Cable className="h-3.5 w-3.5" aria-hidden />
+              <Cable className="h-3.5 w-3.5 shrink-0" aria-hidden />
               4-Port Jacks
+            </button>
+            <button
+              type="button"
+              onClick={() => setToolsTab("gnss")}
+              className={
+                toolsTab === "gnss"
+                  ? "inline-flex items-center justify-center gap-1 rounded-lg bg-accent px-2 py-1.5 text-xs font-semibold text-on-accent"
+                  : "inline-flex items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium text-ink-2 hover:bg-fill"
+              }
+            >
+              <Satellite className="h-3.5 w-3.5 shrink-0" aria-hidden />
+              GNSS
             </button>
           </div>
 
@@ -216,20 +230,12 @@ export function AntennaAimPage() {
               selectedTowerId={selectedTowerId}
               onSelectTower={setSelectedTowerId}
             />
-          ) : (
+          ) : toolsTab === "jacks" ? (
             <AntennaJackMapper align={align} />
+          ) : (
+            <GnssCard />
           )}
         </div>
-      </InspectorSheet>
-
-      {/* Mobile Drawer: Built-In GNSS Receiver */}
-      <InspectorSheet
-        open={gnssOpen}
-        onClose={() => setGnssOpen(false)}
-        title="Built-In GNSS Receiver"
-        subtitle="QMI_LOC satellite fix & Tower Finder origin sync"
-      >
-        <GnssCard />
       </InspectorSheet>
     </div>
   );

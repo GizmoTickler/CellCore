@@ -1,5 +1,10 @@
 # Changelog
 
+## 5.0.2 — Rooftop Aim Mobile Drawer Unification, Smart `QMI_LOC` Probe & `16px` Input Polish
+
+- **Unified 3-tab mobile Aim drawer & smart `QMI_LOC` auto-probe (`src/pages/AntennaAimPage.tsx`, `src/pages/aim/TowerFinderControls.tsx`):** consolidates `Towers`, `4-Port Jacks`, and `GNSS` into a single mobile `InspectorSheet`; upgrades `QMI_LOC GNSS` in Tower Finder to auto-probe `QMI_LOC` when disabled (retaining the session if satellites are visible on `ANT_GNSS` and returning cleanly to standby when `0` satellites are detected, guiding mobile users to `Browser GPS`).
+- **Mobile `390px` Tower Finder layout & `16px` input ergonomics (`src/pages/aim/TowerFinderControls.tsx`):** displays a live saved-coordinates badge next to `Home Coordinates`, prevents `Pinned Towers` header wrapping, and shortens `16px` monospace placeholders so mobile Safari inputs never clip mid-character.
+
 ## 5.0.1 — Real-Time 4CA / `RRC_CONNECTED` SSE Synchronization & Mobile CA Tile Polish
 
 - **Live `phy_capacity` SSE listener & carrier-activation push (`src/pages/FlightDeckPage.tsx`, `dataplane/phy_capacity.rs`):** subscribes `EventSource` to the named `phy_capacity` SSE event (in addition to `onmessage` + a 15 s zero-AT poll safety net) and triggers immediate `<= 100 ms` SSE pushes on `active_carriers`, `configured_carriers`, and `total_bw_mhz` transitions so Flight Deck never freezes on its initial idle mount snapshot.
