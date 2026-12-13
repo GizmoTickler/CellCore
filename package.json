@@ -8,7 +8,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build && node scripts/precompress-dist.mjs",
     "preview": "vite preview",
-    "test": "node --test src/lib/__tests__/ && node scripts/audit-parity.mjs",
+    "test": "node --test src/lib/__tests__/*.test.mjs && node scripts/audit-parity.mjs",
     "icons": "node scripts/gen-icons.mjs"
   },
   "dependencies": {
