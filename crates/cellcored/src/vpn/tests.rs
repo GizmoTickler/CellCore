@@ -16,7 +16,6 @@ use axum::{
     extract::ConnectInfo,
     http::{Method, Request, StatusCode, header},
 };
-use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 
 use super::{Paths, policy, set_paths};
 use crate::{
@@ -250,7 +249,7 @@ async fn setup(tag: &str) -> Env {
     }));
     let auth = AuthStore::new(dir.join("sessions"));
     let app = AppState::for_tests(dir.join("www"), auth.clone());
-    let ctx = HttpCtx { app: app.clone(), proxy: Client::builder(TokioExecutor::new()).build_http(), enforce_uhttpd_loopback: true };
+    let ctx = HttpCtx { app: app.clone(), enforce_uhttpd_loopback: true };
     let sess = auth.create_session().await.unwrap();
     Env { router: build_router(ctx), app, session: (format!("qm_session={}", sess.token), sess.csrf_token.clone()), dir, _g: g }
 }

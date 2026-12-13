@@ -1,74 +1,75 @@
 # CellCore
 
 <div align="center">
-  <h3>Static Rust cellular gateway appliance (<code>cellcored</code>) &amp; React 19 dashboard for Quectel SDX75 (RM551E-GL / RM55x) modems</h3>
-  <p>Zero-CGI, single-binary Rust daemon with native QRTR/QMI/Netlink data plane, Visual Tower Finder &amp; Polar Aim Radar, Prometheus observability, and a self-contained signed <code>opkg</code> feed.</p>
+  <h3>Vendor-neutral static Rust cellular carrier-edge appliance (<code>cellcored</code>) &amp; React 19 Orbital Glass Studio v2 SPA</h3>
+  <p>Zero-OpenWrt, LuCI-free single-binary <code>aarch64-unknown-linux-musl</code> daemon (<code>&lt;= 14 MiB</code> VmRSS) and <code>.br</code>-only web console (<code>&lt; 320 KiB</code> flash) for <strong>Quectel (<code>RM551E-GL</code>, <code>RM550V</code>, <code>RM520N-GL</code>)</strong> and <strong>Fibocom (<code>FM190W-GL</code>, <code>FG190W</code>, <code>FM160</code>)</strong> Qualcomm <strong>SDX75 / X72 / X65</strong> Linux modems across <strong>OpenWrt (<code>procd</code>)</strong> and <strong>Yocto OpenLinux (<code>systemd</code> / <code>SysVinit</code>)</strong>.</p>
 </div>
 
 ---
 
-## Architecture
+## Architecture & Silicon Capabilities
 
-**CellCore** replaces legacy shell CGIs, `socat` AT bridges, `websocat` sidecars, and `sms-tool` with a single static `aarch64-unknown-linux-musl` Rust binary (`/usr/sbin/cellcored`) paired with a precompressed (Brotli + Gzip) React 19 + TypeScript + Tailwind CSS v4 SPA:
+**CellCore** replaces legacy shell CGIs, LuCI/uhttpd/rpcd stacks, `socat` AT bridges, `fw4`/`uci` forks, and external VPN/CLAT/eSIM helpers with a single static `aarch64-unknown-linux-musl` Rust daemon (`/usr/sbin/cellcored`) and a precompressed `.br`-only React 19 + TypeScript + Tailwind CSS v4 SPA:
 
-- **HTTP/2 + TLS Web & API Server (`:443` / `:80` redirect) + Native ACME:** Serves the dashboard SPA, `/api/v1/*` REST API, `/api/v1/ws` WebSocket stream, scoped Bearer API tokens, CSRF protection, structured audit log, automatic ECDSA P-256 self-signed bootstrap cert, and built-in **RFC 8555 ACME** (**Let's Encrypt**, **ZeroSSL**, **Google Public CA**, Custom CA; **HTTP-01** + **9 native DNS-01 providers** incl. Cloudflare, Route 53, DigitalOcean, Hetzner, Porkbun, DuckDNS, deSEC, RFC 2136 TSIG, Webhook) with zero-downtime TLS hot-reload.
-- **Interactive AT Actor (`/dev/smd11`):** Serialized AT command multiplexer with priority preemption, latency histograms, health tracking, and automatic recovery.
-- **Native Rust Data Plane (`docs/DATAPLANE.md`):**
-  - `coexist` mode observes QRTR (`AF_QIPCRTR`) QMI services (`DMS`, `NAS`, `UIM`, `WDA`, `WDS`) and `RTNETLINK` alongside the vendor connection manager.
-  - `native` mode manages `rmnet` child links on `rmnet_ipa0`, WDS dual-stack IPv4/IPv6 bearers, reversible `mwan3`/`fw4` NAT handoff, hardware IPAv5 IP Passthrough, post-boot `performance` CPU governor + `autosleep=off` self-heal, and `r10-modem-ctl` active-WAN reporting.
-- **Visual Tower Finder & Polar Aim Radar (`Radio → Antenna Aim`):**
-  - Keyless **Esri Street & Satellite** sightline map with 1:1 pixel Timing Advance distance ring, great-circle bearing vector, and ±10° target cone.
-  - Phone magnetometer compass + 360° polar RSRP sweep heatmap (`10°` petals), `Keep 4×4 RX Awake` 64 KiB keep-alive burst, dual cross-pol skew tracks (`RX0/RX1`, `RX2/RX3`), per-CC DL/UL MIMO indicators, and `Open on CellMapper` / OpenCelliD / beaconDB integration.
-- **Prometheus Observability (`/api/v1/metrics`):**
-  - Zero-AT-overhead scrape exposing `cellcore_*` metrics (per-chain RSRP/SINR/RSRQ, serving cell, per-CC bandwidth & DL/UL MIMO layers, Timing Advance, filtered sysfs thermals, dataplane/IPA offload clock, AT latency histogram, data usage, failover state).
-- **Multi-Call CLI Symlinks:**
-  - `/usr/bin/cellctl` (`status`, `verify`, `upgrade`, `at`, `reconcile`, `acme`, `security`, `overlay`, `firmware-flash`, `lan`, `version`), `/usr/bin/menu` (prints the status summary), `/usr/sbin/r10-modem-ctl`, `/usr/sbin/modem-ctl` (plus `/usr/bin/quecctl` compatibility alias).
+- **Zero-OpenWrt & Zero-LuCI Pure-Rust Substrate:**
+  - Direct `AF_QIPCRTR` QMI (`DMS`, `NAS`, `UIM`, `WDA`, `WDS`, `PDC`, `LOC`, `WMS`, `VOICE`) and `AF_NETLINK` (`RTNETLINK` + `NETLINK_GENERIC`) control plane.
+  - Self-contained atomic `table inet cellcore` nftables firewall, NAT masquerade, WAN default-deny guard (`wan-mgmt-lock`), port forwards/DMZ, and downward-only IPv4/IPv6 TCP MSS clamping (`nft -c -f -` preflight before atomic commit).
+  - Embedded RFC 2131 DHCPv4 server + Dynamic-MAC `/32` IP Passthrough (`IPPT`) engine with diff-only Netlink reconciliation.
+  - Atomic `0600` `/etc/cellcore/*.json` stores with one-time legacy `/etc/config/*` migration and automatic stop/disable of legacy `uhttpd`/`rpcd`/`ttyd`/`fw4` while preserving USB `adbd`/`ffs.adb`, Qualcomm `ffs.diag`/`diag-router`, and `ping`/`traceroute`/`nslookup` diagnostics.
+- **5G Rel-17/18 Carrier Aggregation (`4CC + 2CC UL-CA`) & Proactive PHY Capacity Engine:**
+  - Native `QMI_NAS` (`0x0031`, `0x0043`, `0x005A`, `0x0068`/`0x0051`, `0x00AC`, `0x00D2`, `0x0133`) paired with a strictly event-driven `ModemVendorHal` (`0` idle AT commands across Quectel and Fibocom silicon).
+  - Separates true SINR/CQI + 4×4 MIMO RF channel ceiling from idle RRC keepalive grants, streams pre-congestion and `>= 10%` ceiling shifts over `<= 100 ms` SSE (`/api/v1/dataplane/phy-capacity/stream`), exposes a cellular-bound 2-stage `rrc-wake` probe, and reports verified `IPAv5.5` hardware offload posture (`ipa_active` / `ipa_dma_ready` / `sw_flowtable` / `sw_routed`).
+- **SDX75 Silicon & Carrier-Edge Unlocks (Zero External Binaries):**
+  - **GSMA SGP.22 v2.x eSIM LPAd:** Pure-Rust `QMI_UIM` APDU transport, `ES9+` SM-DP+ profile download, and `ES10a/b/c` local profile enable/disable/delete/nickname management.
+  - **Built-in GNSS, Push SMS & USSD:** `QMI_LOC` multi-constellation GNSS (GPS/GLONASS/Galileo/BeiDou + smart `ANT_GNSS` auto-probe), `QMI_WMS` push SMS (GSM-7/UCS-2 multipart encode/decode), and `QMI_VOICE` USSD sessions.
+  - **Carrier Edge Data Plane:** Zero-fork `AF_NETLINK` PHY-coupled UL Smart Queue (`cake` / `TBF + fq_codel`), `/dev/net/tun` stateless `464XLAT` CLAT (RFC 7915/8781/7050 + `AF_PACKET` classic BPF RX), RFC 7278 IPv6 `/64` SLAAC/proxy-NDP LAN relay (with RFC 9096 prefix deprecation), and Multi-PDN `802.1Q` VLAN slicing (`QMAPv5` secondary `QMI_WDS` sessions).
+  - **Kernel Tunnels & I/O:** Pure-Rust `NETLINK_GENERIC` kernel WireGuard (`wg0..wg3` + Cloudflare WARP with IPv6 leak-block + pure-TS SVG QR export), ConfigFS USB3 GSI personality switcher (`gsi.ecm` / `gsi.mbim` / `gsi.rndis` / `ncm.0` preserving `ffs.adb` + `ffs.diag`), and `2.5G/5G/10GbE` Multi-Gig `ethtool` negotiation.
+- **Orbital Glass Studio v2 & First-Boot Setup Wizard (`docs/DESIGN.md`):**
+  - 6-tab Studio (`Flight Deck`, `RF Studio`, `Antenna Aim`, `Dataplane & Edge`, `Mesh & Zero Trust`, `Vault & OS`) across Obsidian Dark (`#07090E`), Ceramic Quartz Light (`#F3F5F9`), and `21:1` Rooftop Sunlight (`[data-sunlight="1"]`) themes.
+  - Zero-scroll `390×844` iOS Rooftop Aim Cockpit (WebAudio SINR pitch tone, haptics, magnetometer compass, WGS-84 Sightline + Timing Advance ring, 4-Port `JackMapper`), and a 4-step vendor-neutral First-Boot Setup Wizard.
+  - HTTP/2 TLS 1.3 (`rustls` + `ring`, ECDSA P-384 default) + built-in RFC 8555 ACME (**Google Trust Services EAB**, **Let's Encrypt**, **ZeroSSL**, Custom CA; **10 DNS-01 providers** incl. **ZoneCore**, Cloudflare, Route 53, DigitalOcean, Hetzner, Porkbun, DuckDNS, deSEC, RFC 2136 TSIG, Webhook, plus SSRF-guarded **HTTP-01**), scoped `read`/`rw` Bearer API tokens, optional RFC 6238 **TOTP step-up MFA**, and 3-sink Notifications (`Webhook`, `ntfy`, `SMTP`).
+- **Universal Signed OTA & 28-Domain `cellctl --json` CLI:**
+  - Ed25519 `usign`-signed `.ipk` feed (`sdxpinn-cellcore_<ver>_sdxpinn.ipk`) and standalone POSIX USTAR `cellcore-<ver>-aarch64-musl.tar.gz` bundle (shipping `procd`, `systemd`, and `SysVinit` templates) installed via `cellctl upgrade` or `cellctl upgrade --bundle` with a 5-probe post-upgrade health gate and automatic `N-1` rollback.
+  - Multi-call symlinks (`/usr/bin/cellctl`, `/usr/bin/menu`, `/usr/sbin/r10-modem-ctl`, `/usr/sbin/modem-ctl`, `/usr/bin/quecctl`) exposing 28 `--json`-capable operational domains plus zero-AT-overhead Prometheus `/api/v1/metrics`.
 
 ---
 
-## Quick Install (SDX75 / SDXPINN)
+## Quick Install (SDX75 / X72 / X65)
 
 ### Brand-New Out-of-the-Box Modem (Clean-Room Reversible Bootstrap)
+
 ```bash
 # Dry-run preflight first (no changes written)
-./bootstrap.sh --adb --dry-run
+./bootstrap.sh --adb --auto-overlay --dry-run
 
 # Full bootstrap over USB ADB (installs reversible Rust overlay, SSH key, signed feed & CellCore)
-./bootstrap.sh --adb --ssh-key ~/.ssh/id_ed25519.pub
+./bootstrap.sh --adb --auto-overlay --ssh-key ~/.ssh/id_ed25519.pub
 
 # 1-command reversible rollback back to stock factory rootfs
 ./bootstrap.sh --adb --revert --purge
 ```
-See **[`docs/BOOTSTRAP.md`](docs/BOOTSTRAP.md)** for complete out-of-the-box instructions, offline `--ipk` installs, and rollback details.
 
-### Modem With Existing Writable Overlay
+See **[`docs/BOOTSTRAP.md`](docs/BOOTSTRAP.md)** for out-of-the-box provisioning, offline `--ipk` / universal `--bundle` installs, and **[`docs/FLASHING.md`](docs/FLASHING.md)** for clean-room USB & Zero-USB A/B firmware flashing.
 
-Download the installer, check it, then run it. Do not pipe it into a shell.
+### Modem With Existing Writable Rootfs / Overlay
+
+Download the installer, verify its SHA-256 checksum, then run it. Do not pipe it into a shell.
 
 ```sh
 curl -fsSLo /tmp/install.sh https://raw.githubusercontent.com/GizmoTickler/CellCore/main/install.sh
 echo "870f950b77df53f557538b34d03a599bd951f615831c50da34d58fa562bfdd7c  install.sh" | (cd /tmp && sha256sum -c -) && sh /tmp/install.sh
 ```
 
-The SHA-256 above is that of `install.sh` in this commit (CI fails when they differ); each release's
-notes carry the same value. To install a specific release, replace `main` in the URL with its tag
-and use the hash from that release's notes.
+The SHA-256 above is that of `install.sh` in this commit (CI fails when they differ); each release's notes carry the same value. To install a specific release, replace `main` in the URL with its tag (e.g. `v5.1.0-1`) and use the hash from that release's notes.
 
-`install.sh` trusts nothing it downloads. It writes the CellCore feed key that is embedded in the
-script, turns on opkg signature checking (`option check_signature`), verifies the feed index with
-`usign` against that key (and stops if `usign` is missing), then installs exactly the `.ipk` whose
-SHA-256 the verified index records, waits for the daemon to report the installed version, and
-keeps that package under `/etc/cellcore-rescue/` for rollbacks. A failed `opkg update` (another
-configured feed is unreachable or unsigned) is reported and does not stop the install, because the
-package is already pinned by the verified index.
+`install.sh` trusts nothing it downloads. On `opkg` targets it writes the embedded CellCore feed public key, turns on `option check_signature`, verifies `Packages.sig` with `usign`, installs the exact SHA-256-pinned `.ipk`, waits for `cellcored` to report healthy, and stages the rescue copy under `/etc/cellcore-rescue/`. On Yocto OpenLinux (`systemd` / `SysVinit`) targets without `opkg`, use the signed universal bundle (`cellcore-<ver>-aarch64-musl.tar.gz`) via `install.sh` or `cellctl upgrade --bundle`.
 
 - **Feed key id (fingerprint):** `14647e6bee9674ba`
 - **Public key:** `RWQUZH5r7pZ0ulLC3JfaotxtUoYnUmTrN5IzN8RmZXI1xGURn1z+EKfl`
 
-The same key is compiled into `cellcored`: updates, and the optional Tailscale/WARP packages from
-this feed, are accepted only when the index they come from is signed by it.
+The same Ed25519 key is compiled into `cellcored`: `.ipk` feed upgrades, universal `.tar.gz` bundles (`manifest.json.sig`), and optional `tailscale-tiny`/`wgcf` packages are accepted only when signed by it.
 
-To add the feed by hand instead, make sure signature checking is on and the key is in place first:
+To configure the `opkg` feed manually instead:
 
 ```sh
 grep -q '^option check_signature$' /etc/opkg.conf || echo 'option check_signature' >> /etc/opkg.conf
@@ -77,7 +78,7 @@ echo 'src/gz CellCore-repo https://raw.githubusercontent.com/GizmoTickler/CellCo
 opkg update && opkg install sdxpinn-cellcore && cellctl verify
 ```
 
-Existing `sdxpinn-quecmanager-beta` installations migrate automatically on install: `/etc/quecmanager/*` → `/etc/cellcore/`, `/etc/config/quecmanager` → `/etc/config/cellcore`, and `/etc/config/quecprofiles` → `/etc/config/cellprofiles` (preserving API tokens, Tower Finder home/key/pins, dataplane mode, SIM profiles, and usage history).
+Existing `sdxpinn-quecmanager-beta` or pre-v5 UCI installations migrate once automatically on install: `/etc/quecmanager/*` and legacy `/etc/config/{quecmanager,quecprofiles,cellcore,cellprofiles,network,firewall}` import into atomic `0600` `/etc/cellcore/*.json` stores while preserving API tokens, Tower Finder pins, dataplane settings, SIM profiles, and usage history.
 
 ---
 
@@ -91,43 +92,57 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 # Static aarch64-musl daemon
 cargo build --release --target aarch64-unknown-linux-musl --locked -p cellcored
 
-# Frontend typecheck + precompressed production build
-npm ci && npm run build
+# Frontend typecheck, parity audit & .br-only production build
+npm ci && npm test && npm run build && node scripts/audit-parity.mjs
 
-# Script tests (offline; no modem, no network)
+# Script & feed/bundle tests (offline; no modem, no network)
 scripts/ci/check-shell.sh && scripts/ci/check-versions.sh && scripts/ci/check-stale-names.sh
 python3 scripts/tests/test_feed_tools.py
 bash scripts/tests/test-release.sh && bash scripts/tests/test-install.sh && bash scripts/tests/test-flash-and-bootstrap.sh
 ```
 
-A release is built and signed once, published to the **staging** feed, run on the QA modem, and
-only then published to the **production** feed (`main/feed`, the URL installed devices use):
+A release builds and signs both `sdxpinn-cellcore_<ver>_sdxpinn.ipk` and `cellcore-<ver>-aarch64-musl.tar.gz` once, publishes to the **staging** feed, verifies on the QA modem, and only then publishes to **production** (`main/feed`):
 
 ```bash
-scripts/release.sh build   2.1.2-1          # tests, audits, cross build, package, sign, local commit
-scripts/release.sh publish staging 2.1.2-1  # push to the staging branch, wait for the feed URL
-scripts/release.sh deploy  staging 2.1.2-1  # upgrade the QA modem, wait for the new version
-scripts/release.sh publish production 2.1.2-1
-scripts/release.sh deploy  production 2.1.2-1
+scripts/release.sh build   5.1.0-1          # tests, audits, cross build, .ipk + .tar.gz, sign, local commit
+scripts/release.sh publish staging 5.1.0-1  # push to staging branch, wait for signed feed URL
+scripts/release.sh deploy  staging 5.1.0-1  # upgrade QA modem, wait for 5-probe health verification
+scripts/release.sh publish production 5.1.0-1
+scripts/release.sh deploy  production 5.1.0-1
 ```
 
-See **[`docs/RELEASING.md`](docs/RELEASING.md)** for what each step checks, and
-**[`feed/PROVENANCE.md`](feed/PROVENANCE.md)** for the signing key, the signing tool and the
-third-party packages in the feed.
+See **[`docs/RELEASING.md`](docs/RELEASING.md)** for release gates and GitHub Release publishing, and **[`feed/PROVENANCE.md`](feed/PROVENANCE.md)** for signing provenance.
 
 ### Useful `cellctl` commands on the modem
 
 ```sh
-cellctl status                                   # one-screen summary
-cellctl metrics --at                             # AT channel counters, latency and per-command cost (not a scrape)
-cellctl verify --expect-version 2.1.2-1          # daemon answers and runs this version
-cellctl upgrade --check                          # verify the signed feed, show what is offered
-cellctl upgrade --yes                            # install it (health-gated, rolls back on failure)
-cellctl upgrade --yes --allow-downgrade          # only way to install an older version
+cellctl status                                           # one-screen RF, bearer & silicon summary (--json supported across 28 domains)
+cellctl phy-capacity --json                              # live DL/UL PHY ceiling, pre-congestion & IPAv5.5 offload posture
+cellctl esim list --json                                 # GSMA SGP.22 eUICC profiles over QMI_UIM
+cellctl wg --json                                        # kernel WireGuard wg0..wg3 tunnel status via NETLINK_GENERIC
+cellctl verify --expect-version 5.1.0-1 --expect-wan 1   # daemon answers healthy on expected version with active WAN
+cellctl upgrade --check                                  # verify signed feed, show offered .ipk / bundle versions
+cellctl upgrade --yes                                    # health-gated upgrade (auto-rolls back on probe failure)
+cellctl upgrade --bundle /tmp/cellcore-5.1.0-1-aarch64-musl.tar.gz --yes
+cellctl upgrade --yes --allow-downgrade --version <N-1>  # verified downgrade to retained N-1 release
 ```
+
+---
+
+## Documentation Map
+
+- **[`docs/DESIGN.md`](docs/DESIGN.md)** — Orbital Glass Studio v2 design tokens, 6-tab Omnibar architecture, zero-modal drawers, and parity gates.
+- **[`docs/DATAPLANE.md`](docs/DATAPLANE.md)** — Native QRTR/QMI + Netlink supervisor, `table inet cellcore` nftables, DHCPv4/IPPT, PHY capacity SSE, UL shaper, 464XLAT CLAT, IPv6 `/64` relay, and Multi-PDN VLAN slicing.
+- **[`docs/TLS.md`](docs/TLS.md)** — HTTP/2 TLS 1.3 (`ring`, ECDSA P-384), ACME issuers (Google Trust Services EAB, Let's Encrypt, ZeroSSL), 10 DNS-01 providers (incl. ZoneCore), and HTTP-01 SSRF protection.
+- **[`docs/API_TOKENS.md`](docs/API_TOKENS.md)** — Default-deny `read`/`rw` Bearer tokens, `SESSION_ONLY` / `SESSION_ONLY_MUTATE` boundaries, and RFC 6238 TOTP step-up MFA.
+- **[`docs/SAFETY.md`](docs/SAFETY.md)** — Keep-or-revert radio trials, crash-loop safe mode, first-run Setup Wizard marker, and WAN input default-deny guard.
+- **[`docs/WARP.md`](docs/WARP.md)** — Pure-Rust `NETLINK_GENERIC` kernel WireGuard (`wg0..wg3`), Cloudflare WARP (with IPv6 leak-block & fail-back), Tailscale, and `cloudflared`.
+- **[`docs/BOOTSTRAP.md`](docs/BOOTSTRAP.md)** & **[`docs/FLASHING.md`](docs/FLASHING.md)** — Clean-room out-of-the-box overlay bootstrap, USB QFirehose + EFS/NV 550 protection, and Zero-USB A/B slot flashing.
+- **[`docs/RELEASING.md`](docs/RELEASING.md)** & **[`docs/ROLLBACK.md`](docs/ROLLBACK.md)** — Staging-gated signed `.ipk` + `.tar.gz` release pipeline and verified `N-1` rollback.
+- **[`docs/route10-metrics.md`](docs/route10-metrics.md)** — Upstream router Prometheus scrape & failover-role hint integration via `r10-modem-ctl`.
 
 ---
 
 ## License & Acknowledgments
 
-Released under the [GNU General Public License v3.0](LICENSE) (`GPL-3.0-only`). What the speed test shares with third parties is described in [PRIVACY.md](PRIVACY.md). Clean-room Rust + TypeScript implementation inspired by concepts from `QuecManager-JS` (Copyright 2024 Russel Yasol, MIT License) and the SDX75 OpenWrt modem community.
+Released under the [GNU General Public License v3.0](LICENSE) (`GPL-3.0-only`). What the speed test shares with third parties is described in [PRIVACY.md](PRIVACY.md). Clean-room Rust + TypeScript implementation inspired by concepts from `QuecManager-JS` (Copyright 2024 Russel Yasol, MIT License) and the Qualcomm SDX75 Linux modem community.

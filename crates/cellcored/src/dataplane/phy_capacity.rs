@@ -2359,10 +2359,6 @@ mod tests {
         let app = AppState::for_tests(dir.clone(), auth);
         let ctx = HttpCtx {
             app,
-            proxy: hyper_util::client::legacy::Client::builder(
-                hyper_util::rt::TokioExecutor::new(),
-            )
-            .build_http(),
             enforce_uhttpd_loopback: false,
         };
         let resp = post_rrc_wake(State(ctx)).await.into_response();

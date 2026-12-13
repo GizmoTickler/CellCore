@@ -1,13 +1,10 @@
 #!/bin/ash
 
-# Preserve stock LuCI index.html fallback only if still missing, then install Vite SPA as /www/index.html
-[ -f /www/index.html.old ] || [ ! -f /www/index.html ] || grep -qiE 'cellcore|quecmanager' /www/index.html 2>/dev/null || cp -p /www/index.html /www/index.html.old 2>/dev/null || true
+# Install Vite SPA as /www/index.html and purge legacy LuCI / CGI / websocat / v2-v3 artifacts
 [ -f /www/login.html ] && cp -f /www/login.html /www/index.html
-
-# Purge legacy CGI scripts, v2.x/v3.x caches, and websocat artifacts
-rm -rf /www/_next /www/dashboard /www/experimental /www/legal /www/login /www/404 /www/utils \
+rm -rf /www/index.html.old /www/_next /www/dashboard /www/experimental /www/legal /www/login /www/404 /www/utils \
        /www/404.html /www/index.txt /www/rm551e.png \
-       /www/cgi-bin/quecmanager /www/cgi-bin/services /www/signal_graphs
+       /www/cgi-bin/quecmanager /www/cgi-bin/services /www/cgi-bin/luci /www/luci-static /www/signal_graphs
 
 mkdir -p /etc/cellcore /tmp/cellcore/signal_graphs /var/run
 chmod 755 /tmp/cellcore/signal_graphs 2>/dev/null || true
@@ -68,11 +65,13 @@ fi
 [ -f /etc/config/cellcore ] || touch /etc/config/cellcore
 [ -f /etc/config/cellprofiles ] || touch /etc/config/cellprofiles
 
-# Disable legacy quecmanagerd init script if still present
-if [ -x /etc/init.d/quecmanagerd ]; then
-    /etc/init.d/quecmanagerd stop 2>/dev/null || true
-    /etc/init.d/quecmanagerd disable 2>/dev/null || true
-fi
+# Disable legacy quecmanagerd / uhttpd / rpcd / ttyd init scripts if present
+for legacy_svc in quecmanagerd uhttpd rpcd ttyd; do
+    if [ -x "/etc/init.d/$legacy_svc" ]; then
+        "/etc/init.d/$legacy_svc" stop 2>/dev/null || true
+        "/etc/init.d/$legacy_svc" disable 2>/dev/null || true
+    fi
+done
 
 # Enable standalone Dropbear LAN-only boot safeguard (independent of cellcored)
 if [ -x /etc/init.d/dropbear-lan-watchdog ]; then
@@ -84,7 +83,7 @@ fi
 # unexpected power loss can never replay UBIFS to a 0-byte /usr/sbin/cellcored.
 sync
 
-# Enable and restart cellcored (reconciles system, binds :443/:80, enforces uhttpd 127.0.0.1:8080)
+# Enable and restart cellcored (reconciles system, binds :443/:80)
 if [ -x /etc/init.d/cellcored ]; then
     /etc/init.d/cellcored enable 2>/dev/null || true
     sync

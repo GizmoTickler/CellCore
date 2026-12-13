@@ -145,12 +145,6 @@ where
     }
 }
 
-#[cfg(test)]
-#[allow(dead_code)]
-pub fn luci_upstream() -> String {
-    env::var("QM_LUCI_UPSTREAM").unwrap_or_else(|_| "127.0.0.1:8080".to_string())
-}
-
 /// Create the executable test tool `target` (mode 0755) with `script` as its
 /// content, without this process ever holding `target` open for writing.
 ///
@@ -262,7 +256,6 @@ mod tests {
             assert_eq!(p("uci"), "uci");
             assert_eq!(smd_device(), "/dev/smd11");
             assert_eq!(ipc_socket(), "/var/run/cellcored.sock");
-            assert_eq!(luci_upstream(), "127.0.0.1:8080");
         }
     }
 }

@@ -96,7 +96,6 @@ mod tests {
         extract::ConnectInfo,
         http::{Method, Request, StatusCode, header},
     };
-    use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 
     use crate::{
         auth::AuthStore,
@@ -118,7 +117,6 @@ mod tests {
         let app = AppState::for_tests(dir, auth.clone());
         let ctx = HttpCtx {
             app: app.clone(),
-            proxy: Client::builder(TokioExecutor::new()).build_http(),
             enforce_uhttpd_loopback: true,
         };
         T { router: build_router(ctx), app, auth }
@@ -518,7 +516,6 @@ mod tests {
                 let app = AppState::for_tests(state_dir, auth.clone());
                 let ctx = HttpCtx {
                     app: app.clone(),
-                    proxy: Client::builder(TokioExecutor::new()).build_http(),
                     enforce_uhttpd_loopback: true,
                 };
                 let t = T {

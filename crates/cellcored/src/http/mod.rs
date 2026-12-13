@@ -13,11 +13,6 @@ use std::{
     time::Duration,
 };
 
-use axum::body::Body;
-use hyper_util::{
-    client::legacy::{Client, connect::HttpConnector},
-    rt::TokioExecutor,
-};
 use tokio::{net::TcpListener, sync::RwLock};
 
 use crate::state::AppState;
@@ -31,14 +26,13 @@ pub use conn::{
 pub use middleware::{AuthCtx, extract_session_token};
 #[allow(unused_imports)]
 pub use proxy::{
-    BodyDeadline, LOGIN_MAX_BODY, UPLOAD_MIN_RATE_BYTES_PER_SEC, canonical_ubus_body,
-    luci_proxy_enabled, same_origin_for, same_origin_request, upload_body_deadline,
-    upload_deadline_middleware,
+    BodyDeadline, LOGIN_MAX_BODY, UPLOAD_MIN_RATE_BYTES_PER_SEC, same_origin_for,
+    same_origin_request, upload_body_deadline, upload_deadline_middleware,
 };
 #[cfg(test)]
 pub use proxy::body_with_deadline;
 #[allow(unused_imports)]
-pub use static_cache::{proxy_path_allowed, safe_path_segments, static_path_allowed};
+pub use static_cache::{safe_path_segments, static_path_allowed};
 #[allow(unused_imports)]
 pub use tls::{
     CertKeyKind, TlsFingerprint, TlsSources, cert_key_kind_der, cert_key_kind_pem_file,
@@ -63,6 +57,7 @@ use std::{
 #[cfg(test)]
 use axum::{
     Router,
+    body::Body,
     extract::{ConnectInfo, Request, ws::Message},
     http::{HeaderValue, Method, StatusCode, header},
     response::Response,
@@ -71,13 +66,9 @@ use axum::{
 #[cfg(test)]
 use conn::{CONN_RATE_PEERS, ConnRate};
 #[cfg(test)]
-use proxy::LUCI_PROXY_ENABLED_TEST_OVERRIDE;
-#[cfg(test)]
 use rustls::pki_types::CertificateDer;
 #[cfg(test)]
-use proxy::{
-    BODY_DEADLINE, BODY_DEADLINE_LARGE, LUCI_UPSTREAM_OVERRIDE, body_deadline_middleware,
-};
+use proxy::{BODY_DEADLINE, BODY_DEADLINE_LARGE, body_deadline_middleware};
 #[cfg(test)]
 use router::{ApiCompressionPredicate, http_redirect_handler};
 #[cfg(test)]
@@ -91,12 +82,9 @@ use ws::{
     WS_PING_INTERVAL, WS_PONG_TIMEOUT, WS_SEND_TIMEOUT, origin_is_this_host, ws_pump,
 };
 
-pub type ProxyClient = Client<HttpConnector, Body>;
-
 #[derive(Clone)]
 pub struct HttpCtx {
     pub app: AppState,
-    pub proxy: ProxyClient,
     pub enforce_uhttpd_loopback: bool,
 }
 
@@ -106,10 +94,8 @@ pub async fn serve_http_and_https(
     http_addrs: Vec<SocketAddr>,
     enforce_uhttpd_loopback: bool,
 ) -> Result<(), String> {
-    let proxy: ProxyClient = Client::builder(TokioExecutor::new()).build_http();
     let ctx = HttpCtx {
         app: state.clone(),
-        proxy,
         enforce_uhttpd_loopback,
     };
 

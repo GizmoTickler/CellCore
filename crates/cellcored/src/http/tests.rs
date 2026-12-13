@@ -2,29 +2,6 @@ use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[test]
-fn proxy_rejects_traversal_and_foreign_paths() {
-    for ok in ["/ubus", "/ubus/", "/cgi-bin/luci", "/cgi-bin/luci/admin/status", "/luci-static/bootstrap/cascade.css"] {
-        assert!(proxy_path_allowed(ok), "{ok}");
-    }
-    for bad in [
-        "/luci-static/../cgi-bin/cgi-exec",
-        "/luci-static/%2e%2e/cgi-bin/cgi-exec",
-        "/luci-static/%2E%2e/cgi-bin/x",
-        "/cgi-bin/luci/../cgi-backup",
-        "/cgi-bin/luci/%2e%2e%2fcgi-download",
-        "/cgi-bin/luci/./admin",
-        "/cgi-bin/luci//admin",
-        "/luci-static/a%5c..%5cb",
-        "/luci-static/bad%zz",
-        "/luci-static/%00",
-        "/cgi-bin/cgi-exec",
-        "/ubusx",
-    ] {
-        assert!(!proxy_path_allowed(bad), "{bad}");
-    }
-}
-
-#[test]
 fn static_never_serves_cgi_sources() {
     assert!(static_path_allowed("/assets/index-abc.js"));
     assert!(static_path_allowed("/"));
@@ -277,32 +254,7 @@ async fn deadline_body_passes_data_and_errors_after_deadline() {
     drop(tx);
 }
 
-// ---------- LuCI/ubus proxy behind QM auth (mock upstream) ----------
-
-struct MockUpstream {
-    hits: Arc<std::sync::Mutex<Vec<(String, String, String)>>>,
-}
-
-async fn mock_upstream() -> MockUpstream {
-    let hits: Arc<std::sync::Mutex<Vec<(String, String, String)>>> = Default::default();
-    let h = Arc::clone(&hits);
-    let app = Router::new().fallback(move |req: Request| {
-        let h = Arc::clone(&h);
-        async move {
-            let path = req.uri().path().to_string();
-            let cookie = req.headers().get(header::COOKIE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-            let body = axum::body::to_bytes(req.into_body(), 1 << 20).await.unwrap_or_default();
-            h.lock().unwrap().push((path, String::from_utf8_lossy(&body).into_owned(), cookie));
-            "upstream-ok"
-        }
-    });
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let _ = LUCI_UPSTREAM_OVERRIDE.set(addr.to_string());
-    assert_eq!(LUCI_UPSTREAM_OVERRIDE.get(), Some(&addr.to_string()), "one mock upstream per test binary");
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    MockUpstream { hits }
-}
+// ---------- Retired legacy LuCI / ubus routes return 410 Gone ----------
 
 fn test_router() -> (Router, crate::auth::AuthStore) {
     let dir = std::env::temp_dir().join(format!("qm-proxy-{}", std::process::id()));
@@ -311,7 +263,6 @@ fn test_router() -> (Router, crate::auth::AuthStore) {
     let app = AppState::for_tests(dir, auth.clone());
     let ctx = HttpCtx {
         app,
-        proxy: Client::builder(TokioExecutor::new()).build_http(),
         enforce_uhttpd_loopback: true,
     };
     (build_router(ctx), auth)
@@ -346,22 +297,22 @@ async fn over_long_static_paths_are_4xx_not_500() {
 }
 
 #[tokio::test]
-async fn luci_proxy_disabled_by_default() {
+async fn retired_luci_and_ubus_paths_return_410_gone() {
     let (router, auth) = test_router();
     let sess = auth.create_session().await.unwrap();
     let qm = format!("qm_session={}", sess.token);
     for (m, uri) in [
         (Method::GET, "/cgi-bin/luci"),
         (Method::GET, "/cgi-bin/luci/"),
+        (Method::GET, "/cgi-bin/luci/admin/status"),
         (Method::GET, "/luci-static/bootstrap/cascade.css"),
         (Method::POST, "/ubus"),
+        (Method::POST, "/ubus/call/session/login"),
     ] {
-        // Unauthenticated
         let r = send(&router, m.clone(), uri, &[], "").await;
-        assert_eq!(r.status(), StatusCode::FORBIDDEN, "unauth {m} {uri}");
-        // Even authenticated
+        assert_eq!(r.status(), StatusCode::GONE, "unauth {m} {uri}");
         let r = send(&router, m.clone(), uri, &[("cookie", qm.as_str())], "").await;
-        assert_eq!(r.status(), StatusCode::FORBIDDEN, "auth {m} {uri}");
+        assert_eq!(r.status(), StatusCode::GONE, "auth {m} {uri}");
     }
 }
 
@@ -448,89 +399,6 @@ async fn h2_idle_connection_is_closed_after_idle_timeout() {
     .await
     .unwrap_or(false);
     assert!(closed, "idle HTTP/2 connection was not closed after h2_idle_timeout");
-}
-
-#[tokio::test]
-async fn luci_and_ubus_require_a_cellcore_session() {
-    LUCI_PROXY_ENABLED_TEST_OVERRIDE
-        .scope(true, async {
-            let up = mock_upstream().await;
-            let (router, auth) = test_router();
-            let login = r#"{"jsonrpc":"2.0","id":1,"method":"call","params":["00000000000000000000000000000000","session","login",{"username":"root","password":"x"}]}"#;
-            let batch = format!("[{login},{login}]");
-            let dup = r#"{"method":"call","params":["0123456789abcdef0123456789abcdef","uci","get",{}],"params":["00000000000000000000000000000000","session","login",{}]}"#;
-            let nul = r#"{"method":"call","params":["00000000000000000000000000000000","session","login",{"username":"root\u0000x","password":"x"}]}"#;
-            const FAKE_LUCI: &[(&str, &str)] = &[("cookie", "sysauth_https=0123456789abcdef0123456789abcdef")];
-            type Case<'a> = (Method, &'a str, &'a [(&'a str, &'a str)], String);
-            let cases: Vec<Case> = vec![
-                (Method::POST, "/ubus", &[], login.to_string()),
-                (Method::POST, "/ubus", &[], batch.clone()),
-                (Method::POST, "/ubus", &[], dup.to_string()),
-                (Method::POST, "/ubus", &[], nul.to_string()),
-                (Method::POST, "/ubus/call/session/login", &[], r#"{"username":"root","password":"x"}"#.into()),
-                (Method::GET, "/ubus/list", &[], String::new()),
-                (Method::GET, "/cgi-bin/luci/?luci_username=root&luci_password=x", &[], String::new()),
-                (Method::POST, "/cgi-bin/luci/", FAKE_LUCI, "luci_username=root&luci_password=x".into()),
-                (Method::PUT, "/cgi-bin/luci/", &[], "luci_password=x".into()),
-                (Method::GET, "/luci-static/bootstrap/cascade.css", &[], String::new()),
-                (Method::POST, "/ubus", &[("authorization", "Bearer 0123456789abcdef0123456789abcdef")], login.to_string()),
-                (Method::POST, "/ubus", &[("cookie", "qm_session=0123456789abcdef0123456789abcdef")], login.to_string()),
-            ];
-            for (m, uri, h, body) in cases {
-                let r = send(&router, m.clone(), uri, h, &body).await;
-                let s = r.status();
-                assert!(
-                    s == StatusCode::UNAUTHORIZED || (m == Method::GET && uri.starts_with("/cgi-bin/luci") && s == StatusCode::FOUND),
-                    "{m} {uri} -> {s}"
-                );
-            }
-            assert!(up.hits.lock().unwrap().is_empty(), "unauthenticated request reached uhttpd/rpcd");
-
-            // after CellCore login
-            let sess = auth.create_session().await.unwrap();
-            let qm = format!("qm_session={}; sysauth_https=abcdef", sess.token);
-            let same_origin: &[(&str, &str)] = &[("cookie", qm.as_str()), ("origin", "https://192.168.224.1")];
-            let r = send(&router, Method::GET, "/luci-static/bootstrap/cascade.css", &[("cookie", qm.as_str())], "").await;
-            assert_eq!(r.status(), StatusCode::OK, "LuCI static assets load after QM login");
-            let r = send(&router, Method::GET, "/cgi-bin/luci/", &[("cookie", qm.as_str())], "").await;
-            assert_eq!(r.status(), StatusCode::OK);
-            assert_eq!(
-                r.headers().get("x-frame-options").and_then(|v| v.to_str().ok()),
-                Some("DENY"),
-                "proxied LuCI responses must enforce X-Frame-Options: DENY"
-            );
-            let csp = r
-                .headers()
-                .get("content-security-policy")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            assert!(
-                csp.contains("frame-ancestors 'none'") && csp.contains("script-src 'self'"),
-                "proxied LuCI responses must enforce strict CSP, got: {csp}"
-            );
-            let r = send(&router, Method::POST, "/ubus", same_origin, dup).await;
-            assert_eq!(r.status(), StatusCode::OK);
-            // NUL is refused even when authenticated; malformed JSON too
-            assert_eq!(send(&router, Method::POST, "/ubus", same_origin, nul).await.status(), StatusCode::BAD_REQUEST);
-            assert_eq!(send(&router, Method::POST, "/ubus", same_origin, "{\"a\":").await.status(), StatusCode::BAD_REQUEST);
-            // cross-origin state change with a valid cookie: refused
-            let cross: &[(&str, &str)] = &[("cookie", qm.as_str()), ("origin", "https://evil.example")];
-            assert_eq!(send(&router, Method::POST, "/ubus", cross, login).await.status(), StatusCode::FORBIDDEN);
-            let no_origin: &[(&str, &str)] = &[("cookie", qm.as_str())];
-            assert_eq!(send(&router, Method::POST, "/ubus", no_origin, login).await.status(), StatusCode::FORBIDDEN);
-
-            let hits = up.hits.lock().unwrap().clone();
-            assert_eq!(hits.len(), 3, "{hits:?}");
-            // canonical body: rpcd sees the single value we parsed
-            let (path, body, cookie) = &hits[2];
-            assert_eq!(path, "/ubus");
-            let v: serde_json::Value = serde_json::from_str(body).unwrap();
-            assert_eq!(v["params"][1], "session");
-            assert_eq!(body.matches("\"params\"").count(), 1);
-            // the CellCore session cookie is not forwarded, LuCI's is
-            assert!(!cookie.contains("qm_session") && cookie.contains("sysauth_https=abcdef"), "{cookie}");
-        })
-        .await;
 }
 
 #[test]
@@ -835,7 +703,6 @@ impl super::HttpCtx {
         let app = AppState::for_tests(dir.to_path_buf(), auth);
         Self {
             app,
-            proxy: Client::builder(TokioExecutor::new()).build_http(),
             enforce_uhttpd_loopback: true,
         }
     }

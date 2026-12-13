@@ -11,7 +11,7 @@ use axum::{
 
 use super::{
     HttpCtx,
-    proxy::{luci_proxy_enabled, qm_cookie_token},
+    proxy::qm_cookie_token,
     static_cache::StaticHit,
 };
 
@@ -38,25 +38,12 @@ pub(super) async fn security_headers_middleware(State(ctx): State<HttpCtx>, req:
     ctx.app
         .hb_http_ms
         .store(crate::state::mono_ms(), std::sync::atomic::Ordering::Release);
-    let (is_luci, is_luci_static) = {
-        let p = req.uri().path();
-        (
-            p.starts_with("/cgi-bin/luci") || p.starts_with("/luci-static/"),
-            p.starts_with("/luci-static/"),
-        )
-    };
-    let csp = if is_luci {
-        HeaderValue::from_static(
-            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
-        )
-    } else {
-        let host = req
-            .headers()
-            .get(header::HOST)
-            .and_then(|v| v.to_str().ok())
-            .or_else(|| req.uri().authority().map(|a| a.as_str()));
-        app_csp(host)
-    };
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| req.uri().authority().map(|a| a.as_str()));
+    let csp = app_csp(host);
     let hsts = ctx
         .app
         .https_redirect_cached
@@ -70,13 +57,11 @@ pub(super) async fn security_headers_middleware(State(ctx): State<HttpCtx>, req:
     );
     headers.insert(
         HeaderName::from_static("x-frame-options"),
-        HeaderValue::from_static(if is_luci { "DENY" } else { "SAMEORIGIN" }),
+        HeaderValue::from_static("SAMEORIGIN"),
     );
-    // With the opt-in LuCI proxy the auth-status guard needs to see where a
-    // same-origin request came from, so same-origin requests carry a Referer.
     headers.insert(
         HeaderName::from_static("referrer-policy"),
-        HeaderValue::from_static(if is_luci || luci_proxy_enabled() { "same-origin" } else { "no-referrer" }),
+        HeaderValue::from_static("no-referrer"),
     );
     headers.insert(
         HeaderName::from_static("permissions-policy"),
@@ -96,7 +81,7 @@ pub(super) async fn security_headers_middleware(State(ctx): State<HttpCtx>, req:
     // Only a real static hit chooses its own caching (immutable for hashed
     // assets, revalidate-by-ETag for the shell). Everything else, including
     // every error and every API response, is never stored.
-    if !static_hit && !is_luci_static {
+    if !static_hit {
         headers.insert(
             header::CACHE_CONTROL,
             HeaderValue::from_static("no-store, no-cache, must-revalidate"),

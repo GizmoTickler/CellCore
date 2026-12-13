@@ -869,6 +869,19 @@ pub(super) fn advance_uptime(w: &UptimeTelemetry, elapsed_secs: u64) -> UptimeTe
 }
 
 pub(super) async fn query_wan_uptime_ubus() -> Option<UptimeTelemetry> {
+    if (!crate::dataplane::is_native_mode() || crate::dataplane::is_wds_connected())
+        && let Ok(Some(_)) =
+            tokio::task::spawn_blocking(crate::netlink::detect_active_rmnet_wan_live).await
+    {
+        let secs = crate::dataplane::native_wan_uptime_secs().unwrap_or(1);
+        return Some(UptimeTelemetry {
+            uptime_seconds: secs,
+            uptime_formatted: format_duration_hms(secs),
+            is_connected: Some(true),
+            disconnect_count: Some(disconnect_count()),
+            timestamp: format_now_hms(),
+        });
+    }
     if !crate::dataplane::is_native_mode() {
         for iface in ["network.interface.wan", "network.interface.wan_v6"] {
             if let Ok(out) = run_cmd("ubus", &["call", iface, "status"], Duration::from_secs(2)).await
@@ -885,19 +898,6 @@ pub(super) async fn query_wan_uptime_ubus() -> Option<UptimeTelemetry> {
                 });
             }
         }
-    }
-    if (!crate::dataplane::is_native_mode() || crate::dataplane::is_wds_connected())
-        && let Ok(Some(_)) =
-            tokio::task::spawn_blocking(crate::netlink::detect_active_rmnet_wan_live).await
-    {
-        let secs = crate::dataplane::native_wan_uptime_secs().unwrap_or(1);
-        return Some(UptimeTelemetry {
-            uptime_seconds: secs,
-            uptime_formatted: format_duration_hms(secs),
-            is_connected: Some(true),
-            disconnect_count: Some(disconnect_count()),
-            timestamp: format_now_hms(),
-        });
     }
     None
 }

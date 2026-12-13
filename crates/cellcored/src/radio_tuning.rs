@@ -2941,7 +2941,6 @@ mod tests {
 
         let router = crate::http::build_router(crate::http::HttpCtx {
             app,
-            proxy: hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new()).build_http(),
             enforce_uhttpd_loopback: true,
         });
 

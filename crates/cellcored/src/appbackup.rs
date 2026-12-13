@@ -2187,14 +2187,12 @@ pub mod tests {
     #[tokio::test]
     async fn firewall_and_network_validation_enforced_in_preview_and_apply_and_read_token_denied_export() {
         use axum::http::StatusCode;
-        use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 
         let sbx = crate::paths::TestSandbox::new("appbackup-fw-net-rbac");
         let auth = crate::auth::AuthStore::new(sbx.root.join("sessions"));
         let app = AppState::for_tests(sbx.root.clone(), auth);
         let ctx = HttpCtx {
             app: app.clone(),
-            proxy: Client::builder(TokioExecutor::new()).build_http(),
             enforce_uhttpd_loopback: true,
         };
 
@@ -2310,7 +2308,6 @@ pub mod tests {
     #[tokio::test]
     async fn v430_export_validate_apply_secret_redaction_and_gnss_privacy() {
         use axum::http::StatusCode;
-        use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 
         let sbx = crate::paths::TestSandbox::new("appbackup-v430-roundtrip");
         crate::paths::TEST_ENV
@@ -2325,7 +2322,6 @@ pub mod tests {
         let app = AppState::for_tests(sbx.root.clone(), auth);
         let ctx = HttpCtx {
             app: app.clone(),
-            proxy: Client::builder(TokioExecutor::new()).build_http(),
             enforce_uhttpd_loopback: true,
         };
 
@@ -2575,7 +2571,6 @@ pub mod tests {
     #[tokio::test]
     async fn rw_token_cannot_apply_session_only_items_and_live_reconcile_hooks_run() {
         use axum::http::StatusCode;
-        use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 
         let sbx = crate::paths::TestSandbox::new("appbackup-token-rbac-reconcile");
         crate::paths::TEST_ENV
@@ -2584,7 +2579,6 @@ pub mod tests {
                 let app = AppState::for_tests(sbx.root.clone(), auth);
                 let ctx = HttpCtx {
                     app: app.clone(),
-                    proxy: Client::builder(TokioExecutor::new()).build_http(),
                     enforce_uhttpd_loopback: true,
                 };
 

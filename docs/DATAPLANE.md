@@ -1,65 +1,99 @@
 # CellCore Native Rust Data Plane
 
-CellCore runs a clean-room Rust `AF_QIPCRTR` QMI + `RTNETLINK` data-plane supervisor inside `cellcored` ([`dataplane.rs`](../crates/cellcored/src/dataplane.rs), [`netlink.rs`](../crates/cellcored/src/netlink.rs), [`qmi/`](../crates/cellcored/src/qmi/mod.rs)) paired with the **Network › Data Plane** UI (`#/network/dataplane`, [`DataPlaneView.tsx`](../src/pages/network/DataPlaneView.tsx)).
+CellCore embeds a zero-OpenWrt, vendor-neutral pure-Rust `AF_QIPCRTR` QMI + `AF_NETLINK` data-plane supervisor inside `cellcored` ([`crates/cellcored/src/dataplane/`](../crates/cellcored/src/dataplane/mod.rs), [`netlink.rs`](../crates/cellcored/src/netlink.rs), [`qmi/`](../crates/cellcored/src/qmi/mod.rs), [`hal/`](../crates/cellcored/src/hal/mod.rs)) paired with the **Dataplane & Edge** Studio tab (`#/network`).
 
-## Control Modes
+All control loops communicate directly with the Linux kernel and Qualcomm DSP over sockets and `/dev/net/tun` — zero `/sbin/uci`, `fw4`, `/sbin/tc`, `/sbin/ip`, `clatd`, or `tayga` processes are spawned.
+
+---
+
+## Module Architecture (`crates/cellcored/src/dataplane/`)
+
+| Module | Responsibility | Persistent Store (`0600`) |
+|---|---|---|
+| `mod.rs` / `qmi_loop.rs` / `config.rs` | `coexist` & `native` QRTR/QMI WDS dual-stack bearer supervisor, `rmnet_data*` MUX auto-resolution, SSR recovery, and reversible High-Throughput sysctl/RPS/XPS tuning | `/etc/cellcore/dataplane.json` |
+| `firewall_nft.rs` / `nat.rs` | Self-contained atomic `table inet cellcore` nftables firewall, NAT masquerade, downward-only IPv4/IPv6 MSS clamping, `wan-mgmt-lock`, DMZ/port forwards, and `60 s` commit-confirm rollback | `/etc/cellcore/firewall.json` |
+| `dhcp_lan.rs` | Diff-only `AF_NETLINK` LAN IP/static-route manager, embedded RFC 2131 DHCPv4 server (options 1/3/6/12/15/50/51/53/54/121), and Dynamic-MAC `/32` IP Passthrough (`IPPT`) engine | `/etc/cellcore/network.json` |
+| `phy_capacity.rs` | Zero-AT proactive 5G Rel-17/18 PHY capacity & pre-congestion engine, `<= 100 ms` SSE stream, cellular-bound 2-stage `rrc-wake`, and verified `IPAv5.5` offload posture | In-memory (cached state) |
+| `ul_shaper.rs` | Binary `NETLINK_ROUTE` (`RTM_NEWQDISC` / `RTM_DELQDISC` / `RTM_GETQDISC`) PHY-coupled adaptive Uplink Smart Queue (`cake` -> `TBF + fq_codel` fallback) | `/etc/cellcore/ul_shaper.json` |
+| `clat.rs` | Stateless `/dev/net/tun` `464XLAT` CLAT (RFC 6877 / 7915 / 8781 PREF64 / 7050 `ipv4only.arpa`) with classic BPF `AF_PACKET` L3 IPv6 capture | `/etc/cellcore/clat.json` |
+| `ipv6.rs` | RFC 7278 stateful/stateless IPv6 `/64` LAN prefix relay (SLAAC RA + proxy-NDP, zero NAT66) with RFC 9096 old-prefix deprecation RAs (`preferred_lifetime = 0`) | `/etc/cellcore/dataplane.json` |
+| `multipdn.rs` | Multi-PDN 5G SA `802.1Q` VLAN slicing (up to 4 slices, `QMAPv5` secondary `QMI_WDS` sessions on `rmnet_data*`, per-slice `AF_NETLINK` `802.1Q` VLAN links & FIB tables `260..263`) | `/etc/cellcore/slices.json` |
+| `ipa.rs` | Qualcomm `IPAv5.5` & IOSS debugfs telemetry, hardware IP Passthrough (`ipa ippass`), and IPv6 IDU prefix sharing (`ipa idu_ipv6_config`) | — |
+| `usb_gadget.rs` | Atomic ConfigFS USB3 GSI network personality switcher (`gsi.ecm`, `gsi.mbim`, `gsi.rndis`, `ncm.0`) preserving `ffs.adb`, `ffs.diag`, and serial endpoints | `/etc/cellcore/settings.json` |
+| `liveness.rs` | Cellular-bound dual-TCP session liveness probes (`5 s` active / `60 s` standby) with zombie-PDN hysteresis (`>= 3` consecutive failures spanning `30 s`/`60 s`) | — |
+
+---
+
+## Control Modes (`coexist` vs `native`)
 
 | Mode | Behaviour | Vendor Daemons (`QCMAP` / `netmgrd`) |
 |---|---|---|
-| `coexist` (boot default) | Opens read-only `AF_QIPCRTR` QMI clients (`DMS`, `NAS`, `UIM`, `WDA`, `WDS`) and observes kernel links, addresses, and routes via `RTNETLINK`. | Untouched — vendor connection manager retains bearer control. |
-| `native` (opt-in, `confirm: "NATIVE"`) | Stops vendor CM init scripts and pauses active `/etc/init.d/mwan3`, keeps `/dev/ipa` and `ipacm` active, creates the configured `rmnet_data*` child link on `rmnet_ipa0` via `RTNETLINK` if absent (re-applying High-Throughput RPS and cleaning up daemon-created links before returning to `coexist`), binds QMI WDS MUX ports, starts dual-stack IPv4/IPv6 bearers with `1s -> 3s -> 10s -> 20s -> 40s -> 60s` backoff (reset after a successful bring-up) and QRTR SSR recovery, and programs links/routes directly over `RTNETLINK`. | Stopped on entry; `netmgrd`, `QCMAP`, and any paused `mwan3` are restarted automatically when switching back to `coexist`. |
+| `coexist` (boot default) | Opens read-only `AF_QIPCRTR` QMI clients (`DMS`, `NAS`, `UIM`, `WDA`, `WDS`, `PDC`) and observes kernel links, addresses, and routes via `RTNETLINK`. | Untouched — vendor connection manager retains bearer control. |
+| `native` (opt-in, `confirm: "NATIVE"`) | Stops vendor CM init scripts, keeps `/dev/ipa` and `ipacm` active, creates missing `rmnet_data*` child links on `rmnet_ipa0` via `RTM_NEWLINK` (`IFLA_RMNET_MUX_ID`), binds QMI WDS MUX ports, brings up dual-stack IPv4/IPv6 bearers (`1s -> 3s -> 10s -> 20s -> 40s -> 60s` backoff + QRTR SSR recovery), applies `table inet cellcore` before default routes, and reconciles Netlink drift every `<= 15 s`. | Stopped on entry; restarted cleanly if returned to `coexist`. |
 
-`qrtr.rs` auto-detects the modem DSP QRTR node from advertised core QMI services (`WDS`, `DMS`, `NAS`, `UIM`, `WDA`) across firmware layouts (such as node `0` on `R01A04` and node `3` on `R02A02`), with `QM_QRTR_MODEM_NODE` available as an explicit environment override.
+`qrtr.rs` auto-discovers the modem DSP QRTR node from advertised QMI services across Quectel and Fibocom firmware layouts (`QM_QRTR_MODEM_NODE` overrides explicitly).
 
-## Native Bearer, Carrier & IPAv5 Integration
+---
 
-- **Hardware IPAv5 & IOSS telemetry**: reads `/sys/kernel/debug/ipa/*` (`hw_type`, `clk_rate`, `enable_clock_scaling`, `clock_scaling_bw_threshold_nominal_mbps`, `clock_scaling_bw_threshold_turbo_mbps`, `enable_napi_chain`, `eth/status`) and `/sys/kernel/debug/ioss/devices/eth0/statistics` (`hwp_rx_packets`, `exp_rx_packets`, `hwp_tx_packets`, `exp_tx_packets`).
-- **Dual-stack & DSP 464XLAT**: On carriers where the SDX75 DSP runs 464XLAT internally (for example T-Mobile over `rmnet_data*`), QMI WDS provides both IPv4 CLAT parameters and native IPv6 `/64` parameters without a Linux `nat46` kernel module.
-- **`rmnet` child links & MUX auto-resolution**: When `netmgrd` stops in `native` mode, `netlink::create_rmnet_link` creates missing `rmnet_data*` child interfaces on `rmnet_ipa0` via `RTM_NEWLINK` (`IFLA_LINK` + nested `rmnet` `IFLA_RMNET_MUX_ID`), and `delete_rmnet_link` (`RTM_DELLINK`) removes only daemon-created links prior to `netmgrd` restart. `resolve_rmnet_link` matches `iface` or non-zero `rmnet_mux_id`; `apply_native_netlink` sets the link up at the max family MTU and installs IPv4/IPv6 default routes with locked `RTA_METRICS` (`RTAX_LOCK` bit `1 << 2` + `RTAX_MTU` for MTUs in `576..=9216`).
-- **Reversible runtime NAT & forward handling**: When `!cfg.ippt` and a bearer comes up, `apply_native_nat` runs **before** the default route is installed, so no LAN packet can leave un-NATed or with an unclamped MSS. On `nftables` boards the whole `table inet qm_native_nat` (IPv4 masquerade and TCP MSS clamp on `oifname "<iface>"`) and the `comment "qm_native"` accept rule in `inet fw4 accept_to_wan` are applied as one `nft -f -` transaction. A transaction rejected because `fw4` reloaded between the chain listing and the load (stale rule handle) is retried once against the fresh chain; if it is still refused, the table and the forward rule are loaded as two transactions, and the table is never deleted up front. A configuration change with the bearer up (IPPT, `manageDns`, `flowOffload`, ...) replaces the table in the same way instead of tearing it down first. `fw3` boards keep the `-m comment --comment qm_native` `iptables` rules, which are removed and re-added on such a change. The forward-accept is only added when no existing `fw4` rule (exact or wildcard `oifname`, including sets) already accepts `<iface>`. It is also written to `/etc/nftables.d/30-cellcore-native-forward.nft` (validated with `fw4 check`, removed again if the check fails) so an `fw4` reload re-creates it by itself; the include is written and validated only after the address and default route are installed, so `fw4 check` never delays bring-up; every reload the daemon triggers (firewall admin, WARP, LAN change) additionally requests a heal. The heal is non-destructive: it adds only the pieces that are missing and never deletes a working table. `teardown_native_nat` removes the table and the live rule when the last bearer is lost, on a bearer restart, or on return to `coexist`. The include is removed only when native mode is left (return to `coexist`, daemon shutdown, `dataplane-restore`), when the managed interface changes, or when `fw4` itself already accepts the interface; a bearer restart on the same interface keeps it.
-- **Flow offload (`flowOffload`, default `false`)**: opt-in software flowtable `qm_ft` (`br-lan` <-> `<iface>`) inside `qm_native_nat`. It is refused (with a warning, plain forwarding kept) when `preserveIpaOffload` is set (IPA hardware already carries forwarded flows), when IPPT is on, when the Qualcomm SFE fastpath is loaded, or when the kernel rejects the flowtable; `snapshot.flowOffloadActive` reports the result.
-- **Session liveness & recovery**: a background task races two TCP connects bound to the cellular interface (3 s timeout) and reports the verdict to the supervisor, which never blocks on it. Probes run every 60 s in standby and every 5 s while failover traffic is on the modem or after a failed probe. A PDN is declared a zombie and reconnected only after at least three consecutive failures that also span 30 s while failover is active (60 s in standby), so a short radio stall (handover failure, RRC re-establishment) does not tear down a bearer whose flows would survive by retransmission. Read-only QMI status probes run in parallel, indications that arrive during a bring-up are drained and applied afterwards (`snapshot.indicationsDropped` counts any lost to a full queue), and a QRTR `ServiceRemoved` for a core service wakes the supervisor immediately.
-- **Netlink events**: `netlink::spawn_event_monitor` subscribes to link/address/route groups and wakes the supervisor on changes to the managed interface; a missing address or default route is re-applied for the affected family only, at most once per 15 s (`snapshot.netlinkDriftReapplies`); a change seen inside that limit is not dropped but re-checked and repaired when the limit expires. Full dumps run on bring-up, on an event, and as a 60 s safety net (the only source when the event socket is unavailable, `snapshot.netlinkEventsActive: false`). `/api/v1/dataplane/status` serves the supervisor's cached kernel telemetry when it is younger than 45 s instead of re-reading it per request.
-- **`r10-modem-ctl` & session uptime fallback**: In `native` mode, `ipc.rs` skips legacy `ubus` forks and inspects live `RTNETLINK` links and addresses (`detect_active_rmnet_wan_live`), reporting `wan_up=1` with `l3_device`, native uptime, and `maintenance_pause=1` whenever antenna alignment, LinkWatch recovery, or cell-lock recovery is actively running. `r10-modem-ctl` `wan-restart` / `modem-reset` call `trigger_native_reconnect_if_active()` in `native` mode.
-- **WARP loopback management binding (`10.254.x.x/32`)**: Alongside `127.0.0.1` and `br-lan`, `cellcored` automatically detects and binds any `10.254.x.x/32` management loopback IPv4 configured on `lo` so Cloudflare WARP private-route HTTPS (`https://10.254.228.1` / `10.254.224.1`) reaches the daemon directly in IPPT mode.
-- **QMI DNS handoff & IPv6 DNS host routes**: When `manageDns` is `true` in `native` mode, runtime WDS IPv4/IPv6 DNS servers are written to `/tmp/resolv.conf.d/resolv.conf.auto` and `/tmp/resolv.conf.d/resolv.conf.lan.auto` (`0o644` via crash-safe `state::atomic_write`) followed by `/etc/init.d/dnsmasq reload`, and `/128` host routes (metric `1024`) are added for IPv6 DNS resolvers on the cellular interface. Teardown or `manageDns: false` restores prior resolv snapshots.
-- **Hardware IPAv5 IP Passthrough & IPv6 prefix sharing** (via `/usr/bin/ipa` when present):
-  - `ippt: true` (requires a valid unicast `ipptMac` in `native` mode): programs `ipa ippass enable dev_type <eth0|eth1|usb|any> vlan <id> mac <mac> skip_nat <0|1> default_pdn 1 dev_name <iface>` and installs a `/32` `RT_SCOPE_LINK` passthrough host route on `br-lan`.
-  - `ipv6PrefixSharing: true`: derives the global/ULA `/64` prefix and programs `ipa idu_ipv6_config sharing ipv6_prefix <prefix64> ipv6_mask ffff:ffff:ffff:ffff pdn_name <iface>`.
-  - Mode exit, IP change, or config change tears down previous IPA rules, host routes, and managed DNS cleanly before re-applying.
+## Atomic `table inet cellcore` Firewall & MSS Clamping (`firewall_nft.rs`)
 
-## Reversible High-Throughput Kernel Profile
+ CellCore replaces `fw4` and legacy `/etc/config/firewall` completely across OpenWrt and Yocto Linux with a single declarative ruleset in `table inet cellcore`:
 
-Selecting `kernelTuning: "high-throughput"` captures the current values once into `BASELINE_SYSCTLS` and applies `HIGH_THROUGHPUT_SYSCTLS` (skipping sysfs nodes not present on a board):
+- **Two-phase atomic commit:** Every ruleset mutation is dry-run validated via `nft -c -f -` before executing an atomic `nft -f -` transaction (`delete table inet cellcore` + replacement table in one batch), ensuring zero packet-drop windows and zero half-applied chains.
+- **Downward-only IPv4/IPv6 TCP MSS clamping:** `tcp flags syn / syn,rst` rules clamp `tcp option maxseg size set rt mtu` strictly downward across WAN (`rmnet_data*`, `wwan*`, `ccmni*`, `usb_rmnet*`, `clat*`) and tunnel (`wg*`, `warp*`, `tailscale0`) egress/ingress paths without inflating smaller client MSS advertisements.
+- **`wan-mgmt-lock` default-deny input guard:** Unsolicited SSH, HTTP (`:80`), HTTPS (`:443`), and arbitrary TCP/UDP arrivals on cellular WAN interfaces (`rmnet*`, `wwan*`, `ccmni*`, `usb_rmnet*`, `clat*`) are dropped unconditionally while permitting established/related flows, PMTUD ICMP/ICMPv6, carrier IPv6 RA/NDP, and DHCPv6 client (`547 -> 546`) replies.
+- **Hardware-aware flowtable:** Optional software `flowtable f` (`hwOffloadMode: "software"`) is emitted **only** when Qualcomm `IPAv5.5` hardware offload and IPPT are inactive, avoiding double-offload conflicts with `/dev/ipa`.
+- **60-second trial rollback:** Firewall mutations accept `commitConfirm: true` (`60 s` default), automatically reverting to the prior validated `/etc/cellcore/firewall.json` snapshot unless confirmed in time.
 
-| Parameter / Queue | Value |
-|---|---|
-| `/proc/sys/net/core/default_qdisc` | `fq_codel` |
-| `/proc/sys/net/core/rmem_max`, `wmem_max` | `16777216` (16 MiB; `8388608` on boards with <= 512 MiB RAM) |
-| `/proc/sys/net/ipv4/tcp_rmem`, `tcp_wmem` | `4096 131072 16777216`, `4096 65536 16777216` |
-| `/proc/sys/net/core/netdev_max_backlog`, `netdev_budget`, `netdev_budget_usecs` | `16384`, `1200`, `8000` |
-| `/proc/sys/net/ipv4/tcp_slow_start_after_idle`, `tcp_mtu_probing`, `tcp_fastopen`, `tcp_notsent_lowat` | `0`, `1`, `3`, `131072` |
-| `/proc/sys/net/core/rps_sock_flow_entries`, `/proc/sys/net/netfilter/nf_conntrack_max`, `nf_conntrack` `hashsize` | `32768`, `65536`, `16384` |
-| `eth0` queues (`rx-0/rps_cpus`, `rx-0/rps_flow_cnt`, `tx-0/xps_cpus`) | `c`, `4096`, `c` |
-| `rmnet_ipa0` queues (`rx-0..3/rps_*`, `tx-0..3/xps_cpus`) | RPS `c` / `4096`, XPS `4` / `8` / `4` / `8` |
-| `rmnet_data0` queues (`rx-0/rps_cpus`, `rx-0/rps_flow_cnt`) | `c`, `4096` |
-| `eth0`, `rmnet_ipa0` `gro_flush_timeout`, `napi_defer_hard_irqs` | `20000`, `2` |
-| `/sys/devices/system/cpu/cpu0..cpu3/cpufreq/scaling_governor`, `/sys/power/autosleep` | `performance`, `off` |
+---
 
-The profile is re-applied only when the active interface changes, not on every supervisor pass. Switching back to `kernelTuning: "default"` restores every captured baseline value. Config persists atomically (`0o600` via `save_json_atomic`) at `/etc/cellcore/dataplane.json`.
+## Embedded RFC 2131 DHCPv4 & Dynamic-MAC `/32` IPPT (`dhcp_lan.rs`)
 
-## Safety Guards & Validation
+- **Diff-only LAN reconciliation:** On first boot without `/etc/cellcore/network.json`, `cellcored` snapshots live `br-lan`/`eth0` IPv4 addressing, kernel static routes, and DNS servers. Subsequent reconciles apply diff-only `RTNETLINK` updates without flushing active addresses or static routes. Alongside `127.0.0.1` and `br-lan`, `cellcored` binds any `10.254.x.x/32` management loopback address on `lo` so private tunnel management reaches HTTPS in IPPT mode.
+- **Native RFC 2131 DHCPv4 server:** Serves LAN pools, static MAC reservations, custom DNS, and RFC 3442 classless static routes (option 121), persisting active lease state to `/tmp/cellcore/dhcp_leases.json`.
+- **Dynamic-MAC `/32` IP Passthrough (`IPPT`):** Hands the carrier's public/CGNAT IPv4 address directly to the downstream router as a `/32` lease with carrier gateway/DNS semantics, automatically learning or pinning the downstream router MAC (`ipptMac`), installing the `/32` `RT_SCOPE_LINK` host route on `br-lan`, and programming `ipa ippass` hardware offload when `/usr/bin/ipa` is available.
 
-- **Protected interfaces** (`netlink::validate_managed_iface`): only `rmnet_data*` or `wwan*` are allowed; `lo`, `eth0`, `br-lan`, and `rmnet_ipa0` are rejected.
-- **Protected routing tables** (`netlink::validate_managed_table`): `0`, `255` (`TABLE_LOCAL`), and `51820` (`TABLE_WARP`) are rejected.
-- **Passthrough bridge allowlist** (`netlink::validate_passthrough_bridge`): only `br-lan` or `br-lan<digits>`.
-- **Input validation**: strict `deny_unknown_fields` JSON schema, unicast non-zero/non-broadcast MAC check (`validate_unicast_mac`), `ipptDevType` allowlist (`eth0`, `eth1`, `usb`, `any`), `ipptVlan <= 4094`, `epType` `1..=16`, `muxId` `1..=254`, and `profileIndex` `1..=24`. Changing `iface` automatically syncs `muxId` from the resolved `NetlinkLink` unless `muxId` is explicitly supplied in the request.
+---
 
-## HTTP API
+## Proactive 5G PHY Capacity & Pre-Congestion Engine (`phy_capacity.rs`)
 
-| Endpoint | Method | Auth / RBAC | Notes |
+- **True RF ceiling vs idle grants:** Computes live 3GPP TS 38.306 FR1 DL (`0.86` factor) and UL (`0.92` factor) PHY throughput ceilings (`Mbps`) from `QMI_NAS` (`0x0031`, `0x0043`, `0x005A`, `0x0068`/`0x0051`, `0x00AC`, `0x00D2`, `0x0133`) SINR/CQI, active component carriers (`4CC DL + 2CC UL-CA`), and 4×4 MIMO rank — decoupled from small RRC idle/keepalive scheduler grants (`0` extra AT commands).
+- **Pre-congestion early warning & `<= 100 ms` SSE:** Detects rapid SINR collapse (`>= 6.0 dB` drop within `2 s`), uplink TX power limitation (`<= 2.0 dB` headroom), and `QMI_TMD` / sysfs thermal throttling (`>= 85 °C`), pushing updates within `<= 100 ms` (`50 ms` internal poll, `5 s` heartbeat) on `GET /api/v1/dataplane/phy-capacity/stream` whenever pre-congestion flags change or ceilings shift by `>= 10%`.
+- **2-Stage Cellular-Bound `rrc-wake`:** `POST /api/v1/dataplane/rrc-wake` (`cellctl rrc-wake`) transmits two minimal 12-byte DNS-header UDP pulses bound strictly to the cellular `rmnet` interface (`+250 ms` and `+400 ms`) to transition the modem from `RRC_INACTIVE`/`IDLE` into full `4CC` `RRC_CONNECTED` state for accurate capacity and antenna measurements.
+- **Truthful `IPAv5.5` offload posture:** Classifies real-time forwarding state into `ipa_active`, `ipa_dma_ready`, `sw_flowtable`, or `sw_routed` from `/sys/kernel/debug/ipa/*` and IOSS hardware packet counters, and exports 6 PHY/offload keys directly in `r10-modem-ctl status`.
+
+---
+
+## Carrier-Edge Engines: UL Shaper, 464XLAT CLAT, IPv6 `/64` Relay & Multi-PDN Slices
+
+- **PHY-Coupled Adaptive UL Smart Queue (`ul_shaper.rs`, opt-in default `"off"`):** Speaks binary `NETLINK_ROUTE` (`RTM_NEWQDISC`) every `250 ms` to couple `sch_cake` (or automatic `tbf` + `fq_codel` fallback when `sch_cake` is absent from the modem kernel) to a configurable fraction of the live uplink PHY capacity ceiling, preventing RLC/PDCP bufferbloat during cellular fade events without double-shaping upstream CAKE routers when left `"off"`.
+- **Stateless `464XLAT` CLAT (`clat.rs`, opt-in default `"off"`):** Runs RFC 7915 stateless IPv4↔IPv6 translation on `/dev/net/tun` (`192.0.0.2/29`) for IPv6-only cellular APNs when DSP internal CLAT is inactive. Discovers the NAT64 `/96` prefix via `QMI_WDS` / RFC 8781 RA `PREF64` / RFC 7050 `ipv4only.arpa` (fallback `64:ff9b::/96`) and captures return IPv6 packets via an `AF_PACKET` `SOCK_DGRAM` socket filtered in-kernel by classic BPF.
+- **RFC 7278 IPv6 `/64` LAN Relay (`ipv6.rs`):** Extends the carrier's `QMI_WDS` `/64` IPv6 prefix onto `br-lan` via SLAAC Router Advertisements and proxy-NDP (plus `ipa idu_ipv6_config sharing` when IPA CLI is present) with zero NAT66. On bearer reconnect or prefix rotation, emits an immediate RFC 9096 deprecation RA (`preferred_lifetime = 0`, `valid_lifetime = 300 s`) so LAN hosts drop stale source prefixes cleanly.
+- **Multi-PDN `802.1Q` VLAN Slicing (`multipdn.rs`, opt-in default `[]`):** Maps up to 4 secondary 3GPP APNs/slices (`QMAPv5` MUX sessions on `rmnet_data*` via dedicated `QMI_WDS` clients) directly to `802.1Q` VLAN subinterfaces (`eth0.<vid>` / `br-lan.<vid>`) and isolated FIB routing tables (`260..263`, rule priorities `2600+`), enabling dedicated voice/enterprise/IoT URLLC or static-IP carrier slices on one modem.
+
+---
+
+## Reversible High-Throughput Kernel Profile & Safety Guards
+
+Selecting `kernelTuning: "high-throughput"` snapshots baseline sysctls once and applies `fq_codel`, 16 MiB socket buffers (`8 MiB` on `<= 512 MiB` RAM boards), `tcp_mtu_probing=1`, `nf_conntrack_max=65536`, multi-core RPS/XPS masks across `eth0` and `rmnet_ipa0`/`rmnet_data0`, `performance` CPU governor, and `/sys/power/autosleep=off`. Switching back to `"default"` restores every baseline value.
+
+Safety guards reject non-cellular WAN interfaces (`lo`, `eth0`, `br-lan`, `rmnet_ipa0`), reserved routing tables (`0`, `255`, `51820`, `51830..51833`), non-unicast IPPT MACs, and unknown JSON fields (`deny_unknown_fields`).
+
+---
+
+## Key Data-Plane HTTP Endpoints
+
+| Endpoint | Method | Auth | Purpose |
 |---|---|---|---|
-| `/api/v1/dataplane/status` | `GET` | Read or RW | Returns `config` and live `snapshot` (QRTR, WDS v4/v6, Netlink links/addrs/routes, kernel telemetry, IPA/IOSS offload, `ipaCliPresent`, `appliedDns`, `ipaIpptActive`, `ipaV6SharingPrefix`, `indicationsDropped`, `netlinkEventsActive`, `netlinkDriftReapplies`, `flowOffloadActive`). |
-| `/api/v1/dataplane/profiles` | `GET` | Read or RW | Returns sanitized 3GPP WDS profiles read over QRTR (no raw password field). |
-| `/api/v1/dataplane/config` | `POST` | RW (`403` for Read token) + `X-QM-CSRF` for cookies | Updates mode, bearer, IPPT, DNS, IPv6 sharing, `flowOffload`, and `kernelTuning`. Switching `coexist -> native` requires `confirm: "NATIVE"` (`428` otherwise). Gated by failover guard (`409` unless the body carries `"force": true` or the URL `?force=true`). |
-| `/api/v1/dataplane/reconnect` | `POST` | RW (`403` for Read token) + `X-QM-CSRF` for cookies | Optional JSON body (`{ "family": "all" \| "ipv4" \| "ipv6" }`); wakes supervisor immediately. Gated by failover guard (`409` unless the body carries `"force": true` or the URL `?force=true`). |
+| `/api/v1/dataplane/status` | `GET` | `read` / `rw` | Bearer config, QRTR/WDS v4/v6 state, Netlink links/routes, IPAv5.5/IOSS posture |
+| `/api/v1/dataplane/config` | `POST` | `rw` | Mode (`confirm: "NATIVE"`), bearer, IPPT, DNS, IPv6 sharing, `kernelTuning` (failover-guarded) |
+| `/api/v1/dataplane/reconnect` | `POST` | `rw` | Reconnect `all`, `ipv4`, or `ipv6` bearer immediately (failover-guarded) |
+| `/api/v1/dataplane/phy-capacity` | `GET` | `read` / `rw` | Instant JSON snapshot of DL/UL PHY ceiling, pre-congestion flags & IPA posture |
+| `/api/v1/dataplane/phy-capacity/stream` | `GET` | Session / `read` / `rw` | `<= 100 ms` SSE stream for upstream QoS controllers and Flight Deck |
+| `/api/v1/dataplane/rrc-wake` | `POST` | `rw` | Non-disruptive 2-stage cellular-bound UDP RRC wake + carrier re-sample |
+| `/api/v1/dataplane/shaper` | `GET` / `POST` | `read` / `rw` | PHY-coupled `AF_NETLINK` UL Smart Queue (`off` / `static` / `phy_adaptive`) |
+| `/api/v1/dataplane/clat` | `GET` / `POST` | `read` / `rw` | Stateless `/dev/net/tun` `464XLAT` CLAT config, status & self-test |
+| `/api/v1/dataplane/slices` | `GET` / `POST` | `read` / `rw` | Multi-PDN `802.1Q` VLAN slice definitions & live QMI WDS session state |
+| `/api/v1/network/firewall` | `GET` / `POST` | `read` / `rw` | Declarative `table inet cellcore` rules, port forwards, DMZ & `60 s` trial confirm/revert |
+| `/api/v1/network/lan` | `GET` / `POST` | `read` / `rw` | LAN IPv4/prefix, embedded RFC 2131 DHCPv4 server, static routes & Dynamic-MAC IPPT |
+| `/api/v1/system/usb-gadget` | `GET` / `POST` | `read` / `rw` | Atomic ConfigFS USB3 GSI personality switch (`gsi.ecm`, `gsi.mbim`, `gsi.rndis`, `ncm.0`) |

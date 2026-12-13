@@ -10,7 +10,6 @@ use axum::{
     extract::ConnectInfo,
     http::{Method, Request, StatusCode, header},
 };
-use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 use serde_json::{Value, json};
 
 use crate::{
@@ -45,7 +44,6 @@ async fn setup(tag: &str) -> T {
 async fn build(app: AppState, auth: AuthStore, env: TestEnv) -> T {
     let ctx = HttpCtx {
         app: app.clone(),
-        proxy: Client::builder(TokioExecutor::new()).build_http(),
         enforce_uhttpd_loopback: true,
     };
     let sess = auth.create_session().await.unwrap();

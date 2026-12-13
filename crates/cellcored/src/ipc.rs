@@ -2652,60 +2652,6 @@ pub(crate) fn resolve_native_wan_up(
     (0, 0, String::from("none"))
 }
 
-#[allow(dead_code)]
-pub async fn query_wan_ubus_async() -> (u8, u64, String) {
-    let mut wan_up = 0u8;
-    let mut wan_uptime = 0u64;
-    let mut l3_device = String::from("none");
-    let native_mode = crate::dataplane::is_native_mode();
-    if !native_mode {
-        for iface in ["network.interface.wan", "network.interface.wan_v6"] {
-            if let Ok(out) = run_cmd("ubus", &["call", iface, "status"], Duration::from_secs(2)).await
-                && let Ok(v) = serde_json::from_str::<serde_json::Value>(&out)
-                && v.get("up").and_then(|x| x.as_bool()) == Some(true)
-            {
-                wan_up = 1;
-                if wan_uptime == 0 {
-                    wan_uptime = v.get("uptime").and_then(|x| x.as_u64()).unwrap_or(0);
-                }
-                if l3_device == "none"
-                    && let Some(dev) = v.get("l3_device").and_then(|x| x.as_str())
-                    && !dev.is_empty()
-                {
-                    l3_device = dev.to_string();
-                }
-            }
-        }
-    }
-    if wan_up == 0 {
-        let wds_connected = crate::dataplane::is_wds_connected();
-        let netlink_dev = if !native_mode || wds_connected {
-            tokio::task::spawn_blocking(crate::netlink::detect_active_rmnet_wan_live)
-                .await
-                .ok()
-                .flatten()
-        } else {
-            None
-        };
-        let (up, uptime, dev) = resolve_native_wan_up(
-            native_mode,
-            wds_connected,
-            netlink_dev,
-            crate::dataplane::native_wan_uptime_secs(),
-            read_proc_uptime_secs(),
-        );
-        wan_up = up;
-        wan_uptime = uptime;
-        if dev != "none" {
-            l3_device = dev;
-        }
-    }
-    if l3_device == "none" {
-        l3_device = detect_first_up_rmnet();
-    }
-    (wan_up, wan_uptime, l3_device)
-}
-
 pub fn read_proc_uptime_secs() -> u64 {
     fs::read_to_string(crate::paths::p("/proc/uptime"))
         .ok()

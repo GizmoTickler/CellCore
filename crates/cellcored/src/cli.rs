@@ -334,6 +334,9 @@ fn remaining(started: Instant, cap: Duration) -> Duration {
 }
 
 fn wan_status_blocking(started: Instant) -> (u8, u64, String) {
+    if let Some(dev) = crate::netlink::detect_active_rmnet_wan_live() {
+        return (1, read_proc_uptime_secs().max(1), dev);
+    }
     let (mut wan_up, mut wan_uptime, mut l3_device) = (0u8, 0u64, String::from("none"));
     for iface in ["network.interface.wan", "network.interface.wan_v6"] {
         let budget = remaining(started, Duration::from_secs(2));
@@ -355,13 +358,6 @@ fn wan_status_blocking(started: Instant) -> (u8, u64, String) {
                 l3_device = dev.to_string();
             }
         }
-    }
-    if wan_up == 0
-        && let Some(dev) = crate::netlink::detect_active_rmnet_wan_live()
-    {
-        wan_up = 1;
-        l3_device = dev;
-        wan_uptime = read_proc_uptime_secs().max(1);
     }
     if l3_device == "none" {
         l3_device = detect_first_up_rmnet();

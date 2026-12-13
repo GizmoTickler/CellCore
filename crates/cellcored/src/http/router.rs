@@ -15,8 +15,7 @@ use super::{
     HttpCtx,
     middleware::{audit_middleware, auth_middleware, security_headers_middleware},
     proxy::{
-        LOGIN_MAX_BODY, auth_status_origin_guard, body_deadline_middleware, luci_proxy_handler,
-        proxy_auth_middleware,
+        LOGIN_MAX_BODY, auth_status_origin_guard, body_deadline_middleware, retired_luci_handler,
     },
     static_cache::{StaticCache, static_handler},
     ws::ws_upgrade_handler,
@@ -258,22 +257,19 @@ pub(crate) fn build_router(ctx: HttpCtx) -> Router {
         )
         .route("/api/v1/public/preview", get(handlers::get_public_preview));
 
-    let proxy_routes = Router::new()
-        .route("/cgi-bin/luci", axum::routing::any(luci_proxy_handler))
-        .route("/cgi-bin/luci/", axum::routing::any(luci_proxy_handler))
-        .route("/ubus/", axum::routing::any(luci_proxy_handler))
-        .route("/cgi-bin/luci/{*rest}", axum::routing::any(luci_proxy_handler))
-        .route("/luci-static/{*rest}", axum::routing::any(luci_proxy_handler))
-        .route("/ubus", axum::routing::any(luci_proxy_handler))
-        .route("/ubus/{*rest}", axum::routing::any(luci_proxy_handler))
-        // LuCI/rpcd are only reachable through a CellCore session: the
-        // throttled QM login is the single front door to the root password.
-        .route_layer(middleware::from_fn_with_state(ctx.clone(), proxy_auth_middleware));
+    let retired_legacy_routes = Router::new()
+        .route("/cgi-bin/luci", axum::routing::any(retired_luci_handler))
+        .route("/cgi-bin/luci/", axum::routing::any(retired_luci_handler))
+        .route("/cgi-bin/luci/{*rest}", axum::routing::any(retired_luci_handler))
+        .route("/luci-static/{*rest}", axum::routing::any(retired_luci_handler))
+        .route("/ubus", axum::routing::any(retired_luci_handler))
+        .route("/ubus/", axum::routing::any(retired_luci_handler))
+        .route("/ubus/{*rest}", axum::routing::any(retired_luci_handler));
 
     Router::new()
         .merge(public)
         .merge(protected)
-        .merge(proxy_routes)
+        .merge(retired_legacy_routes)
         .fallback(move |req: Request| {
             let statics = Arc::clone(&statics);
             async move { static_handler(statics, req).await }

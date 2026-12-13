@@ -43,24 +43,6 @@ pub fn safe_path_segments(path: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
-/// Only the LuCI/ubus entry points may be proxied, and only via a clean path.
-pub fn proxy_path_allowed(path: &str) -> bool {
-    let Some(segs) = safe_path_segments(path) else {
-        return false;
-    };
-    // empty interior segments ("//") are refused; a single trailing "/" is ok
-    let interior = &segs[..segs.len().saturating_sub(1)];
-    if interior.iter().any(|s| s.is_empty()) {
-        return false;
-    }
-    match segs.as_slice() {
-        [a, ..] if a == "ubus" => true,
-        [a, b, ..] if a == "cgi-bin" && b == "luci" => true,
-        [a, _, ..] if a == "luci-static" => true,
-        _ => false,
-    }
-}
-
 /// Static files: never serve anything under /cgi-bin (raw CGI sources) and
 /// never anything with ambiguous/encoded traversal.
 pub fn static_path_allowed(path: &str) -> bool {

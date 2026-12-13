@@ -1,5 +1,11 @@
 # Changelog
 
+## 5.1.0 — Final LuCI / `uhttpd` Reverse-Proxy Removal, Zero-Fork Netlink-First WAN Status & v5 Documentation Suite
+
+- **Permanent LuCI / `/ubus` HTTP reverse-proxy removal (`http/`, `Cargo.toml`, `reconcile.rs`, `packaging/`):** physically removes `luci_proxy_handler`, `proxy_auth_middleware`, `CELLCORE_ENABLE_LUCI_PROXY`, `127.0.0.1:8080` upstream proxying, and the `hyper-util` `client-legacy` HTTP pool from `cellcored`; returns deterministic `410 Gone` on retired `/cgi-bin/luci*`, `/luci-static/*`, and `/ubus*` web routes; enforces unconditional `Referrer-Policy: no-referrer` and `X-Frame-Options: SAMEORIGIN`; stops/disables `uhttpd`, `rpcd`, and `ttyd` while preserving USB `adbd`/`ffs.adb`, Qualcomm `ffs.diag`/`diag-router`, and `ping`/`traceroute`/`nslookup` diagnostics.
+- **Zero-fork `AF_NETLINK`-first WAN status & dead `ubus` cleanup (`cli.rs`, `ipc.rs`, `telemetry/vitals.rs`):** prioritizes zero-fork `netlink::detect_active_rmnet_wan_live()` ahead of legacy Coexist `ubus` checks and removes unused `query_wan_ubus_async`.
+- **Complete v5 Zero-OpenWrt documentation suite (`README.md`, `docs/*.md`):** refreshes architecture, Orbital Glass Studio v2 design system, native `table inet cellcore` + embedded DHCPv4/IPPT/CLAT/Multi-PDN/UL-shaper dataplane docs, pure-Rust `NETLINK_GENERIC` WireGuard docs, TOTP step-up MFA & token RBAC docs, and dual `.ipk` + universal `.tar.gz` release documentation.
+
 ## 5.0.2 — Rooftop Aim Mobile Drawer Unification, Smart `QMI_LOC` Probe & `16px` Input Polish
 
 - **Unified 3-tab mobile Aim drawer & smart `QMI_LOC` auto-probe (`src/pages/AntennaAimPage.tsx`, `src/pages/aim/TowerFinderControls.tsx`):** consolidates `Towers`, `4-Port Jacks`, and `GNSS` into a single mobile `InspectorSheet`; upgrades `QMI_LOC GNSS` in Tower Finder to auto-probe `QMI_LOC` when disabled (retaining the session if satellites are visible on `ANT_GNSS` and returning cleanly to standby when `0` satellites are detected, guiding mobile users to `Browser GPS`).

@@ -1171,10 +1171,11 @@ pub(crate) fn prune_legacy_crontabs(actions: &mut Vec<String>, warnings: &mut Ve
     }
 }
 
-/// Stop and disable idle legacy OpenWrt `uhttpd` and `rpcd` init services when
-/// `cellcored` owns `:80`/`:443`. Never fails if absent (e.g. Yocto Linux).
+/// Stop and disable idle legacy OpenWrt `uhttpd`, `rpcd`, and `ttyd` init services
+/// when `cellcored` owns `:80`/`:443`. Never fails if absent (e.g. Yocto Linux) and
+/// never touches `adbd`, `diag-router`, `ipacmdiag`, `port-bridge`, `procd`, or `ubusd`.
 pub fn ensure_uhttpd_loopback(actions: &mut Vec<String>, warnings: &mut Vec<String>) {
-    for svc in ["uhttpd", "rpcd"] {
+    for svc in ["uhttpd", "rpcd", "ttyd"] {
         let init_path = format!("/etc/init.d/{svc}");
         if !Path::new(&crate::paths::p(&init_path)).exists() {
             continue;
@@ -1369,7 +1370,7 @@ Settings for eth0:
     fn ensure_uhttpd_loopback_stops_and_disables_idle_openwrt_daemons() {
         let env = crate::paths::TestSandbox::new("reconcile-uhttpd-rpcd");
         let log = env.root.join("svc.log");
-        for svc in ["uhttpd", "rpcd"] {
+        for svc in ["uhttpd", "rpcd", "ttyd"] {
             env.write_exec(
                 &format!("/etc/init.d/{svc}"),
                 &format!("#!/bin/sh\necho \"{svc} $*\" >> {}\nexit 0\n", log.display()),
@@ -1379,10 +1380,11 @@ Settings for eth0:
         let mut warnings = Vec::new();
         ensure_uhttpd_loopback(&mut actions, &mut warnings);
         assert!(warnings.is_empty(), "{warnings:?}");
-        assert_eq!(actions.len(), 2, "{actions:?}");
+        assert_eq!(actions.len(), 3, "{actions:?}");
         let calls = fs::read_to_string(&log).unwrap();
         assert!(calls.contains("uhttpd disable") && calls.contains("uhttpd stop"));
         assert!(calls.contains("rpcd disable") && calls.contains("rpcd stop"));
+        assert!(calls.contains("ttyd disable") && calls.contains("ttyd stop"));
     }
 
     #[test]

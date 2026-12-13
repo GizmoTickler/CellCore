@@ -1,6 +1,6 @@
 [package]
 name = "cellcored"
-version = "5.0.2"
+version = "5.1.0"
 edition = "2024"
 license = "GPL-3.0-only"
 repository = "https://github.com/GizmoTickler/CellCore"
@@ -17,7 +17,7 @@ tower-http = { version = "0.6", features = ["compression-gzip", "set-header"] }
 brotli-decompressor = "6"
 ring = "0.17"
 hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
-hyper-util = { version = "0.1", features = ["tokio", "server-auto", "client-legacy", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1", "http2"] }
 futures-util = "0.3"
 # M-Lab NDT7 client (WebSocket). Already in the tree through axum's `ws`;
 # no TLS: the plain ws:// test URLs are used, like the Cloudflare test's HTTP.

@@ -1,90 +1,73 @@
-# API tokens
+# Scoped API Tokens & TOTP Step-Up MFA
 
-Long-lived bearer tokens for scripts and monitoring. Create, list and revoke them in
-System › Security & Units › API tokens. Doing that needs a signed-in browser; a token can never manage tokens.
+CellCore provides two default-deny Bearer token tiers for automation and Prometheus scraping (`crates/cellcored/src/tokens.rs`), paired with interactive browser-session isolation and optional RFC 6238 **TOTP step-up MFA** (`crates/cellcored/src/totp.rs`).
 
-```
+---
+
+## Bearer API Tokens
+
+Manage tokens in **Vault & OS › Security & Access › API Tokens** (`#/appliance`) or inspect via `cellctl tokens --json`. Token management itself is strictly **browser-session-only** — an API token can never create, list, or revoke tokens.
+
+```http
 Authorization: Bearer qmt_<16 hex id>_<64 hex secret>
 ```
 
-The daemon stores only `sha256(token)` in `/etc/cellcore/api_tokens.json` (mode 0600), and the
-plaintext is shown once at creation. A token can have an expiry of 1–3650 days. A `rw` token created
-without one expires after 90 days; a `read` token created without one does not expire. At most 16
-tokens exist at a time (revoke one to create another), and names are unique. The daemon tracks when
-each token was last used and from which IP, and a revoke takes effect immediately. After 10 failed
-token attempts from one IP within a minute, that IP gets HTTP 429 for the rest of the minute. Tokens
-do not need the `X-QM-CSRF` header (they are not cookie-borne). Cookie sessions still do.
+- **Storage & hashing:** Only `sha256(token)` is persisted in `/etc/cellcore/api_tokens.json` (`0600`); the 85-character plaintext token is returned once on creation.
+- **Bounds & expiry:** Up to 16 active tokens with unique names (`<= 40` chars). Expiry spans `1..=3650` days; `rw` tokens default to **90 days** when omitted, while `read` tokens default to non-expiring.
+- **Brute-force & flash-wear protection:** Constant-time digest comparison; `> 10` failed token attempts from a peer IP within `60 s` return HTTP `429`. Last-used metadata flushes to volatile `/tmp/cellcore/token_usage.json` at most every 5 minutes (zero `/etc` flash writes on polling reads).
+- **CSRF separation:** Bearer tokens are header-authenticated and exempt from `X-QM-CSRF`; cookie-borne browser sessions always enforce `X-QM-CSRF`.
 
-## Types
+---
 
-Both types are default-deny: a route a token may use is listed in `crates/cellcored/src/tokens.rs`,
-and a route nobody classified is refused (a test scans every route and fails on an unclassified one).
+## Default-Deny Route Classification
 
-| Type | Can | Cannot |
+Every HTTP route in `cellcored` must be explicitly classified in `tokens.rs` — an automated route-scan unit test fails CI if any registered route is left unclassified.
+
+| Tier | Allowed | Denied |
 |---|---|---|
-| `read` (monitoring) | Only the `GET` routes in `READ_ALLOW`: status, telemetry, metrics (`/api/v1/metrics`), bootstrap (phone number masked), failover, cellular and dataplane status, VPN status, admin system/services/software/firewall/interface views, the keep-or-revert trial (`/api/v1/cellular/revert`) and safe mode (`/api/v1/system/safe-mode`) | Any mutation. The WebSocket. Everything in `READ_DENY`: audit log, events, `/api/v1/modem/secrets`, SMS, logs, processes, connections, neighbours, DHCP leases, the LAN client list, cellular profiles (APN credentials), OTA, cron, rc.local, feeds, notification settings, ACME, diagnostics snapshot. The config export with `?identifiers=1` |
-| `rw` (operations) | Every `GET` a session can make, except the session-only routes below, plus the mutations in `RW_MUTATE`: radio (bands, mode, cell lock, MBN, tuning, scan, alignment), confirming or cancelling a radio trial, leaving safe mode, LAN, data usage, diagnostics, speed test, SMS, reboot, settings, ACME, config-backup preview/apply, failover and notification settings, dataplane, admin system/services/processes/firewall/interfaces/static routes/DHCP/diag, package list update, the AT console for non-dangerous lines, VPN service start/stop/remove and WARP connect/disconnect | The session-only routes below. The WebSocket |
+| `read` (monitoring) | Only `GET` routes in `READ_ALLOW`: `/api/v1/metrics`, RF/modem telemetry, proactive PHY capacity (`/api/v1/dataplane/phy-capacity` + SSE stream), bootstrap (MSISDN masked), failover, cellular/dataplane/shaper/CLAT/slices/VPN status, keep-or-revert trial status, and safe-mode status | All mutations (`POST`/`PUT`/`DELETE`), `/api/v1/ws` WebSocket, and `READ_DENY`: audit log, events, `/api/v1/modem/secrets`, SMS, USSD, eSIM ICCIDs, GNSS coordinates, logs, processes, DHCP leases, LAN client inventory, APN credentials, OTA, ACME, notifications, and `?identifiers=1` backup export |
+| `rw` (operations) | Every `GET` a browser session can call (except `SESSION_ONLY`), plus operational mutations in `RW_MUTATE`: radio bands/mode/cell-lock/MBN/tuning/scan/align, trial confirm/cancel, eSIM profile download/enable/disable/nickname/delete, GNSS, USSD, SMS, LAN/DHCPv4/IPPT, `table inet cellcore` firewall, UL shaper, 464XLAT CLAT, Multi-PDN slices, ConfigFS USB3 mode, non-dangerous AT commands, speedtest, LinkWatch, ACME config/issue, notifications, config-backup preview/apply, safe-mode exit, and reboot | `SESSION_ONLY` and `SESSION_ONLY_MUTATE` routes below, plus `/api/v1/ws` |
 
-## Session only (no token of any type)
+---
 
-Everything that controls credentials, runs code as root, or grants remote access that would outlive the
-token's revocation needs an interactive login session:
+## Browser-Session-Only Boundaries (`SESSION_ONLY` & `SESSION_ONLY_MUTATE`)
 
-- every method on: the root password (`/api/v1/system/password`), token management
-  (`/api/v1/security/tokens`), root SSH access and authorized keys (`/api/v1/admin/access`), and the `/etc`
-  backup archive and its restore (`/api/v1/admin/backup`);
-- mutations of:
-  - the IMEI edit, crontab, rc.local;
-  - package feeds, installs, removals, and the daemon's self-upgrade;
-  - OTA (`/api/v1/system/ota`, also downgrades) and every A/B firmware step (upload, inspect, flash, switch,
-    confirm);
-  - the first-run marker (`/api/v1/system/setup/complete`) and hardening (`/api/v1/security/harden`);
-  - VPN package installs (`/api/v1/vpn/packages`, WARP and cloudflared install);
-  - Tailscale login and settings (Tailscale SSH can be switched on there);
-  - remote-access enrolment, new in 3.0.0: the cloudflared tunnel configuration
-    (`/api/v1/vpn/cloudflared/config`), and WARP register, license, teams (Zero Trust organisation) and
-    traffic policy (`/api/v1/vpn/warp/{register,license,teams,policy}`). These choose whose tunnel or
-    organisation the gateway joins, and that access would survive revoking the token.
+Checked **before** token-tier rules and never overridable by any `read` or `rw` token, preventing a leaked automation token from escalating to root execution or establishing persistent backdoor access that survives token revocation:
 
-The session-only lists (`SESSION_ONLY`, `SESSION_ONLY_MUTATE`) are checked before the type rules and cannot be
-overridden by them.
+- **`SESSION_ONLY` (all HTTP methods blocked for tokens):**
+  - `/api/v1/auth/totp` (TOTP enrollment, status, verification, recovery codes, disable)
+  - `/api/v1/system/password` (root password rotation)
+  - `/api/v1/security/tokens` (API token lifecycle)
+  - `/api/v1/admin/access` (SSH / Dropbear settings and `authorized_keys`)
+- **`SESSION_ONLY_MUTATE` (all mutations blocked for tokens):**
+  - `/api/v1/auth/logout`, `/api/v1/system/setup/complete`, `/api/v1/security/harden`
+  - `/api/v1/modem/imei` (NV 550 IMEI write)
+  - `/api/v1/system/ota` (signed `.ipk` / `--bundle` self-upgrade and `N-1` downgrade)
+  - `/api/v1/system/firmware-ab/{upload,inspect,flash,switch,confirm}` (Zero-USB A/B partition flashing)
+  - `/api/v1/vpn/packages`, `/api/v1/vpn/warp/{install,register,license,teams,policy}`, `/api/v1/vpn/cloudflared/{install,config}`, `/api/v1/vpn/tailscale/{login,settings}`
+  - `/api/v1/vpn/wireguard`, `/api/v1/vpn/wireguard/{id}`, `/api/v1/vpn/wireguard/{id}/toggle` (kernel WireGuard `wg0..wg3` peer/key enrollment)
 
-VPN (`/api/v1/vpn/...`, see `docs/WARP.md`): no VPN read ever returns a key, token, license or auth key, and the
-Tailscale login link is withheld from `read` tokens because opening it adopts the node into the opener's tailnet.
+No VPN `GET` endpoint ever returns private keys, preshared keys, `wgcf` tokens, WARP+ licenses, Zero Trust tokens, or Tailscale auth keys (`read` tokens also omit the interactive Tailscale login URL).
 
-## Safety interlocks
+---
 
-They apply to `rw` tokens exactly as to a browser, as payload fields:
+## Optional RFC 6238 TOTP Step-Up MFA (`totp.rs`)
 
-- dangerous AT lines need `"confirm": true`;
-- typed confirmations (HTTP 428 with a `confirm` phrase) must be echoed back;
-- the failover guard needs `"force": true` (or `?force=true`) for disruptive actions while the
-  modem carries failover traffic;
-- confirming a radio trial while the link is down needs `"force": true` (HTTP 409 `link_down` otherwise);
-- a config restore is refused outright while failover is active.
+Operators can enroll an authenticator app in **Vault & OS › Security & Access › Step-Up MFA** (`/api/v1/auth/totp`, `cellctl totp --json`):
 
-## Expiry and the clock
+- **Cryptography & replay defense:** Pure-Rust `ring::hmac` (`HMAC-SHA1` default or `HMAC-SHA256`), 6 digits, 30-second step (`±1` step clock-skew tolerance), strict monotonic `last_used_step` replay rejection, and **8 single-use SHA-256-hashed recovery codes** persisted `0600` in `/etc/cellcore/totp.json`.
+- **High-impact step-up enforcement:** When TOTP is armed (`enabled: true`), high-impact mutations require either a valid `X-CellCore-Totp` code header (6-digit TOTP or unused recovery code) or an already-elevated browser session (`10-minute` TTL after step-up verification):
+  - `POST /api/v1/modem/imei`
+  - `POST /api/v1/modem/at`
+  - `POST /api/v1/system/firmware-ab/flash`
+  - `POST /api/v1/system/firmware-ab/switch`
+  - `POST /api/v1/system/factory-reset`
+- Missing or expired elevation returns HTTP `401` (`code: "totp_required"`), prompting Orbital Glass Studio v2's `InspectorSheet` step-up drawer automatically.
 
-The modem has no battery-backed clock. Until it has synced its time, the wall clock is the date OpenWrt
-restored at boot, or 1970. A clock that runs behind must not keep an expired token working, so expiry is checked
-against the later of the current clock and the latest time the token store itself recorded with a valid clock
-(any token's creation or last use). Time never runs backwards for expiry. A clock that is ahead can only make a
-token expire early. A token with an expiry cannot be created before the clock is set: the request is refused with
-a message to try again after time sync.
+---
 
-## Audit
+## Clock Monotonicity, Interlocks & Audit
 
-Every mutating request made with a token is recorded in the audit log under the token's name. Token reads are
-counted per token: count, errors, last route, peer and time. Repeated failed token logins are aggregated per peer.
-Both counters are kept apart from the main log, so a polling dashboard cannot flush it.
-
-## Migration
-
-Tokens created by the first release stored a `scopes` list. On load they fail closed: any recognised legacy scope
-(`read`, `metrics`, `ops`) becomes `read`, and unrecognised entries are dropped. Migration never grants `rw`; issue
-a read-write token deliberately. The file is rewritten in the new format.
-
-The config export's `identifiers` flag is enforced inside the export handler on the decoded query, so a read-only
-token is refused SIM identifiers however the flag is encoded.
-
-After a rollback to 2.1.1 the same token file is read under 2.1.1's much wider rules (see `docs/ROLLBACK.md`).
+- **Battery-less RTC guard:** SDX75/X72/X65 modems lack a battery-backed RTC at cold boot. Token expiry evaluates against `max(system_clock, max_recorded_token_timestamp)` so an unsynced boot clock never resurrects an expired token, and creating a time-bounded token is refused until NTP/GNSS/NITZ time sync completes.
+- **Safety interlocks on `rw` tokens:** Dangerous AT commands (`"confirm": true`), typed HTTP `428` confirmation phrases, failover protection (`"force": true`), and `link_down` radio trial overrides apply identically to `rw` tokens and interactive sessions.
+- **Audit isolation:** Every token mutation logs to the persistent audit log under the token's name; read counters (`count`, `errors`, `lastRoute`, `peer`, `at`) aggregate separately in memory/tmpfs so Prometheus scrapes never churn flash or evict audit history.

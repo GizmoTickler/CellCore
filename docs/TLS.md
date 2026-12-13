@@ -1,129 +1,117 @@
-# TLS, certificates and the crypto provider
+# TLS, ACME Certificates & Crypto Provider
 
-## What the daemon serves
+`cellcored` terminates HTTPS directly on `:443` (with `:80` serving HTTP-01 ACME challenges and redirecting all other requests to `https://`) in-process with zero external reverse proxy.
 
-| | |
+## Transport & Certificate Defaults
+
+| Property | Configuration |
 |---|---|
-| Protocols | TLS 1.3 and TLS 1.2 (rustls 0.23) |
-| Key exchange | X25519 first, then P-256, then P-384 (the ring provider's default order) |
-| Resumption | TLS 1.3 session tickets (rustls `Ticketer`, keys rotated in memory) |
-| Certificate key | ECDSA **P-384** by default, ECDSA P-256 on request |
-| Self-signed fallback | ECDSA P-384, SHA-384 signature, generated at first start |
-| Default ACME issuer | Google Trust Services, with External Account Binding |
+| Protocols | HTTP/2 + HTTP/1.1 over TLS 1.3 and TLS 1.2 (`rustls` 0.23, `ring` provider) |
+| Key exchange | X25519 preferred, then secp256r1 (P-256), then secp384r1 (P-384) |
+| Session resumption | TLS 1.3 stateless session tickets (`rustls::crypto::ring::Ticketer`, in-memory key rotation) |
+| Default ACME certificate key | ECDSA **P-384** (`p384`, SHA-384 CSR); ECDSA P-256 (`p256`) optional |
+| Self-signed bootstrap fallback | ECDSA P-384, SHA-384 signature, generated atomically at first start (`/etc/cellcore/tls/{cert,key}.pem`) |
+| Active ACME certificate store | `/etc/ssl/acme/fullchain.pem` (`0644`) + `/etc/ssl/acme/privkey.pem` (`0600`), hot-reloaded in-process with zero daemon restart |
+| Default ACME issuer | Google Trust Services (`google`), with External Account Binding (EAB) |
 
-X25519 is preferred because it is the cheapest key exchange on the modem's
-Cortex-A55 and every current browser offers it first. The certificate key only
-signs the handshake once per full handshake; resumed connections do not use it.
+X25519 handles ephemeral key agreement on the Cortex-A55 cores, while the ECDSA certificate key signs once per full handshake.
 
-## Certificate key type
+### Certificate Key Type (`p384` vs `p256`)
 
-`keyType` in the ACME configuration selects the key the daemon generates for
-the certificate (and for its CSR):
+`keyType` in `/etc/cellcore/acme.json` selects the private key generated for the certificate CSR:
 
-| `keyType` | Key | CSR digest |
-|---|---|---|
-| `p384` (default) | ECDSA secp384r1 | SHA-384 |
-| `p256` | ECDSA prime256v1 | SHA-256 |
+| `keyType` | Curve | CSR Digest | Median Full TLS 1.3 Handshake (Cortex-A55) | Median Resumed Handshake |
+|---|---|---|---|---|
+| `p384` (default) | `secp384r1` | SHA-384 | `10.2 ms` | `5.6 ms` |
+| `p256` | `prime256v1` | SHA-256 | `6.4 ms` | `5.4 ms` |
 
-```
-PUT /api/v1/system/acme     { "keyType": "p256", ... }
-cellctl acme config --key-type p256 ...
+```sh
+PUT /api/v1/system/acme     { "keyType": "p384", ... }
+cellctl acme config --key-type p384 ...
 ```
 
-`GET /api/v1/system/acme` returns `keyType` and `requiresEab`; the active
-certificate block reports the key type actually installed (`activeCert.keyType`,
-for example `ECDSA P-384` or `RSA-2048`). A key type change takes effect at
-the next issuance or renewal; the installed certificate is not replaced by
-changing the setting alone.
+The **ACME account key** is always ECDSA P-256 (`ES256`, accepted universally across RFC 8555 CAs), so EAB account registration works identically regardless of certificate `keyType`.
 
-The **ACME account key** is always P-256 (ES256 is the one JWS algorithm every
-ACME CA accepts). External Account Binding signs that account key, so EAB is
-the same whichever certificate key is chosen.
+---
 
-A configuration file written by an earlier build has no `keyType`; it reads as
-`p384`, so the next renewal moves that gateway to P-384. Its issuer is kept as
-stored.
+## Supported ACME Issuers & EAB
 
-### What P-384 costs
-
-Measured on the staging FM551E-GL (Cortex-A55), from a LAN host, 30 full and
-30 resumed TLS 1.3 handshakes each, self-signed certificate, ring provider:
-
-| Certificate key | Full handshake (median) | Resumed (median) |
+| `issuer` | ACME v2 Directory | EAB |
 |---|---|---|
-| P-256 | 6.4 ms | 5.4 ms |
-| P-384 | 10.2 ms | 5.6 ms |
+| `google` (default) | `https://dv.acme-v02.api.pki.goog/directory` | Required |
+| `google_staging` | `https://dv.acme-v02.test-api.pki.goog/directory` | Required |
+| `letsencrypt` | `https://acme-v02.api.letsencrypt.org/directory` | Not used |
+| `letsencrypt_staging` | `https://acme-staging-v02.api.letsencrypt.org/directory` | Not used |
+| `zerossl` | `https://acme.zerossl.com/v2/DV90` | Required |
+| `custom` | User-supplied `https://` `directoryUrl` (`<= 256` chars) | Optional |
 
-A full handshake happens once per browser session (HTTP/2 keeps one
-connection; reconnects resume with a ticket), so the difference is a few
-milliseconds at login. Choose `p256` where that matters more than the larger
-key.
+When an issuer requires EAB, `cellcored` fails closed before contacting the CA if `eabKid` or `eabHmacKey` is missing. Once the ACME account key is registered and stored under `/etc/cellcore/acme/` (`0600`), renewals use that account key directly. `eabHmacKey` is write-only (`GET /api/v1/system/acme` exposes only `hasEabHmacKey: bool`).
 
-## Issuers and EAB
+---
 
-| `issuer` | Directory | EAB |
-|---|---|---|
-| `google` (default) | `https://dv.acme-v02.api.pki.goog/directory` | required |
-| `google-staging` | `https://dv.acme-v02.test-api.pki.goog/directory` | required |
-| `zerossl` | ZeroSSL | required |
-| `letsencrypt`, `letsencrypt-staging` | Let's Encrypt | not used |
-| `custom` | `directoryUrl` | optional |
+## Validation Modes: 10 Native DNS-01 Providers & SSRF-Guarded HTTP-01
 
-For an issuer that requires EAB, issuance is refused before any request to the
-CA when `eabKid` or `eabHmacKey` is missing. A Google EAB key is created with
-`gcloud publicca external-account-keys create`; it can register **one** ACME
-account and expires seven days after creation if unused. The daemon stores the
-account key it registered, so the EAB key is needed only for the first
-issuance. The HMAC key is never returned by the API (`hasEabHmacKey` says
-whether one is stored).
+### Native DNS-01 Providers (`crates/cellcored/src/acme/dns.rs`)
 
-## Security audit
+DNS-01 challenges work behind carrier CGNAT, private APN slices, and `wan-mgmt-lock` default-deny firewalls without opening port `:80` on the cellular WAN. All 10 providers run natively with zero external shell scripts:
 
-`GET /api/v1/security/audit` (and `cellctl security audit`) includes:
+| `--dns-provider` / JSON `dnsProvider` | Backend Mechanism |
+|---|---|
+| `zonecore` | **ZoneCore** authoritative DDI appliance REST API (`_acme-challenge.<fqdn>` TXT present & deterministic cleanup) |
+| `cloudflare` | Cloudflare Zones DNS v4 API (scoped Zone DNS Edit token) |
+| `route53` | AWS Route 53 signed SigV4 XML REST API |
+| `digitalocean` | DigitalOcean Domains v2 API |
+| `hetzner` | Hetzner DNS / Cloud DNS API |
+| `porkbun` | Porkbun v3 DNS JSON API |
+| `duckdns` | DuckDNS TXT token endpoint |
+| `desec` | deSEC RRset v1 REST API |
+| `rfc2136` | Pure-Rust UDP/TCP DNS UPDATE wire framing + HMAC-SHA256 TSIG (Knot DNS, BIND, PowerDNS) |
+| `webhook` | Authenticated HTTPS `POST` / `DELETE` JSON webhook |
 
-| Check id | Pass | Warn | Fail |
+DNS provider credentials are persisted `0600` in `/etc/cellcore/acme.json` and redacted on every `GET` response.
+
+```sh
+cellctl acme config \
+  --issuer google \
+  --eab-kid "<kid>" --eab-hmac "<hmac>" \
+  --domains modem.example.net \
+  --validation dns-01 \
+  --dns-provider zonecore \
+  --dns-cred ZONECORE_URL=https://ddi.example.net \
+  --dns-cred ZONECORE_TOKEN="<scoped-token>"
+cellctl acme issue
+```
+
+### HTTP-01 & Anti-SSRF Preflight Guard
+
+When `validation: "http-01"` is selected, `:80` answers `/.well-known/acme-challenge/<token>` from an in-memory challenge map (`^[A-Za-z0-9_-]{1,128}$`). Before running any HTTP-01 preflight self-check, `is_forbidden_http01_ip` resolves the target hostname and **rejects non-public addresses** to prevent internal SSRF probing:
+
+- Loopback (`127.0.0.0/8`, `::1`), unspecified, broadcast, and multicast
+- RFC 1918 private IPv4 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`)
+- Carrier-grade NAT (`100.64.0.0/10`) and link-local (`169.254.0.0/16`, `fe80::/10`)
+- IPv6 Unique Local Addresses (`fc00::/7`) and IPv4-mapped IPv6 equivalents (`::ffff:...`)
+
+Split-horizon domains that resolve to any private/CGNAT address alongside a public IP are also rejected for HTTP-01; use DNS-01 (e.g. `zonecore`, `cloudflare`, or `rfc2136`) instead.
+
+---
+
+## Security Audit Checks
+
+`GET /api/v1/security/audit` (`cellctl security audit`) verifies:
+
+| Check ID | Pass | Warn | Fail |
 |---|---|---|---|
-| `tls_key` | ECDSA or Ed25519 certificate key | RSA key (slow to sign on this CPU; re-issue with `p384` or `p256`), or a key that cannot be read | |
-| `root_hash` | root's `/etc/shadow` hash is `$6$` (SHA-512 crypt), or the account is locked | `$1$` (MD5), `$5$`, another scheme, or no entry | empty password |
+| `tls_key` | ECDSA (`P-384` / `P-256`) or Ed25519 certificate key | RSA certificate key (re-issue with `p384` or `p256`) | — |
+| `root_hash` | `/etc/shadow` root hash uses `$6$` (SHA-512 crypt) or account is locked | Legacy `$1$` (MD5) or `$5$` hash (upgraded automatically to `$6$` on next root web login) | Empty root password |
 
-A `$1$` hash is upgraded to `$6$` the next time root signs in to the web UI
-with the correct password.
+---
 
-## Crypto provider: ring
+## Crypto Provider (`ring`) & Static Musl Build
 
-The daemon uses rustls with the **ring** provider.
+`cellcored` uses `rustls` with `ring` rather than `aws-lc-rs`: on Cortex-A55 hardware (`aarch64-unknown-linux-musl`), interleaved A/B benchmarks showed `ring` completing full P-384 TLS 1.3 handshakes ~1 ms faster (`11.6 ms` vs `12.7 ms` median) in a ~0.5 MB smaller static binary while cross-compiling cleanly with `clang` + `llvm-ar` + `rust-lld` and zero external musl C sysroot headers.
 
-aws-lc-rs was the alternative (it is the rustls default). It was built for
-`aarch64-unknown-linux-musl` on 2026-12-04 against a header-only musl 1.2.5
-sysroot (`make ARCH=aarch64 install-headers`; clang, `--sysroot` in
-`CFLAGS_`/`CXXFLAGS_aarch64_unknown_linux_musl`) and measured on the staging
-modem against ring with the same P-384 certificate, interleaved A/B/A/B,
-40 full TLS 1.3 handshakes per run from a LAN host:
-
-| Provider | Median (ms) | p90 (ms) | Binary |
-|---|---|---|---|
-| ring | 11.62 / 11.77 | 12.90 / 14.87 | 8.65 MB |
-| aws-lc-rs | 12.67 / 12.76 | 13.56 / 13.59 | 9.17 MB |
-
-aws-lc-rs was about 1 ms slower and 0.5 MB larger, and needs a musl sysroot
-in CI, so ring stays.
-
-## Building
-
-ring compiles C and assembly for the target. clang cross-compiles it; no musl
-gcc toolchain and no libc headers are needed.
-
-| Where | Packages | Environment |
-|---|---|---|
-| Developer machine | `clang`, `llvm` (for `llvm-ar`), the Rust toolchain in `rust-toolchain.toml` with the `aarch64-unknown-linux-musl` target | none: `.cargo/config.toml` sets `CC_aarch64_unknown_linux_musl=clang`, `AR_aarch64_unknown_linux_musl=llvm-ar`, `CFLAGS_aarch64_unknown_linux_musl=--target=aarch64-unknown-linux-musl` |
-| GitHub Actions `ubuntu-latest` | `sudo apt-get install -y --no-install-recommends clang llvm` (the "Install the C toolchain for ring" step in `.github/workflows/ci-release.yml`) | same, from `.cargo/config.toml` |
-
-```
-cargo build --release --target aarch64-unknown-linux-musl -p cellcored
+```sh
+cargo build --release --target aarch64-unknown-linux-musl --locked -p cellcored
 ```
 
-The link step uses the self-contained `rust-lld`; nothing else from the host
-is linked in.
-
-PEM files are parsed with `rustls_pki_types::pem::PemObject`; the unmaintained
-`rustls-pemfile` crate is no longer a dependency.
+PEM parsing uses `rustls_pki_types::pem::PemObject` directly (no `rustls-pemfile` dependency).
