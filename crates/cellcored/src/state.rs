@@ -636,6 +636,25 @@ pub struct TrafficRuntime {
     pub history: VecDeque<TrafficHistoryPoint>,
 }
 
+/// Cellular WAN user-plane bitrate threshold (`250 kbps`) above which the radio
+/// is guaranteed by 3GPP TS 38.331 DRB scheduling to be in `RRC_CONNECTED`
+/// (>150x above `~1.3 kbps` upstream router health-ping keepalives).
+pub const RRC_ACTIVE_TRAFFIC_BPS_THRESHOLD: u64 = 250_000;
+
+impl TrafficRuntime {
+    /// Instantaneous cellular WAN user-plane throughput (`bit/s`), covering both
+    /// L3 software/built-in sockets (`history.back()`) and hardware-offloaded
+    /// forwarded transit (`transit_bps`).
+    pub fn active_wan_bps(&self) -> u64 {
+        let hist_bps = self
+            .history
+            .back()
+            .map(|p| p.rx_bps.saturating_add(p.tx_bps))
+            .unwrap_or(0);
+        hist_bps.max(self.transit_bps)
+    }
+}
+
 impl Default for TrafficRuntime {
     fn default() -> Self {
         Self {
@@ -865,6 +884,15 @@ impl AppState {
     /// (a viewer just attached). Never blocks; duplicates coalesce.
     pub fn wake_rf_loop(&self) {
         let _ = self.rf_refresh_tx.try_send(());
+    }
+
+    /// True when either an embedded speedtest is running or the 1 s cellular WAN
+    /// traffic sampler observes `>= 250 kbps` of active user-plane throughput.
+    pub async fn has_live_wan_traffic(&self) -> bool {
+        if self.speedtest_live.read().await.running {
+            return true;
+        }
+        self.traffic.read().await.active_wan_bps() >= RRC_ACTIVE_TRAFFIC_BPS_THRESHOLD
     }
 
     /// Serialise `frame` straight to its wire text (no intermediate

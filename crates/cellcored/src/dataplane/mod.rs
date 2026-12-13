@@ -762,6 +762,15 @@ pub fn request_native_firewall_heal() {
     }
 }
 
+/// Immediately wake the QMI supervisor loop on an idle <-> active cellular WAN
+/// traffic edge so `0x005A` (`in_traffic`), `0x00D2` (`rrc_state`), and `0x0133`
+/// (`cqi_info`) refresh without waiting for the 15 s idle timer.
+pub fn notify_radio_poll() {
+    if let Some(h) = HUB.get() {
+        h.wake.notify_one();
+    }
+}
+
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) fn set_native_wds_state_for_test(native_mode: bool, v4: bool, v6: bool) {

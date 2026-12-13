@@ -457,6 +457,7 @@ pub(crate) async fn query_vendor_hal_ca(
 /// Overlay fresh QRTR QMI NAS/DMS telemetry (including 4x4 MIMO `rx_chains`,
 /// CA `sccs`, serving cell identity, decoded bands/bandwidth, TX power, and
 /// timing advance) onto `ModemSnapshot` with zero AT commands.
+#[cfg(test)]
 pub(crate) fn apply_qrtr_snapshot_to_modem(
     modem: &mut crate::state::ModemSnapshot,
     dp: &crate::dataplane::DataplaneSnapshot,
@@ -1467,16 +1468,27 @@ pub(crate) async fn refresh_modem_snapshot_tiered(
         } else {
             None
         };
+        let live_wan_traffic = state.has_live_wan_traffic().await;
+        let mut ext_now = crate::qmi::nas::latest_extended_radio();
+        if live_wan_traffic {
+            if let Some(tr) = ext_now.tx_rx.as_mut() {
+                tr.in_traffic = true;
+            } else {
+                ext_now.tx_rx = Some(crate::qmi::nas::TxRxInfo {
+                    in_traffic: true,
+                    ..Default::default()
+                });
+            }
+        }
         let mut modem = state.modem.write().await;
         let prev_fp = radio_fingerprint(modem.serving.as_ref(), &modem.carriers);
-        apply_qrtr_snapshot_to_modem(&mut modem, &dp_snap);
+        apply_qrtr_snapshot_to_modem_with_ext(&mut modem, &dp_snap, &ext_now);
         if !sysfs_thermals.is_empty() {
             modem.thermals = sysfs_thermals;
         }
         if let Some(bearers) = native_bearers.filter(|b| !b.is_empty()) {
             modem.bearers = bearers;
         }
-        let ext_now = crate::qmi::nas::latest_extended_radio();
         let registered_now = dp_snap.nas_sys.as_ref().is_some_and(|s| s.registered)
             && modem.identity.cfun == 1;
         let prefer_nr_now = dp_snap.nas_sys.as_ref().is_some_and(|s| s.nr5g_ps_attached)

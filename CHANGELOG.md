@@ -1,5 +1,11 @@
 # Changelog
 
+## 5.0.1 — Real-Time 4CA / `RRC_CONNECTED` SSE Synchronization & Mobile CA Tile Polish
+
+- **Live `phy_capacity` SSE listener & carrier-activation push (`src/pages/FlightDeckPage.tsx`, `dataplane/phy_capacity.rs`):** subscribes `EventSource` to the named `phy_capacity` SSE event (in addition to `onmessage` + a 15 s zero-AT poll safety net) and triggers immediate `<= 100 ms` SSE pushes on `active_carriers`, `configured_carriers`, and `total_bw_mhz` transitions so Flight Deck never freezes on its initial idle mount snapshot.
+- **1 s cellular WAN traffic -> `RRC_CONNECTED` promotion & stale `phy_diag` guard (`state.rs`, `telemetry/vitals.rs`, `telemetry/poller.rs`, `dataplane/phy_capacity.rs`):** promotes `rrc_state` and configured secondary carriers (`pcell_state = 2`) to active within `<= 1 s` whenever cellular WAN user-plane throughput is `>= 250 kbps` (or an embedded speedtest runs), wakes the QMI supervisor loop on idle/traffic edges without waiting for the 15 s idle timer, and prevents stale slow-tier `AT+QNWCFG="rrc_state"` caches from overriding live QMI `0x005A` / `0x00D2` state.
+- **Non-clipping `390px` mobile `Active CA / BW` tile (`src/pages/flight/phy-format.ts`):** formats multi-carrier aggregation as `4CA · 200 MHz` with unclipped status hints (`Active · 2CC UL-CA` under load, `Idle · 1CC PCC camped` at standby).
+
 ## 5.0.0 — Flagship Orbital Glass Studio UX, iOS Mobile Polish, True 5G PHY Envelope, First-Boot Wizard & Full Workflow Closure
 
 - **Full 5G NR-SA / EN-DC Carrier Aggregation (`4CC + UL-CA`), True PHY Ceiling Physics & Truthful IPA Posture (`qmi/nas.rs`, `hal/`, `parsers.rs`, `telemetry/poller.rs`, `dataplane/phy_capacity.rs`):** adds native `QMI_NAS` `0x00D2` (`NAS_GET_RRC_STATE`), `0x0133` (`NAS_GET_CQI_INFO`), `0x00AC` (`NAS_GET_LTE_CPHY_CA_INFO`), and extended `0x0031` RF bandwidth list TLV decoding; adds strictly event-driven `ModemVendorHal::query_ca_carriers()` (`AT+QCAINFO` / `AT+GTCCINFO?`) with `0` idle AT polling; fixes NR5G `bandwidth_code == 0` (`5 MHz`) decoding and stops `poller.rs` from clobbering multi-CC SCC envelopes on `IDLE_CAMPED` standby; separates true RF channel ceiling from idle/keepalive small-PDU grants using `max_mimo_layers` and CQI/SINR curves while exposing truthful `ipaState` (`ipa_active` / `ipa_dma_ready` / `sw_flowtable` / `sw_routed`).

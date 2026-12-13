@@ -85,23 +85,34 @@ export function offloadMeta(
 
 export function caTileMeta(phy: PhyCapacitySnapshot | null): { value: string; unit?: string; hint?: string } {
   if (!phy) return { value: NO_DATA };
+  const cfgCarriers = phy.configuredCarriers ?? 0;
+  const cfgBw = Math.round(phy.configuredBwMhz || phy.totalBwMhz);
+  const actBw = Math.round(phy.totalBwMhz || phy.configuredBwMhz || 0);
+  if (phy.rrcCampPosture === "offline" || (phy.activeCarriers === 0 && cfgCarriers === 0)) {
+    return { value: "0CC · 0", unit: "MHz", hint: "Offline" };
+  }
   if (phy.rrcState === "IDLE_CAMPED") {
-    const prefix =
-      phy.configuredCarriers && phy.configuredCarriers > 1
-        ? `${phy.activeCarriers}CC Camped · ${phy.configuredCarriers}CA Ready`
-        : `${phy.activeCarriers}CC Camped`;
+    if (cfgCarriers > 1) {
+      return {
+        value: `${cfgCarriers}CA · ${cfgBw}`,
+        unit: "MHz",
+        hint: `Idle · ${phy.activeCarriers}CC PCC camped`,
+      };
+    }
     return {
-      value: `${prefix} · ${phy.configuredBwMhz || phy.totalBwMhz}`,
+      value: `${phy.activeCarriers}CC · ${actBw}`,
       unit: "MHz",
-      hint: "RRC Idle · CA wakes on load",
+      hint: "Idle · RRC Standby",
     };
   }
+  const carriers = Math.max(phy.activeCarriers, cfgCarriers);
+  const bw = Math.round(phy.totalBwMhz >= (phy.configuredBwMhz ?? 0) ? phy.totalBwMhz : (phy.configuredBwMhz || phy.totalBwMhz));
   const ulHint =
     (phy.ulCaCarriers ?? 0) > 1
-      ? `${phy.ulCaCarriers}CC UL-CA${phy.ulMimoLayers && phy.ulMimoLayers > 1 ? ` · ${phy.ulMimoLayers}×2 UL` : ""}`
-      : undefined;
+      ? `Active · ${phy.ulCaCarriers}CC UL-CA`
+      : "Active · RRC Connected";
   return {
-    value: `${phy.activeCarriers}CA · ${phy.totalBwMhz}`,
+    value: `${carriers > 1 ? `${carriers}CA` : `${carriers}CC`} · ${bw}`,
     unit: "MHz",
     hint: ulHint,
   };

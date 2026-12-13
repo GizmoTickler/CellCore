@@ -567,8 +567,9 @@ pub(super) async fn poll_network_and_usage(
     } else {
         None
     };
-    {
+    let traffic_edge = {
         let mut tr = state.traffic.write().await;
+        let was_active = tr.active_wan_bps() >= crate::state::RRC_ACTIVE_TRAFFIC_BPS_THRESHOLD;
         if let Some(p_name) = primary_name {
             tr.primary_iface = p_name;
         }
@@ -587,6 +588,13 @@ pub(super) async fn poll_network_and_usage(
             rx_bps,
             tx_bps,
         });
+        let is_active = tr.active_wan_bps() >= crate::state::RRC_ACTIVE_TRAFFIC_BPS_THRESHOLD;
+        was_active != is_active
+    };
+
+    if traffic_edge {
+        crate::dataplane::notify_radio_poll();
+        state.wake_rf_loop();
     }
 
     if let Some(frame) = frame {

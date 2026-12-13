@@ -59,7 +59,7 @@ export function FlightDeckPage() {
   const [sseLive, setSseLive] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
 
-  const phyQ = useQuery({ queryKey: ["phy-capacity"], queryFn: getPhyCapacity, refetchInterval: sseLive ? false : 15_000 });
+  const phyQ = useQuery({ queryKey: ["phy-capacity"], queryFn: getPhyCapacity, refetchInterval: sseLive ? 15_000 : 5_000 });
   const pulseQ = useQuery({ queryKey: ["overview-pulse"], queryFn: () => getOverviewPulse<OverviewPulse>(), refetchInterval: 30_000 });
   const failoverQ = useQuery({ queryKey: ["failover-status"], queryFn: () => getFailover<FailoverStatus>(), refetchInterval: 20_000 });
   const usageQ = useQuery({ queryKey: ["data-usage-cycle"], queryFn: () => getDataUsageCycle<UsageCycle>(), refetchInterval: 60_000 });
@@ -67,28 +67,35 @@ export function FlightDeckPage() {
 
   useEffect(() => {
     let es: EventSource | null = null;
+    const onPhyEvent = (ev: MessageEvent) => {
+      try {
+        const parsed = JSON.parse(String(ev.data)) as PhyCapacitySnapshot;
+        if (parsed && typeof parsed.dlPhyCeilingMbps === "number") {
+          setSsePhy(parsed);
+          setSseLive(true);
+        }
+      } catch {
+        // ignore keepalive comments
+      }
+    };
     try {
       es = streamPhyCapacity();
-      es.onopen = () => setSseLive(true);
-      es.onmessage = (ev) => {
-        try {
-          const parsed = JSON.parse(String(ev.data)) as PhyCapacitySnapshot;
-          if (parsed && typeof parsed.dlPhyCeilingMbps === "number") {
-            setSsePhy(parsed);
-            setSseLive(true);
-          }
-        } catch {
-          // ignore keepalive comments
-        }
-      };
+      es.addEventListener("phy_capacity", onPhyEvent as EventListener);
+      es.onmessage = onPhyEvent;
       es.onerror = () => setSseLive(false);
     } catch {
       setSseLive(false);
     }
-    return () => es?.close();
+    return () => {
+      es?.removeEventListener("phy_capacity", onPhyEvent as EventListener);
+      es?.close();
+    };
   }, []);
 
-  const phy = ssePhy ?? phyQ.data ?? null;
+  const phy =
+    ssePhy && (!phyQ.data || ssePhy.updatedAtMs >= phyQ.data.updatedAtMs)
+      ? ssePhy
+      : (phyQ.data ?? ssePhy ?? null);
   const serving = modem?.serving ?? null;
   const posture = postureMeta(phy?.rrcCampPosture, serving?.band);
   const congestion = congestionMeta(phy?.preCongestionSignal);

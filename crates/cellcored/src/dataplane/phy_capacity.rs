@@ -473,6 +473,16 @@ fn resolve_carrier_ul_mimo(
 }
 
 /// Derive RRC connection state (`"CONNECTED"` vs `"IDLE_CAMPED"`).
+///
+/// Precedence:
+/// 1. Live user-plane / QMI `0x005A` `tx_rx_in_traffic == Some(true)` (including `>= 250 kbps`
+///    cellular WAN throughput or an active speedtest) ALWAYS wins over stale `phy.rrc_state`
+///    or `0x00D2` `Idle`.
+/// 2. Verified `0x005A` `tx_rx_in_traffic == Some(false)` yields `"IDLE_CAMPED"` unless
+///    `serving.state == "CONNECT"`.
+/// 3. Vendor-neutral QMI `0x00D2` `dp.nas_rrc_state` applies when `0x005A` is absent.
+/// 4. Slow/on-demand AT `phy.rrc_state` applies only when both QMI `0x005A` and `0x00D2`
+///    are absent, preventing stale pre-speedtest `"Idle"` snapshots from masking active CA.
 fn derive_rrc_state(
     modem: &ModemSnapshot,
     dp: &DataplaneSnapshot,
@@ -483,6 +493,36 @@ fn derive_rrc_state(
     if !registered {
         return "IDLE_CAMPED";
     }
+    if tx_rx_in_traffic == Some(true) {
+        return "CONNECTED";
+    }
+    let serving_state_connected = modem.serving.as_ref().is_some_and(|s| {
+        let st = s.state.trim();
+        st.eq_ignore_ascii_case("CONNECT") || st.eq_ignore_ascii_case("CONNECTED")
+    });
+    if tx_rx_in_traffic == Some(false) {
+        return if serving_state_connected {
+            "CONNECTED"
+        } else {
+            "IDLE_CAMPED"
+        };
+    }
+    let prefer_nr = modem
+        .serving
+        .as_ref()
+        .is_some_and(|s| s.rat.starts_with("NR5G"))
+        || dp.nas_sys.as_ref().is_some_and(|s| s.nr5g_ps_attached);
+    if let Some(nas_rrc) = dp
+        .nas_rrc_state
+        .as_ref()
+        .and_then(|r| r.effective(prefer_nr))
+    {
+        return if nas_rrc == crate::qmi::nas::NasRrcState::Connected || serving_state_connected {
+            "CONNECTED"
+        } else {
+            "IDLE_CAMPED"
+        };
+    }
     if let Some(rrc) = phy.and_then(|p| p.rrc_state.as_ref()) {
         let lower = rrc.state_name.trim().to_ascii_lowercase();
         if lower.contains("idle") || lower.contains("inactive") || lower.contains("camp") {
@@ -492,25 +532,7 @@ fn derive_rrc_state(
             return "CONNECTED";
         }
     }
-    let tx_rx_in_traffic_true = tx_rx_in_traffic == Some(true);
-    let serving_state_connected = modem.serving.as_ref().is_some_and(|s| {
-        let st = s.state.trim();
-        st.eq_ignore_ascii_case("CONNECT") || st.eq_ignore_ascii_case("CONNECTED")
-    });
-    let prefer_nr = modem
-        .serving
-        .as_ref()
-        .is_some_and(|s| s.rat.starts_with("NR5G"))
-        || dp.nas_sys.as_ref().is_some_and(|s| s.nr5g_ps_attached);
-    let nas_rrc_connected = dp
-        .nas_rrc_state
-        .as_ref()
-        .and_then(|r| r.effective(prefer_nr))
-        .map(|r| r == crate::qmi::nas::NasRrcState::Connected);
-    let rrc_connected = tx_rx_in_traffic_true
-        || serving_state_connected
-        || (nas_rrc_connected == Some(true) && tx_rx_in_traffic != Some(false));
-    if rrc_connected {
+    if serving_state_connected {
         "CONNECTED"
     } else {
         "IDLE_CAMPED"
@@ -1039,9 +1061,14 @@ pub async fn current_phy_capacity(app: &AppState) -> PhyCapacitySnapshot {
     let dp = crate::dataplane::current_snapshot().await;
     let phy = app.phy_diag.read().await.clone();
     let dsp = app.dsp_telemetry.read().await.clone();
-    let tx_rx_in_traffic = crate::qmi::nas::latest_extended_radio()
-        .tx_rx
-        .map(|tr| tr.in_traffic);
+    let live_wan_traffic = app.has_live_wan_traffic().await;
+    let tx_rx_in_traffic = if live_wan_traffic {
+        Some(true)
+    } else {
+        crate::qmi::nas::latest_extended_radio()
+            .tx_rx
+            .map(|tr| tr.in_traffic)
+    };
     let (mode, pct) = resolve_hw_offload(&dp);
     let mut tracker = PHY_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
     compute_with_tracker_tx_rx(
@@ -1092,6 +1119,9 @@ fn should_push_sse_update(prev: &PhyCapacitySnapshot, cur: &PhyCapacitySnapshot)
         || prev.rrc_camp_posture != cur.rrc_camp_posture
         || prev.rrc_state != cur.rrc_state
         || prev.ipa_state != cur.ipa_state
+        || prev.active_carriers != cur.active_carriers
+        || prev.configured_carriers != cur.configured_carriers
+        || (prev.total_bw_mhz - cur.total_bw_mhz).abs() >= 0.5
         || ceiling_shifted_10pct(prev.dl_phy_ceiling_mbps, cur.dl_phy_ceiling_mbps)
         || ceiling_shifted_10pct(prev.ul_phy_ceiling_mbps, cur.ul_phy_ceiling_mbps)
 }
@@ -2007,6 +2037,41 @@ mod tests {
         assert_eq!(derive_rrc_state(&m, &dp, None, Some(false), true), "IDLE_CAMPED");
         // Without 0x005A, valid 0x00D2 Connected still promotes to CONNECTED.
         assert_eq!(derive_rrc_state(&m, &dp, None, None, true), "CONNECTED");
+
+        // Stale AT `phy.rrc_state == Some("Idle")` MUST NOT short-circuit live QMI 0x005A
+        // `in_traffic == Some(true)` (or >= 250 kbps WAN traffic) OR live 0x00D2 Connected.
+        let stale_idle_phy = PhyDiagnostics {
+            rrc_state: Some(RrcStateInfo {
+                rat: "NR5G".into(),
+                state_code: 1,
+                state_name: "Idle".into(),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            derive_rrc_state(&m, &dp, Some(&stale_idle_phy), Some(true), true),
+            "CONNECTED"
+        );
+        assert_eq!(
+            derive_rrc_state(&m, &dp, Some(&stale_idle_phy), None, true),
+            "CONNECTED"
+        );
+
+        // Active-carrier & total-bandwidth transitions (1CC 100 MHz -> 4CA 200 MHz) push SSE immediately.
+        let idle_snap = PhyCapacitySnapshot {
+            rrc_state: "CONNECTED".into(),
+            active_carriers: 1,
+            total_bw_mhz: 100.0,
+            configured_carriers: 4,
+            configured_bw_mhz: 200.0,
+            dl_phy_ceiling_mbps: 1407.0,
+            ul_phy_ceiling_mbps: 315.0,
+            ..Default::default()
+        };
+        let mut active_4ca = idle_snap.clone();
+        active_4ca.active_carriers = 4;
+        active_4ca.total_bw_mhz = 200.0;
+        assert!(should_push_sse_update(&idle_snap, &active_4ca));
     }
 
     #[test]
