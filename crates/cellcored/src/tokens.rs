@@ -157,6 +157,8 @@ pub const RW_MUTATE: &[&str] = &[
     "/api/v1/system/config-backup/preview",
     "/api/v1/system/config-backup/apply",
     "/api/v1/failover/config",
+    "/api/v1/failover/role",
+    "/api/v1/failover/recovery",
     "/api/v1/notify",
     "/api/v1/notify/test",
     "/api/v1/dataplane/config",

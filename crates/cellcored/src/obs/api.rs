@@ -37,6 +37,8 @@ pub fn routes() -> Router<HttpCtx> {
         .route("/api/v1/events", get(get_events))
         .route("/api/v1/failover", get(get_failover))
         .route("/api/v1/failover/config", post(post_failover_config))
+        .route("/api/v1/failover/role", post(post_failover_role))
+        .route("/api/v1/failover/recovery", post(post_failover_recovery))
         .route("/api/v1/network/data-usage/cycle", get(get_cycle))
         .route("/api/v1/network/data-usage/alerts", post(post_usage_alerts))
         .route("/api/v1/notify", get(get_notify).post(post_notify))
@@ -88,6 +90,61 @@ async fn get_events(Query(q): Query<EventsQuery>) -> Response {
 
 async fn get_failover() -> Response {
     ok(failover::status_json())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FailoverRoleReq {
+    role: String,
+}
+
+async fn post_failover_role(Json(b): Json<FailoverRoleReq>) -> Response {
+    let role = match b.role.trim().to_ascii_lowercase().as_str() {
+        "active" => Some(failover::Role::Active),
+        "standby" => Some(failover::Role::Standby),
+        "clear" | "none" | "" => None,
+        other => {
+            return bad(format!(
+                "Invalid role {other:?} (expected active, standby, or clear)"
+            ));
+        }
+    };
+    let output = match role {
+        Some(r) => failover::set_hint(r),
+        None => failover::clear_hint(),
+    };
+    if role == Some(failover::Role::Active) {
+        // Trigger an immediate dataplane liveness check on failover activation so a
+        // silent/dead standby session is caught in seconds instead of 125 s.
+        crate::dataplane::trigger_immediate_liveness_probe();
+    }
+    ok(serde_json::json!({
+        "status": "ok",
+        "result": output.trim(),
+        "failover": failover::status_json(),
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FailoverRecoveryReq {
+    action: String,
+}
+
+async fn post_failover_recovery(
+    State(ctx): State<HttpCtx>,
+    Json(b): Json<FailoverRecoveryReq>,
+) -> Response {
+    let action = b.action.trim().to_ascii_lowercase();
+    match crate::ipc::run_external_recovery(&ctx.app, &action).await {
+        Ok(output) => ok(serde_json::json!({
+            "status": "ok",
+            "action": action,
+            "output": output.trim(),
+        })),
+        Err(e) if e.starts_with("Invalid recovery action") => bad(e),
+        Err(e) => server(e),
+    }
 }
 
 #[derive(Deserialize)]

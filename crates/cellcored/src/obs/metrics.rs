@@ -108,6 +108,7 @@ pub struct MetricsInput {
     pub cell_lock_bypassed: bool,
     pub process_rss_bytes: u64,
     pub process_open_fds: u64,
+    pub perf: super::perf::PerfView,
 }
 
 pub fn usage_view(u: &DataUsageState, today: Civil, secs: u32) -> UsageView {
@@ -271,6 +272,7 @@ pub async fn gather_as(state: &AppState, scrape: bool) -> MetricsInput {
     let tls_cert = state.tls_cert_info.read().await.clone();
     let process_rss_bytes = state.process_rss_bytes.load(Ordering::Relaxed);
     let process_open_fds = state.process_open_fds.load(Ordering::Relaxed);
+    let perf = super::perf::snapshot();
 
     MetricsInput {
         version: state.version.clone(),
@@ -302,6 +304,7 @@ pub async fn gather_as(state: &AppState, scrape: bool) -> MetricsInput {
         cell_lock_bypassed,
         process_rss_bytes,
         process_open_fds,
+        perf,
     }
 }
 
@@ -1034,6 +1037,70 @@ pub fn render(m: &MetricsInput) -> String {
             cert.days_remaining.map(|d| d as f64),
         );
     }
+
+    // --- v5.5 runtime performance instrumentation -----------------------
+    let perf = &m.perf;
+    p.counter(
+        "process_cpu_seconds_total",
+        "Total user and system CPU time spent by cellcored in seconds.",
+        perf.process_cpu_seconds,
+    );
+    p.head(
+        "qmi_indications_total",
+        "Native AF_QIPCRTR QMI indications received since daemon start, by type.",
+        "counter",
+    );
+    for (idx, kind) in super::perf::QMI_IND_KINDS.iter().enumerate() {
+        p.sample("qmi_indications_total", &[("type", kind)], perf.qmi_ind_total[idx] as f64);
+    }
+    let render_ms_hist = |p: &mut Prom, name: &str, help: &str, h: &super::perf::HistogramView| {
+        p.head(name, help, "histogram");
+        let bucket_name = format!("{name}_bucket");
+        for &(le, cnt) in &h.buckets {
+            let mut le_buf = StackBuf::new();
+            let _ = write!(le_buf, "{le}");
+            p.sample(&bucket_name, &[("le", le_buf.as_str())], cnt as f64);
+        }
+        p.sample(&bucket_name, &[("le", "+Inf")], h.count as f64);
+        p.sample(&format!("{name}_sum"), &[], h.sum_us as f64 / 1_000.0);
+        p.sample(&format!("{name}_count"), &[], h.count as f64);
+    };
+    render_ms_hist(
+        &mut p,
+        "indication_to_consumer_duration_ms",
+        "Time from QMI indication arrival to consumer-visible snapshot update (ms).",
+        &perf.ind_to_consumer,
+    );
+    p.gauge(
+        "indication_to_consumer_last_ms",
+        "Most recent indication-to-consumer propagation latency (ms).",
+        perf.ind_to_consumer.last_us as f64 / 1_000.0,
+    );
+    render_ms_hist(
+        &mut p,
+        "supervisor_pass_duration_ms",
+        "Duration of a single native QMI supervisor pass (ms).",
+        &perf.supervisor_pass,
+    );
+    p.gauge(
+        "supervisor_pass_last_ms",
+        "Most recent QMI supervisor pass duration (ms).",
+        perf.supervisor_pass.last_us as f64 / 1_000.0,
+    );
+    render_ms_hist(
+        &mut p,
+        "http_api_request_duration_ms",
+        "API HTTP request latency measured inside cellcored (ms).",
+        &perf.http_api_req,
+    );
+    p.counter("http_api_requests_total", "Total /api/* HTTP requests served.", perf.http_api_req.count as f64);
+    p.counter("reconnect_total", "Completed cellular WAN reconnects.", perf.reconnect_count as f64);
+    p.counter("reconnect_duration_ms_sum", "Cumulative WAN reconnect duration (ms).", perf.reconnect_sum_ms as f64);
+    p.gauge("reconnect_duration_last_ms", "Most recent WAN reconnect duration (ms).", perf.reconnect_last_ms as f64);
+    p.gauge("wan_gap_last_ms", "Most recent measured WAN outage/restart gap (ms).", perf.wan_gap_last_ms as f64);
+    p.counter("read_cache_hits_total", "Modem-backed GET requests served from write-through cache (0 AT).", perf.read_cache_hits as f64);
+    p.counter("read_cache_misses_total", "Modem-backed GET requests that required a live modem query.", perf.read_cache_misses as f64);
+    p.counter("passive_stall_probes_total", "Liveness probes triggered by passive TX-advancing/RX-flat stall detection.", perf.passive_stall_probes as f64);
 
     p.out
 }

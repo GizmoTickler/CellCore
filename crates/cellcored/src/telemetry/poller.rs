@@ -1341,6 +1341,30 @@ pub(crate) fn build_telemetry_commands_full(
     cmds
 }
 
+/// Immediately propagate an asynchronous QMI indication snapshot (`NAS_SIG_INFO_IND`,
+/// `NAS_SYS_INFO_IND`, `NAS_RF_BAND_INFO_IND`, `NAS_LTE_CPHY_CA_IND`, or `WDS_PKT_SRVC_STATUS_IND`)
+/// straight into `state.modem`, WebSocket viewers, PHY capacity SSE subscribers, and event detectors
+/// so consumers observe modem state transitions in <50 ms without waiting for the background poller.
+pub(crate) async fn apply_indication_to_modem(
+    state: &AppState,
+    dp_snap: &crate::dataplane::DataplaneSnapshot,
+) {
+    let ext_now = crate::qmi::nas::latest_extended_radio();
+    let frame = {
+        let mut modem = state.modem.write().await;
+        apply_qrtr_snapshot_to_modem_with_ext(&mut modem, dp_snap, &ext_now);
+        crate::obs::events::on_snapshot(&modem);
+        (state.ws_tx.receiver_count() > 0)
+            .then(|| broadcast_rf_frame(&modem))
+            .flatten()
+    };
+    state.rf_last_refresh_ms.store(mono_ms(), Ordering::Release);
+    if let Some(frame) = frame {
+        let _ = state.ws_tx.send(frame);
+    }
+    crate::dataplane::phy_capacity::notify_phy_capacity_changed();
+}
+
 /// Refresh the modem snapshot with the full command set (interactive
 /// handlers rely on every field being fresh when this returns).
 pub async fn refresh_modem_snapshot(state: &AppState, priority: Priority, init_urcs: bool) {
@@ -1510,19 +1534,24 @@ pub(crate) async fn refresh_modem_snapshot_tiered(
         let carriers_len_now = modem.carriers.len();
         drop(modem);
 
-        // Strictly event-driven vendor-HAL CA discovery: 0 AT commands in IDLE_CAMPED or unregistered.
+        // Strictly event-driven vendor-HAL CA discovery: 0 AT commands in standby/unwatched
+        // idle (even when background pings/cloudflared keep RRC_CONNECTED on a live SIM).
         let prev_rrc_connected = state.last_rrc_connected.load(Ordering::Acquire);
         let speedtest_running = state.speedtest_live.read().await.running;
         let last_ca_ms = state.last_hal_ca_query_ms.load(Ordering::Acquire);
-        let (run_ca_query, next_rrc_connected) = evaluate_event_driven_ca_step(
-            registered_now,
-            rrc_connected_now,
-            prev_rrc_connected,
-            carriers_len_now,
-            speedtest_running,
-            last_ca_ms,
-            mono_ms(),
-        );
+        let (run_ca_query, next_rrc_connected) = if watched || speedtest_running {
+            evaluate_event_driven_ca_step(
+                registered_now,
+                rrc_connected_now,
+                prev_rrc_connected,
+                carriers_len_now,
+                speedtest_running,
+                last_ca_ms,
+                mono_ms(),
+            )
+        } else {
+            (false, rrc_connected_now)
+        };
         state
             .last_rrc_connected
             .store(next_rrc_connected, Ordering::Release);

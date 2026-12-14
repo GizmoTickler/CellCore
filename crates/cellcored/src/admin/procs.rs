@@ -183,13 +183,53 @@ fn cmdline(pid: i32) -> String {
         .unwrap_or_default()
 }
 
+static PREV_PROC_SAMPLE: std::sync::LazyLock<std::sync::Mutex<Option<(std::time::Instant, Snapshot)>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+/// Maximum age of a cached `/proc` sample used as the delta baseline for CPU%.
+const PROC_DELTA_MAX_AGE: Duration = Duration::from_secs(30);
+
 pub async fn get_processes() -> Response {
-    let a = tokio::task::spawn_blocking(snapshot).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let b = tokio::task::spawn_blocking(snapshot).await;
-    let (Ok(a), Ok(b)) = (a, b) else {
+    let prev_opt = {
+        let g = PREV_PROC_SAMPLE.lock().unwrap_or_else(|e| e.into_inner());
+        g.as_ref()
+            .filter(|(at, _)| at.elapsed() <= PROC_DELTA_MAX_AGE && at.elapsed() >= Duration::from_millis(50))
+            .map(|(_, s)| Snapshot {
+                procs: s.procs.clone(),
+                cpu_total: s.cpu_total,
+            })
+    };
+    let Ok(b) = tokio::task::spawn_blocking(snapshot).await else {
         return server("failed to read /proc");
     };
+    let a = if let Some(prev) = prev_opt {
+        prev
+    } else {
+        // Cold first call only: seed baseline with a brief 50 ms delta instead of 500 ms.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let Ok(second) = tokio::task::spawn_blocking(snapshot).await else {
+            return server("failed to read /proc");
+        };
+        let prev_store = Snapshot {
+            procs: second.procs.clone(),
+            cpu_total: second.cpu_total,
+        };
+        *PREV_PROC_SAMPLE.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((std::time::Instant::now(), prev_store));
+        let (a, b) = (b, second);
+        return render_processes_response(&a, &b);
+    };
+    *PREV_PROC_SAMPLE.lock().unwrap_or_else(|e| e.into_inner()) = Some((
+        std::time::Instant::now(),
+        Snapshot {
+            procs: b.procs.clone(),
+            cpu_total: b.cpu_total,
+        },
+    ));
+    render_processes_response(&a, &b)
+}
+
+fn render_processes_response(a: &Snapshot, b: &Snapshot) -> Response {
     let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
     let mem_total_kb = parse_meminfo_kb(&meminfo, "MemTotal").unwrap_or(1).max(1);
     let mem_avail_kb = parse_meminfo_kb(&meminfo, "MemAvailable").unwrap_or(0);

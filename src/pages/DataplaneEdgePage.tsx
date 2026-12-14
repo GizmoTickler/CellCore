@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowRight, Cpu, Gauge, Network, Plus, RefreshCw, Shield, Sliders, Wrench } from "lucide-react";
 import {
   applyCellularMbn, getCellularProfiles, getDataplaneProfiles, getDataplaneStatus, getDataUsage,
-  getFailover, getNetworkLan, getPhyCapacity, reconnectDataplane, saveDataplaneConfig, saveFailoverConfig, setProfilePause,
+  getFailover, getNetworkLan, getPhyCapacity, reconnectDataplane, saveDataplaneConfig, saveFailoverConfig, setFailoverRole, setProfilePause, triggerFailoverRecovery,
 } from "@/lib/api";
 import { formatBytes, formatMbps, NO_DATA } from "@/lib/format";
 import { QueryErrorBanner } from "@/components/ui";
@@ -349,7 +349,37 @@ export function DataplaneEdgePage() {
             <span className="text-muted">Failover Guard</span>
             <StatusPill tone={fo.active ? "warn" : "good"}>{fo.active ? "Cellular Active" : "Standby"}</StatusPill>
           </div>
-          <div className="mt-2 flex items-center justify-end">
+          <div className="mt-2 flex flex-wrap items-center justify-end gap-1.5">
+            <button
+              type="button"
+              disabled={busy === "failover-role"}
+              onClick={() =>
+                void runAction(
+                  "failover-role",
+                  () => setFailoverRole(fo.active ? "standby" : "active"),
+                  fo.active ? "Failover role hint set to standby" : "Failover role hint set to active",
+                  [["failover"], ["failover-status"]]
+                )
+              }
+              className="og-btn og-btn-sm"
+            >
+              {fo.active ? "Hint Standby" : "Hint Active"}
+            </button>
+            <button
+              type="button"
+              disabled={busy === "failover-recover"}
+              onClick={() =>
+                void runAction(
+                  "failover-recover",
+                  () => triggerFailoverRecovery("wan-restart"),
+                  "Staged WAN recovery triggered",
+                  [["dataplane"], ["failover"]]
+                )
+              }
+              className="og-btn og-btn-sm"
+            >
+              WAN Restart
+            </button>
             <button
               type="button"
               disabled={busy === "failover"}

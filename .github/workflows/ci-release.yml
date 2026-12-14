@@ -53,11 +53,14 @@ jobs:
       - name: Build aarch64-unknown-linux-musl release
         run: cargo build --release --target aarch64-unknown-linux-musl --locked -p cellcored
 
-      - name: Report binary size
+      - name: Enforce aarch64-musl binary size budget (<= 10.5 MiB)
         run: |
           set -euo pipefail
           bin=target/aarch64-unknown-linux-musl/release/cellcored
-          printf 'cellcored aarch64-musl: %s bytes\n' "$(stat -c %s "$bin")" | tee -a "$GITHUB_STEP_SUMMARY"
+          bytes=$(stat -c %s "$bin")
+          max_bytes=11010048
+          printf 'cellcored aarch64-musl: %s bytes (budget <= %s)\n' "$bytes" "$max_bytes" | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$bytes" -le "$max_bytes"
 
       - name: Upload daemon binary
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

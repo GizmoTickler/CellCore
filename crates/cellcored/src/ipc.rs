@@ -665,6 +665,27 @@ async fn handle_ipc_client(
     }
 }
 
+/// Execute a staged external router recovery action (`wan-restart`, `modem-reset`, `reboot`)
+/// sharing the same single-flight gate, audit log, and event emission as `r10-modem-ctl`.
+pub async fn run_external_recovery(state: &AppState, action: &str) -> Result<String, String> {
+    let req = match action {
+        "wan-restart" => IpcRequest::R10WanRestart,
+        "modem-reset" => IpcRequest::R10ModemReset,
+        "reboot" => IpcRequest::R10Reboot,
+        other => {
+            return Err(format!(
+                "Invalid recovery action {other:?} (expected wan-restart, modem-reset, or reboot)"
+            ));
+        }
+    };
+    let resp = dispatch_ipc(state.clone(), req, false).await;
+    if resp.ok {
+        Ok(resp.output)
+    } else {
+        Err(resp.error.unwrap_or_else(|| "recovery action failed".into()))
+    }
+}
+
 pub(crate) async fn dispatch_ipc(
     state: AppState,
     req: IpcRequest,

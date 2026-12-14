@@ -20,6 +20,12 @@ use crate::{
 use super::{SETTINGS_JSON_PATH, cellular::post_sim_slot, err_resp};
 
 pub async fn get_bands(State(ctx): State<HttpCtx>) -> Response {
+    if let Some(cached) = radio_cache(&ctx.app, |c| c.bands_read.clone()) {
+        crate::obs::perf::record_read_cache_hit();
+        return Json(cached).into_response();
+    }
+    crate::obs::perf::record_read_cache_miss();
+    let epoch_before = modem_read_cache_epoch(&ctx.app);
     let cmds = vec![
         ("AT+QNWPREFCFG=\"policy_band\"".into(), Duration::from_secs(4)),
         ("AT+QNWPREFCFG=\"lte_band\"".into(), Duration::from_secs(4)),
@@ -30,18 +36,26 @@ pub async fn get_bands(State(ctx): State<HttpCtx>) -> Response {
         return err_resp(StatusCode::BAD_GATEWAY, "AT queue error");
     };
     let s = |i: usize| res.get(i).and_then(|r| r.as_ref().ok()).map(|r| r.body.as_str()).unwrap_or("");
+    let all_ok = res.len() == 4 && res.iter().all(|r| r.as_ref().is_ok_and(|r| r.ok));
     if res.first().is_some_and(|r| r.as_ref().is_ok_and(|r| r.ok)) && s(0).contains("+QNWPREFCFG") {
         // The supported set: the policy report plus what is configured right now.
         let reported = [s(0), s(1), s(2), s(3)].join("\n");
         radio_cache(&ctx.app, |c| c.policy_band = Some(reported));
     }
-    Json(serde_json::json!({
+    let payload = serde_json::json!({
         "lteBands": parse_qnw_band_list(s(1), "lte_band"),
         "nsaNr5gBands": parse_qnw_band_list(s(2), "nsa_nr5g_band"),
         "nr5gBands": parse_qnw_band_list(s(3), "nr5g_band"),
         "policyRaw": s(0),
-    }))
-    .into_response()
+    });
+    if all_ok {
+        radio_cache(&ctx.app, |c| {
+            if c.read_epoch == epoch_before {
+                c.bands_read = Some(payload.clone());
+            }
+        });
+    }
+    Json(payload).into_response()
 }
 
 #[derive(Deserialize)]
@@ -201,25 +215,64 @@ pub fn check_bands_cover_mode(
 pub struct RadioCache {
     policy_band: Option<String>,
     mode: Option<(String, i32)>,
+    /// Write-through cached modem-backed GET payloads (cleared on writes, console AT, or revert).
+    pub(crate) bands_read: Option<serde_json::Value>,
+    pub(crate) mode_read: Option<serde_json::Value>,
+    pub(crate) cell_lock_read: Option<(String, String, String)>,
+    pub(crate) lan_at_read: Option<(bool, Vec<String>)>,
+    pub(crate) read_epoch: u64,
+    pub(crate) tuning_epoch: u64,
     /// A radio change on trial (keep-or-revert): see [`crate::revert`].
     pub(crate) revert: crate::revert::RevertState,
 }
 
-pub(super) fn radio_cache<R>(app: &AppState, f: impl FnOnce(&mut RadioCache) -> R) -> R {
+pub(crate) fn radio_cache<R>(app: &AppState, f: impl FnOnce(&mut RadioCache) -> R) -> R {
     let mut g = app.radio.lock().unwrap_or_else(|p| p.into_inner());
     f(&mut g)
 }
 
+pub(crate) fn modem_read_cache_epoch(app: &AppState) -> u64 {
+    radio_cache(app, |c| c.read_epoch)
+}
+
+/// Invalidate all write-through modem-backed GET caches (bands, mode, cell-lock, LAN AT, tuning).
+pub(crate) fn invalidate_modem_read_caches(app: &AppState) {
+    radio_cache(app, |c| {
+        c.bands_read = None;
+        c.mode_read = None;
+        c.cell_lock_read = None;
+        c.lan_at_read = None;
+        c.read_epoch = c.read_epoch.wrapping_add(1);
+    });
+}
+
+/// RAII guard that invalidates all modem read caches when a mutating handler exits
+/// (including early-return error paths after partial modem writes).
+pub(crate) struct ReadCacheInvalidateGuard<'a>(pub &'a AppState);
+
+impl Drop for ReadCacheInvalidateGuard<'_> {
+    fn drop(&mut self) {
+        invalidate_modem_read_caches(self.0);
+    }
+}
+
 /// Forget the cached mode (e.g. after a raw AT command may have changed it).
 pub fn forget_radio_mode(app: &AppState) {
-    radio_cache(app, |c| c.mode = None);
+    radio_cache(app, |c| {
+        c.mode = None;
+        c.bands_read = None;
+        c.mode_read = None;
+        c.cell_lock_read = None;
+        c.lan_at_read = None;
+        c.read_epoch = c.read_epoch.wrapping_add(1);
+    });
 }
 
 /// Called for every raw AT command (HTTP console, IPC: cellctl, menu,
 /// r10-modem-ctl): anything that writes radio configuration or resets the
-/// modem may change the mode.
+/// modem may change the mode or cached read state.
 pub fn note_raw_at_command(app: &AppState, command: &str) {
-    if crate::radio::is_radio_write(command) {
+    if crate::radio::is_radio_write(command) || command.contains('=') {
         forget_radio_mode(app);
     }
 }
@@ -706,6 +759,7 @@ pub(crate) async fn apply_band_lock_qmi(
 }
 
 pub async fn post_bands(State(ctx): State<HttpCtx>, Json(body): Json<BandLockReq>) -> Response {
+    let _inv = ReadCacheInvalidateGuard(&ctx.app);
     // Everything is validated before the first write. Bands and mode are one
     // radio change: the result must satisfy the invariant, and so must every
     // state the modem passes through on the way (see plan_radio_steps).
@@ -909,6 +963,12 @@ pub async fn post_bands(State(ctx): State<HttpCtx>, Json(body): Json<BandLockReq
 }
 
 pub async fn get_mode(State(ctx): State<HttpCtx>) -> Response {
+    if let Some(cached) = radio_cache(&ctx.app, |c| c.mode_read.clone()) {
+        crate::obs::perf::record_read_cache_hit();
+        return Json(cached).into_response();
+    }
+    crate::obs::perf::record_read_cache_miss();
+    let epoch_before = modem_read_cache_epoch(&ctx.app);
     let cmds = vec![
         ("AT+QNWPREFCFG=\"mode_pref\"".into(), Duration::from_secs(4)),
         ("AT+QNWPREFCFG=\"nr5g_disable_mode\"".into(), Duration::from_secs(4)),
@@ -933,18 +993,26 @@ pub async fn get_mode(State(ctx): State<HttpCtx>) -> Response {
     let sim_slot = crate::telemetry::parse_quimslot_reply(b(2))
         .unwrap_or(if (1..=2).contains(&cached_slot) { cached_slot } else { 1 });
     let ok = |i: usize| res.get(i).is_some_and(|r| r.as_ref().is_ok_and(|r| r.ok));
+    let all_ok = res.len() == 4 && (0..4).all(ok);
     match (ok(0).then(|| parse_mode_pref(b(0))).flatten(), ok(1).then(|| parse_nr5g_disable(b(1))).flatten()) {
         (Some(m), Some(d)) => note_mode(&ctx.app, m, d),
         _ => forget_radio_mode(&ctx.app),
     }
 
-    Json(serde_json::json!({
+    let payload = serde_json::json!({
         "modePref": mode_pref,
         "nr5gDisableMode": nr5g_disable,
         "simSlot": sim_slot,
         "apnRaw": b(3),
-    }))
-    .into_response()
+    });
+    if all_ok {
+        radio_cache(&ctx.app, |c| {
+            if c.read_epoch == epoch_before {
+                c.mode_read = Some(payload.clone());
+            }
+        });
+    }
+    Json(payload).into_response()
 }
 
 #[derive(Deserialize)]
@@ -964,6 +1032,7 @@ pub struct ModeMutateReq {
 }
 
 pub async fn post_mode(State(ctx): State<HttpCtx>, Json(body): Json<ModeMutateReq>) -> Response {
+    let _inv = ReadCacheInvalidateGuard(&ctx.app);
     // Validate the whole request first: nothing is written unless every field is valid.
     let mode = match body.mode_pref.as_deref().map(|m| m.trim().to_ascii_uppercase()) {
         Some(up) if !matches!(up.as_str(), "AUTO" | "NR5G" | "LTE" | "LTE:NR5G") => {
@@ -1291,18 +1360,39 @@ pub async fn post_safe_mode_exit(State(ctx): State<HttpCtx>) -> Response {
 
 
 pub async fn get_cell_lock(State(ctx): State<HttpCtx>) -> Response {
-    let cmds = vec![
-        ("AT+QNWLOCK=\"common/4g\"".into(), Duration::from_secs(4)),
-        ("AT+QNWLOCK=\"common/5g\"".into(), Duration::from_secs(4)),
-        ("AT+QNWLOCK=\"save_ctrl\"".into(), Duration::from_secs(4)),
-    ];
-    let res = ctx.app.smd.exec_batch(cmds, Priority::Interactive).await.ok();
-    let get_b = |i: usize| -> String {
-        res.as_ref()
-            .and_then(|v| v.get(i))
-            .and_then(|r| r.as_ref().ok())
-            .map(|r| r.body.clone())
-            .unwrap_or_default()
+    let (lte_raw, nr5g_raw, save_ctrl_raw) = if let Some(cached) =
+        radio_cache(&ctx.app, |c| c.cell_lock_read.clone())
+    {
+        crate::obs::perf::record_read_cache_hit();
+        cached
+    } else {
+        crate::obs::perf::record_read_cache_miss();
+        let epoch_before = modem_read_cache_epoch(&ctx.app);
+        let cmds = vec![
+            ("AT+QNWLOCK=\"common/4g\"".into(), Duration::from_secs(4)),
+            ("AT+QNWLOCK=\"common/5g\"".into(), Duration::from_secs(4)),
+            ("AT+QNWLOCK=\"save_ctrl\"".into(), Duration::from_secs(4)),
+        ];
+        let res = ctx.app.smd.exec_batch(cmds, Priority::Interactive).await.ok();
+        let all_ok = res
+            .as_ref()
+            .is_some_and(|v| v.len() == 3 && v.iter().all(|r| r.as_ref().is_ok_and(|r| r.ok)));
+        let get_b = |i: usize| -> String {
+            res.as_ref()
+                .and_then(|v| v.get(i))
+                .and_then(|r| r.as_ref().ok())
+                .map(|r| r.body.clone())
+                .unwrap_or_default()
+        };
+        let triple = (get_b(0), get_b(1), get_b(2));
+        if all_ok {
+            radio_cache(&ctx.app, |c| {
+                if c.read_epoch == epoch_before {
+                    c.cell_lock_read = Some(triple.clone());
+                }
+            });
+        }
+        triple
     };
     let s = ctx.app.settings.read().await.clone();
     let bypassed = ctx
@@ -1310,9 +1400,9 @@ pub async fn get_cell_lock(State(ctx): State<HttpCtx>) -> Response {
         .cell_lock_bypassed
         .load(std::sync::atomic::Ordering::Acquire);
     Json(serde_json::json!({
-        "lteRaw": get_b(0),
-        "nr5gRaw": get_b(1),
-        "saveCtrlRaw": get_b(2),
+        "lteRaw": lte_raw,
+        "nr5gRaw": nr5g_raw,
+        "saveCtrlRaw": save_ctrl_raw,
         "bypassed": bypassed,
         "cellLockDeadmanEnabled": s.cell_lock_deadman_enabled,
         "cellLockDeadmanSecs": s.cell_lock_deadman_secs,
@@ -1429,6 +1519,7 @@ pub fn validate_nr5g_lock(pci: i64, arfcn: i64, scs: i64, band: i64) -> Result<(
 }
 
 pub async fn post_cell_lock(State(ctx): State<HttpCtx>, Json(body): Json<CellLockReq>) -> Response {
+    let _inv = ReadCacheInvalidateGuard(&ctx.app);
     if let Some(secs) = body.cell_lock_deadman_secs
         && !(1..=86_400).contains(&secs)
     {
@@ -1648,6 +1739,7 @@ pub(crate) fn qnwlock_is_unlocked(body: &str, key: &str) -> bool {
 }
 
 pub async fn delete_cell_lock(State(ctx): State<HttpCtx>, Query(q): Query<RatQuery>) -> Response {
+    let _inv = ReadCacheInvalidateGuard(&ctx.app);
     let rats: &[(&str, &str)] = match q.rat.as_deref() {
         Some("lte") => &[("lte", "LTE")],
         Some("nr5g") => &[("nr5g", "5G")],

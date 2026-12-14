@@ -81,6 +81,7 @@ pub async fn get_capabilities(State(ctx): State<HttpCtx>) -> Response {
 }
 
 pub async fn post_modem_refresh(State(ctx): State<HttpCtx>) -> Response {
+    super::invalidate_modem_read_caches(&ctx.app);
     refresh_modem_snapshot(&ctx.app, Priority::Interactive, false).await;
     Json(serde_json::json!({ "status": "success", "modem": *ctx.app.modem.read().await })).into_response()
 }

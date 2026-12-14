@@ -40,39 +40,73 @@ pub(crate) fn registration_row(
 
 pub async fn get_health(State(ctx): State<HttpCtx>) -> Response {
     let native_mode = crate::dataplane::is_native_mode();
-    let mut cmds = vec![
-        ("AT+CPIN?".into(), Duration::from_secs(4)),
-        ("AT+C5GREG=2;+C5GREG?".into(), Duration::from_secs(4)),
-        ("AT+CEREG=2;+CEREG?".into(), Duration::from_secs(4)),
-    ];
-    if !native_mode {
-        cmds.push(("AT+QMAP=\"WWAN\"".into(), Duration::from_secs(4)));
-    }
-    // The AT batch and the upstream ping are independent: run them together.
-    let (res, icmp) = tokio::join!(
-        ctx.app.smd.exec_batch(cmds, Priority::Interactive),
-        icmp_ping_once("8.8.8.8", 9001)
-    );
-    let res = res.ok();
-    let icmp_ok = icmp.is_ok();
-    let b = |i: usize| -> String {
-        res.as_ref()
-            .and_then(|v| v.get(i))
-            .and_then(|r| r.as_ref().ok())
-            .map(|r| r.body.clone())
-            .unwrap_or_default()
-    };
-    let cpin = b(0).contains("READY");
-    let c5greg = parse_reg_state(&b(1));
-    let cereg = parse_reg_state(&b(2));
-    let wwan_up = if native_mode {
-        tokio::task::spawn_blocking(crate::netlink::detect_active_rmnet_wan_live)
-            .await
-            .ok()
-            .flatten()
-            .is_some()
+    let dp_snap = crate::dataplane::current_snapshot().await;
+    let qrtr_ready = dp_snap.qrtr.available && (dp_snap.uim.is_some() || dp_snap.nas_sys.is_some());
+
+    let (cpin, c5greg, cereg, wwan_up, icmp_ok) = if qrtr_ready {
+        // Zero-AT fast path: derive SIM, registration, and WWAN bearer from cached QRTR QMI + netlink.
+        crate::obs::perf::record_read_cache_hit();
+        let (icmp, wwan_live) = tokio::join!(
+            icmp_ping_once("8.8.8.8", 9001),
+            tokio::task::spawn_blocking(crate::netlink::detect_active_rmnet_wan_live)
+        );
+        let cpin = dp_snap
+            .uim
+            .as_ref()
+            .is_some_and(|u| u.slots.iter().any(|s| s.card_state == "present" && s.app_state == "ready"));
+        let mk_reg = |stat: i32, label: &str| crate::parsers::RegStateInfo {
+            stat: Some(stat),
+            label: label.to_string(),
+            tac: String::new(),
+            cell_id: String::new(),
+        };
+        let (c5greg, cereg) = match dp_snap.nas_sys.as_ref() {
+            Some(s) if s.registered && s.nr5g_ps_attached => (mk_reg(1, "Registered (Home)"), mk_reg(0, "Not Registered")),
+            Some(s) if s.registered && s.lte_ps_attached => (mk_reg(0, "Not Registered"), mk_reg(1, "Registered (Home)")),
+            Some(s) if s.registered => (mk_reg(1, "Registered (Home)"), mk_reg(1, "Registered (Home)")),
+            Some(_) => (mk_reg(2, "Searching"), mk_reg(2, "Searching")),
+            None => (
+                crate::parsers::RegStateInfo { stat: None, label: "Unknown".into(), tac: String::new(), cell_id: String::new() },
+                crate::parsers::RegStateInfo { stat: None, label: "Unknown".into(), tac: String::new(), cell_id: String::new() },
+            ),
+        };
+        let wwan_up = wwan_live.ok().flatten().is_some();
+        (cpin, c5greg, cereg, wwan_up, icmp.is_ok())
     } else {
-        b(3).contains("1,")
+        crate::obs::perf::record_read_cache_miss();
+        let mut cmds = vec![
+            ("AT+CPIN?".into(), Duration::from_secs(4)),
+            ("AT+C5GREG=2;+C5GREG?".into(), Duration::from_secs(4)),
+            ("AT+CEREG=2;+CEREG?".into(), Duration::from_secs(4)),
+        ];
+        if !native_mode {
+            cmds.push(("AT+QMAP=\"WWAN\"".into(), Duration::from_secs(4)));
+        }
+        let (res, icmp) = tokio::join!(
+            ctx.app.smd.exec_batch(cmds, Priority::Interactive),
+            icmp_ping_once("8.8.8.8", 9001)
+        );
+        let res = res.ok();
+        let b = |i: usize| -> String {
+            res.as_ref()
+                .and_then(|v| v.get(i))
+                .and_then(|r| r.as_ref().ok())
+                .map(|r| r.body.clone())
+                .unwrap_or_default()
+        };
+        let cpin = b(0).contains("READY");
+        let c5greg = parse_reg_state(&b(1));
+        let cereg = parse_reg_state(&b(2));
+        let wwan_up = if native_mode {
+            tokio::task::spawn_blocking(crate::netlink::detect_active_rmnet_wan_live)
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+        } else {
+            b(3).contains("1,")
+        };
+        (cpin, c5greg, cereg, wwan_up, icmp.is_ok())
     };
     let wwan_label = if native_mode { "Native WWAN Session" } else { "QMAP WWAN Session" };
     let no_cell = crate::revert::no_serving_cell(&*ctx.app.modem.read().await);

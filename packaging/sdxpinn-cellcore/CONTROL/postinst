@@ -7,7 +7,13 @@ rm -rf /www/index.html.old /www/_next /www/dashboard /www/experimental /www/lega
        /www/cgi-bin/quecmanager /www/cgi-bin/services /www/cgi-bin/luci /www/luci-static /www/signal_graphs
 
 mkdir -p /etc/cellcore /tmp/cellcore/signal_graphs /var/run
+rm -f /tmp/cellcore/teardown-on-stop 2>/dev/null || true
 chmod 755 /tmp/cellcore/signal_graphs 2>/dev/null || true
+
+# Preserve ADB recovery init across upgrades (never disable adbd).
+if [ -x /etc/init.d/adbd.init ]; then
+    /etc/init.d/adbd.init enable 2>/dev/null || true
+fi
 
 # Zero-loss migration from legacy QuecManager (/etc/quecmanager -> /etc/cellcore)
 if [ -d /etc/quecmanager ]; then

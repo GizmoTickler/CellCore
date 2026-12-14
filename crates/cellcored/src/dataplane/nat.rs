@@ -271,10 +271,11 @@ pub(crate) fn build_native_nat_nft_script_with_dmz(
              add rule inet qm_native_nat forward iifname \"{iface}\" meta nfproto ipv6 tcp flags syn / syn,rst tcp option maxseg size > {mss6} tcp option maxseg size set {mss6}\n"
         ));
     } else {
+        // Align with firewall_nft::compute_mss_ceilings(None) (1432/1412 for cellular path MTU ~1472).
         s.push_str(&format!(
             "add rule inet qm_native_nat forward oifname \"{iface}\" tcp flags syn / syn,rst tcp option maxseg size set rt mtu\n\
-             add rule inet qm_native_nat forward iifname \"{iface}\" meta nfproto ipv4 tcp flags syn / syn,rst tcp option maxseg size > 1460 tcp option maxseg size set 1460\n\
-             add rule inet qm_native_nat forward iifname \"{iface}\" meta nfproto ipv6 tcp flags syn / syn,rst tcp option maxseg size > 1440 tcp option maxseg size set 1440\n"
+             add rule inet qm_native_nat forward iifname \"{iface}\" meta nfproto ipv4 tcp flags syn / syn,rst tcp option maxseg size > 1432 tcp option maxseg size set 1432\n\
+             add rule inet qm_native_nat forward iifname \"{iface}\" meta nfproto ipv6 tcp flags syn / syn,rst tcp option maxseg size > 1412 tcp option maxseg size set 1412\n"
         ));
     }
     if let Some(target) = dmz_ip {

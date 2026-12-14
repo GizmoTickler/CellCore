@@ -57,6 +57,12 @@ export function OrbitalShell({ route, children }: { route: Section; children: Re
   }, [route, routeSub]);
 
   useEffect(() => {
+    if (trayOpen && trayTab === "events") {
+      void useObsStore.getState().load();
+    }
+  }, [trayOpen, trayTab]);
+
+  useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
@@ -74,7 +80,7 @@ export function OrbitalShell({ route, children }: { route: Section; children: Re
   const appVer = capsQ.data?.version || wsVersion || (typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "5.0.0");
   const verLabel = appVer.startsWith("v") ? appVer : `v${appVer}`;
   const rat = !wsConnected ? "OFFLINE" : wsStale ? "STALE" : servingRat || "SEARCH";
-  const failoverRole = failover?.active ? "ACTIVE" : "STANDBY";
+  const failoverRole = failover == null ? "UNKNOWN" : failover.active ? "ACTIVE" : "STANDBY";
 
   async function onSignOut() {
     try {

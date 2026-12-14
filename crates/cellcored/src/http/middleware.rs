@@ -35,6 +35,8 @@ pub(super) fn app_csp(host: Option<&str>) -> HeaderValue {
 }
 
 pub(super) async fn security_headers_middleware(State(ctx): State<HttpCtx>, req: Request, next: Next) -> Response {
+    let started = std::time::Instant::now();
+    let is_api = req.uri().path().starts_with("/api/");
     ctx.app
         .hb_http_ms
         .store(crate::state::mono_ms(), std::sync::atomic::Ordering::Release);
@@ -49,6 +51,9 @@ pub(super) async fn security_headers_middleware(State(ctx): State<HttpCtx>, req:
         .https_redirect_cached
         .load(std::sync::atomic::Ordering::Acquire);
     let mut resp = next.run(req).await;
+    if is_api {
+        crate::obs::perf::record_http_api_request_us(started.elapsed().as_micros().min(u64::MAX as u128) as u64);
+    }
     let static_hit = resp.extensions().get::<StaticHit>().is_some();
     let headers = resp.headers_mut();
     headers.insert(

@@ -449,8 +449,8 @@ use super::*;
         assert!(script.contains("table inet qm_native_nat"));
         assert!(script.contains("oifname \"rmnet_data1\" meta nfproto ipv4 masquerade"));
         assert!(script.contains("oifname \"rmnet_data1\" tcp flags syn / syn,rst tcp option maxseg size set rt mtu"));
-        assert!(script.contains("iifname \"rmnet_data1\" meta nfproto ipv4 tcp flags syn / syn,rst tcp option maxseg size > 1460 tcp option maxseg size set 1460"));
-        assert!(script.contains("iifname \"rmnet_data1\" meta nfproto ipv6 tcp flags syn / syn,rst tcp option maxseg size > 1440 tcp option maxseg size set 1440"));
+        assert!(script.contains("iifname \"rmnet_data1\" meta nfproto ipv4 tcp flags syn / syn,rst tcp option maxseg size > 1432 tcp option maxseg size set 1432"));
+        assert!(script.contains("iifname \"rmnet_data1\" meta nfproto ipv6 tcp flags syn / syn,rst tcp option maxseg size > 1412 tcp option maxseg size set 1412"));
 
         // IPPT with skip_nat=true + T-Mobile 1428 MTU: keeps symmetric v4/v6 MSS clamping active with `> {mss}` guard so smaller VPN SYNs are never clamped upward!
         let ippt_mss = build_native_nat_nft_script_ext("rmnet_data1", false, 1428, false, NatTableMode::Flush).unwrap();

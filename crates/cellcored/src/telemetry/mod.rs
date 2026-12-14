@@ -74,7 +74,8 @@ pub(crate) use poller::{
 };
 #[allow(unused_imports)]
 pub(crate) use poller::{
-    OneLineOutcome, RfRefreshOutcome, RfTier, ThermalPlan, at_error_means_silent,
+    OneLineOutcome, RfRefreshOutcome, RfTier, ThermalPlan, apply_indication_to_modem,
+    at_error_means_silent,
     build_fast_tier_commands, build_telemetry_commands_full, classify_one_line_reply,
     fast_compound_allowed, has_serving_cell, modem_answered, next_rf_tier, parse_identity_value,
     qeng_reports_cell, query_vendor_hal_ca, refresh_modem_snapshot_tiered, rf_refresh_is_recent,

@@ -52,24 +52,49 @@ pub async fn get_network_lan(
     who: Option<axum::Extension<crate::http::AuthCtx>>,
 ) -> Response {
     let native_mode = crate::dataplane::is_native_mode();
-    let cmds = if native_mode {
-        vec![("AT+QCFG=\"usbnet\"".into(), Duration::from_secs(4))]
+    let raw_replies: Vec<String> = if let Some((cached_native, cached_vals)) =
+        super::radio::radio_cache(&ctx.app, |c| c.lan_at_read.clone())
+        && cached_native == native_mode
+    {
+        crate::obs::perf::record_read_cache_hit();
+        cached_vals
     } else {
-        vec![
-            ("AT+QMAP=\"LANIP\"".into(), Duration::from_secs(4)),
-            ("AT+QMAP=\"MPDN_RULE\"".into(), Duration::from_secs(4)),
-            ("AT+QMAP=\"DHCPV4DNS\"".into(), Duration::from_secs(4)),
-            ("AT+QCFG=\"usbnet\"".into(), Duration::from_secs(4)),
-        ]
+        crate::obs::perf::record_read_cache_miss();
+        let epoch_before = super::radio::modem_read_cache_epoch(&ctx.app);
+        let cmds = if native_mode {
+            vec![("AT+QCFG=\"usbnet\"".into(), Duration::from_secs(4))]
+        } else {
+            vec![
+                ("AT+QMAP=\"LANIP\"".into(), Duration::from_secs(4)),
+                ("AT+QMAP=\"MPDN_RULE\"".into(), Duration::from_secs(4)),
+                ("AT+QMAP=\"DHCPV4DNS\"".into(), Duration::from_secs(4)),
+                ("AT+QCFG=\"usbnet\"".into(), Duration::from_secs(4)),
+            ]
+        };
+        let expected_len = cmds.len();
+        let res = ctx.app.smd.exec_batch(cmds, Priority::Interactive).await.ok();
+        let all_ok = res
+            .as_ref()
+            .is_some_and(|v| v.len() == expected_len && v.iter().all(|r| r.as_ref().is_ok_and(|r| r.ok)));
+        let vals: Vec<String> = (0..expected_len)
+            .map(|i| {
+                res.as_ref()
+                    .and_then(|v| v.get(i))
+                    .and_then(|r| r.as_ref().ok())
+                    .map(|r| r.body.clone())
+                    .unwrap_or_default()
+            })
+            .collect();
+        if all_ok {
+            super::radio::radio_cache(&ctx.app, |c| {
+                if c.read_epoch == epoch_before {
+                    c.lan_at_read = Some((native_mode, vals.clone()));
+                }
+            });
+        }
+        vals
     };
-    let res = ctx.app.smd.exec_batch(cmds, Priority::Interactive).await.ok();
-    let get_b = |i: usize| -> String {
-        res.as_ref()
-            .and_then(|v| v.get(i))
-            .and_then(|r| r.as_ref().ok())
-            .map(|r| r.body.clone())
-            .unwrap_or_default()
-    };
+    let get_b = |i: usize| -> String { raw_replies.get(i).cloned().unwrap_or_default() };
 
     let (lan_ip, mpdn_rules, dhcp_dns_raw, usbnet_raw) = if native_mode {
         (resolve_live_lan_ip(None).await, Vec::new(), String::new(), get_b(0))
@@ -1025,6 +1050,7 @@ pub(super) async fn ensure_qcmap_four_wwan_policies() -> Result<(), String> {
 }
 
 pub async fn post_network_lan(State(ctx): State<HttpCtx>, Json(body): Json<NetworkMutateReq>) -> Response {
+    let _inv = super::radio::ReadCacheInvalidateGuard(&ctx.app);
     match body {
         NetworkMutateReq::MpdnRule { slot, mode, mac } => {
             if !(0..=3).contains(&slot) || !(0..=1).contains(&mode) {

@@ -559,6 +559,26 @@ pub fn set_hint(role: Role) -> String {
     format!("result=ok role={} ttl_s={}\n", role.as_str(), cfg.hint_ttl_secs)
 }
 
+pub fn clear_hint() -> String {
+    let now = now_secs();
+    let mono_now = Instant::now();
+    let cfg = lock(&obs().config).failover.clone();
+    let tr = {
+        let mut f = lock(&obs().failover);
+        f.hint = None;
+        let tp = f.throughput.active;
+        let tr = f.apply_decision(tp, now, mono_now, 0, &cfg);
+        ACTIVE.store(f.active, Ordering::Relaxed);
+        tr
+    };
+    if let Some(tr) = tr {
+        emit_transition(tr);
+    } else {
+        broadcast_status();
+    }
+    "result=ok role=clear\n".into()
+}
+
 pub fn status_json() -> serde_json::Value {
     let cfg = lock(&obs().config).failover.clone();
     let episodes = lock(&obs().persisted).failover_episodes;

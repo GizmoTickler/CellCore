@@ -1889,7 +1889,10 @@ pub fn regenerate_ssh_host_keys() -> Result<String, String> {
         rotated.push(algo);
     }
     let _ = run_hardening_cmd("/etc/init.d/dropbear", &["restart"], Duration::from_secs(6));
-    Ok(format!("Regenerated Dropbear host keys ({}) and restarted dropbear", rotated.join(", ")))
+    Ok(format!(
+        "Regenerated Dropbear host keys ({}) and restarted dropbear. Warning: SSH clients pinning this modem's host key (known_hosts) will fail until updated or migrated to the HTTPS failover API (/api/v1/failover/role, /api/v1/failover/recovery).",
+        rotated.join(", ")
+    ))
 }
 
 fn check_air_cipher(phy: &crate::radio_tuning::PhyDiagnostics) -> SecurityCheck {

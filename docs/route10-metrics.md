@@ -1,6 +1,6 @@
 # Upstream Router → Modem Metrics & Failover Hints (`r10-modem-ctl`)
 
-Upstream dual-WAN routers (such as an Alta Route10 or Linux edge gateway) can scrape zero-AT-overhead Prometheus metrics and push deterministic failover-role hints over a forced-command SSH key (`command="/usr/sbin/r10-modem-ctl"` in `authorized_keys`) or over HTTPS (`GET /api/v1/metrics` with a `read` Bearer token).
+Upstream dual-WAN routers (such as an Alta Route10 or Linux edge gateway) can scrape zero-AT-overhead Prometheus metrics, push deterministic failover-role hints, and trigger staged recovery over verified HTTPS (`GET /api/v1/metrics`, `POST /api/v1/failover/role`, `POST /api/v1/failover/recovery` using Bearer tokens — **recommended**), or via legacy forced-command SSH (`command="/usr/sbin/r10-modem-ctl"` in `authorized_keys`).
 
 ---
 
@@ -8,10 +8,10 @@ Upstream dual-WAN routers (such as an Alta Route10 or Linux edge gateway) can sc
 
 | Command | Output | Modem Cost |
 |---|---|---|
-| `status` | 17 baseline RF/WAN keys + 6 proactive PHY capacity / `IPAv5.5` offload keys (+ `maintenance_pause=1` during alignment, LinkWatch recovery, or cell-lock recovery) | Cached daemon state (`0` extra AT commands in native/HAL steady state) |
+| `status` | 19 baseline RF/WAN keys + 6 proactive PHY capacity / `IPAv5.5` offload keys (+ `maintenance_pause=1` during alignment, LinkWatch recovery, or cell-lock recovery) | Cached daemon state (`0` extra AT commands in native/HAL steady state) |
 | `metrics` | Prometheus text exposition (`0.0.4`, `cellcore_*` series) | Read from cached daemon memory (`0` AT commands; exits `1` with empty stdout if unavailable) |
-| `role active` / `role standby` | `result=ok role=<role> ttl_s=180` | None; sets authoritative 180 s failover-role hint |
-| `wan-restart` / `modem-reset` / `reboot` | Recovery status lines | Triggers native QRTR/WDS reconnect (or vendor bearer reset) immediately; never blocked by the UI failover guard |
+| `role active` / `role standby` | `result=ok role=<role> ttl_s=180` (also `POST /api/v1/failover/role` over HTTPS) | None; sets authoritative 180 s failover-role hint (active also triggers an immediate liveness probe) |
+| `wan-restart` / `modem-reset` / `reboot` | Recovery status lines (also `POST /api/v1/failover/recovery` over HTTPS) | Triggers native QRTR/WDS reconnect (or vendor bearer reset) immediately; never blocked by the UI failover guard |
 
 The exact same Prometheus exposition is served at `GET /api/v1/metrics` (authenticated via browser session or a `read` API token), while real-time QoS controllers can subscribe to `GET /api/v1/dataplane/phy-capacity/stream` (`<= 100 ms` SSE).
 
@@ -95,13 +95,20 @@ While failover is active, `cellcored` automatically defers scheduled reboots, ce
 
 ---
 
-## Metric Reference (CellCore v5.1.0)
+## Metric Reference (CellCore v5.5.0)
 
 All series are prefixed `cellcore_` with bounded label cardinality:
 
 | Metric | Type | Labels |
 |---|---|---|
 | `build_info` | gauge | `version` |
+| `process_cpu_seconds_total`, `process_resident_memory_bytes`, `process_open_fds` | counter / gauge | – |
+| `qmi_indications_total` | counter | `type` (`signal`, `sys_info`, `wds_status`, `rf_band`, `ca_info`) |
+| `indication_to_consumer_duration_ms`, `indication_to_consumer_last_ms` | histogram / gauge | `le` / – |
+| `supervisor_pass_duration_ms`, `supervisor_pass_last_ms` | histogram / gauge | `le` / – |
+| `http_api_request_duration_ms`, `http_api_requests_total` | histogram / counter | `le` / – |
+| `reconnect_total`, `reconnect_duration_ms_sum`, `reconnect_duration_last_ms`, `wan_gap_last_ms` | counter / gauge | – |
+| `read_cache_hits_total`, `read_cache_misses_total`, `passive_stall_probes_total` | counter | – |
 | `snapshot_age_seconds`, `cfun`, `registered` | gauge | – |
 | `rsrp_dbm`, `rsrq_db`, `sinr_db`, `antenna_chain_present` | gauge | `chain` (`0`–`3`) |
 | `antenna_active_chains`, `antenna_rsrp_spread_db` | gauge | – |

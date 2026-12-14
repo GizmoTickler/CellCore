@@ -26,6 +26,8 @@ pub const NAS_GET_SYS_INFO: u16 = 0x004D;
 pub const NAS_SYS_INFO_IND: u16 = 0x004E;
 pub const NAS_GET_SIGNAL_INFO: u16 = 0x004F;
 pub const NAS_SIG_INFO_IND: u16 = 0x0051;
+pub const NAS_RF_BAND_INFO_IND: u16 = 0x0066;
+pub const NAS_LTE_CPHY_CA_IND: u16 = 0x0080;
 pub const NAS_GET_TX_RX_INFO: u16 = 0x005A;
 pub const NAS_CONFIG_SIG_INFO2: u16 = 0x0068;
 pub const NAS_GET_LTE_CPHY_CA_INFO: u16 = 0x00AC;
@@ -1569,9 +1571,10 @@ pub fn parse_sig_info_ind(tlvs: &[(u8, Vec<u8>)]) -> SignalInfoSnapshot {
     parse_signal_info_tlvs(tlvs)
 }
 
-/// Enable both `NAS_SYS_INFO_IND` (`0x004E`) and `NAS_SIG_INFO_IND` (`0x0051`)
-/// via `NAS_INDICATION_REGISTER` (`0x0003`), then arm delta reporting via
-/// `NAS_CONFIG_SIG_INFO2` (`0x0068`).
+/// Enable `NAS_SYS_INFO_IND` (`0x004E`), `NAS_SIG_INFO_IND` (`0x0051`), plus
+/// `NAS_RF_BAND_INFO_IND` (`0x0066`) and `NAS_LTE_CPHY_CA_IND` (`0x0080`) when
+/// supported by firmware, via `NAS_INDICATION_REGISTER` (`0x0003`), then arm
+/// delta reporting via `NAS_CONFIG_SIG_INFO2` (`0x0068`).
 pub async fn register_sig_indications(
     client: &dyn QmiClient,
     rsrp_delta_db: u8,
@@ -1580,10 +1583,25 @@ pub async fn register_sig_indications(
     let mut w = TlvWriter::new();
     w.push_u8(0x18, 0x01); // sys_info
     w.push_u8(0x19, 0x01); // sig_info
-    let tlvs = client
+    w.push_u8(0x22, 0x01); // rf_band_info (0x0066)
+    w.push_u8(0x27, 0x01); // lte_cphy_ca_ind (0x0080)
+    let reg_ok = match client
         .rpc(NAS_INDICATION_REGISTER, w.finish(), Duration::from_secs(3))
-        .await?;
-    check_result_tlv(&tlvs)?;
+        .await
+    {
+        Ok(tlvs) => check_result_tlv(&tlvs).is_ok(),
+        Err(_) => false,
+    };
+    if !reg_ok {
+        // Fallback to baseline sys_info + sig_info if firmware rejects extended TLVs.
+        let mut w_min = TlvWriter::new();
+        w_min.push_u8(0x18, 0x01);
+        w_min.push_u8(0x19, 0x01);
+        let tlvs = client
+            .rpc(NAS_INDICATION_REGISTER, w_min.finish(), Duration::from_secs(3))
+            .await?;
+        check_result_tlv(&tlvs)?;
+    }
     config_sig_info2(client, rsrp_delta_db, snr_delta_db).await
 }
 

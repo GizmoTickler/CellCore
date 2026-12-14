@@ -61,6 +61,11 @@ const IFLA_MTU_ATTR: u16 = 4;
 const IFLA_LINK_ATTR: u16 = 5;
 const IFLA_MASTER_ATTR: u16 = 10;
 const IFLA_LINKINFO_ATTR: u16 = 18;
+const IFLA_NUM_TX_QUEUES_ATTR: u16 = 31;
+/// Qualcomm `stmfd` expects multi-TX-queue `rmnet_data*` devices (vendor `rmnet_data15/16`
+/// use `numtxqueues 31`). Leaving the kernel default of 1 triggers `rmnet_core: invalid txqueue`
+/// netlink retries at ~6 Hz (60 syslog lines/s from `qms` + `LOWI`).
+pub const RMNET_DEFAULT_TX_QUEUES: u32 = 31;
 const IFLA_INFO_KIND_ATTR: u16 = 1;
 const IFLA_INFO_DATA_ATTR: u16 = 2;
 const IFLA_RMNET_MUX_ID_ATTR: u16 = 1;
@@ -859,6 +864,7 @@ pub(crate) fn build_create_rmnet_link_msg(parent_ifindex: i32, iface: &str, mux_
     ifname.extend_from_slice(iface.as_bytes());
     ifname.push(0);
     b.push_attr(IFLA_IFNAME_ATTR, &ifname);
+    b.push_u32(IFLA_NUM_TX_QUEUES_ATTR, RMNET_DEFAULT_TX_QUEUES);
 
     // Preserve factory rmnet_ipa0 hardware QMAPv5 flags untouched (never inject
     // software IFLA_RMNET_FLAGS on embedded rmnet_ipa0 children).

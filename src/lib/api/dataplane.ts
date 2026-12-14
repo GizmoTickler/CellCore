@@ -178,6 +178,10 @@ export const saveDataUsageAlerts = (body: Record<string, unknown>) => apiPostJso
 
 export const getFailover = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/failover");
 export const saveFailoverConfig = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/failover/config", body);
+export const setFailoverRole = (role: "active" | "standby" | "clear") =>
+  apiPostJson<Record<string, unknown>>("/api/v1/failover/role", { role });
+export const triggerFailoverRecovery = (action: "wan-restart" | "modem-reset" | "reboot") =>
+  apiPostJson<Record<string, unknown>>("/api/v1/failover/recovery", { action });
 
 // Pure-Rust atomic nftables firewall (/api/v1/dataplane/firewall*)
 export const getDataplaneFirewall = () => apiFetch<FirewallResponse>("/api/v1/dataplane/firewall");

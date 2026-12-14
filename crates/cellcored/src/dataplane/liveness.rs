@@ -26,6 +26,75 @@ pub(super) const LIVENESS_ZOMBIE_THRESHOLD: u8 = 3;
 pub(super) const LIVENESS_ZOMBIE_MIN_STREAK_FAILOVER_MS: u64 = 30_000;
 pub(super) const LIVENESS_ZOMBIE_MIN_STREAK_STANDBY_MS: u64 = 60_000;
 pub(super) const WDS_STATS_POLL_INTERVAL_MS: u64 = 30_000;
+/// Passive stall detector window: if TX advances by >= 10 packets while RX is flat
+/// over >= 5 s, fire an immediate active liveness probe (15 s cooldown between triggers).
+pub(super) const PASSIVE_STALL_CHECK_MS: u64 = 5_000;
+pub(super) const PASSIVE_STALL_MIN_TX_PKTS: u64 = 10;
+pub(super) const PASSIVE_STALL_COOLDOWN_MS: u64 = 15_000;
+
+/// Passive TX-advancing / RX-flat dead-session detector backed by sysfs packet counters.
+#[derive(Debug, Default)]
+pub(crate) struct PassiveStallDetector {
+    last_tx: Option<u64>,
+    last_rx: Option<u64>,
+    last_sample_ms: u64,
+    last_trigger_ms: u64,
+}
+
+impl PassiveStallDetector {
+    /// Observe `(tx_packets, rx_packets)` at `now_ms`. Returns `true` when TX is
+    /// advancing while RX is completely flat across `>= PASSIVE_STALL_CHECK_MS`.
+    pub(crate) fn observe(&mut self, tx_pkts: u64, rx_pkts: u64, now_ms: u64) -> bool {
+        let Some((prev_tx, prev_rx)) = self.last_tx.zip(self.last_rx) else {
+            self.last_tx = Some(tx_pkts);
+            self.last_rx = Some(rx_pkts);
+            self.last_sample_ms = now_ms;
+            return false;
+        };
+        if now_ms.saturating_sub(self.last_sample_ms) < PASSIVE_STALL_CHECK_MS {
+            return false;
+        }
+        let dtx = tx_pkts.saturating_sub(prev_tx);
+        let drx = rx_pkts.saturating_sub(prev_rx);
+        self.last_tx = Some(tx_pkts);
+        self.last_rx = Some(rx_pkts);
+        self.last_sample_ms = now_ms;
+        if dtx >= PASSIVE_STALL_MIN_TX_PKTS
+            && drx == 0
+            && (self.last_trigger_ms == 0
+                || now_ms.saturating_sub(self.last_trigger_ms) >= PASSIVE_STALL_COOLDOWN_MS)
+        {
+            self.last_trigger_ms = now_ms;
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.last_tx = None;
+        self.last_rx = None;
+        self.last_sample_ms = 0;
+    }
+}
+
+/// Read `(tx_packets, rx_packets)` for `iface` from `/sys/class/net/<iface>/statistics/*`.
+pub(super) fn read_iface_pkt_counters(iface: &str) -> Option<(u64, u64)> {
+    let tx = std::fs::read_to_string(crate::paths::p(&format!(
+        "/sys/class/net/{iface}/statistics/tx_packets"
+    )))
+    .ok()?
+    .trim()
+    .parse::<u64>()
+    .ok()?;
+    let rx = std::fs::read_to_string(crate::paths::p(&format!(
+        "/sys/class/net/{iface}/statistics/rx_packets"
+    )))
+    .ok()?
+    .trim()
+    .parse::<u64>()
+    .ok()?;
+    Some((tx, rx))
+}
 
 /// Pure state transition for per-family active liveness probes.
 /// `streak_ms` is how long the current failure streak has lasted (0 for its first
@@ -471,5 +540,26 @@ pub(super) fn fold_liveness_verdicts(
         }
     }
     zombie
+}
+
+#[cfg(test)]
+mod stall_tests {
+    use super::*;
+
+    #[test]
+    fn passive_stall_detector_triggers_on_tx_advancing_rx_flat_with_cooldown() {
+        let mut d = PassiveStallDetector::default();
+        assert!(!d.observe(100, 200, 1_000));
+        // Too soon (< 5000 ms)
+        assert!(!d.observe(120, 200, 4_000));
+        // Healthy traffic (RX advancing too)
+        assert!(!d.observe(130, 205, 6_500));
+        // TX advances by 12, RX flat across >= 5 s -> trigger!
+        assert!(d.observe(142, 205, 12_000));
+        // Inside 15 s cooldown -> suppressed
+        assert!(!d.observe(160, 205, 18_000));
+        // Past 15 s cooldown -> triggers again
+        assert!(d.observe(175, 205, 27_500));
+    }
 }
 

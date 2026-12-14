@@ -39,7 +39,10 @@ pub(crate) use diagnostics::{build_diagnostics_snapshot, registration_row};
 #[allow(unused_imports)]
 pub(crate) use network::repair_qcmap_wwan_uci_for_existing_xml_profiles;
 #[allow(unused_imports)]
-pub(crate) use radio::{parse_mode_pref, parse_nr5g_disable, qnwlock_is_unlocked, read_radio_fields};
+pub(crate) use radio::{
+    ReadCacheInvalidateGuard, invalidate_modem_read_caches, modem_read_cache_epoch,
+    parse_mode_pref, parse_nr5g_disable, qnwlock_is_unlocked, radio_cache, read_radio_fields,
+};
 
 #[cfg(test)]
 use auth::{SETUP_CACHE_COMPLETE, SETUP_CACHE_REQUIRED, setup_required_from};

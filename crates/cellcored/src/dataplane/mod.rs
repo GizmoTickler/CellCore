@@ -140,7 +140,9 @@ pub const DATAPLANE_CONFIG_PATH: &str = "/etc/cellcore/dataplane.json";
 pub const NATIVE_STATE_PATH: &str = "/var/run/cellcore-native-state.json";
 pub const CONFIRM_NATIVE: &str = "NATIVE";
 const NATIVE_WDS_START_TIMEOUT: Duration = Duration::from_secs(30);
-const QMI_IND_DEBOUNCE_WINDOW: Duration = Duration::from_millis(300);
+/// Coalesce back-to-back QMI indications during a drop/handover burst before running
+/// a reconnect pass (shortened in v5.5 from 300 ms to 50 ms for faster clean-drop recovery).
+const QMI_IND_DEBOUNCE_WINDOW: Duration = Duration::from_millis(50);
 
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -595,7 +597,16 @@ pub struct PersistedNativeState {
     pub baseline_sysctls: Vec<(String, String)>,
     pub baseline_irq_affinities: HashMap<String, String>,
     pub baseline_ethtool_features: HashMap<String, EthtoolGroFeatures>,
+    /// Preserved across hitless restarts so WAN session uptime and live kernel state survive upgrades.
+    pub connected_since_epoch: Option<u64>,
+    pub last_v4_ip: Option<String>,
+    pub last_v6_ip: Option<String>,
 }
+
+/// Created by `prerm` on package removal (`opkg remove`) so `cellcored` tears down
+/// native mode and restores vendor QCMAP/netmgrd on exit instead of a hitless handoff.
+pub(super) const HITLESS_TEARDOWN_MARKER: &str = "/tmp/cellcore/teardown-on-stop";
+static IMMEDIATE_LIVENESS_PROBE: AtomicBool = AtomicBool::new(false);
 
 static HUB: OnceLock<Arc<DataplaneHub>> = OnceLock::new();
 static NATIVE_STATE_LOCK: Mutex<()> = Mutex::new(());
@@ -795,6 +806,15 @@ pub fn request_native_firewall_heal() {
 /// traffic edge so `0x005A` (`in_traffic`), `0x00D2` (`rrc_state`), and `0x0133`
 /// (`cqi_info`) refresh without waiting for the 15 s idle timer.
 pub fn notify_radio_poll() {
+    if let Some(h) = HUB.get() {
+        h.wake.notify_one();
+    }
+}
+
+/// Request an immediate active liveness probe (e.g. when a backup router signals
+/// failover `role active` over HTTPS) so a dead standby session is caught in seconds.
+pub fn trigger_immediate_liveness_probe() {
+    IMMEDIATE_LIVENESS_PROBE.store(true, Ordering::Release);
     if let Some(h) = HUB.get() {
         h.wake.notify_one();
     }

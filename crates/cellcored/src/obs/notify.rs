@@ -580,21 +580,48 @@ async fn send_ntfy(s: &NtfySink, n: &Notice) -> Result<(), String> {
     curl_post(&base, &headers, &ntfy_body(n, &topic)).await
 }
 
-/// Send to every enabled sink (or only `only`); returns per-sink results.
+/// Send to every enabled sink (or only `only`); retries once after 2 s on transient failure
+/// during background event delivery so brief radio handovers do not drop alerts.
 pub async fn dispatch(cfg: &NotifyConfig, n: &Notice, only: Option<&str>) -> Vec<(&'static str, Result<(), String>)> {
     let host = hostname();
     let version = env!("CARGO_PKG_VERSION");
+    let allow_retry = only.is_none();
     let mut res = Vec::new();
     let want = |s: &str, enabled: bool| only.map_or(enabled, |o| o == s);
     if want("email", cfg.email.enabled) {
-        res.push(("email", send_email(n, &host).await));
+        let mut r = send_email(n, &host).await;
+        if r.is_err() && allow_retry {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            r = send_email(n, &host).await;
+        }
+        res.push(("email", r));
     }
     if want("webhook", cfg.webhook.enabled) {
-        let r = if cfg.webhook.url.is_empty() { Err("Webhook URL is not set".into()) } else { send_webhook(&cfg.webhook, n, &host, version).await };
+        let r = if cfg.webhook.url.is_empty() {
+            Err("Webhook URL is not set".into())
+        } else {
+            let first = send_webhook(&cfg.webhook, n, &host, version).await;
+            if first.is_err() && allow_retry {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                send_webhook(&cfg.webhook, n, &host, version).await
+            } else {
+                first
+            }
+        };
         res.push(("webhook", r));
     }
     if want("ntfy", cfg.ntfy.enabled) {
-        let r = if cfg.ntfy.url.is_empty() { Err("ntfy URL is not set".into()) } else { send_ntfy(&cfg.ntfy, n).await };
+        let r = if cfg.ntfy.url.is_empty() {
+            Err("ntfy URL is not set".into())
+        } else {
+            let first = send_ntfy(&cfg.ntfy, n).await;
+            if first.is_err() && allow_retry {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                send_ntfy(&cfg.ntfy, n).await
+            } else {
+                first
+            }
+        };
         res.push(("ntfy", r));
     }
     let mut rt = lock(&obs().notify);

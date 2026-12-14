@@ -2,7 +2,7 @@
 
 <div align="center">
   <h3>Vendor-neutral static Rust cellular carrier-edge appliance (<code>cellcored</code>) &amp; React 19 Orbital Glass Studio v2 SPA</h3>
-  <p>Zero-OpenWrt, LuCI-free single-binary <code>aarch64-unknown-linux-musl</code> daemon (<code>&lt;= 14 MiB</code> VmRSS) and <code>.br</code>-only web console (<code>&lt; 400 KiB</code> flash) for <strong>Quectel (<code>RM551E-GL</code>, <code>RM550V</code>, <code>RM520N-GL</code>)</strong> and <strong>Fibocom (<code>FM190W-GL</code>, <code>FG190W</code>, <code>FM160</code>)</strong> Qualcomm <strong>SDX75 / X72 / X65</strong> Linux modems across <strong>OpenWrt (<code>procd</code>)</strong> and <strong>Yocto OpenLinux (<code>systemd</code> / <code>SysVinit</code>)</strong>.</p>
+  <p>Zero-OpenWrt, LuCI-free single-binary <code>aarch64-unknown-linux-musl</code> daemon (<code>&lt;= 14 MiB</code> VmRSS) and <code>.br</code>-only web console (<code>&lt; 400 KiB</code> flash) built and hardware-verified for <strong>Quectel <code>RM551E-GL</code></strong> (Qualcomm <strong>SDX75</strong> OpenWrt), with experimental HAL scaffolding for other QMI/Linux modems.</p>
 </div>
 
 ---
@@ -60,7 +60,9 @@ curl -fsSLo /tmp/install.sh https://raw.githubusercontent.com/GizmoTickler/CellC
 echo "870f950b77df53f557538b34d03a599bd951f615831c50da34d58fa562bfdd7c  install.sh" | (cd /tmp && sha256sum -c -) && sh /tmp/install.sh
 ```
 
-The SHA-256 above is that of `install.sh` in this commit (CI fails when they differ); each release's notes carry the same value. To install a specific release, replace `main` in the URL with its tag (e.g. `v5.1.0-1`) and use the hash from that release's notes.
+The SHA-256 above is that of `install.sh` in this commit (CI fails when they differ); each release's notes carry the same value. To install a specific release, replace `main` in the URL with its tag (e.g. `v5.5.0-1`) and use the hash from that release's notes.
+
+> **External network calls:** Built-in speed tests contact Cloudflare/M-Lab endpoints on demand, Tower Finder queries `opencellid.org` / `beacondb.net` with serving cell IDs when invoked, and the signed-feed OTA checker polls the configured feed manifest every 6 hours. See [`docs/API.md`](docs/API.md) for the HTTP API contract and stability policy.
 
 `install.sh` trusts nothing it downloads. On `opkg` targets it writes the embedded CellCore feed public key, turns on `option check_signature`, verifies `Packages.sig` with `usign`, installs the exact SHA-256-pinned `.ipk`, waits for `cellcored` to report healthy, and stages the rescue copy under `/etc/cellcore-rescue/`. On Yocto OpenLinux (`systemd` / `SysVinit`) targets without `opkg`, use the signed universal bundle (`cellcore-<ver>-aarch64-musl.tar.gz`) via `install.sh` or `cellctl upgrade --bundle`.
 
@@ -104,11 +106,11 @@ bash scripts/tests/test-release.sh && bash scripts/tests/test-install.sh && bash
 A release builds and signs both `sdxpinn-cellcore_<ver>_sdxpinn.ipk` and `cellcore-<ver>-aarch64-musl.tar.gz` once, publishes to the **staging** feed, verifies on the QA modem, and only then publishes to **production** (`main/feed`):
 
 ```bash
-scripts/release.sh build   5.1.0-1          # tests, audits, cross build, .ipk + .tar.gz, sign, local commit
-scripts/release.sh publish staging 5.1.0-1  # push to staging branch, wait for signed feed URL
-scripts/release.sh deploy  staging 5.1.0-1  # upgrade QA modem, wait for 5-probe health verification
-scripts/release.sh publish production 5.1.0-1
-scripts/release.sh deploy  production 5.1.0-1
+scripts/release.sh build   5.5.0-1          # tests, audits, cross build, .ipk + .tar.gz, sign, local commit
+scripts/release.sh publish staging 5.5.0-1  # push to staging branch, wait for signed feed URL
+scripts/release.sh deploy  staging 5.5.0-1  # upgrade QA modem, wait for 5-probe health verification
+scripts/release.sh publish production 5.5.0-1
+scripts/release.sh deploy  production 5.5.0-1
 ```
 
 See **[`docs/RELEASING.md`](docs/RELEASING.md)** for release gates and GitHub Release publishing, and **[`feed/PROVENANCE.md`](feed/PROVENANCE.md)** for signing provenance.
@@ -120,10 +122,10 @@ cellctl status                                           # one-screen RF, bearer
 cellctl phy-capacity --json                              # live DL/UL PHY ceiling, pre-congestion & IPAv5.5 offload posture
 cellctl esim list --json                                 # GSMA SGP.22 eUICC profiles over QMI_UIM
 cellctl wg --json                                        # kernel WireGuard wg0..wg3 tunnel status via NETLINK_GENERIC
-cellctl verify --expect-version 5.1.0-1 --expect-wan 1   # daemon answers healthy on expected version with active WAN
+cellctl verify --expect-version 5.5.0-1 --expect-wan 1   # daemon answers healthy on expected version with active WAN
 cellctl upgrade --check                                  # verify signed feed, show offered .ipk / bundle versions
 cellctl upgrade --yes                                    # health-gated upgrade (auto-rolls back on probe failure)
-cellctl upgrade --bundle /tmp/cellcore-5.1.0-1-aarch64-musl.tar.gz --yes
+cellctl upgrade --bundle /tmp/cellcore-5.5.0-1-aarch64-musl.tar.gz --yes
 cellctl upgrade --yes --allow-downgrade --version <N-1>  # verified downgrade to retained N-1 release
 ```
 

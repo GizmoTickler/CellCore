@@ -9,15 +9,15 @@ if [ "${PKG_UPGRADE:-0}" = "1" ] || [ "${1:-}" = "upgrade" ]; then
 fi
 
 if [ "$is_upgrade" -eq 0 ]; then
-    # On actual removal (while /usr/bin/cellctl is still present), restore stock WAN dataplane.
+    # On actual removal (while /usr/bin/cellctl is still present), request full teardown
+    # and restore stock WAN dataplane.
+    mkdir -p /tmp/cellcore 2>/dev/null || true
+    touch /tmp/cellcore/teardown-on-stop 2>/dev/null || true
     if [ -x /usr/bin/cellctl ]; then
         /usr/bin/cellctl dataplane-restore 2>/dev/null || true
     fi
-fi
-
-if [ -x /etc/init.d/cellcored ]; then
-    /etc/init.d/cellcored stop 2>/dev/null || true
-    if [ "$is_upgrade" -eq 0 ]; then
+    if [ -x /etc/init.d/cellcored ]; then
+        /etc/init.d/cellcored stop 2>/dev/null || true
         /etc/init.d/cellcored disable 2>/dev/null || true
     fi
 fi

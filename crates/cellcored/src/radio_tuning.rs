@@ -740,6 +740,11 @@ pub(crate) fn parse_csi(body: &str, key: &str) -> Option<CsiMetrics> {
     if !(0..=31).contains(&vals[0]) || !(0..=8).contains(&vals[1]) || !(0..=15).contains(&vals[2]) {
         return None;
     }
+    // Baseband reports all zeros (or RI=0 + CQI=0) when no active CSI report exists
+    // (e.g., RRC idle); omit rather than exporting bogus zeros as measurements.
+    if vals[1] == 0 && vals[2] == 0 {
+        return None;
+    }
     Some(CsiMetrics {
         mcs: vals[0],
         ri: vals[1],
@@ -1899,7 +1904,6 @@ pub struct TuningQuery {
     pub refresh: Option<u8>,
 }
 
-const TUNING_CACHE_TTL: Duration = Duration::from_secs(20);
 
 /// Which fields a keep-or-revert trial covers (`covered`) and which it
 /// refuses (`notCovered`), for the console to say so next to the fields.
@@ -1910,10 +1914,13 @@ fn trial_coverage() -> serde_json::Value {
 
 pub async fn get_tuning(State(ctx): State<HttpCtx>, Query(q): Query<TuningQuery>) -> Response {
     let force_refresh = q.refresh.unwrap_or(0) != 0;
+    let cur_epoch = crate::handlers::modem_read_cache_epoch(&ctx.app);
+    let cached_epoch = crate::handlers::radio_cache(&ctx.app, |c| c.tuning_epoch);
     if !force_refresh
-        && let Some((tuning, phy, ts)) = ctx.app.tuning_cache.read().await.as_ref()
-        && ts.elapsed() < TUNING_CACHE_TTL
+        && cached_epoch == cur_epoch
+        && let Some((tuning, phy, _ts)) = ctx.app.tuning_cache.read().await.as_ref()
     {
+        crate::obs::perf::record_read_cache_hit();
         return Json(serde_json::json!({
             "status": "ok",
             "tuning": tuning,
@@ -1923,10 +1930,17 @@ pub async fn get_tuning(State(ctx): State<HttpCtx>, Query(q): Query<TuningQuery>
         }))
         .into_response();
     }
+    crate::obs::perf::record_read_cache_miss();
+    let epoch_before = crate::handlers::modem_read_cache_epoch(&ctx.app);
     let Ok((tuning, phy)) = read_tuning_snapshot(&ctx.app).await else {
         return bad_gateway("AT queue error", Vec::new());
     };
     *ctx.app.tuning_cache.write().await = Some((tuning.clone(), phy.clone(), Instant::now()));
+    crate::handlers::radio_cache(&ctx.app, |c| {
+        if c.read_epoch == epoch_before {
+            c.tuning_epoch = epoch_before;
+        }
+    });
     Json(serde_json::json!({
         "status": "ok",
         "tuning": tuning,
@@ -2626,6 +2640,7 @@ pub async fn post_tuning(
     State(ctx): State<HttpCtx>,
     Json(req): Json<RadioTuningHttpPatch>,
 ) -> Response {
+    let _inv = crate::handlers::ReadCacheInvalidateGuard(&ctx.app);
     let (patch, sar_lock_zero, ask) = match req.split() {
         Ok(v) => v,
         Err(msg) => return bad(msg),
@@ -2742,6 +2757,7 @@ mod tests {
 
         assert_eq!(phy.nr5g_csi, Some(CsiMetrics { mcs: 21, ri: 4, cqi: 15, pmi: 7 }));
         assert_eq!(parse_csi(r#"+QNWCFG: "nr5g_csi",255,255,255,255"#, "nr5g_csi"), None);
+        assert_eq!(parse_csi(r#"+QNWCFG: "nr5g_csi",0,0,0,0"#, "nr5g_csi"), None);
         assert_eq!(phy.lte_csi, None);
         assert_eq!(phy.nr5g_mimo_layers, Some(2));
         assert_eq!(parse_mimo_layers(r#"+QNWCFG: "nr5g_mimo_layers",4"#), Some(4));

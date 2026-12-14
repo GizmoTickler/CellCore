@@ -22,6 +22,7 @@ pub mod events;
 pub mod failover;
 pub mod metrics;
 pub mod notify;
+pub mod perf;
 pub mod usage_cycle;
 
 mod api;

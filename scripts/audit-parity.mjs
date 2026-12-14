@@ -291,8 +291,8 @@ if (existsSync(DIST)) {
   const brTotal = distFiles
     .filter((f) => f.endsWith(".br") || f.endsWith(".html") || f.endsWith(".woff2"))
     .reduce((acc, f) => acc + statSync(f).size, 0);
-  if (brTotal > 450 * 1024) {
-    failures.push(`Staged .br + static asset budget exceeded (${(brTotal / 1024).toFixed(1)} KiB > 450 KiB)`);
+  if (brTotal > 400 * 1024) {
+    failures.push(`Staged .br + static asset budget exceeded (${(brTotal / 1024).toFixed(1)} KiB > 400 KiB)`);
   }
 }
 
