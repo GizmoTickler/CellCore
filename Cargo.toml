@@ -25,6 +25,10 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.h2]
 opt-level = 3
+[profile.release.package.httparse]
+opt-level = 3
+[profile.release.package.memchr]
+opt-level = 3
 [profile.release.package.serde]
 opt-level = 3
 [profile.release.package.serde_json]

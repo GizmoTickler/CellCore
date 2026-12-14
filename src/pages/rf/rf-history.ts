@@ -1,6 +1,6 @@
 import type { SignalHistoryPoint } from "@/types/cellcore";
 
-export type ScopeWindow = "180s" | "15m" | "1h" | "24h";
+export type ScopeWindow = "180s" | "15m" | "1h";
 
 export interface WindowMeta {
   id: ScopeWindow;
@@ -12,9 +12,8 @@ export interface WindowMeta {
 
 export const SCOPE_WINDOWS: readonly WindowMeta[] = [
   { id: "180s", label: "180s Live (1s)", short: "180s", ms: 180_000, bucketMs: 1_000 },
-  { id: "15m", label: "15m", short: "15m", ms: 15 * 60_000, bucketMs: 5_000 },
-  { id: "1h", label: "1h", short: "1h", ms: 60 * 60_000, bucketMs: 20_000 },
-  { id: "24h", label: "24h", short: "24h", ms: 24 * 60 * 60_000, bucketMs: 300_000 },
+  { id: "15m", label: "15m (local)", short: "15m", ms: 15 * 60_000, bucketMs: 5_000 },
+  { id: "1h", label: "1h (local)", short: "1h", ms: 60 * 60_000, bucketMs: 20_000 },
 ] as const;
 
 export interface CombinedRfSample {
@@ -28,19 +27,16 @@ export interface CombinedRfSample {
 const STORAGE_KEY = "cellcore-rf-history-v1";
 const MAX_STORED_SAMPLES = 720;
 const MIN_RECORD_GAP_MS = 5_000;
-const DAY_MS = 24 * 60 * 60_000;
+const HISTORY_RETENTION_MS = 60 * 60_000;
 
 export function normalizeTsMs(ts: number): number {
   return ts < 1e12 ? ts * 1000 : ts;
 }
 
-export function formatSampleTime(ts: number, windowId: ScopeWindow): string {
+export function formatSampleTime(ts: number, _windowId: ScopeWindow): string {
   const ms = normalizeTsMs(ts);
   const d = new Date(ms);
   if (Number.isNaN(d.getTime())) return "--:--";
-  if (windowId === "24h") {
-    return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
-  }
   return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
 }
 
@@ -62,7 +58,7 @@ export function loadStoredRfHistory(): CombinedRfSample[] {
     if (!raw) return [];
     const parsed = JSON.parse(raw) as unknown;
     if (!Array.isArray(parsed)) return [];
-    const cutoff = Date.now() - DAY_MS;
+    const cutoff = Date.now() - HISTORY_RETENTION_MS;
     return parsed
       .filter((x): x is CombinedRfSample => Boolean(x && typeof x === "object" && typeof (x as CombinedRfSample).ts === "number"))
       .filter((x) => normalizeTsMs(x.ts) >= cutoff)
@@ -79,7 +75,7 @@ export function recordStoredRfSample(
   if (!sample) return existing;
   const last = existing[existing.length - 1];
   if (last && sample.ts - last.ts < MIN_RECORD_GAP_MS) return existing;
-  const cutoff = sample.ts - DAY_MS;
+  const cutoff = sample.ts - HISTORY_RETENTION_MS;
   const next = [...existing.filter((x) => x.ts >= cutoff), sample].slice(-MAX_STORED_SAMPLES);
   try {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));

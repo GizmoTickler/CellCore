@@ -893,78 +893,23 @@ pub(crate) fn parse_ipa_eth_stats(stats_text: &str) -> (Option<u64>, Option<u64>
         if trimmed.is_empty() {
             continue;
         }
-        let extract_val = |prefix: &str| -> Option<u64> {
-            let rest = trimmed.strip_prefix(prefix)?;
-            let val_str = rest
-                .trim_start_matches(|c: char| c == ':' || c == '=' || c.is_whitespace())
-                .split_whitespace()
-                .next()?;
-            val_str.parse::<u64>().ok()
+        let Some((lhs, rhs)) = trimmed.split_once([':', '=']) else {
+            continue;
         };
-        if let Some(v) = extract_val("IPA_CLIENT_RTK_ETHERNET_CONS_RingUtilCount") {
-            cons_util = Some(v);
-        } else if let Some(v) = extract_val("IPA_CLIENT_RTK_ETHERNET_PROD_RingUtilCount") {
-            prod_util = Some(v);
+        let key = lhs.trim();
+        let Some(val) = rhs.split_whitespace().next().and_then(|v| v.parse::<u64>().ok()) else {
+            continue;
+        };
+        if key.ends_with("ETHERNET_CONS_RingUtilCount") {
+            cons_util = Some(val);
+        } else if key.ends_with("ETHERNET_PROD_RingUtilCount") {
+            prod_util = Some(val);
         }
     }
     (cons_util, prod_util)
 }
 
-/// Count active hardware routing or NAT rules in `/sys/kernel/debug/ipa/{ip4_rt,ip4_nat,ip6_rt}`.
-pub(crate) fn parse_ipa_table_rule_count(table_text: &str) -> u32 {
-    let mut count = 0u32;
-    for line in table_text.lines() {
-        let t = line.trim();
-        if t.is_empty() {
-            continue;
-        }
-        let lower = t.to_ascii_lowercase();
-        if lower.starts_with("===")
-            || lower.starts_with("---")
-            || lower.contains("no entries")
-            || lower.contains("no nat")
-            || lower.contains("table is empty")
-            || lower == "empty"
-            || lower.starts_with("0 entries")
-            || lower.starts_with("total entries: 0")
-            || lower.starts_with("num_entries: 0")
-        {
-            continue;
-        }
-        let has_rule_token = lower.contains("rule_idx")
-            || lower.contains("tbl_idx")
-            || lower.contains("priv_ip")
-            || lower.contains("pub_ip")
-            || lower.contains("dst_ip")
-            || lower.contains("target_ip")
-            || lower.contains("nat_entry")
-            || lower.contains("hdl:")
-            || lower.contains("hdl=")
-            || t.split_whitespace().any(|tok| {
-                let cleaned = tok
-                    .trim_matches(|c: char| matches!(c, ',' | ';' | '[' | ']' | '(' | ')'))
-                    .split('/')
-                    .next()
-                    .unwrap_or("");
-                cleaned.parse::<std::net::Ipv4Addr>().is_ok()
-                    || (cleaned.contains(':') && cleaned.parse::<std::net::Ipv6Addr>().is_ok())
-            });
-        if has_rule_token {
-            count = count.saturating_add(1);
-        }
-    }
-    count
-}
-
-/// Detect whether `/sys/kernel/debug/ipa/ip4_rt`, `/sys/kernel/debug/ipa/ip4_nat`, or
-/// `/sys/kernel/debug/ipa/ip6_rt` contains at least one active hardware routing or NAT rule.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn parse_ipa_table_has_rules(table_text: &str) -> bool {
-    parse_ipa_table_rule_count(table_text) > 0
-}
-
 /// Parse `/sys/kernel/debug/ipa/active_clients` returning active IPA hardware client count.
-#[allow(dead_code)]
 pub(crate) fn parse_ipa_active_clients(text: &str) -> u32 {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -1004,14 +949,104 @@ pub(crate) fn parse_ipa_active_clients(text: &str) -> u32 {
     count
 }
 
-/// Sum hardware packet counters from `/sys/kernel/debug/ipa/hw_stats/*` file contents.
-#[allow(dead_code)]
+fn canonical_tethering_endpoint(raw: &str) -> &str {
+    let ep = raw.trim();
+    if ep.contains("ETHERNET") {
+        if ep.ends_with("_PROD") {
+            "ETHERNET_PROD"
+        } else if ep.ends_with("_CONS") {
+            "ETHERNET_CONS"
+        } else {
+            "ETHERNET"
+        }
+    } else {
+        ep
+    }
+}
+
+/// Parse `/sys/kernel/debug/ipa/hw_stats/tethering` into deduplicated offloaded packet totals.
+///
+/// On Qualcomm SDX75 IPAv5.5, `ETHERNET`, `AQC_ETHERNET`, and `RTK_ETHERNET` blocks alias
+/// the same hardware counter slot; grouping by canonical endpoint pair and taking the max
+/// avoids triple-counting the same forwarded packets.
+pub(crate) fn parse_ipa_tethering_packets(text: &str) -> u64 {
+    let mut pair_pkts: HashMap<(String, String), u64> = HashMap::new();
+    let mut cur_pair: Option<(String, String)> = None;
+    let mut cur_pkts = 0u64;
+
+    let flush = |pair: &mut Option<(String, String)>, pkts: &mut u64, map: &mut HashMap<(String, String), u64>| {
+        if let Some(key) = pair.take() {
+            let entry = map.entry(key).or_insert(0);
+            if *pkts > *entry {
+                *entry = *pkts;
+            }
+        }
+        *pkts = 0;
+    };
+
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            flush(&mut cur_pair, &mut cur_pkts, &mut pair_pkts);
+            continue;
+        }
+        if let Some((src, dst_raw)) = t.split_once("->") {
+            flush(&mut cur_pair, &mut cur_pkts, &mut pair_pkts);
+            let dst = dst_raw.trim_end_matches(':').trim();
+            cur_pair = Some((
+                canonical_tethering_endpoint(src).to_string(),
+                canonical_tethering_endpoint(dst).to_string(),
+            ));
+            continue;
+        }
+        let lower = t.to_ascii_lowercase();
+        if (lower.starts_with("num_ipv4_pkts") || lower.starts_with("num_ipv6_pkts"))
+            && let Some((_, rhs)) = t.split_once([':', '='])
+            && let Some(tok) = rhs.split_whitespace().next()
+            && let Ok(n) = tok.parse::<u64>()
+        {
+            cur_pkts = cur_pkts.saturating_add(n);
+        }
+    }
+    flush(&mut cur_pair, &mut cur_pkts, &mut pair_pkts);
+    pair_pkts.values().copied().fold(0u64, u64::saturating_add)
+}
+
+/// Parse `/sys/kernel/debug/ipa/stats` for `(hw_tx, sw_tx)` packet counters.
+pub(crate) fn parse_ipa_core_stats(text: &str) -> (Option<u64>, Option<u64>) {
+    let mut hw_tx = None;
+    let mut sw_tx = None;
+    for line in text.lines() {
+        let t = line.trim();
+        let Some((lhs, rhs)) = t.split_once('=') else {
+            continue;
+        };
+        let Ok(n) = rhs.trim().parse::<u64>() else {
+            continue;
+        };
+        match lhs.trim() {
+            "hw_tx" => hw_tx = Some(n),
+            "sw_tx" => sw_tx = Some(n),
+            _ => {}
+        }
+    }
+    (hw_tx, sw_tx)
+}
+
+/// Sum hardware packet counters from `/sys/kernel/debug/ipa/hw_stats/tethering` (preferred)
+/// or fallback `hw_stats/*` files without reading table dump nodes (`ip4_rt`, `ip4_nat`, `ip6_rt`).
 pub(crate) fn parse_ipa_hw_stats_packets(text: &str) -> u64 {
+    if text.contains("->") && (text.contains("num_ipv4_pkts") || text.contains("num_ipv6_pkts")) {
+        return parse_ipa_tethering_packets(text);
+    }
     let mut total = 0u64;
     for line in text.lines() {
         let t = line.trim();
         let lower = t.to_ascii_lowercase();
         if !lower.contains("pkt") && !lower.contains("packet") && !lower.contains("count") {
+            continue;
+        }
+        if lower.contains("drop") {
             continue;
         }
         if let Some((_, rhs)) = t.split_once([':', '='])
@@ -1025,6 +1060,11 @@ pub(crate) fn parse_ipa_hw_stats_packets(text: &str) -> u64 {
 }
 
 fn collect_ipa_hw_stats_packets() -> Option<u64> {
+    // On SDX75 IPAv5.5, `/sys/kernel/debug/ipa/hw_stats/tethering` holds the
+    // canonical hardware-offloaded Ethernet/USB/WLAN <-> Q6 WAN counters.
+    if let Ok(text) = fs::read_to_string(crate::paths::p("/sys/kernel/debug/ipa/hw_stats/tethering")) {
+        return Some(parse_ipa_tethering_packets(&text));
+    }
     let dir = crate::paths::p("/sys/kernel/debug/ipa/hw_stats");
     let Ok(rd) = fs::read_dir(&dir) else {
         return None;
@@ -1033,6 +1073,10 @@ fn collect_ipa_hw_stats_packets() -> Option<u64> {
     let mut saw_any = false;
     for ent in rd.flatten() {
         let p = ent.path();
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name == "drop" || name == "enable_drop_stats" || name == "quota" {
+            continue;
+        }
         if p.is_file()
             && let Ok(text) = fs::read_to_string(&p)
         {
@@ -1043,110 +1087,71 @@ fn collect_ipa_hw_stats_packets() -> Option<u64> {
     saw_any.then_some(total)
 }
 
-/// Truthful IPAv5.5 + IPv4/IPv6 offload telemetry state.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-#[allow(dead_code)]
-pub struct IpaExtendedTelemetry {
-    /// `"hw_active"` | `"hw_ready_idle"` | `"sw_flowtable"` | `"sw_kernel"`
-    pub ipa_state: String,
-    pub ip4_rt_rules: u32,
-    pub ip4_nat_rules: u32,
-    pub ip6_rt_rules: u32,
-    pub active_clients: u32,
+/// Inputs to the single unified IPA / fastpath offload classifier shared by
+/// `/api/v1/dataplane/status` and `/api/v1/dataplane/phy-capacity`.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct IpaClassifyInput {
+    pub ipa_hw_present: bool,
+    pub eth_hwp_rx_packets: Option<u64>,
+    pub eth_exp_rx_packets: Option<u64>,
+    pub ipa_eth_cons_ring_util: Option<u64>,
+    pub cons_delta: Option<u64>,
     pub hw_stats_packets: Option<u64>,
+    pub ipa_hw_tx_packets: Option<u64>,
+    pub ipa_sw_tx_packets: Option<u64>,
+    pub sfe_loaded: bool,
+    pub sw_flowtable_active: bool,
 }
 
-/// Classify truthful hardware offload state without false `0%` alarms on standby or IPv6-only links.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn classify_ipa_state(
-    ipa_hw_present: bool,
-    eth_hwp_rx_packets: Option<u64>,
-    ipa_eth_cons_ring_util: Option<u64>,
-    cons_delta: Option<u64>,
-    ip4_rt_rules: u32,
-    ip4_nat_rules: u32,
-    ip6_rt_rules: u32,
-    active_clients: u32,
-    hw_stats_packets: Option<u64>,
-    sfe_loaded: bool,
-    sw_flowtable_active: bool,
-) -> &'static str {
-    let any_hw_rules = ip4_rt_rules > 0 || ip4_nat_rules > 0 || ip6_rt_rules > 0;
-    let ring_active = ipa_eth_cons_ring_util.is_some_and(|c| c > 0)
-        && any_hw_rules
-        && cons_delta != Some(0);
-    let ioss_active = eth_hwp_rx_packets.is_some_and(|p| p > 0);
-    let hw_stats_active = hw_stats_packets.is_some_and(|p| p > 0) && any_hw_rules;
-    let clients_active = active_clients > 0 && any_hw_rules;
-
-    if ioss_active || ring_active || hw_stats_active || clients_active {
-        "hw_active"
-    } else if sfe_loaded || sw_flowtable_active {
-        "sw_flowtable"
-    } else if ipa_hw_present {
-        "hw_ready_idle"
-    } else {
-        "sw_kernel"
+/// Single authoritative classifier for `(hw_offload_mode, ipa_state, eth_hardware_offload_pct)`.
+///
+/// - `hw_offload_mode`: `"ipav5"` | `"sfe"` | `"software"`
+/// - `ipa_state`: `"ipa_active"` | `"ipa_dma_ready"` | `"sw_flowtable"` | `"sw_routed"`
+/// - `eth_hardware_offload_pct`: `Some(pct)` when active hardware packet counters exist,
+///   `None` when standby/unmeasured (never a misleading `0%` on a healthy standby unit).
+pub(crate) fn classify_ipa_offload(i: IpaClassifyInput) -> (&'static str, &'static str, Option<f64>) {
+    // 1. Legacy IOSS counters (pre-SDX75 kernels where `/sys/kernel/debug/ioss/...` exists).
+    match (i.eth_hwp_rx_packets, i.eth_exp_rx_packets) {
+        (Some(hwp), Some(exp)) if hwp > 0 => {
+            let pct = ((hwp.saturating_sub(exp) as f64) * 100.0 / (hwp as f64)).clamp(0.0, 100.0);
+            return ("ipav5", "ipa_active", Some((pct * 10.0).round() / 10.0));
+        }
+        (Some(hwp), None) if hwp > 0 => {
+            return ("ipav5", "ipa_active", Some(100.0));
+        }
+        _ => {}
     }
-}
 
-/// Collect extended IPv4 + IPv6 IPAv5.5 debugfs telemetry (`ipa_state`, `ip4_rt_rules`,
-/// `ip6_rt_rules`, `active_clients`, `hw_stats_packets`), degrading gracefully when debugfs is absent.
-#[allow(dead_code)]
-pub fn collect_ipa_extended_telemetry() -> IpaExtendedTelemetry {
-    let hw_type = read_trimmed("/sys/kernel/debug/ipa/hw_type");
-    let eth_offload_driver = fs::read_to_string(crate::paths::p("/sys/kernel/debug/ipa/eth/status"))
-        .ok()
-        .and_then(|s| parse_ipa_eth_driver(&s));
-    let ipa_hw_present = hw_type.is_some()
-        || eth_offload_driver.is_some()
-        || Path::new(&crate::paths::p("/dev/ipa")).exists();
+    // 2. Native SDX75 IPAv5.5 debugfs counters (`hw_stats/tethering`, `stats` hw_tx/sw_tx, eth ring).
+    if i.ipa_hw_present {
+        let tethering_active = i.hw_stats_packets.is_some_and(|p| p > 0);
+        let cons_ring_active = i.ipa_eth_cons_ring_util.is_some_and(|c| c > 0) && i.cons_delta != Some(0);
+        if tethering_active || cons_ring_active {
+            let pct = match (i.ipa_hw_tx_packets, i.ipa_sw_tx_packets) {
+                (Some(hw), Some(sw)) if hw.saturating_add(sw) > 0 => {
+                    let raw = (hw as f64) * 100.0 / (hw.saturating_add(sw) as f64);
+                    Some((raw.clamp(0.0, 100.0) * 10.0).round() / 10.0)
+                }
+                _ => Some(100.0),
+            };
+            return ("ipav5", "ipa_active", pct);
+        }
+        if i.sfe_loaded {
+            return ("sfe", "sw_flowtable", None);
+        }
+        if i.sw_flowtable_active {
+            return ("software", "sw_flowtable", None);
+        }
+        return ("ipav5", "ipa_dma_ready", None);
+    }
 
-    let ip4_rt_rules = fs::read_to_string(crate::paths::p("/sys/kernel/debug/ipa/ip4_rt"))
-        .ok()
-        .map_or(0, |s| parse_ipa_table_rule_count(&s));
-    let ip4_nat_rules = fs::read_to_string(crate::paths::p("/sys/kernel/debug/ipa/ip4_nat"))
-        .ok()
-        .map_or(0, |s| parse_ipa_table_rule_count(&s));
-    let ip6_rt_rules = fs::read_to_string(crate::paths::p("/sys/kernel/debug/ipa/ip6_rt"))
-        .ok()
-        .map_or(0, |s| parse_ipa_table_rule_count(&s));
-    let active_clients = fs::read_to_string(crate::paths::p("/sys/kernel/debug/ipa/active_clients"))
-        .ok()
-        .map_or(0, |s| parse_ipa_active_clients(&s));
-    let hw_stats_packets = collect_ipa_hw_stats_packets();
-    let (ipa_eth_cons_ring_util, _) = collect_ipa_eth_ring_util_stats();
-    let cons_delta = *LAST_IPA_ETH_CONS_DELTA
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let (eth_hwp_rx_packets, _, _, _) =
-        fs::read_to_string(crate::paths::p("/sys/kernel/debug/ioss/devices/eth0/statistics"))
-            .ok()
-            .map(|s| parse_ioss_statistics(&s))
-            .unwrap_or((None, None, None, None));
-
-    let ipa_state = classify_ipa_state(
-        ipa_hw_present,
-        eth_hwp_rx_packets,
-        ipa_eth_cons_ring_util,
-        cons_delta,
-        ip4_rt_rules,
-        ip4_nat_rules,
-        ip6_rt_rules,
-        active_clients,
-        hw_stats_packets,
-        is_sfe_loaded(),
-        false,
-    );
-
-    IpaExtendedTelemetry {
-        ipa_state: ipa_state.to_string(),
-        ip4_rt_rules,
-        ip4_nat_rules,
-        ip6_rt_rules,
-        active_clients,
-        hw_stats_packets,
+    // 3. No IPA hardware detected: classify software fast-path vs plain kernel routing.
+    if i.sfe_loaded {
+        ("sfe", "sw_flowtable", None)
+    } else if i.sw_flowtable_active {
+        ("software", "sw_flowtable", None)
+    } else {
+        ("software", "sw_routed", None)
     }
 }
 
@@ -1210,18 +1215,9 @@ pub(super) fn collect_ipa_offload_telemetry() -> IpaOffloadTelemetry {
         None
     };
 
-    let ipa_ip4_rt_rules = fs::read_to_string(crate::paths::p("/sys/kernel/debug/ipa/ip4_rt"))
-        .ok()
-        .map_or(0, |s| parse_ipa_table_rule_count(&s));
-    let ipa_ip4_nat_rules = fs::read_to_string(crate::paths::p("/sys/kernel/debug/ipa/ip4_nat"))
-        .ok()
-        .map_or(0, |s| parse_ipa_table_rule_count(&s));
-    let ipa_ip6_rt_rules = fs::read_to_string(crate::paths::p("/sys/kernel/debug/ipa/ip6_rt"))
-        .ok()
-        .map_or(0, |s| parse_ipa_table_rule_count(&s));
-    let ipa_ip4_rt_present = ipa_ip4_rt_rules > 0;
-    let ipa_ip4_nat_present = ipa_ip4_nat_rules > 0;
-    let any_ipa_rules = ipa_ip4_rt_present || ipa_ip4_nat_present || ipa_ip6_rt_rules > 0;
+    // NOTE: Never read `/sys/kernel/debug/ipa/{ip4_rt,ip4_nat,ip6_rt}` — on Qualcomm
+    // 5.15 SDX75 kernels those debugfs nodes print the entire routing/NAT tables into
+    // `dmesg` (~3 s of kernel CPU per pass) and return 0 bytes to userspace.
 
     // Retain IOSS parser as fallback for older/non-SDX75 kernels where IOSS debugfs exists.
     let (eth_hwp_rx_packets, eth_exp_rx_packets, eth_hwp_tx_packets, eth_exp_tx_packets) =
@@ -1230,49 +1226,31 @@ pub(super) fn collect_ipa_offload_telemetry() -> IpaOffloadTelemetry {
             .map(|s| parse_ioss_statistics(&s))
             .unwrap_or((None, None, None, None));
 
-    let eth_hardware_offload_pct: Option<f64> = match (eth_hwp_rx_packets, eth_exp_rx_packets) {
-        (Some(hwp), Some(exp)) if hwp > 0 => {
-            let pct = ((hwp.saturating_sub(exp) as f64) * 100.0 / (hwp as f64)).clamp(0.0, 100.0);
-            Some((pct * 10.0).round() / 10.0)
-        }
-        (Some(hwp), None) if hwp > 0 => Some(100.0),
-        _ => match ipa_eth_cons_ring_util {
-            Some(cons) if cons > 0 && any_ipa_rules && cons_delta != Some(0) => Some(100.0),
-            Some(_) => Some(0.0),
-            None => None,
-        },
-    };
-
-    let hw_offload_mode = if eth_hardware_offload_pct.is_some_and(|pct| pct > 0.0) {
-        "ipav5".to_string()
-    } else if is_sfe_loaded() {
-        "sfe".to_string()
-    } else {
-        "software".to_string()
-    };
-
     let hw_type = read_trimmed("/sys/kernel/debug/ipa/hw_type");
     let active_clients = fs::read_to_string(crate::paths::p("/sys/kernel/debug/ipa/active_clients"))
         .ok()
         .map_or(0, |s| parse_ipa_active_clients(&s));
     let hw_stats_packets = collect_ipa_hw_stats_packets();
+    let (ipa_hw_tx_packets, ipa_sw_tx_packets) =
+        fs::read_to_string(crate::paths::p("/sys/kernel/debug/ipa/stats"))
+            .ok()
+            .map(|s| parse_ipa_core_stats(&s))
+            .unwrap_or((None, None));
     let ipa_hw_present = hw_type.is_some()
         || eth_offload_driver.is_some()
         || Path::new(&crate::paths::p("/dev/ipa")).exists();
-    let ipa_state = classify_ipa_state(
+    let (hw_offload_mode, ipa_state, eth_hardware_offload_pct) = classify_ipa_offload(IpaClassifyInput {
         ipa_hw_present,
         eth_hwp_rx_packets,
+        eth_exp_rx_packets,
         ipa_eth_cons_ring_util,
         cons_delta,
-        ipa_ip4_rt_rules,
-        ipa_ip4_nat_rules,
-        ipa_ip6_rt_rules,
-        active_clients,
         hw_stats_packets,
-        is_sfe_loaded(),
-        false,
-    )
-    .to_string();
+        ipa_hw_tx_packets,
+        ipa_sw_tx_packets,
+        sfe_loaded: is_sfe_loaded(),
+        sw_flowtable_active: false,
+    });
 
     IpaOffloadTelemetry {
         hw_type,
@@ -1287,15 +1265,18 @@ pub(super) fn collect_ipa_offload_telemetry() -> IpaOffloadTelemetry {
         eth_hwp_tx_packets,
         eth_exp_tx_packets,
         eth_hardware_offload_pct,
-        hw_offload_mode,
+        hw_offload_mode: hw_offload_mode.to_string(),
         ipa_eth_cons_ring_util,
         ipa_eth_prod_ring_util,
-        ipa_ip4_rt_present,
-        ipa_ip4_nat_present,
-        ipa_state,
-        ip4_rt_rules: ipa_ip4_rt_rules,
-        ip6_rt_rules: ipa_ip6_rt_rules,
+        ipa_ip4_rt_present: false,
+        ipa_ip4_nat_present: false,
+        ipa_state: ipa_state.to_string(),
+        ip4_rt_rules: 0,
+        ip6_rt_rules: 0,
         active_clients,
+        hw_stats_packets,
+        ipa_hw_tx_packets,
+        ipa_sw_tx_packets,
     }
 }
 
@@ -1507,60 +1488,113 @@ pub(super) fn kernel_tuning_drifted(active_iface: &str) -> bool {
 mod ipa_v55_tests {
     use super::*;
 
+    /// Real SDX75 RM551E-GL (`mgateway1`) `/sys/kernel/debug/ipa/hw_stats/tethering` fixture.
+    /// Note that `ETHERNET`, `AQC_ETHERNET`, and `RTK_ETHERNET` alias the same hardware slot.
+    const REAL_SDX75_TETHERING_ACTIVE: &str = concat!(
+        "IPA_CLIENT_ETHERNET_PROD->IPA_CLIENT_Q6_UL_NLO_DATA_CONS:\n",
+        "num_ipv4_bytes=90123\nnum_ipv6_bytes=0\nnum_ipv4_pkts=396\nnum_ipv6_pkts=0\n\n",
+        "IPA_CLIENT_AQC_ETHERNET_PROD->IPA_CLIENT_Q6_UL_NLO_DATA_CONS:\n",
+        "num_ipv4_bytes=90123\nnum_ipv6_bytes=0\nnum_ipv4_pkts=396\nnum_ipv6_pkts=0\n\n",
+        "IPA_CLIENT_RTK_ETHERNET_PROD->IPA_CLIENT_Q6_UL_NLO_DATA_CONS:\n",
+        "num_ipv4_bytes=90123\nnum_ipv6_bytes=0\nnum_ipv4_pkts=396\nnum_ipv6_pkts=0\n\n",
+        "IPA_CLIENT_Q6_DL_NLO_DATA_PROD->IPA_CLIENT_ETHERNET_CONS:\n",
+        "num_ipv4_bytes=0\nnum_ipv6_bytes=485072\nnum_ipv4_pkts=0\nnum_ipv6_pkts=904\n\n",
+        "IPA_CLIENT_Q6_DL_NLO_DATA_PROD->IPA_CLIENT_AQC_ETHERNET_CONS:\n",
+        "num_ipv4_bytes=0\nnum_ipv6_bytes=485072\nnum_ipv4_pkts=0\nnum_ipv6_pkts=904\n\n",
+        "IPA_CLIENT_Q6_DL_NLO_DATA_PROD->IPA_CLIENT_RTK_ETHERNET_CONS:\n",
+        "num_ipv4_bytes=0\nnum_ipv6_bytes=485072\nnum_ipv4_pkts=0\nnum_ipv6_pkts=904\n",
+    );
+
+    const REAL_SDX75_TETHERING_IDLE: &str = concat!(
+        "IPA_CLIENT_RTK_ETHERNET_PROD->IPA_CLIENT_Q6_UL_NLO_DATA_CONS:\n",
+        "num_ipv4_bytes=0\nnum_ipv6_bytes=0\nnum_ipv4_pkts=0\nnum_ipv6_pkts=0\n\n",
+        "IPA_CLIENT_Q6_DL_NLO_DATA_PROD->IPA_CLIENT_RTK_ETHERNET_CONS:\n",
+        "num_ipv4_bytes=0\nnum_ipv6_bytes=0\nnum_ipv4_pkts=0\nnum_ipv6_pkts=0\n",
+    );
+
+    const REAL_SDX75_ETH_STATUS: &str = concat!(
+        "       protocol|  instance|  pipe_hdl|                     pipe_enum|   pipe_id|     ch_id\n",
+        "       RTK8125B|         0|         0|  IPA_CLIENT_RTK_ETHERNET_PROD|         8|        17\n",
+        "       RTK8125B|         0|         1|  IPA_CLIENT_RTK_ETHERNET_CONS|        33|        26\n",
+    );
+
+    const REAL_SDX75_ETH_STATS: &str = concat!(
+        "IPA_CLIENT_RTK_ETHERNET_CONS_RingUtilCount=0\n",
+        "IPA_CLIENT_RTK_ETHERNET_PROD_RingUtilCount=4522250\n",
+    );
+
+    const REAL_SDX75_ACTIVE_CLIENTS: &str = "\n---- Active Clients Table ----\n\nTotal active clients count: 2\n";
+
+    const REAL_SDX75_CORE_STATS_ACTIVE: &str = "sw_tx=0\nhw_tx=125878\ntx_compl=125878\nact_clnt=3\n";
+    const REAL_SDX75_CORE_STATS_IDLE: &str = "sw_tx=0\nhw_tx=16\ntx_compl=16\nact_clnt=2\n";
+
     #[test]
-    fn parses_ip6_rt_active_clients_hw_stats_and_classifies_truthful_ipa_state() {
-        let ip6_rt = "=== IPA IPv6 Routing Table ===\n\
-                      tbl_idx:0 rule_idx:0 hdl:0x21 dst:2607:fb90:1234::/64\n\
-                      tbl_idx:0 rule_idx:1 hdl:0x22 dst:2606:4700:4700::1111\n";
-        assert_eq!(parse_ipa_table_rule_count(ip6_rt), 2);
-        assert!(parse_ipa_table_has_rules(ip6_rt));
-        assert_eq!(parse_ipa_table_rule_count("Table is empty\n0 entries\n"), 0);
-
-        let clients_txt = "IPA_CLIENT_APPS_LAN_PROD\nIPA_CLIENT_RTK_ETHERNET_CONS\nTotal active clients: 2\n";
-        assert_eq!(parse_ipa_active_clients(clients_txt), 2);
-        assert_eq!(parse_ipa_active_clients("IPA_CLIENT_USB_PROD\nIPA_CLIENT_APPS_WAN_CONS\n"), 2);
+    fn parses_real_sdx75_hardware_fixtures_without_reading_table_dumps() {
+        // Deduplicates aliased ETHERNET / AQC_ETHERNET / RTK_ETHERNET slots: 396 + 904 = 1300 (not 3900).
+        assert_eq!(parse_ipa_tethering_packets(REAL_SDX75_TETHERING_ACTIVE), 1300);
+        assert_eq!(parse_ipa_tethering_packets(REAL_SDX75_TETHERING_IDLE), 0);
+        assert_eq!(parse_ipa_active_clients(REAL_SDX75_ACTIVE_CLIENTS), 2);
         assert_eq!(parse_ipa_active_clients(""), 0);
+        assert_eq!(parse_ipa_core_stats(REAL_SDX75_CORE_STATS_ACTIVE), (Some(125_878), Some(0)));
+        assert_eq!(parse_ipa_eth_stats(REAL_SDX75_ETH_STATS), (Some(0), Some(4_522_250)));
 
-        let hw_stats = "rx_packets: 1200\ntx_pkt_count = 3400\n";
-        assert_eq!(parse_ipa_hw_stats_packets(hw_stats), 4600);
-
-        // Standby IPA hardware (0 packets, 0 rules, no SFE) -> "hw_ready_idle" (not false 0% alarm)
-        assert_eq!(
-            classify_ipa_state(true, None, Some(0), Some(0), 0, 0, 0, 0, Some(0), false, false),
-            "hw_ready_idle"
-        );
-        // IPv6-only active bearer (ip6_rt > 0 + active_clients > 0) -> "hw_active"
-        assert_eq!(
-            classify_ipa_state(true, None, Some(0), Some(0), 0, 0, 2, 2, Some(100), false, false),
-            "hw_active"
-        );
-        // SFE loaded -> "sw_flowtable"
-        assert_eq!(
-            classify_ipa_state(false, None, None, None, 0, 0, 0, 0, None, true, false),
-            "sw_flowtable"
-        );
-        // Plain kernel software path -> "sw_kernel"
-        assert_eq!(
-            classify_ipa_state(false, None, None, None, 0, 0, 0, 0, None, false, false),
-            "sw_kernel"
-        );
-
-        // Sandbox end-to-end collection with IPv6-only debugfs files
-        let sbx = crate::paths::TestSandbox::new("ipa-v55-ext");
-        sbx.write("/sys/kernel/debug/ipa/hw_type", "25\n");
-        sbx.write("/sys/kernel/debug/ipa/ip4_rt", "No entries\n");
-        sbx.write("/sys/kernel/debug/ipa/ip4_nat", "No NAT entries\n");
-        sbx.write("/sys/kernel/debug/ipa/ip6_rt", ip6_rt);
-        sbx.write("/sys/kernel/debug/ipa/active_clients", clients_txt);
-        sbx.write("/sys/kernel/debug/ipa/hw_stats/wan", hw_stats);
-        crate::paths::TEST_ENV.sync_scope(sbx.env(), || {
-            let ext = collect_ipa_extended_telemetry();
-            assert_eq!(ext.ipa_state, "hw_active");
-            assert_eq!(ext.ip4_rt_rules, 0);
-            assert_eq!(ext.ip4_nat_rules, 0);
-            assert_eq!(ext.ip6_rt_rules, 2);
-            assert_eq!(ext.active_clients, 2);
-            assert_eq!(ext.hw_stats_packets, Some(4600));
+        // Production SDX75 fixture (real kernel returns 0 bytes on ip4_rt/ip4_nat/ip6_rt, which we never read).
+        let sbx_prod = crate::paths::TestSandbox::new("ipa-v55-prod");
+        sbx_prod.write("/sys/kernel/debug/ipa/hw_type", "25\n");
+        sbx_prod.write("/sys/kernel/debug/ipa/eth/status", REAL_SDX75_ETH_STATUS);
+        sbx_prod.write("/sys/kernel/debug/ipa/eth/RTK8125B_0_stats", REAL_SDX75_ETH_STATS);
+        sbx_prod.write("/sys/kernel/debug/ipa/active_clients", REAL_SDX75_ACTIVE_CLIENTS);
+        sbx_prod.write("/sys/kernel/debug/ipa/hw_stats/tethering", REAL_SDX75_TETHERING_ACTIVE);
+        sbx_prod.write("/sys/kernel/debug/ipa/stats", REAL_SDX75_CORE_STATS_ACTIVE);
+        sbx_prod.write("/sys/kernel/debug/ipa/ip4_rt", "");
+        sbx_prod.write("/sys/kernel/debug/ipa/ip4_nat", "");
+        sbx_prod.write("/sys/kernel/debug/ipa/ip6_rt", "");
+        crate::paths::TEST_ENV.sync_scope(sbx_prod.env(), || {
+            let ipa = collect_ipa_offload_telemetry();
+            assert_eq!(ipa.hw_offload_mode, "ipav5");
+            assert_eq!(ipa.ipa_state, "ipa_active");
+            assert_eq!(ipa.eth_hardware_offload_pct, Some(100.0));
+            assert_eq!(ipa.hw_stats_packets, Some(1300));
+            assert_eq!(ipa.ipa_hw_tx_packets, Some(125_878));
+            assert_eq!(ipa.ipa_sw_tx_packets, Some(0));
+            assert_eq!(ipa.ipa_eth_prod_ring_util, Some(4_522_250));
+            assert_eq!(ipa.active_clients, 2);
         });
+
+        // Staging (SIM-less standby) SDX75 fixture: IPA present, tethering=0 -> ipa_dma_ready, no false 0% software alarm.
+        let sbx_stg = crate::paths::TestSandbox::new("ipa-v55-staging");
+        sbx_stg.write("/sys/kernel/debug/ipa/hw_type", "25\n");
+        sbx_stg.write("/sys/kernel/debug/ipa/eth/status", REAL_SDX75_ETH_STATUS);
+        sbx_stg.write("/sys/kernel/debug/ipa/eth/RTK8125B_0_stats", REAL_SDX75_ETH_STATS);
+        sbx_stg.write("/sys/kernel/debug/ipa/active_clients", REAL_SDX75_ACTIVE_CLIENTS);
+        sbx_stg.write("/sys/kernel/debug/ipa/hw_stats/tethering", REAL_SDX75_TETHERING_IDLE);
+        sbx_stg.write("/sys/kernel/debug/ipa/stats", REAL_SDX75_CORE_STATS_IDLE);
+        crate::paths::TEST_ENV.sync_scope(sbx_stg.env(), || {
+            let ipa = collect_ipa_offload_telemetry();
+            assert_eq!(ipa.hw_offload_mode, "ipav5");
+            assert_eq!(ipa.ipa_state, "ipa_dma_ready");
+            assert_eq!(ipa.eth_hardware_offload_pct, None);
+            assert_eq!(ipa.hw_stats_packets, Some(0));
+        });
+
+        // Software & SFE fallback classifications
+        assert_eq!(
+            classify_ipa_offload(IpaClassifyInput {
+                sfe_loaded: true,
+                ..Default::default()
+            }),
+            ("sfe", "sw_flowtable", None)
+        );
+        assert_eq!(
+            classify_ipa_offload(IpaClassifyInput {
+                sw_flowtable_active: true,
+                ..Default::default()
+            }),
+            ("software", "sw_flowtable", None)
+        );
+        assert_eq!(
+            classify_ipa_offload(IpaClassifyInput::default()),
+            ("software", "sw_routed", None)
+        );
     }
 }

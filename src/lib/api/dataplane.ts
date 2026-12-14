@@ -4,6 +4,9 @@ export interface PhyCapacitySnapshot {
   updatedAtMs: number;
   dlPhyCeilingMbps: number;
   ulPhyCeilingMbps: number;
+  isEstimate?: boolean;
+  ceilingConfidence?: "high" | "medium" | "low" | "none" | string;
+  modelBasis?: "scheduled_mcs" | "channel_sinr_cqi" | "channel_model_idle" | "offline" | string;
   preCongestionSignal:
     | "none"
     | "scc_deactivated"

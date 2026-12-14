@@ -1573,11 +1573,8 @@ use super::*;
         assert_eq!(parse_ipa_eth_stats(stats), (Some(4200), Some(3100)));
         assert_eq!(parse_ipa_eth_stats("empty"), (None, None));
 
-        assert!(!parse_ipa_table_has_rules(""));
-        assert!(!parse_ipa_table_has_rules("=== IPv4 NAT Table ===\nNo NAT entries\n"));
-        assert!(!parse_ipa_table_has_rules("Table is empty\nTotal entries: 0\n"));
-        assert!(parse_ipa_table_has_rules("tbl_idx:0 rule_idx:1 hdl:0x10 dst_ip:192.168.224.2\n"));
-        assert!(parse_ipa_table_has_rules("priv_ip:192.168.224.2 pub_ip:100.64.1.2\n"));
+        // Legacy ip4_rt / ip4_nat table dump files are intentionally never read on SDX75
+        // (reading them floods dmesg and returns 0 bytes). Offload state comes from hw_stats/tethering.
 
         // Fail-closed hardware guard: SFE must be refused whenever /sys/module/ipa_clientsm
         // exists or /sys/kernel/debug/ipa/eth/status has an active Ethernet pipe, even when
@@ -1600,8 +1597,6 @@ use super::*;
             "/sys/kernel/debug/ipa/eth/rtk_stats",
             "IPA_CLIENT_RTK_ETHERNET_CONS_RingUtilCount: 0\nIPA_CLIENT_RTK_ETHERNET_PROD_RingUtilCount: 0\n",
         );
-        sbx.write("/sys/kernel/debug/ipa/ip4_rt", "No entries\n");
-        sbx.write("/sys/kernel/debug/ipa/ip4_nat", "No NAT entries\n");
         sbx.write("/proc/modules", "shortcut_fe_cm 16384 0 - Live 0x0\n");
 
         rt.block_on(crate::paths::TEST_ENV.scope(sbx.env(), async {
@@ -1611,9 +1606,9 @@ use super::*;
             assert_eq!(k.ipa_offload.eth_offload_driver.as_deref(), Some("RTK8125B"));
             assert_eq!(k.ipa_offload.ipa_eth_cons_ring_util, Some(0));
             assert_eq!(k.ipa_offload.ipa_eth_prod_ring_util, Some(0));
-            assert!(!k.ipa_offload.ipa_ip4_nat_present);
-            assert_eq!(k.ipa_offload.eth_hardware_offload_pct, Some(0.0));
+            assert_eq!(k.ipa_offload.eth_hardware_offload_pct, None);
             assert_eq!(k.ipa_offload.hw_offload_mode, "sfe");
+            assert_eq!(k.ipa_offload.ipa_state, "sw_flowtable");
             assert!(is_sfe_loaded());
         }));
     }

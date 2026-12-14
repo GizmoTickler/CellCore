@@ -18,6 +18,7 @@ import {
 } from "@/lib/api";
 import { fmtSigned, formatBytes, formatMbps, formatPlan, NO_DATA } from "@/lib/format";
 import { useLinkVerdict } from "@/lib/use-link-verdict";
+import { useObsStore } from "@/stores/obs-store";
 import { useSubRoute } from "@/stores/route-store";
 import { useToastStore } from "@/stores/toast-store";
 import { useWsStore } from "@/stores/ws-store";
@@ -55,13 +56,15 @@ export function FlightDeckPage() {
   const [flightSub] = useSubRoute("/", ["overview", "tray-at", "tray-events", "tray-speedtest", "tray-diag"] as const, "overview");
   const verdict = useLinkVerdict();
 
+  const wsConnected = useWsStore((s) => s.status === "connected");
+  const wsFailover = useObsStore((s) => s.failover);
   const [ssePhy, setSsePhy] = useState<PhyCapacitySnapshot | null>(null);
   const [sseLive, setSseLive] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
 
-  const phyQ = useQuery({ queryKey: ["phy-capacity"], queryFn: getPhyCapacity, refetchInterval: sseLive ? 15_000 : 5_000 });
-  const pulseQ = useQuery({ queryKey: ["overview-pulse"], queryFn: () => getOverviewPulse<OverviewPulse>(), refetchInterval: 30_000 });
-  const failoverQ = useQuery({ queryKey: ["failover-status"], queryFn: () => getFailover<FailoverStatus>(), refetchInterval: 20_000 });
+  const phyQ = useQuery({ queryKey: ["phy-capacity"], queryFn: getPhyCapacity, refetchInterval: sseLive ? false : 5_000 });
+  const pulseQ = useQuery({ queryKey: ["overview-pulse"], queryFn: () => getOverviewPulse<OverviewPulse>(), refetchInterval: 60_000 });
+  const failoverQ = useQuery({ queryKey: ["failover-status"], queryFn: () => getFailover<FailoverStatus>(), refetchInterval: wsConnected ? false : 20_000 });
   const usageQ = useQuery({ queryKey: ["data-usage-cycle"], queryFn: () => getDataUsageCycle<UsageCycle>(), refetchInterval: 60_000 });
   const healthQ = useQuery({ queryKey: ["diagnostics-health"], queryFn: () => getDiagnosticsHealth<DiagnosticsHealthResp>(), refetchInterval: 60_000 });
 
@@ -103,9 +106,13 @@ export function FlightDeckPage() {
   const caTile = caTileMeta(phy);
   const mimoTile = mimoTileMeta(phy);
   const usage = usageQ.data ?? null;
-  const failover = failoverQ.data ?? null;
+  const failover = wsFailover ?? failoverQ.data ?? null;
   const pulse = pulseQ.data ?? null;
   const health = healthQ.data ?? null;
+  const atCommandsTotal = typeof health?.atChannel?.commandsTotal === "number" ? health.atChannel.commandsTotal : null;
+  const ceilingHint = phy?.ceilingConfidence && phy.ceilingConfidence !== "none"
+    ? `Est. (${phy.ceilingConfidence})`
+    : "3GPP model";
   const firstError = phyQ.error ?? failoverQ.error ?? usageQ.error ?? pulseQ.error ?? healthQ.error;
   const verdictTone: PillTone =
     verdict.tone === "good" ? "good" : verdict.tone === "warn" ? "warn" : verdict.tone === "bad" ? "bad" : "neutral";
@@ -139,28 +146,28 @@ export function FlightDeckPage() {
 
       <StudioCard
         title="Cellular Silicon Datapath"
-        subtitle="Zero-AT-overhead AF_QIPCRTR pipeline from serving sector to 2.5GbE upstream edge"
+        subtitle="AF_QIPCRTR QMI pipeline from serving sector to upstream Ethernet edge"
         badge={<StatusPill tone={verdictTone} dot>{verdict.headline}</StatusPill>}
       >
-        <CellularSiliconSchematic modem={modem} phy={phy} internals={internals} />
+        <CellularSiliconSchematic modem={modem} phy={phy} internals={internals} atCommandsTotal={atCommandsTotal} />
       </StudioCard>
 
       <StudioCard
-        title="Live Throughput vs. PHY Ceiling"
-        subtitle="60s real-time WAN RX/TX envelope against instantaneous 5G PHY capacity"
+        title="Live Throughput vs. Est. PHY Ceiling"
+        subtitle="60s real-time WAN RX/TX envelope against modeled 5G PHY capacity estimate"
         badge={<StatusPill tone={sseLive ? "good" : "neutral"} dot mono>{sseLive ? "SSE Live" : "Polling"}</StatusPill>}
       >
         <TelemetryChart history={trafficHistory} dlPhyCeilingMbps={phy?.dlPhyCeilingMbps ?? null} />
       </StudioCard>
 
       <StudioCard
-        title="5G PHY Capacity & Pre-Congestion"
-        subtitle="Instantaneous radio ceiling, carrier aggregation depth, and uplink headroom"
+        title="5G PHY Capacity Estimate & Pre-Congestion"
+        subtitle="Modeled radio ceiling estimate, carrier aggregation depth, and uplink headroom"
         badge={<StatusPill tone={congestion.tone} dot>{congestion.label}</StatusPill>}
       >
         <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-          <MetricTile label="DL PHY Ceiling" value={phy ? Math.round(phy.dlPhyCeilingMbps) : NO_DATA} unit="Mbps" tone={phy && phy.dlPhyCeilingMbps >= 200 ? "good" : "neutral"} />
-          <MetricTile label="UL PHY Ceiling" value={phy ? Math.round(phy.ulPhyCeilingMbps) : NO_DATA} unit="Mbps" />
+          <MetricTile label="Est. DL PHY Ceiling" value={phy ? Math.round(phy.dlPhyCeilingMbps) : NO_DATA} unit="Mbps" hint={phy ? ceilingHint : undefined} tone={phy && phy.dlPhyCeilingMbps >= 200 ? "good" : "neutral"} />
+          <MetricTile label="Est. UL PHY Ceiling" value={phy ? Math.round(phy.ulPhyCeilingMbps) : NO_DATA} unit="Mbps" hint={phy ? ceilingHint : undefined} />
           <MetricTile label="UL Power Headroom" value={phy?.ulPowerHeadroomDb != null ? fmtSigned(phy.ulPowerHeadroomDb, { decimals: 1 }) : NO_DATA} unit="dB" tone={phy?.ulPowerHeadroomDb != null && phy.ulPowerHeadroomDb < 3 ? "warn" : "neutral"} />
           <MetricTile label="Active CA / BW" value={caTile.value} unit={caTile.unit} hint={caTile.hint} />
           <MetricTile label="MIMO Rank" value={mimoTile.value} hint={mimoTile.hint} />

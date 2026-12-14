@@ -495,8 +495,7 @@ pub(super) async fn poll_network_and_usage(
     let rx_bps = primary.map(|p| p.rx.bps).unwrap_or(0);
     let tx_bps = primary.map(|p| p.tx.bps).unwrap_or(0);
 
-    let dp_snap = crate::dataplane::current_snapshot().await;
-    let dp_hw_offload = !matches!(dp_snap.hw_offload_mode.as_str(), "" | "software" | "none");
+    let dp_hw_offload = crate::dataplane::is_hw_offload_active();
     let l3_has_bytes = ifaces.iter().any(|i| {
         is_cellular_wan_iface(&i.name)
             && !is_cellular_mux_parent(&i.name)

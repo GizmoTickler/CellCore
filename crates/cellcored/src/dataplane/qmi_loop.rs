@@ -1553,7 +1553,11 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
             last_ind_drops = ind_drops_at_start;
         }
 
-        let mut next_sleep = Duration::from_secs(15);
+        let mut next_sleep = if dataplane_watched(&state) {
+            Duration::from_secs(15)
+        } else {
+            Duration::from_secs(60)
+        };
         match cfg.mode {
             DataplaneMode::Coexist => {
                 // Vendor daemons rarely change: rescan /proc every 4th tick, reuse in between.
@@ -2597,7 +2601,11 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                     } else if v4_rt.is_none() && v6_rt.is_none() {
                         NATIVE_CONNECTED_SINCE.store(0, Ordering::Release);
                     }
-                    next_sleep = sleep_dur;
+                    next_sleep = if healthy && !dataplane_watched(&state) && sleep_dur <= Duration::from_secs(15) {
+                        Duration::from_secs(60)
+                    } else {
+                        sleep_dur
+                    };
                     snap.supervisor_state = sup_state;
                 }
             }
@@ -2623,7 +2631,7 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
             }
         }
 
-        if loop_tick == 1 || loop_tick.is_multiple_of(4) {
+        if take_legacy_nft_cleanup_pending() {
             let (dropped_ip, dropped_ip6) =
                 cleanup_redundant_legacy_filter_tables(&mut snap.warnings).await;
             if dropped_ip || dropped_ip6 {
@@ -2692,6 +2700,7 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
         }
         snap.hw_offload_mode = snap.kernel.ipa_offload.hw_offload_mode.clone();
         snap.eth_hardware_offload_pct = snap.kernel.ipa_offload.eth_hardware_offload_pct;
+        set_hw_offload_active(!matches!(snap.hw_offload_mode.as_str(), "" | "software" | "none"));
         idle_procs = Some([snap.kernel.ipacm_running, snap.kernel.qcmap_running, snap.kernel.netmgrd_running]);
         if cfg.preserve_ipa_offload && !snap.kernel.ipa_dev_present {
             snap.warnings.push("/dev/ipa device not present".into());
@@ -2760,6 +2769,7 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
         super::dhcp_lan::update_live_ippt_wan(ippt_v4, ippt_dns);
         let need_services = snap.qrtr.services.is_empty();
         *h.snapshot.write().await = snap;
+        super::phy_capacity::notify_phy_capacity_changed();
 
         if h.shutdown_requested.load(Ordering::Acquire) {
             break;

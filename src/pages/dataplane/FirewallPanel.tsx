@@ -36,11 +36,23 @@ export function FirewallPanel() {
   const [rPort, setRPort] = useState("");
   const [rAction, setRAction] = useState<"accept" | "drop" | "reject">("accept");
 
-  const fwQ = useQuery({ queryKey: ["dataplane-firewall"], queryFn: getDataplaneFirewall });
+  const [now, setNow] = useState(() => Date.now());
+  const fwQ = useQuery({
+    queryKey: ["dataplane-firewall"],
+    queryFn: getDataplaneFirewall,
+    refetchInterval: (q) => (q.state.data?.revert?.pending ? 5_000 : false),
+  });
 
   useEffect(() => {
     if (fwQ.data?.config) setCfg(fwQ.data.config);
   }, [fwQ.data]);
+
+  const revPending = Boolean(fwQ.data?.revert?.pending);
+  useEffect(() => {
+    if (!revPending) return;
+    const t = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(t);
+  }, [revPending]);
 
   const act = async (key: string, fn: () => Promise<unknown>, okMsg: string) => {
     setBusy(key);
@@ -65,6 +77,18 @@ export function FirewallPanel() {
   );
   const rev = fwQ.data?.revert;
   const rt = fwQ.data?.runtime;
+  const revRemSecs = rev?.pending
+    ? rev.expiresAt != null
+      ? Math.max(0, Math.ceil(rev.expiresAt - now / 1000))
+      : Math.max(0, Math.round(rev.remainingSecs - (now - fwQ.dataUpdatedAt) / 1000))
+    : 0;
+
+  useEffect(() => {
+    if (rev?.pending && revRemSecs === 0) {
+      void qc.invalidateQueries({ queryKey: ["dataplane-firewall"] });
+      void qc.invalidateQueries({ queryKey: ["banner-firewall"] });
+    }
+  }, [rev?.pending, revRemSecs, qc]);
 
   return (
     <div className="space-y-4 text-xs">
@@ -72,7 +96,7 @@ export function FirewallPanel() {
 
       {rev?.pending && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-warn/50 bg-warn-soft p-2.5 text-warn-ink">
-          <span className="font-semibold">Trial active ({rev.remainingSecs}s auto-revert)</span>
+          <span className="font-semibold tabular">Trial active ({revRemSecs}s auto-revert)</span>
           <div className="flex gap-1.5">
             <button type="button" disabled={busy != null} onClick={() => void act("confirm", confirmDataplaneFirewall, "Firewall trial committed")} className="og-btn og-btn-primary og-btn-sm">
               <Check className="h-3.5 w-3.5" aria-hidden /> Confirm

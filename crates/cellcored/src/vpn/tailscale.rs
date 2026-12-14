@@ -11,7 +11,10 @@
 //! secrets as auth keys (`ts_omit_oauthkey`), no IPN bus (so `tailscale up`
 //! returns at once and login is followed by polling `status`).
 
-use std::sync::Mutex;
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 use axum::{Extension, Json, extract::State, http::StatusCode, response::Response};
 use serde::Deserialize;
@@ -47,6 +50,25 @@ tailnet device: latency goes up, the public IP becomes that device's, and if tha
 traffic stops until the exit node is cleared. On a backup WAN that can take upstream failover down with it.";
 
 static FLAGS: Mutex<Option<Vec<String>>> = Mutex::new(None);
+
+const STATUS_CACHE_TTL: Duration = Duration::from_secs(10);
+
+#[derive(Clone)]
+struct CachedTailscaleStatus {
+    root_key: String,
+    fetched_at: Instant,
+    pkg: Option<(String, String)>,
+    running: bool,
+    enabled: bool,
+    status: Option<TsStatus>,
+    lan_cidr: Option<String>,
+}
+
+static STATUS_CACHE: Mutex<Option<CachedTailscaleStatus>> = Mutex::new(None);
+
+pub fn invalidate_status_cache() {
+    *crate::obs::lock(&STATUS_CACHE) = None;
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TailscalePulse {
@@ -94,6 +116,7 @@ pub async fn set_flags() -> Vec<String> {
 
 pub fn forget_flags() {
     *crate::obs::lock(&FLAGS) = None;
+    invalidate_status_cache();
 }
 
 async fn installed_package() -> Option<(String, String)> {
@@ -159,13 +182,36 @@ fn is_read_token(a: &Option<Extension<AuthCtx>>) -> bool {
 }
 
 pub async fn get_tailscale(auth: Option<Extension<AuthCtx>>) -> Response {
-    let pkg = installed_package().await;
-    let (running, enabled) = service_state().await;
-    let mut status = if running { ts_status().await.ok() } else { None };
-    let logged_in = status
-        .as_ref()
-        .is_some_and(|s| s.backend_state == "Running");
-    update_pulse_cache(enabled, running, Some(logged_in));
+    let root_key = crate::paths::p("/etc/cellcore");
+    let cached = {
+        let guard = crate::obs::lock(&STATUS_CACHE);
+        guard
+            .as_ref()
+            .filter(|c| c.root_key == root_key && c.fetched_at.elapsed() < STATUS_CACHE_TTL)
+            .cloned()
+    };
+    let (pkg, running, enabled, mut status, lan_cidr_val) = if let Some(c) = cached {
+        (c.pkg, c.running, c.enabled, c.status, c.lan_cidr)
+    } else {
+        let pkg = installed_package().await;
+        let (running, enabled) = service_state().await;
+        let status = if running { ts_status().await.ok() } else { None };
+        let lan_cidr_val = lan_cidr().await;
+        let logged_in = status
+            .as_ref()
+            .is_some_and(|s| s.backend_state == "Running");
+        update_pulse_cache(enabled, running, Some(logged_in));
+        *crate::obs::lock(&STATUS_CACHE) = Some(CachedTailscaleStatus {
+            root_key,
+            fetched_at: Instant::now(),
+            pkg: pkg.clone(),
+            running,
+            enabled,
+            status: status.clone(),
+            lan_cidr: lan_cidr_val.clone(),
+        });
+        (pkg, running, enabled, status, lan_cidr_val)
+    };
     if is_read_token(&auth)
         && let Some(s) = status.as_mut()
     {
@@ -203,7 +249,7 @@ pub async fn get_tailscale(auth: Option<Extension<AuthCtx>>) -> Response {
             "oauthKeys": !tiny,
             "dns": !tiny,
         },
-        "lanCidr": lan_cidr().await,
+        "lanCidr": lan_cidr_val,
         "warnings": warnings,
         "warpLanActive": super::current_mode() == Mode::Lan,
         "job": super::pkg::job_json(),
@@ -250,6 +296,7 @@ pub async fn post_service(State(ctx): State<HttpCtx>, Json(req): Json<ServiceReq
     }
     audit(&ctx, format!("vpn: tailscale service {} (running={running}, enabled={enabled})", req.action));
     update_pulse_cache(enabled, running, None);
+    invalidate_status_cache();
     if !ok_now {
         return server(format!("tailscale {} did not take effect: {}", req.action, out.err_summary(INIT)));
     }
@@ -318,6 +365,7 @@ pub async fn post_login(
         }
     }
     let _g = mutate_lock().await;
+    invalidate_status_cache();
     let (running, _) = service_state().await;
     if !running {
         if !have(INIT) {
@@ -408,6 +456,7 @@ pub async fn post_logout(
     match run_ok("tailscale", &["logout"], 30, 16 * KIB).await {
         Ok(_) => {
             crate::obs::lock(&PULSE_CACHE).logged_in = false;
+            invalidate_status_cache();
             audit(&ctx, "vpn: tailscale logged out");
             ok(serde_json::json!({ "status": "ok" }))
         }
@@ -500,6 +549,7 @@ pub fn merge_settings(cur: &Settings, req: &SettingsReq) -> Result<(Settings, Ve
 
 pub async fn post_settings(State(ctx): State<HttpCtx>, Json(req): Json<SettingsReq>) -> Response {
     let _g = mutate_lock().await;
+    invalidate_status_cache();
     let cur = load_settings();
     let (new, fields) = match merge_settings(&cur, &req) {
         Ok(x) => x,

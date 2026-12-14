@@ -2,7 +2,7 @@
 
 <div align="center">
   <h3>Vendor-neutral static Rust cellular carrier-edge appliance (<code>cellcored</code>) &amp; React 19 Orbital Glass Studio v2 SPA</h3>
-  <p>Zero-OpenWrt, LuCI-free single-binary <code>aarch64-unknown-linux-musl</code> daemon (<code>&lt;= 14 MiB</code> VmRSS) and <code>.br</code>-only web console (<code>&lt; 320 KiB</code> flash) for <strong>Quectel (<code>RM551E-GL</code>, <code>RM550V</code>, <code>RM520N-GL</code>)</strong> and <strong>Fibocom (<code>FM190W-GL</code>, <code>FG190W</code>, <code>FM160</code>)</strong> Qualcomm <strong>SDX75 / X72 / X65</strong> Linux modems across <strong>OpenWrt (<code>procd</code>)</strong> and <strong>Yocto OpenLinux (<code>systemd</code> / <code>SysVinit</code>)</strong>.</p>
+  <p>Zero-OpenWrt, LuCI-free single-binary <code>aarch64-unknown-linux-musl</code> daemon (<code>&lt;= 14 MiB</code> VmRSS) and <code>.br</code>-only web console (<code>&lt; 400 KiB</code> flash) for <strong>Quectel (<code>RM551E-GL</code>, <code>RM550V</code>, <code>RM520N-GL</code>)</strong> and <strong>Fibocom (<code>FM190W-GL</code>, <code>FG190W</code>, <code>FM160</code>)</strong> Qualcomm <strong>SDX75 / X72 / X65</strong> Linux modems across <strong>OpenWrt (<code>procd</code>)</strong> and <strong>Yocto OpenLinux (<code>systemd</code> / <code>SysVinit</code>)</strong>.</p>
 </div>
 
 ---
@@ -17,9 +17,9 @@
   - Embedded RFC 2131 DHCPv4 server + Dynamic-MAC `/32` IP Passthrough (`IPPT`) engine with diff-only Netlink reconciliation.
   - Atomic `0600` `/etc/cellcore/*.json` stores with one-time legacy `/etc/config/*` migration and automatic stop/disable of legacy `uhttpd`/`rpcd`/`ttyd`/`fw4` while preserving USB `adbd`/`ffs.adb`, Qualcomm `ffs.diag`/`diag-router`, and `ping`/`traceroute`/`nslookup` diagnostics.
 - **5G Rel-17/18 Carrier Aggregation (`4CC + 2CC UL-CA`) & Proactive PHY Capacity Engine:**
-  - Native `QMI_NAS` (`0x0031`, `0x0043`, `0x005A`, `0x0068`/`0x0051`, `0x00AC`, `0x00D2`, `0x0133`) paired with a strictly event-driven `ModemVendorHal` (`0` idle AT commands across Quectel and Fibocom silicon).
-  - Separates true SINR/CQI + 4×4 MIMO RF channel ceiling from idle RRC keepalive grants, streams pre-congestion and `>= 10%` ceiling shifts over `<= 100 ms` SSE (`/api/v1/dataplane/phy-capacity/stream`), exposes a cellular-bound 2-stage `rrc-wake` probe, and reports verified `IPAv5.5` hardware offload posture (`ipa_active` / `ipa_dma_ready` / `sw_flowtable` / `sw_routed`).
-- **SDX75 Silicon & Carrier-Edge Unlocks (Zero External Binaries):**
+  - Native `QMI_NAS` (`0x0031`, `0x0043`, `0x005A`, `0x0068`/`0x0051`, `0x00AC`, `0x00D2`, `0x0133`) paired with an event-driven `ModemVendorHal` (`~0` idle AT commands when QRTR is fresh across Quectel and Fibocom silicon).
+  - Models estimated SINR/CQI + 4×4 MIMO RF channel ceilings (`isEstimate` + `ceilingConfidence`), fans out change-driven pre-congestion and `>= 10%` ceiling shifts over SSE (`/api/v1/dataplane/phy-capacity/stream`), exposes a cellular-bound 2-stage `rrc-wake` probe, and reports verified `IPAv5.5` hardware offload posture (`ipa_active` / `ipa_dma_ready` / `sw_flowtable` / `sw_routed`).
+- **SDX75 Silicon & Carrier-Edge Unlocks (Minimal System Utilities: `curl`, `openssl`, `nft`, `ip`):**
   - **GSMA SGP.22 v2.x eSIM LPAd:** Pure-Rust `QMI_UIM` APDU transport, `ES9+` SM-DP+ profile download, and `ES10a/b/c` local profile enable/disable/delete/nickname management.
   - **Built-in GNSS, Push SMS & USSD:** `QMI_LOC` multi-constellation GNSS (GPS/GLONASS/Galileo/BeiDou + smart `ANT_GNSS` auto-probe), `QMI_WMS` push SMS (GSM-7/UCS-2 multipart encode/decode), and `QMI_VOICE` USSD sessions.
   - **Carrier Edge Data Plane:** Zero-fork `AF_NETLINK` PHY-coupled UL Smart Queue (`cake` / `TBF + fq_codel`), `/dev/net/tun` stateless `464XLAT` CLAT (RFC 7915/8781/7050 + `AF_PACKET` classic BPF RX), RFC 7278 IPv6 `/64` SLAAC/proxy-NDP LAN relay (with RFC 9096 prefix deprecation), and Multi-PDN `802.1Q` VLAN slicing (`QMAPv5` secondary `QMI_WDS` sessions).

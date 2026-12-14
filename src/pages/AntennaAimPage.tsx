@@ -14,7 +14,25 @@ import { GnssCard } from "./aim/GnssCard";
 import { RooftopAimCockpit } from "./aim/RooftopAimCockpit";
 import { buildTargetFromTower, type TowerFinderResp } from "./aim/tower-geo";
 
+function useIsDesktopMd(): boolean {
+  const [matches, setMatches] = useState(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(min-width: 768px)").matches
+      : true
+  );
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(min-width: 768px)");
+    const onChange = (ev: MediaQueryListEvent) => setMatches(ev.matches);
+    setMatches(mq.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+  return matches;
+}
+
 export function AntennaAimPage() {
+  const isDesktop = useIsDesktopMd();
   const [aimSub] = useSubRoute("/aim", ["compass", "map"] as const, "compass");
   const align = useWsStore((s) => s.antennaAlign);
   const modem = useWsStore((s) => s.modem);
@@ -155,26 +173,30 @@ export function AntennaAimPage() {
           }}
         />
 
-        <div className="hidden md:block">
-          <StudioCard
-            title="Tower Finder & Sightline"
-            subtitle="WGS-84 azimuth bearing, Timing Advance ring, CellMapper deep link & pinned tower targets"
-          >
-            <AimSightlineMap
-              taMeters={taMeters}
-              compact={false}
-              selectedTowerId={selectedTowerId}
-              onSelectTower={setSelectedTowerId}
-            />
-          </StudioCard>
-        </div>
+        {isDesktop && (
+          <div>
+            <StudioCard
+              title="Tower Finder & Sightline"
+              subtitle="WGS-84 azimuth bearing, Timing Advance ring, CellMapper deep link & pinned tower targets"
+            >
+              <AimSightlineMap
+                taMeters={taMeters}
+                compact={false}
+                selectedTowerId={selectedTowerId}
+                onSelectTower={setSelectedTowerId}
+              />
+            </StudioCard>
+          </div>
+        )}
       </div>
 
-      {/* Desktop Expanded Lower Studio: 4-Port JackMapper + Built-In GNSS */}
-      <div className="hidden gap-4 md:grid md:grid-cols-1 xl:grid-cols-2">
-        <AntennaJackMapper align={align} />
-        <GnssCard />
-      </div>
+      {/* Desktop Expanded Lower Studio: mount only on desktop viewports so phones never poll hidden GNSS */}
+      {isDesktop && (
+        <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+          <AntennaJackMapper align={align} />
+          <GnssCard />
+        </div>
+      )}
 
       {/* Unified Mobile Drawer: Tower Finder + 4-Port JackMapper + Built-In GNSS */}
       <InspectorSheet

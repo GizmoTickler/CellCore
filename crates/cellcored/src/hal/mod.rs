@@ -1,11 +1,10 @@
-#![allow(dead_code)]
 //! Thin vendor Hardware Abstraction Layer (`ModemVendorHal`) and dynamic
 //! AT/control port discovery for Qualcomm SDX75/X72/X65 Linux cellular modems.
 //!
 //! Core RF/CA/4x4-MIMO telemetry, SIM management, APN profiles, and MBN
 //! switching use vendor-neutral `AF_QIPCRTR` QMI (`qmi::*`). This module
-//! isolates the remaining vendor-specific AT commands (PCI/ARFCN cell lock,
-//! `AT+QNWCFG` / `AT+GT*` fallbacks) behind [`ModemVendorHal`].
+//! exposes vendor detection, AT port probing, capability reporting, and
+//! vendor-specific CA query/parsing behind [`ModemVendorHal`].
 
 pub mod fibocom;
 pub mod generic;
@@ -62,16 +61,6 @@ pub enum ModemVendor {
     Generic,
 }
 
-impl ModemVendor {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Quectel => "quectel",
-            Self::Fibocom => "fibocom",
-            Self::Generic => "generic",
-        }
-    }
-}
-
 /// Auto-select vendor from `QMI_DMS` manufacturer / model strings.
 pub fn detect_vendor(manufacturer: &str, model: &str) -> ModemVendor {
     let mfr = manufacturer.trim().to_ascii_lowercase();
@@ -113,53 +102,13 @@ pub struct ModemCapabilities {
     pub at_port: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CellLockCommandSpec {
-    /// `"LTE"` or `"NR5G"` (case-insensitive).
-    pub rat: String,
-    pub pci: u16,
-    pub arfcn: u32,
-    /// Subcarrier spacing in kHz (`15` or `30`; NR5G only).
-    pub scs_khz: Option<u16>,
-    /// 3GPP band number (e.g. `41`, `71`, `66`; NR5G only).
-    pub band: Option<u16>,
-    /// Persist across reboot when supported by vendor firmware.
-    pub persistent: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RatLockMode {
-    Auto,
-    LteOnly,
-    Nr5gSaOnly,
-    Nr5gNsaLte,
-}
-
-/// Thin vendor HAL for modem-specific AT command syntax.
+/// Thin vendor HAL for modem capability reporting and multi-CC CA AT parsing.
 pub trait ModemVendorHal: Send + Sync {
     fn vendor(&self) -> ModemVendor;
-
-    fn vendor_name(&self) -> &'static str {
-        self.vendor().as_str()
-    }
 
     fn supports_cell_lock(&self) -> bool;
 
     fn supports_qnwcfg(&self) -> bool;
-
-    /// Build vendor AT command(s) to lock onto a specific PCI + ARFCN.
-    fn cell_lock_commands(&self, spec: &CellLockCommandSpec) -> Result<Vec<String>, String>;
-
-    /// Build vendor AT command(s) to clear PCI/ARFCN cell lock for `rat` (`"LTE"`, `"NR5G"`, or `"ALL"`).
-    fn cell_unlock_commands(&self, rat: &str) -> Result<Vec<String>, String>;
-
-    /// Build vendor AT fallback command(s) for RAT mode preference (used only when QMI NAS is unavailable).
-    fn rat_mode_commands(&self, mode: RatLockMode) -> Result<Vec<String>, String>;
-
-    /// Build a vendor-specific `AT+QNWCFG` query/write command (Quectel only).
-    fn qnwcfg_command(&self, _key: &str, _value: Option<&str>) -> Option<String> {
-        None
-    }
 
     /// Event-driven vendor AT command to query full multi-CC carrier aggregation state
     /// (`AT+QCAINFO` on Quectel, `AT+GTCCINFO?` on Fibocom, `None` on generic QMI-only).

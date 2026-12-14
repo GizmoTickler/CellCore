@@ -1874,6 +1874,10 @@ pub struct AlignReq {
     reset_chain: Option<u8>,
     #[serde(default)]
     keep_awake: Option<bool>,
+    #[serde(default)]
+    mark_azimuth_deg: Option<f64>,
+    #[serde(default)]
+    mark_score: Option<u8>,
 }
 
 pub async fn get_antenna_align(State(ctx): State<HttpCtx>) -> Response {
@@ -1899,6 +1903,7 @@ pub async fn post_antenna_align(State(ctx): State<HttpCtx>, Json(body): Json<Ali
             a.peak_mean_rsrp = None;
             a.peak_mean_sinr = None;
             a.samples = 0;
+            a.marks.clear();
         } else if let Some(ch) = body.reset_chain
             && (ch as usize) < 4
         {
@@ -1908,6 +1913,31 @@ pub async fn post_antenna_align(State(ctx): State<HttpCtx>, Json(body): Json<Ali
             }
             if idx < a.peak_sinr.len() {
                 a.peak_sinr[idx] = a.sinr.get(idx).copied().flatten();
+            }
+        }
+        if let Some(deg_raw) = body.mark_azimuth_deg
+            && deg_raw.is_finite()
+        {
+            let deg = ((deg_raw.round() as i32) % 360 + 360) % 360;
+            let rsrp_vals: Vec<f64> = a.rsrp.iter().flatten().copied().collect();
+            let sinr_vals: Vec<f64> = a.sinr.iter().flatten().copied().collect();
+            let mean_rsrp = (!rsrp_vals.is_empty())
+                .then(|| (rsrp_vals.iter().sum::<f64>() / rsrp_vals.len() as f64 * 10.0).round() / 10.0);
+            let mean_sinr = (!sinr_vals.is_empty())
+                .then(|| (sinr_vals.iter().sum::<f64>() / sinr_vals.len() as f64 * 10.0).round() / 10.0);
+            let ts = now_secs();
+            let id = format!("{ts}-{}", a.marks.len());
+            a.marks.push(crate::state::AzimuthMark {
+                id,
+                deg,
+                score: body.mark_score.unwrap_or(0).min(100),
+                rsrp: mean_rsrp,
+                sinr: mean_sinr,
+                ts,
+            });
+            if a.marks.len() > 24 {
+                let excess = a.marks.len() - 24;
+                a.marks.drain(0..excess);
             }
         }
         a.clone()

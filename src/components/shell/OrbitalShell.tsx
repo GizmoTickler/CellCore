@@ -21,9 +21,13 @@ import { StatusPill } from "./OrbitalPrimitives";
 import { TotpStepUpSheet } from "./TotpStepUpSheet";
 
 export function OrbitalShell({ route, children }: { route: Section; children: React.ReactNode }) {
-  const modem = useWsStore((s) => s.modem);
+  const servingRat = useWsStore((s) => s.modem?.serving?.rat ?? "");
+  const caCount = useWsStore((s) => s.modem?.carriers?.length ?? 0);
+  const modemMfr = useWsStore((s) => s.modem?.identity?.manufacturer ?? "");
+  const modemModel = useWsStore((s) => s.modem?.identity?.model ?? "");
   const wsVersion = useWsStore((s) => s.version);
   const wsConnected = useWsStore((s) => s.status === "connected");
+  const wsStale = useWsStore((s) => s.stale);
   const failover = useObsStore((s) => s.failover);
   const safeMode = useGatewayStore((s) => s.safeMode);
   const clearAuth = useAuthStore((s) => s.clearAuth);
@@ -64,13 +68,12 @@ export function OrbitalShell({ route, children }: { route: Section; children: Re
   }, []);
 
   const hostname = typeof window !== "undefined" ? window.location.hostname : "cellcore";
-  const mfr = capsQ.data?.manufacturer || modem?.identity?.manufacturer || "";
-  const rawModel = capsQ.data?.model || modem?.identity?.model || "Modem";
+  const mfr = capsQ.data?.manufacturer || modemMfr || "";
+  const rawModel = capsQ.data?.model || modemModel || "Modem";
   const model = mfr && !rawModel.toLowerCase().includes(mfr.toLowerCase()) ? `${mfr} ${rawModel}` : rawModel;
   const appVer = capsQ.data?.version || wsVersion || (typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "5.0.0");
   const verLabel = appVer.startsWith("v") ? appVer : `v${appVer}`;
-  const rat = modem?.serving?.rat || (wsConnected ? "SEARCH" : "OFFLINE");
-  const caCount = modem?.carriers?.length ?? 0;
+  const rat = !wsConnected ? "OFFLINE" : wsStale ? "STALE" : servingRat || "SEARCH";
   const failoverRole = failover?.active ? "ACTIVE" : "STANDBY";
 
   async function onSignOut() {

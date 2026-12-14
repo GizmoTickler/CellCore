@@ -14,7 +14,7 @@ CellCore's **Mesh & Zero Trust** Studio tab (`#/tunnels`, `crates/cellcored/src/
 `wg_netlink.rs` implements the Linux kernel `"wireguard"` Generic Netlink protocol (`WG_CMD_GET_DEVICE` / `WG_CMD_SET_DEVICE`) and `RTNETLINK` link/address/route/FIB-rule programming directly in Rust — **zero `/usr/bin/wg` or `/sbin/ip` binaries are invoked**.
 
 - **Up to 4 independent tunnels (`wg0`..`wg3`), up to 32 peers each:** Stored `0600` in `/etc/cellcore/wireguard.json`. Private keys and preshared keys are strictly write-only (redacted on all `GET` responses and audit logs) and all mutations belong to `SESSION_ONLY_MUTATE` (browser-session-only).
-- **Constant-time RFC 7748 X25519 & SVG QR export:** Keypairs are generated on-device (`POST /api/v1/vpn/wireguard/keygen`, `cellctl wg keygen --json`), and client configs render as downloadable `.conf` files or pure-TS SVG QR codes inside `InspectorSheet` with zero external libraries or network calls.
+- **Constant-time RFC 7748 X25519 & SVG QR export:** Keypairs are generated on-device (`cellctl wg keygen --json`, or automatically on tunnel creation), and client configs render as downloadable `.conf` files or pure-TS SVG QR codes inside `InspectorSheet` with zero external libraries or network calls.
 - **Disjoint routing tables & marks:**
   - Tables `51830..51833` (`wg0`..`wg3`), FIB rule priorities `1430..1469`, and `fwmark` `0x02000001..0x02000004` (disjoint from WARP's table `51820` / `0x01000000` and Tailscale's `0x00ff0000`).
   - Supports **`split`** routing (peer `AllowedIPs` installed cleanly) and **`full_tunnel`** routing (default route steered through `wgN` with RFC 1918/LAN/carrier-DNS bypass rules).
@@ -81,7 +81,7 @@ Table `51820` holds `default dev warp` **only** while the WireGuard peer handsha
 | Endpoint / Command | Access | Notes |
 |---|---|---|
 | `GET /api/v1/vpn/wireguard` (`cellctl wg --json`) | `read` / `rw` | Lists `wg0..wg3` config (keys redacted) + live `NETLINK_GENERIC` peer handshakes & byte counters |
-| `POST /api/v1/vpn/wireguard/keygen` (`cellctl wg keygen --json`) | Session / IPC | Constant-time RFC 7748 X25519 keypair generator |
+| `cellctl wg keygen --json` | Local CLI | Constant-time RFC 7748 X25519 keypair generator |
 | `POST /api/v1/vpn/wireguard`, `/{id}/toggle`, `DELETE /{id}` | Session only | Create/update/toggle/delete `wg0..wg3` tunnels & peers |
 | `GET /api/v1/vpn/warp` (`cellctl tunnels warp --json`) | `read` / `rw` | WARP status, `NETLINK_GENERIC` handshake age, FIB rules, IPv6 posture & warnings |
 | `POST /api/v1/vpn/warp/{register,license,teams,install,policy}` | Session only | Enrollment & routing policy (`lan` requires `ROUTE LAN VIA WARP`, failover-guarded) |

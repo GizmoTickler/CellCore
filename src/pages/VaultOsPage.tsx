@@ -151,7 +151,7 @@ export function VaultOsPage() {
               <div key={id} className="flex items-start justify-between gap-2 rounded-xl border border-rule bg-raised/60 p-2.5 text-xs">
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5">
-                    <StatusPill tone={status === "pass" ? "good" : status === "fail" ? "bad" : "warn"}>
+                    <StatusPill tone={status === "pass" ? "good" : status === "fail" ? "bad" : status === "unknown" ? "neutral" : "warn"}>
                       {status.toUpperCase()}
                     </StatusPill>
                     <span className="truncate font-semibold text-ink">{s(c.title)}</span>

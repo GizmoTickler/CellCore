@@ -88,12 +88,12 @@ Safety guards reject non-cellular WAN interfaces (`lo`, `eth0`, `br-lan`, `rmnet
 | `/api/v1/dataplane/status` | `GET` | `read` / `rw` | Bearer config, QRTR/WDS v4/v6 state, Netlink links/routes, IPAv5.5/IOSS posture |
 | `/api/v1/dataplane/config` | `POST` | `rw` | Mode (`confirm: "NATIVE"`), bearer, IPPT, DNS, IPv6 sharing, `kernelTuning` (failover-guarded) |
 | `/api/v1/dataplane/reconnect` | `POST` | `rw` | Reconnect `all`, `ipv4`, or `ipv6` bearer immediately (failover-guarded) |
-| `/api/v1/dataplane/phy-capacity` | `GET` | `read` / `rw` | Instant JSON snapshot of DL/UL PHY ceiling, pre-congestion flags & IPA posture |
-| `/api/v1/dataplane/phy-capacity/stream` | `GET` | Session / `read` / `rw` | `<= 100 ms` SSE stream for upstream QoS controllers and Flight Deck |
+| `/api/v1/dataplane/phy-capacity` | `GET` | `read` / `rw` | Instant JSON snapshot of modeled DL/UL PHY ceiling estimate, pre-congestion flags & IPA posture |
+| `/api/v1/dataplane/phy-capacity/stream` | `GET` | Session / `read` / `rw` | Change-driven shared-fanout SSE stream for upstream QoS controllers and Flight Deck |
 | `/api/v1/dataplane/rrc-wake` | `POST` | `rw` | Non-disruptive 2-stage cellular-bound UDP RRC wake + carrier re-sample |
-| `/api/v1/dataplane/shaper` | `GET` / `POST` | `read` / `rw` | PHY-coupled `AF_NETLINK` UL Smart Queue (`off` / `static` / `phy_adaptive`) |
-| `/api/v1/dataplane/clat` | `GET` / `POST` | `read` / `rw` | Stateless `/dev/net/tun` `464XLAT` CLAT config, status & self-test |
-| `/api/v1/dataplane/slices` | `GET` / `POST` | `read` / `rw` | Multi-PDN `802.1Q` VLAN slice definitions & live QMI WDS session state |
-| `/api/v1/network/firewall` | `GET` / `POST` | `read` / `rw` | Declarative `table inet cellcore` rules, port forwards, DMZ & `60 s` trial confirm/revert |
-| `/api/v1/network/lan` | `GET` / `POST` | `read` / `rw` | LAN IPv4/prefix, embedded RFC 2131 DHCPv4 server, static routes & Dynamic-MAC IPPT |
-| `/api/v1/system/usb-gadget` | `GET` / `POST` | `read` / `rw` | Atomic ConfigFS USB3 GSI personality switch (`gsi.ecm`, `gsi.mbim`, `gsi.rndis`, `ncm.0`) |
+| `/api/v1/dataplane/shaper` | `GET` / `PUT` | `read` / `rw` | PHY-coupled `AF_NETLINK` UL Smart Queue (`off` / `static` / `phy_adaptive`) |
+| `/api/v1/dataplane/clat` | `GET` / `PUT` | `read` / `rw` | Stateless `/dev/net/tun` `464XLAT` CLAT config, status & self-test |
+| `/api/v1/dataplane/slices` | `GET` / `PUT` | `read` / `rw` | Multi-PDN `802.1Q` VLAN slice definitions & live QMI WDS session state |
+| `/api/v1/dataplane/firewall` | `GET` / `PUT` | `read` / `rw` | Declarative `table inet cellcore` rules, port forwards, DMZ & `60 s` trial confirm/revert (`/confirm`, `/revert`) |
+| `/api/v1/network/lan` | `GET` / `PUT` | `read` / `rw` | LAN IPv4/prefix, embedded RFC 2131 DHCPv4 server, static routes & Dynamic-MAC IPPT |
+| `/api/v1/system/usb-gadget` | `GET` / `PUT` | `read` / `rw` | Atomic ConfigFS USB3 GSI personality switch (`gsi.ecm`, `gsi.mbim`, `gsi.rndis`, `ncm.0`) |

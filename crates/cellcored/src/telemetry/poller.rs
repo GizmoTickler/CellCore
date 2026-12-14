@@ -1544,6 +1544,7 @@ pub(crate) async fn refresh_modem_snapshot_tiered(
         if let Some(frame) = frame {
             let _ = state.ws_tx.send(frame);
         }
+        crate::dataplane::phy_capacity::notify_phy_capacity_changed();
         return RfRefreshOutcome {
             tier: Some(tier),
             radio_changed,
@@ -2186,6 +2187,7 @@ pub(crate) async fn refresh_modem_snapshot_tiered(
     if let Some(frame) = frame {
         let _ = state.ws_tx.send(frame);
     }
+    crate::dataplane::phy_capacity::notify_phy_capacity_changed();
     if full && FIRST_SNAPSHOT_MS.load(Ordering::Relaxed) == 0 {
         let age = process_age_ms().unwrap_or(0).max(1);
         if FIRST_SNAPSHOT_MS

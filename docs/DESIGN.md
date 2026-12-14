@@ -1,6 +1,6 @@
 # CellCore Design System — Orbital Glass Studio v2
 
-CellCore's web console implements **Orbital Glass Studio v2**: a high-precision carrier-edge instrument built on React 19, TypeScript, and Tailwind CSS v4, shipped as `.br`-only static assets (`< 320 KiB` total flash footprint) and served directly by `cellcored` with zero runtime compression overhead.
+CellCore's web console implements **Orbital Glass Studio v2**: a high-precision carrier-edge instrument built on React 19, TypeScript, and Tailwind CSS v4, shipped as `.br`-only static assets (`< 400 KiB` total flash footprint) and served directly by `cellcored` with zero runtime compression overhead.
 
 Two variable typefaces load locally with zero external CDN requests: **Inter** (prose and tabular labels) and **JetBrains Mono** (RF telemetry, counters, identifiers, IP/CIDR blocks, and AT frames).
 
@@ -36,13 +36,13 @@ All semantic styling flows through `--og-*` CSS custom properties in `src/index.
 1. **Bounded glass budget (`<= 5` `backdrop-filter` surfaces):** Translucent blur is restricted strictly to floating chrome (`FloatingOmnibar`, `CommitConfirmBanner`, `ConsolePillTray`, `InspectorSheet`, and command overlay). Data cards and telemetry grids use opaque/solid surfaces so low-power mobile GPUs stay at 60 fps.
 2. **Figures are tabular mono, units are muted sans:** Every measurement renders digits in `JetBrains Mono` (`tabular-nums`) and units in muted `Inter` via `src/lib/format.ts` (`NO_DATA` renders an em dash `—`, never `0` or `N/A`).
 3. **Status never relies on color alone:** Every status pill or indicator pairs semantic ink with a word and state dot (`StateWord`).
-4. **Reduced motion respected:** `[data-motion="reduced"]` and `prefers-reduced-motion: reduce` disable non-essential transitions; infinite animations are prohibited outside active in-flight spinners.
+4. **Reduced motion respected:** `prefers-reduced-motion: reduce` disables non-essential transitions; infinite animations are prohibited outside active in-flight spinners.
 
 ---
 
 ## Shell Architecture & 6 Studio Tabs (`src/lib/nav.ts`)
 
-Top-level navigation uses a single **Floating Omnibar** on desktop (`>= 1024 px`) and a thumb-reachable bottom tab bar on mobile, organized into 6 canonical Studio destinations:
+Top-level navigation uses a single **Floating Omnibar** on desktop (`>= 1024 px`) and a compact single-row sticky top tab bar on mobile, organized into 6 canonical Studio destinations:
 
 | Route | Studio Tab | Scope |
 |---|---|---|
@@ -77,7 +77,7 @@ Every frontend build and CI run enforces strict structural invariants via `scrip
    - Every exported API function in `src/lib/api/*.ts` must have at least one live UI call site reachable from `src/main.tsx`.
    - Direct `fetch("/api/...")` calls outside `src/lib/api/client.ts` are forbidden.
 3. **Wire Contract Verification (`wire-contracts.json`):** Rust serializer shapes and TypeScript client schemas are cross-checked against `wire-contracts.json` so field renames or missing enum variants fail CI immediately.
-4. **`.br`-Only Flash Budget:** Production builds output precompressed Brotli (`.br`) assets without `.map` sourcemaps, staying `< 320 KiB` on flash (enforced hard ceiling `400 KiB` in `audit-parity.mjs`).
+4. **`.br`-Only Flash Budget:** Production builds output precompressed Brotli (`.br`) assets without `.map` sourcemaps, staying under the `400 KiB` flash ceiling enforced in `audit-parity.mjs` (`~350 KiB` including bundled variable fonts).
 
 ```bash
 # Typecheck, unit tests, production .br build, and full parity + Orbital Glass v2 gate

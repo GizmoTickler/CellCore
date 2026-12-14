@@ -68,17 +68,18 @@ export function DataplaneEdgePage() {
   const usageSum = rec(usage.usageSummary);
 
   const ipaActive = Boolean(kernel.ipaDevPresent && kernel.ipacmRunning);
-  const ipaState = str(ipa.ipaState ?? ipa.ipa_state, "");
+  const ipaState = str(ipa.ipaState ?? phy?.ipaState, "");
   const sfeEnabled = Boolean(dpCfg.sfeFastpath);
   const sfeLoaded = Boolean(dpSnap.sfeLoaded);
-  const hwMode = phy?.hwOffloadMode ?? (ipaActive ? "ipav5" : sfeLoaded ? "sfe" : "software");
-  const ipaTone = ipaState === "hw_active" ? "good" : ipaState === "hw_ready_idle" || ipaState === "sw_flowtable" ? "accent" : "warn";
+  const hwMode = str(ipa.hwOffloadMode ?? phy?.hwOffloadMode, ipaActive ? "ipav5" : sfeLoaded ? "sfe" : "software");
+  const ipaTone = ipaState === "ipa_active" ? "good" : ipaState === "ipa_dma_ready" || ipaState === "sw_flowtable" ? "accent" : "warn";
   const ethSpeeds = Array.isArray(lan.ethSupportedSpeeds) ? lan.ethSupportedSpeeds.map(String) : [];
   const ethLabel = ethSpeeds.includes("10000") ? "10GbE" : ethSpeeds.includes("5000") ? "5GbE" : "2.5GbE";
-  const consRing = num(ipa.consRingUtilCount ?? ipa.CONS_RingUtilCount ?? ipa.ethHwpRxPackets);
-  const prodRing = num(ipa.prodRingUtilCount ?? ipa.PROD_RingUtilCount ?? ipa.ethHwpTxPackets);
-  const ip4Nat = num(ipa.ip4Nat ?? ipa.ip4_nat ?? ipa.ethHardwareOffloadPct);
-  const ip4Rt = num(ipa.ip4Rt ?? ipa.ip4_rt ?? ipa.ethExpRxPackets);
+  const consRing = num(ipa.ipaEthConsRingUtil);
+  const prodRing = num(ipa.ipaEthProdRingUtil);
+  const hwStatsPkts = num(ipa.hwStatsPackets);
+  const ipaHwTxPkts = num(ipa.ipaHwTxPackets);
+  const offloadPct = num(ipa.ethHardwareOffloadPct ?? phy?.hwOffloadPct);
   const kernelTuning = str(dpCfg.kernelTuning, "default");
 
   const cellProfiles = arr(cellProfQ.data?.profiles);
@@ -136,15 +137,19 @@ export function DataplaneEdgePage() {
         </div>
 
         <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-          <MetricTile label="CONS_RingUtil" value={consRing != null ? consRing.toLocaleString() : NO_DATA} hint="RTK8125B HW RX" />
-          <MetricTile label="PROD_RingUtil" value={prodRing != null ? prodRing.toLocaleString() : NO_DATA} hint="RTK8125B HW TX" />
+          <MetricTile label="CONS Ring Util" value={consRing != null ? consRing.toLocaleString() : NO_DATA} hint="IPA Eth CONS DMA" />
+          <MetricTile label="PROD Ring Util" value={prodRing != null ? prodRing.toLocaleString() : NO_DATA} hint="IPA Eth PROD DMA" />
           <MetricTile
-            label="ip4_nat / Offload"
-            value={ip4Nat != null ? `${ip4Nat.toLocaleString()}${ipa.ip4_nat == null && ipa.ip4Nat == null ? "%" : ""}` : NO_DATA}
-            hint="IPA NAT path"
-            tone={ipaActive ? "good" : "neutral"}
+            label="IPA Tethering Pkts"
+            value={hwStatsPkts != null ? hwStatsPkts.toLocaleString() : NO_DATA}
+            hint={offloadPct != null ? `${Math.round(offloadPct)}% HW offload` : "hw_stats/tethering"}
+            tone={ipaState === "ipa_active" ? "good" : "neutral"}
           />
-          <MetricTile label="ip4_rt / CPU Exc" value={ip4Rt != null ? ip4Rt.toLocaleString() : NO_DATA} hint="IPA route / exception" />
+          <MetricTile
+            label="IPA HW TX Pkts"
+            value={ipaHwTxPkts != null ? ipaHwTxPkts.toLocaleString() : NO_DATA}
+            hint={ipa.activeClients != null ? `${Number(ipa.activeClients)} active clients` : "ipa/stats hw_tx"}
+          />
         </div>
 
         <div className="mt-3 grid grid-cols-1 gap-3 border-t border-rule pt-3 sm:grid-cols-2">

@@ -236,4 +236,12 @@ export interface AntennaAlignState {
   nr5gCqi?: number | null;
   taMeters?: number | null;
   mimoLayers?: CarrierMimoLayer[];
+  marks?: Array<{
+    id: string;
+    deg: number;
+    score: number;
+    rsrp: number | null;
+    sinr: number | null;
+    ts: number;
+  }>;
 }

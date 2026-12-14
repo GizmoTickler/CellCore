@@ -896,6 +896,7 @@ pub async fn apply_firewall_atomic(
     if !apply.ok() {
         return Err(format!("nft atomic apply failed: {}", apply.err_summary("nft")));
     }
+    super::request_legacy_nft_cleanup();
     if cfg.enabled {
         let tables_text = run("nft", &["list", "tables"], ExecOpts::new(5, 32 * KIB))
             .await

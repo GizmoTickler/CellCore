@@ -670,7 +670,16 @@ pub fn spawn_background_tasks(state: AppState, rf_refresh_rx: mpsc::Receiver<()>
         let mut last_eth_reneg: Option<Instant> = None;
 
         loop {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            let idle_sleep = if st_net.ws_tx.receiver_count() > 0
+                || crate::speedtest::is_self_traffic_active()
+                || crate::obs::failover::is_active()
+                || st_net.has_live_wan_traffic().await
+            {
+                Duration::from_secs(1)
+            } else {
+                Duration::from_secs(5)
+            };
+            tokio::time::sleep(idle_sleep).await;
             st_net.hb_net_ms.store(mono_ms(), Ordering::Release);
             let now_inst = Instant::now();
             let elapsed_secs = now_inst.duration_since(prev_inst).as_secs_f64().max(0.2);
@@ -1011,6 +1020,8 @@ pub fn spawn_background_tasks(state: AppState, rf_refresh_rx: mpsc::Receiver<()>
         let mut last_drift: Option<Instant> = None;
         let mut last_phy: Option<Instant> = None;
         let mut last_cloudflared: Option<Instant> = None;
+        let mut last_ota_check: Option<Instant> = None;
+        let boot_inst = Instant::now();
         let mut prev_has_cell = false;
         let mut public_ip = PublicIpPolicy::default();
         crate::radio_tuning::enable_phy_telemetry_counters(&st_prof).await;
@@ -1019,11 +1030,12 @@ pub fn spawn_background_tasks(state: AppState, rf_refresh_rx: mpsc::Receiver<()>
             let due = |last: Option<Instant>, period: Duration| {
                 last.is_none_or(|t| now_inst.saturating_duration_since(t) >= period)
             };
-            // Someone reads what the dashboard pollers produce: a WebSocket
-            // client, or a metrics scrape in the last few minutes.
+            // Separate interactive viewers (WebSocket clients) from Prometheus/IPC
+            // scrapers: a scraper alone must NOT keep proprietary AT PHY polling active
+            // when native AF_QIPCRTR QMI telemetry is already fresh.
             let ws_clients = st_prof.ws_tx.receiver_count() > 0;
-            let watched = ws_clients || crate::obs::metrics::scraped_within(METRICS_WATCH_WINDOW_MS);
-            let dash_period = dashboard_poll_period(watched);
+            let scraped = crate::obs::metrics::scraped_within(METRICS_WATCH_WINDOW_MS);
+            let dash_period = dashboard_poll_period(ws_clients || scraped);
 
             if due(last_cert, Duration::from_secs(300)) {
                 last_cert = Some(now_inst);
@@ -1045,11 +1057,11 @@ pub fn spawn_background_tasks(state: AppState, rf_refresh_rx: mpsc::Receiver<()>
             let due = |last: Option<Instant>, period: Duration| {
                 last.is_none_or(|t| now_inst.saturating_duration_since(t) >= period)
             };
-            if due(last_phy, phy_poll_period(watched, has_cell)) {
+            if due(last_phy, phy_poll_period(ws_clients, has_cell)) {
                 last_phy = Some(now_inst);
                 let dp_snap = crate::dataplane::current_snapshot().await;
                 let qrtr_fresh = poller::qrtr_snapshot_is_fresh(&dp_snap);
-                if has_cell && poller::should_poll_proprietary_phy(watched, qrtr_fresh) {
+                if has_cell && poller::should_poll_proprietary_phy(ws_clients, qrtr_fresh) {
                     let _ = crate::radio_tuning::poll_phy_telemetry(&st_prof).await;
                 }
                 let dsp = crate::qmi::dsp::probe_dsp_telemetry().await;
@@ -1057,10 +1069,25 @@ pub fn spawn_background_tasks(state: AppState, rf_refresh_rx: mpsc::Receiver<()>
                 st_prof
                     .dsp_telemetry_updated_ms
                     .store(mono_ms(), Ordering::Release);
+                crate::dataplane::phy_capacity::notify_phy_capacity_changed();
             }
             if due(last_cloudflared, dash_period) {
                 last_cloudflared = Some(now_inst);
                 poll_cloudflared_metrics(&st_prof).await;
+            }
+            // Background OTA feed freshness check: run once after a 60 s boot settle
+            // if no check record exists on tmpfs yet, then every 6 hours so units never
+            // sit in "unknown" OTA state after reboot.
+            let ota_due = match last_ota_check {
+                None => {
+                    now_inst.saturating_duration_since(boot_inst) >= Duration::from_secs(60)
+                        && !std::path::Path::new(&crate::paths::p(crate::ota::CHECK_STATE_PATH)).exists()
+                }
+                Some(t) => now_inst.saturating_duration_since(t) >= Duration::from_secs(6 * 3600),
+            };
+            if ota_due && !crate::ota::upgrade_running() {
+                last_ota_check = Some(now_inst);
+                let _ = crate::ota::check_feed().await;
             }
             tokio::time::sleep(Duration::from_secs(10)).await;
         }

@@ -1,5 +1,5 @@
 import { pickActiveRmnetInterfaces } from "@/lib/parsers";
-import { mergeModemFrame, replaceEqualDeep } from "@/lib/structural-share.ts";
+import { mergeModemFrame } from "@/lib/structural-share.ts";
 import { useGatewayStore } from "./gateway-store";
 import { useObsStore } from "./obs-store";
 import { useRevertStore } from "./revert-store";
@@ -7,7 +7,6 @@ import type { FailoverStatus, ObsEvent } from "@/types/obs";
 import type {
   AntennaAlignState,
   BootstrapPayload,
-  DataUsageSummary,
   ModemSnapshot,
   PingPoint,
   SignalHistoryPoint,
@@ -246,7 +245,6 @@ export function applyWsFrame(
 
   if (ch === "network-monitor" && Array.isArray(msg.interfaces)) {
     const ifaces = msg.interfaces as TrafficInterfaceStats[];
-    const usageSum = msg.usageSummary as DataUsageSummary | undefined;
     set((s) => {
       const nextTraffic = buildTrafficState(ifaces, s.traffic.history, s.traffic);
       const history = [
@@ -257,7 +255,6 @@ export function applyWsFrame(
         lastFrameAt: now,
         stale: false,
         traffic: { ...nextTraffic, history },
-        ...(usageSum ? { usageSummary: replaceEqualDeep(s.usageSummary, usageSum) } : {}),
       };
     });
     return;
@@ -274,37 +271,10 @@ export function applyWsFrame(
     return;
   }
 
-  if (ch === "memory") {
-    const total = Number(msg.total ?? 0);
-    const used = Number(msg.used ?? 0);
-    const available = Number(msg.available ?? Math.max(0, total - used));
-    const computed = total > 0 ? Math.round((used / total) * 1000) / 10 : 0;
-    const percent = msg.percent != null ? Number(msg.percent) : computed;
-    set({
-      lastFrameAt: now,
-      stale: false,
-      memory: {
-        total,
-        used,
-        available,
-        percent: Number.isFinite(percent) ? percent : 0,
-        timestamp: String(msg.timestamp ?? new Date(now).toISOString()),
-      },
-    });
-    return;
-  }
-
-  if (ch === "uptime") {
-    const norm = normalizeUptime(msg as unknown as UptimeTelemetry);
-    if (norm) set({ lastFrameAt: now, stale: false, sessionUptime: norm });
-    else if (get().stale) set({ lastFrameAt: now, stale: false });
-    return;
-  }
-
-  if (ch === "device-uptime" || ch === "device_uptime") {
-    const norm = normalizeUptime(msg as unknown as UptimeTelemetry);
-    if (norm) set({ lastFrameAt: now, stale: false, deviceUptime: norm });
-    else if (get().stale) set({ lastFrameAt: now, stale: false });
+  // Memory, session-uptime, and device-uptime frames are not rendered by any active
+  // component; avoid churning Zustand store state every 2 s while still clearing staleness.
+  if (ch === "memory" || ch === "uptime" || ch === "device-uptime" || ch === "device_uptime") {
+    if (get().stale) set({ lastFrameAt: now, stale: false });
     return;
   }
 

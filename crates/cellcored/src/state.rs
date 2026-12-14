@@ -377,6 +377,17 @@ pub struct CarrierMimoLayer {
     pub ul_layers: u8,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AzimuthMark {
+    pub id: String,
+    pub deg: i32,
+    pub score: u8,
+    pub rsrp: Option<f64>,
+    pub sinr: Option<f64>,
+    pub ts: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AntennaAlignState {
@@ -411,6 +422,8 @@ pub struct AntennaAlignState {
     pub nr5g_cqi: Option<i32>,
     pub ta_meters: Option<i64>,
     pub mimo_layers: Vec<CarrierMimoLayer>,
+    #[serde(default)]
+    pub marks: Vec<AzimuthMark>,
     #[serde(skip)]
     pub last_chain_ms: [u64; 4],
 }
@@ -449,6 +462,7 @@ impl Default for AntennaAlignState {
             nr5g_cqi: None,
             ta_meters: None,
             mimo_layers: Vec::new(),
+            marks: Vec::new(),
             last_chain_ms: [0; 4],
         }
     }

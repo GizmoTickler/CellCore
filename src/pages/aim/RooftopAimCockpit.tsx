@@ -60,6 +60,7 @@ export function RooftopAimCockpit({
   onOpenGnss?: () => void;
 }) {
   const modem = useWsStore((s) => s.modem);
+  const wsStale = useWsStore((s) => s.status !== "connected" || s.stale);
   const signalHistory = useWsStore((s) => s.signalHistory);
   const rsrqHistory = useWsStore((s) => s.rsrqHistory);
   const setAntennaAlign = useWsStore((s) => s.setAntennaAlign);
@@ -72,8 +73,15 @@ export function RooftopAimCockpit({
   const [audioArmed, setAudioArmed] = useState(false);
   const [haptics, setHaptics] = useState(true);
   const [wakeOn, setWakeOn] = useState(false);
-  const [samples, setSamples] = useState<AzimuthSample[]>([]);
+  const [samples, setSamples] = useState<AzimuthSample[]>(() => align?.marks ?? []);
   const [peakScore, setPeakScore] = useState(0);
+
+  // Sync persisted daemon azimuth marks across page reloads.
+  useEffect(() => {
+    if (Array.isArray(align?.marks)) {
+      setSamples(align.marks);
+    }
+  }, [align?.marks]);
   const [peakRsrp, setPeakRsrp] = useState<number | null>(null);
   const [peakSinr, setPeakSinr] = useState<number | null>(null);
   const [peakDeg, setPeakDeg] = useState<number | null>(null);
@@ -165,17 +173,19 @@ export function RooftopAimCockpit({
     setMarking(true);
     const actualDeg = Math.round(normalizeDeg(headingDeg));
     try {
-      await controlAntennaAlign({ active: true, keepAwake: true, markAzimuthDeg: actualDeg });
-      const fresh = await getAntennaAlign<{ align?: AntennaAlignState }>();
-      if (fresh?.align) setAntennaAlign(fresh.align);
-      const sample: AzimuthSample = {
-        id: `${Date.now()}-${samples.length}`,
-        deg: actualDeg,
-        score,
-        rsrp: curRsrp,
-        sinr: curSinr,
-      };
-      setSamples((prev) => [...prev.slice(-23), sample]);
+      const res = await controlAntennaAlign({
+        active: true,
+        keepAwake: true,
+        markAzimuthDeg: actualDeg,
+        markScore: score,
+      });
+      const payload = res as { align?: AntennaAlignState };
+      if (payload?.align) {
+        setAntennaAlign(payload.align);
+      } else {
+        const fresh = await getAntennaAlign<{ align?: AntennaAlignState }>();
+        if (fresh?.align) setAntennaAlign(fresh.align);
+      }
       useToastStore
         .getState()
         .push(`Marked ${actualDeg}° ${cardinalFromDeg(actualDeg)} · Score ${score}`, "success");
@@ -202,6 +212,11 @@ export function RooftopAimCockpit({
       {/* Row 1: Compact Rooftop Control Bar */}
       <div className="flex flex-wrap items-center justify-between gap-1">
         <div className="flex items-center gap-1">
+          {wsStale && (
+            <StatusPill tone="warn" dot>
+              Stale
+            </StatusPill>
+          )}
           <button
             type="button"
             onClick={() => setSunlight((v) => !v)}

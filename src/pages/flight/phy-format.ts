@@ -35,8 +35,10 @@ export function postureMeta(
 export function congestionMeta(sig: string | undefined): { label: string; tone: PillTone } {
   switch (sig) {
     case "none":
-    case undefined:
       return { label: "Clear", tone: "good" };
+    case undefined:
+    case "":
+      return { label: "Unknown", tone: "neutral" };
     case "scc_deactivated":
       return { label: "SCC Deactivated", tone: "warn" };
     case "mimo_rank_drop":

@@ -7,6 +7,7 @@ interface Props {
   modem: ModemSnapshot | null;
   phy: PhyCapacitySnapshot | null;
   internals: SystemInternals | null;
+  atCommandsTotal?: number | null;
 }
 
 function formatTaKm(meters: number | null | undefined): string {
@@ -18,6 +19,7 @@ export const CellularSiliconSchematic = React.memo(function CellularSiliconSchem
   modem,
   phy,
   internals,
+  atCommandsTotal,
 }: Props) {
   const serving = modem?.serving ?? null;
   const taMeters = modem?.timeAdvance?.activeMeters ?? modem?.timeAdvance?.nr5gMeters ?? modem?.timeAdvance?.lteMeters ?? null;
@@ -28,10 +30,14 @@ export const CellularSiliconSchematic = React.memo(function CellularSiliconSchem
   const rsrpText = serving?.rsrp != null ? `${fmtSigned(serving.rsrp)} dBm` : NO_DATA;
   const sinrText = serving?.sinr != null ? `${fmtSigned(serving.sinr)} dB` : NO_DATA;
   const mimoChains = (modem?.mimo?.rsrp ?? []).filter((v) => v != null).length;
-  const mimoTitle = mimoChains >= 4 ? "SDX75 4×4 MIMO" : mimoChains > 0 ? `SDX75 ${mimoChains}×RX MIMO` : "SDX75 4×4 MIMO";
+  const modemChip = modem?.identity?.model?.trim() || "Modem";
+  const mimoTitle = mimoChains >= 4 ? `${modemChip} · 4×4 MIMO` : mimoChains > 0 ? `${modemChip} · ${mimoChains}×RX` : modemChip;
 
   const ethSpeed = formatLinkSpeed(internals?.ethSpeed);
-  const ethLabel = ethSpeed !== NO_DATA ? `${ethSpeed} RTK8125B` : "2.5GbE RTK8125B";
+  const ethLabel = ethSpeed !== NO_DATA ? `${ethSpeed} Ethernet` : "Ethernet LAN";
+  const qrtrSubline = atCommandsTotal != null
+    ? `QRTR · ${atCommandsTotal.toLocaleString()} AT · ${modem?.carriers?.length ?? 0}CA`
+    : `AF_QIPCRTR · ${modem?.carriers?.length ?? 0}CA`;
   const offloadText = (() => {
     switch (phy?.ipaState) {
       case "ipa_active":
@@ -170,7 +176,7 @@ export const CellularSiliconSchematic = React.memo(function CellularSiliconSchem
             RSRP {rsrpText} · SINR {sinrText}
           </text>
           <text x="18" y="84" fill="var(--og-good-ink)" fontSize="11.5" fontWeight="500" fontFamily="var(--og-font-mono)">
-            QRTR 0 AT/min · {modem?.carriers?.length ?? 0}CA
+            {qrtrSubline}
           </text>
         </g>
 

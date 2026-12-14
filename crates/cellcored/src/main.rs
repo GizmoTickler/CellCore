@@ -336,6 +336,7 @@ fn main() {
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(TOKIO_WORKERS)
+        .max_blocking_threads(16)
         .enable_all()
         .build()
         .expect("Failed to create tokio runtime");
@@ -392,19 +393,22 @@ async fn async_main() {
         eprintln!("cellcored: migrated legacy UCI configs to /etc/cellcore/*.json: {}", imported.join(", "));
     }
 
-    let report = tokio::task::spawn_blocking(move || run_boot_reconcile(enforce_uhttpd_loopback))
-        .await
-        .unwrap_or_default();
-
-    // Activate atomic `table inet cellcore` firewall and embedded pure-Rust DHCPv4 server.
-    {
-        let fw_cfg = dataplane::firewall_nft::load_firewall_config();
-        let fw_rt = dataplane::firewall_nft::current_runtime_context();
-        if let Err(e) = dataplane::firewall_nft::apply_firewall_atomic(&fw_cfg, fw_rt).await {
-            eprintln!("cellcored: initial firewall apply warning: {e}");
+    // Run boot reconcile and atomic `table inet cellcore` firewall apply concurrently
+    // so startup latency is minimized while ensuring `wan-mgmt-lock` and `uhttpd` loopback
+    // migration finish before HTTP/HTTPS listeners bind.
+    let (reconcile_res, fw_res) = tokio::join!(
+        tokio::task::spawn_blocking(move || run_boot_reconcile(enforce_uhttpd_loopback)),
+        async {
+            let fw_cfg = dataplane::firewall_nft::load_firewall_config();
+            let fw_rt = dataplane::firewall_nft::current_runtime_context();
+            dataplane::firewall_nft::apply_firewall_atomic(&fw_cfg, fw_rt).await
         }
-        let _dhcp_task = dataplane::dhcp_lan::spawn_dhcpv4_server();
+    );
+    let report = reconcile_res.unwrap_or_default();
+    if let Err(e) = fw_res {
+        eprintln!("cellcored: initial firewall apply warning: {e}");
     }
+    let _dhcp_task = dataplane::dhcp_lan::spawn_dhcpv4_server();
 
     let smd_dev = paths::smd_device();
     let www_dir = PathBuf::from(env::var("QM_WWW_DIR").unwrap_or_else(|_| paths::p("/www")));

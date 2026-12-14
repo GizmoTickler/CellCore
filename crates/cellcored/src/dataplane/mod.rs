@@ -66,7 +66,7 @@ pub(crate) use ipa::{
     CommScan, IrqPinTarget, build_ipa_ippass_disable_args, build_ipa_ippass_enable_args,
     build_ipa_v6_sharing_disable_args, build_ipa_v6_sharing_enable_args,
     parse_ethtool_gro_features, parse_ioss_statistics, parse_ipa_eth_driver, parse_ipa_eth_stats,
-    parse_ipa_table_has_rules, parse_memtotal_mib, pin_eth0_irqs_to_cpu2_3, plan_irq_affinities,
+    parse_memtotal_mib, pin_eth0_irqs_to_cpu2_3, plan_irq_affinities,
     ipa_clientsm_or_eth_pipe_active, reconcile_sfe_fastpath_with_guard,
     sfe_mutual_exclusion_warning,
     socket_buf_max_bytes_for_ram,
@@ -299,7 +299,7 @@ pub struct IpaOffloadTelemetry {
     pub ipa_eth_prod_ring_util: Option<u64>,
     pub ipa_ip4_rt_present: bool,
     pub ipa_ip4_nat_present: bool,
-    /// Truthful IPv4/IPv6 IPAv5.5 state: `"hw_active" | "hw_ready_idle" | "sw_flowtable" | "sw_kernel"`.
+    /// Unified IPAv5.5 / fastpath state: `"ipa_active" | "ipa_dma_ready" | "sw_flowtable" | "sw_routed"`.
     #[serde(default)]
     pub ipa_state: String,
     #[serde(default)]
@@ -308,6 +308,15 @@ pub struct IpaOffloadTelemetry {
     pub ip6_rt_rules: u32,
     #[serde(default)]
     pub active_clients: u32,
+    /// Deduplicated hardware-offloaded tethering packets from `/sys/kernel/debug/ipa/hw_stats/tethering`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hw_stats_packets: Option<u64>,
+    /// IPA hardware TX packet counter (`hw_tx`) from `/sys/kernel/debug/ipa/stats`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipa_hw_tx_packets: Option<u64>,
+    /// IPA software fallback TX packet counter (`sw_tx`) from `/sys/kernel/debug/ipa/stats`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipa_sw_tx_packets: Option<u64>,
 }
 
 /// Shared `AF_QIPCRTR` QMI radio snapshot populated in both `Native` and `Coexist` modes
@@ -616,7 +625,6 @@ const NATIVE_PROC_SCAN_EAGER_TICKS: u64 = 8;
 fn dataplane_watched(state: &AppState) -> bool {
     let last_status = STATUS_REQUEST_AT_MS.load(Ordering::Relaxed);
     state.ws_tx.receiver_count() > 0
-        || crate::obs::metrics::scraped_within(DATAPLANE_WATCH_WINDOW_MS)
         || (last_status != 0
             && crate::state::mono_ms().saturating_sub(last_status) < DATAPLANE_WATCH_WINDOW_MS)
 }
@@ -642,6 +650,27 @@ static WDS_V4_USABLE: AtomicU8 = AtomicU8::new(0);
 static WDS_V6_USABLE: AtomicU8 = AtomicU8::new(0);
 static FORCE_FW_HEAL: AtomicBool = AtomicBool::new(false);
 static SFE_LOADED_BY_US: AtomicBool = AtomicBool::new(false);
+static HW_OFFLOAD_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LEGACY_NFT_CLEANUP_PENDING: AtomicBool = AtomicBool::new(true);
+
+/// Cheap zero-clone check used by the network/vitals loop to see whether hardware
+/// or fastpath offload is active without cloning the full `DataplaneSnapshot`.
+pub fn is_hw_offload_active() -> bool {
+    HW_OFFLOAD_ACTIVE.load(Ordering::Acquire)
+}
+
+pub(crate) fn set_hw_offload_active(active: bool) {
+    HW_OFFLOAD_ACTIVE.store(active, Ordering::Release);
+}
+
+/// Schedule one-shot legacy nft table & ALG helper cleanup after daemon firewall apply.
+pub(crate) fn request_legacy_nft_cleanup() {
+    LEGACY_NFT_CLEANUP_PENDING.store(true, Ordering::Release);
+}
+
+pub(crate) fn take_legacy_nft_cleanup_pending() -> bool {
+    LEGACY_NFT_CLEANUP_PENDING.swap(false, Ordering::AcqRel)
+}
 
 fn load_persisted_native_state_locked() -> Option<PersistedNativeState> {
     let p = crate::paths::p(NATIVE_STATE_PATH);

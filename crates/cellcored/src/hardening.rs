@@ -49,7 +49,13 @@ pub struct SecurityAuditReport {
 /// Fix actions that are only ever applied on their own explicit request, never by
 /// `harden_all`: each can cut off access (WAN default deny reloads the firewall on the
 /// backup WAN, key-only SSH locks out password users, the USB lock removes the gadget).
-pub const HARDEN_OPT_IN_ACTIONS: &[&str] = &["wan_default_deny", "dropbear_key_only", "lock_usb", "unlock_usb"];
+pub const HARDEN_OPT_IN_ACTIONS: &[&str] = &[
+    "wan_default_deny",
+    "dropbear_key_only",
+    "lock_usb",
+    "unlock_usb",
+    "regenerate_ssh_host_keys",
+];
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1732,6 +1738,160 @@ fn check_tls_key_and_root_hash(cert: &crate::acme::ActiveCertInfo) -> [SecurityC
     [check_tls_key(kind, &cert.source), check_root_hash(crate::auth::root_shadow_hash().as_deref())]
 }
 
+fn sha256_short_hex(bytes: &[u8]) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    let mut out = String::with_capacity(16);
+    for b in &digest.as_ref()[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn check_ssh_host_keys() -> SecurityCheck {
+    const CANDIDATES: &[(&str, &str, &str)] = &[
+        ("ed25519", "/etc/dropbear/dropbear_ed25519_host_key", "/rom/etc/dropbear/dropbear_ed25519_host_key"),
+        ("rsa", "/etc/dropbear/dropbear_rsa_host_key", "/rom/etc/dropbear/dropbear_rsa_host_key"),
+        ("ed25519", "/etc/ssh/ssh_host_ed25519_key", "/rom/etc/ssh/ssh_host_ed25519_key"),
+        ("rsa", "/etc/ssh/ssh_host_rsa_key", "/rom/etc/ssh/ssh_host_rsa_key"),
+    ];
+
+    let image_mtime = ["/etc/openwrt_release", "/etc/os-release"]
+        .iter()
+        .find_map(|rel| fs::metadata(crate::paths::p(rel)).ok().and_then(|m| m.modified().ok()));
+
+    let mut found: Vec<String> = Vec::new();
+    let mut has_ed25519 = false;
+    let mut rom_cloned: Vec<&str> = Vec::new();
+    let mut image_baked: Vec<&str> = Vec::new();
+    let mut loose_perms: Vec<&str> = Vec::new();
+
+    for &(kind, path, rom_path) in CANDIDATES {
+        let mapped = crate::paths::p(path);
+        let Ok(bytes) = fs::read(&mapped) else {
+            continue;
+        };
+        if kind == "ed25519" {
+            has_ed25519 = true;
+        }
+        found.push(format!("{kind}:sha256:{}", sha256_short_hex(&bytes)));
+
+        if let Ok(meta) = fs::metadata(&mapped) {
+            if (meta.permissions().mode() & 0o077) != 0 {
+                loose_perms.push(path);
+            }
+            if let (Ok(key_mtime), Some(img_mtime)) = (meta.modified(), image_mtime) {
+                // If the host key mtime is at or within 10 min of the OS release file,
+                // it was likely baked into a shared rootfs image rather than generated per device.
+                let cutoff = img_mtime.checked_add(Duration::from_secs(600)).unwrap_or(img_mtime);
+                if key_mtime <= cutoff {
+                    image_baked.push(path);
+                }
+            }
+        }
+        if let Ok(rom_bytes) = fs::read(crate::paths::p(rom_path))
+            && rom_bytes == bytes
+        {
+            rom_cloned.push(path);
+        }
+    }
+
+    if found.is_empty() {
+        return SecurityCheck {
+            id: "ssh_host_keys".into(),
+            title: "Unique SSH host keys".into(),
+            status: "warn".into(),
+            detail: "No Dropbear or OpenSSH host keys found on disk".into(),
+            fix_action: Some("regenerate_ssh_host_keys".into()),
+        };
+    }
+
+    let fp_summary = found.join(", ");
+    if !rom_cloned.is_empty() {
+        return SecurityCheck {
+            id: "ssh_host_keys".into(),
+            title: "Unique SSH host keys".into(),
+            status: "fail".into(),
+            detail: format!(
+                "Host key(s) match read-only ROM image bytes ({}): cloned across flashed devices ({fp_summary})",
+                rom_cloned.join(", ")
+            ),
+            fix_action: Some("regenerate_ssh_host_keys".into()),
+        };
+    }
+    if !image_baked.is_empty() {
+        return SecurityCheck {
+            id: "ssh_host_keys".into(),
+            title: "Unique SSH host keys".into(),
+            status: "warn".into(),
+            detail: format!(
+                "Host key timestamp matches OS release image ({}): may be cloned across devices ({fp_summary})",
+                image_baked.join(", ")
+            ),
+            fix_action: Some("regenerate_ssh_host_keys".into()),
+        };
+    }
+    if !loose_perms.is_empty() {
+        return SecurityCheck {
+            id: "ssh_host_keys".into(),
+            title: "Unique SSH host keys".into(),
+            status: "warn".into(),
+            detail: format!(
+                "Host key permissions too permissive on {} ({fp_summary})",
+                loose_perms.join(", ")
+            ),
+            fix_action: Some("fix_perms".into()),
+        };
+    }
+    if !has_ed25519 {
+        return SecurityCheck {
+            id: "ssh_host_keys".into(),
+            title: "Unique SSH host keys".into(),
+            status: "warn".into(),
+            detail: format!("No Ed25519 SSH host key present ({fp_summary})"),
+            fix_action: Some("regenerate_ssh_host_keys".into()),
+        };
+    }
+
+    SecurityCheck {
+        id: "ssh_host_keys".into(),
+        title: "Unique SSH host keys".into(),
+        status: "pass".into(),
+        detail: format!("Per-device 0600 SSH host keys present ({fp_summary})"),
+        fix_action: None,
+    }
+}
+
+pub fn regenerate_ssh_host_keys() -> Result<String, String> {
+    let dir = crate::paths::p("/etc/dropbear");
+    if !Path::new(&dir).exists() {
+        return Err("/etc/dropbear directory does not exist on this host".into());
+    }
+    let mut rotated = Vec::new();
+    for (algo, file) in [
+        ("ed25519", "/etc/dropbear/dropbear_ed25519_host_key"),
+        ("rsa", "/etc/dropbear/dropbear_rsa_host_key"),
+    ] {
+        let dest = crate::paths::p(file);
+        let tmp = format!("{dest}.new.{}", std::process::id());
+        let _ = fs::remove_file(&tmp);
+        let mut args = vec!["-t", algo, "-f", &tmp];
+        if algo == "rsa" {
+            args.extend_from_slice(&["-s", "2048"]);
+        }
+        run_hardening_cmd("dropbearkey", &args, Duration::from_secs(15))
+            .map_err(|e| format!("dropbearkey failed for {algo}: {e}"))?;
+        let key_bytes = fs::read(&tmp)
+            .map_err(|e| format!("failed to read regenerated {algo} host key: {e}"))?;
+        let _ = fs::remove_file(&tmp);
+        crate::state::atomic_write(Path::new(file), &key_bytes, 0o600)
+            .map_err(|e| format!("failed to install regenerated {file}: {e}"))?;
+        rotated.push(algo);
+    }
+    let _ = run_hardening_cmd("/etc/init.d/dropbear", &["restart"], Duration::from_secs(6));
+    Ok(format!("Regenerated Dropbear host keys ({}) and restarted dropbear", rotated.join(", ")))
+}
+
 fn check_air_cipher(phy: &crate::radio_tuning::PhyDiagnostics) -> SecurityCheck {
     match phy.air_security.as_ref() {
         Some(sec) if sec.null_cipher_alert => SecurityCheck {
@@ -1759,8 +1919,8 @@ fn check_air_cipher(phy: &crate::radio_tuning::PhyDiagnostics) -> SecurityCheck 
         None => SecurityCheck {
             id: "air_cipher".into(),
             title: "Over-the-air cellular encryption".into(),
-            status: "pass".into(),
-            detail: "No null-cipher alert (awaiting active NR5G/LTE security sample)".into(),
+            status: "unknown".into(),
+            detail: "Not yet sampled (awaiting active NR5G/LTE RRC security sample)".into(),
             fix_action: None,
         },
     }
@@ -1775,9 +1935,10 @@ pub async fn run_security_audit(app: &AppState) -> SecurityAuditReport {
     // The checks are independent and mostly wait on short `uci`/`nft` runs,
     // so they run side by side (results keep their fixed order).
     let blocking = crate::paths::spawn_blocking(|| {
-        let checks: [fn() -> SecurityCheck; 7] = [
+        let checks: [fn() -> SecurityCheck; 8] = [
             check_dropbear_lan_only,
             check_dropbear_key_only,
+            check_ssh_host_keys,
             check_wan_firewall,
             check_wan_fw4_policy,
             check_usb_gadget,
@@ -2046,6 +2207,9 @@ pub fn execute_hardening_action(action: &str) -> Result<Vec<String>, String> {
         "unlock_usb" | "unlock-usb" => {
             log.push(set_usb_lockdown(false)?);
         }
+        "regenerate_ssh_host_keys" | "regenerate-ssh-host-keys" => {
+            log.push(regenerate_ssh_host_keys()?);
+        }
         "harden_all" | "all" => {
             if let Ok(m) = bind_dropbear_lan_only() {
                 log.push(m);
@@ -2140,6 +2304,7 @@ pub fn run_cli(args: &[String]) -> i32 {
             let checks = vec![
                 check_dropbear_lan_only(),
                 check_dropbear_key_only(),
+                check_ssh_host_keys(),
                 check_wan_firewall(),
                 check_wan_fw4_policy(),
                 check_usb_gadget(),
@@ -2268,7 +2433,10 @@ mod tests {
         let v = serde_json::to_value(&report).unwrap();
         let listed: Vec<&str> = v["optInActions"].as_array().unwrap().iter().filter_map(|a| a.as_str()).collect();
         // The header "harden everything" control must ignore exactly these.
-        assert_eq!(listed, ["wan_default_deny", "dropbear_key_only", "lock_usb", "unlock_usb"]);
+        assert_eq!(
+            listed,
+            ["wan_default_deny", "dropbear_key_only", "lock_usb", "unlock_usb", "regenerate_ssh_host_keys"]
+        );
         // What harden_all does apply is never listed as opt-in.
         for auto in ["dropbear_lan_only", "fix_perms", "apply_sysctls"] {
             assert!(!HARDEN_OPT_IN_ACTIONS.contains(&auto));
@@ -3051,5 +3219,35 @@ firewall.ssh.target='ACCEPT'
                 "watchdog must not clear user-configured Interface while Dropbear is listening"
             );
         });
+    }
+
+    #[test]
+    fn check_ssh_host_keys_flags_rom_cloned_and_reports_fingerprints() {
+        let sbx = TestSandbox::new("hardening-ssh-host-keys");
+        sbx.write("/etc/dropbear/dropbear_ed25519_host_key", "fake-ed25519-key-material");
+        sbx.write("/rom/etc/dropbear/dropbear_ed25519_host_key", "fake-ed25519-key-material");
+        let _ = fs::set_permissions(
+            sbx.root.join("etc/dropbear/dropbear_ed25519_host_key"),
+            fs::Permissions::from_mode(0o600),
+        );
+        crate::paths::TEST_ENV.sync_scope(sbx.env(), || {
+            let c = check_ssh_host_keys();
+            assert_eq!(c.id, "ssh_host_keys");
+            assert_eq!(c.status, "fail");
+            assert_eq!(c.fix_action.as_deref(), Some("regenerate_ssh_host_keys"));
+            assert!(c.detail.contains("ed25519:sha256:"), "{}", c.detail);
+        });
+
+        let _ = fs::remove_file(sbx.root.join("rom/etc/dropbear/dropbear_ed25519_host_key"));
+        crate::paths::TEST_ENV.sync_scope(sbx.env(), || {
+            let c = check_ssh_host_keys();
+            assert_eq!(c.status, "pass", "{}", c.detail);
+            assert!(c.fix_action.is_none());
+        });
+
+        // Unsampled air cipher must report "unknown", never "pass".
+        let empty_phy = crate::radio_tuning::PhyDiagnostics::default();
+        let air = check_air_cipher(&empty_phy);
+        assert_eq!(air.status, "unknown");
     }
 }

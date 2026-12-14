@@ -35,7 +35,7 @@ export function CommitConfirmBanner() {
   const fwQ = useQuery({
     queryKey: ["banner-firewall"],
     queryFn: getDataplaneFirewall,
-    refetchInterval: 30_000,
+    refetchInterval: (q) => (q.state.data?.revert?.pending ? 5_000 : 30_000),
     retry: false,
   });
 
@@ -50,11 +50,24 @@ export function CommitConfirmBanner() {
   const abUnblessed = Boolean(abQ.data?.trialBootActive);
   const hasAny = Boolean(radioPending || fwRevert || abUnblessed);
 
+  const fwRemSecs = fwRevert
+    ? fwRevert.expiresAt != null
+      ? Math.max(0, Math.ceil(fwRevert.expiresAt - now / 1000))
+      : Math.max(0, Math.round(fwRevert.remainingSecs - (now - fwQ.dataUpdatedAt) / 1000))
+    : 0;
+
   useEffect(() => {
     if (!hasAny) return;
     const t = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(t);
   }, [hasAny]);
+
+  useEffect(() => {
+    if (fwRevert && fwRemSecs === 0) {
+      void qc.invalidateQueries({ queryKey: ["banner-firewall"] });
+      void qc.invalidateQueries({ queryKey: ["dataplane-firewall"] });
+    }
+  }, [fwRevert, fwRemSecs, qc]);
 
   if (!hasAny) return null;
 
@@ -201,7 +214,7 @@ export function CommitConfirmBanner() {
           <div className="flex items-center gap-2 font-medium">
             <AlertTriangle className="h-4 w-4 shrink-0 text-warn" aria-hidden />
             <span className="text-ink">Atomic nftables Firewall Trial active — auto-rollback armed</span>
-            <span className="tabular font-mono text-warn-ink">({fwRevert.remainingSecs}s)</span>
+            <span className="tabular font-mono text-warn-ink">({fwRemSecs}s)</span>
           </div>
           <div className="flex items-center gap-1.5">
             <button

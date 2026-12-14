@@ -47,7 +47,7 @@ export function ConsolePillTray({
   onSelectTab: (tab: TrayTab) => void;
 }) {
   const pushToast = useToastStore((s) => s.push);
-  const modem = useWsStore((s) => s.modem);
+  const servingRat = useWsStore((s) => s.modem?.serving?.rat ?? null);
   const stLive = useWsStore((s) => s.speedtest);
 
   // AT / QMI state
@@ -253,11 +253,11 @@ export function ConsolePillTray({
           <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
             {!open && (
               <StatusPill tone="neutral" mono className="!px-2 !py-0.5 text-[10px] sm:hidden">
-                {modem?.serving?.rat ?? "—"}
+                {servingRat ?? "—"}
               </StatusPill>
             )}
             <span className="hidden font-mono text-[11px] text-muted md:inline">
-              QRTR: {modem?.serving?.rat ?? "—"}
+              QRTR: {servingRat ?? "—"}
             </span>
             <button
               type="button"

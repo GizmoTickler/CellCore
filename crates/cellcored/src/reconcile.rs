@@ -597,7 +597,6 @@ fn disable_unused_services(actions: &mut Vec<String>, warnings: &mut Vec<String>
         "init_audio.init",
         "first-boot",
         "ttyd",
-        "adbd.init",
         "openvpn",
     ];
     for svc in svcs {
@@ -1577,6 +1576,28 @@ Settings for eth0:
                 "{:?}",
                 rep2.actions
             );
+        });
+    }
+
+    #[test]
+    fn disable_unused_services_never_touches_adbd_init() {
+        let env = crate::paths::TestSandbox::new("reconcile-preserve-adb");
+        env.write("/etc/init.d/adbd.init", "#!/bin/sh\necho should-not-run\n");
+        std::fs::create_dir_all(env.root.join("etc/rc.d")).unwrap();
+        std::os::unix::fs::symlink(
+            "../init.d/adbd.init",
+            env.root.join("etc/rc.d/S10adbd.init"),
+        )
+        .unwrap();
+        crate::paths::TEST_ENV.sync_scope(env.env(), || {
+            let mut actions = Vec::new();
+            let mut warnings = Vec::new();
+            disable_unused_services(&mut actions, &mut warnings);
+            assert!(
+                !actions.iter().any(|a| a.contains("adbd")),
+                "boot reconcile must never disable adbd.init: {actions:?}"
+            );
+            assert!(env.root.join("etc/rc.d/S10adbd.init").exists());
         });
     }
 }

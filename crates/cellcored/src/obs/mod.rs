@@ -398,18 +398,29 @@ pub async fn save_config_async() -> Result<(), String> {
 }
 
 async fn run_obs_loop(state: AppState) {
-    let mut tick: u64 = 0;
     let mut last_flush_ms = mono_ms();
+    let mut last_broadcast_ms = last_flush_ms;
+    let mut last_usage_ms = last_flush_ms;
+    let mut last_minute_ms = last_flush_ms;
     let mut last_sms_ms = 0u64;
     let mut usage_probe = usage_cycle::DeltaProbe::default();
     let mut prev_transit_total: Option<u64> = None;
+    let mut last_transit_bps: u64 = 0;
     loop {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        tick = tick.wrapping_add(1);
+        let sleep_dur = if state.ws_tx.receiver_count() > 0
+            || failover::is_active()
+            || crate::speedtest::is_self_traffic_active()
+            || last_transit_bps > 0
+        {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_secs(5)
+        };
+        tokio::time::sleep(sleep_dur).await;
         let now = now_secs();
         let now_m = mono_ms();
 
-        // 1 s: carrier WAN byte deltas (SIM billing) + forwarded transit failover state machine
+        // Carrier WAN byte deltas (SIM billing) + forwarded transit failover state machine
         let (iface, rx, tx, transit_bps, transit_pps, transit_total) = {
             let tr = state.traffic.read().await;
             let p = tr.interfaces.iter().find(|i| i.name == tr.primary_iface);
@@ -419,6 +430,7 @@ async fn run_obs_loop(state: AppState) {
             };
             (name, rx_b, tx_b, tr.transit_bps, tr.transit_pps, tr.transit_bytes_total)
         };
+        last_transit_bps = transit_bps;
         let (drx, dtx) = if iface.is_empty() { (0, 0) } else { usage_probe.observe(&iface, rx, tx) };
         let d_transit = prev_transit_total
             .map(|prev| transit_total.wrapping_sub(prev))
@@ -428,10 +440,12 @@ async fn run_obs_loop(state: AppState) {
         failover::on_tick_with_activity(now, transit_bps, transit_pps, d_transit, st_active);
         usage_cycle::on_bytes(drx, dtx, failover::is_active() || st_active);
 
-        if tick.is_multiple_of(15) {
+        if now_m.saturating_sub(last_broadcast_ms) >= 15_000 {
+            last_broadcast_ms = now_m;
             failover::broadcast_status();
         }
-        if tick.is_multiple_of(30) {
+        if now_m.saturating_sub(last_usage_ms) >= 30_000 {
+            last_usage_ms = now_m;
             let (today, secs) = usage_cycle::local_now();
             let (cycle, used, quota_bytes, monthly_seed) = {
                 let u = state.data_usage.read().await;
@@ -465,7 +479,8 @@ async fn run_obs_loop(state: AppState) {
             }
             std::mem::drop(crate::paths::spawn_blocking(flush_events_to_tmp_blocking));
         }
-        if tick.is_multiple_of(60) {
+        if now_m.saturating_sub(last_minute_ms) >= 60_000 {
+            last_minute_ms = now_m;
             failover::check_deferred_reboot(&state, now).await;
             events::check_ota_status();
         }

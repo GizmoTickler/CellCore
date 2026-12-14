@@ -1,41 +1,17 @@
-import test from "node:test";
 import assert from "node:assert/strict";
-import { appearanceOf, fromAppearance, nextThemeMode, normalizeMotion, normalizeSkin, normalizeThemeMode, skinForcesDark } from "../appearance.ts";
+import test from "node:test";
+import { nextThemeMode, normalizeThemeMode } from "../appearance.ts";
 
-test("retired skins migrate: true-black looks become Black, the rest become the default", () => {
-  for (const s of ["obsidian", "phosphor", "black"]) assert.equal(normalizeSkin(s), "black");
-  for (const s of ["default", "aurora", "glass", "sunset", "", null, undefined, "nonsense"]) assert.equal(normalizeSkin(s), "default");
-  assert.equal(skinForcesDark("black"), true);
-  assert.equal(skinForcesDark("default"), false);
-});
-
-test("theme mode: a saved choice wins, the legacy key is the fallback, otherwise follow the device", () => {
-  assert.equal(normalizeThemeMode("dark"), "dark");
+test("theme mode falls back to legacy key when new key is absent", () => {
   assert.equal(normalizeThemeMode("light", "dark"), "light");
+  assert.equal(normalizeThemeMode("dark", "light"), "dark");
+  assert.equal(normalizeThemeMode(null, "light"), "light");
   assert.equal(normalizeThemeMode(null, "dark"), "dark");
-  assert.equal(normalizeThemeMode(undefined, "light"), "light");
-  assert.equal(normalizeThemeMode("auto", "dark"), "auto");
   assert.equal(normalizeThemeMode(null, null), "auto");
-  assert.equal(normalizeThemeMode("sepia"), "auto");
+  assert.equal(normalizeThemeMode("bogus", "light"), "auto");
 });
 
-test("motion: 'full' no longer exists and becomes balanced; unknown means not chosen", () => {
-  assert.equal(normalizeMotion("full"), "balanced");
-  assert.equal(normalizeMotion("balanced"), "balanced");
-  assert.equal(normalizeMotion("reduced"), "reduced");
-  assert.equal(normalizeMotion(null), null);
-  assert.equal(normalizeMotion("wild"), null);
-});
-
-test("appearance round-trips through mode and skin", () => {
-  for (const a of ["light", "dark", "black", "auto"]) {
-    const { mode, skin } = fromAppearance(a);
-    assert.equal(appearanceOf(mode, skin), a);
-  }
-  assert.deepEqual(fromAppearance("black"), { mode: "dark", skin: "black" });
-});
-
-test("the toggle cycles Light, Dark, Auto", () => {
+test("nextThemeMode cycles Light -> Dark -> Auto -> Light", () => {
   assert.equal(nextThemeMode("light"), "dark");
   assert.equal(nextThemeMode("dark"), "auto");
   assert.equal(nextThemeMode("auto"), "light");

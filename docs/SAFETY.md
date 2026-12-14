@@ -24,7 +24,7 @@ Band locks, RAT mode changes, PCI/ARFCN cell locks, MBN profile switches, and PH
 
 ### Atomic Firewall Trials (`crates/cellcored/src/dataplane/firewall_nft.rs`)
 
-`POST /api/v1/network/firewall` accepts `commitConfirm: true` (`60 s` window). The new `table inet cellcore` ruleset is preflighted with `nft -c -f -` and loaded atomically; if `POST /api/v1/network/firewall/confirm` does not arrive before deadline, `cellcored` automatically reloads the previous `/etc/cellcore/firewall.json` snapshot. Both radio and firewall trials surface in Orbital Glass Studio v2's sticky **`CommitConfirmBanner`**.
+`PUT /api/v1/dataplane/firewall` accepts `commitConfirm: true` (`60 s` window). The new `table inet cellcore` ruleset is preflighted with `nft -c -f -` and loaded atomically; if `POST /api/v1/dataplane/firewall/confirm` does not arrive before deadline, `cellcored` automatically reloads the previous `/etc/cellcore/firewall.json` snapshot. Both radio and firewall trials surface in Orbital Glass Studio v2's sticky **`CommitConfirmBanner`**.
 
 ---
 

@@ -249,6 +249,10 @@ pub struct AmbrEntry {
     pub apn: String,
     pub ul_mbps: u64,
     pub dl_mbps: u64,
+    #[serde(default)]
+    pub ul_unlimited: bool,
+    #[serde(default)]
+    pub dl_unlimited: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -988,13 +992,26 @@ pub(crate) fn parse_pathloss_db(body: &str) -> Option<i32> {
     }
 }
 
-fn modulation_name(order: u8) -> &'static str {
+fn modulation_name_dl(order: u8) -> &'static str {
     match order {
         0 => "QPSK",
         1 => "16QAM",
         2 => "64QAM",
         3 => "256QAM",
         4 => "1024QAM",
+        _ => "Unknown",
+    }
+}
+
+/// NR uplink modulation order reported by Quectel `+QNWCFG="nr5g_ulMCS"` is shifted
+/// by +1 relative to downlink because NR UL includes pi/2-BPSK at 0 and caps at 256QAM.
+fn modulation_name_ul(order: u8) -> &'static str {
+    match order {
+        0 => "pi/2-BPSK",
+        1 => "QPSK",
+        2 => "16QAM",
+        3 => "64QAM",
+        4 => "256QAM",
         _ => "Unknown",
     }
 }
@@ -1008,10 +1025,15 @@ pub(crate) fn parse_mcs_detail(body: &str, key: &str) -> Option<McsDetail> {
     }
     let mcs = u8::try_from(vals[1]).ok().filter(|&v| v <= 31)?;
     let order = u8::try_from(vals[2]).ok().filter(|&v| v <= 4)?;
+    let modulation = if key.eq_ignore_ascii_case("nr5g_ulMCS") {
+        modulation_name_ul(order)
+    } else {
+        modulation_name_dl(order)
+    };
     Some(McsDetail {
         mcs,
         mod_order: order,
-        modulation: modulation_name(order).to_string(),
+        modulation: modulation.to_string(),
     })
 }
 
@@ -1107,6 +1129,30 @@ fn ambr_to_mbps(unit: u32, val: u64) -> u64 {
     }
 }
 
+/// `u32::MAX / 1_000_000 == 4294`: Qualcomm SDX75 reports unlimited 3GPP Session-AMBR
+/// (`0xFFFF_FFFF` bps) as `unit=6, val=4294` Mbps (or raw `4294967` kbps / `4294967295` bps).
+fn ambr_is_unlimited(unit: u32, val: u64, mbps: u64) -> bool {
+    (unit == 6 && matches!(val, 4294 | 4295))
+        || val >= 4_294_000_000
+        || (unit == 1 && val >= 4_294_000)
+        || mbps == 4294
+}
+
+fn is_signaling_apn(apn: &str) -> bool {
+    matches!(
+        apn.trim().to_ascii_lowercase().as_str(),
+        "ims" | "sos" | "xcap" | "hos" | "mms" | "ut" | "supl"
+    )
+}
+
+fn format_ambr_rate(mbps: u64, unlimited: bool) -> String {
+    if unlimited {
+        "Unlimited".to_string()
+    } else {
+        format!("{mbps} Mbps")
+    }
+}
+
 /// Parse multi-line `+QNWCFG: "nr5g_ambr","<apn>",<ul_unit>,<ul_val>,<dl_unit>,<dl_val>`.
 pub(crate) fn parse_nr5g_ambr_list(body: &str) -> Vec<AmbrEntry> {
     let mut out = Vec::new();
@@ -1127,10 +1173,16 @@ pub(crate) fn parse_nr5g_ambr_list(body: &str) -> Vec<AmbrEntry> {
         ) else {
             continue;
         };
+        let ul_mbps = ambr_to_mbps(ul_u, ul_v);
+        let dl_mbps = ambr_to_mbps(dl_u, dl_v);
+        let ul_unlimited = ambr_is_unlimited(ul_u, ul_v, ul_mbps);
+        let dl_unlimited = ambr_is_unlimited(dl_u, dl_v, dl_mbps);
         out.push(AmbrEntry {
             apn,
-            ul_mbps: ambr_to_mbps(ul_u, ul_v),
-            dl_mbps: ambr_to_mbps(dl_u, dl_v),
+            ul_mbps: if ul_unlimited { 0 } else { ul_mbps },
+            dl_mbps: if dl_unlimited { 0 } else { dl_mbps },
+            ul_unlimited,
+            dl_unlimited,
         });
     }
     out
@@ -1352,8 +1404,17 @@ fn parse_phy_from_bodies(
         (r, l) => r.or(l),
     };
     let ambr_caps = parse_nr5g_ambr_list(ambr);
-    let ambr_summary = if let Some(first) = ambr_caps.first() {
-        Some(format!("DL {} / UL {} Mbps ({})", first.dl_mbps, first.ul_mbps, first.apn))
+    let primary_ambr = ambr_caps
+        .iter()
+        .find(|a| !is_signaling_apn(&a.apn))
+        .or_else(|| ambr_caps.first());
+    let ambr_summary = if let Some(first) = primary_ambr {
+        Some(format!(
+            "DL {} / UL {} ({})",
+            format_ambr_rate(first.dl_mbps, first.dl_unlimited),
+            format_ambr_rate(first.ul_mbps, first.ul_unlimited),
+            first.apn
+        ))
     } else {
         extract_keyed_tail(ambr, "nr5g_ambr")
             .map(|s| s.trim_matches('"').trim().to_string())
@@ -2695,7 +2756,11 @@ mod tests {
         );
         assert_eq!(
             phy.nr5g_ul_mcs,
-            Some(McsDetail { mcs: 7, mod_order: 2, modulation: "64QAM".into() })
+            Some(McsDetail { mcs: 7, mod_order: 2, modulation: "16QAM".into() })
+        );
+        assert_eq!(
+            parse_mcs_detail(r#"+QNWCFG: "nr5g_ulMCS",1,23,4"#, "nr5g_ulMCS"),
+            Some(McsDetail { mcs: 23, mod_order: 4, modulation: "256QAM".into() })
         );
         assert_eq!(phy.ssb_beams.len(), 3);
         assert!(phy.ssb_beams[0].is_serving);
@@ -2704,7 +2769,17 @@ mod tests {
         assert_eq!(phy.qos_bearers.len(), 2);
         assert_eq!(phy.qos_bearers[0].five_qi, 6);
         assert_eq!(phy.ambr_caps.len(), 2);
-        assert_eq!(phy.ambr_caps[0].dl_mbps, 4294);
+        assert!(phy.ambr_caps[0].dl_unlimited);
+        assert!(phy.ambr_caps[0].ul_unlimited);
+        assert_eq!(phy.ambr_caps[0].dl_mbps, 0);
+        assert_eq!(phy.nr5g_ambr.as_deref(), Some("DL Unlimited / UL Unlimited (fast.t-mobile.com)"));
+        // Even when IMS appears first, summary must pick the primary data bearer, not IMS.
+        let ims_first = parse_phy_from_bodies(
+            "", "", "", "", "",
+            "+QNWCFG: \"nr5g_ambr\",\"ims\",6,100,6,100\r\n+QNWCFG: \"nr5g_ambr\",\"fast.t-mobile.com\",6,4294,6,4294",
+            None, None, "", "", "", "", "", "", "", "", "",
+        );
+        assert_eq!(ims_first.nr5g_ambr.as_deref(), Some("DL Unlimited / UL Unlimited (fast.t-mobile.com)"));
         assert_eq!(phy.rrc_state.as_ref().map(|r| r.state_name.as_str()), Some("Idle"));
         // IDLE with used_algo=0,0 must NOT raise a null-cipher alert!
         let sec = phy.air_security.as_ref().unwrap();

@@ -925,8 +925,12 @@ pub fn render(m: &MetricsInput) -> String {
     // --- SDX75 PHY / QoS / Security telemetry ---------------------------
     let phy = &m.phy;
     if let Some(csi) = phy.nr5g_csi.as_ref() {
-        p.gauge("nr5g_csi_ri", "5G NR Channel State Information Rank Indicator (RI).", f64::from(csi.ri));
-        p.gauge("nr5g_csi_cqi", "5G NR Channel State Information Channel Quality Indicator (CQI).", f64::from(csi.cqi));
+        if csi.ri > 0 {
+            p.gauge("nr5g_csi_ri", "5G NR Channel State Information Rank Indicator (RI).", f64::from(csi.ri));
+        }
+        if csi.cqi > 0 {
+            p.gauge("nr5g_csi_cqi", "5G NR Channel State Information Channel Quality Indicator (CQI).", f64::from(csi.cqi));
+        }
     }
     if let Some(tx) = phy.nr5g_tx_pwr_detail.as_ref() {
         p.head("nr5g_tx_power_dbm", "5G NR uplink transmit power by channel (dBm).", "gauge");
@@ -943,7 +947,7 @@ pub fn render(m: &MetricsInput) -> String {
     }
     if let Some(ul) = phy.nr5g_ul_mcs.as_ref() {
         p.gauge("nr5g_ul_mcs", "5G NR uplink Modulation and Coding Scheme index.", f64::from(ul.mcs));
-        p.gauge("nr5g_ul_mod_order", "5G NR uplink modulation order (0=QPSK,1=16QAM,2=64QAM,3=256QAM).", f64::from(ul.mod_order));
+        p.gauge("nr5g_ul_mod_order", "5G NR uplink modulation order (0=pi/2-BPSK,1=QPSK,2=16QAM,3=64QAM,4=256QAM).", f64::from(ul.mod_order));
     }
     p.opt_gauge("nr5g_mimo_layers", "5G NR active MIMO spatial layers.", phy.nr5g_mimo_layers.map(f64::from));
     p.opt_gauge(
@@ -966,11 +970,21 @@ pub fn render(m: &MetricsInput) -> String {
             );
         }
     }
-    if !phy.ambr_caps.is_empty() {
+    let capped_ambr: Vec<_> = phy
+        .ambr_caps
+        .iter()
+        .take(8)
+        .filter(|a| (!a.dl_unlimited && a.dl_mbps > 0) || (!a.ul_unlimited && a.ul_mbps > 0))
+        .collect();
+    if !capped_ambr.is_empty() {
         p.head("nr5g_ambr_mbps", "Carrier-provisioned Session-AMBR bandwidth cap (Mbit/s).", "gauge");
-        for a in phy.ambr_caps.iter().take(8) {
-            p.sample("nr5g_ambr_mbps", &[("apn", &a.apn), ("direction", "dl")], a.dl_mbps as f64);
-            p.sample("nr5g_ambr_mbps", &[("apn", &a.apn), ("direction", "ul")], a.ul_mbps as f64);
+        for a in capped_ambr {
+            if !a.dl_unlimited && a.dl_mbps > 0 {
+                p.sample("nr5g_ambr_mbps", &[("apn", &a.apn), ("direction", "dl")], a.dl_mbps as f64);
+            }
+            if !a.ul_unlimited && a.ul_mbps > 0 {
+                p.sample("nr5g_ambr_mbps", &[("apn", &a.apn), ("direction", "ul")], a.ul_mbps as f64);
+            }
         }
     }
     if let Some(sec) = phy.air_security.as_ref() {

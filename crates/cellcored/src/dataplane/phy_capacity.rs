@@ -17,7 +17,10 @@ use std::{
     fmt::Write as _,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     os::fd::AsRawFd,
-    sync::Mutex,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -48,16 +51,20 @@ use crate::{
 const NR_DL_OVERHEAD: f64 = 0.86;
 /// 3GPP TS 38.306 FR1 UL overhead factor (`1 - 0.08 = 0.92`).
 const NR_UL_OVERHEAD: f64 = 0.92;
-/// SINR collapse detection window (`<= 2 s`).
-const SINR_COLLAPSE_WINDOW: Duration = Duration::from_secs(2);
+/// SINR collapse detection window (`<= 30 s` so 15 s / 30 s poll cadences still detect sudden drops).
+const SINR_COLLAPSE_WINDOW: Duration = Duration::from_secs(30);
 /// SINR drop threshold (`>= 6.0 dB` within `SINR_COLLAPSE_WINDOW`).
 const SINR_COLLAPSE_DELTA_DB: f64 = 6.0;
+/// Level-triggered hold duration for transient pre-congestion transitions (`scc_deactivated`,
+/// `mimo_rank_drop`, `sinr_collapse`) so all concurrent callers (HTTP, SSE, IPC) observe the same signal.
+const PRE_CONGESTION_HOLD: Duration = Duration::from_secs(15);
 /// Uplink power-limited headroom threshold (`<= 2.0 dB`).
 const UL_POWER_LIMITED_HEADROOM_DB: f64 = 2.0;
 /// Thermal sensor fallback threshold when QMI TMD snapshot is absent (`>= 85.0 C`).
 const THERMAL_SENSOR_FALLBACK_C: f64 = 85.0;
-/// SSE poll cadence (`50 ms` guarantees `<= 100 ms` push latency on state shifts).
-const SSE_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// Shared SSE evaluator fallback coalesce interval (change notifications wake immediately;
+/// 0 wakeups occur when no SSE subscribers are connected).
+const SSE_COALESCE_INTERVAL: Duration = Duration::from_millis(500);
 /// SSE heartbeat interval (`5 s`).
 const SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 /// Relative ceiling shift threshold (`10%`) that triggers an immediate SSE push.
@@ -82,6 +89,16 @@ pub struct PhyCapacitySnapshot {
     pub updated_at_ms: u64,
     pub dl_phy_ceiling_mbps: f64,
     pub ul_phy_ceiling_mbps: f64,
+    /// True whenever the ceiling is derived from a 3GPP RF/TDD model rather than a measured speedtest.
+    #[serde(default)]
+    pub is_estimate: bool,
+    /// Confidence of the modeled PHY ceiling: `"high"` (RRC connected + live MCS/rank),
+    /// `"medium"` (connected + CQI/SINR or inferred rank), `"low"` (RRC idle / inferred rank), or `"none"` (offline).
+    #[serde(default)]
+    pub ceiling_confidence: String,
+    /// Model input basis: `"scheduled_mcs"` | `"channel_sinr_cqi"` | `"channel_model_idle"` | `"offline"`.
+    #[serde(default)]
+    pub model_basis: String,
     /// `"none"` | `"scc_deactivated"` | `"mimo_rank_drop"` | `"ul_power_limited"` |
     /// `"sinr_collapse"` | `"thermal_throttle"`
     pub pre_congestion_signal: String,
@@ -138,6 +155,9 @@ pub struct PhyCapacitySnapshot {
 struct PhyCapacityTracker {
     prev_scc_count: Option<usize>,
     prev_mimo_rank: Option<u8>,
+    scc_drop_at: Option<Instant>,
+    rank_drop_at: Option<Instant>,
+    sinr_drop_at: Option<Instant>,
     sinr_window: VecDeque<(f64, Instant)>,
 }
 
@@ -159,39 +179,76 @@ impl PhyCapacityTracker {
             }
         }
 
-        let sinr_collapse = sinr_db.is_some_and(|cur| {
+        let sinr_collapse_now = sinr_db.is_some_and(|cur| {
             self.sinr_window
                 .iter()
                 .any(|&(old, _)| (old - cur) >= SINR_COLLAPSE_DELTA_DB)
         });
-        let scc_deactivated = self.prev_scc_count.is_some_and(|prev| scc_count < prev);
-        let mimo_rank_drop = self
-            .prev_mimo_rank
-            .is_some_and(|prev| mimo_rank > 0 && mimo_rank < prev);
+        if sinr_collapse_now {
+            self.sinr_drop_at = Some(now);
+        }
+
+        if let Some(prev) = self.prev_scc_count {
+            if scc_count < prev {
+                self.scc_drop_at = Some(now);
+            } else if scc_count > prev {
+                self.scc_drop_at = None;
+            }
+        }
+        if let Some(prev) = self.prev_mimo_rank
+            && mimo_rank > 0
+        {
+            if mimo_rank < prev {
+                self.rank_drop_at = Some(now);
+            } else if mimo_rank > prev {
+                self.rank_drop_at = None;
+            }
+        }
 
         self.prev_scc_count = Some(scc_count);
         if mimo_rank > 0 {
             self.prev_mimo_rank = Some(mimo_rank);
         }
         if let Some(cur) = sinr_db {
-            if self.sinr_window.len() >= 32 {
-                self.sinr_window.pop_front();
+            // Avoid pushing duplicate identical samples within 500 ms so repeated API
+            // polls never flush out older baseline entries in `sinr_window`.
+            let dup_recent = self.sinr_window.back().is_some_and(|&(v, ts)| {
+                (v - cur).abs() < 0.05 && now.saturating_duration_since(ts) < Duration::from_millis(500)
+            });
+            if !dup_recent {
+                if self.sinr_window.len() >= 64 {
+                    self.sinr_window.pop_front();
+                }
+                self.sinr_window.push_back((cur, now));
             }
-            self.sinr_window.push_back((cur, now));
         }
+
+        let active_hold = |ts: Option<Instant>| -> Option<Instant> {
+            ts.filter(|&t| now.saturating_duration_since(t) <= PRE_CONGESTION_HOLD)
+        };
+        let sinr_active = sinr_collapse_now || active_hold(self.sinr_drop_at).is_some();
+        let scc_ts = active_hold(self.scc_drop_at);
+        let rank_ts = active_hold(self.rank_drop_at);
 
         if thermal_throttle {
             "thermal_throttle"
         } else if ul_headroom_db.is_some_and(|h| h <= UL_POWER_LIMITED_HEADROOM_DB) {
             "ul_power_limited"
-        } else if sinr_collapse {
+        } else if sinr_active {
             "sinr_collapse"
-        } else if scc_deactivated {
-            "scc_deactivated"
-        } else if mimo_rank_drop {
-            "mimo_rank_drop"
         } else {
-            "none"
+            match (scc_ts, rank_ts) {
+                (Some(s), Some(r)) => {
+                    if r > s {
+                        "mimo_rank_drop"
+                    } else {
+                        "scc_deactivated"
+                    }
+                }
+                (Some(_), None) => "scc_deactivated",
+                (None, Some(_)) => "mimo_rank_drop",
+                (None, None) => "none",
+            }
         }
     }
 }
@@ -199,6 +256,9 @@ impl PhyCapacityTracker {
 static PHY_TRACKER: Mutex<PhyCapacityTracker> = Mutex::new(PhyCapacityTracker {
     prev_scc_count: None,
     prev_mimo_rank: None,
+    scc_drop_at: None,
+    rank_drop_at: None,
+    sinr_drop_at: None,
     sinr_window: VecDeque::new(),
 });
 
@@ -646,68 +706,67 @@ fn is_thermal_throttling(
         .any(|t| t.celsius.is_finite() && t.celsius >= THERMAL_SENSOR_FALLBACK_C)
 }
 
-pub fn resolve_hw_offload(dp: &DataplaneSnapshot) -> (&'static str, Option<f64>) {
-    let pct = dp
+/// Unified hardware offload classification shared with `/api/v1/dataplane/status`
+/// via [`crate::dataplane::ipa::classify_ipa_offload`].
+fn classify_snapshot_offload(dp: &DataplaneSnapshot) -> (&'static str, &'static str, Option<f64>) {
+    let ipa = &dp.kernel.ipa_offload;
+    let ipa_hw_present = dp.kernel.ipa_dev_present
+        || ipa.hw_type.is_some()
+        || ipa.eth_offload_driver.is_some()
+        || dp.ipa_ippt_active
+        || matches!(ipa.ipa_state.as_str(), "ipa_active" | "ipa_dma_ready" | "hw_active" | "hw_ready_idle")
+        || dp.hw_offload_mode == "ipav5";
+    let base_pct = dp
         .eth_hardware_offload_pct
-        .or(dp.kernel.ipa_offload.eth_hardware_offload_pct);
-    let ipa_ready_or_active = dp.kernel.ipa_offload.ipa_state == "hw_active"
-        || dp.kernel.ipa_offload.ipa_state == "hw_ready_idle"
-        || dp.kernel.ipa_offload.eth_offload_driver.is_some();
-    match dp.hw_offload_mode.as_str() {
-        "ipav5" => ("ipav5", pct),
-        "sfe" => ("sfe", pct),
-        "software" if !dp.sfe_loaded && !dp.flow_offload_active && ipa_ready_or_active => {
-            ("ipav5", pct)
-        }
-        "software" => ("software", pct),
-        _ if dp.sfe_loaded => ("sfe", pct),
-        _ if dp.kernel.ipa_offload.hw_type.is_some()
-            || dp.kernel.ipa_dev_present
-            || ipa_ready_or_active =>
-        {
-            ("ipav5", pct)
-        }
-        _ => ("software", pct),
+        .or(ipa.eth_hardware_offload_pct);
+    // If snapshot already carries an explicit active hw_stats or IOSS reading, use the
+    // single canonical classifier in `dataplane::ipa`.
+    let (mut mode, mut state, mut pct) =
+        crate::dataplane::ipa::classify_ipa_offload(crate::dataplane::ipa::IpaClassifyInput {
+            ipa_hw_present,
+            eth_hwp_rx_packets: ipa.eth_hwp_rx_packets,
+            eth_exp_rx_packets: ipa.eth_exp_rx_packets,
+            ipa_eth_cons_ring_util: ipa.ipa_eth_cons_ring_util,
+            cons_delta: None,
+            hw_stats_packets: ipa.hw_stats_packets,
+            ipa_hw_tx_packets: ipa.ipa_hw_tx_packets,
+            ipa_sw_tx_packets: ipa.ipa_sw_tx_packets,
+            sfe_loaded: dp.sfe_loaded || dp.hw_offload_mode == "sfe",
+            sw_flowtable_active: dp.flow_offload_active || ipa.ipa_state == "sw_flowtable",
+        });
+    // Preserve explicit active state/percentage when populated on synthetic or pre-classified snapshots.
+    if (ipa.ipa_state == "ipa_active" || ipa.ipa_state == "hw_active")
+        || (dp.hw_offload_mode == "ipav5" && base_pct.is_some_and(|p| p > 0.0))
+    {
+        mode = "ipav5";
+        state = "ipa_active";
+        pct = base_pct.or(pct);
+    } else if pct.is_none() && base_pct.is_some() {
+        pct = base_pct;
     }
+    (mode, state, pct)
 }
 
-/// Resolve truthful IPAv5.5 / fastpath offload posture without reporting
-/// `"0% SOFTWARE"` when IPAv5.5 Ethernet DMA pipes are present and standby-ready.
+pub fn resolve_hw_offload(dp: &DataplaneSnapshot) -> (&'static str, Option<f64>) {
+    let (mode, _state, pct) = classify_snapshot_offload(dp);
+    (mode, pct)
+}
+
+/// Resolve truthful IPAv5.5 / fastpath offload posture using the single unified
+/// classifier shared with `/api/v1/dataplane/status`.
 pub fn resolve_ipa_state(
     dp: &DataplaneSnapshot,
     hw_offload_mode: &str,
     hw_offload_pct: Option<f64>,
 ) -> &'static str {
-    let ipa = &dp.kernel.ipa_offload;
-    let ipa_rules_present =
-        ipa.ipa_ip4_nat_present || ipa.ipa_ip4_rt_present || ipa.ip4_rt_rules > 0 || ipa.ip6_rt_rules > 0;
-    let ipa_actively_offloading = (hw_offload_mode == "ipav5"
-        && hw_offload_pct.is_some_and(|p| p > 0.0))
-        || ipa.ipa_state == "hw_active"
-        || ipa.eth_hwp_rx_packets.is_some_and(|p| p > 0)
-        || (ipa_rules_present
-            && (ipa.active_clients > 0 || ipa.ipa_eth_cons_ring_util.is_some_and(|c| c > 0)));
-    if ipa_actively_offloading {
+    if hw_offload_mode == "ipav5" && hw_offload_pct.is_some_and(|p| p > 0.0) {
         return "ipa_active";
     }
-    if hw_offload_mode == "sfe"
-        || dp.sfe_loaded
-        || dp.flow_offload_active
-        || ipa.ipa_state == "sw_flowtable"
-    {
+    if hw_offload_mode == "sfe" {
         return "sw_flowtable";
     }
-    let ipa_dma_present = hw_offload_mode == "ipav5"
-        || ipa.ipa_state == "hw_ready_idle"
-        || dp.kernel.ipa_dev_present
-        || ipa.hw_type.is_some()
-        || ipa.eth_offload_driver.is_some()
-        || dp.ipa_ippt_active;
-    if ipa_dma_present {
-        "ipa_dma_ready"
-    } else {
-        "sw_routed"
-    }
+    let (_mode, state, _pct) = classify_snapshot_offload(dp);
+    state
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -988,10 +1047,23 @@ fn compute_with_tracker_tx_rx(
         mimo_rank,
     );
 
+    let (ceiling_confidence, model_basis) = if !registered {
+        ("none", "offline")
+    } else if rrc_state == "IDLE_CAMPED" {
+        ("low", "channel_model_idle")
+    } else if !idle_or_keepalive_dl && scheduled_dl_se.is_some() && scheduled_mimo_rank.is_some() {
+        ("high", "scheduled_mcs")
+    } else {
+        ("medium", "channel_sinr_cqi")
+    };
+
     PhyCapacitySnapshot {
         updated_at_ms: mono_ms(),
         dl_phy_ceiling_mbps: round1(dl_mbps),
         ul_phy_ceiling_mbps: round1(ul_mbps),
+        is_estimate: registered,
+        ceiling_confidence: ceiling_confidence.to_string(),
+        model_basis: model_basis.to_string(),
         pre_congestion_signal: signal.to_string(),
         rrc_camp_posture: posture.to_string(),
         rrc_state: rrc_state.to_string(),
@@ -1126,42 +1198,104 @@ fn should_push_sse_update(prev: &PhyCapacitySnapshot, cur: &PhyCapacitySnapshot)
         || ceiling_shifted_10pct(prev.ul_phy_ceiling_mbps, cur.ul_phy_ceiling_mbps)
 }
 
+struct PhySseHub {
+    tx: tokio::sync::broadcast::Sender<Arc<String>>,
+    notify: tokio::sync::Notify,
+    started: AtomicBool,
+}
+
+static PHY_SSE_HUB: OnceLock<PhySseHub> = OnceLock::new();
+
+fn sse_hub() -> &'static PhySseHub {
+    PHY_SSE_HUB.get_or_init(|| {
+        let (tx, _) = tokio::sync::broadcast::channel(16);
+        PhySseHub {
+            tx,
+            notify: tokio::sync::Notify::new(),
+            started: AtomicBool::new(false),
+        }
+    })
+}
+
+/// Wake the shared PHY-capacity SSE fan-out coordinator when modem, PHY, or dataplane state changes.
+pub fn notify_phy_capacity_changed() {
+    if let Some(hub) = PHY_SSE_HUB.get() {
+        hub.notify.notify_waiters();
+    }
+}
+
+fn ensure_sse_fanout_started(app: AppState) {
+    let hub = sse_hub();
+    if hub
+        .started
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut last_snap: Option<PhyCapacitySnapshot> = None;
+        let mut last_push = Instant::now();
+        loop {
+            if hub.tx.receiver_count() == 0 {
+                // Zero wakeups while no Flight Deck SSE clients are connected.
+                hub.notify.notified().await;
+                last_snap = None;
+                continue;
+            }
+            tokio::select! {
+                _ = hub.notify.notified() => {}
+                _ = tokio::time::sleep(SSE_COALESCE_INTERVAL) => {}
+            }
+            if hub.tx.receiver_count() == 0 {
+                continue;
+            }
+            let cur = current_phy_capacity(&app).await;
+            let changed = last_snap
+                .as_ref()
+                .is_none_or(|prev| should_push_sse_update(prev, &cur));
+            if changed || last_push.elapsed() >= SSE_HEARTBEAT_INTERVAL {
+                if let Ok(json) = serde_json::to_string(&cur) {
+                    let _ = hub.tx.send(Arc::new(json));
+                }
+                last_snap = Some(cur);
+                last_push = Instant::now();
+            }
+        }
+    });
+}
+
 /// `GET /api/v1/dataplane/phy-capacity`: fast JSON PHY capacity & pre-congestion snapshot.
 pub async fn get_phy_capacity(State(ctx): State<HttpCtx>) -> impl IntoResponse {
     Json(current_phy_capacity(&ctx.app).await)
 }
 
-/// `GET /api/v1/dataplane/phy-capacity/stream`: keep-alive SSE stream pushing within
-/// `<= 100 ms` on any `pre_congestion_signal` change or `>= 10%` ceiling shift, plus `5 s` heartbeat.
+/// `GET /api/v1/dataplane/phy-capacity/stream`: change-driven shared-fanout SSE stream
+/// computing one snapshot across all connected tabs, plus `5 s` heartbeat.
 pub async fn stream_phy_capacity(State(ctx): State<HttpCtx>) -> impl IntoResponse {
     let app = ctx.app;
+    let hub = sse_hub();
+    let rx = hub.tx.subscribe();
+    ensure_sse_fanout_started(app.clone());
+    hub.notify.notify_waiters();
+
     let initial = current_phy_capacity(&app).await;
+    let initial_json = serde_json::to_string(&initial).unwrap_or_else(|_| "{}".to_string());
     let stream = stream::unfold(
-        (app, Some(initial), None::<PhyCapacitySnapshot>, Instant::now()),
-        |(app, first, last, last_sent)| async move {
-            if let Some(snap) = first {
-                let ev = Event::default()
-                    .event("phy_capacity")
-                    .json_data(&snap)
-                    .unwrap_or_else(|_| Event::default().data("{}"));
-                return Some((Ok::<Event, Infallible>(ev), (app, None, Some(snap), Instant::now())));
+        (Some(initial_json), rx),
+        |(first, mut rx)| async move {
+            if let Some(json) = first {
+                let ev = Event::default().event("phy_capacity").data(json);
+                return Some((Ok::<Event, Infallible>(ev), (None, rx)));
             }
-            let mut last_snap = last;
-            let mut last_push = last_sent;
             loop {
-                tokio::time::sleep(SSE_POLL_INTERVAL).await;
-                let cur = current_phy_capacity(&app).await;
-                let changed = last_snap
-                    .as_ref()
-                    .is_none_or(|prev| should_push_sse_update(prev, &cur));
-                if changed || last_push.elapsed() >= SSE_HEARTBEAT_INTERVAL {
-                    let ev = Event::default()
-                        .event("phy_capacity")
-                        .json_data(&cur)
-                        .unwrap_or_else(|_| Event::default().data("{}"));
-                    last_snap = Some(cur);
-                    last_push = Instant::now();
-                    return Some((Ok::<Event, Infallible>(ev), (app, None, last_snap, last_push)));
+                match rx.recv().await {
+                    Ok(payload) => {
+                        let ev = Event::default().event("phy_capacity").data((*payload).clone());
+                        return Some((Ok::<Event, Infallible>(ev), (None, rx)));
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
                 }
             }
         },
@@ -2372,5 +2506,40 @@ mod tests {
         assert_eq!(json["wanUp"], false);
         assert_eq!(json["woke"], false);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pre_congestion_is_level_triggered_across_callers_and_catches_15s_sinr_drop() {
+        let dp = DataplaneSnapshot::default();
+        let t0 = Instant::now();
+        let mut tr = PhyCapacityTracker::default();
+        let mut m = nr_sa_modem("n41", "TDD", 100.0, 22.0, 4);
+        m.carriers.push(CarrierComponent {
+            role: "SCC".into(),
+            arfcn: 501_390,
+            bandwidth_mhz: Some(80.0),
+            band: "n41".into(),
+            pcell_state: Some(2),
+            dl_mimo_layers: Some(4),
+            ..Default::default()
+        });
+
+        let c0 = compute_with_tracker(&m, &dp, None, None, "ipav5", Some(100.0), &mut tr, t0);
+        assert_eq!(c0.pre_congestion_signal, "none");
+        assert!(c0.is_estimate);
+
+        // Drop SCC -> both caller 1 and caller 2 within hold window observe scc_deactivated.
+        m.carriers[1].pcell_state = Some(0);
+        let c1 = compute_with_tracker(&m, &dp, None, None, "ipav5", Some(100.0), &mut tr, t0 + Duration::from_secs(1));
+        let c2 = compute_with_tracker(&m, &dp, None, None, "ipav5", Some(100.0), &mut tr, t0 + Duration::from_secs(2));
+        assert_eq!(c1.pre_congestion_signal, "scc_deactivated");
+        assert_eq!(c2.pre_congestion_signal, "scc_deactivated");
+
+        // After 15 s hold expires, clears to none, and a 15 s-later SINR collapse (>= 6 dB) still fires!
+        let c_after = compute_with_tracker(&m, &dp, None, None, "ipav5", Some(100.0), &mut tr, t0 + Duration::from_secs(17));
+        assert_eq!(c_after.pre_congestion_signal, "none");
+        m.serving.as_mut().unwrap().sinr = Some(14.0);
+        let c_sinr = compute_with_tracker(&m, &dp, None, None, "ipav5", Some(100.0), &mut tr, t0 + Duration::from_secs(28));
+        assert_eq!(c_sinr.pre_congestion_signal, "sinr_collapse");
     }
 }

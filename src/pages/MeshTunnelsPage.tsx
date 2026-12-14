@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Cloud, Globe, Layers, Package, Power, ShieldAlert, Sliders } from "lucide-react";
 import {
   getCloudflaredStatus,
+  getPhyCapacity,
   getTailscaleStatus,
   getVpnPackages,
   getWarpStatus,
@@ -42,6 +43,7 @@ export function MeshTunnelsPage() {
   const cfQ = useQuery({ queryKey: ["vpn-cloudflared"], queryFn: () => getCloudflaredStatus<Rec>(), refetchInterval: 15_000 });
   const warpQ = useQuery({ queryKey: ["vpn-warp"], queryFn: () => getWarpStatus<Rec>(), refetchInterval: 15_000 });
   const pkgQ = useQuery({ queryKey: ["vpn-packages"], queryFn: () => getVpnPackages<Rec>(), refetchInterval: 20_000 });
+  const phyQ = useQuery({ queryKey: ["phy-capacity"], queryFn: getPhyCapacity, refetchInterval: 30_000 });
 
   const ts = rec(tsQ.data);
   const tsSvc = rec(ts.service);
@@ -61,6 +63,18 @@ export function MeshTunnelsPage() {
   const warpLanActive = warpMode === "lan" && Boolean(warpIf.up);
 
   const ipaBypassed = warpLanActive || tsExitActive;
+  const ipaState = phyQ.data?.ipaState;
+  const ipaBadge = ipaBypassed
+    ? { label: "IPA Hardware Bypassed", tone: "warn" as const }
+    : ipaState === "ipa_active"
+      ? { label: "IPA Hardware Active", tone: "good" as const }
+      : ipaState === "ipa_dma_ready"
+        ? { label: "IPA DMA Ready", tone: "accent" as const }
+        : ipaState === "sw_flowtable"
+          ? { label: "Flowtable Fast-Path", tone: "neutral" as const }
+          : ipaState === "sw_routed"
+            ? { label: "CPU Routed (No IPA)", tone: "warn" as const }
+            : { label: "IPA State Unknown", tone: "neutral" as const };
 
   const act = async (key: string, fn: () => Promise<unknown>, okMsg: string, invalidate: string[][]) => {
     setBusy(key);
@@ -91,8 +105,8 @@ export function MeshTunnelsPage() {
         title="Default-Route & Hardware-Offload Mutual-Exclusion Matrix"
         subtitle="IPAv5.5 hardware NAT requires direct rmnet_data* <-> eth0 forwarding; full-tunnel exit routing shifts flows to CPU."
         badge={
-          <StatusPill tone={ipaBypassed ? "warn" : "good"} dot>
-            {ipaBypassed ? "IPA Hardware Bypassed" : "IPA Hardware Eligible"}
+          <StatusPill tone={ipaBadge.tone} dot>
+            {ipaBadge.label}
           </StatusPill>
         }
       >

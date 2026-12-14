@@ -186,16 +186,35 @@ export function WizardStepTopology() {
         ttl: existing?.ttl || "0",
         mbnProfile: mbnName.trim(),
       });
-      let detail = `${apnName.trim()} (${normalizedPdp})`;
+      let applyErr: string | null = null;
+      let trialStarted = false;
       try {
-        await applyCellularMode({ apn: apnName.trim(), pdpType: normalizedPdp, ...(netType ? { modePref: netType } : {}) });
-      } catch {
-        if (netType && netType !== modeQ.data?.modePref) {
-          try { await applyCellularMode({ modePref: netType }); } catch { /* best-effort on SIM-less / locked units */ }
-        }
-        detail = `${apnName.trim()} (${normalizedPdp}) · stored for SIM attach`;
+        const res = await applyCellularMode({
+          apn: apnName.trim(),
+          pdpType: normalizedPdp,
+          ...(netType ? { modePref: netType } : {}),
+          commitConfirm: true,
+        });
+        ingestRadioChange(res);
+        trialStarted = true;
+      } catch (e) {
+        applyErr = e instanceof Error ? e.message : String(e);
       }
-      push("Carrier APN profile saved", "success", detail);
+      if (applyErr) {
+        push(
+          "APN profile saved, but live radio apply failed",
+          "error",
+          `${apnName.trim()} (${normalizedPdp}) stored on disk; modem apply error: ${applyErr}`
+        );
+      } else {
+        push(
+          trialStarted ? "Carrier APN & RAT trial started" : "Carrier APN profile saved",
+          "success",
+          trialStarted
+            ? `${apnName.trim()} (${normalizedPdp}) · confirm or revert from the amber Keep-or-Revert banner.`
+            : `${apnName.trim()} (${normalizedPdp})`
+        );
+      }
       void qc.invalidateQueries({ queryKey: ["cellular-profiles"] });
       void qc.invalidateQueries({ queryKey: ["cellular-mode"] });
       void qc.invalidateQueries({ queryKey: ["dataplane-profiles"] });
