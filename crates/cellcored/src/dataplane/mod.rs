@@ -1169,9 +1169,11 @@ pub async fn shutdown_cleanly(state: &AppState) {
         let _ = tokio::time::timeout(Duration::from_secs(12), supervisor_done).await;
     }
 
-    if was_native && load_persisted_native_state().is_some_and(|s| s.native_active) {
+    let force_teardown = Path::new(&crate::paths::p(HITLESS_TEARDOWN_MARKER)).exists();
+    if force_teardown && was_native && load_persisted_native_state().is_some_and(|s| s.native_active) {
         state.push_daemon_log("dataplane: restoring vendor QCMAP/netmgrd, mwan3, and sysctls on shutdown");
         let _ = restore_from_persisted_state().await;
+        let _ = std::fs::remove_file(crate::paths::p(HITLESS_TEARDOWN_MARKER));
     }
 }
 

@@ -62,7 +62,7 @@ pub async fn get_logs(State(ctx): State<HttpCtx>, Query(q): Query<LogsQuery>) ->
     let src_lower = src.to_ascii_lowercase();
     let raw_lines: Vec<String> = if matches!(src_lower.as_str(), "cellcore" | "daemon" | "quecmanager") {
         let mut lines: Vec<String> = ctx.app.daemon_logs.read().await.iter().cloned().collect();
-        if let Ok(syslog) = run_cmd("logread", &["-l", &limit.to_string()], Duration::from_secs(3)).await {
+        if let Ok(syslog) = run_cmd("logread", &[], Duration::from_secs(3)).await {
             for l in syslog.lines() {
                 let low = l.to_ascii_lowercase();
                 if low.contains("cellcore") || low.contains("cellcored") {
@@ -75,10 +75,17 @@ pub async fn get_logs(State(ctx): State<HttpCtx>, Query(q): Query<LogsQuery>) ->
         }
         lines
     } else {
-        run_cmd("logread", &["-l", &limit.to_string()], Duration::from_secs(4))
+        // Read full ring and filter high-frequency Qualcomm vendor netlink debug chatter
+        // (`qms` / `LOWI` `RTM_NEWLINK` spam) BEFORE truncating to `limit`.
+        run_cmd("logread", &[], Duration::from_secs(4))
             .await
             .unwrap_or_default()
             .lines()
+            .filter(|l| {
+                !(l.contains("|QMS|")
+                    || l.contains("|QMS_BASE_MODULE|")
+                    || l.contains("[LOWINetlinkSocketReceiver]"))
+            })
             .map(redact_sensitive)
             .collect()
     };
