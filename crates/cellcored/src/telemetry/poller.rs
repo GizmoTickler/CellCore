@@ -27,13 +27,11 @@ pub fn reset_compound_rf_cache() {
 }
 
 /// Maximum age (seconds) of a QRTR `DataplaneSnapshot` for it to replace
-/// redundant `/dev/smd11` AT polling.
-pub(crate) const QRTR_FRESH_WINDOW_SECS: u64 = 30;
+/// redundant `/dev/smd11` AT polling (must exceed the 60 s idle QMI safety poll).
+pub(crate) const QRTR_FRESH_WINDOW_SECS: u64 = 90;
 /// Maximum age (milliseconds) of a `QrtrRadioSnapshot` for `AF_QIPCRTR` QMI
 /// to remain the primary source of truth even when a WebSocket UI viewer is attached.
 pub(crate) const QRTR_PRIMARY_FRESH_WINDOW_MS: u64 = 5_000;
-/// Active-watcher window (milliseconds) for UI / metrics / PHY requests.
-pub(crate) const UNWATCHED_WATCH_WINDOW_MS: u64 = 60_000;
 
 /// True when native `AF_QIPCRTR` QMI telemetry is available, updated within
 /// [`QRTR_FRESH_WINDOW_SECS`], and carries live NAS system or signal data.
@@ -74,7 +72,6 @@ pub(crate) fn qrtr_radio_is_primary_fresh_at(
 /// within the last 60 seconds.
 pub(crate) fn has_active_watcher(state: &AppState) -> bool {
     state.ws_tx.receiver_count() > 0
-        || crate::obs::metrics::scraped_within(UNWATCHED_WATCH_WINDOW_MS)
 }
 
 /// Gate Quectel-proprietary `AT+QNWCFG` PHY queries on active watchers when
@@ -2432,9 +2429,9 @@ mod qrtr_poller_tests {
             ..Default::default()
         });
         assert!(qrtr_snapshot_is_fresh_at(&dp, 1000));
-        assert!(qrtr_snapshot_is_fresh_at(&dp, 1020));
-        // Stale past 30s window
-        assert!(!qrtr_snapshot_is_fresh_at(&dp, 1021));
+        assert!(qrtr_snapshot_is_fresh_at(&dp, 1080));
+        // Stale past 90s window (990 + 90 = 1080)
+        assert!(!qrtr_snapshot_is_fresh_at(&dp, 1081));
     }
 
     #[test]
