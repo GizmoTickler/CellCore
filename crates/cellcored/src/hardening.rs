@@ -1738,14 +1738,43 @@ fn check_tls_key_and_root_hash(cert: &crate::acme::ActiveCertInfo) -> [SecurityC
     [check_tls_key(kind, &cert.source), check_root_hash(crate::auth::root_shadow_hash().as_deref())]
 }
 
-fn sha256_short_hex(bytes: &[u8]) -> String {
-    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
-    let mut out = String::with_capacity(16);
-    for b in &digest.as_ref()[..8] {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{b:02x}");
+/// The public key blob inside a Dropbear private host key file: the same
+/// length-prefixed fields as on the wire, followed by the private parts.
+fn dropbear_public_blob(file: &[u8]) -> Option<Vec<u8>> {
+    fn field<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
+        let (len, tail) = rest.split_first_chunk::<4>()?;
+        let (body, tail) = tail.split_at_checked(u32::from_be_bytes(*len) as usize)?;
+        *rest = tail;
+        Some(body)
     }
-    out
+    let mut rest = file;
+    let kind = field(&mut rest)?;
+    let public: Vec<&[u8]> = match kind {
+        // seed, then public key
+        b"ssh-ed25519" => vec![field(&mut rest)?.get(32..64)?],
+        // e, n, then d, p, q
+        b"ssh-rsa" => vec![field(&mut rest)?, field(&mut rest)?],
+        _ => return None,
+    };
+    let mut blob = Vec::new();
+    for part in std::iter::once(kind).chain(public) {
+        blob.extend_from_slice(&u32::try_from(part.len()).ok()?.to_be_bytes());
+        blob.extend_from_slice(part);
+    }
+    Some(blob)
+}
+
+/// What `ssh` shows when it asks about an unknown host, so the owner can
+/// compare it over HTTPS before trusting a new or regenerated key.
+fn host_key_fingerprint(path: &str, file: &[u8]) -> String {
+    let openssh_pub = || {
+        let line = fs::read_to_string(crate::paths::p(&format!("{path}.pub"))).ok()?;
+        crate::admin::access::parse_authorized_keys(&line).0.first().map(|k| k.fingerprint.clone())
+    };
+    dropbear_public_blob(file)
+        .map(|blob| crate::admin::access::blob_fingerprint(&blob))
+        .or_else(openssh_pub)
+        .unwrap_or_else(|| "fingerprint unavailable".into())
 }
 
 fn check_ssh_host_keys() -> SecurityCheck {
@@ -1774,7 +1803,7 @@ fn check_ssh_host_keys() -> SecurityCheck {
         if kind == "ed25519" {
             has_ed25519 = true;
         }
-        found.push(format!("{kind}:sha256:{}", sha256_short_hex(&bytes)));
+        found.push(format!("{kind} {}", host_key_fingerprint(path, &bytes)));
 
         if let Ok(meta) = fs::metadata(&mapped) {
             if (meta.permissions().mode() & 0o077) != 0 {
@@ -1910,6 +1939,15 @@ fn check_air_cipher(phy: &crate::radio_tuning::PhyDiagnostics) -> SecurityCheck 
             } else {
                 format!("Null cipher ({}) detected while RRC CONNECTED", sec.cipher_name)
             },
+            fix_action: None,
+        },
+        // Nothing is encrypted while the radio is idle or has no service, so a
+        // null reading then says nothing about the network.
+        Some(sec) if sec.cipher_id == 0 => SecurityCheck {
+            id: "air_cipher".into(),
+            title: "Over-the-air cellular encryption".into(),
+            status: "unknown".into(),
+            detail: "No cipher in use right now (radio idle or without service)".into(),
             fix_action: None,
         },
         Some(sec) => SecurityCheck {
@@ -3227,8 +3265,23 @@ firewall.ssh.target='ACCEPT'
     #[test]
     fn check_ssh_host_keys_flags_rom_cloned_and_reports_fingerprints() {
         let sbx = TestSandbox::new("hardening-ssh-host-keys");
-        sbx.write("/etc/dropbear/dropbear_ed25519_host_key", "fake-ed25519-key-material");
-        sbx.write("/rom/etc/dropbear/dropbear_ed25519_host_key", "fake-ed25519-key-material");
+        // A Dropbear key file (type, then 32-byte seed + public key). The expected
+        // fingerprint is what `ssh-keygen -l` prints for this public key.
+        let public = "AAAAC3NzaC1lZDI1NTE5AAAAII+ec37WO7irMKBC3IT9JGx0w0FNY30ASlXkWbeQ58yU";
+        let blob = crate::admin::access::b64_decode(public).unwrap();
+        let mut file = blob[..15].to_vec();
+        file.extend_from_slice(&64u32.to_be_bytes());
+        file.extend_from_slice(&[7u8; 32]);
+        file.extend_from_slice(&blob[19..]);
+        assert_eq!(dropbear_public_blob(&file).as_deref(), Some(&blob[..]));
+        for cut in 0..file.len() {
+            assert!(dropbear_public_blob(&file[..cut]).is_none(), "truncated at {cut}");
+        }
+        for root in ["", "/rom"] {
+            let path = sbx.root.join(format!("{root}/etc/dropbear/dropbear_ed25519_host_key").trim_start_matches('/'));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, &file).unwrap();
+        }
         let _ = fs::set_permissions(
             sbx.root.join("etc/dropbear/dropbear_ed25519_host_key"),
             fs::Permissions::from_mode(0o600),
@@ -3238,7 +3291,7 @@ firewall.ssh.target='ACCEPT'
             assert_eq!(c.id, "ssh_host_keys");
             assert_eq!(c.status, "fail");
             assert_eq!(c.fix_action.as_deref(), Some("regenerate_ssh_host_keys"));
-            assert!(c.detail.contains("ed25519:sha256:"), "{}", c.detail);
+            assert!(c.detail.contains("ed25519 SHA256:+rqNEj7HowrBelQCvTDE9Xcm+8iem1h2zN8QVfYEitE"), "{}", c.detail);
         });
 
         let _ = fs::remove_file(sbx.root.join("rom/etc/dropbear/dropbear_ed25519_host_key"));
@@ -3252,5 +3305,26 @@ firewall.ssh.target='ACCEPT'
         let empty_phy = crate::radio_tuning::PhyDiagnostics::default();
         let air = check_air_cipher(&empty_phy);
         assert_eq!(air.status, "unknown");
+
+        // Nor may a null reading on an idle radio; in a connection it fails.
+        let mut phy = crate::radio_tuning::PhyDiagnostics {
+            air_security: Some(crate::radio_tuning::AirSecurityInfo {
+                rat: "NR5G".into(),
+                cipher_id: 0,
+                cipher_name: "NEA0 (Null)".into(),
+                integrity_id: 0,
+                integrity_name: String::new(),
+                null_cipher_alert: false,
+                unregistered: false,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(check_air_cipher(&phy).status, "unknown");
+        let sec = phy.air_security.as_mut().unwrap();
+        sec.null_cipher_alert = true;
+        assert_eq!(check_air_cipher(&phy).status, "fail");
+        let sec = phy.air_security.as_mut().unwrap();
+        (sec.null_cipher_alert, sec.cipher_id) = (false, 2);
+        assert_eq!(check_air_cipher(&phy).status, "pass");
     }
 }

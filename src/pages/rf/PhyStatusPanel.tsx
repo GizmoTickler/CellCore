@@ -1,3 +1,4 @@
+import { airCipher } from "@/lib/air-cipher";
 import { ShieldAlert } from "lucide-react";
 import { MetricTile, ScrollTableWrap, StatusPill } from "@/components/shell/OrbitalPrimitives";
 import { KV, KVGrid } from "@/components/ui";
@@ -30,7 +31,7 @@ function residency(r: PhyDiagnostics["rrcResidency"], key: "connected" | "idle" 
 export function PhyStatusPanel({ phy, tuning, dsp }: { phy: PhyDiagnostics | undefined; tuning: RadioTuningState | undefined; dsp: DspResp | undefined }) {
   const thermals = useWsStore((s) => s.modem?.thermals ?? null);
   const sec = phy?.airSecurity;
-  const nullCipher = Boolean(sec && (sec.nullCipherAlert || /^(NEA0|EEA0|GEA0)$/i.test(sec.cipherName)));
+  const cipher = airCipher(sec);
   const d = dsp?.dsp;
   const devices = d?.tmdDevices ?? [];
   const tx = phy?.nr5gTxPwrDetail;
@@ -40,7 +41,7 @@ export function PhyStatusPanel({ phy, tuning, dsp }: { phy: PhyDiagnostics | und
 
   return (
     <div className="space-y-3">
-      {nullCipher && (
+      {cipher.alert && (
         <div role="alert" className="flex items-start gap-2.5 rounded-xl border border-bad bg-bad-soft p-3 text-xs text-bad-ink">
           <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" aria-hidden />
           <div>
@@ -58,7 +59,7 @@ export function PhyStatusPanel({ phy, tuning, dsp }: { phy: PhyDiagnostics | und
       )}
 
       <div className="grid grid-cols-2 gap-2">
-        <MetricTile label="Air cipher" value={sec?.cipherName ?? NO_DATA} hint={sec?.integrityName ? `Integrity ${sec.integrityName}` : undefined} tone={!sec ? "neutral" : nullCipher ? "bad" : "good"} mono />
+        <MetricTile label="Air cipher" value={cipher.label ?? NO_DATA} hint={sec?.integrityName ? `Integrity ${sec.integrityName}` : undefined} tone={cipher.tone} mono />
         <MetricTile label="Connection" value={phy?.rrcState?.stateName ?? NO_DATA} hint={phy?.rrcState?.rat} mono />
         <MetricTile label="5G signal report" value={phy?.nr5gCsi ? `CQI ${phy.nr5gCsi.cqi}` : NO_DATA} hint={phy?.nr5gCsi ? `Rank ${phy.nr5gCsi.ri} · MCS ${phy.nr5gCsi.mcs}` : undefined} mono />
         <MetricTile label="Heat and SAR" value={d?.anyThrottling == null ? NO_DATA : d.anyThrottling ? "Throttled" : "Normal"} hint={d?.sarLabel ?? (d?.sarRfState != null ? `SAR state ${d.sarRfState}` : undefined)} tone={d?.anyThrottling == null ? "neutral" : d.anyThrottling ? "warn" : "good"} />

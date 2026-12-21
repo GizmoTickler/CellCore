@@ -218,7 +218,7 @@ pub fn parse_key_line(raw: &str, line_no: usize) -> Result<Option<AuthKey>, Stri
         "ecdsa-sha2-nistp521" => 521,
         _ => 1024,
     };
-    let fingerprint = format!("SHA256:{}", b64_encode_nopad(&Sha256::digest(&blob)));
+    let fingerprint = blob_fingerprint(&blob);
     let forced = options.as_deref().and_then(forced_command);
     Ok(Some(AuthKey { line: line_no, key_type, bits, fingerprint, comment, options, forced_command: forced }))
 }
@@ -234,6 +234,11 @@ pub fn parse_authorized_keys(text: &str) -> (Vec<AuthKey>, Vec<(usize, String)>)
         }
     }
     (keys, errors)
+}
+
+/// The fingerprint `ssh-keygen -l` prints for a public key blob.
+pub fn blob_fingerprint(blob: &[u8]) -> String {
+    format!("SHA256:{}", b64_encode_nopad(&Sha256::digest(blob)))
 }
 
 /// New file content with every line carrying `fingerprint` removed.

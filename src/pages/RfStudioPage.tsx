@@ -1,3 +1,4 @@
+import { airCipher } from "@/lib/air-cipher";
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Activity, Clock, Lock, Radar, Radio, ShieldAlert, Sliders } from "lucide-react";
@@ -81,9 +82,7 @@ export function RfStudioPage() {
   const dlMcsLabel = phy?.nr5gDlMcs ? `MCS ${phy.nr5gDlMcs.mcs} (${phy.nr5gDlMcs.modulation})` : null;
   const ulMcsLabel = phy?.nr5gUlMcs ? `MCS ${phy.nr5gUlMcs.mcs} (${phy.nr5gUlMcs.modulation})` : null;
   const airSec = phy?.airSecurity ?? null;
-  const isNullCipher = Boolean(
-    airSec && (airSec.nullCipherAlert || /^(NEA0|EEA0|GEA0)$/i.test(airSec.cipherName))
-  );
+  const cipher = airCipher(airSec);
 
   function openSheet(tab: TuningTab, nextPrefill?: LockPrefill) {
     if (nextPrefill) setPrefill(nextPrefill);
@@ -119,7 +118,7 @@ export function RfStudioPage() {
 
   return (
     <div className="space-y-4">
-      {isNullCipher && (
+      {cipher.alert && (
         <div role="alert" className="flex items-center justify-between gap-3 rounded-2xl border border-bad bg-bad-soft px-4 py-3 text-xs text-bad-ink">
           <div className="flex items-center gap-2.5">
             <ShieldAlert className="h-4 w-4 shrink-0" aria-hidden />
@@ -199,8 +198,8 @@ export function RfStudioPage() {
               <MetricTile label="RSRP / SINR" value={`${fmtSigned(serving?.rsrp)} / ${fmtSigned(serving?.sinr)}`} unit="dB" />
               <MetricTile
                 label="Air Cipher"
-                value={airSec?.cipherName ?? NO_DATA}
-                tone={!airSec ? "neutral" : isNullCipher ? "bad" : "good"}
+                value={cipher.label ?? NO_DATA}
+                tone={cipher.tone}
                 mono
               />
             </div>

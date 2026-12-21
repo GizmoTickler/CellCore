@@ -11,6 +11,7 @@
 - **QMI indications (`dataplane/qmi_loop.rs`, `telemetry/poller.rs`, `obs/events.rs`):** no longer postpone RF polls, flap `CONNECT`/`NOCONN`, blank PCI/TAC/cell ID, list a dropped bearer's address or restart the stall-check timer. A first loss indication is a warning; the debounced detector raises the critical event, now also when only NAS reports the loss.
 - **Less copying (`dataplane/`):** the dataplane snapshot is shared by reference between the supervisor, telemetry and API; PHY SSE change bursts share one computation.
 - **Logs, processes, notifications, IPPT:** `hiddenVendorLines` in `GET /system/logs` and unfiltered search; process CPU% over at least 500 ms; stable delivery IDs on notification retries; native IPPT with MAC `auto` no longer blocks `POST /dataplane/config`.
+- **`5.6.0-2` revision (`hardening.rs`, `src/lib/air-cipher.ts`):** the security page shows the real SSH host key fingerprints (what `ssh` asks about), so a new key can be verified over HTTPS; a null-cipher reading on an idle or unregistered radio is `unknown`, not a pass.
 
 ## 5.5.0 — 100x Control-Plane Propagation, Zero-AT Cached Reads, HTTPS Router Failover/Recovery, Hitless Native Restarts & Runtime Instrumentation
 
