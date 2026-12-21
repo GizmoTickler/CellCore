@@ -1,0 +1,6 @@
+{
+  "repoId": "GizmoTickler/CellCore",
+  "exclude": [
+    "**/fixtures/"
+  ]
+}
