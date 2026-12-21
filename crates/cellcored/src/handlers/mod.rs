@@ -33,14 +33,14 @@ pub use system::{LogsQuery, MaintenanceReq, OtaReq, SettingsReq, UsbGadgetReq, W
 #[allow(unused_imports)]
 pub(crate) use auth::{LOGIN_THROTTLED_GLOBAL_TITLE, LOGIN_THROTTLED_PEER_TITLE};
 #[allow(unused_imports)]
-pub(crate) use bootstrap::public_signal_tier;
+pub(crate) use bootstrap::{is_read_token, public_signal_tier};
 #[allow(unused_imports)]
 pub(crate) use diagnostics::{build_diagnostics_snapshot, registration_row};
 #[allow(unused_imports)]
 pub(crate) use network::repair_qcmap_wwan_uci_for_existing_xml_profiles;
 #[allow(unused_imports)]
 pub(crate) use radio::{
-    ReadCacheInvalidateGuard, invalidate_modem_read_caches, modem_read_cache_epoch,
+    READ_CACHE_TTL, ReadCacheInvalidateGuard, invalidate_modem_read_caches, modem_read_cache_epoch,
     parse_mode_pref, parse_nr5g_disable, qnwlock_is_unlocked, radio_cache, read_radio_fields,
 };
 

@@ -136,6 +136,7 @@ pub(super) struct NativeHandles {
     pub(super) netlink_drift_reapplies: u64,
     /// Monotonic timestamp (ms) when all native WDS sessions last went disconnected (0 = connected or initial).
     pub(super) last_disconnected_ms: u64,
+    pub(super) indicated: IndicationStamps,
 }
 
 impl NativeHandles {
@@ -200,6 +201,7 @@ impl NativeHandles {
             drift_recheck_at_ms: 0,
             netlink_drift_reapplies: 0,
             last_disconnected_ms: 0,
+            indicated: IndicationStamps::default(),
         }
     }
 
@@ -1257,6 +1259,8 @@ pub(super) fn handle_modem_ssr(
     ssr_count: u64,
     reason: &str,
 ) {
+    // The modem restarted: whatever was read from it before may no longer hold.
+    crate::handlers::forget_radio_mode(state);
     NATIVE_CONNECTED_SINCE.store(0, Ordering::Release);
     NATIVE_WDS_V4_CONNECTED.store(false, Ordering::Release);
     NATIVE_WDS_V6_CONNECTED.store(false, Ordering::Release);
@@ -1327,6 +1331,135 @@ pub(super) fn indication_waits_for_start(ind: &QmiIndication, start_v4: bool, st
     (ind.tag == "WDS_V4" && start_v4) || (ind.tag == "WDS_V6" && start_v6)
 }
 
+/// `mono_ms()` of the last NAS indication of each kind (0 = none yet).
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct IndicationStamps {
+    pub(super) sys_ms: u64,
+    pub(super) signal_ms: u64,
+    pub(super) bands_ms: u64,
+    pub(super) ca_ms: u64,
+}
+
+/// The part of the radio state one indication carried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum IndicatedRadio {
+    System,
+    Signal,
+    /// `cell_changed`: the primary carrier moved to another ARFCN.
+    Bands { cell_changed: bool },
+}
+
+pub(super) fn primary_band_arfcn(bands: &[nas::RfBandEntry]) -> Option<u32> {
+    bands
+        .iter()
+        .find(|b| b.radio_if == nas::RADIO_IF_NR5G)
+        .or_else(|| bands.first())
+        .map(|b| b.arfcn)
+}
+
+/// Bring `s.qrtr_radio` in line with the `nas_*` value an indication just
+/// replaced, and return the timestamp it was given. Only what that indication
+/// says changes: PCI, TAC, cell ID, TX power, RRC state and CQI come from full
+/// polls and stay, unless the indication shows they belong to another cell.
+pub(super) fn apply_indicated_radio(s: &mut DataplaneSnapshot, what: IndicatedRadio) -> u64 {
+    let now_ms = crate::state::mono_ms();
+    let fresh = build_qrtr_radio_snapshot(
+        now_ms,
+        s.qrtr.available,
+        s.operating_mode.as_deref(),
+        s.uim.as_ref(),
+        s.nas_sys.as_ref(),
+        s.nas_signal.as_ref(),
+        &s.nas_bands,
+    );
+    s.updated_at = now_secs();
+    let prev = &s.qrtr_radio;
+    let same_service = fresh.registered && prev.registered && fresh.rat == prev.rat;
+    let mut next = match what {
+        // Lost, regained or on another RAT: nothing known about the old cell holds.
+        IndicatedRadio::System if !same_service => fresh,
+        // Everything a system or signal indication does not carry.
+        IndicatedRadio::System | IndicatedRadio::Signal => QrtrRadioSnapshot {
+            pci: prev.pci,
+            arfcn: prev.arfcn.or(fresh.arfcn),
+            band: prev.band.clone().or(fresh.band),
+            bandwidth_raw: prev.bandwidth_raw.or(fresh.bandwidth_raw),
+            tac: prev.tac,
+            cell_id: prev.cell_id,
+            tx_power_dbm: prev.tx_power_dbm,
+            rrc_state: prev.rrc_state.clone(),
+            cqi: prev.cqi,
+            ..fresh
+        },
+        IndicatedRadio::Bands { .. } => QrtrRadioSnapshot {
+            pci: prev.pci,
+            tac: prev.tac,
+            cell_id: prev.cell_id,
+            tx_power_dbm: prev.tx_power_dbm,
+            rrc_state: prev.rrc_state.clone(),
+            cqi: prev.cqi,
+            ..fresh
+        },
+    };
+    if what == (IndicatedRadio::Bands { cell_changed: true }) {
+        next.pci = None;
+        next.cell_id = None;
+    }
+    s.qrtr_radio = next;
+    now_ms
+}
+
+/// Carry over from `stored` what indications brought after `snap` was polled
+/// (a pass that starts a session can take 30 s): field by field, so a newer
+/// signal report does not drag older system info or bands along.
+pub(super) fn keep_newer_indications(
+    snap: &mut DataplaneSnapshot,
+    stored: &DataplaneSnapshot,
+    at: IndicationStamps,
+) {
+    let polled_ms = snap.qrtr_radio.updated_at_ms;
+    if at.sys_ms > polled_ms && stored.nas_sys.is_some() {
+        snap.nas_sys = stored.nas_sys.clone();
+        apply_indicated_radio(snap, IndicatedRadio::System);
+    }
+    if at.bands_ms > polled_ms && !stored.nas_bands.is_empty() {
+        let cell_changed = primary_band_arfcn(&snap.nas_bands) != primary_band_arfcn(&stored.nas_bands);
+        snap.nas_bands = stored.nas_bands.clone();
+        apply_indicated_radio(snap, IndicatedRadio::Bands { cell_changed });
+    }
+    if at.signal_ms > polled_ms && stored.nas_signal.is_some() {
+        snap.nas_signal = stored.nas_signal.clone();
+        apply_indicated_radio(snap, IndicatedRadio::Signal);
+    }
+    if at.ca_ms > polled_ms && stored.nas_lte_cphy_ca.is_some() {
+        snap.nas_lte_cphy_ca = stored.nas_lte_cphy_ca.clone();
+    }
+    snap.updated_at = snap.updated_at.max(stored.updated_at);
+}
+
+/// Take a dropped family's session settings and kernel addresses out of the
+/// snapshot, so what is published with the "bearer lost" event no longer lists
+/// the old IP. The kernel itself is flushed right after.
+pub(super) fn forget_dropped_bearer(s: &mut DataplaneSnapshot, iface: &str, is_v6: bool, all_down: bool) {
+    let mut families = vec![if is_v6 { libc::AF_INET6 as u8 } else { libc::AF_INET as u8 }];
+    let wds = if is_v6 { &mut s.wds_v6 } else { &mut s.wds_v4 };
+    wds.runtime = None;
+    wds.handle = None;
+    if all_down {
+        families = vec![libc::AF_INET as u8, libc::AF_INET6 as u8];
+        s.wds_v4.runtime = None;
+        s.wds_v6.runtime = None;
+        if s.supervisor_state == "native-connected" {
+            s.supervisor_state = "native-disconnected".into();
+        }
+    }
+    if let Some(ifindex) = s.links.iter().find(|l| l.name == iface).map(|l| l.ifindex) {
+        s.addrs.retain(|a| a.ifindex != ifindex || !families.contains(&a.family));
+        s.routes
+            .retain(|r| r.oif != Some(ifindex) || r.dst_len != 0 || !families.contains(&r.family));
+    }
+}
+
 pub(super) async fn apply_qmi_indication(
     state: &AppState,
     h: &DataplaneHub,
@@ -1337,10 +1470,13 @@ pub(super) async fn apply_qmi_indication(
     let ind_started = std::time::Instant::now();
     let mut flush_fam: Option<Option<u8>> = None;
     let mut should_wake = false;
-    let mut consumer_snapshot: Option<DataplaneSnapshot> = None;
+    let mut consumer_snapshot: Option<Arc<DataplaneSnapshot>> = None;
     let mut immediate_event: Option<(crate::obs::EventKind, crate::obs::Severity, String, serde_json::Value)> = None;
     {
-        let mut s = h.snapshot.write().await;
+        let mut guard = h.snapshot.write().await;
+        // Copies only if a reader still holds the previous snapshot.
+        let s = Arc::make_mut(&mut guard);
+        let mut publish = false;
         s.indications_received += 1;
         s.last_indication = Some(format!(
             "{} {:#06x} ({})",
@@ -1353,10 +1489,13 @@ pub(super) async fn apply_qmi_indication(
             let prev_reg = s.nas_sys.as_ref().map(|n| n.registered);
             let parsed = nas::parse_sys_info_tlvs(&ind.tlvs);
             should_wake = prev_reg != Some(parsed.registered);
+            // The immediate event is a Warning: one indication may be a blip.
+            // The debounced detector (`SnapshotDetector`) raises the Critical
+            // "Registration lost" once the loss has lasted.
             if prev_reg == Some(true) && !parsed.registered {
                 immediate_event = Some((
                     crate::obs::EventKind::RegistrationLost,
-                    crate::obs::Severity::Critical,
+                    crate::obs::Severity::Warning,
                     "Registration lost (QMI NAS indication)".into(),
                     serde_json::json!({ "source": "qmi_ind", "rat": parsed.rat }),
                 ));
@@ -1369,48 +1508,23 @@ pub(super) async fn apply_qmi_indication(
                 ));
             }
             s.nas_sys = Some(parsed);
-            s.updated_at = crate::auth::now_secs();
-            s.qrtr_radio = build_qrtr_radio_snapshot(
-                crate::state::mono_ms(),
-                s.qrtr.available,
-                s.operating_mode.as_deref(),
-                s.uim.as_ref(),
-                s.nas_sys.as_ref(),
-                s.nas_signal.as_ref(),
-                &s.nas_bands,
-            );
-            consumer_snapshot = Some(s.clone());
+            nh.indicated.sys_ms = apply_indicated_radio(s, IndicatedRadio::System);
+            publish = true;
         } else if ind.service == SVC_NAS && ind.msg_id == nas::NAS_SIG_INFO_IND {
             crate::obs::perf::record_qmi_indication(crate::obs::perf::QmiIndKind::Signal);
             let parsed = nas::parse_sig_info_ind(&ind.tlvs);
             s.nas_signal = Some(parsed);
-            s.updated_at = crate::auth::now_secs();
-            s.qrtr_radio = build_qrtr_radio_snapshot(
-                crate::state::mono_ms(),
-                s.qrtr.available,
-                s.operating_mode.as_deref(),
-                s.uim.as_ref(),
-                s.nas_sys.as_ref(),
-                s.nas_signal.as_ref(),
-                &s.nas_bands,
-            );
-            consumer_snapshot = Some(s.clone());
+            nh.indicated.signal_ms = apply_indicated_radio(s, IndicatedRadio::Signal);
+            publish = true;
         } else if ind.service == SVC_NAS && ind.msg_id == nas::NAS_RF_BAND_INFO_IND {
             crate::obs::perf::record_qmi_indication(crate::obs::perf::QmiIndKind::RfBand);
             let parsed = nas::parse_rf_band_info_tlvs(&ind.tlvs);
             if !parsed.is_empty() {
+                let moved = primary_band_arfcn(&s.nas_bands) != primary_band_arfcn(&parsed);
                 s.nas_bands = parsed;
-                s.updated_at = crate::auth::now_secs();
-                s.qrtr_radio = build_qrtr_radio_snapshot(
-                    crate::state::mono_ms(),
-                    s.qrtr.available,
-                    s.operating_mode.as_deref(),
-                    s.uim.as_ref(),
-                    s.nas_sys.as_ref(),
-                    s.nas_signal.as_ref(),
-                    &s.nas_bands,
-                );
-                consumer_snapshot = Some(s.clone());
+                nh.indicated.bands_ms =
+                    apply_indicated_radio(s, IndicatedRadio::Bands { cell_changed: moved });
+                publish = true;
             }
         } else if ind.service == SVC_NAS && ind.msg_id == nas::NAS_LTE_CPHY_CA_IND {
             crate::obs::perf::record_qmi_indication(crate::obs::perf::QmiIndKind::CaInfo);
@@ -1420,7 +1534,8 @@ pub(super) async fn apply_qmi_indication(
                 nas::publish_extended_radio(ext);
                 s.nas_lte_cphy_ca = Some(ca);
                 s.updated_at = crate::auth::now_secs();
-                consumer_snapshot = Some(s.clone());
+                nh.indicated.ca_ms = crate::state::mono_ms();
+                publish = true;
             }
         } else if ind.service == SVC_WDS && ind.msg_id == WDS_PKT_SRVC_STATUS_IND {
             crate::obs::perf::record_qmi_indication(crate::obs::perf::QmiIndKind::WdsStatus);
@@ -1475,6 +1590,8 @@ pub(super) async fn apply_qmi_indication(
                 }
                 if let Some(fam_label) = dropped_family {
                     let all_down = !is_wds_connected();
+                    let iface = nh.last_resolved_iface.as_deref().unwrap_or(&cfg.iface);
+                    forget_dropped_bearer(s, iface, fam_label == "ipv6", all_down);
                     immediate_event = Some((
                         crate::obs::EventKind::BearerChange,
                         if all_down {
@@ -1493,9 +1610,12 @@ pub(super) async fn apply_qmi_indication(
                             "wanDown": all_down,
                         }),
                     ));
-                    consumer_snapshot = Some(s.clone());
+                    publish = true;
                 }
             }
+        }
+        if publish {
+            consumer_snapshot = Some(Arc::clone(&guard));
         }
     }
     if let Some((kind, sev, title, detail)) = immediate_event {
@@ -1577,6 +1697,7 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
     let mut flushed_unregistered = false;
     let mut need_orphan_fw_cleanup = true;
     let mut stall_detector = liveness::PassiveStallDetector::default();
+    let mut stall_check_at: Option<tokio::time::Instant> = None;
 
     // On hitless restart or crash-restart, hydrate handoff state from `/var/run/cellcore-native-state.json`
     // so live kernel bearer state, session uptime, and teardown flags carry across daemon restarts.
@@ -1647,7 +1768,7 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                     let (ippt_v4, ippt_dns) = extract_live_ippt_wan(&snap, &cfg.iface);
                     super::dhcp_lan::update_live_ippt_wan(ippt_v4, ippt_dns);
                     snap.netlink_events_active = netlink::event_monitor_active();
-                    *h.snapshot.write().await = snap;
+                    *h.snapshot.write().await = Arc::new(snap);
                     tokio::select! {
                         _ = tokio::time::sleep(Duration::from_secs(15)) => continue,
                         _ = h.wake.notified() => continue,
@@ -2326,9 +2447,13 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                         // do not configure the kernel for it.
                         if nh.v4_client.is_none() && v4_rt.take().is_some() {
                             snap.wds_v4.state = "disconnected";
+                            snap.wds_v4.runtime = None;
+                            snap.wds_v4.handle = None;
                         }
                         if nh.v6_client.is_none() && v6_rt.take().is_some() {
                             snap.wds_v6.state = "disconnected";
+                            snap.wds_v6.runtime = None;
+                            snap.wds_v6.handle = None;
                         }
                         if wake_again {
                             h.wake.notify_one();
@@ -2934,23 +3059,8 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
             // Preserve fresher NAS state applied by an asynchronous indication
             // that arrived during a long session-start pass (fixes overwrite bug).
             let mut stored = h.snapshot.write().await;
-            if stored.qrtr_radio.updated_at_ms > snap.qrtr_radio.updated_at_ms {
-                if stored.nas_sys.is_some() {
-                    snap.nas_sys = stored.nas_sys.clone();
-                }
-                if stored.nas_signal.is_some() {
-                    snap.nas_signal = stored.nas_signal.clone();
-                }
-                if !stored.nas_bands.is_empty() {
-                    snap.nas_bands = stored.nas_bands.clone();
-                }
-                if stored.nas_lte_cphy_ca.is_some() {
-                    snap.nas_lte_cphy_ca = stored.nas_lte_cphy_ca.clone();
-                }
-                snap.qrtr_radio = stored.qrtr_radio.clone();
-                snap.updated_at = snap.updated_at.max(stored.updated_at);
-            }
-            *stored = snap;
+            keep_newer_indications(&mut snap, &stored, nh.indicated);
+            *stored = Arc::new(snap);
         }
         crate::obs::perf::record_supervisor_pass_us(
             pass_started.elapsed().as_micros().min(u64::MAX as u128) as u64,
@@ -2979,15 +3089,13 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
             } else {
                 None
             };
-            let stall_wait = if cfg.mode == DataplaneMode::Native
-                && !live_inflight
-                && is_wds_connected()
-            {
-                Some(Duration::from_millis(liveness::PASSIVE_STALL_CHECK_MS))
-            } else {
+            let stall_eligible =
+                cfg.mode == DataplaneMode::Native && !live_inflight && is_wds_connected();
+            if !stall_eligible {
                 stall_detector.reset();
-                None
-            };
+            }
+            stall_check_at =
+                liveness::next_stall_check(stall_check_at, stall_eligible, tokio::time::Instant::now());
             let drift_wait = if cfg.mode == DataplaneMode::Native {
                 drift_recheck_due_in(nh.drift_recheck_at_ms, crate::state::mono_ms())
             } else {
@@ -2997,11 +3105,12 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                 _ = tokio::time::sleep_until(sleep_deadline) => break,
                 _ = h.wake.notified() => break,
                 _ = async {
-                    match stall_wait {
-                        Some(d) => tokio::time::sleep(d).await,
+                    match stall_check_at {
+                        Some(at) => tokio::time::sleep_until(at).await,
                         None => std::future::pending().await,
                     }
                 } => {
+                    stall_check_at = None;
                     if !crate::speedtest::is_self_traffic_active() {
                         let probe_iface = nh.last_resolved_iface.clone().unwrap_or_else(|| cfg.iface.clone());
                         if let Some((tx, rx)) = liveness::read_iface_pkt_counters(&probe_iface)
@@ -3037,7 +3146,8 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                         crate::obs::failover::is_active(),
                     );
                     {
-                        let mut stored = h.snapshot.write().await;
+                        let mut guard = h.snapshot.write().await;
+                        let stored = Arc::make_mut(&mut guard);
                         stored.v4_usable = nh.v4_usable;
                         stored.v6_usable = nh.v6_usable;
                         stored.v4_probe_failures = nh.v4_probe_failures;
@@ -3091,7 +3201,8 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                             last_nl_dump = None;
                         }
                         {
-                            let mut stored = h.snapshot.write().await;
+                            let mut guard = h.snapshot.write().await;
+                            let stored = Arc::make_mut(&mut guard);
                             stored.links = links;
                             stored.addrs = addrs;
                             stored.routes = routes;

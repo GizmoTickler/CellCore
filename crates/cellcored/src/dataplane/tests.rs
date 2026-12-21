@@ -18,7 +18,11 @@ use crate::{
     state::AppState,
 };
 
-use super::*;
+use super::{
+    qmi_loop::{IndicationStamps, forget_dropped_bearer, keep_newer_indications},
+    *,
+};
+use crate::qmi::wds::WDS_PKT_SRVC_STATUS_IND;
 
 
     #[test]
@@ -312,6 +316,267 @@ use super::*;
                 assert_eq!(v["triggered"], true);
             })
             .await;
+    }
+
+    fn nas_ind(msg_id: u16, tlvs: Vec<(u8, Vec<u8>)>) -> QmiIndication {
+        QmiIndication { service: SVC_NAS, msg_id, tlvs, tag: "NAS", client_port: 7 }
+    }
+
+    /// A hub whose snapshot is what a full poll on a 5G SA cell leaves behind.
+    fn polled_hub() -> DataplaneHub {
+        let h = new_hub(DataplaneConfig::default());
+        let mut snap = DataplaneSnapshot {
+            mode: DataplaneMode::Native,
+            supervisor_state: "native-connected".into(),
+            nas_sys: Some(nas::SysInfoSnapshot {
+                nr5g_ps_attached: true,
+                registered: true,
+                rat: "NR5G-SA",
+                ..Default::default()
+            }),
+            nas_signal: Some(nas::SignalInfoSnapshot { nr5g_rsrp_dbm: Some(-90), ..Default::default() }),
+            nas_bands: vec![nas::RfBandEntry { radio_if: nas::RADIO_IF_NR5G, band: 259, arfcn: 520_000, bandwidth_raw: None }],
+            links: vec![NetlinkLink {
+                ifindex: 8,
+                name: "rmnet_data0".into(),
+                up: true,
+                lower_up: true,
+                mtu: 1500,
+                kind: Some("rmnet".into()),
+                rmnet_mux_id: Some(1),
+                master_index: None,
+            }],
+            addrs: vec![NetlinkAddr {
+                ifindex: 8,
+                family: libc::AF_INET as u8,
+                address: "100.64.10.20".into(),
+                prefix_len: 32,
+                scope: 0,
+            }],
+            ..Default::default()
+        };
+        snap.qrtr.available = true;
+        snap.wds_v4.state = "connected";
+        snap.wds_v4.runtime = Some(WdsRuntimeSettings { ipv4_addr: Some("100.64.10.20".into()), ..Default::default() });
+        snap.qrtr_radio = QrtrRadioSnapshot {
+            updated_at_ms: 1,
+            available: true,
+            registered: true,
+            rat: Some("NR5G-SA".into()),
+            pci: Some(589),
+            arfcn: Some(521_310),
+            tac: Some(0x1234),
+            cell_id: Some(42),
+            tx_power_dbm: Some(18.5),
+            rrc_state: Some("connected".into()),
+            cqi: Some(12),
+            nr5g_rsrp_dbm: Some(-90),
+            rsrp_dbm: Some(-90),
+            ..Default::default()
+        };
+        *h.snapshot.try_write().unwrap() = Arc::new(snap);
+        h
+    }
+
+    fn quiet_app(sbx: &crate::paths::TestSandbox) -> AppState {
+        let www = sbx.root.join("www");
+        fs::create_dir_all(&www).unwrap();
+        AppState::for_tests(www, crate::auth::AuthStore::new(sbx.root.join("sessions")))
+    }
+
+    #[tokio::test]
+    async fn an_indication_changes_only_the_radio_fields_it_carries() {
+        let sbx = crate::paths::TestSandbox::new("dp_ind_fields");
+        let app = quiet_app(&sbx);
+        let h = polled_hub();
+        let mut nh = NativeHandles::new();
+        let cfg = DataplaneConfig::default();
+        let before = Arc::clone(&*h.snapshot.read().await);
+        // TLV 0x17: NR5G RSRP -101 dBm, SNR 15.0 dB.
+        let mut tlv = (-101i16).to_le_bytes().to_vec();
+        tlv.extend(150i16.to_le_bytes());
+        let ind = nas_ind(nas::NAS_SIG_INFO_IND, vec![(0x17, tlv.clone())]);
+        let expected = nas::parse_sig_info_ind(&[(0x17, tlv)]);
+        assert!(expected.nr5g_rsrp_dbm.is_some(), "the test indication must carry a level");
+        assert!(!apply_qmi_indication(&app, &h, &mut nh, &cfg, ind).await);
+
+        let r = h.snapshot.read().await.qrtr_radio.clone();
+        assert_eq!(r.nr5g_rsrp_dbm, expected.nr5g_rsrp_dbm);
+        assert_ne!(r.nr5g_rsrp_dbm, before.qrtr_radio.nr5g_rsrp_dbm);
+        let kept = |r: &QrtrRadioSnapshot| (r.pci, r.arfcn, r.tac, r.cell_id, r.tx_power_dbm, r.rrc_state.clone(), r.cqi);
+        assert_eq!(kept(&r), kept(&before.qrtr_radio));
+        // A reader's snapshot is a value: writers never change it underneath.
+        assert_eq!(before.nas_signal.as_ref().unwrap().nr5g_rsrp_dbm, Some(-90));
+
+        // Losing the registration does clear the cell's identity.
+        apply_qmi_indication(&app, &h, &mut nh, &cfg, nas_ind(nas::NAS_SYS_INFO_IND, vec![])).await;
+        let r = h.snapshot.read().await.qrtr_radio.clone();
+        assert!(!r.registered);
+        assert_eq!((r.pci, r.cell_id, r.tx_power_dbm), (None, None, None));
+    }
+
+    #[test]
+    fn a_newer_signal_does_not_drag_older_poll_data_along() {
+        let stored = DataplaneSnapshot::clone(&polled_hub().snapshot.try_read().unwrap());
+        let mut snap = stored.clone();
+        snap.qrtr_radio.updated_at_ms = 100;
+        snap.qrtr_radio.pci = Some(7);
+        snap.nas_bands[0].arfcn = 530_000;
+        snap.nas_sys.as_mut().unwrap().endc_available = Some(true);
+        snap.nas_signal.as_mut().unwrap().nr5g_rsrp_dbm = Some(-80);
+
+        let mut merged = snap.clone();
+        keep_newer_indications(&mut merged, &stored, IndicationStamps { signal_ms: 200, sys_ms: 50, bands_ms: 50, ca_ms: 0 });
+        assert_eq!(merged.nas_signal.as_ref().unwrap().nr5g_rsrp_dbm, Some(-90), "the indication is newer");
+        assert_eq!(merged.nas_bands[0].arfcn, 530_000, "the poll is newer");
+        assert_eq!(merged.nas_sys.as_ref().unwrap().endc_available, Some(true));
+        assert_eq!((merged.qrtr_radio.pci, merged.qrtr_radio.tac), (Some(7), Some(0x1234)));
+        assert_eq!(merged.qrtr_radio.nr5g_rsrp_dbm, Some(-90));
+
+        // Bands that moved to another carrier: the polled PCI is another cell's.
+        let mut merged = snap;
+        keep_newer_indications(&mut merged, &stored, IndicationStamps { bands_ms: 200, ..Default::default() });
+        assert_eq!(merged.nas_bands[0].arfcn, 520_000);
+        assert_eq!((merged.qrtr_radio.pci, merged.qrtr_radio.arfcn), (None, Some(520_000)));
+    }
+
+    #[tokio::test]
+    async fn a_dropped_bearer_is_gone_from_what_clients_get() {
+        let sbx = crate::paths::TestSandbox::new("dp_ind_drop");
+        let app = quiet_app(&sbx);
+        app.modem.write().await.bearers = vec![crate::parsers::WwanBearerInfo {
+            iface: "rmnet_data0".into(),
+            status: "CONNECTED".into(),
+            ipv4: Some("100.64.10.20".into()),
+            ..Default::default()
+        }];
+        let h = polled_hub();
+        let ind = QmiIndication {
+            service: SVC_WDS,
+            msg_id: WDS_PKT_SRVC_STATUS_IND,
+            tlvs: vec![(0x01, vec![1, 0])],
+            tag: "WDS_V4",
+            client_port: 7,
+        };
+        let cfg = DataplaneConfig { iface: "rmnet_data0".into(), ..Default::default() };
+        assert!(apply_qmi_indication(&app, &h, &mut NativeHandles::new(), &cfg, ind).await);
+        let snap = Arc::clone(&*h.snapshot.read().await);
+        assert_eq!(snap.wds_v4.state, "disconnected");
+        assert!(snap.wds_v4.runtime.is_none() && snap.addrs.is_empty());
+        assert!(app.modem.read().await.bearers.iter().all(|b| b.ipv4.is_none()));
+
+        // Both families down: the list is empty, not left as it was.
+        let mut down = DataplaneSnapshot::clone(&polled_hub().snapshot.try_read().unwrap());
+        down.wds_v4.state = "disconnected";
+        forget_dropped_bearer(&mut down, "rmnet_data0", false, true);
+        app.modem.write().await.bearers = vec![crate::parsers::WwanBearerInfo {
+            ipv4: Some("100.64.10.20".into()),
+            ..Default::default()
+        }];
+        crate::telemetry::apply_indication_to_modem(&app, &down).await;
+        assert!(app.modem.read().await.bearers.is_empty());
+    }
+
+    #[test]
+    fn a_dropped_family_keeps_the_other_ones_address() {
+        let mut s = DataplaneSnapshot::clone(&polled_hub().snapshot.try_read().unwrap());
+        s.addrs.push(NetlinkAddr {
+            ifindex: 8,
+            family: libc::AF_INET6 as u8,
+            address: "2607:fb90::1".into(),
+            prefix_len: 64,
+            scope: 0,
+        });
+        // Another PDN's interface is not touched.
+        s.addrs.push(NetlinkAddr { ifindex: 9, ..s.addrs[0].clone() });
+        forget_dropped_bearer(&mut s, "rmnet_data0", false, false);
+        let left: Vec<(i32, u8)> = s.addrs.iter().map(|a| (a.ifindex, a.family)).collect();
+        assert_eq!(left, vec![(8, libc::AF_INET6 as u8), (9, libc::AF_INET as u8)]);
+        assert_eq!(s.supervisor_state, "native-connected");
+    }
+
+    #[tokio::test]
+    async fn a_lost_registration_is_reported_at_once_as_a_warning() {
+        let sbx = crate::paths::TestSandbox::new("dp_ind_reg");
+        let app = quiet_app(&sbx);
+        let h = polled_hub();
+        let woke = apply_qmi_indication(
+            &app,
+            &h,
+            &mut NativeHandles::new(),
+            &DataplaneConfig::default(),
+            nas_ind(nas::NAS_SYS_INFO_IND, vec![]),
+        )
+        .await;
+        assert!(woke);
+        let st = crate::obs::lock(&crate::obs::obs().events);
+        let (events, _) = (st.query(None, &[], crate::obs::events::RING_CAP), ());
+        let ev = events
+            .iter()
+            .find(|e| e.title == "Registration lost (QMI NAS indication)")
+            .expect("the immediate event is still recorded");
+        assert_eq!(ev.severity, crate::obs::Severity::Warning);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stall_check_deadline_survives_frequent_wakeups() {
+        let start = tokio::time::Instant::now();
+        let mut at = None;
+        let mut samples = 0;
+        // The wait loop is re-entered every 300 ms by indications.
+        for _ in 0..40 {
+            let now = tokio::time::Instant::now();
+            at = liveness::next_stall_check(at, true, now);
+            if at.is_some_and(|t| t <= now) {
+                samples += 1;
+                at = None;
+            }
+            tokio::time::advance(Duration::from_millis(300)).await;
+        }
+        assert_eq!(start.elapsed(), Duration::from_secs(12));
+        assert_eq!(samples, 2, "one sample per 5 s, however often the loop wakes");
+        assert_eq!(liveness::next_stall_check(at, false, tokio::time::Instant::now()), None);
+    }
+
+    #[tokio::test]
+    async fn native_ippt_with_automatic_mac_can_still_be_configured() {
+        let _hub_guard = super::HUB_TEST_LOCK.lock().await;
+        let prev_cfg = super::hub().config.read().await.clone();
+        let sbx = crate::paths::TestSandbox::new("dp_ippt_auto");
+        // What the LAN panel's "auto" leaves behind on a native gateway.
+        *super::hub().config.write().await =
+            DataplaneConfig { mode: DataplaneMode::Native, ippt: true, ippt_mac: None, ..Default::default() };
+        assert!(validate_full_config(&*super::hub().config.read().await).is_ok(), "a backup of it restores");
+        let app = quiet_app(&sbx);
+        let (_, tok) = app.tokens.create("ops", crate::tokens::TokenKind::Rw, None).unwrap();
+        let rw = format!("Bearer {tok}");
+        let router = crate::http::build_router(crate::http::HttpCtx { app, enforce_uhttpd_loopback: true });
+        sbx.write(super::firewall_nft::FIREWALL_CONFIG_PATH, r#"{"enabled":false}"#);
+        crate::paths::TEST_ENV
+            .scope(sbx.env(), async {
+                let post = |body: &'static str| {
+                    let (router, rw) = (&router, &rw);
+                    async move {
+                        call_router(router, rw, Method::POST, "/api/v1/dataplane/config", Some("application/json"), body).await
+                    }
+                };
+                // Unrelated change, with and without the form's empty MAC field.
+                let (s, v) = post(r#"{"flowOffload":false}"#).await;
+                assert_eq!(s, StatusCode::OK, "{v}");
+                let (s, v) = post(r#"{"ippt":true,"ipptMac":""}"#).await;
+                assert_eq!(s, StatusCode::OK, "{v}");
+                assert_eq!(v["config"]["ipptMac"], serde_json::Value::Null);
+                // Pinned: leaving the MAC out is refused again, "auto" is a choice.
+                let (s, v) = post(r#"{"ipptMac":"02:aa:bb:cc:dd:ee"}"#).await;
+                assert_eq!(s, StatusCode::OK, "{v}");
+                let (s, _) = post(r#"{"ipptMac":""}"#).await;
+                assert_eq!(s, StatusCode::BAD_REQUEST);
+                let (s, v) = post(r#"{"ipptMac":"auto"}"#).await;
+                assert_eq!(s, StatusCode::OK, "{v}");
+                assert_eq!(super::dhcp_lan::load_network_config().ippt.mac, "auto");
+            })
+            .await;
+        *super::hub().config.write().await = prev_cfg;
     }
 
     #[test]

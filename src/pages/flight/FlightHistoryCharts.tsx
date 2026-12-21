@@ -165,7 +165,7 @@ function WanLatencyChart() {
       {points.length === 0 ? (
         <div className="flex h-[172px] items-center justify-center rounded-xl border border-dashed border-rule bg-raised/40 px-4 text-center text-xs text-muted">
           {cfg?.enabled === false
-            ? "WAN latency monitor is disabled. Enable ping monitoring in the Diagnostics tray to record RTT, jitter, and loss."
+            ? "The latency monitor is off. Turn it on under Link Monitors in the console below to record latency, jitter and loss."
             : "Collecting WAN latency samples…"}
         </div>
       ) : (

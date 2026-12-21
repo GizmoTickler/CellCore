@@ -240,6 +240,56 @@ fn upload_deadline_scales_with_size_and_is_capped() {
     assert!(upload_body_deadline(32 * 1024 * 1024) > Duration::from_secs(250));
 }
 
+/// The mounted upload route gets the longer deadline; everything else keeps 15 s.
+#[tokio::test(start_paused = true)]
+async fn firmware_upload_route_outlives_the_generic_body_deadline() {
+    let sbx = crate::paths::TestSandbox::new("upload-deadline");
+    crate::paths::TEST_ENV
+        .scope(sbx.env(), async {
+            let ctx = HttpCtx::for_tests(&sbx.root);
+            let sess = ctx.app.auth.create_session().await.unwrap();
+            let router = build_router(ctx);
+            // A ZIP header, a pause, then the rest.
+            let send = async |uri: &str, pause: u64| {
+                let body = Body::from_stream(futures_util::stream::unfold(0u8, move |n| async move {
+                    match n {
+                        0 => Some((Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"PK\x03\x04")), 1)),
+                        1 => {
+                            tokio::time::sleep(Duration::from_secs(pause)).await;
+                            Some((Ok(axum::body::Bytes::from_static(b"tail")), 2))
+                        }
+                        _ => None,
+                    }
+                }));
+                let req = axum::http::Request::post(uri)
+                    .header(header::COOKIE, format!("qm_session={}", sess.token))
+                    .header("x-qm-csrf", &sess.csrf_token)
+                    .header(header::CONTENT_TYPE, "application/zip")
+                    .header("x-firmware-filename", "fw.zip")
+                    .body(body)
+                    .unwrap();
+                let resp = tower::ServiceExt::oneshot(router.clone(), req).await.unwrap();
+                let status = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), 1 << 16).await.unwrap();
+                (status, String::from_utf8_lossy(&bytes).into_owned())
+            };
+            const UPLOAD: &str = "/api/v1/system/firmware-ab/upload";
+            let (status, body) = send(UPLOAD, 120).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(body.contains("\"sizeBytes\":8"), "{body}");
+            // Still bounded.
+            let (status, body) = send(UPLOAD, 400).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert!(body.contains("upload stream error"), "{body}");
+            // Another route that reads its body is cut at the generic deadline.
+            let t0 = tokio::time::Instant::now();
+            let (status, _) = send("/api/v1/system/config-backup/preview", 120).await;
+            assert!(status.is_client_error(), "{status}");
+            assert!(t0.elapsed() < Duration::from_secs(20), "{:?}", t0.elapsed());
+        })
+        .await;
+}
+
 #[tokio::test]
 async fn deadline_body_passes_data_and_errors_after_deadline() {
     let ok = body_with_deadline(Body::from("hello"), tokio::time::Instant::now() + Duration::from_secs(5));

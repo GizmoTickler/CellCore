@@ -679,6 +679,7 @@ async fn sync_active_iccid_profile(state: &AppState, mono_now: u64) {
             if let Ok(mut m) = DRIFT_MEMO.lock() {
                 m.mbn_selected = Some(prof.mbn_profile.clone());
             }
+            crate::handlers::forget_radio_mode(state);
         }
     }
     if let (Ok(apn), Ok(pdp)) = (validate_apn(&prof.apn), validate_pdp_type(&prof.pdp_type))
@@ -692,6 +693,8 @@ async fn sync_active_iccid_profile(state: &AppState, mono_now: u64) {
             if let Ok(mut m) = DRIFT_MEMO.lock() {
                 m.apn_applied = Some((pdp, apn.clone(), mono_now));
             }
+            // `apnRaw` in the cached mode read predates this write.
+            crate::handlers::invalidate_modem_read_caches(state);
             state.push_daemon_log(format!("QuecProfiles restored APN={apn}"));
         }
     }
@@ -809,6 +812,9 @@ pub async fn tick_cell_lock_scheduler(
         } else {
             None
         };
+        // Drops after the last QNWLOCK write, still under the radio lock.
+        let _inv = (action != SchedAction::Nothing)
+            .then(|| crate::handlers::ReadCacheInvalidateGuard(state));
         let status_path = crate::paths::p("/tmp/cell_lock_status.json");
         match action {
             SchedAction::Engage => {
@@ -1328,7 +1334,13 @@ mod tests {
 
                 // Outside schedule window (23:00) with missing /tmp marker, boot check sees live
                 // QNWLOCK on modem and immediately releases the leaked lock.
+                let epoch = crate::handlers::modem_read_cache_epoch(&app);
                 tick_cell_lock_scheduler(&app, &cfg, 23 * 60).await;
+                let released = crate::handlers::modem_read_cache_epoch(&app);
+                assert_ne!(released, epoch, "releasing the lock invalidates the cached reads");
+                // Nothing to do: nothing written, nothing invalidated.
+                tick_cell_lock_scheduler(&app, &cfg, 23 * 60).await;
+                assert_eq!(crate::handlers::modem_read_cache_epoch(&app), released);
                 assert!(app.sched_boot_checked.load(std::sync::atomic::Ordering::Acquire));
                 assert_eq!(*lock_5g.lock().unwrap(), "0");
                 assert!(!sbx.root.join("tmp/cellcore/cell_lock_sched_engaged").exists());

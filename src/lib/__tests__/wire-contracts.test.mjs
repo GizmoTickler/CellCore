@@ -141,3 +141,35 @@ test("dev mock fixtures match wire-contracts.json keys for covered endpoints", a
     }
   }
 });
+
+// Keys the daemon leaves out when they have no value; every other key is always there.
+const OPTIONAL = new Set(["engine", "rf"]);
+
+test("the dev mock answers with exactly the daemon's keys (strictResponses)", async () => {
+  const { createMockServer } = await import("../../../scripts/dev/mock-server.mjs");
+  const { server } = createMockServer({ quiet: true });
+  await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const headers = { "content-type": "application/json", cookie: "mock_auth=1; mock_scenario=online" };
+  try {
+    const run = await fetch(`${base}/api/v1/admin/diag/run`, { method: "POST", headers, body: '{"tool":"ping","host":"1.1.1.1"}' });
+    const { id } = await run.json();
+    const drift = [];
+    for (const [endpoint, spec] of Object.entries(CONTRACTS.strictResponses)) {
+      const res = await fetch(base + endpoint.slice(4).replace("{id}", id), { headers });
+      assert.equal(res.status, 200, endpoint);
+      const body = await res.json();
+      for (const [at, want] of Object.entries(spec)) {
+        const node = at ? body[at] : body;
+        const got = Object.keys((Array.isArray(node) ? node[0] : node) ?? {});
+        const extra = got.filter((k) => !want.includes(k) && !OPTIONAL.has(k));
+        const missing = want.filter((k) => !got.includes(k));
+        if (extra.length || missing.length) drift.push(`${endpoint} [${at}] extra: ${extra} missing: ${missing}`);
+      }
+    }
+    assert.deepEqual(drift, []);
+  } finally {
+    server.closeAllConnections?.();
+    server.close();
+  }
+});

@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ShieldCheck } from "lucide-react";
-import { disableTotp, getTotpStatus, setupTotp, verifyTotp, type TotpSetupResponse } from "@/lib/api";
+import { ApiError, disableTotp, getTotpStatus, setupTotp, verifyTotp, type TotpSetupResponse } from "@/lib/api";
 import { qrToSvgPath } from "@/lib/qr-svg";
-import { CopyButton, QueryErrorBanner } from "@/components/ui";
+import { Callout, CopyButton, QueryErrorBanner } from "@/components/ui";
 import { StatusPill } from "@/components/shell/OrbitalPrimitives";
+import { formatDateTime, formatDuration, NO_DATA } from "@/lib/format";
 import { useToastStore } from "@/stores/toast-store";
+import { Disclosure, Info, SelectField, TextField } from "./form";
 
 export function TotpPanel({ open }: { open: boolean }) {
   const qc = useQueryClient();
@@ -13,7 +15,11 @@ export function TotpPanel({ open }: { open: boolean }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [setup, setSetup] = useState<TotpSetupResponse | null>(null);
   const [code, setCode] = useState("");
+  const [lockedUntil, setLockedUntil] = useState(0);
+  const [now, setNow] = useState(() => Date.now());
   const [algo, setAlgo] = useState<"SHA1" | "SHA256">("SHA1");
+  const [issuer, setIssuer] = useState("");
+  const [account, setAccount] = useState("");
 
   const totpQ = useQuery({
     queryKey: ["totp-status"],
@@ -44,81 +50,101 @@ export function TotpPanel({ open }: { open: boolean }) {
       onOk?.();
       void qc.invalidateQueries({ queryKey: ["totp-status"] });
     } catch (e) {
-      push("Operation failed", "error", e instanceof Error ? e.message : String(e));
+      if (e instanceof ApiError && e.status === 429 && typeof e.data?.retryAfterSecs === "number") {
+        setLockedUntil(Date.now() + e.data.retryAfterSecs * 1000);
+        return;
+      }
+      push("That did not work", "error", e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(null);
     }
   };
 
   const st = totpQ.data;
+
+  // Too many wrong codes: the gateway ignores codes for a while and says for how long.
+  const reported = st?.lockedForSecs ?? 0;
+  const seenAt = totpQ.dataUpdatedAt;
+  useEffect(() => {
+    if (reported > 0) setLockedUntil(seenAt + reported * 1000);
+  }, [reported, seenAt]);
+  useEffect(() => {
+    if (lockedUntil <= Date.now()) return;
+    setNow(Date.now());
+    const id = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [lockedUntil]);
+  const wait = Math.max(0, Math.ceil((lockedUntil - now) / 1000));
   const recoveryText = setup?.recoveryCodes.join("\n") ?? "";
 
   return (
     <div className="space-y-3 text-xs">
-      <QueryErrorBanner title="TOTP status unavailable" error={totpQ.error} onRetry={() => void totpQ.refetch()} />
+      <QueryErrorBanner title="Two-step verification status unavailable" error={totpQ.error} onRetry={() => void totpQ.refetch()} />
 
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rule bg-fill/50 p-3">
-        <div>
-          <div className="flex items-center gap-1.5 font-semibold text-ink">
+      <div className="space-y-2 rounded-xl border border-rule bg-fill/50 p-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="flex items-center gap-1.5 font-semibold text-ink">
             <ShieldCheck className="h-3.5 w-3.5 text-accent" aria-hidden />
-            RFC 6238 Step-Up MFA
-          </div>
-          <div className="mt-0.5 font-mono text-[11px] text-muted">
-            {st?.algorithm ?? "SHA1"} · {st?.digits ?? 6} digits · {st?.periodSecs ?? 30}s ·{" "}
-            <span className="tabular">{st?.recoveryCodesRemaining ?? 0}</span> recovery left
-          </div>
-        </div>
-        <div className="flex items-center gap-1.5">
-          {st?.stepUpActive && (
-            <StatusPill tone="accent" mono>
-              Elevated{st.stepUpTtlSecs ? ` ${st.stepUpTtlSecs}s` : ""}
+            Authenticator app
+          </span>
+          <span className="flex items-center gap-1.5">
+            {st?.stepUpActive && <StatusPill tone="accent">Verified for this session</StatusPill>}
+            <StatusPill tone={st?.enabled ? "good" : st ? "warn" : "neutral"} dot>
+              {st ? (st.enabled ? "On" : st.pending ? "Waiting for a code" : "Off") : NO_DATA}
             </StatusPill>
-          )}
-          <StatusPill tone={st?.enabled ? "good" : "warn"} dot>
-            {st?.enabled ? "Enabled" : st?.pending ? "Pending Verify" : "Disabled"}
-          </StatusPill>
+          </span>
         </div>
+        <Info
+          rows={[
+            ["Recovery codes left", st?.recoveryCodesRemaining],
+            ["Set up", st?.enabled ? formatDateTime(st.enrolledAt) : null],
+            ["Codes", st ? `${st.digits} digits, ${st.algorithm}, every ${st.periodSecs} s` : null],
+            ["A code is good for", formatDuration(st?.stepUpTtlSecs)],
+          ]}
+        />
       </div>
 
-      {!st?.enabled && !setup && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rule p-3">
-          <label className="flex items-center gap-2 text-muted">
-            HMAC Algorithm
-            <select
+      {st && !st.enabled && !setup && (
+        <div className="space-y-3 rounded-xl border border-rule p-3">
+          <p className="text-ink-2">Sensitive actions such as flashing firmware, writing the IMEI and AT commands then ask for a code.</p>
+          <Disclosure title="Name and algorithm">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <TextField label="Name in the app" value={issuer} onChange={setIssuer} placeholder="CellCore" maxLength={64} mono={false} hint="Helps when you run more than one gateway." />
+              <TextField label="Account in the app" value={account} onChange={setAccount} placeholder="root" maxLength={64} mono={false} />
+            </div>
+            <SelectField
+              label="Algorithm"
               value={algo}
-              onChange={(e) => setAlgo(e.target.value === "SHA256" ? "SHA256" : "SHA1")}
-              className="og-input w-28 font-mono text-xs"
+              onChange={(v) => setAlgo(v === "SHA256" ? "SHA256" : "SHA1")}
+              options={[["SHA1", "SHA-1, works with every app"], ["SHA256", "SHA-256, not supported by all apps"]]}
+            />
+          </Disclosure>
+          <div className="flex justify-end">
+            <button
+              type="button"
+              disabled={busy != null}
+              onClick={async () => {
+                setBusy("totp-setup");
+                try {
+                  setSetup(await setupTotp({ algorithm: algo, ...(issuer.trim() ? { issuer: issuer.trim() } : {}), ...(account.trim() ? { account: account.trim() } : {}) }));
+                } catch (e) {
+                  push("Setup did not start", "error", e instanceof Error ? e.message : String(e));
+                } finally {
+                  setBusy(null);
+                }
+              }}
+              className="og-btn og-btn-primary og-btn-sm"
             >
-              <option value="SHA1">SHA1 (Std)</option>
-              <option value="SHA256">SHA256</option>
-            </select>
-          </label>
-          <button
-            type="button"
-            disabled={busy != null}
-            onClick={async () => {
-              setBusy("totp-setup");
-              try {
-                const res = await setupTotp({ algorithm: algo });
-                setSetup(res);
-                push("TOTP secret generated — scan QR and verify a 6-digit code", "success");
-              } catch (e) {
-                push("Setup failed", "error", e instanceof Error ? e.message : String(e));
-              } finally {
-                setBusy(null);
-              }
-            }}
-            className="og-btn og-btn-primary og-btn-sm"
-          >
-            {busy === "totp-setup" ? "Generating…" : "Begin TOTP Enrollment"}
-          </button>
+              {busy === "totp-setup" ? "Preparing…" : "Set up"}
+            </button>
+          </div>
         </div>
       )}
 
       {setup && (
         <div className="space-y-3 rounded-xl border border-rule bg-fill/50 p-3">
           <div className="flex items-center justify-between">
-            <span className="font-semibold text-ink">Scan with Authenticator App</span>
+            <span className="font-semibold text-ink">Scan with your authenticator app</span>
             <span className="font-mono text-[10px] text-muted">
               {setup.algorithm} · {setup.digits}d · {setup.periodSecs}s
             </span>
@@ -129,7 +155,7 @@ export function TotpPanel({ open }: { open: boolean }) {
               <svg
                 viewBox={qr.viewBox}
                 role="img"
-                aria-label="TOTP enrollment QR code"
+                aria-label="QR code for the authenticator app"
                 shapeRendering="crispEdges"
                 className="block h-auto w-full"
               >
@@ -139,10 +165,12 @@ export function TotpPanel({ open }: { open: boolean }) {
             </div>
           )}
 
+          {!qr && <p className="text-warn-ink">The QR code could not be drawn. Type the secret into the app instead.</p>}
+
           <div className="space-y-1.5">
             <div className="flex items-center justify-between">
-              <span className="text-[11px] font-medium text-muted">Manual Base32 Secret</span>
-              <CopyButton value={setup.secret} label="Copy Secret" />
+              <span className="text-[11px] font-medium text-muted">Or type this secret</span>
+              <CopyButton value={setup.secret} label="Secret" />
             </div>
             <div className="break-all rounded-lg border border-rule bg-raised px-2.5 py-1.5 font-mono text-[11px] text-ink">
               {setup.secret}
@@ -151,8 +179,8 @@ export function TotpPanel({ open }: { open: boolean }) {
 
           <div className="space-y-1.5">
             <div className="flex items-center justify-between">
-              <span className="text-[11px] font-medium text-muted">otpauth:// URI</span>
-              <CopyButton value={setup.otpauthUri} label="Copy URI" />
+              <span className="text-[11px] font-medium text-muted">Setup link</span>
+              <CopyButton value={setup.otpauthUri} label="Link" />
             </div>
             <div className="break-all rounded-lg border border-rule bg-raised px-2.5 py-1.5 font-mono text-[10px] text-muted">
               {setup.otpauthUri}
@@ -162,9 +190,9 @@ export function TotpPanel({ open }: { open: boolean }) {
           <div className="space-y-1.5 border-t border-rule pt-2.5">
             <div className="flex items-center justify-between">
               <span className="font-semibold text-ink">
-                {setup.recoveryCodes.length} Single-Use Recovery Codes (shown once)
+                {setup.recoveryCodes.length} recovery codes, shown once
               </span>
-              <CopyButton value={recoveryText} label="Copy All Recovery Codes" />
+              <CopyButton value={recoveryText} label="Codes" />
             </div>
             <div className="grid grid-cols-2 gap-1 font-mono text-[11px]">
               {setup.recoveryCodes.map((c) => (
@@ -177,19 +205,18 @@ export function TotpPanel({ open }: { open: boolean }) {
         </div>
       )}
 
-      <div className="flex gap-2">
-        <input
-          value={code}
-          onChange={(e) => setCode(e.target.value)}
-          placeholder="6-digit code or recovery code"
-          autoComplete="one-time-code"
-          className="og-input font-mono tabular"
-        />
+      {wait > 0 && (
+        <Callout tone="warn" role="status" title="Too many wrong codes">
+          The gateway accepts codes again in <span className="tabular font-mono">{formatDuration(wait)}</span>. Password sign-in still works.
+        </Callout>
+      )}
+      {(setup || st?.enabled || st?.pending) && <div className="flex flex-wrap items-end gap-2">
+        <TextField label="Code from the app, or a recovery code" value={code} onChange={setCode} autoComplete="one-time-code" className="min-w-[180px] flex-1" />
         <button
           type="button"
-          disabled={busy != null || !code.trim()}
+          disabled={busy != null || wait > 0 || !code.trim()}
           onClick={() =>
-            void runAct("totp-verify", () => verifyTotp(code.trim()), "TOTP verified", () => {
+            void runAct("totp-verify", () => verifyTotp(code.trim()), "Code accepted", () => {
               setCode("");
               setSetup(null);
             })
@@ -201,19 +228,19 @@ export function TotpPanel({ open }: { open: boolean }) {
         {st?.enabled && (
           <button
             type="button"
-            disabled={busy != null || !code.trim()}
+            disabled={busy != null || wait > 0 || !code.trim()}
             onClick={() =>
-              void runAct("totp-dis", () => disableTotp({ code: code.trim() }), "TOTP disabled", () => {
+              void runAct("totp-dis", () => disableTotp({ code: code.trim() }), "Two-step verification is off", () => {
                 setCode("");
                 setSetup(null);
               })
             }
             className="og-btn og-btn-danger og-btn-sm shrink-0"
           >
-            Disable
+            Turn off
           </button>
         )}
-      </div>
+      </div>}
     </div>
   );
 }

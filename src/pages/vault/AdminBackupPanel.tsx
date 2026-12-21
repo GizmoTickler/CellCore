@@ -1,165 +1,243 @@
 import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, Download, Upload } from "lucide-react";
-import {
-  applyConfigBackup,
-  exportConfigBackup,
-  previewConfigBackup,
-  type ConfigBackupPreviewResponse,
-} from "@/lib/api";
+import { Download } from "lucide-react";
+import { ApiError, applyConfigBackup, exportConfigBackup, previewConfigBackup, type ConfigBackupApplyResponse, type ConfigBackupDiffItem, type ConfigBackupPreviewResponse } from "@/lib/api";
+import { formatDateTime, NO_DATA } from "@/lib/format";
+import { Callout } from "@/components/ui";
 import { StatusPill } from "@/components/shell/OrbitalPrimitives";
 import { useReconnectStore } from "@/stores/reconnect-store";
-import { useToastStore } from "@/stores/toast-store";
+import { Check, INLINE, Info, ServerConfirm, errText, useAction } from "./form";
+
+const MAX_BYTES = 128 * 1024;
+
+const show = (v: unknown): string => {
+  if (v == null || v === "") return NO_DATA;
+  if (typeof v === "boolean") return v ? "on" : "off";
+  if (Array.isArray(v) && v.every((x) => typeof x !== "object")) return v.length ? v.join(", ") : "none";
+  return typeof v === "object" ? JSON.stringify(v) : String(v);
+};
+
+interface Loaded {
+  text: string;
+  preview: ConfigBackupPreviewResponse;
+}
 
 export function AdminBackupPanel() {
   const qc = useQueryClient();
-  const push = useToastStore((st) => st.push);
-  const [busy, setBusy] = useState<string | null>(null);
-  const [includeIds, setIncludeIds] = useState(false);
-  const [bundleJson, setBundleJson] = useState("");
-  const [bundleParsed, setBundleParsed] = useState<unknown>(null);
-  const [diffPreview, setDiffPreview] = useState<ConfigBackupPreviewResponse | null>(null);
-  const [selItems, setSelItems] = useState<string[]>([]);
+  const action = useAction();
+  const { act, busy } = action;
+  const [identifiers, setIdentifiers] = useState(false);
+  const [secrets, setSecrets] = useState(false);
+  const [loaded, setLoaded] = useState<Loaded | null>(null);
+  const [selected, setSelected] = useState<string[]>([]);
+  const [problems, setProblems] = useState<{ title: string; list: string[] } | null>(null);
+  const [outcome, setOutcome] = useState<ConfigBackupApplyResponse | null>(null);
 
-  async function onUploadBundle(file: File | undefined) {
+  const download = () =>
+    void act(
+      "export",
+      async () => {
+        const url = URL.createObjectURL(await exportConfigBackup(identifiers, secrets));
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `cellcore-config-${new Date().toISOString().slice(0, 10)}${secrets ? "-with-keys" : ""}.json`;
+        a.click();
+        URL.revokeObjectURL(url);
+      },
+      { ok: "Settings file saved", fail: "Export failed" }
+    );
+
+  const preview = async (text: string) => {
+    clear();
+    await act(
+      "preview",
+      async () => {
+        try {
+          JSON.parse(text);
+        } catch {
+          throw new Error("This is not a JSON settings file.");
+        }
+        try {
+          const res = await previewConfigBackup(text);
+          setLoaded({ text, preview: res });
+          setSelected(res.items.filter((i) => i.applicable && i.defaultSelected).map((i) => i.id));
+        } catch (e) {
+          const list = e instanceof ApiError && Array.isArray(e.data?.errors) ? e.data.errors.map(String) : [];
+          setProblems({ title: errText(e), list });
+          throw e;
+        }
+      },
+      { fail: "The settings file was rejected" }
+    );
+  };
+  const clear = () => {
+    setProblems(null);
+    setOutcome(null);
+    setLoaded(null);
+    action.cancelAsk();
+  };
+
+  const pickFile = async (file: File | undefined) => {
     if (!file) return;
-    setBusy("preview-bak");
-    try {
-      const text = await file.text();
-      const parsed = JSON.parse(text) as unknown;
-      const preview = await previewConfigBackup(text);
-      setBundleJson(text);
-      setBundleParsed(parsed);
-      setDiffPreview(preview);
-      setSelItems(preview.items.filter((i) => i.present && i.changed && !i.isRadio).map((i) => i.id));
-      push("Bundle validated and diffed", "success");
-    } catch (e) {
-      push("Bundle preview failed", "error", e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(null);
+    if (file.size > MAX_BYTES) {
+      clear();
+      setProblems({ title: "This file is too large to be a settings file (128 KiB at most).", list: [] });
+      return;
     }
-  }
+    await preview(await file.text());
+  };
+
+  const items = loaded?.preview.items ?? [];
+  const labelOf = (id: string) => items.find((i) => i.id === id)?.label ?? id;
+  const radioSelected = items.some((i) => i.radio && selected.includes(i.id));
+  const toggle = (id: string) => {
+    action.cancelAsk();
+    setSelected((p) => (p.includes(id) ? p.filter((x) => x !== id) : [...p, id]));
+  };
+
+  const restore = () =>
+    void act(
+      "restore",
+      async (confirm) => {
+        if (!loaded) return;
+        try {
+          const res = await applyConfigBackup({ bundle: JSON.parse(loaded.text) as unknown, items: selected, ...(confirm ? { confirm } : {}) }, INLINE);
+          // 207 is a 2xx answer: some sections failed or were skipped, so read the results.
+          setOutcome(res);
+        } catch (e) {
+          // Restoring the LAN or radio settings can take this connection down before the answer arrives.
+          if (!(e instanceof ApiError) && (radioSelected || selected.includes("network"))) {
+            useReconnectStore.getState().begin({ title: "Restoring settings", detail: "The connection dropped while the settings were applied. Open Backup and restore again to check the result.", alreadyDown: true });
+            return;
+          }
+          throw e;
+        }
+        await qc.invalidateQueries();
+      },
+      { fail: "Nothing was restored" }
+    );
+
+  const failed = outcome?.results.filter((r) => !r.ok) ?? [];
 
   return (
     <div className="space-y-4 text-xs">
-      <div className="space-y-2 rounded-xl border border-rule bg-fill/50 p-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="font-semibold text-ink">Export Declarative JSON Bundle</span>
-          <button
-            type="button"
-            disabled={busy != null}
-            onClick={async () => {
-              setBusy("dl-bak");
-              try {
-                const blob = await exportConfigBackup(includeIds);
-                const url = URL.createObjectURL(blob);
-                const a = document.createElement("a");
-                a.href = url;
-                a.download = `cellcore-config-${Date.now()}.json`;
-                a.click();
-                URL.revokeObjectURL(url);
-                push("JSON config bundle exported", "success");
-              } catch (e) {
-                push("Export failed", "error", e instanceof Error ? e.message : String(e));
-              } finally {
-                setBusy(null);
-              }
-            }}
-            className="og-btn og-btn-primary og-btn-sm"
-          >
-            <Download className="h-3.5 w-3.5" aria-hidden /> Export JSON
+      <div className="space-y-3 rounded-xl border border-rule bg-fill/50 p-3">
+        <div className="font-semibold text-ink">Save the settings to a file</div>
+        <p className="text-ink-2">Passwords, tokens and the certificate are never included.</p>
+        <Check label="Include SIM identifiers (ICCID)" hint="Needed to match connection profiles on another device." checked={identifiers} onChange={setIdentifiers} />
+        <Check label="Include WireGuard keys" checked={secrets} onChange={setSecrets} />
+        {secrets && (
+          <Callout tone="bad" title="The file will contain your WireGuard private keys and preshared keys">
+            Anyone with the file can join your tunnels as this gateway. Store it encrypted and delete copies you do not need.
+          </Callout>
+        )}
+        <div className="flex justify-end">
+          <button type="button" disabled={busy != null} onClick={download} className={`og-btn og-btn-sm ${secrets ? "og-btn-danger" : "og-btn-primary"}`}>
+            <Download className="h-3.5 w-3.5" aria-hidden /> {secrets ? "Export with WireGuard keys" : "Export"}
           </button>
         </div>
-        <label className="flex items-center gap-2 text-ink-2">
-          <input type="checkbox" checked={includeIds} onChange={(e) => setIncludeIds(e.target.checked)} />
-          Include SIM ICCID/IMEI identifiers in profile export (credentials are never exported)
-        </label>
       </div>
 
-      <div className="space-y-2.5 rounded-xl border border-rule p-3">
-        <div className="flex items-center gap-1.5 font-semibold text-ink">
-          <Upload className="h-3.5 w-3.5 text-accent" aria-hidden /> Dry-Run Diff Preview &amp; Selective Restore
-        </div>
-        <input
-          type="file"
-          accept=".json,application/json"
-          onChange={(e) => void onUploadBundle(e.target.files?.[0])}
-          className="og-input"
-        />
-        {diffPreview && (
-          <div className="space-y-2.5">
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-fill/60 px-2.5 py-1.5 font-mono text-[11px]">
-              <span>
-                v{diffPreview.bundle.appVersion} · {diffPreview.bundle.profiles} profiles
-              </span>
-              <StatusPill tone={diffPreview.failoverActive ? "warn" : "good"}>
-                {diffPreview.failoverActive ? "Failover Active (Restore Blocked)" : "Ready"}
-              </StatusPill>
-            </div>
-            {diffPreview.failoverActive && (
-              <div className="flex items-center gap-2 rounded-lg border border-warn/50 bg-warn-soft p-2 text-warn-ink">
-                <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden />
-                Restore is refused while WAN failover is active.
-              </div>
+      <div className="space-y-3 rounded-xl border border-rule p-3">
+        <div className="font-semibold text-ink">Restore from a file</div>
+        <label className="block space-y-1">
+          <span className="text-muted">Settings file</span>
+          <input
+            type="file"
+            accept=".json,application/json"
+            disabled={busy != null}
+            onChange={(e) => {
+              void pickFile(e.target.files?.[0]);
+              e.target.value = "";
+            }}
+            className="og-input"
+          />
+        </label>
+        {busy === "preview" && <p role="status" className="text-muted">Comparing with the current settings…</p>}
+        {problems && (
+          <Callout tone="bad" title={problems.title}>
+            {problems.list.map((p) => <div key={p}>{p}</div>)}
+          </Callout>
+        )}
+
+        {loaded && (
+          <>
+            <Info
+              rows={[
+                ["Saved", formatDateTime(loaded.preview.bundle.createdAt)],
+                ["From version", loaded.preview.bundle.appVersion],
+                ["Connection profiles", loaded.preview.bundle.profiles],
+                ["SIM identifiers", loaded.preview.bundle.includesIdentifiers ? "Included" : "Not included"],
+              ]}
+            />
+            {loaded.preview.failoverActive && (
+              <Callout tone="warn" title="Restore is not possible right now" action={<button type="button" disabled={busy != null} onClick={() => void preview(loaded.text)} className="og-btn og-btn-sm">Check again</button>}>
+                Your network is using this gateway as its backup connection. Restore after it switches back.
+              </Callout>
             )}
-            <div className="max-h-56 space-y-1 overflow-y-auto">
-              {diffPreview.items.map((item) => {
-                const checked = selItems.includes(item.id);
-                return (
-                  <label key={item.id} className="flex items-start justify-between gap-2 rounded-lg border border-rule px-2.5 py-1.5">
-                    <div className="flex items-start gap-2">
-                      <input
-                        type="checkbox"
-                        disabled={!item.present}
-                        checked={checked}
-                        onChange={() =>
-                          setSelItems((prev) => (prev.includes(item.id) ? prev.filter((x) => x !== item.id) : [...prev, item.id]))
-                        }
-                      />
-                      <div>
-                        <div className="font-medium text-ink">
-                          {item.label} {item.isRadio && <StatusPill tone="warn" mono>Radio</StatusPill>}
-                        </div>
-                        <div className="text-[11px] text-muted">{item.summary}</div>
-                      </div>
-                    </div>
-                    <StatusPill tone={item.changed ? "accent" : "neutral"}>{item.changed ? "Diff" : "Same"}</StatusPill>
-                  </label>
-                );
-              })}
-            </div>
+            <ul className="space-y-1.5">
+              {items.map((i) => <Section key={i.id} item={i} checked={selected.includes(i.id)} onToggle={() => toggle(i.id)} />)}
+            </ul>
+            {radioSelected && <Callout tone="warn" title="The cellular link may drop">Radio sections are applied last. If one fails, the remaining ones are skipped.</Callout>}
             <div className="flex justify-end">
-              <button
-                type="button"
-                disabled={busy != null || selItems.length === 0 || !bundleJson || diffPreview.failoverActive}
-                onClick={async () => {
-                  setBusy("apply-bak");
-                  try {
-                    await applyConfigBackup({ bundle: bundleParsed, items: selItems });
-                    if (selItems.some((id) => id.startsWith("radio.") || id === "network" || id === "dataplane")) {
-                      useReconnectStore.getState().begin({
-                        title: "Applying restored configuration",
-                        detail: "Reconciling restored network and radio sections.",
-                      });
-                    }
-                    push(`Restored ${selItems.length} section(s)`, "success");
-                    for (const k of [["sys-settings"], ["dataplane-firewall"], ["dataplane-lan"]]) {
-                      void qc.invalidateQueries({ queryKey: k });
-                    }
-                  } catch (e) {
-                    push("Restore failed", "error", e instanceof Error ? e.message : String(e));
-                  } finally {
-                    setBusy(null);
-                  }
-                }}
-                className="og-btn og-btn-danger og-btn-sm"
-              >
-                Apply {selItems.length} Selected Section(s)
+              <button type="button" disabled={busy != null || selected.length === 0 || loaded.preview.failoverActive} onClick={restore} className="og-btn og-btn-danger og-btn-sm">
+                {busy === "restore" ? "Restoring…" : `Restore ${selected.length} section${selected.length === 1 ? "" : "s"}`}
               </button>
             </div>
+            <ServerConfirm action={action} forKey="restore" confirmLabel="Restore" />
+          </>
+        )}
+
+        {outcome && (
+          <div role="status" className="space-y-2">
+            <Callout
+              tone={failed.length === 0 ? "good" : failed.length === outcome.results.length ? "bad" : "warn"}
+              title={failed.length === 0 ? "Everything was restored" : failed.length === outcome.results.length ? "Nothing was restored" : `${outcome.results.length - failed.length} of ${outcome.results.length} sections were restored`}
+            />
+            <ul className="space-y-1">
+              {outcome.results.map((r) => (
+                <li key={r.id} className="flex items-start justify-between gap-2 rounded-lg border border-rule px-2.5 py-1.5">
+                  <div className="min-w-0">
+                    <div className="font-medium text-ink">{labelOf(r.id)}</div>
+                    <div className="break-words text-[11px] text-muted">{r.message}</div>
+                  </div>
+                  <StatusPill tone={r.ok ? "good" : r.message.startsWith("skipped") ? "warn" : "bad"}>{r.ok ? "Restored" : r.message.startsWith("skipped") ? "Skipped" : "Failed"}</StatusPill>
+                </li>
+              ))}
+            </ul>
           </div>
         )}
       </div>
     </div>
+  );
+}
+
+function Section({ item, checked, onToggle }: { item: ConfigBackupDiffItem; checked: boolean; onToggle: () => void }) {
+  const n = item.changes.length;
+  return (
+    <li className="rounded-lg border border-rule px-2.5 py-2">
+      <div className="flex items-start justify-between gap-2">
+        <Check label={item.label} checked={checked} disabled={!item.applicable} onChange={onToggle} hint={item.note ?? undefined} />
+        <span className="flex shrink-0 flex-wrap justify-end gap-1">
+          {item.radio && <StatusPill tone="warn">Radio</StatusPill>}
+          <StatusPill tone={!item.applicable ? "neutral" : n ? "accent" : "neutral"}>
+            {!item.applicable ? "Not in file" : n ? `${n >= 64 ? "64 or more" : n} change${n === 1 ? "" : "s"}` : "Same"}
+          </StatusPill>
+        </span>
+      </div>
+      {n > 0 && (
+        <details className="mt-1.5 pl-6">
+          <summary className="cursor-pointer text-[11px] text-muted">Show changes<span className="sr-only"> in {item.label}</span></summary>
+          <dl className="mt-1 max-h-48 space-y-1 overflow-y-auto text-[11px]" tabIndex={0} aria-label={`Changes in ${item.label}`}>
+            {item.changes.map((c) => (
+              <div key={c.field}>
+                <dt className="break-all font-mono text-ink-2">{c.field}</dt>
+                <dd className="break-all font-mono text-muted">{show(c.from)} → <span className="text-ink">{show(c.to)}</span></dd>
+              </div>
+            ))}
+          </dl>
+        </details>
+      )}
+    </li>
   );
 }

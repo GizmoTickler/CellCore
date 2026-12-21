@@ -212,11 +212,14 @@ pub(crate) fn synthesize_qrtr_bearers(
         || ipv6.is_some();
 
     if !connected && ipv4.is_none() && ipv6.is_none() {
-        return dp
-            .nas_sys
-            .as_ref()
-            .is_some_and(|s| !s.registered)
-            .then(Vec::new);
+        // Down for certain (not registered, or the native sessions say so):
+        // an empty list replaces the old bearers. Otherwise unknown.
+        let native_down = dp.mode == crate::dataplane::DataplaneMode::Native
+            && [dp.wds_v4.state, dp.wds_v6.state]
+                .iter()
+                .any(|s| matches!(*s, "disconnected" | "backoff"));
+        let unregistered = dp.nas_sys.as_ref().is_some_and(|s| !s.registered);
+        return (native_down || unregistered).then(Vec::new);
     }
 
     let iface = kern_iface
@@ -1341,6 +1344,20 @@ pub(crate) fn build_telemetry_commands_full(
     cmds
 }
 
+/// The latest extended QMI radio data, with `in_traffic` raised while the WAN
+/// sampler sees live user-plane traffic: the sampled `0x005A` flag is only as
+/// new as the last supervisor pass (15-60 s). Every path that writes
+/// `state.modem` from QMI goes through here, so CONNECT/NOCONN and the TX
+/// power do not flap between a poll and an indication.
+pub(crate) async fn extended_radio_with_live_traffic(state: &AppState) -> crate::qmi::nas::QrtrExtendedRadio {
+    let live = state.has_live_wan_traffic().await;
+    let mut ext = crate::qmi::nas::latest_extended_radio();
+    if live {
+        ext.tx_rx.get_or_insert_with(Default::default).in_traffic = true;
+    }
+    ext
+}
+
 /// Immediately propagate an asynchronous QMI indication snapshot (`NAS_SIG_INFO_IND`,
 /// `NAS_SYS_INFO_IND`, `NAS_RF_BAND_INFO_IND`, `NAS_LTE_CPHY_CA_IND`, or `WDS_PKT_SRVC_STATUS_IND`)
 /// straight into `state.modem`, WebSocket viewers, PHY capacity SSE subscribers, and event detectors
@@ -1349,16 +1366,18 @@ pub(crate) async fn apply_indication_to_modem(
     state: &AppState,
     dp_snap: &crate::dataplane::DataplaneSnapshot,
 ) {
-    let ext_now = crate::qmi::nas::latest_extended_radio();
+    let ext_now = extended_radio_with_live_traffic(state).await;
     let frame = {
         let mut modem = state.modem.write().await;
         apply_qrtr_snapshot_to_modem_with_ext(&mut modem, dp_snap, &ext_now);
-        crate::obs::events::on_snapshot(&modem);
+        crate::obs::events::on_qrtr_snapshot(&modem, dp_snap.nas_sys.as_ref().map(|s| s.registered));
         (state.ws_tx.receiver_count() > 0)
             .then(|| broadcast_rf_frame(&modem))
             .flatten()
     };
-    state.rf_last_refresh_ms.store(mono_ms(), Ordering::Release);
+    // `rf_last_refresh_ms` is left alone: it says when the last poll ran, and
+    // an indication refreshes none of the thermals, bearer overlay and CA
+    // query a poll does. Counting it would starve the RF loop at ~1/s.
     if let Some(frame) = frame {
         let _ = state.ws_tx.send(frame);
     }
@@ -1489,18 +1508,7 @@ pub(crate) async fn refresh_modem_snapshot_tiered(
         } else {
             None
         };
-        let live_wan_traffic = state.has_live_wan_traffic().await;
-        let mut ext_now = crate::qmi::nas::latest_extended_radio();
-        if live_wan_traffic {
-            if let Some(tr) = ext_now.tx_rx.as_mut() {
-                tr.in_traffic = true;
-            } else {
-                ext_now.tx_rx = Some(crate::qmi::nas::TxRxInfo {
-                    in_traffic: true,
-                    ..Default::default()
-                });
-            }
-        }
+        let ext_now = extended_radio_with_live_traffic(state).await;
         let mut modem = state.modem.write().await;
         let prev_fp = radio_fingerprint(modem.serving.as_ref(), &modem.carriers);
         apply_qrtr_snapshot_to_modem_with_ext(&mut modem, &dp_snap, &ext_now);
@@ -1561,7 +1569,7 @@ pub(crate) async fn refresh_modem_snapshot_tiered(
 
         let modem = state.modem.read().await;
         let radio_changed = radio_fingerprint(modem.serving.as_ref(), &modem.carriers) != prev_fp;
-        crate::obs::events::on_snapshot(&modem);
+        crate::obs::events::on_qrtr_snapshot(&modem, dp_snap.nas_sys.as_ref().map(|s| s.registered));
         let frame = (state.ws_tx.receiver_count() > 0)
             .then(|| broadcast_rf_frame(&modem))
             .flatten();
@@ -2770,6 +2778,29 @@ mod qrtr_poller_tests {
         assert_eq!(modem.bearers[0].ipv6.as_deref(), Some("2607:fb90:1234:5678::1"));
         assert_eq!(modem.bearers[0].ipv6_prefix_length, Some(64));
         assert_eq!(modem.bearers[0].ipv4_dns1.as_deref(), Some("1.1.1.1"));
+    }
+
+    #[tokio::test]
+    async fn an_indication_agrees_with_polls_and_does_not_count_as_one() {
+        let sbx = crate::paths::TestSandbox::new("ind-vs-poll");
+        let auth = crate::auth::AuthStore::new(sbx.root.join("sessions"));
+        let app = AppState::for_tests(sbx.root.clone(), auth);
+        let mut dp = crate::dataplane::DataplaneSnapshot::default();
+        dp.qrtr.available = true;
+        dp.nas_sys = Some(crate::qmi::nas::SysInfoSnapshot { registered: true, rat: "NR5G-SA", ..Default::default() });
+        dp.qrtr_radio.tx_power_dbm = Some(19.0);
+        app.rf_last_refresh_ms.store(1234, Ordering::Release);
+
+        // Live WAN traffic since the last supervisor pass: CONNECT, as a poll says.
+        app.traffic.write().await.transit_bps = 1_000_000;
+        assert!(extended_radio_with_live_traffic(&app).await.tx_rx.unwrap().in_traffic);
+        apply_indication_to_modem(&app, &dp).await;
+        {
+            let m = app.modem.read().await;
+            let s = m.serving.as_ref().unwrap();
+            assert_eq!((s.state.as_str(), s.tx_power), ("CONNECT", Some(19.0)));
+        }
+        assert_eq!(app.rf_last_refresh_ms.load(Ordering::Acquire), 1234, "the next RF poll is still due");
     }
 
     #[test]

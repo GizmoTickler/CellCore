@@ -931,7 +931,7 @@ pub(crate) async fn dispatch_ipc(
         IpcRequest::RrcWake => dispatch_rrc_wake(&state).await,
         IpcRequest::DataplaneStatus => {
             let snap = crate::dataplane::current_snapshot().await;
-            ok_json(&snap)
+            ok_json(snap.as_ref())
         }
         IpcRequest::DataplaneProfiles => {
             let snap = crate::dataplane::current_snapshot().await;
@@ -1596,6 +1596,7 @@ async fn dispatch_bands_set(
     reset: bool,
 ) -> IpcResponse {
     let _radio = crate::radio::lock(state).await;
+    let _inv = crate::handlers::ReadCacheInvalidateGuard(state);
     let (cur, _) = match crate::handlers::read_radio_fields(state).await {
         Ok(v) => v,
         Err(e) => return err_ipc(e),
@@ -1679,6 +1680,7 @@ async fn dispatch_mode_set(
         return err_ipc("nr5g_disable must be 0, 1, 2, or 3");
     }
     let _radio = crate::radio::lock(state).await;
+    let _inv = crate::handlers::ReadCacheInvalidateGuard(state);
     let (cur, _) = match crate::handlers::read_radio_fields(state).await {
         Ok(v) => v,
         Err(e) => return err_ipc(e),
@@ -1702,20 +1704,11 @@ async fn dispatch_mode_set(
 }
 
 async fn dispatch_tuning_get(state: &AppState) -> IpcResponse {
-    if let Some((tuning, phy, _)) = state.tuning_cache.read().await.as_ref() {
-        return ok_json(&serde_json::json!({
+    match crate::radio_tuning::tuning_for_read(state, false).await {
+        Ok((tuning, phy, cached)) => ok_json(&serde_json::json!({
             "status": "ok",
             "live": true,
-            "cached": true,
-            "tuning": tuning,
-            "phy": phy,
-        }));
-    }
-    match crate::radio_tuning::read_tuning_snapshot(state).await {
-        Ok((tuning, phy)) => ok_json(&serde_json::json!({
-            "status": "ok",
-            "live": true,
-            "cached": false,
+            "cached": cached,
             "tuning": tuning,
             "phy": phy,
         })),
@@ -1737,6 +1730,7 @@ async fn dispatch_tuning_set(state: &AppState, patch_val: serde_json::Value) -> 
         Ok(p) => p,
         Err(e) => return err_ipc(format!("Invalid tuning patch JSON: {e}")),
     };
+    let _inv = crate::handlers::ReadCacheInvalidateGuard(state);
     match crate::radio_tuning::apply_tuning_patch(state, patch).await {
         Ok(applied) => ok_json(&serde_json::json!({
             "status": "ok",
@@ -1814,6 +1808,7 @@ async fn dispatch_lock_set(
         _ => return err_ipc("rat must be 'lte' or 'nr5g'"),
     };
     let _radio = crate::radio::lock(state).await;
+    let _inv = crate::handlers::ReadCacheInvalidateGuard(state);
     match state.smd.exec(cmd, Priority::Interactive, Duration::from_secs(10)).await {
         Ok(r) if r.ok => {
             if persist {
@@ -1839,6 +1834,7 @@ async fn dispatch_lock_set(
 
 async fn dispatch_lock_clear(state: &AppState, rat: Option<&str>) -> IpcResponse {
     let _radio = crate::radio::lock(state).await;
+    let _inv = crate::handlers::ReadCacheInvalidateGuard(state);
     let targets: Vec<&str> = match rat.map(|s| s.to_ascii_lowercase()).as_deref() {
         None | Some("all") => vec!["AT+QNWLOCK=\"common/4g\",0", "AT+QNWLOCK=\"common/5g\",0"],
         Some("lte" | "4g") => vec!["AT+QNWLOCK=\"common/4g\",0"],
@@ -2870,6 +2866,14 @@ mod tests {
         // once the owner is gone the stale file is replaced
         drop(first);
         assert!(sock.exists(), "the file outlives its listener");
+        // Tests run in parallel: a child another one is just forking holds a copy
+        // of the listener until it execs, and until then the socket still answers.
+        for _ in 0..200 {
+            if std::os::unix::net::UnixStream::connect(&sock).is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         let again = claim_socket(&sock).await.expect("stale socket is reclaimed");
         drop(again);
         let _ = fs::remove_dir_all(&dir);

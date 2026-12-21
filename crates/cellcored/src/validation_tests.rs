@@ -2182,6 +2182,69 @@ async fn the_trial_is_on_flash_before_the_first_modem_write() {
 }
 
 #[tokio::test]
+async fn cached_reads_follow_automatic_lock_reverts() {
+    let (t, m, _sbx) = setup_modem("cache-lock", Radio::new("2:66", "41", "41", "AUTO", 0)).await;
+    m.with(|s| s.report_locks = true);
+    let lock_raw = || async { send(&t, Method::GET, "/api/v1/cellular/cell-lock", Value::Null).await.1["lteRaw"].to_string() };
+    let (s, v) =
+        post(&t, "/api/v1/cellular/cell-lock", json!({ "rat": "lte", "pci": 371, "arfcn": 66786, "confirmSeconds": 60 })).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(lock_raw().await.contains("66786"));
+    // Not kept: nobody but the daemon touches the modem.
+    crate::revert::expire_for_test(&t.app);
+    in_env(&t, crate::revert::tick(&t.app)).await;
+    let raw = lock_raw().await;
+    assert!(!raw.contains("66786"), "the reverted lock is still served from the cache: {raw}");
+    // Read once more: served from memory, no AT command.
+    m.with(|s| s.lock4g = Some("1,1300,5".into()));
+    assert!(!lock_raw().await.contains("1300"));
+}
+
+#[tokio::test]
+async fn cached_mode_follows_sim_switch_and_profile_apn() {
+    let (t, m, sbx) = setup_modem("cache-sim", Radio::new("2:66", "41", "41", "AUTO", 0)).await;
+    let mode = || async { send(&t, Method::GET, "/api/v1/cellular/mode", Value::Null).await.1 };
+    let before = mode().await;
+    assert_eq!(before["simSlot"], 1, "{before}");
+    let resp = in_env(&t, crate::ipc::dispatch_ipc(t.app.clone(), crate::ipc::IpcRequest::SimSwitch { slot: 2 }, true)).await;
+    assert!(resp.ok, "{:?}", resp.error);
+    // Read in between, before the profile sync of the new SIM.
+    let v = mode().await;
+    assert_eq!(v["simSlot"], 2, "{v}");
+    let mut p = profile0();
+    p[0]["iccid"] = json!("89012601234567890123");
+    p[0]["apn"] = json!("new.sim.apn");
+    sbx.seed_profiles(&p);
+    t.app.secrets.write().await.iccid = "89012601234567890123".into();
+    in_env(&t, crate::profiles::tick_iccid_profile_sync(&t.app)).await;
+    assert_eq!(m.with(|s| s.cgdcont.1.clone()), "new.sim.apn");
+    let v = mode().await;
+    assert!(v["apnRaw"].as_str().unwrap().contains("new.sim.apn"), "{v}");
+}
+
+#[tokio::test]
+async fn cached_tuning_carries_the_polled_phy() {
+    use std::sync::atomic::Ordering;
+    let (t, m, _sbx) = setup_modem("cache-tuning", Radio::new("2:66", "41", "41", "AUTO", 0)).await;
+    let get = || async { send(&t, Method::GET, "/api/v1/cellular/tuning", Value::Null).await.1 };
+    let v = get().await;
+    assert_eq!((v["cached"].clone(), v["phy"]["nr5gPathlossDb"].clone()), (json!(false), Value::Null), "{v}");
+    // The telemetry loop polls the PHY; the cached tuning must not freeze it.
+    t.app.phy_diag.write().await.nr5g_pathloss_db = Some(97);
+    m.with(|s| s.cfg.insert("disable_lte_ca".into(), "1".into()));
+    let v = get().await;
+    assert_eq!((v["cached"].clone(), v["phy"]["nr5gPathlossDb"].clone()), (json!(true), json!(97)), "{v}");
+    assert_eq!(v["tuning"]["lteCaEnabled"], true, "the tuning itself came from the cache: no AT was sent");
+    let ipc = in_env(&t, crate::ipc::dispatch_ipc(t.app.clone(), crate::ipc::IpcRequest::TuningGet, true)).await;
+    let v: Value = serde_json::from_str(&ipc.output).unwrap();
+    assert_eq!((v["cached"].clone(), v["phy"]["nr5gPathlossDb"].clone()), (json!(true), json!(97)), "{v}");
+    // Nothing polls the PHY any more: read the modem instead of serving old values.
+    t.app.phy_diag_updated_ms.store(0, Ordering::Release);
+    let v = get().await;
+    assert_eq!((v["cached"].clone(), v["tuning"]["lteCaEnabled"].clone()), (json!(false), json!(false)), "{v}");
+}
+
+#[tokio::test]
 async fn cell_lock_revert_sends_save_ctrl_again_after_it_failed() {
     let (t, m, sbx) = setup_modem("revert-lock-retry", Radio::new("2:66", "41", "41", "AUTO", 0)).await;
     let pending_file = sbx.root().join("etc/cellcore/pending-revert.json");

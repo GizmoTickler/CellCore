@@ -134,7 +134,7 @@ pub(super) const STATUS_KERNEL_CACHE_MAX_AGE_SECS: u64 = 45;
 pub(super) async fn get_status() -> Response {
     let h = hub();
     let cfg = h.config.read().await.clone();
-    let mut snap = h.snapshot.read().await.clone();
+    let mut snap = DataplaneSnapshot::clone(&*h.snapshot.read().await);
     // The supervisor refreshes kernel telemetry every pass while someone is
     // looking (this request counts); serve that copy. Recompute (sysfs/procfs
     // reads plus a /proc walk) only when the last collection is too old: the
@@ -180,9 +180,8 @@ pub fn validate_full_config(next: &DataplaneConfig) -> Result<(), String> {
     if next.ippt_vlan > 4094 {
         return Err("ipptVlan must be between 0 and 4094".into());
     }
-    if next.mode == DataplaneMode::Native && next.ippt && next.ippt_mac.is_none() {
-        return Err("ipptMac is required when enabling IP Passthrough in native mode".into());
-    }
+    // `ippt` with no `ippt_mac` is valid in every mode: it is how the LAN panel's
+    // MAC "auto" (learn the first downstream client) is stored.
     Ok(())
 }
 
@@ -396,7 +395,8 @@ pub(super) async fn post_config(
         next.ippt = ippt;
     }
     if let Some(ref mac) = req.ippt_mac {
-        if mac.trim().is_empty() {
+        let m = mac.trim();
+        if m.is_empty() || m.eq_ignore_ascii_case("auto") {
             next.ippt_mac = None;
         } else {
             match validate_unicast_mac(mac) {
@@ -451,7 +451,12 @@ pub(super) async fn post_config(
         }
     }
 
-    if next.mode == DataplaneMode::Native && next.ippt && next.ippt_mac.is_none() {
+    // Without a MAC the downstream client is learnt ("auto"). That has to be
+    // asked for, here or earlier in the LAN panel (stored as ippt without a
+    // MAC); a request must not end up there by leaving the MAC out.
+    let auto_mac = (prev.ippt && prev.ippt_mac.is_none())
+        || req.ippt_mac.as_deref().is_some_and(|m| m.trim().eq_ignore_ascii_case("auto"));
+    if next.mode == DataplaneMode::Native && next.ippt && next.ippt_mac.is_none() && !auto_mac {
         return bad("ipptMac is required when enabling IP Passthrough in native mode");
     }
 
@@ -525,7 +530,7 @@ pub(super) async fn post_config(
         ),
     );
 
-    let mut snap = h.snapshot.read().await.clone();
+    let mut snap = DataplaneSnapshot::clone(&*h.snapshot.read().await);
     snap.warnings.extend(sfe_warns);
     snap.warnings.extend(ippt_warns);
     let tw = h.tuning_warnings.lock().unwrap_or_else(|e| e.into_inner()).clone();

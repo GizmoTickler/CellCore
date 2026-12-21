@@ -41,6 +41,7 @@ use std::{
 use axum::http::Method;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::sync::watch;
 
 use crate::auth::{constant_time_eq, now_secs};
 
@@ -198,9 +199,10 @@ pub const RW_MUTATE: &[&str] = &[
 
 /// Every GET a `read` token may make: status and telemetry for monitoring
 /// (Prometheus `/api/v1/metrics`, bootstrap, failover, cellular, dataplane
-/// and VPN status). Two shared payloads are redacted for read tokens by
-/// their handlers: bootstrap masks the phone number, network/lan omits the
-/// LAN client list.
+/// and VPN status). Shared payloads are redacted for read tokens by their
+/// handlers: bootstrap masks the phone number, network/lan omits the LAN
+/// client list and the Tailscale login link, cellular/capabilities masks the
+/// IMEI, and tower-finder omits everything that gives away where the gateway is.
 pub const READ_ALLOW: &[&str] = &[
     "/api/v1/metrics",
     "/api/v1/bootstrap",
@@ -464,6 +466,17 @@ struct Inner {
 pub struct TokenStore {
     path: Option<Arc<PathBuf>>,
     inner: Arc<Mutex<Inner>>,
+    revocations: Arc<watch::Sender<u64>>,
+}
+
+/// Outcome of [`TokenStore::revoke_all`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevokedAll {
+    /// Tokens that stopped working.
+    pub count: usize,
+    /// Set when the token file could be neither rewritten nor removed: the
+    /// tokens are dead in this process, but a restart would load them again.
+    pub persist_error: Option<String>,
 }
 
 fn lock(m: &Mutex<Inner>) -> std::sync::MutexGuard<'_, Inner> {
@@ -555,6 +568,7 @@ impl TokenStore {
         let store = Self {
             path: path.map(Arc::new),
             inner: Arc::new(Mutex::new(Inner { tokens, ..Default::default() })),
+            revocations: Arc::new(watch::channel(0).0),
         };
         if changed {
             let g = lock(&store.inner);
@@ -692,32 +706,53 @@ impl TokenStore {
             let tmp_p = crate::paths::p(TOKEN_USAGE_TMP_PATH);
             let _ = crate::state::atomic_write_tmpfs(Path::new(&tmp_p), &json, 0o600);
         }
+        self.revocations.send_modify(|n| *n = n.wrapping_add(1));
         Ok(Some(removed_name))
     }
 
+    /// Bumped whenever a token is revoked; long-lived streams re-check
+    /// [`Self::is_active`] then.
+    pub fn subscribe_revocations(&self) -> watch::Receiver<u64> {
+        self.revocations.subscribe()
+    }
+
+    /// Whether the token with this id still exists and has not expired.
+    /// No side effects: nothing is counted and last-used does not move.
+    pub fn is_active(&self, id: &str) -> bool {
+        let g = lock(&self.inner);
+        let now = expiry_clock(now_secs(), &g.tokens);
+        g.tokens.iter().any(|t| t.id == id && t.expires_at.is_none_or(|e| now < e))
+    }
+
     /// Revoke every stored API token (e.g. on root password reset).
-    /// Returns the number of tokens revoked.
-    pub fn revoke_all(&self) -> Result<usize, String> {
-        let (count, tmp_json) = {
+    ///
+    /// The tokens stop working at once whatever happens on disk. When the file
+    /// cannot be rewritten (full flash) it is removed instead; when that fails
+    /// too the outcome says so, and clean shutdown or the next call retries.
+    pub fn revoke_all(&self) -> RevokedAll {
+        let (count, persist_error, tmp_json) = {
             let mut g = lock(&self.inner);
             let count = g.tokens.len();
-            if count == 0 {
-                return Ok(0);
+            if count == 0 && !g.usage_dirty {
+                return RevokedAll { count: 0, persist_error: None };
             }
-            let prev = std::mem::take(&mut g.tokens);
-            if let Err(e) = self.persist(&g.tokens) {
-                g.tokens = prev;
-                return Err(e);
-            }
-            g.usage_dirty = false;
+            g.tokens.clear();
+            let persist_error = self.persist(&g.tokens).err().filter(|_| {
+                !self.path.as_deref().is_some_and(|p| match std::fs::remove_file(p) {
+                    Ok(()) => true,
+                    Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+                })
+            });
+            g.usage_dirty = persist_error.is_some();
             let tmp_json = self.path.is_some().then(|| Self::build_tmp_usage_json(&g.tokens)).flatten();
-            (count, tmp_json)
+            (count, persist_error, tmp_json)
         };
         if let Some(json) = tmp_json {
             let tmp_p = crate::paths::p(TOKEN_USAGE_TMP_PATH);
             let _ = crate::state::atomic_write_tmpfs(Path::new(&tmp_p), &json, 0o600);
         }
-        Ok(count)
+        self.revocations.send_modify(|n| *n = n.wrapping_add(1));
+        RevokedAll { count, persist_error }
     }
 
     /// Authenticate a bearer value that starts with the token prefix.
@@ -1151,12 +1186,12 @@ mod tests {
         assert_eq!(rd_info.expires_at, None);
 
         // revoke_all removes every token from memory and disk.
-        assert_eq!(st.revoke_all().unwrap(), 3);
+        assert_eq!(st.revoke_all(), RevokedAll { count: 3, persist_error: None });
         assert!(st.list().is_empty());
         assert_eq!(st.authenticate(&rw_tok, ip("192.0.2.10")), Err(TokenError::Invalid));
         assert_eq!(st.authenticate(&rd_tok, ip("192.0.2.10")), Err(TokenError::Invalid));
         assert!(TokenStore::new(Some(path)).list().is_empty());
-        assert_eq!(st.revoke_all().unwrap(), 0);
+        assert_eq!(st.revoke_all(), RevokedAll { count: 0, persist_error: None });
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1188,5 +1223,39 @@ mod tests {
         assert!(!g.failures.contains_key(&oldest_unlocked), "oldest unlocked window must be evicted");
         assert!(g.failures.contains_key(&newer_unlocked), "newer unlocked window must survive");
         assert!(g.failures.contains_key(&fresh), "new failing peer must be recorded");
+    }
+
+    #[test]
+    fn revoke_all_kills_tokens_even_when_the_file_cannot_be_written() {
+        let sbx = crate::paths::TestSandbox::new("tok-revoke-fail");
+        crate::paths::TEST_ENV.sync_scope(sbx.env(), || {
+            let path = sbx.root.join("api_tokens.json");
+            let st = TokenStore::new(Some(path.clone()));
+            let (info, tok) = st.create("ops", TokenKind::Rw, None).unwrap();
+            assert!(st.is_active(&info.id));
+            // A non-empty directory in its place can be neither replaced nor removed.
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir_all(path.join("x")).unwrap();
+            let out = st.revoke_all();
+            assert_eq!(out.count, 1);
+            assert!(out.persist_error.is_some());
+            assert!(!st.is_active(&info.id));
+            assert_eq!(st.authenticate(&tok, ip("192.0.2.5")), Err(TokenError::Invalid));
+            // The write is still owed, so asking again tries again.
+            assert!(st.revoke_all().persist_error.is_some());
+            std::fs::remove_dir_all(&path).unwrap();
+            assert_eq!(st.revoke_all(), RevokedAll { count: 0, persist_error: None });
+            assert!(TokenStore::new(Some(path)).list().is_empty());
+        });
+    }
+
+    #[test]
+    fn is_active_follows_expiry_and_has_no_side_effects() {
+        let st = TokenStore::ram_only();
+        let (info, _) = st.create("short", TokenKind::Read, Some(1)).unwrap();
+        assert!(st.is_active(&info.id) && !st.is_active("0000000000000000"));
+        assert!(st.list()[0].last_used_at.is_none());
+        lock(&st.inner).tokens[0].expires_at = Some(now_secs() - 1);
+        assert!(!st.is_active(&info.id));
     }
 }

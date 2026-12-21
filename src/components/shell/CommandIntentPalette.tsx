@@ -3,6 +3,7 @@ import { ArrowRight, Gauge, Radio, Search, Terminal, Zap } from "lucide-react";
 import { InspectorSheet } from "@/components/ui";
 import { sendAtCommand, startSpeedtest, triggerRrcWake } from "@/lib/api";
 import { NAV } from "@/lib/nav";
+import { useDockStore, type DockTab } from "@/stores/dock-store";
 import { navigate } from "@/stores/route-store";
 import { useToastStore } from "@/stores/toast-store";
 
@@ -15,6 +16,15 @@ interface IntentAction {
   run: () => void | Promise<void>;
 }
 
+const DOCK_TOOLS: Array<{ tab: DockTab; label: string; hint: string; keywords: string }> = [
+  { tab: "at", label: "Open AT console", hint: "Send AT commands to the modem", keywords: "console at qmi terminal" },
+  { tab: "events", label: "Open events", hint: "Handovers, bearer changes, alerts", keywords: "console events handover alerts history" },
+  { tab: "logs", label: "Open logs", hint: "CellCore and system logs with search", keywords: "console logs syslog logread" },
+  { tab: "speedtest", label: "Open speedtest", hint: "Past runs and engine choice", keywords: "console speedtest history mlab" },
+  { tab: "diag", label: "Open ping, traceroute and DNS", hint: "Run diagnostics from the gateway", keywords: "console ping traceroute dns nslookup" },
+  { tab: "monitors", label: "Open link monitors", hint: "Latency monitor and LinkWatch status", keywords: "console latency linkwatch keepalive" },
+];
+
 /**
  * `⌘K` Command Intent Palette rendered inside the right-hand InspectorSheet
  * (zero centered modals). Supports instant tab jumps plus safe read-only AT,
@@ -23,11 +33,9 @@ interface IntentAction {
 export function CommandIntentPalette({
   open,
   onClose,
-  onOpenTray,
 }: {
   open: boolean;
   onClose: () => void;
-  onOpenTray: (tab: "at" | "events" | "speedtest" | "diag") => void;
 }) {
   const [query, setQuery] = useState("");
   const [atOut, setAtOut] = useState<string | null>(null);
@@ -70,14 +78,14 @@ export function CommandIntentPalette({
       {
         id: "intent-speedtest",
         label: "Run 5G Speedtest (Cloudflare HTTPS)",
-        hint: "Starts built-in speedtest and opens the bottom Speedtest tray",
+        hint: "Starts built-in speedtest and opens the Speedtest console",
         keywords: "speedtest throughput cloudflare ndt7 bufferbloat",
         kind: "intent",
         run: async () => {
           setBusyId("intent-speedtest");
           try {
             await startSpeedtest({ engine: "cloudflare" });
-            onOpenTray("speedtest");
+            useDockStore.getState().show("speedtest");
             onClose();
           } catch (e) {
             pushToast("Speedtest failed to start", "error", e instanceof Error ? e.message : String(e));
@@ -104,21 +112,21 @@ export function CommandIntentPalette({
           }
         },
       },
-      {
-        id: "intent-tray-at",
-        label: "Open AT / QMI Console Tray",
-        hint: "Expand the bottom 52px console tray to AT / QMI",
-        keywords: "console tray at qmi terminal",
-        kind: "intent",
+      ...DOCK_TOOLS.map((t) => ({
+        id: `intent-console-${t.tab}`,
+        label: t.label,
+        hint: t.hint,
+        keywords: t.keywords,
+        kind: "intent" as const,
         run: () => {
-          onOpenTray("at");
+          useDockStore.getState().show(t.tab);
           onClose();
         },
-      },
+      })),
     ];
 
     return [...intents, ...routeActions];
-  }, [onClose, onOpenTray, pushToast]);
+  }, [onClose, pushToast]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();

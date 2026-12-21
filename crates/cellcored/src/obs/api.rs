@@ -369,6 +369,10 @@ pub fn prepare_email_files(e: &EmailReq) -> Result<PendingEmailFiles, String> {
             .unwrap_or(&cur.smtp_sender);
         let password = match e.smtp_password.as_deref() {
             Some(p) if !p.is_empty() => p.to_string(),
+            // The stored password belongs to the server it was entered for.
+            _ if cur.smtp_configured && (!host.eq_ignore_ascii_case(&cur.smtp_host) || port != cur.smtp_port) => {
+                return Err("The SMTP server changed: enter the SMTP password again (the stored one is not sent to another server)".into());
+            }
             _ => notify::read_msmtprc_password()
                 .ok_or_else(|| "SMTP password is required when configuring SMTP for the first time".to_string())?,
         };
@@ -431,7 +435,21 @@ pub fn apply_notify(cur: &config::NotifyConfig, b: NotifyReq) -> Result<config::
         if let Some(f) = w.format {
             n.webhook.format = f;
         }
-        if let Some(hs) = w.headers {
+        // Stored header values belong to the server they were entered for.
+        let moved = config::origin_changed(&cur.webhook.url, &n.webhook.url);
+        if moved && n.webhook.url.is_empty() {
+            n.webhook.headers.clear();
+        } else if moved
+            && let Some(h) = match &w.headers {
+                None => cur.webhook.headers.first().map(|h| h.name.as_str()),
+                Some(hs) => hs.iter().find(|h| h.value.is_none()).map(|h| h.name.as_str()),
+            }
+        {
+            return Err(format!(
+                "The webhook server changed: enter the value of header {h} again (stored values are not sent to another server)"
+            ));
+        }
+        if let Some(hs) = w.headers.filter(|_| !(moved && n.webhook.url.is_empty())) {
             if hs.len() > config::MAX_HEADERS {
                 return Err(format!("At most {} headers", config::MAX_HEADERS));
             }
@@ -471,6 +489,13 @@ pub fn apply_notify(cur: &config::NotifyConfig, b: NotifyReq) -> Result<config::
                 notify::ntfy_target(&u)?;
                 u
             };
+        }
+        // The stored token belongs to the server it was entered for.
+        if config::origin_changed(&cur.ntfy.url, &n.ntfy.url) && t.token.is_none() && !n.ntfy.token.is_empty() {
+            if !n.ntfy.url.is_empty() {
+                return Err("The ntfy server changed: enter the access token again, or clear it (the stored one is not sent to another server)".into());
+            }
+            n.ntfy.token.clear();
         }
         if let Some(tok) = t.token {
             n.ntfy.token = if tok.trim().is_empty() { String::new() } else { config::validate_token(&tok)? };
@@ -579,6 +604,8 @@ mod tests {
     #[test]
     fn secrets_are_write_only_and_kept_when_omitted() {
         let mut cur = config::NotifyConfig::default();
+        cur.webhook.url = "https://H.example:443/old".into();
+        cur.ntfy.url = "https://ntfy.sh/old".into();
         cur.webhook.headers.push(Header { name: "Authorization".into(), value: "Bearer s3cret".into() });
         cur.ntfy.token = "tok".into();
         // headers re-sent without values keep theirs; token absent keeps it
@@ -598,6 +625,53 @@ mod tests {
         assert!(n2.ntfy.token.is_empty());
         // a new header without a value is refused
         assert!(apply_notify(&cur, req(serde_json::json!({ "webhook": { "headers": [{ "name": "X-New" }] } }))).is_err());
+    }
+
+    #[test]
+    fn stored_secrets_never_follow_a_changed_destination() {
+        let mut cur = config::NotifyConfig::default();
+        cur.webhook.url = "https://h.example/x".into();
+        cur.webhook.headers.push(Header { name: "Authorization".into(), value: "Bearer s3cret".into() });
+        cur.ntfy.url = "https://ntfy.sh/t".into();
+        cur.ntfy.token = "tok".into();
+        for url in ["https://evil.example/x", "http://h.example/x", "https://h.example:8443/x", "https://h.example.evil.example/x"] {
+            for headers in [None, Some(serde_json::json!([{ "name": "Authorization" }]))] {
+                let mut w = serde_json::json!({ "url": url });
+                if let Some(h) = headers {
+                    w["headers"] = h;
+                }
+                let e = apply_notify(&cur, req(serde_json::json!({ "webhook": w }))).unwrap_err();
+                assert!(e.contains("webhook server changed") && !e.contains("s3cret"), "{url}: {e}");
+            }
+        }
+        for url in ["https://evil.example/t", "https://ntfy.sh:8443/t"] {
+            let e = apply_notify(&cur, req(serde_json::json!({ "ntfy": { "url": url } }))).unwrap_err();
+            assert!(e.contains("ntfy server changed"), "{url}: {e}");
+        }
+        // Sent again, or dropped, with the new server: fine.
+        let n = apply_notify(
+            &cur,
+            req(serde_json::json!({
+                "webhook": { "url": "https://new.example/x", "headers": [{ "name": "Authorization", "value": "Bearer new" }] },
+                "ntfy": { "url": "https://ntfy.example/t", "token": "" }
+            })),
+        )
+        .unwrap();
+        assert_eq!(n.webhook.headers[0].value, "Bearer new");
+        assert!(n.ntfy.token.is_empty());
+        assert!(apply_notify(&cur, req(serde_json::json!({ "webhook": { "url": "https://new.example/x", "headers": [] } }))).is_ok());
+        // Clearing the URL first is no way around it: the secrets go with it,
+        // and a config left without a URL by an older build is held back too.
+        let cleared = apply_notify(
+            &cur,
+            req(serde_json::json!({ "webhook": { "url": "", "headers": [{ "name": "Authorization" }] }, "ntfy": { "url": "" } })),
+        )
+        .unwrap();
+        assert!(cleared.webhook.headers.is_empty() && cleared.ntfy.token.is_empty());
+        cur.webhook.url.clear();
+        cur.ntfy.url.clear();
+        assert!(apply_notify(&cur, req(serde_json::json!({ "webhook": { "url": "https://evil.example/x" } }))).is_err());
+        assert!(apply_notify(&cur, req(serde_json::json!({ "ntfy": { "url": "https://evil.example/t" } }))).is_err());
     }
 
     #[test]
@@ -685,10 +759,28 @@ mod tests {
             assert_eq!(summary.smtp_port, 465);
             assert_eq!(summary.smtp_sender, "gateway@example.com");
 
-            // Updating host/port without re-sending password preserves stored password
+            // Same server, new sender: the stored password is kept
+            let same: EmailReq = serde_json::from_value(serde_json::json!({
+                "smtpHost": "SMTP.fastmail.com",
+                "smtpPort": 465,
+                "smtpSender": "other@example.com"
+            }))
+            .unwrap();
+            assert!(prepare_email_files(&same).unwrap().msmtprc.unwrap().contains("password app-password-123"));
+
+            // Another host or port never gets the stored password
+            for moved in [
+                serde_json::json!({ "smtpHost": "smtp.example.net" }),
+                serde_json::json!({ "smtpPort": 2525 }),
+                serde_json::json!({ "smtpHost": "smtp.example.net", "smtpPort": 587, "smtpPassword": "" }),
+            ] {
+                let e = prepare_email_files(&serde_json::from_value(moved).unwrap()).unwrap_err();
+                assert!(e.contains("SMTP server changed"), "{e}");
+            }
             let update: EmailReq = serde_json::from_value(serde_json::json!({
                 "smtpHost": "smtp.example.net",
-                "smtpPort": 587
+                "smtpPort": 587,
+                "smtpPassword": "app-password-123"
             }))
             .unwrap();
             let updated = prepare_email_files(&update).unwrap().msmtprc.unwrap();

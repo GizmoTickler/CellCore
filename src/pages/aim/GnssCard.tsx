@@ -4,14 +4,22 @@ import { Compass, RefreshCw } from "lucide-react";
 import { QueryErrorBanner, Switch } from "@/components/ui";
 import { MetricTile, StatusPill, StudioCard, type PillTone } from "@/components/shell/OrbitalPrimitives";
 import { getGnssStatus, setGnssConfig } from "@/lib/api";
-import { NO_DATA } from "@/lib/format";
+import { formatClock, formatDate, formatWhen, NO_DATA } from "@/lib/format";
 import { useToastStore } from "@/stores/toast-store";
 
 function fixMeta(fixStatus: string | undefined): { label: string; tone: PillTone } {
   if (fixStatus === "3d") return { label: "3D FIX", tone: "good" };
   if (fixStatus === "2d") return { label: "2D FIX", tone: "warn" };
-  return { label: "NO FIX", tone: "neutral" };
+  return { label: fixStatus ? "NO FIX" : `FIX ${NO_DATA}`, tone: "neutral" };
 }
+
+const SESSION: Record<string, string> = {
+  success: "Success",
+  in_progress: "In progress",
+  general_failure: "Failed",
+  timeout: "Timed out",
+  unknown: "Unknown",
+};
 
 export function GnssCard() {
   const qc = useQueryClient();
@@ -95,7 +103,7 @@ export function GnssCard() {
         <div className="rounded-xl border border-rule bg-raised/60 px-3 py-2.5">
           <Switch
             checked={enabled}
-            disabled={busy || gnssQ.isLoading}
+            disabled={busy || !d}
             onChange={(next) => void updateConfig(next, autoSync)}
             label="Enable GNSS Receiver"
             description="Opens QMI_LOC session over AF_QIPCRTR only while opted in"
@@ -104,7 +112,7 @@ export function GnssCard() {
         <div className="rounded-xl border border-rule bg-raised/60 px-3 py-2.5">
           <Switch
             checked={autoSync}
-            disabled={busy || gnssQ.isLoading}
+            disabled={busy || !d}
             onChange={(next) => void updateConfig(enabled, next)}
             label="Auto-Sync Antenna Origin"
             description="Updates Tower Finder origin on >=25 m shift or 5 min cadence"
@@ -112,13 +120,15 @@ export function GnssCard() {
         </div>
       </div>
 
-      <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
+      <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-4">
+        <div className="col-span-2">
         <MetricTile
           label="Coordinates"
           value={coords}
           hint={d?.headingDeg != null ? `Hdg ${d.headingDeg.toFixed(0)}°` : undefined}
           mono
         />
+        </div>
         <MetricTile
           label="Altitude"
           value={d?.altitudeWrtEllipsoidM != null ? d.altitudeWrtEllipsoidM.toFixed(1) : NO_DATA}
@@ -147,6 +157,19 @@ export function GnssCard() {
           value={d ? `${d.satellitesUsed}/${d.satellitesVisible}` : NO_DATA}
           hint="Used / Visible"
         />
+        <MetricTile
+          label="Speed"
+          value={d?.speedHorizontalMps != null ? d.speedHorizontalMps.toFixed(1) : NO_DATA}
+          unit={d?.speedHorizontalMps != null ? "m/s" : undefined}
+          hint={d?.speedHorizontalMps != null ? `${(d.speedHorizontalMps * 3.6).toFixed(1)} km/h` : undefined}
+        />
+        <MetricTile label="Position time" value={formatClock(d?.timestampUtcMs, true)} hint={d?.timestampUtcMs ? formatDate(d.timestampUtcMs) : undefined} />
+        <MetricTile
+          label="Session"
+          value={d?.sessionStatus ? (SESSION[d.sessionStatus] ?? d.sessionStatus) : NO_DATA}
+          tone={d?.sessionStatus === "success" ? "good" : d?.sessionStatus === "general_failure" || d?.sessionStatus === "timeout" ? "warn" : "neutral"}
+        />
+        <MetricTile label="Last report" value={formatWhen(d?.updatedAt)} />
       </div>
 
       <div className="mt-3 flex flex-wrap items-center gap-2 rounded-xl border border-rule bg-fill/40 px-3 py-2 text-xs">
@@ -161,7 +184,7 @@ export function GnssCard() {
               className="tabular inline-flex items-center gap-1 rounded-full border border-rule bg-raised px-2 py-0.5 font-mono text-[11px] text-ink"
             >
               <span className="text-muted">{key}</span>
-              <span className="font-semibold">{c ? `${c.used}/${c.visible}` : "0/0"}</span>
+              <span className="font-semibold">{c ? `${c.used}/${c.visible}` : NO_DATA}</span>
             </span>
           ))}
         </div>

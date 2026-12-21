@@ -11,6 +11,8 @@ const sec = (ctx) => Math.floor(ctx.now / 1000);
 const empty = (ctx) => ctx.scenario === "empty";
 const A = "/api/v1/admin";
 
+import { internals, settings } from "./core.mjs";
+
 export const SYSADMIN_SCENARIOS = ["update", "installing"];
 
 /* ───────────────────────── System ───────────────────────── */
@@ -31,7 +33,7 @@ const LOG_LINES = [
 ];
 
 function logs(ctx) {
-  if (empty(ctx)) return { logs: [], source: ctx.url.searchParams.get("source") ?? "system" };
+  if (empty(ctx)) return { logs: [], source: ctx.url.searchParams.get("source") ?? "system", hiddenVendorLines: 0 };
   const n = Math.min(Number(ctx.url.searchParams.get("lines")) || 200, 80);
   const search = (ctx.url.searchParams.get("search") ?? "").toLowerCase();
   const out = [];
@@ -41,7 +43,7 @@ function logs(ctx) {
     const stamp = t.toString().slice(0, 24);
     out.push(`${stamp} ${fac} ${who}: ${msg}`);
   }
-  return { logs: search ? out.filter((l) => l.toLowerCase().includes(search)) : out, source: ctx.url.searchParams.get("source") ?? "system" };
+  return { logs: search ? out.filter((l) => l.toLowerCase().includes(search)) : out, source: ctx.url.searchParams.get("source") ?? "system", hiddenVendorLines: !search && ctx.url.searchParams.get("source") === "system" ? 212 : 0 };
 }
 
 const NOTIFY_TYPES = [
@@ -80,7 +82,7 @@ function notify(ctx) {
     status: {
       sent: off ? {} : { email: 14, webhook: 31 },
       failed: off ? {} : { webhook: 1 },
-      suppressed: off ? {} : { email: 3 },
+      suppressed: off ? {} : { quiet_hours: 2, dedupe: 1 },
       dropped: 0,
       lastError: off ? null : { sink: "webhook", error: "HTTP 502 from alerts.example.net", ts: sec(ctx) - 26 * 3600 },
       lastSentAt: off ? 0 : sec(ctx) - 4100,
@@ -95,12 +97,12 @@ function posture(ctx) {
     { id: "password", title: "Administrator password is not the factory one", status: "pass", detail: "Changed 41 days ago." },
     { id: "https", title: "The console is served over HTTPS", status: "pass", detail: "HTTP on port 80 redirects to HTTPS." },
     { id: "cert", title: "HTTPS certificate is trusted", status: "warn", detail: "The gateway uses a certificate it made itself, so browsers show a warning.", fixAction: null },
-    { id: "ssh_lan", title: "SSH answers on the local network only", status: "fail", detail: "Dropbear listens on every interface, including the cellular one.", fixAction: "dropbear_lan_only" },
-    { id: "ssh_pw", title: "SSH does not accept passwords", status: "warn", detail: "Password sign-in is on. Two keys are authorized.", fixAction: "dropbear_key_only" },
-    { id: "wan_in", title: "Nothing from the carrier side reaches the gateway", status: "pass", detail: "Inbound traffic on rmnet_data0 is dropped." },
+    { id: "dropbear_lan_only", title: "SSH answers on the local network only", status: "fail", detail: "Dropbear listens on every interface, including the cellular one.", fixAction: "dropbear_lan_only" },
+    { id: "dropbear_key_only", title: "SSH does not accept passwords", status: "warn", detail: "Password sign-in is on. Two keys are authorized.", fixAction: "dropbear_key_only" },
+    { id: "wan_fw4_policy", title: "Nothing from the carrier side reaches the gateway", status: "pass", detail: "Inbound traffic on rmnet_data0 is dropped." },
     { id: "adb", title: "USB debugging (ADB) is off", status: "pass", detail: "The debug bridge is not part of the USB composition." },
     { id: "tokens", title: "No API token is older than a year", status: "pass", detail: "2 tokens, the oldest is 41 days old." },
-    { id: "usb", title: "USB port", status: "warn", detail: "The USB port offers a network (RNDIS) and a serial console to any computer plugged in.", fixAction: "lock_usb" },
+    { id: "usb_lockdown", title: "USB debug port", status: "pass", detail: "USB gadget UDC 'a600000.dwc3' is active (ADB/serial recovery path; needs physical access). Lock it here if the unit sits somewhere others can reach", fixAction: "lock_usb" },
     ctx.scenario === "rsa-cert"
       ? {
           id: "tls_key",
@@ -122,7 +124,7 @@ function posture(ctx) {
   ];
   const list = empty(ctx) ? checks.map((c) => ({ ...c, status: "pass", fixAction: null })) : checks;
   const passed = list.filter((c) => c.status === "pass").length;
-  return { status: "success", audit: { scorePct: Math.round((passed / list.length) * 100), passed, total: list.length, checks: list, optInActions: ["wan_default_deny", "dropbear_key_only", "lock_usb", "unlock_usb"] } };
+  return { status: "success", audit: { scorePct: Math.round((passed / list.length) * 100), passed, total: list.length, checks: list, optInActions: ["wan_default_deny", "dropbear_key_only", "lock_usb", "unlock_usb", "regenerate_ssh_host_keys"] } };
 }
 
 function acme(ctx) {
@@ -171,18 +173,20 @@ function audit(ctx) {
     ["POST", "/api/v1/system/config-backup/apply", 500, "session", null, "192.168.225.34", "items=3: profiles failed (modem busy)"],
   ];
   const entries = rows.map(([method, route, status, auth, tokenName, peer, summary], i) => ({ id: 900 - i, ts: now - 400 - i * 5300, kind: "http", method, route, status, peer, auth, ...(tokenName ? { tokenName } : {}), summary }));
-  entries.splice(3, 0, { id: 950, ts: now - 9000, kind: "event", method: "", route: "firewall.rollback", status: 0, peer: "local", auth: "system", summary: "change not confirmed within 60 s, previous rules restored" });
+  entries.splice(3, 0, { id: 950, ts: now - 9000, kind: "event", method: "-", route: "firewall.rollback", status: 0, peer: "local", auth: "system", summary: "change not confirmed within 60 s, previous rules restored" });
+  const [method, rt, tok] = ["method", "route", "token"].map((k) => ctx.url.searchParams.get(k));
+  const [since, until] = ["since", "until"].map((k) => Number(ctx.url.searchParams.get(k)) || 0);
   const a = ctx.url.searchParams.get("auth");
   const st = ctx.url.searchParams.get("status");
   const q = (ctx.url.searchParams.get("q") ?? "").toLowerCase();
   return {
-    entries: entries.filter((e) => (!a || e.auth === a) && (!st || (st === "ok" ? e.status < 400 : e.status >= 400)) && (!q || `${e.route} ${e.summary}`.toLowerCase().includes(q))),
+    entries: entries.filter((e) => (!method || e.method.toLowerCase() === method.toLowerCase()) && (!since || e.ts >= since) && (!until || e.ts <= until) && (!rt || e.route.includes(rt)) && (!tok || (e.tokenName ?? "").includes(tok)) && (!a || e.auth === a) && (!st || (st === "ok" ? e.status < 400 : st === "error" ? e.status >= 400 : e.status === Number(st))) && (!q || `${e.route} ${e.summary}`.toLowerCase().includes(q))),
     retained: 412,
     authFailures: [{ peer: "100.71.4.19", count: 6, firstTs: now - 86400, lastTs: now - 3200, lastRoute: "/api/v1/status" }],
     authFailuresOther: 0,
     tokenReads: [
-      { tokenName: "grafana-scrape", count: 5760, errors: 0, lastTs: now - 12, lastRoute: "/metrics", lastPeer: "192.168.225.20" },
-      { tokenName: "home-assistant", count: 288, errors: 2, lastTs: now - 300, lastRoute: "/api/v1/status", lastPeer: "192.168.225.34" },
+      { tokenName: "grafana-scrape", count: 5760, errors: 0, firstTs: now - 86400, lastTs: now - 12, lastRoute: "/metrics", lastPeer: "192.168.225.20" },
+      { tokenName: "home-assistant", count: 288, errors: 2, firstTs: now - 86400, lastTs: now - 300, lastRoute: "/api/v1/status", lastPeer: "192.168.225.34" },
     ],
   };
 }
@@ -287,6 +291,22 @@ const IFACES = [
 
 const route = (dst, via, dev, table = "main", extra = {}) => ({ kind: "unicast", dst, via, dev, table, proto: via ? "static" : "kernel", scope: via ? null : "link", src: null, metric: null, mtu: null, flags: [], ...extra });
 
+/** `admin::require_confirm`: HTTP 428 with the phrase to type. */
+const confirmFirst = (confirm, error) => ({ __status: 428, status: "error", error, confirm });
+
+/** [id, label, radio, changes, note, applicable] in the daemon's apply order (appbackup.rs). */
+const BACKUP_ITEMS = [
+  ["preferences", "Units & HTTPS redirect", false, [{ field: "temperatureUnit", from: "fahrenheit", to: "celsius" }]],
+  ["quecwatch", "Health watch (LinkWatch)", false, []],
+  ["maintenance", "Scheduled reboot & alert recipient", false, [{ field: "scheduledRebootTime", from: "04:30", to: "03:00" }], "The SMTP password is never exported: re-enter it under Maintenance to send alerts"],
+  ["firewall", "Firewall (nftables rules & port forwards)", false, [{ field: "portForwards", from: [], to: [{ name: "camera", port: 8443 }] }]],
+  ["wireguard", "WireGuard tunnels", false, [], "Not included in this legacy bundle", false],
+  ["profiles", "APN profiles", true, [{ field: "Office.apn", from: "fast.t-mobile.com", to: "b2b.static" }]],
+  ["radio.mode", "Network mode", true, [{ field: "modePref", from: "AUTO", to: "NR5G" }]],
+  ["radio.bands", "Band preferences", true, [{ field: "nr5g", from: "41:71", to: "41" }]],
+  ["radioTuning", "Radio tuning (CA / MIMO / C-DRX)", true, []],
+];
+
 export const sysadminRoutes = {
   /* ── System ── */
   "/api/v1/system/maintenance": (ctx) => ({ scheduledReboot: { enabled: !empty(ctx), time: "04:30", days: ["sunday"] }, alerts: { smtpConfigured: !empty(ctx), recipient: empty(ctx) ? "" : "alerts@example.net" } }),
@@ -321,21 +341,131 @@ export const sysadminRoutes = {
   "/api/v1/security/audit": posture,
   "/api/v1/system/acme": acme,
   "/api/v1/audit": audit,
-  "/api/v1/modem/secrets": { imei: "867034051234563", iccid: "8901260123456789012", imsi: "310260123456789", msisdn: "+15555550123" },
+  "/api/v1/modem/secrets": { imei: "867034051234563", iccid: "8901260123456789012", imsi: "310260123456789", phoneNumber: "+15555550123", previousImei: "860000000000019" },
   "POST /api/v1/notify/test": { results: [{ sink: "email", ok: true }, { sink: "webhook", ok: false, error: "HTTP 502 from alerts.example.net" }] },
   "POST /api/v1/system/config-backup/preview": (ctx) => ({
+    status: "success",
     bundle: { createdAt: sec(ctx) - 6 * 86400, appVersion: ctx.version, includesIdentifiers: false, hasRadio: true, hasDataplane: true, profiles: 2 },
     failoverActive: ctx.scenario === "failover",
-    items: [
-      { id: "settings", label: "Units and display", radio: false, defaultSelected: true, applicable: true, changes: [{ field: "units.temperature", from: "fahrenheit", to: "celsius" }], note: null },
-      { id: "monitoring", label: "Alerts and notifications", radio: false, defaultSelected: true, applicable: true, changes: [{ field: "notify.webhook.url", from: "", to: "https://alerts.example.net/hooks/cellcore" }, { field: "notify.quiet.start", from: "23:00", to: "22:30" }], note: "The email password is never in a settings file. Enter it again after restoring." },
-      { id: "dataplan", label: "Data plan", radio: false, defaultSelected: true, applicable: true, changes: [], note: null },
-      { id: "profiles", label: "Connection profiles", radio: false, defaultSelected: true, applicable: true, changes: [{ field: "profiles[1].apn", from: "fast.t-mobile.com", to: "b2b.static" }], note: null },
-      { id: "bands", label: "Band selection", radio: true, defaultSelected: false, applicable: true, changes: [{ field: "nr5g_sa", from: ["41", "71"], to: ["41"] }], note: null },
-      { id: "celllock", label: "Cell lock", radio: true, defaultSelected: false, applicable: true, changes: [], note: null },
-      { id: "mbn", label: "Carrier firmware", radio: true, defaultSelected: false, applicable: false, changes: [], note: null },
-    ],
+    items: BACKUP_ITEMS.map(([id, label, radio, changes, note = null, applicable = true]) => ({ id, label, radio, defaultSelected: !radio && applicable && changes.length > 0, applicable, changes, note })),
   }),
+  "POST /api/v1/system/config-backup/apply": (ctx) => {
+    const items = ctx.body?.items ?? [];
+    if (!items.length) return { __status: 400, status: "error", error: "Select at least one item", errors: null };
+    if (ctx.body.confirm !== "RESTORE") return confirmFirst("RESTORE", `Restores ${items.length} item(s) over the current configuration. Type RESTORE to apply.`);
+    // One radio section fails so the partial answer (207) can be seen; later radio sections are skipped.
+    let radioFailed = false;
+    const results = BACKUP_ITEMS.filter(([id]) => items.includes(id)).map(([id, , radio]) => {
+      if (radio && radioFailed) return { id, ok: false, message: "skipped: an earlier radio item failed" };
+      if (id === "radio.mode") {
+        radioFailed = true;
+        return { id, ok: false, message: "modem busy" };
+      }
+      return { id, ok: true, message: "applied" };
+    });
+    const ok = results.every((r) => r.ok);
+    return { __status: ok ? 200 : 207, status: ok ? "success" : "partial", results };
+  },
+
+  /* ── Changes the daemon answers with a phrase, a report or a count ── */
+  "POST /api/v1/diagnostics/linkwatch": { status: "success" },
+  "POST /api/v1/system/settings": (ctx) => ({ status: "success", settings: { ...settings(), ...ctx.body } }),
+  "POST /api/v1/system/reconcile": (ctx) => ({ status: "success", report: { ...internals().lastReconcile, timestamp: sec(ctx), warnings: ["cloudflared stop timed out"] } }),
+  // The new password "warn-storage" shows the answer for a full flash.
+  "POST /api/v1/system/password": (ctx) => {
+    const persisted = ctx.body?.newPassword !== "warn-storage";
+    return { status: "success", revokedTokens: 2, tokenRevocationPersisted: persisted, ...(persisted ? {} : { warning: "The password was changed and every API token stopped working, but the token file could not be updated: a restart may make the old tokens valid again. Free up storage, then change the password again." }) };
+  },
+  // Any code of nines answers as if too many wrong codes were tried.
+  "POST /api/v1/auth/totp/verify": (ctx) =>
+    ctx.body?.code === "999999"
+      ? { __status: 429, status: "error", error: "Too many wrong TOTP codes. Try again in 60 s.", code: "totp_locked", retryAfterSecs: 60 }
+      : { status: "ok", enabled: true, stepUpActive: true, usedRecoveryCode: false, recoveryCodesRemaining: 8 },
+  "POST /api/v1/notify": (ctx) => {
+    const e = ctx.body?.email ?? {};
+    return e.smtpHost && e.smtpHost !== "smtp.gmail.com" && !e.smtpPassword
+      ? { __status: 400, status: "error", error: "The SMTP server changed: enter the SMTP password again (the stored one is not sent to another server)" }
+      : { status: "success" };
+  },
+  "POST /api/v1/security/harden": (ctx) => ({ status: "ok", actions: [`Applied ${ctx.body?.action}`], audit: posture(ctx).audit }),
+  "POST /api/v1/security/tokens": (ctx) => ({
+    status: "success",
+    token: `ccr_0123456789abcdef_${"0".repeat(40)}`,
+    info: { id: "0123456789abcdef", name: ctx.body?.name, kind: ctx.body?.kind, createdAt: sec(ctx), expiresAt: null, expired: false, lastUsedAt: null, lastUsedIp: null },
+  }),
+  "POST /api/v1/sms": { status: "success", segments: 1, transport: "qmi_wms" },
+  // Slot 0 cannot be deleted, as when the modem refuses: still "success", with nothing in `deleted`.
+  "DELETE /api/v1/sms": (ctx) => ({ status: "success", deleted: (ctx.body?.indices ?? []).filter((i) => i !== 0), transport: "qmi_wms" }),
+  "POST /api/v1/auth/totp/setup": (ctx) => {
+    const issuer = encodeURIComponent(ctx.body?.issuer || "CellCore");
+    const secret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+    const algorithm = ctx.body?.algorithm ?? "SHA1";
+    return {
+      status: "ok",
+      secret,
+      otpauthUri: `otpauth://totp/${issuer}:${encodeURIComponent(ctx.body?.account || "root")}?secret=${secret}&issuer=${issuer}&algorithm=${algorithm}&digits=6&period=30`,
+      algorithm,
+      digits: 6,
+      periodSecs: 30,
+      recoveryCodes: Array.from({ length: 8 }, (_, i) => `mock-${1000 + i}-code`),
+    };
+  },
+  "POST /api/v1/system/firmware-ab/inspect": (ctx) => ({
+    sourcePath: ctx.body?.path,
+    sourceKind: "zip",
+    rawprogramFile: "rawprogram_nand_p4K_b256K.xml",
+    md5Entries: 41,
+    tmpAvailMib: 96,
+    tmpSpaceOk: false,
+    packageSha256: "ab".repeat(32),
+    plan: {
+      activeSlot: "_a",
+      targetSlot: "_b",
+      scope: ctx.body?.scope ?? "rootfs",
+      projectName: "RM551EGL00AAR01A04M8G",
+      deviceProjectName: "RM551EGL00AAR01A04M8G",
+      deviceProjectRev: "01.200.01.200",
+      partitions: ["boot", "system"].map((b, i) => ({ baseLabel: b, targetPartition: `${b}_b`, mtdNum: 40 + i, mtdSize: 268_435_456, erasesize: 262_144, zipRelpath: `${b}.img`, expectedMd5: null, isUbi: b === "system", fileSize: 9_400_320 * (i * 11 + 1) })),
+      warnings: ["/tmp has 96 MiB free (recommended >= 128 MiB for single-image zip staging)"],
+    },
+  }),
+  "POST /api/v1/system/firmware-ab/flash": (ctx) => {
+    const b = ctx.body ?? {};
+    if (b.reboot && !b.activateSlot) return { __status: 400, status: "error", error: "reboot requires activateSlot: true" };
+    if (!b.dryRun && !b.sha256) return { __status: 428, status: "error", error: "sha256 is required: send the package hash returned by upload or inspect" };
+    const overrides = [b.scope === "full" && "scope=full (bootloader partitions)", b.allowProjectMismatch && "allowProjectMismatch", b.allowNoManifest && "allowNoManifest", b.verifyReadback === false && "verifyReadback=false"].filter(Boolean);
+    const phrase = overrides.length ? "FLASH _b WITH OVERRIDES" : "FLASH _b";
+    if (!b.dryRun && b.confirm !== phrase) {
+      return confirmFirst(phrase, overrides.length ? `This flash of slot _b turns off safety checks or writes bootloader partitions (${overrides.join(", ")}). Type the confirmation phrase to continue.` : "Flashing rewrites slot _b. Type the confirmation phrase to continue.");
+    }
+    return { __status: 202, ok: true, started: true, status: b.dryRun ? "dry-run" : "flashing", targetSlot: "_b", partitions: 2, packageSha256: "ab".repeat(32) };
+  },
+  "POST /api/v1/system/firmware-ab/switch": (ctx) => {
+    if (ctx.body?.force && ctx.body.confirm !== `FORCE SWITCH ${ctx.body.slot}`) {
+      return confirmFirst(`FORCE SWITCH ${ctx.body.slot}`, "Forcing activates a slot even when its last flash failed or did not finish. Type the confirmation phrase to continue.");
+    }
+    return { ok: true, rebooting: Boolean(ctx.body?.reboot) };
+  },
+  "POST /api/v1/system/ota": (ctx) => {
+    if (ctx.body?.action === "check") return { status: "success" };
+    const phrase = ctx.body?.allowDowngrade ? "DOWNGRADE" : "UPGRADE";
+    if (ctx.body?.confirm !== phrase) return { ...confirmFirst(phrase, `Confirmation required: pass confirm: "${phrase}"`), code: "confirm_required", requiredConfirm: phrase };
+    return { __status: 202, status: "started", upgrade: { state: "running", target: ctx.body.version ?? ctx.version, from: ctx.version, startedAt: sec(ctx) } };
+  },
+  "POST /api/v1/admin/system": { status: "ok", notes: [] },
+  "POST /api/v1/admin/access/dropbear": (ctx) =>
+    (Number(ctx.body?.port) !== 22 || ctx.body?.interface) && ctx.body?.confirm !== "APPLY"
+      ? confirmFirst("APPLY", "Changing the SSH port or listening interface can cut off SSH clients (including automation). Type APPLY to continue.")
+      : { status: "ok", port: Number(ctx.body?.port) },
+  "DELETE /api/v1/admin/access/keys": (ctx) =>
+    ctx.body?.fingerprint?.startsWith("SHA256:9aXc") && ctx.body?.confirm !== "REMOVE"
+      ? confirmFirst("REMOVE", "This key runs a fixed command (/usr/bin/cellcore-cli failover hint); automation such as a failover watchdog may depend on it. Type REMOVE to delete it.")
+      : { status: "ok", removed: 1 },
+  "POST /api/v1/admin/processes/signal": (ctx) => {
+    const p = PROCS.find(([pid]) => pid === ctx.body?.pid);
+    if (!p) return { __status: 409, status: "error", error: "That process has already exited" };
+    return p[8] === "critical" && ctx.body.confirm !== p[2] ? confirmFirst(p[2], `${p[2]} is a platform-critical process; signalling it can drop the cellular link or this UI. Type its name to continue.`) : { status: "ok" };
+  },
 
   /* ── Admin ── */
   [`${A}/system`]: (ctx) => ({
@@ -519,16 +649,6 @@ export const sysadminRoutes = {
     luciProxyEnabled: true,
   },
   "POST /api/v1/admin/backup/inspect": { entries: 14, files: ["etc/config/network", "etc/shadow"], sensitive: ["etc/shadow", "etc/dropbear/authorized_keys", "etc/config/firewall", "etc/config/network"], bytes: 41_884 },
-  "POST /api/v1/admin/diag/run": { id: 7, argv: ["ping", "-c", "4", "1.1.1.1"] },
-  [`${A}/diag/jobs/7`]: {
-    chunk: "PING 1.1.1.1 (1.1.1.1): 56 data bytes\n64 bytes from 1.1.1.1: seq=0 ttl=55 time=38.412 ms\n64 bytes from 1.1.1.1: seq=1 ttl=55 time=41.006 ms\n64 bytes from 1.1.1.1: seq=2 ttl=55 time=36.918 ms\n64 bytes from 1.1.1.1: seq=3 ttl=55 time=39.770 ms\n\n--- 1.1.1.1 ping statistics ---\n4 packets transmitted, 4 packets received, 0% packet loss\nround-trip min/avg/max = 36.918/39.026/41.006 ms\n",
-    offset: 412,
-    done: true,
-    exitCode: 0,
-    timedOut: false,
-    truncated: false,
-    elapsedMs: 3210,
-  },
 };
 
 /** Scenario-specific answers for routes that core.mjs and views.mjs already serve. */

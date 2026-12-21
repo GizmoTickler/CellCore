@@ -25,9 +25,9 @@ use std::{
 };
 
 use axum::{
-    Json,
+    Extension, Json,
     extract::State,
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{
         IntoResponse,
         sse::{Event, KeepAlive, Sse},
@@ -39,7 +39,7 @@ use tokio::net::UdpSocket;
 
 use crate::{
     dataplane::DataplaneSnapshot,
-    http::HttpCtx,
+    http::{AuthCtx, HttpCtx, StreamLease},
     netlink::{self, NetlinkAddr, NetlinkLink},
     parsers::CarrierComponent,
     qmi::dsp::DspTelemetrySnapshot,
@@ -65,6 +65,9 @@ const THERMAL_SENSOR_FALLBACK_C: f64 = 85.0;
 /// Shared SSE evaluator fallback coalesce interval (change notifications wake immediately;
 /// 0 wakeups occur when no SSE subscribers are connected).
 const SSE_COALESCE_INTERVAL: Duration = Duration::from_millis(500);
+/// Shortest time between two SSE computations, so a burst of change
+/// notifications costs one.
+const SSE_MIN_COMPUTE_SPACING: Duration = Duration::from_millis(100);
 /// SSE heartbeat interval (`5 s`).
 const SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 /// Relative ceiling shift threshold (`10%`) that triggers an immediate SSE push.
@@ -1129,7 +1132,6 @@ pub fn compute_phy_capacity_with_diag(
 /// Synthesize the current `PhyCapacitySnapshot` directly from cached `AppState`
 /// and `dataplane::current_snapshot()` (zero AT commands or subprocess forks).
 pub async fn current_phy_capacity(app: &AppState) -> PhyCapacitySnapshot {
-    let modem = app.modem.read().await.clone();
     let dp = crate::dataplane::current_snapshot().await;
     let phy = app.phy_diag.read().await.clone();
     let dsp = app.dsp_telemetry.read().await.clone();
@@ -1142,6 +1144,8 @@ pub async fn current_phy_capacity(app: &AppState) -> PhyCapacitySnapshot {
             .map(|tr| tr.in_traffic)
     };
     let (mode, pct) = resolve_hw_offload(&dp);
+    // Borrowed, not cloned, and taken last: nothing below awaits.
+    let modem = app.modem.read().await;
     let mut tracker = PHY_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
     compute_with_tracker_tx_rx(
         &modem,
@@ -1236,6 +1240,7 @@ fn ensure_sse_fanout_started(app: AppState) {
     tokio::spawn(async move {
         let mut last_snap: Option<PhyCapacitySnapshot> = None;
         let mut last_push = Instant::now();
+        let mut last_compute: Option<tokio::time::Instant> = None;
         loop {
             if hub.tx.receiver_count() == 0 {
                 // Zero wakeups while no Flight Deck SSE clients are connected.
@@ -1250,6 +1255,13 @@ fn ensure_sse_fanout_started(app: AppState) {
             if hub.tx.receiver_count() == 0 {
                 continue;
             }
+            // The first change after a quiet spell is computed at once; a burst
+            // shares one computation. Changes made meanwhile are covered, as the
+            // state is read after the wait.
+            if let Some(at) = last_compute {
+                tokio::time::sleep_until(at + SSE_MIN_COMPUTE_SPACING).await;
+            }
+            last_compute = Some(tokio::time::Instant::now());
             let cur = current_phy_capacity(&app).await;
             let changed = last_snap
                 .as_ref()
@@ -1272,7 +1284,14 @@ pub async fn get_phy_capacity(State(ctx): State<HttpCtx>) -> impl IntoResponse {
 
 /// `GET /api/v1/dataplane/phy-capacity/stream`: change-driven shared-fanout SSE stream
 /// computing one snapshot across all connected tabs, plus `5 s` heartbeat.
-pub async fn stream_phy_capacity(State(ctx): State<HttpCtx>) -> impl IntoResponse {
+///
+/// Ends when the session or API token that opened it is revoked or expires.
+pub async fn stream_phy_capacity(
+    State(ctx): State<HttpCtx>,
+    who: Option<Extension<AuthCtx>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let lease = StreamLease::new(&ctx.app, who.as_ref().map(|w| &w.0), &headers);
     let app = ctx.app;
     let hub = sse_hub();
     let rx = hub.tx.subscribe();
@@ -1282,17 +1301,22 @@ pub async fn stream_phy_capacity(State(ctx): State<HttpCtx>) -> impl IntoRespons
     let initial = current_phy_capacity(&app).await;
     let initial_json = serde_json::to_string(&initial).unwrap_or_else(|_| "{}".to_string());
     let stream = stream::unfold(
-        (Some(initial_json), rx),
-        |(first, mut rx)| async move {
+        (Some(initial_json), rx, lease),
+        |(first, mut rx, mut lease)| async move {
             if let Some(json) = first {
                 let ev = Event::default().event("phy_capacity").data(json);
-                return Some((Ok::<Event, Infallible>(ev), (None, rx)));
+                return Some((Ok::<Event, Infallible>(ev), (None, rx, lease)));
             }
             loop {
-                match rx.recv().await {
+                let msg = tokio::select! {
+                    biased;
+                    () = lease.ended() => return None,
+                    msg = rx.recv() => msg,
+                };
+                match msg {
                     Ok(payload) => {
                         let ev = Event::default().event("phy_capacity").data((*payload).clone());
-                        return Some((Ok::<Event, Infallible>(ev), (None, rx)));
+                        return Some((Ok::<Event, Infallible>(ev), (None, rx, lease)));
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,

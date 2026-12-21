@@ -97,9 +97,9 @@ export function SiliconToolsPanel() {
       qc.setQueryData(["system-usb-gadget"], res);
       void qc.invalidateQueries({ queryKey: ["system-usb-gadget"] });
       void qc.invalidateQueries({ queryKey: ["sys-internals"] });
-      push(`USB3 gadget switched to ${selectedMode}`, "success");
+      push(`USB switched to ${selectedMode}`, "success");
     } catch (e) {
-      push("USB3 gadget switch failed", "error", e instanceof Error ? e.message : String(e));
+      push("USB switch failed", "error", e instanceof Error ? e.message : String(e));
     } finally {
       setUsbBusy(false);
     }
@@ -117,12 +117,12 @@ export function SiliconToolsPanel() {
   return (
     <>
       <StudioCard
-        title="Interactive USSD (QMI_VOICE)"
-        subtitle="Carrier balance, plan queries & interactive menus over native AF_QIPCRTR"
+        title="USSD codes"
+        subtitle="Carrier menus, such as balance and plan"
         badge={
           <div className="flex items-center gap-1.5">
             <StatusPill tone={ussdTone(ussd?.state)} dot mono>
-              {(ussd?.state ?? "idle").replace("_", " ").toUpperCase()}
+              {(ussd?.state ?? "idle").replace("_", " ")}
             </StatusPill>
             {ussd?.awaitingReply && ussd.expiresInSecs != null && (
               <StatusPill tone="warn" mono>
@@ -131,7 +131,7 @@ export function SiliconToolsPanel() {
             )}
             {ussd && !ussd.serviceAvailable && (
               <StatusPill tone="neutral" mono>
-                VOICE Offline
+                Voice service off
               </StatusPill>
             )}
           </div>
@@ -147,7 +147,7 @@ export function SiliconToolsPanel() {
         <form onSubmit={(e) => void onUssdSubmit(e)} className="flex flex-wrap items-end gap-2">
           <div className="min-w-[180px] flex-1">
             <label htmlFor="ussd-code-input" className="mb-1 block text-[11px] font-medium text-muted">
-              {ussd?.awaitingReply ? "Interactive Menu Reply" : "USSD Dial Code"}
+              {ussd?.awaitingReply ? "Reply to the menu" : "Code"}
             </label>
             <input
               id="ussd-code-input"
@@ -182,7 +182,7 @@ export function SiliconToolsPanel() {
             <div className="mb-1 flex items-center justify-between text-[11px] text-muted">
               <span className="inline-flex items-center gap-1.5 font-semibold text-ink-2">
                 <PhoneCall className="h-3.5 w-3.5 text-accent" aria-hidden />
-                Last Carrier Response
+                Last answer
               </span>
               {ussd.notificationType && <span className="font-mono">{ussd.notificationType}</span>}
             </div>
@@ -213,15 +213,15 @@ export function SiliconToolsPanel() {
       </StudioCard>
 
       <StudioCard
-        title="USB3 ConfigFS Gadget Personality"
-        subtitle="Atomic network function slot switch with automatic UDC rollback · recovery slots preserved"
+        title="USB network mode"
+        subtitle="How the gateway appears to a computer on USB. A failed switch is undone, and the recovery functions stay."
         badge={
           <div className="flex items-center gap-1.5">
             <StatusPill tone={usb?.present ? "accent" : "neutral"} dot mono>
               {usb?.activeMode || NO_DATA}
             </StatusPill>
             <StatusPill tone={usb?.adbEnabled ? "good" : "warn"} mono>
-              {usb?.adbEnabled ? "ADB Preserved" : "ADB Off"}
+              {usb?.adbEnabled ? "ADB on" : "ADB off"}
             </StatusPill>
           </div>
         }
@@ -233,24 +233,24 @@ export function SiliconToolsPanel() {
             className="og-btn og-btn-primary og-btn-sm"
           >
             <Check className="h-3.5 w-3.5" aria-hidden />
-            {usbBusy ? "Switching…" : "Apply Mode"}
+            {usbBusy ? "Switching…" : "Apply mode"}
           </button>
         }
       >
         <QueryErrorBanner
-          title="USB3 gadget status unavailable"
+          title="USB status unavailable"
           error={usbQ.error}
           onRetry={() => void usbQ.refetch()}
           className="mb-3"
         />
 
         <div className="mb-3 grid grid-cols-2 gap-2.5 sm:grid-cols-3">
-          <MetricTile label="Active Mode" value={usb?.activeMode || NO_DATA} mono />
-          <MetricTile label="UDC Controller" value={usb?.udc || NO_DATA} mono />
-          <MetricTile label="Saved Boot Mode" value={usb?.configuredMode || usb?.activeMode || NO_DATA} mono />
+          <MetricTile label="Active mode" value={usb?.activeMode || NO_DATA} mono />
+          <MetricTile label="USB controller" value={usb?.udc || NO_DATA} mono />
+          <MetricTile label="Mode at start" value={usb?.configuredMode || usb?.activeMode || NO_DATA} mono />
         </div>
 
-        <div role="group" aria-label="USB3 gadget network mode" className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+        <div role="group" aria-label="USB network mode" className="grid grid-cols-2 gap-2 sm:grid-cols-4">
           {USB_MODES.map((m) => {
             const supported = supportedSet.has(m.id);
             const active = targetMode === m.id;
@@ -280,7 +280,7 @@ export function SiliconToolsPanel() {
         <div className="mt-3 flex flex-wrap items-center gap-1.5 rounded-xl border border-rule bg-fill/40 px-3 py-2 text-xs">
           <span className="inline-flex items-center gap-1.5 font-semibold text-ink-2">
             <Usb className="h-3.5 w-3.5 text-accent" aria-hidden />
-            Preserved Slots
+            Kept functions
           </span>
           {(usb?.preservedSlots?.length ?? 0) > 0 ? (
             usb!.preservedSlots.map((slot) => (

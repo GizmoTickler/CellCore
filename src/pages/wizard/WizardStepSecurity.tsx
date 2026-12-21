@@ -27,6 +27,7 @@ export function WizardStepSecurity() {
   const [newPw, setNewPw] = useState("");
   const [confirmPw, setConfirmPw] = useState("");
   const [pwSaved, setPwSaved] = useState(false);
+  const [pwWarning, setPwWarning] = useState("");
 
   // SSH state
   const [sshKey, setSshKey] = useState("");
@@ -47,9 +48,9 @@ export function WizardStepSecurity() {
 
   const primarySsh = accQ.data?.instances?.[0] ?? null;
   const sshKeys = accQ.data?.keys ?? [];
-  const keyOnlyLanLocked = Boolean(
-    primarySsh && !primarySsh.passwordAuth && !primarySsh.rootPasswordAuth && primarySsh.interface === "lan"
-  );
+  const shellKeys = accQ.data?.shellKeys ?? 0;
+  const keyOnly = Boolean(primarySsh && !(primarySsh.passwordAuth && primarySsh.rootPasswordAuth));
+  const interfaces = [...new Set(["lan", primarySsh?.interface, ...(accQ.data?.interfaces ?? [])].filter((x): x is string => Boolean(x)))];
 
   const qrData = useMemo(() => {
     if (!totpSetup?.otpauthUri) return null;
@@ -65,12 +66,14 @@ export function WizardStepSecurity() {
     if (!currentPw || pwIssues.length > 0 || busy != null) return;
     setBusy("pw");
     try {
-      await changePassword({ currentPassword: currentPw, newPassword: newPw });
+      const res = await changePassword({ currentPassword: currentPw, newPassword: newPw });
+      const revoked = res.revokedTokens ?? 0;
+      setPwWarning(res.warning ?? "");
       setCurrentPw("");
       setNewPw("");
       setConfirmPw("");
       setPwSaved(true);
-      push("Appliance & root password updated", "success");
+      push("Administrator and root password changed", "success", revoked > 0 ? `${revoked} API token${revoked === 1 ? " was" : "s were"} revoked.` : undefined);
       void qc.invalidateQueries({ queryKey: ["security-audit"] });
     } catch (e) {
       push("Password update failed", "error", e instanceof Error ? e.message : String(e));
@@ -97,30 +100,24 @@ export function WizardStepSecurity() {
     }
   }
 
-  async function onToggleLanKeyLock(nextLocked: boolean) {
+  async function onSaveSsh(next: { keyOnly?: boolean; interface?: string }) {
     if (!primarySsh || busy != null) return;
-    if (nextLocked && sshKeys.length === 0) {
-      push("Add an SSH key first", "error", "Authorize at least one SSH public key before disabling SSH password logins.");
-      return;
-    }
+    const passwords = !(next.keyOnly ?? keyOnly);
     setBusy("ssh-lock");
     try {
       await saveAdminDropbear({
         id: primarySsh.id,
         port: String(primarySsh.port),
-        passwordAuth: !nextLocked,
-        rootPasswordAuth: !nextLocked,
-        interface: nextLocked ? "lan" : "",
+        passwordAuth: next.keyOnly == null ? primarySsh.passwordAuth : passwords,
+        rootPasswordAuth: next.keyOnly == null ? primarySsh.rootPasswordAuth : passwords,
+        interface: next.interface ?? primarySsh.interface ?? "",
       });
-      push(
-        nextLocked ? "SSH locked to LAN key-only auth" : "SSH password login re-enabled",
-        "success"
-      );
-      void qc.invalidateQueries({ queryKey: ["ow-acc"] });
+      push("SSH access saved", "success");
       void qc.invalidateQueries({ queryKey: ["security-audit"] });
     } catch (e) {
-      push("SSH hardening update failed", "error", e instanceof Error ? e.message : String(e));
+      push("SSH access was not saved", "error", e instanceof Error ? e.message : String(e));
     } finally {
+      void qc.invalidateQueries({ queryKey: ["ow-acc"] });
       setBusy(null);
     }
   }
@@ -130,9 +127,9 @@ export function WizardStepSecurity() {
     try {
       const setup = await setupTotp({ algorithm: "SHA1" });
       setTotpSetup(setup);
-      push("TOTP secret generated", "success", "Scan the QR code and verify a 6-digit code to activate MFA.");
+      push("Scan the QR code, then enter a code to finish", "info");
     } catch (e) {
-      push("TOTP enrollment failed", "error", e instanceof Error ? e.message : String(e));
+      push("Setup did not start", "error", e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(null);
     }
@@ -147,11 +144,11 @@ export function WizardStepSecurity() {
       await verifyTotp(code);
       setTotpCode("");
       setTotpSetup(null);
-      push("TOTP MFA verified and enabled", "success");
+      push("Two-step verification is on", "success");
       void qc.invalidateQueries({ queryKey: ["totp-status"] });
       void qc.invalidateQueries({ queryKey: ["security-audit"] });
     } catch (e) {
-      push("TOTP verification failed", "error", e instanceof Error ? e.message : String(e));
+      push("The code was not accepted", "error", e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(null);
     }
@@ -161,8 +158,8 @@ export function WizardStepSecurity() {
     <div className="space-y-4">
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <StudioCard
-          title="Administrator & Root Password"
-          subtitle="Updates both the Web Console login and Linux root credential atomically"
+          title="Administrator password"
+          subtitle="Signs in to this console, and to SSH as root"
           badge={
             pwSaved ? (
               <StatusPill tone="good" dot>Updated</StatusPill>
@@ -173,7 +170,7 @@ export function WizardStepSecurity() {
         >
           <form onSubmit={onChangePassword} className="space-y-3 text-xs">
             <label className="block space-y-1">
-              <span className="text-muted">Current Password</span>
+              <span className="text-muted">Current password</span>
               <input
                 type="password"
                 autoComplete="current-password"
@@ -185,7 +182,7 @@ export function WizardStepSecurity() {
             </label>
             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
               <label className="block space-y-1">
-                <span className="text-muted">New Password</span>
+                <span className="text-muted">New password</span>
                 <input
                   type="password"
                   autoComplete="new-password"
@@ -196,7 +193,7 @@ export function WizardStepSecurity() {
                 />
               </label>
               <label className="block space-y-1">
-                <span className="text-muted">Confirm New Password</span>
+                <span className="text-muted">New password again</span>
                 <input
                   type="password"
                   autoComplete="new-password"
@@ -227,6 +224,9 @@ export function WizardStepSecurity() {
               </p>
             )}
 
+            {pwWarning && <p role="alert" className="text-bad-ink">{pwWarning}</p>}
+            <p className="text-muted">Changing it signs out other sessions and revokes every API token.</p>
+
             <div className="flex items-center justify-end">
               <button
                 type="submit"
@@ -234,18 +234,18 @@ export function WizardStepSecurity() {
                 className="og-btn og-btn-primary og-btn-sm"
               >
                 <Lock className="h-3.5 w-3.5" aria-hidden />
-                {busy === "pw" ? "Updating…" : "Update Password"}
+                {busy === "pw" ? "Updating…" : "Change password"}
               </button>
             </div>
           </form>
         </StudioCard>
 
         <StudioCard
-          title="SSH Keys & Dropbear Hardening"
-          subtitle="Authorize operator public keys and restrict SSH to LAN key-only auth"
+          title="SSH access"
+          subtitle="Add your public key, then turn password sign-in off"
           badge={
-            <StatusPill tone={keyOnlyLanLocked ? "good" : "neutral"} dot mono>
-              {keyOnlyLanLocked ? "LAN Key-Only" : `${sshKeys.length} key${sshKeys.length === 1 ? "" : "s"}`}
+            <StatusPill tone={keyOnly ? "good" : "neutral"} dot>
+              {keyOnly ? "Keys only" : `${sshKeys.length} key${sshKeys.length === 1 ? "" : "s"}`}
             </StatusPill>
           }
         >
@@ -253,7 +253,7 @@ export function WizardStepSecurity() {
 
           <form onSubmit={onAddSshKey} className="space-y-2.5 text-xs">
             <label className="block space-y-1">
-              <span className="text-muted">SSH Public Key (Ed25519 / RSA)</span>
+              <span className="text-muted">SSH public key</span>
               <textarea
                 rows={2}
                 value={sshKey}
@@ -273,14 +273,14 @@ export function WizardStepSecurity() {
                 className="og-btn og-btn-sm shrink-0"
               >
                 <KeyRound className="h-3.5 w-3.5" aria-hidden />
-                {busy === "ssh-add" ? "Adding…" : "Add Public Key"}
+                {busy === "ssh-add" ? "Adding…" : "Add key"}
               </button>
             </div>
           </form>
 
           {sshKeys.length > 0 && (
             <div className="mt-3 space-y-1 rounded-xl border border-rule bg-fill/40 p-2.5 text-xs">
-              <div className="text-[11px] font-semibold uppercase tracking-[0.04em] text-muted">Authorized Keys</div>
+              <div className="text-[11px] font-semibold uppercase tracking-[0.04em] text-muted">Authorized keys</div>
               {sshKeys.slice(0, 3).map((k) => (
                 <div key={k.fingerprint || String(k.line)} className="flex items-center justify-between gap-2 font-mono text-[11px]">
                   <span className="truncate text-ink">{k.comment || k.fingerprint}</span>
@@ -293,26 +293,35 @@ export function WizardStepSecurity() {
 
           <div className="mt-3 rounded-xl border border-rule bg-raised/60 px-3 py-2.5">
             <Switch
-              checked={keyOnlyLanLocked}
-              disabled={busy != null || !primarySsh || (!keyOnlyLanLocked && sshKeys.length === 0)}
-              onChange={(next) => void onToggleLanKeyLock(next)}
-              label="LAN-Only Key-Only SSH Lock"
-              description={
-                sshKeys.length === 0
-                  ? "Add at least one SSH key above to safely disable password SSH logins"
-                  : "Binds Dropbear to LAN and disables SSH password authentication"
-              }
+              checked={keyOnly}
+              disabled={busy != null || !primarySsh || (!keyOnly && shellKeys === 0)}
+              onChange={(next) => void onSaveSsh({ keyOnly: next })}
+              label="SSH keys only"
+              description={shellKeys === 0 ? "Add a key above first, so you are not locked out" : "Turns off SSH password sign-in"}
             />
+            <label className="mt-3 block space-y-1 text-xs">
+              <span className="text-muted">SSH listens on</span>
+              <select
+                value={primarySsh?.interface ?? ""}
+                disabled={busy != null || !primarySsh}
+                onChange={(e) => void onSaveSsh({ interface: e.target.value })}
+                className="og-input"
+              >
+                <option value="">All interfaces (recommended)</option>
+                {interfaces.map((n) => <option key={n} value={n}>{n === "lan" ? "lan (local network)" : n}</option>)}
+              </select>
+              <span className="block text-[11px] text-muted">The firewall blocks SSH on the cellular side either way. A change asks for confirmation.</span>
+            </label>
           </div>
         </StudioCard>
       </div>
 
       <StudioCard
-        title="TOTP Multi-Factor Authentication (Optional)"
-        subtitle="RFC 6238 authenticator enrollment with offline SVG QR code & 8 single-use recovery codes"
+        title="Two-step verification (optional)"
+        subtitle="Sensitive actions then ask for a code from an authenticator app"
         badge={
           <StatusPill tone={totpQ.data?.enabled ? "good" : "neutral"} dot>
-            {totpQ.data?.enabled ? "MFA Active" : "Optional"}
+            {totpQ.data?.enabled ? "On" : "Optional"}
           </StatusPill>
         }
       >
@@ -322,18 +331,18 @@ export function WizardStepSecurity() {
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-good/35 bg-good-soft/50 px-3.5 py-2.5 text-xs">
             <span className="inline-flex items-center gap-2 font-semibold text-good-ink">
               <ShieldCheck className="h-4 w-4" aria-hidden />
-              TOTP MFA is enrolled ({totpQ.data.recoveryCodesRemaining} recovery codes remaining).
+              On, with {totpQ.data.recoveryCodesRemaining} recovery codes left.
             </span>
-            <span className="text-muted">Manage or rotate credentials anytime in Vault &amp; OS.</span>
+            <span className="text-muted">Change it at any time in Vault &amp; OS.</span>
           </div>
         ) : !totpSetup ? (
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rule bg-raised/60 p-3 text-xs">
             <div className="flex items-start gap-2.5">
               <Smartphone className="mt-0.5 h-4 w-4 shrink-0 text-accent" aria-hidden />
               <div>
-                <div className="font-semibold text-ink">Protect step-up security actions with an authenticator app</div>
+                <div className="font-semibold text-ink">Set up an authenticator app</div>
                 <p className="mt-0.5 text-muted">
-                  Generates a local QR code entirely in-browser with zero external network calls.
+                  The QR code is drawn in this browser. Nothing is sent to another service.
                 </p>
               </div>
             </div>
@@ -343,7 +352,7 @@ export function WizardStepSecurity() {
               onClick={() => void onStartTotp()}
               className="og-btn og-btn-sm shrink-0"
             >
-              {busy === "totp-gen" ? "Generating…" : "Enroll TOTP MFA"}
+              {busy === "totp-gen" ? "Generating…" : "Set up"}
             </button>
           </div>
         ) : (
@@ -371,7 +380,7 @@ export function WizardStepSecurity() {
             <div className="space-y-3 text-xs">
               <div className="rounded-xl border border-rule bg-raised/60 p-3">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold text-ink">Manual Secret Key</span>
+                  <span className="font-semibold text-ink">Or type this secret</span>
                   <CopyButton value={totpSetup.secret} label="Copy secret" />
                 </div>
                 <div className="mt-1.5 break-all rounded-lg bg-fill px-2.5 py-1.5 font-mono text-[11px] text-ink">
@@ -381,7 +390,7 @@ export function WizardStepSecurity() {
 
               <div className="rounded-xl border border-rule bg-raised/60 p-3">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold text-ink">8 Single-Use Recovery Codes</span>
+                  <span className="font-semibold text-ink">{totpSetup.recoveryCodes.length} recovery codes, shown once</span>
                   <CopyButton value={totpSetup.recoveryCodes.join("\n")} label="Copy codes" />
                 </div>
                 <div className="mt-2 grid grid-cols-2 gap-1.5 font-mono text-[11px] sm:grid-cols-4">
@@ -408,7 +417,7 @@ export function WizardStepSecurity() {
                   disabled={busy != null || !totpCode.trim()}
                   className="og-btn og-btn-primary og-btn-sm shrink-0"
                 >
-                  {busy === "totp-verify" ? "Verifying…" : "Verify & Enable TOTP"}
+                  {busy === "totp-verify" ? "Verifying…" : "Turn on"}
                 </button>
               </form>
             </div>

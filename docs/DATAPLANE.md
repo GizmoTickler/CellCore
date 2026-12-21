@@ -51,7 +51,7 @@ All control loops communicate directly with the Linux kernel and Qualcomm DSP ov
 
 - **Diff-only LAN reconciliation:** On first boot without `/etc/cellcore/network.json`, `cellcored` snapshots live `br-lan`/`eth0` IPv4 addressing, kernel static routes, and DNS servers. Subsequent reconciles apply diff-only `RTNETLINK` updates without flushing active addresses or static routes. Alongside `127.0.0.1` and `br-lan`, `cellcored` binds any `10.254.x.x/32` management loopback address on `lo` so private tunnel management reaches HTTPS in IPPT mode.
 - **Native RFC 2131 DHCPv4 server:** Serves LAN pools, static MAC reservations, custom DNS, and RFC 3442 classless static routes (option 121), persisting active lease state to `/tmp/cellcore/dhcp_leases.json`.
-- **Dynamic-MAC `/32` IP Passthrough (`IPPT`):** Hands the carrier's public/CGNAT IPv4 address directly to the downstream router as a `/32` lease with carrier gateway/DNS semantics, automatically learning or pinning the downstream router MAC (`ipptMac`), installing the `/32` `RT_SCOPE_LINK` host route on `br-lan`, and programming `ipa ippass` hardware offload when `/usr/bin/ipa` is available.
+- **Dynamic-MAC `/32` IP Passthrough (`IPPT`):** Hands the carrier's public/CGNAT IPv4 address directly to the downstream router as a `/32` lease with carrier gateway/DNS semantics, automatically learning or pinning the downstream router MAC (`ipptMac`, or `"auto"`), installing the `/32` `RT_SCOPE_LINK` host route on `br-lan`, and programming `ipa ippass` hardware offload when `/usr/bin/ipa` is available.
 
 ---
 

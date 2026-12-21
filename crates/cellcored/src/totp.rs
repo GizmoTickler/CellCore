@@ -15,7 +15,7 @@ use std::{
 use axum::{
     Json,
     extract::State,
-    http::{HeaderMap, Method, StatusCode},
+    http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use ring::hmac;
@@ -36,14 +36,113 @@ pub const STEP_UP_TTL_SECS: u64 = 600; // 10 minutes
 pub const RECOVERY_CODE_COUNT: usize = 8;
 const MAX_ELEVATED_SESSIONS: usize = 64;
 
-/// Routes that require TOTP step-up verification when TOTP is armed.
-const STEP_UP_POST_PATHS: &[&str] = &[
+/// `POST` routes that require TOTP step-up verification when TOTP is armed:
+/// hardware identity, firmware, and everything that hands out root or
+/// standing remote access. `GET` config-backup export with raw secrets is
+/// covered separately in [`is_step_up_required_path`].
+pub const STEP_UP_POST_PATHS: &[&str] = &[
     "/api/v1/modem/imei",
     "/api/v1/modem/at",
     "/api/v1/system/firmware-ab/flash",
     "/api/v1/system/firmware-ab/switch",
-    "/api/v1/system/factory-reset",
+    // root SSH: authorized keys and Dropbear settings
+    "/api/v1/admin/access/keys",
+    "/api/v1/admin/access/dropbear",
+    // replaces the root daemon (upgrade and downgrade)
+    "/api/v1/system/ota",
+    // a new API token outlives the session that made it
+    "/api/v1/security/tokens",
+    // Tailscale SSH, and whose tailnet or tunnel the gateway joins
+    "/api/v1/vpn/tailscale/login",
+    "/api/v1/vpn/tailscale/settings",
+    "/api/v1/vpn/cloudflared/config",
 ];
+
+const CONFIG_EXPORT_PATH: &str = "/api/v1/system/config-backup/export";
+
+const REPLAY_REJECTED: &str = "TOTP code already used (replay rejected)";
+
+/// Wrong codes accepted before the first lockout.
+const THROTTLE_FREE_FAILURES: u32 = 5;
+const THROTTLE_BASE_LOCK: Duration = Duration::from_secs(30);
+/// Longest single lockout. One guess per 15 minutes needs decades on average.
+const THROTTLE_MAX_LOCK: Duration = Duration::from_secs(900);
+/// This long without a wrong code forgets the earlier ones.
+const THROTTLE_FORGET: Duration = Duration::from_secs(3600);
+
+/// Wrong-code counter shared by every caller (sessions, tokens, peers), so
+/// changing session or address does not buy more guesses.
+///
+/// It guards code verification only: password login never consults it, an
+/// already elevated session keeps working while it is locked, and it lives in
+/// RAM with a capped lock, so it can neither survive a restart nor grow into a
+/// permanent lockout.
+#[derive(Debug, Default)]
+struct CodeThrottle {
+    failures: u32,
+    last_failure: Option<Instant>,
+    locked_until: Option<Instant>,
+}
+
+impl CodeThrottle {
+    /// Whole seconds (rounded up) until the next code is looked at, if locked.
+    fn locked_for(&self, now: Instant) -> Option<u64> {
+        let left = self.locked_until?.checked_duration_since(now)?;
+        (!left.is_zero()).then(|| left.as_secs() + u64::from(left.subsec_nanos() > 0))
+    }
+
+    fn record_failure(&mut self, now: Instant) {
+        if self.last_failure.is_some_and(|t| now.saturating_duration_since(t) >= THROTTLE_FORGET) {
+            self.failures = 0;
+        }
+        self.failures = self.failures.saturating_add(1);
+        self.last_failure = Some(now);
+        if let Some(over) = self.failures.checked_sub(THROTTLE_FREE_FAILURES) {
+            let lock = THROTTLE_BASE_LOCK.saturating_mul(1u32 << over.min(16)).min(THROTTLE_MAX_LOCK);
+            self.locked_until = Some(now + lock);
+        }
+    }
+}
+
+/// Runs `f` on the throttle of the active TOTP store. Keyed by the store path:
+/// one entry in production, one per sandbox in tests.
+fn with_throttle<R>(f: impl FnOnce(&mut CodeThrottle) -> R) -> R {
+    static THROTTLES: OnceLock<Mutex<HashMap<String, CodeThrottle>>> = OnceLock::new();
+    let mut g = THROTTLES
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    f(g.entry(crate::paths::p(TOTP_STATE_PATH)).or_default())
+}
+
+/// Why a presented code was not accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CodeDenied {
+    /// Too many wrong codes; the code was not looked at. Seconds left.
+    Locked(u64),
+    Rejected(&'static str),
+}
+
+/// [`verify_code_against_config`] behind the global throttle. The caller holds
+/// [`file_lock`], so parallel requests cannot race past the counter.
+fn verify_code_throttled(cfg: &mut TotpConfig, code: &str) -> Result<VerifyMatch, CodeDenied> {
+    if let Some(secs) = with_throttle(|t| t.locked_for(Instant::now())) {
+        return Err(CodeDenied::Locked(secs));
+    }
+    match verify_code_against_config(cfg, code, now_secs(), true) {
+        Ok(m) => {
+            with_throttle(|t| *t = CodeThrottle::default());
+            Ok(m)
+        }
+        Err(why) => {
+            // A replayed code was a right one: a double submit is not a guess.
+            if why != REPLAY_REJECTED && !code.trim().is_empty() {
+                with_throttle(|t| t.record_failure(Instant::now()));
+            }
+            Err(CodeDenied::Rejected(why))
+        }
+    }
+}
 
 static TOTP_FILE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static ELEVATED_SESSIONS: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
@@ -253,7 +352,7 @@ pub fn verify_code_against_config(
             let expected = format_totp(totp_code_for_step(&secret, step, digits, cfg.algorithm), digits);
             if constant_time_eq(&numeric_only, &expected) {
                 if cfg.last_used_step.is_some_and(|prev| step <= prev) {
-                    return Err("TOTP code already used (replay rejected)");
+                    return Err(REPLAY_REJECTED);
                 }
                 cfg.last_used_step = Some(step);
                 return Ok(VerifyMatch::TotpStep(step));
@@ -320,10 +419,45 @@ pub fn is_totp_armed() -> bool {
     cfg.enabled && !cfg.secret_b32.is_empty()
 }
 
-/// True when `(method, path)` is a high-impact route protected by TOTP step-up
-/// whenever TOTP is armed.
-pub fn is_step_up_required_path(method: &Method, path: &str, _body_hint: Option<&str>) -> bool {
-    *method == Method::POST && STEP_UP_POST_PATHS.contains(&path)
+/// True when the request is a high-impact one protected by TOTP step-up
+/// whenever TOTP is armed: a listed `POST`, or a config-backup export whose
+/// `query` asks for raw secrets.
+pub fn is_step_up_required_path(method: &Method, path: &str, query: Option<&str>) -> bool {
+    match *method {
+        Method::POST => STEP_UP_POST_PATHS.contains(&path),
+        Method::GET | Method::HEAD => {
+            path == CONFIG_EXPORT_PATH && crate::appbackup::export_query_wants_secrets(query)
+        }
+        _ => false,
+    }
+}
+
+/// Why [`verify_step_up`] refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepUpDenied {
+    /// No code, or one that did not verify: `403 totp_required`.
+    Required,
+    /// Too many wrong codes: `429` with the seconds left.
+    Locked(u64),
+}
+
+impl IntoResponse for StepUpDenied {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Required => json_error(StatusCode::FORBIDDEN, "totp_required"),
+            Self::Locked(secs) => (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, secs.to_string())],
+                Json(serde_json::json!({
+                    "status": "error",
+                    "error": format!("Too many wrong TOTP codes. Try again in {secs} s."),
+                    "code": "totp_locked",
+                    "retryAfterSecs": secs,
+                })),
+            )
+                .into_response(),
+        }
+    }
 }
 
 /// Verify that the caller satisfies TOTP step-up requirements:
@@ -331,8 +465,9 @@ pub fn is_step_up_required_path(method: &Method, path: &str, _body_hint: Option<
 /// - `Ok(())` when `session_token` holds a fresh 10-minute elevated stamp.
 /// - `Ok(())` when `X-CellCore-Totp` carries a valid, non-replayed TOTP code
 ///   or single-use recovery code (also stamping `session_token` as elevated).
-/// - Otherwise `Err(())`.
-pub fn verify_step_up(headers: &HeaderMap, session_token: Option<&str>) -> Result<(), ()> {
+/// - Otherwise [`StepUpDenied`]. A request without a code is not an attempt:
+///   it is told `Required` even while the throttle is locked.
+pub fn verify_step_up(headers: &HeaderMap, session_token: Option<&str>) -> Result<(), StepUpDenied> {
     let _g = file_lock().lock().unwrap_or_else(|e| e.into_inner());
     let mut cfg = load_totp_config();
     if !cfg.enabled || cfg.secret_b32.is_empty() {
@@ -347,11 +482,14 @@ pub fn verify_step_up(headers: &HeaderMap, session_token: Option<&str>) -> Resul
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
-        return Err(());
+        return Err(StepUpDenied::Required);
     };
-    verify_code_against_config(&mut cfg, presented, now_secs(), true).map_err(|_| ())?;
+    verify_code_throttled(&mut cfg, presented).map_err(|e| match e {
+        CodeDenied::Locked(secs) => StepUpDenied::Locked(secs),
+        CodeDenied::Rejected(_) => StepUpDenied::Required,
+    })?;
     if save_totp_config(&cfg).is_err() {
-        return Err(());
+        return Err(StepUpDenied::Required);
     }
     if let Some(tok) = session_token {
         stamp_session_elevated(tok);
@@ -414,6 +552,7 @@ pub async fn get_totp_status(State(_ctx): State<HttpCtx>, headers: HeaderMap) ->
         "enrolledAt": cfg.enrolled_at,
         "stepUpActive": step_up_active,
         "stepUpTtlSecs": STEP_UP_TTL_SECS,
+        "lockedForSecs": with_throttle(|t| t.locked_for(Instant::now())).unwrap_or(0),
     }))
     .into_response()
 }
@@ -507,9 +646,17 @@ pub async fn post_totp_verify(
             return json_error(StatusCode::BAD_REQUEST, "TOTP is not configured");
         }
         let was_pending = cfg.pending && !cfg.enabled;
-        let matched = match verify_code_against_config(&mut cfg, &req.code, now_secs(), !was_pending) {
+        // Enrolment proves the caller read the secret they were just shown;
+        // there is nothing to guess, so a typo there never counts.
+        let checked = if was_pending {
+            verify_code_against_config(&mut cfg, &req.code, now_secs(), false).map_err(CodeDenied::Rejected)
+        } else {
+            verify_code_throttled(&mut cfg, &req.code)
+        };
+        let matched = match checked {
             Ok(m) => m,
-            Err(why) => return json_error(StatusCode::FORBIDDEN, why),
+            Err(CodeDenied::Locked(secs)) => return StepUpDenied::Locked(secs).into_response(),
+            Err(CodeDenied::Rejected(why)) => return json_error(StatusCode::FORBIDDEN, why),
         };
         if was_pending {
             cfg.enabled = true;
@@ -566,8 +713,10 @@ pub async fn post_totp_disable(
             let Some(presented) = code.as_deref() else {
                 return json_error(StatusCode::FORBIDDEN, "totp_required");
             };
-            if let Err(why) = verify_code_against_config(&mut cfg, presented, now_secs(), true) {
-                return json_error(StatusCode::FORBIDDEN, why);
+            match verify_code_throttled(&mut cfg, presented) {
+                Ok(_) => {}
+                Err(CodeDenied::Locked(secs)) => return StepUpDenied::Locked(secs).into_response(),
+                Err(CodeDenied::Rejected(why)) => return json_error(StatusCode::FORBIDDEN, why),
             }
         }
         let reset = TotpConfig::default();
@@ -697,7 +846,27 @@ mod tests {
         assert!(is_step_up_required_path(&Method::POST, "/api/v1/modem/at", None));
         assert!(is_step_up_required_path(&Method::POST, "/api/v1/system/firmware-ab/flash", None));
         assert!(is_step_up_required_path(&Method::POST, "/api/v1/system/firmware-ab/switch", None));
-        assert!(is_step_up_required_path(&Method::POST, "/api/v1/system/factory-reset", None));
+        for p in [
+            "/api/v1/admin/access/keys",
+            "/api/v1/admin/access/dropbear",
+            "/api/v1/system/ota",
+            "/api/v1/security/tokens",
+            "/api/v1/vpn/tailscale/login",
+            "/api/v1/vpn/tailscale/settings",
+            "/api/v1/vpn/cloudflared/config",
+        ] {
+            assert!(is_step_up_required_path(&Method::POST, p, None), "{p}");
+            assert!(!is_step_up_required_path(&Method::GET, p, None), "{p}");
+        }
+        // The export is covered only when it carries raw secrets, however the
+        // query spells it; a query the handler could not parse fails closed.
+        for q in ["secrets=1", "secrets=true", "identifiers=1&secrets=yes", "%73ecrets=%31", "secrets=1&secrets=0"] {
+            assert!(is_step_up_required_path(&Method::GET, CONFIG_EXPORT_PATH, Some(q)), "{q}");
+            assert!(is_step_up_required_path(&Method::HEAD, CONFIG_EXPORT_PATH, Some(q)), "{q}");
+        }
+        for q in [None, Some(""), Some("identifiers=1"), Some("secrets=0")] {
+            assert!(!is_step_up_required_path(&Method::GET, CONFIG_EXPORT_PATH, q), "{q:?}");
+        }
         assert!(!is_step_up_required_path(&Method::GET, "/api/v1/modem/imei", None));
         assert!(!is_step_up_required_path(&Method::POST, "/api/v1/cellular/bands", None));
 
@@ -749,6 +918,79 @@ mod tests {
             assert!(verify_step_up(&hdrs, Some("sess-2")).is_err());
 
             clear_all_elevated();
+        });
+    }
+
+    #[test]
+    fn throttle_backs_off_exponentially_is_capped_and_recovers() {
+        let t0 = Instant::now();
+        let mut t = CodeThrottle::default();
+        for _ in 1..THROTTLE_FREE_FAILURES {
+            t.record_failure(t0);
+            assert_eq!(t.locked_for(t0), None, "a few typos never lock");
+        }
+        let mut now = t0;
+        for want in [30, 60, 120, 240, 480, 900, 900, 900] {
+            t.record_failure(now);
+            assert_eq!(t.locked_for(now), Some(want));
+            now += Duration::from_secs(want);
+            assert_eq!(t.locked_for(now), None, "every lock ends by itself");
+        }
+        for _ in 0..100 {
+            t.record_failure(now);
+        }
+        assert_eq!(t.locked_for(now), Some(900), "never longer than the cap");
+        // An hour without a wrong code starts over.
+        now += THROTTLE_FORGET;
+        t.record_failure(now);
+        assert_eq!(t.locked_for(now), None);
+    }
+
+    #[test]
+    fn wrong_codes_lock_verification_for_every_caller_but_not_elevated_sessions() {
+        let sbx = crate::paths::TestSandbox::new("totp-throttle");
+        crate::paths::TEST_ENV.sync_scope(sbx.env(), || {
+            let secret = b"12345678901234567890";
+            let arm = || {
+                save_totp_config(&TotpConfig { enabled: true, secret_b32: base32_encode(secret), ..TotpConfig::default() }).unwrap();
+            };
+            arm();
+            let with = |code: &str| {
+                let mut h = HeaderMap::new();
+                h.insert(TOTP_HEADER, HeaderValue::from_str(code).unwrap());
+                h
+            };
+            let good = || with(&format_totp(totp_code_at(secret, now_secs(), 30, 6, TotpAlgorithm::Sha1), 6));
+            // Letters are never a TOTP code, so this cannot match by chance.
+            let bad = with("WRONG-CODE");
+
+            // A success clears earlier typos, and replays of a right code are not guesses.
+            for _ in 1..THROTTLE_FREE_FAILURES {
+                assert_eq!(verify_step_up(&bad, None), Err(StepUpDenied::Required));
+            }
+            let used = good();
+            assert_eq!(verify_step_up(&used, None), Ok(()));
+            for _ in 0..THROTTLE_FREE_FAILURES * 2 {
+                assert_eq!(verify_step_up(&used, None), Err(StepUpDenied::Required));
+            }
+
+            // Different sessions share one counter.
+            arm();
+            for i in 0..THROTTLE_FREE_FAILURES {
+                assert_eq!(verify_step_up(&bad, Some(&format!("throttle-{i}"))), Err(StepUpDenied::Required));
+            }
+            // Locked: even the right code is not looked at, for anyone.
+            assert!(matches!(verify_step_up(&good(), Some("throttle-x")), Err(StepUpDenied::Locked(1..=30))));
+            assert!(matches!(verify_step_up(&good(), None), Err(StepUpDenied::Locked(_))));
+            // A request without a code is not an attempt and still says what is missing.
+            assert_eq!(verify_step_up(&HeaderMap::new(), None), Err(StepUpDenied::Required));
+            // The owner's already elevated session keeps working.
+            stamp_session_elevated("throttle-owner");
+            assert_eq!(verify_step_up(&HeaderMap::new(), Some("throttle-owner")), Ok(()));
+
+            // Once the lock has passed the right code works again.
+            with_throttle(|t| t.locked_until = Some(Instant::now()));
+            assert_eq!(verify_step_up(&good(), None), Ok(()));
         });
     }
 }

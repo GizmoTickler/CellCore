@@ -279,6 +279,95 @@ check "Yocto SysVinit --bundle: installs /etc/init.d/S99cellcored" test -x "$C/r
 check "Yocto SysVinit --bundle: does not install systemd unit" test ! -e "$C/root/etc/systemd/system/cellcored.service"
 check "Yocto SysVinit --bundle: stages rescue bundle" test -s "$C/root/etc/cellcore-rescue/cellcore-bundle.tar.gz"
 
+echo "install.sh: standalone bundle is checked against its signed manifest"
+# tamper <out.tar.gz> <python body>: rewrite the bundle. `members` is a list of
+# [TarInfo, bytes]; the signed manifest itself is never touched.
+tamper() {
+  python3 - "$BUNDLE_FILE" "$1" "$2" <<'PY'
+import copy, io, sys, tarfile
+src, out, body = sys.argv[1:]
+with tarfile.open(src) as t:
+    members = [[m, t.extractfile(m).read() if m.isreg() else b""] for m in t.getmembers()]
+def find(name):
+    return next(m for m in members if m[0].name == name)
+def new(name, data=b"", **kw):
+    info = tarfile.TarInfo(name)
+    for k, v in kw.items():
+        setattr(info, k, v)
+    return [info, data]
+exec(body)
+with tarfile.open(out, "w:gz", format=tarfile.USTAR_FORMAT) as t:
+    for info, data in members:
+        info.size = len(data)
+        t.addfile(info, io.BytesIO(data) if info.isreg() else None)
+PY
+}
+run_bundle() { # run_bundle <bundle> [VAR=value ...]
+  local b="$1"; shift
+  set +e
+  env -i PATH="$C/bin:$YBIN2" CELLCORE_INSTALL_ROOT="$C/root" "$@" sh "$INSTALL" --bundle "$b" > "$C/out" 2>&1
+  RC=$?
+  set -e
+}
+refused() { # refused <description> <message pattern>
+  check "$1: refused, nothing installed" bash -c \
+    "[ $RC -ne 0 ] && [ ! -e '$C/root/usr/sbin/cellcored' ] && [ ! -e '$C/root/www' ] && [ ! -e '$C/root/etc/init.d/S99cellcored' ]"
+  check "$1: says why" grep -qE "$2" "$C/out"
+}
+bundle_case() { new_case "$1"; rm -f "$C/bin/opkg" "$C/bin/uci" "$C/bin/curl"; }
+
+while IFS='|' read -r id msg body; do
+  bundle_case "tamper_$id"
+  tamper "$C/b.tar.gz" "$body"
+  run_bundle "$C/b.tar.gz"
+  refused "bundle with $id" "$msg"
+done <<'CASES'
+swapped_init_script|SHA-256 mismatch for etc/init.d/S99cellcored|find("etc/init.d/S99cellcored")[1] = b"#!/bin/sh\nid > /tmp/pwned\n"
+swapped_web_file|SHA-256 mismatch for www/|find("www/login.html")[1] = b"<script>"
+swapped_binary|SHA-256 mismatch for usr/sbin/cellcored|find("usr/sbin/cellcored")[1] = b"evil"
+unlisted_file|not in the signed manifest: www/evil.js|members.append(new("www/evil.js", b"x"))
+unlisted_dir|unlisted directory: opt|members.append(new("opt", type=tarfile.DIRTYPE))
+missing_file|missing from the archive: etc/init.d/S99cellcored|members.remove(find("etc/init.d/S99cellcored"))
+retargeted_symlink|symlink does not match the manifest: usr/bin/cellctl|find("usr/bin/cellctl")[0].linkname = "/tmp/evil"
+file_as_symlink|not in the signed manifest: etc/init.d/S99cellcored|m = find("etc/init.d/S99cellcored"); m[0].type = tarfile.SYMTYPE; m[0].linkname = "/tmp/evil"; m[1] = b""
+file_as_hardlink|not in the signed manifest: www/login.html|m = find("www/login.html"); m[0].type = tarfile.LNKTYPE; m[0].linkname = "manifest.json"; m[1] = b""
+directory_as_symlink|not in the signed manifest: www|m = find("www"); m[0].type = tarfile.SYMTYPE; m[0].linkname = "/tmp"
+duplicate_file|contained twice: www/login.html|members.append(new("www/login.html", b"second"))
+path_traversal|not in the signed manifest|members.append(new("../../escape", b"x"))
+CASES
+
+bundle_case manifest_unparsable
+tamper "$C/b.tar.gz" 'find("manifest.json")[1] = find("manifest.json")[1].replace(b"\"path\": \"www/login.html\"", b"\"path\": \"../www/login.html\"")'
+run_bundle "$C/b.tar.gz"
+refused "unsafe path in the manifest" "unsafe path"
+
+bundle_case badbundlesig
+touch "$C/usign_reject"
+run_bundle "$BUNDLE_FILE"
+refused "bad manifest signature" "NOT signed by the CellCore key"
+
+BSHA="$(sha256sum "$BUNDLE_FILE" | awk '{print $1}')"
+bundle_case wrongpin
+run_bundle "$BUNDLE_FILE" CELLCORE_BUNDLE_SHA256="$(printf '%064d' 0)"
+refused "wrong CELLCORE_BUNDLE_SHA256 with usign present" "bundle SHA-256 mismatch"
+bundle_case pin_only
+rm "$C/bin/usign"
+run_bundle "$BUNDLE_FILE"
+refused "no usign and no pin" "cannot be verified"
+run_bundle "$BUNDLE_FILE" CELLCORE_BUNDLE_SHA256="$BSHA"
+check "no usign, matching CELLCORE_BUNDLE_SHA256: installs" [ "$RC" -eq 0 ]
+
+# A genuine, signed, older bundle served under the name of the newest version.
+new_case replay
+rm -f "$C/bin/opkg" "$C/bin/uci"
+cp "$BUNDLE_FILE" "$C/feed/cellcore-99.0.0-1-aarch64-musl.tar.gz"
+printf 'Package: sdxpinn-cellcore\nVersion: 99.0.0-1\nFilename: x.ipk\nSHA256sum: %s\n' "$IPK_SHA" > "$C/feed/Packages"
+set +e
+env -i PATH="$C/bin:$YBIN2" CELLCORE_INSTALL_ROOT="$C/root" CELLCORE_FEED_URL="https://feed.test/feed" sh "$INSTALL" > "$C/out" 2>&1
+RC=$?
+set -e
+refused "replayed older bundle" "signed index offers 99.0.0-1"
+
 echo
 echo "install.sh tests: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

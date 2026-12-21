@@ -1912,40 +1912,72 @@ fn trial_coverage() -> serde_json::Value {
     serde_json::json!({ "covered": covered, "notCovered": TRIAL_NOT_COVERED })
 }
 
-pub async fn get_tuning(State(ctx): State<HttpCtx>, Query(q): Query<TuningQuery>) -> Response {
-    let force_refresh = q.refresh.unwrap_or(0) != 0;
-    let cur_epoch = crate::handlers::modem_read_cache_epoch(&ctx.app);
-    let cached_epoch = crate::handlers::radio_cache(&ctx.app, |c| c.tuning_epoch);
-    if !force_refresh
-        && cached_epoch == cur_epoch
-        && let Some((tuning, phy, _ts)) = ctx.app.tuning_cache.read().await.as_ref()
-    {
+/// How old the polled `phy_diag` may be to be served as live next to the
+/// cached tuning. The telemetry loop refreshes it every 30 s while a viewer
+/// is connected; without one a request reads the modem itself.
+const PHY_LIVE_MAX_AGE_MS: u64 = 60_000;
+
+/// The cached tuning with the live PHY readings, or `None` when the modem has
+/// to be read: after any radio write, past the backstop age, or when nothing
+/// has polled the PHY lately. Never sends an AT command.
+async fn cached_tuning(app: &crate::state::AppState) -> Option<(RadioTuningState, PhyDiagnostics)> {
+    let current = crate::handlers::radio_cache(app, |c| c.tuning_epoch == c.read_epoch);
+    if !current {
+        return None;
+    }
+    let tuning = app
+        .tuning_cache
+        .read()
+        .await
+        .as_ref()
+        .filter(|(_, _, at)| at.elapsed() < crate::handlers::READ_CACHE_TTL)
+        .map(|(t, _, _)| t.clone())?;
+    let phy_at = app.phy_diag_updated_ms.load(Ordering::Acquire);
+    if phy_at == 0 || crate::state::mono_ms().saturating_sub(phy_at) > PHY_LIVE_MAX_AGE_MS {
+        return None;
+    }
+    let phy = app.phy_diag.read().await.clone();
+    Some((tuning, phy))
+}
+
+/// The radio tuning and PHY readings for `GET /cellular/tuning` and
+/// `cellctl tuning get`; the flag says whether the tuning came from the cache.
+pub(crate) async fn tuning_for_read(
+    app: &crate::state::AppState,
+    force_refresh: bool,
+) -> Result<(RadioTuningState, PhyDiagnostics, bool), String> {
+    if !force_refresh && let Some((tuning, phy)) = cached_tuning(app).await {
         crate::obs::perf::record_read_cache_hit();
-        return Json(serde_json::json!({
-            "status": "ok",
-            "tuning": tuning,
-            "phy": phy,
-            "cached": true,
-            "trial": trial_coverage(),
-        }))
-        .into_response();
+        return Ok((tuning, phy, true));
     }
     crate::obs::perf::record_read_cache_miss();
-    let epoch_before = crate::handlers::modem_read_cache_epoch(&ctx.app);
-    let Ok((tuning, phy)) = read_tuning_snapshot(&ctx.app).await else {
-        return bad_gateway("AT queue error", Vec::new());
-    };
-    *ctx.app.tuning_cache.write().await = Some((tuning.clone(), phy.clone(), Instant::now()));
-    crate::handlers::radio_cache(&ctx.app, |c| {
-        if c.read_epoch == epoch_before {
+    let epoch_before = crate::handlers::modem_read_cache_epoch(app);
+    let (tuning, phy) = read_tuning_snapshot(app).await?;
+    let mut slot = app.tuning_cache.write().await;
+    // A write that landed during the read invalidated what was just read.
+    let still_current = crate::handlers::radio_cache(app, |c| {
+        let same = c.read_epoch == epoch_before;
+        if same {
             c.tuning_epoch = epoch_before;
         }
+        same
     });
+    if still_current {
+        *slot = Some((tuning.clone(), phy.clone(), Instant::now()));
+    }
+    drop(slot);
+    Ok((tuning, phy, false))
+}
+
+pub async fn get_tuning(State(ctx): State<HttpCtx>, Query(q): Query<TuningQuery>) -> Response {
+    let Ok((tuning, phy, cached)) = tuning_for_read(&ctx.app, q.refresh.unwrap_or(0) != 0).await else {
+        return bad_gateway("AT queue error", Vec::new());
+    };
     Json(serde_json::json!({
         "status": "ok",
         "tuning": tuning,
         "phy": phy,
-        "cached": false,
+        "cached": cached,
         "trial": trial_coverage(),
     }))
     .into_response()

@@ -153,22 +153,40 @@ export async function apiFetch<T = unknown>(path: string, options: ApiRequestOpt
   return executeFetch<T>(path, options);
 }
 
+/** Text and file downloads: the same session, error text and TOTP step-up handling as JSON calls. */
+async function fetchRaw(path: string, options: ApiRequestOptions): Promise<Response> {
+  const { skipAuthRedirect, skipTotpPrompt, skipConfirmPrompt: _c, skipFailoverPrompt: _f, totpCode, headers: extra, ...rest } = options;
+  const headers = new Headers(extra);
+  headers.set("X-QM-CSRF", useAuthStore.getState().csrfToken || "1");
+  if (totpCode) headers.set("X-CellCore-Totp", totpCode);
+  const res = await fetch(path, { credentials: "same-origin", cache: "no-store", ...rest, headers });
+  if (res.ok) return res;
+  if (res.status === 401 && !skipAuthRedirect) {
+    useWsStore.getState().disconnect();
+    useAuthStore.getState().clearAuth();
+    if (window.location.hash !== "#/login") window.location.hash = "#/login";
+    throw new ApiError(401, "Session expired");
+  }
+  let data: Record<string, unknown> | undefined;
+  try {
+    data = (await res.json()) as Record<string, unknown>;
+  } catch {
+    /* not a JSON error body */
+  }
+  if (res.status === 403 && data?.error === "totp_required" && !skipTotpPrompt && !totpCode) {
+    const code = await useTotpStore.getState().requestCode(path, typeof data.message === "string" ? data.message : undefined);
+    if (code) return fetchRaw(path, { ...options, totpCode: code, skipTotpPrompt: true });
+  }
+  const msg = typeof data?.error === "string" ? data.error : typeof data?.message === "string" ? data.message : `HTTP ${res.status} (${path})`;
+  throw new ApiError(res.status, msg, data);
+}
+
 export async function apiFetchText(path: string, options: ApiRequestOptions = {}): Promise<string> {
-  const { csrfToken } = useAuthStore.getState();
-  const headers = new Headers(options.headers);
-  headers.set("X-QM-CSRF", csrfToken || "1");
-  const res = await fetch(path, { credentials: "same-origin", cache: "no-store", ...options, headers });
-  if (!res.ok) throw new ApiError(res.status, `HTTP ${res.status} (${path})`);
-  return res.text();
+  return (await fetchRaw(path, options)).text();
 }
 
 export async function apiFetchBlob(path: string, options: ApiRequestOptions = {}): Promise<Blob> {
-  const { csrfToken } = useAuthStore.getState();
-  const headers = new Headers(options.headers);
-  headers.set("X-QM-CSRF", csrfToken || "1");
-  const res = await fetch(path, { credentials: "same-origin", cache: "no-store", ...options, headers });
-  if (!res.ok) throw new ApiError(res.status, `HTTP ${res.status} (${path})`);
-  return res.blob();
+  return (await fetchRaw(path, options)).blob();
 }
 
 export function apiPostJson<T = unknown>(path: string, body: unknown = {}, options: ApiRequestOptions = {}): Promise<T> {

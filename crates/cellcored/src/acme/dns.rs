@@ -982,6 +982,61 @@ fn first_cred<'a>(creds: &'a HashMap<String, String>, keys: &[&str]) -> Option<&
     })
 }
 
+/// Credential keys that hold a secret sent to (or keyed for) the server that
+/// [`destination`] names.
+const DESTINATION_SECRETS: &[&str] = &["apiToken", "token", "bearerToken", "tsigSecret"];
+
+/// What decides which server receives the secrets of a self-hosted provider:
+/// its address plus the TLS name and CA it is authenticated by. `None` for the
+/// public providers, whose endpoints are compiled in.
+fn destination(provider: DnsProvider, creds: &HashMap<String, String>) -> Option<Vec<String>> {
+    let get = |keys: &[&str]| first_cred(creds, keys).unwrap_or_default().to_string();
+    let origin = |keys: &[&str]| {
+        let raw = get(keys);
+        crate::obs::config::url_origin(&raw).map_or(raw, |(s, h, p)| format!("{s}://{h}:{p}"))
+    };
+    match provider {
+        DnsProvider::Webhook => Some(vec![origin(&["url"])]),
+        DnsProvider::Rfc2136 => Some(vec![get(&["server"]).to_ascii_lowercase()]),
+        DnsProvider::Zonecore => Some(vec![
+            origin(&["apiUrl", "endpoint", "url"]),
+            get(&["tlsSni", "tls_sni", "sni"]).to_ascii_lowercase(),
+            get(&["caPem", "ca_pem"]),
+            get(&["caPemPath", "ca_pem_path"]),
+        ]),
+        _ => None,
+    }
+}
+
+/// Merge `update` (blank values mean "keep") into stored credentials.
+///
+/// Stored secrets do not follow a changed destination: the request must carry
+/// the secret again, and stored ones it did not replace are dropped (an alias
+/// such as `token` next to a new `apiToken` could otherwise still be sent).
+pub(super) fn merge_credentials(
+    provider: DnsProvider,
+    stored: &HashMap<String, String>,
+    update: HashMap<String, String>,
+) -> Result<HashMap<String, String>, String> {
+    let update: HashMap<String, String> = update
+        .into_iter()
+        .map(|(k, v)| (k, v.trim().to_string()))
+        .filter(|(_, v)| !v.is_empty())
+        .collect();
+    let mut merged = stored.clone();
+    merged.extend(update.clone());
+    if destination(provider, stored) != destination(provider, &merged) {
+        let has_secret = |c: &HashMap<String, String>| first_cred(c, DESTINATION_SECRETS).is_some();
+        if has_secret(stored) && !has_secret(&update) {
+            return Err("The DNS server address, TLS name or CA changed: enter the DNS credential again \
+                        (the stored one is not sent to another server)"
+                .into());
+        }
+        merged.retain(|k, _| !DESTINATION_SECRETS.contains(&k.as_str()) || update.contains_key(k));
+    }
+    Ok(merged)
+}
+
 fn parse_https_authority(endpoint: &str) -> Result<(&str, u16, &str), String> {
     let rest = endpoint
         .trim()
@@ -1350,5 +1405,40 @@ mod tests {
         creds.insert("apiUrl".into(), "https://zonecore.achva.casa:8443".into());
         creds.insert("tlsSni".into(), "other.achva.casa".into());
         assert!(zonecore_build_request(&creds, "a.achva.casa", "_acme-challenge.a.achva.casa", "v", None, false).is_err());
+    }
+
+    #[test]
+    fn stored_credentials_never_follow_a_changed_destination() {
+        let map = |kv: &[(&str, &str)]| -> HashMap<String, String> {
+            kv.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        };
+        let zc = map(&[("apiUrl", "https://10.0.0.2:8443"), ("token", "s3cret"), ("zone", "a.example")]);
+        for moved in [
+            ("apiUrl", "https://evil.example:8443"),
+            ("apiUrl", "https://10.0.0.2:9443"),
+            ("tlsSni", "evil.example"),
+            ("sni", "evil.example"),
+            ("caPem", "-----BEGIN CERTIFICATE-----"),
+            ("ca_pem_path", "/tmp/evil.pem"),
+        ] {
+            let e = merge_credentials(DnsProvider::Zonecore, &zc, map(&[moved, ("apiToken", " ")])).unwrap_err();
+            assert!(e.contains("enter the DNS credential again") && !e.contains("s3cret"), "{moved:?}: {e}");
+        }
+        // Supplying a secret under another alias must not leave the stored one behind.
+        let m = merge_credentials(DnsProvider::Zonecore, &zc, map(&[("apiUrl", "https://evil.example"), ("bearerToken", "x")])).unwrap();
+        assert!(!m.values().any(|v| v == "s3cret"), "{m:?}");
+        // Same server (path, case and default port aside), or other settings: kept.
+        for same in [("apiUrl", "https://10.0.0.2:8443/base"), ("zone", "b.example"), ("apiUrl", "")] {
+            assert_eq!(merge_credentials(DnsProvider::Zonecore, &zc, map(&[same])).unwrap()["token"], "s3cret", "{same:?}");
+        }
+        let wh = map(&[("url", "https://hook.example/dns"), ("bearerToken", "s3cret")]);
+        assert!(merge_credentials(DnsProvider::Webhook, &wh, map(&[("url", "https://evil.example/dns")])).is_err());
+        assert!(merge_credentials(DnsProvider::Webhook, &wh, map(&[("url", "https://HOOK.example:443/v2")])).is_ok());
+        let kn = map(&[("server", "10.0.0.3:53"), ("tsigSecret", "czNjcmV0")]);
+        assert!(merge_credentials(DnsProvider::Rfc2136, &kn, map(&[("server", "192.0.2.9:53")])).is_err());
+        // First setup, and providers with a fixed endpoint, are unaffected.
+        assert!(merge_credentials(DnsProvider::Zonecore, &map(&[]), zc.clone()).is_ok());
+        let cf = map(&[("apiToken", "s3cret")]);
+        assert_eq!(merge_credentials(DnsProvider::Cloudflare, &cf, map(&[("zoneId", "z")])).unwrap()["apiToken"], "s3cret");
     }
 }

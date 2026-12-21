@@ -6,6 +6,7 @@ import { exitSafeMode, getCellularCapabilities, logoutSession, refreshModem } fr
 import { NAV } from "@/lib/nav";
 import { cn } from "@/lib/utils";
 import { useAuthStore } from "@/stores/auth-store";
+import { DOCK_ROUTES, useDockStore } from "@/stores/dock-store";
 import { useGatewayStore } from "@/stores/gateway-store";
 import { useObsStore } from "@/stores/obs-store";
 import { useReconnectStore } from "@/stores/reconnect-store";
@@ -15,7 +16,7 @@ import { useToastStore } from "@/stores/toast-store";
 import { useWsStore } from "@/stores/ws-store";
 import { CommandIntentPalette } from "./CommandIntentPalette";
 import { CommitConfirmBanner } from "./CommitConfirmBanner";
-import { ConsolePillTray, type TrayTab } from "./ConsolePillTray";
+import { ConsoleDock } from "./console/ConsoleDock";
 import { FailoverOverrideSheet } from "./FailoverOverrideSheet";
 import { StatusPill } from "./OrbitalPrimitives";
 import { TotpStepUpSheet } from "./TotpStepUpSheet";
@@ -38,8 +39,6 @@ export function OrbitalShell({ route, children }: { route: Section; children: Re
   const routeSub = useRouteStore((s) => s.sub);
 
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const [trayOpen, setTrayOpen] = useState(false);
-  const [trayTab, setTrayTab] = useState<TrayTab>("at");
 
   const capsQ = useQuery({
     queryKey: ["cellular-capabilities"],
@@ -49,18 +48,9 @@ export function OrbitalShell({ route, children }: { route: Section; children: Re
   });
 
   useEffect(() => {
-    if (route !== "/" || !routeSub) return;
-    if (routeSub === "tray-at") { setTrayTab("at"); setTrayOpen(true); }
-    else if (routeSub === "tray-events") { setTrayTab("events"); setTrayOpen(true); }
-    else if (routeSub === "tray-speedtest") { setTrayTab("speedtest"); setTrayOpen(true); }
-    else if (routeSub === "tray-diag") { setTrayTab("diag"); setTrayOpen(true); }
+    const tool = route === "/" && routeSub ? DOCK_ROUTES[routeSub] : undefined;
+    if (tool) useDockStore.getState().show(tool);
   }, [route, routeSub]);
-
-  useEffect(() => {
-    if (trayOpen && trayTab === "events") {
-      void useObsStore.getState().load();
-    }
-  }, [trayOpen, trayTab]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -279,33 +269,21 @@ export function OrbitalShell({ route, children }: { route: Section; children: Re
         </div>
       </header>
 
-      {/* Main Studio Canvas with mobile clearance for bottom ConsolePillTray */}
+      {/* Main Studio Canvas ; its bottom padding follows the console dock */}
       <main
         id="main-content"
-        className={cn(
-          "mx-auto max-w-[1600px] px-2 sm:px-4",
-          route === "/aim" ? "pt-3 pb-20 sm:pt-4 sm:pb-24" : "pt-4 pb-32 sm:pb-24"
-        )}
+        className={cn("og-main mx-auto max-w-[1600px] px-2 sm:px-4", route === "/aim" ? "og-main-tight pt-3 sm:pt-4" : "pt-4")}
       >
         {children}
       </main>
 
-      {/* Persistent 52px Collapsible ConsolePillTray (Glass island #3) */}
-      <ConsolePillTray
-        open={trayOpen}
-        activeTab={trayTab}
-        onToggle={() => setTrayOpen((v) => !v)}
-        onSelectTab={(t) => setTrayTab(t)}
-      />
+      {/* Bottom console dock (Glass island #3) */}
+      <ConsoleDock />
 
       {/* Right-hand Command Intent Palette & Global TOTP Step-Up Sheet */}
       <CommandIntentPalette
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}
-        onOpenTray={(t) => {
-          setTrayTab(t);
-          setTrayOpen(true);
-        }}
       />
       <TotpStepUpSheet />
       <FailoverOverrideSheet />

@@ -1548,6 +1548,15 @@ fn export_wants_secrets(q: &ExportQuery) -> bool {
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
 
+/// Whether a raw export query string asks for raw secrets, read with the same
+/// extractor as the handler so no encoding can make the two disagree. A query
+/// the handler would reject counts as asking.
+pub(crate) fn export_query_wants_secrets(query: Option<&str>) -> bool {
+    let Some(q) = query else { return false };
+    let Ok(uri) = format!("/?{q}").parse::<axum::http::Uri>() else { return true };
+    Query::<ExportQuery>::try_from_uri(&uri).map_or(true, |Query(q)| export_wants_secrets(&q))
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportQuery {

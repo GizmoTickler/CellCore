@@ -12,6 +12,8 @@ export interface TotpStatusResponse {
   enrolledAt: number | null;
   stepUpActive: boolean;
   stepUpTtlSecs: number;
+  /** Seconds until another code is looked at after too many wrong ones; 0 when not locked. */
+  lockedForSecs?: number;
 }
 
 export interface TotpSetupResponse {
@@ -28,10 +30,10 @@ export const loginSession = (password: string) =>
   apiPostJson<AuthStateResponse>("/api/v1/auth/login", { password }, { skipAuthRedirect: true });
 export const logoutSession = () => apiPostJson<Record<string, unknown>>("/api/v1/auth/logout", {}, { skipAuthRedirect: true });
 export const changePassword = (body: { currentPassword: string; newPassword: string }) =>
-  apiPostJson<Record<string, unknown>>("/api/v1/system/password", body);
+  apiPostJson<{ status?: string; revokedTokens?: number; tokenRevocationPersisted?: boolean; warning?: string }>("/api/v1/system/password", body);
 
 export const getTotpStatus = () => apiFetch<TotpStatusResponse>("/api/v1/auth/totp/status");
-export const setupTotp = (body: { algorithm?: "SHA1" | "SHA256" } = {}) =>
+export const setupTotp = (body: { algorithm?: "SHA1" | "SHA256"; issuer?: string; account?: string } = {}) =>
   apiPostJson<TotpSetupResponse>("/api/v1/auth/totp/setup", body);
 export const verifyTotp = (code: string) =>
   apiPostJson<{

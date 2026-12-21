@@ -57,14 +57,14 @@ Download the installer, verify its SHA-256 checksum, then run it. Do not pipe it
 
 ```sh
 curl -fsSLo /tmp/install.sh https://raw.githubusercontent.com/GizmoTickler/CellCore/main/install.sh
-echo "870f950b77df53f557538b34d03a599bd951f615831c50da34d58fa562bfdd7c  install.sh" | (cd /tmp && sha256sum -c -) && sh /tmp/install.sh
+echo "41665e247f1ed06d3e16d05ef00884298a170b17532bb51a075ff06a065086e2  install.sh" | (cd /tmp && sha256sum -c -) && sh /tmp/install.sh
 ```
 
 The SHA-256 above is that of `install.sh` in this commit (CI fails when they differ); each release's notes carry the same value. To install a specific release, replace `main` in the URL with its tag (e.g. `v5.5.0-1`) and use the hash from that release's notes.
 
 > **External network calls:** Built-in speed tests contact Cloudflare/M-Lab endpoints on demand, Tower Finder queries `opencellid.org` / `beacondb.net` with serving cell IDs when invoked, and the signed-feed OTA checker polls the configured feed manifest every 6 hours. See [`docs/API.md`](docs/API.md) for the HTTP API contract and stability policy.
 
-`install.sh` trusts nothing it downloads. On `opkg` targets it writes the embedded CellCore feed public key, turns on `option check_signature`, verifies `Packages.sig` with `usign`, installs the exact SHA-256-pinned `.ipk`, waits for `cellcored` to report healthy, and stages the rescue copy under `/etc/cellcore-rescue/`. On Yocto OpenLinux (`systemd` / `SysVinit`) targets without `opkg`, use the signed universal bundle (`cellcore-<ver>-aarch64-musl.tar.gz`) via `install.sh` or `cellctl upgrade --bundle`.
+`install.sh` trusts nothing it downloads. On `opkg` targets it writes the embedded CellCore feed public key, turns on `option check_signature`, verifies `Packages.sig` with `usign`, installs the exact SHA-256-pinned `.ipk`, waits for `cellcored` to report healthy, and stages the rescue copy under `/etc/cellcore-rescue/`. On Yocto OpenLinux (`systemd` / `SysVinit`) targets without `opkg`, use the signed universal bundle (`cellcore-<ver>-aarch64-musl.tar.gz`) via `install.sh` or `cellctl upgrade --bundle`: the archive must hold exactly the files and symlinks its signed `manifest.json` lists, with matching SHA-256 hashes, and a downloaded bundle must be the version the signed index offers. Without `usign`, `install.sh --bundle` needs `CELLCORE_BUNDLE_SHA256` set to the hash of the bundle file.
 
 - **Feed key id (fingerprint):** `14647e6bee9674ba`
 - **Public key:** `RWQUZH5r7pZ0ulLC3JfaotxtUoYnUmTrN5IzN8RmZXI1xGURn1z+EKfl`

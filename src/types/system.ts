@@ -138,6 +138,9 @@ export interface SmsMessage {
   totalParts: number;
   receivedParts: number;
   rawPdu?: string;
+  /** `uim` (SIM) or `nv` (modem); a delete sends it back so the right copy goes. */
+  storage?: string;
+  transport?: string;
 }
 
 export interface BootstrapPayload {
@@ -366,4 +369,105 @@ export interface FirmwareAbSwitchRequest {
   reboot?: boolean;
   force?: boolean;
   confirm?: string;
+}
+
+/* ───────── Vault sheets (handlers/diagnostics.rs, tokens.rs, audit.rs, hardening.rs, appbackup.rs) ───────── */
+
+export interface LinkwatchResponse {
+  enabled: boolean;
+  config: {
+    pingTarget: string;
+    pingInterval: number;
+    pingFailures: number;
+    maxRetries: number;
+    connectionRefresh: boolean;
+    autoSimFailover: boolean;
+    preferredSimSlot: number;
+    simFailbackMins: number;
+    highLatencyMonitoring: boolean;
+    latencyCeiling: number;
+  };
+  /** `status`: idle, healthy, degraded, failing, recovering, cooldown. `timestamp` is unix seconds. */
+  runtime: { status: string; message: string; retry: number; currentLatency: number; timestamp: number };
+}
+
+export interface ApiTokenInfo {
+  id: string;
+  name: string;
+  kind: "read" | "rw";
+  createdAt: number;
+  expiresAt: number | null;
+  expired: boolean;
+  lastUsedAt: number | null;
+  lastUsedIp: string | null;
+}
+
+export interface ModemSecrets {
+  imei: string;
+  iccid: string;
+  imsi: string;
+  phoneNumber: string;
+  previousImei: string | null;
+}
+
+export interface SecurityCheck {
+  id: string;
+  title: string;
+  status: "pass" | "warn" | "fail" | "unknown";
+  detail: string;
+  fixAction?: string;
+}
+
+export interface SecurityAuditReport {
+  scorePct: number;
+  passed: number;
+  total: number;
+  checks: SecurityCheck[];
+  /** Never applied by `harden_all`; each needs its own request. */
+  optInActions: string[];
+}
+
+export interface AuditEntry {
+  id: number;
+  ts: number;
+  kind: "http" | "event";
+  method: string;
+  route: string;
+  status: number;
+  peer: string;
+  auth: string;
+  tokenName?: string;
+  summary: string;
+}
+
+export interface AuditResponse {
+  entries: AuditEntry[];
+  retained: number;
+  authFailures: Array<{ peer: string; count: number; firstTs: number; lastTs: number; lastRoute: string }>;
+  authFailuresOther: number;
+  tokenReads: Array<{ tokenName: string; count: number; errors: number; firstTs: number; lastTs: number; lastRoute: string; lastPeer: string }>;
+}
+
+export interface AdminProcess {
+  pid: number;
+  ppid: number;
+  name: string;
+  cmd: string;
+  user: string | null;
+  state: string;
+  threads: number;
+  cpu: number;
+  rssKb: number;
+  mem: number;
+  starttime: number;
+  kernel: boolean;
+  guard: "none" | "critical" | "blocked";
+}
+
+export interface AdminProcessesResponse {
+  processes: AdminProcess[];
+  cpus: number;
+  memTotalKb: number;
+  memAvailableKb: number;
+  load: string[];
 }

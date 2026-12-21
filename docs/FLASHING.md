@@ -96,7 +96,7 @@ Remove `--dry-run` to execute: verifies both zips → captures/verifies NV 550 `
 
 Once running dual-slot firmware (`ab_dual_slot=1`) with CellCore installed, flash future modem firmware releases over SSH (`cellctl firmware-flash`) or **Vault & OS › A/B Firmware** (`/api/v1/system/firmware-ab/*`, strictly browser-session-only) directly to the inactive slot (`_a` or `_b`) with readback verification and automatic slot rollback safety:
 
-1. `POST /api/v1/system/firmware-ab/upload` or `.../inspect { path, scope }` returns the verified `packageSha256`.
+1. `POST /api/v1/system/firmware-ab/upload` or `.../inspect { path, scope }` returns the verified `packageSha256`. An upload may take up to 5 minutes (about 0.9 MB/s for a 250 MiB package).
 2. `POST /api/v1/system/firmware-ab/flash` requires matching `sha256` plus typed confirmation `confirm: "FLASH _b"` (or `"FLASH _b WITH OVERRIDES"` when `scope: "full"` or overrides are requested; returns HTTP `428` otherwise).
 3. `POST /api/v1/system/firmware-ab/switch` with `force: true` requires `confirm: "FORCE SWITCH _b"`.
 4. When RFC 6238 TOTP MFA is enabled (`docs/API_TOKENS.md`), `flash` and `switch` additionally require `X-CellCore-Totp` step-up verification.

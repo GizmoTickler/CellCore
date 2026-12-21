@@ -56,7 +56,7 @@ Service supervisors (`procd`, `systemd`, `SysVinit` respawn) restart `cellcored`
 ### Step-Up MFA & Typed Phrase Interlocks
 
 - Destructive operations require explicit typed phrases (`HTTP 428` `confirm` contract rendered inside `InspectorSheet`, never hardcoded client constants).
-- When RFC 6238 TOTP MFA is enabled (`docs/API_TOKENS.md`), `POST /api/v1/modem/imei`, `POST /api/v1/modem/at`, `POST /api/v1/system/firmware-ab/{flash,switch}`, and `POST /api/v1/system/factory-reset` additionally require `X-CellCore-Totp` step-up verification.
+- When RFC 6238 TOTP MFA is enabled (`docs/API_TOKENS.md`), `POST /api/v1/modem/imei`, `POST /api/v1/modem/at`, `POST /api/v1/system/firmware-ab/{flash,switch}`, `POST /api/v1/system/ota`, and the routes that grant root or remote access (listed there) additionally require `X-CellCore-Totp` step-up verification.
 
 ---
 

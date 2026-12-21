@@ -68,7 +68,7 @@ DNS-01 challenges work behind carrier CGNAT, private APN slices, and `wan-mgmt-l
 | `rfc2136` | Pure-Rust UDP/TCP DNS UPDATE wire framing + HMAC-SHA256 TSIG (Knot DNS, BIND, PowerDNS) |
 | `webhook` | Authenticated HTTPS `POST` / `DELETE` JSON webhook |
 
-DNS provider credentials are persisted `0600` in `/etc/cellcore/acme.json` and redacted on every `GET` response.
+DNS provider credentials are persisted `0600` in `/etc/cellcore/acme.json` and redacted on every `GET` response. Through the API, changing where a self-hosted provider's credential is sent (address, TLS name, or CA) requires sending the credential again ([`API.md`](API.md)).
 
 ```sh
 cellctl acme config \

@@ -94,7 +94,7 @@ async function measureScreen(page: import("@playwright/test").Page) {
         occluded,
       };
     });
-    const trayHeader = document.querySelector<HTMLElement>('button[aria-label*="Tray"]')?.parentElement?.parentElement;
+    const trayHeader = document.querySelector<HTMLElement>('[data-testid="console-dock-bar"]');
     const trayMetrics = trayHeader
       ? { scrollWidth: trayHeader.scrollWidth, clientWidth: trayHeader.clientWidth }
       : null;
@@ -218,19 +218,19 @@ for (const theme of ["dark", "light"] as const) {
       auditRecords.push({ screen: `${slug}-desktop-${theme}`, ...m });
     }
 
-    // Expanded ConsolePillTray + CommandIntentPalette InspectorSheet + Firewall drawer in dark mode
+    // Expanded ConsoleDock + CommandIntentPalette InspectorSheet + Firewall drawer in dark mode
     if (theme === "dark") {
       await page.evaluate(() => {
         window.location.hash = "#/";
       });
       await page.waitForTimeout(400);
-      await page.getByRole("button", { name: /Expand AT & RF Tray/i }).click();
+      await page.getByRole("button", { name: "Open console" }).click();
       await page.waitForTimeout(300);
       await assertAxeZero(page, "tray-expanded-desktop-dark");
       const trayM = await measureScreen(page);
       expect(trayM.blurCount).toBeLessThanOrEqual(5);
       await page.screenshot({ path: join(EVIDENCE_DIR, "tray-expanded-desktop-2x-dark.png") });
-      await page.getByRole("button", { name: /Collapse Tray/i }).click();
+      await page.getByRole("button", { name: "Close console" }).click();
 
       await page.getByRole("button", { name: /Open command palette/i }).click();
       await page.waitForTimeout(300);
@@ -318,12 +318,12 @@ for (const theme of ["dark", "light"] as const) {
         expect(link.occluded, `Mobile tab ${link.label} not occluded on ${slug}`).toBe(false);
       }
 
-      // Assert collapsed ConsolePillTray has zero horizontal clipping
-      expect(m.trayMetrics, `ConsolePillTray rendered on ${slug}`).not.toBeNull();
+      // Assert collapsed ConsoleDock has zero horizontal clipping
+      expect(m.trayMetrics, `ConsoleDock rendered on ${slug}`).not.toBeNull();
       if (m.trayMetrics) {
         expect(
           m.trayMetrics.scrollWidth,
-          `ConsolePillTray non-clipping on mobile ${slug} (${theme})`
+          `ConsoleDock non-clipping on mobile ${slug} (${theme})`
         ).toBeLessThanOrEqual(m.trayMetrics.clientWidth + 1);
       }
 

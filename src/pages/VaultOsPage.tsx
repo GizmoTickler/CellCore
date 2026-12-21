@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import {
   Activity,
   Archive,
@@ -15,7 +15,6 @@ import {
   Wrench,
 } from "lucide-react";
 import {
-  applySecurityHarden,
   getAcmeStatus,
   getApiTokens,
   getAuditLog,
@@ -34,9 +33,11 @@ import { QueryErrorBanner } from "@/components/ui";
 import { MetricTile, StatusPill, StudioCard, StudioSplit } from "@/components/shell/OrbitalPrimitives";
 import { useGatewayStore } from "@/stores/gateway-store";
 import { useSubRoute } from "@/stores/route-store";
-import { useToastStore } from "@/stores/toast-store";
+import type { SecurityAuditReport } from "@/types/system";
 import { AdminOsSheets, type AdminOsSheetMode } from "./vault/AdminOsSheets";
 import { FirmwareOtaSheet, type FirmwareSheetTab } from "./vault/FirmwareOtaSheet";
+import { OTA_STATE, slotName } from "./vault/firmware-words";
+import { HardeningCard } from "./vault/HardeningCard";
 import { SiliconToolsPanel } from "./vault/SiliconToolsPanel";
 import { VaultInspectorSheets, type VaultSheetMode } from "./vault/VaultInspectorSheets";
 
@@ -47,15 +48,12 @@ const s = (v: unknown, fb = NO_DATA): string => (typeof v === "string" && v.trim
 const n = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
 
 export function VaultOsPage() {
-  const qc = useQueryClient();
-  const push = useToastStore((st) => st.push);
   const openWizard = useGatewayStore((st) => st.openWizard);
   const [subRoute] = useSubRoute(
     "/appliance",
     ["overview", "ota", "ab", "acme", "totp", "tokens", "security", "identity", "linkwatch", "alerts", "sms", "audit", "backup", "os", "admin", "prefs"] as const,
     "overview"
   );
-  const [busy, setBusy] = useState<string | null>(null);
   const [fwTab, setFwTab] = useState<FirmwareSheetTab | null>(null);
   const [vaultSheet, setVaultSheet] = useState<VaultSheetMode | null>(null);
   const [adminSheet, setAdminSheet] = useState<AdminOsSheetMode | null>(null);
@@ -75,7 +73,7 @@ export function VaultOsPage() {
     else if (subRoute === "admin") setAdminSheet("openwrt");
   }, [subRoute]);
 
-  const secQ = useQuery({ queryKey: ["security-audit"], queryFn: () => getSecurityAudit<Rec>() });
+  const secQ = useQuery({ queryKey: ["security-audit"], queryFn: () => getSecurityAudit<{ audit: SecurityAuditReport }>() });
   const fwQ = useQuery({ queryKey: ["firmware-ab"], queryFn: () => getFirmwareAbStatus() });
   const otaQ = useQuery({ queryKey: ["system-ota"], queryFn: () => getSystemOta() });
   const acmeQ = useQuery({ queryKey: ["acme-status"], queryFn: () => getAcmeStatus<Rec>() });
@@ -88,162 +86,80 @@ export function VaultOsPage() {
   const safeQ = useQuery({ queryKey: ["sys-safemode"], queryFn: () => getSafeMode<Rec>() });
   const audQ = useQuery({ queryKey: ["audit-log-summary"], queryFn: () => getAuditLog<Rec>("?limit=5") });
 
-  const audit = rec(secQ.data?.audit ?? secQ.data);
-  const checks = arr(audit.checks);
-  const passed = n(audit.passed) ?? 0;
-  const total = n(audit.total) ?? checks.length;
-  const scorePct = n(audit.scorePct) ?? (total > 0 ? Math.round((passed / total) * 100) : 0);
-
   const fw = fwQ.data;
   const activeCert = rec(acmeQ.data?.activeCert ?? acmeQ.data?.cert);
   const internals = rec(intQ.data);
   const safeMode = rec(safeQ.data);
 
-  const harden = async (action: string, label: string) => {
-    setBusy(action);
-    try {
-      await applySecurityHarden({ action });
-      push(`${label} applied`, "success");
-      void qc.invalidateQueries({ queryKey: ["security-audit"] });
-    } catch (e) {
-      push("Hardening failed", "error", e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(null);
-    }
-  };
+  const slotState = (slot: string) => (!fw?.activeSlot ? NO_DATA : fw.activeSlot === slot ? "Active" : "Standby");
+  const bootable = (bad: boolean | null | undefined) => (bad == null ? "Boot state unknown" : bad ? "Unbootable" : "Bootable");
 
   const mainCol = (
     <>
-      <QueryErrorBanner title="Security posture unavailable" error={secQ.error} onRetry={() => void secQ.refetch()} />
+      <HardeningCard report={secQ.data?.audit} error={secQ.error} loading={secQ.isLoading} onRetry={() => void secQ.refetch()} />
 
       <StudioCard
-        title="Appliance Hardening Posture"
-        subtitle="11-check embedded security baseline (TLS, auth, SSH, firewall, tokens, secrets)"
+        title="Firmware and updates"
+        subtitle="Two modem firmware slots, and signed CellCore updates"
         badge={
-          <StatusPill tone={scorePct === 100 ? "good" : scorePct >= 75 ? "warn" : "bad"} dot>
-            <span className="tabular">
-              {passed}/{total || 11} ({scorePct}%)
-            </span>
-          </StatusPill>
-        }
-        action={
-          <button
-            type="button"
-            disabled={busy != null || scorePct === 100}
-            onClick={() => void harden("recommended", "Recommended hardening")}
-            className="og-btn og-btn-primary og-btn-sm"
-          >
-            <ShieldCheck className="h-3.5 w-3.5" aria-hidden />
-            {busy === "recommended" ? "Hardening…" : "Harden Recommended"}
-          </button>
-        }
-      >
-        <div className="grid min-h-[260px] grid-cols-1 gap-2 sm:grid-cols-2">
-          {secQ.isLoading && checks.length === 0
-            ? Array.from({ length: 8 }).map((_, i) => (
-                <div key={i} className="h-[62px] rounded-xl border border-rule bg-raised/40" aria-hidden />
-              ))
-            : checks.map((c) => {
-            const id = s(c.id);
-            const status = s(c.status, "warn");
-            const fix = typeof c.fixAction === "string" && c.fixAction ? c.fixAction : null;
-            return (
-              <div key={id} className="flex items-start justify-between gap-2 rounded-xl border border-rule bg-raised/60 p-2.5 text-xs">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-1.5">
-                    <StatusPill tone={status === "pass" ? "good" : status === "fail" ? "bad" : status === "unknown" ? "neutral" : "warn"}>
-                      {status.toUpperCase()}
-                    </StatusPill>
-                    <span className="truncate font-semibold text-ink">{s(c.title)}</span>
-                  </div>
-                  <p className="mt-1 text-[11px] text-muted">{s(c.detail)}</p>
-                </div>
-                {fix && status !== "pass" && (
-                  <button
-                    type="button"
-                    disabled={busy != null}
-                    onClick={() => void harden(fix, s(c.title))}
-                    className="og-btn og-btn-sm shrink-0"
-                  >
-                    Fix
-                  </button>
-                )}
-              </div>
-            );
-          })}
-        </div>
-      </StudioCard>
-
-      <StudioCard
-        title="SDX75 A/B Firmware Banks & Signed OTA"
-        subtitle="22-partition SLOT-A / SLOT-B UBIFS images & Ed25519-signed standalone bundle & OTA feed"
-        badge={
-          <StatusPill tone={fw?.trialBootActive ? "warn" : "good"} dot mono>
-            {fw?.activeSlot ? `ACTIVE ${fw.activeSlot.toUpperCase()}` : "SLOT N/A"}
+          <StatusPill tone={fw?.trialBootActive ? "warn" : fw?.activeSlot ? "good" : "neutral"} dot>
+            {fw?.trialBootActive ? "Trial boot" : fw?.activeSlot ? `Slot ${slotName(fw.activeSlot)} active` : NO_DATA}
           </StatusPill>
         }
         action={
           <div className="flex items-center gap-1.5">
             <button type="button" onClick={() => setFwTab("ab")} className="og-btn og-btn-sm">
               <HardDrive className="h-3.5 w-3.5" aria-hidden />
-              A/B Flash
+              Modem firmware
             </button>
             <button type="button" onClick={() => setFwTab("ota")} className="og-btn og-btn-primary og-btn-sm">
-              OTA &amp; Packages
+              CellCore update
             </button>
           </div>
         }
       >
         <QueryErrorBanner title="Firmware A/B status unavailable" error={fwQ.error} onRetry={() => void fwQ.refetch()} className="mb-3" />
         <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+          <MetricTile label="Slot A" value={slotState("_a")} hint={bootable(fw?.slotAUnbootable)} tone={fw?.slotAUnbootable ? "bad" : fw?.activeSlot === "_a" ? "good" : "neutral"} />
+          <MetricTile label="Slot B" value={slotState("_b")} hint={bootable(fw?.slotBUnbootable)} tone={fw?.slotBUnbootable ? "bad" : fw?.activeSlot === "_b" ? "good" : "neutral"} />
+          <MetricTile label="A/B partitions" value={fw?.abBaseCount ?? NO_DATA} hint={`${fw?.totalMtds ?? NO_DATA} in total`} />
           <MetricTile
-            label="SLOT-A"
-            value={fw?.activeSlot === "_a" ? "Active" : "Standby"}
-            hint={fw?.slotAUnbootable ? "Unbootable" : "Bootable"}
-            tone={fw?.slotAUnbootable ? "bad" : fw?.activeSlot === "_a" ? "good" : "neutral"}
-          />
-          <MetricTile
-            label="SLOT-B"
-            value={fw?.activeSlot === "_b" ? "Active" : "Standby"}
-            hint={fw?.slotBUnbootable ? "Unbootable" : "Bootable"}
-            tone={fw?.slotBUnbootable ? "bad" : fw?.activeSlot === "_b" ? "good" : "neutral"}
-          />
-          <MetricTile label="A/B Partitions" value={fw?.abBaseCount ?? 22} hint={`${fw?.totalMtds ?? 0} total MTDs`} />
-          <MetricTile
-            label="OTA Feed"
-            value={s(otaQ.data?.availableVersion ?? otaQ.data?.installedVersion ?? otaQ.data?.daemonVersion, "Up to date")}
+            label="CellCore"
+            value={otaQ.data?.installedVersion ?? otaQ.data?.daemonVersion ?? NO_DATA}
+            hint={otaQ.data ? OTA_STATE[otaQ.data.state]?.label ?? otaQ.data.state : NO_DATA}
+            tone={otaQ.data?.updateAvailable ? "accent" : "neutral"}
             mono
           />
         </div>
       </StudioCard>
 
-      <StudioCard title="Identity, Certificates, Tokens & Alerts" subtitle="GTS/ZoneCore ACME, RFC 6238 TOTP MFA, scoped tokens, LinkWatch & SMS">
+      <StudioCard title="Identity, Certificates, Tokens & Alerts" subtitle="HTTPS, two-step verification, API access, link recovery and messages">
         <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
           <button type="button" onClick={() => setVaultSheet("acme")} className="og-card flex flex-col items-start p-3 text-left hover:border-rule-strong">
             <div className="flex w-full items-center justify-between">
               <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-ink">
                 <Lock className="h-3.5 w-3.5 text-accent" aria-hidden />
-                ACME TLS Cert
+                HTTPS certificate
               </span>
               <StatusPill tone={activeCert.daysRemaining != null ? "good" : "neutral"}>
-                <span className="tabular">{n(activeCert.daysRemaining) != null ? `${activeCert.daysRemaining}d` : "Self"}</span>
+                <span className="tabular">{n(activeCert.daysRemaining) != null ? `${activeCert.daysRemaining} days` : NO_DATA}</span>
               </StatusPill>
             </div>
-            <span className="mt-1 truncate font-mono text-[11px] text-muted">{s(activeCert.issuer, "Configure ACME / DNS-01")}</span>
+            <span className="mt-1 truncate font-mono text-[11px] text-muted">{s(activeCert.issuer, "Set up a trusted certificate")}</span>
           </button>
 
           <button type="button" onClick={() => setVaultSheet("totp")} className="og-card flex flex-col items-start p-3 text-left hover:border-rule-strong">
             <div className="flex w-full items-center justify-between">
               <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-ink">
                 <ShieldCheck className="h-3.5 w-3.5 text-accent" aria-hidden />
-                TOTP Step-Up MFA
+                Two-step verification
               </span>
-              <StatusPill tone={totpQ.data?.enabled ? "good" : "warn"}>
-                {totpQ.data?.enabled ? "Enabled" : "Off"}
+              <StatusPill tone={totpQ.data?.enabled ? "good" : totpQ.data ? "warn" : "neutral"}>
+                {totpQ.data ? (totpQ.data.enabled ? "On" : "Off") : NO_DATA}
               </StatusPill>
             </div>
             <span className="mt-1 text-[11px] text-muted">
-              <span className="tabular">{totpQ.data?.recoveryCodesRemaining ?? 0}</span> recovery codes left
+              <span className="tabular">{totpQ.data?.recoveryCodesRemaining ?? NO_DATA}</span> recovery codes left
             </span>
           </button>
 
@@ -251,46 +167,46 @@ export function VaultOsPage() {
             <div className="flex w-full items-center justify-between">
               <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-ink">
                 <KeyRound className="h-3.5 w-3.5 text-accent" aria-hidden />
-                API Tokens
+                API tokens
               </span>
               <StatusPill tone="neutral">
-                <span className="tabular">{arr(tokQ.data?.tokens).length}</span>
+                <span className="tabular">{tokQ.data ? arr(tokQ.data.tokens).length : NO_DATA}</span>
               </StatusPill>
             </div>
-            <span className="mt-1 text-[11px] text-muted">Scoped read/admin bearer tokens</span>
+            <span className="mt-1 text-[11px] text-muted">Read only, or read and write</span>
           </button>
 
           <button type="button" onClick={() => setVaultSheet("identity")} className="og-card flex flex-col items-start p-3 text-left hover:border-rule-strong">
             <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-ink">
               <Cpu className="h-3.5 w-3.5 text-accent" aria-hidden />
-              Password &amp; Modem IMEI
+              Password and modem IMEI
             </span>
-            <span className="mt-1 text-[11px] text-muted">Admin password, IMEI/ICCID secrets</span>
+            <span className="mt-1 text-[11px] text-muted">Administrator password, IMEI, ICCID</span>
           </button>
 
           <button type="button" onClick={() => setVaultSheet("linkwatch")} className="og-card flex flex-col items-start p-3 text-left hover:border-rule-strong">
             <div className="flex w-full items-center justify-between">
               <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-ink">
                 <Activity className="h-3.5 w-3.5 text-accent" aria-hidden />
-                LinkWatch Ladder
+                LinkWatch
               </span>
-              <StatusPill tone={lwQ.data?.enabled ? "good" : "neutral"}>{lwQ.data?.enabled ? "Armed" : "Off"}</StatusPill>
+              <StatusPill tone={lwQ.data?.enabled ? "good" : "neutral"}>{lwQ.data ? (lwQ.data.enabled ? "On" : "Off") : NO_DATA}</StatusPill>
             </div>
-            <span className="mt-1 text-[11px] text-muted">Self-healing recovery thresholds</span>
+            <span className="mt-1 text-[11px] text-muted">Automatic link recovery</span>
           </button>
 
           <button type="button" onClick={() => setVaultSheet("notify")} className="og-card flex flex-col items-start p-3 text-left hover:border-rule-strong">
             <div className="flex w-full items-center justify-between">
               <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-ink">
                 <Bell className="h-3.5 w-3.5 text-accent" aria-hidden />
-                Alerts &amp; SMS Inbox
+                Alerts and SMS
               </span>
               <StatusPill tone="neutral">
-                <span className="tabular">{arr(smsQ.data?.messages).length} SMS</span>
+                <span className="tabular">{smsQ.data ? arr(smsQ.data.messages).length : NO_DATA} SMS</span>
               </StatusPill>
             </div>
             <span className="mt-1 text-[11px] text-muted">
-              {Boolean(rec(notQ.data?.config).enabled ?? notQ.data?.enabled) ? "Alert sinks active" : "Configure webhooks, ntfy, SMTP & SMS"}
+              {Boolean(rec(notQ.data?.config).enabled ?? notQ.data?.enabled) ? "Alerts are on" : "Set up webhook, ntfy or email alerts"}
             </span>
           </button>
         </div>
@@ -302,18 +218,18 @@ export function VaultOsPage() {
 
   const inspectorCol = (
     <StudioCard
-      title="Appliance OS, Audit & Backup"
-      subtitle="Appliance OS control, diagnostics, Prometheus metrics & config bundles"
-      badge={safeMode.active ? <StatusPill tone="warn">SAFE MODE</StatusPill> : undefined}
+      title="System, audit log and backup"
+      subtitle="Operating system, diagnostics, metrics and settings files"
+      badge={safeMode.active ? <StatusPill tone="warn">Safe mode</StatusPill> : undefined}
     >
       <div className="mb-3 grid grid-cols-2 gap-2">
         <MetricTile
-          label="usrdata Free"
+          label="Storage free"
           value={formatBinaryBytes(n(internals.usrdataAvailBytes))}
           hint={`of ${formatBinaryBytes(n(internals.usrdataTotalBytes))}`}
         />
         <MetricTile
-          label="Conntrack"
+          label="Connections"
           value={n(internals.conntrackCount) != null ? `${internals.conntrackCount}` : NO_DATA}
           hint={`max ${n(internals.conntrackMax) ?? NO_DATA}`}
         />
@@ -322,32 +238,32 @@ export function VaultOsPage() {
         <button type="button" onClick={() => openWizard()} className="og-btn og-btn-primary w-full justify-between">
           <span className="inline-flex items-center gap-2">
             <Compass className="h-4 w-4" aria-hidden />
-            Run Setup Wizard
+            Run the setup guide
           </span>
         </button>
         <button type="button" onClick={() => setAdminSheet("audit")} className="og-btn w-full justify-between">
           <span className="inline-flex items-center gap-2">
             <FileText className="h-4 w-4 text-accent" aria-hidden />
-            Audit Log, Diagnostics &amp; Metrics
+            Audit log, diagnostics and metrics
           </span>
-          <span className="tabular font-mono text-[11px] text-muted">{arr(audQ.data?.entries).length}+</span>
+          <span className="tabular font-mono text-[11px] text-muted">{n(audQ.data?.retained) ?? NO_DATA}</span>
         </button>
         <button type="button" onClick={() => setAdminSheet("backup")} className="og-btn w-full justify-between">
           <span className="inline-flex items-center gap-2">
             <Archive className="h-4 w-4 text-accent" aria-hidden />
-            Config Backup &amp; Restore
+            Backup and restore
           </span>
         </button>
         <button type="button" onClick={() => setAdminSheet("internals")} className="og-btn w-full justify-between">
           <span className="inline-flex items-center gap-2">
             <Wrench className="h-4 w-4 text-accent" aria-hidden />
-            Internals, Maintenance &amp; Reboot
+            Maintenance, USB and restart
           </span>
         </button>
         <button type="button" onClick={() => setAdminSheet("openwrt")} className="og-btn w-full justify-between">
           <span className="inline-flex items-center gap-2">
             <Terminal className="h-4 w-4 text-accent" aria-hidden />
-            System OS (Hostname, SSH Keys &amp; Processes)
+            Host name, SSH and processes
           </span>
         </button>
       </div>

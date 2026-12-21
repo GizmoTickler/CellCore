@@ -49,6 +49,7 @@ export function InspectorSheet({
     const onKey = (e: KeyboardEvent) => {
       if (sheetStack[sheetStack.length - 1] !== sheetId) return;
       if (e.key === "Escape") {
+        e.preventDefault();
         e.stopPropagation();
         onCloseRef.current();
       } else if (e.key === "Tab") {
@@ -347,7 +348,7 @@ export function ToastViewport() {
       </div>
     ));
   return (
-    <div className="pointer-events-none fixed inset-x-3 bottom-20 z-[95] sm:inset-x-auto sm:right-4 sm:bottom-16 sm:w-full sm:max-w-sm">
+    <div className="pointer-events-none og-toasts fixed inset-x-3 z-[95] sm:inset-x-auto sm:right-4 sm:w-full sm:max-w-sm">
       <div role="alert" aria-live="assertive" className="flex flex-col gap-2">
         {render(toasts.filter((t) => t.tone === "error"))}
       </div>

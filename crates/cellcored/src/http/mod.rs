@@ -24,6 +24,7 @@ pub use conn::{
 };
 #[allow(unused_imports)]
 pub use middleware::{AuthCtx, extract_session_token};
+pub use ws::StreamLease;
 #[allow(unused_imports)]
 pub use proxy::{
     BodyDeadline, LOGIN_MAX_BODY, UPLOAD_MIN_RATE_BYTES_PER_SEC, same_origin_for,

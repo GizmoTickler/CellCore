@@ -9,18 +9,24 @@ import type {
   FirmwareUploadResponse,
   StagedFirmwareFile,
 } from "@/types/cellcore";
-import { ApiError, apiDeleteJson, apiFetch, apiFetchBlob, apiPostJson, apiPutJson } from "./client";
+import { ApiError, apiDeleteJson, apiFetch, apiFetchBlob, apiPostJson, apiPutJson, type ApiRequestOptions } from "./client";
 
 export interface ConfigBackupDiffItem {
   id: string;
   label: string;
-  group: string;
-  isRadio: boolean;
-  present: boolean;
-  changed: boolean;
-  summary: string;
-  currentSummary?: string;
-  bundleSummary?: string;
+  /** Touches the live cellular link; never preselected. */
+  radio: boolean;
+  defaultSelected: boolean;
+  /** False when the bundle does not contain this section. */
+  applicable: boolean;
+  changes: Array<{ field: string; from: unknown; to: unknown }>;
+  note: string | null;
+}
+
+/** HTTP 200 `success`, or 207 `partial` when a section failed or was skipped. */
+export interface ConfigBackupApplyResponse {
+  status: "success" | "partial";
+  results: Array<{ id: string; ok: boolean; message: string }>;
 }
 
 export interface ConfigBackupPreviewResponse {
@@ -145,25 +151,24 @@ export const exitSafeMode = () => apiPostJson<Record<string, unknown>>("/api/v1/
 export const completeSetup = () => apiPostJson<Record<string, unknown>>("/api/v1/system/setup/complete", {});
 export const resetSetup = () => apiDeleteJson<Record<string, unknown>>("/api/v1/system/setup/complete");
 export const getSystemOta = <T = SystemOtaStatus>() => apiFetch<T>("/api/v1/system/ota");
-export const runSystemOta = (body: SystemOtaActionReq) => apiPostJson<Record<string, unknown>>("/api/v1/system/ota", body);
+export const runSystemOta = (body: SystemOtaActionReq, options?: ApiRequestOptions) => apiPostJson<Record<string, unknown>>("/api/v1/system/ota", body, options);
 export const getSystemSettings = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/system/settings");
 export const saveSystemSettings = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/system/settings", body);
 
 // Declarative pure-Rust JSON config backup & diff-restore (appbackup.rs)
-export const exportConfigBackup = (includeIdentifiers = false) =>
-  apiFetchBlob(
-    includeIdentifiers
-      ? "/api/v1/system/config-backup/export?identifiers=1"
-      : "/api/v1/system/config-backup/export"
-  );
+export const exportConfigBackup = (includeIdentifiers = false, includeSecrets = false) => {
+  const flags = [includeIdentifiers && "identifiers=1", includeSecrets && "secrets=1"].filter(Boolean).join("&");
+  const query = flags && `?${flags}`;
+  return apiFetchBlob(`/api/v1/system/config-backup/export${query}`);
+};
 export const previewConfigBackup = (bundleJson: string) =>
   apiFetch<ConfigBackupPreviewResponse>("/api/v1/system/config-backup/preview", {
     method: "POST",
     body: bundleJson,
     headers: { "Content-Type": "application/json" },
   });
-export const applyConfigBackup = (body: { bundle: unknown; items: string[]; confirm?: string }) =>
-  apiPostJson<Record<string, unknown>>("/api/v1/system/config-backup/apply", body);
+export const applyConfigBackup = (body: { bundle: unknown; items: string[]; confirm?: string }, options?: ApiRequestOptions) =>
+  apiPostJson<ConfigBackupApplyResponse>("/api/v1/system/config-backup/apply", body, options);
 
 export const getFirmwareAbStatus = () => apiFetch<FirmwareAbStatus>("/api/v1/system/firmware-ab");
 export const getFirmwareAbStaged = () => apiFetch<{ files: StagedFirmwareFile[] }>("/api/v1/system/firmware-ab/staged");
@@ -173,13 +178,14 @@ export const inspectFirmwareAb = (params: {
   allowProjectMismatch?: boolean;
   allowNoManifest?: boolean;
 }) => apiPostJson<FirmwareAbInspectReport>("/api/v1/system/firmware-ab/inspect", params);
-export const flashFirmwareAb = (body: FirmwareAbFlashRequest) =>
+export const flashFirmwareAb = (body: FirmwareAbFlashRequest, options?: ApiRequestOptions) =>
   apiPostJson<{ ok: boolean; started: boolean; status: string; targetSlot: string; partitions: number }>(
     "/api/v1/system/firmware-ab/flash",
-    body
+    body,
+    options
   );
-export const switchFirmwareAb = (body: FirmwareAbSwitchRequest) =>
-  apiPostJson<{ ok: boolean; rebooting: boolean }>("/api/v1/system/firmware-ab/switch", body);
+export const switchFirmwareAb = (body: FirmwareAbSwitchRequest, options?: ApiRequestOptions) =>
+  apiPostJson<{ ok: boolean; rebooting: boolean }>("/api/v1/system/firmware-ab/switch", body, options);
 export const confirmFirmwareAbSlot = () => apiPostJson<{ ok: boolean }>("/api/v1/system/firmware-ab/confirm", {});
 
 function normalizeFirmwareUploadFilename(raw: string): string {
@@ -243,11 +249,11 @@ export const getAdminSystem = <T = AdminSystemResponse>() => apiFetch<T>("/api/v
 export const saveAdminSystem = (body: AdminSystemSaveReq) => apiPostJson<Record<string, unknown>>("/api/v1/admin/system", body);
 export const getAdminTimezones = <T = AdminTimezonesResponse>() => apiFetch<T>("/api/v1/admin/system/timezones");
 export const getAdminAccess = <T = AdminAccessResponse>() => apiFetch<T>("/api/v1/admin/access");
-export const saveAdminDropbear = (body: AdminDropbearSaveReq) => apiPostJson<Record<string, unknown>>("/api/v1/admin/access/dropbear", body);
+export const saveAdminDropbear = (body: AdminDropbearSaveReq, options?: ApiRequestOptions) => apiPostJson<Record<string, unknown>>("/api/v1/admin/access/dropbear", body, options);
 export const addAdminSshKey = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/admin/access/keys", body);
-export const deleteAdminSshKey = (body: Record<string, unknown>) => apiDeleteJson<Record<string, unknown>>("/api/v1/admin/access/keys", body);
+export const deleteAdminSshKey = (body: Record<string, unknown>, options?: ApiRequestOptions) => apiDeleteJson<Record<string, unknown>>("/api/v1/admin/access/keys", body, options);
 export const getAdminProcesses = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/admin/processes");
-export const signalAdminProcess = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/admin/processes/signal", body);
+export const signalAdminProcess = (body: Record<string, unknown>, options?: ApiRequestOptions) => apiPostJson<Record<string, unknown>>("/api/v1/admin/processes/signal", body, options);
 
 export interface UsbGadgetInfo {
   present: boolean;

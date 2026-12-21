@@ -7,7 +7,8 @@ interface Props {
   modem: ModemSnapshot | null;
   phy: PhyCapacitySnapshot | null;
   internals: SystemInternals | null;
-  atCommandsTotal?: number | null;
+  /** AT channel state from the health check (`answering`, `reopening`, ...). */
+  atState?: string | null;
 }
 
 function formatTaKm(meters: number | null | undefined): string {
@@ -19,7 +20,7 @@ export const CellularSiliconSchematic = React.memo(function CellularSiliconSchem
   modem,
   phy,
   internals,
-  atCommandsTotal,
+  atState,
 }: Props) {
   const serving = modem?.serving ?? null;
   const taMeters = modem?.timeAdvance?.activeMeters ?? modem?.timeAdvance?.nr5gMeters ?? modem?.timeAdvance?.lteMeters ?? null;
@@ -35,8 +36,8 @@ export const CellularSiliconSchematic = React.memo(function CellularSiliconSchem
 
   const ethSpeed = formatLinkSpeed(internals?.ethSpeed);
   const ethLabel = ethSpeed !== NO_DATA ? `${ethSpeed} Ethernet` : "Ethernet LAN";
-  const qrtrSubline = atCommandsTotal != null
-    ? `QRTR · ${atCommandsTotal.toLocaleString()} AT · ${modem?.carriers?.length ?? 0}CA`
+  const qrtrSubline = atState
+    ? `QRTR · AT ${atState.replace(/-/g, " ")} · ${modem?.carriers?.length ?? 0}CA`
     : `AF_QIPCRTR · ${modem?.carriers?.length ?? 0}CA`;
   const offloadText = (() => {
     switch (phy?.ipaState) {

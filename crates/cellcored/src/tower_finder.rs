@@ -422,18 +422,32 @@ fn build_active_target(
     })
 }
 
-pub async fn get_tower_finder(State(ctx): State<HttpCtx>) -> Response {
-    let cfg = get_config().await;
+pub async fn get_tower_finder(State(ctx): State<HttpCtx>, who: Option<axum::Extension<crate::http::AuthCtx>>) -> Response {
+    let mut cfg = get_config().await;
+    if crate::handlers::is_read_token(&who) {
+        redact_location(&mut cfg);
+    }
     let (serving, ta_meters) = {
         let m = ctx.app.modem.read().await;
         (m.serving.clone(), m.time_advance.active_meters)
     };
-    let decoded = serving
-        .as_ref()
-        .map(|s| decode_serving_cell(s, ta_meters, cfg.home.as_ref()));
+    Json(tower_finder_json(&cfg, serving.as_ref(), ta_meters)).into_response()
+}
+
+/// Remove where the gateway is, for callers that may not know. Without an
+/// origin the coordinates also leave `cellmapperUrl`, and `activeTarget`
+/// becomes null: a bearing and distance from a known tower are the position in
+/// another form.
+fn redact_location(cfg: &mut TowerFinderConfig) {
+    cfg.home = None;
+    cfg.gnss_origin = None;
+}
+
+fn tower_finder_json(cfg: &TowerFinderConfig, serving: Option<&ServingCellInfo>, ta_meters: Option<i64>) -> serde_json::Value {
+    let decoded = serving.map(|s| decode_serving_cell(s, ta_meters, cfg.home.as_ref()));
     let matched = match_pinned_tower(&cfg.pinned_towers, decoded.as_ref());
-    let active_target = build_active_target(resolve_origin(&cfg), matched, ta_meters);
-    Json(serde_json::json!({
+    let active_target = build_active_target(resolve_origin(cfg), matched, ta_meters);
+    serde_json::json!({
         "status": "ok",
         "home": cfg.home,
         "gnssOrigin": cfg.gnss_origin,
@@ -441,8 +455,7 @@ pub async fn get_tower_finder(State(ctx): State<HttpCtx>) -> Response {
         "pinnedTowers": cfg.pinned_towers,
         "serving": decoded,
         "activeTarget": active_target,
-    }))
-    .into_response()
+    })
 }
 
 #[derive(Deserialize)]
@@ -544,7 +557,7 @@ pub async fn put_tower_finder(
         )
             .into_response();
     }
-    get_tower_finder(State(ctx)).await
+    get_tower_finder(State(ctx), None).await
 }
 
 #[derive(Deserialize, Default)]
@@ -936,5 +949,26 @@ mod tests {
         assert!(v["elevationTiltDeg"].as_f64().unwrap() > 2.0);
         assert!(v["taDistanceDeltaM"].as_f64().unwrap() > 100.0);
         assert_eq!(v["gnssOrigin"]["horizUncM"], 3.5);
+    }
+
+    #[test]
+    fn redacted_location_leaves_no_trace_of_the_gateway_position() {
+        let mut cfg: TowerFinderConfig = serde_json::from_value(serde_json::json!({
+            "home": { "lat": 39.12345, "lon": -84.54321, "label": "Home" },
+            "gnssOrigin": { "lat": 39.12345, "lon": -84.54321, "syncedAt": 1 },
+            "pinnedTowers": [{ "id": "t", "label": "T", "lat": 39.2, "lon": -84.6 }],
+        }))
+        .unwrap();
+        let serving = ServingCellInfo { rat: "NR5G-SA".into(), mcc: "310".into(), mnc: "260".into(), ..Default::default() };
+        let full = tower_finder_json(&cfg, Some(&serving), Some(900));
+        assert_eq!(full["home"]["lat"], 39.12345);
+        assert!(full["activeTarget"]["distanceMeters"].is_number());
+        redact_location(&mut cfg);
+        let v = tower_finder_json(&cfg, Some(&serving), Some(900));
+        assert!(v["home"].is_null() && v["gnssOrigin"].is_null() && v["activeTarget"].is_null(), "{v}");
+        let text = v.to_string();
+        assert!(!text.contains("39.12345") && !text.contains("84.54321"), "{text}");
+        assert_eq!(v["pinnedTowers"].as_array().unwrap().len(), 1);
+        assert_eq!(v["serving"]["mcc"], "310");
     }
 }

@@ -1,7 +1,7 @@
 import type { AtCommandItem } from "@/types/cellcore";
 import { apiDeleteJson, apiFetch, apiPostJson, apiPutJson } from "./client";
 
-export type AtClass = "read" | "caution" | "dangerous";
+export type AtClass = "read" | "caution" | "dangerous" | "blocked";
 
 export interface AtClassification {
   class: AtClass;
@@ -18,11 +18,13 @@ export const refreshModem = () => apiPostJson<{ ok?: boolean }>("/api/v1/modem/r
 export const getModemSecrets = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/modem/secrets");
 export const setModemImei = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/modem/imei", body);
 
-export async function sendAtCommand(command: string, timeoutSecs = 12, confirm = false): Promise<AtCommandItem> {
-  return apiPostJson<AtCommandItem>(
-    "/api/v1/modem/at",
-    confirm ? { command, timeoutSecs, confirm: true } : { command, timeoutSecs }
-  );
+/** Leave `timeoutSecs` out to get the daemon's own default (12 s, or 30 s for a confirmed scan). */
+export async function sendAtCommand(command: string, timeoutSecs?: number, confirm = false): Promise<AtCommandItem> {
+  return apiPostJson<AtCommandItem>("/api/v1/modem/at", {
+    command,
+    ...(timeoutSecs != null ? { timeoutSecs } : {}),
+    ...(confirm ? { confirm: true } : {}),
+  });
 }
 
 export async function classifyAtCommand(command: string): Promise<AtClassification> {
@@ -85,7 +87,9 @@ export const getTowerFinder = <T = Record<string, unknown>>() => apiFetch<T>("/a
 export const saveTowerFinder = (body: Record<string, unknown>) => apiPutJson<Record<string, unknown>>("/api/v1/cellular/tower-finder", body);
 export const lookupTowerFinder = (body: Record<string, unknown> = {}) => apiPostJson<Record<string, unknown>>("/api/v1/cellular/tower-finder/lookup", body);
 
-export const getRadioTuning = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/cellular/tuning");
+/** `refresh` reads the modem instead of the daemon's cache. */
+export const getRadioTuning = <T = Record<string, unknown>>(refresh = false) =>
+  apiFetch<T>(refresh ? "/api/v1/cellular/tuning?refresh=1" : "/api/v1/cellular/tuning");
 export const applyRadioTuning = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/cellular/tuning", body);
 export const getCellularDsp = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/cellular/dsp");
 

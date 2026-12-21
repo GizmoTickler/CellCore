@@ -1,23 +1,21 @@
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Bell, Mail, Plus, Send, Trash2, Webhook } from "lucide-react";
+import { Mail, Plus, Send, Trash2, Webhook } from "lucide-react";
 import {
-  deleteSmsMessage,
   getNotifyConfig,
   getSmsInbox,
   saveNotifyConfig,
-  sendSmsMessage,
   testNotify,
 } from "@/lib/api";
-import { NO_DATA } from "@/lib/format";
+import { formatDateTime, formatWhen } from "@/lib/format";
 import type { NotifyResponse } from "@/types/obs";
-import { CopyButton, QueryErrorBanner } from "@/components/ui";
+import type { SmsMessage } from "@/types/system";
+import { Callout, QueryErrorBanner, SegmentedTabs } from "@/components/ui";
 import { StatusPill } from "@/components/shell/OrbitalPrimitives";
 import { useToastStore } from "@/stores/toast-store";
+import { Info, errText, serverChanged } from "./form";
+import { SmsPanel } from "./SmsPanel";
 
-type Rec = Record<string, unknown>;
-const arr = (v: unknown): Rec[] => (Array.isArray(v) ? (v as Rec[]) : []);
-const s = (v: unknown, fb = ""): string => (typeof v === "string" ? v : v != null ? String(v) : fb);
 
 interface HeaderDraft {
   name: string;
@@ -27,25 +25,34 @@ interface HeaderDraft {
 
 const EVENT_GROUPS: ReadonlyArray<{ title: string; keys: ReadonlyArray<string> }> = [
   {
-    title: "Failover & WAN",
+    title: "Failover and WAN",
     keys: ["failover_start", "failover_end", "registration_lost", "registration_regained", "bearer_change", "public_ip_change", "quecwatch_recovery", "r10_action", "vpn"],
   },
   {
-    title: "Radio & Thermal",
+    title: "Radio and temperature",
     keys: ["handover", "band_change", "rat_change", "ca_change", "antenna_degraded", "thermal_throttle", "sar_backoff", "modem_ssr", "cell_lock_bypassed", "radio_reverted"],
   },
   {
-    title: "Data & SMS",
+    title: "Data and messages",
     keys: ["usage_threshold", "standby_leak", "sms_received"],
   },
   {
-    title: "Security & System",
+    title: "Security and system",
     keys: ["air_cipher_null", "login_throttled", "ota_install", "safe_mode", "daemon_start", "scheduled_reboot", "work_deferred", "forced_action"],
   },
 ];
 
+const SUPPRESSED: Record<string, string> = {
+  disabled: "Alerts were off",
+  type_off: "Event type not selected",
+  quiet_hours: "Quiet hours",
+  dedupe: "Repeat of a recent alert",
+  rate_limit: "Hourly limit reached",
+};
+
 function formatKindLabel(key: string): string {
-  return key.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+  const words = key.replace(/_/g, " ").replace(/\b(ip|sms|sar|ota|vpn|rat|ca|ssr)\b/g, (w) => w.toUpperCase());
+  return words.charAt(0).toUpperCase() + words.slice(1);
 }
 
 export function NotificationsPanel({ open }: { open: boolean }) {
@@ -82,9 +89,7 @@ export function NotificationsPanel({ open }: { open: boolean }) {
   const [smsFwdInterval, setSmsFwdInterval] = useState("300");
   const [kinds, setKinds] = useState<Record<string, boolean>>({});
   const [dirty, setDirty] = useState(false);
-
-  const [smsTo, setSmsTo] = useState("");
-  const [smsText, setSmsText] = useState("");
+  const [saveError, setSaveError] = useState("");
 
   const notQ = useQuery({
     queryKey: ["notify-cfg"],
@@ -93,12 +98,13 @@ export function NotificationsPanel({ open }: { open: boolean }) {
   });
   const smsQ = useQuery({
     queryKey: ["sms-inbox"],
-    queryFn: () => getSmsInbox<Rec>(),
+    queryFn: () => getSmsInbox<{ messages: SmsMessage[] }>(),
     enabled: open,
   });
 
   useEffect(() => {
-    if (!open || !notQ.data?.config) return;
+    // Edits stay put while the status counters refresh in the background.
+    if (!open || dirty || !notQ.data?.config) return;
     const c = notQ.data.config;
     setEnabled(Boolean(c.enabled));
     setDedupeSecs(String(c.dedupeSecs ?? 900));
@@ -124,20 +130,19 @@ export function NotificationsPanel({ open }: { open: boolean }) {
     setSmsFwdEnabled(Boolean(c.smsForward?.enabled));
     setSmsFwdInterval(String(c.smsForward?.intervalSecs ?? 300));
     setKinds({ ...(c.kinds ?? {}) });
-    setDirty(false);
-  }, [open, notQ.data]);
+  }, [open, dirty, notQ.data]);
 
-  const act = async (key: string, fn: () => Promise<unknown>, okMsg: string, invalidate: string[][]) => {
-    setBusy(key);
+  /** Saves, then loads what the gateway stored before the form follows it again. */
+  const store = async () => {
+    setSaveError("");
     try {
-      await fn();
-      push(okMsg, "success");
-      for (const k of invalidate) void qc.invalidateQueries({ queryKey: k });
+      await saveNotifyConfig(buildPayload());
     } catch (e) {
-      push("Operation failed", "error", e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(null);
+      setSaveError(errText(e));
+      throw e;
     }
+    await qc.invalidateQueries({ queryKey: ["notify-cfg"] });
+    setDirty(false);
   };
 
   const status = notQ.data?.status;
@@ -146,7 +151,16 @@ export function NotificationsPanel({ open }: { open: boolean }) {
   const allKindKeys = Object.keys(kinds);
   const groupedSet = new Set(EVENT_GROUPS.flatMap((g) => g.keys));
   const extraKeys = allKindKeys.filter((k) => !groupedSet.has(k));
-  const messages = arr(smsQ.data?.messages);
+  const count = (v?: Record<string, number>) => (v ? Object.values(v).reduce((a, b) => a + b, 0) : null);
+  const suppressed = Object.entries(status?.suppressed ?? {}).filter(([, v]) => v > 0);
+
+  // Stored secrets stay with the server they were entered for; the gateway refuses a move without them.
+  const saved = notQ.data?.config;
+  const moved = {
+    webhook: Boolean(saved && whUrl.trim() && serverChanged(saved.webhook.url, whUrl.trim()) && whHeaders.some((h) => h.valueSet && !h.value.trim())),
+    ntfy: Boolean(saved && ntfyUrl.trim() && serverChanged(saved.ntfy.url, ntfyUrl.trim()) && ntfyTokenSet && !ntfyToken.trim() && !ntfyClearToken),
+    smtp: Boolean(saved && smtpConfigured && !smtpPassword && (smtpHost.trim().toLowerCase() !== (saved.email.smtpHost ?? "").toLowerCase() || Number(smtpPort) !== saved.email.smtpPort)),
+  };
 
   const buildPayload = () => {
     const headerPayload = whHeaders
@@ -176,27 +190,22 @@ export function NotificationsPanel({ open }: { open: boolean }) {
     };
   };
 
-  const handleSave = () => {
-    void act(
-      "notify-save",
-      async () => {
-        await saveNotifyConfig(buildPayload());
-        setDirty(false);
-        setSmtpPassword("");
-      },
-      "Notification studio settings saved",
-      [["notify-cfg"]]
-    );
+  const handleSave = async () => {
+    setBusy("notify-save");
+    try {
+      await store();
+      push("Alert settings saved", "success");
+    } catch (e) {
+      push("Alert settings were not saved", "error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(null);
+    }
   };
 
   const handleTest = async (sink: "webhook" | "ntfy" | "email", label: string) => {
     setBusy(`test-${sink}`);
     try {
-      if (dirty) {
-        await saveNotifyConfig(buildPayload());
-        setDirty(false);
-        setSmtpPassword("");
-      }
+      if (dirty) await store();
       const res = await testNotify({ sink });
       const results = Array.isArray(res?.results) ? res.results : [];
       const failed = results.filter((r) => !r.ok);
@@ -217,39 +226,47 @@ export function NotificationsPanel({ open }: { open: boolean }) {
 
   return (
     <div className="space-y-3 text-xs">
-      <QueryErrorBanner title="Notifications/SMS unavailable" error={notQ.error ?? smsQ.error} onRetry={() => { void notQ.refetch(); void smsQ.refetch(); }} />
+      <QueryErrorBanner title="Alerts or messages unavailable" error={notQ.error ?? smsQ.error} onRetry={() => { void notQ.refetch(); void smsQ.refetch(); }} />
 
-      <div className="flex gap-1.5 rounded-xl border border-rule bg-fill/60 p-1">
-        <button type="button" onClick={() => setSubTab("alerts")} className={`og-btn og-btn-sm flex-1 ${subTab === "alerts" ? "og-btn-primary" : "og-btn-ghost"}`}>
-          <Bell className="h-3.5 w-3.5" aria-hidden /> Alert Sinks &amp; Routing
-        </button>
-        <button type="button" onClick={() => setSubTab("sms")} className={`og-btn og-btn-sm flex-1 ${subTab === "sms" ? "og-btn-primary" : "og-btn-ghost"}`}>
-          SMS Inbox ({messages.length})
-        </button>
-      </div>
+      <SegmentedTabs
+        ariaLabel="Alerts or messages"
+        value={subTab}
+        onChange={setSubTab}
+        options={[
+          { id: "alerts", label: "Alerts" },
+          { id: "sms", label: smsQ.data ? `Text messages (${smsQ.data.messages.length})` : "Text messages" },
+        ]}
+      />
 
       {subTab === "alerts" && (
         <div className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rule bg-fill/50 p-3">
             <label className="flex items-center gap-2 font-semibold text-ink">
               <input type="checkbox" checked={enabled} onChange={(e) => { setEnabled(e.target.checked); setDirty(true); }} />
-              Enable Alert Dispatch
+              Send alerts
             </label>
-            {status && (
-              <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
-                <StatusPill tone="good" mono>Sent {Object.values(status.sent ?? {}).reduce((a, b) => a + b, 0)}</StatusPill>
-                <StatusPill tone={Object.values(status.failed ?? {}).some((v) => v > 0) ? "bad" : "neutral"} mono>
-                  Failed {Object.values(status.failed ?? {}).reduce((a, b) => a + b, 0)}
-                </StatusPill>
-                {status.dropped > 0 && <StatusPill tone="warn" mono>Dropped {status.dropped}</StatusPill>}
-              </div>
-            )}
           </div>
 
-          {status?.lastError && (
-            <div className="rounded-lg border border-bad/40 bg-bad-soft px-2.5 py-1.5 text-[11px] text-bad-ink">
-              Last error ({status.lastError.sink}): {status.lastError.error}
+          {status && (
+            <div className="space-y-2 rounded-xl border border-rule bg-fill/50 p-3">
+              <Info
+                rows={[
+                  ["Last sent", status.lastSentAt ? formatWhen(status.lastSentAt) : "Never"],
+                  ["Sent", count(status.sent)],
+                  ["Failed", count(status.failed)],
+                  ["Held back", count(status.suppressed)],
+                  ["Dropped", status.dropped],
+                ]}
+              />
+              {suppressed.length > 0 && (
+                <p className="text-[11px] text-muted">Held back: {suppressed.map(([why, v]) => `${SUPPRESSED[why] ?? why} (${v})`).join(", ")}. Counted since CellCore started.</p>
+              )}
             </div>
+          )}
+          {status?.lastError && (
+            <Callout tone="warn" title={`The last ${status.lastError.sink} alert failed`}>
+              {status.lastError.error} ({formatDateTime(status.lastError.ts)})
+            </Callout>
           )}
 
           {/* Sink 1: Webhook / Alertmanager */}
@@ -258,41 +275,42 @@ export function NotificationsPanel({ open }: { open: boolean }) {
               <label className="flex items-center gap-2 font-semibold text-ink">
                 <input type="checkbox" checked={whEnabled} onChange={(e) => { setWhEnabled(e.target.checked); setDirty(true); }} />
                 <Webhook className="h-3.5 w-3.5 text-accent" aria-hidden />
-                Webhook / Alertmanager
+                Webhook or Alertmanager
               </label>
-              <button type="button" disabled={busy != null} onClick={() => void handleTest("webhook", "Webhook")} className="og-btn og-btn-sm">
-                <Send className="h-3 w-3" aria-hidden /> Send Test Alert
+              <button type="button" disabled={busy != null}  onClick={() => void handleTest("webhook", "Webhook")} className="og-btn og-btn-sm">
+                <Send className="h-3 w-3" aria-hidden /> Send test
               </button>
             </div>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-              <input value={whUrl} onChange={(e) => { setWhUrl(e.target.value); setDirty(true); }} placeholder="https://hooks.example.local/alerts" className="og-input sm:col-span-2 font-mono text-xs" />
-              <select value={whFormat} onChange={(e) => { setWhFormat(e.target.value === "alertmanager" ? "alertmanager" : "json"); setDirty(true); }} className="og-input font-mono text-xs">
+              <input value={whUrl} onChange={(e) => { setWhUrl(e.target.value); setDirty(true); }} placeholder="https://hooks.example.local/alerts" aria-label="Webhook address" className="og-input sm:col-span-2 font-mono text-xs" />
+              <select value={whFormat} onChange={(e) => { setWhFormat(e.target.value === "alertmanager" ? "alertmanager" : "json"); setDirty(true); }} aria-label="Webhook format" className="og-input font-mono text-xs">
                 <option value="json">JSON</option>
                 <option value="alertmanager">Alertmanager</option>
               </select>
             </div>
             <div className="space-y-1.5">
               <div className="flex items-center justify-between">
-                <span className="text-[11px] text-muted">Custom Headers ({whHeaders.length}/8)</span>
+                <span className="text-[11px] text-muted">Headers ({whHeaders.length}/8)</span>
                 <button
                   type="button"
                   disabled={whHeaders.length >= 8}
                   onClick={() => { setWhHeaders((prev) => [...prev, { name: "", value: "", valueSet: false }]); setDirty(true); }}
                   className="og-btn og-btn-ghost og-btn-sm"
                 >
-                  <Plus className="h-3 w-3" aria-hidden /> Add Header
+                  <Plus className="h-3 w-3" aria-hidden /> Add header
                 </button>
               </div>
               {whHeaders.map((h, idx) => (
-                <div key={idx} className="flex items-center gap-1.5">
-                  <input value={h.name} onChange={(e) => { setWhHeaders((prev) => prev.map((x, i) => (i === idx ? { ...x, name: e.target.value } : x))); setDirty(true); }} placeholder="Authorization" className="og-input w-2/5 font-mono text-[11px]" />
-                  <input type="password" value={h.value} onChange={(e) => { setWhHeaders((prev) => prev.map((x, i) => (i === idx ? { ...x, value: e.target.value } : x))); setDirty(true); }} placeholder={h.valueSet ? "Stored (blank keeps)" : "Header value"} className="og-input flex-1 font-mono text-[11px]" />
+                <div key={idx} className="grid grid-cols-[minmax(0,2fr)_minmax(0,3fr)_auto] items-center gap-1.5">
+                  <input value={h.name} onChange={(e) => { setWhHeaders((prev) => prev.map((x, i) => (i === idx ? { ...x, name: e.target.value } : x))); setDirty(true); }} placeholder="Authorization" aria-label={`Header ${idx + 1} name`} className="og-input font-mono text-[11px]" />
+                  <input type="password" value={h.value} onChange={(e) => { setWhHeaders((prev) => prev.map((x, i) => (i === idx ? { ...x, value: e.target.value } : x))); setDirty(true); }} placeholder={h.valueSet ? "Stored (blank keeps)" : "Header value"} aria-label={`Header ${idx + 1} value`} className="og-input font-mono text-[11px]" />
                   <button type="button" onClick={() => { setWhHeaders((prev) => prev.filter((_, i) => i !== idx)); setDirty(true); }} className="og-btn og-btn-ghost og-btn-sm text-bad-ink" aria-label="Remove header">
                     <Trash2 className="h-3.5 w-3.5" />
                   </button>
                 </div>
               ))}
             </div>
+            {moved.webhook && <Callout tone="warn" title="Enter the header values again">You changed the webhook server. Stored values are not sent to another server.</Callout>}
           </div>
 
           {/* Sink 2: ntfy */}
@@ -300,21 +318,22 @@ export function NotificationsPanel({ open }: { open: boolean }) {
             <div className="flex flex-wrap items-center justify-between gap-2">
               <label className="flex items-center gap-2 font-semibold text-ink">
                 <input type="checkbox" checked={ntfyEnabled} onChange={(e) => { setNtfyEnabled(e.target.checked); setDirty(true); }} />
-                ntfy Push Topic
+                ntfy push
               </label>
-              <button type="button" disabled={busy != null} onClick={() => void handleTest("ntfy", "ntfy")} className="og-btn og-btn-sm">
-                <Send className="h-3 w-3" aria-hidden /> Send Test Alert
+              <button type="button" disabled={busy != null}  onClick={() => void handleTest("ntfy", "ntfy")} className="og-btn og-btn-sm">
+                <Send className="h-3 w-3" aria-hidden /> Send test
               </button>
             </div>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              <input value={ntfyUrl} onChange={(e) => { setNtfyUrl(e.target.value); setDirty(true); }} placeholder="https://ntfy.sh/my-topic" className="og-input font-mono text-xs" />
+              <input value={ntfyUrl} onChange={(e) => { setNtfyUrl(e.target.value); setDirty(true); }} placeholder="https://ntfy.sh/my-topic" aria-label="ntfy topic address" className="og-input font-mono text-xs" />
               <div className="flex items-center gap-1.5">
-                <input type="password" value={ntfyToken} onChange={(e) => { setNtfyToken(e.target.value); setNtfyClearToken(false); setDirty(true); }} placeholder={ntfyTokenSet && !ntfyClearToken ? "Token stored (blank keeps)" : "Access token (optional)"} className="og-input font-mono text-xs" />
+                <input type="password" value={ntfyToken} onChange={(e) => { setNtfyToken(e.target.value); setNtfyClearToken(false); setDirty(true); }} placeholder={ntfyTokenSet && !ntfyClearToken ? "Token stored (blank keeps)" : "Access token (optional)"} aria-label="ntfy access token" className="og-input font-mono text-xs" />
                 {ntfyTokenSet && !ntfyClearToken && (
                   <button type="button" onClick={() => { setNtfyClearToken(true); setDirty(true); }} className="og-btn og-btn-ghost og-btn-sm shrink-0 text-bad-ink">Clear</button>
                 )}
               </div>
             </div>
+            {moved.ntfy && <Callout tone="warn" title="Enter the access token again, or clear it">You changed the ntfy server. The stored token is not sent to another server.</Callout>}
           </div>
 
           {/* Sink 3: SMTP Email */}
@@ -323,13 +342,13 @@ export function NotificationsPanel({ open }: { open: boolean }) {
               <label className="flex items-center gap-2 font-semibold text-ink">
                 <input type="checkbox" checked={emailEnabled} onChange={(e) => { setEmailEnabled(e.target.checked); setDirty(true); }} />
                 <Mail className="h-3.5 w-3.5 text-accent" aria-hidden />
-                SMTP Email
+                Email (SMTP)
                 <StatusPill tone={status?.emailReady ? "good" : "neutral"}>
-                  {status?.emailReady ? "SMTP Ready" : "Unconfigured"}
+                  {status?.emailReady ? "Ready" : "Not set up"}
                 </StatusPill>
               </label>
-              <button type="button" disabled={busy != null} onClick={() => void handleTest("email", "SMTP")} className="og-btn og-btn-sm">
-                <Send className="h-3 w-3" aria-hidden /> Send Test Alert
+              <button type="button" disabled={busy != null}  onClick={() => void handleTest("email", "Email")} className="og-btn og-btn-sm">
+                <Send className="h-3 w-3" aria-hidden /> Send test
               </button>
             </div>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
@@ -341,6 +360,7 @@ export function NotificationsPanel({ open }: { open: boolean }) {
               <input value={smtpSender} onChange={(e) => { setSmtpSender(e.target.value); setDirty(true); }} placeholder="Sender (alerts@example.com)" aria-label="SMTP sender email" className="og-input font-mono text-xs" />
               <input type="password" value={smtpPassword} onChange={(e) => { setSmtpPassword(e.target.value); setDirty(true); }} placeholder={smtpConfigured ? "Password stored (blank keeps)" : "SMTP app password"} aria-label="SMTP password" className="og-input font-mono text-xs" />
             </div>
+            {moved.smtp && <Callout tone="warn" title="Enter the email password again">You changed the mail server. The stored password is not sent to another server.</Callout>}
           </div>
 
           {/* Quiet Hours, Rate Limits & SMS Forwarding */}
@@ -348,7 +368,7 @@ export function NotificationsPanel({ open }: { open: boolean }) {
             <div className="space-y-2 rounded-xl border border-rule bg-fill/35 p-2.5">
               <label className="flex items-center gap-2 font-semibold text-ink">
                 <input type="checkbox" checked={quietEnabled} onChange={(e) => { setQuietEnabled(e.target.checked); setDirty(true); }} />
-                Quiet Hours
+                Quiet hours
               </label>
               <div className="grid grid-cols-2 gap-1.5">
                 <label className="space-y-0.5">
@@ -367,14 +387,14 @@ export function NotificationsPanel({ open }: { open: boolean }) {
             </div>
 
             <div className="space-y-2 rounded-xl border border-rule bg-fill/35 p-2.5">
-              <div className="font-semibold text-ink">Throttling &amp; SMS Forwarding</div>
+              <div className="font-semibold text-ink">Limits and SMS forwarding</div>
               <div className="grid grid-cols-2 gap-1.5">
                 <label className="space-y-0.5">
-                  <span className="text-[11px] text-muted">Dedupe (s)</span>
+                  <span className="text-[11px] text-muted">Skip repeats for (s)</span>
                   <input type="number" min={0} max={86400} value={dedupeSecs} onChange={(e) => { setDedupeSecs(e.target.value); setDirty(true); }} className="og-input font-mono tabular text-xs" />
                 </label>
                 <label className="space-y-0.5">
-                  <span className="text-[11px] text-muted">Max / Hour</span>
+                  <span className="text-[11px] text-muted">At most per hour</span>
                   <input type="number" min={1} max={120} value={ratePerHour} onChange={(e) => { setRatePerHour(e.target.value); setDirty(true); }} className="og-input font-mono tabular text-xs" />
                 </label>
               </div>
@@ -383,7 +403,7 @@ export function NotificationsPanel({ open }: { open: boolean }) {
                   <input type="checkbox" checked={smsFwdEnabled} onChange={(e) => { setSmsFwdEnabled(e.target.checked); setDirty(true); }} />
                   Forward SMS
                 </label>
-                <input type="number" min={120} max={86400} value={smsFwdInterval} onChange={(e) => { setSmsFwdInterval(e.target.value); setDirty(true); }} title="SMS poll interval (seconds, min 120)" className="og-input w-24 font-mono tabular text-[11px]" />
+                <input type="number" min={120} max={86400} value={smsFwdInterval} onChange={(e) => { setSmsFwdInterval(e.target.value); setDirty(true); }} aria-label="Check for SMS every (seconds, 120 or more)" title="Seconds, 120 or more" className="og-input w-24 font-mono tabular text-[11px]" />
               </div>
             </div>
           </div>
@@ -391,7 +411,7 @@ export function NotificationsPanel({ open }: { open: boolean }) {
           {/* Per-Event Routing Matrix */}
           <div className="space-y-2 rounded-xl border border-rule p-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="font-semibold text-ink">Event Routing Matrix ({Object.values(kinds).filter(Boolean).length}/{allKindKeys.length})</span>
+              <span className="font-semibold text-ink">Events to report ({Object.values(kinds).filter(Boolean).length}/{allKindKeys.length})</span>
               <div className="flex gap-1">
                 <button type="button" onClick={() => { setKinds((prev) => Object.fromEntries(Object.keys(prev).map((k) => [k, true]))); setDirty(true); }} className="og-btn og-btn-ghost og-btn-sm">All</button>
                 <button
@@ -427,63 +447,16 @@ export function NotificationsPanel({ open }: { open: boolean }) {
             </div>
           </div>
 
+          {saveError && <Callout tone="bad" title="Not saved">{saveError}</Callout>}
           <div className="flex justify-end border-t border-rule pt-2">
-            <button type="button" disabled={busy != null} onClick={handleSave} className="og-btn og-btn-primary og-btn-sm">
-              {busy === "notify-save" ? "Saving…" : "Save Notifications"}
+            <button type="button" disabled={busy != null} onClick={() => void handleSave()} className="og-btn og-btn-primary og-btn-sm">
+              {busy === "notify-save" ? "Saving…" : "Save alerts"}
             </button>
           </div>
         </div>
       )}
 
-      {subTab === "sms" && (
-        <div className="space-y-3">
-          <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-3">
-            <input value={smsTo} onChange={(e) => setSmsTo(e.target.value)} placeholder="+1555..." className="og-input font-mono text-xs" />
-            <input value={smsText} onChange={(e) => setSmsText(e.target.value)} placeholder="Message…" className="og-input text-xs" />
-            <button
-              type="button"
-              disabled={busy != null || !smsTo.trim() || !smsText.trim()}
-              onClick={() =>
-                void act("sms-send", () => sendSmsMessage({ phone: smsTo.trim(), message: smsText.trim() }), "SMS sent", [["sms-inbox"]]).then(() =>
-                  setSmsText("")
-                )
-              }
-              className="og-btn og-btn-primary og-btn-sm"
-            >
-              Send SMS
-            </button>
-          </div>
-          <div className="max-h-96 space-y-1.5 overflow-y-auto">
-            {messages.length === 0 ? (
-              <div className="rounded-xl border border-rule bg-fill/40 p-3 text-muted">No SMS messages stored on SIM.</div>
-            ) : (
-              messages.map((m, idx) => (
-                <div key={idx} className="flex items-start justify-between gap-2 rounded-lg border border-rule p-2.5">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2">
-                      <span className="font-mono font-semibold text-ink">{s(m.sender, NO_DATA)}</span>
-                      {Boolean(m.timestamp) && <span className="font-mono text-[10px] text-muted">{s(m.timestamp)}</span>}
-                    </div>
-                    <div className="mt-0.5 break-words text-ink-2">{s(m.text)}</div>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-1">
-                    <CopyButton value={s(m.text)} label="SMS" />
-                    <button
-                      type="button"
-                      disabled={busy != null}
-                      onClick={() => void act(`sms-del-${idx}`, () => deleteSmsMessage({ indices: m.indices }), "SMS deleted", [["sms-inbox"]])}
-                      className="og-btn og-btn-ghost og-btn-sm text-bad-ink"
-                      aria-label="Delete SMS"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                </div>
-              ))
-            )}
-          </div>
-        </div>
-      )}
+      {subTab === "sms" && <SmsPanel />}
     </div>
   );
 }

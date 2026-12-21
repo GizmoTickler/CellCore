@@ -362,6 +362,7 @@ pub(crate) async fn bypass_cell_lock_temporarily(
     }
     let has_nr_arfcn = !nr_arfcn.is_empty();
     let _guard = crate::radio::lock_bounded(state, Duration::from_secs(6)).await;
+    let _inv = crate::handlers::ReadCacheInvalidateGuard(state);
     let cmds = vec![
         ("AT+QNWLOCK=\"common/5g\",0".into(), Duration::from_secs(5)),
         ("AT+QNWLOCK=\"common/4g\",0".into(), Duration::from_secs(5)),
@@ -414,6 +415,7 @@ pub(crate) async fn restore_cell_lock_from_settings(
     cfg: &crate::state::DaemonSettings,
 ) {
     let _rec_guard = RecoveryGuard::acquire(&state.recovery_in_progress);
+    let _inv = crate::handlers::ReadCacheInvalidateGuard(state);
     if !cfg.cell_lock_nr5g.is_empty() {
         let cmd = format!("AT+QNWLOCK=\"common/5g\",{}", cfg.cell_lock_nr5g);
         let _ = state.smd.exec(cmd, Priority::Background, Duration::from_secs(6)).await;
@@ -456,6 +458,8 @@ pub(super) async fn run_trial_cell_lock_restore(
     let nr_arfcn = effective_nr_arfcn_lock(&state).await;
     {
         let _guard = crate::radio::lock_bounded(&state, Duration::from_secs(6)).await;
+        // Once here (the attach wait below can take 25 s) and once at the end.
+        let _inv = crate::handlers::ReadCacheInvalidateGuard(&state);
         if !cfg.cell_lock_nr5g.is_empty() {
             let _ = state
                 .smd
@@ -496,6 +500,7 @@ pub(super) async fn run_trial_cell_lock_restore(
                     && serving_matches_nr_arfcn(&s, &nr_arfcn))
         });
     let _guard = crate::radio::lock_bounded(&state, Duration::from_secs(6)).await;
+    let _inv = crate::handlers::ReadCacheInvalidateGuard(&state);
     if matched {
         let save_cmd = format!(
             "AT+QNWLOCK=\"save_ctrl\",{},{}",
@@ -859,6 +864,7 @@ pub(crate) async fn tick_band_lock_escape(
                 tracker.unregistered_since = Some(now);
                 return;
             }
+            let _inv = crate::handlers::ReadCacheInvalidateGuard(state);
             if !saved_earfcn.is_empty() {
                 let _ = crate::radio_tuning::write_nr_arfcn_lock(state, &[], Priority::Emergency).await;
             }
@@ -1046,6 +1052,7 @@ mod nr_arfcn_tests {
                 crate::radio_tuning::set_cached_nr_arfcn_lock(vec!["521310:30".into()]);
                 set_bypassed_nr_arfcn(Vec::new());
 
+                let epoch = crate::handlers::modem_read_cache_epoch(&app);
                 // Bypass clears nr5g_earfcn_lock and saves it in tmpfs
                 assert!(
                     bypass_cell_lock_temporarily(
@@ -1056,12 +1063,20 @@ mod nr_arfcn_tests {
                     .await
                 );
                 assert_eq!(*earfcn_state.lock().unwrap(), "0");
+                let after_bypass = crate::handlers::modem_read_cache_epoch(&app);
+                assert_ne!(after_bypass, epoch, "a bypass invalidates the cached lock reads");
                 assert!(app.cell_lock_bypassed.load(Ordering::Acquire));
 
                 // Restore puts nr5g_earfcn_lock back on the modem
                 let cfg = app.settings.read().await.clone();
                 restore_cell_lock_from_settings(&app, &cfg).await;
                 assert_eq!(*earfcn_state.lock().unwrap(), "1,521310:30");
+                let after_restore = crate::handlers::modem_read_cache_epoch(&app);
+                assert_ne!(after_restore, after_bypass);
+                // The 60-minute re-probe changes the lock twice (engage, clear again).
+                run_trial_cell_lock_restore(app.clone(), cfg.clone(), Duration::ZERO).await;
+                assert_ne!(crate::handlers::modem_read_cache_epoch(&app), after_restore);
+                clear_cell_lock_bypass_state(&app);
                 assert!(!app.cell_lock_bypassed.load(Ordering::Acquire));
                 crate::radio_tuning::set_cached_nr_arfcn_lock(Vec::new());
             })

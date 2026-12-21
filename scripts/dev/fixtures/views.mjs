@@ -390,7 +390,8 @@ export const viewRoutes = {
       { label: "Internet reachable", ok: !bad && ctx.scenario !== "degraded", detail: bad ? "No reply from 1.1.1.1" : ctx.scenario === "degraded" ? "3 of 10 probes lost" : "1.1.1.1 in 31 ms" },
       { label: "Ethernet link", ok: true, detail: "eth0 at 2.5 Gb/s, full duplex" },
     ];
-    return { checks, passed: checks.filter((c) => c.ok).length, total: checks.length };
+    const atChannel = { state: "answering", answering: true, silentForSecs: 0, failedCycles: 0, portOpens: 1, deferredReason: null, modemResets: 0, maxModemResets: 2, lastResetAgoSecs: null, lastResult: null };
+    return { checks, passed: checks.filter((c) => c.ok).length, total: checks.length, atChannel };
   },
   "/api/v1/diagnostics/quecwatch": (ctx) => ({
     enabled: true,
@@ -405,10 +406,11 @@ export const viewRoutes = {
     messages: empty(ctx)
       ? []
       : [
-          { indices: [3], sender: "456", timestamp: "26/12/04,16:47:12-20", text: "T-Mobile: You've used 50 GB of high-speed data this cycle. Speeds are not reduced.", totalParts: 1, receivedParts: 1 },
-          { indices: [1, 2], sender: "+12065550142", timestamp: "26/12/02,09:15:40-20", text: "Site visit moved to Thursday 10:00. The mast bracket arrives tomorrow, so the antenna can go up the same day if the weather holds.", reference: "41", totalParts: 2, receivedParts: 2 },
-          { indices: [0], sender: "T-Mobile", timestamp: "26/11/27,18:02:03-20", text: "Your bill is ready. $50.00 is due Dec 17.", totalParts: 1, receivedParts: 1 },
+          { indices: [3], sender: "456", timestamp: "2026-12-04 16:47:12", text: "T-Mobile: You've used 50 GB of high-speed data this cycle. Speeds are not reduced.", totalParts: 1, receivedParts: 1, reference: null, rawPdu: "", storage: "uim", transport: "qmi_wms" },
+          { indices: [1, 2], sender: "+12065550142", timestamp: "2026-12-02 09:15:40", text: "Site visit moved to Thursday 10:00. The mast bracket arrives tomorrow, so the antenna can go up the same day if the weather holds.", reference: "41", totalParts: 2, receivedParts: 2, rawPdu: "", storage: "uim", transport: "qmi_wms" },
+          { indices: [0], sender: "T-Mobile", timestamp: "2026-11-27 18:02:03", text: "Your bill is ready. $50.00 is due Dec 17.", totalParts: 1, receivedParts: 1, reference: null, rawPdu: "", storage: "nv", transport: "qmi_wms" },
         ],
+    transport: "qmi_wms",
   }),
 
   /* ── System ── */
@@ -433,8 +435,8 @@ export const viewRoutes = {
     tokens: empty(ctx)
       ? []
       : [
-          { id: "tk_7f3a", name: "grafana-scrape", kind: "read", createdAt: sec(ctx) - 41 * 86400, expiresAt: null, expired: false, lastUsedAt: sec(ctx) - 18, lastUsedIp: "192.168.225.20" },
-          { id: "tk_c210", name: "home-assistant", kind: "rw", createdAt: sec(ctx) - 9 * 86400, expiresAt: sec(ctx) + 81 * 86400, expired: false, lastUsedAt: sec(ctx) - 7200, lastUsedIp: "192.168.225.34" },
+          { id: "7f3a90c1d2e4b586", name: "grafana-scrape", kind: "read", createdAt: sec(ctx) - 41 * 86400, expiresAt: null, expired: false, lastUsedAt: sec(ctx) - 18, lastUsedIp: "192.168.225.20" },
+          { id: "c2107be49a3f61d8", name: "home-assistant", kind: "rw", createdAt: sec(ctx) - 9 * 86400, expiresAt: sec(ctx) + 81 * 86400, expired: false, lastUsedAt: sec(ctx) - 7200, lastUsedIp: "192.168.225.34" },
         ],
   }),
 };

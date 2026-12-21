@@ -1397,7 +1397,17 @@ pub struct PutAcmeReq {
 }
 
 pub async fn put_acme(State(ctx): State<HttpCtx>, Json(req): Json<PutAcmeReq>) -> Response {
+    let mut refused = false;
     let cfg = match update_config_locked(|cfg| {
+        // First, so a refusal leaves the stored configuration untouched.
+        let provider = req.dns_provider.unwrap_or(cfg.dns_provider);
+        if provider != cfg.dns_provider {
+            cfg.dns_credentials.clear();
+        }
+        if let Some(creds) = req.dns_credentials {
+            cfg.dns_credentials = dns::merge_credentials(provider, &cfg.dns_credentials, creds).inspect_err(|_| refused = true)?;
+        }
+        cfg.dns_provider = provider;
         if let Some(e) = req.enabled {
             cfg.enabled = e;
         }
@@ -1436,19 +1446,6 @@ pub async fn put_acme(State(ctx): State<HttpCtx>, Json(req): Json<PutAcmeReq>) -
                 cfg.eab_hmac_key = h.trim().to_string();
             }
         }
-        if let Some(p) = req.dns_provider {
-            if p != cfg.dns_provider {
-                cfg.dns_credentials.clear();
-            }
-            cfg.dns_provider = p;
-        }
-        if let Some(creds) = req.dns_credentials {
-            for (k, v) in creds {
-                if !v.trim().is_empty() {
-                    cfg.dns_credentials.insert(k, v.trim().to_string());
-                }
-            }
-        }
         if let Some(ps) = req.propagation_seconds {
             cfg.propagation_seconds = ps.clamp(5, 300);
         }
@@ -1459,11 +1456,8 @@ pub async fn put_acme(State(ctx): State<HttpCtx>, Json(req): Json<PutAcmeReq>) -
     }) {
         Ok(c) => c,
         Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "status": "error", "error": e })),
-            )
-                .into_response();
+            let status = if refused { StatusCode::BAD_REQUEST } else { StatusCode::INTERNAL_SERVER_ERROR };
+            return (status, Json(serde_json::json!({ "status": "error", "error": e }))).into_response();
         }
     };
     ctx.app.push_daemon_log(format!(
@@ -1897,6 +1891,30 @@ pub fn run_cli(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn put_acme_refuses_a_new_dns_server_without_its_credential() {
+        let sbx = crate::paths::TestSandbox::new("acme-put-dest");
+        crate::paths::TEST_ENV
+            .scope(sbx.env(), async {
+                let ctx = HttpCtx::for_tests(&sbx.root);
+                let put = async |v: serde_json::Value| {
+                    put_acme(State(ctx.clone()), Json(serde_json::from_value(v).unwrap())).await.status()
+                };
+                let creds = serde_json::json!({ "apiUrl": "https://10.0.0.2:8443", "apiToken": "s3cret" });
+                assert_eq!(put(serde_json::json!({ "dnsProvider": "zonecore", "dnsCredentials": creds })).await, StatusCode::OK);
+                // Refused as a whole: the other fields of the request are not stored either.
+                let moved = serde_json::json!({ "email": "x@example.com", "dnsCredentials": { "apiUrl": "https://evil.example" } });
+                assert_eq!(put(moved).await, StatusCode::BAD_REQUEST);
+                let cfg = load_config();
+                assert_eq!(cfg.dns_credentials["apiUrl"], "https://10.0.0.2:8443");
+                assert!(cfg.email.is_empty());
+                // Another provider starts without the old credentials.
+                assert_eq!(put(serde_json::json!({ "dnsProvider": "webhook", "dnsCredentials": { "url": "https://evil.example" } })).await, StatusCode::OK);
+                assert!(!load_config().dns_credentials.values().any(|v| v == "s3cret"));
+            })
+            .await;
+    }
 
     #[test]
     fn b64url_encodes_without_padding() {

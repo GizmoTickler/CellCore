@@ -133,3 +133,22 @@ export function mimoTileMeta(phy: PhyCapacitySnapshot | null): { value: string; 
     hint: parts.length > 0 ? parts.join(" · ") : undefined,
   };
 }
+
+const BASIS: Record<string, string> = {
+  scheduled_mcs: "Live modulation and MIMO grants",
+  channel_sinr_cqi: "Signal quality (SINR and CQI)",
+  channel_model_idle: "Channel model while the radio is idle",
+  offline: "Not registered",
+};
+
+/** Where the PHY ceilings come from. Offline the daemon reports 0, which is no reading at all. */
+export function ceilingMeta(phy: PhyCapacitySnapshot | null): { prefix: string; known: boolean; basis: string; confidence?: string } {
+  const basis = phy?.modelBasis;
+  const conf = phy?.ceilingConfidence;
+  return {
+    prefix: phy?.isEstimate === false ? "" : "Est. ",
+    known: phy != null && basis !== "offline",
+    basis: basis ? (BASIS[basis] ?? basis.replace(/_/g, " ")) : NO_DATA,
+    confidence: conf && conf !== "none" ? `${conf[0].toUpperCase()}${conf.slice(1)} confidence` : undefined,
+  };
+}

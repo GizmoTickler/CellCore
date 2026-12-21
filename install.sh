@@ -14,10 +14,13 @@
 #     for `cellctl verify`, and stages the rescue package.
 #   * Yocto / Standalone (no opkg, or --bundle): verifies Packages.sig and/or
 #     manifest.json.sig inside the universal .tar.gz bundle with usign against
-#     the embedded key, checks every file SHA-256, atomically installs
+#     the embedded key, requires the archive to hold exactly the files and
+#     symlinks that manifest lists, checks every file SHA-256 (and, for a
+#     download, that the version is the one the signed index offers), installs
 #     /usr/sbin/cellcored, CLI symlinks, /www, and the matching init service
 #     (procd, systemd, or SysVinit), waits for `cellctl verify`, and stages
-#     the rescue bundle.
+#     the rescue bundle. CELLCORE_BUNDLE_SHA256 pins the bundle file itself: it
+#     is checked whenever set, and is required when usign is missing.
 set -eu
 
 FEED_NAME="CellCore-repo"
@@ -174,40 +177,137 @@ EOF
     fi
 }
 
+# Check the bundle against its (already trusted) manifest and unpack it into
+# $WORK/unpack. The member list is checked before anything is extracted, so no
+# unlisted path, retargeted symlink, duplicate or special file is ever written.
+unpack_verified_bundle() {
+    bundle_file="$1"
+    manifest="$2"
+
+    # manifest.json is written by build_bundle.py (json.dumps, indent=2), one
+    # key per line. Emits "file <sha256> <path>" and "link <target> <path>";
+    # anything that does not look exactly like that is an error, never skipped.
+    awk '
+        function bad(why) { print "ERROR: manifest.json: " why > "/dev/stderr"; failed = 1; exit 1 }
+        function safe(p) {
+            return p ~ /^[A-Za-z0-9_][A-Za-z0-9._@+\/-]*$/ && p !~ /(^|\/)\.\.?(\/|$)/ && p !~ /\/\// && p !~ /\/$/
+        }
+        /^  "files": \[/    { sec = "file"; if ($0 ~ /\]/) sec = ""; next }
+        /^  "symlinks": \[/ { sec = "link"; if ($0 ~ /\]/) sec = ""; next }
+        /^  \]/             { sec = ""; next }
+        sec == ""           { next }
+        /^    \{/           { path = value = ""; next }
+        /^      "path": "/  { split($0, f, "\""); path = f[4]; next }
+        sec == "file" && /^      "sha256": "/ { split($0, f, "\""); value = f[4]; next }
+        sec == "link" && /^      "target": "/ { split($0, f, "\""); value = f[4]; next }
+        sec == "file" && /^      "(mode|size)": / { next }
+        /^    \}/ {
+            if (!safe(path)) bad("unsafe path: " path)
+            if (path in seen) bad("listed twice: " path)
+            seen[path] = 1
+            if (sec == "file" && (length(value) != 64 || value ~ /[^0-9a-f]/)) bad("no valid sha256 for " path)
+            if (sec == "link" && value !~ /^[A-Za-z0-9._\/-]+$/) bad("unsafe symlink target for " path)
+            print sec, value, path
+            n[sec]++
+            next
+        }
+        { bad("unexpected line: " $0) }
+        END { if (!failed && !n["file"]) bad("lists no files") }
+    ' "$manifest" > "$WORK/expected" || die "bundle manifest could not be read; nothing was installed"
+
+    # Names from -t, type and symlink target from -tv: same members, same order.
+    tar -tzf "$bundle_file" > "$WORK/names" || die "failed to list bundle $bundle_file"
+    tar -tvzf "$bundle_file" > "$WORK/verbose" || die "failed to list bundle $bundle_file"
+    awk '
+        function bad(why) { print "ERROR: bundle: " why > "/dev/stderr"; failed = 1; exit 1 }
+        FILENAME == ARGV[1] {
+            kind[$3] = $1; value[$3] = $2
+            d = $3
+            while (sub(/\/[^\/]*$/, "", d)) dir[d] = 1
+            next
+        }
+        FILENAME == ARGV[2] { name[++names] = $0; next }
+        {
+            i++
+            if (i > names) bad("unreadable member list")
+            p = name[i]; type = substr($0, 1, 1)
+            sub(/\/$/, "", p)
+            if (type == "d") { if (!(p in dir)) bad("unlisted directory: " p); next }
+            if (p in seen) bad("contained twice: " p)
+            seen[p] = 1
+            if (p == "manifest.json" || p == "manifest.json.sig") { if (type != "-") bad(p " is not a regular file"); next }
+            if (type == "-" && kind[p] == "file") next
+            if (type == "l" && kind[p] == "link") {
+                want = p " -> " value[p]
+                if (substr($0, length($0) - length(want)) != " " want) bad("symlink does not match the manifest: " p)
+                next
+            }
+            bad("not in the signed manifest: " p)
+        }
+        END {
+            if (failed) exit 1
+            if (i != names) bad("unreadable member list")
+            for (p in kind) if (kind[p] != "" && !(p in seen)) bad("missing from the archive: " p)
+        }
+    ' "$WORK/expected" "$WORK/names" "$WORK/verbose" ||
+        die "bundle contents do not match its signed manifest; nothing was installed"
+
+    mkdir -p "$WORK/unpack"
+    tar -xzf "$bundle_file" -C "$WORK/unpack" || die "failed to extract bundle $bundle_file"
+    [ "$(sha256sum < "$manifest")" = "$(sha256sum < "$WORK/unpack/manifest.json")" ] ||
+        die "bundle manifest changed while unpacking; nothing was installed"
+    while read -r kind value path; do
+        [ "$kind" = "file" ] || continue
+        [ -f "$WORK/unpack/$path" ] && [ ! -L "$WORK/unpack/$path" ] ||
+            die "bundle file $path is not a regular file; nothing was installed"
+        got_sha=$(sha256sum "$WORK/unpack/$path" | awk '{print $1}')
+        [ "$got_sha" = "$value" ] ||
+            die "SHA-256 mismatch for $path (got $got_sha, manifest says $value); nothing was installed"
+    done < "$WORK/expected"
+}
+
 # Verify and install a universal standalone .tar.gz bundle (zero opkg/uci/uhttpd).
 install_standalone_bundle() {
     bundle_file="$1"
     key_file="$2"
+    want_ver="${3:-}" # version the signed index offers; empty for a local --bundle
     [ -s "$bundle_file" ] || die "bundle file not found or empty: $bundle_file"
 
-    mkdir -p "$WORK/unpack"
-    tar -xzf "$bundle_file" -C "$WORK/unpack" || die "failed to extract bundle $bundle_file"
-    [ -s "$WORK/unpack/manifest.json" ] || die "bundle is missing manifest.json"
-
-    if command -v usign >/dev/null 2>&1; then
-        [ -s "$WORK/unpack/manifest.json.sig" ] || die "bundle is missing manifest.json.sig"
-        usign -V -m "$WORK/unpack/manifest.json" -x "$WORK/unpack/manifest.json.sig" -p "$key_file" ||
-            die "bundle manifest.json.sig is NOT signed by the CellCore key ${PUBKEY_ID}; nothing was installed"
-        echo "Bundle manifest signature OK (key ${PUBKEY_ID})."
-    elif [ -n "${CELLCORE_BUNDLE_SHA256:-}" ]; then
+    if [ -n "${CELLCORE_BUNDLE_SHA256:-}" ]; then
         got_bsha=$(sha256sum "$bundle_file" | awk '{print $1}')
         [ "$got_bsha" = "$CELLCORE_BUNDLE_SHA256" ] ||
             die "bundle SHA-256 mismatch (got $got_bsha, expected $CELLCORE_BUNDLE_SHA256)"
         echo "Bundle SHA-256 OK (pinned via CELLCORE_BUNDLE_SHA256)."
-    else
+    elif ! command -v usign >/dev/null 2>&1; then
         die "usign not found and CELLCORE_BUNDLE_SHA256 not set: bundle cannot be verified, so nothing was installed"
     fi
 
-    # Parse version and binarySha256 from manifest.json using POSIX awk (zero jq/python).
-    BEST_VER=$(awk -F'"' '/"version"[[:space:]]*:/ { print $4; exit }' "$WORK/unpack/manifest.json")
-    BIN_SHA=$(awk -F'"' '/"binarySha256"[[:space:]]*:/ { print $4; exit }' "$WORK/unpack/manifest.json")
-    [ -n "$BEST_VER" ] || die "manifest.json has no version"
+    # Only the manifest and its signature leave the archive before they verify.
+    mkdir -p "$WORK/meta"
+    manifest="$WORK/meta/manifest.json"
+    tar -xzf "$bundle_file" -C "$WORK/meta" manifest.json 2>/dev/null || true
+    tar -xzf "$bundle_file" -C "$WORK/meta" manifest.json.sig 2>/dev/null || true
+    [ -s "$manifest" ] && [ ! -L "$manifest" ] || die "bundle is missing manifest.json"
+    if command -v usign >/dev/null 2>&1; then
+        [ -s "$manifest.sig" ] && [ ! -L "$manifest.sig" ] || die "bundle is missing manifest.json.sig"
+        usign -V -m "$manifest" -x "$manifest.sig" -p "$key_file" ||
+            die "bundle manifest.json.sig is NOT signed by the CellCore key ${PUBKEY_ID}; nothing was installed"
+        echo "Bundle manifest signature OK (key ${PUBKEY_ID})."
+    fi
+
+    # Top-level manifest fields, using POSIX awk (zero jq/python).
+    BEST_VER=$(awk -F'"' '/^  "version": "/ { print $4; exit }' "$manifest")
+    BIN_SHA=$(awk -F'"' '/^  "binarySha256": "/ { print $4; exit }' "$manifest")
+    [ "$(awk -F'"' '/^  "package": "/ { print $4; exit }' "$manifest")" = "$PKG" ] || die "bundle is not a ${PKG} bundle"
+    printf '%s' "$BEST_VER" | grep -qE '^[0-9][A-Za-z0-9.+~-]*$' || die "manifest.json has no valid version"
     printf '%s' "$BIN_SHA" | grep -qE '^[0-9a-f]{64}$' || die "manifest.json has invalid binarySha256"
-    [ -s "$WORK/unpack/usr/sbin/cellcored" ] || die "bundle is missing usr/sbin/cellcored"
-    GOT_BIN_SHA=$(sha256sum "$WORK/unpack/usr/sbin/cellcored" | awk '{print $1}')
-    [ "$GOT_BIN_SHA" = "$BIN_SHA" ] ||
-        die "binary SHA-256 mismatch (got $GOT_BIN_SHA, manifest says $BIN_SHA); nothing was installed"
-    echo "Binary SHA-256 OK. Installing CellCore ${BEST_VER}..."
+    [ -z "$want_ver" ] || [ "$BEST_VER" = "$want_ver" ] ||
+        die "the bundle is version $BEST_VER, but the signed index offers $want_ver; nothing was installed"
+
+    unpack_verified_bundle "$bundle_file" "$manifest"
+    grep -qx "file $BIN_SHA usr/sbin/cellcored" "$WORK/expected" ||
+        die "manifest.json does not list usr/sbin/cellcored with its binarySha256; nothing was installed"
+    echo "All bundle files match the manifest. Installing CellCore ${BEST_VER}..."
 
     mkdir -p "$R/usr/sbin" "$R/usr/bin" "$R/etc/cellcore" "$R/tmp/cellcore/signal_graphs" "$R/var/run"
 
@@ -371,7 +471,7 @@ if [ "$USE_OPKG" -eq 0 ]; then
     BUNDLE_FILE="cellcore-${BEST_VER}-${BUNDLE_ARCH}.tar.gz"
     echo "Downloading ${BUNDLE_FILE}..."
     fetch "$FEED_URL/$BUNDLE_FILE" "$WORK/$BUNDLE_FILE" || die "could not download $FEED_URL/$BUNDLE_FILE"
-    install_standalone_bundle "$WORK/$BUNDLE_FILE" "$WORK/key"
+    install_standalone_bundle "$WORK/$BUNDLE_FILE" "$WORK/key" "$BEST_VER"
 fi
 
 # OpenWrt / opkg verified .ipk install path

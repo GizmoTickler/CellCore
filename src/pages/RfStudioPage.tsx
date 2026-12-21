@@ -7,7 +7,9 @@ import { clearCellScan, getCellScan, getRadioTuning, startCellScan } from "@/lib
 import { fmtSigned, NO_DATA } from "@/lib/format";
 import { useSubRoute } from "@/stores/route-store";
 import { useToastStore } from "@/stores/toast-store";
+import { useRevertStore } from "@/stores/revert-store";
 import { useWsStore } from "@/stores/ws-store";
+import type { RadioTuningResponse } from "@/types/cellcore";
 import { CaSpectrumXray } from "./rf/CaSpectrumXray";
 import { CellSurveyPanel, type CellScanResp } from "./rf/CellSurveyPanel";
 import { DieThermalsStrip } from "./rf/DieThermalsStrip";
@@ -15,15 +17,6 @@ import { MimoOscilloscope } from "./rf/MimoOscilloscope";
 import { RfBandStudioCard } from "./rf/RfBandStudioCard";
 import { RfTuningSheet, type LockPrefill, type TuningTab } from "./rf/RfTuningSheet";
 import { ScheduledLocksPanel } from "./rf/ScheduledLocksPanel";
-
-interface PhyLiteResp {
-  phy?: {
-    nr5gDlMcs?: { mcs: number; modulation: string } | null;
-    nr5gUlMcs?: { mcs: number; modulation: string } | null;
-    ssbBeams?: Array<{ beamId: number; isServing: boolean }>;
-    airSecurity?: { cipherName: string; nullCipherAlert: boolean } | null;
-  };
-}
 
 type StudioTab = "overview" | "bands" | "survey" | "schedules";
 
@@ -40,6 +33,16 @@ export function RfStudioPage() {
   const [sheetTab, setSheetTab] = useState<TuningTab>("lock");
   const [prefill, setPrefill] = useState<LockPrefill | null>(null);
   const [busyScan, setBusyScan] = useState<string | null>(null);
+  const [confirmSecs, setConfirmSecs] = useState<number | undefined>(undefined);
+
+  // A trial that ended by itself put the previous settings back: read them again.
+  const restored = useRevertStore((s) => s.restored);
+  useEffect(() => {
+    if (restored === 0) return;
+    for (const key of ["cellular-tuning", "cellular-bands", "cellular-mode", "cell-lock-state"]) {
+      void qc.invalidateQueries({ queryKey: [key] });
+    }
+  }, [restored, qc]);
 
   useEffect(() => {
     if (subRoute === "lock") {
@@ -66,7 +69,7 @@ export function RfStudioPage() {
 
   const phyQ = useQuery({
     queryKey: ["cellular-tuning"],
-    queryFn: () => getRadioTuning<PhyLiteResp>(),
+    queryFn: () => getRadioTuning<RadioTuningResponse>(),
     refetchInterval: 30_000,
   });
 
@@ -174,11 +177,11 @@ export function RfStudioPage() {
         <div className="flex flex-wrap items-center gap-1.5">
           <button type="button" onClick={() => openSheet("lock")} className="og-btn og-btn-sm">
             <Lock className="h-3.5 w-3.5" aria-hidden />
-            Cell Lock
+            Cell lock
           </button>
           <button type="button" onClick={() => openSheet("tuning")} className="og-btn og-btn-primary og-btn-sm">
             <Sliders className="h-3.5 w-3.5" aria-hidden />
-            PHY &amp; Cipher
+            Radio tuning
           </button>
         </div>
       </div>
@@ -197,7 +200,7 @@ export function RfStudioPage() {
               <MetricTile
                 label="Air Cipher"
                 value={airSec?.cipherName ?? NO_DATA}
-                tone={isNullCipher ? "bad" : "good"}
+                tone={!airSec ? "neutral" : isNullCipher ? "bad" : "good"}
                 mono
               />
             </div>
@@ -236,7 +239,7 @@ export function RfStudioPage() {
         </>
       )}
 
-      {studioTab === "bands" && <RfBandStudioCard />}
+      {studioTab === "bands" && <RfBandStudioCard confirmSecs={confirmSecs} setConfirmSecs={setConfirmSecs} />}
 
       {studioTab === "survey" && (
         <CellSurveyPanel
@@ -258,6 +261,8 @@ export function RfStudioPage() {
         activeTab={sheetTab}
         onSelectTab={setSheetTab}
         prefill={prefill}
+        confirmSecs={confirmSecs}
+        setConfirmSecs={setConfirmSecs}
       />
     </div>
   );

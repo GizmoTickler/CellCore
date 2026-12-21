@@ -375,6 +375,30 @@ pub(crate) fn extract_url_host_port(url: &str) -> Option<(String, u16)> {
     Some((bare_host.to_string(), port))
 }
 
+/// Where a URL sends its data: lower-case `(scheme, host, port)` with the
+/// scheme's default port filled in. `None` when `url` is not http(s).
+pub fn url_origin(url: &str) -> Option<(String, String, u16)> {
+    let (scheme, rest) = url.trim().split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "http" => 80,
+        "https" => 443,
+        _ => return None,
+    };
+    let (host, port) = split_host_port(rest.split(['/', '?', '#']).next()?).ok()?;
+    let port = match port {
+        Some(p) => p.parse().ok()?,
+        None => default_port,
+    };
+    (!host.is_empty()).then(|| (scheme, host.to_ascii_lowercase(), port))
+}
+
+/// Whether data sent to `new` reaches another server than `old`. Unparsable
+/// or missing on either side counts as another one.
+pub fn origin_changed(old: &str, new: &str) -> bool {
+    old != new && (url_origin(old).is_none() || url_origin(old) != url_origin(new))
+}
+
 fn split_host_port(authority: &str) -> Result<(&str, Option<&str>), String> {
     if authority.starts_with('[') {
         let end = authority.find(']').ok_or("Unclosed IPv6 literal in URL")?;

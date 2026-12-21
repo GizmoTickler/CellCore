@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
-import { AlertTriangle, Cable, Check, Pencil, ShieldCheck } from "lucide-react";
+import { AlertTriangle, Cable, Check, Pencil, RotateCcw, ShieldCheck } from "lucide-react";
 import { StatusPill, StudioCard } from "@/components/shell/OrbitalPrimitives";
-import { saveSystemSettings } from "@/lib/api";
+import { controlAntennaAlign, saveSystemSettings } from "@/lib/api";
 import { fmtSigned, NO_DATA } from "@/lib/format";
 import { useToastStore } from "@/stores/toast-store";
 import { useWsStore } from "@/stores/ws-store";
@@ -47,6 +47,8 @@ export function AntennaJackMapper({ align }: { align: AntennaAlignState | null }
   const modem = useWsStore((s) => s.modem);
   const settings = useWsStore((s) => s.settings);
   const setSettings = useWsStore((s) => s.setSettings);
+  const setAntennaAlign = useWsStore((s) => s.setAntennaAlign);
+  const [resetting, setResetting] = useState<number | null>(null);
 
   const [labels, setLabels] = useState<string[]>(() => loadLocalLabels());
   const [draft, setDraft] = useState<string[]>(labels);
@@ -110,8 +112,21 @@ export function AntennaJackMapper({ align }: { align: AntennaAlignState | null }
     const weakIdx = rsrpFault ? weakRsrpIdx : sinrFault ? weakSinrIdx : null;
     const primaryMetric = rsrpFault ? "RSRP" : "SINR";
     const maxDelta = rsrpFault ? rsrpDelta : sinrFault ? sinrDelta : Math.max(rsrpDelta, sinrDelta);
-    return { hasFault, rsrpDelta, sinrDelta, maxDelta, weakIdx, primaryMetric };
+    return { known: activeRsrp.length >= 2 || activeSinr.length >= 2, hasFault, rsrpDelta, sinrDelta, maxDelta, weakIdx, primaryMetric };
   }, [rsrp, sinr]);
+
+  async function onResetPeak(chain: number) {
+    setResetting(chain);
+    try {
+      const res = (await controlAntennaAlign({ active: true, resetChain: chain })) as { align?: AntennaAlignState };
+      if (res.align) setAntennaAlign(res.align);
+      useToastStore.getState().push(`${DEFAULT_PORTS[chain].port} peak reset`, "success");
+    } catch (e) {
+      useToastStore.getState().push("The peak was not reset", "error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setResetting(null);
+    }
+  }
 
   async function onSaveLabels() {
     const cleaned = DEFAULT_PORTS.map((p, i) => draft[i]?.trim().slice(0, 48) || p.defaultLabel);
@@ -126,9 +141,10 @@ export function AntennaJackMapper({ align }: { align: AntennaAlignState | null }
       const res = (await saveSystemSettings({ antennaLabels: cleaned })) as { settings?: DaemonSettings };
       if (res?.settings) setSettings(res.settings);
       useToastStore.getState().push("Antenna port labels saved", "success");
-    } catch {
-      // Offline / read-only fallback still succeeded locally
-      useToastStore.getState().push("Antenna port labels saved locally", "info");
+    } catch (e) {
+      useToastStore
+        .getState()
+        .push("Labels saved in this browser only", "error", `The gateway did not take them: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setSaving(false);
       setEditing(false);
@@ -145,6 +161,8 @@ export function AntennaJackMapper({ align }: { align: AntennaAlignState | null }
             <AlertTriangle className="h-3 w-3" aria-hidden />
             Coax / Pigtail Fault ({fault.maxDelta.toFixed(1)} dB · {DEFAULT_PORTS[fault.weakIdx].port})
           </StatusPill>
+        ) : !fault.known ? (
+          <StatusPill mono>Balance {NO_DATA}</StatusPill>
         ) : (
           <StatusPill tone="good" dot mono>
             <ShieldCheck className="h-3 w-3" aria-hidden />
@@ -203,6 +221,7 @@ export function AntennaJackMapper({ align }: { align: AntennaAlignState | null }
           const vSinr = sinr[i] ?? null;
           const vRsrq = rsrq[i] ?? null;
           const vPeak = align?.peakRsrp?.[i] ?? null;
+          const vPeakSinr = align?.peakSinr?.[i] ?? null;
           const isWeak = fault.hasFault && fault.weakIdx === i;
 
           return (
@@ -271,6 +290,7 @@ export function AntennaJackMapper({ align }: { align: AntennaAlignState | null }
                   <span className="text-muted">SINR</span>
                   <span className="tabular font-semibold text-ink">
                     {vSinr != null ? `${fmtSigned(vSinr)} dB` : NO_DATA}
+                    {vPeakSinr != null && <span className="ml-1.5 text-[10px] text-good-ink">pk {fmtSigned(vPeakSinr)}</span>}
                   </span>
                 </div>
                 <div className="h-1.5 w-full overflow-hidden rounded-full bg-fill">
@@ -280,6 +300,16 @@ export function AntennaJackMapper({ align }: { align: AntennaAlignState | null }
                   />
                 </div>
               </div>
+              <button
+                type="button"
+                disabled={resetting !== null}
+                onClick={() => void onResetPeak(i)}
+                aria-label={`Reset peak on ${meta.port}`}
+                className="og-btn og-btn-sm w-full"
+              >
+                <RotateCcw className="h-3.5 w-3.5" aria-hidden />
+                {resetting === i ? "Resetting…" : "Reset peak"}
+              </button>
             </div>
           );
         })}

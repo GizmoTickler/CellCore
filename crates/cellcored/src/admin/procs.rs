@@ -4,7 +4,11 @@
 //! processes need a typed confirmation. The caller's `starttime` must match the
 //! live process so a recycled PID is never hit.
 
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use axum::{Json, extract::State, response::Response};
 use serde::{Deserialize, Serialize};
@@ -183,50 +187,68 @@ fn cmdline(pid: i32) -> String {
         .unwrap_or_default()
 }
 
-static PREV_PROC_SAMPLE: std::sync::LazyLock<std::sync::Mutex<Option<(std::time::Instant, Snapshot)>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+/// Two earlier `/proc` samples, at least [`PROC_DELTA_MIN`] apart: CPU% is the
+/// difference to one of them.
+#[derive(Default)]
+struct ProcHistory {
+    older: Option<(Instant, Arc<Snapshot>)>,
+    last: Option<(Instant, Arc<Snapshot>)>,
+}
 
+static PROC_HISTORY: Mutex<ProcHistory> = Mutex::new(ProcHistory { older: None, last: None });
+
+/// Shortest window CPU% is computed over. At 100 Hz on 4 cores this is about
+/// 200 ticks, i.e. 0.5 % steps.
+const PROC_DELTA_MIN: Duration = Duration::from_millis(500);
 /// Maximum age of a cached `/proc` sample used as the delta baseline for CPU%.
 const PROC_DELTA_MAX_AGE: Duration = Duration::from_secs(30);
 
+impl ProcHistory {
+    /// The newest sample old enough to compare with at `now`. Requests closer
+    /// together than [`PROC_DELTA_MIN`] all use the older one.
+    fn baseline(&self, now: Instant) -> Option<Arc<Snapshot>> {
+        [&self.last, &self.older].into_iter().flatten().find_map(|(at, s)| {
+            let age = now.saturating_duration_since(*at);
+            (PROC_DELTA_MIN..=PROC_DELTA_MAX_AGE).contains(&age).then(|| Arc::clone(s))
+        })
+    }
+
+    /// Remember a sample, unless the last one is too recent for the pair to
+    /// stay [`PROC_DELTA_MIN`] apart.
+    fn record(&mut self, at: Instant, s: Arc<Snapshot>) {
+        if self.last.as_ref().is_some_and(|(t, _)| at.saturating_duration_since(*t) < PROC_DELTA_MIN) {
+            return;
+        }
+        self.older = self.last.replace((at, s));
+    }
+}
+
+async fn sample_procs() -> Option<(Instant, Arc<Snapshot>)> {
+    let s = tokio::task::spawn_blocking(snapshot).await.ok()?;
+    Some((Instant::now(), Arc::new(s)))
+}
+
 pub async fn get_processes() -> Response {
-    let prev_opt = {
-        let g = PREV_PROC_SAMPLE.lock().unwrap_or_else(|e| e.into_inner());
-        g.as_ref()
-            .filter(|(at, _)| at.elapsed() <= PROC_DELTA_MAX_AGE && at.elapsed() >= Duration::from_millis(50))
-            .map(|(_, s)| Snapshot {
-                procs: s.procs.clone(),
-                cpu_total: s.cpu_total,
-            })
-    };
-    let Ok(b) = tokio::task::spawn_blocking(snapshot).await else {
+    let history = || PROC_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((at, cur)) = sample_procs().await else {
         return server("failed to read /proc");
     };
-    let a = if let Some(prev) = prev_opt {
-        prev
-    } else {
-        // Cold first call only: seed baseline with a brief 50 ms delta instead of 500 ms.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let Ok(second) = tokio::task::spawn_blocking(snapshot).await else {
-            return server("failed to read /proc");
-        };
-        let prev_store = Snapshot {
-            procs: second.procs.clone(),
-            cpu_total: second.cpu_total,
-        };
-        *PREV_PROC_SAMPLE.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some((std::time::Instant::now(), prev_store));
-        let (a, b) = (b, second);
-        return render_processes_response(&a, &b);
+    let baseline = {
+        let mut h = history();
+        let b = h.baseline(at);
+        h.record(at, Arc::clone(&cur));
+        b
     };
-    *PREV_PROC_SAMPLE.lock().unwrap_or_else(|e| e.into_inner()) = Some((
-        std::time::Instant::now(),
-        Snapshot {
-            procs: b.procs.clone(),
-            cpu_total: b.cpu_total,
-        },
-    ));
-    render_processes_response(&a, &b)
+    if let Some(a) = baseline {
+        return render_processes_response(&a, &cur);
+    }
+    // First call, or the first in a while: nothing usable to compare with yet.
+    tokio::time::sleep(PROC_DELTA_MIN).await;
+    let Some((at, second)) = sample_procs().await else {
+        return server("failed to read /proc");
+    };
+    history().record(at, Arc::clone(&second));
+    render_processes_response(&cur, &second)
 }
 
 fn render_processes_response(a: &Snapshot, b: &Snapshot) -> Response {
@@ -372,6 +394,25 @@ mod tests {
         assert!(parse_meminfo_kb(mi, "MemTotal").unwrap() > 500_000);
         assert!(parse_meminfo_kb(mi, "MemAvailable").is_some());
         assert!(parse_meminfo_kb(mi, "Nope").is_none());
+    }
+
+    #[test]
+    fn cpu_baseline_always_spans_the_minimum_window() {
+        let snap = |cpu_total| Arc::new(Snapshot { procs: HashMap::new(), cpu_total });
+        let ms = Duration::from_millis;
+        let t0 = Instant::now();
+        let mut h = ProcHistory::default();
+        assert!(h.baseline(t0).is_none());
+        h.record(t0, snap(1));
+        assert!(h.baseline(t0 + ms(60)).is_none(), "60 ms is too short to compare over");
+        assert_eq!(h.baseline(t0 + ms(500)).unwrap().cpu_total, 1);
+        h.record(t0 + ms(600), snap(2));
+        // A second client 60 ms later: compared with the older sample, and not recorded.
+        h.record(t0 + ms(660), snap(3));
+        assert_eq!(h.baseline(t0 + ms(660)).unwrap().cpu_total, 1);
+        assert_eq!(h.baseline(t0 + ms(1200)).unwrap().cpu_total, 2);
+        // Too old to say anything about now.
+        assert!(h.baseline(t0 + Duration::from_secs(40)).is_none());
     }
 
     #[test]

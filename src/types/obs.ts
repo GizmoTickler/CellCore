@@ -71,6 +71,10 @@ export interface FailoverConfig {
   sustainSecs: number;
   releaseSecs: number;
   hintTtlSecs: number;
+  /** Packets per second that also count as traffic; 0 turns the packet signal off. */
+  activityPps: number;
+  /** Least bit rate for the packet signal to count. */
+  activityMinBps: number;
 }
 
 export interface FailoverStatus {
@@ -78,7 +82,9 @@ export interface FailoverStatus {
   source: "hint" | "throughput" | null;
   since: number;
   avgBps: number;
+  avgPps: number;
   baselineBps: number;
+  activityPps: number;
   throughputActive: boolean;
   hint: { role: "active" | "standby"; ageSecs: number; fresh: boolean } | null;
   episode: FailoverEpisode | null;

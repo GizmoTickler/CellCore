@@ -415,6 +415,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_tokens_see_no_imei_home_location_or_tailscale_login_link() {
+        use crate::paths::{TEST_ENV, TestSandbox};
+        let sbx = TestSandbox::new("read-redaction");
+        sbx.write_exec("/etc/init.d/tailscale", "#!/bin/sh\necho running\n");
+        sbx.write_exec(
+            "/bin/tailscale",
+            r#"#!/bin/sh
+echo '{"BackendState":"NeedsLogin","AuthURL":"https://login.tailscale.com/a/s3cret","Peer":{}}'
+"#,
+        );
+        TEST_ENV
+            .scope(sbx.env(), async {
+                let t = setup("redact");
+                t.app.secrets.write().await.imei = "490154203237518".into();
+                let (_, rd) = t.app.tokens.create("r", TokenKind::Read, None).unwrap();
+                let (_, rw) = t.app.tokens.create("w", TokenKind::Rw, None).unwrap();
+                let (rd, rw) = (format!("Bearer {rd}"), format!("Bearer {rw}"));
+
+                let (_, v) = send(&t, Method::GET, "/api/v1/cellular/capabilities", &[("authorization", &rd)], "", PEER).await;
+                assert_eq!(v["imei"], "•••••••••••7518");
+                let (_, v) = send(&t, Method::GET, "/api/v1/cellular/capabilities", &[("authorization", &rw)], "", PEER).await;
+                assert_eq!(v["imei"], "490154203237518");
+
+                let (_, v) = send(&t, Method::GET, "/api/v1/network/lan", &[("authorization", &rd)], "", PEER).await;
+                assert_eq!(v["tailscale"]["running"], true, "{v}");
+                assert!(v["tailscale"]["loginUrl"].is_null() && !v.to_string().contains("s3cret"), "{v}");
+                let (_, v) = send(&t, Method::GET, "/api/v1/network/lan", &[("authorization", &rw)], "", PEER).await;
+                assert_eq!(v["tailscale"]["loginUrl"], "https://login.tailscale.com/a/s3cret");
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn phy_capacity_stream_ends_with_its_credential() {
+        use futures_util::StreamExt;
+        use std::time::Duration;
+        let t = setup("sse-lease");
+        let sess = t.auth.create_session().await.unwrap();
+        let other = t.auth.create_session().await.unwrap();
+        let (info, tok) = t.app.tokens.create("r", TokenKind::Read, None).unwrap();
+        let open = async |name: &'static str, value: String| {
+            let mut req = Request::builder()
+                .uri("/api/v1/dataplane/phy-capacity/stream")
+                .header(name, value)
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(SocketAddr::from((PEER, 40000))));
+            let resp = tower::ServiceExt::oneshot(t.router.clone(), req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let mut s = resp.into_body().into_data_stream();
+            let first = s.next().await.unwrap().unwrap();
+            assert!(first.starts_with(b"event: phy_capacity"), "{first:?}");
+            s
+        };
+        let drained = |mut s: axum::body::BodyDataStream| async move {
+            tokio::time::timeout(Duration::from_secs(3), async { while s.next().await.is_some() {} }).await.is_ok()
+        };
+        let by_session = open("cookie", format!("qm_session={}", sess.token)).await;
+        let by_token = open("authorization", format!("Bearer {tok}")).await;
+        // Another session logging out ends neither.
+        t.auth.revoke_session(&other.token).await;
+        let mut by_session = by_session;
+        assert!(
+            !matches!(tokio::time::timeout(Duration::from_millis(300), by_session.next()).await, Ok(None)),
+            "an unrelated logout ended the stream"
+        );
+        t.auth.revoke_session(&sess.token).await;
+        assert!(drained(by_session).await, "stream outlived logout");
+        t.app.tokens.revoke(&info.id).unwrap();
+        assert!(drained(by_token).await, "stream outlived token revocation");
+    }
+
+    #[tokio::test]
     async fn sessions_and_tokens_are_not_confusable() {
         let t = setup("confuse");
         let sess = t.auth.create_session().await.unwrap();
@@ -648,36 +721,35 @@ mod tests {
                     "status": "error",
                     "error": "totp_required",
                 });
+                // Bodies the handlers refuse, so passing the gate changes nothing.
                 let step_up_routes = [
                     ("/api/v1/modem/imei", "{}"),
                     ("/api/v1/modem/at", "{}"),
                     ("/api/v1/system/firmware-ab/flash", "{}"),
                     ("/api/v1/system/firmware-ab/switch", r#"{"slot":"invalid"}"#),
-                    ("/api/v1/system/factory-reset", "{}"),
+                    ("/api/v1/admin/access/keys", "{}"),
+                    ("/api/v1/admin/access/dropbear", "[]"),
+                    ("/api/v1/system/ota", r#"{"action":"invalid"}"#),
+                    ("/api/v1/security/tokens", "{}"),
+                    ("/api/v1/vpn/tailscale/login", "[]"),
+                    ("/api/v1/vpn/tailscale/settings", "[]"),
+                    ("/api/v1/vpn/cloudflared/config", "[]"),
                 ];
+                assert_eq!(
+                    step_up_routes.map(|(p, _)| p).iter().collect::<std::collections::BTreeSet<_>>(),
+                    crate::totp::STEP_UP_POST_PATHS.iter().collect(),
+                    "every step-up route is exercised here"
+                );
                 let mut live_step_up_checked = 0usize;
                 for (path, body) in step_up_routes {
                     assert!(
                         is_step_up_required_path(&Method::POST, path, None),
                         "TOTP step-up policy must cover POST {path}"
                     );
-                    let mounted = routes
-                        .iter()
-                        .any(|(m, p)| *m == Method::POST && p == path);
-                    if !mounted {
-                        // Defensive policy path not yet mounted in router: confirm router returns 404.
-                        let (status, _) = send(
-                            &t,
-                            Method::POST,
-                            path,
-                            &[("cookie", &cookie), ("x-qm-csrf", &sess.csrf_token)],
-                            body,
-                            PEER,
-                        )
-                        .await;
-                        assert_eq!(status, StatusCode::NOT_FOUND, "unmounted {path} should 404");
-                        continue;
-                    }
+                    assert!(
+                        routes.iter().any(|(m, p)| *m == Method::POST && p == path),
+                        "step-up policy names {path}, which is not a real POST route"
+                    );
 
                     // Fresh un-elevated session + valid CSRF + NO X-CellCore-Totp -> 403 totp_required.
                     let step_sess = t.auth.create_session().await.unwrap();
@@ -732,10 +804,41 @@ mod tests {
                     );
                     live_step_up_checked += 1;
                 }
-                assert!(
-                    live_step_up_checked >= 4,
-                    "expected >= 4 mounted TOTP step-up routes tested, got {live_step_up_checked}"
-                );
+                assert_eq!(live_step_up_checked, step_up_routes.len());
+
+                // The export needs step-up only when it carries raw secrets.
+                const EXPORT: &str = "/api/v1/system/config-backup/export";
+                let exp_sess = t.auth.create_session().await.unwrap();
+                let exp_cookie = format!("qm_session={}", exp_sess.token);
+                let h = [("cookie", exp_cookie.as_str())];
+                assert_eq!(send(&t, Method::GET, EXPORT, &h, "", PEER).await.0, StatusCode::OK);
+                let secrets = format!("{EXPORT}?%73ecrets=1");
+                let (status, v) = send(&t, Method::GET, &secrets, &h, "", PEER).await;
+                assert_eq!((status, v), (StatusCode::FORBIDDEN, expected_totp_err.clone()));
+
+                // Wrong codes over HTTP end in 429 with a machine-readable wait,
+                // on every path that takes a code.
+                arm_totp();
+                for _ in 0..5 {
+                    let (status, v) =
+                        send(&t, Method::GET, &secrets, &[h[0], (TOTP_HEADER, "WRONG-CODE")], "", PEER).await;
+                    assert_eq!((status, v), (StatusCode::FORBIDDEN, expected_totp_err.clone()));
+                }
+                let code = format_totp(totp_code_at(secret, now_secs(), 30, 6, TotpAlgorithm::Sha1), 6);
+                let body = serde_json::json!({ "code": code }).to_string();
+                let csrf = ("x-qm-csrf", exp_sess.csrf_token.as_str());
+                for (m, uri, hdrs, body) in [
+                    (Method::GET, secrets.as_str(), vec![h[0], (TOTP_HEADER, code.as_str())], ""),
+                    (Method::POST, "/api/v1/auth/totp/verify", vec![h[0], csrf], body.as_str()),
+                    (Method::POST, "/api/v1/auth/totp/disable", vec![h[0], csrf], body.as_str()),
+                ] {
+                    let (status, v) = send(&t, m, uri, &hdrs, body, PEER).await;
+                    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{uri}: {v}");
+                    assert_eq!(v["code"], "totp_locked", "{uri}");
+                    assert!((1..=30).contains(&v["retryAfterSecs"].as_u64().unwrap()), "{uri}: {v}");
+                }
+                // Nothing else is locked: the session still works.
+                assert_eq!(send(&t, Method::GET, EXPORT, &h, "", PEER).await.0, StatusCode::OK);
             })
             .await;
     }

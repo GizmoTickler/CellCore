@@ -817,6 +817,9 @@ pub async fn revert_now(app: &AppState, reason: &'static str) -> Option<serde_js
     if p.stage == Stage::Reverting {
         return Some(status_json(app));
     }
+    // Every path below may have written to the modem: drop the cached GET
+    // reads after the last write, still under the radio lock.
+    let _inv = crate::handlers::ReadCacheInvalidateGuard(app);
     let (mut radio_failed, mut lock_failed, mut mbn_failed, mut tuning_failed) = (false, false, false, false);
     let mut results: Vec<Reverted> = Vec::new();
     if let Some(t) = p.radio.as_ref() {
@@ -1052,6 +1055,8 @@ async fn advance_reverting(app: &AppState, p: &Pending, due: bool) {
             } else {
                 format!("restored the previous {what} ({})", observed.describe())
             };
+            // The modem restarted and loaded another carrier configuration.
+            crate::handlers::forget_radio_mode(app);
             finish(app, &p.id, "reverted", reason, detail.clone());
             let _ = persist_async(None).await;
             app.push_daemon_log(format!("Radio change ({what}) reverted: {detail}"));

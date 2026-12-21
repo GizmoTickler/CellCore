@@ -563,7 +563,9 @@ impl ReconnectBackoff {
 
 struct DataplaneHub {
     pub(super) config: RwLock<DataplaneConfig>,
-    pub(super) snapshot: RwLock<DataplaneSnapshot>,
+    /// Shared, not copied: readers take the `Arc`, writers replace it or go
+    /// through `Arc::make_mut`.
+    pub(super) snapshot: RwLock<Arc<DataplaneSnapshot>>,
     pub(super) wake: Notify,
     pub(super) tuning_warnings: Mutex<Vec<String>>,
     pub(super) reconnect_queue: Mutex<Option<String>>,
@@ -783,8 +785,8 @@ fn set_wds_family_usable(is_v6: bool, val: Option<bool>) {
 }
 
 /// Read-only cached snapshot for diagnostics & health endpoints (no QMI/AT/sysfs I/O).
-pub async fn current_snapshot() -> DataplaneSnapshot {
-    hub().snapshot.read().await.clone()
+pub async fn current_snapshot() -> Arc<DataplaneSnapshot> {
+    Arc::clone(&*hub().snapshot.read().await)
 }
 
 /// Read-only cached `AF_QIPCRTR` QMI radio snapshot (no QMI/AT/sysfs I/O).
@@ -940,7 +942,7 @@ fn new_hub(cfg: DataplaneConfig) -> DataplaneHub {
     };
     DataplaneHub {
         config: RwLock::new(cfg),
-        snapshot: RwLock::new(snap),
+        snapshot: RwLock::new(Arc::new(snap)),
         wake: Notify::new(),
         tuning_warnings: Mutex::new(Vec::new()),
         reconnect_queue: Mutex::new(None),

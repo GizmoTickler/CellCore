@@ -347,21 +347,28 @@ pub async fn post_change_password(
         Ok(()) => {
             let keep = extract_session_token(&headers);
             ctx.app.auth.revoke_except(keep.as_deref()).await;
-            let revoked_tokens = match ctx.app.tokens.revoke_all() {
-                Ok(n) => n,
-                Err(e) => {
-                    ctx.app.push_daemon_log(format!(
-                        "Root password changed, but failed to persist API token revocation: {e}"
-                    ));
-                    0
-                }
-            };
+            let crate::tokens::RevokedAll { count: revoked_tokens, persist_error } = ctx.app.tokens.revoke_all();
             if revoked_tokens > 0 {
                 ctx.app.push_daemon_log(format!(
                     "Root password changed: revoked {revoked_tokens} API token(s) and other sessions"
                 ));
             }
-            Json(serde_json::json!({ "status": "success", "revokedTokens": revoked_tokens })).into_response()
+            let mut body = serde_json::json!({
+                "status": "success",
+                "revokedTokens": revoked_tokens,
+                "tokenRevocationPersisted": persist_error.is_none(),
+            });
+            if let Some(e) = persist_error {
+                ctx.app.push_daemon_log(format!(
+                    "Root password changed, but failed to persist API token revocation: {e}"
+                ));
+                body["warning"] = serde_json::json!(
+                    "The password was changed and every API token stopped working, but the token file could not be \
+                     updated: a restart may make the old tokens valid again. Free up storage, then change the \
+                     password again."
+                );
+            }
+            Json(body).into_response()
         }
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
     }

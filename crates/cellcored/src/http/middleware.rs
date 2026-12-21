@@ -169,10 +169,10 @@ pub(super) async fn auth_middleware(State(ctx): State<HttpCtx>, mut req: Request
         if let Err(why) = crate::tokens::token_may_access(auth.kind, req.method(), &route, req.uri().query()) {
             return json_err(StatusCode::FORBIDDEN, why);
         }
-        if crate::totp::is_step_up_required_path(req.method(), &route, None)
-            && crate::totp::verify_step_up(req.headers(), None).is_err()
+        if crate::totp::is_step_up_required_path(req.method(), &route, req.uri().query())
+            && let Err(denied) = crate::totp::verify_step_up(req.headers(), None)
         {
-            return json_err(StatusCode::FORBIDDEN, "totp_required");
+            return denied.into_response();
         }
         // Not cookie-borne, so no CSRF header is required.
         req.extensions_mut().insert(AuthCtx { token: Some(auth), peer });
@@ -204,10 +204,10 @@ pub(super) async fn auth_middleware(State(ctx): State<HttpCtx>, mut req: Request
         .get::<axum::extract::MatchedPath>()
         .map(|m| m.as_str().to_string())
         .unwrap_or_else(|| req.uri().path().to_string());
-    if crate::totp::is_step_up_required_path(req.method(), &route, None)
-        && crate::totp::verify_step_up(req.headers(), Some(&token)).is_err()
+    if crate::totp::is_step_up_required_path(req.method(), &route, req.uri().query())
+        && let Err(denied) = crate::totp::verify_step_up(req.headers(), Some(&token))
     {
-        return json_err(StatusCode::FORBIDDEN, "totp_required");
+        return denied.into_response();
     }
 
     req.extensions_mut().insert(AuthCtx { token: None, peer });

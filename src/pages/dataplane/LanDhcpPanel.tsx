@@ -1,236 +1,193 @@
-import { useEffect, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Pin, Plus, RotateCcw, Search, Trash2 } from "lucide-react";
+import { useMemo, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { Pin, Plus, RotateCcw } from "lucide-react";
 import {
-  deleteLanReservation,
-  getDataplaneLan,
-  promoteLanLease,
-  resetIpptLearnedMac,
-  saveDataplaneLan,
-  upsertLanReservation,
-  type LanNetworkConfig,
+  deleteLanReservation, getDataplaneLan, promoteLanLease, resetIpptLearnedMac, saveDataplaneLan, upsertLanReservation,
+  type DhcpReservation, type LanNetworkConfig,
 } from "@/lib/api";
+import { formatDateTime, NO_DATA } from "@/lib/format";
 import { QueryErrorBanner } from "@/components/ui";
 import { StatusPill } from "@/components/shell/OrbitalPrimitives";
-import { useToastStore } from "@/stores/toast-store";
+import { EntryFormActions, EntryRow } from "./EntryRow";
+import { CheckField, Disclosure, Panel, Rows, TextField } from "./form";
+import { answerNotes, intIn, rangeError, splitList, useAction, useDraft } from "./use-form";
+
+const REFRESH = ["dataplane-lan", "network-lan", "dataplane-status"];
+const MAC = /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/i;
+
+function toView(c: LanNetworkConfig) {
+  return {
+    lanIface: c.lanIface, lanIp: c.lanIp, lanPrefix: String(c.lanPrefix), dns: c.dnsServers.join(", "),
+    dhcpOn: c.dhcp.enabled, startIp: c.dhcp.startIp, endIp: c.dhcp.endIp, lease: String(c.dhcp.leaseSecs), dhcpDns: c.dhcp.dnsServers.join(", "), domain: c.dhcp.domain,
+    ipptOn: c.ippt.enabled, ipptMac: c.ippt.mac, ipptLease: String(c.ippt.leaseSecs),
+  };
+}
 
 export function LanDhcpPanel() {
-  const qc = useQueryClient();
-  const push = useToastStore((s) => s.push);
-  const [busy, setBusy] = useState<string | null>(null);
-  const [filter, setFilter] = useState("");
-  const [cfg, setCfg] = useState<LanNetworkConfig | null>(null);
-  const [dnsText, setDnsText] = useState("");
+  const { busy, run } = useAction("LAN change failed");
+  const lanQ = useQuery({ queryKey: ["dataplane-lan"], queryFn: getDataplaneLan, refetchInterval: 30_000 });
+  const cfg = lanQ.data?.config;
+  const source = useMemo(() => (cfg ? toView(cfg) : null), [cfg]);
+  const { value: v, dirty, set, reset } = useDraft(source);
+  const [res, setRes] = useState<DhcpReservation | null>(null);
 
-  const [resMac, setResMac] = useState("");
-  const [resIp, setResIp] = useState("");
-  const [resHost, setResHost] = useState("");
+  if (!cfg || !v) {
+    return lanQ.error ? (
+      <QueryErrorBanner title="LAN settings unavailable" error={lanQ.error} onRetry={() => void lanQ.refetch()} />
+    ) : (
+      <p className="text-xs text-muted">Loading LAN settings…</p>
+    );
+  }
 
-  const lanQ = useQuery({ queryKey: ["dataplane-lan"], queryFn: getDataplaneLan });
+  const errors = {
+    prefix: rangeError(v.lanPrefix, 8, 30),
+    lease: v.dhcpOn ? rangeError(v.lease, 60, 4_294_967_295) : undefined,
+    ipptLease: v.ipptOn ? rangeError(v.ipptLease, 60, 120) : undefined,
+    ipptMac: v.ipptMac.trim() && !/^auto$/i.test(v.ipptMac.trim()) && !MAC.test(v.ipptMac.trim()) ? "auto, or six pairs like aa:bb:cc:dd:ee:ff" : undefined,
+  };
+  const invalid = Object.values(errors).some(Boolean);
+  const moved = v.lanIp.trim() !== cfg.lanIp || v.lanIface.trim() !== cfg.lanIface || v.lanPrefix.trim() !== String(cfg.lanPrefix);
 
-  useEffect(() => {
-    if (lanQ.data?.config) {
-      setCfg(lanQ.data.config);
-      setDnsText(lanQ.data.config.dhcp.dnsServers.join(", "));
-    }
-  }, [lanQ.data]);
-
-  const act = async (key: string, fn: () => Promise<unknown>, okMsg: string) => {
-    setBusy(key);
-    try {
-      await fn();
-      push(okMsg, "success");
-      void qc.invalidateQueries({ queryKey: ["dataplane-lan"] });
-      void qc.invalidateQueries({ queryKey: ["network-lan"] });
-    } catch (e) {
-      push("LAN / DHCP action failed", "error", e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(null);
-    }
+  const save = () => {
+    const body: LanNetworkConfig = {
+      ...cfg,
+      lanIface: v.lanIface.trim(),
+      lanIp: v.lanIp.trim(),
+      lanPrefix: intIn(v.lanPrefix, 8, 30) ?? cfg.lanPrefix,
+      dnsServers: splitList(v.dns),
+      dhcp: { ...cfg.dhcp, enabled: v.dhcpOn, startIp: v.startIp.trim(), endIp: v.endIp.trim(), leaseSecs: intIn(v.lease, 60, 4_294_967_295) ?? cfg.dhcp.leaseSecs, dnsServers: splitList(v.dhcpDns), domain: v.domain.trim() },
+      ippt: { ...cfg.ippt, enabled: v.ipptOn, mac: v.ipptMac.trim() || "auto", leaseSecs: intIn(v.ipptLease, 60, 120) ?? cfg.ippt.leaseSecs },
+    };
+    void run(
+      "save",
+      () => saveDataplaneLan(body),
+      (r) => {
+        const notes = answerNotes(r, "notes");
+        const problem = notes.some((n) => /warning|failed/i.test(n));
+        return { title: "LAN settings saved", detail: notes.join(". ") || undefined, tone: problem ? "info" : "success" };
+      },
+      REFRESH,
+      reset
+    );
   };
 
-  const q = filter.trim().toLowerCase();
-  const leases = (lanQ.data?.leases ?? []).filter(
-    (l) => !q || `${l.mac} ${l.ip} ${l.hostname}`.toLowerCase().includes(q)
-  );
-  const reservations = (cfg?.dhcp.reservations ?? []).filter(
-    (r) => !q || `${r.mac} ${r.ip} ${r.hostname}`.toLowerCase().includes(q)
-  );
-  const ipptSt = lanQ.data?.ipptStatus;
+  const ippt = lanQ.data?.ipptStatus;
+  const leases = lanQ.data?.leases ?? [];
+  const reservations = cfg.dhcp.reservations;
 
   return (
-    <div className="space-y-4 text-xs">
-      <QueryErrorBanner title="LAN / DHCP config unavailable" error={lanQ.error} onRetry={() => void lanQ.refetch()} />
+    <div className="space-y-3 text-xs">
+      <QueryErrorBanner title="LAN settings could not be refreshed" error={lanQ.error} onRetry={() => void lanQ.refetch()} />
 
-      {cfg && (
-        <>
-          <div className="space-y-2.5 rounded-xl border border-rule bg-fill/40 p-3">
-            <div className="font-semibold text-ink">LAN Interface &amp; Embedded RFC 2131 DHCPv4</div>
-            <div className="grid grid-cols-3 gap-2">
-              <label className="space-y-1">
-                <span className="text-muted">Interface</span>
-                <input value={cfg.lanIface} onChange={(e) => setCfg({ ...cfg, lanIface: e.target.value })} className="og-input font-mono" />
-              </label>
-              <label className="space-y-1">
-                <span className="text-muted">LAN IPv4</span>
-                <input value={cfg.lanIp} onChange={(e) => setCfg({ ...cfg, lanIp: e.target.value })} className="og-input font-mono" />
-              </label>
-              <label className="space-y-1">
-                <span className="text-muted">Prefix</span>
-                <input value={String(cfg.lanPrefix)} onChange={(e) => setCfg({ ...cfg, lanPrefix: Number(e.target.value) || 24 })} className="og-input font-mono tabular" />
-              </label>
-            </div>
-            <label className="flex items-center gap-2 text-ink">
-              <input type="checkbox" checked={cfg.dhcp.enabled} onChange={(e) => setCfg({ ...cfg, dhcp: { ...cfg.dhcp, enabled: e.target.checked } })} />
-              Enable Embedded DHCPv4 Server
-            </label>
-            <div className="grid grid-cols-3 gap-2">
-              <label className="space-y-1">
-                <span className="text-muted">Pool Start</span>
-                <input value={cfg.dhcp.startIp} onChange={(e) => setCfg({ ...cfg, dhcp: { ...cfg.dhcp, startIp: e.target.value } })} className="og-input font-mono" />
-              </label>
-              <label className="space-y-1">
-                <span className="text-muted">Pool End</span>
-                <input value={cfg.dhcp.endIp} onChange={(e) => setCfg({ ...cfg, dhcp: { ...cfg.dhcp, endIp: e.target.value } })} className="og-input font-mono" />
-              </label>
-              <label className="space-y-1">
-                <span className="text-muted">Lease (s)</span>
-                <input value={String(cfg.dhcp.leaseSecs)} onChange={(e) => setCfg({ ...cfg, dhcp: { ...cfg.dhcp, leaseSecs: Number(e.target.value) || 43200 } })} className="og-input font-mono tabular" />
-              </label>
-            </div>
-            <div className="grid grid-cols-2 gap-2">
-              <label className="space-y-1">
-                <span className="text-muted">DNS Servers (comma-separated)</span>
-                <input value={dnsText} onChange={(e) => setDnsText(e.target.value)} placeholder="1.1.1.1, 9.9.9.9" className="og-input font-mono" />
-              </label>
-              <label className="space-y-1">
-                <span className="text-muted">Domain</span>
-                <input value={cfg.dhcp.domain} onChange={(e) => setCfg({ ...cfg, dhcp: { ...cfg.dhcp, domain: e.target.value } })} className="og-input font-mono" />
-              </label>
-            </div>
+      <Panel title="Gateway address">
+        <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+          <TextField label="LAN IPv4 address" value={v.lanIp} onChange={(lanIp) => set({ lanIp })} />
+          <TextField label="Prefix length" value={v.lanPrefix} onChange={(lanPrefix) => set({ lanPrefix })} error={errors.prefix} hint="24 is 255.255.255.0" numeric />
+          <TextField label="LAN interface" value={v.lanIface} onChange={(lanIface) => set({ lanIface })} />
+          <TextField className="col-span-2 sm:col-span-3" label="DNS servers for the gateway's LAN" value={v.dns} onChange={(dns) => set({ dns })} placeholder="1.1.1.1, 9.9.9.9" hint="Handed out after the DHCP servers below. With neither, clients use the gateway itself." />
+        </div>
+        {moved && <p className="rounded-lg border border-warn/40 bg-warn-soft px-2.5 py-1.5 text-warn-ink">Changing the gateway address can move this console. Open it at the new address afterwards.</p>}
+      </Panel>
+
+      <Panel title="DHCP">
+        <CheckField label="Hand out addresses on the LAN" checked={v.dhcpOn} onChange={(dhcpOn) => set({ dhcpOn })} />
+        {v.dhcpOn && (
+          <div className="grid grid-cols-2 gap-2.5">
+            <TextField label="First address" value={v.startIp} onChange={(startIp) => set({ startIp })} />
+            <TextField label="Last address" value={v.endIp} onChange={(endIp) => set({ endIp })} />
+            <TextField label="Lease time (seconds)" value={v.lease} onChange={(lease) => set({ lease })} error={errors.lease} numeric />
+            <TextField label="Domain" value={v.domain} onChange={(domain) => set({ domain })} />
+            <TextField className="col-span-2" label="DNS servers for DHCP clients" value={v.dhcpDns} onChange={(dhcpDns) => set({ dhcpDns })} placeholder="1.1.1.1, 9.9.9.9" />
           </div>
-
-          <div className="space-y-2.5 rounded-xl border border-rule bg-fill/40 p-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="font-semibold text-ink">Dynamic-MAC /32 IP Passthrough (IPPT)</span>
-              <StatusPill tone={ipptSt?.enabled ? "accent" : "neutral"} mono>
-                {ipptSt?.learnedMac ? `Learned: ${ipptSt.learnedMac}` : ipptSt?.configuredMac || "auto"}
-              </StatusPill>
-            </div>
-            <label className="flex items-center gap-2 text-ink">
-              <input type="checkbox" checked={cfg.ippt.enabled} onChange={(e) => setCfg({ ...cfg, ippt: { ...cfg.ippt, enabled: e.target.checked } })} />
-              Enable IPPT /32 WAN Passthrough
-            </label>
-            <div className="grid grid-cols-3 gap-2">
-              <label className="col-span-2 space-y-1">
-                <span className="text-muted">Target MAC (&quot;auto&quot; learns first downstream router)</span>
-                <input value={cfg.ippt.mac} onChange={(e) => setCfg({ ...cfg, ippt: { ...cfg.ippt, mac: e.target.value } })} placeholder="auto or aa:bb:cc:dd:ee:ff" className="og-input font-mono" />
-              </label>
-              <label className="space-y-1">
-                <span className="text-muted">Lease (60–120s)</span>
-                <input value={String(cfg.ippt.leaseSecs)} onChange={(e) => setCfg({ ...cfg, ippt: { ...cfg.ippt, leaseSecs: Number(e.target.value) || 90 } })} className="og-input font-mono tabular" />
-              </label>
-            </div>
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-              <button
-                type="button"
-                disabled={busy != null}
-                onClick={() => void act("reset-mac", resetIpptLearnedMac, "Learned IPPT MAC cleared")}
-                className="og-btn og-btn-sm"
-              >
-                <RotateCcw className="h-3.5 w-3.5" aria-hidden /> Reset Learned MAC
-              </button>
-              <button
-                type="button"
-                disabled={busy != null}
-                onClick={() =>
-                  void act(
-                    "save-lan",
-                    () =>
-                      saveDataplaneLan({
-                        ...cfg,
-                        dhcp: {
-                          ...cfg.dhcp,
-                          dnsServers: dnsText.split(",").map((x) => x.trim()).filter(Boolean),
-                        },
-                      }),
-                    "LAN, DHCP & IPPT configuration saved"
-                  )
-                }
-                className="og-btn og-btn-primary og-btn-sm"
-              >
-                Save LAN / DHCP / IPPT
-              </button>
-            </div>
-          </div>
-        </>
-      )}
-
-      <div className="relative">
-        <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" aria-hidden />
-        <input value={filter} onChange={(e) => setFilter(e.target.value)} placeholder="Filter live leases & reservations…" className="og-input pl-8" />
-      </div>
-
-      <div className="space-y-2 rounded-xl border border-rule p-3">
-        <div className="font-semibold text-ink">Active DHCPv4 Leases ({leases.length})</div>
-        {leases.length === 0 ? (
-          <div className="text-muted">No active DHCPv4 leases.</div>
-        ) : (
-          leases.map((l) => (
-            <div key={l.mac} className="flex items-center justify-between gap-2 rounded-lg border border-rule px-2.5 py-1.5">
-              <div className="min-w-0 font-mono">
-                <div className="truncate text-ink">{l.ip} · {l.hostname || "(unnamed)"}</div>
-                <div className="text-[11px] text-muted">{l.mac}</div>
-              </div>
-              <button
-                type="button"
-                disabled={busy != null}
-                onClick={() => void act(`pin-${l.mac}`, () => promoteLanLease({ mac: l.mac, hostname: l.hostname || undefined }), `Pinned ${l.ip} as static reservation`)}
-                className="og-btn og-btn-sm shrink-0"
-              >
-                <Pin className="h-3 w-3" aria-hidden /> Pin Static
-              </button>
-            </div>
-          ))
         )}
-      </div>
+      </Panel>
 
-      <div className="space-y-2 rounded-xl border border-rule p-3">
-        <div className="font-semibold text-ink">Static Reservations ({reservations.length})</div>
-        <div className="grid grid-cols-4 gap-1.5">
-          <input value={resMac} onChange={(e) => setResMac(e.target.value)} placeholder="aa:bb:cc:dd:ee:ff" className="og-input font-mono" />
-          <input value={resIp} onChange={(e) => setResIp(e.target.value)} placeholder="192.168.1.50" className="og-input font-mono" />
-          <input value={resHost} onChange={(e) => setResHost(e.target.value)} placeholder="hostname" className="og-input font-mono" />
-          <button
-            type="button"
-            disabled={busy != null || !resMac.trim() || !resIp.trim()}
-            onClick={() =>
-              void act(
-                "add-res",
-                () =>
-                  upsertLanReservation({
-                    id: `res-${resMac.trim().replace(/:/g, "")}`,
-                    mac: resMac.trim(),
-                    ip: resIp.trim(),
-                    hostname: resHost.trim(),
-                  }),
-                "Static reservation saved"
-              ).then(() => { setResMac(""); setResIp(""); setResHost(""); })
-            }
-            className="og-btn og-btn-sm"
-          >
-            <Plus className="h-3.5 w-3.5" aria-hidden /> Add
+      <Disclosure title="IP passthrough" note={ippt ? (ippt.enabled ? "On" : "Off") : NO_DATA} open={cfg.ippt.enabled}>
+        <CheckField label="Give the carrier address to one device" checked={v.ipptOn} onChange={(ipptOn) => set({ ipptOn })} />
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+          <TextField label="Passthrough device MAC" value={v.ipptMac} onChange={(ipptMac) => set({ ipptMac })} error={errors.ipptMac} hint="auto learns the first device that asks" />
+          <TextField label="Passthrough lease (seconds)" value={v.ipptLease} onChange={(ipptLease) => set({ ipptLease })} error={errors.ipptLease} numeric />
+        </div>
+        <Rows items={[["Carrier IPv4 address", ippt?.wanIpv4], ["Learned device", ippt?.learnedMac]]} />
+        <div className="flex justify-end">
+          <button type="button" disabled={busy != null || !ippt?.learnedMac} onClick={() => void run("reset-mac", resetIpptLearnedMac, "Learned device cleared", REFRESH)} className="og-btn og-btn-sm">
+            <RotateCcw className="h-3.5 w-3.5" aria-hidden /> Forget learned device
           </button>
         </div>
-        {reservations.map((r) => (
-          <div key={r.id} className="flex items-center justify-between gap-2 rounded-lg border border-rule px-2.5 py-1.5">
-            <span className="truncate font-mono text-ink">{r.hostname || r.id} · {r.ip} ({r.mac})</span>
-            <button type="button" disabled={busy != null} onClick={() => void act(`del-res-${r.id}`, () => deleteLanReservation(r.id), "Reservation removed")} className="og-btn og-btn-ghost og-btn-sm text-bad-ink" aria-label={`Delete ${r.mac}`}>
-              <Trash2 className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        ))}
+      </Disclosure>
+
+      <div className="flex justify-end gap-1.5">
+        {dirty && <button type="button" disabled={busy != null} onClick={reset} className="og-btn og-btn-ghost og-btn-sm">Discard</button>}
+        <button type="button" disabled={busy != null || !dirty || invalid} onClick={save} className="og-btn og-btn-primary og-btn-sm">{busy === "save" ? "Saving…" : "Save LAN settings"}</button>
       </div>
+
+      <Panel title={`Active leases (${leases.length})`}>
+        {leases.length === 0 ? (
+          <p className="text-muted">No active leases.</p>
+        ) : (
+          <ul className="space-y-1.5">
+            {leases.map((l) => {
+              const pinned = reservations.some((r) => r.mac.toLowerCase() === l.mac.toLowerCase());
+              return (
+                <li key={l.mac} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rule bg-raised/60 px-2.5 py-1.5">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="break-all text-ink">{l.hostname || "Unnamed device"}</span>
+                      {l.ippt && <StatusPill tone="accent">Passthrough</StatusPill>}
+                      {pinned && <StatusPill>Reserved</StatusPill>}
+                    </div>
+                    <div className="font-mono text-[11px] text-muted">{l.ip} · {l.mac}</div>
+                    <div className="text-[11px] text-muted">Until {formatDateTime(l.expiresAt)}</div>
+                  </div>
+                  {!l.ippt && !pinned && (
+                    <button type="button" disabled={busy != null} aria-label={`Reserve ${l.ip} for ${l.hostname || l.mac}`} onClick={() => void run(`pin-${l.mac}`, () => promoteLanLease({ mac: l.mac, hostname: l.hostname || undefined }), `${l.ip} reserved`, REFRESH)} className="og-btn og-btn-sm">
+                      <Pin className="h-3 w-3" aria-hidden /> Reserve
+                    </button>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </Panel>
+
+      <Panel
+        title={`Reserved addresses (${reservations.length})`}
+        aside={!res && <button type="button" onClick={() => setRes({ id: "", mac: "", ip: "", hostname: "" })} className="og-btn og-btn-sm"><Plus className="h-3.5 w-3.5" aria-hidden />Add reservation</button>}
+      >
+        {res && (
+          <div className="space-y-2.5 rounded-xl border border-accent/40 bg-raised/60 p-2.5">
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+              <TextField label="MAC address" value={res.mac} onChange={(mac) => setRes({ ...res, mac })} error={res.mac.trim() && !MAC.test(res.mac.trim()) ? "Six pairs, like aa:bb:cc:dd:ee:ff" : undefined} placeholder="aa:bb:cc:dd:ee:ff" />
+              <TextField label="Reserved IPv4 address" value={res.ip} onChange={(ip) => setRes({ ...res, ip })} placeholder="192.168.1.50" />
+              <TextField label="Host name" value={res.hostname} onChange={(hostname) => setRes({ ...res, hostname })} />
+            </div>
+            <EntryFormActions
+              busy={busy != null}
+              disabled={!MAC.test(res.mac.trim()) || !res.ip.trim()}
+              saveLabel={res.id ? "Save reservation" : "Add reservation"}
+              onCancel={() => setRes(null)}
+              onSave={() => void run("res", () => upsertLanReservation({ id: res.id || `res-${res.mac.trim().toLowerCase().replace(/:/g, "")}`, mac: res.mac.trim(), ip: res.ip.trim(), hostname: res.hostname.trim() }), "Reservation saved", REFRESH, () => setRes(null))}
+            />
+          </div>
+        )}
+        {reservations.length === 0 ? (
+          <p className="text-muted">None yet.</p>
+        ) : (
+          <ul className="space-y-1.5">
+            {reservations.map((r) => (
+              <EntryRow
+                key={r.id}
+                name={r.hostname || r.ip}
+                detail={`${r.ip} · ${r.mac}`}
+                busy={busy != null}
+                onEdit={() => setRes(r)}
+                onDelete={() => void run("del-res", () => deleteLanReservation(r.id), "Reservation deleted", REFRESH, () => setRes((cur) => (cur?.id === r.id ? null : cur)))}
+              />
+            ))}
+          </ul>
+        )}
+      </Panel>
     </div>
   );
 }

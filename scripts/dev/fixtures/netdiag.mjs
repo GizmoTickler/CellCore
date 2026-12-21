@@ -6,15 +6,55 @@ import { speedtestHistory } from "./core.mjs";
 
 const empty = (ctx) => ctx.scenario === "empty";
 
+/** The daemon's typed confirmation: 428 with the phrase until the request carries it. */
+const needPhrase = (body, phrase, why) => (body?.confirm === phrase ? undefined : { __status: 428, status: "error", error: why, confirm: phrase });
+const unknownKey = (body, allowed) => {
+  const key = Object.keys(body ?? {}).find((k) => !allowed.includes(k));
+  return key ? { __status: 400, error: `Invalid JSON body: unknown field \`${key}\`` } : undefined;
+};
+
+let diagPolls = 0;
+const DIAG_OUTPUT =
+  "PING 1.1.1.1 (1.1.1.1): 56 data bytes\n64 bytes from 1.1.1.1: seq=0 ttl=55 time=38.412 ms\n64 bytes from 1.1.1.1: seq=1 ttl=55 time=41.006 ms\n\n--- 1.1.1.1 ping statistics ---\n2 packets transmitted, 2 packets received, 0% packet loss\nround-trip min/avg/max = 38.412/39.709/41.006 ms\n";
+
 export const netdiagRoutes = {
   /* ── Diagnostics: AT console ── */
   "/api/v1/modem/at/classify": (ctx) => atClassify(ctx.url.searchParams.get("command") ?? ""),
   "POST /api/v1/modem/at": (ctx) => {
     const command = String(ctx.body?.command ?? "").trim();
     const v = atClassify(command);
-    if (v.class === "dangerous" && !ctx.body?.confirm) return { __status: 428, error: "Confirmation required", classification: v };
+    // Same rules as the daemon: long scans need confirming although they only class as "caution",
+    // and the 428 carries no `confirm` phrase.
+    const scan = /\+COPS=\?|\+QSCAN=/i.test(command);
+    if ((v.class === "dangerous" || scan) && ctx.body?.confirm !== true) {
+      return { __status: 428, status: "error", error: `${scan ? "Long-blocking scan" : "Dangerous"} AT command: ${v.reason}. Resend with confirm=true to run it.`, classification: v };
+    }
     const key = Object.keys(AT_REPLIES).find((k) => command.toUpperCase().startsWith(k));
     return { command, response: key ? AT_REPLIES[key] : "OK", status: "success", latencyMs: key ? 18 + (command.length % 9) * 3 : 12 };
+  },
+
+  /* ── Diagnostics: speed test and jobs, with the daemon's request rules ── */
+  "POST /api/v1/speedtest/start": (ctx) => {
+    if (ctx.body?.serverId != null) return { __status: 400, error: "serverId is not supported: the server is chosen automatically" };
+    const engine = ctx.body?.engine ?? "cloudflare";
+    if (!["cloudflare", "cloudflare-http", "mlab"].includes(engine)) return { __status: 400, error: `Unsupported speedtest engine "${engine}"` };
+    return { status: "started" };
+  },
+  "POST /api/v1/admin/diag/run": (ctx) => {
+    const { tool, host, family = "auto", count = 4, server } = ctx.body ?? {};
+    if (!["ping", "traceroute", "nslookup"].includes(tool)) return { __status: 400, error: "Tool must be ping, traceroute or nslookup" };
+    if (!host || /[\s;|$]|^-/.test(host)) return { __status: 400, error: "Enter a host name or IP address" };
+    diagPolls = 0;
+    const v6 = family === "ipv6" ? "6" : "";
+    return { id: 7, argv: tool === "ping" ? [`ping${v6}`, "-c", String(count), "-W", "2", "--", host] : tool === "traceroute" ? [`traceroute${v6}`, "-n", "--", host] : ["nslookup", host, ...(server ? [server] : [])] };
+  },
+  // Output arrives in pieces: each poll returns only what follows `offset`.
+  "/api/v1/admin/diag/jobs/7": (ctx) => {
+    diagPolls += 1;
+    const ready = DIAG_OUTPUT.slice(0, Math.ceil((DIAG_OUTPUT.length * Math.min(3, diagPolls)) / 3));
+    const done = diagPolls >= 3;
+    const from = Math.min(Number(ctx.url.searchParams.get("offset")) || 0, ready.length);
+    return { id: 7, tool: "ping", host: "1.1.1.1", chunk: ready.slice(from), offset: ready.length, done, exitCode: done ? 0 : null, timedOut: false, cancelled: false, truncated: false, elapsedMs: diagPolls * 900 };
   },
 
   /* ── Network: LAN & Ethernet, TTL / MTU / DNS ── */
@@ -124,6 +164,7 @@ export const netdiagRoutes = {
   "/api/v1/vpn/cloudflared": (ctx) => ({
     installed: !empty(ctx),
     version: empty(ctx) ? null : "2026.3.0",
+    approvedVersion: "2026.12.0",
     tokenConfigured: !empty(ctx),
     service: { running: !empty(ctx), enabledAtBoot: true },
     config: { edgeIpVersion: "auto", protocol: "http2", loopbackIp: "10.254.224.1", autostart: true, metricsPort: 20241 },
@@ -136,19 +177,19 @@ export const netdiagRoutes = {
           "Dec  4 14:02:13 cellcore cloudflared[2114]: INF Registered tunnel connection connIndex=2 location=sea09 protocol=http2",
           "Dec  4 14:02:14 cellcore cloudflared[2114]: INF Registered tunnel connection connIndex=3 location=pdx04 protocol=http2",
         ],
-    job: { job: empty(ctx) ? null : { state: "succeeded", action: "install", startedAt: Math.floor(ctx.now / 1000) - 86400 * 9, finishedAt: Math.floor(ctx.now / 1000) - 86400 * 9 + 41, exitCode: 0, versionAfter: "2026.3.0", message: null }, log: [] },
+    job: { job: empty(ctx) ? null : { state: "succeeded", action: "install", startedAt: Math.floor(ctx.now / 1000) - 86400 * 9, finishedAt: Math.floor(ctx.now / 1000) - 86400 * 9 + 41, exitCode: 0, versionAfter: "2026.3.0", message: null }, log: empty(ctx) ? [] : ["[1764856000] Verified SHA-256 checksum and ELF64 aarch64 header", "[1764856001] Installed verified cloudflared 2026.3.0"] },
   }),
   "/api/v1/vpn/warp": (ctx) => ({
-    tools: { wgcf: true, wg: true, curl: true, kernelModule: true },
+    tools: { wgcf: !empty(ctx), wg: true, nativeNetlink: true, curl: true, kernelModule: true },
     account: empty(ctx)
       ? { kind: null, consumer: null, teams: null }
       : { kind: "consumer", consumer: { deviceId: "8f3c2a91-77d0-4c1e-b6a2-0d5e9a41c7f3", licenseSet: false, profileReady: true }, teams: null },
     interface: {
-      installed: !empty(ctx), autostart: true, up: !empty(ctx), uptime: 79140, devicePresent: !empty(ctx), mtu: 1280, keepalive: 25, endpointOverride: null,
+      installed: !empty(ctx), autostart: true, up: !empty(ctx), uptime: 79140, devicePresent: !empty(ctx), mtu: 1280, keepalive: 25, addressV6: "2606:4700:110:8a36::2/128", endpointOverride: null,
       publicKey: "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=", endpoint: "162.159.192.1:2408", handshakeAge: empty(ctx) ? null : 47, rxBytes: 48211930, txBytes: 9310442,
     },
     policy: {
-      mode: empty(ctx) ? "off" : "modem", changedAt: Math.floor(ctx.now / 1000) - 86400 * 3, usable: true, routeInstalled: true, failingBack: false, failbacks: 0,
+      mode: empty(ctx) ? "off" : "modem", ipv6Mode: empty(ctx) ? "off" : "tunnel", changedAt: Math.floor(ctx.now / 1000) - 86400 * 3, usable: true, routeInstalled: true, failingBack: false, failbacks: 0,
       lastTransition: Math.floor(ctx.now / 1000) - 86400 * 3, lastError: null, pref: 9000, table: 51, lanDevice: "br-lan",
       rules: [{ pref: 9000, rule: "from all fwmark 0x51 lookup 51" }, { pref: 9001, rule: "from all oif warp lookup 51" }], staleSecs: 180,
     },
@@ -163,9 +204,54 @@ export const netdiagRoutes = {
     },
   },
   "/api/v1/vpn/packages": {
-    packages: [{ name: "wgcf", installed: "2.2.26-1" }, { name: "wireguard-tools", installed: "1.0.20210914-3" }],
+    packages: [
+      { name: "tailscale-tiny", installed: "1.82.5-1" },
+      { name: "wgcf", installed: "2.2.26-1" },
+      { name: "wireguard-tools", installed: "1.0.20210914-3" },
+      { name: "kmod-wireguard", installed: null },
+    ],
     job: { job: null, log: [] },
   },
+
+  /* VPN writes: the daemon's request rules (crates/cellcored/src/vpn) with canned answers. */
+  "POST /api/v1/vpn/packages": ({ body, now }) => {
+    if (!["tailscale-tiny", "wgcf", "wireguard-tools", "kmod-wireguard"].includes(body?.package)) return { __status: 400, error: "Only tailscale-tiny, wgcf, wireguard-tools, kmod-wireguard can be installed here" };
+    if (!["install", "upgrade"].includes(body.action)) return { __status: 400, error: "action must be install or upgrade" };
+    return { status: "started", job: { state: "running", package: body.package, action: body.action, startedAt: Math.floor(now / 1000), finishedAt: null, exitCode: null, pid: 4242, installedAfter: null, message: null } };
+  },
+  "POST /api/v1/vpn/warp/register": ({ body }) => needPhrase(body, "REPLACE WARP ACCOUNT", "This replaces the current WARP registration.") ?? { status: "ok", needsInstall: false, deviceId: "8f3c2a91" },
+  "POST /api/v1/vpn/warp/license": ({ body }) =>
+    /^[A-Za-z0-9]{8}(-[A-Za-z0-9]{8}){2}$/.test(body?.licenseKey ?? "") ? { status: "ok", licenseSet: true } : { __status: 400, error: "That does not look like a WARP+ license key" },
+  "POST /api/v1/vpn/warp/teams": ({ body }) => {
+    const service = /^[0-9a-f]{32}\.access$/i.test(body?.clientId ?? "") && /^[0-9a-f]{64}$/i.test(body?.clientSecret ?? "");
+    if (!body?.teamToken && !service) return { __status: 400, error: "Give either a team token or a service token (Client ID and Client Secret)" };
+    return needPhrase(body, "REPLACE WARP ACCOUNT", "This replaces the current WARP registration with a Zero Trust device.") ?? { status: "ok", needsInstall: true, teams: { team: body.team }, warnings: [] };
+  },
+  "POST /api/v1/vpn/warp/install": ({ body }) => {
+    const unknown = unknownKey(body, ["mtu", "keepalive", "endpoint", "autostart", "lanDevice", "force"]);
+    if (unknown) return unknown;
+    if (body.mtu !== undefined && !(body.mtu >= 1280 && body.mtu <= 1420)) return { __status: 400, error: "MTU must be 1280-1420" };
+    if (body.keepalive !== undefined && !(body.keepalive >= 10 && body.keepalive <= 120)) return { __status: 400, error: "Keepalive must be 10-120 seconds" };
+    return { status: "ok", errors: [] };
+  },
+  "POST /api/v1/vpn/warp/connection": { status: "ok" },
+  "POST /api/v1/vpn/warp/policy": ({ body }) =>
+    (body?.mode === "lan" && needPhrase(body, "ROUTE LAN VIA WARP", "All LAN traffic forwarded by this modem will exit through Cloudflare.")) || { status: "ok", mode: body?.mode, rulesChanged: true, usable: true, failoverActive: false, warning: null },
+  "POST /api/v1/vpn/warp/remove": ({ body }) =>
+    unknownKey(body, ["confirm", "deleteAccount", "force"]) ?? needPhrase(body, "REMOVE WARP", "Removes the WARP interface, its firewall zone and the routing rules.") ?? { status: "ok", errors: [] },
+  "POST /api/v1/vpn/tailscale/service": ({ body }) => ({ status: "ok", running: body?.action !== "stop", enabledAtBoot: body?.action !== "disable" }),
+  "POST /api/v1/vpn/tailscale/login": ({ body }) =>
+    unknownKey(body, ["authKey"]) ?? { status: "ok", backendState: body.authKey ? "Running" : "NeedsLogin", authUrl: body.authKey ? null : "https://login.tailscale.com/a/0123456789ab", settingsReapplied: true, reapplyError: null },
+  "POST /api/v1/vpn/tailscale/logout": ({ body }) => needPhrase(body, "LOG OUT TAILSCALE", "Logs this modem out of the tailnet.") ?? { status: "ok" },
+  "POST /api/v1/vpn/tailscale/settings": ({ body }) =>
+    unknownKey(body, ["hostname", "acceptRoutes", "advertiseRoutes", "advertiseExitNode", "exitNode", "ssh", "shieldsUp", "confirm", "force"]) ??
+    ((body.exitNode || undefined) && needPhrase(body, "USE EXIT NODE", "Every connection this modem makes will leave through another tailnet device.")) ??
+    ((body.shieldsUp || undefined) && needPhrase(body, "SHIELDS UP", "Shields up blocks every incoming tailnet connection to this modem.")) ??
+    { status: "ok", settings: body, applied: true },
+  "POST /api/v1/vpn/cloudflared/service": ({ body }) => ({ action: body?.action }),
+  "POST /api/v1/vpn/cloudflared/config": ({ body }) => ({ config: body, tokenConfigured: true, restarted: true }),
+  "POST /api/v1/vpn/cloudflared/install": ({ now }) => ({ job: { state: "running", action: "upgrade", startedAt: Math.floor(now / 1000), finishedAt: null, exitCode: null, pid: 4243, versionAfter: null, message: null } }),
+  "POST /api/v1/vpn/cloudflared/remove": ({ body }) => needPhrase(body, "REMOVE CLOUDFLARE TUNNEL", "Removes the Cloudflare Tunnel service, init script, and loopback IP.") ?? { removed: true },
   "/api/v1/vpn/tailscale": (ctx) => {
     const peer = (hostName, os, ip, online, extra = {}) => ({ hostName, dnsName: `${hostName}.tail4e2b1.ts.net`, os, ips: [ip], online, active: online, lastSeen: online ? null : new Date(ctx.now - 26 * 3600_000).toISOString(), exitNodeOption: false, exitNode: false, rxBytes: 0, txBytes: 0, ...extra });
     const on = !empty(ctx);
@@ -228,7 +314,7 @@ function runningSpeedtest(ctx) {
 
 /** Routes that must win over the core fixtures. Scenario "speedtest" freezes a run in flight. */
 export const netdiagOverrides = {
-  "/api/v1/speedtest/history": (ctx) => (ctx.scenario === "speedtest" ? { live: runningSpeedtest(ctx), history: speedtestHistory(ctx) } : { history: speedtestHistory(ctx) }),
+  "/api/v1/speedtest/history": (ctx) => (ctx.scenario === "speedtest" ? { live: runningSpeedtest(ctx), history: speedtestHistory(ctx) } : { live: { running: false, phase: "idle", progress: 0, pingMs: null, jitterMs: null, downloadMbps: null, uploadMbps: null, dlLatencyIqm: null, ulLatencyIqm: null, bufferbloatGrade: null, packetLoss: null, isp: null, serverName: null, serverLocation: null, externalIp: null, resultUrl: null, error: null, samples: [] }, history: speedtestHistory(ctx) }),
 };
 
 const AT_REPLIES = {
@@ -248,9 +334,10 @@ function atClassify(command) {
     .map((text) => {
       const name = (text.match(/^\+?[A-Z0-9]+/i)?.[0] ?? text).toUpperCase();
       const write = /=(?!\?)/.test(text) && !/="[^"]*"$/.test(text);
+      const blocked = /^\+(QFOTADL|QFASTBOOT)/.test(name);
       const danger = /^\+(CFUN|EGMR|QPOWD|QPRTPARA|QNVFW)/.test(name) && write;
-      return { text, name, class: danger ? "dangerous" : write ? "caution" : "read", reason: danger ? "Changes the radio state or the modem identity." : write ? "Writes a modem setting." : "Reads a value. Nothing changes." };
+      return { text, name, class: blocked ? "blocked" : danger ? "dangerous" : write ? "caution" : "read", reason: blocked ? "Would leave the modem unusable." : danger ? "Changes the radio state or the modem identity." : write ? "Writes a modem setting." : "Reads a value. Nothing changes." };
     });
-  const worst = parts.some((p) => p.class === "dangerous") ? "dangerous" : parts.some((p) => p.class === "caution") ? "caution" : "read";
+  const worst = parts.some((p) => p.class === "blocked") ? "blocked" : parts.some((p) => p.class === "dangerous") ? "dangerous" : parts.some((p) => p.class === "caution") ? "caution" : "read";
   return { class: worst, reason: parts.find((p) => p.class === worst)?.reason ?? "Reads a value. Nothing changes.", parts };
 }

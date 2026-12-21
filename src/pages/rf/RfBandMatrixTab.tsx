@@ -1,6 +1,7 @@
 import { useMemo } from "react";
 import { Sparkles } from "lucide-react";
 import type { CellularCapabilities } from "@/lib/api";
+import { NO_DATA } from "@/lib/format";
 import { useToastStore } from "@/stores/toast-store";
 
 const BAND_META: Record<string, string> = {
@@ -39,6 +40,7 @@ export function RfBandMatrixTab({
   setSelSa,
   busy,
   onApplyAtomic,
+  onDiscard,
 }: {
   caps: CellularCapabilities | undefined;
   modePref: string;
@@ -55,6 +57,8 @@ export function RfBandMatrixTab({
   setSelSa: (v: string[]) => void;
   busy: string | null;
   onApplyAtomic: () => void;
+  /** Present while there are unapplied edits. */
+  onDiscard?: () => void;
 }) {
   const hwLte = useMemo(() => {
     const sup = caps?.supportedLteBands;
@@ -178,7 +182,8 @@ export function RfBandMatrixTab({
         <label className="space-y-1 text-xs">
           <span className="text-muted">Network Mode</span>
           <select value={modePref} onChange={(e) => setModePref(e.target.value)} className="og-input">
-            <option value="AUTO">AUTO</option>
+            {!modePref && <option value="" disabled>{NO_DATA}</option>}
+            <option value="AUTO">Automatic</option>
             <option value="LTE:NR5G">LTE + 5G</option>
             <option value="NR5G">5G Only</option>
             <option value="LTE">LTE Only</option>
@@ -187,6 +192,7 @@ export function RfBandMatrixTab({
         <label className="space-y-1 text-xs">
           <span className="text-muted">5G Mode</span>
           <select value={nrDisable} onChange={(e) => setNrDisable(e.target.value)} className="og-input">
+            {!nrDisable && <option value="" disabled>{NO_DATA}</option>}
             <option value="0">SA + NSA</option>
             <option value="1">NSA Only</option>
             <option value="2">SA Only</option>
@@ -200,6 +206,8 @@ export function RfBandMatrixTab({
                 key={sl}
                 type="button"
                 disabled={busy !== null}
+                aria-pressed={simSlot === sl}
+                aria-label={`Switch to SIM ${sl}`}
                 onClick={() => onSwitchSim(sl)}
                 className={`og-btn og-btn-sm flex-1 font-mono ${simSlot === sl ? "og-btn-primary" : ""}`}
               >
@@ -227,6 +235,8 @@ export function RfBandMatrixTab({
               <button
                 key={b}
                 type="button"
+                aria-pressed={sel.includes(b)}
+                disabled={busy !== null}
                 onClick={() => toggleBand(sel, setSel, b)}
                 title={BAND_META[b] ? `${pfx}${b} (${BAND_META[b]})` : `${pfx}${b}`}
                 className={
@@ -236,21 +246,23 @@ export function RfBandMatrixTab({
                 }
               >
                 {pfx}{b}
-                {BAND_META[b] && <span className="ml-1 text-[9px] opacity-75">{BAND_META[b].split(" ")[0]}</span>}
+                {BAND_META[b] && <span className="ml-1 text-[10px]">{BAND_META[b].split(" ")[0]}</span>}
               </button>
             ))}
           </div>
         </div>
       ))}
 
-      <button
-        type="button"
-        disabled={busy !== null}
-        onClick={onApplyAtomic}
-        className="og-btn og-btn-primary w-full"
-      >
-        {busy === "bands" ? "Applying Atomic Trial…" : "Apply Band Matrix & Mode Trial"}
-      </button>
+      <div className="flex gap-2">
+        {onDiscard && (
+          <button type="button" disabled={busy !== null} onClick={onDiscard} className="og-btn">
+            Discard
+          </button>
+        )}
+        <button type="button" disabled={busy !== null || !onDiscard} onClick={onApplyAtomic} className="og-btn og-btn-primary flex-1">
+          {busy === "bands" ? "Applying…" : "Start band and mode trial"}
+        </button>
+      </div>
     </div>
   );
 }

@@ -154,7 +154,11 @@ pub async fn get_network_lan(
     } else {
         format!("6,{}", dns_list.join(","))
     };
-    let tailscale = query_tailscale_status().await;
+    let mut tailscale = query_tailscale_status().await;
+    if is_read_token(&who) && tailscale.get("loginUrl").is_some() {
+        // A login link adopts this node into whoever opens it: not for monitoring tokens.
+        tailscale["loginUrl"] = serde_json::Value::Null;
+    }
 
     Json(serde_json::json!({
         "lanIp": lan_ip,

@@ -231,6 +231,16 @@
   );
 }
 
+/* Page content and toasts clear the console dock; ConsoleDock sets --og-dock-h while it is open. */
+.og-main { padding-bottom: calc(6.5rem + env(safe-area-inset-bottom) + var(--og-dock-h, 0px)); }
+.og-main-tight { padding-bottom: calc(5rem + env(safe-area-inset-bottom) + var(--og-dock-h, 0px)); }
+.og-toasts { bottom: calc(5rem + env(safe-area-inset-bottom) + var(--og-dock-h, 0px)); }
+
+/* On phones sheets rise from the bottom, so toasts go to the top, clear of their buttons. */
+@media (max-width: 639px) {
+  .og-toasts { top: calc(0.5rem + env(safe-area-inset-top)); bottom: auto; }
+}
+
 /* Crisp studio card without backdrop-filter to preserve GPU frame budget */
 .og-card {
   background: var(--og-surface);

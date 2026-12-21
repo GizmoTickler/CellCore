@@ -16,10 +16,15 @@ use super::{
     middleware::{audit_middleware, auth_middleware, security_headers_middleware},
     proxy::{
         LOGIN_MAX_BODY, auth_status_origin_guard, body_deadline_middleware, retired_luci_handler,
+        upload_deadline_middleware,
     },
     static_cache::{StaticCache, static_handler},
     ws::ws_upgrade_handler,
 };
+
+/// Somewhat above `firmware_ab::MAX_UPLOAD_ZIP_BYTES`, so the handler answers
+/// an oversized package itself.
+const FIRMWARE_UPLOAD_MAX_BODY: u64 = 260 * 1024 * 1024;
 
 pub(super) async fn acme_http01_handler(axum::extract::Path(token): axum::extract::Path<String>) -> Response {
     match crate::acme::lookup_http01_token(&token).await {
@@ -211,7 +216,11 @@ pub(crate) fn build_router(ctx: HttpCtx) -> Router {
         .route(
             "/api/v1/system/firmware-ab/upload",
             post(crate::firmware_ab::post_firmware_ab_upload)
-                .layer(axum::extract::DefaultBodyLimit::max(260 * 1024 * 1024)),
+                .layer(axum::extract::DefaultBodyLimit::max(FIRMWARE_UPLOAD_MAX_BODY as usize))
+                // Inside auth, so only an authenticated upload gets the longer deadline.
+                .layer(middleware::from_fn(|req: Request, next: middleware::Next| {
+                    upload_deadline_middleware(FIRMWARE_UPLOAD_MAX_BODY, req, next)
+                })),
         )
         .route("/api/v1/system/firmware-ab/inspect", post(crate::firmware_ab::post_firmware_ab_inspect))
         .route("/api/v1/system/firmware-ab/flash", post(crate::firmware_ab::post_firmware_ab_flash))

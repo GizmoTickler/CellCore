@@ -275,7 +275,8 @@ export function speedtestHistory(ctx) {
       serverName: "Frontier",
       serverLocation: "Dallas, TX",
       externalIp: "172.58.121.37",
-      engine: i % 3 === 2 ? "cloudflare" : "ookla",
+      resultUrl: null,
+      engine: i % 3 === 2 ? "mlab" : "native",
       rf: { rat: "NR5G-SA", band: "n41", pci: 589, caCount: 4, caBandwidthMhz: 200, rsrp: -75 - Math.round(rand() * 5), sinr: 18 + Math.round(rand() * 5) },
     });
   }
@@ -366,13 +367,15 @@ export function failover(ctx) {
     source: active ? "hint" : null,
     since: active ? s - 780 : 0,
     avgBps: active ? 41_000_000 : 310_000,
+    avgPps: active ? 4_100 : 9,
     baselineBps: 2_000_000,
+    activityPps: 50,
     throughputActive: false,
     hint: { role: active ? "active" : "standby", ageSecs: 12, fresh: true },
     episode: active ? { startedAt: s - 780, bytes: 612 * MB, source: "hint" } : null,
     lastEpisode: ctx.scenario === "empty" ? null : { startedAt: s - 52 * 3600 - 2460, endedAt: s - 52 * 3600, durationSecs: 2460, bytes: 1_840_000_000, source: "hint" },
     episodesTotal: ctx.scenario === "empty" ? 0 : 3,
-    config: { throughputDetect: true, baselineBps: 2_000_000, sustainSecs: 30, releaseSecs: 120, hintTtlSecs: 60 },
+    config: { throughputDetect: true, baselineBps: 2_000_000, sustainSecs: 30, releaseSecs: 120, hintTtlSecs: 60, activityPps: 50, activityMinBps: 64_000 },
   };
 }
 
@@ -464,11 +467,14 @@ export const coreRoutes = {
     lastState: { status: "idle", partitionsFlashed: [], verifiedOnBoot: true, log: [] },
   }),
   "/api/v1/system/firmware-ab/staged": () => ({ files: [{ path: "/usrdata/firmware/RM551EGL00AAR01A04M8G_01.200.zip", name: "RM551EGL00AAR01A04M8G_01.200.zip", sizeBytes: 412_884_992, mtimeSecs: Math.floor(Date.now() / 1000) - 3 * 86400 }] }),
-  "/api/v1/network/data-usage": (ctx) => ({ ...dataUsage(ctx), dataUsage: dataUsage(ctx) }),
+  "/api/v1/network/data-usage": (ctx) => {
+    // The stored state only; month totals are in /data-usage/cycle and the WebSocket frame.
+    const { usageSummary: _, ...stored } = dataUsage(ctx);
+    return stored;
+  },
   "/api/v1/network/data-usage/cycle": (ctx) => usageCycle(ctx),
   "/api/v1/speedtest/history": (ctx) => ({ history: speedtestHistory(ctx) }),
-  "/api/v1/system/settings": () => ({ settings: settings() }),
+  "/api/v1/system/settings": () => settings(),
   "/api/v1/system/internals": () => internals(),
   "POST /api/v1/modem/refresh": () => ({ status: "success" }),
-  "POST /api/v1/speedtest/start": () => ({ status: "success", started: true }),
 };

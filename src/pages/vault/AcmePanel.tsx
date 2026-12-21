@@ -3,16 +3,13 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertCircle, CheckCircle2, Globe, Lock, RefreshCw } from "lucide-react";
 import { deleteAcmeConfig, getAcmeStatus, issueAcmeCert, saveAcmeConfig } from "@/lib/api";
 import { eabProblems, issuerRequiresEab, normalizeKeyType, type CertKeyType } from "@/lib/acme-form";
-import { NO_DATA } from "@/lib/format";
-import { CopyButton, QueryErrorBanner } from "@/components/ui";
+import { formatDateTime, formatWhen, NO_DATA } from "@/lib/format";
+import { Callout, CopyButton, QueryErrorBanner } from "@/components/ui";
 import { StatusPill } from "@/components/shell/OrbitalPrimitives";
 import { useToastStore } from "@/stores/toast-store";
+import { ConfirmButton, Info, num, rec, str, type Rec } from "./form";
 
-type Rec = Record<string, unknown>;
-const rec = (v: unknown): Rec => (v && typeof v === "object" ? (v as Rec) : {});
-const str = (v: unknown, fb = ""): string => (typeof v === "string" ? v : v != null ? String(v) : fb);
-const num = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
-
+/** Certificate authorities and DNS providers the daemon supports (acme/mod.rs, acme/dns.rs). */
 interface ProviderField {
   key: string;
   label: string;
@@ -137,6 +134,8 @@ export function AcmePanel({ open }: { open: boolean }) {
   const [credValues, setCredValues] = useState<Record<string, string>>({});
   const [propSecs, setPropSecs] = useState("30");
   const [renewDays, setRenewDays] = useState("30");
+  const [dirty, setDirty] = useState(false);
+  const [saveError, setSaveError] = useState("");
   const [pollGraceUntil, setPollGraceUntil] = useState(0);
 
   const acmeQ = useQuery({
@@ -158,7 +157,8 @@ export function AcmePanel({ open }: { open: boolean }) {
   }, [pollGraceUntil]);
 
   useEffect(() => {
-    if (!open || !acmeQ.data) return;
+    // Issuance polls every 2 s; that must not undo what is being typed.
+    if (!open || dirty || !acmeQ.data) return;
     const cfg = rec(acmeQ.data.config);
     setEnabled(cfg.enabled !== false);
     setIssuer(str(cfg.issuer, "google"));
@@ -173,16 +173,19 @@ export function AcmePanel({ open }: { open: boolean }) {
     setCredValues({});
     setPropSecs(str(cfg.propagationSeconds, "30"));
     setRenewDays(str(cfg.renewBeforeDays, "30"));
-  }, [open, acmeQ.data]);
+  }, [open, dirty, acmeQ.data]);
 
-  const act = async (key: string, fn: () => Promise<unknown>, okMsg: string) => {
+  const act = async (key: string, fn: () => Promise<unknown>, okMsg: string, saved = false) => {
     setBusy(key);
+    if (saved) setSaveError("");
     try {
       await fn();
       push(okMsg, "success");
-      void qc.invalidateQueries({ queryKey: ["acme-status"] });
+      await qc.invalidateQueries({ queryKey: ["acme-status"] });
+      if (saved) setDirty(false);
     } catch (e) {
-      push("ACME operation failed", "error", e instanceof Error ? e.message : String(e));
+      if (saved) setSaveError(e instanceof Error ? e.message : String(e));
+      push("That did not work", "error", e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(null);
     }
@@ -199,6 +202,14 @@ export function AcmePanel({ open }: { open: boolean }) {
   const certSans = Array.isArray(cert.sans) ? cert.sans.map(String) : [];
   const daysLeft = num(cert.daysRemaining);
   const runLog = Array.isArray(runState.log) ? runState.log.map(String) : [];
+
+  // Address, TLS name and CA decide who receives the stored credential; the gateway refuses a move without it.
+  const storedSecret = str(cfg.dnsProvider) === dnsProv && providerSpec.fields.some((f) => f.secret && savedKeys.has(f.key));
+  const movesDns =
+    validation === "dns-01" &&
+    storedSecret &&
+    ["apiUrl", "url", "server", "tlsSni", "caPem"].some((k) => providerSpec.fields.some((f) => f.key === k) && (credValues[k] ?? "").trim()) &&
+    !providerSpec.fields.some((f) => f.secret && (credValues[f.key] ?? "").trim());
 
   const handleSave = (clearEab = false) => {
     const dnsCredentials: Record<string, string> = {};
@@ -230,33 +241,39 @@ export function AcmePanel({ open }: { open: boolean }) {
           propagationSeconds: Math.max(5, Math.min(300, Number(propSecs) || 30)),
           renewBeforeDays: Math.max(7, Math.min(60, Number(renewDays) || 30)),
         }),
-      clearEab ? "EAB credentials cleared" : "ACME configuration saved"
+      clearEab ? "EAB credentials cleared" : "Certificate settings saved",
+      true
     );
   };
 
   return (
-    <div className="space-y-3 text-xs">
-      <QueryErrorBanner title="ACME status unavailable" error={acmeQ.error} onRetry={() => void acmeQ.refetch()} />
+    <div className="space-y-3 text-xs" onChangeCapture={() => setDirty(true)}>
+      <QueryErrorBanner title="Certificate status unavailable" error={acmeQ.error} onRetry={() => void acmeQ.refetch()} />
 
       <div className="space-y-1.5 rounded-xl border border-rule bg-fill/50 p-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="inline-flex items-center gap-1.5 font-semibold text-ink">
             <Lock className="h-3.5 w-3.5 text-accent" aria-hidden />
-            Active TLS Certificate ({str(cert.source, "none")})
+            Current certificate ({str(cert.source, NO_DATA)})
           </span>
           <div className="flex items-center gap-1.5">
             {str(cert.keyType) && <StatusPill tone="neutral" mono>{str(cert.keyType)}</StatusPill>}
             <StatusPill tone={daysLeft == null ? "neutral" : daysLeft > 14 ? "good" : daysLeft > 5 ? "warn" : "bad"} mono>
-              {daysLeft != null ? `${daysLeft}d left` : "Self-Signed"}
+              {daysLeft != null ? `${daysLeft} days left` : NO_DATA}
             </StatusPill>
           </div>
         </div>
-        <div className="grid grid-cols-1 gap-1 text-[11px] sm:grid-cols-2">
-          <div className="truncate"><span className="text-muted">Subject: </span><span className="font-mono text-ink">{str(cert.subject, NO_DATA)}</span></div>
-          <div className="truncate"><span className="text-muted">Issuer: </span><span className="font-mono text-ink">{str(cert.issuer, NO_DATA)}</span></div>
-          <div className="truncate"><span className="text-muted">Expires: </span><span className="font-mono text-ink-2">{str(cert.notAfter, NO_DATA)}</span></div>
-          <div className="truncate"><span className="text-muted">SANs: </span><span className="font-mono text-ink-2">{certSans.length ? certSans.join(", ") : NO_DATA}</span></div>
-        </div>
+        <Info
+          cols={1}
+          rows={[
+            ["Name", str(cert.subject)],
+            ["Issued by", str(cert.issuer)],
+            ["Expires", str(cert.notAfter)],
+            ["Host names", certSans.join(", ")],
+            ["Last renewal attempt", formatWhen(num(runState.lastAttemptTs))],
+            ["Last renewal", formatDateTime(num(runState.lastSuccessTs))],
+          ]}
+        />
       </div>
 
       {(Boolean(runState.running) || Boolean(runState.lastError) || Boolean(runState.lastMessage) || runLog.length > 0) && (
@@ -270,9 +287,9 @@ export function AcmePanel({ open }: { open: boolean }) {
               ) : (
                 <CheckCircle2 className="h-3.5 w-3.5 text-good-ink" aria-hidden />
               )}
-              {runState.running ? "Issuance running…" : str(runState.lastError || runState.lastMessage, "Last issuance log")}
+              {runState.running ? "Requesting a certificate…" : str(runState.lastError || runState.lastMessage, "Last run")}
             </span>
-            {runLog.length > 0 && <CopyButton value={runLog.join("\n")} label="Copy Log" />}
+            {runLog.length > 0 && <CopyButton value={runLog.join("\n")} label="Log" />}
           </div>
           {runLog.length > 0 && (
             <pre className="max-h-28 overflow-auto rounded-lg bg-raised p-2 font-mono text-[10px] text-ink-2">
@@ -297,7 +314,7 @@ export function AcmePanel({ open }: { open: boolean }) {
           </select>
         </label>
         <label className="space-y-1">
-          <span className="text-muted">Key Type</span>
+          <span className="text-muted">Key type</span>
           <select value={keyType} onChange={(e) => setKeyType(normalizeKeyType(e.target.value))} className="og-input font-mono text-xs">
             <option value="p384">ECDSA P-384</option>
             <option value="p256">ECDSA P-256</option>
@@ -307,7 +324,7 @@ export function AcmePanel({ open }: { open: boolean }) {
 
       {issuer === "custom" && (
         <label className="block space-y-1">
-          <span className="text-muted">Custom Directory URL</span>
+          <span className="text-muted">Directory URL</span>
           <input value={customDirUrl} onChange={(e) => setCustomDirUrl(e.target.value)} placeholder="https://ca.example.local/acme/directory" className="og-input font-mono text-xs" />
         </label>
       )}
@@ -318,7 +335,7 @@ export function AcmePanel({ open }: { open: boolean }) {
           <input value={domains} onChange={(e) => setDomains(e.target.value)} placeholder="gateway.example.com" className="og-input font-mono text-xs" />
         </label>
         <label className="space-y-1">
-          <span className="text-muted">Account Email</span>
+          <span className="text-muted">Account email</span>
           <input value={email} onChange={(e) => setEmail(e.target.value)} placeholder="ops@example.com" className="og-input text-xs" />
         </label>
       </div>
@@ -326,20 +343,20 @@ export function AcmePanel({ open }: { open: boolean }) {
       {showEab && (
         <div className="space-y-2 rounded-xl border border-rule bg-fill/35 p-2.5">
           <div className="flex items-center justify-between">
-            <span className="font-semibold text-ink">External Account Binding (EAB)</span>
+            <span className="font-semibold text-ink">External account binding (EAB)</span>
             {hasStoredEab && (
               <button type="button" disabled={busy != null} onClick={() => handleSave(true)} className="og-btn og-btn-ghost og-btn-sm text-bad-ink">
-                Clear Stored EAB
+                Clear stored EAB
               </button>
             )}
           </div>
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             <label className="space-y-1">
-              <span className="text-muted">EAB Key ID {eabWarn.kid ? `(${eabWarn.kid})` : ""}</span>
+              <span className="text-muted">EAB key ID {eabWarn.kid ? `(${eabWarn.kid})` : ""}</span>
               <input value={eabKid} onChange={(e) => setEabKid(e.target.value)} placeholder="Key ID" className="og-input font-mono text-xs" />
             </label>
             <label className="space-y-1">
-              <span className="text-muted">EAB HMAC Key {hasStoredEab ? "(stored)" : eabWarn.hmac ? "(required)" : ""}</span>
+              <span className="text-muted">EAB HMAC key {hasStoredEab ? "(stored)" : eabWarn.hmac ? "(required)" : ""}</span>
               <input type="password" value={eabHmac} onChange={(e) => setEabHmac(e.target.value)} placeholder={hasStoredEab ? "Leave blank to keep stored" : "Base64URL HMAC key"} className="og-input font-mono text-xs" />
             </label>
           </div>
@@ -350,7 +367,7 @@ export function AcmePanel({ open }: { open: boolean }) {
         <div className="flex items-start gap-2 rounded-xl border border-rule bg-fill/40 p-3 text-ink-2">
           <Globe className="mt-0.5 h-4 w-4 shrink-0 text-accent" aria-hidden />
           <div>
-            <div className="font-semibold text-ink">HTTP-01 Challenge Active</div>
+            <div className="font-semibold text-ink">HTTP-01 challenge</div>
             <p className="mt-0.5 text-[11px] text-muted">
               No DNS credentials required. Ensure TCP port 80 on the target domain reaches this appliance so{" "}
               <code className="font-mono text-ink">/.well-known/acme-challenge/</code> is served directly by{" "}
@@ -361,7 +378,7 @@ export function AcmePanel({ open }: { open: boolean }) {
       ) : (
         <div className="space-y-2 rounded-xl border border-rule bg-fill/40 p-2.5">
           <label className="block space-y-1">
-            <span className="text-muted">DNS-01 Solver</span>
+            <span className="text-muted">DNS provider</span>
             <select
               value={dnsProv}
               onChange={(e) => {
@@ -405,32 +422,37 @@ export function AcmePanel({ open }: { open: boolean }) {
               );
             })}
           </div>
+          {movesDns && (
+            <Callout tone="warn" title="Enter the DNS credential again if this is another server">
+              The stored credential is not sent to a changed address, TLS name or CA.
+            </Callout>
+          )}
         </div>
       )}
 
-      <div className="grid grid-cols-3 items-end gap-2">
+      <div className="grid grid-cols-1 items-end gap-2 sm:grid-cols-3">
         <label className="flex items-center gap-2 pb-1.5 text-ink">
           <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
-          Auto-Renew
+          Renew automatically
         </label>
         <label className="space-y-1">
-          <span className="text-muted">Propagation (s)</span>
+          <span className="text-muted">DNS wait (s)</span>
           <input type="number" min={5} max={300} value={propSecs} onChange={(e) => setPropSecs(e.target.value)} className="og-input font-mono tabular text-xs" />
         </label>
         <label className="space-y-1">
-          <span className="text-muted">Renew Before (d)</span>
+          <span className="text-muted">Renew before (days)</span>
           <input type="number" min={7} max={60} value={renewDays} onChange={(e) => setRenewDays(e.target.value)} className="og-input font-mono tabular text-xs" />
         </label>
       </div>
 
+      {saveError && <Callout tone="bad" title="Not saved">{saveError}</Callout>}
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-rule pt-2.5">
-        <button type="button" disabled={busy != null} onClick={() => void act("acme-del", () => deleteAcmeConfig(), "ACME config reset")} className="og-btn og-btn-danger og-btn-sm">
-          Reset
-        </button>
+        <ConfirmButton label="Reset settings" confirmLabel="Reset certificate settings" disabled={busy != null} onConfirm={() => void act("acme-del", () => deleteAcmeConfig(), "Certificate settings reset", true)} />
         <div className="flex gap-1.5">
           <button
             type="button"
-            disabled={busy != null || Boolean(runState.running)}
+            disabled={busy != null || dirty || Boolean(runState.running)}
+            title={dirty ? "Save the settings first" : undefined}
             onClick={() =>
               void act(
                 "acme-issue",
@@ -438,15 +460,15 @@ export function AcmePanel({ open }: { open: boolean }) {
                   await issueAcmeCert({});
                   setPollGraceUntil(Date.now() + 10_000);
                 },
-                "Certificate issuance started"
+                "Certificate requested"
               )
             }
             className="og-btn og-btn-sm"
           >
-            {runState.running ? "Issuing…" : "Issue / Renew"}
+            {runState.running ? "Issuing…" : "Request or renew"}
           </button>
           <button type="button" disabled={busy != null} onClick={() => handleSave(false)} className="og-btn og-btn-primary og-btn-sm">
-            {busy === "acme-save" ? "Saving…" : "Save ACME"}
+            {busy === "acme-save" ? "Saving…" : "Save settings"}
           </button>
         </div>
       </div>

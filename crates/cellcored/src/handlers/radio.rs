@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::{
     Json,
@@ -20,7 +20,7 @@ use crate::{
 use super::{SETTINGS_JSON_PATH, cellular::post_sim_slot, err_resp};
 
 pub async fn get_bands(State(ctx): State<HttpCtx>) -> Response {
-    if let Some(cached) = radio_cache(&ctx.app, |c| c.bands_read.clone()) {
+    if let Some(cached) = radio_cache(&ctx.app, |c| fresh_read(&c.bands_read)) {
         crate::obs::perf::record_read_cache_hit();
         return Json(cached).into_response();
     }
@@ -51,7 +51,7 @@ pub async fn get_bands(State(ctx): State<HttpCtx>) -> Response {
     if all_ok {
         radio_cache(&ctx.app, |c| {
             if c.read_epoch == epoch_before {
-                c.bands_read = Some(payload.clone());
+                c.bands_read = Some((payload.clone(), Instant::now()));
             }
         });
     }
@@ -216,14 +216,25 @@ pub struct RadioCache {
     policy_band: Option<String>,
     mode: Option<(String, i32)>,
     /// Write-through cached modem-backed GET payloads (cleared on writes, console AT, or revert).
-    pub(crate) bands_read: Option<serde_json::Value>,
-    pub(crate) mode_read: Option<serde_json::Value>,
-    pub(crate) cell_lock_read: Option<(String, String, String)>,
+    /// Read these three through [`fresh_read`]: they expire after [`READ_CACHE_TTL`].
+    pub(crate) bands_read: Option<(serde_json::Value, Instant)>,
+    pub(crate) mode_read: Option<(serde_json::Value, Instant)>,
+    pub(crate) cell_lock_read: Option<((String, String, String), Instant)>,
     pub(crate) lan_at_read: Option<(bool, Vec<String>)>,
     pub(crate) read_epoch: u64,
     pub(crate) tuning_epoch: u64,
     /// A radio change on trial (keep-or-revert): see [`crate::revert`].
     pub(crate) revert: crate::revert::RevertState,
+}
+
+/// Backstop age for the cached modem reads. The daemon's own writes invalidate
+/// them at once; this bounds how long a change made outside it (another AT
+/// port, the network) can go unseen. Only a request ever re-reads.
+pub(crate) const READ_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+
+/// The cached value, unless it is missing or older than [`READ_CACHE_TTL`].
+fn fresh_read<T: Clone>(slot: &Option<(T, Instant)>) -> Option<T> {
+    slot.as_ref().filter(|(_, at)| at.elapsed() < READ_CACHE_TTL).map(|(v, _)| v.clone())
 }
 
 pub(crate) fn radio_cache<R>(app: &AppState, f: impl FnOnce(&mut RadioCache) -> R) -> R {
@@ -963,7 +974,7 @@ pub async fn post_bands(State(ctx): State<HttpCtx>, Json(body): Json<BandLockReq
 }
 
 pub async fn get_mode(State(ctx): State<HttpCtx>) -> Response {
-    if let Some(cached) = radio_cache(&ctx.app, |c| c.mode_read.clone()) {
+    if let Some(cached) = radio_cache(&ctx.app, |c| fresh_read(&c.mode_read)) {
         crate::obs::perf::record_read_cache_hit();
         return Json(cached).into_response();
     }
@@ -1008,7 +1019,7 @@ pub async fn get_mode(State(ctx): State<HttpCtx>) -> Response {
     if all_ok {
         radio_cache(&ctx.app, |c| {
             if c.read_epoch == epoch_before {
-                c.mode_read = Some(payload.clone());
+                c.mode_read = Some((payload.clone(), Instant::now()));
             }
         });
     }
@@ -1361,7 +1372,7 @@ pub async fn post_safe_mode_exit(State(ctx): State<HttpCtx>) -> Response {
 
 pub async fn get_cell_lock(State(ctx): State<HttpCtx>) -> Response {
     let (lte_raw, nr5g_raw, save_ctrl_raw) = if let Some(cached) =
-        radio_cache(&ctx.app, |c| c.cell_lock_read.clone())
+        radio_cache(&ctx.app, |c| fresh_read(&c.cell_lock_read))
     {
         crate::obs::perf::record_read_cache_hit();
         cached
@@ -1388,7 +1399,7 @@ pub async fn get_cell_lock(State(ctx): State<HttpCtx>) -> Response {
         if all_ok {
             radio_cache(&ctx.app, |c| {
                 if c.read_epoch == epoch_before {
-                    c.cell_lock_read = Some(triple.clone());
+                    c.cell_lock_read = Some((triple.clone(), Instant::now()));
                 }
             });
         }

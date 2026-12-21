@@ -37,6 +37,7 @@ import { dirname, extname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { bootstrap, liveFrames, coreRoutes } from "./fixtures/core.mjs";
 import { viewRoutes } from "./fixtures/views.mjs";
+import { createDataplaneState, dataplaneMock, resetDataplaneState } from "./fixtures/dataplane-state.mjs";
 import { netdiagRoutes, netdiagOverrides } from "./fixtures/netdiag.mjs";
 import { sysadminRoutes, sysadminOverrides, SYSADMIN_SCENARIOS } from "./fixtures/system-admin.mjs";
 import { SAFETY_SCENARIOS, createSafetyState, resetSafety, safetyAuth, safetyBootstrap, safetyFrames, safetyRoutes } from "./fixtures/safety.mjs";
@@ -144,6 +145,7 @@ function wsAccept(req, socket) {
 export function createMockServer({ dist = join(ROOT, "dist"), quiet = true } = {}) {
   const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
   const safety = createSafetyState();
+  const dataplane = createDataplaneState();
   const routes = { ...viewRoutes, ...netdiagRoutes, ...sysadminRoutes, ...coreRoutes, ...netdiagOverrides, ...safetyRoutes(safety) };
   Object.assign(routes, sysadminOverrides({ ...routes }));
   const baseNetworkLan = routes["/api/v1/network/lan"];
@@ -250,13 +252,16 @@ export function createMockServer({ dist = join(ROOT, "dist"), quiet = true } = {
       if (path === "/api/v1/dataplane/phy-capacity") {
         return json(res, 200, {
           updatedAtMs: Date.now(),
-          dlPhyCeilingMbps: scenario === "degraded" ? 84.5 : 642.8,
-          ulPhyCeilingMbps: scenario === "degraded" ? 14.2 : 98.4,
+          dlPhyCeilingMbps: scenario === "offline" ? 0 : scenario === "degraded" ? 84.5 : 642.8,
+          ulPhyCeilingMbps: scenario === "offline" ? 0 : scenario === "degraded" ? 14.2 : 98.4,
+          isEstimate: scenario !== "offline",
+          ceilingConfidence: scenario === "offline" ? "none" : scenario === "degraded" ? "medium" : "high",
+          modelBasis: scenario === "offline" ? "offline" : scenario === "degraded" ? "channel_sinr_cqi" : "scheduled_mcs",
           preCongestionSignal: scenario === "degraded" ? "ul_power_limited" : "none",
           rrcCampPosture: scenario === "offline" ? "offline" : "active_5g_sa",
           rrcState: scenario === "offline" ? "IDLE_CAMPED" : "CONNECTED",
-          ulPowerHeadroomDb: scenario === "degraded" ? 1.4 : 11.2,
-          ulMaxTxDbm: 29.0,
+          ulPowerHeadroomDb: scenario === "offline" ? null : scenario === "degraded" ? 1.4 : 11.2,
+          ulMaxTxDbm: scenario === "offline" ? null : 29.0,
           ulPowerLimited: scenario === "degraded",
           ulCaCarriers: scenario === "offline" ? 0 : 2,
           ulMimoLayers: scenario === "offline" ? 0 : scenario === "degraded" ? 1 : 2,
@@ -284,6 +289,9 @@ export function createMockServer({ dist = join(ROOT, "dist"), quiet = true } = {
           updatedAtMs: Date.now(),
           dlPhyCeilingMbps: 642.8,
           ulPhyCeilingMbps: 98.4,
+          isEstimate: true,
+          ceilingConfidence: "high",
+          modelBasis: "scheduled_mcs",
           preCongestionSignal: "none",
           rrcCampPosture: "active_5g_sa",
           rrcState: "CONNECTED",
@@ -329,6 +337,7 @@ export function createMockServer({ dist = join(ROOT, "dist"), quiet = true } = {
           enrolledAt: null,
           stepUpActive: false,
           stepUpTtlSecs: 600,
+          lockedForSecs: 0,
         });
       }
       if (path === "/api/v1/cellular/capabilities") {
@@ -356,75 +365,16 @@ export function createMockServer({ dist = join(ROOT, "dist"), quiet = true } = {
             sarRfState: 0,
             sarLabel: "Default (no backoff)",
             tmdDevices: [
-              { name: "pa", level: 0, maxLevel: 3 },
-              { name: "modem", level: 0, maxLevel: 4 },
+              { name: "pa", maxLevel: 3, currentLevel: 0, requestedLevel: 0, throttling: false },
+              { name: "modem", maxLevel: 4, currentLevel: 0, requestedLevel: 0, throttling: false },
             ],
           },
         });
       }
-      if (path === "/api/v1/dataplane/firewall") {
-        if (req.method === "PUT") {
-          const body = await readBody(req);
-          return json(res, 200, { status: "ok", config: body, revert: { pending: false, expiresAt: null, remainingSecs: 0 } });
-        }
-        return json(res, 200, {
-          status: "ok",
-          config: {
-            enabled: true,
-            wanDefaultDrop: true,
-            lanSafeGuard: true,
-            sshAllowLan: true,
-            sshPort: 22,
-            tcpMssClamp: true,
-            natMasquerade: true,
-            dmzIp: null,
-            hwOffloadMode: "ipa",
-            portForwards: [
-              { id: "pf-1", name: "WireGuard", enabled: true, proto: "udp", externalPort: "51820", internalIp: "192.168.1.10", internalPort: "51820" },
-            ],
-            rules: [
-              { id: "rule-1", name: "Allow ICMP", enabled: true, direction: "wan_in", proto: "icmp", dstPort: null, action: "accept" },
-            ],
-          },
-          runtime: { ipptActive: false, ipaOffloadActive: true, softwareFlowtableActive: false },
-          revert: { pending: false, expiresAt: null, remainingSecs: 0 },
-        });
-      }
-      if (path === "/api/v1/dataplane/lan") {
-        if (req.method === "PUT") {
-          const body = await readBody(req);
-          return json(res, 200, { status: "ok", config: body, notes: [] });
-        }
-        return json(res, 200, {
-          status: "ok",
-          config: {
-            lanIface: "br-lan",
-            lanIp: "192.168.1.1",
-            lanPrefix: 24,
-            dnsServers: ["1.1.1.1", "9.9.9.9"],
-            staticRoutes: [
-              { id: "rt-1", name: "Lab VLAN", target: "10.20.0.0/16", gateway: "192.168.1.2", interface: "br-lan", enabled: true },
-            ],
-            dhcp: {
-              enabled: true,
-              startIp: "192.168.1.100",
-              endIp: "192.168.1.200",
-              leaseSecs: 43200,
-              dnsServers: ["1.1.1.1", "9.9.9.9"],
-              domain: "lan",
-              reservations: [
-                { id: "res-1", mac: "aa:bb:cc:dd:ee:01", ip: "192.168.1.10", hostname: "router" },
-              ],
-            },
-            ippt: { enabled: false, mac: "auto", leaseSecs: 90 },
-          },
-          leases: [
-            { mac: "aa:bb:cc:dd:ee:02", ip: "192.168.1.101", hostname: "workstation", expiresAt: Math.floor(Date.now() / 1000) + 3600 },
-          ],
-          ipptStatus: { enabled: false, configuredMac: "auto", learnedMac: null, wanIpv4: "100.64.0.1" },
-        });
-      }
-      if (path === "/api/v1/diagnostics/linkwatch") {
+      // Network page: firewall, LAN, data session, APN profiles, usage, failover, netstat (stateful).
+      const network = await dataplaneMock(dataplane, req, path, ctx, () => readBody(req));
+      if (network) return json(res, network.status, network.body);
+      if (path === "/api/v1/diagnostics/linkwatch" && req.method === "GET") {
         return json(res, 200, {
           enabled: true,
           config: {
@@ -434,28 +384,26 @@ export function createMockServer({ dist = join(ROOT, "dist"), quiet = true } = {
             maxRetries: 5,
             connectionRefresh: true,
             autoSimFailover: false,
+            preferredSimSlot: 0,
+            simFailbackMins: 30,
             highLatencyMonitoring: false,
             latencyCeiling: 250,
           },
-          runtime: { status: "healthy", failures: 0 },
+          runtime: { status: "healthy", message: "ICMP reachability OK via 1.1.1.1 (31 ms)", retry: 0, currentLatency: 31, timestamp: Math.floor(Date.now() / 1000) - 12 },
         });
       }
       if (path === "/api/v1/system/config-backup/export") {
         return json(res, 200, { format: "cellcore-config", version: 1, createdAt: Math.floor(Date.now() / 1000), appVersion: pkg.version, includesIdentifiers: false, profiles: [] });
       }
-      if (path === "/api/v1/system/config-backup/preview" && req.method === "POST") {
-        await readBody(req);
+      if (path === "/api/v1/speedtest/servers") {
         return json(res, 200, {
           status: "success",
-          bundle: { createdAt: Math.floor(Date.now() / 1000), appVersion: pkg.version, includesIdentifiers: false, hasRadio: false, hasDataplane: true, profiles: 1 },
-          failoverActive: false,
-          items: [
-            { id: "firewall", label: "Atomic nftables Firewall", group: "network", isRadio: false, present: true, changed: true, summary: "1 port forward changed" },
+          servers: [
+            { id: 1, engine: "cloudflare", name: "Cloudflare Edge (HTTPS :443)", location: "Anycast Edge (TLS)", host: "speed.cloudflare.com", port: 443, tls: true },
+            { id: 2, engine: "cloudflare-http", name: "Cloudflare Edge (HTTP :80)", location: "Anycast Edge", host: "speed.cloudflare.com", port: 80, tls: false },
+            { id: 100, engine: "mlab", name: "M-Lab NDT7 (mlab1-dfw07)", location: "Dallas, US", host: "mlab1-dfw07", port: 80, tls: false },
           ],
         });
-      }
-      if (path === "/api/v1/speedtest/servers") {
-        return json(res, 200, { servers: [] });
       }
       if (path === "/api/v1/metrics") {
         res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
@@ -764,6 +712,11 @@ export function createMockServer({ dist = join(ROOT, "dist"), quiet = true } = {
         }
       }
 
+      if (path === "/api/v1/system/internals" && req.method === "GET") {
+        const base = routes[path];
+        return json(res, 200, { ...(typeof base === "function" ? base(ctx) : base), usbUdc: ensureV43State(ctx).usbGadget.udc });
+      }
+
       /* ── v4.3.0 USB3 Gadget Personality Switcher (GET/PUT + legacy POST) ── */
       if (path === "/api/v1/system/usb-gadget") {
         const state = ensureV43State(ctx);
@@ -838,7 +791,8 @@ export function createMockServer({ dist = join(ROOT, "dist"), quiet = true } = {
             return json(res, 400, { status: "error", error: "invalid or full WireGuard tunnel slot (wg0..wg3)" });
           }
           const existing = tunnels.find((t) => t.id === targetId);
-          let addresses = Array.isArray(body.addresses) ? body.addresses : existing?.addresses ?? ["10.66.66.2/32"];
+          // Like the daemon: addresses and peers always replace what is stored, never merge.
+          let addresses = Array.isArray(body.addresses) ? body.addresses : [];
           let peers = Array.isArray(body.peers) ? body.peers : [];
           let mtu = Number(body.mtu) || existing?.mtu || 1420;
           let listenPort = Number(body.listenPort ?? existing?.listenPort ?? 0);
@@ -873,10 +827,14 @@ export function createMockServer({ dist = join(ROOT, "dist"), quiet = true } = {
               : [];
           }
 
+          if (addresses.length === 0) {
+            return json(res, 400, { status: "error", error: "at least one IPv4 or IPv6 interface CIDR address is required" });
+          }
           const enabled = typeof body.enabled === "boolean" ? body.enabled : existing?.enabled ?? false;
           const peerViews = peers.map((p) => ({
             publicKey: p.publicKey || randomBytes(32).toString("base64"),
-            hasPresharedKey: Boolean(p.presharedKey || p.hasPresharedKey),
+            // Left out: kept for the same public key. Empty: removed.
+            hasPresharedKey: p.presharedKey == null ? Boolean(existing?.peers.find((e) => e.publicKey === p.publicKey)?.hasPresharedKey) : p.presharedKey !== "",
             endpoint: p.endpoint ?? null,
             liveEndpoint: enabled ? p.endpoint ?? null : null,
             allowedIps: Array.isArray(p.allowedIps) ? p.allowedIps : [],
@@ -891,13 +849,14 @@ export function createMockServer({ dist = join(ROOT, "dist"), quiet = true } = {
             name: String(body.name ?? "").trim() || existing?.name || targetId,
             enabled,
             hasPrivateKey: true,
-            publicKey: existing?.publicKey || randomBytes(32).toString("base64"),
+            publicKey: (!body.privateKey && body.action !== "import_conf" && existing?.publicKey) || randomBytes(32).toString("base64"),
             addresses,
             mtu,
             listenPort,
             liveListenPort: enabled && listenPort > 0 ? listenPort : null,
-            fwmark: Number(body.fwmark ?? (routingMode === "full_tunnel" ? 0x02000001 : 0)),
+            fwmark: Number(body.fwmark ?? existing?.fwmark ?? 0) || (routingMode === "full_tunnel" ? 0x02000001 + validIds.indexOf(targetId) : 0),
             routingMode,
+            masquerade: typeof body.masquerade === "boolean" ? body.masquerade : existing?.masquerade ?? true,
             up: enabled,
             rxBytes: peerViews.reduce((a, p) => a + p.rxBytes, 0),
             txBytes: peerViews.reduce((a, p) => a + p.txBytes, 0),
@@ -970,6 +929,7 @@ export function createMockServer({ dist = join(ROOT, "dist"), quiet = true } = {
       // A document loaded with mock parameters starts its scenario afresh (a new screenshot).
       if ([...url.searchParams.keys()].length) {
         resetSafety(safety);
+        resetDataplaneState(dataplane);
         resetV43State();
       }
       if ([...url.searchParams.keys()].length) html = html.replace(/<script[^>]*theme-init/, (m) => seedScript(url.searchParams) + m);

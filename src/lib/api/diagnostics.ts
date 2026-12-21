@@ -40,8 +40,35 @@ export const getNotifyConfig = <T = Record<string, unknown>>() => apiFetch<T>("/
 export const saveNotifyConfig = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/notify", body);
 export const testNotify = (body: Record<string, unknown> = {}) => apiPostJson<NotifyTestResponse>("/api/v1/notify/test", body);
 
-export const startDiagJob = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/admin/diag/run", body);
-export const getDiagJob = <T = Record<string, unknown>>(id: string) =>
-  apiFetch<T>(`/api/v1/admin/diag/jobs/${encodeURIComponent(id)}`);
+export type DiagTool = "ping" | "traceroute" | "nslookup";
+
+export interface DiagRunRequest {
+  tool: DiagTool;
+  host: string;
+  family?: "auto" | "ipv4" | "ipv6";
+  /** Ping only, 1 to 10. */
+  count?: number;
+  /** DNS lookup only. */
+  server?: string;
+}
+
+/** One poll of a diagnostic job. `chunk` is the output since the requested offset, not all of it. */
+export interface DiagJob {
+  id: number;
+  tool: string;
+  host: string;
+  chunk: string;
+  offset: number;
+  done: boolean;
+  exitCode: number | null;
+  timedOut: boolean;
+  cancelled: boolean;
+  truncated: boolean;
+  elapsedMs: number;
+}
+
+export const startDiagJob = (body: DiagRunRequest) => apiPostJson<{ id: number; argv: string[] }>("/api/v1/admin/diag/run", body);
+export const getDiagJob = (id: string, offset = 0) =>
+  apiFetch<DiagJob>(`/api/v1/admin/diag/jobs/${encodeURIComponent(id)}?offset=${offset}`);
 export const cancelDiagJob = (id: string) =>
   apiDeleteJson<Record<string, unknown>>(`/api/v1/admin/diag/jobs/${encodeURIComponent(id)}`);

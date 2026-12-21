@@ -41,6 +41,19 @@ pub(crate) struct PassiveStallDetector {
     last_trigger_ms: u64,
 }
 
+/// When the next passive stall sample is due. The deadline is absolute: the
+/// wait loop is re-entered on every indication and netlink event, and a sleep
+/// restarted each time would never finish under signal fluctuation. `prev` is
+/// the deadline in force (`None` after a sample was taken); no session to
+/// watch means no deadline.
+pub(crate) fn next_stall_check(
+    prev: Option<tokio::time::Instant>,
+    eligible: bool,
+    now: tokio::time::Instant,
+) -> Option<tokio::time::Instant> {
+    eligible.then(|| prev.unwrap_or(now + Duration::from_millis(PASSIVE_STALL_CHECK_MS)))
+}
+
 impl PassiveStallDetector {
     /// Observe `(tx_packets, rx_packets)` at `now_ms`. Returns `true` when TX is
     /// advancing while RX is completely flat across `>= PASSIVE_STALL_CHECK_MS`.

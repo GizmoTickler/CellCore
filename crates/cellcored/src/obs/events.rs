@@ -334,6 +334,9 @@ pub struct RadioView {
     /// None = the serving-cell query failed this round (unknown, not "lost").
     pub serving: Option<ServingView>,
     pub cfun: i32,
+    /// What QMI NAS says, on snapshots that come from it: `serving` then keeps
+    /// the state of the last cell and does not show the loss.
+    pub nas_registered: Option<bool>,
     /// Secondary component carriers as (band, arfcn).
     pub scc: BTreeSet<(String, i64)>,
     /// Bearer addresses (v4 and v6) across active bearers.
@@ -366,6 +369,7 @@ impl RadioView {
                 arfcn: s.arfcn,
             }),
             cfun: m.identity.cfun,
+            nas_registered: None,
             scc: m
                 .carriers
                 .iter()
@@ -395,7 +399,7 @@ impl RadioView {
 
     /// Some(true) registered, Some(false) not, None unknown.
     pub fn registered(&self) -> Option<bool> {
-        if self.cfun != 1 {
+        if self.cfun != 1 || self.nas_registered == Some(false) {
             return Some(false);
         }
         let s = self.serving.as_ref()?;
@@ -807,10 +811,19 @@ impl SnapshotDetector {
 
 /// Telemetry write point hook: called with each fresh snapshot.
 pub fn on_snapshot(m: &ModemSnapshot) {
-    let view = RadioView::from_snapshot(m);
+    detect(&RadioView::from_snapshot(m));
+}
+
+/// [`on_snapshot`] for a snapshot filled from QMI, with the registration NAS
+/// reports: the serving-cell entry alone does not show a loss there.
+pub fn on_qrtr_snapshot(m: &ModemSnapshot, nas_registered: Option<bool>) {
+    detect(&RadioView { nas_registered, ..RadioView::from_snapshot(m) });
+}
+
+fn detect(view: &RadioView) {
     // Monotonic seconds: the debounce spans must not stall or collapse when
     // the wall clock is stepped (NTP sync after boot).
-    let found = lock(&obs().detector).observe(&view, crate::state::mono_ms() / 1000);
+    let found = lock(&obs().detector).observe(view, crate::state::mono_ms() / 1000);
     for d in found {
         emit(d.kind, d.severity, d.title, d.detail);
     }
@@ -953,6 +966,26 @@ mod tests {
         a.extend(d.observe(v, t + 3));
         a.extend(d.observe(v, t + 6));
         a
+    }
+
+    #[test]
+    fn a_loss_only_nas_reports_is_still_a_debounced_critical() {
+        // On the QMI path the serving entry keeps the last cell's state.
+        let on = |nas: bool| RadioView {
+            nas_registered: Some(nas),
+            ..view(Some(ServingView { state: "NOCONN".into(), rat: "NR5G-SA".into(), ..Default::default() }))
+        };
+        let mut d = SnapshotDetector::default();
+        for t in [0, 3, 6] {
+            assert!(d.observe(&on(true), t).iter().all(|e| e.kind != EventKind::RegistrationLost));
+        }
+        // A one-second blip raises nothing here.
+        assert!(d.observe(&on(false), 10).is_empty());
+        assert!(d.observe(&on(true), 11).is_empty());
+        assert!(d.observe(&on(false), 20).is_empty());
+        let lost = d.observe(&on(false), 23);
+        assert_eq!(lost.len(), 1);
+        assert_eq!((lost[0].kind, lost[0].severity), (EventKind::RegistrationLost, Severity::Critical));
     }
 
     #[test]

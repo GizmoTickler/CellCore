@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     fs,
     path::Path,
     time::Duration,
@@ -56,50 +57,105 @@ pub struct LogsQuery {
     search: Option<String>,
 }
 
+/// High-frequency Qualcomm vendor netlink chatter (`qms` / `LOWI`
+/// `RTM_NEWLINK` lines), left out of an unfiltered log view.
+fn is_vendor_chatter(l: &str) -> bool {
+    l.contains("|QMS|") || l.contains("|QMS_BASE_MODULE|") || l.contains("[LOWINetlinkSocketReceiver]")
+}
+
+/// The newest `limit` lines of the system log, oldest first and redacted, and
+/// how many vendor lines were left out of the ring. With a search nothing is
+/// left out: it runs over every line. `needle` is lower case and is matched
+/// against the redacted text, so it cannot be used to probe what was redacted.
+fn select_system_lines(ring: &str, needle: &str, limit: usize) -> (Vec<String>, usize) {
+    let mut out: Vec<String> = if needle.is_empty() {
+        ring.lines().rev().filter(|l| !is_vendor_chatter(l)).take(limit).map(redact_sensitive).collect()
+    } else {
+        ring.lines()
+            .rev()
+            .map(redact_sensitive)
+            .filter(|l| l.to_ascii_lowercase().contains(needle))
+            .take(limit)
+            .collect()
+    };
+    out.reverse();
+    let hidden = if needle.is_empty() { ring.lines().filter(|l| is_vendor_chatter(l)).count() } else { 0 };
+    (out, hidden)
+}
+
+/// The daemon's own log followed by its syslog lines not already in it.
+fn select_daemon_lines(own: Vec<String>, syslog: &str, needle: &str, limit: usize) -> Vec<String> {
+    let mut seen: HashSet<String> = own.iter().cloned().collect();
+    let mut lines = own;
+    for l in syslog.lines() {
+        // Also matches "cellcored".
+        if l.to_ascii_lowercase().contains("cellcore") {
+            let red = redact_sensitive(l);
+            if seen.insert(red.clone()) {
+                lines.push(red);
+            }
+        }
+    }
+    lines.retain(|l| needle.is_empty() || l.to_ascii_lowercase().contains(needle));
+    lines.split_off(lines.len().saturating_sub(limit))
+}
+
 pub async fn get_logs(State(ctx): State<HttpCtx>, Query(q): Query<LogsQuery>) -> Response {
     let limit = q.lines.unwrap_or(100).clamp(10, 500);
     let src = q.source.as_deref().unwrap_or("system");
     let src_lower = src.to_ascii_lowercase();
-    let raw_lines: Vec<String> = if matches!(src_lower.as_str(), "cellcore" | "daemon" | "quecmanager") {
-        let mut lines: Vec<String> = ctx.app.daemon_logs.read().await.iter().cloned().collect();
-        if let Ok(syslog) = run_cmd("logread", &[], Duration::from_secs(3)).await {
-            for l in syslog.lines() {
-                let low = l.to_ascii_lowercase();
-                if low.contains("cellcore") || low.contains("cellcored") {
-                    let red = redact_sensitive(l);
-                    if !lines.contains(&red) {
-                        lines.push(red);
-                    }
-                }
-            }
-        }
-        lines
-    } else {
-        // Read full ring and filter high-frequency Qualcomm vendor netlink debug chatter
-        // (`qms` / `LOWI` `RTM_NEWLINK` spam) BEFORE truncating to `limit`.
-        run_cmd("logread", &[], Duration::from_secs(4))
-            .await
-            .unwrap_or_default()
-            .lines()
-            .filter(|l| {
-                !(l.contains("|QMS|")
-                    || l.contains("|QMS_BASE_MODULE|")
-                    || l.contains("[LOWINetlinkSocketReceiver]"))
-            })
-            .map(redact_sensitive)
-            .collect()
-    };
     let needle = q.search.as_deref().unwrap_or("").trim().to_ascii_lowercase();
-    let filtered: Vec<String> = raw_lines
-        .into_iter()
-        .filter(|l| needle.is_empty() || l.to_ascii_lowercase().contains(&needle))
-        .rev()
-        .take(limit)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    Json(serde_json::json!({ "logs": filtered, "source": src })).into_response()
+    let (logs, hidden) = if matches!(src_lower.as_str(), "cellcore" | "daemon" | "quecmanager") {
+        let own: Vec<String> = ctx.app.daemon_logs.read().await.iter().cloned().collect();
+        let syslog = run_cmd("logread", &[], Duration::from_secs(3)).await.unwrap_or_default();
+        (select_daemon_lines(own, &syslog, &needle, limit), 0)
+    } else {
+        let ring = run_cmd("logread", &[], Duration::from_secs(4)).await.unwrap_or_default();
+        select_system_lines(&ring, &needle, limit)
+    };
+    Json(serde_json::json!({ "logs": logs, "source": src, "hiddenVendorLines": hidden })).into_response()
+}
+
+#[cfg(test)]
+mod log_tests {
+    use super::*;
+
+    const RING: &str = "a kernel: one\n\
+        b qms: |QMS| RTM_NEWLINK 1\n\
+        c lowi: [LOWINetlinkSocketReceiver] RTM_NEWLINK 2\n\
+        d modem: imsi 310260123456789 attached\n\
+        e qms: |QMS_BASE_MODULE| RTM_NEWLINK 3\n\
+        f kernel: two\n";
+
+    #[test]
+    fn vendor_lines_are_counted_when_hidden_and_always_searchable() {
+        let (lines, hidden) = select_system_lines(RING, "", 10);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(hidden, 3);
+        assert_eq!(lines[1], "d modem: imsi [REDACTED_ID] attached");
+        // Newest lines win, oldest first.
+        assert_eq!(select_system_lines(RING, "", 1).0, vec!["f kernel: two"]);
+
+        let (found, hidden) = select_system_lines(RING, "rtm_newlink", 10);
+        assert_eq!(found.len(), 3, "a search reaches vendor lines: {found:?}");
+        assert_eq!(hidden, 0);
+        assert_eq!(select_system_lines(RING, "|qms|", 10).0.len(), 1);
+        // A search cannot confirm what was redacted, only find the marker.
+        assert!(select_system_lines(RING, "310260", 10).0.is_empty());
+        assert_eq!(select_system_lines(RING, "[redacted_id]", 10).0.len(), 1);
+    }
+
+    #[test]
+    fn daemon_lines_are_deduplicated_and_limited() {
+        let own = vec!["x cellcored: boot".to_string(), "own only".to_string()];
+        let syslog = "x cellcored: boot\ny other: no\nz CellCore: hi\nz CellCore: hi\n";
+        assert_eq!(
+            select_daemon_lines(own.clone(), syslog, "", 10),
+            vec!["x cellcored: boot", "own only", "z CellCore: hi"]
+        );
+        assert_eq!(select_daemon_lines(own.clone(), syslog, "", 1), vec!["z CellCore: hi"]);
+        assert_eq!(select_daemon_lines(own, syslog, "boot", 10), vec!["x cellcored: boot"]);
+    }
 }
 
 pub async fn get_maintenance(State(ctx): State<HttpCtx>) -> Response {

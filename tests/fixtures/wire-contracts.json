@@ -525,6 +525,56 @@
       ]
     }
   },
+  "strictResponses": {
+    "GET /api/v1/admin/diag/jobs/{id}": {
+      "": ["cancelled", "chunk", "done", "elapsedMs", "exitCode", "host", "id", "offset", "timedOut", "tool", "truncated"]
+    },
+    "GET /api/v1/auth/totp/status": {
+      "": ["algorithm", "digits", "enabled", "enrolledAt", "lockedForSecs", "pending", "periodSecs", "recoveryCodesRemaining", "status", "stepUpActive", "stepUpTtlSecs"]
+    },
+    "GET /api/v1/cellular/profiles": {
+      "": ["apnRaw", "mbnAutoSel", "mbnProfiles", "profiles", "status", "warnings"]
+    },
+    "GET /api/v1/diagnostics/latency": {
+      "": ["config", "data", "window"],
+      "config": ["enabled", "host", "interval", "keepAlive"],
+      "data": ["host", "latency", "ok", "packetLoss", "timestamp", "ts"]
+    },
+    "GET /api/v1/diagnostics/linkwatch": {
+      "": ["config", "enabled", "runtime"],
+      "config": ["autoSimFailover", "connectionRefresh", "highLatencyMonitoring", "latencyCeiling", "maxRetries", "pingFailures", "pingInterval", "pingTarget", "preferredSimSlot", "simFailbackMins"],
+      "runtime": ["currentLatency", "message", "retry", "status", "timestamp"]
+    },
+    "GET /api/v1/events": {
+      "": ["countsSinceStart", "events", "stored", "types"],
+      "events": ["detail", "id", "severity", "title", "ts", "type"]
+    },
+    "GET /api/v1/failover": {
+      "": ["active", "activityPps", "avgBps", "avgPps", "baselineBps", "config", "episode", "episodesTotal", "hint", "lastEpisode", "since", "source", "throughputActive"],
+      "config": ["activityMinBps", "activityPps", "baselineBps", "hintTtlSecs", "releaseSecs", "sustainSecs", "throughputDetect"]
+    },
+    "GET /api/v1/network/data-usage": {
+      "": ["billingCycleDay", "daily", "lastIface", "lastRawRx", "lastRawTx", "monthly", "quotaBytes"]
+    },
+    "GET /api/v1/network/data-usage/cycle": {
+      "": ["alerts", "cycleDay", "cycleDays", "cycleEnd", "cycleStart", "daily", "daysElapsed", "daysRemaining", "lifetime", "nextCycleStart", "previousCycle", "projectedBytes", "projectedPct", "quotaBytes", "rxBytes", "standby", "thresholds", "thresholdsFired", "today", "totalBytes", "txBytes", "usedPct"],
+      "alerts": ["standbyFloorBytes", "thresholdsEnabled"],
+      "standby": ["alertedToday", "floorBytes", "todayBytes"]
+    },
+    "GET /api/v1/notify": {
+      "": ["config", "status", "types"],
+      "config": ["dedupeSecs", "email", "enabled", "kinds", "ntfy", "quiet", "ratePerHour", "smsForward", "webhook"],
+      "status": ["dropped", "emailReady", "failed", "lastError", "lastSentAt", "sent", "suppressed"]
+    },
+    "GET /api/v1/speedtest/history": {
+      "": ["history", "live"],
+      "history": ["bufferbloatGrade", "dlLatencyIqm", "downloadMbps", "externalIp", "id", "isp", "jitterMs", "packetLoss", "pingMs", "resultUrl", "serverId", "serverLocation", "serverName", "timestamp", "ts", "ulLatencyIqm", "uploadMbps"],
+      "live": ["bufferbloatGrade", "dlLatencyIqm", "downloadMbps", "error", "externalIp", "isp", "jitterMs", "packetLoss", "phase", "pingMs", "progress", "resultUrl", "running", "samples", "serverLocation", "serverName", "ulLatencyIqm", "uploadMbps"]
+    },
+    "GET /api/v1/system/logs?source=cellcore": {
+      "": ["hiddenVendorLines", "logs", "source"]
+    }
+  },
   "requests": {
     "POST /api/v1/system/ota": {
       "samples": [

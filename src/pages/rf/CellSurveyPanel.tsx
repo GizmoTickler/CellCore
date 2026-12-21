@@ -3,21 +3,10 @@ import { AlertTriangle, Lock, Radar, Radio, ShieldCheck, Trash2 } from "lucide-r
 import { ScrollTableWrap, StatusPill, StudioCard } from "@/components/shell/OrbitalPrimitives";
 import { fmtSigned, NO_DATA } from "@/lib/format";
 import { describeChannel } from "@/lib/rf";
-import type { NeighborCellInfo, ServingCellInfo } from "@/types/cellcore";
+import { scsKhz } from "@/lib/radio-trial";
+import type { NeighborCellInfo, ScanEntry, ServingCellInfo } from "@/types/cellcore";
 import { lookupPlmn } from "./plmn-lookup";
 import type { LockPrefill } from "./RfTuningSheet";
-
-export interface ScanEntry {
-  rat: string;
-  mcc: string;
-  mnc: string;
-  arfcn: number;
-  pci: number;
-  rsrp: number | null;
-  rsrq: number | null;
-  scs?: string;
-  band?: string;
-}
 
 export interface CellScanResp {
   neighbors?: NeighborCellInfo[];
@@ -43,6 +32,7 @@ interface PassiveRow {
   rsrp: number | null;
   sinr: number | null;
   rsrq: number | null;
+  srxlev: number | null;
 }
 
 interface Props {
@@ -58,7 +48,8 @@ interface Props {
 function buildLockPrefill(rat: string, band: string, pci: number | null, arfcn: number | null, scsRaw?: string): LockPrefill {
   const isNr = rat.toUpperCase().includes("NR");
   const bandNum = band.replace(/^[nNbB]+/, "").replace(/\D/g, "");
-  const scs = scsRaw?.trim() || (bandNum === "41" || bandNum === "77" || bandNum === "78" || bandNum === "79" ? "30" : "15");
+  const reported = scsKhz(scsRaw);
+  const scs = reported != null ? String(reported) : (bandNum === "41" || bandNum === "77" || bandNum === "78" || bandNum === "79" ? "30" : "15");
   return {
     rat: isNr ? "nr5g" : "lte",
     pci: pci != null ? String(pci) : "",
@@ -67,6 +58,9 @@ function buildLockPrefill(rat: string, band: string, pci: number | null, arfcn: 
     scs,
   };
 }
+
+/** A second line under a table figure. */
+const Sub = ({ children }: { children: React.ReactNode }) => <div className="whitespace-nowrap text-[10px] font-normal text-muted">{children}</div>;
 
 export function CellSurveyPanel({
   serving,
@@ -96,6 +90,7 @@ export function CellSurveyPanel({
         rsrp: serving.rsrp,
         sinr: serving.sinr,
         rsrq: serving.rsrq,
+        srxlev: serving.srxlev,
       });
     }
     for (const n of scanData?.neighbors ?? []) {
@@ -112,6 +107,7 @@ export function CellSurveyPanel({
         rsrp: n.rsrp,
         sinr: n.sinr,
         rsrq: n.rsrq,
+        srxlev: n.srxlev,
       });
     }
     return rows.sort((a, b) => {
@@ -231,6 +227,7 @@ export function CellSurveyPanel({
                       <td className="tabular px-3 py-2 text-ink-2">
                         {row.sinr != null ? `${fmtSigned(row.sinr)} dB` : NO_DATA} /{" "}
                         {row.rsrq != null ? `${fmtSigned(row.rsrq)} dB` : NO_DATA}
+                        <Sub>Selection {row.srxlev != null ? `${fmtSigned(row.srxlev)} dB` : NO_DATA}</Sub>
                       </td>
                       <td className="px-3 py-2 text-right">
                         <button
@@ -333,7 +330,9 @@ export function CellSurveyPanel({
                   </tr>
                 ) : (
                   surveyEntries.map((e, idx) => {
-                    const desc = describeChannel(e.rat, e.arfcn, e.band);
+                    const desc = e.arfcn != null ? describeChannel(e.rat, e.arfcn, e.band) : { band: e.band || NO_DATA, mhz: null };
+                    const nr = e.rat.includes("NR");
+                    const khz = nr ? scsKhz(e.scs) : null;
                     const plmn = lookupPlmn(e.mcc, e.mnc);
                     return (
                       <tr key={`qscan-${e.rat}-${e.mcc}-${e.mnc}-${e.pci}-${e.arfcn}-${idx}`} className="hover:bg-fill/50">
@@ -349,17 +348,27 @@ export function CellSurveyPanel({
                           {e.rat} · {desc.band}
                           {desc.mhz != null && <span className="ml-1 text-[10px] text-muted">{desc.mhz} MHz</span>}
                         </td>
-                        <td className="tabular px-3 py-2 font-mono text-ink">{e.pci}</td>
-                        <td className="tabular px-3 py-2 font-mono text-ink-2">{e.arfcn}</td>
+                        <td className="tabular px-3 py-2 font-mono text-ink">
+                          {e.pci ?? NO_DATA}
+                          <Sub>Cell {e.cellId || NO_DATA}</Sub>
+                          <Sub>TAC {e.tac || NO_DATA}</Sub>
+                        </td>
+                        <td className="tabular px-3 py-2 font-mono text-ink-2">
+                          {e.arfcn ?? NO_DATA}
+                          {nr && <Sub>{khz != null ? `${khz} kHz spacing` : `Spacing ${NO_DATA}`}</Sub>}
+                          <Sub>Bandwidth {e.bandwidth ? `${e.bandwidth} (modem value)` : NO_DATA}</Sub>
+                        </td>
                         <td className="tabular px-3 py-2 font-semibold text-ink">
                           {e.rsrp != null ? `${fmtSigned(e.rsrp)} dBm` : NO_DATA}
                         </td>
                         <td className="tabular px-3 py-2 text-ink-2">
                           {e.rsrq != null ? `${fmtSigned(e.rsrq)} dB` : NO_DATA}
+                          <Sub>Selection {e.srxlev != null ? `${fmtSigned(e.srxlev)} dB` : NO_DATA}</Sub>
                         </td>
                         <td className="px-3 py-2 text-right">
                           <button
                             type="button"
+                            disabled={e.pci == null || e.arfcn == null}
                             onClick={() => onLockPrefill(buildLockPrefill(e.rat, desc.band, e.pci, e.arfcn, e.scs))}
                             className="og-btn og-btn-sm"
                           >

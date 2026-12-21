@@ -101,6 +101,70 @@ pub(super) async fn ws_session_alive(state: &AppState, token: &str) -> bool {
     state.auth.validate_token(token, false).await.is_some()
 }
 
+/// How often a long-lived connection re-checks its credential for expiry
+/// (revocation is pushed and needs no polling).
+const CREDENTIAL_RECHECK: Duration = Duration::from_secs(60);
+
+/// Ties a response stream (SSE) to the credential that opened it, as
+/// [`ws_pump`] does for a WebSocket: middleware checks a request only once.
+pub struct StreamLease {
+    state: AppState,
+    holder: LeaseHolder,
+    revoked: tokio::sync::watch::Receiver<u64>,
+    recheck: tokio::time::Interval,
+    /// A check is owed. Survives a cancelled [`Self::ended`], so a revocation
+    /// seen just before other data arrived is not forgotten.
+    check_due: bool,
+}
+
+enum LeaseHolder {
+    Session(String),
+    /// API token id.
+    Token(String),
+}
+
+impl StreamLease {
+    pub fn new(state: &AppState, who: Option<&super::AuthCtx>, headers: &axum::http::HeaderMap) -> Self {
+        let (holder, revoked) = match who.and_then(|w| w.token.as_ref()) {
+            Some(t) => (LeaseHolder::Token(t.id.clone()), state.tokens.subscribe_revocations()),
+            None => (
+                LeaseHolder::Session(extract_session_token(headers).unwrap_or_default()),
+                state.auth.subscribe_revocations(),
+            ),
+        };
+        let mut recheck = tokio::time::interval(CREDENTIAL_RECHECK);
+        recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Due at once: the credential may have gone between the middleware's
+        // check and this subscription.
+        Self { state: state.clone(), holder, revoked, recheck, check_due: true }
+    }
+
+    async fn alive(&self) -> bool {
+        match &self.holder {
+            LeaseHolder::Session(tok) => ws_session_alive(&self.state, tok).await,
+            LeaseHolder::Token(id) => self.state.tokens.is_active(id),
+        }
+    }
+
+    /// Resolves once the credential is logged out, revoked or expired.
+    /// Cancel-safe; meant for a `select!` arm.
+    pub async fn ended(&mut self) {
+        loop {
+            if self.check_due {
+                if !self.alive().await {
+                    return;
+                }
+                self.check_due = false;
+            }
+            tokio::select! {
+                _ = self.revoked.changed() => {}
+                _ = self.recheck.tick() => {}
+            }
+            self.check_due = true;
+        }
+    }
+}
+
 pub(super) const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
 pub(super) const WS_PONG_TIMEOUT: Duration = Duration::from_secs(90);
 /// One frame must be accepted by the peer's TCP window within this. A client

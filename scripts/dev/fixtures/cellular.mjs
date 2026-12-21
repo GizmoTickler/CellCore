@@ -121,18 +121,19 @@ const NEIGHBORS = [
   { rat: "LTE", type: "inter", arfcn: 5035, pci: 402, rsrp: -109, rsrq: -16, sinr: null, srxlev: 19, band: "12", raw: '+QENG: "neighbourcell inter","LTE",5035,402,-16,-109,-80,-' },
 ];
 
+// `scs` is written as the 0..4 code here; the daemon passes whatever the modem sent.
 const SURVEY = [
-  { rat: "NR5G", mcc: "310", mnc: "260", arfcn: 501390, pci: 589, rsrp: -75, rsrq: -10, scs: "30", band: "41" },
-  { rat: "NR5G", mcc: "310", mnc: "260", arfcn: 521310, pci: 589, rsrp: -78, rsrq: -11, scs: "30", band: "41" },
-  { rat: "NR5G", mcc: "310", mnc: "260", arfcn: 501390, pci: 212, rsrp: -84, rsrq: -11, scs: "30", band: "41" },
-  { rat: "NR5G", mcc: "310", mnc: "260", arfcn: 126270, pci: 301, rsrp: -97, rsrq: -12, scs: "15", band: "71" },
-  { rat: "LTE", mcc: "310", mnc: "260", arfcn: 66786, pci: 148, rsrp: -101, rsrq: -14, scs: "", band: "66" },
-  { rat: "LTE", mcc: "310", mnc: "260", arfcn: 5035, pci: 402, rsrp: -109, rsrq: -16, scs: "", band: "12" },
-  { rat: "NR5G", mcc: "310", mnc: "410", arfcn: 648672, pci: 433, rsrp: -92, rsrq: -12, scs: "30", band: "77" },
-  { rat: "LTE", mcc: "310", mnc: "410", arfcn: 5110, pci: 261, rsrp: -99, rsrq: -13, scs: "", band: "12" },
-  { rat: "LTE", mcc: "310", mnc: "410", arfcn: 66986, pci: 261, rsrp: -104, rsrq: -15, scs: "", band: "66" },
-  { rat: "NR5G", mcc: "311", mnc: "480", arfcn: 653334, pci: 118, rsrp: -106, rsrq: -14, scs: "30", band: "77" },
-  { rat: "LTE", mcc: "311", mnc: "480", arfcn: 5230, pci: 96, rsrp: -112, rsrq: -17, scs: "", band: "13" },
+  { rat: "NR5G", mcc: "310", mnc: "260", arfcn: 501390, pci: 589, rsrp: -75, rsrq: -10, scs: "1", band: "41", srxlev: 45, cellId: "1A2B3D04F", tac: "A1F0", bandwidth: "12" },
+  { rat: "NR5G", mcc: "310", mnc: "260", arfcn: 521310, pci: 589, rsrp: -78, rsrq: -11, scs: "1", band: "41", srxlev: 42, cellId: "1A2B3E050", tac: "A1F0", bandwidth: "12" },
+  { rat: "NR5G", mcc: "310", mnc: "260", arfcn: 501390, pci: 212, rsrp: -84, rsrq: -11, scs: "1", band: "41", srxlev: 39, cellId: "1A2B3F051", tac: "A1F0", bandwidth: "12" },
+  { rat: "NR5G", mcc: "310", mnc: "260", arfcn: 126270, pci: 301, rsrp: -97, rsrq: -12, scs: "0", band: "71", srxlev: 36, cellId: "1A2B40052", tac: "A1F0", bandwidth: "12" },
+  { rat: "LTE", mcc: "310", mnc: "260", arfcn: 66786, pci: 148, rsrp: -101, rsrq: -14, scs: "", band: "66", srxlev: 33, cellId: "1F0A26", tac: "5B21", bandwidth: "5" },
+  { rat: "LTE", mcc: "310", mnc: "260", arfcn: 5035, pci: 402, rsrp: -109, rsrq: -16, scs: "", band: "12", srxlev: 30, cellId: "1F0A27", tac: "5B21", bandwidth: "5" },
+  { rat: "NR5G", mcc: "310", mnc: "410", arfcn: 648672, pci: 433, rsrp: -92, rsrq: -12, scs: "1", band: "77", srxlev: 27, cellId: "1A2B43055", tac: "A1F0", bandwidth: "12" },
+  { rat: "LTE", mcc: "310", mnc: "410", arfcn: 5110, pci: 261, rsrp: -99, rsrq: -13, scs: "", band: "12", srxlev: 24, cellId: "1F0A29", tac: "5B21", bandwidth: "5" },
+  { rat: "LTE", mcc: "310", mnc: "410", arfcn: 66986, pci: 261, rsrp: -104, rsrq: -15, scs: "", band: "66", srxlev: 21, cellId: "1F0A2A", tac: "5B21", bandwidth: "5" },
+  { rat: "NR5G", mcc: "311", mnc: "480", arfcn: 653334, pci: 118, rsrp: -106, rsrq: -14, scs: "1", band: "77", srxlev: 18, cellId: "1A2B46058", tac: "A1F0", bandwidth: "12" },
+  { rat: "LTE", mcc: "311", mnc: "480", arfcn: 5230, pci: 96, rsrp: -112, rsrq: -17, scs: "", band: "13", srxlev: 15, cellId: "1F0A2C", tac: "5B21", bandwidth: "5" },
 ];
 
 function scan(ctx) {
@@ -146,10 +147,18 @@ function scan(ctx) {
 
 /* ── Advanced Radio ── */
 
+const TRIAL_COVERED = [
+  "lteCaEnabled", "nrCaEnabled", "lte4mimoEnabled", "nr4mimoEnabled", "nrUl256qamFr1", "nrUl256qamFr2", "dssEnabled", "nrdcEnabled",
+  "ratAcqOrder", "lteCdrxEnabled", "nrCdrxEnabled", "rrcInactiveEnabled", "dataCentric", "lteBandPriority", "nr5gBandPriority",
+  "overheatIndEnabled", "nr5gPrefFreqList", "nr5gEarfcnLock", "eventA3Enabled", "eventA3Offset",
+];
+
 function tuning(ctx) {
   const weak = ctx.scenario === "degraded";
   return {
-    status: "success",
+    status: "ok",
+    cached: ctx.url?.searchParams?.get("refresh") !== "1",
+    trial: { covered: TRIAL_COVERED, notCovered: ["simSlot", "sarBackoffLockZero"] },
     tuning: {
       lteCaEnabled: true,
       nrCaEnabled: true,
@@ -195,13 +204,17 @@ function tuning(ctx) {
         { cid: 2, apn: "ims", qfi: 2, fiveQi: 5, priorityLabel: "IMS signalling" },
       ],
       ambrCaps: [
-        { apn: "fast.t-mobile.com", ulMbps: 500, dlMbps: 4000 },
-        { apn: "ims", ulMbps: 1, dlMbps: 1 },
+        { apn: "fast.t-mobile.com", ulMbps: 500, dlMbps: 4000, ulUnlimited: false, dlUnlimited: false },
+        { apn: "ims", ulMbps: 0, dlMbps: 0, ulUnlimited: true, dlUnlimited: true },
       ],
       nr5gAmbr: "4000/500",
-      airSecurity: { rat: "NR5G", cipherId: 2, cipherName: "NEA2 (AES)", integrityId: 2, integrityName: "NIA2 (AES)", nullCipherAlert: false },
+      airSecurity: { rat: "NR5G", cipherId: 2, cipherName: "NEA2 (AES)", integrityId: 2, integrityName: "NIA2 (AES)", nullCipherAlert: false, unregistered: false },
       rrcState: { rat: "NR5G", stateCode: 2, stateName: "CONNECTED" },
       rrcTimeSummary: "Connected 94 % of the last hour",
+      rrcResidency: { connected: 3384, idle: 190, inactive: 26 },
+      nr5gDlBler: weak ? 11.4 : 1.25,
+      nr5gUlBler: weak ? 9.8 : 0.4,
+      ...(weak ? { mimoRankDropWarning: "5G MIMO rank dropped from 2x2 to 1x1" } : {}),
       cRnti: 0x4a2f,
       overheatInd: false,
       sfeEnabled: true,
@@ -279,15 +292,53 @@ function towerFinder(ctx) {
     taMeters: 1797,
     cellmapperUrl: "https://www.cellmapper.net/map?MCC=310&MNC=260&type=NR",
   };
-  if (empty(ctx)) return { status: "success", home: null, hasOpencellidKey: false, pinnedTowers: [], serving, activeTarget: null };
-  const tower = { id: "gnb-1715259", label: "n41 PCI 589", mcc: "310", mnc: "260", rat: "NR5G-SA", pci: 589, gnbId: 1715259, cellId: "1A2B3C04E", band: "n41", arfcn: 501390, lat: 47.6239, lon: -122.3212, source: "opencellid", savedAt: Math.floor(ctx.now / 1000) - 6 * 86400 };
+  if (empty(ctx)) return { status: "ok", home: null, gnssOrigin: null, hasOpencellidKey: false, pinnedTowers: [], serving, activeTarget: null };
+  const tower = { id: "gnb-1715259", label: "n41 PCI 589", mcc: "310", mnc: "260", rat: "NR5G-SA", pci: 589, gnbId: 1715259, cellId: "1A2B3C04E", band: "n41", arfcn: 501390, lat: 47.6239, lon: -122.3212, altM: 118, source: "opencellid", savedAt: Math.floor(ctx.now / 1000) - 6 * 86400 };
   return {
-    status: "success",
-    home: { lat: 47.6101, lon: -122.3344, label: "Home" },
+    status: "ok",
+    home: { lat: 47.6101, lon: -122.3344, label: "Home", altM: 56 },
+    gnssOrigin: null,
     hasOpencellidKey: true,
     pinnedTowers: [tower],
     serving,
-    activeTarget: { tower, bearingDeg: 33, cardinal: "NE", distanceMeters: 1826, taMeters: 1797, taDeltaMeters: 29 },
+    activeTarget: { tower, bearingDeg: 32.71, trueNorthBearingDeg: 32.71, cardinal: "NNE", distanceMeters: 1824, elevationTiltDeg: 1.95, taMeters: 1797, taDeltaMeters: 27, taDistanceDeltaM: 27.1 },
+  };
+}
+
+/** Like the daemon: applies the request, then answers with the full state (kept only in this answer). */
+function putTowerFinder(ctx) {
+  const st = towerFinder(ctx);
+  const b = ctx.body ?? {};
+  if (b.clearHome) st.home = null;
+  else if (b.home) st.home = b.home;
+  if (b.clearOpencellidKey) st.hasOpencellidKey = false;
+  else if (b.opencellidApiKey) st.hasOpencellidKey = true;
+  if (b.deleteTowerId) st.pinnedTowers = st.pinnedTowers.filter((t) => t.id !== b.deleteTowerId);
+  if (b.upsertTower) {
+    const t = { ...b.upsertTower, label: b.upsertTower.label || `${b.upsertTower.band} PCI ${b.upsertTower.pci}`, savedAt: Math.floor(ctx.now / 1000) };
+    st.pinnedTowers = [...st.pinnedTowers.filter((x) => x.id !== t.id), t];
+  }
+  if (!st.home || !st.pinnedTowers.length) st.activeTarget = null;
+  return st;
+}
+
+function lookupTower(ctx) {
+  if (ctx.body?.cellId === 1)
+    return { status: "ok", found: false, providersTried: ["opencellid", "beacondb"], errors: ["beacondb: timed out"], message: "Cell not found in OpenCelliD or beaconDB. Open CellMapper to find and pin this gNB/PCI directly." };
+  const alt = ctx.body?.towerAltM;
+  return {
+    status: "ok",
+    found: true,
+    source: "opencellid",
+    lat: 47.6239,
+    lon: -122.3212,
+    accuracyMeters: 140,
+    providersTried: ["opencellid"],
+    distanceMeters: 1824,
+    trueNorthBearingDeg: 32.71,
+    cardinal: "NNE",
+    taDistanceDeltaM: 27.1,
+    ...(alt != null ? { elevationTiltDeg: Math.round(((Math.atan2(alt - 56, 1824) * 180) / Math.PI) * 100) / 100 } : {}),
   };
 }
 
@@ -297,8 +348,8 @@ export const cellularRoutes = {
   "/api/v1/cellular/cell-lock": cellLock,
   "/api/v1/cellular/scan": scan,
   "/api/v1/cellular/tower-finder": towerFinder,
-  "PUT /api/v1/cellular/tower-finder": towerFinder,
-  "POST /api/v1/cellular/tower-finder/lookup": () => ({ found: true, lat: 47.6239, lon: -122.3212, accuracyMeters: 140, source: "OpenCelliD" }),
+  "PUT /api/v1/cellular/tower-finder": putTowerFinder,
+  "POST /api/v1/cellular/tower-finder/lookup": lookupTower,
   "/api/v1/modem/secrets": { iccid: "8901260000000000001", imsi: "310260000000001", imei: "860000000000001" },
   "POST /api/v1/cellular/align": (ctx) => {
     const b = ctx.body ?? {};

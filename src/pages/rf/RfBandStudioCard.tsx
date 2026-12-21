@@ -1,17 +1,11 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { StudioCard } from "@/components/shell/OrbitalPrimitives";
 import { QueryErrorBanner } from "@/components/ui";
-import {
-  applyCellularBands,
-  applyCellularMode,
-  getCellularBands,
-  getCellularCapabilities,
-  getCellularMode,
-} from "@/lib/api";
+import { applyCellularBands, applyCellularMode, getCellularBands, getCellularCapabilities, getCellularMode } from "@/lib/api";
 import { withTrial } from "@/lib/radio-trial";
-import { ingestRadioChange } from "@/stores/revert-store";
 import { useToastStore } from "@/stores/toast-store";
+import { TrialWindowSelect, takeTrial, useRadioRun } from "./radio-ui";
 import { RfBandMatrixTab } from "./RfBandMatrixTab";
 
 interface BandsResp {
@@ -26,94 +20,67 @@ interface ModeResp {
   simSlot?: number;
 }
 
-export function RfBandStudioCard() {
+interface BandDraft {
+  lte?: string[];
+  nsa?: string[];
+  sa?: string[];
+  mode?: string;
+  disable?: string;
+}
+
+const NONE: string[] = [];
+
+/** Bands and network mode. Edits lie over the modem's values, so a refetch never drops them. */
+export function RfBandForm({ confirmSecs, onTrial }: { confirmSecs: number | undefined; onTrial?: () => void }) {
   const qc = useQueryClient();
-  const [busy, setBusy] = useState<string | null>(null);
-  const [selLte, setSelLte] = useState<string[]>([]);
-  const [selNsa, setSelNsa] = useState<string[]>([]);
-  const [selSa, setSelSa] = useState<string[]>([]);
-  const [modePref, setModePref] = useState("AUTO");
-  const [nrDisable, setNrDisable] = useState("0");
-  const [simSlot, setSimSlot] = useState("1");
+  const { busy, run } = useRadioRun();
+  const [draft, setDraft] = useState<BandDraft>({});
+  const edit = (patch: BandDraft) => setDraft((d) => ({ ...d, ...patch }));
 
-  const capsQ = useQuery({
-    queryKey: ["cellular-capabilities"],
-    queryFn: getCellularCapabilities,
-    staleTime: 300_000,
-  });
-  const bandsQ = useQuery({
-    queryKey: ["cellular-bands"],
-    queryFn: () => getCellularBands<BandsResp>(),
-    staleTime: 30_000,
-  });
-  const modeQ = useQuery({
-    queryKey: ["cellular-mode"],
-    queryFn: () => getCellularMode<ModeResp>(),
-    staleTime: 30_000,
-  });
+  const capsQ = useQuery({ queryKey: ["cellular-capabilities"], queryFn: getCellularCapabilities, staleTime: 300_000 });
+  const bandsQ = useQuery({ queryKey: ["cellular-bands"], queryFn: () => getCellularBands<BandsResp>(), staleTime: 30_000 });
+  const modeQ = useQuery({ queryKey: ["cellular-mode"], queryFn: () => getCellularMode<ModeResp>(), staleTime: 30_000 });
 
-  useEffect(() => {
-    if (bandsQ.data) {
-      setSelLte(bandsQ.data.lteBands ?? []);
-      setSelNsa(bandsQ.data.nsaNr5gBands ?? []);
-      setSelSa(bandsQ.data.nr5gBands ?? []);
-    }
-  }, [bandsQ.data]);
+  const mode = draft.mode ?? modeQ.data?.modePref ?? "";
+  const disable = draft.disable ?? (modeQ.data?.nr5gDisableMode != null ? String(modeQ.data.nr5gDisableMode) : "");
+  const lte = draft.lte ?? bandsQ.data?.lteBands ?? NONE;
+  const nsa = draft.nsa ?? bandsQ.data?.nsaNr5gBands ?? NONE;
+  const sa = draft.sa ?? bandsQ.data?.nr5gBands ?? NONE;
 
-  useEffect(() => {
-    if (modeQ.data?.modePref) setModePref(modeQ.data.modePref);
-    if (modeQ.data?.nr5gDisableMode != null) setNrDisable(String(modeQ.data.nr5gDisableMode));
-    if (modeQ.data?.simSlot != null) setSimSlot(String(modeQ.data.simSlot));
-  }, [modeQ.data]);
-
-  async function onSwitchSim(sl: "1" | "2") {
-    setBusy(`sim-${sl}`);
-    try {
+  const onSwitchSim = (sl: "1" | "2") =>
+    run(`sim-${sl}`, "The SIM was not switched", async () => {
       await applyCellularMode({ simSlot: Number(sl) });
-      setSimSlot(sl);
-      void qc.invalidateQueries({ queryKey: ["cellular-mode"] });
+      await qc.invalidateQueries({ queryKey: ["cellular-mode"] });
       useToastStore.getState().push(`Switched to SIM ${sl}`, "success");
-    } catch (e) {
-      useToastStore.getState().push("SIM switch failed", "error", e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(null);
-    }
-  }
+    });
 
-  async function onApplyAtomic() {
-    setBusy("bands");
-    try {
-      ingestRadioChange(
-        await applyCellularBands(
-          withTrial({
-            lteBands: selLte,
-            nsaNr5gBands: selNsa,
-            nr5gBands: selSa,
-            modePref,
-            nr5gDisableMode: Number(nrDisable),
-          })
+  const onApply = () =>
+    run("bands", "The bands were not applied", async () => {
+      // The handler needs all three lists; the mode goes along only when it was changed.
+      const res = await applyCellularBands(
+        withTrial(
+          {
+            lteBands: lte,
+            nsaNr5gBands: nsa,
+            nr5gBands: sa,
+            ...(draft.mode && draft.mode !== modeQ.data?.modePref ? { modePref: draft.mode } : {}),
+            ...(draft.disable && Number(draft.disable) !== modeQ.data?.nr5gDisableMode ? { nr5gDisableMode: Number(draft.disable) } : {}),
+          },
+          confirmSecs
         )
       );
+      setDraft({});
       void qc.invalidateQueries({ queryKey: ["cellular-bands"] });
       void qc.invalidateQueries({ queryKey: ["cellular-mode"] });
-      useToastStore.getState().push("Atomic band matrix & mode trial started", "success");
-    } catch (e) {
-      useToastStore.getState().push("Band apply failed", "error", e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(null);
-    }
-  }
+      if (takeTrial(res, "Bands and mode")) onTrial?.();
+    });
 
   const err = capsQ.error ?? bandsQ.error ?? modeQ.error;
-
   return (
-    <StudioCard
-      title="Carrier Band Matrix & Presets"
-      subtitle="Hardware-filtered LTE / NR5G-SA / NR5G-NSA band masks applied atomically inside a keep-or-revert trial"
-    >
+    <>
       {err && (
         <QueryErrorBanner
-          title="Band capabilities error"
+          title="The band settings could not be read"
           error={err}
           onRetry={() => {
             void capsQ.refetch();
@@ -125,21 +92,33 @@ export function RfBandStudioCard() {
       )}
       <RfBandMatrixTab
         caps={capsQ.data}
-        modePref={modePref}
-        setModePref={setModePref}
-        nrDisable={nrDisable}
-        setNrDisable={setNrDisable}
-        simSlot={simSlot}
+        modePref={mode}
+        setModePref={(v) => edit({ mode: v })}
+        nrDisable={disable}
+        setNrDisable={(v) => edit({ disable: v })}
+        simSlot={modeQ.data?.simSlot != null ? String(modeQ.data.simSlot) : ""}
         onSwitchSim={(sl) => void onSwitchSim(sl)}
-        selLte={selLte}
-        setSelLte={setSelLte}
-        selNsa={selNsa}
-        setSelNsa={setSelNsa}
-        selSa={selSa}
-        setSelSa={setSelSa}
-        busy={busy}
-        onApplyAtomic={() => void onApplyAtomic()}
+        selLte={lte}
+        setSelLte={(v) => edit({ lte: v })}
+        selNsa={nsa}
+        setSelNsa={(v) => edit({ nsa: v })}
+        selSa={sa}
+        setSelSa={(v) => edit({ sa: v })}
+        busy={busy ?? (bandsQ.data && modeQ.data ? null : "loading")}
+        onDiscard={Object.keys(draft).length > 0 ? () => setDraft({}) : undefined}
+        onApplyAtomic={() => void onApply()}
       />
+    </>
+  );
+}
+
+export function RfBandStudioCard({ confirmSecs, setConfirmSecs }: { confirmSecs: number | undefined; setConfirmSecs: (secs: number | undefined) => void }) {
+  return (
+    <StudioCard title="Bands and network mode" subtitle="Bands and mode are applied together and undone unless you keep them">
+      <div className="space-y-3">
+        <TrialWindowSelect value={confirmSecs} onChange={setConfirmSecs} />
+        <RfBandForm confirmSecs={confirmSecs} />
+      </div>
     </StudioCard>
   );
 }

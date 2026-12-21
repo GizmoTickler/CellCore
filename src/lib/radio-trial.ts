@@ -97,6 +97,9 @@ export interface RevertStatus {
 /** The window the console asks for. The daemon's default; long enough for a re-registration. */
 export const DEFAULT_CONFIRM_SECS = 90;
 
+/** Windows offered next to a radio change, within the daemon's 15..600 s (revert.rs). */
+export const CONFIRM_WINDOWS = [15, 30, 60, 120, 180, 300, 600];
+
 const num = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
 const str = (v: unknown): string => (typeof v === "string" ? v : "");
 const obj = (v: unknown): Record<string, unknown> | null => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null);
@@ -352,8 +355,26 @@ export function tuningTrialSplit(patchKeys: string[], notCovered: string[] = TUN
 }
 
 /** The body of a tuning change on trial; `radioCycle` (default on) puts it in effect during the window. */
-export function withTuningTrial<T extends object>(body: T, radioCycle = true): T & { commitConfirm: true; radioCycle: boolean } {
-  return { ...body, commitConfirm: true, radioCycle };
+export function withTuningTrial<T extends object>(body: T, radioCycle = true, confirmSecs?: number) {
+  return withTrial({ ...body, radioCycle }, confirmSecs);
+}
+
+/** Whether the answer to a radio change carries a trial. False: the modem already had these settings. */
+export function startedTrial(res: unknown): boolean {
+  return parsePending(obj(res)?.pendingRevert) != null;
+}
+
+const SCS_CODES = [15, 30, 60, 120, 240];
+
+/**
+ * Subcarrier spacing in kHz from a survey row. Modem replies carry either kHz or the 3GPP code
+ * 0..4; the two sets do not overlap, so both read safely. Null for anything else.
+ */
+export function scsKhz(raw: string | null | undefined): number | null {
+  const t = (raw ?? "").trim();
+  if (!/^\d+$/.test(t)) return null;
+  const n = Number(t);
+  return SCS_CODES.includes(n) ? n : (SCS_CODES[n] ?? null);
 }
 
 /** What a refused revert (cancel, HTTP 502) means: the daemon keeps trying by itself. */

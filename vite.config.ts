@@ -21,9 +21,13 @@ const CRITICAL_FONTS = [/inter-latin-wght-normal-[\w-]+\.woff2$/, /jetbrains-mon
  *  - emits sw.js from src/sw.js with the list of hashed shell assets and a version derived from it.
  */
 function shellPlugin(): Plugin {
+  let outDir = path.resolve(__dirname, "dist");
   return {
     name: "cellcore-shell",
     apply: "build",
+    configResolved(config) {
+      outDir = path.resolve(config.root, config.build.outDir);
+    },
     transformIndexHtml: {
       order: "post",
       handler(html, ctx) {
@@ -40,7 +44,6 @@ function shellPlugin(): Plugin {
     // After everything is on disk: the shell is whatever index.html links (entry script, the
     // chunks it imports statically, the stylesheet) plus the preloaded fonts.
     closeBundle() {
-      const outDir = path.resolve(__dirname, "dist");
       let html: string;
       try {
         html = readFileSync(path.join(outDir, "index.html"), "utf8");

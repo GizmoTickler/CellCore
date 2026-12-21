@@ -162,6 +162,19 @@ export function safetyRoutes(st) {
     "POST /api/v1/cellular/mode": (ctx) => radioChange(st, ctx, ["mode"]),
     "POST /api/v1/cellular/cell-lock": (ctx) => (ctx.body?.rat ? radioChange(st, ctx, ["cellLock"]) : { status: "success" }),
     "DELETE /api/v1/cellular/cell-lock": (ctx) => radioChange(st, ctx, ["cellLock"]),
+    "POST /api/v1/cellular/tuning": (ctx) => {
+      const { sarBackoffLockZero, radioCycle, confirmSeconds, commitConfirm, ...fields } = ctx.body ?? {};
+      const windowed = Boolean(confirmSeconds || commitConfirm);
+      if (windowed && sarBackoffLockZero) return { __status: 400, status: "error", error: "sarBackoffLockZero cannot be applied on trial. Send it on its own, without confirmSeconds / commitConfirm" };
+      prime(st, ctx);
+      // Tuning trials stand alone: they do not join one that is pending.
+      if (st.pending) return { __status: 409, status: "error", error: "Another radio change is waiting to be kept or reverted. Confirm or cancel it first" };
+      const applied = [...Object.keys(fields), ...(sarBackoffLockZero ? ["sarBackoffLockZero"] : [])];
+      if (applied.length === 0) return { __status: 400, status: "error", error: "No radio tuning fields specified" };
+      if (!windowed) return { status: "ok", applied, note: "Some RF/CA/MIMO/SIM changes take effect after a radio cycle (AT+CFUN=0/1) or reboot." };
+      const { pendingRevert } = radioChange(st, ctx, ["tuning"]);
+      return { status: "ok", applied, unverified: [], radioCycled: radioCycle !== false, pendingRevert, note: null };
+    },
     "/api/v1/system/safe-mode": (ctx) => {
       prime(st, ctx);
       return st.safeMode;

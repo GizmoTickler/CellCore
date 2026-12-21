@@ -214,7 +214,7 @@ pub async fn get_overview_pulse(State(ctx): State<HttpCtx>) -> Response {
 
 /// True when the caller is a `read` API token: monitoring credentials get
 /// status, never subscriber or household identifiers.
-pub(super) fn is_read_token(who: &Option<axum::Extension<crate::http::AuthCtx>>) -> bool {
+pub(crate) fn is_read_token(who: &Option<axum::Extension<crate::http::AuthCtx>>) -> bool {
     who.as_ref()
         .and_then(|w| w.0.token.as_ref())
         .is_some_and(|t| t.kind == crate::tokens::TokenKind::Read)

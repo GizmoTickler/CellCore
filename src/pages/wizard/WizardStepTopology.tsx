@@ -1,25 +1,22 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Network, Radio, Router, Shield, Sliders } from "lucide-react";
 import { StatusPill, StudioCard } from "@/components/shell/OrbitalPrimitives";
 import { QueryErrorBanner, Switch } from "@/components/ui";
 import {
-  applyCellularMbn, applyCellularMode, getCellularMode, getCellularProfiles, getClatStatus,
-  getDataplaneLan, getModemSecrets, getUlShaperStatus, saveCellularProfile, saveClatConfig,
+  applyCellularMode, getCellularMode, getCellularProfiles, getClatStatus,
+  getDataplaneLan, getModemSecrets, getUlShaperStatus, saveClatConfig,
   saveDataplaneLan, saveUlShaperConfig, type ClatConfig, type LanNetworkConfig, type UlShaperConfig,
 } from "@/lib/api";
 import { ingestRadioChange } from "@/stores/revert-store";
 import { useToastStore } from "@/stores/toast-store";
 import { useWsStore } from "@/stores/ws-store";
-import type { MbnProfile, QuecProfileItem } from "@/types/cellcore";
+import {
+  applyMbnTrial, canonicalPdp, PDP_OPTIONS, profileFields, RAT_OPTIONS, saveProfileFields, type CellularProfilesView,
+} from "../dataplane/cellular-actions";
+import { withStored } from "../dataplane/form";
 
 type TopologyMode = "ippt" | "routed";
-
-interface CellularProfilesResp {
-  profiles?: QuecProfileItem[];
-  mbnProfiles?: MbnProfile[];
-  mbnAutoSel?: boolean;
-}
 
 interface ModeResp {
   modePref?: string;
@@ -42,7 +39,7 @@ export function WizardStepTopology() {
   const lanQ = useQuery({ queryKey: ["dataplane-lan"], queryFn: getDataplaneLan, retry: false });
   const clatQ = useQuery({ queryKey: ["dataplane-clat"], queryFn: getClatStatus, retry: false });
   const shaperQ = useQuery({ queryKey: ["dataplane-shaper"], queryFn: getUlShaperStatus, retry: false });
-  const profQ = useQuery({ queryKey: ["cellular-profiles"], queryFn: () => getCellularProfiles<CellularProfilesResp>(), retry: false });
+  const profQ = useQuery({ queryKey: ["cellular-profiles"], queryFn: () => getCellularProfiles<CellularProfilesView>(), retry: false });
   const modeQ = useQuery({ queryKey: ["cellular-mode"], queryFn: () => getCellularMode<ModeResp>(), retry: false });
   const secretsQ = useQuery({ queryKey: ["modem-secrets"], queryFn: () => getModemSecrets<{ iccid?: string }>(), retry: false });
 
@@ -52,52 +49,61 @@ export function WizardStepTopology() {
   const [phyShaper, setPhyShaper] = useState(false);
 
   const [mbnName, setMbnName] = useState("");
+  const [mbnPicked, setMbnPicked] = useState(false);
   const [apnName, setApnName] = useState("");
   const [pdpType, setPdpType] = useState("IPV4V6");
   const [netType, setNetType] = useState("LTE:NR5G");
   const [profileLabel, setProfileLabel] = useState("Primary Carrier");
   const [profileIccid, setProfileIccid] = useState("");
 
+  // Each part of the form is filled from the gateway once. A later refetch must not undo a choice.
+  const seeded = useRef(new Set<string>());
+  const seedOnce = (key: string, fill: () => void) => {
+    if (seeded.current.has(key)) return;
+    seeded.current.add(key);
+    fill();
+  };
+
   useEffect(() => {
-    if (lanQ.data?.config) {
-      setTopology(lanQ.data.config.ippt.enabled ? "ippt" : "routed");
-      setIpptMac(lanQ.data.config.ippt.mac || "auto");
-    }
+    const ippt = lanQ.data?.config?.ippt;
+    if (ippt) seedOnce("lan", () => { setTopology(ippt.enabled ? "ippt" : "routed"); setIpptMac(ippt.mac || "auto"); });
   }, [lanQ.data?.config]);
 
   useEffect(() => {
-    if (clatQ.data?.config) {
-      setClatAuto(clatQ.data.config.mode !== "off");
-    }
+    const mode = clatQ.data?.config?.mode;
+    if (mode) seedOnce("clat", () => setClatAuto(mode !== "off"));
   }, [clatQ.data?.config]);
 
   useEffect(() => {
-    if (shaperQ.data?.config) {
-      setPhyShaper(shaperQ.data.config.mode === "phy_coupled");
-    }
+    const mode = shaperQ.data?.config?.mode;
+    if (mode) seedOnce("shaper", () => setPhyShaper(mode === "phy_coupled"));
   }, [shaperQ.data?.config]);
 
   useEffect(() => {
-    const first = profQ.data?.profiles?.[0];
+    if (!profQ.data) return;
+    const first = profQ.data.profiles?.[0];
     if (first) {
-      if (first.apn) setApnName((cur) => cur || first.apn);
-      if (first.pdp_type) {
-        const up = first.pdp_type.toUpperCase();
-        setPdpType(up === "IPV4" ? "IP" : up === "IP" || up === "IPV6" || up === "IPV4V6" ? up : "IPV4V6");
-      }
-      if (first.name) setProfileLabel(first.name);
-      if (first.iccid && first.iccid !== "*") setProfileIccid((cur) => cur || first.iccid);
-    } else if (modem?.bearers?.[0]?.apn) {
-      setApnName((cur) => cur || modem.bearers[0].apn);
+      seedOnce("profile", () => {
+        const f = profileFields(first);
+        setApnName((cur) => cur || f.apn);
+        setPdpType(canonicalPdp(first.pdp_type));
+        if (f.name) setProfileLabel(f.name);
+        setProfileIccid((cur) => cur || f.iccid);
+        setMbnName((cur) => cur || f.mbnProfile);
+      });
+    } else {
+      const liveApn = modem?.bearers?.[0]?.apn;
+      if (liveApn) seedOnce("apn", () => setApnName((cur) => cur || liveApn));
+      const liveIccid = secretsQ.data?.iccid?.trim();
+      if (liveIccid) seedOnce("iccid", () => setProfileIccid((cur) => cur || liveIccid));
     }
-    const liveIccid = secretsQ.data?.iccid?.trim();
-    if (liveIccid) setProfileIccid((cur) => cur || liveIccid);
-    const active = profQ.data?.mbnProfiles?.find((m) => m.activated || m.selected);
-    if (active?.name) setMbnName((cur) => cur || active.name);
+    const active = profQ.data.mbnProfiles?.find((m) => m.activated || m.selected);
+    if (active?.name) seedOnce("mbn", () => setMbnName((cur) => cur || active.name));
   }, [profQ.data, modem?.bearers, secretsQ.data?.iccid]);
 
   useEffect(() => {
-    if (modeQ.data?.modePref) setNetType(modeQ.data.modePref);
+    const mode = modeQ.data?.modePref;
+    if (mode) seedOnce("mode", () => setNetType(mode));
   }, [modeQ.data?.modePref]);
 
   const mbnProfiles = profQ.data?.mbnProfiles ?? [];
@@ -106,7 +112,7 @@ export function WizardStepTopology() {
   const isNrSa = rat.toUpperCase().includes("SA") && !rat.toUpperCase().includes("NSA");
   const isNrNsa = rat.toUpperCase().includes("NSA") || rat.toUpperCase().includes("ENDC");
   const ratPillTone = isNrSa ? "good" : isNrNsa ? "accent" : rat ? "neutral" : "warn";
-  const ratPillText = isNrSa ? "NR5G-SA Data-Centric" : rat ? `${rat} Active` : "Awaiting Registration";
+  const ratPillText = isNrSa ? "5G standalone" : rat ? rat : "Waiting for the network";
 
   async function onSaveTopology() {
     setBusy("topology");
@@ -132,14 +138,14 @@ export function WizardStepTopology() {
       }
 
       push(
-        topology === "ippt" ? "Dynamic-MAC IP Passthrough applied" : "Routed Carrier Gateway applied",
+        topology === "ippt" ? "IP passthrough applied" : "Routed gateway applied",
         "success"
       );
       void qc.invalidateQueries({ queryKey: ["dataplane-lan"] });
       void qc.invalidateQueries({ queryKey: ["dataplane-clat"] });
       void qc.invalidateQueries({ queryKey: ["dataplane-shaper"] });
     } catch (e) {
-      push("Edge topology update failed", "error", e instanceof Error ? e.message : String(e));
+      push("Network layout change failed", "error", e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(null);
     }
@@ -149,20 +155,11 @@ export function WizardStepTopology() {
     if (action === "select" && !mbnName.trim()) return;
     setBusy(`mbn-${action}`);
     try {
-      const res = await applyCellularMbn(
-        action === "select"
-          ? { action: "select", profileName: mbnName.trim(), commitConfirm: true }
-          : { action: "autosel", enabled: !mbnAutoSel, commitConfirm: true }
-      );
-      ingestRadioChange(res);
-      push(
-        action === "select" ? `MBN trial started (${mbnName.trim()})` : `MBN Auto-Select ${!mbnAutoSel ? "enabled" : "disabled"}`,
-        "success",
-        "Confirm or revert from the amber Keep-or-Revert banner once the link settles."
-      );
+      const note = await applyMbnTrial(action === "select" ? { action, profileName: mbnName.trim() } : { action, enabled: !mbnAutoSel });
+      push(note.title, note.tone ?? "success", note.detail);
       void qc.invalidateQueries({ queryKey: ["cellular-profiles"] });
     } catch (e) {
-      push("MBN update failed", "error", e instanceof Error ? e.message : String(e));
+      push("Carrier profile change failed", "error", e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(null);
     }
@@ -174,24 +171,18 @@ export function WizardStepTopology() {
     setBusy("apn");
     try {
       const existing = profQ.data?.profiles?.[0];
-      const normalizedPdp = pdpType === "IPV4" ? "IP" : pdpType;
-      const cleanIccid = profileIccid.trim();
-      await saveCellularProfile({
-        ...(existing?.index != null ? { index: Number(existing.index) } : {}),
-        name: profileLabel.trim() || apnName.trim(),
-        ...(cleanIccid ? { iccid: cleanIccid } : { iccid: "" }),
-        apn: apnName.trim(),
-        pdpType: normalizedPdp,
-        networkType: netType,
-        ttl: existing?.ttl || "0",
-        mbnProfile: mbnName.trim(),
-      });
+      // Everything the stored profile holds goes back with it: the daemon replaces the whole record.
+      const warnings = await saveProfileFields(
+        { ...profileFields(existing), name: profileLabel.trim() || apnName.trim(), iccid: profileIccid.trim(), apn: apnName.trim(), pdpType, networkType: netType, ...(!existing || mbnPicked ? { mbnProfile: mbnName.trim() } : {}) },
+        existing
+      );
+      if (warnings.length) push("Profile saved with notes", "info", warnings.join(" "));
       let applyErr: string | null = null;
       let trialStarted = false;
       try {
         const res = await applyCellularMode({
           apn: apnName.trim(),
-          pdpType: normalizedPdp,
+          pdpType,
           ...(netType ? { modePref: netType } : {}),
           commitConfirm: true,
         });
@@ -204,15 +195,15 @@ export function WizardStepTopology() {
         push(
           "APN profile saved, but live radio apply failed",
           "error",
-          `${apnName.trim()} (${normalizedPdp}) stored on disk; modem apply error: ${applyErr}`
+          `${apnName.trim()} (${pdpType}) stored on disk; modem apply error: ${applyErr}`
         );
       } else {
         push(
-          trialStarted ? "Carrier APN & RAT trial started" : "Carrier APN profile saved",
+          trialStarted ? "APN and network type on trial" : "Carrier APN profile saved",
           "success",
           trialStarted
-            ? `${apnName.trim()} (${normalizedPdp}) · confirm or revert from the amber Keep-or-Revert banner.`
-            : `${apnName.trim()} (${normalizedPdp})`
+            ? `${apnName.trim()} (${pdpType}) · keep or revert it from the banner.`
+            : `${apnName.trim()} (${pdpType})`
         );
       }
       void qc.invalidateQueries({ queryKey: ["cellular-profiles"] });
@@ -228,11 +219,11 @@ export function WizardStepTopology() {
   return (
     <div className="space-y-4">
       <StudioCard
-        title="Edge Forwarding Architecture"
-        subtitle="Choose how this cellular gateway hands off WAN connectivity to your network"
+        title="Network layout"
+        subtitle="How this gateway passes the cellular connection to your network"
         badge={
           <StatusPill tone="accent" dot mono>
-            {topology === "ippt" ? "Dynamic-MAC IPPT" : "Routed NAT Gateway"}
+            {topology === "ippt" ? "IP passthrough" : "Routed gateway"}
           </StatusPill>
         }
       >
@@ -253,7 +244,7 @@ export function WizardStepTopology() {
             <div className="flex items-start justify-between gap-2">
               <div className="flex items-center gap-2">
                 <Network className="h-4 w-4 text-accent" aria-hidden />
-                <span className="text-sm font-semibold text-ink">Plug-and-Play IP Passthrough</span>
+                <span className="text-sm font-semibold text-ink">IP passthrough</span>
               </div>
               {topology === "ippt" && (
                 <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-accent text-on-accent">
@@ -265,9 +256,9 @@ export function WizardStepTopology() {
               Hands the cellular WAN IP directly to any upstream router (UniFi, pfSense, OPNsense, MikroTik, or enterprise firewall) via auto-learned <span className="font-mono text-ink-2">Dynamic-MAC IPPT</span> with optional <span className="font-mono text-ink-2">464XLAT</span> CLAT.
             </p>
             <div className="mt-2.5 flex flex-wrap gap-1.5">
-              <StatusPill tone="accent" mono>Dynamic-MAC /32</StatusPill>
-              <StatusPill tone="neutral" mono>Zero Double-NAT</StatusPill>
-              <StatusPill tone="neutral" mono>464XLAT Ready</StatusPill>
+              <StatusPill tone="accent" mono>Learns your router</StatusPill>
+              <StatusPill tone="neutral" mono>No double NAT</StatusPill>
+              <StatusPill tone="neutral" mono>IPv6-only carriers</StatusPill>
             </div>
           </button>
 
@@ -285,7 +276,7 @@ export function WizardStepTopology() {
             <div className="flex items-start justify-between gap-2">
               <div className="flex items-center gap-2">
                 <Router className="h-4 w-4 text-accent" aria-hidden />
-                <span className="text-sm font-semibold text-ink">Routed Carrier Gateway</span>
+                <span className="text-sm font-semibold text-ink">Routed gateway</span>
               </div>
               {topology === "routed" && (
                 <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-accent text-on-accent">
@@ -297,9 +288,9 @@ export function WizardStepTopology() {
               Standalone edge router with atomic <span className="font-mono text-ink-2">table inet cellcore</span> NAT, embedded RFC 2131 DHCPv4 server, and opt-in PHY-Coupled UL Smart Queue to prevent uplink bufferbloat.
             </p>
             <div className="mt-2.5 flex flex-wrap gap-1.5">
-              <StatusPill tone="accent" mono>nftables NAT</StatusPill>
-              <StatusPill tone="neutral" mono>Embedded DHCPv4</StatusPill>
-              <StatusPill tone="neutral" mono>PHY-Coupled UL QoS</StatusPill>
+              <StatusPill tone="accent" mono>NAT firewall</StatusPill>
+              <StatusPill tone="neutral" mono>DHCP server</StatusPill>
+              <StatusPill tone="neutral" mono>Upload queue</StatusPill>
             </div>
           </button>
         </div>
@@ -309,7 +300,7 @@ export function WizardStepTopology() {
             <div className="grid flex-1 grid-cols-1 gap-3 sm:grid-cols-2">
               <label className="space-y-1">
                 <span className="text-muted">
-                  Upstream Router MAC {lanQ.data?.ipptStatus?.learnedMac ? `(Learned: ${lanQ.data.ipptStatus.learnedMac})` : ""}
+                  Router MAC address {lanQ.data?.ipptStatus?.learnedMac ? `(learned: ${lanQ.data.ipptStatus.learnedMac})` : ""}
                 </span>
                 <input
                   value={ipptMac}
@@ -322,15 +313,15 @@ export function WizardStepTopology() {
                 <Switch
                   checked={clatAuto}
                   onChange={setClatAuto}
-                  label="Auto 464XLAT CLAT"
-                  description="Synthesizes IPv4 over IPv6-only 5G SA carriers"
+                  label="Translate IPv4 when needed"
+                  description="Carries IPv4 when the carrier gives only IPv6"
                 />
               </div>
             </div>
           ) : (
             <div className="grid flex-1 grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="space-y-1">
-                <div className="font-semibold text-ink">Embedded LAN &amp; DHCPv4</div>
+                <div className="font-semibold text-ink">LAN and DHCP</div>
                 <p className="font-mono text-[11px] text-muted">
                   {(lanQ.data?.config.lanIp ?? DEFAULT_LAN.lanIp)}/{lanQ.data?.config.lanPrefix ?? 24} · Pool{" "}
                   {lanQ.data?.config.dhcp.startIp ?? DEFAULT_LAN.dhcp.startIp}–{lanQ.data?.config.dhcp.endIp ?? DEFAULT_LAN.dhcp.endIp}
@@ -340,8 +331,8 @@ export function WizardStepTopology() {
                 <Switch
                   checked={phyShaper}
                   onChange={setPhyShaper}
-                  label="Opt-In PHY-Coupled UL Smart Queue"
-                  description="Tracks real-time 5G UL ceiling to keep interactive RTT low"
+                  label="Upload queue follows the radio"
+                  description="Keeps calls and games responsive during uploads"
                 />
               </div>
             </div>
@@ -354,40 +345,40 @@ export function WizardStepTopology() {
             className="og-btn og-btn-primary og-btn-sm shrink-0 self-end sm:self-center"
           >
             <Shield className="h-3.5 w-3.5" aria-hidden />
-            {busy === "topology" ? "Applying…" : "Apply Edge Topology"}
+            {busy === "topology" ? "Applying…" : "Apply layout"}
           </button>
         </div>
       </StudioCard>
 
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <StudioCard
-          title="Carrier MBN Profile (QMI_PDC)"
-          subtitle="Matches carrier IMS, CA combos & 5G SA attach policy with Keep-or-Revert safety"
+          title="Carrier profile (MBN)"
+          subtitle="Voice, band combinations and attach rules for your carrier"
           badge={
             <StatusPill tone={mbnAutoSel ? "good" : "neutral"} dot mono>
-              AutoSel: {mbnAutoSel ? "ON" : "MANUAL"}
+              {!profQ.data ? "—" : mbnAutoSel ? "Chosen by SIM" : "Chosen by hand"}
             </StatusPill>
           }
         >
           <div className="space-y-3 text-xs">
             {mbnProfiles.length > 0 ? (
               <label className="block space-y-1">
-                <span className="text-muted">Detected Modem MBN Profiles ({mbnProfiles.length})</span>
-                <select value={mbnName} onChange={(e) => setMbnName(e.target.value)} className="og-input font-mono">
-                  <option value="">Select carrier MBN…</option>
+                <span className="text-muted">Profiles in the modem ({mbnProfiles.length})</span>
+                <select value={mbnName} onChange={(e) => { setMbnName(e.target.value); setMbnPicked(true); }} className="og-input font-mono">
+                  <option value="">Choose a profile</option>
                   {mbnProfiles.map((m) => (
                     <option key={`${m.index}-${m.name}`} value={m.name}>
-                      {m.name}{m.activated ? " (Active)" : m.selected ? " (Selected)" : ""}
+                      {m.name}{m.activated ? " (in use)" : m.selected ? " (selected)" : ""}
                     </option>
                   ))}
                 </select>
               </label>
             ) : (
               <label className="block space-y-1">
-                <span className="text-muted">MBN Profile Name</span>
+                <span className="text-muted">Carrier profile name</span>
                 <input
                   value={mbnName}
-                  onChange={(e) => setMbnName(e.target.value)}
+                  onChange={(e) => { setMbnName(e.target.value); setMbnPicked(true); }}
                   placeholder="ROW_Commercial"
                   className="og-input font-mono"
                 />
@@ -401,7 +392,7 @@ export function WizardStepTopology() {
                 onClick={() => void onApplyMbn("autosel")}
                 className="og-btn og-btn-sm"
               >
-                {busy === "mbn-autosel" ? "Updating…" : mbnAutoSel ? "Disable Auto-Select" : "Enable Auto-Select"}
+                {busy === "mbn-autosel" ? "Updating…" : mbnAutoSel ? "Turn off automatic" : "Turn on automatic"}
               </button>
               <button
                 type="button"
@@ -410,18 +401,18 @@ export function WizardStepTopology() {
                 className="og-btn og-btn-primary og-btn-sm"
               >
                 <Sliders className="h-3.5 w-3.5" aria-hidden />
-                {busy === "mbn-select" ? "Starting Trial…" : "Apply MBN (Keep-or-Revert)"}
+                {busy === "mbn-select" ? "Starting…" : "Use this profile"}
               </button>
             </div>
             <p className="text-muted">
-              MBN changes trigger a guarded modem reload and automatically roll back unless confirmed from the Keep-or-Revert banner.
+              A change restarts the modem and is reverted unless you keep it from the banner.
             </p>
           </div>
         </StudioCard>
 
         <StudioCard
-          title="APN Profile & 5G SA Verification (QMI_WDS)"
-          subtitle="Configure carrier APN, dual-stack IPv4v6 bearer & preferred RAT"
+          title="APN"
+          subtitle="The access point your carrier gave you"
           badge={
             <StatusPill tone={ratPillTone} dot mono>
               {ratPillText}
@@ -431,7 +422,7 @@ export function WizardStepTopology() {
           <form onSubmit={onSaveApn} className="space-y-2.5 text-xs">
             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
               <label className="space-y-1">
-                <span className="text-muted">APN Name</span>
+                <span className="text-muted">APN</span>
                 <input
                   value={apnName}
                   onChange={(e) => setApnName(e.target.value)}
@@ -440,32 +431,27 @@ export function WizardStepTopology() {
                 />
               </label>
               <label className="space-y-1">
-                <span className="text-muted">PDP Type</span>
+                <span className="text-muted">IP type</span>
                 <select value={pdpType} onChange={(e) => setPdpType(e.target.value)} className="og-input font-mono">
-                  <option value="IPV4V6">IPv4v6 (Dual-Stack)</option>
-                  <option value="IP">IPv4 Only</option>
-                  <option value="IPV6">IPv6 Only</option>
+                  {PDP_OPTIONS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
                 </select>
               </label>
             </div>
             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
               <label className="space-y-1">
-                <span className="text-muted">Preferred RAT</span>
+                <span className="text-muted">Network type</span>
                 <select value={netType} onChange={(e) => setNetType(e.target.value)} className="og-input font-mono">
-                  <option value="LTE:NR5G">LTE + 5G (Recommended)</option>
-                  <option value="NR5G">5G NR5G-SA Only</option>
-                  <option value="AUTO">AUTO</option>
-                  <option value="LTE">LTE Only</option>
+                  {withStored(RAT_OPTIONS, netType).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
                 </select>
               </label>
               <label className="space-y-1">
-                <span className="text-muted">Profile Label</span>
+                <span className="text-muted">Profile name</span>
                 <input value={profileLabel} onChange={(e) => setProfileLabel(e.target.value)} placeholder="Primary Carrier" className="og-input" />
               </label>
             </div>
             <label className="block space-y-1">
-              <span className="text-muted">SIM ICCID (optional — leave blank for default profile)</span>
-              <input value={profileIccid} onChange={(e) => setProfileIccid(e.target.value)} placeholder={secretsQ.data?.iccid || "10–20 digit ICCID or blank for all SIMs"} className="og-input font-mono" />
+              <span className="text-muted">SIM ICCID (optional, empty for any SIM)</span>
+              <input value={profileIccid} onChange={(e) => setProfileIccid(e.target.value)} placeholder={secretsQ.data?.iccid || "10 to 20 digits"} className="og-input font-mono" />
             </label>
             <div className="flex items-center justify-between gap-2 pt-1">
               <span className="inline-flex items-center gap-1.5 text-muted">
@@ -477,7 +463,7 @@ export function WizardStepTopology() {
                 disabled={busy != null || !apnName.trim()}
                 className="og-btn og-btn-primary og-btn-sm shrink-0"
               >
-                {busy === "apn" ? "Saving…" : "Save APN Profile"}
+                {busy === "apn" ? "Saving…" : "Save APN"}
               </button>
             </div>
           </form>

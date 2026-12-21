@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Clock, ShieldAlert, ShieldCheck, TimerReset } from "lucide-react";
 import { MetricTile, StatusPill, StudioCard } from "@/components/shell/OrbitalPrimitives";
@@ -28,13 +28,18 @@ interface CellLockScheduleResp {
   };
 }
 
+interface SchedDraft {
+  scheduleEnabled?: boolean;
+  startTime?: string;
+  endTime?: string;
+  cellLockDeadmanEnabled?: boolean;
+  deadmanSecs?: string;
+}
+
 export function ScheduledLocksPanel({ onOpenLockSheet }: { onOpenLockSheet?: () => void }) {
   const qc = useQueryClient();
-  const [schedEnabled, setSchedEnabled] = useState(false);
-  const [startTime, setStartTime] = useState("01:00");
-  const [endTime, setEndTime] = useState("06:00");
-  const [deadmanEnabled, setDeadmanEnabled] = useState(true);
-  const [deadmanSecs, setDeadmanSecs] = useState("180");
+  // Edits lie over the daemon's values, so a refetch never resets them.
+  const [draft, setDraft] = useState<SchedDraft>({});
   const [saving, setSaving] = useState(false);
 
   const lockQ = useQuery({
@@ -49,19 +54,20 @@ export function ScheduledLocksPanel({ onOpenLockSheet }: { onOpenLockSheet?: () 
     staleTime: 15_000,
   });
 
-  useEffect(() => {
-    const d = lockQ.data;
-    if (!d) return;
-    if (d.schedule) {
-      setSchedEnabled(Boolean(d.schedule.enabled));
-      if (d.schedule.startTime) setStartTime(d.schedule.startTime);
-      if (d.schedule.endTime) setEndTime(d.schedule.endTime);
-    }
-    const dmEn = d.cellLockDeadmanEnabled ?? d.schedule?.deadmanEnabled;
-    if (typeof dmEn === "boolean") setDeadmanEnabled(dmEn);
-    const dmSec = d.cellLockDeadmanSecs ?? d.schedule?.deadmanSecs;
-    if (typeof dmSec === "number" && Number.isFinite(dmSec)) setDeadmanSecs(String(dmSec));
-  }, [lockQ.data]);
+  const d = lockQ.data;
+  const saved = {
+    scheduleEnabled: d?.schedule?.enabled,
+    startTime: d?.schedule?.startTime,
+    endTime: d?.schedule?.endTime,
+    cellLockDeadmanEnabled: d?.cellLockDeadmanEnabled,
+    cellLockDeadmanSecs: d?.cellLockDeadmanSecs,
+  };
+  const schedEnabled = draft.scheduleEnabled ?? saved.scheduleEnabled ?? false;
+  const startTime = draft.startTime ?? saved.startTime ?? "";
+  const endTime = draft.endTime ?? saved.endTime ?? "";
+  const deadmanEnabled = draft.cellLockDeadmanEnabled ?? saved.cellLockDeadmanEnabled ?? false;
+  const deadmanSecs = draft.deadmanSecs ?? (saved.cellLockDeadmanSecs != null ? String(saved.cellLockDeadmanSecs) : "");
+  const edit = (patch: SchedDraft) => setDraft((cur) => ({ ...cur, ...patch }));
 
   const revertStatus = parseStatus(revertQ.data);
   const defaultConfirm = revertStatus.defaultConfirmSecs ?? DEFAULT_CONFIRM_SECS;
@@ -80,16 +86,19 @@ export function ScheduledLocksPanel({ onOpenLockSheet }: { onOpenLockSheet?: () 
       useToastStore.getState().push("Invalid schedule window", "error", "Times must use HH:MM (24-hour).");
       return;
     }
+    const next: Record<string, unknown> = { scheduleEnabled: schedEnabled, startTime, endTime, cellLockDeadmanEnabled: deadmanEnabled, cellLockDeadmanSecs: secsNum };
+    const changed = Object.fromEntries(Object.entries(next).filter(([k, v]) => v !== (saved as Record<string, unknown>)[k]));
+    // The handler reads times only next to one of its switches.
+    if (("startTime" in changed || "endTime" in changed) && !("scheduleEnabled" in changed)) changed.scheduleEnabled = schedEnabled;
+    if (Object.keys(changed).length === 0) {
+      setDraft({});
+      return;
+    }
     setSaving(true);
     try {
-      await applyCellLock({
-        scheduleEnabled: schedEnabled,
-        startTime,
-        endTime,
-        cellLockDeadmanEnabled: deadmanEnabled,
-        cellLockDeadmanSecs: secsNum,
-      });
-      void qc.invalidateQueries({ queryKey: ["cell-lock-state"] });
+      await applyCellLock(changed);
+      await qc.invalidateQueries({ queryKey: ["cell-lock-state"] });
+      setDraft({});
       useToastStore.getState().push("Cell-lock schedule & dead-man guard saved", "success");
     } catch (e) {
       useToastStore.getState().push("Save schedule failed", "error", e instanceof Error ? e.message : String(e));
@@ -112,7 +121,7 @@ export function ScheduledLocksPanel({ onOpenLockSheet }: { onOpenLockSheet?: () 
           )}
           <StatusPill tone={schedEnabled ? "accent" : "neutral"} mono>
             <Clock className="h-3 w-3" aria-hidden />
-            {schedEnabled ? `${startTime}–${endTime}` : "Always-On Lock"}
+            {!d ? NO_DATA : schedEnabled ? `${startTime}–${endTime}` : "All day"}
           </StatusPill>
         </div>
       }
@@ -139,14 +148,14 @@ export function ScheduledLocksPanel({ onOpenLockSheet }: { onOpenLockSheet?: () 
       <div className="mb-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
         <MetricTile
           label="NR5G Lock"
-          value={sched?.nr5gLock || "Unlocked"}
-          hint={sched?.nr5gPersist ? "Persistent (save_ctrl=1)" : "Volatile"}
+          value={sched ? sched.nr5gLock || "Unlocked" : NO_DATA}
+          hint={sched ? (sched.nr5gPersist ? "Survives a restart" : "Lost at restart") : undefined}
           mono
         />
         <MetricTile
           label="LTE Lock"
-          value={sched?.lteLock || "Unlocked"}
-          hint={sched?.ltePersist ? "Persistent (save_ctrl=1)" : "Volatile"}
+          value={sched ? sched.lteLock || "Unlocked" : NO_DATA}
+          hint={sched ? (sched.ltePersist ? "Survives a restart" : "Lost at restart") : undefined}
           mono
         />
         <MetricTile
@@ -168,8 +177,8 @@ export function ScheduledLocksPanel({ onOpenLockSheet }: { onOpenLockSheet?: () 
         <div className="space-y-2.5 rounded-xl border border-rule bg-raised/60 p-3">
           <Switch
             checked={schedEnabled}
-            disabled={saving}
-            onChange={setSchedEnabled}
+            disabled={saving || !d}
+            onChange={(v) => edit({ scheduleEnabled: v })}
             label="Scheduled Lock Window"
             description="Only enforce saved PCI lock during the daily 24h window"
           />
@@ -180,7 +189,7 @@ export function ScheduledLocksPanel({ onOpenLockSheet }: { onOpenLockSheet?: () 
                 type="time"
                 value={startTime}
                 disabled={!schedEnabled || saving}
-                onChange={(e) => setStartTime(e.target.value)}
+                onChange={(e) => edit({ startTime: e.target.value })}
                 className="og-input font-mono text-xs"
               />
             </label>
@@ -190,7 +199,7 @@ export function ScheduledLocksPanel({ onOpenLockSheet }: { onOpenLockSheet?: () 
                 type="time"
                 value={endTime}
                 disabled={!schedEnabled || saving}
-                onChange={(e) => setEndTime(e.target.value)}
+                onChange={(e) => edit({ endTime: e.target.value })}
                 className="og-input font-mono text-xs"
               />
             </label>
@@ -200,8 +209,8 @@ export function ScheduledLocksPanel({ onOpenLockSheet }: { onOpenLockSheet?: () 
         <div className="space-y-2.5 rounded-xl border border-rule bg-raised/60 p-3">
           <Switch
             checked={deadmanEnabled}
-            disabled={saving}
-            onChange={setDeadmanEnabled}
+            disabled={saving || !d}
+            onChange={(v) => edit({ cellLockDeadmanEnabled: v })}
             label="Dead-Man's Switch Auto-Release"
             description="Temporarily bypass cell lock if cellular link stays down"
           />
@@ -213,7 +222,7 @@ export function ScheduledLocksPanel({ onOpenLockSheet }: { onOpenLockSheet?: () 
               max={86400}
               value={deadmanSecs}
               disabled={!deadmanEnabled || saving}
-              onChange={(e) => setDeadmanSecs(e.target.value)}
+              onChange={(e) => edit({ deadmanSecs: e.target.value })}
               className="og-input font-mono text-xs"
             />
           </label>
@@ -227,7 +236,7 @@ export function ScheduledLocksPanel({ onOpenLockSheet }: { onOpenLockSheet?: () 
         </div>
         <button
           type="button"
-          disabled={saving}
+          disabled={saving || !d || Object.keys(draft).length === 0}
           onClick={() => void onSaveSchedule()}
           className="og-btn og-btn-primary og-btn-sm"
         >

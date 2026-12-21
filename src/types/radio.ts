@@ -245,3 +245,97 @@ export interface AntennaAlignState {
     ts: number;
   }>;
 }
+
+/** One finished-survey row (`QscanEntry` in parsers.rs). Text fields are "" when the modem left them out. */
+export interface ScanEntry {
+  rat: string;
+  mcc: string;
+  mnc: string;
+  arfcn: number | null;
+  pci: number | null;
+  rsrp: number | null;
+  rsrq: number | null;
+  srxlev: number | null;
+  /** As the modem wrote it: kHz or a 0..4 code. Read it through `scsKhz` in lib/radio-trial. */
+  scs: string;
+  band: string;
+  cellId: string;
+  tac: string;
+  /** As the modem wrote it; the unit is not documented. */
+  bandwidth: string;
+}
+
+/** `GET /cellular/tuning` → `tuning`. Null: the modem did not report the setting. */
+export interface RadioTuningState {
+  lteCaEnabled: boolean | null;
+  nrCaEnabled: boolean | null;
+  lte4mimoEnabled: boolean | null;
+  nr4mimoEnabled: boolean | null;
+  nrUl256qamFr1: boolean | null;
+  nrUl256qamFr2: boolean | null;
+  dssEnabled: boolean | null;
+  nrdcEnabled: boolean | null;
+  ratAcqOrder: string | null;
+  lteCdrxEnabled: boolean | null;
+  nrCdrxEnabled: boolean | null;
+  rrcInactiveEnabled: boolean | null;
+  dataCentric: boolean | null;
+  overheatIndEnabled: boolean | null;
+  lteBandPriority: string[];
+  nr5gBandPriority: string[];
+  nr5gPrefFreqList: string[];
+  nr5gEarfcnLock: string[];
+  eventA3Enabled: boolean | null;
+  /** Half-dB steps, -30..30. */
+  eventA3Offset: number | null;
+  simSlot: number | null;
+  simDetEnabled: boolean | null;
+}
+
+export interface CsiMetrics {
+  mcs: number;
+  ri: number;
+  cqi: number;
+  pmi: number;
+}
+
+export interface McsDetail {
+  mcs: number;
+  modOrder: number;
+  modulation: string;
+}
+
+/** `GET /cellular/tuning` → `phy`. */
+export interface PhyDiagnostics {
+  nr5gCsi: CsiMetrics | null;
+  lteCsi: CsiMetrics | null;
+  nr5gMimoLayers: number | null;
+  nr5gActiveRank: number | null;
+  nr5gTxPwrDetail: { puschDbm: number; pucchDbm: number; maxDbm: number; srsDbm: number; headroomDb: number } | null;
+  nr5gPathlossDb: number | null;
+  nr5gDlMcs: McsDetail | null;
+  nr5gUlMcs: McsDetail | null;
+  ssbBeams: Array<{ pci: number; beamId: number; servingBeamId: number; rsrpDbm: number; rsrqDb: number; isServing: boolean }>;
+  qosBearers: Array<{ cid: number; apn: string; qfi: number; fiveQi: number; priorityLabel: string }>;
+  ambrCaps: Array<{ apn: string; ulMbps: number; dlMbps: number; ulUnlimited: boolean; dlUnlimited: boolean }>;
+  airSecurity: { rat: string; cipherName: string; integrityName: string; nullCipherAlert: boolean; unregistered: boolean } | null;
+  rrcState: { rat: string; stateCode: number; stateName: string } | null;
+  rrcResidency?: { connected: number; idle: number; inactive: number } | null;
+  nr5gDlBler?: number | null;
+  nr5gUlBler?: number | null;
+  lteDlBler?: number | null;
+  cRnti: number | null;
+  overheatInd: boolean | null;
+  sfeEnabled: boolean | null;
+  mimoRankDropWarning?: string | null;
+}
+
+export interface RadioTuningResponse {
+  status: string;
+  tuning: RadioTuningState;
+  phy: PhyDiagnostics;
+  /** Answered from the daemon's cache rather than the modem. */
+  cached: boolean;
+  /** Which request fields a keep-or-revert trial takes. */
+  trial: { covered: string[]; notCovered: string[] };
+}

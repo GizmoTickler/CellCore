@@ -1251,6 +1251,48 @@ async fn post_change_password_revokes_all_api_tokens_and_other_sessions() {
 }
 
 #[tokio::test]
+async fn password_change_reports_token_revocation_that_did_not_reach_disk() {
+    let env = crate::paths::TestSandbox::new("pw-revoke-fail");
+    let old_hash = crate::auth::sha512_crypt(b"OldPassword!23", "saltsalt12345678", Some(1000));
+    env.write("/etc/shadow", format!("root:{old_hash}:20000:0:99999:7:::\n"));
+    let store = env.root.join("api_tokens.json");
+    let mut ctx = HttpCtx::for_tests(&env.root);
+    ctx.app.tokens = crate::tokens::TokenStore::new(Some(store.clone()));
+    let (_, tok) = ctx.app.tokens.create("ops", crate::tokens::TokenKind::Rw, None).unwrap();
+    // A non-empty directory in its place can be neither replaced nor removed.
+    fs::remove_file(&store).unwrap();
+    fs::create_dir_all(store.join("x")).unwrap();
+    let peer = SocketAddr::from(([192, 168, 224, 50], 40000));
+    crate::paths::TEST_ENV
+        .scope(env.env(), async {
+            let change = async |from: &str, to: &str| {
+                let resp = post_change_password(
+                    State(ctx.clone()),
+                    ConnectInfo(peer),
+                    HeaderMap::new(),
+                    Json(PasswordChangeReq { current_password: from.into(), new_password: to.into() }),
+                )
+                .await;
+                assert_eq!(resp.status(), StatusCode::OK);
+                let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+            };
+            let v = change("OldPassword!23", "NewPassword!45").await;
+            assert_eq!(v["status"], "success");
+            assert_eq!(v["revokedTokens"], 1);
+            assert_eq!(v["tokenRevocationPersisted"], false);
+            assert!(v["warning"].as_str().unwrap().contains("restart"));
+            assert!(ctx.app.tokens.authenticate(&tok, peer.ip()).is_err(), "revoked in memory regardless");
+            // Doing it again once storage works settles the debt, without a warning.
+            fs::remove_dir_all(&store).unwrap();
+            let v = change("NewPassword!45", "NewPassword!67").await;
+            assert_eq!(v["tokenRevocationPersisted"], true);
+            assert!(v.get("warning").is_none());
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn diagnostics_snapshot_is_structured_and_redacts_all_secrets() {
     let env = crate::paths::TestSandbox::new("diag-snapshot-redact");
     let ctx = HttpCtx::for_tests(&env.root);
@@ -1493,7 +1535,7 @@ async fn wire_contracts_match_rust_handlers_and_request_structs() {
             assert_wire_contract("GET /api/v1/security/audit", &sec_json, &contracts);
 
             let cap_json =
-                resp_json(super::cellular::get_capabilities(axum::extract::State(ctx.clone())).await)
+                resp_json(super::cellular::get_capabilities(axum::extract::State(ctx.clone()), None).await)
                     .await;
             assert_wire_contract("GET /api/v1/cellular/capabilities", &cap_json, &contracts);
 
@@ -1534,6 +1576,78 @@ async fn wire_contracts_match_rust_handlers_and_request_structs() {
                         .unwrap_or_else(|e| panic!("lan StaticRoute failed on {sample}: {e}"));
                 assert!(!route.id.is_empty() && !route.target.is_empty());
             }
+        })
+        .await;
+}
+
+/// Sorted keys of an object, or of the first element of an array.
+fn wire_keys(v: &serde_json::Value) -> Option<Vec<String>> {
+    let obj = v.as_object().or_else(|| v.as_array()?.first()?.as_object())?;
+    let mut keys: Vec<String> = obj.keys().cloned().collect();
+    keys.sort();
+    Some(keys)
+}
+
+/// `strictResponses` holds the exact key sets the web UI is written against.
+/// Unlike [`assert_wire_contract`], an extra or renamed key fails too: the dev
+/// mock is held to the same sets, so the UI cannot be tested against fields the
+/// daemon does not send.
+#[tokio::test]
+async fn strict_wire_contracts_match_the_mounted_router() {
+    let contracts: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../tests/fixtures/wire-contracts.json")).unwrap();
+    let env = crate::paths::TestSandbox::new("wire-strict");
+    env.write_exec("/bin/ping", "#!/bin/sh\necho pong\n");
+    crate::paths::TEST_ENV
+        .scope(env.env(), async {
+            let ctx = crate::http::HttpCtx::for_tests(&env.root);
+            ctx.app.daemon_logs.write().await.push_back("cellcored: started".into());
+            ctx.app.ping_realtime.write().await.push_back(crate::state::PingPoint {
+                timestamp: "2026-01-01T00:00:00Z".into(),
+                ts: 1,
+                host: "1.1.1.1".into(),
+                latency: 1.0,
+                packet_loss: 0.0,
+                ok: true,
+            });
+            ctx.app.speedtest_history.write().await.push(crate::state::SpeedtestRun::default());
+            crate::obs::events::emit(
+                crate::obs::EventKind::DaemonStart,
+                crate::obs::Severity::Info,
+                "contract",
+                serde_json::json!({}),
+            );
+            let sess = ctx.app.auth.create_session().await.unwrap();
+            let router = crate::http::build_router(ctx);
+            let call = async |method: &str, uri: &str, body: &str| {
+                let req = axum::http::Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("cookie", format!("qm_session={}", sess.token))
+                    .header("x-qm-csrf", &sess.csrf_token)
+                    .header("content-type", "application/json")
+                    .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 4000))))
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap();
+                let resp = tower::ServiceExt::oneshot(router.clone(), req).await.unwrap();
+                assert_eq!(resp.status(), axum::http::StatusCode::OK, "{method} {uri}");
+                resp_json(resp).await
+            };
+            let job = call("POST", "/api/v1/admin/diag/run", r#"{"tool":"ping","host":"1.1.1.1"}"#).await;
+
+            let mut drift = Vec::new();
+            for (endpoint, spec) in contracts["strictResponses"].as_object().unwrap() {
+                let path = endpoint.strip_prefix("GET ").unwrap().replace("{id}", &job["id"].to_string());
+                let body = call("GET", &path, "").await;
+                for (at, want) in spec.as_object().unwrap() {
+                    let got = if at.is_empty() { wire_keys(&body) } else { wire_keys(&body[at.as_str()]) };
+                    let want: Vec<String> = serde_json::from_value(want.clone()).unwrap();
+                    if got.as_ref() != Some(&want) {
+                        drift.push(format!("{endpoint} [{at}]: {}", serde_json::to_string(&got).unwrap()));
+                    }
+                }
+            }
+            assert!(drift.is_empty(), "tests/fixtures/wire-contracts.json strictResponses differ:\n{}", drift.join("\n"));
         })
         .await;
 }

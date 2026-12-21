@@ -22,9 +22,9 @@ use crate::{
 
 const IMEI_BACKUP_PATH: &str = "/etc/cellcore/imei_backup.json";
 
-use super::{auth::check_root_password, err_resp, radio::{note_raw_at_command, reported_bands}};
+use super::{auth::check_root_password, bootstrap::is_read_token, err_resp, radio::{note_raw_at_command, reported_bands}};
 
-pub async fn get_capabilities(State(ctx): State<HttpCtx>) -> Response {
+pub async fn get_capabilities(State(ctx): State<HttpCtx>, who: Option<axum::Extension<crate::http::AuthCtx>>) -> Response {
     let ext = crate::qmi::nas::latest_extended_radio();
     let modem = ctx.app.modem.read().await.clone();
     let sec_imei = ctx.app.secrets.read().await.imei.clone();
@@ -46,6 +46,7 @@ pub async fn get_capabilities(State(ctx): State<HttpCtx>) -> Response {
         .filter(|s| !s.is_empty())
         .or_else(|| (!sec_imei.is_empty()).then_some(sec_imei))
         .unwrap_or_else(|| modem.identity.masked_imei.clone());
+    let imei = if is_read_token(&who) { crate::parsers::mask_secret_id(&imei) } else { imei };
 
     let hal = crate::hal::select_vendor_hal(&mfr, &model);
     let at_port = crate::hal::probe_at_port();
@@ -527,6 +528,8 @@ pub async fn post_sim_slot(app: &AppState) {
     app.last_sim_slot.store(0, std::sync::atomic::Ordering::Release);
     app.sim_switched_at_ms
         .store(crate::state::mono_ms(), std::sync::atomic::Ordering::Release);
+    // The cached reads (`simSlot`, `apnRaw`, bands) describe the other SIM.
+    super::forget_radio_mode(app);
 }
 
 

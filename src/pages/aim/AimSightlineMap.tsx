@@ -1,16 +1,19 @@
 import { useEffect, useMemo, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { Compass, MapPin, Search } from "lucide-react";
 import { StatusPill } from "@/components/shell/OrbitalPrimitives";
 import { QueryErrorBanner } from "@/components/ui";
 import { getTowerFinder, lookupTowerFinder } from "@/lib/api";
+import { fmtSigned, NO_DATA } from "@/lib/format";
 import { useToastStore } from "@/stores/toast-store";
 import { useWsStore } from "@/stores/ws-store";
 import {
   buildTargetFromTower,
   decodeServingFallback,
   fmtDistance,
+  type HomeLocation,
   type TowerFinderResp,
+  type TowerLookupReq,
   type TowerLookupResp,
 } from "./tower-geo";
 import { TowerFinderControls } from "./TowerFinderControls";
@@ -32,10 +35,9 @@ export function AimSightlineMap({
   onSelectTower,
   onTargetBearing,
 }: Props) {
-  const qc = useQueryClient();
   const modemServing = useWsStore((s) => s.modem?.serving ?? null);
   const [localSelectedId, setLocalSelectedId] = useState<string | null>(null);
-  const [lastLookup, setLastLookup] = useState<TowerLookupResp | null>(null);
+  const [lastLookup, setLastLookup] = useState<{ req: TowerLookupReq; res: TowerLookupResp } | null>(null);
   const [busyLookup, setBusyLookup] = useState(false);
 
   const q = useQuery({
@@ -45,7 +47,12 @@ export function AimSightlineMap({
   });
 
   const home = q.data?.home ?? null;
-  const origin = home ?? (q.data?.gnssOrigin ? { lat: q.data.gnssOrigin.lat, lon: q.data.gnssOrigin.lon, label: "GNSS" } : null);
+  // As the daemon resolves it: home, with the GNSS height when home has none; else the GNSS origin.
+  const gnss = q.data?.gnssOrigin;
+  const origin = useMemo<HomeLocation | null>(
+    () => (home ? { ...home, altM: home.altM ?? gnss?.altM } : gnss ? { lat: gnss.lat, lon: gnss.lon, altM: gnss.altM, label: "GNSS" } : null),
+    [home, gnss]
+  );
   const pinnedTowers = useMemo(() => q.data?.pinnedTowers ?? [], [q.data?.pinnedTowers]);
   const effectiveSelectedId = selectedTowerId ?? localSelectedId;
 
@@ -76,18 +83,13 @@ export function AimSightlineMap({
     onSelectTower?.(id);
   }
 
-  async function onLookup() {
+  async function onLookup(req: TowerLookupReq = {}) {
     setBusyLookup(true);
     try {
-      const res = (await lookupTowerFinder({})) as TowerLookupResp;
-      setLastLookup(res);
-      void qc.invalidateQueries({ queryKey: ["tower-finder"] });
-      if (res?.found) {
-        useToastStore
-          .getState()
-          .push("Tower found", "success", `Located via ${res.source || "geolocate"} — click Pin to save.`);
-      } else {
-        useToastStore.getState().push("Tower not found in public DB", "info", "Use CellMapper link to pin manually.");
+      const res = (await lookupTowerFinder({ ...req })) as TowerLookupResp;
+      setLastLookup({ req, res });
+      if (compact) {
+        useToastStore.getState().push(res.found ? "Tower found" : "Tower not found", res.found ? "success" : "info", res.found ? "Open the tower tools to pin it." : res.message);
       }
     } catch (e) {
       useToastStore.getState().push("Tower lookup failed", "error", e instanceof Error ? e.message : String(e));
@@ -184,12 +186,17 @@ export function AimSightlineMap({
         <div className="flex flex-wrap items-center gap-1.5">
           <StatusPill tone={origin ? "good" : "neutral"}>
             <MapPin className="h-3 w-3" aria-hidden />
-            {origin ? `${origin.lat.toFixed(4)}, ${origin.lon.toFixed(4)}` : "Home unset"}
+            {origin ? `${origin.lat.toFixed(4)}, ${origin.lon.toFixed(4)}` : "Home not set"}
           </StatusPill>
           {target && (
             <StatusPill tone="accent" mono>
               <Compass className="h-3 w-3" aria-hidden />
               {target.tower.label}
+            </StatusPill>
+          )}
+          {target && (
+            <StatusPill mono>
+              Tilt {target.elevationTiltDeg != null ? `${fmtSigned(target.elevationTiltDeg, { decimals: 1, plus: true })}°` : NO_DATA}
             </StatusPill>
           )}
         </div>
@@ -200,13 +207,14 @@ export function AimSightlineMap({
           className="og-btn og-btn-sm"
         >
           <Search className="h-3.5 w-3.5" aria-hidden />
-          {busyLookup ? "Looking up…" : "Lookup Cell"}
+          {busyLookup ? "Looking up…" : "Look up serving cell"}
         </button>
       </div>
 
       {!compact && (
         <TowerFinderControls
           home={home}
+          origin={origin}
           hasOpencellidKey={Boolean(q.data?.hasOpencellidKey)}
           serving={serving}
           pinnedTowers={pinnedTowers}
@@ -214,6 +222,8 @@ export function AimSightlineMap({
           onSelectTower={handleSelectTower}
           lastLookup={lastLookup}
           onClearLookup={() => setLastLookup(null)}
+          busyLookup={busyLookup}
+          onLookup={(req) => void onLookup(req)}
         />
       )}
     </div>

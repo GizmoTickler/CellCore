@@ -33,7 +33,7 @@ All semantic styling flows through `--og-*` CSS custom properties in `src/index.
 
 ### Disciplined Glass & Motion Rules
 
-1. **Bounded glass budget (`<= 5` `backdrop-filter` surfaces):** Translucent blur is restricted strictly to floating chrome (`FloatingOmnibar`, `CommitConfirmBanner`, `ConsolePillTray`, `InspectorSheet`, and command overlay). Data cards and telemetry grids use opaque/solid surfaces so low-power mobile GPUs stay at 60 fps.
+1. **Bounded glass budget (`<= 5` `backdrop-filter` surfaces):** Translucent blur is restricted strictly to floating chrome (`FloatingOmnibar`, `CommitConfirmBanner`, `ConsoleDock`, `InspectorSheet`, and command overlay). Data cards and telemetry grids use opaque/solid surfaces so low-power mobile GPUs stay at 60 fps.
 2. **Figures are tabular mono, units are muted sans:** Every measurement renders digits in `JetBrains Mono` (`tabular-nums`) and units in muted `Inter` via `src/lib/format.ts` (`NO_DATA` renders an em dash `—`, never `0` or `N/A`).
 3. **Status never relies on color alone:** Every status pill or indicator pairs semantic ink with a word and state dot (`StateWord`).
 4. **Reduced motion respected:** `prefers-reduced-motion: reduce` disables non-essential transitions; infinite animations are prohibited outside active in-flight spinners.
@@ -63,7 +63,7 @@ Orbital Glass Studio v2 eliminates centered modal dialogs (`0` `Modal` / `Confir
 
 - **`InspectorSheet` (Right-Hand Slide-Over Drawer):** All detail editors, typed phrase confirmations (HTTP `428`), TOTP step-up prompts (`X-CellCore-Totp`), eSIM QR/activation-code flows, and WireGuard peer editors open in a right-hand slide-over sheet (`bottom` sheet on narrow viewports) that preserves context of live telemetry underneath.
 - **`CommitConfirmBanner`:** Unified sticky banner for active keep-or-revert trials across radio bands/mode/cell-lock/MBN/tuning (`pendingRevert`) and firewall ruleset trials (`60 s` auto-rollback), plus safe-mode exit controls. Countdown timers run authoritatively inside `cellcored` (`docs/SAFETY.md`).
-- **`ConsolePillTray`:** Docked bottom-right status and diagnostic pill tray surfacing live WebSocket/SSE stream health, quick AT console drawer access, and background job progress (OTA, cell scan, speedtest, ACME issuance).
+- **`ConsoleDock` (`src/components/shell/console/`):** Bottom dock whose six tools (AT console, events, logs, speedtest, ping/traceroute/DNS, link monitors) are always one tap away at every width. The panel resizes from its top edge (drag, double-click, or arrow keys; the height is remembered), closes with `Esc`, and is opaque while open. Tools keep their state while another is showing and only poll while visible. `dock-store.ts` opens a tool from anywhere, `#/diagnostics/*` links open it by URL, and `--og-dock-h` keeps page content and toasts clear of it. `tests/console-dock.spec.ts` covers each tool against a mock that enforces the daemon's request rules.
 
 ---
 

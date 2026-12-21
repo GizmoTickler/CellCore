@@ -359,6 +359,32 @@ pub fn curl_config(url: &str, headers: &[(String, String)], body: &str, pin: Opt
     cfg
 }
 
+/// An ID for this event that is the same on every delivery attempt and differs
+/// between events and gateways. A sink that timed out after accepting the
+/// message can tell the retry from a second event.
+pub fn delivery_id(n: &Notice, host: &str) -> String {
+    let mut h = Sha256::new();
+    for part in [host, &n.id.to_string(), &n.ts.to_string(), &n.kind, &n.title] {
+        h.update(part.as_bytes());
+        h.update([0]);
+    }
+    format!("cellcore-{}", hex::encode(&h.finalize()[..16]))
+}
+
+/// The mail equivalent: mail servers and clients drop a second copy with the
+/// same Message-ID. Prepended to [`email_message`].
+fn message_id_header(n: &Notice, host: &str) -> String {
+    format!("Message-ID: <{}@cellcore.invalid>\n", delivery_id(n, host))
+}
+
+/// `headers` plus `Idempotency-Key`, unless the user configured their own.
+fn with_idempotency_key(mut headers: Vec<(String, String)>, n: &Notice, host: &str) -> Vec<(String, String)> {
+    if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("Idempotency-Key")) {
+        headers.push(("Idempotency-Key".into(), delivery_id(n, host)));
+    }
+    headers
+}
+
 // ---------------------------------------------------------------------------
 // Sinks
 // ---------------------------------------------------------------------------
@@ -561,27 +587,31 @@ pub fn email_ready() -> Option<String> {
 
 async fn send_email(n: &Notice, host: &str) -> Result<(), String> {
     let recip = email_ready().ok_or("Email is not configured (set SMTP server, sender, password, and recipient first)")?;
-    let msg = email_message(&recip, n, host);
+    let msg = message_id_header(n, host) + &email_message(&recip, n, host);
     let out = run("msmtp", &["-C", &crate::paths::p(MSMTPRC), "--", &recip], ExecOpts::new(SINK_TIMEOUT_SECS + 15, 16 * KIB).stdin(msg.into_bytes())).await?;
     if out.ok() { Ok(()) } else { Err(out.err_summary("msmtp")) }
 }
 
 async fn send_webhook(w: &WebhookSink, n: &Notice, host: &str, version: &str) -> Result<(), String> {
     let headers: Vec<(String, String)> = w.headers.iter().map(|h| (h.name.clone(), h.value.clone())).collect();
+    let headers = with_idempotency_key(headers, n, host);
     curl_post(&w.url, &headers, &webhook_body(n, w.format, host, version)).await
 }
 
-async fn send_ntfy(s: &NtfySink, n: &Notice) -> Result<(), String> {
+async fn send_ntfy(s: &NtfySink, n: &Notice, host: &str) -> Result<(), String> {
     let (base, topic) = ntfy_target(&s.url)?;
     let mut headers = Vec::new();
     if !s.token.is_empty() {
         headers.push(("Authorization".to_string(), format!("Bearer {}", s.token)));
     }
+    let headers = with_idempotency_key(headers, n, host);
     curl_post(&base, &headers, &ntfy_body(n, &topic)).await
 }
 
 /// Send to every enabled sink (or only `only`); retries once after 2 s on transient failure
 /// during background event delivery so brief radio handovers do not drop alerts.
+/// Both attempts carry the same [`delivery_id`], so a receiver can drop the
+/// second when only the reply to the first was lost.
 pub async fn dispatch(cfg: &NotifyConfig, n: &Notice, only: Option<&str>) -> Vec<(&'static str, Result<(), String>)> {
     let host = hostname();
     let version = env!("CARGO_PKG_VERSION");
@@ -614,10 +644,10 @@ pub async fn dispatch(cfg: &NotifyConfig, n: &Notice, only: Option<&str>) -> Vec
         let r = if cfg.ntfy.url.is_empty() {
             Err("ntfy URL is not set".into())
         } else {
-            let first = send_ntfy(&cfg.ntfy, n).await;
+            let first = send_ntfy(&cfg.ntfy, n, &host).await;
             if first.is_err() && allow_retry {
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                send_ntfy(&cfg.ntfy, n).await
+                send_ntfy(&cfg.ntfy, n, &host).await
             } else {
                 first
             }
@@ -866,6 +896,24 @@ mod tests {
 
     fn cfg() -> NotifyConfig {
         NotifyConfig { enabled: true, dedupe_secs: 600, rate_per_hour: 3, ..Default::default() }
+    }
+
+    #[test]
+    fn every_attempt_of_one_event_carries_the_same_id() {
+        let n = notice();
+        let id = delivery_id(&n, "mgw");
+        assert_eq!(id, delivery_id(&n, "mgw"));
+        assert_ne!(id, delivery_id(&Notice { id: n.id + 1, ..n.clone() }, "mgw"));
+        assert_ne!(id, delivery_id(&n, "other"));
+        let h = with_idempotency_key(vec![], &n, "mgw");
+        assert_eq!(h, vec![("Idempotency-Key".to_string(), id.clone())]);
+        for (k, v) in &h {
+            super::super::config::validate_header_name(k).unwrap();
+            super::super::config::validate_header_value(v).unwrap();
+        }
+        let own = vec![("idempotency-key".to_string(), "mine".to_string())];
+        assert_eq!(with_idempotency_key(own.clone(), &n, "mgw"), own);
+        assert_eq!(message_id_header(&n, "mgw"), format!("Message-ID: <{id}@cellcore.invalid>\n"));
     }
 
     #[test]

@@ -110,6 +110,8 @@ let lastHapticAt = 0;
  */
 export function triggerDirectionalHaptic(score: number, peakScore: number, enabled: boolean): void {
   if (!enabled || typeof navigator === "undefined" || typeof navigator.vibrate !== "function") return;
+  // Browsers refuse to vibrate, with a console error, until the page has been tapped.
+  if (navigator.userActivation && !navigator.userActivation.hasBeenActive) return;
   const now = performance.now();
   const ratio = peakScore > 0 ? Math.min(1, score / peakScore) : score / 100;
   const intervalMs = 1100 - ratio * 820;

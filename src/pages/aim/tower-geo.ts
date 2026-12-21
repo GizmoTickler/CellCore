@@ -81,7 +81,56 @@ export interface TowerLookupResp {
   distanceMeters?: number | null;
   trueNorthBearingDeg?: number | null;
   cardinal?: string | null;
-  error?: string;
+  elevationTiltDeg?: number | null;
+  taDistanceDeltaM?: number | null;
+  providersTried?: string[];
+  /** Why each provider failed, when nothing was found. */
+  errors?: string[];
+  message?: string;
+}
+
+/** POST /cellular/tower-finder/lookup. A field left out is taken from the serving cell. */
+export interface TowerLookupReq {
+  mcc?: string;
+  mnc?: string;
+  tac?: number;
+  cellId?: number;
+  pci?: number;
+  rat?: string;
+  towerAltM?: number;
+}
+
+/** What identifies a pinned tower's cell. */
+export type TowerCell = Pick<PinnedTower, "mcc" | "mnc" | "rat" | "pci" | "gnbId" | "cellId" | "band" | "arfcn">;
+
+/** The cell a lookup asked about: its own fields over the serving cell's, as the daemon merges them. */
+export function lookupCell(req: TowerLookupReq, s: DecodedServingCell | null): TowerCell {
+  const rat = req.rat ?? s?.rat ?? "";
+  const other = req.cellId != null && req.cellId !== s?.nciDec;
+  const site = other ? Math.floor(req.cellId! / (rat.includes("NR") ? 4096 : 256)) : (s?.gnbId ?? s?.enbId ?? null);
+  return {
+    mcc: req.mcc ?? s?.mcc ?? "",
+    mnc: req.mnc ?? s?.mnc ?? "",
+    rat,
+    pci: req.pci ?? (other ? null : (s?.pci ?? null)),
+    gnbId: site,
+    cellId: other ? req.cellId!.toString(16).toUpperCase() : (s?.cellIdHex ?? ""),
+    band: other ? "" : (s?.band ?? ""),
+    arfcn: other ? null : (s?.arfcn ?? null),
+  };
+}
+
+/** Up (+) or down (-) from the antenna to the tower, as tower_finder.rs computes it. Null without both heights. */
+export function elevationTiltDeg(distanceM: number, originAltM: number | null | undefined, towerAltM: number | null | undefined): number | null {
+  if (originAltM == null || towerAltM == null) return null;
+  return Math.round(((Math.atan2(towerAltM - originAltM, distanceM) * 180) / Math.PI) * 100) / 100;
+}
+
+/** A typed height in metres: null when empty, undefined when it is not a number. */
+export function parseAlt(text: string): number | null | undefined {
+  const t = text.trim();
+  if (!t) return null;
+  return /^-?\d+(\.\d+)?$/.test(t) ? Number(t) : undefined;
 }
 
 const WGS84_MEAN_RADIUS_M = 6_371_008.8;
@@ -114,7 +163,7 @@ export function fmtDistance(m: number | null | undefined): string {
 }
 
 export function buildTargetFromTower(
-  origin: { lat: number; lon: number } | null | undefined,
+  origin: { lat: number; lon: number; altM?: number | null } | null | undefined,
   tower: PinnedTower | null | undefined,
   taMeters: number | null
 ): ActiveTowerTarget | null {
@@ -128,6 +177,7 @@ export function buildTargetFromTower(
     trueNorthBearingDeg: bearingDeg,
     cardinal: cardinalFromDeg(bearingDeg),
     distanceMeters,
+    elevationTiltDeg: elevationTiltDeg(distanceMeters, origin.altM, tower.altM),
     taMeters,
     taDeltaMeters,
   };

@@ -16,8 +16,9 @@ import {
   triggerRrcWake,
   type PhyCapacitySnapshot,
 } from "@/lib/api";
-import { fmtSigned, formatBytes, formatMbps, formatPlan, NO_DATA } from "@/lib/format";
+import { fmtSigned, formatBytes, formatMbps, formatPlan, NO_DATA, withUnit } from "@/lib/format";
 import { useLinkVerdict } from "@/lib/use-link-verdict";
+import { useDockStore } from "@/stores/dock-store";
 import { useObsStore } from "@/stores/obs-store";
 import { useSubRoute } from "@/stores/route-store";
 import { useToastStore } from "@/stores/toast-store";
@@ -27,7 +28,7 @@ import type { FailoverStatus, UsageCycle } from "@/types/obs";
 import { CaEnvelopeStrip } from "./flight/CaEnvelopeStrip";
 import { CellularSiliconSchematic } from "./flight/CellularSiliconSchematic";
 import { FlightHistoryCharts } from "./flight/FlightHistoryCharts";
-import { caTileMeta, congestionMeta, mimoTileMeta, offloadMeta, postureMeta } from "./flight/phy-format";
+import { caTileMeta, ceilingMeta, congestionMeta, mimoTileMeta, offloadMeta, postureMeta } from "./flight/phy-format";
 import { TelemetryChart } from "./flight/TelemetryChart";
 
 interface DiagnosticsHealthCheck {
@@ -109,10 +110,8 @@ export function FlightDeckPage() {
   const failover = wsFailover ?? failoverQ.data ?? null;
   const pulse = pulseQ.data ?? null;
   const health = healthQ.data ?? null;
-  const atCommandsTotal = typeof health?.atChannel?.commandsTotal === "number" ? health.atChannel.commandsTotal : null;
-  const ceilingHint = phy?.ceilingConfidence && phy.ceilingConfidence !== "none"
-    ? `Est. (${phy.ceilingConfidence})`
-    : "3GPP model";
+  const atState = typeof health?.atChannel?.state === "string" ? health.atChannel.state : null;
+  const ceiling = ceilingMeta(phy);
   const firstError = phyQ.error ?? failoverQ.error ?? usageQ.error ?? pulseQ.error ?? healthQ.error;
   const verdictTone: PillTone =
     verdict.tone === "good" ? "good" : verdict.tone === "warn" ? "warn" : verdict.tone === "bad" ? "bad" : "neutral";
@@ -149,7 +148,7 @@ export function FlightDeckPage() {
         subtitle="AF_QIPCRTR QMI pipeline from serving sector to upstream Ethernet edge"
         badge={<StatusPill tone={verdictTone} dot>{verdict.headline}</StatusPill>}
       >
-        <CellularSiliconSchematic modem={modem} phy={phy} internals={internals} atCommandsTotal={atCommandsTotal} />
+        <CellularSiliconSchematic modem={modem} phy={phy} internals={internals} atState={atState} />
       </StudioCard>
 
       <StudioCard
@@ -166,15 +165,25 @@ export function FlightDeckPage() {
         badge={<StatusPill tone={congestion.tone} dot>{congestion.label}</StatusPill>}
       >
         <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-          <MetricTile label="Est. DL PHY Ceiling" value={phy ? Math.round(phy.dlPhyCeilingMbps) : NO_DATA} unit="Mbps" hint={phy ? ceilingHint : undefined} tone={phy && phy.dlPhyCeilingMbps >= 200 ? "good" : "neutral"} />
-          <MetricTile label="Est. UL PHY Ceiling" value={phy ? Math.round(phy.ulPhyCeilingMbps) : NO_DATA} unit="Mbps" hint={phy ? ceilingHint : undefined} />
-          <MetricTile label="UL Power Headroom" value={phy?.ulPowerHeadroomDb != null ? fmtSigned(phy.ulPowerHeadroomDb, { decimals: 1 }) : NO_DATA} unit="dB" tone={phy?.ulPowerHeadroomDb != null && phy.ulPowerHeadroomDb < 3 ? "warn" : "neutral"} />
+          <MetricTile label={`${ceiling.prefix}DL PHY Ceiling`} value={phy && ceiling.known ? Math.round(phy.dlPhyCeilingMbps) : NO_DATA} unit="Mbps" hint={ceiling.confidence} tone={phy && ceiling.known && phy.dlPhyCeilingMbps >= 200 ? "good" : "neutral"} />
+          <MetricTile label={`${ceiling.prefix}UL PHY Ceiling`} value={phy && ceiling.known ? Math.round(phy.ulPhyCeilingMbps) : NO_DATA} unit="Mbps" hint={ceiling.confidence} />
+          <MetricTile label="UL Power Headroom" value={phy?.ulPowerHeadroomDb != null ? fmtSigned(phy.ulPowerHeadroomDb, { decimals: 1 }) : NO_DATA} unit="dB" hint={phy?.ulPowerLimited ? "Power limited" : phy?.ulPowerHeadroomDb != null ? "Not power limited" : undefined} tone={phy?.ulPowerLimited ? "warn" : "neutral"} />
           <MetricTile label="Active CA / BW" value={caTile.value} unit={caTile.unit} hint={caTile.hint} />
           <MetricTile label="MIMO Rank" value={mimoTile.value} hint={mimoTile.hint} />
           <MetricTile label="DL / UL MCS" value={phy?.dlMcs != null || phy?.ulMcs != null ? `${phy?.dlMcs ?? "—"} / ${phy?.ulMcs ?? "—"}` : NO_DATA} mono />
           <MetricTile label="Pre-Congestion" value={congestion.label} tone={congestion.tone} />
           <MetricTile label="HW Offload" value={offload.value} hint={offload.hint} tone={offload.tone} />
         </div>
+        <dl className="mt-3 flex flex-wrap gap-x-5 gap-y-1 text-xs">
+          <div className="flex gap-1.5">
+            <dt className="text-muted">Based on</dt>
+            <dd className="text-ink">{ceiling.basis}</dd>
+          </div>
+          <div className="flex gap-1.5">
+            <dt className="text-muted">Maximum uplink power</dt>
+            <dd className="tabular text-ink">{withUnit(phy?.ulMaxTxDbm, "dBm")}</dd>
+          </div>
+        </dl>
         <CaEnvelopeStrip
           carriers={modem?.carriers ?? []}
           rrcState={phy?.rrcState}
@@ -324,6 +333,7 @@ export function FlightDeckPage() {
                     useToastStore.getState().push("Speedtest stopped", "info");
                   } else {
                     await startSpeedtest({ engine: "cloudflare" });
+                    useDockStore.getState().show("speedtest");
                     useToastStore.getState().push("Cloudflare 5G speedtest started", "info");
                   }
                 },

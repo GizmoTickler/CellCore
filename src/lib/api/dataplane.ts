@@ -77,6 +77,7 @@ export interface FirewallConfig {
   sshPort: number;
   tcpMssClamp: boolean;
   natMasquerade: boolean;
+  ipv6PrefixSharing: boolean;
   dmzIp: string | null;
   hwOffloadMode: "ipa" | "software" | "none" | string;
   portForwards: PortForward[];
@@ -122,6 +123,7 @@ export interface DhcpLease {
   ip: string;
   hostname: string;
   expiresAt: number;
+  ippt: boolean;
 }
 
 export interface LanNetworkConfig {

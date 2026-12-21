@@ -15,6 +15,8 @@ Authorization: Bearer qmt_<16 hex id>_<64 hex secret>
 - **Storage & hashing:** Only `sha256(token)` is persisted in `/etc/cellcore/api_tokens.json` (`0600`); the 85-character plaintext token is returned once on creation.
 - **Bounds & expiry:** Up to 16 active tokens with unique names (`<= 40` chars). Expiry spans `1..=3650` days; `rw` tokens default to **90 days** when omitted, while `read` tokens default to non-expiring.
 - **Brute-force & flash-wear protection:** Constant-time digest comparison; `> 10` failed token attempts from a peer IP within `60 s` return HTTP `429`. Last-used metadata flushes to volatile `/tmp/cellcore/token_usage.json` at most every 5 minutes (zero `/etc` flash writes on polling reads).
+- **Password change:** `POST /api/v1/system/password` revokes every API token. `tokenRevocationPersisted: false` plus a `warning` in the (still successful) response means the tokens are dead now, but the token file could not be updated and a restart may load them again.
+- **Streams:** `GET /api/v1/dataplane/phy-capacity/stream` ends as soon as the token (or browser session) that opened it is revoked, and within 60 s of its expiry.
 - **CSRF separation:** Bearer tokens are header-authenticated and exempt from `X-QM-CSRF`; cookie-borne browser sessions always enforce `X-QM-CSRF`.
 
 ---
@@ -25,7 +27,7 @@ Every HTTP route in `cellcored` must be explicitly classified in `tokens.rs` —
 
 | Tier | Allowed | Denied |
 |---|---|---|
-| `read` (monitoring) | Only `GET` routes in `READ_ALLOW`: `/api/v1/metrics`, RF/modem telemetry, proactive PHY capacity (`/api/v1/dataplane/phy-capacity` + SSE stream), bootstrap (MSISDN masked), failover, cellular/dataplane/shaper/CLAT/slices/VPN status, keep-or-revert trial status, and safe-mode status | All mutations (`POST`/`PUT`/`DELETE`), `/api/v1/ws` WebSocket, and `READ_DENY`: audit log, events, `/api/v1/modem/secrets`, SMS, USSD, eSIM ICCIDs, GNSS coordinates, logs, processes, DHCP leases, LAN client inventory, APN credentials, OTA, ACME, notifications, and `?identifiers=1` backup export |
+| `read` (monitoring) | Only `GET` routes in `READ_ALLOW`: `/api/v1/metrics`, RF/modem telemetry, proactive PHY capacity (`/api/v1/dataplane/phy-capacity` + SSE stream), bootstrap (MSISDN masked), `cellular/capabilities` (IMEI masked), `cellular/tower-finder` (no `home`, `gnssOrigin`, `activeTarget`, or coordinates in `cellmapperUrl`), `network/lan` (no ARP clients, `tailscale.loginUrl` null), failover, cellular/dataplane/shaper/CLAT/slices/VPN status, keep-or-revert trial status, and safe-mode status | All mutations (`POST`/`PUT`/`DELETE`), `/api/v1/ws` WebSocket, and `READ_DENY`: audit log, events, `/api/v1/modem/secrets`, SMS, USSD, eSIM ICCIDs, GNSS coordinates, logs, processes, DHCP leases, LAN client inventory, APN credentials, OTA, ACME, notifications, and `?identifiers=1` backup export |
 | `rw` (operations) | Every `GET` a browser session can call (except `SESSION_ONLY`), plus operational mutations in `RW_MUTATE`: radio bands/mode/cell-lock/MBN/tuning/scan/align, trial confirm/cancel, eSIM profile download/enable/disable/nickname/delete, GNSS, USSD, SMS, LAN/DHCPv4/IPPT, `table inet cellcore` firewall, UL shaper, 464XLAT CLAT, Multi-PDN slices, ConfigFS USB3 mode, non-dangerous AT commands, speedtest, LinkWatch, ACME config/issue, notifications, config-backup preview/apply, safe-mode exit, and reboot | `SESSION_ONLY` and `SESSION_ONLY_MUTATE` routes below, plus `/api/v1/ws` |
 
 ---
@@ -47,7 +49,7 @@ Checked **before** token-tier rules and never overridable by any `read` or `rw` 
   - `/api/v1/vpn/packages`, `/api/v1/vpn/warp/{install,register,license,teams,policy}`, `/api/v1/vpn/cloudflared/{install,config}`, `/api/v1/vpn/tailscale/{login,settings}`
   - `/api/v1/vpn/wireguard`, `/api/v1/vpn/wireguard/{id}`, `/api/v1/vpn/wireguard/{id}/toggle` (kernel WireGuard `wg0..wg3` peer/key enrollment)
 
-No VPN `GET` endpoint ever returns private keys, preshared keys, `wgcf` tokens, WARP+ licenses, Zero Trust tokens, or Tailscale auth keys (`read` tokens also omit the interactive Tailscale login URL).
+No VPN `GET` endpoint ever returns private keys, preshared keys, `wgcf` tokens, WARP+ licenses, Zero Trust tokens, or Tailscale auth keys (`read` tokens also omit the interactive Tailscale login URL, here and in `GET /api/v1/network/lan`).
 
 ---
 
@@ -61,8 +63,13 @@ Operators can enroll an authenticator app in **Vault & OS › Security & Access 
   - `POST /api/v1/modem/at`
   - `POST /api/v1/system/firmware-ab/flash`
   - `POST /api/v1/system/firmware-ab/switch`
-  - `POST /api/v1/system/factory-reset`
-- Missing or expired elevation returns HTTP `401` (`code: "totp_required"`), prompting Orbital Glass Studio v2's `InspectorSheet` step-up drawer automatically.
+  - `POST /api/v1/system/ota` (every action, including `check` and downgrade)
+  - `POST /api/v1/admin/access/keys` and `POST /api/v1/admin/access/dropbear` (root SSH; removing a key needs no code)
+  - `POST /api/v1/security/tokens` (creating a token; revoking one needs no code)
+  - `POST /api/v1/vpn/tailscale/{login,settings}` and `POST /api/v1/vpn/cloudflared/config`
+  - `GET /api/v1/system/config-backup/export` when `secrets` is on (`1`, `true`, `yes`, `on`); the default redacted export needs no code
+- **Guess throttling:** Wrong codes are counted once for the whole device, across sessions, tokens, and addresses, on the step-up header, `/auth/totp/verify`, and `/auth/totp/disable`. The 5th wrong code in a row locks code checks for 30 s, and each further one doubles that up to 15 minutes. A right code, or an hour without a wrong one, resets it. While locked, a request that carries a code gets HTTP `429` with `Retry-After` and `{"status":"error","code":"totp_locked","retryAfterSecs":N,"error":"..."}`; `GET /auth/totp/status` reports `lockedForSecs`. Password login, already elevated sessions, routes without step-up, and `cellctl` on the device are unaffected, and a daemon restart clears the lock.
+- Missing or expired elevation (or a wrong code) returns HTTP `403` (`error: "totp_required"`), prompting Orbital Glass Studio v2's `InspectorSheet` step-up drawer automatically.
 
 ---
 
