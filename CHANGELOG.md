@@ -7,6 +7,7 @@
 - **The gateway no longer answers DNS:** devices get the configured DNS servers or the carrier's. Local `.lan` names need `dnsmasq`.
 - **DHCP server fixes:** devices are no longer told to use the gateway as DNS server when nothing answers there; renewals are answered on the device's own address; addresses already in use or declined are not offered; leases survive the clock being set after boot; a changed DNS server no longer restarts a stopped `dnsmasq`; device names are cleaned.
 - **Status:** server state, DNS servers and conflicts on the Dataplane page and as `server` in `GET /api/v1/dataplane/lan`; metrics `cellcore_dhcp_serving`, `cellcore_dhcp_leases`, `cellcore_dhcp_acks_total`, `cellcore_dhcp_naks_total` and `cellcore_dhcp_conflicts_total`.
+- **`5.9.0-2` revision:** vendor scripts start `dnsmasq` for a few seconds at every boot; leases it gives out in that time are now taken over too.
 
 ## 5.8.0 — IPv6 on the LAN Without `odhcpd`
 

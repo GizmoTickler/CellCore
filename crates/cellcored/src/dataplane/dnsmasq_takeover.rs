@@ -82,6 +82,26 @@ pub(super) async fn restore_system_dnsmasq() -> bool {
     fs::remove_file(crate::paths::p(DNSMASQ_MARKER)).is_ok()
 }
 
+fn generated_conf() -> String {
+    dir_files("/var/etc")
+        .iter()
+        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("dnsmasq.conf")))
+        .filter_map(|p| fs::read_to_string(p).ok())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The leases `dnsmasq` has given out. Vendor scripts start it for a moment at
+/// every boot, so this matters each time it is stopped, not only once.
+pub(super) fn current_leases(now: u64, lease_secs: u32) -> Vec<DhcpLease> {
+    generated_conf()
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("dhcp-leasefile="))
+        .filter_map(|f| fs::read_to_string(crate::paths::p(f.trim())).ok())
+        .flat_map(|t| parse_lease_file(&t, now, lease_secs))
+        .collect()
+}
+
 /// What `dnsmasq` serves today, in our own terms.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Plan {
@@ -91,7 +111,6 @@ pub(super) struct Plan {
     domain: String,
     dns: Vec<String>,
     reservations: Vec<DhcpReservation>,
-    lease_file: Option<String>,
 }
 
 fn parse_lease_time(s: &str) -> Option<u32> {
@@ -189,7 +208,7 @@ fn is_covered(key: &str, val: &str, lan_iface: &str) -> bool {
 pub(super) fn plan_from_conf(conf: &str, lan_ip: Ipv4Addr, lan_iface: &str) -> Result<Plan, Vec<String>> {
     let mut why = Vec::new();
     let mut ranges = Vec::new();
-    let (mut domain, mut dns, mut reservations, mut lease_file) = (String::new(), Vec::new(), Vec::new(), None);
+    let (mut domain, mut dns, mut reservations) = (String::new(), Vec::new(), Vec::new());
     let (mut forwards, mut offered) = (Vec::new(), Vec::new());
     for line in conf.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
         let (key, val) = line.split_once('=').map_or((line, ""), |(k, v)| (k.trim(), v.trim()));
@@ -212,11 +231,7 @@ pub(super) fn plan_from_conf(conf: &str, lan_ip: Ipv4Addr, lan_iface: &str) -> R
                 Err(_) => why.push(format!("DNS forwarding rule {val}")),
             },
             "domain" if !val.contains(',') => domain = val.to_string(),
-            _ if is_covered(key, val, lan_iface) => {
-                if key == "dhcp-leasefile" {
-                    lease_file = Some(val.to_string());
-                }
-            }
+            _ if is_covered(key, val, lan_iface) => {}
             _ => why.push(line.to_string()),
         }
     }
@@ -230,7 +245,6 @@ pub(super) fn plan_from_conf(conf: &str, lan_ip: Ipv4Addr, lan_iface: &str) -> R
             domain,
             dns,
             reservations,
-            lease_file,
         }),
         [_] => Err(why),
         // Serves names only: nothing for us to take over.
@@ -366,21 +380,17 @@ pub(super) fn apply_plan(cfg: &NetworkConfig, plan: &Plan) -> NetworkConfig {
 
 /// Take LAN DHCP over from a running `dnsmasq` if we can do the same job.
 /// Only settings are written here; the DHCP task then stops `dnsmasq`.
-pub(super) fn try_take_over(cfg: &NetworkConfig, now: u64) -> bool {
+pub(super) fn try_take_over(cfg: &NetworkConfig) -> bool {
     let Ok(lan_ip) = cfg.lan_ip.trim().parse::<Ipv4Addr>() else { return false };
     if !is_installed() || !starts_at_boot() {
         set_blockers(Vec::new());
         return false;
     }
-    let confs: Vec<String> = dir_files("/var/etc")
-        .iter()
-        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("dnsmasq.conf")))
-        .filter_map(|p| fs::read_to_string(p).ok())
-        .collect();
-    if confs.is_empty() {
+    let conf = generated_conf();
+    if conf.is_empty() {
         return false; // Not started yet.
     }
-    let plan = plan_from_conf(&confs.join("\n"), lan_ip, &cfg.lan_iface);
+    let plan = plan_from_conf(&conf, lan_ip, &cfg.lan_iface);
     let mut why = side_file_blockers(plan.as_ref().ok(), lan_ip);
     let plan = match plan {
         Ok(p) => Some(p),
@@ -395,7 +405,7 @@ pub(super) fn try_take_over(cfg: &NetworkConfig, now: u64) -> bool {
     {
         why.push(e);
     }
-    let (true, Some(plan), Some(next)) = (why.is_empty(), plan, next) else {
+    let (true, Some(next)) = (why.is_empty(), next) else {
         set_blockers(why);
         return false;
     };
@@ -404,19 +414,12 @@ pub(super) fn try_take_over(cfg: &NetworkConfig, now: u64) -> bool {
         eprintln!("cellcored: dhcp: could not save the settings taken over from dnsmasq: {e}");
         return false;
     }
-    let leases = plan
-        .lease_file
-        .and_then(|f| fs::read_to_string(crate::paths::p(&f)).ok())
-        .map(|t| parse_lease_file(&t, now, next.dhcp.lease_secs))
-        .unwrap_or_default();
     eprintln!(
-        "cellcored: dhcp: taking LAN DHCP over from dnsmasq ({}-{}, {} reservations, {} leases)",
+        "cellcored: dhcp: taking LAN DHCP over from dnsmasq ({}-{}, {} reservations)",
         next.dhcp.start_ip,
         next.dhcp.end_ip,
-        next.dhcp.reservations.len(),
-        leases.len()
+        next.dhcp.reservations.len()
     );
-    dhcp_lan::adopt_leases(leases);
     true
 }
 
@@ -437,7 +440,6 @@ mod tests {
         let p = plan_from_conf(CONF, LAN, "br-lan").unwrap();
         assert_eq!((p.start, p.end, p.lease_secs), (Ipv4Addr::new(192, 168, 224, 2), Ipv4Addr::new(192, 168, 224, 3), 43_200));
         assert_eq!((p.domain.as_str(), p.dns.len()), ("lan", 0));
-        assert_eq!(p.lease_file.as_deref(), Some("/tmp/data/dhcp.leases.lan"));
         assert_eq!((p.reservations[0].mac.as_str(), p.reservations[0].hostname.as_str()), ("02:aa:bb:cc:dd:01", "gateway0"));
         let with_dns = plan_from_conf(&format!("{CONF}server=10.53.53.53\nserver=10.53.53.54\n"), LAN, "br-lan").unwrap();
         assert_eq!(with_dns.dns, ["10.53.53.53", "10.53.53.54"]);
@@ -514,17 +516,20 @@ mod tests {
         ] {
             let before = fs::read_to_string(sbx.root.join(file.trim_start_matches('/'))).unwrap_or_default();
             sbx.write(file, text);
-            assert!(!try_take_over(&cfg, 1_000), "{file}");
+            assert!(!try_take_over(&cfg), "{file}");
             assert!(blockers().iter().any(|b| b.contains(part)), "{file}: {:?}", blockers());
             sbx.write(file, &before);
         }
         assert!(!sbx.root.join("etc/cellcore/network.json").exists());
-        assert!(try_take_over(&cfg, 1_000), "{:?}", blockers());
+        assert!(try_take_over(&cfg), "{:?}", blockers());
         assert!(blockers().is_empty());
         let saved = dhcp_lan::load_network_config();
         assert!(saved.dhcp.enabled);
         assert_eq!((saved.dhcp.start_ip.as_str(), saved.dhcp.end_ip.as_str()), ("192.168.224.2", "192.168.224.3"));
         assert_eq!(saved.dhcp.reservations.len(), 1);
+        assert!(current_leases(1_000, 43_200).is_empty());
+        sbx.write("/tmp/data/dhcp.leases.lan", "5000 02:aa:bb:cc:dd:01 192.168.224.2 gateway0 *\n");
+        assert_eq!(current_leases(1_000, 43_200)[0].expires_at, 5_000);
     }
 
     #[tokio::test]

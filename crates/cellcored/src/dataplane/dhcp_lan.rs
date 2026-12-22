@@ -288,10 +288,16 @@ pub fn lease_names() -> Vec<(String, String, String)> {
         .collect()
 }
 
-pub(super) fn adopt_leases(leases: Vec<DhcpLease>) {
+/// Continue with leases another server gave out until just now.
+fn adopt_leases(leases: Vec<DhcpLease>) {
+    if leases.is_empty() {
+        return;
+    }
+    eprintln!("cellcored: dhcp: continuing with {} leases given out by dnsmasq", leases.len());
     let mut st = lock_state();
     for l in leases {
-        st.leases.entry(l.mac.clone()).or_insert(l);
+        st.leases.retain(|_, o| o.ip != l.ip);
+        st.leases.insert(l.mac.clone(), l);
     }
     let all: Vec<DhcpLease> = st.leases.values().cloned().collect();
     drop(st);
@@ -1664,7 +1670,10 @@ pub async fn disable_legacy_dnsmasq_if_needed() {
         return;
     }
 
-    dnsmasq_takeover::stop_system_dnsmasq().await;
+    let theirs = dnsmasq_takeover::current_leases(now_secs(), cfg.dhcp.lease_secs.max(60));
+    if dnsmasq_takeover::stop_system_dnsmasq().await && cfg.dhcp.enabled {
+        adopt_leases(theirs);
+    }
 
     // Detect any remaining QCMAP-spawned dnsmasq bound to UDP :67 on lan_iface.
     let proc_root_str = crate::paths::p("/proc");
@@ -1764,7 +1773,7 @@ async fn serve_forever() {
                 eprintln!("cellcored: dhcp: switched off; started dnsmasq again");
             } else if !cfg.dhcp.keep_dnsmasq
                 && super::NATIVE_MODE_ACTIVE.load(Ordering::Acquire)
-                && crate::paths::spawn_blocking(move || dnsmasq_takeover::try_take_over(&cfg, now_secs()))
+                && crate::paths::spawn_blocking(move || dnsmasq_takeover::try_take_over(&cfg))
                     .await
                     .unwrap_or(false)
             {
