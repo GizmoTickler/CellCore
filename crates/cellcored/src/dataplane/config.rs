@@ -114,6 +114,15 @@ impl From<&DataplaneConfig> for AppliedCfgSig {
 
 /// True when a config change requires tearing down and restarting the active QMI WDS
 /// bearer session(s) (APN profile index, IP family, interface, mux ID, or endpoint changed).
+/// Identifies the session a configuration starts: the fields
+/// [`bearer_restart_needed`] compares.
+pub(super) fn bearer_id(c: &DataplaneConfig) -> String {
+    format!(
+        "{}/{}/{}/{}/{}/{:?}",
+        c.iface, c.mux_id, c.ep_type, c.ep_iface_id, c.profile_index, c.ip_family
+    )
+}
+
 pub(crate) fn bearer_restart_needed(prev: Option<&AppliedCfgSig>, cur: &AppliedCfgSig) -> bool {
     let Some(p) = prev else {
         return false;

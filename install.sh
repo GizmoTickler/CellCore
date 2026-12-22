@@ -340,6 +340,8 @@ install_standalone_bundle() {
 
     INIT_KIND=$(detect_init)
     echo "Detected init system: ${INIT_KIND}"
+    # Keep the cellular session up across the restart below; harmless without one.
+    "$R/usr/sbin/cellcored" hold-session </dev/null >/dev/null 2>&1 || true
     case "$INIT_KIND" in
         procd)
             mkdir -p "$R/etc/init.d"

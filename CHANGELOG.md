@@ -1,5 +1,12 @@
 # Changelog
 
+## 5.7.0 — Restarts and Upgrades Without Dropping the Cellular Session
+
+- **Session handover (`dataplane/session_hold.rs`, `cellcored hold-session`):** the modem ends a data session when the socket that started it closes, so every restart cost several seconds of cellular traffic. A short-lived holder now keeps copies of those sockets until the new daemon has the session, for at most 90 seconds. It lets go at once on a deliberate disconnect, a modem restart, a changed bearer or package removal. Crashes, modem resets and reboots still reconnect.
+- **Upgrades (`packaging/`, `install.sh`):** the running daemon keeps serving while the package is unpacked, and the holder starts just before the restart, so upgrading from an older build keeps the session too.
+- **Session time carries over (`dataplane/`):** `wan_uptime` continues after a handover; before, it silently restarted at zero. It starts over only when the session really did.
+- **Established connections survive (`dataplane/qmi_loop.rs`):** a restart on the same session no longer clears connection tracking, reloads LAN router advertisements or changes the gateway's own IPv6 address.
+
 ## 5.6.0 — Console Dock, Full API Coverage in the UI, Installer & Credential Hardening, and 5.5.0 Regression Fixes
 
 - **Console dock replaces the bottom tray (`src/components/shell/console/`, `src/stores/dock-store.ts`):** AT console, events, logs, speed test, ping/traceroute/DNS and link monitors, one tap away at every width, in a resizable panel that remembers its height. Diagnostic output now appears (the tray read a field the daemon never sent), speed tests no longer fail when a server is chosen, long AT scans can be confirmed, and events and logs have filters, search and detail.

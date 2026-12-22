@@ -44,11 +44,11 @@ pub(super) fn persist_native_handoff_state(nh: &NativeHandles, cfg: &DataplaneCo
     st.ipa_v6_sharing_active = nh.ipa_v6_sharing_prefix.is_some();
     let conn_mono = NATIVE_CONNECTED_SINCE.load(Ordering::Acquire);
     st.connected_since_epoch = if active && conn_mono > 0 {
-        let elapsed_s = crate::state::mono_ms().saturating_sub(conn_mono) / 1000;
-        Some(now_secs().saturating_sub(elapsed_s))
+        native_wan_uptime_secs().map(|up| now_secs().saturating_sub(up))
     } else {
         None
     };
+    st.bearer_id = Some(super::config::bearer_id(cfg));
     st.last_v4_ip = nh.last_v4_ip.clone().or_else(|| nh.last_applied_v4_ip.clone());
     st.last_v6_ip = nh.last_v6_ip.clone().or_else(|| nh.last_applied_v6_ip.clone());
     if !st.native_active
@@ -385,7 +385,10 @@ pub(super) async fn teardown_native_handles(
     cfg: &DataplaneConfig,
     remove_fw4_include: bool,
 ) {
+    // Nothing may keep the old session alive behind a deliberate disconnect.
+    session_hold::release();
     NATIVE_CONNECTED_SINCE.store(0, Ordering::Release);
+    NATIVE_UPTIME_CARRIED_MS.store(0, Ordering::Release);
     NATIVE_WDS_V4_CONNECTED.store(false, Ordering::Release);
     NATIVE_WDS_V6_CONNECTED.store(false, Ordering::Release);
     set_wds_family_usable(false, None);
@@ -1304,7 +1307,10 @@ pub(super) fn handle_modem_ssr(
 ) {
     // The modem restarted: whatever was read from it before may no longer hold.
     crate::handlers::forget_radio_mode(state);
+    // Nothing may keep the old session alive behind a deliberate disconnect.
+    session_hold::release();
     NATIVE_CONNECTED_SINCE.store(0, Ordering::Release);
+    NATIVE_UPTIME_CARRIED_MS.store(0, Ordering::Release);
     NATIVE_WDS_V4_CONNECTED.store(false, Ordering::Release);
     NATIVE_WDS_V6_CONNECTED.store(false, Ordering::Release);
     set_wds_family_usable(false, None);
@@ -1612,6 +1618,7 @@ pub(super) async fn apply_qmi_indication(
                         Some(libc::AF_INET as u8)
                     } else {
                         NATIVE_CONNECTED_SINCE.store(0, Ordering::Release);
+                        NATIVE_UPTIME_CARRIED_MS.store(0, Ordering::Release);
                         nh.last_disconnected_ms = crate::state::mono_ms();
                         None
                     });
@@ -1632,6 +1639,7 @@ pub(super) async fn apply_qmi_indication(
                         Some(libc::AF_INET6 as u8)
                     } else {
                         NATIVE_CONNECTED_SINCE.store(0, Ordering::Release);
+                        NATIVE_UPTIME_CARRIED_MS.store(0, Ordering::Release);
                         nh.last_disconnected_ms = crate::state::mono_ms();
                         None
                     });
@@ -1699,6 +1707,41 @@ pub(super) async fn apply_qmi_indication(
 }
 
 
+/// What is known about a session held over from the previous process.
+pub(super) struct HeldSession {
+    since_epoch: Option<u64>,
+}
+
+/// The modem reports a new random host part on every query. Within the same
+/// prefix the address already in use stays, so the gateway's own connections do.
+pub(super) fn keep_applied_v6_address(rt: &mut WdsRuntimeSettings, nh: &NativeHandles) {
+    if !ipv6_bearer_changed(Some(rt), nh.last_v6_key.as_ref())
+        && let Some(applied) = nh.last_v6_ip.as_ref()
+    {
+        rt.ipv6_addr = Some(applied.clone());
+    }
+}
+
+/// The first start attempt beside a held session is over: carry the session
+/// time on if the session lasted until now, and let the holder go.
+fn finish_session_takeover(state: &AppState, old: HeldSession, all_up: bool) {
+    let survived = all_up && session_hold::active().is_some();
+    let up_s = old.since_epoch.map_or(0, |t| now_secs().saturating_sub(t));
+    if survived {
+        NATIVE_UPTIME_CARRIED_MS.store(up_s.saturating_mul(1000), Ordering::Release);
+        state.push_daemon_log(format!(
+            "dataplane: took over the running cellular session without a reconnect (up {up_s}s)"
+        ));
+        tokio::spawn(async {
+            tokio::time::sleep(session_hold::RELEASE_DELAY).await;
+            session_hold::release();
+        });
+    } else {
+        session_hold::release();
+        state.push_daemon_log("dataplane: the held cellular session was lost; reconnecting");
+    }
+}
+
 pub(super) struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
@@ -1747,6 +1790,9 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
     let mut stall_detector = liveness::PassiveStallDetector::default();
     let mut stall_check_at: Option<tokio::time::Instant> = None;
 
+    // A session the previous process left behind, held for this one to take over.
+    let mut held: Option<HeldSession> = None;
+
     // On hitless restart or crash-restart, hydrate handoff state from `/var/run/cellcore-native-state.json`
     // so live kernel bearer state, session uptime, and teardown flags carry across daemon restarts.
     if let Some(prev) = load_persisted_native_state()
@@ -1761,14 +1807,22 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
         nh.last_resolved_iface = prev.iface;
         nh.last_applied_v4_ip = prev.last_v4_ip;
         nh.last_applied_v6_ip = prev.last_v6_ip;
-        if let Some(since_ep) = prev.connected_since_epoch {
-            let elapsed_ms = now_secs().saturating_sub(since_ep).saturating_mul(1000);
-            let adopted = crate::state::mono_ms().saturating_sub(elapsed_ms).max(1);
-            NATIVE_CONNECTED_SINCE.store(adopted, Ordering::Release);
-            state.push_daemon_log(format!(
-                "dataplane: adopted hitless native session (uptime {}s preserved)",
-                elapsed_ms / 1000
-            ));
+        if session_hold::active().is_some() {
+            let cfg = h.config.read().await.clone();
+            // A build without `bearer_id` cannot have changed it while stopped.
+            let same = prev.bearer_id.is_none_or(|id| id == super::config::bearer_id(&cfg));
+            if cfg.mode == DataplaneMode::Native && same {
+                held = Some(HeldSession { since_epoch: prev.connected_since_epoch });
+                // The same session has the same addresses: nothing "changed", so
+                // connection tracking of established flows is left alone.
+                nh.last_v4_ip = nh.last_applied_v4_ip.clone();
+                nh.last_v6_ip = nh.last_applied_v6_ip.clone();
+                nh.last_v6_key = nh.last_v6_ip.as_ref().and_then(|ip| {
+                    ipv6_bearer_key(&WdsRuntimeSettings { ipv6_addr: Some(ip.clone()), ..Default::default() })
+                });
+            } else {
+                session_hold::release();
+            }
         }
     }
 
@@ -1897,6 +1951,7 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                 let native_was_running = !need_orphan_fw_cleanup;
                 need_orphan_fw_cleanup = true;
                 NATIVE_CONNECTED_SINCE.store(0, Ordering::Release);
+                NATIVE_UPTIME_CARRIED_MS.store(0, Ordering::Release);
                 NATIVE_WDS_V4_CONNECTED.store(false, Ordering::Release);
                 NATIVE_WDS_V6_CONNECTED.store(false, Ordering::Release);
                 set_wds_family_usable(false, None);
@@ -2010,6 +2065,7 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                     };
                     if !is_wds_connected() {
                         NATIVE_CONNECTED_SINCE.store(0, Ordering::Release);
+                        NATIVE_UPTIME_CARRIED_MS.store(0, Ordering::Release);
                     }
                     flush_rmnet_stale_family(flush_if, flush_tbl, flush_fam).await;
                     nh.netlink_backoff.reset();
@@ -2059,6 +2115,7 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                 let ps_ready = snap.nas_sys.as_ref().is_some_and(|s| s.registered);
                 if !ps_ready {
                     NATIVE_CONNECTED_SINCE.store(0, Ordering::Release);
+                    NATIVE_UPTIME_CARRIED_MS.store(0, Ordering::Release);
                     NATIVE_WDS_V4_CONNECTED.store(false, Ordering::Release);
                     NATIVE_WDS_V6_CONNECTED.store(false, Ordering::Release);
                     if !flushed_unregistered {
@@ -2085,6 +2142,8 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                         }
                         flush_rmnet_stale_state(flush_if, flush_tbl).await;
                         persist_native_handoff_state(&nh, &cfg, true);
+                        held = None;
+                        session_hold::release();
                         flushed_unregistered = true;
                         state.push_daemon_log("dataplane: immediately flushed stale rmnet/IPA/DNS state after PS registration loss");
                     }
@@ -2269,11 +2328,7 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                             if st.status == PktConnStatus::Connected && !st.reconfig_required {
                                 match wds::get_runtime_settings(cli.as_ref()).await {
                                     Ok(mut rt) => {
-                                        if !ipv6_bearer_changed(Some(&rt), nh.last_v6_key.as_ref())
-                                            && let Some(applied_v6) = nh.last_v6_ip.as_ref()
-                                        {
-                                            rt.ipv6_addr = Some(applied_v6.clone());
-                                        }
+                                        keep_applied_v6_address(&mut rt, &nh);
                                         v6_rt = Some(rt.clone());
                                         snap.wds_v6.runtime = Some(rt);
                                         snap.wds_v6.handle = nh.v6_handle;
@@ -2357,7 +2412,7 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                     let mut deferred_inds: Vec<QmiIndication> = Vec::new();
                     let mut applied_during_start = false;
                     let mut wake_after_start = false;
-                    let (v4_start_res, v6_start_res) = {
+                    let (v4_start_res, mut v6_start_res) = {
                         let starts = async { tokio::join!(
                         async {
                             if start_v4 {
@@ -2412,6 +2467,15 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                             }
                         }
                     };
+                    if (start_v4 || start_v6)
+                        && let Some(old) = held.take()
+                    {
+                        let all_up = !matches!(v4_start_res, Some(Err(_))) && !matches!(v6_start_res, Some(Err(_)));
+                        if let Some(Ok((_, _, rt))) = v6_start_res.as_mut() {
+                            keep_applied_v6_address(rt, &nh);
+                        }
+                        finish_session_takeover(&state, old, all_up);
+                    }
                     let after_ms = crate::state::mono_ms();
                     snap.warnings.extend(v4_warns);
                     snap.warnings.extend(v6_warns);
@@ -2938,6 +3002,7 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                         );
                     } else if v4_rt.is_none() && v6_rt.is_none() {
                         NATIVE_CONNECTED_SINCE.store(0, Ordering::Release);
+                        NATIVE_UPTIME_CARRIED_MS.store(0, Ordering::Release);
                     }
                     next_sleep = if healthy && !dataplane_watched(&state) && sleep_dur <= Duration::from_secs(15) {
                         Duration::from_secs(60)
@@ -3323,9 +3388,22 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
         || nh.mwan3_stopped;
     if was_native && cfg.mode == DataplaneMode::Native && !force_teardown {
         state.push_daemon_log(
-            "dataplane: hitless shutdown — preserving live bearer, routes, NAT, IPA offload, and session uptime",
+            "dataplane: shutdown keeps the live bearer's link, addresses, routes, NAT and IPA offload in place",
         );
         persist_native_handoff_state(&nh, &cfg, true);
+        // While `nh` still owns the session sockets.
+        if is_wds_connected() {
+            let started = tokio::time::timeout(
+                Duration::from_secs(4),
+                tokio::task::spawn_blocking(session_hold::start_for_self),
+            )
+            .await;
+            state.push_daemon_log(if matches!(started, Ok(Ok(true))) {
+                "dataplane: cellular session held for the next daemon"
+            } else {
+                "dataplane: could not hold the cellular session; the next daemon reconnects"
+            });
+        }
     } else if was_native {
         state.push_daemon_log("dataplane: tearing down native mode cleanly on shutdown");
         teardown_native_handles(&state, &mut nh, &cfg, true).await;

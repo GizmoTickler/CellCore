@@ -57,7 +57,7 @@ Download the installer, verify its SHA-256 checksum, then run it. Do not pipe it
 
 ```sh
 curl -fsSLo /tmp/install.sh https://raw.githubusercontent.com/GizmoTickler/CellCore/main/install.sh
-echo "41665e247f1ed06d3e16d05ef00884298a170b17532bb51a075ff06a065086e2  install.sh" | (cd /tmp && sha256sum -c -) && sh /tmp/install.sh
+echo "a1271d13c9a905988c358dfe725d4f40282dd525f6ed5c27f8278b0a67ec2ecc  install.sh" | (cd /tmp && sha256sum -c -) && sh /tmp/install.sh
 ```
 
 The SHA-256 above is that of `install.sh` in this commit (CI fails when they differ); each release's notes carry the same value. To install a specific release, replace `main` in the URL with its tag (e.g. `v5.5.0-1`) and use the hash from that release's notes.

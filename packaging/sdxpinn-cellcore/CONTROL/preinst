@@ -5,13 +5,13 @@ if [ ! -f /www/index.html.old ] && [ -f /www/index.html ] && ! grep -qiE 'cellco
     cp -p /www/index.html /www/index.html.old 2>/dev/null || true
 fi
 
-echo "Stopping CellCore / legacy daemons before install..."
+# A running cellcored keeps serving until postinst restarts it: stopping it here
+# would end the cellular session before the new build can take it over.
+echo "Stopping legacy daemons before install..."
 
-for svc in cellcored quecmanagerd; do
-    if [ -x "/etc/init.d/$svc" ]; then
-        "/etc/init.d/$svc" stop 2>/dev/null || true
-    fi
-done
+if [ -x /etc/init.d/quecmanagerd ]; then
+    /etc/init.d/quecmanagerd stop 2>/dev/null || true
+fi
 
 for svc in \
     socat-at-bridge \

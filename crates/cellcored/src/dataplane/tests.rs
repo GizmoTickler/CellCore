@@ -428,6 +428,32 @@ use crate::qmi::wds::WDS_PKT_SRVC_STATUS_IND;
     }
 
     #[test]
+    fn a_taken_over_session_keeps_its_address_and_identity() {
+        let mut nh = NativeHandles::new();
+        let rt = |ip: &str| WdsRuntimeSettings {
+            ipv6_addr: Some(ip.into()),
+            ipv6_prefix_len: Some(64),
+            ..Default::default()
+        };
+        nh.last_v6_ip = Some("2607:fb91:168f:cbd1::aa".into());
+        nh.last_v6_key = ipv6_bearer_key(&rt("2607:fb91:168f:cbd1::aa"));
+        // Another random host part in the same prefix: the address in use stays.
+        let mut same = rt("2607:fb91:168f:cbd1::bb");
+        super::qmi_loop::keep_applied_v6_address(&mut same, &nh);
+        assert_eq!(same.ipv6_addr, nh.last_v6_ip);
+        // Another prefix is another session.
+        let mut other = rt("2607:fb91:168f:9999::bb");
+        super::qmi_loop::keep_applied_v6_address(&mut other, &nh);
+        assert_eq!(other.ipv6_addr.as_deref(), Some("2607:fb91:168f:9999::bb"));
+
+        let id = super::config::bearer_id;
+        let base = DataplaneConfig::default();
+        assert_eq!(id(&base), id(&DataplaneConfig { manage_dns: !base.manage_dns, ..base.clone() }));
+        assert_ne!(id(&base), id(&DataplaneConfig { profile_index: base.profile_index + 1, ..base.clone() }));
+        assert_ne!(id(&base), id(&DataplaneConfig { mux_id: base.mux_id + 1, ..base.clone() }));
+    }
+
+    #[test]
     fn a_lasting_probe_failure_is_logged_once() {
         let (mut log, mut last) = (Vec::new(), None);
         for now in [None, Some("x"), Some("x"), Some("y"), None, None] {
@@ -994,6 +1020,11 @@ use crate::qmi::wds::WDS_PKT_SRVC_STATUS_IND;
 
                 // Monotonic native WAN uptime.
                 NATIVE_CONNECTED_SINCE.store(crate::state::mono_ms(), Ordering::Relaxed);
+                // Hours from before this process count although its clock is younger.
+                NATIVE_UPTIME_CARRIED_MS.store(7_200_000, Ordering::Relaxed);
+                let up = native_wan_uptime_secs();
+                NATIVE_UPTIME_CARRIED_MS.store(0, Ordering::Relaxed);
+                assert!(up.is_some_and(|s| (7_200..7_260).contains(&s)), "{up:?}");
                 assert!(native_wan_uptime_secs().is_some_and(|s| s >= 1));
                 NATIVE_CONNECTED_SINCE.store(0, Ordering::Relaxed);
                 assert!(native_wan_uptime_secs().is_none());

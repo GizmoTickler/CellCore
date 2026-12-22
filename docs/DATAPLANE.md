@@ -31,6 +31,14 @@ All control loops communicate directly with the Linux kernel and Qualcomm DSP ov
 | `coexist` (boot default) | Opens read-only `AF_QIPCRTR` QMI clients (`DMS`, `NAS`, `UIM`, `WDA`, `WDS`, `PDC`) and observes kernel links, addresses, and routes via `RTNETLINK`. | Untouched — vendor connection manager retains bearer control. |
 | `native` (opt-in, `confirm: "NATIVE"`) | Stops vendor CM init scripts, keeps `/dev/ipa` and `ipacm` active, creates missing `rmnet_data*` child links on `rmnet_ipa0` via `RTM_NEWLINK` (`IFLA_RMNET_MUX_ID`), binds QMI WDS MUX ports, brings up dual-stack IPv4/IPv6 bearers (`1s -> 3s -> 10s -> 20s -> 40s -> 60s` backoff + QRTR SSR recovery), applies `table inet cellcore` before default routes, and reconciles Netlink drift every `<= 15 s`. | Stopped on entry; restarted cleanly if returned to `coexist`. |
 
+### Restarts and upgrades in native mode
+
+The kernel and the IPA forward traffic without the daemon, but the modem ends a data session when the QRTR socket that started it closes. On a clean stop `cellcored` therefore starts `cellcored hold-session`, which copies those sockets and keeps them until the next daemon has opened its own session on the same call (logged as "took over the running cellular session").
+
+- The holder lasts at most 90 seconds after the old daemon exits. After `/etc/init.d/cellcored stop` the session ends when that time is up.
+- It lets go early on a deliberate disconnect, a modem restart or a changed bearer, and is not used when the package is removed.
+- Not covered: daemon crashes, `kill -9`, modem resets and reboots. These reconnect as usual.
+
 `qrtr.rs` auto-discovers the modem DSP QRTR node from advertised QMI services across Quectel and Fibocom firmware layouts (`QM_QRTR_MODEM_NODE` overrides explicitly).
 
 ---

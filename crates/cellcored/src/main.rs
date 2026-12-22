@@ -199,7 +199,7 @@ const DAEMON_USAGE: &str = "usage: cellcored                      run the daemon
        cellcored --version | -V | version
        cellcored verify | upgrade [...]
        cellcored overlay | firmware-flash | acme | security [...]
-       cellcored reconcile | dataplane-restore";
+       cellcored reconcile | dataplane-restore | hold-session [pid]";
 
 /// The daemon itself takes no arguments. Anything `main` did not recognise
 /// as a subcommand is a mistake and must never start a second daemon.
@@ -297,6 +297,10 @@ fn main() {
             let report = run_boot_reconcile(true);
             println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
             return;
+        }
+        Some("hold-session") => {
+            let code = dataplane::session_hold::run_cli(&args[2..]);
+            process::exit(code);
         }
         Some("dataplane-restore") => {
             let code = dataplane::run_dataplane_restore_cli();

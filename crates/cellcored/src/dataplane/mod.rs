@@ -13,6 +13,7 @@ pub mod multipdn;
 mod nat;
 pub mod phy_capacity;
 mod qmi_loop;
+pub mod session_hold;
 pub mod ul_shaper;
 pub mod usb_gadget;
 
@@ -603,6 +604,9 @@ pub struct PersistedNativeState {
     pub connected_since_epoch: Option<u64>,
     pub last_v4_ip: Option<String>,
     pub last_v6_ip: Option<String>,
+    /// What the running session was started with (`bearer_id`); a held session
+    /// is only taken over by a daemon that would start the same one.
+    pub bearer_id: Option<String>,
 }
 
 /// Created by `prerm` on package removal (`opkg remove`) so `cellcored` tears down
@@ -619,6 +623,9 @@ static BASELINE_ETHTOOL_FEATURES: OnceLock<Mutex<HashMap<String, EthtoolGroFeatu
     OnceLock::new();
 /// Monotonic milliseconds (`crate::state::mono_ms()`) when the native bearer connected (`0` = disconnected).
 static NATIVE_CONNECTED_SINCE: AtomicU64 = AtomicU64::new(0);
+/// Session time from before this process, when it took over a held session.
+/// Kept apart because `mono_ms()` starts at zero in every process.
+static NATIVE_UPTIME_CARRIED_MS: AtomicU64 = AtomicU64::new(0);
 /// `mono_ms()` of the supervisor's last kernel telemetry collection (0 = never).
 static KERNEL_TELEMETRY_AT_MS: AtomicU64 = AtomicU64::new(0);
 /// `mono_ms()` of the last dataplane status request (0 = never).
@@ -841,7 +848,9 @@ pub fn is_native_mode() -> bool {
 /// Monotonic seconds since the native cellular bearer became connected (`None` when not connected in native mode).
 pub fn native_wan_uptime_secs() -> Option<u64> {
     let since_ms = NATIVE_CONNECTED_SINCE.load(Ordering::Relaxed);
-    (since_ms > 0).then(|| (crate::state::mono_ms().saturating_sub(since_ms) / 1000).max(1))
+    let carried_ms = NATIVE_UPTIME_CARRIED_MS.load(Ordering::Relaxed);
+    (since_ms > 0)
+        .then(|| (crate::state::mono_ms().saturating_sub(since_ms).saturating_add(carried_ms) / 1000).max(1))
 }
 
 #[derive(Debug, Clone, Default)]

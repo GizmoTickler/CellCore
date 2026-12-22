@@ -93,6 +93,9 @@ sync
 if [ -x /etc/init.d/cellcored ]; then
     /etc/init.d/cellcored enable 2>/dev/null || true
     sync
+    # Keep the cellular session up across the restart (builds before 5.7.0
+    # cannot do this themselves). Without a session it does nothing.
+    /usr/sbin/cellcored hold-session </dev/null >/dev/null 2>&1 || true
     /etc/init.d/cellcored restart 2>/dev/null || /etc/init.d/cellcored start 2>/dev/null || true
 fi
 
