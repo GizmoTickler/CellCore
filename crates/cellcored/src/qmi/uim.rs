@@ -119,16 +119,18 @@ fn app_state_str(v: u8) -> &'static str {
 
 /// Parse TLV `0x10` (`card_status`) from `QMI_UIM_GET_CARD_STATUS_RESP`.
 pub fn parse_card_status_tlv(data: &[u8]) -> Result<UimCardStatus, QmiError> {
-    if data.len() < 5 {
+    // Layout: [index_gw_pri, index_1x_pri, index_gw_sec, index_1x_sec: u16 LE each,
+    //          num_slots:u8, slots...]. An index is slot << 8 | app, 0xFFFF when unset.
+    if data.len() < 9 {
         return Err(QmiError::Malformed(format!(
             "UIM card_status TLV 0x10 too short ({} bytes)",
             data.len()
         )));
     }
-    // Layout: [index_gw_pri:u16 LE, index_1x_pri:u16 LE, num_slots:u8, slots...]
-    let num_slots = data[4];
-    let mut pos = 5usize;
-    let mut slots = Vec::with_capacity(num_slots as usize);
+    let (gw_app, gw_slot) = (data[0], data[1]);
+    let num_slots = data[8];
+    let mut pos = 9usize;
+    let mut slots = Vec::new();
     for idx in 0..num_slots {
         // Per slot header: [card_state:u8, upin_state:u8, upin_retries:u8, upuk_retries:u8, error_code:u8, num_apps:u8]
         if pos + 6 > data.len() {
@@ -156,7 +158,8 @@ pub fn parse_card_status_tlv(data: &[u8]) -> Result<UimCardStatus, QmiError> {
             pos += aid_len;
             let pin1_state = data[pos + 1];
             pos += 7;
-            if a_idx == 0 {
+            // The slot's primary 3GPP application if the modem names one, else the first.
+            if a_idx == 0 || (idx == gw_slot && a_idx == gw_app) {
                 first_pin1 = pin1_state;
                 first_app_type = app_type;
                 first_app_state = app_state;
@@ -701,7 +704,8 @@ mod tests {
 
     #[tokio::test]
     async fn parses_dual_slot_card_status() {
-        let mut raw = vec![0x00, 0x00, 0xFF, 0xFF, 2];
+        // Primary 3GPP app = slot 0 / app 0; no 3GPP2 or secondary apps.
+        let mut raw = vec![0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 2];
         // Slot 1: present, 1 USIM ready app with 3-byte AID and disabled PIN1 (3)
         raw.extend_from_slice(&[1, 3, 3, 10, 0, 1]);
         raw.extend_from_slice(&[2, 7, 0, 0, 0, 0, 3, 0xA0, 0x00, 0x01, 0, 3, 3, 10, 3, 3, 10]);
@@ -723,6 +727,19 @@ mod tests {
         assert_eq!(st.slots[0].app_state, "ready");
         assert_eq!(st.slots[0].pin1_state, "disabled");
         assert_eq!(st.slots[1].card_state, "absent");
+    }
+
+    #[test]
+    fn card_status_reports_the_primary_3gpp_app_and_rejects_short_data() {
+        // Primary 3GPP app = slot 0 / app 1: the ISIM listed first is not the answer.
+        let mut raw = vec![0x01, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 1];
+        raw.extend_from_slice(&[1, 0, 0, 0, 0, 2]);
+        raw.extend_from_slice(&[5, 1, 0, 0, 0, 0, 0, 0, 3, 3, 10, 3, 3, 10]);
+        raw.extend_from_slice(&[2, 7, 0, 0, 0, 0, 0, 0, 3, 3, 10, 3, 3, 10]);
+        let st = parse_card_status_tlv(&raw).unwrap();
+        assert_eq!((st.slots[0].app_type, st.slots[0].app_state), ("usim", "ready"));
+        assert!(parse_card_status_tlv(&raw[..8]).is_err());
+        assert!(parse_card_status_tlv(&raw[..raw.len() - 1]).is_err());
     }
 
     #[tokio::test]

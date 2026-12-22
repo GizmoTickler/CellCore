@@ -38,22 +38,48 @@ pub(crate) fn registration_row(
     (reg_ok, detail)
 }
 
+/// The health page's SIM row from the cached QMI card status. No answer from
+/// the modem is not a missing card: a registered modem has a working SIM.
+pub(crate) fn sim_row(uim: Option<&crate::qmi::uim::UimCardStatus>, registered: bool) -> (bool, &'static str) {
+    let Some(uim) = uim else {
+        return if registered {
+            (true, "In use (registered)")
+        } else {
+            (false, "Unknown (no SIM answer from the modem)")
+        };
+    };
+    let app = |state: &str| uim.slots.iter().any(|s| s.card_state == "present" && s.app_state == state);
+    if app("ready") {
+        (true, "CPIN READY")
+    } else if app("puk1-req") {
+        (false, "PUK required")
+    } else if app("pin1-req") {
+        (false, "PIN required")
+    } else if uim.slots.iter().any(|s| s.card_state == "present") {
+        (false, "SIM not ready")
+    } else if uim.slots.iter().any(|s| s.card_state == "error") {
+        (false, "SIM card error")
+    } else {
+        (false, "No SIM detected")
+    }
+}
+
 pub async fn get_health(State(ctx): State<HttpCtx>) -> Response {
     let native_mode = crate::dataplane::is_native_mode();
     let dp_snap = crate::dataplane::current_snapshot().await;
     let qrtr_ready = dp_snap.qrtr.available && (dp_snap.uim.is_some() || dp_snap.nas_sys.is_some());
 
-    let (cpin, c5greg, cereg, wwan_up, icmp_ok) = if qrtr_ready {
+    let ((sim_ok, sim_detail), c5greg, cereg, wwan_up, icmp_ok) = if qrtr_ready {
         // Zero-AT fast path: derive SIM, registration, and WWAN bearer from cached QRTR QMI + netlink.
         crate::obs::perf::record_read_cache_hit();
         let (icmp, wwan_live) = tokio::join!(
             icmp_ping_once("8.8.8.8", 9001),
             tokio::task::spawn_blocking(crate::netlink::detect_active_rmnet_wan_live)
         );
-        let cpin = dp_snap
-            .uim
-            .as_ref()
-            .is_some_and(|u| u.slots.iter().any(|s| s.card_state == "present" && s.app_state == "ready"));
+        let sim = sim_row(
+            dp_snap.uim.as_ref(),
+            dp_snap.nas_sys.as_ref().is_some_and(|s| s.registered),
+        );
         let mk_reg = |stat: i32, label: &str| crate::parsers::RegStateInfo {
             stat: Some(stat),
             label: label.to_string(),
@@ -71,7 +97,7 @@ pub async fn get_health(State(ctx): State<HttpCtx>) -> Response {
             ),
         };
         let wwan_up = wwan_live.ok().flatten().is_some();
-        (cpin, c5greg, cereg, wwan_up, icmp.is_ok())
+        (sim, c5greg, cereg, wwan_up, icmp.is_ok())
     } else {
         crate::obs::perf::record_read_cache_miss();
         let mut cmds = vec![
@@ -94,7 +120,14 @@ pub async fn get_health(State(ctx): State<HttpCtx>) -> Response {
                 .map(|r| r.body.clone())
                 .unwrap_or_default()
         };
-        let cpin = b(0).contains("READY");
+        let answered = res.as_ref().and_then(|v| v.first()).is_some_and(|r| r.is_ok());
+        let sim = if b(0).contains("READY") {
+            (true, "CPIN READY")
+        } else if answered {
+            (false, "Check SIM")
+        } else {
+            sim_row(None, false)
+        };
         let c5greg = parse_reg_state(&b(1));
         let cereg = parse_reg_state(&b(2));
         let wwan_up = if native_mode {
@@ -106,7 +139,7 @@ pub async fn get_health(State(ctx): State<HttpCtx>) -> Response {
         } else {
             b(3).contains("1,")
         };
-        (cpin, c5greg, cereg, wwan_up, icmp.is_ok())
+        (sim, c5greg, cereg, wwan_up, icmp.is_ok())
     };
     let wwan_label = if native_mode { "Native WWAN Session" } else { "QMAP WWAN Session" };
     let no_cell = crate::revert::no_serving_cell(&*ctx.app.modem.read().await);
@@ -122,7 +155,7 @@ pub async fn get_health(State(ctx): State<HttpCtx>) -> Response {
 
     let checks = vec![
         serde_json::json!({ "label": "AT Command Channel", "ok": at_ok, "detail": at_detail }),
-        serde_json::json!({ "label": "SIM Card Status", "ok": cpin, "detail": if cpin { "CPIN READY" } else { "Check SIM" } }),
+        serde_json::json!({ "label": "SIM Card Status", "ok": sim_ok, "detail": sim_detail }),
         serde_json::json!({ "label": "5G NR Registration", "ok": reg_ok, "detail": reg_detail }),
         serde_json::json!({ "label": wwan_label, "ok": wwan_up, "detail": if wwan_up { "Data Bearer UP" } else { "Disconnected" } }),
         serde_json::json!({ "label": "Upstream Reachability", "ok": icmp_ok, "detail": if icmp_ok { "8.8.8.8 Reachable" } else { "ICMP Unreachable" } }),

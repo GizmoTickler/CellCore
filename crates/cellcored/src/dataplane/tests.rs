@@ -408,11 +408,35 @@ use crate::qmi::wds::WDS_PKT_SRVC_STATUS_IND;
         // A reader's snapshot is a value: writers never change it underneath.
         assert_eq!(before.nas_signal.as_ref().unwrap().nr5g_rsrp_dbm, Some(-90));
 
+        // An indication for one RAT leaves the other one's levels alone.
+        let mut lte = vec![(-60i8) as u8, (-11i8) as u8];
+        lte.extend((-95i16).to_le_bytes());
+        lte.extend(120i16.to_le_bytes());
+        apply_qmi_indication(&app, &h, &mut nh, &cfg, nas_ind(nas::NAS_SIG_INFO_IND, vec![(0x14, lte)])).await;
+        let sig = h.snapshot.read().await.nas_signal.clone().unwrap();
+        assert_eq!((sig.lte_rsrp_dbm, sig.nr5g_rsrp_dbm), (Some(-95), Some(-101)));
+
+        // A band report wakes a full pass and never empties the carrier list.
+        assert!(apply_qmi_indication(&app, &h, &mut nh, &cfg, nas_ind(nas::NAS_RF_BAND_INFO_IND, vec![(0x01, vec![12, 3, 1, 0, 0])])).await);
+        assert!(!h.snapshot.read().await.nas_bands.is_empty());
+
         // Losing the registration does clear the cell's identity.
         apply_qmi_indication(&app, &h, &mut nh, &cfg, nas_ind(nas::NAS_SYS_INFO_IND, vec![])).await;
         let r = h.snapshot.read().await.qrtr_radio.clone();
         assert!(!r.registered);
         assert_eq!((r.pci, r.cell_id, r.tx_power_dbm), (None, None, None));
+    }
+
+    #[test]
+    fn a_lasting_probe_failure_is_logged_once() {
+        let (mut log, mut last) = (Vec::new(), None);
+        for now in [None, Some("x"), Some("x"), Some("y"), None, None] {
+            super::qmi_loop::note_probe_error(&mut log, "probe", &mut last, now.map(String::from));
+        }
+        assert_eq!(
+            log,
+            ["dataplane: probe failed: x", "dataplane: probe failed: y", "dataplane: probe works again"]
+        );
     }
 
     #[test]

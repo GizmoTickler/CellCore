@@ -494,6 +494,11 @@ pub(super) struct ProbeHandles {
     pub(super) wda: Option<Arc<QrtrServiceClient>>,
     pub(super) wds_probe: Option<Arc<QrtrServiceClient>>,
     pub(super) nas_ind_registered: bool,
+    /// Last reported failure per probe, so a lasting one is logged once.
+    pub(super) uim_error: Option<String>,
+    pub(super) nas_ind_error: Option<String>,
+    /// Lines for the daemon log, drained by the supervisor after each probe.
+    pub(super) log: Vec<String>,
     pub(super) device_mfr: Option<String>,
     pub(super) device_model: Option<String>,
     pub(super) device_rev: Option<String>,
@@ -548,6 +553,23 @@ pub(super) async fn ensure_probe_client(
     None
 }
 
+/// Log a probe's failure when it starts or changes, and its end, not every pass.
+pub(super) fn note_probe_error(
+    log: &mut Vec<String>,
+    what: &str,
+    last: &mut Option<String>,
+    now: Option<String>,
+) {
+    if *last == now {
+        return;
+    }
+    log.push(match &now {
+        Some(e) => format!("dataplane: {what} failed: {e}"),
+        None => format!("dataplane: {what} works again"),
+    });
+    *last = now;
+}
+
 /// Read-only QMI telemetry for the snapshot. Each service has its own client socket,
 /// so the five groups run concurrently: a pass costs the slowest group, not their sum.
 pub(super) async fn probe_readonly_qmi(
@@ -565,6 +587,9 @@ pub(super) async fn probe_readonly_qmi(
         wda: ph_wda,
         wds_probe: ph_wds,
         nas_ind_registered,
+        uim_error,
+        nas_ind_error,
+        log,
         device_mfr,
         device_model,
         device_rev,
@@ -632,14 +657,22 @@ pub(super) async fn probe_readonly_qmi(
     };
     let uim_fut = async {
         let mut card = None;
+        let mut card_err = uim_error.clone();
         if let Some(uim_c) = ensure_probe_client(ph_uim, bus, SVC_UIM, "UIM", ind_tx, wait).await {
             match uim::get_card_status(uim_c.as_ref()).await {
-                Ok(cs) => card = Some(cs),
-                Err(ref e) if is_transport_err(e) => *ph_uim = None,
-                Err(_) => {}
+                Ok(cs) => {
+                    card = Some(cs);
+                    card_err = None;
+                }
+                Err(e) => {
+                    if is_transport_err(&e) {
+                        *ph_uim = None;
+                    }
+                    card_err = Some(e.to_string());
+                }
             }
         }
-        card
+        (card, card_err)
     };
     let nas_fut = async {
         let mut sys_info = None;
@@ -651,11 +684,18 @@ pub(super) async fn probe_readonly_qmi(
         let mut rrc_state = None;
         let mut cqi_info = None;
         let mut lte_cphy_ca = None;
+        let mut ind_err = nas_ind_error.clone();
         let nas_was_none = ph_nas.as_ref().filter(|c| c.is_alive()).is_none();
         if let Some(nas_c) = ensure_probe_client(ph_nas, bus, SVC_NAS, "NAS", ind_tx, wait).await {
             if nas_was_none || !*nas_ind_registered {
-                let _ = nas::register_sig_indications(nas_c.as_ref(), 1, 1).await;
-                *nas_ind_registered = true;
+                let res = nas::register_sig_indications(nas_c.as_ref(), 1, 1).await;
+                // A request that got no answer is tried again on the next pass.
+                *nas_ind_registered = !matches!(&res, Err(e) if is_transport_err(e));
+                ind_err = match res {
+                    Ok(None) => None,
+                    Ok(Some(e)) => Some(format!("band/CA updates refused: {e}")),
+                    Err(e) => Some(e.to_string()),
+                };
             }
             match nas::get_sys_info(nas_c.as_ref()).await {
                 Ok(sys) => sys_info = Some(sys),
@@ -729,6 +769,7 @@ pub(super) async fn probe_readonly_qmi(
             rrc_state,
             cqi_info,
             lte_cphy_ca,
+            ind_err,
         )
     };
     let wda_fut = async {
@@ -784,12 +825,14 @@ pub(super) async fn probe_readonly_qmi(
 
     let (
         (dms_client, operating_mode),
-        card,
-        (sys_info, signal, bands, cell_loc, tx_rx, serving_plmn, rrc_state, cqi_info, lte_cphy_ca),
+        (card, card_err),
+        (sys_info, signal, bands, cell_loc, tx_rx, serving_plmn, rrc_state, cqi_info, lte_cphy_ca, ind_err),
         (),
         (pkt_status, runtime),
     ) = tokio::join!(dms_fut, uim_fut, nas_fut, wda_fut, wds_fut);
 
+    note_probe_error(log, "SIM card status", uim_error, card_err);
+    note_probe_error(log, "signal update registration", nas_ind_error, ind_err);
     if dms_client {
         snap.device_rev = ph.device_rev.clone();
     }
@@ -1513,11 +1556,16 @@ pub(super) async fn apply_qmi_indication(
         } else if ind.service == SVC_NAS && ind.msg_id == nas::NAS_SIG_INFO_IND {
             crate::obs::perf::record_qmi_indication(crate::obs::perf::QmiIndKind::Signal);
             let parsed = nas::parse_sig_info_ind(&ind.tlvs);
-            s.nas_signal = Some(parsed);
+            s.nas_signal = Some(match s.nas_signal.as_ref() {
+                Some(prev) => parsed.or(prev),
+                None => parsed,
+            });
             nh.indicated.signal_ms = apply_indicated_radio(s, IndicatedRadio::Signal);
             publish = true;
         } else if ind.service == SVC_NAS && ind.msg_id == nas::NAS_RF_BAND_INFO_IND {
             crate::obs::perf::record_qmi_indication(crate::obs::perf::QmiIndKind::RfBand);
+            // The indication may name only one carrier, so a full pass re-reads the list.
+            should_wake = true;
             let parsed = nas::parse_rf_band_info_tlvs(&ind.tlvs);
             if !parsed.is_empty() {
                 let moved = primary_band_arfcn(&s.nas_bands) != primary_band_arfcn(&parsed);
@@ -1812,6 +1860,9 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
         };
 
         probe_readonly_qmi(b, &ind_tx, &mut ph, &mut snap, &cfg).await;
+        for line in ph.log.drain(..) {
+            state.push_daemon_log(line);
+        }
         if pending_phy_reenable && (snap.nas_sys.is_some() || snap.operating_mode.is_some()) {
             pending_phy_reenable = false;
             let st_phy = state.clone();

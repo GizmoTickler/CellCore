@@ -17,7 +17,7 @@
   - Embedded RFC 2131 DHCPv4 server + Dynamic-MAC `/32` IP Passthrough (`IPPT`) engine with diff-only Netlink reconciliation.
   - Atomic `0600` `/etc/cellcore/*.json` stores with one-time legacy `/etc/config/*` migration and automatic stop/disable of legacy `uhttpd`/`rpcd`/`ttyd`/`fw4` while preserving USB `adbd`/`ffs.adb`, Qualcomm `ffs.diag`/`diag-router`, and `ping`/`traceroute`/`nslookup` diagnostics.
 - **5G Rel-17/18 Carrier Aggregation (`4CC + 2CC UL-CA`) & Proactive PHY Capacity Engine:**
-  - Native `QMI_NAS` (`0x0031`, `0x0043`, `0x005A`, `0x0068`/`0x0051`, `0x00AC`, `0x00D2`, `0x0133`) paired with an event-driven `ModemVendorHal` (`~0` idle AT commands when QRTR is fresh across Quectel and Fibocom silicon).
+  - Native `QMI_NAS` (`0x0031`, `0x0043`, `0x005A`, `0x006C`/`0x0051`, `0x00AC`, `0x00D2`, `0x0133`) paired with an event-driven `ModemVendorHal` (`~0` idle AT commands when QRTR is fresh across Quectel and Fibocom silicon).
   - Models estimated SINR/CQI + 4×4 MIMO RF channel ceilings (`isEstimate` + `ceilingConfidence`), fans out change-driven pre-congestion and `>= 10%` ceiling shifts over SSE (`/api/v1/dataplane/phy-capacity/stream`), exposes a cellular-bound 2-stage `rrc-wake` probe, and reports verified `IPAv5.5` hardware offload posture (`ipa_active` / `ipa_dma_ready` / `sw_flowtable` / `sw_routed`).
 - **SDX75 Silicon & Carrier-Edge Unlocks (Minimal System Utilities: `curl`, `openssl`, `nft`, `ip`):**
   - **GSMA SGP.22 v2.x eSIM LPAd:** Pure-Rust `QMI_UIM` APDU transport, `ES9+` SM-DP+ profile download, and `ES10a/b/c` local profile enable/disable/delete/nickname management.

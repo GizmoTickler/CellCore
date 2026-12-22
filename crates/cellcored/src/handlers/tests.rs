@@ -3,6 +3,21 @@ use crate::parsers::{parse_mpdn_rules, parse_qmap_lan_ip};
 use std::sync::Arc;
 
 #[test]
+fn sim_row_never_calls_a_missing_answer_a_missing_card() {
+    use crate::{handlers::diagnostics::sim_row, qmi::uim::{UimCardStatus, UimSlotStatus}};
+    let card = |card_state, app_state| UimCardStatus {
+        num_slots: 1,
+        slots: vec![UimSlotStatus { slot: 1, card_state, pin1_state: "unknown", app_type: "usim", app_state }],
+    };
+    assert_eq!(sim_row(None, true), (true, "In use (registered)"));
+    assert_eq!(sim_row(None, false), (false, "Unknown (no SIM answer from the modem)"));
+    assert_eq!(sim_row(Some(&card("present", "ready")), false), (true, "CPIN READY"));
+    assert_eq!(sim_row(Some(&card("present", "pin1-req")), false), (false, "PIN required"));
+    assert_eq!(sim_row(Some(&card("present", "detected")), false), (false, "SIM not ready"));
+    assert_eq!(sim_row(Some(&card("absent", "unknown")), false), (false, "No SIM detected"));
+}
+
+#[test]
 fn registration_row_fails_while_the_modem_has_no_serving_cell() {
     use crate::parsers::parse_reg_state;
     let home5g = || parse_reg_state("+C5GREG: 2,1,\"1A2B\",\"0123ABCD\",11");

@@ -29,7 +29,7 @@ pub const NAS_SIG_INFO_IND: u16 = 0x0051;
 pub const NAS_RF_BAND_INFO_IND: u16 = 0x0066;
 pub const NAS_LTE_CPHY_CA_IND: u16 = 0x0080;
 pub const NAS_GET_TX_RX_INFO: u16 = 0x005A;
-pub const NAS_CONFIG_SIG_INFO2: u16 = 0x0068;
+pub const NAS_CONFIG_SIG_INFO2: u16 = 0x006C;
 pub const NAS_GET_LTE_CPHY_CA_INFO: u16 = 0x00AC;
 pub const NAS_GET_RRC_STATE: u16 = 0x00D2;
 pub const NAS_GET_CQI_INFO: u16 = 0x0133;
@@ -1545,7 +1545,7 @@ pub async fn get_lte_cphy_ca_info(client: &dyn QmiClient) -> Result<Option<LteCp
     }
 }
 
-/// Configure Hexagon DSP RF delta thresholds (`NAS_CONFIG_SIG_INFO2`, `0x0068`)
+/// Configure Hexagon DSP RF delta thresholds (`NAS_CONFIG_SIG_INFO2`, `0x006C`)
 /// so the modem pushes `NAS_SIG_INFO_IND` (`0x0051`) only when RSRP or SINR
 /// shifts by at least `rsrp_delta_db` / `snr_delta_db` dB.
 pub async fn config_sig_info2(
@@ -1553,17 +1553,33 @@ pub async fn config_sig_info2(
     rsrp_delta_db: u8,
     snr_delta_db: u8,
 ) -> Result<(), QmiError> {
-    let rsrp_db = rsrp_delta_db.max(1);
+    let rsrp_tenths = u16::from(rsrp_delta_db.max(1)).saturating_mul(10);
     let snr_tenths = u16::from(snr_delta_db.max(1)).saturating_mul(10);
     let mut w = TlvWriter::new();
-    w.push_u8(0x1D, rsrp_db); // LTE RSRP delta (dB)
-    w.push_u16(0x1E, snr_tenths); // LTE SNR delta (0.1 dB)
-    w.push_u16(0x25, u16::from(rsrp_db)); // NR5G RSRP delta (dB)
-    w.push_u16(0x27, snr_tenths); // NR5G SNR delta (0.1 dB)
+    w.push_u16(0x25, snr_tenths); // LTE SNR delta (0.1 dB)
+    w.push_u16(0x29, rsrp_tenths); // LTE RSRP delta (0.1 dB)
+    w.push_u16(0x34, snr_tenths); // NR5G SNR delta (0.1 dB)
+    w.push_u16(0x36, rsrp_tenths); // NR5G RSRP delta (0.1 dB)
     let tlvs = client
         .rpc(NAS_CONFIG_SIG_INFO2, w.finish(), Duration::from_secs(3))
         .await?;
     check_result_tlv(&tlvs)
+}
+
+impl SignalInfoSnapshot {
+    /// Fill what this report leaves out from an earlier one: an indication may
+    /// carry only the RAT that changed.
+    pub fn or(self, prev: &Self) -> Self {
+        Self {
+            lte_rssi_dbm: self.lte_rssi_dbm.or(prev.lte_rssi_dbm),
+            lte_rsrq_db: self.lte_rsrq_db.or(prev.lte_rsrq_db),
+            lte_rsrp_dbm: self.lte_rsrp_dbm.or(prev.lte_rsrp_dbm),
+            lte_snr_db: self.lte_snr_db.or(prev.lte_snr_db),
+            nr5g_rsrp_dbm: self.nr5g_rsrp_dbm.or(prev.nr5g_rsrp_dbm),
+            nr5g_rsrq_db: self.nr5g_rsrq_db.or(prev.nr5g_rsrq_db),
+            nr5g_snr_db: self.nr5g_snr_db.or(prev.nr5g_snr_db),
+        }
+    }
 }
 
 /// Parse a DSP-pushed `NAS_SIG_INFO_IND` (`0x0051`) indication payload.
@@ -1574,25 +1590,24 @@ pub fn parse_sig_info_ind(tlvs: &[(u8, Vec<u8>)]) -> SignalInfoSnapshot {
 /// Enable `NAS_SYS_INFO_IND` (`0x004E`), `NAS_SIG_INFO_IND` (`0x0051`), plus
 /// `NAS_RF_BAND_INFO_IND` (`0x0066`) and `NAS_LTE_CPHY_CA_IND` (`0x0080`) when
 /// supported by firmware, via `NAS_INDICATION_REGISTER` (`0x0003`), then arm
-/// delta reporting via `NAS_CONFIG_SIG_INFO2` (`0x0068`).
+/// delta reporting via `NAS_CONFIG_SIG_INFO2` (`0x006C`). `Ok(Some(_))` is why
+/// the modem refused the band/CA updates while accepting the baseline ones.
 pub async fn register_sig_indications(
     client: &dyn QmiClient,
     rsrp_delta_db: u8,
     snr_delta_db: u8,
-) -> Result<(), QmiError> {
+) -> Result<Option<QmiError>, QmiError> {
     let mut w = TlvWriter::new();
     w.push_u8(0x18, 0x01); // sys_info
     w.push_u8(0x19, 0x01); // sig_info
-    w.push_u8(0x22, 0x01); // rf_band_info (0x0066)
+    w.push_u8(0x20, 0x01); // rf_band_info (0x0066)
     w.push_u8(0x27, 0x01); // lte_cphy_ca_ind (0x0080)
-    let reg_ok = match client
+    let refused = client
         .rpc(NAS_INDICATION_REGISTER, w.finish(), Duration::from_secs(3))
         .await
-    {
-        Ok(tlvs) => check_result_tlv(&tlvs).is_ok(),
-        Err(_) => false,
-    };
-    if !reg_ok {
+        .and_then(|tlvs| check_result_tlv(&tlvs))
+        .err();
+    if refused.is_some() {
         // Fallback to baseline sys_info + sig_info if firmware rejects extended TLVs.
         let mut w_min = TlvWriter::new();
         w_min.push_u8(0x18, 0x01);
@@ -1602,7 +1617,8 @@ pub async fn register_sig_indications(
             .await?;
         check_result_tlv(&tlvs)?;
     }
-    config_sig_info2(client, rsrp_delta_db, snr_delta_db).await
+    config_sig_info2(client, rsrp_delta_db, snr_delta_db).await?;
+    Ok(refused)
 }
 
 // ---------------------------------------------------------------------------
@@ -2327,19 +2343,20 @@ mod tests {
                 NAS_INDICATION_REGISTER => {
                     assert_eq!(read_u8(&parsed, 0x18), Some(1));
                     assert_eq!(read_u8(&parsed, 0x19), Some(1));
+                    assert_eq!(read_u8(&parsed, 0x20), Some(1));
                 }
-                NAS_CONFIG_SIG_INFO2 => {
-                    assert_eq!(read_u8(&parsed, 0x1D), Some(2));
-                    assert_eq!(read_u16_le(&parsed, 0x1E), Some(20));
-                    assert_eq!(read_u16_le(&parsed, 0x25), Some(2));
-                    assert_eq!(read_u16_le(&parsed, 0x27), Some(20));
+                0x006C => {
+                    // LTE SNR, LTE RSRP, NR5G SNR, NR5G RSRP: u16 each, 0.1 dB.
+                    for tag in [0x25, 0x29, 0x34, 0x36] {
+                        assert_eq!(read_u16_le(&parsed, tag), Some(20), "TLV {tag:#x}");
+                    }
                 }
                 other => return Err(QmiError::Malformed(format!("unexpected {other:#x}"))),
             }
             parse_tlvs(&make_result_ok_tlv())
         });
 
-        register_sig_indications(&mock, 2, 2).await.unwrap();
+        assert!(register_sig_indications(&mock, 2, 2).await.unwrap().is_none());
 
         let mut w = TlvWriter::new();
         let mut nr = Vec::new();

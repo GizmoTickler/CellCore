@@ -12,6 +12,7 @@
 - **Less copying (`dataplane/`):** the dataplane snapshot is shared by reference between the supervisor, telemetry and API; PHY SSE change bursts share one computation.
 - **Logs, processes, notifications, IPPT:** `hiddenVendorLines` in `GET /system/logs` and unfiltered search; process CPU% over at least 500 ms; stable delivery IDs on notification retries; native IPPT with MAC `auto` no longer blocks `POST /dataplane/config`.
 - **`5.6.0-2` revision (`hardening.rs`, `src/lib/air-cipher.ts`):** the security page shows the real SSH host key fingerprints (what `ssh` asks about), so a new key can be verified over HTTPS; a null-cipher reading on an idle or unregistered radio is `unknown`, not a pass.
+- **`5.6.0-3` revision (`qmi/uim.rs`, `qmi/nas.rs`, `dataplane/qmi_loop.rs`, `handlers/diagnostics.rs`):** the QMI SIM card status is read with its real header layout, so a working SIM no longer shows "Check SIM" and SIM-slot recovery can see a card in the other slot; the SIM row names the actual state (PIN required, no SIM, unknown). Signal-change thresholds use the right QMI message and fields, and band updates the right registration field. Failed SIM reads and update registrations are logged once instead of dropped.
 
 ## 5.5.0 — 100x Control-Plane Propagation, Zero-AT Cached Reads, HTTPS Router Failover/Recovery, Hitless Native Restarts & Runtime Instrumentation
 
