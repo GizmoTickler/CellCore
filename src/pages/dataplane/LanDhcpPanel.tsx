@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Pin, Plus, RotateCcw } from "lucide-react";
 import {
   deleteLanReservation, getDataplaneLan, promoteLanLease, resetIpptLearnedMac, saveDataplaneLan, upsertLanReservation,
-  type DhcpReservation, type LanNetworkConfig,
+  type DhcpReservation, type LanNetworkConfig, type LanResponse,
 } from "@/lib/api";
 import { formatDateTime, NO_DATA } from "@/lib/format";
 import { QueryErrorBanner } from "@/components/ui";
@@ -21,6 +21,31 @@ function toView(c: LanNetworkConfig) {
     dhcpOn: c.dhcp.enabled, startIp: c.dhcp.startIp, endIp: c.dhcp.endIp, lease: String(c.dhcp.leaseSecs), dhcpDns: c.dhcp.dnsServers.join(", "), domain: c.dhcp.domain,
     ipptOn: c.ippt.enabled, ipptMac: c.ippt.mac, ipptLease: String(c.ippt.leaseSecs),
   };
+}
+
+const DNS_SOURCE = { configured: "from these settings", carrier: "from the carrier", none: "" } as const;
+
+function DhcpServerStatus({ server, on }: { server: LanResponse["server"]; on: boolean }) {
+  if (!on) {
+    return server.dnsmasqKeptBecause.length === 0 ? null : (
+      <div className="rounded-lg border border-rule bg-raised/60 px-2.5 py-1.5 text-muted">
+        <p>dnsmasq keeps serving the LAN because it has settings CellCore cannot take over:</p>
+        <ul className="mt-1 list-disc space-y-0.5 pl-4">
+          {server.dnsmasqKeptBecause.map((w) => <li key={w} className="break-words">{w}</li>)}
+        </ul>
+      </div>
+    );
+  }
+  const dns = server.dnsServers.length ? `${server.dnsServers.join(", ")} ${DNS_SOURCE[server.dnsSource]}`.trim() : "None known yet";
+  return (
+    <Rows
+      items={[
+        ["Address server", server.serving ? "Running" : "Not running"],
+        ["DNS servers given to devices", dns],
+        ["Addresses skipped because they were in use", String(server.conflicts)],
+      ]}
+    />
+  );
 }
 
 export function LanDhcpPanel() {
@@ -72,6 +97,7 @@ export function LanDhcpPanel() {
   };
 
   const ippt = lanQ.data?.ipptStatus;
+  const server = lanQ.data?.server;
   const leases = lanQ.data?.leases ?? [];
   const reservations = cfg.dhcp.reservations;
 
@@ -84,13 +110,19 @@ export function LanDhcpPanel() {
           <TextField label="LAN IPv4 address" value={v.lanIp} onChange={(lanIp) => set({ lanIp })} />
           <TextField label="Prefix length" value={v.lanPrefix} onChange={(lanPrefix) => set({ lanPrefix })} error={errors.prefix} hint="24 is 255.255.255.0" numeric />
           <TextField label="LAN interface" value={v.lanIface} onChange={(lanIface) => set({ lanIface })} />
-          <TextField className="col-span-2 sm:col-span-3" label="DNS servers for the gateway's LAN" value={v.dns} onChange={(dns) => set({ dns })} placeholder="1.1.1.1, 9.9.9.9" hint="Handed out after the DHCP servers below. With neither, clients use the gateway itself." />
+          <TextField className="col-span-2 sm:col-span-3" label="DNS servers for the gateway's LAN" value={v.dns} onChange={(dns) => set({ dns })} placeholder="1.1.1.1, 9.9.9.9" hint="Handed out after the DHCP servers below. With neither, devices use the carrier's." />
         </div>
         {moved && <p className="rounded-lg border border-warn/40 bg-warn-soft px-2.5 py-1.5 text-warn-ink">Changing the gateway address can move this console. Open it at the new address afterwards.</p>}
       </Panel>
 
       <Panel title="DHCP">
-        <CheckField label="Hand out addresses on the LAN" checked={v.dhcpOn} onChange={(dhcpOn) => set({ dhcpOn })} />
+        <CheckField
+          label="CellCore hands out addresses on the LAN"
+          hint={server?.dnsmasqInstalled ? "Replaces dnsmasq. Switch it off to use dnsmasq again, which also answers DNS and local names." : undefined}
+          checked={v.dhcpOn}
+          onChange={(dhcpOn) => set({ dhcpOn })}
+        />
+        {server && <DhcpServerStatus server={server} on={cfg.dhcp.enabled || cfg.ippt.enabled} />}
         {v.dhcpOn && (
           <div className="grid grid-cols-2 gap-2.5">
             <TextField label="First address" value={v.startIp} onChange={(startIp) => set({ startIp })} />

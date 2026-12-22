@@ -382,6 +382,10 @@ pub(super) fn read_arp_macs() -> Vec<serde_json::Value> {
             }
         }
     }
+    for (ip, mac, name) in crate::dataplane::dhcp_lan::lease_names() {
+        hosts_by_ip.insert(ip, name.clone());
+        hosts_by_mac.insert(mac, name);
+    }
     let mut out = Vec::new();
     if let Ok(arp) = fs::read_to_string(crate::paths::p("/proc/net/arp")) {
         for line in arp.lines().skip(1) {

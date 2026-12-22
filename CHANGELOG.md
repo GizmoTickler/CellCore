@@ -1,5 +1,13 @@
 # Changelog
 
+## 5.9.0 — LAN Addresses Without `dnsmasq`
+
+- **CellCore hands out LAN addresses itself (`dataplane/dhcp_lan.rs`, `dataplane/dnsmasq_takeover.rs`):** in native mode it takes over the address range, lease time, reservations, DNS servers and current leases from `dnsmasq`, then stops and disables it. The version in the vendor firmware (2.90) is affected by CVE-2026-2291 and CVE-2026-5172.
+- **Only when nothing is lost:** a `dnsmasq` with settings CellCore cannot reproduce stays, and the console lists them. Switching CellCore's DHCP server off, or removing the package, starts `dnsmasq` again.
+- **The gateway no longer answers DNS:** devices get the configured DNS servers or the carrier's. Local `.lan` names need `dnsmasq`.
+- **DHCP server fixes:** devices are no longer told to use the gateway as DNS server when nothing answers there; renewals are answered on the device's own address; addresses already in use or declined are not offered; leases survive the clock being set after boot; a changed DNS server no longer restarts a stopped `dnsmasq`; device names are cleaned.
+- **Status:** server state, DNS servers and conflicts on the Dataplane page and as `server` in `GET /api/v1/dataplane/lan`; metrics `cellcore_dhcp_serving`, `cellcore_dhcp_leases`, `cellcore_dhcp_acks_total`, `cellcore_dhcp_naks_total` and `cellcore_dhcp_conflicts_total`.
+
 ## 5.8.0 — IPv6 on the LAN Without `odhcpd`
 
 - **Built-in router announcements (`dataplane/lan_ra.rs`):** in native mode `cellcored` announces the cellular `/64` on `br-lan` itself. It answers devices that ask within half a second, repeats every 200 to 600 seconds, gives the gateway an address in the prefix, and withdraws the prefix when IPv6 has been gone for 30 seconds or is switched off.

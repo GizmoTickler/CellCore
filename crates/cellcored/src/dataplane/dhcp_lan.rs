@@ -14,8 +14,11 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV4},
     os::fd::AsRawFd,
     path::Path,
-    sync::{Arc, Mutex, OnceLock},
-    time::Duration,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -25,7 +28,9 @@ use axum::{
     routing::{delete, get, post},
 };
 use serde::{Deserialize, Serialize};
-use tokio::net::UdpSocket;
+use tokio::{net::UdpSocket, sync::Notify};
+
+use super::dnsmasq_takeover;
 
 use crate::{
     admin::{
@@ -106,6 +111,8 @@ pub struct DhcpConfig {
     pub dns_servers: Vec<String>,
     pub domain: String,
     pub reservations: Vec<DhcpReservation>,
+    /// The owner switched our server off: leave LAN DHCP to `dnsmasq`.
+    pub keep_dnsmasq: bool,
 }
 
 impl Default for DhcpConfig {
@@ -118,6 +125,7 @@ impl Default for DhcpConfig {
             dns_servers: Vec::new(),
             domain: "lan".into(),
             reservations: Vec::new(),
+            keep_dnsmasq: false,
         }
     }
 }
@@ -194,6 +202,105 @@ pub struct DhcpServerState {
     pub leases: HashMap<String, DhcpLease>,
     pub learned_ippt_mac: Option<String>,
     pub live_ippt: IpptLiveContext,
+    /// The carrier's DNS servers, kept while the session is down.
+    pub carrier_dns: Vec<Ipv4Addr>,
+    /// Addresses found in use by someone else, and until when to avoid them.
+    pub avoid: HashMap<Ipv4Addr, u64>,
+    clock: Option<(u64, Instant)>,
+}
+
+impl DhcpServerState {
+    /// The modem starts with a wrong clock and jumps, often by days, once it
+    /// has a network. Leases move with it instead of all expiring at once.
+    fn follow_clock(&mut self, wall: u64, mono: Instant) {
+        if let Some((w0, m0)) = self.clock {
+            let expected = w0.saturating_add(mono.duration_since(m0).as_secs());
+            if wall.abs_diff(expected) > 30 {
+                let shift = |t: &mut u64| {
+                    *t = if wall >= expected { t.saturating_add(wall - expected) } else { t.saturating_sub(expected - wall) };
+                };
+                self.leases.values_mut().for_each(|l| shift(&mut l.expires_at));
+                self.avoid.values_mut().for_each(shift);
+            }
+        }
+        self.clock = Some((wall, mono));
+    }
+}
+
+/// Where the DNS servers we hand out come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DnsSource {
+    Configured,
+    Carrier,
+    None,
+}
+
+/// Leases with the carrier's DNS servers are short: another cell or SIM can
+/// bring other servers, and devices only hear about them when they renew.
+const CARRIER_DNS_LEASE_SECS: u32 = 3_600;
+/// No DNS server known yet: have the device ask again soon.
+const NO_DNS_LEASE_SECS: u32 = 120;
+/// How long an address somebody else uses is not handed out.
+const AVOID_SECS: u64 = 600;
+
+static WAKE: Notify = Notify::const_new();
+static STOPPING: AtomicBool = AtomicBool::new(false);
+static SERVING: AtomicBool = AtomicBool::new(false);
+static ACKS: AtomicU64 = AtomicU64::new(0);
+static NAKS: AtomicU64 = AtomicU64::new(0);
+static CONFLICTS: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Copy)]
+pub struct DhcpMetrics {
+    pub serving: bool,
+    pub leases: usize,
+    pub acks: u64,
+    pub naks: u64,
+    pub conflicts: u64,
+}
+
+pub fn metrics() -> DhcpMetrics {
+    let now = now_secs();
+    DhcpMetrics {
+        serving: SERVING.load(Ordering::Relaxed),
+        leases: lock_state().leases.values().filter(|l| l.expires_at > now).count(),
+        acks: ACKS.load(Ordering::Relaxed),
+        naks: NAKS.load(Ordering::Relaxed),
+        conflicts: CONFLICTS.load(Ordering::Relaxed),
+    }
+}
+
+/// The state, with leases on today's clock.
+fn lock_state() -> std::sync::MutexGuard<'static, DhcpServerState> {
+    let mut st = dhcp_state().lock().unwrap_or_else(|e| e.into_inner());
+    st.follow_clock(now_secs(), Instant::now());
+    st
+}
+
+/// Names of devices with a lease, by address and MAC.
+pub fn lease_names() -> Vec<(String, String, String)> {
+    lock_state()
+        .leases
+        .values()
+        .filter(|l| !l.hostname.is_empty())
+        .map(|l| (l.ip.clone(), l.mac.clone(), l.hostname.clone()))
+        .collect()
+}
+
+pub(super) fn adopt_leases(leases: Vec<DhcpLease>) {
+    let mut st = lock_state();
+    for l in leases {
+        st.leases.entry(l.mac.clone()).or_insert(l);
+    }
+    let all: Vec<DhcpLease> = st.leases.values().cloned().collect();
+    drop(st);
+    persist_leases(&all);
+}
+
+/// Device names come from the device: keep what a host name can contain.
+pub(super) fn clean_hostname(s: &str) -> String {
+    s.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')).take(63).collect()
 }
 
 static DHCP_STATE: OnceLock<Arc<Mutex<DhcpServerState>>> = OnceLock::new();
@@ -214,6 +321,9 @@ pub fn dhcp_state() -> &'static Arc<Mutex<DhcpServerState>> {
 
 pub fn update_live_ippt_wan(wan_ipv4: Option<Ipv4Addr>, wan_dns: Vec<Ipv4Addr>) {
     let mut st = dhcp_state().lock().unwrap_or_else(|e| e.into_inner());
+    if !wan_dns.is_empty() {
+        st.carrier_dns.clone_from(&wan_dns);
+    }
     st.live_ippt = IpptLiveContext { wan_ipv4, wan_dns };
 }
 
@@ -480,7 +590,9 @@ pub fn save_network_config(cfg: &NetworkConfig) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(cfg)
         .map_err(|e| format!("serialize network.json: {e}"))?;
     let path = crate::paths::p(NETWORK_CONFIG_PATH);
-    crate::state::atomic_write(Path::new(&path), &bytes, 0o600)
+    crate::state::atomic_write(Path::new(&path), &bytes, 0o600)?;
+    WAKE.notify_one();
+    Ok(())
 }
 
 // ── Validation ───────────────────────────────────────────────────────────────
@@ -834,8 +946,8 @@ pub fn parse_dhcp_packet(buf: &[u8]) -> Option<DhcpPacket> {
                 lease_secs = Some(u32::from_be_bytes([val[0], val[1], val[2], val[3]]));
             }
             OPT_HOSTNAME => {
-                let s = String::from_utf8_lossy(val).trim().to_string();
-                if !s.is_empty() && s.len() <= 63 {
+                let s = clean_hostname(&String::from_utf8_lossy(val));
+                if !s.is_empty() {
                     hostname = Some(s);
                 }
             }
@@ -974,41 +1086,74 @@ fn pick_pool_ip(
     }
     let start = u32::from(cfg.dhcp.start_ip.parse::<Ipv4Addr>().ok()?);
     let end = u32::from(cfg.dhcp.end_ip.parse::<Ipv4Addr>().ok()?);
-    let lan_ip = cfg.lan_ip.parse::<Ipv4Addr>().ok();
-
-    let in_use = |cand: Ipv4Addr| -> bool {
-        if Some(cand) == lan_ip {
-            return true;
-        }
-        let s = cand.to_string();
-        if cfg
-            .dhcp
-            .reservations
-            .iter()
-            .any(|r| r.ip == s && !r.mac.eq_ignore_ascii_case(mac))
-        {
-            return true;
-        }
-        st.leases
-            .values()
-            .any(|l| l.ip == s && l.expires_at > now && !l.mac.eq_ignore_ascii_case(mac))
-    };
+    let taken: HashSet<u32> = cfg
+        .dhcp
+        .reservations
+        .iter()
+        .filter(|r| !r.mac.eq_ignore_ascii_case(mac))
+        .map(|r| r.ip.as_str())
+        .chain(
+            st.leases
+                .values()
+                .filter(|l| l.expires_at > now && !l.mac.eq_ignore_ascii_case(mac))
+                .map(|l| l.ip.as_str()),
+        )
+        .chain([cfg.lan_ip.as_str()])
+        .filter_map(|s| s.parse::<Ipv4Addr>().ok())
+        .map(u32::from)
+        .collect();
+    let avoided = |raw: u32| st.avoid.get(&Ipv4Addr::from(raw)).is_some_and(|&until| until > now);
 
     // 3. Client's requested IP if inside pool and free
-    if let Some(req) = requested {
-        let r = u32::from(req);
-        if r >= start && r <= end && !in_use(req) {
-            return Some(req);
+    if let Some(r) = requested.map(u32::from)
+        && (start..=end).contains(&r)
+        && !taken.contains(&r)
+        && !avoided(r)
+    {
+        return Some(Ipv4Addr::from(r));
+    }
+    // 4. First free IP in pool; one we avoid only when nothing else is left
+    (start..=end)
+        .find(|r| !taken.contains(r) && !avoided(*r))
+        .or_else(|| (start..=end).find(|r| !taken.contains(r)))
+        .map(Ipv4Addr::from)
+}
+
+/// The address a DISCOVER would be offered without anyone vouching for it: no
+/// reservation, no lease. Worth asking the network whether it is really free.
+fn unproven_offer(req: &DhcpPacket, cfg: &NetworkConfig, st: &DhcpServerState, now: u64) -> Option<Ipv4Addr> {
+    if req.msg_type != DHCPDISCOVER || !cfg.dhcp.enabled || cfg.ippt.enabled {
+        return None;
+    }
+    let mac = format_mac(req.chaddr);
+    let known = st.leases.get(&mac).is_some_and(|l| !l.ippt && l.expires_at > now)
+        || cfg.dhcp.reservations.iter().any(|r| r.mac.eq_ignore_ascii_case(&mac));
+    if known { None } else { pick_pool_ip(cfg, st, &mac, req.requested_ip, now) }
+}
+
+/// Who answers for `ip` on `iface` according to the kernel's ARP table.
+fn arp_owner(proc_net_arp: &str, iface: &str, ip: Ipv4Addr) -> Option<String> {
+    let want = ip.to_string();
+    proc_net_arp.lines().skip(1).find_map(|l| {
+        let c: Vec<&str> = l.split_whitespace().collect();
+        (c.len() >= 6 && c[0] == want && c[5] == iface && c[2] != "0x0" && c[3] != "00:00:00:00:00:00")
+            .then(|| c[3].to_ascii_lowercase())
+    })
+}
+
+/// True when a device other than `mac` answers for `ip`. Sending it anything
+/// makes the kernel ask for its hardware address.
+async fn used_by_another(sock: &UdpSocket, iface: &str, ip: Ipv4Addr, mac: &str) -> bool {
+    const DISCARD_PORT: u16 = 9;
+    let owner = || arp_owner(&fs::read_to_string(crate::paths::p("/proc/net/arp")).unwrap_or_default(), iface, ip);
+    let _ = sock.send_to(&[0], SocketAddrV4::new(ip, DISCARD_PORT)).await;
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let Some(o) = owner() {
+            return o != mac;
         }
     }
-    // 4. First free IP in pool
-    for raw in start..=end {
-        let cand = Ipv4Addr::from(raw);
-        if !in_use(cand) {
-            return Some(cand);
-        }
-    }
-    None
+    false
 }
 
 /// Core pure-Rust RFC 2131 state machine (fully unit-testable without sockets).
@@ -1048,7 +1193,7 @@ pub fn handle_dhcp_packet(
         let dns = if !st.live_ippt.wan_dns.is_empty() {
             st.live_ippt.wan_dns.clone()
         } else {
-            resolve_dns_v4(cfg, lan_ip)
+            resolve_dns_v4(cfg, lan_ip, &st.carrier_dns).0
         };
         match req.msg_type {
             DHCPDISCOVER => {
@@ -1149,8 +1294,12 @@ pub fn handle_dhcp_packet(
         return (None, None);
     }
     let mask = prefix_to_mask(cfg.lan_prefix);
-    let dns = resolve_dns_v4(cfg, lan_ip);
-    let lease_secs = cfg.dhcp.lease_secs.max(60);
+    let (dns, source) = resolve_dns_v4(cfg, lan_ip, &st.carrier_dns);
+    let lease_secs = cfg.dhcp.lease_secs.max(60).min(match source {
+        DnsSource::Configured => u32::MAX,
+        DnsSource::Carrier => CARRIER_DNS_LEASE_SECS,
+        DnsSource::None => NO_DNS_LEASE_SECS,
+    });
 
     match req.msg_type {
         DHCPDISCOVER => {
@@ -1232,8 +1381,19 @@ pub fn handle_dhcp_packet(
             };
             (Some(ack), None)
         }
-        DHCPRELEASE | DHCPDECLINE => {
+        DHCPRELEASE => {
             st.leases.remove(&mac);
+            (None, None)
+        }
+        DHCPDECLINE => {
+            // The device found somebody else using it.
+            st.leases.remove(&mac);
+            if let Some(ip) = req.requested_ip {
+                st.avoid.retain(|_, until| *until > now);
+                if st.avoid.len() < 256 {
+                    st.avoid.insert(ip, now + AVOID_SECS);
+                }
+            }
             (None, None)
         }
         DHCPINFORM => {
@@ -1284,18 +1444,26 @@ fn build_nak(req: &DhcpPacket, lan_ip: Ipv4Addr) -> DhcpPacket {
     }
 }
 
-fn resolve_dns_v4(cfg: &NetworkConfig, lan_ip: Ipv4Addr) -> Vec<Ipv4Addr> {
-    let mut out: Vec<Ipv4Addr> = cfg
+/// The DNS servers devices are told to use. Never the gateway itself: with our
+/// DHCP server on, nothing answers DNS there.
+fn resolve_dns_v4(cfg: &NetworkConfig, lan_ip: Ipv4Addr, carrier: &[Ipv4Addr]) -> (Vec<Ipv4Addr>, DnsSource) {
+    let usable = |ip: &Ipv4Addr| *ip != lan_ip && !ip.is_unspecified() && !ip.is_loopback();
+    let mut seen = HashSet::new();
+    let configured: Vec<Ipv4Addr> = cfg
         .dhcp
         .dns_servers
         .iter()
         .chain(cfg.dns_servers.iter())
         .filter_map(|s| s.trim().parse::<Ipv4Addr>().ok())
+        .filter(usable)
+        .filter(|ip| seen.insert(*ip))
         .collect();
-    if out.is_empty() {
-        out.push(lan_ip);
+    if !configured.is_empty() {
+        return (configured, DnsSource::Configured);
     }
-    out
+    let carrier: Vec<Ipv4Addr> = carrier.iter().copied().filter(usable).collect();
+    let source = if carrier.is_empty() { DnsSource::None } else { DnsSource::Carrier };
+    (carrier, source)
 }
 
 /// Apply IPPT `/32` host route + ARP neighbour + `proxy_arp` via `netlink.rs`.
@@ -1496,14 +1664,7 @@ pub async fn disable_legacy_dnsmasq_if_needed() {
         return;
     }
 
-    let init = "/etc/init.d/dnsmasq";
-    if Path::new(&crate::paths::p(init)).exists()
-        && let Ok(o) = run(init, &["running"], ExecOpts::new(5, 4 * KIB)).await
-        && o.ok()
-    {
-        let _ = run(init, &["stop"], ExecOpts::new(10, 8 * KIB)).await;
-        let _ = run(init, &["disable"], ExecOpts::new(10, 8 * KIB)).await;
-    }
+    dnsmasq_takeover::stop_system_dnsmasq().await;
 
     // Detect any remaining QCMAP-spawned dnsmasq bound to UDP :67 on lan_iface.
     let proc_root_str = crate::paths::p("/proc");
@@ -1588,59 +1749,162 @@ pub(crate) async fn sync_ippt_to_dataplane_and_firewall(ippt: &IpptLanConfig) ->
 
 /// Bind UDP `:67` on `lan_iface` and run the embedded pure-Rust DHCPv4 server loop.
 pub fn spawn_dhcpv4_server() -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut backoff = Duration::from_secs(2);
-        loop {
-            let cfg = load_network_config();
-            if !cfg.dhcp.enabled && !cfg.ippt.enabled {
-                tokio::time::sleep(Duration::from_secs(5)).await;
+    tokio::spawn(serve_forever())
+}
+
+async fn serve_forever() {
+    let mut backoff = Duration::from_secs(2);
+    loop {
+        let cfg = load_network_config();
+        if STOPPING.load(Ordering::Acquire) {
+            return;
+        }
+        if !cfg.dhcp.enabled && !cfg.ippt.enabled {
+            if dnsmasq_takeover::restore_system_dnsmasq().await {
+                eprintln!("cellcored: dhcp: switched off; started dnsmasq again");
+            } else if !cfg.dhcp.keep_dnsmasq
+                && super::NATIVE_MODE_ACTIVE.load(Ordering::Acquire)
+                && crate::paths::spawn_blocking(move || dnsmasq_takeover::try_take_over(&cfg, now_secs()))
+                    .await
+                    .unwrap_or(false)
+            {
                 continue;
             }
-            disable_legacy_dnsmasq_if_needed().await;
-            let Ok(sock) = bind_dhcp_socket(&cfg.lan_iface) else {
-                tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(Duration::from_secs(30));
-                continue;
-            };
-            backoff = Duration::from_secs(2);
-            let mut buf = [0u8; 1500];
-            loop {
-                match tokio::time::timeout(Duration::from_secs(10), sock.recv_from(&mut buf)).await {
-                    Ok(Ok((n, _src))) => {
-                        let Some(req) = parse_dhcp_packet(&buf[..n]) else {
-                            continue;
-                        };
-                        let live_cfg = load_network_config();
-                        let (reply, ippt_hook, leases_snap) = {
-                            let mut st = dhcp_state().lock().unwrap_or_else(|e| e.into_inner());
-                            let (r, hook) = handle_dhcp_packet(&req, &live_cfg, &mut st, now_secs());
-                            let leases: Vec<DhcpLease> = st.leases.values().cloned().collect();
-                            (r, hook, leases)
-                        };
-                        persist_leases(&leases_snap);
-                        if let Some((wan_ip, mac)) = ippt_hook {
-                            let iface = live_cfg.lan_iface.clone();
-                            tokio::task::spawn_blocking(move || {
-                                apply_ippt_netlink_hook(&iface, wan_ip, mac);
-                            });
-                        }
-                        if let Some(rep) = reply {
-                            let wire = encode_dhcp_reply(&rep);
-                            let dst = SocketAddrV4::new(Ipv4Addr::BROADCAST, DHCP_CLIENT_PORT);
-                            let _ = sock.send_to(&wire, dst).await;
-                        }
+            let _ = tokio::time::timeout(Duration::from_secs(15), WAKE.notified()).await;
+            continue;
+        }
+        disable_legacy_dnsmasq_if_needed().await;
+        let Ok(sock) = bind_dhcp_socket(&cfg.lan_iface) else {
+            let _ = tokio::time::timeout(backoff, WAKE.notified()).await;
+            backoff = (backoff * 2).min(Duration::from_secs(30));
+            continue;
+        };
+        backoff = Duration::from_secs(2);
+        SERVING.store(true, Ordering::Release);
+        let _off = ServingGuard;
+        let mut buf = [0u8; 1500];
+        loop {
+            let received = tokio::select! {
+                r = tokio::time::timeout(Duration::from_secs(10), sock.recv_from(&mut buf)) => r,
+                () = WAKE.notified() => {
+                    let c = load_network_config();
+                    if STOPPING.load(Ordering::Acquire)
+                        || (!c.dhcp.enabled && !c.ippt.enabled)
+                        || c.lan_iface != cfg.lan_iface
+                    {
+                        break;
                     }
-                    Ok(Err(_)) => break,
-                    Err(_) => {
-                        // Re-check if config disabled both DHCP and IPPT
-                        let c = load_network_config();
-                        if !c.dhcp.enabled && !c.ippt.enabled {
+                    continue;
+                }
+            };
+            match received {
+                Ok(Ok((n, _src))) => {
+                    let Some(req) = parse_dhcp_packet(&buf[..n]).filter(|r| r.op == 1) else {
+                        continue;
+                    };
+                    let live_cfg = load_network_config();
+                    let mac = format_mac(req.chaddr);
+                    for _ in 0..3 {
+                        let candidate = unproven_offer(&req, &live_cfg, &lock_state(), now_secs());
+                        let Some(ip) = candidate else { break };
+                        if !used_by_another(&sock, &live_cfg.lan_iface, ip, &mac).await {
                             break;
                         }
+                        CONFLICTS.fetch_add(1, Ordering::Relaxed);
+                        eprintln!("cellcored: dhcp: {ip} is already used by another device; offering a different address");
+                        lock_state().avoid.insert(ip, now_secs() + AVOID_SECS);
+                    }
+                    let (reply, ippt_hook, changed) = {
+                        let mut st = lock_state();
+                        let before = st.leases.clone();
+                        let (r, hook) = handle_dhcp_packet(&req, &live_cfg, &mut st, now_secs());
+                        let changed = (st.leases != before).then(|| st.leases.values().cloned().collect::<Vec<_>>());
+                        (r, hook, changed)
+                    };
+                    if let Some(leases) = changed {
+                        persist_leases(&leases);
+                    }
+                    if let Some((wan_ip, mac)) = ippt_hook {
+                        let iface = live_cfg.lan_iface.clone();
+                        tokio::task::spawn_blocking(move || {
+                            apply_ippt_netlink_hook(&iface, wan_ip, mac);
+                        });
+                    }
+                    if let Some(rep) = reply {
+                        match rep.msg_type {
+                            DHCPACK => ACKS.fetch_add(1, Ordering::Relaxed),
+                            DHCPNAK => NAKS.fetch_add(1, Ordering::Relaxed),
+                            _ => 0,
+                        };
+                        let wire = encode_dhcp_reply(&rep);
+                        let dst = SocketAddrV4::new(reply_address(&rep), DHCP_CLIENT_PORT);
+                        let _ = sock.send_to(&wire, dst).await;
+                    }
+                }
+                Ok(Err(_)) => break,
+                Err(_) => {
+                    // Re-check if config disabled both DHCP and IPPT
+                    let c = load_network_config();
+                    if !c.dhcp.enabled && !c.ippt.enabled {
+                        break;
                     }
                 }
             }
         }
+    }
+}
+
+struct ServingGuard;
+
+impl Drop for ServingGuard {
+    fn drop(&mut self) {
+        SERVING.store(false, Ordering::Release);
+    }
+}
+
+/// A device renewing its lease listens on the address it has, where a
+/// broadcast may never reach it. Everyone else has no address yet.
+fn reply_address(rep: &DhcpPacket) -> Ipv4Addr {
+    if rep.msg_type != DHCPNAK && !rep.ciaddr.is_unspecified() {
+        rep.ciaddr
+    } else {
+        Ipv4Addr::BROADCAST
+    }
+}
+
+/// Stop serving for good and give the LAN back to `dnsmasq`.
+pub(super) async fn stop_and_restore_dnsmasq() -> bool {
+    STOPPING.store(true, Ordering::Release);
+    WAKE.notify_one();
+    for _ in 0..20 {
+        if !SERVING.load(Ordering::Acquire) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    dnsmasq_takeover::restore_system_dnsmasq().await
+}
+
+/// For the restore command, which runs next to the daemon: while the daemon
+/// still serves the LAN, giving it back is up to the daemon.
+pub(super) async fn restore_dnsmasq_if_unserved() -> bool {
+    let free = std::net::UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, DHCP_SERVER_PORT)).is_ok();
+    free && dnsmasq_takeover::restore_system_dnsmasq().await
+}
+
+/// Who serves the LAN, for the console.
+fn server_status(cfg: &NetworkConfig, st: &DhcpServerState) -> serde_json::Value {
+    let lan_ip = cfg.lan_ip.parse().unwrap_or(Ipv4Addr::UNSPECIFIED);
+    let (dns, source) = resolve_dns_v4(cfg, lan_ip, &st.carrier_dns);
+    let ours = cfg.dhcp.enabled || cfg.ippt.enabled;
+    serde_json::json!({
+        "serving": SERVING.load(Ordering::Relaxed),
+        "dnsServers": if ours { dns } else { Vec::new() },
+        "dnsSource": if ours { source } else { DnsSource::None },
+        "dnsmasqInstalled": dnsmasq_takeover::is_installed(),
+        "dnsmasqReplaced": dnsmasq_takeover::is_replaced(),
+        "dnsmasqKeptBecause": if ours { Vec::new() } else { dnsmasq_takeover::blockers() },
+        "conflicts": CONFLICTS.load(Ordering::Relaxed),
     })
 }
 
@@ -1686,8 +1950,8 @@ pub fn routes() -> Router<HttpCtx> {
 
 pub async fn get_lan() -> Response {
     let cfg = load_network_config();
-    let (leases, learned, wan_ip) = {
-        let st = dhcp_state().lock().unwrap_or_else(|e| e.into_inner());
+    let (leases, learned, wan_ip, server_info) = {
+        let st = lock_state();
         let now = now_secs();
         let active: Vec<DhcpLease> = st
             .leases
@@ -1695,12 +1959,13 @@ pub async fn get_lan() -> Response {
             .filter(|l| l.expires_at > now)
             .cloned()
             .collect();
-        (active, st.learned_ippt_mac.clone(), st.live_ippt.wan_ipv4.map(|ip| ip.to_string()))
+        (active, st.learned_ippt_mac.clone(), st.live_ippt.wan_ipv4.map(|ip| ip.to_string()), server_status(&cfg, &st))
     };
     ok(serde_json::json!({
         "status": "ok",
         "config": cfg,
         "leases": leases,
+        "server": server_info,
         "ipptStatus": {
             "enabled": cfg.ippt.enabled,
             "configuredMac": cfg.ippt.mac,
@@ -1710,12 +1975,14 @@ pub async fn get_lan() -> Response {
     }))
 }
 
-pub async fn put_lan(State(ctx): State<HttpCtx>, Json(cfg): Json<NetworkConfig>) -> Response {
+pub async fn put_lan(State(ctx): State<HttpCtx>, Json(mut cfg): Json<NetworkConfig>) -> Response {
     if let Err(e) = validate_network_config(&cfg) {
         return bad(e);
     }
     let _g = mutate_lock().await;
     let prev = load_network_config();
+    // Switching it off means `dnsmasq` stays, also after the next restart.
+    cfg.dhcp.keep_dnsmasq = !cfg.dhcp.enabled && (prev.dhcp.enabled || prev.dhcp.keep_dnsmasq || cfg.dhcp.keep_dnsmasq);
     let mut notes = match crate::paths::spawn_blocking({
         let c = cfg.clone();
         move || reconcile_lan_netlink(&c)
@@ -1988,6 +2255,106 @@ mod tests {
         assert_eq!(st.leases["02:aa:bb:cc:dd:01"].hostname, "nas");
     }
 
+    fn pool_cfg() -> NetworkConfig {
+        let mut cfg = NetworkConfig { lan_ip: "192.168.50.1".into(), lan_prefix: 24, ..Default::default() };
+        cfg.dhcp.enabled = true;
+        cfg.dhcp.start_ip = "192.168.50.100".into();
+        cfg.dhcp.end_ip = "192.168.50.102".into();
+        cfg
+    }
+
+    #[test]
+    fn devices_are_never_sent_to_a_gateway_that_answers_no_dns() {
+        let mut cfg = pool_cfg();
+        let mut st = DhcpServerState::default();
+        let ask = make_client_pkt(DHCPDISCOVER, [2, 0, 0, 0, 0, 1], None);
+        let offer = |cfg: &NetworkConfig, st: &mut DhcpServerState| handle_dhcp_packet(&ask, cfg, st, 1_000).0.unwrap();
+        // Nothing known yet: no DNS server, and ask again soon.
+        let o = offer(&cfg, &mut st);
+        assert_eq!((o.dns_servers.len(), o.lease_secs), (0, Some(NO_DNS_LEASE_SECS)));
+        st.carrier_dns = vec![Ipv4Addr::new(192, 0, 0, 30)];
+        let o = offer(&cfg, &mut st);
+        assert_eq!((o.dns_servers, o.lease_secs), (st.carrier_dns.clone(), Some(CARRIER_DNS_LEASE_SECS)));
+        // Our own address is no DNS server; a configured one wins and lasts.
+        cfg.dhcp.dns_servers = vec!["192.168.50.1".into(), "9.9.9.9".into()];
+        cfg.dns_servers = vec!["9.9.9.9".into()];
+        let o = offer(&cfg, &mut st);
+        assert_eq!((o.dns_servers, o.lease_secs), (vec![Ipv4Addr::new(9, 9, 9, 9)], Some(43_200)));
+    }
+
+    #[test]
+    fn renewals_are_answered_where_the_device_listens() {
+        let cfg = pool_cfg();
+        let mut st = DhcpServerState::default();
+        let mac = [2, 0, 0, 0, 0, 1];
+        let ip = Ipv4Addr::new(192, 168, 50, 100);
+        let (first, _) = handle_dhcp_packet(&make_client_pkt(DHCPREQUEST, mac, Some(ip)), &cfg, &mut st, 1_000);
+        assert_eq!(reply_address(&first.unwrap()), Ipv4Addr::BROADCAST);
+        let mut renew = make_client_pkt(DHCPREQUEST, mac, None);
+        renew.ciaddr = ip;
+        let (ack, _) = handle_dhcp_packet(&renew, &cfg, &mut st, 1_100);
+        let ack = ack.unwrap();
+        assert_eq!((ack.msg_type, reply_address(&ack)), (DHCPACK, ip));
+        // Refused: it has to start over, so everybody hears it.
+        renew.ciaddr = Ipv4Addr::new(10, 0, 0, 9);
+        let (nak, _) = handle_dhcp_packet(&renew, &cfg, &mut st, 1_200);
+        let nak = nak.unwrap();
+        assert_eq!((nak.msg_type, reply_address(&nak)), (DHCPNAK, Ipv4Addr::BROADCAST));
+    }
+
+    #[test]
+    fn an_address_in_use_is_avoided_until_nothing_else_is_left() {
+        let cfg = pool_cfg();
+        let mut st = DhcpServerState::default();
+        let a = [2, 0, 0, 0, 0, 1];
+        let first = Ipv4Addr::new(192, 168, 50, 100);
+        let offer = |st: &mut DhcpServerState, now| {
+            handle_dhcp_packet(&make_client_pkt(DHCPDISCOVER, a, Some(first)), &cfg, st, now).0.unwrap().yiaddr
+        };
+        assert_eq!(unproven_offer(&make_client_pkt(DHCPDISCOVER, a, None), &cfg, &st, 1_000), Some(first));
+        assert_eq!(offer(&mut st, 1_000), first);
+        handle_dhcp_packet(&make_client_pkt(DHCPDECLINE, a, Some(first)), &cfg, &mut st, 1_000);
+        assert_eq!(offer(&mut st, 1_001), Ipv4Addr::new(192, 168, 50, 101));
+        assert_eq!(offer(&mut st, 1_000 + AVOID_SECS), first);
+        for ip in 101..=102 {
+            st.avoid.insert(Ipv4Addr::new(192, 168, 50, ip), 9_000);
+        }
+        st.avoid.insert(first, 9_000);
+        assert_eq!(offer(&mut st, 2_000), first, "better than no address");
+        // A device with a lease is not probed again.
+        handle_dhcp_packet(&make_client_pkt(DHCPREQUEST, a, Some(first)), &cfg, &mut st, 2_000);
+        assert_eq!(unproven_offer(&make_client_pkt(DHCPDISCOVER, a, None), &cfg, &st, 2_001), None);
+
+        let arp = "IP address HW type Flags HW address Mask Device\n192.168.50.100 0x1 0x2 02:00:00:00:00:AA * br-lan\n192.168.50.101 0x1 0x0 00:00:00:00:00:00 * br-lan\n192.168.50.102 0x1 0x2 02:00:00:00:00:bb * eth9\n";
+        assert_eq!(arp_owner(arp, "br-lan", first).as_deref(), Some("02:00:00:00:00:aa"));
+        assert_eq!(arp_owner(arp, "br-lan", Ipv4Addr::new(192, 168, 50, 101)), None);
+        assert_eq!(arp_owner(arp, "br-lan", Ipv4Addr::new(192, 168, 50, 102)), None);
+    }
+
+    #[test]
+    fn leases_follow_the_clock_when_it_is_set() {
+        let cfg = pool_cfg();
+        let mut st = DhcpServerState { carrier_dns: vec![Ipv4Addr::new(9, 9, 9, 9)], ..Default::default() };
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        st.follow_clock(1_000, t0);
+        let ip = Ipv4Addr::new(192, 168, 50, 100);
+        handle_dhcp_packet(&make_client_pkt(DHCPREQUEST, [2, 0, 0, 0, 0, 1], Some(ip)), &cfg, &mut st, 1_000);
+        st.follow_clock(1_010, at(10));
+        assert_eq!(st.leases["02:00:00:00:00:01"].expires_at, 1_000 + 3_600);
+        // Ten days forward, then back.
+        st.follow_clock(865_020, at(20));
+        assert_eq!(st.leases["02:00:00:00:00:01"].expires_at, 865_000 + 3_600);
+        st.follow_clock(1_030, at(30));
+        assert_eq!(st.leases["02:00:00:00:00:01"].expires_at, 1_000 + 3_600);
+    }
+
+    #[test]
+    fn device_names_are_cleaned() {
+        assert_eq!(clean_hostname("my <b>phone</b>\u{7}"), "mybphoneb");
+        assert_eq!(clean_hostname(&"a".repeat(200)).len(), 63);
+    }
+
     #[test]
     #[allow(clippy::field_reassign_with_default)]
     fn dynamic_mac_ippt_32_lease_auto_learns_locks_and_resets() {
@@ -2216,6 +2583,7 @@ mod tests {
                     ip: "192.168.100.10".into(),
                     hostname: "host01".into(),
                 }],
+                keep_dnsmasq: false,
             },
             ippt: IpptLanConfig::default(),
         };
@@ -2379,5 +2747,105 @@ mod tests {
             })
             .await;
         *super::super::hub().config.write().await = prev_cfg;
+    }
+
+    /// The whole server against a real kernel and real sockets. Needs its own
+    /// network namespace; run with `scripts/tests/test-lan-ra.sh`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a private network namespace"]
+    async fn a_linux_host_gets_and_keeps_an_address() {
+        assert_eq!(std::env::var("CELLCORE_NETNS_TEST").as_deref(), Ok("1"));
+        // Asks for an address, renews it on a socket bound to that address (as
+        // systemd-networkd does), and prints what it was given.
+        const CLIENT: &str = r#"
+import socket, struct, subprocess
+link = subprocess.check_output(['ip', '-o', 'link', 'show', 'dev0'], text=True)
+mac = bytes.fromhex(link.split('link/ether ')[1].split()[0].replace(':', ''))
+def sock(addr):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b'dev0')
+    s.settimeout(3)
+    s.bind((addr, 68))
+    return s
+def ask(s, kind, dst, ciaddr='0.0.0.0', opts=b''):
+    p = struct.pack('!BBBBIHH4s4s4s4s16s192x', 1, 1, 6, 0, 7, 0, 0, socket.inet_aton(ciaddr), bytes(4), bytes(4), bytes(4), mac)
+    s.sendto(p + bytes([99, 130, 83, 99, 53, 1, kind]) + opts + b'\xff', (dst, 67))
+    r = s.recv(1500)
+    o, i = {}, 240
+    while r[i] != 255:
+        if r[i] == 0: i += 1; continue
+        o[r[i]] = r[i + 2:i + 2 + r[i + 1]]; i += 2 + r[i + 1]
+    return o[53][0], socket.inet_ntoa(r[16:20]), o
+s = sock('')
+k, ip, o = ask(s, 1, '255.255.255.255')
+assert k == 2, k
+k, ip, o = ask(s, 3, '255.255.255.255', opts=bytes([50, 4]) + socket.inet_aton(ip) + bytes([54, 4]) + o[54])
+assert k == 5, k
+s.close()
+subprocess.check_call(['ip', 'addr', 'replace', ip + '/24', 'dev', 'dev0'])
+k, again, o2 = ask(sock(ip), 3, '192.168.50.1', ciaddr=ip)
+assert (k, again) == (5, ip), (k, again)
+print(ip, socket.inet_ntoa(o[6]), struct.unpack('!I', o[51])[0], socket.inet_ntoa(o[3]))
+"#;
+        let sbx = crate::paths::TestSandbox::new("dp_dhcp_netns");
+        let sh = |cmd: &str| {
+            let o = std::process::Command::new("sh").args(["-c", cmd]).output().unwrap();
+            assert!(o.status.success(), "{cmd}: {}", String::from_utf8_lossy(&o.stderr));
+            String::from_utf8_lossy(&o.stdout).into_owned()
+        };
+        sbx.write("/client.py", CLIENT);
+        let client = sbx.root.join("client.py");
+        std::os::unix::fs::symlink("/proc", sbx.root.join("proc")).unwrap();
+        let spawn_ns = || std::process::Command::new("unshare").args(["-n", "sleep", "120"]).spawn().unwrap();
+        let (mut a, mut b) = (spawn_ns(), spawn_ns());
+        std::thread::sleep(Duration::from_millis(500));
+        sh("ip link set lo up; ip link add br-lan type bridge && ip link set br-lan up && ip addr add 192.168.50.1/24 dev br-lan");
+        // Without an address, only a raw socket gets past the reverse path filter.
+        for (n, pid) in [a.id(), b.id()].into_iter().enumerate() {
+            sh(&format!(
+                "ip link add p{n} type veth peer name dev0 netns {pid} && ip link set p{n} master br-lan up && nsenter -t {pid} -n sh -c 'for f in all dev0; do echo 0 > /proc/sys/net/ipv4/conf/$f/rp_filter; done; ip link set lo up; ip link set dev0 up'"
+            ));
+        }
+        // Somebody set the first address of the pool by hand.
+        sh(&format!("nsenter -t {} -n ip addr add 192.168.50.100/24 dev dev0", b.id()));
+        std::thread::sleep(Duration::from_secs(1));
+
+        crate::paths::TEST_ENV
+            .scope(sbx.env(), async {
+                save_network_config(&pool_cfg()).unwrap();
+                update_live_ippt_wan(None, vec![Ipv4Addr::new(192, 0, 0, 30)]);
+                let env = sbx.env();
+                let task = tokio::spawn(crate::paths::TEST_ENV.scope(env, serve_forever()));
+                for _ in 0..40 {
+                    if metrics().serving { break; }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                let run_client = || {
+                    let cmd = format!("nsenter -t {} -n python3 -I {}", a.id(), client.display());
+                    tokio::task::spawn_blocking(move || {
+                        let o = std::process::Command::new("sh").args(["-c", &cmd]).output().unwrap();
+                        (o.status.success(), String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&o.stderr).into_owned())
+                    })
+                };
+                let (ok, out, err) = run_client().await.unwrap();
+                assert!(ok, "{err}");
+                assert_eq!(out.trim(), "192.168.50.101 192.0.0.30 3600 192.168.50.1");
+                let m = metrics();
+                assert_eq!((m.leases, m.acks, m.conflicts), (1, 2, 1), "{m:?}");
+                // Same device, same address.
+                assert!(run_client().await.unwrap().1.starts_with("192.168.50.101 "));
+                // Told to stop, it frees the port at once.
+                stop_and_restore_dnsmasq().await;
+                assert!(!metrics().serving);
+                assert!(std::net::UdpSocket::bind("0.0.0.0:67").is_ok());
+                let _ = task.await;
+            })
+            .await;
+        for c in [&mut a, &mut b] {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
     }
 }

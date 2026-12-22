@@ -204,6 +204,10 @@ pub(super) const RESOLV_PATHS: [&str; 2] = [
 pub(crate) type SavedResolvSnapshot = Vec<(String, Option<Vec<u8>>)>;
 
 pub(super) async fn reload_dnsmasq_if_present() {
+    // A reload starts it again: not while our own DHCP server has its place.
+    if super::dnsmasq_takeover::is_replaced() {
+        return;
+    }
     let init = "/etc/init.d/dnsmasq";
     if Path::new(&crate::paths::p(init)).exists() {
         let _ = run(init, &["reload"], ExecOpts::new(15, 16 * KIB)).await;

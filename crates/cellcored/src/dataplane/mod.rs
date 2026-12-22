@@ -5,6 +5,7 @@
 pub mod clat;
 mod config;
 pub mod dhcp_lan;
+mod dnsmasq_takeover;
 pub mod firewall_nft;
 mod ipa;
 mod ipv6;
@@ -1169,6 +1170,10 @@ pub async fn restore_from_persisted_state() -> Result<Vec<String>, String> {
 /// stops the supervisor and restores vendor QCMAP/`netmgrd`, `mwan3`, and original
 /// pre-tuning sysctls whenever Native mode was active.
 pub async fn shutdown_cleanly(state: &AppState) {
+    // The package is being removed: the LAN needs its own DHCP server again.
+    if Path::new(&crate::paths::p(HITLESS_TEARDOWN_MARKER)).exists() && dhcp_lan::stop_and_restore_dnsmasq().await {
+        state.push_daemon_log("dhcp: started dnsmasq again");
+    }
     let Some(h) = HUB.get().cloned() else {
         if load_persisted_native_state().is_some_and(|s| s.native_active) {
             let _ = restore_from_persisted_state().await;
@@ -1206,7 +1211,10 @@ pub fn run_dataplane_restore_cli() -> i32 {
         }
     };
     match rt.block_on(restore_from_persisted_state()) {
-        Ok(actions) => {
+        Ok(mut actions) => {
+            if rt.block_on(dhcp_lan::restore_dnsmasq_if_unserved()) {
+                actions.push("Restored dnsmasq".into());
+            }
             if actions.is_empty() {
                 println!("ok=1 restored=0 note=no_persisted_native_state");
             } else {

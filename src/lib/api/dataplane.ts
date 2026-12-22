@@ -140,6 +140,7 @@ export interface LanNetworkConfig {
     dnsServers: string[];
     domain: string;
     reservations: DhcpReservation[];
+    keepDnsmasq?: boolean;
   };
   ippt: {
     enabled: boolean;
@@ -152,6 +153,16 @@ export interface LanResponse {
   status: string;
   config: LanNetworkConfig;
   leases: DhcpLease[];
+  /** Who serves the LAN: cellcored, or the system's dnsmasq. */
+  server: {
+    serving: boolean;
+    dnsServers: string[];
+    dnsSource: "configured" | "carrier" | "none";
+    dnsmasqInstalled: boolean;
+    dnsmasqReplaced: boolean;
+    dnsmasqKeptBecause: string[];
+    conflicts: number;
+  };
   ipptStatus: {
     enabled: boolean;
     configuredMac: string;

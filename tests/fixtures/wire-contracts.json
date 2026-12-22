@@ -166,6 +166,7 @@
         "status",
         "config",
         "leases",
+        "server",
         "ipptStatus"
       ],
       "nestedKeys": {

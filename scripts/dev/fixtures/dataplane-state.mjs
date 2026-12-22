@@ -51,7 +51,7 @@ function prime(st, ctx) {
       lanIface: "br-lan", lanIp: "192.168.1.1", lanPrefix: 24, dnsServers: ["1.1.1.1", "9.9.9.9"],
       staticRoutes: none ? [] : [{ id: "rt-1", name: "Lab VLAN", target: "10.20.0.0/16", gateway: "192.168.1.2", interface: "br-lan", metric: null, enabled: true }],
       dhcp: {
-        enabled: true, startIp: "192.168.1.100", endIp: "192.168.1.200", leaseSecs: 43200, dnsServers: ["1.1.1.1", "9.9.9.9"], domain: "lan",
+        enabled: true, startIp: "192.168.1.100", endIp: "192.168.1.200", leaseSecs: 43200, dnsServers: ["1.1.1.1", "9.9.9.9"], domain: "lan", keepDnsmasq: false,
         reservations: none ? [] : [{ id: "res-1", mac: "aa:bb:cc:dd:ee:01", ip: "192.168.1.10", hostname: "router" }],
       },
       ippt: { enabled: false, mac: "auto", leaseSecs: 90 },
@@ -87,7 +87,14 @@ function lanAnswer(st, ctx) {
     { mac: "aa:bb:cc:dd:ee:02", ip: "192.168.1.101", hostname: "workstation", expiresAt: sec() + 3600, ippt: false },
     { mac: "aa:bb:cc:dd:ee:03", ip: "100.64.0.1", hostname: "", expiresAt: sec() + 60, ippt: true },
   ];
-  return { status: "ok", config: st.lan, leases, ipptStatus: { enabled: st.lan.ippt.enabled, configuredMac: st.lan.ippt.mac, learnedMac: st.learnedMac, wanIpv4: "100.64.0.1" } };
+  const { dhcp, ippt, dnsServers } = st.lan;
+  const on = dhcp.enabled || ippt.enabled;
+  const configured = [...new Set([...dhcp.dnsServers, ...dnsServers])];
+  const server = {
+    serving: on, dnsServers: !on ? [] : configured.length ? configured : ["192.0.0.30"], dnsSource: !on ? "none" : configured.length ? "configured" : "carrier",
+    dnsmasqInstalled: true, dnsmasqReplaced: on, dnsmasqKeptBecause: on || dhcp.keepDnsmasq ? [] : ["custom DHCP option lan,66,192.168.1.9"], conflicts: 0,
+  };
+  return { status: "ok", config: st.lan, leases, server, ipptStatus: { enabled: st.lan.ippt.enabled, configuredMac: st.lan.ippt.mac, learnedMac: st.learnedMac, wanIpv4: "100.64.0.1" } };
 }
 
 function dataplaneStatus(st, ctx) {
@@ -197,7 +204,12 @@ export async function dataplaneMock(st, req, path, ctx, read) {
     case "POST /api/v1/dataplane/firewall/confirm": { const confirmed = Boolean(st.fwPrevious); st.fwPrevious = null; return reply({ status: "ok", confirmed }); }
     case "POST /api/v1/dataplane/firewall/revert": { const reverted = Boolean(st.fwPrevious); if (reverted) st.firewall = st.fwPrevious; st.fwPrevious = null; return reply({ status: "ok", reverted }); }
     case "GET /api/v1/dataplane/lan": return reply(lanAnswer(st, ctx));
-    case "PUT /api/v1/dataplane/lan": st.lan = await read(); return reply({ status: "ok", config: st.lan, notes: ["added 192.168.1.1/24 on br-lan"] });
+    case "PUT /api/v1/dataplane/lan": {
+      const was = st.lan.dhcp;
+      st.lan = await read();
+      st.lan.dhcp.keepDnsmasq = !st.lan.dhcp.enabled && (was.enabled || Boolean(was.keepDnsmasq));
+      return reply({ status: "ok", config: st.lan, notes: ["added 192.168.1.1/24 on br-lan"] });
+    }
     case "POST /api/v1/dataplane/lan/leases/promote": {
       const { mac, hostname } = await read();
       const lease = lanAnswer(st, ctx).leases.find((l) => l.mac === mac);

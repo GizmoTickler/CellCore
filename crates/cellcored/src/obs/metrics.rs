@@ -1060,6 +1060,17 @@ pub fn render(m: &MetricsInput) -> String {
     p.sample("lan_ra_sent_total", &[], ra.sent as f64);
     p.head("lan_ra_solicitations_total", "IPv6 router solicitations received from LAN devices.", "counter");
     p.sample("lan_ra_solicitations_total", &[], ra.solicitations as f64);
+    let dhcp = crate::dataplane::dhcp_lan::metrics();
+    p.head("dhcp_serving", "1 while cellcored hands out IPv4 addresses on the LAN.", "gauge");
+    p.sample("dhcp_serving", &[], f64::from(u8::from(dhcp.serving)));
+    p.head("dhcp_leases", "Active DHCP leases.", "gauge");
+    p.sample("dhcp_leases", &[], dhcp.leases as f64);
+    p.head("dhcp_acks_total", "DHCP leases granted or renewed.", "counter");
+    p.sample("dhcp_acks_total", &[], dhcp.acks as f64);
+    p.head("dhcp_naks_total", "DHCP requests refused.", "counter");
+    p.sample("dhcp_naks_total", &[], dhcp.naks as f64);
+    p.head("dhcp_conflicts_total", "Addresses not offered because another device already used them.", "counter");
+    p.sample("dhcp_conflicts_total", &[], dhcp.conflicts as f64);
     let render_ms_hist = |p: &mut Prom, name: &str, help: &str, h: &super::perf::HistogramView| {
         p.head(name, help, "histogram");
         let bucket_name = format!("{name}_bucket");
