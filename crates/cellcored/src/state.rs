@@ -1092,13 +1092,20 @@ pub fn atomic_rename_file(src: &Path, dst: &Path) -> Result<(), String> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let _ = fs::create_dir_all(parent);
-    if let Ok(f) = fs::File::open(src) {
+    durable_rename(src, dst).map_err(|e| format!("install {} -> {}: {e}", src.display(), dst.display()))
+}
+
+/// Rename that a power cut cannot turn into an empty file: the content is on
+/// flash before the name changes, and the new name right after.
+pub fn durable_rename(src: &Path, dst: &Path) -> std::io::Result<()> {
+    // Only plain files: opening a pipe would wait for its other end.
+    if fs::symlink_metadata(src)?.is_file()
+        && let Ok(f) = fs::File::open(src)
+    {
         let _ = f.sync_all();
     }
-    fs::rename(src, dst).map_err(|e| format!("install {} -> {}: {e}", src.display(), dst.display()))?;
-    if let Ok(dir) = fs::File::open(parent) {
-        let _ = dir.sync_all();
-    }
+    fs::rename(src, dst)?;
+    fsync_dir(dst.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")));
     Ok(())
 }
 

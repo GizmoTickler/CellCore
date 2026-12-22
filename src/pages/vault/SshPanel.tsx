@@ -9,7 +9,7 @@ export function SshPanel({ access }: { access: AdminAccessResponse }) {
   const action = useAction();
   const { act, busy } = action;
   const [key, setKey] = useState("");
-  const { service } = access;
+  const { service, server } = access;
 
   return (
     <div className="space-y-4 text-xs">
@@ -20,11 +20,18 @@ export function SshPanel({ access }: { access: AdminAccessResponse }) {
         </div>
         <Info
           rows={[
+            ["Answered by", !service.running ? null : server.serving ? "CellCore" : "dropbear"],
             ["Process", service.pid],
             ["Exit code", service.exitCode],
             ["Keys that open a shell", access.shellKeys],
+            ...(server.serving ? ([["Open connections", server.connections], ["Logins since start", server.logins], ["Connections without a login", server.refused]] as const) : []),
           ]}
         />
+        {server.dropbearKeptBecause.length > 0 && (
+          <Callout tone="warn" title="dropbear answers SSH for now">
+            {server.dropbearKeptBecause.map((w) => <div key={w} className="break-words">{w}</div>)}
+          </Callout>
+        )}
         <Info cols={1} rows={[["Ports in use on this gateway", access.listening.join(", ")]]} />
       </div>
 
@@ -86,7 +93,7 @@ export function SshPanel({ access }: { access: AdminAccessResponse }) {
 function SshSettings({ inst, access }: { inst: AdminAccessInstance; access: AdminAccessResponse }) {
   const action = useAction();
   const { act, busy } = action;
-  const d = useDraft({ port: String(inst.port), interface: inst.interface ?? "", passwordAuth: inst.passwordAuth, rootPasswordAuth: inst.rootPasswordAuth });
+  const d = useDraft({ port: String(inst.port), interface: inst.interface ?? "", passwordAuth: inst.passwordAuth, rootPasswordAuth: inst.rootPasswordAuth, useDropbear: Boolean(inst.useDropbear) });
   const v = d.v;
   const names = [...new Set(["lan", inst.interface, ...access.interfaces].filter(Boolean))];
   const passwords = v.passwordAuth && v.rootPasswordAuth;
@@ -98,7 +105,7 @@ function SshSettings({ inst, access }: { inst: AdminAccessInstance; access: Admi
     void act(
       "ssh",
       (confirm) =>
-        saveAdminDropbear({ id: inst.id, port: v.port.trim(), interface: v.interface, passwordAuth: v.passwordAuth, rootPasswordAuth: v.rootPasswordAuth, ...(confirm ? { confirm } : {}) }, INLINE),
+        saveAdminDropbear({ id: inst.id, port: v.port.trim(), interface: v.interface, passwordAuth: v.passwordAuth, rootPasswordAuth: v.rootPasswordAuth, useDropbear: v.useDropbear, ...(confirm ? { confirm } : {}) }, INLINE),
       { ok: "SSH settings saved", fail: "SSH settings were not saved", keys: [["ow-acc"], ["security-audit"]], done: () => d.settle(sent) }
     );
   };
@@ -118,6 +125,7 @@ function SshSettings({ inst, access }: { inst: AdminAccessInstance; access: Admi
       </div>
       <Check label="Allow password sign-in" checked={v.passwordAuth} onChange={(x) => set("passwordAuth", x)} />
       <Check label="Allow root to sign in with a password" hint="Root is the only account, so passwords work only with both on." checked={v.rootPasswordAuth} onChange={(x) => set("rootPasswordAuth", x)} />
+      <Check label="Use dropbear instead of CellCore's own SSH server" hint="dropbear also takes over by itself when password sign-in is on or CellCore stops answering." checked={v.useDropbear} onChange={(x) => set("useDropbear", x)} />
       {lockout && <Callout tone="bad" title="Add a key that can open a shell first">Without one, turning passwords off would lock you out of SSH. The gateway refuses it.</Callout>}
       <p className="text-[11px] text-muted">If SSH does not answer after the change, the gateway restores the previous settings.</p>
       <div className="flex justify-end gap-2">

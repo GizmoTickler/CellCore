@@ -50,6 +50,15 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
+      # Real clients against the built-in SSH server, in private namespaces.
+      - name: SSH server against OpenSSH and Dropbear clients
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends dropbear-bin openssh-client
+          cargo build --locked -p cellcored
+          sudo --preserve-env=HOME,CARGO_HOME,RUSTUP_HOME env "PATH=$PATH" CELLCORE_BIN="$PWD/target/debug/cellcored" scripts/tests/test-ssh.sh
+          sudo chown -R "$(id -u):$(id -g)" target "$HOME/.cargo"
+
       - name: Build aarch64-unknown-linux-musl release
         run: cargo build --release --target aarch64-unknown-linux-musl --locked -p cellcored
 

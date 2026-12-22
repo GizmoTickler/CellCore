@@ -124,6 +124,8 @@ cmd_build() {
   step "[4/8] Script, feed-tool and frontend tests"
   scripts/ci/check-shell.sh
   scripts/ci/check-versions.sh
+  cargo build --locked -p cellcored
+  CELLCORE_BIN="$ROOT/target/debug/cellcored" bash scripts/tests/test-ssh.sh
   python3 scripts/tests/test_feed_tools.py
   bash scripts/tests/test-release.sh
   bash scripts/tests/test-install.sh

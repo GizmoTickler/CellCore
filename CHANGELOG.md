@@ -1,5 +1,15 @@
 # Changelog
 
+## 6.0.0 — SSH Built Into CellCore
+
+- **SSH server in the daemon (`sshd/`):** commands, terminals, `scp`, `sftp` and port forwarding (`-L`, `-R` on the gateway's own loopback, `-D`), with post-quantum key exchange. It keeps the port, the authorized keys with their restrictions, and the gateway's ed25519 host key, so nothing changes for clients. `sftp` is new, so `scp` works without `-O`.
+- **`dropbear` stays as the fallback:** it serves from early boot until CellCore is ready, in safe mode, and while a setting or key needs it (password sign-in, RSA or ECDSA keys, unknown key options, a fixed interface); the SSH page says why. A separate process, `cellcored ssh-watchdog`, starts it within about 25 seconds when nothing answers SSH. Removing the package stops the watchdog and starts `dropbear`.
+- **Restarts:** open SSH sessions end when CellCore restarts. Programs started over SSH keep running, so an upgrade started over SSH finishes.
+- **Limits:** at most 32 connections, 10 of them not logged in (4 per address), and 30 seconds to log in. Input for a program that does not keep up is held back instead of filling memory.
+- **Only `root`, only keys:** as before with password sign-in off. The RSA host key is no longer offered; clients that stored only that key must accept the ed25519 key once.
+- **Status:** who answers SSH, connections and logins on the SSH page and as `server` in `GET /api/v1/admin/access`; `useDropbear` in `POST /api/v1/admin/access/dropbear`; metrics `cellcore_ssh_serving`, `cellcore_ssh_connections`, `cellcore_ssh_logins_total` and `cellcore_ssh_refused_total`.
+- **CI:** `scripts/tests/test-ssh.sh` drives the server with real OpenSSH and Dropbear clients, hostile input, a daemon stop with programs running, and the watchdog.
+
 ## 5.9.0 — LAN Addresses Without `dnsmasq`
 
 - **CellCore hands out LAN addresses itself (`dataplane/dhcp_lan.rs`, `dataplane/dnsmasq_takeover.rs`):** in native mode it takes over the address range, lease time, reservations, DNS servers and current leases from `dnsmasq`, then stops and disables it. The version in the vendor firmware (2.90) is affected by CVE-2026-2291 and CVE-2026-5172.

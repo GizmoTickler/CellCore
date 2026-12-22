@@ -1,6 +1,6 @@
 [package]
 name = "cellcored"
-version = "5.9.0"
+version = "6.0.0"
 edition = "2024"
 license = "GPL-3.0-only"
 repository = "https://github.com/GizmoTickler/CellCore"
@@ -38,6 +38,7 @@ ed25519-dalek = { version = "3", default-features = false }
 getrandom = "0.2"
 hex = "0.4"
 libc = "0.2"
+russh = { version = "0.66.2", default-features = false, features = ["ring", "kex-mlkem", "cipher-aes-ctr"] }
 
 [dev-dependencies]
 # Paused-clock tests (body deadlines); same crate, no new dependency.

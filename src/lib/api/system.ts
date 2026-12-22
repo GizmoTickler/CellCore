@@ -108,6 +108,7 @@ export interface AdminAccessInstance {
   rootPasswordAuth: boolean;
   interface: string;
   maxAuthTries?: string | null;
+  useDropbear?: boolean;
 }
 
 export interface AdminAccessKey {
@@ -127,6 +128,8 @@ export interface AdminAccessResponse {
   interfaces: string[];
   keys: AdminAccessKey[];
   keyErrors: Array<{ line: number; error: string }>;
+  /** The SSH server built into cellcored; when it is not serving, dropbear is. */
+  server: { serving: boolean; connections: number; programs: number; logins: number; refused: number; dropbearKeptBecause: string[] };
   shellKeys: number;
 }
 
@@ -136,6 +139,7 @@ export interface AdminDropbearSaveReq {
   passwordAuth: boolean;
   rootPasswordAuth: boolean;
   interface?: string;
+  useDropbear?: boolean;
   confirm?: string;
 }
 

@@ -67,6 +67,7 @@
         "interfaces",
         "keys",
         "keyErrors",
+        "server",
         "shellKeys"
       ],
       "nestedKeys": {
@@ -82,7 +83,16 @@
           "passwordAuth",
           "rootPasswordAuth",
           "interface",
-          "maxAuthTries"
+          "maxAuthTries",
+          "useDropbear"
+        ],
+        "server": [
+          "serving",
+          "connections",
+          "programs",
+          "logins",
+          "refused",
+          "dropbearKeptBecause"
         ]
       }
     },

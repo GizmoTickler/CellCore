@@ -40,7 +40,7 @@ Checked **before** token-tier rules and never overridable by any `read` or `rw` 
   - `/api/v1/auth/totp` (TOTP enrollment, status, verification, recovery codes, disable)
   - `/api/v1/system/password` (root password rotation)
   - `/api/v1/security/tokens` (API token lifecycle)
-  - `/api/v1/admin/access` (SSH / Dropbear settings and `authorized_keys`)
+  - `/api/v1/admin/access` (SSH settings and `authorized_keys`)
 - **`SESSION_ONLY_MUTATE` (all mutations blocked for tokens):**
   - `/api/v1/auth/logout`, `/api/v1/system/setup/complete`, `/api/v1/security/harden`
   - `/api/v1/modem/imei` (NV 550 IMEI write)

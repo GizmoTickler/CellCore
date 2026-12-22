@@ -267,7 +267,9 @@ pub fn ssh_access_ok(keys: &[AuthKey], password_login: bool) -> bool {
 /// parent dir (a lost rename here can lock the owner out of SSH).
 fn write_keys_atomic(content: &str) -> Result<(), String> {
     let target = crate::paths::p(active_auth_keys_path());
-    crate::state::atomic_write(Path::new(&target), content.as_bytes(), 0o600)
+    crate::state::atomic_write(Path::new(&target), content.as_bytes(), 0o600)?;
+    crate::sshd::reload();
+    Ok(())
 }
 
 /// authorized_keys as text, and whether that is the whole file. At most
@@ -378,6 +380,9 @@ pub struct DropbearCfg {
     pub interface: String,
     #[serde(default)]
     pub max_auth_tries: Option<String>,
+    /// Leave SSH to `dropbear` instead of the server built into the daemon.
+    #[serde(default)]
+    pub use_dropbear: bool,
 }
 
 fn default_ssh_id() -> String {
@@ -400,6 +405,7 @@ impl Default for DropbearCfg {
             root_password_auth: true,
             interface: String::new(),
             max_auth_tries: None,
+            use_dropbear: false,
         }
     }
 }
@@ -521,6 +527,9 @@ pub fn sync_ssh_daemon_config(cfg: &DropbearCfg) -> Result<(), String> {
 }
 
 fn find_ssh_daemon_pid() -> Option<u32> {
+    if crate::sshd::serving() {
+        return Some(std::process::id());
+    }
     let entries = fs::read_dir(crate::paths::p("/proc")).ok()?;
     for e in entries.flatten() {
         let name = e.file_name();
@@ -535,6 +544,11 @@ fn find_ssh_daemon_pid() -> Option<u32> {
 }
 
 async fn restart_ssh_daemon() -> Result<(), String> {
+    // Also when `dropbear` serves: the change may be what kept it in charge.
+    crate::sshd::reload();
+    if crate::sshd::serving() {
+        return Ok(());
+    }
     if Path::new(&crate::paths::p("/etc/init.d/dropbear")).exists() {
         run_ok("/etc/init.d/dropbear", &["restart"], 20, 16 * KIB)
             .await
@@ -570,6 +584,7 @@ pub async fn get_access() -> Response {
         "interfaces": network_interfaces(),
         "keys": keys,
         "keyErrors": errors.into_iter().map(|(l, e)| serde_json::json!({ "line": l, "error": e })).collect::<Vec<_>>(),
+        "server": crate::sshd::status(),
         "shellKeys": keys.iter().filter(|k| k.grants_shell()).count(),
     }))
 }
@@ -615,6 +630,8 @@ pub struct DropbearReq {
     #[serde(default)]
     pub interface: String,
     #[serde(default)]
+    pub use_dropbear: Option<bool>,
+    #[serde(default)]
     pub confirm: Option<String>,
 }
 
@@ -655,6 +672,7 @@ pub async fn post_dropbear(State(ctx): State<HttpCtx>, Json(req): Json<DropbearR
         root_password_auth: req.root_password_auth,
         interface: req.interface.clone(),
         max_auth_tries: cur.max_auth_tries.clone(),
+        use_dropbear: req.use_dropbear.unwrap_or(cur.use_dropbear),
     };
     if let Err(e) = sync_ssh_daemon_config(&next) {
         return server(e);

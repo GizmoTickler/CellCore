@@ -1189,10 +1189,10 @@ pub fn set_dropbear_key_only() -> Result<String, String> {
     next.password_auth = false;
     next.root_password_auth = false;
     crate::admin::access::sync_ssh_daemon_config(&next)?;
-    let _ = run_hardening_cmd("/etc/init.d/dropbear", &["restart"], Duration::from_secs(6));
+    let _ = restart_ssh();
     if probe_tcp_port_listener(port).is_some() && !wait_for_tcp_port_listening(port, 10, Duration::from_millis(250)) {
         let _ = crate::admin::access::sync_ssh_daemon_config(&prev);
-        let _ = run_hardening_cmd("/etc/init.d/dropbear", &["restart"], Duration::from_secs(6));
+        let _ = restart_ssh();
         return Err(format!(
             "Dropbear did not come back on port {port} with password login off; password login restored"
         ));
@@ -1917,7 +1917,7 @@ pub fn regenerate_ssh_host_keys() -> Result<String, String> {
             .map_err(|e| format!("failed to install regenerated {file}: {e}"))?;
         rotated.push(algo);
     }
-    let _ = run_hardening_cmd("/etc/init.d/dropbear", &["restart"], Duration::from_secs(6));
+    let _ = restart_ssh();
     Ok(format!(
         "Regenerated Dropbear host keys ({}) and restarted dropbear. Warning: SSH clients pinning this modem's host key (known_hosts) will fail until updated or migrated to the HTTPS failover API (/api/v1/failover/role, /api/v1/failover/recovery).",
         rotated.join(", ")
@@ -2102,11 +2102,20 @@ fn wait_for_tcp_port_listening(port: u16, attempts: usize, step: Duration) -> bo
     matches!(probe_tcp_port_listener(port), Some((true, _)))
 }
 
+/// Make whichever SSH server is in charge read its settings again.
+fn restart_ssh() -> Result<String, String> {
+    crate::sshd::reload();
+    if crate::sshd::serving() {
+        return Ok(String::new());
+    }
+    run_hardening_cmd("/etc/init.d/dropbear", &["restart"], Duration::from_secs(6))
+}
+
 fn rollback_dropbear_interface() {
     let mut cfg = crate::admin::access::load_ssh_config();
     cfg.interface.clear();
     let _ = crate::admin::access::sync_ssh_daemon_config(&cfg);
-    let _ = run_hardening_cmd("/etc/init.d/dropbear", &["restart"], Duration::from_secs(6));
+    let _ = restart_ssh();
 }
 
 pub fn bind_dropbear_lan_only() -> Result<String, String> {
@@ -2117,7 +2126,7 @@ pub fn bind_dropbear_lan_only() -> Result<String, String> {
     cfg.interface.clear();
     let _ = crate::admin::access::sync_ssh_daemon_config(&cfg);
     apply_wan_ssh_drop_rules(port);
-    let _ = run_hardening_cmd("/etc/init.d/dropbear", &["restart"], Duration::from_secs(6));
+    let _ = restart_ssh();
 
     if probe_tcp_port_listener(port).is_some()
         && !wait_for_tcp_port_listening(port, 10, Duration::from_millis(250))

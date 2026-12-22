@@ -32,6 +32,7 @@ mod secroutes;
 mod smd;
 mod sms;
 mod speedtest;
+mod sshd;
 mod state;
 mod telemetry;
 mod tokens;
@@ -269,6 +270,8 @@ fn main() {
             println!("cellcored {}", env!("CARGO_PKG_VERSION"));
             return;
         }
+        Some("ssh-watchdog") => process::exit(sshd::run_watchdog()),
+        Some("ssh-drain") => process::exit(sshd::run_drain(&args[2..])),
         Some("--help" | "-h" | "help") => {
             println!("{DAEMON_USAGE}");
             return;
@@ -526,9 +529,12 @@ async fn async_main() {
         // Whatever a crashed native data plane left behind goes back to the
         // vendor connection manager; with nothing left behind this is a no-op.
         dataplane::shutdown_cleanly(&state).await;
+        // Our own SSH server may be what crashes: `dropbear` serves.
+        sshd::stand_down();
     } else {
         vpn::start(&state);
         dataplane::start(&state);
+        sshd::spawn(state.clone());
         dataplane::ul_shaper::spawn_ul_shaper_loop(state.clone());
         dataplane::clat::spawn_clat_supervisor(state.clone());
         let boot_app = state.clone();
@@ -570,6 +576,7 @@ async fn async_main() {
             _ = int.recv() => {},
         }
     }
+    sshd::stop(Path::new(&paths::p(dataplane::HITLESS_TEARDOWN_MARKER)).exists()).await;
     // Persist first: these are bounded local writes, and the data-plane
     // shutdown below can take many seconds (supervisor wait, vendor restore).
     // If procd's kill timeout lands in the middle of that, counters, events,
@@ -588,6 +595,7 @@ async fn async_main() {
     state.audit.flush_now();
     // Last: only a shutdown that got this far counts as a clean one.
     safemode::mark_clean_exit();
+    sshd::leave_running();
 }
 
 /// Upper bound for the data-plane part of a clean shutdown; below the

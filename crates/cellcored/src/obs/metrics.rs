@@ -1071,6 +1071,15 @@ pub fn render(m: &MetricsInput) -> String {
     p.sample("dhcp_naks_total", &[], dhcp.naks as f64);
     p.head("dhcp_conflicts_total", "Addresses not offered because another device already used them.", "counter");
     p.sample("dhcp_conflicts_total", &[], dhcp.conflicts as f64);
+    let ssh = crate::sshd::status();
+    p.head("ssh_serving", "1 while the SSH server built into cellcored answers, 0 while it is dropbear's turn.", "gauge");
+    p.sample("ssh_serving", &[], f64::from(u8::from(ssh.serving)));
+    p.head("ssh_connections", "Open SSH connections.", "gauge");
+    p.sample("ssh_connections", &[], ssh.connections as f64);
+    p.head("ssh_logins_total", "Successful SSH logins.", "counter");
+    p.sample("ssh_logins_total", &[], ssh.logins as f64);
+    p.head("ssh_refused_total", "SSH connections that ended without a login.", "counter");
+    p.sample("ssh_refused_total", &[], ssh.refused as f64);
     let render_ms_hist = |p: &mut Prom, name: &str, help: &str, h: &super::perf::HistogramView| {
         p.head(name, help, "histogram");
         let bucket_name = format!("{name}_bucket");

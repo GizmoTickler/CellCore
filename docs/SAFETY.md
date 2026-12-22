@@ -42,6 +42,8 @@ Service supervisors (`procd`, `systemd`, `SysVinit` respawn) restart `cellcored`
 - **Inspection & exit:** `GET /api/v1/system/safe-mode` (`cellctl safe-mode --json`) reports `{ active, abnormalExits, threshold, windowSecs, heldForUpgrade }`. `POST /api/v1/system/safe-mode/exit` (or a clean service restart / reboot) exits safe mode.
 - **OTA health-gate interaction (`heldForUpgrade`):** Safe mode is suppressed while a self-upgrade is inside its 5-probe post-install health gate so a crash-looping new build fails the gate deterministically and rolls back to `/etc/cellcore-rescue/`.
 
+- **SSH in safe mode:** the built-in SSH server stays off and `dropbear` serves, so a crash caused by SSH cannot lock the owner out.
+
 ---
 
 ## 3. First-Boot Setup Wizard Marker & TOTP Step-Up Interlock

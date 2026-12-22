@@ -11,6 +11,7 @@ cargo build --release --target aarch64-unknown-linux-musl --locked -p cellcored
 cargo deny check advisories licenses bans sources
 npm audit --omit=dev --audit-level=high && npm test && npm run build
 scripts/ci/check-shell.sh && scripts/ci/check-versions.sh && scripts/ci/check-stale-names.sh
+cargo build --locked -p cellcored && CELLCORE_BIN=$PWD/target/debug/cellcored scripts/tests/test-ssh.sh
 python3 scripts/tests/test_feed_tools.py && bash scripts/tests/test-release.sh && bash scripts/tests/test-install.sh && bash scripts/tests/test-flash-and-bootstrap.sh
 ```
 

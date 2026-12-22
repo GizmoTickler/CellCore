@@ -20,6 +20,14 @@ if [ "$is_upgrade" -eq 0 ]; then
         /etc/init.d/cellcored stop 2>/dev/null || true
         /etc/init.d/cellcored disable 2>/dev/null || true
     fi
+    # dropbear serves SSH from here on; its watchdog goes with the package.
+    if [ -x /etc/init.d/dropbear-lan-watchdog ]; then
+        /etc/init.d/dropbear-lan-watchdog stop 2>/dev/null || true
+        /etc/init.d/dropbear-lan-watchdog disable 2>/dev/null || true
+    fi
+    if [ -x /etc/init.d/dropbear ] && /etc/init.d/dropbear enabled 2>/dev/null; then
+        /etc/init.d/dropbear start 2>/dev/null || true
+    fi
 fi
 
 exit 0
