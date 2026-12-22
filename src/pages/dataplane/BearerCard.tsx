@@ -4,7 +4,7 @@ import { reconnectDataplane } from "@/lib/api";
 import { formatWhen, NO_DATA } from "@/lib/format";
 import { QueryErrorBanner } from "@/components/ui";
 import { ScrollTableWrap, StatusPill, StudioCard, type PillTone } from "@/components/shell/OrbitalPrimitives";
-import type { DataplaneSnapshotView, WdsFamilySnapshot, WdsProfileSummary } from "@/types/cellcore";
+import type { DataplaneSnapshotView, LanRaStatus, WdsFamilySnapshot, WdsProfileSummary } from "@/types/cellcore";
 import { Disclosure, Panel, Rows, SelectField } from "./form";
 import { useAction } from "./use-form";
 
@@ -51,6 +51,14 @@ function Family({ title, snap, usable, failures, v6 }: { title: string; snap: Wd
   );
 }
 
+/** The prefix LAN devices are told to use, and whether any have asked for it. */
+function lanIpv6(ra: LanRaStatus | undefined) {
+  if (!ra) return null;
+  if (ra.lastError) return <span className="break-words text-warn-ink">{ra.lastError}</span>;
+  if (!ra.active || !ra.prefix) return "No";
+  return <span className="break-all">{`${ra.prefix} · announced ${formatWhen(ra.lastSentAt)} · ${ra.solicitations} device request${ra.solicitations === 1 ? "" : "s"}`}</span>;
+}
+
 type FamilyChoice = "all" | "ipv4" | "ipv6";
 
 export function BearerCard({ snapshot, wdsProfiles, activeProfile, profilesError, onRetryProfiles }: {
@@ -85,6 +93,7 @@ export function BearerCard({ snapshot, wdsProfiles, activeProfile, profilesError
         <Rows
           items={[
             ["Reconnect attempts", count(snapshot?.reconnectAttempts)],
+            ["IPv6 shared with the LAN", lanIpv6(snapshot?.lanRa)],
             ["DNS in use", snapshot?.appliedDns?.length ? <span className="break-all">{snapshot.appliedDns.join(", ")}</span> : null],
             ["Dropped by the modem (up / down)", snapshot?.wdsTxDrops == null && snapshot?.wdsRxDrops == null ? null : `${count(snapshot?.wdsTxDrops) ?? NO_DATA} / ${count(snapshot?.wdsRxDrops) ?? NO_DATA}`],
             ["Overflows (up / down)", snapshot?.wdsTxOverflows == null && snapshot?.wdsRxOverflows == null ? null : `${count(snapshot?.wdsTxOverflows) ?? NO_DATA} / ${count(snapshot?.wdsRxOverflows) ?? NO_DATA}`],

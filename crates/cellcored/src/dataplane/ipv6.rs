@@ -438,7 +438,7 @@ pub fn build_rfc7278_ra(cfg: &Rfc7278RaConfig) -> Vec<u8> {
     pkt.push(0); // Code = 0
     pkt.extend_from_slice(&0u16.to_be_bytes()); // Checksum (kernel-filled)
     pkt.push(64); // Cur Hop Limit
-    pkt.push(0x40); // Flags: M=0 (0x80 off), O=1 (0x40 on)
+    pkt.push(0); // Flags: M=0, O=0 (no DHCPv6 server)
     pkt.extend_from_slice(&cfg.router_lifetime_secs.to_be_bytes());
     pkt.extend_from_slice(&0u32.to_be_bytes()); // Reachable Time
     pkt.extend_from_slice(&0u32.to_be_bytes()); // Retrans Timer
@@ -483,147 +483,12 @@ pub fn build_rfc7278_ra_with_checksum(src: Ipv6Addr, cfg: &Rfc7278RaConfig) -> V
     pkt
 }
 
-/// Multicast an RFC 7278 Router Advertisement to `ff02::1` on `lan_iface` (typically `"br-lan"`)
-/// via raw `AF_INET6`/`SOCK_RAW`/`IPPROTO_ICMPV6` (zero external binaries).
-pub async fn send_rfc7278_ra_on_lan(
-    lan_iface: &str,
-    cfg: Rfc7278RaConfig,
-) -> Result<(), String> {
-    netlink::validate_lan_iface(lan_iface)?;
-    let iface = lan_iface.to_string();
-    tokio::task::spawn_blocking(move || {
-        let c_iface = std::ffi::CString::new(iface.as_str())
-            .map_err(|_| format!("invalid LAN interface {iface:?}"))?;
-        let ifindex = unsafe { libc::if_nametoindex(c_iface.as_ptr()) };
-        if ifindex == 0 {
-            return Err(format!("LAN interface {iface} not found"));
-        }
-        let raw_fd = unsafe {
-            libc::socket(
-                libc::AF_INET6,
-                libc::SOCK_RAW | libc::SOCK_CLOEXEC,
-                libc::IPPROTO_ICMPV6,
-            )
-        };
-        if raw_fd < 0 {
-            return Err(format!(
-                "ICMPv6 raw socket failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-        let hops: libc::c_int = 255;
-        if unsafe {
-            libc::setsockopt(
-                fd.as_raw_fd(),
-                libc::IPPROTO_IPV6,
-                libc::IPV6_MULTICAST_HOPS,
-                (&hops as *const libc::c_int).cast::<libc::c_void>(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            )
-        } < 0
-        {
-            return Err(format!(
-                "IPV6_MULTICAST_HOPS failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        let mif: libc::c_uint = ifindex;
-        if unsafe {
-            libc::setsockopt(
-                fd.as_raw_fd(),
-                libc::IPPROTO_IPV6,
-                libc::IPV6_MULTICAST_IF,
-                (&mif as *const libc::c_uint).cast::<libc::c_void>(),
-                std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
-            )
-        } < 0
-        {
-            return Err(format!(
-                "IPV6_MULTICAST_IF({iface}) failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        let mut dst: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
-        dst.sin6_family = libc::AF_INET6 as libc::sa_family_t;
-        dst.sin6_addr.s6_addr = IPV6_ALL_NODES_MULTICAST.octets();
-        dst.sin6_scope_id = ifindex;
-        let ra = build_rfc7278_ra(&cfg);
-        let sent = unsafe {
-            libc::sendto(
-                fd.as_raw_fd(),
-                ra.as_ptr().cast::<libc::c_void>(),
-                ra.len(),
-                0,
-                (&dst as *const libc::sockaddr_in6).cast::<libc::sockaddr>(),
-                std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
-            )
-        };
-        if sent < 0 {
-            return Err(format!(
-                "sendto(ff02::1 on {iface}) failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|e| format!("RFC 7278 RA task panicked: {e}"))?
-}
-
 /// Toggle `net.ipv6.conf.<wan_iface>.proxy_ndp` via procfs (zero external binaries).
 pub fn enable_proxy_ndp(wan_iface: &str, enabled: bool) -> Result<(), String> {
     netlink::validate_managed_iface(wan_iface)?;
     let path = crate::paths::p(&format!("/proc/sys/net/ipv6/conf/{wan_iface}/proxy_ndp"));
     fs::write(&path, if enabled { "1\n" } else { "0\n" })
         .map_err(|e| format!("write {path}: {e}"))
-}
-
-/// Register a LAN IPv6 client `/128` for RFC 7278 `/64` prefix sharing (zero NAT66):
-/// enables `proxy_ndp=1` on WAN, installs an `NTF_PROXY` neighbor on `wan_ifindex`,
-/// and adds a `/128` host route via `lan_ifindex` in `TABLE_MAIN`.
-#[allow(dead_code)]
-pub fn register_lan_ipv6_client(
-    wan_iface: &str,
-    wan_ifindex: i32,
-    lan_ifindex: i32,
-    client_addr: Ipv6Addr,
-) -> Result<(), String> {
-    if client_addr.is_unspecified()
-        || client_addr.is_loopback()
-        || client_addr.is_multicast()
-        || client_addr.is_unicast_link_local()
-    {
-        return Err(format!("refusing non-global IPv6 client address {client_addr}"));
-    }
-    enable_proxy_ndp(wan_iface, true)?;
-    netlink::add_proxy_ndp_neigh(wan_ifindex, client_addr)?;
-    netlink::replace_static_route_v6(
-        client_addr,
-        128,
-        None,
-        Some(lan_ifindex),
-        netlink::TABLE_MAIN,
-        Some(256),
-    )
-}
-
-/// Remove a previously registered LAN IPv6 client `/128` from WAN proxy NDP and LAN routing.
-#[allow(dead_code)]
-pub fn unregister_lan_ipv6_client(
-    wan_ifindex: i32,
-    lan_ifindex: i32,
-    client_addr: Ipv6Addr,
-) -> Result<(), String> {
-    let _ = netlink::del_proxy_ndp_neigh(wan_ifindex, client_addr);
-    netlink::del_static_route_v6(
-        client_addr,
-        128,
-        None,
-        Some(lan_ifindex),
-        netlink::TABLE_MAIN,
-        Some(256),
-    )
 }
 
 #[cfg(test)]
@@ -644,7 +509,7 @@ mod rfc7278_tests {
         assert_eq!(ra[1], 0); // Code 0
         assert_eq!(&ra[2..4], &[0, 0]); // Zeroed for kernel fill
         assert_eq!(ra[4], 64); // Cur Hop Limit
-        assert_eq!(ra[5], 0x40); // M=0, O=1
+        assert_eq!(ra[5], 0); // M=0, O=0: there is no DHCPv6 server
         assert_eq!(u16::from_be_bytes([ra[6], ra[7]]), 1800);
 
         // PIO at offset 16 (32 bytes)

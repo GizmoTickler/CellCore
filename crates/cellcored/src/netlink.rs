@@ -1774,6 +1774,49 @@ pub fn ensure_lan_addr_v4(
     }
 }
 
+fn lan_addr_v6_msg(op: u16, flags: u16, seq: u32, ifindex: i32, ip: Ipv6Addr, prefix_len: u8) -> Vec<u8> {
+    let msg = IfAddrMsg {
+        ifa_family: libc::AF_INET6 as u8,
+        ifa_prefixlen: prefix_len,
+        ifa_flags: 0,
+        ifa_scope: RT_SCOPE_UNIVERSE_VAL,
+        ifa_index: ifindex as u32,
+    };
+    let bytes = unsafe {
+        std::slice::from_raw_parts(&msg as *const IfAddrMsg as *const u8, mem::size_of::<IfAddrMsg>())
+    };
+    let mut b = NlBuilder::new(op, flags, seq, bytes);
+    b.push_attr(IFA_LOCAL_ATTR, &ip.octets());
+    b.push_attr(IFA_ADDRESS_ATTR, &ip.octets());
+    b.finish()
+}
+
+/// Add a global IPv6 address to a LAN interface; present already is fine.
+pub fn ensure_lan_addr_v6(iface: &str, ifindex: i32, ip: Ipv6Addr, prefix_len: u8) -> Result<(), String> {
+    validate_lan_iface(iface)?;
+    let req = lan_addr_v6_msg(
+        RTM_NEWADDR_OP,
+        NLM_F_REQUEST_BIT | NLM_F_ACK_BIT | NLM_F_CREATE_BIT | NLM_F_EXCL_BIT,
+        35,
+        ifindex,
+        ip,
+        prefix_len,
+    );
+    match send_recv_netlink_errno(&req) {
+        Ok(_) | Err((Some(libc::EEXIST), _)) => Ok(()),
+        Err((_, e)) => Err(format!("add {ip}/{prefix_len} to {iface}: {e}")),
+    }
+}
+
+pub fn del_lan_addr_v6(iface: &str, ifindex: i32, ip: Ipv6Addr, prefix_len: u8) -> Result<(), String> {
+    validate_lan_iface(iface)?;
+    let req = lan_addr_v6_msg(RTM_DELADDR_OP, NLM_F_REQUEST_BIT | NLM_F_ACK_BIT, 36, ifindex, ip, prefix_len);
+    match send_recv_netlink_errno(&req) {
+        Ok(_) | Err((Some(libc::EADDRNOTAVAIL | libc::ENODEV), _)) => Ok(()),
+        Err((_, e)) => Err(format!("remove {ip}/{prefix_len} from {iface}: {e}")),
+    }
+}
+
 pub fn set_lan_link_up(iface: &str, ifindex: i32, up: bool) -> Result<(), String> {
     validate_lan_iface(iface)?;
     let msg = IfInfoMsg {

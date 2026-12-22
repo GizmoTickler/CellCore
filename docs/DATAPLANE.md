@@ -31,6 +31,15 @@ All control loops communicate directly with the Linux kernel and Qualcomm DSP ov
 | `coexist` (boot default) | Opens read-only `AF_QIPCRTR` QMI clients (`DMS`, `NAS`, `UIM`, `WDA`, `WDS`, `PDC`) and observes kernel links, addresses, and routes via `RTNETLINK`. | Untouched — vendor connection manager retains bearer control. |
 | `native` (opt-in, `confirm: "NATIVE"`) | Stops vendor CM init scripts, keeps `/dev/ipa` and `ipacm` active, creates missing `rmnet_data*` child links on `rmnet_ipa0` via `RTM_NEWLINK` (`IFLA_RMNET_MUX_ID`), binds QMI WDS MUX ports, brings up dual-stack IPv4/IPv6 bearers (`1s -> 3s -> 10s -> 20s -> 40s -> 60s` backoff + QRTR SSR recovery), applies `table inet cellcore` before default routes, and reconciles Netlink drift every `<= 15 s`. | Stopped on entry; restarted cleanly if returned to `coexist`. |
 
+### IPv6 on the LAN in native mode
+
+The network gives one `/64`, which the LAN shares without NAT (RFC 7278). `cellcored` announces it on `br-lan` (RFC 4861), including the DNS servers and MTU, and answers Router Solicitations. The gateway takes `<prefix>::1` on the LAN, and the LAN route has a better metric than the same prefix on the cellular interface, so replies find their device.
+
+- `odhcpd` is stopped and disabled while this is active; `/etc/cellcore/odhcpd-replaced` records that. Coexist mode and package removal turn it back on.
+- There is no DHCPv6 server. A device that supports only DHCPv6 gets no IPv6 address.
+- After installing a version older than 5.8.0 by hand, run `/etc/init.d/odhcpd enable && /etc/init.d/odhcpd start`: those versions rely on it.
+- Off with "Share the IPv6 prefix with the LAN" or IP passthrough.
+
 ### Restarts and upgrades in native mode
 
 The kernel and the IPA forward traffic without the daemon, but the modem ends a data session when the QRTR socket that started it closes. On a clean stop `cellcored` therefore starts `cellcored hold-session`, which copies those sockets and keeps them until the next daemon has opened its own session on the same call (logged as "took over the running cellular session").

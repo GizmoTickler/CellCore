@@ -454,6 +454,24 @@ use crate::qmi::wds::WDS_PKT_SRVC_STATUS_IND;
     }
 
     #[test]
+    fn only_an_applied_prefix_is_announced_to_the_lan() {
+        let mut nh = NativeHandles::new();
+        let rt = WdsRuntimeSettings {
+            ipv6_addr: Some("2607:fb91:1615:cf25:205e::1".into()),
+            ipv6_prefix_len: Some(64),
+            ..Default::default()
+        };
+        assert!(lan_announcement(Some(&rt), &nh).is_none(), "not configured in the kernel yet");
+        nh.last_v6_ip = Some("2607:fb91:168f:cbd1::5".into());
+        assert!(lan_announcement(Some(&rt), &nh).is_none(), "the previous session's prefix");
+        nh.last_v6_ip = rt.ipv6_addr.clone();
+        nh.last_link_mtu = 1472;
+        let a = lan_announcement(Some(&rt), &nh).unwrap();
+        assert_eq!((a.prefix.to_string().as_str(), a.mtu), ("2607:fb91:1615:cf25::", 1472));
+        assert!(lan_announcement(None, &nh).is_none());
+    }
+
+    #[test]
     fn a_lasting_probe_failure_is_logged_once() {
         let (mut log, mut last) = (Vec::new(), None);
         for now in [None, Some("x"), Some("x"), Some("y"), None, None] {

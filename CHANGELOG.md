@@ -1,5 +1,13 @@
 # Changelog
 
+## 5.8.0 — IPv6 on the LAN Without `odhcpd`
+
+- **Built-in router announcements (`dataplane/lan_ra.rs`):** in native mode `cellcored` announces the cellular `/64` on `br-lan` itself. It answers devices that ask within half a second, repeats every 200 to 600 seconds, gives the gateway an address in the prefix, and withdraws the prefix when IPv6 has been gone for 30 seconds or is switched off.
+- **`odhcpd` is stopped and disabled in native mode with IPv6 sharing on:** it runs as root, and the version in the vendor firmware is affected by CVE-2026-53921. Returning to coexist mode or removing the package turns it back on. **There is no DHCPv6 server any more:** devices get addresses by SLAAC and DNS servers from the announcement.
+- **Status:** the Dataplane page shows the announced prefix, the last announcement and how many devices asked; `lanRa` in `GET /api/v1/dataplane/status`; metrics `cellcore_lan_ra_active`, `cellcore_lan_ra_sent_total` and `cellcore_lan_ra_solicitations_total`.
+- **Carrier aggregation is known without anyone watching (`telemetry/poller.rs`):** after a restart or a change of cell `cellcored` reported one carrier (`cellcore_ca_components`, `cellcore_ca_bandwidth_mhz`) until the console was opened. It now asks the modem once, then at most every ten minutes until it knows.
+- **Fixed:** after a session handover 5.7.0 sent one announcement next to `odhcpd`'s and logged "odhcpd absent". A prefix that changed while the daemon was stopped is now withdrawn from LAN devices.
+
 ## 5.7.0 — Restarts and Upgrades Without Dropping the Cellular Session
 
 - **Session handover (`dataplane/session_hold.rs`, `cellcored hold-session`):** the modem ends a data session when the socket that started it closes, so every restart cost several seconds of cellular traffic. A short-lived holder now keeps copies of those sockets until the new daemon has the session, for at most 90 seconds. It lets go at once on a deliberate disconnect, a modem restart, a changed bearer or package removal. Crashes, modem resets and reboots still reconnect.

@@ -1053,6 +1053,13 @@ pub fn render(m: &MetricsInput) -> String {
     for (idx, kind) in super::perf::QMI_IND_KINDS.iter().enumerate() {
         p.sample("qmi_indications_total", &[("type", kind)], perf.qmi_ind_total[idx] as f64);
     }
+    let ra = crate::dataplane::lan_ra::status();
+    p.head("lan_ra_active", "1 while cellcored announces the cellular IPv6 prefix on the LAN.", "gauge");
+    p.sample("lan_ra_active", &[], f64::from(u8::from(ra.active)));
+    p.head("lan_ra_sent_total", "IPv6 router advertisements sent on the LAN.", "counter");
+    p.sample("lan_ra_sent_total", &[], ra.sent as f64);
+    p.head("lan_ra_solicitations_total", "IPv6 router solicitations received from LAN devices.", "counter");
+    p.sample("lan_ra_solicitations_total", &[], ra.solicitations as f64);
     let render_ms_hist = |p: &mut Prom, name: &str, help: &str, h: &super::perf::HistogramView| {
         p.head(name, help, "histogram");
         let bucket_name = format!("{name}_bucket");

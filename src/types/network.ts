@@ -177,6 +177,16 @@ export interface WdsFamilySnapshot {
 }
 
 /** The parts of the dataplane `snapshot` the console reads. */
+/** What cellcored announces to LAN devices for IPv6 (native mode). */
+export interface LanRaStatus {
+  active: boolean;
+  prefix: string | null;
+  sent: number;
+  solicitations: number;
+  lastSentAt: number | null;
+  lastError: string | null;
+}
+
 export interface DataplaneSnapshotView {
   updatedAt?: number;
   supervisorState?: string;
@@ -187,6 +197,7 @@ export interface DataplaneSnapshotView {
   v4ProbeFailures?: number;
   v6ProbeFailures?: number;
   reconnectAttempts?: number;
+  lanRa?: LanRaStatus;
   appliedDns?: string[];
   wdsTxDrops?: number | null;
   wdsRxDrops?: number | null;

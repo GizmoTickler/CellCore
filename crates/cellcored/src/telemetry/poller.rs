@@ -257,6 +257,19 @@ pub(crate) fn synthesize_qrtr_bearers(
 /// (`AT+QCAINFO` / `AT+GTCCINFO?`) while actively in `RRC_CONNECTED` traffic.
 pub(crate) const HAL_CA_QUERY_MIN_INTERVAL_MS: u64 = 10_000;
 
+/// How often to ask for the carriers while none are known for the serving
+/// cell. QMI reports only the primary NR carrier, so without asking a restarted
+/// daemon would report one carrier until somebody opened the console.
+pub(crate) const HAL_CA_UNKNOWN_INTERVAL_MS: u64 = 600_000;
+
+/// One query after a start or a change of cell, then at most one every ten
+/// minutes until the modem names more than one carrier; none once it has.
+pub(crate) fn should_learn_carriers(registered: bool, ca_known: bool, last_query_ms: u64, now_ms: u64) -> bool {
+    registered
+        && !ca_known
+        && (last_query_ms == 0 || now_ms.saturating_sub(last_query_ms) >= HAL_CA_UNKNOWN_INTERVAL_MS)
+}
+
 /// Pure decision predicate for event-driven vendor-HAL CA discovery on the QRTR-primary path.
 ///
 /// Guarantees `0` AT commands during idle, standby (`IDLE_CAMPED` / `in_traffic == false`),
@@ -1540,10 +1553,11 @@ pub(crate) async fn refresh_modem_snapshot_tiered(
             serving_connected_now,
         );
         let carriers_len_now = modem.carriers.len();
+        let ca_known = modem.verified_ca.is_some();
         drop(modem);
 
-        // Strictly event-driven vendor-HAL CA discovery: 0 AT commands in standby/unwatched
-        // idle (even when background pings/cloudflared keep RRC_CONNECTED on a live SIM).
+        // Event-driven vendor-HAL CA discovery: no AT commands in unwatched idle once the
+        // carriers are known (even when background pings keep RRC_CONNECTED on a live SIM).
         let prev_rrc_connected = state.last_rrc_connected.load(Ordering::Acquire);
         let speedtest_running = state.speedtest_live.read().await.running;
         let last_ca_ms = state.last_hal_ca_query_ms.load(Ordering::Acquire);
@@ -1563,7 +1577,7 @@ pub(crate) async fn refresh_modem_snapshot_tiered(
         state
             .last_rrc_connected
             .store(next_rrc_connected, Ordering::Release);
-        if run_ca_query {
+        if run_ca_query || should_learn_carriers(registered_now, ca_known, last_ca_ms, mono_ms()) {
             let _ = query_vendor_hal_ca(state, Priority::Telemetry).await;
         }
 
@@ -2985,6 +2999,13 @@ mod qrtr_poller_tests {
     fn event_driven_ca_query_fires_zero_at_in_idle_standby_and_unregistered() {
         // Unregistered / no SIM: never fires.
         assert!(!should_run_event_driven_ca_query(false, false, false, false, 0, 50_000));
+
+        // Unwatched and idle: asked once while unknown, then rarely, never once known.
+        assert!(should_learn_carriers(true, false, 0, 1_000));
+        assert!(!should_learn_carriers(true, false, 1_000, 600_999));
+        assert!(should_learn_carriers(true, false, 1_000, 601_000));
+        assert!(!should_learn_carriers(true, true, 0, 9_000_000));
+        assert!(!should_learn_carriers(false, false, 0, 9_000_000));
         assert!(!should_run_event_driven_ca_query(false, true, false, true, 0, 50_000));
 
         // Registered but IDLE_CAMPED (in_traffic == false) and no speedtest: 0 AT commands.

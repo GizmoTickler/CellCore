@@ -108,6 +108,7 @@ export const netdiagRoutes = {
         nasSys: { registered: !down, rat: "NR5G-SA", endcAvailable: null, ltePsAttached: false, nr5gPsAttached: !down },
         nasSignal: { lteRsrpDbm: null, nr5gRsrpDbm: -75, nr5gRsrqDb: -10, nr5gSnrDb: 22 },
         wdaFormat: { linkProtocol: 2, ulAggProtocol: 9, dlAggProtocol: 9, dlMaxDatagrams: 32, dlMaxSize: 31744, flowControl: 0 },
+        lanRa: { active: !down, prefix: down ? null : "2001:db8:168d:e450::/64", sent: 14, solicitations: 2, lastSentAt: Math.floor(Date.now() / 1000) - 95, lastError: null },
         wdsV4: { state: down ? "disconnected" : "connected", handle: 1, pktStatus: { status: down ? "disconnected" : "connected", reconfigRequired: false, ipFamily: 4 }, runtime: { ipv4Addr: "192.0.0.2", ipv4Gateway: "192.0.0.1", ipv4Dns1: "192.0.0.30", ipv6Addr: null, ipv6PrefixLen: null, mtu: 1500 }, lastError: null },
         wdsV6: { state: down ? "disconnected" : "connected", handle: 2, pktStatus: { status: down ? "disconnected" : "connected", reconfigRequired: false, ipFamily: 6 }, runtime: { ipv4Addr: null, ipv4Gateway: null, ipv4Dns1: null, ipv6Addr: "2001:db8:168d:e450:792f:47fc:422d:ad6c", ipv6PrefixLen: 64, mtu: 1500 }, lastError: null },
         links: [

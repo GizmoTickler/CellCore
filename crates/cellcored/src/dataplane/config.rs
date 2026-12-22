@@ -159,6 +159,7 @@ pub(super) async fn get_status() -> Response {
     }
     snap.ipa_cli_present = Path::new(&crate::paths::p("/usr/bin/ipa")).exists();
     snap.sfe_loaded = is_sfe_loaded();
+    snap.lan_ra = lan_ra::status();
     Json(serde_json::json!({
         "status": "ok",
         "config": cfg,
@@ -546,6 +547,7 @@ pub(super) async fn post_config(
     snap.kernel = collect_kernel_telemetry_async(next.kernel_tuning, tw, Some(next.iface.clone()), None).await;
     snap.ipa_cli_present = Path::new(&crate::paths::p("/usr/bin/ipa")).exists();
     snap.sfe_loaded = is_sfe_loaded();
+    snap.lan_ra = lan_ra::status();
     Json(serde_json::json!({
         "status": "ok",
         "config": next,

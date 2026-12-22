@@ -8,6 +8,7 @@ pub mod dhcp_lan;
 pub mod firewall_nft;
 mod ipa;
 mod ipv6;
+pub mod lan_ra;
 mod liveness;
 pub mod multipdn;
 mod nat;
@@ -132,6 +133,7 @@ use qmi_loop::{
     NativeHandles, ProbeHandles, apply_native_netlink, apply_qmi_indication,
     bring_up_native_family, ensure_native_rmnet_link, flush_rmnet_stale_family,
     flush_rmnet_stale_state, handle_modem_ssr, indication_waits_for_start,
+    lan_announcement,
     persist_native_handoff_state, probe_readonly_qmi, qrtr_telemetry_from, recv_bus_wakeup,
     refresh_netlink_into, resolve_effective_mux_id, supervisor_loop, teardown_ipa_and_dns,
     teardown_ipa_and_routes, teardown_native_handles,
@@ -509,6 +511,7 @@ pub struct DataplaneSnapshot {
     pub reconnect_attempts: u64,
     pub netlink_updates: u64,
     pub last_indication: Option<String>,
+    pub lan_ra: lan_ra::LanRaStatus,
     pub v4_usable: Option<bool>,
     pub v6_usable: Option<bool>,
     pub v4_probe_failures: u8,
@@ -1009,6 +1012,7 @@ pub fn start(state: &AppState) {
             )
             .await;
         }
+        tokio::spawn(lan_ra::run_task(st.clone()));
         supervisor_loop(st, h).await;
     });
 }
@@ -1079,10 +1083,13 @@ pub async fn metrics_view() -> DataplaneMetricsView {
 /// and original pre-tuning sysctls from `/var/run/cellcore-native-state.json`.
 /// Safe to invoke on clean shutdown, crash recovery, or `opkg remove` (`postrm`).
 pub async fn restore_from_persisted_state() -> Result<Vec<String>, String> {
-    let Some(st) = load_persisted_native_state() else {
-        return Ok(Vec::new());
-    };
     let mut actions = Vec::new();
+    if lan_ra::restore_odhcpd().await {
+        actions.push("Restored odhcpd".into());
+    }
+    let Some(st) = load_persisted_native_state() else {
+        return Ok(actions);
+    };
     let mut warnings = Vec::new();
 
     NATIVE_WDS_V4_CONNECTED.store(false, Ordering::Release);
