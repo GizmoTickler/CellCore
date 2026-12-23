@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 6.1.1 — A Realistic Download Limit
 
 - **Download limit of the radio link (`dataplane/phy_capacity.rs`):** no longer doubles when the modem wakes its two resting antennas. The estimate (`dlPhyCeilingMbps`, `dl_phy_ceiling_mbps`) uses the layers the modem reports for each carrier, and the number of antennas only when it reports none.
 
