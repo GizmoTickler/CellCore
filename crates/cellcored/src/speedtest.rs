@@ -1773,7 +1773,8 @@ async fn run_native_transfer_phase(
                 live.ul_latency_iqm = iqm;
             }
             live.samples.push(SpeedtestSample {
-                ts: now_secs() * 1000,
+                // Four samples a second: whole seconds would stack them in the chart.
+                ts: crate::telemetry::now_ms(),
                 phase: phase.into(),
                 mbps: smooth_mbps,
                 latency_iqm: iqm,

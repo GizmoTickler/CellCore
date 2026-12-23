@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Speed test chart:** samples carry their exact time. Four a second were drawn on the same whole second, which made steps that were not there.
+
 ## 6.0.1 — Quieter APN Profiles
 
 - **APN profiles:** band lists stored with commas by older versions no longer show a warning on every page load. A dropped band 0 still does.
