@@ -2623,10 +2623,13 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                     let cur_sig = AppliedCfgSig::from(&cfg);
                     let v4_changed = v4_rt.as_ref().and_then(|r| r.ipv4_addr.clone()) != nh.last_v4_ip;
                     let v6_changed = ipv6_bearer_changed(v6_rt.as_ref(), nh.last_v6_key.as_ref());
-                    let desired_mtu = resolve_dual_stack_link_mtu(
-                        v4_rt.as_ref().and_then(|r| r.mtu),
-                        v6_rt.as_ref().and_then(|r| r.mtu),
-                    );
+                    let own_mtu = crate::paths::spawn_blocking(crate::reconcile::mtu_override).await.ok().flatten();
+                    let desired_mtu = own_mtu.unwrap_or_else(|| {
+                        resolve_dual_stack_link_mtu(
+                            v4_rt.as_ref().and_then(|r| r.mtu),
+                            v6_rt.as_ref().and_then(|r| r.mtu),
+                        )
+                    });
                     let mtu_changed = desired_mtu != nh.last_link_mtu;
                     let cfg_changed = nh.last_applied_sig.as_ref() != Some(&cur_sig);
                     // Drift re-applies only the family whose address/route went missing.

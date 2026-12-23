@@ -202,6 +202,41 @@ pub async fn set_auto_connect(client: &dyn QmiClient, enabled: bool) -> Result<(
     check_result_tlv(&tlvs)
 }
 
+/// What the network's own reason (3GPP TS 24.301 / 24.501) for refusing a session means.
+fn refusal_text(cause: u16) -> &'static str {
+    match cause {
+        8 => "the carrier has barred it",
+        26 | 34 | 38 | 42 => "the network cannot do it right now",
+        27 | 54 => "the network does not know this APN",
+        28 => "the network does not offer this kind of address",
+        29 => "the user name or password was not accepted",
+        32 | 33 => "the plan does not include this APN",
+        50 => "only IPv4 is allowed for this APN",
+        51 => "only IPv6 is allowed for this APN",
+        55 => "the network allows one session for this APN, and it is in use",
+        _ => "the network gave no further reason",
+    }
+}
+
+/// A failed start in words, from the reasons in the answer (TLV 0x10, and 0x11 with type 6 for
+/// the network's own).
+fn start_failure(tlvs: &[(u8, Vec<u8>)], code: u16) -> Option<String> {
+    let reason = read_u16_le(tlvs, 0x10);
+    let detail = find_tlv(tlvs, 0x11).and_then(|v| match v {
+        [a, b, c, d, ..] => Some((u16::from_le_bytes([*a, *b]), u16::from_le_bytes([*c, *d]))),
+        _ => None,
+    });
+    let numbers = format!(
+        "qmi={code:#x} call_end_reason={}{}",
+        reason.map_or("none".into(), |r| r.to_string()),
+        detail.map_or(String::new(), |(kind, r)| format!(" detail={kind}/{r}"))
+    );
+    match detail {
+        Some((6, cause)) => Some(format!("Refused by the network: {} (cause {cause}; {numbers})", refusal_text(cause))),
+        _ => reason.or(detail.map(|d| d.1)).map(|_| format!("WDS start failed: {numbers}")),
+    }
+}
+
 pub async fn start_network_interface(
     client: &dyn QmiClient,
     p: &StartParams<'_>,
@@ -226,12 +261,12 @@ pub async fn start_network_interface(
         .rpc(WDS_START_NETWORK_INTERFACE, w.finish(), Duration::from_secs(120))
         .await?;
     if let Err(e) = check_result_tlv(&tlvs) {
-        let cer = read_u16_le(&tlvs, 0x10);
-        return Err(match (e, cer) {
-            (QmiError::Protocol { code }, Some(reason)) => {
-                QmiError::Io(format!("WDS start failed: qmi={code:#x} call_end_reason={reason}"))
-            }
-            (other, _) => other,
+        return Err(match e {
+            QmiError::Protocol { code } => match start_failure(&tlvs, code) {
+                Some(why) => QmiError::Io(why),
+                None => e,
+            },
+            other => other,
         });
     }
     read_u32_le(&tlvs, 0x01)
@@ -685,6 +720,23 @@ mod tests {
         assert_eq!(stats.rx_bytes_ok, Some(9_876_543_210));
         assert_eq!(stats.tx_dropped, Some(4));
         assert_eq!(stats.rx_dropped, Some(5));
+    }
+
+    #[test]
+    fn a_refused_session_says_why() {
+        let answer = |detail: Option<[u8; 4]>| {
+            let mut w = TlvWriter::new();
+            w.push_u16(0x10, 11);
+            if let Some(d) = detail {
+                w.push_bytes(0x11, &d).unwrap();
+            }
+            start_failure(&parse_tlvs(&w.finish()).unwrap(), 0xe).unwrap()
+        };
+        let by_network = answer(Some([6, 0, 33, 0]));
+        assert!(by_network.starts_with("Refused by the network: the plan does not include this APN (cause 33;"), "{by_network}");
+        assert_eq!(answer(Some([3, 0, 0xd0, 0x07])), "WDS start failed: qmi=0xe call_end_reason=11 detail=3/2000");
+        assert_eq!(answer(None), "WDS start failed: qmi=0xe call_end_reason=11");
+        assert_eq!(start_failure(&[], 0xe), None);
     }
 
     #[test]

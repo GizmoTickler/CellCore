@@ -1348,6 +1348,8 @@ pub async fn post_network_lan(State(ctx): State<HttpCtx>, Json(body): Json<Netwo
                     return resp;
                 }
             }
+            // The running session takes it over: default route, and segment size in the firewall.
+            crate::dataplane::request_native_firewall_heal();
             Json(serde_json::json!({ "status": "success" })).into_response()
         }
         NetworkMutateReq::Dns { enabled, nic, servers } => {

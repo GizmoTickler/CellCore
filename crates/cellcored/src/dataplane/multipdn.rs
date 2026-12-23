@@ -115,7 +115,7 @@ pub struct PdnSliceRuntime {
     pub route_table: u32,
     pub rule_priority: u32,
     pub vlan_up: bool,
-    /// `"connected" | "connecting" | "no_sim_or_rf" | "disabled" | "error"`
+    /// `"connected" | "connecting" | "no_sim_or_rf" | "refused" | "disabled" | "error"`
     pub bearer_state: String,
     pub ipv4: Option<String>,
     pub ipv6: Option<String>,
@@ -502,6 +502,7 @@ pub(crate) fn classify_qmi_bearer_error(err: &QmiError) -> (&'static str, String
         QmiError::Protocol { code } if matches!(*code, 0x000e | 0x0034 | 0x0036 | 0x0046) => {
             ("no_sim_or_rf", msg)
         }
+        QmiError::Io(raw) if raw.starts_with("Refused by the network") => ("refused", raw.clone()),
         QmiError::Io(raw) => {
             let lower = raw.to_ascii_lowercase();
             if lower.contains("call_end_reason")
@@ -1371,6 +1372,8 @@ mod tests {
             .0,
             "no_sim_or_rf"
         );
+        let no = "Refused by the network: the plan does not include this APN (cause 33)";
+        assert_eq!(classify_qmi_bearer_error(&QmiError::Io(no.into())), ("refused", no.to_string()));
         assert_eq!(
             classify_qmi_bearer_error(&QmiError::Malformed("bad tlv".into())).0,
             "error"

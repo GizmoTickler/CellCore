@@ -43,7 +43,7 @@
 - **IP passthrough:** works while the device's address is still to be learned; its replies used to end at the gateway. The setup guide switches the data session to CellCore, which passthrough needs, and offers IPv4 translation for the routed layout, where it works. In coexist mode the page says which settings have no effect.
 - **IPv6 from the internet to a LAN device:** new firewall direction `wan_forward`. Give the last four groups of the device's address and the rule survives a new network from the carrier. Rules that open the gateway's own SSH, 80 or 443 to the internet never worked; the page says so.
 - **DNS:** servers you set apply to IPv6 too. The carrier's IPv6 servers are no longer announced beside them.
-- **MTU override** stays after a reconnect. **IPv4 translation "Always"** really carries the traffic when the carrier also gives IPv4. **Upload queue:** a fixed limit is no longer cut to 150 Mbps, and an ECN change applies at once.
+- **MTU override** stays after a reconnect, and a change reaches the default route and the TCP segment size at once. **IPv4 translation "Always"** really carries the traffic when the carrier also gives IPv4. Web pages load through the translation, "Auto" included: the modem's hardware offload took the replies of every established connection, so only ping worked. **Upload queue:** a fixed limit is no longer cut to 150 Mbps, and an ECN change applies at once.
 - **Interfaces:** only actions that work are offered, and "Reconnect" replaces a "Renew" that did nothing. Routes show source, MTU and origin, and the routing rules are listed. A LAN interface name that does not exist is refused.
 - **Two-step verification:** new recovery codes (`POST /api/v1/auth/totp/recovery-codes`), with a warning when two or fewer are left.
 - **Updates without internet:** install a signed release file from the console (`POST /api/v1/system/ota/bundle`, then `action: "upgradeBundle"`). **Uploaded firmware packages** can be deleted.
@@ -66,6 +66,7 @@
 - **Tunnel servers with IPv4 and IPv6 addresses:** WARP and WireGuard use one this gateway has a route to.
 - **Antenna Aim sound on iPhones:** starts in the tap, plays with the mute switch on, and comes back after a call. **gNB number:** outside T-Mobile US the 22-bit reading is shown as well.
 - **API:** requests that replace a whole configuration (`PUT` on `/api/v1/dataplane/firewall`, `lan`, `clat`, `shaper` and `slices`) are refused when a setting is missing or unknown. They used to put everything not named back to its default.
+- **A data session the network refuses** (a VLAN slice, for example) says why: APN not in the plan, one session per APN, and so on. It used to read "No SIM or signal".
 - **After an update from a file,** the next update from the feed removes the web files it replaces.
 
 ## 6.1.1 — A Realistic Download Limit

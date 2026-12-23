@@ -793,6 +793,17 @@ pub fn render_nft_ruleset(cfg: &FirewallConfig, rt: ApplyRuntimeContext) -> Stri
     }
     out.push_str("    }\n\n");
 
+    // The modem's own offload program follows connection tracking. It takes the translator's
+    // address for a LAN device and moves the replies of every established connection into
+    // hardware, past the translator: ping works, no web page loads. Untracked, it never sees them.
+    if let Some(clat_v6) = rt.active_clat_v6 {
+        for (hook, side) in [("prerouting", "daddr"), ("output", "saddr")] {
+            out.push_str(&format!(
+                "    chain clat_{hook} {{\n        type filter hook {hook} priority raw; policy accept;\n        ip6 {side} {clat_v6} notrack comment \"cellcore:clat-untracked\"\n    }}\n\n"
+            ));
+        }
+    }
+
     // ── output chain ─────────────────────────────────────────────────────────
     out.push_str("    chain output {\n");
     out.push_str("        type filter hook output priority 0; policy accept;\n");
@@ -1613,6 +1624,9 @@ mod tests {
             2,
             "CLAT kernel suppress must appear in both input and forward chains"
         );
+        assert!(nft_rt.contains(&format!("hook prerouting priority raw; policy accept;\n        ip6 daddr {clat_v6} notrack")));
+        assert!(nft_rt.contains(&format!("hook output priority raw; policy accept;\n        ip6 saddr {clat_v6} notrack")));
+        assert!(!nft_ippt.contains("notrack"));
         assert!(nft_rt.contains(
             "oifname { \"wg0\", \"wg3\" } meta nfproto ipv4 masquerade comment \"cellcore:wg-masquerade\""
         ));

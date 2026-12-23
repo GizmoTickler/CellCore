@@ -1972,6 +1972,10 @@ async fn run_clat_session(
                     if n == 0 {
                         break;
                     }
+                    // The kernel's own IPv6 chatter on the new interface is not for translation.
+                    if tun_buf[0] >> 4 == 6 {
+                        continue;
+                    }
                     match translate_v4_to_v6(&tun_buf[..n as usize], clat_v6, nat64_prefix) {
                         Ok(v6_pkt) if v6_pkt.len() >= 40 => {
                             let mut dst: libc::sockaddr_in6 = unsafe { mem::zeroed() };
