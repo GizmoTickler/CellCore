@@ -1825,6 +1825,7 @@ pub async fn poll_phy_telemetry(app: &crate::state::AppState) -> Result<PhyDiagn
         );
     }
     crate::obs::events::on_phy_diagnostics(&phy);
+    crate::dataplane::phy_capacity::note_phy_reading(app.has_live_wan_traffic().await);
     *app.phy_diag.write().await = phy.clone();
     app.phy_diag_updated_ms
         .store(crate::state::mono_ms(), Ordering::Release);
@@ -1893,6 +1894,7 @@ pub async fn read_tuning_snapshot(app: &crate::state::AppState) -> Result<(Radio
         );
     }
     crate::obs::events::on_phy_diagnostics(&phy);
+    crate::dataplane::phy_capacity::note_phy_reading(app.has_live_wan_traffic().await);
     *app.phy_diag.write().await = phy.clone();
     app.phy_diag_updated_ms
         .store(crate::state::mono_ms(), Ordering::Release);

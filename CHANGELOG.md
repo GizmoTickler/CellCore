@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Download limit while data flows:** no longer worked out from a modulation reading taken while the link was idle, and never shown below the speed the link carries at that moment.
+
 ## 6.1.1 — A Realistic Download Limit
 
 - **Download limit of the radio link (`dataplane/phy_capacity.rs`):** no longer doubles when the modem wakes its two resting antennas. The estimate (`dlPhyCeilingMbps`, `dl_phy_ceiling_mbps`) uses the layers the modem reports for each carrier, and the number of antennas only when it reports none.

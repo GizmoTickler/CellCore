@@ -1135,13 +1135,31 @@ pub fn compute_phy_capacity_with_diag(
     )
 }
 
+/// Data was flowing when the modem's modulation was last read.
+static MCS_READ_UNDER_LOAD: AtomicBool = AtomicBool::new(false);
+
+/// Called with each new `PhyDiagnostics` reading.
+pub fn note_phy_reading(live_wan_traffic: bool) {
+    MCS_READ_UNDER_LOAD.store(live_wan_traffic, Ordering::Release);
+}
+
+/// While data flows, the modulation of an idle moment (small grants, robust
+/// coding) says nothing about the link: leave it to the signal quality.
+fn drop_idle_dl_mcs(phy: &mut PhyDiagnostics, live_wan_traffic: bool, read_under_load: bool) {
+    if live_wan_traffic && !read_under_load {
+        phy.nr5g_dl_mcs = None;
+    }
+}
+
 /// Synthesize the current `PhyCapacitySnapshot` directly from cached `AppState`
 /// and `dataplane::current_snapshot()` (zero AT commands or subprocess forks).
 pub async fn current_phy_capacity(app: &AppState) -> PhyCapacitySnapshot {
     let dp = crate::dataplane::current_snapshot().await;
-    let phy = app.phy_diag.read().await.clone();
+    let mut phy = app.phy_diag.read().await.clone();
     let dsp = app.dsp_telemetry.read().await.clone();
     let live_wan_traffic = app.has_live_wan_traffic().await;
+    drop_idle_dl_mcs(&mut phy, live_wan_traffic, MCS_READ_UNDER_LOAD.load(Ordering::Acquire));
+    let carried_mbps = app.traffic.read().await.history.back().map_or(0.0, |p| p.rx_bps as f64 / 1e6);
     let tx_rx_in_traffic = if live_wan_traffic {
         Some(true)
     } else {
@@ -1153,7 +1171,7 @@ pub async fn current_phy_capacity(app: &AppState) -> PhyCapacitySnapshot {
     // Borrowed, not cloned, and taken last: nothing below awaits.
     let modem = app.modem.read().await;
     let mut tracker = PHY_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
-    compute_with_tracker_tx_rx(
+    let mut cap = compute_with_tracker_tx_rx(
         &modem,
         &dp,
         Some(&phy),
@@ -1163,7 +1181,12 @@ pub async fn current_phy_capacity(app: &AppState) -> PhyCapacitySnapshot {
         pct,
         &mut tracker,
         Instant::now(),
-    )
+    );
+    // A limit below what the link carries right now cannot be right.
+    if cap.is_estimate {
+        cap.dl_phy_ceiling_mbps = cap.dl_phy_ceiling_mbps.max(round1(carried_mbps));
+    }
+    cap
 }
 
 /// Append the 6 PHY capacity & hardware offload keys to `r10-modem-ctl status` output.
@@ -2055,6 +2078,36 @@ mod tests {
         };
         let cap_idle = compute_with_tracker(&m, &dp, Some(&phy_idle), None, "ipav5", None, &mut tr, now);
         assert_eq!(cap_idle.rrc_state, "IDLE_CAMPED");
+    }
+
+    #[test]
+    fn an_idle_modulation_reading_does_not_limit_a_busy_link() {
+        let mcs15 = McsDetail { mcs: 15, mod_order: 2, modulation: "64QAM".into() };
+        let read = |live, under_load| {
+            let mut phy = PhyDiagnostics { nr5g_dl_mcs: Some(mcs15.clone()), ..Default::default() };
+            drop_idle_dl_mcs(&mut phy, live, under_load);
+            phy.nr5g_dl_mcs.map(|m| m.mcs)
+        };
+        assert_eq!(read(true, false), None, "read while idle, used under load");
+        assert_eq!(read(true, true), Some(15), "really low under load: counts");
+        assert_eq!(read(false, false), Some(15));
+        let m = nr_sa_modem("n41", "TDD", 100.0, 23.0, 2);
+        let ceiling = |mcs| {
+            let phy = PhyDiagnostics { nr5g_dl_mcs: mcs, ..Default::default() };
+            compute_with_tracker_tx_rx(&m, &DataplaneSnapshot::default(), Some(&phy), None, Some(true), "ipav5", None, &mut PhyCapacityTracker::default(), Instant::now()).dl_phy_ceiling_mbps
+        };
+        assert!(ceiling(None) > 1.3 * ceiling(Some(mcs15.clone())));
+    }
+
+    #[tokio::test]
+    async fn the_limit_is_never_below_what_the_link_carries() {
+        let sbx = crate::paths::TestSandbox::new("phy-floor");
+        let app = AppState::for_tests(sbx.root.clone(), crate::auth::AuthStore::new(sbx.root.join("sessions")));
+        *app.modem.write().await = nr_sa_modem("n41", "TDD", 20.0, 10.0, 1);
+        let before = current_phy_capacity(&app).await.dl_phy_ceiling_mbps;
+        assert!(before > 0.0 && before < 900.0, "{before}");
+        app.traffic.write().await.history.push_back(crate::state::TrafficHistoryPoint { ts: 1, rx_bps: 900_000_000, tx_bps: 0 });
+        assert_eq!(current_phy_capacity(&app).await.dl_phy_ceiling_mbps, 900.0);
     }
 
     #[test]
