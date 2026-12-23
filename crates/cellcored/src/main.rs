@@ -497,6 +497,7 @@ async fn async_main() {
         radio_lock: Default::default(),
         cell_lock_bypassed: Arc::new(std::sync::atomic::AtomicBool::new(init_bypassed)),
         cell_lock_bypass_reason: Arc::new(std::sync::atomic::AtomicU8::new(init_bypass_reason.to_u8())),
+        aim_viewers: Arc::default(),
         recovery_in_progress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         https_redirect_cached: Arc::new(std::sync::atomic::AtomicBool::new(initial_https_redirect)),
         hb_rf_ms: Arc::new(std::sync::atomic::AtomicU64::new(init_hb)),
@@ -553,7 +554,7 @@ async fn async_main() {
             for err in &wg_errs {
                 boot_app.push_daemon_log(format!("WireGuard boot reconcile warning: {err}"));
             }
-            qmi::loc::ensure_started_from_settings(&boot_app).await;
+            tokio::spawn(qmi::loc::keep_running(boot_app.clone()));
             if !wg_errs.is_empty() {
                 let mut wait = 15;
                 loop {

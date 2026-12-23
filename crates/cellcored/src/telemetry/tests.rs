@@ -1196,7 +1196,7 @@ use crate::{
         );
 
         // Simulate escape committed
-        tr.saved_mode_pref = Some("NR5G".into());
+        tr.saved = Some(BandEscape { active: true, mode_pref: "NR5G".into(), ..Default::default() });
         tr.unregistered_since = None;
 
         // Still in failover -> never restore yet

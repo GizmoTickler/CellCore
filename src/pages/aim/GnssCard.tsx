@@ -43,6 +43,10 @@ export function GnssCard() {
       const updated = await setGnssConfig({ enabled: nextEnabled, autoSyncOrigin: nextAutoSync });
       qc.setQueryData(["cellular-gnss"], updated);
       if (nextAutoSync) void qc.invalidateQueries({ queryKey: ["tower-finder"] });
+      if (nextEnabled && updated.startError) {
+        push("GNSS is on, but the receiver did not start", "error", `${updated.startError}. The gateway tries again every minute.`);
+        return;
+      }
       push(
         nextEnabled ? "GNSS receiver updated" : "GNSS receiver disabled",
         "success",
@@ -55,6 +59,7 @@ export function GnssCard() {
     }
   }
 
+  const altitude = d?.altitudeMslM ?? d?.altitudeWrtEllipsoidM;
   const coords = d?.redacted
     ? "Redacted"
     : d?.latitude != null && d?.longitude != null
@@ -99,6 +104,12 @@ export function GnssCard() {
     >
       <QueryErrorBanner title="GNSS telemetry unavailable" error={gnssQ.error} onRetry={() => void gnssQ.refetch()} className="mb-3" />
 
+      {enabled && d?.startError && (
+        <p className="mb-3 rounded-xl border border-warn/50 bg-warn-soft px-3 py-2 text-xs text-warn-ink">
+          The receiver is not running: {d.startError}. The gateway tries again every minute.
+        </p>
+      )}
+
       <div className="mb-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
         <div className="rounded-xl border border-rule bg-raised/60 px-3 py-2.5">
           <Switch
@@ -131,9 +142,9 @@ export function GnssCard() {
         </div>
         <MetricTile
           label="Altitude"
-          value={d?.altitudeWrtEllipsoidM != null ? d.altitudeWrtEllipsoidM.toFixed(1) : NO_DATA}
-          unit={d?.altitudeWrtEllipsoidM != null ? "m" : undefined}
-          hint="Ellipsoid"
+          value={altitude != null ? altitude.toFixed(1) : NO_DATA}
+          unit={altitude != null ? "m" : undefined}
+          hint={d?.altitudeMslM != null ? "Above sea level" : altitude != null ? "Above the ellipsoid" : undefined}
         />
         <MetricTile
           label="Horiz. Unc."

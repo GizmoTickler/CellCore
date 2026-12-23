@@ -105,6 +105,8 @@ export interface GnssConstellationCount {
 }
 
 export interface GnssStatusResponse {
+  /** Why the receiver is not running although it is on. */
+  startError?: string;
   status: string;
   supported: boolean;
   serviceAvailable: boolean;
@@ -116,6 +118,7 @@ export interface GnssStatusResponse {
   longitude?: number;
   horUncCircularM?: number;
   altitudeWrtEllipsoidM?: number;
+  altitudeMslM?: number;
   speedHorizontalMps?: number;
   headingDeg?: number;
   timestampUtcMs?: number;

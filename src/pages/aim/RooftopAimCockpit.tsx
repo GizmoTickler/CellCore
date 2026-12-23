@@ -31,7 +31,9 @@ import { AimPolarCompass, type AzimuthSample } from "./AimPolarCompass";
 import { AimSightlineMap } from "./AimSightlineMap";
 import { normalizeDeg, useAimCompass } from "./use-aim-compass";
 
-type CockpitView = "compass" | "sightline" | "scope";
+const NO_MARKS: AzimuthSample[] = [];
+
+export type CockpitView = "compass" | "sightline" | "scope";
 
 function meanOf(arr: (number | null)[] | undefined): number | null {
   if (!arr) return null;
@@ -41,7 +43,9 @@ function meanOf(arr: (number | null)[] | undefined): number | null {
 }
 
 export function RooftopAimCockpit({
-  align,
+  align: lastAlign,
+  keepAwake,
+  initialView,
   targetBearingDeg,
   selectedTowerId,
   onSelectTower,
@@ -51,6 +55,8 @@ export function RooftopAimCockpit({
   onOpenGnss,
 }: {
   align: AntennaAlignState | null;
+  keepAwake: boolean;
+  initialView: CockpitView;
   targetBearingDeg: number | null;
   selectedTowerId?: string | null;
   onSelectTower?: (id: string) => void;
@@ -59,6 +65,9 @@ export function RooftopAimCockpit({
   onOpenTools?: () => void;
   onOpenGnss?: () => void;
 }) {
+  // Once the fast readings stop, their last values are old: use the regular ones instead.
+  const align = lastAlign?.active ? lastAlign : null;
+  const samples: AzimuthSample[] = lastAlign?.marks ?? NO_MARKS;
   const modem = useWsStore((s) => s.modem);
   const wsStale = useWsStore((s) => s.status !== "connected" || s.stale);
   const signalHistory = useWsStore((s) => s.signalHistory);
@@ -67,21 +76,14 @@ export function RooftopAimCockpit({
 
   const { headingDeg, compassSource, enableCompass, setManualHeading } = useAimCompass();
 
-  const [view, setView] = useState<CockpitView>("compass");
+  const [view, setView] = useState<CockpitView>(initialView);
   const [sunlight, setSunlight] = useState(false);
   const [audioMode, setAudioMode] = useState<AimAudioMode>("composite");
   const [audioArmed, setAudioArmed] = useState(false);
   const [haptics, setHaptics] = useState(true);
   const [wakeOn, setWakeOn] = useState(false);
-  const [samples, setSamples] = useState<AzimuthSample[]>(() => align?.marks ?? []);
   const [peakScore, setPeakScore] = useState(0);
-
-  // Sync persisted daemon azimuth marks across page reloads.
-  useEffect(() => {
-    if (Array.isArray(align?.marks)) {
-      setSamples(align.marks);
-    }
-  }, [align?.marks]);
+  useEffect(() => setView(initialView), [initialView]);
   const [peakRsrp, setPeakRsrp] = useState<number | null>(null);
   const [peakSinr, setPeakSinr] = useState<number | null>(null);
   const [peakDeg, setPeakDeg] = useState<number | null>(null);
@@ -175,7 +177,7 @@ export function RooftopAimCockpit({
     try {
       const res = await controlAntennaAlign({
         active: true,
-        keepAwake: true,
+        keepAwake,
         markAzimuthDeg: actualDeg,
         markScore: score,
       });
@@ -201,7 +203,6 @@ export function RooftopAimCockpit({
     setPeakRsrp(null);
     setPeakSinr(null);
     setPeakDeg(null);
-    setSamples([]);
     await onResetPeaks();
   }
 
@@ -212,9 +213,9 @@ export function RooftopAimCockpit({
       {/* Row 1: Compact Rooftop Control Bar */}
       <div className="flex flex-wrap items-center justify-between gap-1">
         <div className="flex items-center gap-1">
-          {wsStale && (
+          {(wsStale || !align) && (
             <StatusPill tone="warn" dot>
-              Stale
+              {wsStale ? "Stale" : "Slow"}
             </StatusPill>
           )}
           <button

@@ -3,15 +3,16 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Clock, ShieldAlert, ShieldCheck, TimerReset } from "lucide-react";
 import { MetricTile, StatusPill, StudioCard } from "@/components/shell/OrbitalPrimitives";
 import { QueryErrorBanner, Switch } from "@/components/ui";
-import { applyCellLock, getCellLock, getRadioRevert } from "@/lib/api";
+import { applyCellLock, getCellLock } from "@/lib/api";
 import { NO_DATA } from "@/lib/format";
-import { DEFAULT_CONFIRM_SECS, parseStatus } from "@/lib/radio-trial";
+import { useRevertStore } from "@/stores/revert-store";
 import { useToastStore } from "@/stores/toast-store";
 
 interface CellLockScheduleResp {
   lteRaw?: string;
   nr5gRaw?: string;
   bypassed?: boolean;
+  inForce?: boolean;
   cellLockDeadmanEnabled?: boolean;
   cellLockDeadmanSecs?: number;
   schedule?: {
@@ -20,6 +21,7 @@ interface CellLockScheduleResp {
     endTime?: string;
     lteLock?: string;
     nr5gLock?: string;
+    nrArfcnLock?: string[];
     ltePersist?: boolean;
     nr5gPersist?: boolean;
     deadmanEnabled?: boolean;
@@ -48,12 +50,6 @@ export function ScheduledLocksPanel({ onOpenLockSheet }: { onOpenLockSheet?: () 
     staleTime: 15_000,
   });
 
-  const revertQ = useQuery({
-    queryKey: ["cellular-revert"],
-    queryFn: () => getRadioRevert<Record<string, unknown>>(),
-    staleTime: 15_000,
-  });
-
   const d = lockQ.data;
   const saved = {
     scheduleEnabled: d?.schedule?.enabled,
@@ -69,12 +65,18 @@ export function ScheduledLocksPanel({ onOpenLockSheet }: { onOpenLockSheet?: () 
   const deadmanSecs = draft.deadmanSecs ?? (saved.cellLockDeadmanSecs != null ? String(saved.cellLockDeadmanSecs) : "");
   const edit = (patch: SchedDraft) => setDraft((cur) => ({ ...cur, ...patch }));
 
-  const revertStatus = parseStatus(revertQ.data);
-  const defaultConfirm = revertStatus.defaultConfirmSecs ?? DEFAULT_CONFIRM_SECS;
-  const pending = revertStatus.pendingRevert ?? null;
-  const lastRevert = revertStatus.lastRevert ?? null;
+  // The same live state the keep-or-revert bar shows.
+  const defaultConfirm = useRevertStore((s) => s.defaultSecs);
+  const pending = useRevertStore((s) => s.pending);
+  const lastRevert = useRevertStore((s) => s.last);
   const sched = lockQ.data?.schedule;
   const bypassed = Boolean(lockQ.data?.bypassed ?? sched?.bypassed);
+  const channels = sched?.nrArfcnLock ?? [];
+  const nothingSaved = Boolean(sched) && !sched?.nr5gLock && !sched?.lteLock && channels.length === 0;
+  const neverRuns = schedEnabled && startTime !== "" && startTime === endTime;
+  // Saved is not the same as active: say which it is.
+  const lockHint = (saved: boolean, persist: boolean | undefined) =>
+    !saved ? undefined : bypassed ? "Lifted for now" : lockQ.data?.inForce === false ? "Waits for its schedule" : persist ? "Active · survives a restart" : "Active · ends with a restart";
 
   async function onSaveSchedule() {
     const secsNum = Math.round(Number(deadmanSecs));
@@ -133,13 +135,12 @@ export function ScheduledLocksPanel({ onOpenLockSheet }: { onOpenLockSheet?: () 
         )
       }
     >
-      {(lockQ.error || revertQ.error) && (
+      {lockQ.error && (
         <QueryErrorBanner
           title="Schedule / revert query error"
-          error={lockQ.error ?? revertQ.error}
+          error={lockQ.error}
           onRetry={() => {
             void lockQ.refetch();
-            void revertQ.refetch();
           }}
           className="mb-3"
         />
@@ -147,15 +148,15 @@ export function ScheduledLocksPanel({ onOpenLockSheet }: { onOpenLockSheet?: () 
 
       <div className="mb-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
         <MetricTile
-          label="NR5G Lock"
-          value={sched ? sched.nr5gLock || "Unlocked" : NO_DATA}
-          hint={sched ? (sched.nr5gPersist ? "Survives a restart" : "Lost at restart") : undefined}
+          label="5G lock"
+          value={sched ? sched.nr5gLock || (channels.length > 0 ? `Channel ${channels.join(", ")}` : "Unlocked") : NO_DATA}
+          hint={lockHint(Boolean(sched?.nr5gLock) || channels.length > 0, sched?.nr5gPersist || (!sched?.nr5gLock && channels.length > 0))}
           mono
         />
         <MetricTile
-          label="LTE Lock"
+          label="LTE lock"
           value={sched ? sched.lteLock || "Unlocked" : NO_DATA}
-          hint={sched ? (sched.ltePersist ? "Survives a restart" : "Lost at restart") : undefined}
+          hint={lockHint(Boolean(sched?.lteLock), sched?.ltePersist)}
           mono
         />
         <MetricTile
@@ -180,7 +181,7 @@ export function ScheduledLocksPanel({ onOpenLockSheet }: { onOpenLockSheet?: () 
             disabled={saving || !d}
             onChange={(v) => edit({ scheduleEnabled: v })}
             label="Scheduled Lock Window"
-            description="Only enforce saved PCI lock during the daily 24h window"
+            description="Hold the saved cell and channel locks only between these times"
           />
           <div className="grid grid-cols-2 gap-2">
             <label className="space-y-1 text-xs">
@@ -204,6 +205,10 @@ export function ScheduledLocksPanel({ onOpenLockSheet }: { onOpenLockSheet?: () 
               />
             </label>
           </div>
+          {neverRuns && <p className="text-xs text-bad-ink">Start and end are the same, so the schedule would never run.</p>}
+          {schedEnabled && nothingSaved && (
+            <p className="text-xs text-warn-ink">No lock is saved yet, so the schedule has nothing to switch on. Set a cell or channel lock first.</p>
+          )}
         </div>
 
         <div className="space-y-2.5 rounded-xl border border-rule bg-raised/60 p-3">
@@ -232,11 +237,11 @@ export function ScheduledLocksPanel({ onOpenLockSheet }: { onOpenLockSheet?: () 
       <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-1.5 text-xs text-muted">
           <ShieldCheck className="h-3.5 w-3.5 text-good" aria-hidden />
-          <span>Daemon writes keep-or-revert snapshot before every radio mutation.</span>
+          <span>Setting or removing a lock is on trial until you keep it. The schedule and the auto-release act without one.</span>
         </div>
         <button
           type="button"
-          disabled={saving || !d || Object.keys(draft).length === 0}
+          disabled={saving || !d || neverRuns || Object.keys(draft).length === 0}
           onClick={() => void onSaveSchedule()}
           className="og-btn og-btn-primary og-btn-sm"
         >

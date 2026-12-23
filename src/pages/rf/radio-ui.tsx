@@ -9,7 +9,11 @@ import { useToastStore } from "@/stores/toast-store";
 /** Toast for a radio change that did not go through, worded for what the daemon answered. */
 export function pushRadioError(fallbackTitle: string, e: unknown) {
   const push = useToastStore.getState().push;
-  if (e instanceof ApiError) {
+  if (e instanceof ApiError && e.data?.applied === true) {
+    // The radio took the change; only what comes after it failed. The trial still runs.
+    ingestRadioChange(e.data);
+    push("The change is active, but not everything went through", "error", e.message);
+  } else if (e instanceof ApiError) {
     const t = radioChangeError(e.status, e.message, e.data);
     push(t.kind === "other" ? fallbackTitle : t.title, "error", t.detail);
   } else {

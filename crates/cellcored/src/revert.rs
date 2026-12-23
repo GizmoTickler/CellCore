@@ -750,7 +750,10 @@ async fn revert_cell_lock(app: &AppState, trial: &Trial<CellLockSnapshot>) -> Re
         || (trial.partial && (!trial.previous.nr_arfcn.is_empty() || !trial.applied.nr_arfcn.is_empty()))
     {
         match crate::radio_tuning::write_nr_arfcn_lock(app, &trial.previous.nr_arfcn, Priority::Interactive).await {
-            Ok(()) => done.push("5G ARFCN lock".to_string()),
+            Ok(()) => {
+                crate::radio_tuning::remember_nr_arfcn_lock(app, &trial.previous.nr_arfcn).await;
+                done.push("5G ARFCN lock".to_string());
+            }
             Err(e) => return Reverted::Failed(format!("restoring the 5G ARFCN lock failed: {e}")),
         }
     }

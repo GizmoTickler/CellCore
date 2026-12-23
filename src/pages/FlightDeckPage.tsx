@@ -238,7 +238,7 @@ export function FlightDeckPage() {
                     : "bad"
                 : "good"
             }
-            hint={pulse ? `Cell Lock: ${pulse.cellLock.active ? (pulse.cellLock.bypassed ? "Bypassed" : "Active") : "Off"}` : undefined}
+            hint={pulse ? `Cell Lock: ${pulse.cellLock.bypassed ? "Bypassed" : pulse.cellLock.active ? "Active" : pulse.cellLock.saved ? "Off until its schedule" : "Off"}` : undefined}
           />
         </div>
         {Array.isArray(health?.checks) && health.checks.length > 0 && (

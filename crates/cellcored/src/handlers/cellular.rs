@@ -52,12 +52,20 @@ pub async fn get_capabilities(State(ctx): State<HttpCtx>, who: Option<axum::Exte
     let at_port = crate::hal::probe_at_port();
     let supports_ab_slots = crate::firmware_ab::is_abctl_available();
     let supports_pdc_mbn = ext.updated_at_ms > 0 || crate::dataplane::is_native_mode();
+    // Not reported over QMI yet: what the modem answered for its band settings.
+    let known = |list: Vec<u16>, rat| {
+        if list.is_empty() {
+            super::modem_band_set(&super::reported_bands(&ctx.app), rat).iter().filter_map(|b| b.parse().ok()).collect()
+        } else {
+            list
+        }
+    };
     let caps = hal.capabilities(
         &model,
         &firmware_rev,
         &imei,
-        ext.supported_lte_bands,
-        ext.supported_nr5g_bands,
+        known(ext.supported_lte_bands, super::BandRat::Lte),
+        known(ext.supported_nr5g_bands, super::BandRat::SaNr5g),
         supports_pdc_mbn,
         supports_ab_slots,
         at_port,

@@ -199,6 +199,22 @@ pub(super) async fn handle_ws_socket(state: AppState, socket: WebSocket, token: 
     ws_pump(state, socket, token, rx).await;
 }
 
+/// One connection's request for fast radio readings; given back when it says so or goes away.
+struct AimViewer(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl AimViewer {
+    fn new(state: &AppState) -> Self {
+        state.aim_viewers.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        AimViewer(state.aim_viewers.clone())
+    }
+}
+
+impl Drop for AimViewer {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 /// The per-connection loop, generic over the socket so tests can drive it
 /// with an in-memory sink/stream.
 pub(super) async fn ws_pump<S>(
@@ -217,6 +233,7 @@ pub(super) async fn ws_pump<S>(
     ping_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ping_check.tick().await;
     let mut last_pong = tokio::time::Instant::now();
+    let mut aiming: Option<AimViewer> = None;
 
     // Immediate initial burst from cached state (RF snapshot, traffic,
     // vitals, last ping), and a wake-up of the RF loop so a fresh snapshot
@@ -280,12 +297,14 @@ pub(super) async fn ws_pump<S>(
                             && v.get("action").and_then(|a| a.as_str()) == Some("set_fast_rf")
                         {
                             let en = v.get("enabled").and_then(|b| b.as_bool()).unwrap_or(false);
+                            aiming = en.then(|| aiming.take().unwrap_or_else(|| AimViewer::new(&state)));
                             let snap = {
                                 let mut a = state.antenna_align.write().await;
-                                a.active = en;
                                 if en {
+                                    a.active = true;
                                     a.expires_at = crate::auth::now_secs() + 300;
-                                } else {
+                                } else if state.aim_viewers.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                                    a.active = false;
                                     a.keep_awake = false;
                                 }
                                 a.clone()

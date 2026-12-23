@@ -8,9 +8,38 @@ import {
   getFirmwareAbStatus,
   revertDataplaneFirewall,
 } from "@/lib/api";
-import { trialSubject } from "@/lib/radio-trial";
+import {
+  formatCountdown,
+  linkDownKeepText,
+  phaseWaits,
+  secondsLeft,
+  trialDeadlineMs,
+  trialPhase,
+  trialSubject,
+  unverifiedText,
+  waitingText,
+  type PendingRevert,
+} from "@/lib/radio-trial";
 import { useRevertStore } from "@/stores/revert-store";
 import { useToastStore } from "@/stores/toast-store";
+
+/** What the bar says about the radio change on trial, for where the trial stands. */
+function describeTrial(p: PendingRevert, left: number) {
+  const phase = trialPhase(p, left);
+  const subject = trialSubject(p.what);
+  const unverified = unverifiedText(p);
+  if (phaseWaits(phase)) return { phase, ...waitingText(phase, subject, left), clock: "", unverified };
+  if (phase === "retrying")
+    return {
+      phase,
+      title: `The previous ${subject} could not be restored yet`,
+      detail: `${p.lastError ? `${p.lastError}. ` : ""}Attempt ${p.attempts} failed; the gateway keeps trying.`,
+      clock: left > 0 ? `next try in ${formatCountdown(left)}` : "trying now",
+      unverified,
+    };
+  if (phase === "due") return { phase, title: `Restoring the previous ${subject}…`, detail: "", clock: "", unverified };
+  return { phase, title: `New ${subject} on trial`, detail: "", clock: `${formatCountdown(left)} until the previous ones return`, unverified };
+}
 
 /**
  * Single unified translucent amber top banner directly under the Floating Omnibar.
@@ -71,9 +100,8 @@ export function CommitConfirmBanner() {
 
   if (!hasAny) return null;
 
-  const radioRemSecs = radioPending
-    ? Math.max(0, Math.round((radioPending.remainingSecs ?? 0) - (now - radioReceivedAt) / 1000))
-    : 0;
+  const radioLeft = radioPending ? secondsLeft(trialDeadlineMs(radioPending, radioReceivedAt), now) : 0;
+  const radio = radioPending ? describeTrial(radioPending, radioLeft) : null;
 
   async function invalidateSettled() {
     for (const queryKey of [
@@ -155,15 +183,15 @@ export function CommitConfirmBanner() {
       aria-live="polite"
       className="og-glass mx-auto mt-2 flex max-w-[1600px] flex-col gap-2 rounded-2xl border-warn/50 bg-warn-soft px-4 py-2.5 text-xs text-warn-ink"
     >
-      {radioPending && (
+      {radioPending && radio && (
         <div className="space-y-1.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 font-medium">
               <AlertTriangle className="h-4 w-4 shrink-0 text-warn" aria-hidden />
-              <span className="text-ink">{trialSubject(radioPending.what)} pending confirmation</span>
-              <span className="tabular font-mono text-warn-ink">({radioRemSecs}s remaining)</span>
+              <span className="text-ink">{radio.title}</span>
+              {radio.clock && <span className="tabular font-mono text-warn-ink">{radio.clock}</span>}
             </div>
-            <div className="flex items-center gap-1.5">
+            {radio.phase !== "reverting" && <div className="flex items-center gap-1.5">
               {radioKeepBlocked ? (
                 <button
                   type="button"
@@ -194,11 +222,13 @@ export function CommitConfirmBanner() {
                 <RotateCcw className="h-3.5 w-3.5" aria-hidden />
                 Revert Now
               </button>
-            </div>
+            </div>}
           </div>
+          {radio.detail && <p className="text-[11px]">{radio.detail}</p>}
+          {radio.unverified && <p className="text-[11px]">{radio.unverified}</p>}
           {radioKeepBlocked && (
             <div className="rounded-lg border border-bad/40 bg-bad-soft px-2.5 py-1.5 text-[11px] text-bad-ink">
-              Keep blocked: {radioKeepBlocked}
+              {linkDownKeepText(radioKeepBlocked, trialSubject(radioPending.what))}
             </div>
           )}
           {radioError && (

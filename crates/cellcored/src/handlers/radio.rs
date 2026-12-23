@@ -42,11 +42,16 @@ pub async fn get_bands(State(ctx): State<HttpCtx>) -> Response {
         let reported = [s(0), s(1), s(2), s(3)].join("\n");
         radio_cache(&ctx.app, |c| c.policy_band = Some(reported));
     }
+    // `null`, not an empty list, for what the modem did not answer: an empty list means "none".
+    let list = |i: usize, key: &str| {
+        res.get(i).and_then(|r| r.as_ref().ok()).filter(|r| r.ok).map(|r| parse_qnw_band_list(&r.body, key))
+    };
     let payload = serde_json::json!({
-        "lteBands": parse_qnw_band_list(s(1), "lte_band"),
-        "nsaNr5gBands": parse_qnw_band_list(s(2), "nsa_nr5g_band"),
-        "nr5gBands": parse_qnw_band_list(s(3), "nr5g_band"),
+        "lteBands": list(1, "lte_band"),
+        "nsaNr5gBands": list(2, "nsa_nr5g_band"),
+        "nr5gBands": list(3, "nr5g_band"),
         "policyRaw": s(0),
+        "widenedForFailover": crate::telemetry::widened_for_failover(),
     });
     if all_ok {
         radio_cache(&ctx.app, |c| {
@@ -990,16 +995,15 @@ pub async fn get_mode(State(ctx): State<HttpCtx>) -> Response {
         return err_resp(StatusCode::BAD_GATEWAY, "AT queue error");
     };
     let b = |i: usize| res.get(i).and_then(|r| r.as_ref().ok()).map(|r| r.body.as_str()).unwrap_or("");
+    // `null` for what the modem did not answer, so nobody takes it for "automatic".
     let mode_pref = b(0)
         .lines()
         .find_map(|l| l.split(',').nth(1))
-        .map(|s| s.trim().trim_matches('"').to_string())
-        .unwrap_or_else(|| "AUTO".into());
+        .map(|s| s.trim().trim_matches('"').to_string());
     let nr5g_disable = b(1)
         .lines()
         .find_map(|l| l.split(',').nth(1))
-        .and_then(|s| s.trim().parse::<i32>().ok())
-        .unwrap_or(0);
+        .and_then(|s| s.trim().parse::<i32>().ok());
     let cached_slot = ctx.app.modem.read().await.identity.sim_slot;
     let sim_slot = crate::telemetry::parse_quimslot_reply(b(2))
         .unwrap_or(if (1..=2).contains(&cached_slot) { cached_slot } else { 1 });
@@ -1412,11 +1416,16 @@ pub async fn get_cell_lock(State(ctx): State<HttpCtx>) -> Response {
         .app
         .cell_lock_bypassed
         .load(std::sync::atomic::Ordering::Acquire);
+    let reason = crate::state::CellLockBypassReason::from_u8(
+        ctx.app.cell_lock_bypass_reason.load(std::sync::atomic::Ordering::Acquire),
+    );
     Json(serde_json::json!({
         "lteRaw": lte_raw,
         "nr5gRaw": nr5g_raw,
         "saveCtrlRaw": save_ctrl_raw,
         "bypassed": bypassed,
+        "bypassReason": reason.as_str(),
+        "inForce": crate::profiles::cell_lock_in_force(&ctx.app, &s),
         "cellLockDeadmanEnabled": s.cell_lock_deadman_enabled,
         "cellLockDeadmanSecs": s.cell_lock_deadman_secs,
         "schedule": {
@@ -1425,6 +1434,7 @@ pub async fn get_cell_lock(State(ctx): State<HttpCtx>) -> Response {
             "endTime": s.cell_lock_end_time,
             "lteLock": s.cell_lock_lte,
             "nr5gLock": s.cell_lock_nr5g,
+            "nrArfcnLock": s.cell_lock_nr_arfcn,
             "ltePersist": s.cell_lock_lte_persist,
             "nr5gPersist": s.cell_lock_nr5g_persist,
             "deadmanEnabled": s.cell_lock_deadman_enabled,
@@ -1435,7 +1445,7 @@ pub async fn get_cell_lock(State(ctx): State<HttpCtx>) -> Response {
     .into_response()
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CellLockReq {
     rat: Option<String>,
@@ -1531,6 +1541,28 @@ pub fn validate_nr5g_lock(pci: i64, arfcn: i64, scs: i64, band: i64) -> Result<(
     Ok(())
 }
 
+impl RatQuery {
+    pub(crate) fn for_rat(rat: &str) -> Self {
+        RatQuery { rat: Some(rat.into()), ..Default::default() }
+    }
+}
+
+impl CellLockReq {
+    /// The request `cellctl lock set` stands for: the same checks, storage and trial rules as the console's.
+    pub(crate) fn from_cli(rat: &str, pci: i64, arfcn: i64, scs: Option<i64>, band: Option<i64>, persist: bool) -> Self {
+        let nr = rat == "nr5g";
+        CellLockReq {
+            rat: Some(rat.into()),
+            pci: Some(pci),
+            arfcn: Some(arfcn),
+            scs: nr.then(|| scs.unwrap_or(30)),
+            band: nr.then(|| band.unwrap_or(41)),
+            persist: Some(persist),
+            ..Default::default()
+        }
+    }
+}
+
 pub async fn post_cell_lock(State(ctx): State<HttpCtx>, Json(body): Json<CellLockReq>) -> Response {
     let _inv = ReadCacheInvalidateGuard(&ctx.app);
     if let Some(secs) = body.cell_lock_deadman_secs
@@ -1546,6 +1578,14 @@ pub async fn post_cell_lock(State(ctx): State<HttpCtx>, Json(body): Json<CellLoc
         for t in [&body.start_time, &body.end_time].into_iter().flatten() {
             if crate::profiles::parse_hhmm(t).is_none() {
                 return err_resp(StatusCode::BAD_REQUEST, "Times must be HH:MM (24 h)");
+            }
+        }
+        {
+            let s = ctx.app.settings.read().await;
+            let start = body.start_time.as_ref().unwrap_or(&s.cell_lock_start_time);
+            let end = body.end_time.as_ref().unwrap_or(&s.cell_lock_end_time);
+            if body.schedule_enabled == Some(true) && start == end {
+                return err_resp(StatusCode::BAD_REQUEST, "The lock schedule would never run: start and end are the same time");
             }
         }
         let (snap, dm_en, dm_secs) = {
@@ -1700,20 +1740,24 @@ pub async fn post_cell_lock(State(ctx): State<HttpCtx>, Json(body): Json<CellLoc
         .await;
     let saved = crate::state::save_json_atomic_async(SETTINGS_JSON_PATH, s.clone(), 0o600).await;
     let not_saved = saved.as_ref().err().map(|e| format!("; the lock was not saved to the settings either: {e}")).unwrap_or_default();
+    // `applied` and the trial go along: the radio is locked, whatever failed after that.
+    let applied_but = |status: StatusCode, error: String| {
+        (status, Json(serde_json::json!({ "status": "error", "error": error, "applied": true, "pendingRevert": &pending }))).into_response()
+    };
     match save_ctrl {
         Ok(r) if !r.ok => {
-            return err_resp(
+            return applied_but(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 format!("Cell lock applied, but the modem rejected save_ctrl (keeping it across reboots): {}{not_saved}", r.body.trim()),
             );
         }
         Err(e) => {
-            return err_resp(StatusCode::BAD_GATEWAY, format!("Cell lock applied, but save_ctrl was not confirmed by the modem: {e}{not_saved}"));
+            return applied_but(StatusCode::BAD_GATEWAY, format!("Cell lock applied, but save_ctrl was not confirmed by the modem: {e}{not_saved}"));
         }
         Ok(_) => {}
     }
     if let Err(e) = saved {
-        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("Cell lock applied, but the settings could not be saved: {e}"));
+        return applied_but(StatusCode::INTERNAL_SERVER_ERROR, format!("Cell lock applied, but the settings could not be saved: {e}"));
     }
     Json(serde_json::json!({
         "status": "success",
@@ -1725,7 +1769,7 @@ pub async fn post_cell_lock(State(ctx): State<HttpCtx>, Json(body): Json<CellLoc
     .into_response()
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RatQuery {
     pub(super) rat: Option<String>,
@@ -1983,6 +2027,11 @@ pub struct AlignReq {
     mark_azimuth_deg: Option<f64>,
     #[serde(default)]
     mark_score: Option<u8>,
+    /// Remove one azimuth mark by its id, or all of them. `resetPeaks` leaves the marks alone.
+    #[serde(default)]
+    delete_mark: Option<String>,
+    #[serde(default)]
+    clear_marks: bool,
 }
 
 pub async fn get_antenna_align(State(ctx): State<HttpCtx>) -> Response {
@@ -1993,8 +2042,12 @@ pub async fn get_antenna_align(State(ctx): State<HttpCtx>) -> Response {
 pub async fn post_antenna_align(State(ctx): State<HttpCtx>, Json(body): Json<AlignReq>) -> Response {
     let snap = {
         let mut a = ctx.app.antenna_align.write().await;
-        a.active = body.active;
-        if body.active {
+        // Someone who leaves does not switch it off for the others still aiming.
+        let others = !body.active && ctx.app.aim_viewers.load(std::sync::atomic::Ordering::Acquire) > 0;
+        a.active = body.active || (others && a.active);
+        if others {
+            // keep-awake stays as the remaining viewer set it
+        } else if body.active {
             a.expires_at = now_secs() + 300;
             if let Some(ka) = body.keep_awake {
                 a.keep_awake = ka;
@@ -2008,7 +2061,6 @@ pub async fn post_antenna_align(State(ctx): State<HttpCtx>, Json(body): Json<Ali
             a.peak_mean_rsrp = None;
             a.peak_mean_sinr = None;
             a.samples = 0;
-            a.marks.clear();
         } else if let Some(ch) = body.reset_chain
             && (ch as usize) < 4
         {
@@ -2019,6 +2071,11 @@ pub async fn post_antenna_align(State(ctx): State<HttpCtx>, Json(body): Json<Ali
             if idx < a.peak_sinr.len() {
                 a.peak_sinr[idx] = a.sinr.get(idx).copied().flatten();
             }
+        }
+        if body.clear_marks {
+            a.marks.clear();
+        } else if let Some(id) = &body.delete_mark {
+            a.marks.retain(|m| m.id != *id);
         }
         if let Some(deg_raw) = body.mark_azimuth_deg
             && deg_raw.is_finite()
@@ -2031,7 +2088,8 @@ pub async fn post_antenna_align(State(ctx): State<HttpCtx>, Json(body): Json<Ali
             let mean_sinr = (!sinr_vals.is_empty())
                 .then(|| (sinr_vals.iter().sum::<f64>() / sinr_vals.len() as f64 * 10.0).round() / 10.0);
             let ts = now_secs();
-            let id = format!("{ts}-{}", a.marks.len());
+            static MARK_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let id = format!("{ts}-{}", MARK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
             a.marks.push(crate::state::AzimuthMark {
                 id,
                 deg,

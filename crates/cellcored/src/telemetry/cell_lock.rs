@@ -202,7 +202,48 @@ pub(super) async fn check_saved_cell_lock_present(state: &AppState, cfg: &crate:
             return Some(false);
         }
     }
+    // A failover escape holds the channel lock off on purpose and brings it back itself.
+    if !cfg.cell_lock_nr_arfcn.is_empty() && !super::widened_for_failover() {
+        let live = crate::radio_tuning::read_live_nr_arfcn_lock(state).await?;
+        return Some(!live.is_empty());
+    }
     Some(true)
+}
+
+/// A lock saved without "keep after a restart" that the modem no longer holds is over: forget it.
+/// Kept, it would read as active, and the dead-man's re-probe could even bring it back.
+pub(super) async fn forget_ended_cell_locks(state: &AppState, cfg: &crate::state::DaemonSettings) {
+    let mut ended = Vec::new();
+    for (key, lock, persist) in [
+        ("common/5g", &cfg.cell_lock_nr5g, cfg.cell_lock_nr5g_persist),
+        ("common/4g", &cfg.cell_lock_lte, cfg.cell_lock_lte_persist),
+    ] {
+        if lock.is_empty() || persist {
+            continue;
+        }
+        let read = state.smd.exec(format!("AT+QNWLOCK=\"{key}\""), Priority::Background, Duration::from_secs(5)).await;
+        if read.is_ok_and(|r| r.ok && crate::handlers::qnwlock_is_unlocked(&r.body, key)) {
+            ended.push(key);
+        }
+    }
+    if ended.is_empty() || crate::revert::is_pending(state) {
+        return;
+    }
+    let snap = {
+        let mut s = state.settings.write().await;
+        // Only what was checked: a lock set since then stays.
+        if ended.contains(&"common/5g") && s.cell_lock_nr5g == cfg.cell_lock_nr5g {
+            s.cell_lock_nr5g.clear();
+        }
+        if ended.contains(&"common/4g") && s.cell_lock_lte == cfg.cell_lock_lte {
+            s.cell_lock_lte.clear();
+        }
+        s.clone()
+    };
+    if let Err(e) = crate::state::save_json_atomic_async(crate::handlers::SETTINGS_JSON_PATH, snap, 0o600).await {
+        state.push_daemon_log(format!("Settings not saved: {e}"));
+    }
+    state.push_daemon_log("The cell lock was set to end with a modem restart; it is no longer active");
 }
 
 impl CellLockDeadmanTracker {
@@ -391,6 +432,7 @@ pub(crate) async fn bypass_cell_lock_temporarily(
         return false;
     }
     if has_nr_arfcn {
+        crate::radio_tuning::remember_nr_arfcn_lock(state, &nr_arfcn).await;
         set_bypassed_nr_arfcn(nr_arfcn);
         crate::radio_tuning::set_cached_nr_arfcn_lock(Vec::new());
     }
@@ -583,7 +625,10 @@ pub(crate) async fn tick_cell_lock_deadman(
             tracker.startup_checked = true;
         } else {
             match check_saved_cell_lock_present(state, &cfg).await {
-                Some(true) => tracker.startup_checked = true,
+                Some(true) => {
+                    tracker.startup_checked = true;
+                    forget_ended_cell_locks(state, &cfg).await;
+                }
                 Some(false) => {
                     tracker.startup_checked = true;
                     mark_cell_lock_lost(state).await;
@@ -741,224 +786,6 @@ pub(crate) async fn tick_cell_lock_deadman(
     }
 
     tracker.reprobe_stage = (tracker.reprobe_stage + 1).min(2);
-}
-
-pub const BAND_ESCAPE_UNREG_SECS: u64 = 45;
-pub const BAND_ESCAPE_RESTORE_HEALTHY_SECS: u64 = 60;
-
-#[derive(Debug, Default)]
-pub struct BandLockEscapeTracker {
-    pub unregistered_since: Option<Instant>,
-    pub saved_mode_pref: Option<String>,
-    pub saved_nr_arfcn: Vec<String>,
-    pub healthy_standby_since: Option<Instant>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BandEscapeAction {
-    None,
-    ProbeAndEscape,
-    Restore,
-}
-
-/// True when the active radio configuration restricts fallback connectivity
-/// during failover: `mode_pref == "NR5G"` only, or an NR5G band lock that
-/// excludes low-band `n71`.
-pub fn is_restrictive_band_or_mode(mode_pref: &str, nr5g_bands: &[String]) -> bool {
-    let mode_upper = mode_pref.trim().to_ascii_uppercase();
-    let nr_only = mode_upper == "NR5G";
-    let missing_n71 = !nr5g_bands.is_empty() && !nr5g_bands.iter().any(|b| b.trim() == "71");
-    nr_only || missing_n71
-}
-
-/// Pure failover-aware band-lock escape state machine.
-pub fn evaluate_band_escape(
-    tracker: &mut BandLockEscapeTracker,
-    failover_active: bool,
-    cfun: i32,
-    registered: bool,
-    now: Instant,
-) -> BandEscapeAction {
-    if tracker.saved_mode_pref.is_none() {
-        tracker.healthy_standby_since = None;
-        if !failover_active || cfun != 1 || registered {
-            tracker.unregistered_since = None;
-            return BandEscapeAction::None;
-        }
-        let since = *tracker.unregistered_since.get_or_insert(now);
-        if now.saturating_duration_since(since) >= Duration::from_secs(BAND_ESCAPE_UNREG_SECS) {
-            BandEscapeAction::ProbeAndEscape
-        } else {
-            BandEscapeAction::None
-        }
-    } else {
-        tracker.unregistered_since = None;
-        if failover_active || cfun != 1 || !registered {
-            tracker.healthy_standby_since = None;
-            return BandEscapeAction::None;
-        }
-        let since = *tracker.healthy_standby_since.get_or_insert(now);
-        if now.saturating_duration_since(since)
-            >= Duration::from_secs(BAND_ESCAPE_RESTORE_HEALTHY_SECS)
-        {
-            BandEscapeAction::Restore
-        } else {
-            BandEscapeAction::None
-        }
-    }
-}
-
-pub(crate) async fn tick_band_lock_escape(
-    state: &AppState,
-    tracker: &mut BandLockEscapeTracker,
-    now: Instant,
-) {
-    let (cfun, serving) = {
-        let m = state.modem.read().await;
-        (m.identity.cfun, m.serving.clone())
-    };
-    let action = evaluate_band_escape(
-        tracker,
-        crate::obs::failover::is_active(),
-        cfun,
-        is_modem_registered(serving.as_ref()),
-        now,
-    );
-    match action {
-        BandEscapeAction::None => {}
-        BandEscapeAction::ProbeAndEscape => {
-            if !sim_ready_for_deadman(state).await {
-                tracker.unregistered_since = Some(now);
-                return;
-            }
-            let _guard = crate::radio::lock_bounded(state, Duration::from_secs(6)).await;
-            let cmds = vec![
-                ("AT+QNWPREFCFG=\"mode_pref\"".into(), Duration::from_secs(4)),
-                ("AT+QNWPREFCFG=\"nr5g_band\"".into(), Duration::from_secs(4)),
-                ("AT+QNWCFG=\"nr5g_earfcn_lock\"".into(), Duration::from_secs(4)),
-            ];
-            let Ok(res) = state.smd.exec_batch(cmds, Priority::Emergency).await else {
-                tracker.unregistered_since = Some(now);
-                return;
-            };
-            let mode_body = res
-                .first()
-                .and_then(|r| r.as_ref().ok())
-                .map(|r| r.body.as_str())
-                .unwrap_or("");
-            let nr_body = res
-                .get(1)
-                .and_then(|r| r.as_ref().ok())
-                .map(|r| r.body.as_str())
-                .unwrap_or("");
-            let earfcn_body = res
-                .get(2)
-                .and_then(|r| r.as_ref().ok())
-                .map(|r| r.body.as_str())
-                .unwrap_or("");
-            let mode_pref = crate::handlers::parse_mode_pref(mode_body)
-                .unwrap_or_else(|| "AUTO".into());
-            let nr5g_bands = crate::parsers::parse_qnw_band_list(nr_body, "nr5g_band");
-            let saved_earfcn = crate::radio_tuning::parse_arfcn_list(earfcn_body, "nr5g_earfcn_lock");
-            if !is_restrictive_band_or_mode(&mode_pref, &nr5g_bands) && saved_earfcn.is_empty() {
-                tracker.unregistered_since = Some(now);
-                return;
-            }
-            let _inv = crate::handlers::ReadCacheInvalidateGuard(state);
-            if !saved_earfcn.is_empty() {
-                let _ = crate::radio_tuning::write_nr_arfcn_lock(state, &[], Priority::Emergency).await;
-            }
-            let widened = if mode_pref.eq_ignore_ascii_case("AUTO") {
-                true
-            } else {
-                state
-                    .smd
-                    .exec(
-                        "AT+QNWPREFCFG=\"mode_pref\",AUTO",
-                        Priority::Emergency,
-                        Duration::from_secs(6),
-                    )
-                    .await
-                    .is_ok_and(|r| r.ok)
-            };
-            if widened {
-                tracker.saved_mode_pref = Some(mode_pref.clone());
-                tracker.saved_nr_arfcn = saved_earfcn;
-                tracker.unregistered_since = None;
-                tracker.healthy_standby_since = None;
-                crate::handlers::forget_radio_mode(state);
-                let msg = format!(
-                    "Failover band-lock escape hatch widened mode_pref from {mode_pref} to AUTO after {}s unregistered",
-                    BAND_ESCAPE_UNREG_SECS
-                );
-                state.push_daemon_log(&msg);
-                push_alert(state, "band_escape", &msg).await;
-                crate::obs::emit(
-                    crate::obs::EventKind::BandChange,
-                    crate::obs::Severity::Warning,
-                    "Failover band-lock escape hatch widened mode_pref to AUTO",
-                    serde_json::json!({
-                        "escaped": true,
-                        "previousModePref": mode_pref,
-                        "newModePref": "AUTO",
-                        "nr5gBands": nr5g_bands,
-                    }),
-                );
-            } else {
-                tracker.unregistered_since = Some(now);
-            }
-        }
-        BandEscapeAction::Restore => {
-            let Some(saved) = tracker.saved_mode_pref.clone() else {
-                return;
-            };
-            let _guard = crate::radio::lock_bounded(state, Duration::from_secs(6)).await;
-            let restored = if saved.eq_ignore_ascii_case("AUTO") {
-                true
-            } else {
-                state
-                    .smd
-                    .exec(
-                        format!("AT+QNWPREFCFG=\"mode_pref\",{saved}"),
-                        Priority::Background,
-                        Duration::from_secs(6),
-                    )
-                    .await
-                    .is_ok_and(|r| r.ok)
-            };
-            if restored {
-                let arfcn_to_restore = std::mem::take(&mut tracker.saved_nr_arfcn);
-                if !arfcn_to_restore.is_empty() {
-                    let _ = crate::radio_tuning::write_nr_arfcn_lock(
-                        state,
-                        &arfcn_to_restore,
-                        Priority::Background,
-                    )
-                    .await;
-                }
-                tracker.saved_mode_pref = None;
-                tracker.healthy_standby_since = None;
-                crate::handlers::forget_radio_mode(state);
-                let msg = format!(
-                    "Restored mode_pref to {saved} after failover ended and registration stayed healthy for {}s",
-                    BAND_ESCAPE_RESTORE_HEALTHY_SECS
-                );
-                state.push_daemon_log(&msg);
-                push_alert(state, "band_escape", &msg).await;
-                crate::obs::emit(
-                    crate::obs::EventKind::BandChange,
-                    crate::obs::Severity::Info,
-                    format!("Restored mode_pref to {saved} after failover"),
-                    serde_json::json!({
-                        "escaped": false,
-                        "restoredModePref": saved,
-                    }),
-                );
-            } else {
-                tracker.healthy_standby_since = Some(now);
-            }
-        }
-    }
 }
 
 #[cfg(test)]

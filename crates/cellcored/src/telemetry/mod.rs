@@ -1,4 +1,5 @@
 mod alignment;
+mod band_escape;
 mod cell_lock;
 mod linkwatch;
 mod poller;
@@ -34,10 +35,13 @@ use crate::{
 };
 
 #[allow(unused_imports)]
+pub use band_escape::{
+    BandEscape, BandEscapeAction, BandLockEscapeTracker, evaluate_band_escape, is_restrictive_band_or_mode,
+    widened_for_failover,
+};
+#[allow(unused_imports)]
 pub use cell_lock::{
-    BAND_ESCAPE_RESTORE_HEALTHY_SECS, BAND_ESCAPE_UNREG_SECS, BandEscapeAction,
-    BandLockEscapeTracker, CellLockTarget, evaluate_band_escape, is_modem_registered,
-    is_restrictive_band_or_mode, is_within_cell_lock_schedule, load_initial_cell_lock_bypass,
+    CellLockTarget, is_modem_registered, is_within_cell_lock_schedule, load_initial_cell_lock_bypass,
     serving_matches_cell_lock, target_cell_lock_params, target_cell_lock_pcis,
 };
 #[allow(unused_imports)]
@@ -59,8 +63,10 @@ pub use ws_frames::ws_initial_frames;
 #[allow(unused_imports)]
 pub(crate) use cell_lock::{
     CellLockDeadmanTracker, bypass_cell_lock_temporarily, clear_cell_lock_bypass_state,
-    restore_cell_lock_from_settings, tick_band_lock_escape, tick_cell_lock_deadman,
+    restore_cell_lock_from_settings, tick_cell_lock_deadman,
 };
+#[allow(unused_imports)]
+pub(crate) use band_escape::tick_band_lock_escape;
 #[allow(unused_imports)]
 pub(crate) use linkwatch::{
     ensure_cfun_one_with_retries, is_sim_slot_present, linkwatch_sleep,
@@ -462,7 +468,7 @@ async fn rf_loop(st_rf: AppState, mut rf_refresh_rx: mpsc::Receiver<()>) {
     let mut init_urcs = true;
     let mut last_history: Option<Instant> = None;
     let mut deadman = CellLockDeadmanTracker::default();
-    let mut band_escape = BandLockEscapeTracker::default();
+    let mut band_escape = BandLockEscapeTracker::load();
     let mut last_full: Option<Instant> = None;
     let mut force_full = true;
     loop {

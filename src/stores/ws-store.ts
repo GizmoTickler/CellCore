@@ -26,6 +26,7 @@ let reconnectTimer: number | null = null;
 let lastHydrateAt = 0;
 let watchdog: number | null = null;
 let everOpened = false;
+let fastRfWanted = false;
 let consecutiveFailures = 0;
 let wakeVisibilityHandler: (() => void) | null = null;
 let wakeOnlineHandler: (() => void) | null = null;
@@ -112,6 +113,8 @@ export const useWsStore = create<WsStoreWithAbFlash>((set, get) => ({
   clearAlerts: () => set({ alerts: [] }),
 
   sendWsCommand: (payload) => {
+    // Remembered, so a reconnect asks for the fast readings again while the antenna page is open.
+    if (payload.action === "set_fast_rf") fastRfWanted = payload.enabled === true;
     if (socket && socket.readyState === WebSocket.OPEN) {
       socket.send(JSON.stringify(payload));
     }
@@ -160,6 +163,7 @@ export const useWsStore = create<WsStoreWithAbFlash>((set, get) => ({
         set({ status: "connected", lastFrameAt: Date.now(), stale: false });
         // Catch up on events / failover state and full telemetry missed while disconnected.
         void useObsStore.getState().load();
+        if (fastRfWanted) ws.send(JSON.stringify({ action: "set_fast_rf", enabled: true }));
         if (isReconnect && Date.now() - lastHydrateAt > 1_500) {
           void get().hydrateBootstrap();
         }

@@ -38,7 +38,28 @@ pub(crate) fn set_cached_nr_arfcn_lock(list: Vec<String>) {
     *SAVED_NR_ARFCN_LOCK.lock().unwrap_or_else(|e| e.into_inner()) = list;
 }
 
+/// Store the channel lock the owner wants (empty: none), so a release by the schedule or the
+/// dead-man, a fresh modem read or a restart cannot lose it.
+pub(crate) async fn remember_nr_arfcn_lock(app: &crate::state::AppState, list: &[String]) {
+    let snap = {
+        let mut s = app.settings.write().await;
+        if s.cell_lock_nr_arfcn == list {
+            return;
+        }
+        s.cell_lock_nr_arfcn = list.to_vec();
+        s.clone()
+    };
+    if let Err(e) = crate::state::save_json_atomic_async(crate::handlers::SETTINGS_JSON_PATH, snap, 0o600).await {
+        app.push_daemon_log(format!("The 5G channel lock could not be saved to the settings: {e}"));
+    }
+}
+
+/// The channel lock in force or waiting to return: the stored one, else what the modem last reported.
 pub(crate) async fn cached_nr_arfcn_lock(app: &crate::state::AppState) -> Vec<String> {
+    let saved = app.settings.read().await.cell_lock_nr_arfcn.clone();
+    if !saved.is_empty() {
+        return saved;
+    }
     if let Some((tuning, _, _)) = app.tuning_cache.read().await.as_ref()
         && !tuning.nr5g_earfcn_lock.is_empty()
     {
@@ -2241,6 +2262,7 @@ async fn apply_tuning_patch_ext(
     let writes = tuning_writes(app, &req, validated).await;
     let mut applied = exec_tuning_writes(app, writes).await?;
     if let Some(list) = next_earfcn_lock {
+        remember_nr_arfcn_lock(app, &list).await;
         set_cached_nr_arfcn_lock(list);
     }
 
@@ -2526,6 +2548,7 @@ pub(crate) async fn revert_tuning(
         Err((_, e, _)) => return Reverted::Failed(format!("restoring the tuning failed: {e}")),
     };
     if let Some(list) = next_earfcn_lock {
+        remember_nr_arfcn_lock(app, &list).await;
         set_cached_nr_arfcn_lock(list);
     }
     *app.tuning_cache.write().await = None;
@@ -2629,6 +2652,7 @@ async fn apply_tuning_trial(app: &crate::state::AppState, req: RadioTuningPatch,
     let written = match exec_tuning_writes(app, writes).await {
         Ok(w) => {
             if let Some(list) = next_earfcn_lock {
+                remember_nr_arfcn_lock(app, &list).await;
                 set_cached_nr_arfcn_lock(list);
             }
             w

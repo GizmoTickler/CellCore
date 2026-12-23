@@ -26,7 +26,7 @@ function sweep(age, weak) {
   return base + hump + approach + ripple;
 }
 
-const aim = { active: false, keepAwake: true, startedAt: 0, samples: 0, peak: [null, null, null, null], peakSinr: [null, null, null, null], peakMean: null };
+const aim = { active: false, keepAwake: true, startedAt: 0, samples: 0, peak: [null, null, null, null], peakSinr: [null, null, null, null], peakMean: null, marks: [] };
 
 function resetPeaks(chain) {
   if (chain == null) {
@@ -87,6 +87,7 @@ function alignAt(ctx, atMs) {
     nr5gRi: none ? null : weak ? 1 : 2,
     nr5gCqi: none ? null : weak ? 5 : 13,
     taMeters: none ? null : 1797,
+    marks: [...aim.marks],
     mimoLayers: none
       ? []
       : [
@@ -254,6 +255,8 @@ function cellLock(ctx) {
     nr5gRaw: locked ? '+QNWLOCK: "common/5g",589,501390,30,41\r\n\r\nOK' : '+QNWLOCK: "common/5g",0\r\n\r\nOK',
     saveCtrlRaw: locked ? '+QNWLOCK: "save_ctrl",0,1\r\n\r\nOK' : '+QNWLOCK: "save_ctrl",0,0\r\n\r\nOK',
     bypassed,
+    bypassReason: bypassed ? "deadman" : "none",
+    inForce: !bypassed,
     cellLockDeadmanEnabled: true,
     cellLockDeadmanSecs: 180,
     schedule: {
@@ -262,6 +265,7 @@ function cellLock(ctx) {
       endTime: "06:00",
       lteLock: "",
       nr5gLock: locked ? "589,501390,30,41" : "",
+      nrArfcnLock: [],
       ltePersist: false,
       nr5gPersist: locked,
       deadmanEnabled: true,
@@ -363,6 +367,10 @@ export const cellularRoutes = {
     }
     aim.active = Boolean(b.active);
     if (typeof b.keepAwake === "boolean" && b.active) aim.keepAwake = b.keepAwake;
+    if (b.clearMarks) aim.marks = [];
+    if (b.deleteMark) aim.marks = aim.marks.filter((m) => m.id !== b.deleteMark);
+    if (typeof b.markAzimuthDeg === "number")
+      aim.marks.push({ id: `m${ctx.now}`, deg: b.markAzimuthDeg, score: b.markScore ?? 0, rsrp: -82, sinr: 14.5, ts: Math.floor(ctx.now / 1000) });
     if (b.resetPeaks) resetPeaks();
     if (typeof b.resetChain === "number") resetPeaks(b.resetChain);
     return { status: "success", align: alignAt(ctx, ctx.now) };

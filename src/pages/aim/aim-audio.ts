@@ -132,22 +132,37 @@ export interface WakeLockHandle {
   release: () => Promise<void>;
 }
 
-/** Acquire a Screen Wake Lock for hands-free rooftop aiming. */
+type WakeSentinel = { released: boolean; release: () => Promise<void> };
+
+/**
+ * Keep the screen on for hands-free aiming. The browser drops the lock whenever the page is
+ * hidden (another app, a call), so it is taken again each time the page comes back.
+ */
 export async function acquireScreenWakeLock(): Promise<WakeLockHandle> {
-  if (typeof navigator === "undefined" || !("wakeLock" in navigator)) {
-    return { active: false, release: async () => {} };
-  }
-  const nav = navigator as Navigator & {
-    wakeLock?: { request: (type: "screen") => Promise<{ release: () => Promise<void> }> };
+  const nav = (typeof navigator === "undefined" ? {} : navigator) as {
+    wakeLock?: { request: (type: "screen") => Promise<WakeSentinel> };
   };
-  if (!nav.wakeLock) {
-    return { active: false, release: async () => {} };
-  }
-  const sentinel = await nav.wakeLock.request("screen");
+  const api = nav.wakeLock;
+  if (!api) return { active: false, release: async () => {} };
+  let sentinel = await api.request("screen");
+  let wanted = true;
+  const onVisible = () => {
+    if (!wanted || document.visibilityState !== "visible" || !sentinel.released) return;
+    void api.request("screen").then(
+      (s) => {
+        if (wanted) sentinel = s;
+        else void s.release();
+      },
+      () => {} // hidden again in the meantime; the next return tries again
+    );
+  };
+  document.addEventListener("visibilitychange", onVisible);
   return {
     active: true,
     release: async () => {
-      await sentinel.release();
+      wanted = false;
+      document.removeEventListener("visibilitychange", onVisible);
+      if (!sentinel.released) await sentinel.release();
     },
   };
 }

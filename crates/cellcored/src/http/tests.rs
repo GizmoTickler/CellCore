@@ -729,7 +729,8 @@ async fn overview_pulse_returns_cached_schema_with_read_token() {
     assert_eq!(v["linkWatch"]["enabled"], true);
     assert_eq!(v["linkWatch"]["state"], "healthy");
     assert_eq!(v["linkWatch"]["retry"], 2);
-    assert_eq!(v["cellLock"]["active"], true);
+    // stored, but lifted by the dead-man: not in force
+    assert_eq!((v["cellLock"]["active"].clone(), v["cellLock"]["saved"].clone()), (serde_json::json!(false), serde_json::json!(true)));
     assert_eq!(v["cellLock"]["bypassed"], true);
     assert_eq!(v["cellLock"]["bypassReason"], "deadman");
     assert_eq!(v["cellLock"]["pci"], 123);

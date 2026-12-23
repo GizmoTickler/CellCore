@@ -2821,3 +2821,89 @@ async fn safe_mode_is_reported_and_exit_is_refused_when_not_in_it() {
     assert_eq!(v["safeMode"]["active"], false, "{v}");
     assert_eq!(v["pendingRevert"], Value::Null, "{v}");
 }
+
+#[tokio::test]
+async fn locks_set_with_cellctl_are_stored_like_the_consoles() {
+    let (t, m, sbx) = setup_modem("cli-lock", Radio::new("2:66", "41", "41", "AUTO", 0)).await;
+    let ipc = |req| in_env(&t, crate::ipc::dispatch_ipc(t.app.clone(), req, true));
+    let set = |rat: &str, persist| crate::ipc::IpcRequest::LockSet {
+        rat: rat.into(),
+        pci: 371,
+        arfcn: if rat == "lte" { 66786 } else { 521_310 },
+        scs: None,
+        band: None,
+        persist,
+    };
+    let r = ipc(set("lte", true)).await;
+    assert!(r.ok, "{r:?}");
+    let r = ipc(set("5g", false)).await;
+    assert!(r.ok, "{r:?}");
+    {
+        let s = t.app.settings.read().await;
+        assert_eq!((s.cell_lock_lte.as_str(), s.cell_lock_nr5g.as_str()), ("1,66786,371", "371,521310,30,41"));
+        assert!(s.cell_lock_lte_persist && !s.cell_lock_nr5g_persist);
+    }
+    assert_eq!(m.with(|s| s.save_ctrl.clone()), Some("1,0".into()), "a 5G lock leaves the LTE flag alone");
+    let r = ipc(crate::ipc::IpcRequest::LockClear { rat: Some("lte".into()) }).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(m.with(|s| s.lock4g.clone()), None);
+    let saved = std::fs::read_to_string(sbx.root().join("etc/cellcore/settings.json")).unwrap();
+    assert!(!saved.contains("66786") && saved.contains("521310"), "{saved}");
+}
+
+#[tokio::test]
+async fn a_channel_lock_is_stored_and_a_read_does_not_lose_it() {
+    let (t, m, _sbx) = setup_modem("arfcn-store", Radio::new("2:66", "41", "41", "AUTO", 0)).await;
+    let (s, v) = post(&t, "/api/v1/cellular/tuning", json!({ "nr5gEarfcnLock": ["521310:30"] })).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(t.app.settings.read().await.cell_lock_nr_arfcn, ["521310:30"]);
+    // Released (a schedule, the dead-man), then a page reads the modem: still remembered.
+    m.with(|st| st.cfg.insert("nr5g_earfcn_lock".into(), "0".into()));
+    let (s, _) = send(&t, Method::GET, "/api/v1/cellular/tuning?refresh=1", Value::Null).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(in_env(&t, crate::radio_tuning::cached_nr_arfcn_lock(&t.app)).await, ["521310:30"]);
+    let (s, v) = post(&t, "/api/v1/cellular/tuning", json!({ "nr5gEarfcnLock": [] })).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(t.app.settings.read().await.cell_lock_nr_arfcn.is_empty(), "removed by the owner: gone");
+}
+
+#[tokio::test]
+async fn bands_and_mode_the_modem_does_not_answer_are_null() {
+    let (t, m, _sbx) = setup_modem("null-bands", Radio::new("2:66", "41", "41", "NR5G", 0)).await;
+    m.fail("\"nr5g_band\"", Fail::Cme(3), Some(1));
+    let (s, v) = send(&t, Method::GET, "/api/v1/cellular/bands", Value::Null).await;
+    assert_eq!((s, v["nr5gBands"].clone(), v["lteBands"].clone()), (StatusCode::OK, Value::Null, json!(["2", "66"])), "{v}");
+    m.fail("\"mode_pref\"", Fail::Cme(3), Some(1));
+    let (s, v) = send(&t, Method::GET, "/api/v1/cellular/mode", Value::Null).await;
+    assert_eq!((s, v["modePref"].clone(), v["nr5gDisableMode"].clone()), (StatusCode::OK, Value::Null, json!(0)), "{v}");
+    let (_, v) = send(&t, Method::GET, "/api/v1/cellular/mode", Value::Null).await;
+    assert_eq!(v["modePref"], "NR5G", "asked again, not cached: {v}");
+}
+
+#[tokio::test]
+async fn leaving_the_aim_page_does_not_stop_it_for_another_viewer() {
+    let (t, _m, _sbx) = setup_modem("aim-viewers", Radio::new("2:66", "41", "41", "AUTO", 0)).await;
+    let align = |body| post(&t, "/api/v1/cellular/align", body);
+    let (s, v) = align(json!({ "active": true, "keepAwake": true, "markAzimuthDeg": 90.0, "markScore": 70 })).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (_, v) = align(json!({ "active": true, "markAzimuthDeg": 180.0 })).await;
+    let id = v["align"]["marks"][0]["id"].as_str().unwrap().to_string();
+    assert_ne!(v["align"]["marks"][1]["id"], json!(id));
+    let (_, v) = align(json!({ "active": true, "resetPeaks": true })).await;
+    assert_eq!(v["align"]["marks"].as_array().unwrap().len(), 2, "a peak reset keeps the marks: {v}");
+    let (_, v) = align(json!({ "active": true, "deleteMark": id })).await;
+    assert_eq!(v["align"]["marks"].as_array().unwrap().len(), 1, "{v}");
+    t.app.aim_viewers.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    let (_, v) = align(json!({ "active": false, "keepAwake": false })).await;
+    assert_eq!((v["align"]["active"].clone(), v["align"]["keepAwake"].clone()), (json!(true), json!(true)), "{v}");
+    t.app.aim_viewers.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    let (_, v) = align(json!({ "active": false })).await;
+    assert_eq!((v["align"]["active"].clone(), v["align"]["keepAwake"].clone()), (json!(false), json!(false)), "{v}");
+}
+
+#[tokio::test]
+async fn a_lock_schedule_that_never_runs_is_refused() {
+    let (t, _m, _sbx) = setup_modem("sched-equal", Radio::new("2:66", "41", "41", "AUTO", 0)).await;
+    let (s, v) = post(&t, "/api/v1/cellular/cell-lock", json!({ "scheduleEnabled": true, "startTime": "08:00", "endTime": "08:00" })).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+}

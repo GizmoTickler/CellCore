@@ -86,6 +86,8 @@ struct PulseLinkWatch<'a> {
 struct PulseCellLock<'a> {
     active: bool,
     bypassed: bool,
+    /// A lock is stored; `active` says whether it is in force right now.
+    saved: bool,
     bypass_reason: &'a str,
     pci: Option<u32>,
     earfcn: Option<u32>,
@@ -133,14 +135,15 @@ struct OverviewPulseResp<'a> {
 }
 
 pub async fn get_overview_pulse(State(ctx): State<HttpCtx>) -> Response {
-    let (lw_enabled, cl_active, cl_pci, cl_earfcn) = {
+    let (lw_enabled, cl_saved, cl_active, cl_pci, cl_earfcn) = {
         let s = ctx.app.settings.read().await;
-        let active = !s.cell_lock_nr5g.is_empty() || !s.cell_lock_lte.is_empty();
+        let saved = !s.cell_lock_nr5g.is_empty() || !s.cell_lock_lte.is_empty() || !s.cell_lock_nr_arfcn.is_empty();
+        let active = saved && crate::profiles::cell_lock_in_force(&ctx.app, &s);
         let (nr, lte) = crate::telemetry::target_cell_lock_params(&s);
         let chosen = nr.or(lte);
         let pci = chosen.and_then(|(p, _)| u32::try_from(p).ok());
         let earfcn = chosen.and_then(|(_, a)| a.and_then(|v| u32::try_from(v).ok()));
-        (s.quecwatch_enabled, active, pci, earfcn)
+        (s.quecwatch_enabled, saved, active, pci, earfcn)
     };
     let qw = ctx.app.quecwatch.read().await;
     let lw_state: &str = if !lw_enabled && qw.status.is_empty() {
@@ -184,6 +187,7 @@ pub async fn get_overview_pulse(State(ctx): State<HttpCtx>) -> Response {
         cell_lock: PulseCellLock {
             active: cl_active,
             bypassed: cl_bypassed,
+            saved: cl_saved,
             bypass_reason: cl_bypass_reason,
             pci: cl_pci,
             earfcn: cl_earfcn,

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Compass, MapPin, Search } from "lucide-react";
 import { StatusPill } from "@/components/shell/OrbitalPrimitives";
 import { QueryErrorBanner } from "@/components/ui";
@@ -20,6 +20,9 @@ import { TowerFinderControls } from "./TowerFinderControls";
 
 export type { TowerFinderResp } from "./tower-geo";
 
+type LastLookup = { req: TowerLookupReq; res: TowerLookupResp };
+const LOOKUP_KEY = ["tower-lookup-last"];
+
 interface Props {
   taMeters: number | null;
   compact?: boolean;
@@ -38,7 +41,14 @@ export function AimSightlineMap({
   const fmtDistance = useDistance();
   const modemServing = useWsStore((s) => s.modem?.serving ?? null);
   const [localSelectedId, setLocalSelectedId] = useState<string | null>(null);
-  const [lastLookup, setLastLookup] = useState<{ req: TowerLookupReq; res: TowerLookupResp } | null>(null);
+  // Shared by the cockpit's map and the tower tools, so a tower found in one can be pinned in the other.
+  const qc = useQueryClient();
+  const { data: lastLookup = null } = useQuery<LastLookup | null>({
+    queryKey: LOOKUP_KEY,
+    queryFn: () => qc.getQueryData<LastLookup>(LOOKUP_KEY) ?? null,
+    staleTime: Infinity,
+  });
+  const setLastLookup = (v: LastLookup | null) => qc.setQueryData(LOOKUP_KEY, v);
   const [busyLookup, setBusyLookup] = useState(false);
 
   const q = useQuery({

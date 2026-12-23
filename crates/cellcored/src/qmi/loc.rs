@@ -62,7 +62,7 @@ const AUTO_SYNC_MIN_MOVE_M: f64 = 25.0;
 const AUTO_SYNC_MIN_INTERVAL_SECS: u64 = 300;
 const QMI_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// `QMI_LOC_EVENT_GNSS_SV_INFO_IND` TLV `0x11` packed `qmiLocSvInfoStructT_v02` size.
+/// `QMI_LOC_EVENT_GNSS_SV_INFO_IND` TLV `0x10` packed `qmiLocSvInfoStructT_v02` size.
 const SV_INFO_ENTRY_LEN: usize = 28;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -94,7 +94,6 @@ pub struct GnssConstellations {
 pub struct GnssSvSummary {
     pub constellations: GnssConstellations,
     pub satellites_visible: u32,
-    pub satellites_used: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peak_cn0_db_hz: Option<f32>,
 }
@@ -114,6 +113,8 @@ pub struct GnssPositionReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub altitude_wrt_ellipsoid_m: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub altitude_msl_m: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub speed_horizontal_mps: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub heading_deg: Option<f32>,
@@ -121,6 +122,9 @@ pub struct GnssPositionReport {
     pub timestamp_utc_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dop: Option<DopSnapshot>,
+    /// The satellites this position was computed from, by their Qualcomm numbers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub satellites: Vec<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -137,6 +141,8 @@ pub struct GnssSnapshot {
     pub hor_unc_circular_m: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub altitude_wrt_ellipsoid_m: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub altitude_msl_m: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speed_horizontal_mps: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -168,6 +174,7 @@ impl Default for GnssSnapshot {
             longitude: None,
             hor_unc_circular_m: None,
             altitude_wrt_ellipsoid_m: None,
+            altitude_msl_m: None,
             speed_horizontal_mps: None,
             heading_deg: None,
             timestamp_utc_ms: None,
@@ -195,19 +202,42 @@ impl GnssSnapshot {
             self.longitude = report.longitude;
             self.hor_unc_circular_m = report.hor_unc_circular_m;
             self.altitude_wrt_ellipsoid_m = report.altitude_wrt_ellipsoid_m;
+            self.altitude_msl_m = report.altitude_msl_m;
             self.speed_horizontal_mps = report.speed_horizontal_mps;
             self.heading_deg = report.heading_deg;
             self.timestamp_utc_ms = report.timestamp_utc_ms;
             self.dop = report.dop;
         }
+        self.count_used(&report.satellites);
         self.updated_at = now;
         self.redacted = false;
     }
 
+    fn count_used(&mut self, satellites: &[u16]) {
+        let c = &mut self.constellations;
+        for bucket in [&mut c.gps, &mut c.glonass, &mut c.galileo, &mut c.beidou] {
+            bucket.used = 0;
+        }
+        for id in satellites {
+            match id {
+                1..=32 => c.gps.used += 1,
+                65..=96 => c.glonass.used += 1,
+                201..=263 => c.beidou.used += 1,
+                301..=336 => c.galileo.used += 1,
+                _ => {} // SBAS, QZSS: in the total only
+            }
+        }
+        self.satellites_used = satellites.len() as u32;
+    }
+
+    /// What is in view. How many a position uses comes with the position (`count_used`).
     pub fn apply_sv_info(&mut self, sv: GnssSvSummary, now: u64) {
-        self.constellations = sv.constellations;
+        let c = &mut self.constellations;
+        c.gps.visible = sv.constellations.gps.visible;
+        c.glonass.visible = sv.constellations.glonass.visible;
+        c.galileo.visible = sv.constellations.galileo.visible;
+        c.beidou.visible = sv.constellations.beidou.visible;
         self.satellites_visible = sv.satellites_visible;
-        self.satellites_used = sv.satellites_used;
         self.peak_cn0_db_hz = sv.peak_cn0_db_hz;
         self.updated_at = now;
     }
@@ -221,6 +251,9 @@ pub struct GnssStatusResponse {
     pub service_available: bool,
     pub enabled: bool,
     pub auto_sync_origin: bool,
+    /// Why the receiver is not running although it is switched on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_error: Option<String>,
     #[serde(flatten)]
     pub snapshot: GnssSnapshot,
 }
@@ -314,7 +347,8 @@ pub fn encode_get_best_available_position(transaction_id: u32) -> Vec<u8> {
     w.finish()
 }
 
-/// Decode `QMI_LOC_EVENT_POSITION_REPORT_IND` (`0x0024`) TLVs.
+/// Decode `QMI_LOC_EVENT_POSITION_REPORT_IND` (`0x0024`) TLVs (layout as in libqmi's
+/// `qmi-service-loc.json`).
 pub fn parse_position_report_ind(tlvs: &[(u8, Vec<u8>)]) -> GnssPositionReport {
     let session_status = read_u32_le(tlvs, 0x01)
         .or_else(|| read_u8(tlvs, 0x01).map(u32::from))
@@ -322,11 +356,16 @@ pub fn parse_position_report_ind(tlvs: &[(u8, Vec<u8>)]) -> GnssPositionReport {
     let lat = read_f64_le(tlvs, 0x10).filter(|v| (-90.0..=90.0).contains(v));
     let lon = read_f64_le(tlvs, 0x11).filter(|v| (-180.0..=180.0).contains(v));
     let hor_unc = read_f32_le(tlvs, 0x12).filter(|v| *v >= 0.0);
-    let alt = read_f32_le(tlvs, 0x16).or_else(|| read_f32_le(tlvs, 0x17));
-    let speed = read_f32_le(tlvs, 0x19).filter(|v| *v >= 0.0);
-    let heading = read_f32_le(tlvs, 0x1C).filter(|v| (0.0..=360.0).contains(v));
-    let ts_utc = read_u64_le(tlvs, 0x1E);
-    let dop = find_tlv(tlvs, 0x22).and_then(parse_dop_tlv);
+    let speed = read_f32_le(tlvs, 0x18).filter(|v| *v >= 0.0);
+    let alt = read_f32_le(tlvs, 0x1A);
+    let alt_msl = read_f32_le(tlvs, 0x1B);
+    let heading = read_f32_le(tlvs, 0x20).filter(|v| (0.0..=360.0).contains(v));
+    let dop = find_tlv(tlvs, 0x24).and_then(parse_dop_tlv);
+    let ts_utc = read_u64_le(tlvs, 0x25);
+    let satellites = find_tlv(tlvs, 0x2C)
+        .and_then(|v| v.split_first())
+        .map(|(n, ids)| ids.as_chunks::<2>().0.iter().take(usize::from(*n)).map(|b| u16::from_le_bytes(*b)).collect())
+        .unwrap_or_default();
 
     let fix = classify_fix(session_status, lat, lon, alt);
     let has_fix = fix != "no_fix";
@@ -338,10 +377,12 @@ pub fn parse_position_report_ind(tlvs: &[(u8, Vec<u8>)]) -> GnssPositionReport {
         longitude: has_fix.then_some(lon).flatten(),
         hor_unc_circular_m: has_fix.then_some(hor_unc).flatten(),
         altitude_wrt_ellipsoid_m: has_fix.then_some(alt).flatten(),
+        altitude_msl_m: has_fix.then_some(alt_msl).flatten(),
         speed_horizontal_mps: has_fix.then_some(speed).flatten(),
         heading_deg: has_fix.then_some(heading).flatten(),
         timestamp_utc_ms: ts_utc,
         dop: has_fix.then_some(dop).flatten(),
+        satellites,
     }
 }
 
@@ -369,24 +410,26 @@ pub fn parse_best_available_position_ind(tlvs: &[(u8, Vec<u8>)]) -> (Option<u32>
         longitude: has_fix.then_some(lon).flatten(),
         hor_unc_circular_m: has_fix.then_some(hor_unc).flatten(),
         altitude_wrt_ellipsoid_m: has_fix.then_some(alt).flatten(),
+        altitude_msl_m: None,
         speed_horizontal_mps: None,
         heading_deg: None,
         timestamp_utc_ms: ts_utc,
         dop: has_fix.then_some(dop).flatten(),
+        satellites: Vec::new(),
     };
     (tx_id, report)
 }
 
-/// Decode `QMI_LOC_EVENT_GNSS_SV_INFO_IND` (`0x0025`) TLV `0x11` satellite list.
+/// Decode `QMI_LOC_EVENT_GNSS_SV_INFO_IND` (`0x0025`) TLV `0x10` satellite list.
 ///
 /// Each entry follows Qualcomm `qmiLocSvInfoStructT_v02` (28 bytes):
 /// `[validMask:u32, system:u32, gnssSvId:u16, healthStatus:u8, svStatus:u32,
 ///   svInfoMask:u8, elevation:f32, azimuth:f32, cNo:f32]`.
-/// Systems: `1`=GPS, `2`=Galileo, `3`=SBAS, `4`=BeiDou/COMPASS, `5`=GLONASS.
-/// SV status: `1`=unknown, `2`=tracked, `3`=used.
+/// Systems: `1`=GPS, `2`=Galileo, `3`=SBAS, `4`/`6`=BeiDou, `5`=GLONASS.
+/// SV status: `1`=idle, `2`=searching, `3`=tracking.
 pub fn parse_gnss_sv_info_ind(tlvs: &[(u8, Vec<u8>)]) -> GnssSvSummary {
     let mut summary = GnssSvSummary::default();
-    let Some(raw) = find_tlv(tlvs, 0x11) else {
+    let Some(raw) = find_tlv(tlvs, 0x10) else {
         return summary;
     };
     if raw.is_empty() {
@@ -413,30 +456,24 @@ pub fn parse_gnss_sv_info_ind(tlvs: &[(u8, Vec<u8>)]) -> GnssSvSummary {
         let status_ok = valid_mask == 0 || (valid_mask & 0x08) != 0;
         let cno_ok = valid_mask == 0 || (valid_mask & 0x80) != 0;
 
-        let used = status_ok && sv_status == 3;
-        let visible = !status_ok || matches!(sv_status, 2 | 3);
+        // A satellite the receiver only looks for is not in view.
+        let visible = status_ok && sv_status == 3;
 
         if visible {
             summary.satellites_visible = summary.satellites_visible.saturating_add(1);
-        }
-        if used {
-            summary.satellites_used = summary.satellites_used.saturating_add(1);
         }
         if sys_ok {
             let bucket = match system {
                 1 => Some(&mut summary.constellations.gps),
                 2 => Some(&mut summary.constellations.galileo),
-                4 => Some(&mut summary.constellations.beidou),
+                4 | 6 => Some(&mut summary.constellations.beidou),
                 5 => Some(&mut summary.constellations.glonass),
                 _ => None, // SBAS (3) and unknown systems still count in totals
             };
-            if let Some(c) = bucket {
-                if visible {
-                    c.visible = c.visible.saturating_add(1);
-                }
-                if used {
-                    c.used = c.used.saturating_add(1);
-                }
+            if let Some(c) = bucket
+                && visible
+            {
+                c.visible = c.visible.saturating_add(1);
             }
         }
         if cno_ok && cno.is_finite() && cno > 0.0 && cno < 100.0 {
@@ -636,7 +673,7 @@ async fn run_indication_loop(mut ind_rx: mpsc::Receiver<QmiIndication>) {
                     (Some(lat), Some(lon)) if report.fix_status != "no_fix" => Some((
                         lat,
                         lon,
-                        report.altitude_wrt_ellipsoid_m.map(f64::from),
+                        report.altitude_msl_m.map(f64::from),
                         report.hor_unc_circular_m.map(f64::from),
                     )),
                     _ => None,
@@ -653,7 +690,7 @@ async fn run_indication_loop(mut ind_rx: mpsc::Receiver<QmiIndication>) {
                         (
                             lat,
                             lon,
-                            report.altitude_wrt_ellipsoid_m.map(f64::from),
+                            report.altitude_msl_m.map(f64::from),
                             report.hor_unc_circular_m.map(f64::from),
                         )
                     });
@@ -674,17 +711,30 @@ async fn run_indication_loop(mut ind_rx: mpsc::Receiver<QmiIndication>) {
 
 // ───────────────────────────── CLI & HTTP API ─────────────────────────────
 
-/// Start the `QMI_LOC` GNSS indication session on daemon boot when persisted
-/// `DaemonSettings::gnss_enabled` is `true` (opt-in; no-op when disabled).
-pub async fn ensure_started_from_settings(app: &AppState) {
-    let (enabled, auto_sync) = {
-        let s = app.settings.read().await;
-        (s.gnss_enabled, s.gnss_auto_sync)
-    };
-    let h = hub();
-    h.set_auto_sync(auto_sync);
-    if enabled {
-        let _ = h.ensure_started().await;
+/// How often the receiver is looked after while it is switched on.
+const KEEP_RUNNING_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Keep the receiver running while `DaemonSettings::gnss_enabled` is set (opt-in): started at boot,
+/// and again after the modem restarted under it. Checking a running session asks the modem nothing.
+pub async fn keep_running(app: AppState) {
+    let mut failing = false;
+    loop {
+        let (enabled, auto_sync) = {
+            let s = app.settings.read().await;
+            (s.gnss_enabled, s.gnss_auto_sync)
+        };
+        if enabled {
+            let h = hub();
+            h.set_auto_sync(auto_sync);
+            let res = h.ensure_started().await;
+            if let Err(e) = &res
+                && !failing
+            {
+                app.push_daemon_log(format!("The GNSS receiver did not start ({e}); trying again every minute"));
+            }
+            failing = res.is_err();
+        }
+        tokio::time::sleep(KEEP_RUNNING_INTERVAL).await;
     }
 }
 
@@ -704,13 +754,16 @@ pub async fn get_gnss_snapshot_for_cli(app: &AppState) -> GnssStatusResponse {
             service_available,
             enabled: false,
             auto_sync_origin: auto_sync,
+            start_error: None,
             snapshot: GnssSnapshot::default(),
         };
     }
 
-    if service_available {
-        let _ = h.ensure_started().await;
-    }
+    let start_error = if service_available {
+        h.ensure_started().await.err().map(|e| e.to_string())
+    } else {
+        Some("the modem does not offer its location service right now".into())
+    };
     let snapshot = h.snapshot.read().await.clone();
     GnssStatusResponse {
         status: "ok".into(),
@@ -718,6 +771,7 @@ pub async fn get_gnss_snapshot_for_cli(app: &AppState) -> GnssStatusResponse {
         service_available,
         enabled: true,
         auto_sync_origin: auto_sync,
+        start_error,
         snapshot,
     }
 }
@@ -753,7 +807,7 @@ pub async fn set_gnss_enabled(
                 h.maybe_auto_sync(
                     lat,
                     lon,
-                    snap.altitude_wrt_ellipsoid_m.map(f64::from),
+                    snap.altitude_msl_m.map(f64::from),
                     snap.hor_unc_circular_m.map(f64::from),
                     true,
                 )
@@ -842,15 +896,26 @@ mod tests {
         w.push_bytes(0x10, &37.7749f64.to_le_bytes()).unwrap();
         w.push_bytes(0x11, &(-122.4194f64).to_le_bytes()).unwrap();
         w.push_bytes(0x12, &4.2f32.to_le_bytes()).unwrap();
-        w.push_bytes(0x16, &52.5f32.to_le_bytes()).unwrap();
-        w.push_bytes(0x19, &0.25f32.to_le_bytes()).unwrap();
-        w.push_bytes(0x1C, &90.5f32.to_le_bytes()).unwrap();
-        w.push_u64(0x1E, 1_750_000_123_456);
+        w.push_u8(0x16, 68); // confidence, not a height
+        w.push_u32(0x17, 4);
+        w.push_bytes(0x18, &0.25f32.to_le_bytes()).unwrap();
+        w.push_bytes(0x19, &0.1f32.to_le_bytes()).unwrap(); // speed uncertainty
+        w.push_bytes(0x1A, &52.5f32.to_le_bytes()).unwrap();
+        w.push_bytes(0x1B, &84.0f32.to_le_bytes()).unwrap();
+        w.push_bytes(0x1C, &3.0f32.to_le_bytes()).unwrap(); // vertical uncertainty
+        w.push_bytes(0x20, &90.5f32.to_le_bytes()).unwrap();
+        w.push_u64(0x25, 1_750_000_123_456);
+        // satellites used: 2 GPS, 1 GLONASS, 1 BeiDou, 1 Galileo, 1 SBAS
+        let mut used = vec![6u8];
+        for id in [5u16, 12, 71, 211, 305, 138] {
+            used.extend_from_slice(&id.to_le_bytes());
+        }
+        w.push_bytes(0x2C, &used).unwrap();
         let mut dop_raw = Vec::with_capacity(12);
         dop_raw.extend_from_slice(&1.4f32.to_le_bytes());
         dop_raw.extend_from_slice(&0.9f32.to_le_bytes());
         dop_raw.extend_from_slice(&1.1f32.to_le_bytes());
-        w.push_bytes(0x22, &dop_raw).unwrap();
+        w.push_bytes(0x24, &dop_raw).unwrap();
 
         let tlvs = parse_tlvs(&w.finish()).unwrap();
         let rep = parse_position_report_ind(&tlvs);
@@ -860,13 +925,18 @@ mod tests {
         assert!((rep.longitude.unwrap() + 122.4194).abs() < 1e-6);
         assert!((rep.hor_unc_circular_m.unwrap() - 4.2).abs() < 1e-4);
         assert!((rep.altitude_wrt_ellipsoid_m.unwrap() - 52.5).abs() < 1e-4);
+        assert!((rep.altitude_msl_m.unwrap() - 84.0).abs() < 1e-4);
         assert!((rep.speed_horizontal_mps.unwrap() - 0.25).abs() < 1e-4);
         assert!((rep.heading_deg.unwrap() - 90.5).abs() < 1e-4);
         assert_eq!(rep.timestamp_utc_ms, Some(1_750_000_123_456));
-        let dop = rep.dop.unwrap();
+        let dop = rep.dop.clone().unwrap();
         assert!((dop.pdop - 1.4).abs() < 1e-4);
         assert!((dop.hdop - 0.9).abs() < 1e-4);
         assert!((dop.vdop - 1.1).abs() < 1e-4);
+        let mut snap = GnssSnapshot::default();
+        snap.apply_position(rep, 1);
+        let c = &snap.constellations;
+        assert_eq!((snap.satellites_used, c.gps.used, c.glonass.used, c.beidou.used, c.galileo.used), (6, 2, 1, 1, 1));
 
         // 2D fix (no altitude TLV)
         let mut w2 = TlvWriter::new();
@@ -891,28 +961,26 @@ mod tests {
     #[test]
     fn parses_gnss_sv_info_ind_across_all_constellations() {
         let entries = [
-            make_sv_entry(0xFF, 1, 12, 3, 42.3), // GPS used
-            make_sv_entry(0xFF, 1, 15, 2, 28.0), // GPS tracked
-            make_sv_entry(0xFF, 5, 71, 3, 39.5), // GLONASS used
-            make_sv_entry(0xFF, 2, 305, 3, 44.7), // Galileo used (peak C/N0)
-            make_sv_entry(0xFF, 4, 211, 2, 31.2), // BeiDou tracked
-            make_sv_entry(0xFF, 3, 138, 2, 30.0), // SBAS tracked
+            make_sv_entry(0xFF, 1, 12, 3, 42.3), // GPS
+            make_sv_entry(0xFF, 1, 15, 2, 0.0),  // GPS, searched for only
+            make_sv_entry(0xFF, 5, 71, 3, 39.5), // GLONASS
+            make_sv_entry(0xFF, 2, 305, 3, 44.7), // Galileo (peak C/N0)
+            make_sv_entry(0xFF, 6, 211, 3, 31.2), // BeiDou
+            make_sv_entry(0xFF, 3, 138, 3, 30.0), // SBAS
         ];
         let mut sv_raw = vec![entries.len() as u8];
         for e in entries {
             sv_raw.extend_from_slice(&e);
         }
         let mut w = TlvWriter::new();
-        w.push_bytes(0x11, &sv_raw).unwrap();
+        w.push_u8(0x01, 0); // altitude assumed
+        w.push_bytes(0x10, &sv_raw).unwrap();
         let tlvs = parse_tlvs(&w.finish()).unwrap();
 
         let summary = parse_gnss_sv_info_ind(&tlvs);
-        assert_eq!(summary.constellations.gps, ConstellationCount { visible: 2, used: 1 });
-        assert_eq!(summary.constellations.glonass, ConstellationCount { visible: 1, used: 1 });
-        assert_eq!(summary.constellations.galileo, ConstellationCount { visible: 1, used: 1 });
-        assert_eq!(summary.constellations.beidou, ConstellationCount { visible: 1, used: 0 });
-        assert_eq!(summary.satellites_visible, 6);
-        assert_eq!(summary.satellites_used, 3);
+        let c = &summary.constellations;
+        assert_eq!((c.gps.visible, c.glonass.visible, c.galileo.visible, c.beidou.visible), (1, 1, 1, 1));
+        assert_eq!(summary.satellites_visible, 5);
         assert_eq!(summary.peak_cn0_db_hz, Some(44.7));
     }
 

@@ -544,6 +544,10 @@ pub struct DaemonSettings {
     pub cell_lock_nr5g: String,
     pub cell_lock_lte_persist: bool,
     pub cell_lock_nr5g_persist: bool,
+    /// The 5G channel lock (`nr5g_earfcn_lock`) the owner set. The modem drops it during a bypass
+    /// or outside the lock schedule; this is what brings it back.
+    #[serde(default)]
+    pub cell_lock_nr_arfcn: Vec<String>,
     #[serde(default = "default_cell_lock_deadman_enabled")]
     pub cell_lock_deadman_enabled: bool,
     #[serde(default = "default_cell_lock_deadman_secs")]
@@ -596,6 +600,7 @@ impl Default for DaemonSettings {
             cell_lock_nr5g: String::new(),
             cell_lock_lte_persist: false,
             cell_lock_nr5g_persist: false,
+            cell_lock_nr_arfcn: Vec::new(),
             cell_lock_deadman_enabled: default_cell_lock_deadman_enabled(),
             cell_lock_deadman_secs: default_cell_lock_deadman_secs(),
             preferred_sim_slot: 0,
@@ -761,6 +766,8 @@ pub struct AppState {
     pub cell_lock_bypassed: Arc<std::sync::atomic::AtomicBool>,
     /// Why live cell locks are bypassed (`CellLockBypassReason::to_u8`).
     pub cell_lock_bypass_reason: Arc<std::sync::atomic::AtomicU8>,
+    /// Open console connections that asked for fast radio readings (the antenna page).
+    pub aim_viewers: Arc<std::sync::atomic::AtomicUsize>,
     /// True while LinkWatch or cell-lock deadman recovery is actively manipulating the modem.
     pub recovery_in_progress: Arc<std::sync::atomic::AtomicBool>,
     /// Lock-free cached copy of `settings.https_redirect` for hot-path HTTP/HSTS middleware.
@@ -867,6 +874,7 @@ impl AppState {
             radio_lock: Default::default(),
             cell_lock_bypassed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cell_lock_bypass_reason: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            aim_viewers: Arc::default(),
             recovery_in_progress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             https_redirect_cached: Arc::new(std::sync::atomic::AtomicBool::new(
                 DaemonSettings::default().https_redirect,

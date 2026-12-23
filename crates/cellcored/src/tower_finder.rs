@@ -262,6 +262,8 @@ pub async fn sync_origin_from_gnss(
         horiz_unc_m: clean_unc,
         synced_at: now,
     });
+    // A position without a height must not erase the one that was typed in.
+    let home_alt = clean_alt.or_else(|| cfg.home.as_ref().and_then(|h| h.alt_m));
     let label = cfg
         .home
         .as_ref()
@@ -272,7 +274,7 @@ pub async fn sync_origin_from_gnss(
         lat,
         lon,
         label,
-        alt_m: clean_alt,
+        alt_m: home_alt,
     });
     save_config(&cfg).await
 }
@@ -482,7 +484,9 @@ pub async fn put_tower_finder(
     let mut cfg = get_config().await;
 
     if req.clear_home {
+        // The synced GNSS position too: the map falls back to it, so home would seem to stay.
         cfg.home = None;
+        cfg.gnss_origin = None;
     } else if let Some(mut h) = req.home {
         if !valid_coords(h.lat, h.lon) {
             return (

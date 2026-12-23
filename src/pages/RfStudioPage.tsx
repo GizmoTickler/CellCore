@@ -65,7 +65,8 @@ export function RfStudioPage() {
   const scanQ = useQuery({
     queryKey: ["cellular-scan"],
     queryFn: () => getCellScan<CellScanResp>(),
-    refetchInterval: (q) => (q.state.data?.scanRunning ? 3_000 : false),
+    // Neighbour cells are read fresh on every request; only while their tab is on screen.
+    refetchInterval: (q) => (q.state.data?.scanRunning ? 3_000 : studioTab === "survey" ? 15_000 : false),
   });
 
   const phyQ = useQuery({

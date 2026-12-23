@@ -9,14 +9,16 @@ import { TrialWindowSelect, takeTrial, useRadioRun } from "./radio-ui";
 import { RfBandMatrixTab } from "./RfBandMatrixTab";
 
 interface BandsResp {
-  lteBands?: string[];
-  nsaNr5gBands?: string[];
-  nr5gBands?: string[];
+  /** Null: the modem did not answer for this list. */
+  lteBands?: string[] | null;
+  nsaNr5gBands?: string[] | null;
+  nr5gBands?: string[] | null;
+  widenedForFailover?: boolean;
 }
 
 interface ModeResp {
-  modePref?: string;
-  nr5gDisableMode?: number;
+  modePref?: string | null;
+  nr5gDisableMode?: number | null;
   simSlot?: number;
 }
 
@@ -37,7 +39,7 @@ export function RfBandForm({ confirmSecs, onTrial }: { confirmSecs: number | und
   const [draft, setDraft] = useState<BandDraft>({});
   const edit = (patch: BandDraft) => setDraft((d) => ({ ...d, ...patch }));
 
-  const capsQ = useQuery({ queryKey: ["cellular-capabilities"], queryFn: getCellularCapabilities, staleTime: 300_000 });
+  const capsQ = useQuery({ queryKey: ["cellular-capabilities"], queryFn: getCellularCapabilities, staleTime: 60_000 });
   const bandsQ = useQuery({ queryKey: ["cellular-bands"], queryFn: () => getCellularBands<BandsResp>(), staleTime: 30_000 });
   const modeQ = useQuery({ queryKey: ["cellular-mode"], queryFn: () => getCellularMode<ModeResp>(), staleTime: 30_000 });
 
@@ -46,6 +48,14 @@ export function RfBandForm({ confirmSecs, onTrial }: { confirmSecs: number | und
   const lte = draft.lte ?? bandsQ.data?.lteBands ?? NONE;
   const nsa = draft.nsa ?? bandsQ.data?.nsaNr5gBands ?? NONE;
   const sa = draft.sa ?? bandsQ.data?.nr5gBands ?? NONE;
+
+  // An unread list looks like "no bands" and would be written as such: hold Apply until it is known.
+  const unread = [
+    bandsQ.data && draft.lte === undefined && !bandsQ.data.lteBands ? "LTE bands" : "",
+    bandsQ.data && draft.nsa === undefined && !bandsQ.data.nsaNr5gBands ? "5G NSA bands" : "",
+    bandsQ.data && draft.sa === undefined && !bandsQ.data.nr5gBands ? "5G SA bands" : "",
+    modeQ.data && !modeQ.data.modePref ? "network mode" : "",
+  ].filter(Boolean);
 
   const onSwitchSim = (sl: "1" | "2") =>
     run(`sim-${sl}`, "The SIM was not switched", async () => {
@@ -90,6 +100,20 @@ export function RfBandForm({ confirmSecs, onTrial }: { confirmSecs: number | und
           className="mb-3"
         />
       )}
+      {unread.length > 0 && (
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-warn/50 bg-warn-soft px-3 py-2 text-xs text-warn-ink">
+          <span>The modem did not answer for: {unread.join(", ")}. Applying waits until it does.</span>
+          <button type="button" className="og-btn og-btn-sm" onClick={() => { void bandsQ.refetch(); void modeQ.refetch(); }}>
+            Read again
+          </button>
+        </div>
+      )}
+      {bandsQ.data?.widenedForFailover && (
+        <p className="mb-3 rounded-xl border border-warn/50 bg-warn-soft px-3 py-2 text-xs text-warn-ink">
+          No network was found during a failover, so the gateway allowed more bands or modes than you chose. Your settings return
+          once the failover is over and the link is steady.
+        </p>
+      )}
       <RfBandMatrixTab
         caps={capsQ.data}
         modePref={mode}
@@ -104,7 +128,7 @@ export function RfBandForm({ confirmSecs, onTrial }: { confirmSecs: number | und
         setSelNsa={(v) => edit({ nsa: v })}
         selSa={sa}
         setSelSa={(v) => edit({ sa: v })}
-        busy={busy ?? (bandsQ.data && modeQ.data ? null : "loading")}
+        busy={busy ?? (bandsQ.data && modeQ.data && unread.length === 0 ? null : "loading")}
         onDiscard={Object.keys(draft).length > 0 ? () => setDraft({}) : undefined}
         onApplyAtomic={() => void onApply()}
       />

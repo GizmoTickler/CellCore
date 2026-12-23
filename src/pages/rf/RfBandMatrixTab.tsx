@@ -148,7 +148,11 @@ export function RfBandMatrixTab({
       {caps && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rule bg-fill/50 px-3 py-1.5 text-[11px] text-muted">
           <span className="font-mono text-ink">{caps.manufacturer} {caps.model}</span>
-          <span className="font-mono">{hwLte.length} LTE · {hwNr.length} NR5G hardware bands</span>
+          {caps.supportedLteBands?.length || caps.supportedNr5gBands?.length ? (
+            <span className="font-mono">{hwLte.length} LTE · {hwNr.length} NR5G hardware bands</span>
+          ) : (
+            <span className="text-warn-ink">The modem has not reported its bands yet; these are common ones it may refuse</span>
+          )}
         </div>
       )}
 
@@ -185,6 +189,9 @@ export function RfBandMatrixTab({
           <span className="text-muted">Network Mode</span>
           <select value={modePref} onChange={(e) => setModePref(e.target.value)} className="og-input">
             {!modePref && <option value="" disabled>{NO_DATA}</option>}
+            {modePref && !["AUTO", "LTE:NR5G", "NR5G", "LTE"].includes(modePref) && (
+              <option value={modePref} disabled>As set on the modem: {modePref}</option>
+            )}
             <option value="AUTO">Automatic</option>
             <option value="LTE:NR5G">LTE + 5G</option>
             <option value="NR5G">5G Only</option>

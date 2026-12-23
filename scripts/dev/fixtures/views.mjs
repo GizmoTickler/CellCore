@@ -56,6 +56,7 @@ export const viewRoutes = {
     nr5gBands: ["25", "41", "66", "71", "77"],
     policyRaw:
       '+QNWPREFCFG: "mode_pref",AUTO\r\n+QNWPREFCFG: "lte_band",2:4:5:12:13:14:17:25:26:30:41:48:66:71\r\n+QNWPREFCFG: "nsa_nr5g_band",2:5:25:41:66:71:77:78\r\n+QNWPREFCFG: "nr5g_band",25:41:66:71:77\r\n\r\nOK',
+    widenedForFailover: false,
   },
   "/api/v1/cellular/mode": { modePref: "AUTO", nr5gDisableMode: 0, simSlot: 1, apnRaw: '+CGDCONT: 1,"IPV4V6","fast.t-mobile.com"\r\n\r\nOK' },
   "/api/v1/cellular/cell-lock": (ctx) => ({
@@ -63,9 +64,11 @@ export const viewRoutes = {
     nr5gRaw: '+QNWLOCK: "common/5g",0\r\n\r\nOK',
     saveCtrlRaw: '+QNWLOCK: "save_ctrl",0,0\r\n\r\nOK',
     bypassed: false,
+    bypassReason: "none",
+    inForce: true,
     cellLockDeadmanEnabled: true,
     cellLockDeadmanSecs: 180,
-    schedule: { enabled: false, startTime: "01:00", endTime: "06:00", lteLock: "", nr5gLock: "589,501390,30,41", ltePersist: false, nr5gPersist: false, deadmanEnabled: true, deadmanSecs: 180, bypassed: false },
+    schedule: { enabled: false, startTime: "01:00", endTime: "06:00", lteLock: "", nr5gLock: "589,501390,30,41", nrArfcnLock: [], ltePersist: false, nr5gPersist: false, deadmanEnabled: true, deadmanSecs: 180, bypassed: false },
   }),
 
   // Advanced Radio, Cell Lock, Cell Scan, tower finder, Antenna Aim: fixtures/cellular.mjs.
@@ -142,6 +145,7 @@ export const viewRoutes = {
       longitude: -122.419416,
       horUncCircularM: 3.4,
       altitudeWrtEllipsoidM: 48.2,
+      altitudeMslM: 79.6,
       speedHorizontalMps: 0.1,
       headingDeg: 142.5,
       timestampUtcMs: ctx.now - 2000,

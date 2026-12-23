@@ -34,6 +34,12 @@
 - **"Apply recommended fixes":** shows what is still not right afterwards.
 - **Safe mode:** the banner says what is paused.
 - **"Antenna degraded" for a lower layer count:** only when it lasts for three readings while data flows. The network uses fewer layers whenever there is little to send, so this fired all day on a healthy link.
+- **Trial bar:** says when the modem restarts, when it waits for the link, when a revert was refused and is tried again, and what could not be verified.
+- **Cell and channel locks:** the 5G channel lock is stored, so a schedule, a lifted lock or a restart no longer loses it. `cellctl lock set` and `lock clear` store the lock like the console does. A lock set to end with a restart is forgotten once it has. The pages say whether a saved lock is in force, waits for its schedule or was lifted, and why (`bypassReason`, `inForce`); one of two locks can be removed while it waits. A schedule that starts and ends at the same time is refused.
+- **No network during a failover:** the way out now really allows every 5G band the modem supports. Your bands, mode and channel lock are stored first and come back after the failover, also when CellCore or the modem restarted in between.
+- **Bands and network mode the modem did not answer for** are `null` and shown as unread. They used to look like "none" and "Automatic", and could be written back as such.
+- **Satellite receiver:** height, speed, heading, time, precision and the list of satellites were read from the wrong fields. Heights are above sea level now, a failed start is shown and repeated every minute, and clearing home also clears the synced position.
+- **Antenna Aim:** fast readings resume after a dropped connection and no longer stop when another viewer leaves. Old values are not shown as live. Resetting peaks keeps your azimuth marks, which are listed with their values and can be deleted one by one. The page shows path loss, transmit power, rank and layers, and has a switch for the 115 MB an hour it downloads to keep all four antennas measuring. The screen stays on after switching apps. `#/aim/map` opens the map, and a tower found there can be pinned.
 - **SIM switch:** asks before the modem moves to the other SIM, in RF Studio and the setup guide too.
 - **Download limit while data flows:** no longer worked out from a modulation reading taken while the link was idle, and never shown below the speed the link carries at that moment.
 

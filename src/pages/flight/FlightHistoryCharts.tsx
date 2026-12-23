@@ -272,7 +272,7 @@ function DailyUsageChart() {
   return (
     <StudioCard
       title="Daily WAN Data Usage"
-      subtitle={`Billing-cycle daily RX/TX transfer (${daily.length}d window)`}
+      subtitle={`Received and sent per day, last ${daily.length} days`}
       badge={<StatusPill tone="accent" mono>{stats.total > 0 ? formatBytes(stats.total) : "0 B"}</StatusPill>}
     >
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">

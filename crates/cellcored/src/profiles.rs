@@ -585,6 +585,13 @@ pub fn cell_lock_sched_action(now_min: u16, start: &str, end: &str, engaged: boo
 }
 
 const SCHED_ENGAGED_MARKER: &str = "/tmp/cellcore/cell_lock_sched_engaged";
+
+/// Whether the saved cell lock is meant to be on the modem right now: not bypassed, and inside its
+/// schedule window when it has one.
+pub fn cell_lock_in_force(app: &AppState, cfg: &crate::state::DaemonSettings) -> bool {
+    !app.cell_lock_bypassed.load(std::sync::atomic::Ordering::Acquire)
+        && (!cfg.cell_lock_sched_enabled || std::path::Path::new(&crate::paths::p(SCHED_ENGAGED_MARKER)).exists())
+}
 pub const MIN_SCHEDULED_REBOOT_UPTIME_SECS: u64 = 180;
 pub const LAST_SCHEDULED_REBOOT_MIN_PATH: &str = "/etc/cellcore/last_scheduled_reboot_min";
 
@@ -824,7 +831,6 @@ pub async fn tick_cell_lock_scheduler(
         // Drops after the last QNWLOCK write, still under the radio lock.
         let _inv = (action != SchedAction::Nothing)
             .then(|| crate::handlers::ReadCacheInvalidateGuard(state));
-        let status_path = crate::paths::p("/tmp/cell_lock_status.json");
         match action {
             SchedAction::Engage => {
                 let mut any_sent = false;
@@ -854,11 +860,6 @@ pub async fn tick_cell_lock_scheduler(
                 }
                 if any_sent && all_ok {
                     let _ = crate::state::atomic_write_tmpfs(std::path::Path::new(&marker_path), b"1\n", 0o600);
-                    let _ = crate::state::atomic_write_tmpfs(
-                        std::path::Path::new(&status_path),
-                        b"{\"status\":\"active\",\"locked\":1}",
-                        0o600,
-                    );
                     state.push_daemon_log("Scheduled Cell Lock engaged");
                 } else {
                     state.push_daemon_log("Scheduled Cell Lock engage failed (AT did not return OK); will retry");
@@ -882,6 +883,7 @@ pub async fn tick_cell_lock_scheduler(
                 let ok_arfcn = if nr_arfcn.is_empty() {
                     true
                 } else {
+                    crate::radio_tuning::remember_nr_arfcn_lock(state, &nr_arfcn).await;
                     let res = crate::radio_tuning::write_nr_arfcn_lock(state, &[], Priority::Background)
                         .await
                         .is_ok();
@@ -891,11 +893,6 @@ pub async fn tick_cell_lock_scheduler(
                 };
                 if ok5 && ok4 && ok_arfcn {
                     let _ = fs::remove_file(&marker_path);
-                    let _ = crate::state::atomic_write_tmpfs(
-                        std::path::Path::new(&status_path),
-                        b"{\"status\":\"inactive\",\"locked\":0}",
-                        0o600,
-                    );
                     state.push_daemon_log("Scheduled Cell Lock cleared");
                 } else {
                     state.push_daemon_log("Scheduled Cell Lock release failed (AT did not return OK); will retry");

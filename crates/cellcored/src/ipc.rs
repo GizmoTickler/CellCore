@@ -1791,6 +1791,7 @@ async fn dispatch_lock_status(state: &AppState) -> IpcResponse {
             "endTime": s.cell_lock_end_time,
             "lteLock": s.cell_lock_lte,
             "nr5gLock": s.cell_lock_nr5g,
+            "nrArfcnLock": s.cell_lock_nr_arfcn,
             "ltePersist": s.cell_lock_lte_persist,
             "nr5gPersist": s.cell_lock_nr5g_persist,
         },
@@ -1806,67 +1807,40 @@ async fn dispatch_lock_set(
     band: Option<i64>,
     persist: bool,
 ) -> IpcResponse {
-    let rat_low = rat.to_ascii_lowercase();
-    let cmd = match rat_low.as_str() {
-        "lte" | "4g" => {
-            if let Err(e) = crate::handlers::validate_lte_lock(pci, arfcn) {
-                return err_ipc(e);
-            }
-            format!("AT+QNWLOCK=\"common/4g\",1,{arfcn},{pci}")
-        }
-        "nr5g" | "5g" => {
-            let scs_val = scs.unwrap_or(30);
-            let band_val = band.unwrap_or(41);
-            if let Err(e) = crate::handlers::validate_nr5g_lock(pci, arfcn, scs_val, band_val) {
-                return err_ipc(e);
-            }
-            format!("AT+QNWLOCK=\"common/5g\",{pci},{arfcn},{scs_val},{band_val}")
-        }
+    let rat = match rat.to_ascii_lowercase().as_str() {
+        "lte" | "4g" => "lte",
+        "nr5g" | "5g" => "nr5g",
         _ => return err_ipc("rat must be 'lte' or 'nr5g'"),
     };
-    let _radio = crate::radio::lock(state).await;
-    let _inv = crate::handlers::ReadCacheInvalidateGuard(state);
-    match state.smd.exec(cmd, Priority::Interactive, Duration::from_secs(10)).await {
-        Ok(r) if r.ok => {
-            if persist {
-                let save = if matches!(rat_low.as_str(), "nr5g" | "5g") {
-                    "AT+QNWLOCK=\"save_ctrl\",0,1"
-                } else {
-                    "AT+QNWLOCK=\"save_ctrl\",1,0"
-                };
-                let _ = state.smd.exec(save, Priority::Interactive, Duration::from_secs(5)).await;
-            }
-            ok_json(&serde_json::json!({
-                "status": "ok",
-                "rat": rat_low,
-                "pci": pci,
-                "arfcn": arfcn,
-                "persist": persist,
-            }))
-        }
-        Ok(r) => err_ipc(format!("Cell lock failed: {}", r.body)),
-        Err(e) => err_ipc(e),
-    }
+    let req = crate::handlers::CellLockReq::from_cli(rat, pci, arfcn, scs, band, persist);
+    relay(crate::handlers::post_cell_lock(axum::extract::State(http_ctx(state)), axum::Json(req)).await).await
 }
 
 async fn dispatch_lock_clear(state: &AppState, rat: Option<&str>) -> IpcResponse {
-    let _radio = crate::radio::lock(state).await;
-    let _inv = crate::handlers::ReadCacheInvalidateGuard(state);
-    let targets: Vec<&str> = match rat.map(|s| s.to_ascii_lowercase()).as_deref() {
-        None | Some("all") => vec!["AT+QNWLOCK=\"common/4g\",0", "AT+QNWLOCK=\"common/5g\",0"],
-        Some("lte" | "4g") => vec!["AT+QNWLOCK=\"common/4g\",0"],
-        Some("nr5g" | "5g") => vec!["AT+QNWLOCK=\"common/5g\",0"],
+    let rat = match rat.map(|s| s.to_ascii_lowercase()).as_deref() {
+        None | Some("all") => "all",
+        Some("lte" | "4g") => "lte",
+        Some("nr5g" | "5g") => "nr5g",
         Some(_) => return err_ipc("rat must be 'lte', 'nr5g', or 'all'"),
     };
-    let mut cleared = Vec::with_capacity(targets.len());
-    for cmd in targets {
-        match state.smd.exec(cmd, Priority::Interactive, Duration::from_secs(10)).await {
-            Ok(r) if r.ok => cleared.push(cmd),
-            Ok(r) => return err_ipc(format!("Clear lock failed: {}", r.body)),
-            Err(e) => return err_ipc(e),
-        }
+    let q = crate::handlers::RatQuery::for_rat(rat);
+    relay(crate::handlers::delete_cell_lock(axum::extract::State(http_ctx(state)), axum::extract::Query(q)).await).await
+}
+
+fn http_ctx(state: &AppState) -> crate::http::HttpCtx {
+    crate::http::HttpCtx { app: state.clone(), enforce_uhttpd_loopback: false }
+}
+
+/// The answer of an API handler as an IPC answer.
+async fn relay(resp: axum::response::Response) -> IpcResponse {
+    let ok = resp.status().is_success();
+    let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap_or_default();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+    if ok {
+        ok_json(&v)
+    } else {
+        err_ipc(v["error"].as_str().unwrap_or("The request failed"))
     }
-    ok_json(&serde_json::json!({ "status": "ok", "cleared": cleared }))
 }
 
 async fn dispatch_lock_bypass(state: &AppState, enabled: Option<bool>) -> IpcResponse {
@@ -1910,16 +1884,26 @@ async fn dispatch_scan_start(state: &AppState, mode: Option<&str>) -> IpcRespons
     let label = mode_label.to_string();
     tokio::spawn(async move {
         let res = st.smd.exec(cmd, Priority::Interactive, Duration::from_secs(120)).await;
-        let payload = match res {
-            Ok(r) => serde_json::json!({
-                "ok": r.ok,
+        // The same record the console's scan leaves, so its results page can show this one.
+        let error = match res {
+            Ok(r) if r.ok => Ok(r.body),
+            Ok(r) if r.body.trim().is_empty() => Err("Cell scan failed".to_string()),
+            Ok(r) => Err(r.body),
+            Err(e) => Err(e),
+        };
+        let payload = match error {
+            Ok(raw) => serde_json::json!({
+                "status": "completed",
                 "mode": label,
-                "raw": r.body,
+                "timestamp": crate::state::format_now_hms(),
+                "entries": crate::parsers::parse_qscan_entries(&raw),
+                "raw": raw,
             }),
             Err(e) => serde_json::json!({
-                "ok": false,
+                "status": "error",
                 "mode": label,
                 "error": e,
+                "timestamp": crate::state::format_now_hms(),
             }),
         };
         *st.qscan_last.write().await = Some(payload);

@@ -63,7 +63,7 @@ export function HomeOriginForm({ home, busy, setBusy, save }: { home: HomeLocati
         );
         return;
       }
-      fix = { lat: gnss.latitude, lon: gnss.longitude, altM: gnss.altitudeWrtEllipsoidM ?? null };
+      fix = { lat: gnss.latitude, lon: gnss.longitude, altM: gnss.altitudeMslM ?? altM ?? null };
     } catch (e) {
       push("GNSS could not be read", "error", e instanceof Error ? e.message : String(e));
     } finally {
@@ -79,7 +79,8 @@ export function HomeOriginForm({ home, busy, setBusy, save }: { home: HomeLocati
     }
     setBusy("gps");
     navigator.geolocation.getCurrentPosition(
-      (p) => void saveHome({ lat: p.coords.latitude, lon: p.coords.longitude, label: "Browser GPS", altM: p.coords.altitude }),
+      // The browser's height is not above sea level, so the typed one stays.
+      (p) => void saveHome({ lat: p.coords.latitude, lon: p.coords.longitude, label: "Browser GPS", altM: altM ?? null }),
       (err) => {
         setBusy(null);
         push("The device position could not be read", "error", err.message || "Allow location access and use HTTPS.");
@@ -131,7 +132,7 @@ export function HomeOriginForm({ home, busy, setBusy, save }: { home: HomeLocati
             label="Clear home"
             confirmLabel="Clear it"
             disabled={busy !== null}
-            onConfirm={() => void save("home", { clearHome: true }, "Home position cleared").then((ok) => ok && setDraft({}))}
+            onConfirm={() => void save("home", { clearHome: true }, "Home and the synced GNSS position are cleared").then((ok) => ok && setDraft({}))}
           />
         )}
         <button

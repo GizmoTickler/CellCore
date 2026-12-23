@@ -51,7 +51,7 @@ export interface DataUsageState {
 
 export interface OverviewPulse {
   linkWatch: { enabled: boolean; state: string; retry: number };
-  cellLock: { active: boolean; bypassed: boolean; bypassReason: string; pci?: number | null; earfcn?: number | null };
+  cellLock: { active: boolean; saved?: boolean; bypassed: boolean; bypassReason: string; pci?: number | null; earfcn?: number | null };
   dsp: { tmdThrottling: boolean; sarState: number };
   warp: { mode: string; usable: boolean };
   tailscale: { enabled: boolean; running: boolean; loggedIn: boolean };

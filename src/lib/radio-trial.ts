@@ -277,7 +277,7 @@ export function radioChangeError(status: number, message: string, data?: Record<
     return {
       kind: "trial-pending",
       title: "Another change is on trial",
-      detail: "Keep it or revert it first: the bar at the bottom of the page counts down until it is restored.",
+      detail: "Keep it or revert it first: the bar at the top of the page counts down until it is restored.",
     };
   }
   if (status === 502) {

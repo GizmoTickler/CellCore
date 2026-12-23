@@ -31,7 +31,16 @@ interface CellLockResp {
   nr5gRaw?: string;
   saveCtrlRaw?: string;
   bypassed?: boolean;
+  bypassReason?: string;
+  inForce?: boolean;
+  schedule?: { enabled?: boolean; startTime?: string; endTime?: string; lteLock?: string; nr5gLock?: string; nrArfcnLock?: string[] };
 }
+
+const BYPASS_TEXT: Record<string, string> = {
+  deadman: "The lock is lifted for now: the link stayed down with it. It returns when the locked cell is visible again.",
+  link_watch: "LinkWatch lifted the lock to get the link back. It returns when the locked cell is visible again.",
+  lost: "The modem no longer had the saved lock when the gateway started. It returns when the locked cell is visible.",
+};
 
 /** The values after `"<key>",` of a +QNWLOCK reply, or null when the modem did not answer. */
 function lockFields(raw: string | undefined, key: string): string[] | null {
@@ -80,6 +89,10 @@ export function CellLockTab({ form, setForm, confirmSecs, onTrial }: {
   const nrText = lockText(lockQ.data?.nr5gRaw, "common/5g");
   const lteText = lockText(lockQ.data?.lteRaw, "common/4g");
 
+  const sched = lockQ.data?.schedule;
+  const savedNr = Boolean(sched?.nr5gLock);
+  const savedLte = Boolean(sched?.lteLock);
+  const waiting = !lockQ.data?.bypassed && lockQ.data?.inForce === false && (savedNr || savedLte || (sched?.nrArfcnLock?.length ?? 0) > 0);
   const savedChannels = savedText(tuningQ.data?.tuning, "nr5gEarfcnLock");
   const channels = form.channels ?? savedChannels;
   const parsed = parseArfcns(channels);
@@ -131,20 +144,27 @@ export function CellLockTab({ form, setForm, confirmSecs, onTrial }: {
           <KV label="LTE lock after restart" text>{persistText(saveCtrl?.[0])}</KV>
         </KVGrid>
         {lockQ.data?.bypassed && (
-          <p className="text-xs text-warn-ink">LinkWatch is bypassing the lock because the link stayed down.</p>
+          <p className="text-xs text-warn-ink">
+            {BYPASS_TEXT[lockQ.data.bypassReason ?? ""] ?? "The lock is lifted for now and returns by itself."}
+          </p>
+        )}
+        {waiting && (
+          <p className="text-xs text-muted">
+            A lock is saved and waits for its schedule ({sched?.startTime} to {sched?.endTime}).
+          </p>
         )}
         <div className="flex flex-wrap gap-1.5">
           {(
             [
-              ["nr5g", "Unlock 5G", nrText],
-              ["lte", "Unlock LTE", lteText],
-              ["all", "Unlock both", ""],
+              ["nr5g", "Unlock 5G", nrText === "Unlocked" && !savedNr],
+              ["lte", "Unlock LTE", lteText === "Unlocked" && !savedLte],
+              ["all", "Unlock both", false],
             ] as const
-          ).map(([rat, label, state]) => (
+          ).map(([rat, label, nothing]) => (
             <button
               key={rat}
               type="button"
-              disabled={busy !== null || state === "Unlocked"}
+              disabled={busy !== null || nothing}
               onClick={() => void unlock(rat, label)}
               className="og-btn og-btn-sm"
             >

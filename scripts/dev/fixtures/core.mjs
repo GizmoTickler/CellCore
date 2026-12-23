@@ -447,7 +447,7 @@ export const coreRoutes = {
   },
   "/api/v1/overview/pulse": (ctx) => ({
     linkWatch: { enabled: true, state: ctx.scenario === "offline" ? "recovering" : "healthy", retry: ctx.scenario === "offline" ? 2 : 0 },
-    cellLock: { active: false, bypassed: false, bypassReason: "", pci: null, earfcn: null },
+    cellLock: { active: false, saved: false, bypassed: false, bypassReason: "", pci: null, earfcn: null },
     dsp: { tmdThrottling: false, sarState: 0 },
     warp: { mode: "off", usable: false },
     tailscale: { enabled: true, running: true, loggedIn: true },
