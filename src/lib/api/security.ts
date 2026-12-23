@@ -43,6 +43,9 @@ export const verifyTotp = (code: string) =>
     usedRecoveryCode?: boolean;
     recoveryCodesRemaining?: number;
   }>("/api/v1/auth/totp/verify", { code });
+/** A new set of recovery codes, shown once; the old ones stop working. */
+export const renewTotpRecoveryCodes = (code: string) =>
+  apiPostJson<{ recoveryCodes: string[] }>("/api/v1/auth/totp/recovery-codes", { code });
 export const disableTotp = (body: { code: string; confirm?: string }) =>
   apiPostJson<{ status?: string; enabled: boolean }>("/api/v1/auth/totp/disable", body);
 

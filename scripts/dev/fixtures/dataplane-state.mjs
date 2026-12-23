@@ -149,9 +149,9 @@ function mutateNetwork(st, b) {
 const NETSTAT = {
   interfaces: {
     interfaces: [
-      { name: "br-lan", up: true, proto: "bridge", device: "br-lan", l3Device: "br-lan", uptime: 0, ipv4: ["192.168.1.1/24"], ipv6: ["2001:db8:168d:e450::1/64", "fe80::1/64"], dns: [], rxBytes: 81_204_337_120, txBytes: 912_044_821_100, rxPackets: 71_204_337, txPackets: 681_044_821 },
-      { name: "rmnet_data0", up: true, proto: "rmnet", device: "rmnet_data0", l3Device: "rmnet_data0", uptime: 0, ipv4: ["192.0.0.2/32"], ipv6: ["2001:db8:168d:e450:792f:47fc:422d:ad6c/64"], dns: [], rxBytes: 912_044_821_100, txBytes: 81_204_337_120, rxPackets: 681_044_821, txPackets: 71_204_337 },
-      { name: "rmnet_data1", up: false, proto: "rmnet", device: "rmnet_data1", l3Device: "rmnet_data1", uptime: 0, ipv4: [], ipv6: [], dns: [], rxBytes: null, txBytes: null, rxPackets: null, txPackets: null },
+      { name: "br-lan", up: true, proto: "bridge", device: "br-lan", l3Device: "br-lan", uptime: 0, ipv4: ["192.168.1.1/24"], ipv6: ["2001:db8:168d:e450::1/64", "fe80::1/64"], dns: [], actions: [], rxBytes: 81_204_337_120, txBytes: 912_044_821_100, rxPackets: 71_204_337, txPackets: 681_044_821 },
+      { name: "rmnet_data0", up: true, proto: "rmnet", device: "rmnet_data0", l3Device: "rmnet_data0", uptime: 0, ipv4: ["192.0.0.2/32"], ipv6: ["2001:db8:168d:e450:792f:47fc:422d:ad6c/64"], dns: [], actions: ["down", "renew"], rxBytes: 912_044_821_100, txBytes: 81_204_337_120, rxPackets: 681_044_821, txPackets: 71_204_337 },
+      { name: "rmnet_data1", up: false, proto: "rmnet", device: "rmnet_data1", l3Device: "rmnet_data1", uptime: 0, ipv4: [], ipv6: [], dns: [], actions: ["up"], rxBytes: null, txBytes: null, rxPackets: null, txPackets: null },
     ],
   },
   routes: {

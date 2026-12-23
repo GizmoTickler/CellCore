@@ -39,75 +39,12 @@ pub struct Iface {
     pub ipv4: Vec<String>,
     pub ipv6: Vec<String>,
     pub dns: Vec<String>,
+    /// What `POST …/interfaces/action` accepts for it now; empty: nothing.
+    pub actions: Vec<&'static str>,
     pub rx_bytes: Option<u64>,
     pub tx_bytes: Option<u64>,
     pub rx_packets: Option<u64>,
     pub tx_packets: Option<u64>,
-}
-
-#[allow(dead_code)]
-fn addrs(v: &Value, key: &str) -> Vec<String> {
-    v.get(key)
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| {
-                    let addr = x.get("address")?.as_str()?;
-                    let mask = x.get("mask").and_then(Value::as_u64);
-                    Some(match mask {
-                        Some(m) => format!("{addr}/{m}"),
-                        None => addr.to_string(),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-#[allow(dead_code)]
-pub fn parse_iface_dump(json: &str) -> Vec<Iface> {
-    let Ok(v) = serde_json::from_str::<Value>(json) else { return Vec::new() };
-    let s = |x: &Value, k: &str| x.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-    v.get("interface")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .map(|i| {
-                    let mut ipv6 = addrs(i, "ipv6-address");
-                    // Delegated prefixes assigned to this interface carry its global address.
-                    if let Some(a) = i.get("ipv6-prefix-assignment").and_then(Value::as_array) {
-                        for p in a {
-                            if let Some(la) = p.get("local-address")
-                                && let Some(addr) = la.get("address").and_then(Value::as_str)
-                            {
-                                let m = la.get("mask").and_then(Value::as_u64).unwrap_or(64);
-                                ipv6.push(format!("{addr}/{m}"));
-                            }
-                        }
-                    }
-                    Iface {
-                        name: s(i, "interface"),
-                        up: i.get("up").and_then(Value::as_bool).unwrap_or(false),
-                        proto: s(i, "proto"),
-                        device: s(i, "device"),
-                        l3_device: s(i, "l3_device"),
-                        uptime: i.get("uptime").and_then(Value::as_u64).unwrap_or(0),
-                        ipv4: addrs(i, "ipv4-address"),
-                        ipv6,
-                        dns: i
-                            .get("dns-server")
-                            .and_then(Value::as_array)
-                            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
-                            .unwrap_or_default(),
-                        rx_bytes: None,
-                        tx_bytes: None,
-                        rx_packets: None,
-                        tx_packets: None,
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 fn sysfs_stat(dev: &str, name: &str) -> Option<u64> {
@@ -142,16 +79,18 @@ pub async fn get_interfaces() -> Response {
             }
         }
         let proto = l.kind.clone().unwrap_or_else(|| "static".into());
+        let session = crate::dataplane::native_session_on(&l.name).await;
         ifaces.push(Iface {
             name: l.name.clone(),
             up: l.up,
             proto,
             device: l.name.clone(),
             l3_device: l.name.clone(),
-            uptime: 0,
+            uptime: session.as_ref().map_or(0, |s| s.uptime_secs),
             ipv4,
             ipv6,
-            dns: Vec::new(),
+            dns: session.map(|s| s.dns).unwrap_or_default(),
+            actions: interface_actions(&l.name, l.up, crate::dataplane::is_native_mode()),
             rx_bytes: sysfs_stat(&l.name, "rx_bytes"),
             tx_bytes: sysfs_stat(&l.name, "tx_bytes"),
             rx_packets: sysfs_stat(&l.name, "rx_packets"),
@@ -180,52 +119,26 @@ pub struct Route {
     pub flags: Vec<String>,
 }
 
-#[allow(dead_code)]
-const ROUTE_TYPES: &[&str] = &["unicast", "local", "broadcast", "anycast", "multicast", "unreachable", "blackhole", "prohibit", "throw", "nat"];
+#[derive(Serialize)]
+struct RouteTables {
+    ipv4: Vec<Route>,
+    ipv6: Vec<Route>,
+    rules: Vec<String>,
+}
 
-/// Parse `ip [-6] route show table all` text.
-#[allow(dead_code)]
-pub fn parse_routes(text: &str) -> Vec<Route> {
-    text.lines()
-        .filter_map(|l| {
-            let mut t = l.split_whitespace().peekable();
-            let mut r = Route { kind: "unicast".into(), table: "main".into(), ..Default::default() };
-            let first = *t.peek()?;
-            if ROUTE_TYPES.contains(&first) {
-                r.kind = first.to_string();
-                t.next();
-            }
-            r.dst = t.next()?.to_string();
-            while let Some(tok) = t.next() {
-                match tok {
-                    "via" => r.via = t.next().map(str::to_string),
-                    "dev" => r.dev = t.next().map(str::to_string),
-                    "table" => r.table = t.next().unwrap_or("").to_string(),
-                    "proto" => r.proto = t.next().map(str::to_string),
-                    "scope" => r.scope = t.next().map(str::to_string),
-                    "src" => r.src = t.next().map(str::to_string),
-                    "metric" => r.metric = t.next().and_then(|x| x.parse().ok()),
-                    "mtu" => {
-                        let mut v = t.next().unwrap_or("").to_string();
-                        if v == "lock" {
-                            v = format!("{} (locked)", t.next().unwrap_or(""));
-                        }
-                        r.mtu = Some(v);
-                    }
-                    "pref" | "expires" | "error" | "hoplimit" | "advmss" | "weight" | "realm" => {
-                        t.next();
-                    }
-                    "linkdown" | "onlink" | "dead" | "pervasive" | "offload" | "trap" => r.flags.push(tok.to_string()),
-                    _ => {}
-                }
-            }
-            Some(r)
-        })
-        .collect()
+fn route_origin(protocol: u8) -> String {
+    match protocol {
+        2 => "kernel".into(),
+        3 => "boot".into(),
+        4 => "static".into(),
+        9 => "ra".into(),
+        16 => "dhcp".into(),
+        p => p.to_string(),
+    }
 }
 
 pub async fn get_routes() -> Response {
-    let res = tokio::task::spawn_blocking(|| -> Result<(Vec<Route>, Vec<Route>), String> {
+    let res = tokio::task::spawn_blocking(|| -> Result<RouteTables, String> {
         let links = netlink::list_links()?;
         let routes = netlink::list_routes(None)?;
         let ifname: HashMap<i32, String> = links.into_iter().map(|l| (l.ifindex, l.name)).collect();
@@ -248,11 +161,11 @@ pub async fn get_routes() -> Response {
                 via: r.gateway,
                 dev: r.oif.and_then(|o| ifname.get(&o).cloned()),
                 table,
-                proto: None,
-                scope: None,
-                src: None,
+                proto: Some(route_origin(r.protocol)),
+                scope: (r.scope != 0).then(|| match r.scope { 253 => "link".into(), 254 => "host".into(), s => s.to_string() }),
+                src: r.src,
                 metric: r.priority,
-                mtu: None,
+                mtu: r.mtu.map(|m| m.to_string()),
                 flags: Vec::new(),
             };
             if r.family as i32 == libc::AF_INET6 {
@@ -261,16 +174,12 @@ pub async fn get_routes() -> Response {
                 v4.push(row);
             }
         }
-        Ok((v4, v6))
+        Ok(RouteTables { ipv4: v4, ipv6: v6, rules: netlink::list_rules()? })
     })
     .await;
 
     match res {
-        Ok(Ok((ipv4, ipv6))) => ok(serde_json::json!({
-            "ipv4": ipv4,
-            "ipv6": ipv6,
-            "rules": Vec::<String>::new(),
-        })),
+        Ok(Ok(tables)) => ok(serde_json::json!(tables)),
         Ok(Err(e)) => server(e),
         Err(e) => server(format!("netlink list_routes: {e}")),
     }
@@ -903,6 +812,25 @@ pub async fn delete_static_route(State(ctx): State<HttpCtx>, Json(req): Json<Del
     ok(serde_json::json!({ "status": "ok", "note": Value::Null }))
 }
 
+/// What the console can do with an interface. Tunnels, USB and the like belong to what made them.
+fn interface_actions(name: &str, up: bool, native: bool) -> Vec<&'static str> {
+    if netlink::validate_managed_iface(name).is_ok() {
+        return match (up, native) {
+            (true, true) => vec!["down", "renew"],
+            (true, false) => vec!["down"],
+            (false, _) => vec!["up"],
+        };
+    }
+    if netlink::validate_lan_iface(name).is_err() {
+        return Vec::new();
+    }
+    match (up, interface_action_gate(name, "down").is_ok()) {
+        (false, _) => vec!["up"],
+        (true, true) => vec!["down"],
+        (true, false) => Vec::new(),
+    }
+}
+
 pub fn interface_action_gate(name: &str, action: &str) -> Result<bool, &'static str> {
     if action == "down" && matches!(name, "lan" | "br-lan" | "eth0" | "lo" | "loopback") {
         return Err("Taking the LAN or loopback interface down is blocked to prevent losing access");
@@ -948,6 +876,14 @@ pub async fn post_interface_action(State(ctx): State<HttpCtx>, Json(req): Json<I
     {
         return r;
     }
+    if action == "renew" {
+        // A fresh data session, which is what brings new addresses.
+        if !netlink::is_cellular_iface_name(&name) || !crate::dataplane::trigger_native_reconnect_if_active().await {
+            return bad(format!("'{name}' has nothing to renew: only the data session CellCore runs itself gets new addresses this way"));
+        }
+        audit(&ctx, format!("interface {name} renew"));
+        return ok(serde_json::json!({ "status": "ok" }));
+    }
     let _g = mutate_lock().await;
     let up = action != "down";
     let res = if netlink::is_cellular_iface_name(&name) {
@@ -969,47 +905,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_real_interface_dump() {
-        let v = parse_iface_dump(include_str!("fixtures/iface_dump.json"));
-        assert!(v.len() >= 10);
-        let wan = v.iter().find(|i| i.name == "wan").unwrap();
-        assert!(wan.up);
-        assert_eq!(wan.proto, "rmnet");
-        assert_eq!(wan.l3_device, "rmnet_data1");
-        assert_eq!(wan.ipv4, vec!["192.0.0.2/27"]);
-        assert_eq!(wan.dns, vec!["192.0.0.30"]);
-        let ecm = v.iter().find(|i| i.name == "ecm").unwrap();
-        assert_eq!(ecm.ipv4, vec!["169.254.21.1/24"]);
-        assert_eq!(ecm.uptime, 46949);
-        assert!(parse_iface_dump("{}").is_empty());
-    }
-
-    #[test]
-    fn parses_real_routes() {
-        let v4 = parse_routes(include_str!("fixtures/ip4_routes.txt"));
-        assert_eq!(v4.len(), 26);
-        let d = &v4[0];
-        assert_eq!(d.dst, "default");
-        assert_eq!(d.via.as_deref(), Some("192.0.0.1"));
-        assert_eq!(d.dev.as_deref(), Some("rmnet_data1"));
-        assert_eq!(d.table, "5");
-        assert_eq!(d.metric, Some(256));
-        assert_eq!(d.mtu.as_deref(), Some("1472 (locked)"));
-        let linkdown = v4.iter().find(|r| r.flags.contains(&"linkdown".to_string())).unwrap();
-        assert_eq!(linkdown.dev.as_deref(), Some("ecm0"));
-        let main_default = v4.iter().find(|r| r.dst == "default" && r.table == "main").unwrap();
-        assert_eq!(main_default.src.as_deref(), Some("192.0.0.2"));
-        let local = v4.iter().find(|r| r.kind == "local").unwrap();
-        assert_eq!(local.table, "local");
-        assert_eq!(local.scope.as_deref(), Some("host"));
-
-        let v6 = parse_routes(include_str!("fixtures/ip6_routes.txt"));
-        assert_eq!(v6.len(), 29);
-        assert!(v6.iter().any(|r| r.kind == "anycast"));
-        assert!(v6.iter().any(|r| r.kind == "multicast" && r.dst == "ff00::/8"));
-        let d6 = v6.iter().find(|r| r.dst == "default" && r.table == "main").unwrap();
-        assert_eq!(d6.via.as_deref(), Some("fe80::1"));
-        assert_eq!(d6.metric, Some(1024));
+    fn interface_actions_are_only_what_works() {
+        assert_eq!(interface_actions("rmnet_data1", true, true), ["down", "renew"]);
+        assert_eq!(interface_actions("rmnet_data1", true, false), ["down"]);
+        assert_eq!(interface_actions("rmnet_data1", false, true), ["up"]);
+        assert_eq!(interface_actions("eth1", true, true), ["down"]);
+        for name in ["br-lan", "eth0", "lo", "wg0", "warp", "tailscale0", "usb0"] {
+            assert!(interface_actions(name, true, true).is_empty(), "{name}");
+        }
     }
 
     #[test]
@@ -1200,6 +1103,7 @@ mod tests {
             ipv4: vec![],
             ipv6: vec![],
             dns: vec![],
+            actions: vec![],
             rx_bytes: None,
             tx_bytes: None,
             rx_packets: None,

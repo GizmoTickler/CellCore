@@ -6,6 +6,13 @@ import { StudioCard } from "@/components/shell/OrbitalPrimitives";
 import { JobReport } from "./parts";
 import { CF_KEY, packageJob, TS_KEY, usePackages, useTunnelAction, WARP_KEY } from "./use-tunnels";
 
+const PURPOSE: Record<string, string> = {
+  "tailscale-tiny": "Tailscale",
+  wgcf: "WARP+ license keys and account details",
+  "wireguard-tools": "Only the wg command for the command line; CellCore does not need it",
+  "kmod-wireguard": "Only for firmware without WireGuard in its kernel",
+};
+
 export function PackagesCard() {
   const qc = useQueryClient();
   const { busy, run } = useTunnelAction();
@@ -33,6 +40,7 @@ export function PackagesCard() {
                   <Package className="h-3.5 w-3.5 shrink-0 text-accent" aria-hidden />
                   <span className="truncate">{name}</span>
                 </div>
+                {PURPOSE[name] && <div className="text-[11px] text-muted">{PURPOSE[name]}</div>}
                 <div className="font-mono text-[11px] text-muted">{installed ?? "Not installed"}</div>
               </div>
               <button

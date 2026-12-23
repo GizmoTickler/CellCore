@@ -12,7 +12,7 @@ type Filters = typeof EMPTY;
 
 const RANGE = [["", "Any time"], ["3600", "Last hour"], ["86400", "Last 24 hours"], ["604800", "Last 7 days"], ["custom", "Choose dates"]] as const;
 const METHODS = [["", "Any"], ["POST", "POST"], ["PUT", "PUT"], ["DELETE", "DELETE"], ["-", "Events only"]] as const;
-const AUTH = [["", "Anyone"], ["session", "Signed-in user"], ["token", "API token"], ["ipc", "Command line"], ["system", "System"], ["security", "Security service"], ["cellular", "Cellular service"]] as const;
+const AUTH = [["", "Anyone"], ["session", "Signed-in user"], ["token", "API token"], ["ipc", "Command line"], ["system", "System"], ["security", "Security service"], ["cellular", "Cellular service"], ["dataplane", "Data connection"], ["ssh", "SSH server"]] as const;
 const STATUS = [["", "Any"], ["ok", "Succeeded"], ["error", "Failed"], ["403", "403 refused"], ["428", "428 confirmation asked"]] as const;
 
 function useDebounced<T>(value: T, ms: number): T {
@@ -115,7 +115,7 @@ export function AdminAuditPanel({ open }: { open: boolean }) {
 
       {q.data && (
         <>
-          <Disclosure title="Failed token sign-ins" note={failures.length || others ? `${failures.reduce((a, x) => a + x.count, 0) + others}` : "None"}>
+          <Disclosure title="Failed sign-ins" note={failures.length || others ? `${failures.reduce((a, x) => a + x.count, 0) + others}` : "None"}>
             {failures.map((x) => (
               <div key={x.peer} className="space-y-0.5">
                 <div className="flex justify-between gap-2"><span className="break-all font-mono text-ink">{x.peer}</span><span className="tabular shrink-0">{x.count} times</span></div>

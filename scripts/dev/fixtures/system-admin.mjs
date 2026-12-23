@@ -282,12 +282,12 @@ function firewall(ctx) {
 }
 
 const IFACES = [
-  { name: "lan", up: true, proto: "static", device: "br-lan", l3Device: "br-lan", uptime: 412_300, ipv4: ["192.168.225.1/24"], ipv6: ["fd3a:9c1e:77b2::1/60"], dns: [], rxBytes: 48_211_004_112, txBytes: 211_884_019_330 },
-  { name: "wan", up: true, proto: "dhcp", device: "rmnet_data0", l3Device: "rmnet_data0", uptime: 84_211, ipv4: ["100.71.4.18/30"], ipv6: [], dns: ["10.177.0.34", "10.177.0.210"], rxBytes: 201_442_871_004, txBytes: 44_018_332_870 },
-  { name: "wan6", up: true, proto: "dhcpv6", device: "rmnet_data0", l3Device: "rmnet_data0", uptime: 84_209, ipv4: [], ipv6: ["2607:fb90:8a2c:41e0::1c/64"], dns: ["fd00:976a::9"], rxBytes: null, txBytes: null },
-  { name: "tailscale", up: true, proto: "none", device: "tailscale0", l3Device: "tailscale0", uptime: 411_020, ipv4: ["100.92.14.3/32"], ipv6: [], dns: [], rxBytes: 1_204_882_113, txBytes: 884_120_044 },
-  { name: "loopback", up: true, proto: "static", device: "lo", l3Device: "lo", uptime: 412_340, ipv4: ["127.0.0.1/8"], ipv6: ["::1/128"], dns: [], rxBytes: 88_412_004, txBytes: 88_412_004 },
-  { name: "usb", up: false, proto: "dhcp", device: "usb0", l3Device: "", uptime: 0, ipv4: [], ipv6: [], dns: [], rxBytes: null, txBytes: null },
+  { name: "lan", up: true, proto: "static", device: "br-lan", l3Device: "br-lan", uptime: 412_300, ipv4: ["192.168.225.1/24"], ipv6: ["fd3a:9c1e:77b2::1/60"], dns: [], actions: [], rxBytes: 48_211_004_112, txBytes: 211_884_019_330 },
+  { name: "wan", up: true, proto: "dhcp", device: "rmnet_data0", l3Device: "rmnet_data0", uptime: 84_211, ipv4: ["100.71.4.18/30"], ipv6: [], dns: ["10.177.0.34", "10.177.0.210"], actions: [], rxBytes: 201_442_871_004, txBytes: 44_018_332_870 },
+  { name: "wan6", up: true, proto: "dhcpv6", device: "rmnet_data0", l3Device: "rmnet_data0", uptime: 84_209, ipv4: [], ipv6: ["2607:fb90:8a2c:41e0::1c/64"], dns: ["fd00:976a::9"], actions: [], rxBytes: null, txBytes: null },
+  { name: "tailscale", up: true, proto: "none", device: "tailscale0", l3Device: "tailscale0", uptime: 411_020, ipv4: ["100.92.14.3/32"], ipv6: [], dns: [], actions: [], rxBytes: 1_204_882_113, txBytes: 884_120_044 },
+  { name: "loopback", up: true, proto: "static", device: "lo", l3Device: "lo", uptime: 412_340, ipv4: ["127.0.0.1/8"], ipv6: ["::1/128"], dns: [], actions: [], rxBytes: 88_412_004, txBytes: 88_412_004 },
+  { name: "usb", up: false, proto: "dhcp", device: "usb0", l3Device: "", uptime: 0, ipv4: [], ipv6: [], dns: [], actions: [], rxBytes: null, txBytes: null },
 ];
 
 const route = (dst, via, dev, table = "main", extra = {}) => ({ kind: "unicast", dst, via, dev, table, proto: via ? "static" : "kernel", scope: via ? null : "link", src: null, metric: null, mtu: null, flags: [], ...extra });

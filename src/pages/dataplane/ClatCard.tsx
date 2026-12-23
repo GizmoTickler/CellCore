@@ -6,7 +6,7 @@ import { MetricTile, StatusPill, StudioCard } from "@/components/shell/OrbitalPr
 import { Disclosure, Rows, SelectField, TextField } from "./form";
 import { useAction, useDraft } from "./use-form";
 
-const PREFIX_SOURCE: Record<string, string> = { pref64: "Router advertisement", rfc7050: "DNS discovery", fallback: "Fallback prefix", none: "Not found" };
+const PREFIX_SOURCE: Record<string, string> = { rfc7050: "DNS discovery", fallback: "Fallback prefix", none: "Not found" };
 const count = (n: number | undefined) => n?.toLocaleString("en-US") ?? NO_DATA;
 
 export function ClatCard() {
@@ -46,7 +46,7 @@ export function ClatCard() {
           <SelectField label="Translate IPv4" value={v.mode} onChange={(mode) => set({ mode })} options={[["auto", "Only when the carrier gives no IPv4"], ["forced", "Always"], ["off", "Never"]]} />
           <Disclosure title="Translation details">
             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-              <TextField label="Fallback prefix" value={v.fallbackNat64Prefix} onChange={(fallbackNat64Prefix) => set({ fallbackNat64Prefix })} placeholder="64:ff9b::/96" hint="Used when the carrier announces none" />
+              <TextField label="Fallback prefix" value={v.fallbackNat64Prefix} onChange={(fallbackNat64Prefix) => set({ fallbackNat64Prefix })} placeholder="64:ff9b::/96" hint="Used when DNS discovery finds none" />
               <TextField label="Tunnel interface" value={v.iface} onChange={(iface) => set({ iface })} error={ifaceError} />
             </div>
           </Disclosure>

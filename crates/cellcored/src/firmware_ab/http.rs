@@ -7,7 +7,7 @@ use std::{
 use axum::{
     Json,
     body::Body,
-    extract::State,
+    extract::{Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
@@ -567,6 +567,32 @@ pub async fn get_firmware_ab_staged() -> Response {
     match crate::paths::spawn_blocking(move || scan_staged_firmware_zips(min_bytes)).await {
         Ok(files) => (StatusCode::OK, Json(serde_json::json!({ "files": files }))).into_response(),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("staged scan failed: {e}")),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct StagedQuery {
+    name: String,
+}
+
+/// Remove an uploaded firmware package. Only from the upload folder, by file name.
+pub async fn delete_firmware_ab_staged(State(ctx): State<HttpCtx>, Query(q): Query<StagedQuery>) -> Response {
+    let name = match sanitize_upload_filename(Some(&q.name)) {
+        Ok(n) => n,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+    };
+    let Ok(_guard) = Arc::clone(&ctx.app.ab_flash.op_lock).try_lock_owned() else {
+        return err_resp(StatusCode::CONFLICT, "A firmware operation is running; delete the package when it is done");
+    };
+    let path = PathBuf::from(crate::paths::p(UPLOAD_CACHE_DIR)).join(&name);
+    match crate::paths::spawn_blocking(move || fs::remove_file(&path)).await {
+        Ok(Ok(())) => {
+            ctx.app.push_daemon_log(format!("firmware-ab: deleted {UPLOAD_CACHE_DIR}/{name}"));
+            Json(serde_json::json!({ "ok": true })).into_response()
+        }
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => err_resp(StatusCode::NOT_FOUND, format!("There is no {name} in {UPLOAD_CACHE_DIR}")),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("{name} was not deleted: {e}")),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("delete task failed: {e}")),
     }
 }
 

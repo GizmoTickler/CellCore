@@ -25,6 +25,7 @@ export function TailscaleSheet({ data }: { data: TailscaleView }) {
 
   const authUrl = status ? status.authUrl : loginUrl;
   const peers = status?.peers ?? [];
+  const keyDays = status?.keyExpiry ? Math.floor((Date.parse(status.keyExpiry) - Date.now()) / 86_400_000) : null;
   const routes = splitList(form.advertiseRoutes);
   const conflict = form.exitNode.trim() !== "" && form.advertiseExitNode;
   const jobRunning = data.job?.job?.state === "running" || pkgQ.data?.job?.job?.state === "running";
@@ -103,8 +104,14 @@ export function TailscaleSheet({ data }: { data: TailscaleView }) {
             ["DNS suffix", status?.magicDnsSuffix],
             ["Addresses", status?.selfNode?.ips.join(", ")],
             ["LAN subnet", data.lanCidr],
+            ["Sign-in valid until", status ? (status.keyExpiry ? formatDateTime(Date.parse(status.keyExpiry) / 1000) : "No end") : null],
           ]}
         />
+        {keyDays != null && keyDays <= 14 && (
+          <Callout tone="warn" title={keyDays < 0 ? "The Tailscale sign-in has expired" : `The Tailscale sign-in ends in ${keyDays} day${keyDays === 1 ? "" : "s"}`}>
+            {keyDays < 0 ? "This gateway is no longer reachable through Tailscale. Log in again." : "After that this gateway cannot be reached through Tailscale. Log in again, or turn key expiry off for it in the Tailscale admin console."}
+          </Callout>
+        )}
         <div className="flex flex-wrap gap-2">
           <button type="button" disabled={busy != null || !data.installed} onClick={() => void setService(service.running ? "restart" : "start", service.running ? "Tailscale restarted" : "Tailscale started")} className="og-btn og-btn-sm">
             {service.running ? "Restart" : "Start"}

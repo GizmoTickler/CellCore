@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ShieldCheck } from "lucide-react";
-import { ApiError, disableTotp, getTotpStatus, setupTotp, verifyTotp, type TotpSetupResponse } from "@/lib/api";
+import { ApiError, disableTotp, getTotpStatus, renewTotpRecoveryCodes, setupTotp, verifyTotp, type TotpSetupResponse } from "@/lib/api";
 import { qrToSvgPath } from "@/lib/qr-svg";
 import { Callout, CopyButton, QueryErrorBanner } from "@/components/ui";
 import { StatusPill } from "@/components/shell/OrbitalPrimitives";
@@ -9,12 +9,30 @@ import { formatDateTime, formatDuration, NO_DATA } from "@/lib/format";
 import { useToastStore } from "@/stores/toast-store";
 import { Disclosure, Info, SelectField, TextField } from "./form";
 
+function RecoveryCodes({ codes, note }: { codes: string[]; note?: string }) {
+  return (
+    <div className="space-y-1.5">
+      <div className="flex items-center justify-between">
+        <span className="font-semibold text-ink">{codes.length} recovery codes, shown once</span>
+        <CopyButton value={codes.join("\n")} label="Codes" />
+      </div>
+      {note && <p className="text-muted">{note}</p>}
+      <div className="grid grid-cols-2 gap-1 font-mono text-[11px]">
+        {codes.map((c) => (
+          <span key={c} className="rounded border border-rule bg-raised px-2 py-1 text-center text-ink">{c}</span>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 export function TotpPanel({ open }: { open: boolean }) {
   const qc = useQueryClient();
   const push = useToastStore((st) => st.push);
   const [busy, setBusy] = useState<string | null>(null);
   const [setup, setSetup] = useState<TotpSetupResponse | null>(null);
   const [code, setCode] = useState("");
+  const [newCodes, setNewCodes] = useState<string[] | null>(null);
   const [lockedUntil, setLockedUntil] = useState(0);
   const [now, setNow] = useState(() => Date.now());
   const [algo, setAlgo] = useState<"SHA1" | "SHA256">("SHA1");
@@ -30,6 +48,7 @@ export function TotpPanel({ open }: { open: boolean }) {
   useEffect(() => {
     if (!open) {
       setCode("");
+      setNewCodes(null);
     }
   }, [open]);
 
@@ -75,7 +94,6 @@ export function TotpPanel({ open }: { open: boolean }) {
     return () => window.clearInterval(id);
   }, [lockedUntil]);
   const wait = Math.max(0, Math.ceil((lockedUntil - now) / 1000));
-  const recoveryText = setup?.recoveryCodes.join("\n") ?? "";
 
   return (
     <div className="space-y-3 text-xs">
@@ -187,22 +205,21 @@ export function TotpPanel({ open }: { open: boolean }) {
             </div>
           </div>
 
-          <div className="space-y-1.5 border-t border-rule pt-2.5">
-            <div className="flex items-center justify-between">
-              <span className="font-semibold text-ink">
-                {setup.recoveryCodes.length} recovery codes, shown once
-              </span>
-              <CopyButton value={recoveryText} label="Codes" />
-            </div>
-            <div className="grid grid-cols-2 gap-1 font-mono text-[11px]">
-              {setup.recoveryCodes.map((c) => (
-                <span key={c} className="rounded border border-rule bg-raised px-2 py-1 text-center text-ink">
-                  {c}
-                </span>
-              ))}
-            </div>
+          <div className="border-t border-rule pt-2.5">
+            <RecoveryCodes codes={setup.recoveryCodes} />
           </div>
         </div>
+      )}
+
+      {newCodes && (
+        <div className="rounded-xl border border-rule bg-fill/50 p-3">
+          <RecoveryCodes codes={newCodes} note="The earlier codes no longer work." />
+        </div>
+      )}
+      {st?.enabled && !newCodes && st.recoveryCodesRemaining <= 2 && (
+        <Callout tone="warn" title={st.recoveryCodesRemaining === 0 ? "No recovery codes left" : `Only ${st.recoveryCodesRemaining} recovery code${st.recoveryCodesRemaining === 1 ? "" : "s"} left`}>
+          Without the app and without a recovery code, two-step verification can only be removed over SSH. Enter a code from the app below and get new ones.
+        </Callout>
       )}
 
       {wait > 0 && (
@@ -225,6 +242,18 @@ export function TotpPanel({ open }: { open: boolean }) {
         >
           {busy === "totp-verify" ? "Verifying…" : "Verify"}
         </button>
+        {st?.enabled && (
+          <button
+            type="button"
+            disabled={busy != null || wait > 0 || !code.trim()}
+            onClick={() =>
+              void runAct("totp-codes", async () => setNewCodes((await renewTotpRecoveryCodes(code.trim())).recoveryCodes), "New recovery codes, save them now", () => setCode(""))
+            }
+            className="og-btn og-btn-sm shrink-0"
+          >
+            New recovery codes
+          </button>
+        )}
         {st?.enabled && (
           <button
             type="button"

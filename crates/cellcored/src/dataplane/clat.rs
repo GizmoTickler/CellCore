@@ -1,4 +1,4 @@
-//! Pure-Rust stateless `464XLAT` (`CLAT`, RFC 6877 / RFC 7915 / RFC 8781 / RFC 7050).
+//! Pure-Rust stateless `464XLAT` (`CLAT`, RFC 6877 / RFC 7915 / RFC 7050).
 //!
 //! Runs directly on `/dev/net/tun` (`IFF_TUN | IFF_NO_PI`) with zero external binaries
 //! (`clatd`/`tayga`/`ip` are never spawned). Opt-in default `mode = "off"` ensures
@@ -61,8 +61,6 @@ const PROTO_UDP: u8 = 17;
 const PROTO_IPV6_FRAG: u8 = 44;
 const PROTO_ICMPV6: u8 = 58;
 
-#[cfg_attr(not(test), allow(dead_code))]
-const RA_OPT_PREF64: u8 = 38;
 
 static CLAT_WAKE: OnceLock<Notify> = OnceLock::new();
 static CLAT_RUNTIME: OnceLock<Mutex<ClatRuntime>> = OnceLock::new();
@@ -87,7 +85,7 @@ pub struct ClatConfig {
     pub mode: String,
     /// TUN interface name (defaults to `"clat0"`).
     pub iface: String,
-    /// Fallback NAT64 `/96` prefix when PREF64 / RFC 7050 discovery yields none.
+    /// Fallback NAT64 `/96` prefix when RFC 7050 discovery yields none.
     pub fallback_nat64_prefix: String,
 }
 
@@ -110,7 +108,7 @@ pub struct ClatRuntime {
     pub local_v4: Option<String>,
     pub local_v6: Option<String>,
     pub nat64_prefix: Option<String>,
-    /// `"pref64"` | `"rfc7050"` | `"fallback"` | `"none"`
+    /// `"rfc7050"` | `"fallback"` | `"none"`
     pub nat64_source: String,
     pub mtu: Option<u32>,
     pub tx_v4_to_v6_packets: u64,
@@ -118,14 +116,6 @@ pub struct ClatRuntime {
     pub translate_errors: u64,
     pub updated_at_ms: u64,
     pub last_error: Option<String>,
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Pref64Prefix {
-    pub prefix: Ipv6Addr,
-    pub prefix_len: u8,
-    pub lifetime_secs: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -260,47 +250,7 @@ pub fn extract_nat64_v4(prefix: &[u8; 12], v6: Ipv6Addr) -> Option<Ipv4Addr> {
     }
 }
 
-// ── NAT64 Prefix Discovery (RFC 8781 PREF64 & RFC 7050 ipv4only.arpa) ────────
-
-/// Parse an RFC 8781 Router Advertisement `PREF64` option (Type `38`, Length `2` = 16 bytes)
-/// from an ICMPv6 RA options byte slice (starting immediately after the 16-byte RA header).
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn parse_ra_pref64_option(mut options: &[u8]) -> Option<Pref64Prefix> {
-    while options.len() >= 2 {
-        let opt_type = options[0];
-        let opt_len_units = options[1] as usize;
-        if opt_len_units == 0 {
-            break;
-        }
-        let opt_bytes = opt_len_units * 8;
-        if opt_bytes > options.len() {
-            break;
-        }
-        if opt_type == RA_OPT_PREF64 && opt_bytes >= 16 {
-            let scaled_plc = u16::from_be_bytes([options[2], options[3]]);
-            let lifetime_secs = (scaled_plc >> 3).saturating_mul(8);
-            let plc = scaled_plc & 0x07;
-            let prefix_len = match plc {
-                0 => 96,
-                1 => 64,
-                2 => 56,
-                3 => 48,
-                4 => 40,
-                5 => 32,
-                _ => return None,
-            };
-            let mut oct = [0u8; 16];
-            oct[..12].copy_from_slice(&options[4..16]);
-            return Some(Pref64Prefix {
-                prefix: Ipv6Addr::from(oct),
-                prefix_len,
-                lifetime_secs,
-            });
-        }
-        options = &options[opt_bytes..];
-    }
-    None
-}
+// ── NAT64 Prefix Discovery (RFC 7050 ipv4only.arpa) ─────────────────────────
 
 /// Decode a `/96` NAT64 prefix from RFC 7050 `ipv4only.arpa.` `AAAA` records
 /// (verifying the lower 32 bits match `192.0.0.170` or `192.0.0.171`).
@@ -1852,14 +1802,14 @@ async fn run_clat_session(
         CLAT_LOCAL_V4_PREFIX,
     )?;
     netlink::set_virtual_link_up(&actual_name, tun_link.ifindex, true)?;
-    netlink::replace_static_route_v4(
-        Ipv4Addr::UNSPECIFIED,
-        0,
-        None,
-        Some(tun_link.ifindex),
-        TABLE_MAIN,
-        Some(512),
-    )?;
+    // "Always" must win over the carrier's own IPv4 default route, whatever its metric: two halves
+    // are more specific than any default and leave that route in place.
+    let halves = [(Ipv4Addr::UNSPECIFIED, 1), (Ipv4Addr::new(128, 0, 0, 0), 1)];
+    let default = [(Ipv4Addr::UNSPECIFIED, 0)];
+    let nets: &[(Ipv4Addr, u8)] = if cfg.mode == "forced" { &halves } else { &default };
+    for (net, prefix_len) in nets {
+        netlink::replace_static_route_v4(*net, *prefix_len, None, Some(tun_link.ifindex), TABLE_MAIN, Some(512))?;
+    }
 
     // NEVER assign `clat_v6/128` as a local host address on `wan_iface`.
     // Only configure Proxy NDP on non-rawip (Ethernet/veth) WAN links; ARPHRD_RAWIP (519)
@@ -2426,18 +2376,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_rfc8781_pref64_and_rfc7050_ipv4only_aaaa() {
-        // RFC 8781 PREF64 option: Type 38, Len 2, lifetime 1800s (scaled 225 << 3 | PLC 0 = 0x0708), 64:ff9b::/96
-        let mut opts = vec![
-            1, 1, 0, 0, 0, 0, 0, 0, // Dummy SLLAO option (8 bytes)
-            RA_OPT_PREF64, 2, 0x07, 0x08,
-        ];
-        opts.extend_from_slice(&WELL_KNOWN_NAT64_PREFIX);
-        let parsed = parse_ra_pref64_option(&opts).unwrap();
-        assert_eq!(parsed.prefix_len, 96);
-        assert_eq!(parsed.lifetime_secs, 1800);
-        assert_eq!(parsed.prefix, "64:ff9b::".parse::<Ipv6Addr>().unwrap());
-
+    fn parses_rfc7050_ipv4only_aaaa() {
         // RFC 7050 ipv4only.arpa AAAA synthesis
         let a1: Ipv6Addr = "2001:db8:64::192.0.0.170".parse().unwrap();
         let a2: Ipv6Addr = "2001:db8:64::192.0.0.171".parse().unwrap();

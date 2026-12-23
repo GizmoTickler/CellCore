@@ -3068,8 +3068,40 @@ pub fn execute_bundle_upgrade(
     }
 }
 
-/// Async HTTP-compatible entrypoint to trigger a detached native bundle upgrade.
-#[allow(dead_code)]
+/// Largest signed bundle the console takes (one is about 4 MB).
+pub const BUNDLE_UPLOAD_MAX: usize = 32 * 1024 * 1024;
+const BUNDLE_UPLOAD_PATH: &str = "/tmp/cellcore-uploaded-bundle.tar.gz";
+
+/// Check an uploaded bundle's signature and contents, and keep it for [`install_uploaded_bundle`].
+/// Nothing that fails the check is stored.
+pub fn stage_uploaded_bundle(bytes: &[u8]) -> Result<serde_json::Value, String> {
+    if upgrade_running() {
+        return Err("An upgrade is running".into());
+    }
+    let tmp_dir = crate::paths::p("/tmp");
+    check_tmpfs_headroom(Path::new(&tmp_dir), bytes.len() as u64)?;
+    let v = verify_and_unpack_bundle(bytes)?;
+    atomic_write_tmpfs(Path::new(&crate::paths::p(BUNDLE_UPLOAD_PATH)), bytes, 0o600)?;
+    let root = installer_root();
+    let installed = current_installed_version_sync(Path::new(if root.is_empty() { "/" } else { &root }), &v.manifest.package);
+    Ok(serde_json::json!({
+        "package": v.manifest.package,
+        "version": v.manifest.version,
+        "signerKeyId": v.signer_key_id,
+        "installedVersion": installed,
+    }))
+}
+
+/// Install what [`stage_uploaded_bundle`] kept. The signature is checked again on the way in.
+pub async fn install_uploaded_bundle(allow_downgrade: bool) -> Result<UpgradeStatus, String> {
+    let path = crate::paths::p(BUNDLE_UPLOAD_PATH);
+    if !Path::new(&path).exists() {
+        return Err("Upload the signed file first".into());
+    }
+    trigger_verified_bundle_upgrade(&path, allow_downgrade).await
+}
+
+/// Trigger a detached native bundle upgrade.
 pub async fn trigger_verified_bundle_upgrade(
     bundle_path: &str,
     allow_downgrade: bool,

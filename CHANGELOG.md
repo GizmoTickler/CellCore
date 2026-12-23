@@ -40,6 +40,14 @@
 - **Bands and network mode the modem did not answer for** are `null` and shown as unread. They used to look like "none" and "Automatic", and could be written back as such.
 - **Satellite receiver:** height, speed, heading, time, precision and the list of satellites were read from the wrong fields. Heights are above sea level now, a failed start is shown and repeated every minute, and clearing home also clears the synced position.
 - **Antenna Aim:** fast readings resume after a dropped connection and no longer stop when another viewer leaves. Old values are not shown as live. Resetting peaks keeps your azimuth marks, which are listed with their values and can be deleted one by one. The page shows path loss, transmit power, rank and layers, and has a switch for the 115 MB an hour it downloads to keep all four antennas measuring. The screen stays on after switching apps. `#/aim/map` opens the map, and a tower found there can be pinned.
+- **IP passthrough:** works while the device's address is still to be learned; its replies used to end at the gateway. The setup guide switches the data session to CellCore, which passthrough needs, and offers IPv4 translation for the routed layout, where it works. In coexist mode the page says which settings have no effect.
+- **IPv6 from the internet to a LAN device:** new firewall direction `wan_forward`. Give the last four groups of the device's address and the rule survives a new network from the carrier. Rules that open the gateway's own SSH, 80 or 443 to the internet never worked; the page says so.
+- **DNS:** servers you set apply to IPv6 too. The carrier's IPv6 servers are no longer announced beside them.
+- **MTU override** stays after a reconnect. **IPv4 translation "Always"** really carries the traffic when the carrier also gives IPv4. **Upload queue:** a fixed limit is no longer cut to 150 Mbps, and an ECN change applies at once.
+- **Interfaces:** only actions that work are offered, and "Reconnect" replaces a "Renew" that did nothing. Routes show source, MTU and origin, and the routing rules are listed. A LAN interface name that does not exist is refused.
+- **Two-step verification:** new recovery codes (`POST /api/v1/auth/totp/recovery-codes`), with a warning when two or fewer are left.
+- **Updates without internet:** install a signed release file from the console (`POST /api/v1/system/ota/bundle`, then `action: "upgradeBundle"`). **Uploaded firmware packages** can be deleted.
+- **Tailscale:** shows when the sign-in ends and warns 14 days ahead.
 - **SIM switch:** asks before the modem moves to the other SIM, in RF Studio and the setup guide too.
 - **Download limit while data flows:** no longer worked out from a modulation reading taken while the link was idle, and never shown below the speed the link carries at that moment.
 

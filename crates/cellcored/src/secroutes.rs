@@ -819,6 +819,23 @@ echo '{"BackendState":"NeedsLogin","AuthURL":"https://login.tailscale.com/a/s3cr
                 // Wrong codes over HTTP end in 429 with a machine-readable wait,
                 // on every path that takes a code.
                 arm_totp();
+                // New recovery codes: a code is asked for even in a session, and they replace the old ones.
+                let codes_uri = "/api/v1/auth/totp/recovery-codes";
+                let sess = [h[0], ("x-qm-csrf", exp_sess.csrf_token.as_str())];
+                assert_eq!(send(&t, Method::POST, codes_uri, &sess, r#"{"code":"000000"}"#, PEER).await.0, StatusCode::FORBIDDEN);
+                let code = format_totp(totp_code_at(secret, now_secs(), 30, 6, TotpAlgorithm::Sha1), 6);
+                let (status, v) = send(&t, Method::POST, codes_uri, &sess, &serde_json::json!({ "code": code }).to_string(), PEER).await;
+                assert_eq!(status, StatusCode::OK, "{v}");
+                let first = v["recoveryCodes"][0].as_str().unwrap().to_string();
+                assert_eq!(v["recoveryCodes"].as_array().unwrap().len(), 8);
+                let one = serde_json::json!({ "code": first }).to_string();
+                assert_eq!(send(&t, Method::POST, "/api/v1/auth/totp/verify", &sess, &one, PEER).await.0, StatusCode::OK);
+                assert_eq!(send(&t, Method::POST, "/api/v1/auth/totp/verify", &sess, &one, PEER).await.0, StatusCode::FORBIDDEN, "used once");
+                // A right code clears the wrong ones counted so far.
+                let two = serde_json::json!({ "code": v["recoveryCodes"][1] }).to_string();
+                assert_eq!(send(&t, Method::POST, "/api/v1/auth/totp/verify", &sess, &two, PEER).await.0, StatusCode::OK);
+                crate::totp::clear_all_elevated();
+                arm_totp();
                 for _ in 0..5 {
                     let (status, v) =
                         send(&t, Method::GET, &secrets, &[h[0], (TOTP_HEADER, "WRONG-CODE")], "", PEER).await;
@@ -831,6 +848,7 @@ echo '{"BackendState":"NeedsLogin","AuthURL":"https://login.tailscale.com/a/s3cr
                     (Method::GET, secrets.as_str(), vec![h[0], (TOTP_HEADER, code.as_str())], ""),
                     (Method::POST, "/api/v1/auth/totp/verify", vec![h[0], csrf], body.as_str()),
                     (Method::POST, "/api/v1/auth/totp/disable", vec![h[0], csrf], body.as_str()),
+                    (Method::POST, "/api/v1/auth/totp/recovery-codes", vec![h[0], csrf], body.as_str()),
                 ] {
                     let (status, v) = send(&t, m, uri, &hdrs, body, PEER).await;
                     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{uri}: {v}");

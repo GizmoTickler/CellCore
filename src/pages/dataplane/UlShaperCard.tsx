@@ -75,13 +75,16 @@ export function UlShaperCard() {
           {v.mode === "static" && <div className="max-w-60">{num("staticUlMbps", "Upload limit (Mbps)")}</div>}
           <Disclosure title="Queue details">
             <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
-              {num("minUlMbps", "Never below (Mbps)")}
-              {num("maxUlMbps", "Never above (Mbps)", Number(v.minUlMbps) > Number(v.maxUlMbps) ? "Must be at least the lower limit" : undefined)}
+              {num("minUlMbps", "Never below (Mbps)", "When following the radio")}
+              {num("maxUlMbps", "Never above (Mbps)", Number(v.minUlMbps) > Number(v.maxUlMbps) ? "Must be at least the lower limit" : "When following the radio")}
               {num("headroomFactor", "Share of the radio limit", "0.85 is 85%")}
               {num("rttInflationMs", "Slow down at added delay (ms)")}
               <TextField label="Interface" value={v.iface} onChange={(iface) => set({ iface })} placeholder="Automatic" hint="Empty picks the cellular one" />
             </div>
-            <CheckField label="Mark packets instead of dropping them (ECN)" checked={v.ecn} onChange={(ecn) => set({ ecn })} />
+            <CheckField
+              label="Mark packets instead of dropping them (ECN)"
+              hint={rt?.backend === "cake" ? "The queue in use (cake) always marks, whatever is chosen here" : undefined}
+              checked={v.ecn} onChange={(ecn) => set({ ecn })} />
           </Disclosure>
           <div className="flex justify-end gap-1.5">
             {dirty && <button type="button" disabled={busy != null} onClick={reset} className="og-btn og-btn-ghost og-btn-sm">Discard</button>}

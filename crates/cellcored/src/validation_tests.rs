@@ -2907,3 +2907,32 @@ async fn a_lock_schedule_that_never_runs_is_refused() {
     let (s, v) = post(&t, "/api/v1/cellular/cell-lock", json!({ "scheduleEnabled": true, "startTime": "08:00", "endTime": "08:00" })).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
 }
+
+#[tokio::test]
+async fn uploaded_packages_can_be_deleted_and_unsigned_updates_are_refused() {
+    let (t, _m, sbx) = setup_modem("staged-delete", Radio::new("2:66", "41", "41", "AUTO", 0)).await;
+    let cache = sbx.root().join("usrdata/cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::write(cache.join("fw.zip"), b"PK\x03\x04").unwrap();
+    let del = |name: &str| {
+        let uri = format!("/api/v1/system/firmware-ab/staged?name={name}");
+        let t = &t;
+        async move { send(t, Method::DELETE, &uri, Value::Null).await }
+    };
+    for bad in ["..%2F..%2Fetc%2Fpasswd", "a%2Fb.zip", "notes.txt", ""] {
+        let (s, _) = del(bad).await;
+        assert!(s == StatusCode::BAD_REQUEST || s == StatusCode::NOT_FOUND, "{bad}: {s}");
+    }
+    assert!(cache.join("fw.zip").exists());
+    assert_eq!(del("fw.zip").await.0, StatusCode::OK);
+    assert!(!cache.join("fw.zip").exists());
+    assert_eq!(del("fw.zip").await.0, StatusCode::NOT_FOUND);
+
+    let (s, v) = send(&t, Method::POST, "/api/v1/system/ota/bundle", json!({ "not": "a bundle" })).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert!(!sbx.root().join("tmp/cellcore-uploaded-bundle.tar.gz").exists());
+    let (s, v) = post(&t, "/api/v1/system/ota", json!({ "action": "upgradeBundle" })).await;
+    assert_eq!((s, v["confirm"].clone()), (StatusCode::PRECONDITION_REQUIRED, json!("UPGRADE")), "{v}");
+    let (s, v) = post(&t, "/api/v1/system/ota", json!({ "action": "upgradeBundle", "confirm": "UPGRADE" })).await;
+    assert_eq!(s, StatusCode::CONFLICT, "nothing uploaded: {v}");
+}

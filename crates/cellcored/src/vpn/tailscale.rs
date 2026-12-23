@@ -7,7 +7,7 @@
 //! tailscale-tiny is built with many `ts_omit_*` tags. Before passing a flag
 //! we check `tailscale set --help`; a missing flag is reported as unsupported
 //! (HTTP 422) instead of failing silently. Known gaps of the tiny build:
-//! no DNS (`--accept-dns` is forced off), no web client, no OAuth client
+//! no DNS, no web client, no OAuth client
 //! secrets as auth keys (`ts_omit_oauthkey`), no IPN bus (so `tailscale up`
 //! returns at once and login is followed by polling `status`).
 

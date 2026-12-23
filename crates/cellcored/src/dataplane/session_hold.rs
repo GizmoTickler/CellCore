@@ -343,6 +343,8 @@ mod tests {
         let f = fs::File::open(&path).unwrap();
         assert!(flock(&f, libc::LOCK_EX));
         assert_eq!(active(), Some(4242));
+        // Unlocked, not only closed: a child another test forks at this moment shares the file.
+        assert!(flock(&f, libc::LOCK_UN));
         drop(f);
         assert_eq!(active(), None);
         drop(sbx);

@@ -1739,6 +1739,7 @@ use crate::qmi::wds::WDS_PKT_SRVC_STATUS_IND;
             oif: Some(7),
             table,
             priority: None,
+            ..Default::default()
         };
         let table = netlink::TABLE_MAIN;
         let links = vec![link(true)];

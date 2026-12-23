@@ -26,7 +26,7 @@ interface Line {
 
 function routeLine(r: NetRoute, fam: "IPv4" | "IPv6"): Line {
   const text = [r.kind && r.kind !== "unicast" ? r.kind : "", r.dst, r.via && `via ${r.via}`, r.dev && `dev ${r.dev}`].filter(Boolean).join(" ");
-  const sub = [r.table && r.table !== "main" && `table ${r.table}`, r.proto && `from ${r.proto}`, r.metric != null && `metric ${r.metric}`].filter(Boolean).join(", ");
+  const sub = [r.table && r.table !== "main" && `table ${r.table}`, r.proto && `from ${r.proto}`, r.metric != null && `metric ${r.metric}`, r.src && `source ${r.src}`, r.mtu && `MTU ${r.mtu}`].filter(Boolean).join(", ");
   return { text, sub, tag: fam, tone: fam === "IPv6" ? "accent" : "neutral", copy: [text, r.table && r.table !== "main" ? `table ${r.table}` : "", r.metric != null ? `metric ${r.metric}` : ""].filter(Boolean).join(" ") };
 }
 

@@ -61,7 +61,7 @@ export interface SystemOtaStatus {
 }
 
 export interface SystemOtaActionReq {
-  action: "check" | "upgrade";
+  action: "check" | "upgrade" | "upgradeBundle";
   version?: string;
   confirm?: string;
   allowDowngrade?: boolean;
@@ -168,6 +168,13 @@ export const completeSetup = () => apiPostJson<Record<string, unknown>>("/api/v1
 export const resetSetup = () => apiDeleteJson<Record<string, unknown>>("/api/v1/system/setup/complete");
 export const getSystemOta = <T = SystemOtaStatus>() => apiFetch<T>("/api/v1/system/ota");
 export const runSystemOta = (body: SystemOtaActionReq, options?: ApiRequestOptions) => apiPostJson<Record<string, unknown>>("/api/v1/system/ota", body, options);
+/** A release's signed `.tar.gz`, for a gateway without internet. The gateway checks and keeps it; `upgradeBundle` installs it. */
+export const uploadOtaBundle = (file: File) =>
+  apiFetch<{ bundle: { package: string; version: string; signerKeyId: string; installedVersion: string } }>("/api/v1/system/ota/bundle", {
+    method: "POST",
+    body: file,
+    headers: { "Content-Type": "application/octet-stream" },
+  });
 export const getSystemSettings = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/system/settings");
 export const saveSystemSettings = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/system/settings", body);
 
@@ -188,6 +195,8 @@ export const applyConfigBackup = (body: { bundle: unknown; items: string[]; conf
 
 export const getFirmwareAbStatus = () => apiFetch<FirmwareAbStatus>("/api/v1/system/firmware-ab");
 export const getFirmwareAbStaged = () => apiFetch<{ files: StagedFirmwareFile[] }>("/api/v1/system/firmware-ab/staged");
+export const deleteFirmwareAbStaged = (name: string) =>
+  apiDeleteJson<{ ok: boolean }>(`/api/v1/system/firmware-ab/staged?name=${encodeURIComponent(name)}`);
 export const inspectFirmwareAb = (params: {
   path: string;
   scope?: FirmwareAbScope;

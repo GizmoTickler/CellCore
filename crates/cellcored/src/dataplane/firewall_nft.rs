@@ -67,7 +67,7 @@ pub struct FirewallRule {
     pub name: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// `"wan_in"`, `"lan_forward"`, or `"wan_out"`.
+    /// `"wan_in"`, `"wan_forward"` (IPv6 to a LAN device), `"lan_forward"`, or `"wan_out"`.
     pub direction: String,
     /// `"tcp"`, `"udp"`, `"both"`, `"icmp"`, `"icmpv6"`, or `"any"`.
     #[serde(default = "default_any")]
@@ -369,7 +369,7 @@ pub fn validate_firewall_rule(r: &FirewallRule) -> Result<(), String> {
     if !is_label(&r.name) {
         return Err(format!("invalid rule name {:?}", r.name));
     }
-    if !matches!(r.direction.as_str(), "wan_in" | "lan_forward" | "wan_out") {
+    if !matches!(r.direction.as_str(), "wan_in" | "wan_forward" | "lan_forward" | "wan_out") {
         return Err(format!("invalid rule direction {:?}", r.direction));
     }
     if !matches!(r.proto.as_str(), "tcp" | "udp" | "both" | "icmp" | "icmpv6" | "any") {
@@ -386,6 +386,15 @@ pub fn validate_firewall_rule(r: &FirewallRule) -> Result<(), String> {
         && !is_ip_or_cidr(d.trim())
     {
         return Err(format!("invalid dstCidr {d:?}"));
+    }
+    if r.direction == "wan_forward" {
+        let set = |a: &Option<String>| a.as_deref().map(str::trim).filter(|a| !a.is_empty()).map(str::to_string);
+        if [set(&r.src_cidr), set(&r.dst_cidr)].iter().flatten().any(|a| !a.contains(':')) || r.proto == "icmp" {
+            return Err("From the internet to a LAN device is for IPv6; use a port forward for IPv4".into());
+        }
+        if r.action == "accept" && set(&r.dst_cidr).is_none() {
+            return Err("Name the LAN device: without a destination every device would be open to the internet".into());
+        }
     }
     if let Some(ref p) = r.dst_port
         && !p.trim().is_empty()
@@ -453,6 +462,14 @@ fn nft_cidr_match(field: &str, cidr: &str) -> String {
     }
 }
 
+/// The device part of an address written without its network, like `::1a2b:3c4d:5e6f:7081`. The
+/// carrier gives a new network now and then; this part stays with the device.
+fn device_part(addr: &str) -> Option<Ipv6Addr> {
+    let ip = addr.trim().parse::<Ipv6Addr>().ok()?;
+    let s = ip.segments();
+    (s[..4] == [0; 4] && s[4..] != [0; 4]).then_some(ip)
+}
+
 fn nft_protos(proto: &str) -> &'static [&'static str] {
     match proto {
         "tcp" => &["tcp"],
@@ -483,7 +500,10 @@ fn format_rule_lines(r: &FirewallRule, iface_clause: &str) -> Vec<String> {
     if let Some(ref d) = r.dst_cidr
         && !d.trim().is_empty()
     {
-        base.push(nft_cidr_match("daddr", d));
+        base.push(match device_part(d).filter(|_| r.direction == "wan_forward") {
+            Some(ip) => format!("ip6 daddr & ::ffff:ffff:ffff:ffff == {ip}"),
+            None => nft_cidr_match("daddr", d),
+        });
     }
     for p in nft_protos(&r.proto) {
         let mut parts = base.clone();
@@ -691,6 +711,14 @@ pub fn render_nft_ruleset(cfg: &FirewallConfig, rt: ApplyRuntimeContext) -> Stri
 
     // Allow DNAT'd port forwards & DMZ through forward chain
     out.push_str("        ct status dnat accept comment \"cellcore:allow-dnat\"\n");
+
+    // User rules that let the internet reach a LAN device over IPv6 (IPv4 has port forwards)
+    for r in cfg.rules.iter().filter(|r| r.enabled && r.direction == "wan_forward") {
+        for line in format_rule_lines(r, &format!("iifname {WAN_IFACES_NFT} oifname {LAN_IFACES_NFT} meta nfproto ipv6")) {
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
 
     // User declarative lan_forward rules
     for r in cfg
@@ -1583,6 +1611,37 @@ mod tests {
             let user_pos = script.find("cellcore:rule:r1").unwrap();
             assert!(lock_pos < user_pos);
         });
+    }
+
+    #[test]
+    fn a_lan_device_can_be_opened_to_the_internet_over_ipv6() {
+        let rule = |dst: Option<&str>, src: Option<&str>, proto: &str, action: &str| FirewallRule {
+            id: "r1".into(),
+            name: "Web".into(),
+            enabled: true,
+            direction: "wan_forward".into(),
+            proto: proto.into(),
+            src_cidr: src.map(str::to_string),
+            dst_cidr: dst.map(str::to_string),
+            dst_port: (proto == "tcp").then(|| "443".into()),
+            action: action.into(),
+        };
+        let web = rule(Some("::1a2b:3c4d:5e6f:7081"), None, "tcp", "accept");
+        validate_firewall_rule(&web).unwrap();
+        assert!(validate_firewall_rule(&rule(None, None, "tcp", "accept")).is_err(), "every device open");
+        assert!(validate_firewall_rule(&rule(Some("192.168.1.5"), None, "tcp", "accept")).is_err());
+        assert!(validate_firewall_rule(&rule(Some("::5"), Some("203.0.113.0/24"), "tcp", "accept")).is_err());
+        validate_firewall_rule(&rule(None, Some("2001:db8::/32"), "any", "drop")).unwrap();
+
+        let cfg = FirewallConfig { rules: vec![web], ..Default::default() };
+        let script = render_nft_ruleset(&cfg, ApplyRuntimeContext::default());
+        let fwd = &script[script.find("chain forward").unwrap()..];
+        let line = fwd.lines().find(|l| l.contains("cellcore:rule:r1")).unwrap();
+        assert!(line.contains("ip6 daddr & ::ffff:ffff:ffff:ffff == ::1a2b:3c4d:5e6f:7081 tcp dport 443 accept"), "{line}");
+        assert!(line.contains("oifname") && line.contains("meta nfproto ipv6"), "{line}");
+        // A full address or a network is matched as it is.
+        assert_eq!(device_part("2001:db8::1"), None);
+        assert_eq!(device_part("::"), None);
     }
 
     #[test]

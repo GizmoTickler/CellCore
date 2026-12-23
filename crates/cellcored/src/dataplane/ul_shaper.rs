@@ -112,6 +112,9 @@ pub struct UlShaperRuntime {
     pub updated_at_ms: u64,
     pub last_error: Option<String>,
     pub qdiscs: Vec<QdiscInfo>,
+    /// The ECN choice the installed queue was built with. `cake` marks by itself and has none.
+    #[serde(skip)]
+    pub applied_ecn: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -216,8 +219,8 @@ pub fn compute_target_ul_mbps(
     rtt_inflation_ms: Option<f64>,
 ) -> (f64, bool) {
     if cfg.mode == "static" {
-        let clamped = cfg.static_ul_mbps.clamp(cfg.min_ul_mbps, cfg.max_ul_mbps);
-        return ((clamped * 10.0).round() / 10.0, false);
+        // The lower and upper limits belong to following the radio; a fixed limit is what was asked for.
+        return ((cfg.static_ul_mbps.max(1.0) * 10.0).round() / 10.0, false);
     }
     let raw_ceiling = if ul_phy_ceiling_mbps.is_finite() && ul_phy_ceiling_mbps > 0.0 {
         ul_phy_ceiling_mbps
@@ -441,6 +444,7 @@ pub async fn reconcile_once(app: &AppState, cfg: &UlShaperConfig) {
     let iface_changed = prev.iface.as_deref() != Some(iface.as_str());
     let need_apply = !prev.active
         || iface_changed
+        || (prev.applied_ecn != cfg.ecn && prev.backend != "cake")
         || should_push_rate_update(prev.applied_ul_mbps, target_mbps);
 
     if need_apply {
@@ -463,6 +467,7 @@ pub async fn reconcile_once(app: &AppState, cfg: &UlShaperConfig) {
                     backed_off,
                     updated_at_ms: mono_ms(),
                     last_error: None,
+                    applied_ecn: ecn,
                     qdiscs: receipt.qdiscs,
                 };
             }
@@ -622,6 +627,9 @@ mod tests {
         assert_eq!(compute_target_ul_mbps(&cfg, 100.0, "none", Some(25.0)), (69.7, true));
         // Upper clamp to max_ul_mbps
         assert_eq!(compute_target_ul_mbps(&cfg, 300.0, "none", None), (150.0, false));
+        // A fixed limit is not cut to the limits of the other mode.
+        let fixed = UlShaperConfig { mode: "static".into(), static_ul_mbps: 400.0, ..cfg.clone() };
+        assert_eq!(compute_target_ul_mbps(&fixed, 100.0, "none", None), (400.0, false));
         // Lower clamp to min_ul_mbps even after backoff
         assert_eq!(
             compute_target_ul_mbps(&cfg, 4.0, "sinr_collapse", Some(50.0)),

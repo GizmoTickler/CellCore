@@ -1462,6 +1462,26 @@ fn build_nak(req: &DhcpPacket, lan_ip: Ipv4Addr) -> DhcpPacket {
     }
 }
 
+/// The IPv6 DNS servers from the settings, for the router announcements. `None`: no DNS servers are
+/// set at all, so the carrier's apply. An empty list: only IPv4 ones are set, and announcing the
+/// carrier's beside them would let devices go around them.
+pub fn configured_dns_v6() -> Option<Vec<Ipv6Addr>> {
+    let cfg = load_network_config();
+    let all: Vec<IpAddr> = cfg.dhcp.dns_servers.iter().chain(&cfg.dns_servers).filter_map(|s| s.trim().parse().ok()).collect();
+    if all.is_empty() {
+        return None;
+    }
+    let mut v6 = Vec::new();
+    for ip in all {
+        if let IpAddr::V6(ip) = ip
+            && !v6.contains(&ip)
+        {
+            v6.push(ip);
+        }
+    }
+    Some(v6)
+}
+
 /// The DNS servers devices are told to use. Never the gateway itself: with our
 /// DHCP server on, nothing answers DNS there.
 fn resolve_dns_v4(cfg: &NetworkConfig, lan_ip: Ipv4Addr, carrier: &[Ipv4Addr]) -> (Vec<Ipv4Addr>, DnsSource) {
@@ -2002,6 +2022,13 @@ pub async fn put_lan(State(ctx): State<HttpCtx>, Json(mut cfg): Json<NetworkConf
     }
     let _g = mutate_lock().await;
     let prev = load_network_config();
+    if cfg.lan_iface != prev.lan_iface {
+        let name = cfg.lan_iface.clone();
+        let found = crate::paths::spawn_blocking(move || netlink::list_links().map(|l| l.iter().any(|l| l.name == name))).await;
+        if !matches!(found, Ok(Ok(true))) {
+            return bad(format!("There is no network interface called {}", cfg.lan_iface));
+        }
+    }
     // Switching it off means `dnsmasq` stays, also after the next restart.
     cfg.dhcp.keep_dnsmasq = !cfg.dhcp.enabled && (prev.dhcp.enabled || prev.dhcp.keep_dnsmasq || cfg.dhcp.keep_dnsmasq);
     let mut notes = match crate::paths::spawn_blocking({
@@ -2022,6 +2049,18 @@ pub async fn put_lan(State(ctx): State<HttpCtx>, Json(mut cfg): Json<NetworkConf
     }
     if let Ok(ip) = cfg.lan_ip.trim().parse::<Ipv4Addr>() {
         crate::http::listen_on_lan(ip);
+    }
+    if cfg.dns_servers != prev.dns_servers {
+        // The packet settings form shows this copy.
+        let list = cfg.dns_servers.clone();
+        let snap = {
+            let mut s = ctx.app.settings.write().await;
+            s.custom_dns = (!list.is_empty()).then_some(list);
+            s.clone()
+        };
+        if let Err(e) = crate::state::save_json_atomic_async(crate::handlers::SETTINGS_JSON_PATH, snap, 0o600).await {
+            notes.push(format!("warning: the DNS servers were not saved to the settings: {e}"));
+        }
     }
     let ippt_changed = cfg.ippt.enabled != prev.ippt.enabled
         || !cfg.ippt.mac.trim().eq_ignore_ascii_case(prev.ippt.mac.trim());
@@ -2499,6 +2538,7 @@ mod tests {
                 oif: Some(9),
                 table: TABLE_MAIN,
                 priority: Some(10),
+                ..Default::default()
             },
             NetlinkRoute {
                 family: libc::AF_INET as u8,
@@ -2508,6 +2548,7 @@ mod tests {
                 oif: Some(3),
                 table: TABLE_MAIN,
                 priority: Some(5),
+                ..Default::default()
             },
         ];
         let snap = build_snapshot_from_kernel(

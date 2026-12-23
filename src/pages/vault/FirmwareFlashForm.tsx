@@ -1,9 +1,10 @@
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { flashFirmwareAb, getFirmwareAbStaged, inspectFirmwareAb, uploadFirmwareAbZip } from "@/lib/api";
+import { deleteFirmwareAbStaged, flashFirmwareAb, getFirmwareAbStaged, inspectFirmwareAb, uploadFirmwareAbZip } from "@/lib/api";
 import { formatBinaryBytes, formatDateTime } from "@/lib/format";
 import type { FirmwareAbInspectReport, FirmwareAbScope, FirmwareAbStatus } from "@/types/cellcore";
 import { Callout, QueryErrorBanner } from "@/components/ui";
+import { ArmButton } from "@/pages/rf/radio-ui";
 import { useToastStore } from "@/stores/toast-store";
 import { slotName } from "./firmware-words";
 import { Check, Disclosure, INLINE, Info, SelectField, ServerConfirm, errText, useAction } from "./form";
@@ -103,6 +104,22 @@ export function FirmwareFlashForm({ ab, jobRunning, onStarted }: { ab: FirmwareA
         onChange={(v) => change(() => setPath(v), true)}
         options={[["", files.length ? "Choose a package" : "No packages found"], ...files.map((f) => [f.path, `${f.name} (${formatBinaryBytes(f.sizeBytes)}, ${formatDateTime(f.mtimeSecs)})`] as const)]}
       />
+      {path.startsWith("/usrdata/cache/") && (
+        <div className="flex flex-wrap items-center justify-between gap-2 text-muted">
+          <span>Packages stay on the gateway until you delete them.</span>
+          <ArmButton
+            label="Delete package"
+            confirmLabel="Delete it"
+            disabled={blocked}
+            onConfirm={() =>
+              void act("delete", async () => {
+                await deleteFirmwareAbStaged(path.slice("/usrdata/cache/".length));
+                change(() => setPath(""), true);
+              }, { ok: "Package deleted", fail: "The package was not deleted", keys: [["firmware-ab-staged"]] })
+            }
+          />
+        </div>
+      )}
       <SelectField label="What to write" value={scope} onChange={(v) => change(() => setScope(v as FirmwareAbScope), true)} options={SCOPES} />
 
       <Disclosure title="Advanced options" note={risks.length ? `${risks.length} risk${risks.length === 1 ? "" : "s"}` : undefined}>

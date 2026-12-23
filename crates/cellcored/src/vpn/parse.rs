@@ -316,6 +316,8 @@ pub struct TsStatus {
     pub self_node: Option<TsPeer>,
     pub peers: Vec<TsPeer>,
     pub exit_node_in_use: Option<String>,
+    /// When this gateway must sign in again (RFC 3339). `None`: the key does not expire.
+    pub key_expiry: Option<String>,
 }
 
 fn s(v: &serde_json::Value, k: &str) -> String {
@@ -372,6 +374,10 @@ pub fn parse_ts_status(text: &str) -> Result<TsStatus, String> {
         self_node: v.get("Self").filter(|x| x.is_object()).map(ts_peer),
         peers,
         exit_node_in_use: exit,
+        key_expiry: v
+            .get("Self")
+            .map(|x| s(x, "KeyExpiry"))
+            .filter(|t| !t.is_empty() && !t.starts_with("0001-01-01")),
     })
 }
 

@@ -61,7 +61,7 @@ export interface FirewallRule {
   id: string;
   name: string;
   enabled: boolean;
-  direction: "wan_in" | "lan_forward" | "wan_out" | string;
+  direction: "wan_in" | "wan_forward" | "lan_forward" | "wan_out" | string;
   proto: "tcp" | "udp" | "both" | "icmp" | "icmpv6" | "any" | string;
   srcCidr?: string | null;
   dstCidr?: string | null;
@@ -247,6 +247,8 @@ export interface NetInterface {
   ipv4: string[];
   ipv6: string[];
   dns: string[];
+  /** What the gateway can do with it now; none for tunnels, USB and the like. */
+  actions?: Array<"up" | "down" | "renew">;
   rxBytes: number | null;
   txBytes: number | null;
   rxPackets?: number | null;

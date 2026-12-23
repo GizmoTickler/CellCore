@@ -60,7 +60,7 @@ Setting `webhook.url` or `ntfy.url` to `""` also deletes the stored header value
 - **Cellular & Radio Control:** `/api/v1/cellular/{bands,mode,cell-lock,tuning,scan,align,mbn,profiles,tower-finder,gnss,ussd}`, `/api/v1/cellular/revert/{confirm,cancel}`, `/api/v1/modem/{refresh,at,secrets}`
 - **Dataplane & Edge Networking:** `/api/v1/dataplane/{status,config,reconnect,phy-capacity,phy-capacity/stream,rrc-wake,firewall,lan,shaper,clat}`, `/api/v1/network/{lan,data-usage,data-usage/cycle,data-usage/alerts}`
 - **Diagnostics & Performance:** `/api/v1/diagnostics/{health,snapshot,latency,linkwatch}`, `/api/v1/speedtest/{start,stop,history,servers}`
-- **System, Security & Observability:** `/api/v1/system/{settings,logs,internals,maintenance,ota,reconcile,reboot,usb-gadget,acme,config-backup,firmware-ab/*}`, `/api/v1/security/{audit,harden,tokens}`, `/api/v1/notify`, `/api/v1/admin/{processes,netstat,access,system}`
+- **System, Security & Observability:** `/api/v1/system/{settings,logs,internals,maintenance,ota,ota/bundle,reconcile,reboot,usb-gadget,acme,config-backup,firmware-ab/*}`, `/api/v1/security/{audit,harden,tokens}`, `/api/v1/notify`, `/api/v1/admin/{processes,netstat,access,system}`
 
 ## Response & Delivery Notes
 

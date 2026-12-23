@@ -881,7 +881,7 @@ pub fn guard_verdict(active: bool, action: Option<&str>, path: &str, body: &serd
     let Some(_) = action.filter(|_| active) else {
         return GuardVerdict::Pass;
     };
-    if path == "/api/v1/system/ota" && body.get("action").and_then(|a| a.as_str()) != Some("upgrade") {
+    if path == "/api/v1/system/ota" && !matches!(body.get("action").and_then(|a| a.as_str()), Some("upgrade" | "upgradeBundle")) {
         return GuardVerdict::Pass;
     }
     // Flashing the inactive A/B slot without rebooting (or dry-run) does not interrupt active traffic.

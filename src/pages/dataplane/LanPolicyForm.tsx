@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { saveNetworkLan } from "@/lib/api";
-import { formatLinkSpeed, NO_DATA } from "@/lib/format";
+import { formatLinkSpeed } from "@/lib/format";
 import type { MpdnRuleView, NetworkLanView } from "@/types/cellcore";
 import { CheckField, Disclosure, Panel, Rows, SelectField, TextField, withStored } from "./form";
 import { intIn, rangeError, splitList, useAction, useDraft } from "./use-form";
@@ -143,7 +143,7 @@ function MpdnRules({ rules, clients, busy, send }: {
             <li key={n} className="flex items-center justify-between gap-2 rounded-lg border border-rule px-2.5 py-1.5">
               <span className="min-w-0">
                 <span className="text-ink">Rule {n + 1}</span>{" "}
-                <span className="break-all font-mono text-muted">{r ? `${r.mac || `device ${NO_DATA}`}${r.vlanId ? `, VLAN ${r.vlanId}` : ""}` : "empty"}</span>
+                <span className="break-all font-mono text-muted">{r ? `${r.mac || "in use, the modem does not say by which device"}${r.vlanId ? `, VLAN ${r.vlanId}` : ""}` : "empty"}</span>
               </span>
               {r && (
                 <button type="button" disabled={busy != null} aria-label={`Clear rule ${n + 1}`} onClick={() => send(`mpdn-${n}`, { action: "mpdn_rule", slot: n, mode: 0 }, `Rule ${n + 1} cleared`)} className="og-btn og-btn-ghost og-btn-sm text-bad-ink">

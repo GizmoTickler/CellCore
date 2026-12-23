@@ -109,8 +109,8 @@ export function LanDhcpPanel() {
         <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
           <TextField label="LAN IPv4 address" value={v.lanIp} onChange={(lanIp) => set({ lanIp })} />
           <TextField label="Prefix length" value={v.lanPrefix} onChange={(lanPrefix) => set({ lanPrefix })} error={errors.prefix} hint="24 is 255.255.255.0" numeric />
-          <TextField label="LAN interface" value={v.lanIface} onChange={(lanIface) => set({ lanIface })} />
-          <TextField className="col-span-2 sm:col-span-3" label="DNS servers for the gateway's LAN" value={v.dns} onChange={(dns) => set({ dns })} placeholder="1.1.1.1, 9.9.9.9" hint="Handed out after the DHCP servers below. With neither, devices use the carrier's." />
+          <TextField label="LAN interface" value={v.lanIface} onChange={(lanIface) => set({ lanIface })} hint="IPv6 and passthrough always use br-lan" />
+          <TextField className="col-span-2 sm:col-span-3" label="DNS servers for the gateway's LAN" value={v.dns} onChange={(dns) => set({ dns })} placeholder="1.1.1.1, 9.9.9.9" hint="IPv4 and IPv6. Handed out after the DHCP servers below. With neither, devices use the carrier's." />
         </div>
         {moved && <p className="rounded-lg border border-warn/40 bg-warn-soft px-2.5 py-1.5 text-warn-ink">The new address is added beside the old one, and this console answers at both. Devices use the new one after they renew their lease.</p>}
       </Panel>
@@ -122,6 +122,11 @@ export function LanDhcpPanel() {
           checked={v.dhcpOn}
           onChange={(dhcpOn) => set({ dhcpOn })}
         />
+        {!cfg.dhcp.enabled && !cfg.ippt.enabled && (
+          <p className="text-muted">
+            {server?.dnsmasqInstalled ? "dnsmasq serves the LAN now, so" : "While this is off,"} the DNS servers, leases and reservations on this page have no effect.
+          </p>
+        )}
         {server && <DhcpServerStatus server={server} on={cfg.dhcp.enabled || cfg.ippt.enabled} />}
         {v.dhcpOn && (
           <div className="grid grid-cols-2 gap-2.5">
@@ -129,7 +134,7 @@ export function LanDhcpPanel() {
             <TextField label="Last address" value={v.endIp} onChange={(endIp) => set({ endIp })} />
             <TextField label="Lease time (seconds)" value={v.lease} onChange={(lease) => set({ lease })} error={errors.lease} numeric />
             <TextField label="Domain" value={v.domain} onChange={(domain) => set({ domain })} />
-            <TextField className="col-span-2" label="DNS servers for DHCP clients" value={v.dhcpDns} onChange={(dhcpDns) => set({ dhcpDns })} placeholder="1.1.1.1, 9.9.9.9" />
+            <TextField className="col-span-2" label="DNS servers for DHCP clients" value={v.dhcpDns} onChange={(dhcpDns) => set({ dhcpDns })} placeholder="1.1.1.1, 2606:4700:4700::1111" />
           </div>
         )}
       </Panel>

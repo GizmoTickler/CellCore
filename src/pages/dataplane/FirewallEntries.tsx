@@ -76,16 +76,23 @@ export function PortForwards({ items, query }: { items: PortForward[]; query: st
 }
 
 const NEW_RULE: FirewallRule = { id: "", name: "", enabled: true, direction: "wan_in", proto: "tcp", srcCidr: null, dstCidr: null, dstPort: null, action: "accept" };
-const DIRECTIONS = [["wan_in", "From the internet to the gateway"], ["lan_forward", "From the LAN outward"], ["wan_out", "From the gateway outward"]] as const;
+const DIRECTIONS = [["wan_in", "From the internet to the gateway"], ["wan_forward", "From the internet to a LAN device (IPv6)"], ["lan_forward", "From the LAN outward"], ["wan_out", "From the gateway outward"]] as const;
 const RULE_PROTO = [["any", "Any"], ...PF_PROTO, ["icmp", "ICMP (IPv4)"], ["icmpv6", "ICMP (IPv6)"]] as const;
 const ACTIONS = [["accept", "Allow"], ["drop", "Drop silently"], ["reject", "Refuse"]] as const;
+/** The gateway keeps its own SSH and web ports closed to the internet before any rule is read. */
+function closedPort(r: FirewallRule, sshPort: number): boolean {
+  if (r.direction !== "wan_in" || r.action !== "accept" || (r.proto !== "tcp" && r.proto !== "both") || !r.dstPort?.trim()) return false;
+  const [lo, hi = lo] = r.dstPort.split("-").map(Number);
+  return [sshPort, 80, 443].some((p) => p >= lo && p <= hi);
+}
 const hasPorts = (proto: string) => proto === "tcp" || proto === "udp" || proto === "both";
 const labelOf = (opts: ReadonlyArray<readonly [string, string]>, v: string) => opts.find(([k]) => k === v)?.[1] ?? v;
 
-export function FirewallRules({ items, query }: { items: FirewallRule[]; query: string }) {
+export function FirewallRules({ items, query, sshPort }: { items: FirewallRule[]; query: string; sshPort: number }) {
   const { busy, run } = useAction("Firewall rule not saved");
   const [d, setD] = useState<FirewallRule | null>(null);
   const set = (p: Partial<FirewallRule>) => setD((cur) => (cur ? { ...cur, ...p } : cur));
+  const toLan = d?.direction === "wan_forward";
   const shown = items.filter((r) => has(query, r.name, r.direction, r.proto, r.dstPort, r.srcCidr, r.dstCidr, r.action));
   const save = (rule: FirewallRule, done: string, close: boolean) =>
     void run("save", () => upsertFirewallRule(rule), done, REFRESH, close ? () => setD(null) : undefined);
@@ -103,13 +110,19 @@ export function FirewallRules({ items, query }: { items: FirewallRule[]; query: 
             <SelectField label="Direction" value={d.direction} onChange={(direction) => set({ direction })} options={DIRECTIONS} />
             <SelectField label="Protocol" value={d.proto} onChange={(proto) => set({ proto })} options={RULE_PROTO} />
             <TextField label="Source" value={d.srcCidr ?? ""} onChange={(srcCidr) => set({ srcCidr })} placeholder="203.0.113.0/24" hint="Address or range; empty for any" />
-            <TextField label="Destination" value={d.dstCidr ?? ""} onChange={(dstCidr) => set({ dstCidr })} placeholder="2001:db8::/32" hint="Address or range; empty for any" />
+            <TextField label="Destination" value={d.dstCidr ?? ""} onChange={(dstCidr) => set({ dstCidr })} placeholder={toLan ? "::1a2b:3c4d:5e6f:7081" : "2001:db8::/32"} hint={toLan ? "The device's address without the carrier's part (its last four groups), so the rule survives a new network" : "Address or range; empty for any"} />
             {hasPorts(d.proto) && <TextField label="Destination port" value={d.dstPort ?? ""} onChange={(dstPort) => set({ dstPort })} error={portError(d.dstPort)} hint="Empty for any" />}
           </div>
+          {closedPort(d, sshPort) && (
+            <p className="rounded-lg border border-warn/40 bg-warn-soft px-2.5 py-1.5 text-warn-ink">
+              SSH ({sshPort}), 80 and 443 of the gateway stay closed to the internet whatever a rule says. Reach the gateway through a tunnel instead.
+            </p>
+          )}
+          {toLan && <p className="text-muted">Works while the IPv6 prefix is shared with the LAN, and only if the carrier lets connections in. For IPv4, add a port forward.</p>}
           <CheckField label="Rule is on" checked={d.enabled} onChange={(enabled) => set({ enabled })} />
           <EntryFormActions
             busy={busy != null}
-            disabled={!d.name.trim() || (hasPorts(d.proto) && Boolean(portError(d.dstPort)))}
+            disabled={!d.name.trim() || (toLan && d.action === "accept" && !d.dstCidr?.trim()) || (hasPorts(d.proto) && Boolean(portError(d.dstPort)))}
             saveLabel={d.id ? "Save rule" : "Add rule"}
             onCancel={() => setD(null)}
             onSave={() =>
@@ -132,7 +145,7 @@ export function FirewallRules({ items, query }: { items: FirewallRule[]; query: 
               name={r.name}
               enabled={r.enabled}
               busy={busy != null}
-              detail={`${labelOf(ACTIONS, r.action)}: ${labelOf(RULE_PROTO, r.proto)}${r.dstPort ? ` port ${r.dstPort}` : ""}, ${r.srcCidr || "any"} to ${r.dstCidr || "any"}. ${labelOf(DIRECTIONS, r.direction)}`}
+              detail={`${closedPort(r, sshPort) ? "No effect: this port of the gateway stays closed. " : ""}${labelOf(ACTIONS, r.action)}: ${labelOf(RULE_PROTO, r.proto)}${r.dstPort ? ` port ${r.dstPort}` : ""}, ${r.srcCidr || "any"} to ${r.dstCidr || "any"}. ${labelOf(DIRECTIONS, r.direction)}`}
               onToggle={() => save({ ...r, enabled: !r.enabled }, r.enabled ? "Rule turned off" : "Rule turned on", false)}
               onEdit={() => setD(r)}
               onDelete={() => void run("delete", () => deleteFirewallRule(r.id), "Rule deleted", REFRESH, () => setD((cur) => (cur?.id === r.id ? null : cur)))}

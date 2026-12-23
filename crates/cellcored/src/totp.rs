@@ -686,6 +686,33 @@ pub async fn post_totp_verify(
     .into_response()
 }
 
+/// `POST /api/v1/auth/totp/recovery-codes`: a new set, shown once. The old ones stop working.
+pub async fn post_totp_recovery_codes(State(ctx): State<HttpCtx>, Json(req): Json<TotpVerifyReq>) -> Response {
+    let (plain, hashes) = match generate_recovery_codes() {
+        Ok(pair) => pair,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    };
+    {
+        let _g = file_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let mut cfg = load_totp_config();
+        if !cfg.enabled {
+            return json_error(StatusCode::CONFLICT, "Two-step verification is off");
+        }
+        // A code each time, also in a verified session: these codes outlive the session.
+        match verify_code_throttled(&mut cfg, &req.code) {
+            Ok(_) => {}
+            Err(CodeDenied::Locked(secs)) => return StepUpDenied::Locked(secs).into_response(),
+            Err(CodeDenied::Rejected(why)) => return json_error(StatusCode::FORBIDDEN, why),
+        }
+        cfg.recovery_code_hashes = hashes;
+        if let Err(e) = save_totp_config(&cfg) {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e);
+        }
+    }
+    ctx.app.push_daemon_log("New recovery codes for two-step verification; the old ones no longer work");
+    Json(serde_json::json!({ "status": "ok", "recoveryCodes": plain })).into_response()
+}
+
 /// `POST /api/v1/auth/totp/disable`
 pub async fn post_totp_disable(
     State(ctx): State<HttpCtx>,

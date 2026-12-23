@@ -7,6 +7,8 @@ import {
   applyCellularMode, getCellularMode, getCellularProfiles, getClatStatus,
   getDataplaneLan, getModemSecrets, getUlShaperStatus, saveClatConfig,
   saveDataplaneLan, saveUlShaperConfig, type ClatConfig, type LanNetworkConfig, type UlShaperConfig,
+  getDataplaneStatus,
+  saveDataplaneConfig,
 } from "@/lib/api";
 import { ingestRadioChange } from "@/stores/revert-store";
 import { useToastStore } from "@/stores/toast-store";
@@ -41,6 +43,8 @@ export function WizardStepTopology() {
   const shaperQ = useQuery({ queryKey: ["dataplane-shaper"], queryFn: getUlShaperStatus, retry: false });
   const profQ = useQuery({ queryKey: ["cellular-profiles"], queryFn: () => getCellularProfiles<CellularProfilesView>(), retry: false });
   const modeQ = useQuery({ queryKey: ["cellular-mode"], queryFn: () => getCellularMode<ModeResp>(), retry: false });
+  const dpQ = useQuery({ queryKey: ["dataplane-status"], queryFn: () => getDataplaneStatus<{ config?: { mode?: string } }>(), retry: false });
+  const needsNative = dpQ.data?.config?.mode === "coexist";
   const secretsQ = useQuery({ queryKey: ["modem-secrets"], queryFn: () => getModemSecrets<{ iccid?: string }>(), retry: false });
 
   const [topology, setTopology] = useState<TopologyMode>("ippt");
@@ -130,9 +134,11 @@ export function WizardStepTopology() {
       await saveDataplaneLan(nextLan);
 
       if (topology === "ippt") {
+        // The modem firmware cannot hand its own address over; the session has to be CellCore's.
+        if (needsNative) await saveDataplaneConfig({ mode: "native" });
+      } else {
         const baseClat = clatQ.data?.config ?? DEFAULT_CLAT;
         await saveClatConfig({ ...baseClat, mode: clatAuto ? "auto" : "off" });
-      } else {
         const baseShaper = shaperQ.data?.config ?? DEFAULT_SHAPER;
         await saveUlShaperConfig({ ...baseShaper, mode: phyShaper ? "phy_coupled" : "off" });
       }
@@ -144,6 +150,7 @@ export function WizardStepTopology() {
       void qc.invalidateQueries({ queryKey: ["dataplane-lan"] });
       void qc.invalidateQueries({ queryKey: ["dataplane-clat"] });
       void qc.invalidateQueries({ queryKey: ["dataplane-shaper"] });
+      void qc.invalidateQueries({ queryKey: ["dataplane-status"] });
     } catch (e) {
       push("Network layout change failed", "error", e instanceof Error ? e.message : String(e));
     } finally {
@@ -253,12 +260,11 @@ export function WizardStepTopology() {
               )}
             </div>
             <p className="mt-1.5 text-xs text-muted">
-              Hands the cellular WAN IP directly to any upstream router (UniFi, pfSense, OPNsense, MikroTik, or enterprise firewall) via auto-learned <span className="font-mono text-ink-2">Dynamic-MAC IPPT</span> with optional <span className="font-mono text-ink-2">464XLAT</span> CLAT.
+              Hands the cellular WAN IP directly to any upstream router (UniFi, pfSense, OPNsense, MikroTik, or enterprise firewall). Needs a carrier that gives an IPv4 address; with an IPv6-only carrier choose Routed gateway.
             </p>
             <div className="mt-2.5 flex flex-wrap gap-1.5">
               <StatusPill tone="accent" mono>Learns your router</StatusPill>
               <StatusPill tone="neutral" mono>No double NAT</StatusPill>
-              <StatusPill tone="neutral" mono>IPv6-only carriers</StatusPill>
             </div>
           </button>
 
@@ -291,6 +297,7 @@ export function WizardStepTopology() {
               <StatusPill tone="accent" mono>NAT firewall</StatusPill>
               <StatusPill tone="neutral" mono>DHCP server</StatusPill>
               <StatusPill tone="neutral" mono>Upload queue</StatusPill>
+              <StatusPill tone="neutral" mono>IPv6-only carriers</StatusPill>
             </div>
           </button>
         </div>
@@ -309,14 +316,11 @@ export function WizardStepTopology() {
                   className="og-input font-mono"
                 />
               </label>
-              <div className="flex items-center">
-                <Switch
-                  checked={clatAuto}
-                  onChange={setClatAuto}
-                  label="Translate IPv4 when needed"
-                  description="Carries IPv4 when the carrier gives only IPv6"
-                />
-              </div>
+              {needsNative && (
+                <p className="self-center text-warn-ink">
+                  The modem firmware runs the data session now. Passthrough needs CellCore to run it, so applying switches that over and reconnects.
+                </p>
+              )}
             </div>
           ) : (
             <div className="grid flex-1 grid-cols-1 gap-3 sm:grid-cols-2">
@@ -327,7 +331,13 @@ export function WizardStepTopology() {
                   {lanQ.data?.config.dhcp.startIp ?? DEFAULT_LAN.dhcp.startIp}–{lanQ.data?.config.dhcp.endIp ?? DEFAULT_LAN.dhcp.endIp}
                 </p>
               </div>
-              <div className="flex items-center">
+              <div className="space-y-2">
+                <Switch
+                  checked={clatAuto}
+                  onChange={setClatAuto}
+                  label="Translate IPv4 when needed"
+                  description="Carries IPv4 when the carrier gives only IPv6"
+                />
                 <Switch
                   checked={phyShaper}
                   onChange={setPhyShaper}

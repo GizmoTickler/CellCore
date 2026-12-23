@@ -76,4 +76,4 @@ On cellular WAN interfaces (`rmnet*`, `wwan*`, `ccmni*`, `usb_rmnet*`, `clat*`),
 | ICMPv6 Router Advertisement, Neighbor Solicitation, Neighbor Advertisement | Carrier IPv6 SLAAC/NDP link operation |
 | UDP `sport 547 dport 546` (IPv6) | Carrier DHCPv6 client responses |
 
-All unsolicited inbound SSH, HTTP (`:80`), HTTPS (`:443`), ICMP echo requests, DHCPv4, and arbitrary TCP/UDP ports on cellular WAN interfaces are dropped by default unless an explicit `wan_in` rule or port forward is configured in `/etc/cellcore/firewall.json`. `cellctl security audit` verifies WAN default-deny posture continuously.
+All unsolicited inbound SSH, HTTP (`:80`), HTTPS (`:443`), ICMP echo requests, DHCPv4, and arbitrary TCP/UDP ports on cellular WAN interfaces are dropped by default unless an explicit `wan_in` rule (gateway), `wan_forward` rule (IPv6 to a LAN device) or port forward is configured in `/etc/cellcore/firewall.json`. The gateway's own SSH port, `:80` and `:443` stay closed to the internet even with such a rule. `cellctl security audit` verifies WAN default-deny posture continuously.

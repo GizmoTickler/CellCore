@@ -1068,7 +1068,9 @@ pub(super) async fn apply_native_netlink(
     let iface = cfg.iface.clone();
     let mux_id = cfg.mux_id;
     let table = cfg.route_table;
-    let do_ippt_route = cfg.ippt && cfg.ippt_mac.is_some();
+    // Also while the device is still to be learned: with the address on this side, its replies
+    // would end here instead of at the device.
+    let do_ippt_route = cfg.ippt;
     let v4 = v4.cloned();
     let v6 = v6.cloned();
     tokio::task::spawn_blocking(move || {
@@ -1084,7 +1086,10 @@ pub(super) async fn apply_native_netlink(
 
         let mtu4 = v4.as_ref().and_then(|r| r.mtu).filter(|m| (1280..=1500).contains(m));
         let mtu6 = v6.as_ref().and_then(|r| r.mtu).filter(|m| (1280..=1500).contains(m));
-        let link_mtu = resolve_dual_stack_link_mtu(mtu4, mtu6);
+        let (mtu4, mtu6, link_mtu) = match crate::reconcile::mtu_override() {
+            Some(m) => (Some(m), Some(m), m),
+            None => (mtu4, mtu6, resolve_dual_stack_link_mtu(mtu4, mtu6)),
+        };
         netlink::set_link_mtu(&resolved_iface, ifindex, link_mtu)?;
 
         let mut out_v4_ip = None;
@@ -2785,9 +2790,10 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                                     nh.last_tuned_iface = Some(resolved_iface.clone());
                                 }
 
+                                let ippt_mac = cfg.ippt_mac.clone().or_else(super::dhcp_lan::learned_ippt_mac);
                                 if apply_v4
                                     && cfg.ippt
-                                    && let Some(mac) = cfg.ippt_mac.as_deref()
+                                    && let Some(mac) = ippt_mac.as_deref()
                                 {
                                     let mut ipa_cfg = cfg.clone();
                                     ipa_cfg.iface = resolved_iface.clone();
@@ -2935,7 +2941,12 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                     if !cfg.ipv6_prefix_sharing || cfg.ippt {
                         lan_ra::stop_now();
                     } else {
-                        lan_ra::announce(lan_announcement(v6_rt.as_ref(), &nh));
+                        lan_ra::announce(lan_announcement(v6_rt.as_ref(), &nh).map(|a| {
+                            match super::dhcp_lan::configured_dns_v6() {
+                                Some(own) => lan_ra::Announcement { rdnss: own, ..a },
+                                None => a,
+                            }
+                        }));
                     }
 
                     // 3. Poll QMI WDS hardware packet statistics (drops/overflows) every 30 s.

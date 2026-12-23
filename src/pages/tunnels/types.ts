@@ -58,6 +58,8 @@ export interface TailscaleView {
     selfNode: TailscalePeer | null;
     peers: TailscalePeer[];
     exitNodeInUse: string | null;
+    /** When this gateway must sign in again; null when its key does not expire. */
+    keyExpiry?: string | null;
   } | null;
   settings: TailscaleSettings;
   capabilities: { flags: string[]; unsupported: string[]; tiny: boolean; oauthKeys: boolean; dns: boolean };

@@ -46,6 +46,7 @@ const RTM_NEWNEIGH_OP: u16 = 28;
 const RTM_DELNEIGH_OP: u16 = 29;
 const RTM_NEWRULE_OP: u16 = 32;
 const RTM_DELRULE_OP: u16 = 33;
+const RTM_GETRULE_OP: u16 = 34;
 const RTM_NEWQDISC_OP: u16 = 36;
 const RTM_DELQDISC_OP: u16 = 37;
 const RTM_GETQDISC_OP: u16 = 38;
@@ -109,7 +110,10 @@ const CAKE_DIFFSERV_DIFFSERV4: u32 = 1;
 
 // Policy routing rules (`<linux/fib_rules.h>`).
 const FR_ACT_TO_TBL_VAL: u8 = 1;
+const FRA_SRC_ATTR: u16 = 2;
 const FRA_IIFNAME_ATTR: u16 = 3;
+const FRA_FWMARK_ATTR: u16 = 10;
+const FRA_OIFNAME_ATTR: u16 = 17;
 const FRA_PRIORITY_ATTR: u16 = 6;
 const FRA_TABLE_ATTR: u16 = 15;
 
@@ -131,6 +135,7 @@ const RTA_DST_ATTR: u16 = 1;
 const RTA_OIF_ATTR: u16 = 4;
 const RTA_GATEWAY_ATTR: u16 = 5;
 const RTA_PRIORITY_ATTR: u16 = 6;
+const RTA_PREFSRC_ATTR: u16 = 7;
 const RTA_METRICS_ATTR: u16 = 8;
 const RTA_TABLE_ATTR: u16 = 15;
 
@@ -172,7 +177,7 @@ pub struct NetlinkAddr {
     pub scope: u8,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NetlinkRoute {
     pub family: u8,
@@ -182,6 +187,11 @@ pub struct NetlinkRoute {
     pub oif: Option<i32>,
     pub table: u32,
     pub priority: Option<u32>,
+    /// Who added it (`RTPROT_*`) and how far it reaches (`RT_SCOPE_*`).
+    pub protocol: u8,
+    pub scope: u8,
+    pub src: Option<String>,
+    pub mtu: Option<u32>,
 }
 
 #[repr(C)]
@@ -718,6 +728,8 @@ pub(crate) fn parse_route_payload(payload: &[u8]) -> Option<NetlinkRoute> {
     let mut oif: Option<i32> = None;
     let mut table = rtm_table;
     let mut priority = None;
+    let mut src = None;
+    let mut mtu = None;
 
     let decode_ip = |v: &[u8]| -> Option<IpAddr> {
         match family as i32 {
@@ -734,6 +746,13 @@ pub(crate) fn parse_route_payload(payload: &[u8]) -> Option<NetlinkRoute> {
         match t {
             RTA_DST_ATTR => dst = decode_ip(v),
             RTA_GATEWAY_ATTR => gateway = decode_ip(v).map(|ip| ip.to_string()),
+            RTA_PREFSRC_ATTR => src = decode_ip(v).map(|ip| ip.to_string()),
+            RTA_METRICS_ATTR => {
+                mtu = parse_attrs(v)
+                    .into_iter()
+                    .find(|(t, v)| *t == RTAX_MTU_ATTR && v.len() >= 4)
+                    .map(|(_, v)| u32::from_ne_bytes([v[0], v[1], v[2], v[3]]));
+            }
             RTA_OIF_ATTR if v.len() >= 4 => {
                 oif = Some(i32::from_ne_bytes([v[0], v[1], v[2], v[3]]));
             }
@@ -761,7 +780,56 @@ pub(crate) fn parse_route_payload(payload: &[u8]) -> Option<NetlinkRoute> {
         oif,
         table,
         priority,
+        protocol: payload[5],
+        scope: payload[6],
+        src,
+        mtu,
     })
+}
+
+/// The policy routing rules of both families, as `ip rule` words them.
+pub fn list_rules() -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for family in [libc::AF_INET as u8, libc::AF_INET6 as u8] {
+        let mut hdr = [0u8; mem::size_of::<RtMsg>()];
+        hdr[0] = family;
+        let req = NlBuilder::new(RTM_GETRULE_OP, NLM_F_DUMP_BITS, 4, &hdr).finish();
+        out.extend(send_recv_netlink(&req)?.iter().filter(|(t, _)| *t == RTM_NEWRULE_OP).filter_map(|(_, p)| rule_text(p)));
+    }
+    Ok(out)
+}
+
+fn rule_text(payload: &[u8]) -> Option<String> {
+    let hdr = mem::size_of::<RtMsg>();
+    if payload.len() < hdr {
+        return None;
+    }
+    let (family, src_len, action) = (i32::from(payload[0]), payload[2], payload[7]);
+    let u32_of = |v: &[u8]| v.get(..4).map(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]));
+    let name_of = |v: &[u8]| String::from_utf8_lossy(v).trim_end_matches('\0').to_string();
+    let (mut from, mut priority, mut table) = ("all".to_string(), 0, u32::from(payload[4]));
+    let mut extra = String::new();
+    for (t, v) in parse_attrs(&payload[hdr..]) {
+        match t {
+            FRA_SRC_ATTR if family == libc::AF_INET && v.len() >= 4 => from = format!("{}/{src_len}", Ipv4Addr::new(v[0], v[1], v[2], v[3])),
+            FRA_SRC_ATTR if v.len() >= 16 => from = format!("{}/{src_len}", Ipv6Addr::from(<[u8; 16]>::try_from(&v[..16]).ok()?)),
+            FRA_IIFNAME_ATTR => extra.push_str(&format!(" iif {}", name_of(v))),
+            FRA_OIFNAME_ATTR => extra.push_str(&format!(" oif {}", name_of(v))),
+            FRA_FWMARK_ATTR => extra.push_str(&u32_of(v).filter(|m| *m != 0).map(|m| format!(" fwmark {m:#x}")).unwrap_or_default()),
+            FRA_PRIORITY_ATTR => priority = u32_of(v)?,
+            FRA_TABLE_ATTR => table = u32_of(v)?,
+            _ => {}
+        }
+    }
+    let to = match action {
+        1 => format!("lookup {}", match table { 255 => "local".into(), 254 => "main".into(), 253 => "default".into(), t => t.to_string() }),
+        6 => "blackhole".into(),
+        7 => "unreachable".into(),
+        8 => "prohibit".into(),
+        a => format!("action {a}"),
+    };
+    let v6 = if family == libc::AF_INET6 { "IPv6 " } else { "" };
+    Some(format!("{v6}{priority}: from {from}{extra} {to}"))
 }
 
 pub fn list_links() -> Result<Vec<NetlinkLink>, String> {
@@ -3500,6 +3568,26 @@ mod tests {
         assert_eq!(qi.overlimits, 19);
         assert_eq!(qi.qlen, 3);
         assert_eq!(qi.backlog, 4500);
+    }
+
+    #[test]
+    fn words_policy_rules_and_reads_route_details() {
+        let mut rule = vec![libc::AF_INET as u8, 0, 24, 0, 254, 0, 0, 1, 0, 0, 0, 0];
+        push_attr_bytes(&mut rule, FRA_SRC_ATTR, &[192, 168, 5, 0]);
+        push_attr_bytes(&mut rule, FRA_IIFNAME_ATTR, b"eth0.100\0");
+        push_attr_bytes(&mut rule, FRA_PRIORITY_ATTR, &2600u32.to_ne_bytes());
+        push_attr_bytes(&mut rule, FRA_TABLE_ATTR, &260u32.to_ne_bytes());
+        assert_eq!(rule_text(&rule).unwrap(), "2600: from 192.168.5.0/24 iif eth0.100 lookup 260");
+        let v6 = [libc::AF_INET6 as u8, 0, 0, 0, 255, 0, 0, 1, 0, 0, 0, 0];
+        assert_eq!(rule_text(&v6).unwrap(), "IPv6 0: from all lookup local");
+
+        let mut route = vec![libc::AF_INET as u8, 0, 0, 0, 254, 4, 253, RTN_UNICAST_VAL, 0, 0, 0, 0];
+        push_attr_bytes(&mut route, RTA_PREFSRC_ATTR, &[10, 0, 0, 2]);
+        let mut metrics = Vec::new();
+        push_attr_bytes(&mut metrics, RTAX_MTU_ATTR, &1428u32.to_ne_bytes());
+        push_attr_bytes(&mut route, RTA_METRICS_ATTR, &metrics);
+        let r = parse_route_payload(&route).unwrap();
+        assert_eq!((r.protocol, r.scope, r.src.as_deref(), r.mtu), (4, 253, Some("10.0.0.2"), Some(1428)));
     }
 
     #[test]

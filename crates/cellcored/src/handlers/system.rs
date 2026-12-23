@@ -326,6 +326,36 @@ pub struct OtaReq {
     allow_downgrade: bool,
 }
 
+fn ota_confirm_required(phrase: &str) -> Response {
+    (
+        StatusCode::PRECONDITION_REQUIRED,
+        Json(serde_json::json!({
+            "status": "error",
+            "error": format!("Confirmation required: pass confirm: \"{phrase}\""),
+            "code": "confirm_required",
+            "confirm": phrase,
+            "requiredConfirm": phrase,
+        })),
+    )
+        .into_response()
+}
+
+/// `POST /api/v1/system/ota/bundle`: the signed `.tar.gz` of a release, for a gateway that cannot
+/// reach the feed. Checked and kept; `action: "upgradeBundle"` installs it.
+pub async fn post_ota_bundle(State(ctx): State<HttpCtx>, body: axum::body::Bytes) -> Response {
+    if body.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "The file is empty");
+    }
+    match crate::paths::spawn_blocking(move || crate::ota::stage_uploaded_bundle(&body)).await {
+        Ok(Ok(v)) => {
+            ctx.app.push_daemon_log(format!("Signed update file uploaded: {} {}", v["package"].as_str().unwrap_or(""), v["version"].as_str().unwrap_or("")));
+            Json(serde_json::json!({ "status": "ok", "bundle": v })).into_response()
+        }
+        Ok(Err(e)) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, format!("The file was not accepted: {e}")),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("upload task failed: {e}")),
+    }
+}
+
 pub async fn post_ota(State(ctx): State<HttpCtx>, Json(body): Json<OtaReq>) -> Response {
     match body.action.as_str() {
         "check" => {
@@ -349,17 +379,7 @@ pub async fn post_ota(State(ctx): State<HttpCtx>, Json(body): Json<OtaReq>) -> R
         "upgrade" => {
             let expected_phrase = if body.allow_downgrade { "DOWNGRADE" } else { "UPGRADE" };
             if body.confirm.as_deref().map(str::trim) != Some(expected_phrase) {
-                return (
-                    StatusCode::PRECONDITION_REQUIRED,
-                    Json(serde_json::json!({
-                        "status": "error",
-                        "error": format!("Confirmation required: pass confirm: \"{expected_phrase}\""),
-                        "code": "confirm_required",
-                        "confirm": expected_phrase,
-                        "requiredConfirm": expected_phrase,
-                    })),
-                )
-                    .into_response();
+                return ota_confirm_required(expected_phrase);
             }
             let (pkg, _) = crate::ota::find_qm_package_status();
             match crate::ota::trigger_verified_self_upgrade(
@@ -369,6 +389,17 @@ pub async fn post_ota(State(ctx): State<HttpCtx>, Json(body): Json<OtaReq>) -> R
             )
             .await
             {
+                Ok(st) => (StatusCode::ACCEPTED, Json(serde_json::json!({ "status": "started", "upgrade": st }))).into_response(),
+                Err(e) => err_resp(StatusCode::CONFLICT, &e),
+            }
+        }
+        // The signed bundle uploaded with POST /system/ota/bundle.
+        "upgradeBundle" => {
+            let phrase = if body.allow_downgrade { "DOWNGRADE" } else { "UPGRADE" };
+            if body.confirm.as_deref().map(str::trim) != Some(phrase) {
+                return ota_confirm_required(phrase);
+            }
+            match crate::ota::install_uploaded_bundle(body.allow_downgrade).await {
                 Ok(st) => (StatusCode::ACCEPTED, Json(serde_json::json!({ "status": "started", "upgrade": st }))).into_response(),
                 Err(e) => err_resp(StatusCode::CONFLICT, &e),
             }

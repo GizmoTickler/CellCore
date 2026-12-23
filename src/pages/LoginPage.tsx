@@ -4,29 +4,19 @@ import { APP_VERSION, BrandMark } from "@/components/brand";
 import { StatusPill } from "@/components/shell/OrbitalPrimitives";
 import { getPublicPreview, loginSession } from "@/lib/api";
 import { ratLabel } from "@/lib/link-verdict.ts";
-import { TIER_LABEL, overallTier, type SignalTier } from "@/lib/signal.ts";
+import { TIER_LABEL, type SignalTier } from "@/lib/signal.ts";
 import { useAuthStore } from "@/stores/auth-store";
 
 interface PublicPreview {
-  operator?: string | null;
   rat?: string | null;
   signalTier?: string | null;
-  tier?: string | null;
-  mimo?: { rsrp?: Array<number | null>; sinr?: Array<number | null> } | null;
 }
 
 const PREVIEW_INTERVAL_MS = 10_000;
 
-function mean(values: Array<number | null> | undefined): number | null {
-  const nums = (values ?? []).filter((v): v is number => v != null && Number.isFinite(v));
-  return nums.length ? Math.round((nums.reduce((a, b) => a + b, 0) / nums.length) * 10) / 10 : null;
-}
-
 function previewTier(p: PublicPreview | null): SignalTier | null {
-  if (!p) return null;
-  const named = String(p.signalTier ?? p.tier ?? "").toLowerCase();
-  if (named === "excellent" || named === "strong" || named === "fair" || named === "weak") return named;
-  return overallTier(mean(p.mimo?.rsrp), mean(p.mimo?.sinr));
+  const t = p?.signalTier;
+  return t === "excellent" || t === "strong" || t === "fair" || t === "weak" ? t : null;
 }
 
 function usePublicPreview(): { data: PublicPreview | null; failed: boolean } {
@@ -42,7 +32,7 @@ function usePublicPreview(): { data: PublicPreview | null; failed: boolean } {
         const res = await getPublicPreview<PublicPreview>();
         if (!active) return;
         const usable =
-          res && typeof res === "object" && ["operator", "rat", "signalTier", "tier", "mimo"].some((k) => k in res);
+          res && typeof res === "object" && ["rat", "signalTier"].some((k) => k in res);
         setData(usable ? res : null);
         setFailed(!usable);
       } catch {
@@ -70,7 +60,6 @@ function GatewayStatus() {
   const { data, failed } = usePublicPreview();
   const tier = previewTier(data);
   const rat = data?.rat ? ratLabel(data.rat) : null;
-  const operator = data?.operator?.trim() || null;
   const tone = !data ? "neutral" : tier === "weak" ? "bad" : tier === "fair" ? "warn" : tier ? "good" : "neutral";
   const text =
     failed && !data
@@ -78,9 +67,9 @@ function GatewayStatus() {
       : !data
         ? "Checking gateway…"
         : tier
-          ? `${[operator, rat].filter(Boolean).join(" ")}${operator || rat ? " · " : ""}${TIER_LABEL[tier]} signal`
-          : rat || operator
-            ? [operator, rat].filter(Boolean).join(" ")
+          ? `${rat ? `${rat} · ` : ""}${TIER_LABEL[tier]} signal`
+          : rat
+            ? rat
             : "No cellular signal reported";
   return (
     <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-muted" role="status" aria-live="polite">

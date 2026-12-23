@@ -118,16 +118,7 @@ pub async fn get_network_lan(
         .and_then(|s| s.trim().parse::<u16>().ok());
     let mtu_enabled = Path::new(&crate::paths::p("/etc/firewall.user.mtu")).exists();
     let file_mtu = if mtu_enabled {
-        fs::read_to_string(crate::paths::p("/etc/firewall.user.mtu"))
-            .ok()
-            .and_then(|content| {
-                content
-                    .split_whitespace()
-                    .skip_while(|&w| w != "mtu")
-                    .nth(1)
-                    .and_then(|v| v.parse::<u16>().ok())
-            })
-            .filter(|v| (1280..=1500).contains(v))
+        crate::reconcile::mtu_override().and_then(|m| u16::try_from(m).ok())
     } else {
         None
     };

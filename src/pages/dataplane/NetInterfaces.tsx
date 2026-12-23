@@ -2,11 +2,10 @@ import { useState } from "react";
 import { runNetInterfaceAction, type NetInterface } from "@/lib/api";
 import { formatBytes, formatDuration, NO_DATA } from "@/lib/format";
 import { StatusPill } from "@/components/shell/OrbitalPrimitives";
+import { ArmButton } from "@/pages/rf/radio-ui";
 import { Panel, Rows } from "./form";
 import { useAction } from "./use-form";
 
-/** The daemon refuses to take these down: losing them loses the console. */
-const PROTECTED = new Set(["lan", "br-lan", "eth0", "lo", "loopback"]);
 const REFRESH = ["net-if", "net-rt"];
 
 const packets = (n: number | null | undefined) => (n == null ? NO_DATA : n.toLocaleString("en-US"));
@@ -15,7 +14,7 @@ export function NetInterfaces({ interfaces }: { interfaces: NetInterface[] | und
   const { busy, run } = useAction("Interface change failed");
   const [open, setOpen] = useState<string | null>(null);
   const act = (name: string, action: "up" | "down" | "renew", done: string) =>
-    void run(`${action}-${name}`, () => runNetInterfaceAction({ name, action }), done, REFRESH);
+    void run(`${action}-${name}`, () => runNetInterfaceAction({ name, action, ...(action === "down" ? { confirm: name } : {}) }), done, REFRESH);
 
   return (
     <Panel title={`Interfaces (${interfaces?.length ?? NO_DATA})`}>
@@ -27,6 +26,7 @@ export function NetInterfaces({ interfaces }: { interfaces: NetInterface[] | und
             const name = i.name || i.device;
             const addrs = [...i.ipv4, ...i.ipv6];
             const shown = open === name;
+            const actions = i.actions ?? [];
             return (
               <li key={name} className="rounded-lg border border-rule bg-raised/60 px-2.5 py-1.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -50,19 +50,22 @@ export function NetInterfaces({ interfaces }: { interfaces: NetInterface[] | und
                         ["Kernel device", i.l3Device || i.device],
                         ["IPv4", i.ipv4.length ? <span className="break-all">{i.ipv4.join(", ")}</span> : null],
                         ["IPv6", i.ipv6.length ? <span className="break-all">{i.ipv6.join(", ")}</span> : null],
-                        ["DNS", i.dns.length ? <span className="break-all">{i.dns.join(", ")}</span> : null],
-                        ["Up for", i.uptime > 0 ? formatDuration(i.uptime) : null],
+                        ...(i.dns.length ? [["DNS", <span key="dns" className="break-all">{i.dns.join(", ")}</span>] as const] : []),
+                        ...(i.uptime > 0 ? [["Connected for", formatDuration(i.uptime)] as const] : []),
                         ["Packets in", packets(i.rxPackets)],
                         ["Packets out", packets(i.txPackets)],
                       ]}
                     />
                     <div className="flex justify-end gap-1.5">
-                      {i.up && !PROTECTED.has(name) && (
-                        <button type="button" disabled={busy != null} aria-label={`Take down ${name}`} onClick={() => act(name, "down", `${name} is down`)} className="og-btn og-btn-sm text-bad-ink">Take down</button>
+                      {actions.includes("down") && (
+                        <ArmButton label="Take down" confirmLabel={`Take ${name} down`} disabled={busy != null} onConfirm={() => act(name, "down", `${name} is down`)} />
                       )}
-                      <button type="button" disabled={busy != null} aria-label={`${i.up ? "Renew" : "Bring up"} ${name}`} onClick={() => act(name, i.up ? "renew" : "up", i.up ? `${name} renewed` : `${name} is up`)} className="og-btn og-btn-sm">
-                        {i.up ? "Renew" : "Bring up"}
-                      </button>
+                      {actions.includes("renew") && (
+                        <ArmButton label="Reconnect" confirmLabel="Drop and reconnect" disabled={busy != null} onConfirm={() => act(name, "renew", "Reconnecting the data session")} />
+                      )}
+                      {actions.includes("up") && (
+                        <button type="button" disabled={busy != null} aria-label={`Bring up ${name}`} onClick={() => act(name, "up", `${name} is up`)} className="og-btn og-btn-sm">Bring up</button>
+                      )}
                     </div>
                   </div>
                 )}

@@ -1660,7 +1660,7 @@ pub fn check_tls_and_https(cert: &crate::acme::ActiveCertInfo, https_redirect: b
             id: "https_hsts".into(),
             title: "HTTPS redirect, HSTS & CSP headers".into(),
             status: "warn".into(),
-            detail: "HTTP→HTTPS redirect is disabled (enable in Connection Security)".into(),
+            detail: "HTTP→HTTPS redirect is disabled (switch it on in Vault & OS, Maintenance)".into(),
             fix_action: None,
         }
     };
@@ -1709,14 +1709,14 @@ pub fn check_root_hash(stored: Option<&str>) -> SecurityCheck {
     use crate::auth::HashScheme as H;
     let (status, detail) = match stored {
         None => ("warn", "No root entry could be read from /etc/shadow".to_string()),
-        Some("") => ("fail", "root has no password: set one in System > Security".to_string()),
+        Some("") => ("fail", "root has no password: set one in Vault & OS, Password".to_string()),
         Some(h) => match H::of(h) {
             H::Sha512 => ("pass", "root password is stored as sha512-crypt ($6$)".to_string()),
             H::Locked => ("pass", "root password login is disabled (locked entry); sign-in is by SSH key only".to_string()),
             scheme @ (H::Md5 | H::Sha256) => (
                 "warn",
                 format!(
-                    "root password is stored as {} (not $6$): it is re-hashed as sha512-crypt the next time you sign in to the web UI, or change it in System > Security",
+                    "root password is stored as {} (not $6$): it is re-hashed as sha512-crypt the next time you sign in to the web UI, or change it in Vault & OS, Password",
                     scheme.as_str()
                 ),
             ),

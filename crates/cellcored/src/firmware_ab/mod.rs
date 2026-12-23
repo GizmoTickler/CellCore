@@ -38,7 +38,7 @@ pub use cli::run_cli;
 pub use flash::{confirm_current_slot, execute_flash, spawn_boot_auto_confirm, switch_slot};
 #[allow(unused_imports)]
 pub use http::{
-    FlashBody, InspectBody, StagedFirmwareFile, SwitchBody, get_firmware_ab,
+    FlashBody, InspectBody, StagedFirmwareFile, SwitchBody, delete_firmware_ab_staged, get_firmware_ab,
     get_firmware_ab_staged, post_firmware_ab_confirm, post_firmware_ab_flash,
     post_firmware_ab_inspect, post_firmware_ab_switch, post_firmware_ab_upload,
     sanitize_upload_filename, scan_staged_firmware_zips,

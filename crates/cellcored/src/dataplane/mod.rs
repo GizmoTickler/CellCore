@@ -849,6 +849,21 @@ pub fn is_native_mode() -> bool {
     NATIVE_MODE_ACTIVE.load(Ordering::Relaxed)
 }
 
+/// The data session CellCore runs itself on this interface.
+pub struct NativeSession {
+    pub uptime_secs: u64,
+    pub dns: Vec<String>,
+}
+
+pub async fn native_session_on(iface: &str) -> Option<NativeSession> {
+    let uptime_secs = native_wan_uptime_secs()?;
+    if hub().config.read().await.iface != iface {
+        return None;
+    }
+    let snap = current_snapshot().await;
+    Some(NativeSession { uptime_secs, dns: ipv6::collect_runtime_dns(snap.wds_v4.runtime.as_ref(), snap.wds_v6.runtime.as_ref()) })
+}
+
 /// Monotonic seconds since the native cellular bearer became connected (`None` when not connected in native mode).
 pub fn native_wan_uptime_secs() -> Option<u64> {
     let since_ms = NATIVE_CONNECTED_SINCE.load(Ordering::Relaxed);

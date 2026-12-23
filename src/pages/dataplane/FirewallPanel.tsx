@@ -136,7 +136,7 @@ export function FirewallPanel() {
 
           {stored.portForwards.length + stored.rules.length > 5 && <TextField label="Find a forward or rule" value={filter} onChange={setFilter} placeholder="Name, port or address" mono={false} />}
           <PortForwards items={stored.portForwards} query={query} />
-          <FirewallRules items={stored.rules} query={query} />
+          <FirewallRules sshPort={Number(v.sshPort) || 22} items={stored.rules} query={query} />
         </>
       )}
     </div>

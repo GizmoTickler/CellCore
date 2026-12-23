@@ -749,6 +749,17 @@ fn ensure_usb_gadget_bound(actions: &mut Vec<String>, warnings: &mut Vec<String>
     cur
 }
 
+/// The MTU in `/etc/firewall.user.mtu`, which holds the owner's override.
+fn mtu_from_script(content: &str) -> Option<u32> {
+    let mut words = content.split_whitespace().skip_while(|&w| w != "mtu");
+    words.nth(1)?.parse().ok().filter(|m| (1280..=1500).contains(m))
+}
+
+/// The MTU the owner set instead of the carrier's, if any.
+pub fn mtu_override() -> Option<u32> {
+    mtu_from_script(&fs::read_to_string(crate::paths::p("/etc/firewall.user.mtu")).ok()?)
+}
+
 pub fn build_mtu_firewall_script(ifaces: &[String], mtu_val: u32) -> String {
     let mut out = String::new();
     for iface in ifaces {
@@ -1036,12 +1047,7 @@ fn reapply_network_policies(actions: &mut Vec<String>, warnings: &mut Vec<String
     let mtu_s = crate::paths::p("/etc/firewall.user.mtu");
     let mtu_file = Path::new(&mtu_s);
     if let Ok(content) = fs::read_to_string(mtu_file)
-        && let Some(mtu_val) = content
-            .split_whitespace()
-            .skip_while(|&w| w != "mtu")
-            .nth(1)
-            .and_then(|v| v.parse::<u32>().ok())
-        && (1280..=1500).contains(&mtu_val)
+        && let Some(mtu_val) = mtu_from_script(&content)
     {
         let m_str = mtu_val.to_string();
         let mut ifaces = detect_wan_rmnet_ifaces_blocking();

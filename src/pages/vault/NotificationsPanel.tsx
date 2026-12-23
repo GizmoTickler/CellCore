@@ -50,7 +50,15 @@ const SUPPRESSED: Record<string, string> = {
   rate_limit: "Hourly limit reached",
 };
 
+const KIND_LABEL: Record<string, string> = {
+  quecwatch_recovery: "LinkWatch restarted the link",
+  r10_action: "Command from the failover router",
+  modem_ssr: "Modem processor restarted",
+  air_cipher_null: "Radio link without encryption",
+};
+
 function formatKindLabel(key: string): string {
+  if (KIND_LABEL[key]) return KIND_LABEL[key];
   const words = key.replace(/_/g, " ").replace(/\b(ip|sms|sar|ota|vpn|rat|ca|ssr)\b/g, (w) => w.toUpperCase());
   return words.charAt(0).toUpperCase() + words.slice(1);
 }

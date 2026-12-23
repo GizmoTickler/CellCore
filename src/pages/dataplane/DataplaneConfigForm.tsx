@@ -54,6 +54,7 @@ export function DataplaneConfigForm({ config, wdsProfiles }: { config: Dataplane
     );
   };
 
+  const coexist = v.mode === "coexist";
   const wdsOptions = withStored(wdsProfiles.map((p) => [String(p.index), profileLabel(p)] as const), v.profileIndex);
 
   return (
@@ -72,13 +73,19 @@ export function DataplaneConfigForm({ config, wdsProfiles }: { config: Dataplane
           <TextField label="Modem data profile (1 to 24)" value={v.profileIndex} onChange={(profileIndex) => set({ profileIndex })} error={numError("profileIndex")} numeric />
         )}
       </div>
+      {coexist && (
+        <p className="rounded-lg border border-warn/40 bg-warn-soft px-2.5 py-1.5 text-warn-ink">
+          The modem firmware runs the connection in this mode. IP family, data profile, passthrough, the DMZ host, IPv6 sharing, the
+          carrier's DNS and the routing table only take effect when CellCore runs it.
+        </p>
+      )}
 
       <CheckField label="IP passthrough" hint="Gives the carrier address to one device behind the gateway." checked={v.ippt} onChange={(ippt) => set({ ippt })} />
       {v.ippt && (
         <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
           <TextField label="Device MAC address" value={v.ipptMac} onChange={(ipptMac) => set({ ipptMac })} placeholder="aa:bb:cc:dd:ee:ff" hint="Empty learns the first device" />
-          <SelectField label="Passthrough port" value={v.ipptDevType} onChange={(d) => set({ ipptDevType: d as DataplaneConfigView["ipptDevType"] })} options={[["eth0", "eth0"], ["eth1", "eth1"], ["usb", "USB"], ["any", "Any port"]]} />
-          <TextField label="VLAN" value={v.ipptVlan} onChange={(ipptVlan) => set({ ipptVlan })} error={numError("ipptVlan")} hint="0 for untagged" numeric />
+          <SelectField label="Passthrough port (hardware offload)" value={v.ipptDevType} onChange={(d) => set({ ipptDevType: d as DataplaneConfigView["ipptDevType"] })} options={[["eth0", "eth0"], ["eth1", "eth1"], ["usb", "USB"], ["any", "Any port"]]} />
+          <TextField label="VLAN" value={v.ipptVlan} onChange={(ipptVlan) => set({ ipptVlan })} error={numError("ipptVlan")} hint="0 for untagged; hardware offload only" numeric />
           <CheckField className="sm:col-span-3" label="Skip NAT for the passthrough device" hint="Always the case while the firewall is on" checked={v.ipptSkipNat} onChange={(ipptSkipNat) => set({ ipptSkipNat })} />
         </div>
       )}
@@ -87,7 +94,7 @@ export function DataplaneConfigForm({ config, wdsProfiles }: { config: Dataplane
         <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
           <CheckField label="Keep the software shortcuts off" hint="They would take traffic from the hardware offload" checked={v.preserveIpaOffload} onChange={(preserveIpaOffload) => set({ preserveIpaOffload })} />
           <CheckField label="Share the IPv6 prefix with the LAN" checked={v.ipv6PrefixSharing} onChange={(ipv6PrefixSharing) => set({ ipv6PrefixSharing })} />
-          <CheckField label="Use the carrier's DNS servers" checked={v.manageDns} onChange={(manageDns) => set({ manageDns })} />
+          <CheckField label="The gateway itself uses the carrier's DNS servers" hint="Devices get them too, unless you set others under Addresses" checked={v.manageDns} onChange={(manageDns) => set({ manageDns })} />
           <CheckField label="Software flow offload" hint="Only while the firewall is off; otherwise it is set there" checked={v.flowOffload} onChange={(flowOffload) => set({ flowOffload })} />
         </div>
       </Disclosure>
@@ -99,7 +106,7 @@ export function DataplaneConfigForm({ config, wdsProfiles }: { config: Dataplane
           <TextField label="Mux ID (1 to 254)" value={v.muxId} onChange={(muxId) => set({ muxId })} error={numError("muxId")} numeric />
           <TextField label="Endpoint type (1 to 16)" value={v.epType} onChange={(epType) => set({ epType })} error={numError("epType")} numeric />
           <TextField label="Endpoint interface (1 to 32)" value={v.epIfaceId} onChange={(epIfaceId) => set({ epIfaceId })} error={numError("epIfaceId")} numeric />
-          <TextField label="Routing table" value={v.routeTable} onChange={(routeTable) => set({ routeTable })} error={changedKeys.includes("routeTable") ? tableError : undefined} hint="254 is the main table" numeric />
+          <TextField label="Routing table" value={v.routeTable} onChange={(routeTable) => set({ routeTable })} error={changedKeys.includes("routeTable") ? tableError : undefined} hint="254 is the main table. Another one also needs its own routing rule, which CellCore does not add" numeric />
         </div>
       </Disclosure>
 

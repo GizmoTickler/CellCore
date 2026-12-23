@@ -6,6 +6,7 @@ import { Callout, CopyButton } from "@/components/ui";
 import { StatusPill, type PillTone } from "@/components/shell/OrbitalPrimitives";
 import { useReconnectStore } from "@/stores/reconnect-store";
 import { Check, Disclosure, INLINE, Info, SelectField, ServerConfirm, num, rec, str, useAction } from "./form";
+import { OtaBundleForm } from "./OtaBundleForm";
 import { OTA_STATE } from "./firmware-words";
 
 const RUN_TONE: Record<string, PillTone> = { running: "accent", succeeded: "good", failed: "bad" };
@@ -98,6 +99,8 @@ export function OtaPanel({ status }: { status: SystemOtaStatus }) {
           onChange={(v) => { setAllowDowngrade(v); action.cancelAsk(); }}
         />
       </Disclosure>
+
+      <OtaBundleForm running={running} />
 
       {(upState !== "idle" || status.upgradeLog.length > 0) && (
         <div className="space-y-2 rounded-xl border border-rule bg-fill/40 p-3">

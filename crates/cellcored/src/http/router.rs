@@ -161,6 +161,7 @@ pub(crate) fn build_router(ctx: HttpCtx) -> Router {
         .route("/api/v1/auth/totp/setup", post(crate::totp::post_totp_setup))
         .route("/api/v1/auth/totp/verify", post(crate::totp::post_totp_verify))
         .route("/api/v1/auth/totp/disable", post(crate::totp::post_totp_disable))
+        .route("/api/v1/auth/totp/recovery-codes", post(crate::totp::post_totp_recovery_codes))
         .route("/api/v1/bootstrap", get(handlers::get_bootstrap))
         .route("/api/v1/overview/pulse", get(handlers::get_overview_pulse))
         .route("/api/v1/ws", get(ws_upgrade_handler))
@@ -211,8 +212,15 @@ pub(crate) fn build_router(ctx: HttpCtx) -> Router {
         .route("/api/v1/system/safe-mode/exit", post(handlers::post_safe_mode_exit))
         .route("/api/v1/system/setup/complete", post(handlers::post_setup_complete).delete(handlers::delete_setup_complete))
         .route("/api/v1/system/ota", get(handlers::get_ota).post(handlers::post_ota))
+        .route(
+            "/api/v1/system/ota/bundle",
+            post(handlers::post_ota_bundle).layer(axum::extract::DefaultBodyLimit::max(crate::ota::BUNDLE_UPLOAD_MAX)),
+        )
         .route("/api/v1/system/firmware-ab", get(crate::firmware_ab::get_firmware_ab))
-        .route("/api/v1/system/firmware-ab/staged", get(crate::firmware_ab::get_firmware_ab_staged))
+        .route(
+            "/api/v1/system/firmware-ab/staged",
+            get(crate::firmware_ab::get_firmware_ab_staged).delete(crate::firmware_ab::delete_firmware_ab_staged),
+        )
         .route(
             "/api/v1/system/firmware-ab/upload",
             post(crate::firmware_ab::post_firmware_ab_upload)
