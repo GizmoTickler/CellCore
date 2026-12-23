@@ -42,7 +42,7 @@ const BEARER: Record<string, [text: string, tone: PillTone]> = {
   connected: ["Connected", "good"],
   connecting: ["Connecting", "accent"],
   no_sim_or_rf: ["No SIM or signal", "warn"],
-  refused: ["Refused by the network", "bad"],
+  refused: ["Refused", "bad"],
   disabled: ["Off", "neutral"],
   error: ["Failed", "bad"],
 };

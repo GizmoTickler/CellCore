@@ -462,7 +462,9 @@ pub(super) fn liveness_probe_due_in(nh: &NativeHandles, now_ms: u64) -> Option<D
 /// Run one liveness round in its own task; the supervisor stays free to handle
 /// indications and bus events while the connects are pending.
 pub(super) fn spawn_liveness_probe(nh: &NativeHandles, iface: String, tx: mpsc::Sender<LivenessResult>) {
-    let check_v4 = nh.v4_client.is_some() && NATIVE_WDS_V4_CONNECTED.load(Ordering::Acquire);
+    // In passthrough the gateway has no IPv4 address to test with: every test would fail and
+    // have a healthy session reconnected. Both families share the radio, so IPv6 speaks for it.
+    let check_v4 = nh.v4_client.is_some() && NATIVE_WDS_V4_CONNECTED.load(Ordering::Acquire) && !passthrough();
     let check_v6 = nh.v6_client.is_some() && NATIVE_WDS_V6_CONNECTED.load(Ordering::Acquire);
     let (v4_session, v6_session) = (nh.v4_session, nh.v6_session);
     tokio::spawn(async move {
@@ -510,6 +512,17 @@ pub(super) fn fold_liveness_result(nh: &mut NativeHandles, res: &LivenessResult,
     let v4 = liveness_verdict_applies(res.v4, res.v4_session, nh.v4_session, nh.v4_client.is_some());
     let v6 = liveness_verdict_applies(res.v6, res.v6_session, nh.v6_session, nh.v6_client.is_some());
     fold_liveness_verdicts(nh, v4, v6, now_ms, failover_active)
+}
+
+/// Drop what was measured over IPv4 before passthrough was switched on.
+pub(super) fn forget_v4_verdicts(nh: &mut NativeHandles) {
+    if nh.v4_usable.is_none() && nh.v4_probe_failures == 0 {
+        return;
+    }
+    nh.v4_usable = None;
+    nh.v4_probe_failures = 0;
+    nh.v4_zombie_pending = false;
+    set_wds_family_usable(false, None);
 }
 
 /// Apply per-family verdicts that are known to belong to the current sessions. A family

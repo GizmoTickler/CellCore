@@ -502,7 +502,7 @@ pub(crate) fn classify_qmi_bearer_error(err: &QmiError) -> (&'static str, String
         QmiError::Protocol { code } if matches!(*code, 0x000e | 0x0034 | 0x0036 | 0x0046) => {
             ("no_sim_or_rf", msg)
         }
-        QmiError::Io(raw) if raw.starts_with("Refused by the network") => ("refused", raw.clone()),
+        QmiError::Io(raw) if raw.starts_with("Refused by ") => ("refused", raw.clone()),
         QmiError::Io(raw) => {
             let lower = raw.to_ascii_lowercase();
             if lower.contains("call_end_reason")

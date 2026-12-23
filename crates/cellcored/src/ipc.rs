@@ -1520,18 +1520,7 @@ async fn dispatch_rrc_wake(state: &AppState) -> IpcResponse {
     if crate::obs::failover::is_active() && on_active_5g {
         return err_ipc("RRC wake refused: failover is active and modem is already on active 5G");
     }
-    let ipv6_only = {
-        let m = state.modem.read().await;
-        let has_v4 = m
-            .bearers
-            .iter()
-            .any(|b| b.ipv4.as_deref().is_some_and(|ip| !ip.is_empty() && ip != "0.0.0.0"));
-        let has_v6 = m
-            .bearers
-            .iter()
-            .any(|b| b.ipv6.as_deref().is_some_and(|ip| !ip.is_empty() && ip != "::"));
-        has_v6 && !has_v4
-    };
+    let ipv6_only = crate::telemetry::current_own_link(state).await == crate::telemetry::OwnLink::Ipv6Only;
     let (bind_addr, target) = if ipv6_only {
         ("[::]:0", "[2606:4700:4700::1111]:53")
     } else {

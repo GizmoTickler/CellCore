@@ -1312,7 +1312,10 @@ pub async fn post_network_lan(State(ctx): State<HttpCtx>, Json(body): Json<Netwo
             // Always clean stale TCPMSS clamp rules before applying updated ones (or disabling).
             clean_live_tcpmss_rules(&ifaces).await;
             let val_s = val.to_string();
-            for iface in &ifaces {
+            // Without an override the running session goes back to the carrier's value itself; it
+            // would not notice a link set to something else here.
+            let by_session = !enabled && crate::dataplane::is_native_mode();
+            for iface in ifaces.iter().filter(|_| !by_session) {
                 if let Err(e) = run_cmd("ip", &["link", "set", iface, "mtu", &val_s], Duration::from_secs(3)).await {
                     return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("{iface} did not take the MTU: {e}"));
                 }

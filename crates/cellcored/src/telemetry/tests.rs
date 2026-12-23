@@ -851,6 +851,10 @@ use crate::{
         assert_eq!(own_link(false, true, false), OwnLink::Ipv6Only);
         assert_eq!(own_link(true, true, true), OwnLink::Ipv6Only);
         assert_eq!(own_link(true, false, true), OwnLink::Nothing);
+        let both: Vec<std::net::SocketAddr> = vec!["[2606:4700::1]:443".parse().unwrap(), "1.1.1.1:443".parse().unwrap()];
+        assert!(pick_family(&both, false).unwrap().is_ipv4());
+        assert!(pick_family(&both, true).unwrap().is_ipv6());
+        assert!(pick_family(&both[1..], true).unwrap().is_ipv4(), "the only address there is");
         // No session at all is a fault, passthrough or not.
         assert_eq!(own_link(false, false, true), OwnLink::Any);
     }

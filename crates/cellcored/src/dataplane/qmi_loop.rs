@@ -1856,6 +1856,11 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
         loop_tick = loop_tick.wrapping_add(1);
         let mut cached_tick_procs: Option<[bool; 3]> = None;
         let cfg = h.config.read().await.clone();
+        let passthrough = cfg.mode == DataplaneMode::Native && cfg.ippt;
+        PASSTHROUGH.store(passthrough, Ordering::Release);
+        if passthrough {
+            liveness::forget_v4_verdicts(&mut nh);
+        }
         if bus.is_none() {
             match qmi::qrtr::shared_bus() {
                 Ok(b) => {

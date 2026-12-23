@@ -582,7 +582,7 @@ pub fn own_link(has_v4: bool, has_v6: bool, passthrough: bool) -> OwnLink {
     }
 }
 
-pub(super) async fn current_own_link(state: &AppState) -> OwnLink {
+pub(crate) async fn current_own_link(state: &AppState) -> OwnLink {
     let m = state.modem.read().await;
     let has_v4 = m.bearers.iter().any(|b| {
         b.ipv4
@@ -595,8 +595,7 @@ pub(super) async fn current_own_link(state: &AppState) -> OwnLink {
             .is_some_and(|ip| !ip.is_empty() && ip != "::")
     });
     drop(m);
-    let passthrough = crate::paths::spawn_blocking(|| crate::dataplane::load_config().ippt).await.unwrap_or(false);
-    own_link(has_v4, has_v6, passthrough)
+    own_link(has_v4, has_v6, crate::dataplane::passthrough())
 }
 
 pub(super) struct CachedRawIcmpSock {
@@ -678,6 +677,11 @@ pub(super) fn open_and_configure_raw_icmp(
     Ok(holder)
 }
 
+/// The address to test with: IPv4, or IPv6 in passthrough. The other family if that is all there is.
+pub(crate) fn pick_family(addrs: &[SocketAddr], passthrough: bool) -> Option<SocketAddr> {
+    addrs.iter().find(|a| a.is_ipv6() == passthrough).or(addrs.first()).copied()
+}
+
 pub async fn icmp_ping_once(target: &str, seq: u16) -> Result<f64, String> {
     let host = target.trim().to_string();
     // Stored targets may predate validation: never hand ping something it reads as a flag.
@@ -697,13 +701,7 @@ pub async fn icmp_ping_once(target: &str, seq: u16) -> Result<f64, String> {
                     .to_socket_addrs()
                     .ok()?
                     .collect();
-                addrs
-                    .iter()
-                    .find_map(|sa| match sa.ip() {
-                        IpAddr::V4(v4) => Some(IpAddr::V4(v4)),
-                        IpAddr::V6(_) => None,
-                    })
-                    .or_else(|| addrs.first().map(SocketAddr::ip))
+                pick_family(&addrs, crate::dataplane::passthrough()).map(|sa| sa.ip())
             }),
         )
         .await

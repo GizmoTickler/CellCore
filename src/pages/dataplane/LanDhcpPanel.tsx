@@ -145,6 +145,7 @@ export function LanDhcpPanel() {
           <TextField label="Passthrough device MAC" value={v.ipptMac} onChange={(ipptMac) => set({ ipptMac })} error={errors.ipptMac} hint="auto learns the first device that asks" />
           <TextField label="Passthrough lease (seconds)" value={v.ipptLease} onChange={(ipptLease) => set({ ipptLease })} error={errors.ipptLease} numeric />
         </div>
+        <p className="text-xs text-muted">The gateway then has no IPv4 internet access of its own. Its own checks, speed tests and VPN connections use IPv6.</p>
         <Rows items={[["Carrier IPv4 address", ippt?.wanIpv4], ["Learned device", ippt?.learnedMac]]} />
         <div className="flex justify-end">
           <button type="button" disabled={busy != null || !ippt?.learnedMac} onClick={() => void run("reset-mac", resetIpptLearnedMac, "Learned device cleared", REFRESH)} className="og-btn og-btn-sm">

@@ -90,7 +90,12 @@ fn send_rrc_prewarm_udp_poke() -> bool {
     if iface.is_empty() {
         return false;
     }
-    let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") else {
+    let (local, target) = if crate::dataplane::passthrough() {
+        ("[::]:0", "[2606:4700:4700::1111]:53")
+    } else {
+        ("0.0.0.0:0", "1.1.1.1:53")
+    };
+    let Ok(sock) = std::net::UdpSocket::bind(local) else {
         return false;
     };
     let _ = sock.set_nonblocking(true);
@@ -108,9 +113,9 @@ fn send_rrc_prewarm_udp_poke() -> bool {
     if rc != 0 {
         return false;
     }
-    // Minimal 12-byte DNS header poke to 1.1.1.1:53 to trigger UL RRC resume immediately.
+    // Minimal 12-byte DNS header poke to trigger UL RRC resume immediately.
     let poke = [0xFA, 0x11, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
-    sock.send_to(&poke, "1.1.1.1:53").is_ok()
+    sock.send_to(&poke, target).is_ok()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

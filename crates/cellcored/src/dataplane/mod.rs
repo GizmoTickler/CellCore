@@ -121,7 +121,8 @@ use liveness::{
     DRIFT_REAPPLY_MIN_INTERVAL_MS, LIVENESS_PROBE_FAILOVER_MS, LIVENESS_PROBE_RETRY_MS,
     LIVENESS_PROBE_STANDBY_MS, LIVENESS_PROBE_TIMEOUT, LIVENESS_ZOMBIE_MIN_STREAK_FAILOVER_MS,
     LIVENESS_ZOMBIE_MIN_STREAK_STANDBY_MS, LIVENESS_ZOMBIE_THRESHOLD, WDS_STATS_POLL_INTERVAL_MS,
-    dump_netlink_filtered, fold_liveness_result, fold_liveness_verdicts, liveness_probe_due_in,
+    dump_netlink_filtered, fold_liveness_result, fold_liveness_verdicts, forget_v4_verdicts,
+    liveness_probe_due_in,
     native_drift_needs_reapply, probe_family_liveness, rate_limit_drift, spawn_liveness_probe,
 };
 #[allow(unused_imports)]
@@ -669,6 +670,8 @@ pub(crate) fn kernel_telemetry_due(loop_tick: u64, watched: bool, have_previous:
     watched || !have_previous || loop_tick % IDLE_COLLECT_EVERY == 1
 }
 static NATIVE_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Passthrough is on: the carrier's IPv4 address belongs to the device behind the gateway.
+static PASSTHROUGH: AtomicBool = AtomicBool::new(false);
 static NATIVE_WDS_V4_CONNECTED: AtomicBool = AtomicBool::new(false);
 static NATIVE_WDS_V6_CONNECTED: AtomicBool = AtomicBool::new(false);
 /// Per-family active data-plane usability: `0 = unknown`, `1 = down`, `2 = usable`.
@@ -756,6 +759,12 @@ pub fn clear_persisted_native_state() {
 pub fn is_wds_connected() -> bool {
     NATIVE_WDS_V4_CONNECTED.load(Ordering::Acquire)
         || NATIVE_WDS_V6_CONNECTED.load(Ordering::Acquire)
+}
+
+/// The gateway has no carrier IPv4 address of its own, so nothing it sends itself over IPv4 is
+/// answered. Its own checks and tests have to go over IPv6.
+pub fn passthrough() -> bool {
+    PASSTHROUGH.load(Ordering::Acquire)
 }
 
 pub fn is_wds_v4_connected() -> bool {

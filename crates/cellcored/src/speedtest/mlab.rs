@@ -351,7 +351,7 @@ pub(super) async fn run_pipeline(
         .map_err(|_| format!("DNS lookup timed out for {host_port}"))?
         .map_err(|e| format!("DNS lookup failed for {host_port}: {e}"))?
         .collect();
-    let addr = *addrs.iter().find(|a| a.is_ipv4()).or(addrs.first()).ok_or(format!("No address for {host_port}"))?;
+    let addr = crate::telemetry::pick_family(&addrs, crate::dataplane::passthrough()).ok_or(format!("No address for {host_port}"))?;
     let dev = if addr.ip().is_loopback() { None } else { dev };
     let server_name = "M-Lab".to_string();
     let server_loc = Some([target.city.as_str(), target.country.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(", "))

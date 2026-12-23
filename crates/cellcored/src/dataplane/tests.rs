@@ -1667,6 +1667,20 @@ use crate::qmi::wds::WDS_PKT_SRVC_STATUS_IND;
     }
 
     #[test]
+    fn passthrough_never_judges_the_session_by_ipv4() {
+        let mut nh = NativeHandles::new();
+        // Failures from before passthrough was switched on do not reconnect the session after it.
+        for at in [0u64, 5_000, 61_000] {
+            fold_liveness_verdicts(&mut nh, Some(false), None, 1_000 + at, false);
+        }
+        assert!(nh.v4_zombie_pending);
+        forget_v4_verdicts(&mut nh);
+        assert_eq!((nh.v4_usable, nh.v4_probe_failures, nh.v4_zombie_pending), (None, 0, false));
+        // Not measured is not down: the session itself says whether IPv4 is there.
+        assert_eq!(crate::ipc::resolve_wan_family_usable(nh.v4_usable, Some(true), true, true, true, 1), (1, 1));
+    }
+
+    #[test]
     fn short_outage_is_not_a_zombie_but_a_sustained_one_is() {
         let (fail, ok) = (Some(false), Some(true));
 

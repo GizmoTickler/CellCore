@@ -69,6 +69,7 @@ pub(crate) use cell_lock::{
 pub(crate) use band_escape::tick_band_lock_escape;
 #[allow(unused_imports)]
 pub(crate) use linkwatch::{
+    OwnLink, current_own_link, pick_family,
     ensure_cfun_one_with_retries, is_sim_slot_present, linkwatch_sleep,
     trigger_quecwatch_recovery,
 };
@@ -109,7 +110,7 @@ use cell_lock::{RecoveryGuard, STARTUP_LOCK_CHECK_ATTEMPTS, push_alert};
 #[allow(unused_imports)]
 use linkwatch::{
     LINKWATCH_IDLE_SLEEP, LINKWATCH_WATCHED_SLEEP, bind_socket_to_cellular_wan,
-    detect_cached_cellular_wan_iface, invalidate_cached_wan_iface, OwnLink, current_own_link,
+    detect_cached_cellular_wan_iface, invalidate_cached_wan_iface,
     ping_subprocess_fallback, tick_preferred_sim_failback, try_verified_sim_switch,
 };
 #[allow(unused_imports)]

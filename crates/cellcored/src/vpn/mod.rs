@@ -50,7 +50,9 @@ use crate::{http::HttpCtx, state::AppState};
 /// connection often has only one of IPv4 and IPv6, and DNS names both. `fwmark` is the tunnel's
 /// own mark, so that the route looked at is the one outside the tunnel.
 pub(crate) fn first_reachable(addrs: impl Iterator<Item = SocketAddr>, fwmark: u32) -> Option<SocketAddr> {
-    let addrs: Vec<SocketAddr> = addrs.collect();
+    let mut addrs: Vec<SocketAddr> = addrs.collect();
+    // In passthrough an IPv4 route is there, but no answer finds its way back to the gateway.
+    addrs.sort_by_key(|a| crate::dataplane::passthrough() && a.is_ipv4());
     addrs.iter().copied().find(|a| has_route(*a, fwmark)).or_else(|| addrs.first().copied())
 }
 

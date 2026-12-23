@@ -14,8 +14,8 @@ use crate::{
     parsers::parse_reg_state,
     smd::Priority,
     speedtest::{SPEEDTEST_HISTORY_PATH, start_speedtest, stop_speedtest},
-    state::save_json_atomic_async,
-    telemetry::icmp_ping_once,
+    state::{AppState, save_json_atomic_async},
+    telemetry::{OwnLink, current_own_link, icmp_ping_once},
 };
 
 use super::err_resp;
@@ -64,16 +64,30 @@ pub(crate) fn sim_row(uim: Option<&crate::qmi::uim::UimCardStatus>, registered: 
     }
 }
 
+/// The "Upstream Reachability" row. Not tested, and not a fault, when the gateway has no address
+/// of its own to test with.
+async fn upstream_row(state: &AppState) -> (bool, String) {
+    let target = match current_own_link(state).await {
+        OwnLink::Any => "8.8.8.8",
+        OwnLink::Ipv6Only => "2001:4860:4860::8888",
+        OwnLink::Nothing => return (true, "Not tested: the address belongs to the passthrough device".into()),
+    };
+    match icmp_ping_once(target, 9001).await {
+        Ok(_) => (true, format!("{target} Reachable")),
+        Err(_) => (false, format!("{target} Unreachable")),
+    }
+}
+
 pub async fn get_health(State(ctx): State<HttpCtx>) -> Response {
     let native_mode = crate::dataplane::is_native_mode();
     let dp_snap = crate::dataplane::current_snapshot().await;
     let qrtr_ready = dp_snap.qrtr.available && (dp_snap.uim.is_some() || dp_snap.nas_sys.is_some());
 
-    let ((sim_ok, sim_detail), c5greg, cereg, wwan_up, icmp_ok) = if qrtr_ready {
+    let ((sim_ok, sim_detail), c5greg, cereg, wwan_up, (icmp_ok, icmp_detail)) = if qrtr_ready {
         // Zero-AT fast path: derive SIM, registration, and WWAN bearer from cached QRTR QMI + netlink.
         crate::obs::perf::record_read_cache_hit();
         let (icmp, wwan_live) = tokio::join!(
-            icmp_ping_once("8.8.8.8", 9001),
+            upstream_row(&ctx.app),
             tokio::task::spawn_blocking(crate::netlink::detect_active_rmnet_wan_live)
         );
         let sim = sim_row(
@@ -97,7 +111,7 @@ pub async fn get_health(State(ctx): State<HttpCtx>) -> Response {
             ),
         };
         let wwan_up = wwan_live.ok().flatten().is_some();
-        (sim, c5greg, cereg, wwan_up, icmp.is_ok())
+        (sim, c5greg, cereg, wwan_up, icmp)
     } else {
         crate::obs::perf::record_read_cache_miss();
         let mut cmds = vec![
@@ -110,7 +124,7 @@ pub async fn get_health(State(ctx): State<HttpCtx>) -> Response {
         }
         let (res, icmp) = tokio::join!(
             ctx.app.smd.exec_batch(cmds, Priority::Interactive),
-            icmp_ping_once("8.8.8.8", 9001)
+            upstream_row(&ctx.app)
         );
         let res = res.ok();
         let b = |i: usize| -> String {
@@ -139,7 +153,7 @@ pub async fn get_health(State(ctx): State<HttpCtx>) -> Response {
         } else {
             b(3).contains("1,")
         };
-        (sim, c5greg, cereg, wwan_up, icmp.is_ok())
+        (sim, c5greg, cereg, wwan_up, icmp)
     };
     let wwan_label = if native_mode { "Native WWAN Session" } else { "QMAP WWAN Session" };
     let no_cell = crate::revert::no_serving_cell(&*ctx.app.modem.read().await);
@@ -158,7 +172,7 @@ pub async fn get_health(State(ctx): State<HttpCtx>) -> Response {
         serde_json::json!({ "label": "SIM Card Status", "ok": sim_ok, "detail": sim_detail }),
         serde_json::json!({ "label": "5G NR Registration", "ok": reg_ok, "detail": reg_detail }),
         serde_json::json!({ "label": wwan_label, "ok": wwan_up, "detail": if wwan_up { "Data Bearer UP" } else { "Disconnected" } }),
-        serde_json::json!({ "label": "Upstream Reachability", "ok": icmp_ok, "detail": if icmp_ok { "8.8.8.8 Reachable" } else { "ICMP Unreachable" } }),
+        serde_json::json!({ "label": "Upstream Reachability", "ok": icmp_ok, "detail": icmp_detail }),
     ];
     let passed = checks
         .iter()

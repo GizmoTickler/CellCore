@@ -220,6 +220,29 @@ fn refusal_text(cause: u16) -> &'static str {
 
 /// A failed start in words, from the reasons in the answer (TLV 0x10, and 0x11 with type 6 for
 /// the network's own).
+/// Why the modem itself did not start a session, for its internal reasons that say something. The
+/// rest (radio off, SIM not ready, already closing) is a matter of signal or timing.
+fn modem_refusal_text(cause: u16) -> Option<&'static str> {
+    Some(match cause {
+        208 => "IPv4 is not allowed for this session",
+        210 => "IPv6 is not allowed for this session",
+        209 | 211 | 258 => "too many tries, it waits before the next one",
+        220 | 225 => "this APN is switched off",
+        228 | 229 | 262 => "no more sessions are possible at the same time",
+        231 | 238 => "the data profile is for another kind of address",
+        233 | 235 => "the data profile does not exist or is not valid",
+        236 => "this APN is already connected in another session",
+        237 | 241 => "another session uses this channel",
+        239 | 246 | 255 => "not allowed while roaming",
+        242 | 247 | 253 | 263 => "the APN is missing or not valid",
+        243 => "it is too hot",
+        245 => "mobile data is switched off",
+        264 => "this network slice is not allowed",
+        265 => "it has no route for this APN",
+        _ => return None,
+    })
+}
+
 fn start_failure(tlvs: &[(u8, Vec<u8>)], code: u16) -> Option<String> {
     let reason = read_u16_le(tlvs, 0x10);
     let detail = find_tlv(tlvs, 0x11).and_then(|v| match v {
@@ -233,6 +256,9 @@ fn start_failure(tlvs: &[(u8, Vec<u8>)], code: u16) -> Option<String> {
     );
     match detail {
         Some((6, cause)) => Some(format!("Refused by the network: {} (cause {cause}; {numbers})", refusal_text(cause))),
+        Some((2, cause)) if let Some(text) = modem_refusal_text(cause) => {
+            Some(format!("Refused by the modem: {text} (reason {cause}; {numbers})"))
+        }
         _ => reason.or(detail.map(|d| d.1)).map(|_| format!("WDS start failed: {numbers}")),
     }
 }
@@ -734,6 +760,10 @@ mod tests {
         };
         let by_network = answer(Some([6, 0, 33, 0]));
         assert!(by_network.starts_with("Refused by the network: the plan does not include this APN (cause 33;"), "{by_network}");
+        let by_modem = answer(Some([2, 0, 236, 0]));
+        assert!(by_modem.starts_with("Refused by the modem: this APN is already connected in another session (reason 236;"), "{by_modem}");
+        // The modem is switched off: that is no refusal.
+        assert_eq!(answer(Some([2, 0, 219, 0])), "WDS start failed: qmi=0xe call_end_reason=11 detail=2/219");
         assert_eq!(answer(Some([3, 0, 0xd0, 0x07])), "WDS start failed: qmi=0xe call_end_reason=11 detail=3/2000");
         assert_eq!(answer(None), "WDS start failed: qmi=0xe call_end_reason=11");
         assert_eq!(start_failure(&[], 0xe), None);
