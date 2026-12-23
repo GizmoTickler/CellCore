@@ -1,6 +1,6 @@
 {
   "name": "cellcore",
-  "version": "6.1.1",
+  "version": "6.2.0",
   "license": "GPL-3.0-only",
   "private": true,
   "type": "module",

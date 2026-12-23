@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 6.2.0 — Controls That Do What They Say
 
 - **eSIM downloads (`esim/smdp.rs`):** the industry root certificate (GSMA RSP2 Root CI1) is built in, for these downloads only. Every carrier's download server is signed with it, so until now each download failed the certificate check.
 - **eSIM card in slot 2:** works. The modem's report of its SIM slots was misread, so the empty slot could be picked and a card in slot 2 never answered. The page and `GET /api/v1/cellular/esim` (`slots`) now show what each slot holds, and say when the eSIM card is not the one in use.
