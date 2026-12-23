@@ -245,11 +245,24 @@ cmd_deploy() {
     rl_die "$host does not use ${url} as its CellCore-repo feed (/etc/opkg/customfeeds.conf)"
 
   step "Upgrading ${host} to ${version}"
-  remote "$host" "cellctl upgrade --check && cellctl upgrade --yes"
+  # The gateway serves this SSH connection from the daemon being upgraded, so
+  # ssh ends with 255 when it restarts while the upgrade itself carries on. Then
+  # wait for its own final record too: the new version already answers while
+  # the health gate can still roll it back.
+  local rc=0 finished=true
+  remote "$host" "cellctl upgrade --check && cellctl upgrade --yes" || rc=$?
+  case "$rc" in
+    0) ;;
+    255)
+      echo "The connection closed during the upgrade; waiting for its result."
+      finished="grep '\"target\":\"${version}\"' /tmp/cellcore/ota-upgrade.json | grep -q '\"state\":\"succeeded\"'"
+      ;;
+    *) rl_die "the upgrade of $host failed (exit $rc)" ;;
+  esac
 
   step "Waiting for ${host} to report ${version}"
   tries=0
-  until remote "$host" "cellctl verify $verify_flags"; do
+  until remote "$host" "$finished && cellctl verify $verify_flags"; do
     tries=$((tries + 1))
     [ "$tries" -lt 40 ] || rl_die "$host did not report healthy on ${version} within about 10 minutes; check 'cellctl upgrade --check' and the OTA status on the device"
     sleep 15
