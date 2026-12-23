@@ -578,7 +578,6 @@ pub async fn get_access() -> Response {
         "service": {
             "running": pid.is_some(),
             "pid": pid,
-            "exitCode": serde_json::Value::Null,
         },
         "listening": listening_ports(),
         "interfaces": network_interfaces(),

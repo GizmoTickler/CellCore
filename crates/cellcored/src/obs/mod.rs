@@ -87,6 +87,8 @@ pub struct PersistedObs {
     pub episode: Option<failover::Episode>,
     pub last_ota_started_at: u64,
     pub last_version: String,
+    /// The newest version already announced.
+    pub announced_update: String,
     /// Set on a clean SIGTERM; cleared at start. Absent at start = the last
     /// run ended without a clean shutdown (crash, power loss, hard reset).
     pub clean_shutdown: bool,

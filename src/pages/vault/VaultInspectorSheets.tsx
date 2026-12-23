@@ -17,12 +17,12 @@ const TITLES: Record<VaultSheetMode, string> = {
   notify: "Alerts and SMS",
 };
 
-export function VaultInspectorSheets({ open, mode, onClose }: { open: boolean; mode: VaultSheetMode; onClose: () => void }) {
+export function VaultInspectorSheets({ open, mode, messages, onClose }: { open: boolean; mode: VaultSheetMode; /** Start at the text messages. */ messages?: boolean; onClose: () => void }) {
   return (
     <InspectorSheet open={open} onClose={onClose} title={TITLES[mode]} widthClass="md:w-[560px] lg:w-[620px]">
       {mode === "acme" && <AcmePanel open={open} />}
       {mode === "totp" && <TotpPanel open={open} />}
-      {mode === "notify" && <NotificationsPanel open={open} />}
+      {mode === "notify" && <NotificationsPanel open={open} messages={messages} />}
       {mode === "tokens" && <TokensPanel open={open} />}
       {mode === "identity" && <IdentityPanel open={open} />}
       {mode === "linkwatch" && <LinkwatchPanel open={open} />}

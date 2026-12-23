@@ -11,7 +11,6 @@ import { TowerEditor } from "./TowerEditor";
 import { LookupResult, TowerLookupForm } from "./TowerLookupForm";
 import {
   elevationTiltDeg,
-  fmtDistance,
   forwardAzimuthDeg,
   haversineMeters,
   lookupCell,
@@ -21,6 +20,7 @@ import {
   type TowerLookupReq,
   type TowerLookupResp,
 } from "./tower-geo";
+import { useDistance } from "@/lib/units";
 
 /** Sends one PUT /cellular/tower-finder and reports the outcome. True when it was saved. */
 export type SaveFinder = (key: string, body: Record<string, unknown>, done: string) => Promise<boolean>;
@@ -53,6 +53,7 @@ export function TowerFinderControls({
   busyLookup,
   onLookup,
 }: Props) {
+  const fmtDistance = useDistance();
   const qc = useQueryClient();
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [busy, setBusy] = useState<string | null>(null);

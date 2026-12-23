@@ -68,16 +68,6 @@ export function parseTimeAdvance(lteResp: string, nr5gResp: string): ParsedTimeA
   };
 }
 
-export function formatDistanceValue(meters: number | null, unit: "mi" | "km" = "mi"): string {
-  if (meters == null || !Number.isFinite(meters) || meters < 0) return "--";
-  if (unit === "km") {
-    const km = meters / 1000;
-    return `${km < 10 ? km.toFixed(2) : km.toFixed(1)} km`;
-  }
-  const miles = meters / 1609.344;
-  return `${miles < 10 ? miles.toFixed(2) : miles.toFixed(1)} mi`;
-}
-
 export function parseTempSensors(resp: string): TempSensor[] {
   const out: TempSensor[] = [];
   for (const line of cleanAtLines(resp)) {

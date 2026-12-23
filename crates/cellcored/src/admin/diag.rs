@@ -42,6 +42,11 @@ pub struct RunReq {
     pub server: Option<String>,
 }
 
+/// A name can have both kinds of address; "IPv4" means only that one.
+fn v4_only(r: &RunReq) -> Vec<String> {
+    if r.family == "ipv4" { vec!["-4".into()] } else { Vec::new() }
+}
+
 /// Build the argv for a diagnostic, or explain why not.
 pub fn build_argv(r: &RunReq) -> Result<(String, Vec<String>), String> {
     let host = r.host.trim();
@@ -60,11 +65,15 @@ pub fn build_argv(r: &RunReq) -> Result<(String, Vec<String>), String> {
             let count = r.count.unwrap_or(4).clamp(1, 10);
             let prog = if v6 { "ping6" } else { "ping" };
             // `--`: the host is always an operand, never an option.
-            Ok((prog.into(), vec!["-c".into(), count.to_string(), "-W".into(), "2".into(), "--".into(), host.into()]))
+            let mut a = v4_only(r);
+            a.extend(["-c".into(), count.to_string(), "-W".into(), "2".into(), "--".into(), host.into()]);
+            Ok((prog.into(), a))
         }
         "traceroute" => {
             let prog = if v6 { "traceroute6" } else { "traceroute" };
-            Ok((prog.into(), vec!["-n".into(), "-w".into(), "2".into(), "-q".into(), "1".into(), "-m".into(), "20".into(), "--".into(), host.into()]))
+            let mut a = v4_only(r);
+            a.extend(["-n".into(), "-w".into(), "2".into(), "-q".into(), "1".into(), "-m".into(), "20".into(), "--".into(), host.into()]);
+            Ok((prog.into(), a))
         }
         "nslookup" => {
             let mut a = vec![host.to_string()];
@@ -311,6 +320,8 @@ mod tests {
         let (p, a) = build_argv(&req("traceroute", "example.com", "ipv6")).unwrap();
         assert_eq!(p, "traceroute6");
         assert!(a.contains(&"-m".to_string()));
+        let (_, a) = build_argv(&req("ping", "example.com", "ipv4")).unwrap();
+        assert_eq!(a[0], "-4", "a name with both kinds of address stays on IPv4");
         let mut many = req("ping", "example.com", "");
         many.count = Some(10_000);
         assert_eq!(build_argv(&many).unwrap().1[1], "10");

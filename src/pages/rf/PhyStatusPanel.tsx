@@ -1,3 +1,4 @@
+import { useTemperature } from "@/lib/units";
 import { airCipher } from "@/lib/air-cipher";
 import { ShieldAlert } from "lucide-react";
 import { MetricTile, ScrollTableWrap, StatusPill } from "@/components/shell/OrbitalPrimitives";
@@ -30,6 +31,7 @@ function residency(r: PhyDiagnostics["rrcResidency"], key: "connected" | "idle" 
 /** Everything GET /cellular/tuning and /cellular/dsp report about the live radio. */
 export function PhyStatusPanel({ phy, tuning, dsp }: { phy: PhyDiagnostics | undefined; tuning: RadioTuningState | undefined; dsp: DspResp | undefined }) {
   const thermals = useWsStore((s) => s.modem?.thermals ?? null);
+  const temp = useTemperature();
   const sec = phy?.airSecurity;
   const cipher = airCipher(sec);
   const d = dsp?.dsp;
@@ -149,7 +151,7 @@ export function PhyStatusPanel({ phy, tuning, dsp }: { phy: PhyDiagnostics | und
           </KVGrid>
         )}
       </Fold>
-      <Fold title="Temperature limits" note={thermals?.length ? `${Math.max(...thermals.map((t) => t.celsius)).toFixed(0)} °C max` : NO_DATA}>
+      <Fold title="Temperature limits" note={thermals?.length ? `${temp(Math.max(...thermals.map((t) => t.celsius)))} max` : NO_DATA}>
         {devices.length === 0 && !thermals?.length && <p className="text-muted">No thermal readings.</p>}
         <div className="flex flex-wrap gap-1.5">
           {devices.map((x) => (
@@ -159,7 +161,7 @@ export function PhyStatusPanel({ phy, tuning, dsp }: { phy: PhyDiagnostics | und
           ))}
           {(thermals ?? []).map((t) => (
             <StatusPill key={t.sensor} tone={t.celsius >= 75 ? "warn" : "neutral"} mono>
-              {t.sensor}: {t.celsius.toFixed(0)} °C
+              {t.sensor}: {temp(t.celsius)}
             </StatusPill>
           ))}
         </div>

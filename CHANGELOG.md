@@ -25,6 +25,10 @@
 - **Scheduled restart put off by a failover:** shown on the Failover page, and dropped when the schedule is turned off.
 - **Latency history:** 1 hour, 12 hours and 24 hours show the whole time they name.
 - **Smaller ones:** messages the network delivers directly can be deleted, clearing data usage allows its warnings again, a radio that does not come back after an IMEI change is reported, and a modem that does not answer is no longer shown as an empty list.
+- **Alerts that could not leave,** mostly because the link they report on was down, are kept for a day and sent when it is back (at most 20). A new CellCore version is announced once. The page warns when alerts are on with nowhere to go, when the mail program is missing, and when text messages are not looked for. A mail account and its password can be removed.
+- **Units:** distances follow the chosen unit, and Fahrenheit applies to every temperature.
+- **Theme:** the button also goes back to the theme of the device. **Search (`⌘K`)** finds the Vault pages and says when nothing matches. Links into the Vault work every time and open the right tab.
+- **Ping and traceroute** stay on IPv4 when asked to.
 - **Certificates:** an alert when renewal fails, once a day, and when a certificate that is not renewed has 14 days left (event `certificate`). A changed account address reaches the certificate authority, optional DNS values can be removed (`removeDnsCredentials`), and "Remove certificate" says what it does.
 - **Backup:** includes alert choices, failover detection, usage warnings, host name, time zone and time servers, and names what is left out. Profiles for any SIM come back, and the preview lists only what a restore changes. Webhook and ntfy addresses only together with the WireGuard keys.
 - **"Apply recommended fixes":** shows what is still not right afterwards.

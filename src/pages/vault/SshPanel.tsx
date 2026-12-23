@@ -22,11 +22,13 @@ export function SshPanel({ access }: { access: AdminAccessResponse }) {
           rows={[
             ["Answered by", !service.running ? null : server.serving ? "CellCore" : "dropbear"],
             ["Process", service.pid],
-            ["Exit code", service.exitCode],
             ["Keys that open a shell", access.shellKeys],
             ...(server.serving ? ([["Open connections", server.connections], ["Logins since start", server.logins], ["Connections without a login", server.refused]] as const) : []),
           ]}
         />
+        {access.instances.some((i) => i.enabled === false) && (
+          <Callout tone="warn" title="SSH is switched off in the stored settings">Saving any SSH setting below switches it on.</Callout>
+        )}
         {server.dropbearKeptBecause.length > 0 && (
           <Callout tone="warn" title="dropbear answers SSH for now">
             {server.dropbearKeptBecause.map((w) => <div key={w} className="break-words">{w}</div>)}

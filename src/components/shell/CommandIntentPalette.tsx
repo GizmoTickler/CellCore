@@ -25,6 +25,24 @@ const DOCK_TOOLS: Array<{ tab: DockTab; label: string; hint: string; keywords: s
   { tab: "monitors", label: "Open link monitors", hint: "Latency monitor and LinkWatch status", keywords: "console latency linkwatch keepalive" },
 ];
 
+const VAULT_PAGES = [
+  ["acme", "HTTPS certificate", "tls acme letsencrypt certificate"],
+  ["totp", "Two-step verification", "totp mfa 2fa authenticator"],
+  ["tokens", "API tokens", "token api access"],
+  ["identity", "Password and modem identity", "password imei"],
+  ["linkwatch", "LinkWatch recovery", "watchdog recovery sim failover"],
+  ["alerts", "Alerts", "notifications webhook ntfy email"],
+  ["sms", "Text messages", "sms inbox"],
+  ["ssh", "SSH", "ssh keys shell dropbear"],
+  ["admin", "Name and time", "host name time zone ntp clock"],
+  ["processes", "Processes", "process cpu memory kill"],
+  ["os", "Maintenance and restart", "reboot restart usb schedule units preferences"],
+  ["backup", "Backup and restore", "export import settings"],
+  ["audit", "Audit log and diagnostics", "audit metrics snapshot"],
+  ["ota", "CellCore updates", "update upgrade version"],
+  ["ab", "Modem firmware", "firmware flash slot"],
+] as const;
+
 /**
  * `⌘K` Command Intent Palette rendered inside the right-hand InspectorSheet
  * (zero centered modals). Supports instant tab jumps plus safe read-only AT,
@@ -125,13 +143,30 @@ export function CommandIntentPalette({
       })),
     ];
 
-    return [...intents, ...routeActions];
+    const vault: IntentAction[] = VAULT_PAGES.map(([sub, label, keywords]) => ({
+      id: `vault-${sub}`,
+      label,
+      hint: "Vault and OS",
+      keywords,
+      kind: "route",
+      run: () => {
+        navigate("/appliance", sub);
+        onClose();
+      },
+    }));
+    return [...intents, ...routeActions, ...vault];
   }, [onClose, pushToast]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return actions;
-    return actions.filter((a) => `${a.label} ${a.hint} ${a.keywords}`.toLowerCase().includes(q));
+    // Whoever types a command wants to send it: the console is where that is done.
+    if (/^at[+&^]?/.test(q) && q.length > 2) return actions.filter((a) => a.id === "intent-console-at");
+    const words = q.split(/\s+/);
+    return actions.filter((a) => {
+      const text = `${a.label} ${a.hint} ${a.keywords}`.toLowerCase();
+      return words.every((w) => text.includes(w));
+    });
   }, [actions, query]);
 
   return (
@@ -152,13 +187,14 @@ export function CommandIntentPalette({
             type="search"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Filter tabs, rrc-wake, speedtest, AT…"
+            placeholder="Page, tool or setting"
             aria-label="Search commands and tabs"
             className="og-input pl-9"
           />
         </div>
 
         <div className="space-y-1.5">
+          {filtered.length === 0 && <p className="px-1 py-2 text-xs text-muted">Nothing found for "{query.trim()}".</p>}
           {filtered.map((a) => (
             <button
               key={a.id}

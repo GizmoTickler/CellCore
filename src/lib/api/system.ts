@@ -135,7 +135,7 @@ export interface AdminAccessKey {
 
 export interface AdminAccessResponse {
   instances: AdminAccessInstance[];
-  service: { running: boolean; pid: number | null; exitCode?: number | null };
+  service: { running: boolean; pid: number | null };
   listening: number[];
   interfaces: string[];
   keys: AdminAccessKey[];

@@ -577,6 +577,11 @@ pub fn build_msmtprc_custom(host: &str, port: u16, sender: &str, password: &str)
     ))
 }
 
+/// The package does not bring the program that sends mail; older installs have it.
+pub fn mail_program_installed() -> bool {
+    crate::vpn::have("msmtp")
+}
+
 pub fn email_ready() -> Option<String> {
     if !Path::new(&crate::paths::p(MSMTPRC)).exists() {
         return None;
@@ -587,6 +592,9 @@ pub fn email_ready() -> Option<String> {
 
 async fn send_email(n: &Notice, host: &str) -> Result<(), String> {
     let recip = email_ready().ok_or("Email is not configured (set SMTP server, sender, password, and recipient first)")?;
+    if !mail_program_installed() {
+        return Err("The mail program msmtp is not installed on this gateway".into());
+    }
     let msg = message_id_header(n, host) + &email_message(&recip, n, host);
     let out = run("msmtp", &["-C", &crate::paths::p(MSMTPRC), "--", &recip], ExecOpts::new(SINK_TIMEOUT_SECS + 15, 16 * KIB).stdin(msg.into_bytes())).await?;
     if out.ok() { Ok(()) } else { Err(out.err_summary("msmtp")) }
@@ -675,8 +683,62 @@ fn local_minute() -> u16 {
     (secs / 60) as u16
 }
 
+/// Alerts that found no way out, mostly because the link they report on was down.
+#[derive(Default)]
+struct Undelivered(VecDeque<(&'static str, Notice, u64)>);
+
+impl Undelivered {
+    const MAX: usize = 20;
+    const MAX_AGE_SECS: u64 = 24 * 3600;
+    const RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+
+    fn add(&mut self, sink: &'static str, n: Notice, mono_secs: u64) {
+        if self.0.len() >= Self::MAX {
+            self.0.pop_front();
+        }
+        self.0.push_back((sink, n, mono_secs));
+    }
+
+    fn drop_old(&mut self, mono_secs: u64) {
+        self.0.retain(|(_, _, at)| mono_secs.saturating_sub(*at) < Self::MAX_AGE_SECS);
+    }
+
+    /// Oldest first, until one still cannot be sent.
+    async fn retry(&mut self) {
+        self.drop_old(crate::state::mono_ms() / 1000);
+        let cfg = lock(&obs().config).notify.clone();
+        self.0.retain(|(sink, ..)| {
+            cfg.enabled
+                && match *sink {
+                    "email" => cfg.email.enabled,
+                    "webhook" => cfg.webhook.enabled,
+                    _ => cfg.ntfy.enabled,
+                }
+        });
+        while let Some((sink, n, _)) = self.0.front() {
+            if dispatch(&cfg, n, Some(sink)).await.iter().any(|(_, r)| r.is_err()) {
+                return;
+            }
+            self.0.pop_front();
+        }
+    }
+}
+
 pub async fn run_notifier(mut rx: mpsc::Receiver<Event>) {
-    while let Some(ev) = rx.recv().await {
+    let mut undelivered = Undelivered::default();
+    loop {
+        let ev = if undelivered.0.is_empty() {
+            rx.recv().await
+        } else {
+            match tokio::time::timeout(Undelivered::RETRY, rx.recv()).await {
+                Ok(ev) => ev,
+                Err(_) => {
+                    undelivered.retry().await;
+                    continue;
+                }
+            }
+        };
+        let Some(ev) = ev else { return };
         let cfg = lock(&obs().config).notify.clone();
         let mono_secs = crate::state::mono_ms() / 1000;
         let verdict = lock(&obs().notify).gate.decide(&cfg, ev.kind, ev.severity, &ev.title, mono_secs, local_minute());
@@ -685,7 +747,12 @@ pub async fn run_notifier(mut rx: mpsc::Receiver<Event>) {
                 *lock(&obs().notify).suppressed.entry(why.as_str()).or_insert(0) += 1;
             }
             Ok(()) => {
-                let _ = dispatch(&cfg, &Notice::from(&ev), None).await;
+                let notice = Notice::from(&ev);
+                for (sink, r) in dispatch(&cfg, &notice, None).await {
+                    if r.is_err() {
+                        undelivered.add(sink, notice.clone(), mono_secs);
+                    }
+                }
             }
         }
     }
@@ -896,6 +963,21 @@ mod tests {
 
     fn cfg() -> NotifyConfig {
         NotifyConfig { enabled: true, dedupe_secs: 600, rate_per_hour: 3, ..Default::default() }
+    }
+
+    #[test]
+    fn undelivered_alerts_are_kept_for_a_day_and_never_pile_up() {
+        let notice = |id| Notice { id, ts: 0, kind: "x".into(), severity: Severity::Info, title: String::new(), detail: serde_json::Value::Null };
+        let mut u = Undelivered::default();
+        for id in 0..(Undelivered::MAX as u64 + 5) {
+            u.add("ntfy", notice(id), 100 + id);
+        }
+        assert_eq!(u.0.len(), Undelivered::MAX);
+        assert_eq!(u.0.front().unwrap().1.id, 5, "the oldest give way");
+        u.drop_old(110 + Undelivered::MAX_AGE_SECS);
+        assert_eq!(u.0.front().unwrap().1.id, 11);
+        u.drop_old(1000 + Undelivered::MAX_AGE_SECS);
+        assert!(u.0.is_empty());
     }
 
     #[test]

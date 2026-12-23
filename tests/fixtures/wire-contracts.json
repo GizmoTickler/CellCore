@@ -83,8 +83,7 @@
       "nestedKeys": {
         "service": [
           "running",
-          "pid",
-          "exitCode"
+          "pid"
         ],
         "instances[]": [
           "id",

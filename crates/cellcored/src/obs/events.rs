@@ -913,6 +913,27 @@ pub fn work_deferred(what: &str, why: &str) {
     );
 }
 
+/// Tell the owner about a newer version, once per version.
+pub async fn announce_update() {
+    let Some(version) = crate::ota::offered_update().await else {
+        return;
+    };
+    {
+        let mut p = lock(&obs().persisted);
+        if p.announced_update == version {
+            return;
+        }
+        p.announced_update = version.clone();
+        obs().mark_state_dirty();
+    }
+    emit(
+        EventKind::OtaInstall,
+        Severity::Info,
+        format!("CellCore {version} is available"),
+        serde_json::json!({ "available": version, "installed": env!("CARGO_PKG_VERSION") }),
+    );
+}
+
 /// OTA result from the installer's status record, reported once per run.
 pub fn check_ota_status() {
     let Some(st) = crate::ota::read_upgrade_status() else {

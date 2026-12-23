@@ -314,6 +314,7 @@ async fn get_notify() -> Response {
         em.insert("smtpPort".into(), serde_json::json!(email.smtp_port));
         em.insert("smtpSender".into(), serde_json::json!(email.smtp_sender));
         em.insert("smtpConfigured".into(), serde_json::json!(email.smtp_configured));
+        em.insert("programInstalled".into(), serde_json::json!(notify::mail_program_installed()));
     }
     ok(serde_json::json!({
         "config": view["notify"],
@@ -376,6 +377,8 @@ pub struct EmailReq {
     smtp_port: Option<u16>,
     smtp_sender: Option<String>,
     smtp_password: Option<String>,
+    /// Forget the mail account and its password.
+    remove_account: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -577,7 +580,16 @@ pub fn apply_notify(cur: &config::NotifyConfig, b: NotifyReq) -> Result<config::
     Ok(n)
 }
 
-async fn post_notify(Json(b): Json<NotifyReq>) -> Response {
+async fn post_notify(Json(mut b): Json<NotifyReq>) -> Response {
+    if let Some(e) = b.email.as_mut().filter(|e| e.remove_account) {
+        let p = crate::paths::p(notify::MSMTPRC);
+        if let Err(err) = std::fs::remove_file(&p)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            return server(format!("The mail account was not removed: {err}"));
+        }
+        *e = EmailReq { enabled: Some(false), recipient: e.recipient.take(), ..Default::default() };
+    }
     let email_files = match b.email.as_ref() {
         Some(e) => match prepare_email_files(e) {
             Ok(f) => f,

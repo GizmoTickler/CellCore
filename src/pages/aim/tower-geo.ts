@@ -1,4 +1,3 @@
-import { NO_DATA } from "@/lib/format";
 import { buildCellMapperUrl, cardinalFromDeg } from "@/lib/rf";
 import type { ServingCellInfo } from "@/types/cellcore";
 
@@ -155,11 +154,6 @@ export function forwardAzimuthDeg(lat1: number, lon1: number, lat2: number, lon2
   const x = Math.cos(p1) * Math.sin(p2) - Math.sin(p1) * Math.cos(p2) * Math.cos(dl);
   const deg = (((Math.atan2(y, x) * 180) / Math.PI) + 360) % 360;
   return Math.round(deg * 10) / 10;
-}
-
-export function fmtDistance(m: number | null | undefined): string {
-  if (m == null || !Number.isFinite(m) || m <= 0) return NO_DATA;
-  return m >= 1000 ? `${(m / 1000).toFixed(2)} km` : `${Math.round(m)} m`;
 }
 
 export function buildTargetFromTower(

@@ -72,9 +72,9 @@ export function SetupWizardView() {
       closeWizard();
       navigate("/");
       push(
-        ok ? "Setup complete" : "Setup finished locally",
-        "success",
-        "Flight Deck telemetry is now active."
+        ok ? "Setup complete" : "The gateway did not record that setup is done",
+        ok ? "success" : "error",
+        ok ? "Flight Deck telemetry is now active." : "The guide comes back at the next visit. Finish it again then."
       );
     } finally {
       setExiting(false);

@@ -10,12 +10,12 @@ import { useWsStore } from "@/stores/ws-store";
 import {
   buildTargetFromTower,
   decodeServingFallback,
-  fmtDistance,
   type HomeLocation,
   type TowerFinderResp,
   type TowerLookupReq,
   type TowerLookupResp,
 } from "./tower-geo";
+import { useDistance } from "@/lib/units";
 import { TowerFinderControls } from "./TowerFinderControls";
 
 export type { TowerFinderResp } from "./tower-geo";
@@ -35,6 +35,7 @@ export function AimSightlineMap({
   onSelectTower,
   onTargetBearing,
 }: Props) {
+  const fmtDistance = useDistance();
   const modemServing = useWsStore((s) => s.modem?.serving ?? null);
   const [localSelectedId, setLocalSelectedId] = useState<string | null>(null);
   const [lastLookup, setLastLookup] = useState<{ req: TowerLookupReq; res: TowerLookupResp } | null>(null);

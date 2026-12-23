@@ -69,6 +69,7 @@ function notify(ctx) {
         smtpPort: 587,
         smtpSender: off ? "" : "gateway@example.net",
         smtpConfigured: !off,
+        programInstalled: true,
       },
       webhook: {
         enabled: !off,
@@ -488,7 +489,7 @@ export const sysadminRoutes = {
   [`${A}/system/timezones`]: { zones: ["America/Chicago", "America/Denver", "America/Los_Angeles", "America/New_York", "Asia/Kolkata", "Europe/Berlin", "Europe/London", "UTC"] },
   [`${A}/access`]: (ctx) => ({
     instances: [{ id: "cfg014dd4", enabled: true, port: 22, passwordAuth: false, rootPasswordAuth: false, interface: "", maxAuthTries: null, useDropbear: false }],
-    service: { running: true, pid: 1702, exitCode: null },
+    service: { running: true, pid: 1702 },
     server: ctx.scenario === "degraded"
       ? { serving: false, connections: 0, programs: 0, logins: 0, refused: 0, dropbearKeptBecause: ["authorized_keys line 3: key type ssh-rsa"] }
       : { serving: true, connections: 1, programs: 1, logins: 214, refused: 3, dropbearKeptBecause: [] },

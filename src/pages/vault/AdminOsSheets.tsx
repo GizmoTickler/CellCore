@@ -19,11 +19,11 @@ const TITLES: Record<AdminOsSheetMode, string> = {
   openwrt: "Operating system",
 };
 
-export function AdminOsSheets({ open, mode, onClose }: { open: boolean; mode: AdminOsSheetMode; onClose: () => void }) {
-  const [tab, setTab] = useState<OsTab>("sys");
+export function AdminOsSheets({ open, mode, startTab, onClose }: { open: boolean; mode: AdminOsSheetMode; startTab: OsTab; onClose: () => void }) {
+  const [tab, setTab] = useState<OsTab>(startTab);
   useEffect(() => {
-    if (!open) setTab("sys");
-  }, [open]);
+    setTab(startTab);
+  }, [open, startTab]);
 
   const os = open && mode === "openwrt";
   const sysQ = useQuery({ queryKey: ["ow-sys"], queryFn: () => getAdminSystem(), enabled: os && tab === "sys", refetchInterval: 10_000 });

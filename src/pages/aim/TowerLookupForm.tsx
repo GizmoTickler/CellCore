@@ -2,7 +2,8 @@ import { useState } from "react";
 import { Plus, Search } from "lucide-react";
 import { fmtSigned, NO_DATA } from "@/lib/format";
 import { Fold, TextRow } from "@/pages/rf/radio-ui";
-import { fmtDistance, parseAlt, type DecodedServingCell, type TowerLookupReq, type TowerLookupResp } from "./tower-geo";
+import { useDistance } from "@/lib/units";
+import { parseAlt, type DecodedServingCell, type TowerLookupReq, type TowerLookupResp } from "./tower-geo";
 
 /** Decimal, or hex with a 0x prefix. Null when empty, undefined when it is neither. */
 function parseId(text: string): number | null | undefined {
@@ -73,6 +74,7 @@ export function TowerLookupForm({ serving, busy, onLookup }: { serving: DecodedS
 }
 
 export function LookupResult({ res, busy, onPin, onClose }: { res: TowerLookupResp; busy: boolean; onPin: () => void; onClose: () => void }) {
+  const fmtDistance = useDistance();
   const found = res.found && res.lat != null && res.lon != null;
   return (
     <div role="status" className={`space-y-2 rounded-xl border px-3 py-2.5 text-xs ${found ? "border-good/40 bg-good-soft/60" : "border-warn/40 bg-warn-soft"}`}>
@@ -82,7 +84,7 @@ export function LookupResult({ res, busy, onPin, onClose }: { res: TowerLookupRe
             Tower found by {res.source || NO_DATA}: <span className="font-mono">{res.lat!.toFixed(5)}, {res.lon!.toFixed(5)}</span>
           </div>
           <div className="text-ink-2">
-            {res.accuracyMeters != null ? `Within ${Math.round(res.accuracyMeters)} m` : "Accuracy not given"} · {fmtDistance(res.distanceMeters)} away · bearing{" "}
+            {res.accuracyMeters != null ? `Within ${fmtDistance(res.accuracyMeters)}` : "Accuracy not given"} · {fmtDistance(res.distanceMeters)} away · bearing{" "}
             {res.trueNorthBearingDeg != null ? `${Math.round(res.trueNorthBearingDeg)}° ${res.cardinal ?? ""}` : NO_DATA} · tilt{" "}
             {res.elevationTiltDeg != null ? `${fmtSigned(res.elevationTiltDeg, { decimals: 1, plus: true })}°` : NO_DATA}
             {res.taDistanceDeltaM != null ? ` · ${fmtSigned(res.taDistanceDeltaM, { plus: true })} m against timing advance` : ""}

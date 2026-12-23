@@ -32,7 +32,7 @@ import { formatBinaryBytes, NO_DATA } from "@/lib/format";
 import { QueryErrorBanner } from "@/components/ui";
 import { MetricTile, StatusPill, StudioCard, StudioSplit } from "@/components/shell/OrbitalPrimitives";
 import { useGatewayStore } from "@/stores/gateway-store";
-import { useSubRoute } from "@/stores/route-store";
+import { navigate, useSubRoute } from "@/stores/route-store";
 import type { SecurityAuditReport } from "@/types/system";
 import { AdminOsSheets, type AdminOsSheetMode } from "./vault/AdminOsSheets";
 import { FirmwareOtaSheet, type FirmwareSheetTab } from "./vault/FirmwareOtaSheet";
@@ -48,12 +48,16 @@ const s = (v: unknown, fb = NO_DATA): string => (typeof v === "string" && v.trim
 const n = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
 const certTone = (days: number | null) => (days == null ? "neutral" : days <= 7 ? "bad" : days <= 14 ? "warn" : "good");
 const certLeft = (days: number | null) => (days == null ? NO_DATA : days <= 0 ? "Expired" : days === 1 ? "1 day" : `${days} days`);
+const alertsText = (c: Rec) => {
+  if (!c.enabled) return "Set up webhook, ntfy or email alerts";
+  return ["webhook", "ntfy", "email"].some((k) => rec(c[k]).enabled) ? "Alerts are on" : "On, but with nowhere to send alerts";
+};
 
 export function VaultOsPage() {
   const openWizard = useGatewayStore((st) => st.openWizard);
   const [subRoute] = useSubRoute(
     "/appliance",
-    ["overview", "ota", "ab", "acme", "totp", "tokens", "security", "identity", "linkwatch", "alerts", "sms", "audit", "backup", "os", "admin", "prefs"] as const,
+    ["overview", "ota", "ab", "acme", "totp", "tokens", "security", "identity", "linkwatch", "alerts", "sms", "audit", "backup", "os", "admin", "ssh", "processes", "prefs"] as const,
     "overview"
   );
   const [fwTab, setFwTab] = useState<FirmwareSheetTab | null>(null);
@@ -72,8 +76,12 @@ export function VaultOsPage() {
     else if (subRoute === "audit") setAdminSheet("audit");
     else if (subRoute === "backup") setAdminSheet("backup");
     else if (subRoute === "os" || subRoute === "prefs") setAdminSheet("internals");
-    else if (subRoute === "admin") setAdminSheet("openwrt");
+    else if (subRoute === "admin" || subRoute === "ssh" || subRoute === "processes") setAdminSheet("openwrt");
   }, [subRoute]);
+  // A closed page leaves the address too, so the same link opens it again.
+  const leave = () => {
+    if (subRoute !== "overview") navigate("/appliance");
+  };
 
   const secQ = useQuery({ queryKey: ["security-audit"], queryFn: () => getSecurityAudit<{ audit: SecurityAuditReport }>() });
   const fwQ = useQuery({ queryKey: ["firmware-ab"], queryFn: () => getFirmwareAbStatus() });
@@ -208,7 +216,7 @@ export function VaultOsPage() {
               </StatusPill>
             </div>
             <span className="mt-1 text-[11px] text-muted">
-              {Boolean(rec(notQ.data?.config).enabled ?? notQ.data?.enabled) ? "Alerts are on" : "Set up webhook, ntfy or email alerts"}
+              {alertsText(rec(notQ.data?.config))}
             </span>
           </button>
         </div>
@@ -275,9 +283,9 @@ export function VaultOsPage() {
   return (
     <div className="space-y-4">
       <StudioSplit main={mainCol} inspector={inspectorCol} />
-      <FirmwareOtaSheet open={fwTab != null} initialTab={fwTab ?? "ab"} onClose={() => setFwTab(null)} />
-      <VaultInspectorSheets open={vaultSheet != null} mode={vaultSheet ?? "acme"} onClose={() => setVaultSheet(null)} />
-      <AdminOsSheets open={adminSheet != null} mode={adminSheet ?? "audit"} onClose={() => setAdminSheet(null)} />
+      <FirmwareOtaSheet open={fwTab != null} initialTab={fwTab ?? "ab"} onClose={() => { setFwTab(null); leave(); }} />
+      <VaultInspectorSheets open={vaultSheet != null} mode={vaultSheet ?? "acme"} messages={subRoute === "sms"} onClose={() => { setVaultSheet(null); leave(); }} />
+      <AdminOsSheets open={adminSheet != null} mode={adminSheet ?? "audit"} startTab={subRoute === "ssh" ? "ssh" : subRoute === "processes" ? "proc" : "sys"} onClose={() => { setAdminSheet(null); leave(); }} />
     </div>
   );
 }

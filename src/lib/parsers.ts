@@ -25,7 +25,6 @@ export {
 } from "./parsers/network.ts";
 
 export {
-  formatDistanceValue,
   parse3gppRel,
   parseMbnList,
   parseQspnOperator,

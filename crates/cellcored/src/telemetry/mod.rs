@@ -1100,6 +1100,7 @@ pub fn spawn_background_tasks(state: AppState, rf_refresh_rx: mpsc::Receiver<()>
             if ota_due && !crate::ota::upgrade_running() {
                 last_ota_check = Some(now_inst);
                 let _ = crate::ota::check_feed().await;
+                crate::obs::events::announce_update().await;
             }
             tokio::time::sleep(Duration::from_secs(10)).await;
         }

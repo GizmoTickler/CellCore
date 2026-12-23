@@ -61,6 +61,12 @@ pub(crate) async fn ensure_cfun_one_with_retries(state: &AppState, timeout: Dura
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
     }
+    crate::obs::emit(
+        crate::obs::EventKind::ModemSsr,
+        crate::obs::Severity::Critical,
+        "The radio did not turn on after three tries; the gateway may need a restart",
+        serde_json::json!({ "command": "AT+CFUN=1" }),
+    );
     push_alert(
         state,
         "modem_cfun",

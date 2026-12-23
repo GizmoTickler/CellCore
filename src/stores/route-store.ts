@@ -55,10 +55,10 @@ const LEGACY_MAP: Record<string, ParsedRoute> = {
   "/admin/tools": { section: "/", sub: "tray-diag" },
   "/admin/backup": { section: "/appliance", sub: "backup" },
   "/admin/system": { section: "/appliance", sub: "admin" },
-  "/admin/access": { section: "/appliance", sub: "security" },
+  "/admin/access": { section: "/appliance", sub: "ssh" },
   "/admin/services": { section: "/appliance", sub: "admin" },
   "/admin/cron": { section: "/appliance", sub: "admin" },
-  "/admin/processes": { section: "/appliance", sub: "admin" },
+  "/admin/processes": { section: "/appliance", sub: "processes" },
   "/admin/software": { section: "/appliance", sub: "ota" },
 };
 

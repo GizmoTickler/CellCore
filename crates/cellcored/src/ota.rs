@@ -920,6 +920,14 @@ fn read_check_record() -> Option<CheckRecord> {
     serde_json::from_slice(&fs::read(crate::paths::p(CHECK_STATE_PATH)).ok()?).ok()
 }
 
+/// The newer version the last good check found, if any.
+pub async fn offered_update() -> Option<String> {
+    let rec = read_check_record().filter(|r| r.ok && r.signature_verified == Some(true))?;
+    let installed = installed_version(rec.package.as_deref()?).await.ok().flatten();
+    let available = rec.available_version?;
+    (classify(installed.as_deref(), Some(&available)) == OtaState::UpdateAvailable).then_some(available)
+}
+
 fn write_check_record(rec: &CheckRecord) {
     if let Ok(json) = serde_json::to_vec(rec) {
         let _ = atomic_write_tmpfs(Path::new(&crate::paths::p(CHECK_STATE_PATH)), &json, 0o644);

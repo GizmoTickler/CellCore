@@ -13,7 +13,7 @@ import type { SmsMessage } from "@/types/system";
 import { Callout, QueryErrorBanner, SegmentedTabs } from "@/components/ui";
 import { StatusPill } from "@/components/shell/OrbitalPrimitives";
 import { useToastStore } from "@/stores/toast-store";
-import { Info, errText, serverChanged } from "./form";
+import { ConfirmButton, Info, errText, serverChanged } from "./form";
 import { SmsPanel } from "./SmsPanel";
 
 
@@ -55,10 +55,10 @@ function formatKindLabel(key: string): string {
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
 
-export function NotificationsPanel({ open }: { open: boolean }) {
+export function NotificationsPanel({ open, messages }: { open: boolean; messages?: boolean }) {
   const qc = useQueryClient();
   const push = useToastStore((st) => st.push);
-  const [subTab, setSubTab] = useState<"alerts" | "sms">("alerts");
+  const [subTab, setSubTab] = useState<"alerts" | "sms">(messages ? "sms" : "alerts");
   const [busy, setBusy] = useState<string | null>(null);
 
   const [enabled, setEnabled] = useState(false);
@@ -148,6 +148,7 @@ export function NotificationsPanel({ open }: { open: boolean }) {
   const status = notQ.data?.status;
   const ntfyTokenSet = Boolean(notQ.data?.config?.ntfy?.tokenSet);
   const smtpConfigured = Boolean(notQ.data?.config?.email?.smtpConfigured ?? status?.emailReady);
+  const mailProgram = notQ.data?.config?.email?.programInstalled !== false;
   const allKindKeys = Object.keys(kinds);
   const groupedSet = new Set(EVENT_GROUPS.flatMap((g) => g.keys));
   const extraKeys = allKindKeys.filter((k) => !groupedSet.has(k));
@@ -202,6 +203,21 @@ export function NotificationsPanel({ open }: { open: boolean }) {
     }
   };
 
+  const removeMail = async () => {
+    setBusy("notify-save");
+    try {
+      await saveNotifyConfig({ email: { removeAccount: true } });
+      setEmailEnabled(false);
+      setSmtpPassword("");
+      push("Mail account removed", "success");
+    } catch (e) {
+      push("The mail account was not removed", "error", e instanceof Error ? e.message : String(e));
+    } finally {
+      void qc.invalidateQueries({ queryKey: ["notify-cfg"] });
+      setBusy(null);
+    }
+  };
+
   const handleTest = async (sink: "webhook" | "ntfy" | "email", label: string) => {
     setBusy(`test-${sink}`);
     try {
@@ -245,6 +261,7 @@ export function NotificationsPanel({ open }: { open: boolean }) {
               <input type="checkbox" checked={enabled} onChange={(e) => { setEnabled(e.target.checked); setDirty(true); }} />
               Send alerts
             </label>
+            {enabled && !whEnabled && !ntfyEnabled && !emailEnabled && <span className="text-warn-ink">Turn on webhook, ntfy or email below; nothing is sent without one.</span>}
           </div>
 
           {status && (
@@ -343,8 +360,8 @@ export function NotificationsPanel({ open }: { open: boolean }) {
                 <input type="checkbox" checked={emailEnabled} onChange={(e) => { setEmailEnabled(e.target.checked); setDirty(true); }} />
                 <Mail className="h-3.5 w-3.5 text-accent" aria-hidden />
                 Email (SMTP)
-                <StatusPill tone={status?.emailReady ? "good" : "neutral"}>
-                  {status?.emailReady ? "Ready" : "Not set up"}
+                <StatusPill tone={status?.emailReady && mailProgram ? "good" : emailEnabled ? "warn" : "neutral"}>
+                  {status?.emailReady && mailProgram ? "Ready" : !mailProgram ? "Mail program missing" : "Not set up"}
                 </StatusPill>
               </label>
               <button type="button" disabled={busy != null}  onClick={() => void handleTest("email", "Email")} className="og-btn og-btn-sm">
@@ -360,6 +377,12 @@ export function NotificationsPanel({ open }: { open: boolean }) {
               <input value={smtpSender} onChange={(e) => { setSmtpSender(e.target.value); setDirty(true); }} placeholder="Sender (alerts@example.com)" aria-label="SMTP sender email" className="og-input font-mono text-xs" />
               <input type="password" value={smtpPassword} onChange={(e) => { setSmtpPassword(e.target.value); setDirty(true); }} placeholder={smtpConfigured ? "Password stored (blank keeps)" : "SMTP app password"} aria-label="SMTP password" className="og-input font-mono text-xs" />
             </div>
+            {!mailProgram && <p className="text-muted">Email needs the program msmtp, which is not installed. Install it with "opkg install msmtp", or use webhook or ntfy.</p>}
+            {smtpConfigured && (
+              <div className="flex justify-end">
+                <ConfirmButton label="Remove mail account" confirmLabel="Remove account and password" disabled={busy != null} onConfirm={() => void removeMail()} />
+              </div>
+            )}
             {moved.smtp && <Callout tone="warn" title="Enter the email password again">You changed the mail server. The stored password is not sent to another server.</Callout>}
           </div>
 
@@ -401,10 +424,13 @@ export function NotificationsPanel({ open }: { open: boolean }) {
               <div className="flex items-center justify-between gap-2">
                 <label className="flex items-center gap-1.5 text-[11px] text-ink-2">
                   <input type="checkbox" checked={smsFwdEnabled} onChange={(e) => { setSmsFwdEnabled(e.target.checked); setDirty(true); }} />
-                  Forward SMS
+                  Forward text messages
                 </label>
                 <input type="number" min={120} max={86400} value={smsFwdInterval} onChange={(e) => { setSmsFwdInterval(e.target.value); setDirty(true); }} aria-label="Check for SMS every (seconds, 120 or more)" title="Seconds, 120 or more" className="og-input w-24 font-mono tabular text-[11px]" />
               </div>
+              {smsFwdEnabled !== Boolean(kinds.sms_received) && (
+                <p className="text-[11px] text-warn-ink">{smsFwdEnabled ? 'Also tick "SMS received" below, or nothing is sent.' : '"SMS received" is ticked below, but messages are only looked for with this on.'}</p>
+              )}
             </div>
           </div>
 

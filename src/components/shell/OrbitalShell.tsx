@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Command, LogOut, Moon, RefreshCw, ShieldAlert, Sun, User } from "lucide-react";
+import { Command, LogOut, Moon, RefreshCw, ShieldAlert, Sun, SunMoon, User } from "lucide-react";
 import { BrandMark, Menu } from "@/components/ui";
 import { exitSafeMode, getCellularCapabilities, logoutSession, refreshModem } from "@/lib/api";
 import { NAV } from "@/lib/nav";
@@ -34,8 +34,8 @@ export function OrbitalShell({ route, children }: { route: Section; children: Re
   const safeMode = useGatewayStore((s) => s.safeMode);
   const clearAuth = useAuthStore((s) => s.clearAuth);
   const disconnectWs = useWsStore((s) => s.disconnect);
-  const themeMode = useThemeStore((s) => s.theme);
-  const toggleTheme = useThemeStore((s) => s.toggleTheme);
+  const themeMode = useThemeStore((s) => s.themeMode);
+  const cycleThemeMode = useThemeStore((s) => s.cycleThemeMode);
   const pushToast = useToastStore((s) => s.push);
   const routeSub = useRouteStore((s) => s.sub);
 
@@ -94,6 +94,8 @@ export function OrbitalShell({ route, children }: { route: Section; children: Re
     </div>
   );
 
+  const ThemeIcon = themeMode === "light" ? Sun : themeMode === "dark" ? Moon : SunMoon;
+  const themeLabel = `Theme: ${themeMode === "auto" ? "same as this device" : themeMode}. Press to change`;
   const sessionMenuItems = [
     {
       label: "Refresh Modem Telemetry",
@@ -152,11 +154,12 @@ export function OrbitalShell({ route, children }: { route: Section; children: Re
               </button>
               <button
                 type="button"
-                onClick={toggleTheme}
-                aria-label="Toggle theme"
+                onClick={cycleThemeMode}
+                aria-label={themeLabel}
+                title={themeLabel}
                 className="og-btn og-btn-ghost og-btn-sm !min-h-9 !min-w-9 !px-0"
               >
-                {themeMode === "light" ? <Moon className="h-3.5 w-3.5" aria-hidden /> : <Sun className="h-3.5 w-3.5" aria-hidden />}
+                <ThemeIcon className="h-3.5 w-3.5" aria-hidden />
               </button>
               <Menu
                 label="Session menu"
@@ -203,12 +206,12 @@ export function OrbitalShell({ route, children }: { route: Section; children: Re
             <button
               type="button"
               onClick={() => setPaletteOpen(true)}
-              title="Run intent or AT… (⌘K)"
+              title="Search pages and commands (⌘K)"
               className="og-btn og-btn-sm gap-1.5 text-xs text-muted xl:gap-2"
             >
               <Command className="h-3.5 w-3.5 xl:hidden" aria-hidden />
-              <span className="hidden xl:inline 2xl:hidden">Intent…</span>
-              <span className="hidden 2xl:inline">Run intent or AT…</span>
+              <span className="hidden xl:inline 2xl:hidden">Search…</span>
+              <span className="hidden 2xl:inline">Search commands…</span>
               <span className="sr-only"> Open command palette</span>
               <kbd className="rounded border border-rule bg-fill px-1.5 py-0.5 font-mono text-[10px] text-ink-2">⌘K</kbd>
             </button>
@@ -220,11 +223,12 @@ export function OrbitalShell({ route, children }: { route: Section; children: Re
             </StatusPill>
             <button
               type="button"
-              onClick={toggleTheme}
-              aria-label="Toggle Obsidian Dark and Ceramic Quartz Light theme"
+              onClick={cycleThemeMode}
+              aria-label={themeLabel}
+              title={themeLabel}
               className="og-btn og-btn-ghost og-btn-sm !px-2"
             >
-              {themeMode === "light" ? <Moon className="h-4 w-4" aria-hidden /> : <Sun className="h-4 w-4" aria-hidden />}
+              <ThemeIcon className="h-4 w-4" aria-hidden />
             </button>
             <Menu
               label="Session menu"

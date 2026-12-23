@@ -1,3 +1,4 @@
+import { useDistance } from "@/lib/units";
 import React from "react";
 import type { PhyCapacitySnapshot } from "@/lib/api";
 import { fmtSigned, formatLinkSpeed, NO_DATA } from "@/lib/format";
@@ -11,22 +12,18 @@ interface Props {
   atState?: string | null;
 }
 
-function formatTaKm(meters: number | null | undefined): string {
-  if (meters == null || !Number.isFinite(meters) || meters <= 0) return NO_DATA;
-  return meters >= 1000 ? `${(meters / 1000).toFixed(2)} km` : `${Math.round(meters)} m`;
-}
-
 export const CellularSiliconSchematic = React.memo(function CellularSiliconSchematic({
   modem,
   phy,
   internals,
   atState,
 }: Props) {
+  const distance = useDistance();
   const serving = modem?.serving ?? null;
   const taMeters = modem?.timeAdvance?.activeMeters ?? modem?.timeAdvance?.nr5gMeters ?? modem?.timeAdvance?.lteMeters ?? null;
   const pciText = serving?.pci != null ? `PCI ${serving.pci}` : "PCI —";
   const bandText = serving?.band && serving.band !== "-" ? serving.band : "No Cell";
-  const taText = formatTaKm(taMeters);
+  const taText = distance(taMeters);
 
   const rsrpText = serving?.rsrp != null ? `${fmtSigned(serving.rsrp)} dBm` : NO_DATA;
   const sinrText = serving?.sinr != null ? `${fmtSigned(serving.sinr)} dB` : NO_DATA;
