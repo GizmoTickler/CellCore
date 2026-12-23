@@ -1489,6 +1489,18 @@ fn acquire_upgrade_lock_blocking() -> Result<UpgradeLock, String> {
     }
 }
 
+/// The lock this process was started with as its stdin, when the daemon started it to install a
+/// file. Opening the lock file again would find it taken, by ourselves.
+fn inherited_upgrade_lock(stdin: std::os::fd::BorrowedFd<'_>) -> Option<UpgradeLock> {
+    use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+    let file = fs::File::from(stdin.try_clone_to_owned().ok()?);
+    let ours = file.metadata().ok()?;
+    let lock = fs::metadata(crate::paths::p(UPGRADE_LOCK_PATH)).ok()?;
+    let same = (ours.dev(), ours.ino()) == (lock.dev(), lock.ino());
+    // Asking again through the same open file succeeds only for the one that holds it.
+    (same && unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(UpgradeLock { file })
+}
+
 /// One attempt at the upgrade lock, without waiting.
 fn try_upgrade_lock() -> Result<UpgradeLock, String> {
     use std::os::fd::AsRawFd;
@@ -3151,7 +3163,8 @@ pub fn run_verified_bundle_upgrade(bundle_path: &str, yes: bool, allow_downgrade
         eprintln!("Usage: cellctl upgrade --bundle <path.tar.gz> --yes [--allow-downgrade]");
         return 2;
     }
-    let lock = match acquire_upgrade_lock_blocking() {
+    let inherited = inherited_upgrade_lock(std::os::fd::AsFd::as_fd(&std::io::stdin()));
+    let lock = match inherited.map_or_else(acquire_upgrade_lock_blocking, Ok) {
         Ok(l) => l,
         Err(e) => {
             eprintln!("error=upgrade_refused detail={e}");
@@ -3804,6 +3817,28 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
                 assert!(got.is_some(), "the lock must be free once the installer has exited");
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn an_installer_started_by_the_daemon_uses_the_lock_it_was_given() {
+        use std::os::fd::AsFd;
+        let env = crate::paths::TestSandbox::new("ota-lock-given");
+        crate::paths::TEST_ENV
+            .scope(env.env(), async {
+                let lock = acquire_upgrade_lock().await.unwrap();
+                let stdin = lock.file.try_clone().unwrap();
+                drop(lock);
+                let mine = inherited_upgrade_lock(stdin.as_fd()).expect("held through stdin");
+                assert!(acquire_upgrade_lock().await.is_err(), "nobody else gets it meanwhile");
+                // Another process's stdin: some other file, or the lock file without the lock.
+                let other = fs::File::open("/dev/null").unwrap();
+                assert!(inherited_upgrade_lock(other.as_fd()).is_none());
+                let unlocked = fs::File::open(crate::paths::p(UPGRADE_LOCK_PATH)).unwrap();
+                assert!(inherited_upgrade_lock(unlocked.as_fd()).is_none());
+                drop((mine, stdin));
+                assert!(acquire_upgrade_lock().await.is_ok());
             })
             .await;
     }

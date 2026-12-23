@@ -1797,6 +1797,7 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
     let mut ph = ProbeHandles::default();
     let mut native_tick: u64 = 0;
     let mut loop_tick: u64 = 0;
+    let mut healed_logged_at = None;
     let mut last_ssr_count: u64 = 0;
     let mut pending_phy_reenable = false;
     let mut flushed_unregistered = false;
@@ -3023,7 +3024,11 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
             .unwrap_or(None);
             if let Some(warns) = healed {
                 *h.tuning_warnings.lock().unwrap_or_else(|e| e.into_inner()) = warns;
-                state.push_daemon_log("dataplane: healed drifted high-throughput sysctls");
+                // The vendor's interrupt balancer moves things under load: once an hour is enough.
+                if healed_logged_at.is_none_or(|t: std::time::Instant| t.elapsed() >= Duration::from_secs(3600)) {
+                    healed_logged_at = Some(std::time::Instant::now());
+                    state.push_daemon_log("dataplane: healed drifted high-throughput sysctls");
+                }
             }
         }
 
