@@ -40,7 +40,6 @@ pub const BUNDLE_VERSION: u32 = 1;
 pub const MAX_BUNDLE_BYTES: usize = 128 * 1024;
 pub const MAX_PROFILES: usize = 16;
 const RECIPIENT_PATH: &str = "/etc/cellcore_alert_recipient";
-const MSMTPRC_PATH: &str = "/etc/msmtprc";
 pub const CONFIRM_PHRASE: &str = "RESTORE";
 
 // ───────────────────────────── Schema ─────────────────────────────
@@ -911,7 +910,7 @@ pub async fn collect_with_secrets(
             scheduled_reboot_time: s.scheduled_reboot_time.clone(),
             scheduled_reboot_days: s.scheduled_reboot_days.clone(),
             alert_recipient: recipient,
-            smtp_configured: Path::new(&crate::paths::p(MSMTPRC_PATH)).exists(),
+            smtp_configured: crate::obs::mail_account_set(),
         },
         data_usage: DataUsagePlan {
             billing_cycle_day: du.billing_cycle_day,

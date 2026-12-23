@@ -1961,28 +1961,35 @@ async fn dispatch_tunnel_action(state: &AppState, tunnel: &str, action: &str) ->
     if !matches!(a.as_str(), "start" | "stop" | "restart") {
         return err_ipc("action must be 'start', 'stop', or 'restart'");
     }
-    let res = match t.as_str() {
+    // The console's own handlers: the same checks, and the same look at whether it really runs.
+    let service = serde_json::json!({ "action": a });
+    let ctx = axum::extract::State(http_ctx(state));
+    let answer = match t.as_str() {
+        "cloudflared" => match serde_json::from_value(service) {
+            Ok(req) => crate::vpn::cloudflared::post_service(ctx, axum::Json(req)).await,
+            Err(e) => return err_ipc(e.to_string()),
+        },
+        "tailscale" => match serde_json::from_value(service) {
+            Ok(req) => crate::vpn::tailscale::post_service(ctx, axum::Json(req)).await,
+            Err(e) => return err_ipc(e.to_string()),
+        },
         "warp" => {
             let action = match a.as_str() {
                 "start" => "up",
                 "stop" => "down",
                 other => other,
             };
-            crate::vpn::warp_connection(action).await.map(|()| format!("WARP {a}: done"))
+            match crate::vpn::warp_connection(action).await {
+                Ok(()) => crate::admin::ok(serde_json::json!({})),
+                Err(e) => crate::admin::server(e),
+            }
         }
-        "cloudflared" => run_cmd("/etc/init.d/cloudflared", &[a.as_str()], Duration::from_secs(10)).await,
-        "tailscale" => run_cmd("/etc/init.d/tailscale", &[a.as_str()], Duration::from_secs(10)).await,
         _ => return err_ipc("tunnel must be 'warp', 'cloudflared', or 'tailscale'"),
     };
     state.audit.event("ipc", &format!("tunnels/{t}/{a}"), format!("Tunnel {t} {a} via cellctl"));
-    match res {
-        Ok(out) => ok_json(&serde_json::json!({
-            "status": "ok",
-            "tunnel": t,
-            "action": a,
-            "output": out.trim(),
-        })),
-        Err(e) => err_ipc(e),
+    match relay(answer).await {
+        r if r.ok => ok_json(&serde_json::json!({ "status": "ok", "tunnel": t, "action": a, "output": "" })),
+        refused => refused,
     }
 }
 

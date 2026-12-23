@@ -160,7 +160,7 @@ mod log_tests {
 
 pub async fn get_maintenance(State(ctx): State<HttpCtx>) -> Response {
     let s = ctx.app.settings.read().await.clone();
-    let has_smtp = Path::new(&crate::paths::p("/etc/msmtprc")).exists();
+    let has_smtp = crate::obs::mail_account_set();
     let recip = fs::read_to_string(crate::paths::p("/etc/cellcore_alert_recipient"))
         .unwrap_or_default()
         .trim()

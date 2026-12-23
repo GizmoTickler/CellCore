@@ -10,7 +10,6 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
-    path::Path,
     sync::{
         LazyLock, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -496,8 +495,17 @@ pub struct EmailSummary {
     pub smtp_sender: String,
 }
 
+/// The mail program brings a sample file with a made-up server; that is no account.
+fn is_sample(msmtprc: &str) -> bool {
+    msmtprc.lines().filter_map(|l| l.trim().strip_prefix("host ")).any(|h| h.trim().ends_with(".example"))
+}
+
 fn read_msmtprc_raw() -> Option<String> {
-    std::fs::read_to_string(crate::paths::p(MSMTPRC)).ok()
+    std::fs::read_to_string(crate::paths::p(MSMTPRC)).ok().filter(|t| !is_sample(t))
+}
+
+pub fn mail_account_set() -> bool {
+    read_msmtprc_raw().is_some()
 }
 
 pub fn read_email_summary() -> EmailSummary {
@@ -583,7 +591,7 @@ pub fn mail_program_installed() -> bool {
 }
 
 pub fn email_ready() -> Option<String> {
-    if !Path::new(&crate::paths::p(MSMTPRC)).exists() {
+    if !mail_account_set() {
         return None;
     }
     let r = std::fs::read_to_string(crate::paths::p(RECIPIENT_FILE)).ok()?.trim().to_string();
@@ -963,6 +971,12 @@ mod tests {
 
     fn cfg() -> NotifyConfig {
         NotifyConfig { enabled: true, dedupe_secs: 600, rate_per_hour: 3, ..Default::default() }
+    }
+
+    #[test]
+    fn the_sample_mail_file_is_no_account() {
+        assert!(is_sample("account default\nhost mail.oursite.example\nport 465\n"));
+        assert!(!is_sample("account default\nhost smtp.gmail.com\nport 587\n"));
     }
 
     #[test]

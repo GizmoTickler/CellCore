@@ -49,6 +49,7 @@ use crate::{
 
 pub use api::{exported_config, metrics_routes, restore_from_backup, restored_config, routes};
 pub use events::{EventKind, Severity, emit};
+pub use notify::mail_account_set;
 
 pub const OBS_STATE_PATH: &str = "/etc/cellcore/obs_state.json";
 pub const OBS_CONFIG_PATH: &str = "/etc/cellcore/observability.json";

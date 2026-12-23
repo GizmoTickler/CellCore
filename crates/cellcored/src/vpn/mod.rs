@@ -16,9 +16,9 @@ pub mod validate;
 pub mod wg_netlink;
 pub mod wireguard;
 
-mod cloudflared;
+pub(crate) mod cloudflared;
 mod pkg;
-mod tailscale;
+pub(crate) mod tailscale;
 mod warp;
 
 pub use tailscale::exit_node_in_use as tailscale_exit_node_in_use;

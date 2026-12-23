@@ -17,7 +17,7 @@
 - **WARP accounts:** a new registration, licence or team reaches an installed tunnel at once, and the device it replaces is taken off the Cloudflare account, consumer ones too. Changed settings reach a running tunnel. Old errors clear, and `cellctl tunnels warp start|stop|restart` works.
 - **Tunnel status:** a tunnel nobody answers on is no longer shown as up. The offload table counts a WireGuard full tunnel. LAN traffic through a Tailscale exit node gets a tailnet address, and an empty Tailscale host name goes back to the gateway's own.
 - **WireGuard import** names the DNS servers and scripts it does not carry over. The QR code is gone: it held no key, so no app could use it.
-- **Cloudflare Tunnel "Start"** is refused without a token, and reports a program that stops right away.
+- **Cloudflare Tunnel "Start"** is refused without a token, and reports a program that stops right away. `cellctl tunnels` checks the same.
 - **Two-step verification:** a mistyped code is asked for again.
 - **Security checks** look at the WARP, WireGuard and tunnel secrets where they are, "Fix" also covers SSH host keys, and kernel settings that are lost at the next restart count as a warning.
 - **APN:** "Use this APN now" reconnects the data session, which is when a new APN counts, and says so when the session uses another modem profile. The list marks the profile used for this SIM. Two profiles cannot share a name.
@@ -25,7 +25,7 @@
 - **Scheduled restart put off by a failover:** shown on the Failover page, and dropped when the schedule is turned off.
 - **Latency history:** 1 hour, 12 hours and 24 hours show the whole time they name.
 - **Smaller ones:** messages the network delivers directly can be deleted, clearing data usage allows its warnings again, a radio that does not come back after an IMEI change is reported, and a modem that does not answer is no longer shown as an empty list.
-- **Alerts that could not leave,** mostly because the link they report on was down, are kept for a day and sent when it is back (at most 20). A new CellCore version is announced once. The page warns when alerts are on with nowhere to go, when the mail program is missing, and when text messages are not looked for. A mail account and its password can be removed.
+- **Alerts that could not leave,** mostly because the link they report on was down, are kept for a day and sent when it is back (at most 20). A new CellCore version is announced once. The page warns when alerts are on with nowhere to go, when the mail program is missing, and when text messages are not looked for. A mail account and its password can be removed. The sample file the mail program brings no longer counts as an account.
 - **Units:** distances follow the chosen unit, and Fahrenheit applies to every temperature.
 - **Theme:** the button also goes back to the theme of the device. **Search (`⌘K`)** finds the Vault pages and says when nothing matches. Links into the Vault work every time and open the right tab.
 - **Ping and traceroute** stay on IPv4 when asked to.
