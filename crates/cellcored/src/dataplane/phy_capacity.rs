@@ -402,6 +402,14 @@ fn extract_cqi_spectral_efficiency(
         .and_then(crate::qmi::nas::cqi_to_spectral_efficiency_256qam)
 }
 
+/// Layers the modem reports for this carrier (`nr5g_mimo_info`), if it does.
+fn reported_dl_layers(c: &CarrierComponent) -> Option<u8> {
+    c.dl_mimo_layers.filter(|l| *l > 0).map(|l| l.min(4))
+}
+
+/// Most layers any carrier can use. What the modem reports counts; receiving
+/// on four antennas does not mean that the cell sends four layers. Without a
+/// report, the number of antennas that hear the cell is the best guess.
 fn extract_max_mimo_layers(
     modem: &ModemSnapshot,
     phy: Option<&PhyDiagnostics>,
@@ -409,6 +417,15 @@ fn extract_max_mimo_layers(
 ) -> u8 {
     if !registered {
         return 0;
+    }
+    if let Some(reported) = modem
+        .carriers
+        .iter()
+        .filter(|c| carrier_is_configured(c))
+        .filter_map(reported_dl_layers)
+        .max()
+    {
+        return reported;
     }
     let valid_chains = modem
         .mimo
@@ -422,19 +439,11 @@ fn extract_max_mimo_layers(
         1 => 1,
         _ => 0,
     };
-    let carrier_max = modem
-        .carriers
-        .iter()
-        .filter(|c| carrier_is_configured(c))
-        .filter_map(|c| c.dl_mimo_layers)
-        .max()
-        .unwrap_or(0)
-        .min(4);
     let phy_max = phy
         .and_then(|p| p.nr5g_mimo_layers.or(p.nr5g_active_rank))
         .and_then(|r| u8::try_from(r.clamp(1, 4)).ok())
         .unwrap_or(0);
-    let best = chain_layers.max(carrier_max).max(phy_max);
+    let best = chain_layers.max(phy_max);
     if best > 0 {
         best.clamp(1, 4)
     } else {
@@ -930,13 +939,10 @@ fn compute_with_tracker_tx_rx(
                     total_bw_mhz += bw;
                 }
                 let (dl_ratio, ul_ratio) = slot_ratios(&c.band, "");
-                let effective_rank = if idle_or_keepalive_dl {
-                    c.dl_mimo_layers
-                        .unwrap_or(max_mimo_layers)
-                        .max(max_mimo_layers)
-                        .clamp(1, 4)
-                } else if let Some(explicit) = c.dl_mimo_layers {
-                    explicit.clamp(1, 4)
+                let effective_rank = if let Some(reported) = reported_dl_layers(c) {
+                    reported
+                } else if idle_or_keepalive_dl {
+                    max_mimo_layers.clamp(1, 4)
                 } else if max_mimo_layers >= 4 && sinr_db.is_some_and(|s| s >= 12.0) {
                     mimo_rank.max(max_mimo_layers).clamp(1, 4)
                 } else {
@@ -2049,6 +2055,30 @@ mod tests {
         };
         let cap_idle = compute_with_tracker(&m, &dp, Some(&phy_idle), None, "ipav5", None, &mut tr, now);
         assert_eq!(cap_idle.rrc_state, "IDLE_CAMPED");
+    }
+
+    #[test]
+    fn four_antennas_do_not_double_the_two_layers_the_modem_reports() {
+        let dp = DataplaneSnapshot::default();
+        let now = Instant::now();
+        // Quiet n41 cell with two layers: the modem rests two antennas, then wakes them.
+        let mut m = nr_sa_modem("n41", "TDD", 100.0, 23.0, 2);
+        m.serving.as_mut().unwrap().state = "NOCONN".into();
+        let mut ceiling = |rsrp: Vec<Option<f64>>, layers: Option<u8>| {
+            m.mimo.rsrp = rsrp;
+            m.carriers[0].dl_mimo_layers = layers;
+            let c = compute_with_tracker(&m, &dp, None, None, "ipav5", None, &mut PhyCapacityTracker::default(), now);
+            (c.dl_phy_ceiling_mbps, c.max_mimo_layers)
+        };
+        let two = vec![Some(-78.0), Some(-73.0), None, None];
+        let four = vec![Some(-77.0), Some(-70.0), Some(-74.0), Some(-69.0)];
+        let quiet = ceiling(two, Some(2));
+        assert_eq!(quiet.1, 2);
+        assert_eq!(ceiling(four.clone(), Some(2)), quiet);
+        // A cell that does send four layers counts as four, also with resting antennas.
+        assert_eq!(ceiling(vec![Some(-78.0), Some(-73.0), None, None], Some(4)).1, 4);
+        // No report: judged by the antennas.
+        assert_eq!(ceiling(four, None).1, 4);
     }
 
     #[test]

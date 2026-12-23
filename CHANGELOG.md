@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Download limit of the radio link (`dataplane/phy_capacity.rs`):** no longer doubles when the modem wakes its two resting antennas. The estimate (`dlPhyCeilingMbps`, `dl_phy_ceiling_mbps`) uses the layers the modem reports for each carrier, and the number of antennas only when it reports none.
+
 ## 6.1.0 — Steadier Speed Tests
 
 - **Speed test chart:** samples carry their exact time. Four a second were drawn on the same whole second, which made steps that were not there.
