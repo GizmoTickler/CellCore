@@ -576,8 +576,8 @@ pub fn validate(b: &Bundle) -> Result<(), Vec<String>> {
         &mut e,
         po.usb_gadget_mode
             .as_deref()
-            .is_none_or(|s| matches!(s, "" | "gsi.ecm" | "gsi.mbim" | "gsi.rndis" | "ncm.0")),
-        "policy.usbGadgetMode must be empty or one of gsi.ecm, gsi.mbim, gsi.rndis, ncm.0",
+            .is_none_or(|s| matches!(s, "" | "gsi.ecm" | "gsi.mbim" | "gsi.rndis")),
+        "policy.usbGadgetMode must be empty or one of gsi.ecm, gsi.mbim, gsi.rndis",
     );
     need(&mut e, b.profiles.len() <= MAX_PROFILES, "too many profiles");
     let mut names = std::collections::HashSet::new();
@@ -2674,7 +2674,7 @@ pub mod tests {
         updated.policy.eth_link_speed = Some("5000".into());
         updated.policy.gnss_enabled = Some(false);
         updated.policy.gnss_auto_sync = Some(false);
-        updated.policy.usb_gadget_mode = Some("ncm.0".into());
+        updated.policy.usb_gadget_mode = Some("gsi.rndis".into());
         updated.ul_shaper.as_mut().unwrap().mode = "static".into();
         updated.ul_shaper.as_mut().unwrap().static_ul_mbps = 65.0;
         updated.clat.as_mut().unwrap().mode = "forced".into();
@@ -2705,7 +2705,7 @@ pub mod tests {
             assert_eq!(s.eth_link_speed, "5000");
             assert!(!s.gnss_enabled);
             assert!(!s.gnss_auto_sync);
-            assert_eq!(s.usb_gadget_mode, "ncm.0");
+            assert_eq!(s.usb_gadget_mode, "gsi.rndis");
         }
         assert_eq!(crate::dataplane::ul_shaper::load_ul_shaper_config().mode, "static");
         assert_eq!(crate::dataplane::ul_shaper::load_ul_shaper_config().static_ul_mbps, 65.0);
@@ -2720,7 +2720,7 @@ pub mod tests {
 
         // 5. All valid usb_gadget_mode and multi-gig eth_link_speed values validate cleanly,
         // and invalid v4.3.0 configs are rejected by preview & apply.
-        for mode in ["", "gsi.ecm", "gsi.mbim", "gsi.rndis", "ncm.0"] {
+        for mode in ["", "gsi.ecm", "gsi.mbim", "gsi.rndis"] {
             let mut m = exported.clone();
             m.policy.usb_gadget_mode = Some(mode.into());
             assert!(validate(&m).is_ok(), "usb_gadget_mode {mode:?} rejected");

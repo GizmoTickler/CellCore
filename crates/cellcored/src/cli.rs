@@ -2015,7 +2015,7 @@ fn run_usb_cmd(args: &[String], json: bool) -> i32 {
             let Some(mode) = flag_value(tail, "--mode").or_else(|| pos.first().cloned()) else {
                 emit_cli_error(
                     json,
-                    "Usage: cellctl usb set-mode <gsi.ecm|gsi.mbim|gsi.rndis|ncm.0> [--json]",
+                    "Usage: cellctl usb set-mode <gsi.ecm|gsi.mbim|gsi.rndis> [--json]",
                 );
                 return 2;
             };

@@ -2270,6 +2270,15 @@ async fn apply_tuning_patch_ext(
         match crate::qmi::dsp::set_sar_rf_state(0).await {
             Ok(()) => {
                 applied.push("sarBackoffLockZero".into());
+                // The QMI state is the live one only: a step saved in the modem comes back with
+                // its next start.
+                let saved = app
+                    .smd
+                    .exec("AT+QSAR=0,1", Priority::Interactive, Duration::from_secs(4))
+                    .await;
+                if !saved.is_ok_and(|r| r.ok) {
+                    app.push_daemon_log("SAR backoff reset, but the modem did not save it: a step stored in the modem returns with its next start");
+                }
                 let mut dsp = app.dsp_telemetry.write().await;
                 dsp.sar_rf_state = Some(0);
                 dsp.sar_label = crate::qmi::dsp::sar_state_label(Some(0));

@@ -2819,6 +2819,25 @@ fn run_health_gate_native(
     ))
 }
 
+/// Tell `opkg` which files are ours now. Its next upgrade removes what this list has and the new
+/// package has not; with the old list, the files of this bundle would stay behind for good.
+fn sync_opkg_file_list(root: &Path, bundle: &VerifiedBundle) {
+    let list = root.join(format!("usr/lib/opkg/info/{}.list", bundle.manifest.package));
+    let Ok(old) = fs::read_to_string(&list) else { return };
+    let mut ours: std::collections::BTreeSet<String> = bundle
+        .entries
+        .iter()
+        .filter(|e| !matches!(e.kind, TarEntryKind::Dir) && !e.path.starts_with("manifest.json"))
+        .map(|e| format!("/{}", e.path))
+        // Service files of other init systems are not installed.
+        .filter(|p| fs::symlink_metadata(root.join(&p[1..])).is_ok())
+        .collect();
+    let there = |p: &str| p.strip_prefix('/').is_some_and(|rel| fs::symlink_metadata(root.join(rel)).is_ok());
+    ours.extend(old.lines().filter(|p| there(p)).map(str::to_string));
+    let text = ours.into_iter().map(|p| p + "\n").collect::<String>();
+    let _ = atomic_write_fsync(&list, text.as_bytes(), 0o644);
+}
+
 fn snapshot_for_bundle_rollback(root: &Path, rb_dir: &Path) -> Result<(), String> {
     let _ = fs::remove_dir_all(rb_dir);
     fs::create_dir_all(rb_dir).map_err(|e| format!("mkdir {}: {e}", rb_dir.display()))?;
@@ -3024,6 +3043,7 @@ pub fn execute_bundle_upgrade(
 
     match gate_res {
         Ok(_pid) => {
+            sync_opkg_file_list(root, &verified);
             // Stage verified rescue bundle only after the 5-probe health gate passes.
             let rescue_dir = root.join("etc/cellcore-rescue");
             let rescue_ver = rescue_dir.join("cellcore.version");
@@ -4688,6 +4708,19 @@ echo "ok=1 version=$run pid=$(cat "$st/pid") wan_up=$wan iface=rmnet_data0"
         assert!(root.join("etc/systemd/system/cellcored.service").is_file());
         assert!(!root.join("etc/init.d/S99cellcored").exists());
         assert!(fs::read_to_string(root.join("usr/lib/opkg/status")).unwrap().contains("4.2.0-1"));
+
+        // opkg's file list follows: what the bundle brought is in it, what is gone is not, and a
+        // file of ours that a bundle does not carry stays ours.
+        let list = root.join("usr/lib/opkg/info/sdxpinn-cellcore.list");
+        fs::create_dir_all(list.parent().unwrap()).unwrap();
+        fs::create_dir_all(root.join("etc/init.d")).unwrap();
+        fs::write(root.join("etc/init.d/other"), b"x").unwrap();
+        fs::write(&list, "/usr/sbin/cellcored\n/www/assets/old-1.js.br\n/etc/init.d/other\n").unwrap();
+        sync_opkg_file_list(&root, &verified);
+        let now = fs::read_to_string(&list).unwrap();
+        let has = |p: &str| now.lines().any(|l| l == p);
+        assert!(has("/usr/sbin/cellcored") && has("/www/login.html") && has("/etc/init.d/other"), "{now}");
+        assert!(!has("/www/assets/old-1.js.br") && !now.contains("manifest"), "{now}");
         assert_eq!(
             fs::read_link(root.join("usr/bin/cellctl")).unwrap(),
             std::path::PathBuf::from("../sbin/cellcored")

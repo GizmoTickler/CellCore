@@ -25,6 +25,8 @@ pub use tailscale::exit_node_in_use as tailscale_exit_node_in_use;
 pub use warp::connection as warp_connection;
 
 use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
+    os::fd::AsRawFd,
     path::{Path, PathBuf},
     sync::{
         Mutex, OnceLock, RwLock,
@@ -43,6 +45,36 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use crate::{http::HttpCtx, state::AppState};
+
+/// The first of a server's addresses this gateway has a route to, else simply the first. A
+/// connection often has only one of IPv4 and IPv6, and DNS names both. `fwmark` is the tunnel's
+/// own mark, so that the route looked at is the one outside the tunnel.
+pub(crate) fn first_reachable(addrs: impl Iterator<Item = SocketAddr>, fwmark: u32) -> Option<SocketAddr> {
+    let addrs: Vec<SocketAddr> = addrs.collect();
+    addrs.iter().copied().find(|a| has_route(*a, fwmark)).or_else(|| addrs.first().copied())
+}
+
+/// Connecting a UDP socket sends nothing; it only looks the route up.
+fn has_route(to: SocketAddr, fwmark: u32) -> bool {
+    let any: IpAddr = if to.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() };
+    let Ok(sock) = UdpSocket::bind((any, 0)) else {
+        return false;
+    };
+    if fwmark != 0 {
+        let mark = fwmark as libc::c_int;
+        // SAFETY: `sock` is open and `mark` outlives the call. A failure leaves the plain route.
+        unsafe {
+            libc::setsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_MARK,
+                &mark as *const libc::c_int as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+    sock.connect(to).is_ok()
+}
 
 pub(crate) fn parse_optional_json<T: serde::de::DeserializeOwned + Default>(
     headers: &HeaderMap,

@@ -46,12 +46,28 @@ export class AimAudioEngine {
     if (!this.ctx) {
       this.ctx = new AudioCtor();
     }
-    if (this.ctx.state === "suspended") {
+    // iPhones also have an "interrupted" state, after a call or another app.
+    if (this.ctx.state !== "running" && this.ctx.state !== "closed") {
       void this.ctx.resume().catch(() => {
         /* browser autoplay policy until user gesture */
       });
     }
     return this.ctx;
+  }
+
+  /**
+   * Call this directly in a tap: browsers, iPhones above all, let a page make sound only from
+   * there. The playback session is what makes it audible with the iPhone's mute switch on.
+   */
+  public unlock(): void {
+    const session = (navigator as { audioSession?: { type: string } }).audioSession;
+    if (session) session.type = "playback";
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const src = ctx.createBufferSource();
+    src.buffer = ctx.createBuffer(1, 1, 22050);
+    src.connect(ctx.destination);
+    src.start(0);
   }
 
   /**
@@ -94,6 +110,8 @@ export class AimAudioEngine {
   }
 
   public dispose(): void {
+    const session = (navigator as { audioSession?: { type: string } }).audioSession;
+    if (session) session.type = "auto";
     if (this.ctx) {
       void this.ctx.close().catch(() => {
         /* ignore close race */

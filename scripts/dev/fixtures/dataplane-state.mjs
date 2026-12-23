@@ -199,7 +199,7 @@ export async function dataplaneMock(st, req, path, ctx, read) {
         return reply({ status: "ok", config, revert: firewallRevert(st) });
       }
       const revert = firewallRevert(st);
-      return reply({ status: "ok", config: st.firewall, runtime: { ipptActive: st.dp.ippt, ipaOffloadActive: true, softwareFlowtableActive: false }, revert });
+      return reply({ status: "ok", config: st.firewall, runtime: { ipptActive: st.dp.ippt, ipaOffloadActive: true, softwareFlowtableActive: false, wanIpv4: "192.0.0.2", wanIpv4Public: false }, revert });
     }
     case "POST /api/v1/dataplane/firewall/confirm": { const confirmed = Boolean(st.fwPrevious); st.fwPrevious = null; return reply({ status: "ok", confirmed }); }
     case "POST /api/v1/dataplane/firewall/revert": { const reverted = Boolean(st.fwPrevious); if (reverted) st.firewall = st.fwPrevious; st.fwPrevious = null; return reply({ status: "ok", reverted }); }

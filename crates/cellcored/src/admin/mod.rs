@@ -58,6 +58,36 @@ pub fn forbidden(msg: impl Into<String>) -> Response {
     fail(StatusCode::FORBIDDEN, msg)
 }
 
+/// Read a request that replaces a whole stored configuration.
+///
+/// Such a request must name every setting and nothing else. A missing setting would go back to
+/// its default without a word, and a body wrapped the way GET answers it (`{"config": …}`)
+/// would reset all of them. `extra` names fields that belong to the request itself.
+pub fn whole_config<T, R>(body: &Value, extra: &[&str]) -> Result<R, String>
+where
+    T: Default + serde::Serialize,
+    R: serde::de::DeserializeOwned,
+{
+    let given = body.as_object().ok_or("Expected a JSON object with every setting")?;
+    let known = serde_json::to_value(T::default()).map_err(|e| e.to_string())?;
+    let known = known.as_object().ok_or("not a configuration")?;
+    // The console repeats a request with one of these after asking.
+    let own = |k: &str| extra.contains(&k) || matches!(k, "force" | "confirm");
+    let names = |v: Vec<&String>| v.into_iter().map(String::as_str).collect::<Vec<_>>().join(", ");
+    let unknown: Vec<&String> = given.keys().filter(|k| !known.contains_key(*k) && !own(k)).collect();
+    if !unknown.is_empty() {
+        return Err(format!("Nothing was changed: unknown settings: {}", names(unknown)));
+    }
+    let missing: Vec<&String> = known.keys().filter(|k| !given.contains_key(*k)).collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "Nothing was changed: this request replaces every setting, and these are missing: {}",
+            names(missing)
+        ));
+    }
+    serde_json::from_value(body.clone()).map_err(|e| format!("Nothing was changed: {e}"))
+}
+
 /// Typed confirmation gate. The client must echo `expected` in its `confirm` field;
 /// until it does the request is answered with 428 and the phrase to type.
 #[allow(clippy::result_large_err)] // early-return Response, idiomatic for handlers
@@ -117,4 +147,34 @@ pub fn routes() -> Router<HttpCtx> {
         // Diagnostics
         .route(&r("/diag/run"), post(diag::post_run))
         .route(&r("/diag/jobs/{id}"), get(diag::get_job).delete(diag::delete_job))
+}
+
+#[cfg(test)]
+mod whole_config_tests {
+    use super::whole_config;
+    use crate::dataplane::firewall_nft::FirewallConfig;
+    use serde_json::{Value, json};
+
+    fn read(body: &Value) -> Result<FirewallConfig, String> {
+        whole_config::<FirewallConfig, FirewallConfig>(body, &["revertSecs"])
+    }
+
+    #[test]
+    fn a_request_that_replaces_everything_must_name_everything() {
+        let mut full = serde_json::to_value(FirewallConfig::default()).unwrap();
+        full["dmzIp"] = json!("192.168.1.2");
+        full["revertSecs"] = json!(60);
+        full["force"] = json!(true);
+        assert_eq!(read(&full).unwrap().dmz_ip.as_deref(), Some("192.168.1.2"));
+
+        // The way GET answers it, sent back as it is: this used to reset the firewall.
+        let e = read(&json!({ "config": full })).unwrap_err();
+        assert!(e.contains("unknown settings: config"), "{e}");
+
+        let mut short = full.clone();
+        short.as_object_mut().unwrap().remove("rules");
+        let e = read(&short).unwrap_err();
+        assert!(e.contains("missing: rules"), "{e}");
+        assert!(read(&json!({})).is_err() && read(&json!([])).is_err());
+    }
 }

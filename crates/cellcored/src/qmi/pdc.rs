@@ -163,7 +163,9 @@ pub async fn list_configs_req(
     token: u32,
 ) -> Result<(), QmiError> {
     let mut w = TlvWriter::new();
-    w.push_u32(0x10, token).push_u32(0x11, config_type);
+    // 0x12 = 1: this client asks again for the rest. Without it the modem names the first 25
+    // and then answers with an empty list.
+    w.push_u32(0x10, token).push_u32(0x11, config_type).push_u8(0x12, 1);
     let tlvs = client
         .rpc(PDC_LIST_CONFIGS, w.finish(), Duration::from_secs(5))
         .await?;
@@ -261,16 +263,33 @@ async fn await_pdc_indication(
     }
 }
 
-/// Request and await `PDC_LIST_CONFIGS` (`0x0024` + IND) for software MBN configs.
+/// The modem names at most 25 configs per answer; more than this many answers is a fault.
+const MAX_LIST_PAGES: usize = 16;
+
+/// Request and await `PDC_LIST_CONFIGS` (`0x0024` + IND) for software MBN configs, page by page.
 pub async fn list_configs(
     client: &dyn QmiClient,
     ind_rx: &mut mpsc::Receiver<QmiIndication>,
     config_type: u32,
     token: u32,
 ) -> Result<Vec<PdcConfigSummary>, QmiError> {
-    list_configs_req(client, config_type, token).await?;
-    let tlvs = await_pdc_indication(ind_rx, PDC_LIST_CONFIGS_IND, Duration::from_secs(5)).await?;
-    parse_list_configs_ind(&tlvs)
+    let mut all: Vec<PdcConfigSummary> = Vec::new();
+    for _ in 0..MAX_LIST_PAGES {
+        list_configs_req(client, config_type, token).await?;
+        let tlvs = await_pdc_indication(ind_rx, PDC_LIST_CONFIGS_IND, Duration::from_secs(5)).await?;
+        let page = parse_list_configs_ind(&tlvs)?;
+        let more = find_tlv(&tlvs, 0x12).and_then(|v| v.first()) == Some(&1);
+        let before = all.len();
+        for cfg in page {
+            if !all.iter().any(|known| known.id == cfg.id) {
+                all.push(cfg);
+            }
+        }
+        if !more || all.len() == before {
+            break;
+        }
+    }
+    Ok(all)
 }
 
 /// Request and await `PDC_GET_SELECTED_CONFIG` (`0x0022` + IND).
@@ -317,6 +336,7 @@ mod tests {
                 PDC_LIST_CONFIGS => {
                     assert_eq!(read_u32_le(&parsed, 0x10), Some(1));
                     assert_eq!(read_u32_le(&parsed, 0x11), Some(PDC_CONFIG_TYPE_SOFTWARE));
+                    assert_eq!(find_tlv(&parsed, 0x12), Some(&[1u8][..]), "or only 25 are named");
                 }
                 PDC_GET_SELECTED_CONFIG | PDC_ACTIVATE_CONFIG | PDC_DEACTIVATE_CONFIG => {
                     assert_eq!(read_u32_le(&parsed, 0x01), Some(PDC_CONFIG_TYPE_SOFTWARE));
@@ -334,29 +354,32 @@ mod tests {
 
         let (tx, mut rx) = mpsc::channel(8);
 
-        // Push synthetic PDC_LIST_CONFIGS_IND
-        let mut lw = TlvWriter::new();
-        lw.push_u16(0x01, 0);
-        let mut list_raw = vec![1u8];
-        list_raw.extend_from_slice(&PDC_CONFIG_TYPE_SOFTWARE.to_le_bytes());
-        list_raw.push(cfg_id.len() as u8);
-        list_raw.extend_from_slice(&cfg_id);
-        lw.push_bytes(0x11, &list_raw).unwrap();
-        tx.send(QmiIndication {
-            service: SVC_PDC,
-            tag: "PDC",
-            client_port: 1,
-            msg_id: PDC_LIST_CONFIGS_IND,
-            tlvs: parse_tlvs(&lw.finish()).unwrap(),
-        })
-        .await
-        .unwrap();
+        // Two pages, as the RM551E sends them: 0x12 says whether another one follows.
+        for (id, more) in [(&cfg_id, 1u8), (&vec![0x01, 0x02], 0u8)] {
+            let mut lw = TlvWriter::new();
+            lw.push_u16(0x01, 0);
+            let mut list_raw = vec![1u8];
+            list_raw.extend_from_slice(&PDC_CONFIG_TYPE_SOFTWARE.to_le_bytes());
+            list_raw.push(id.len() as u8);
+            list_raw.extend_from_slice(id);
+            lw.push_bytes(0x11, &list_raw).unwrap();
+            lw.push_u8(0x12, more);
+            tx.send(QmiIndication {
+                service: SVC_PDC,
+                tag: "PDC",
+                client_port: 1,
+                msg_id: PDC_LIST_CONFIGS_IND,
+                tlvs: parse_tlvs(&lw.finish()).unwrap(),
+            })
+            .await
+            .unwrap();
+        }
 
         let listed = list_configs(&mock, &mut rx, PDC_CONFIG_TYPE_SOFTWARE, 1)
             .await
             .unwrap();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].id_hex, "AABBCCDD");
+        let ids: Vec<&str> = listed.iter().map(|c| c.id_hex.as_str()).collect();
+        assert_eq!(ids, ["AABBCCDD", "0102"]);
 
         // Push synthetic PDC_GET_SELECTED_CONFIG_IND
         let mut sw = TlvWriter::new();

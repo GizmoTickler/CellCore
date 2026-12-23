@@ -546,17 +546,16 @@ pub fn export_wg_quick_conf(tunnel: &WgTunnelConfig, include_secrets: bool) -> S
 
 // ── Pure-Rust Kernel Bring-Up / Teardown ────────────────────────────────────
 
-async fn resolve_endpoint_addr(ep: &str) -> Result<SocketAddr, String> {
+async fn resolve_endpoint_addr(ep: &str, fwmark: u32) -> Result<SocketAddr, String> {
     let (host, port) = parse_endpoint_host_port(ep)?;
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(SocketAddr::new(ip, port));
     }
     let lookup_str = format!("{host}:{port}");
-    let mut addrs = tokio::net::lookup_host(&lookup_str)
+    let addrs = tokio::net::lookup_host(&lookup_str)
         .await
         .map_err(|e| format!("DNS resolution failed for endpoint {ep}: {e}"))?;
-    addrs
-        .next()
+    super::first_reachable(addrs, fwmark)
         .ok_or_else(|| format!("DNS resolution returned no addresses for endpoint {ep}"))
 }
 
@@ -647,6 +646,11 @@ pub(crate) fn plan_tunnel_routing(
 pub async fn apply_tunnel_up(tunnel: &WgTunnelConfig) -> Result<(), String> {
     let slot = tunnel_slot_index(&tunnel.id)?;
     let priv_key = key_from_base64(&tunnel.private_key)?;
+    let fwmark = if tunnel.routing_mode == WgRoutingMode::FullTunnel && tunnel.fwmark == 0 {
+        slot_default_fwmark(slot)
+    } else {
+        tunnel.fwmark
+    };
     let mut peers_set = Vec::with_capacity(tunnel.peers.len());
     for p in &tunnel.peers {
         let pub_key = key_from_base64(&p.public_key)?;
@@ -655,7 +659,7 @@ pub async fn apply_tunnel_up(tunnel: &WgTunnelConfig) -> Result<(), String> {
             _ => None,
         };
         let endpoint = match p.endpoint.as_deref() {
-            Some(ep) if !ep.trim().is_empty() => Some(resolve_endpoint_addr(ep).await?),
+            Some(ep) if !ep.trim().is_empty() => Some(resolve_endpoint_addr(ep, fwmark).await?),
             _ => None,
         };
         let mut allowed_ips = Vec::with_capacity(p.allowed_ips.len());
@@ -673,12 +677,6 @@ pub async fn apply_tunnel_up(tunnel: &WgTunnelConfig) -> Result<(), String> {
             allowed_ips,
         });
     }
-
-    let fwmark = if tunnel.routing_mode == WgRoutingMode::FullTunnel && tunnel.fwmark == 0 {
-        slot_default_fwmark(slot)
-    } else {
-        tunnel.fwmark
-    };
 
     let dev_set = WgDeviceSet {
         ifname: tunnel.id.clone(),

@@ -136,7 +136,7 @@ export function RooftopAimCockpit({
 
   // Audio + Haptics loop on telemetry update
   useEffect(() => {
-    if (!audioRef.current) audioRef.current = new AimAudioEngine();
+    audioRef.current ??= new AimAudioEngine();
     if (audioArmed && audioMode !== "mute") {
       audioRef.current.pulse(audioMode, curRsrp, curSinr);
     }
@@ -151,6 +151,11 @@ export function RooftopAimCockpit({
       void wakeRef.current?.release();
     };
   }, []);
+
+  function unlockAudio() {
+    audioRef.current ??= new AimAudioEngine();
+    audioRef.current.unlock();
+  }
 
   async function toggleWakeLock() {
     if (wakeOn) {
@@ -232,7 +237,10 @@ export function RooftopAimCockpit({
 
           <button
             type="button"
-            onClick={() => setAudioArmed((v) => !v)}
+            onClick={() => {
+              if (!audioArmed) unlockAudio();
+              setAudioArmed(!audioArmed);
+            }}
             aria-pressed={audioArmed}
             className={audioArmed && audioMode !== "mute" ? "og-btn og-btn-primary og-btn-sm !px-2" : "og-btn og-btn-sm !px-2"}
             aria-label="Toggle aiming audio tone"
@@ -246,7 +254,9 @@ export function RooftopAimCockpit({
             onChange={(e) => {
               const next = e.target.value as AimAudioMode;
               setAudioMode(next);
-              if (next !== "mute") setAudioArmed(true);
+              if (next === "mute") return;
+              unlockAudio();
+              setAudioArmed(true);
             }}
             className="og-input !min-h-[30px] !w-auto !px-1.5 !py-0.5 text-xs"
           >

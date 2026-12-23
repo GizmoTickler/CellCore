@@ -7,7 +7,7 @@
 use std::{
     collections::HashSet,
     fs,
-    net::Ipv6Addr,
+    net::{Ipv4Addr, Ipv6Addr},
     path::Path,
     sync::{Mutex, OnceLock},
     time::Duration,
@@ -1188,9 +1188,17 @@ pub fn routes() -> Router<HttpCtx> {
         .route("/api/v1/dataplane/firewall/revert", post(post_revert))
 }
 
-pub async fn get_firewall() -> Response {
+/// Can someone on the internet open a connection to this carrier address?
+fn is_public_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    // 192.0.0.0/24 is what carriers without IPv4 hand out (RFC 7335).
+    !(crate::acme::is_forbidden_http01_ip(ip.into()) || (a, b, c) == (192, 0, 0))
+}
+
+pub async fn get_firewall(State(ctx): State<HttpCtx>) -> Response {
     let cfg = load_firewall_config();
     let rt = current_runtime_context();
+    let wan_v4 = ctx.app.modem.read().await.bearers.iter().find_map(|b| b.ipv4.as_deref()?.parse::<Ipv4Addr>().ok());
     ok(serde_json::json!({
         "status": "ok",
         "config": cfg,
@@ -1198,6 +1206,8 @@ pub async fn get_firewall() -> Response {
             "ipptActive": rt.ippt_active,
             "ipaOffloadActive": rt.ipa_offload_active,
             "softwareFlowtableActive": cfg.hw_offload_mode == "software" && !rt.ipa_offload_active,
+            "wanIpv4": wan_v4,
+            "wanIpv4Public": wan_v4.map(is_public_v4),
         },
         "revert": pending_revert_status(),
     }))
@@ -1219,8 +1229,13 @@ pub struct PutFirewallReq {
 
 pub async fn put_firewall(
     State(ctx): State<HttpCtx>,
-    Json(req): Json<PutFirewallReq>,
+    Json(body): Json<serde_json::Value>,
 ) -> Response {
+    let extra = ["safeApply", "commitConfirm", "revertSecs"];
+    let req: PutFirewallReq = match crate::admin::whole_config::<FirewallConfig, _>(&body, &extra) {
+        Ok(r) => r,
+        Err(e) => return bad(e),
+    };
     if let Err(e) = validate_firewall_config(&req.config) {
         return bad(e);
     }

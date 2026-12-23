@@ -20,7 +20,7 @@ All control loops communicate directly with the Linux kernel and Qualcomm DSP ov
 | `ipv6.rs` | RFC 7278 stateful/stateless IPv6 `/64` LAN prefix relay (SLAAC RA + proxy-NDP, zero NAT66) with RFC 9096 old-prefix deprecation RAs (`preferred_lifetime = 0`) | `/etc/cellcore/dataplane.json` |
 | `multipdn.rs` | Multi-PDN 5G SA `802.1Q` VLAN slicing (up to 4 slices, `QMAPv5` secondary `QMI_WDS` sessions on `rmnet_data*`, per-slice `AF_NETLINK` `802.1Q` VLAN links & FIB tables `260..263`) | `/etc/cellcore/slices.json` |
 | `ipa.rs` | Qualcomm `IPAv5.5` & IOSS debugfs telemetry, hardware IP Passthrough (`ipa ippass`), and IPv6 IDU prefix sharing (`ipa idu_ipv6_config`) | — |
-| `usb_gadget.rs` | Atomic ConfigFS USB3 GSI network personality switcher (`gsi.ecm`, `gsi.mbim`, `gsi.rndis`, `ncm.0`) preserving `ffs.adb`, `ffs.diag`, and serial endpoints | `/etc/cellcore/settings.json` |
+| `usb_gadget.rs` | Atomic ConfigFS USB3 GSI network personality switcher (`gsi.ecm`, `gsi.mbim`, `gsi.rndis`) preserving `ffs.adb`, `ffs.diag`, and serial endpoints | `/etc/cellcore/settings.json` |
 | `liveness.rs` | Cellular-bound dual-TCP session liveness probes (`5 s` active / `60 s` standby) with zombie-PDN hysteresis (`>= 3` consecutive failures spanning `30 s`/`60 s`) | — |
 
 ---
@@ -120,4 +120,4 @@ Safety guards reject non-cellular WAN interfaces (`lo`, `eth0`, `br-lan`, `rmnet
 | `/api/v1/dataplane/slices` | `GET` / `PUT` | `read` / `rw` | Multi-PDN `802.1Q` VLAN slice definitions & live QMI WDS session state |
 | `/api/v1/dataplane/firewall` | `GET` / `PUT` | `read` / `rw` | Declarative `table inet cellcore` rules, port forwards, DMZ & `60 s` trial confirm/revert (`/confirm`, `/revert`) |
 | `/api/v1/network/lan` | `GET` / `PUT` | `read` / `rw` | LAN IPv4/prefix, embedded RFC 2131 DHCPv4 server, static routes & Dynamic-MAC IPPT |
-| `/api/v1/system/usb-gadget` | `GET` / `PUT` | `read` / `rw` | Atomic ConfigFS USB3 GSI personality switch (`gsi.ecm`, `gsi.mbim`, `gsi.rndis`, `ncm.0`) |
+| `/api/v1/system/usb-gadget` | `GET` / `PUT` | `read` / `rw` | Atomic ConfigFS USB3 GSI personality switch (`gsi.ecm`, `gsi.mbim`, `gsi.rndis`) |

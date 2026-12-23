@@ -14,14 +14,13 @@ import { formatClock, NO_DATA } from "@/lib/format";
 import { useToastStore } from "@/stores/toast-store";
 
 const USB_MODES: ReadonlyArray<{ id: string; label: string; hint: string }> = [
-  { id: "gsi.ecm", label: "ECM", hint: "CDC-ECM (Linux/macOS)" },
-  { id: "gsi.mbim", label: "MBIM", hint: "USB3 MBIM (Windows/Linux)" },
-  { id: "gsi.rndis", label: "RNDIS", hint: "RNDIS (Legacy Windows)" },
-  { id: "ncm.0", label: "NCM", hint: "CDC-NCM (High-Rate USB)" },
+  { id: "gsi.ecm", label: "ECM", hint: "Joins the LAN. For Linux and macOS" },
+  { id: "gsi.rndis", label: "RNDIS", hint: "Joins the LAN. For Windows" },
+  { id: "gsi.mbim", label: "MBIM", hint: "Not part of the LAN: the computer uses the modem itself" },
 ];
 
 function ussdTone(state: string | undefined): PillTone {
-  if (state === "awaiting_reply") return "warn";
+  if (state === "awaiting_reply" || state === "waiting") return "warn";
   if (state === "completed") return "good";
   if (state === "timed_out") return "bad";
   return "neutral";
@@ -40,7 +39,7 @@ export function SiliconToolsPanel() {
   const ussdQ = useQuery({
     queryKey: ["cellular-ussd"],
     queryFn: getUssdStatus,
-    refetchInterval: (q) => (q.state.data?.awaitingReply ? 2_000 : 15_000),
+    refetchInterval: (q) => (q.state.data?.expiresInSecs != null ? 2_000 : 15_000),
   });
 
   const usbQ = useQuery({
@@ -51,6 +50,7 @@ export function SiliconToolsPanel() {
 
   const ussd = ussdQ.data;
   const usb = usbQ.data?.usbGadget ?? usbQ.data;
+  const waiting = ussd?.state === "waiting";
 
   useEffect(() => {
     if (usb?.activeMode && !selectedMode) {
@@ -122,9 +122,9 @@ export function SiliconToolsPanel() {
         badge={
           <div className="flex items-center gap-1.5">
             <StatusPill tone={ussdTone(ussd?.state)} dot mono>
-              {(ussd?.state ?? "idle").replace("_", " ")}
+              {waiting ? "waiting for the network" : (ussd?.state ?? "idle").replace("_", " ")}
             </StatusPill>
-            {ussd?.awaitingReply && ussd.expiresInSecs != null && (
+            {ussd?.expiresInSecs != null && (
               <StatusPill tone="warn" mono>
                 <span className="tabular">{ussd.expiresInSecs}s</span>
               </StatusPill>
@@ -160,7 +160,7 @@ export function SiliconToolsPanel() {
           </div>
           <button
             type="submit"
-            disabled={ussdBusy || !ussdCode.trim()}
+            disabled={ussdBusy || waiting || !ussdCode.trim()}
             className="og-btn og-btn-primary og-btn-sm"
           >
             <Send className="h-3.5 w-3.5" aria-hidden />
@@ -250,7 +250,7 @@ export function SiliconToolsPanel() {
           <MetricTile label="Mode at start" value={usb?.configuredMode || usb?.activeMode || NO_DATA} mono />
         </div>
 
-        <div role="group" aria-label="USB network mode" className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+        <div role="group" aria-label="USB network mode" className="grid grid-cols-1 gap-2 sm:grid-cols-3">
           {USB_MODES.map((m) => {
             const supported = supportedSet.has(m.id);
             const active = targetMode === m.id;

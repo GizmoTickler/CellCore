@@ -319,7 +319,7 @@ export const sysadminRoutes = {
       activeFunctions: ["gsi.ecm", "ffs.diag", "gser.0", "cser.dun.0", "ffs.adb"],
       availableFunctions: ["cser.dun.0", "ffs.adb", "ffs.diag", "gser.0", "gsi.ecm", "gsi.mbim", "gsi.rndis", "ncm.0"],
       activeMode: "gsi.ecm",
-      supportedModes: ["gsi.ecm", "gsi.mbim", "gsi.rndis", "ncm.0"],
+      supportedModes: ["gsi.ecm", "gsi.mbim", "gsi.rndis"],
       adbEnabled: true,
       preservedSlots: ["ffs.diag", "gser.0", "cser.dun.0", "ffs.adb"],
       configuredMode: "gsi.ecm",

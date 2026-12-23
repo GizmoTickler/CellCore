@@ -2205,7 +2205,11 @@ pub async fn get_clat() -> Response {
     }))
 }
 
-pub async fn put_clat(State(ctx): State<HttpCtx>, Json(cfg): Json<ClatConfig>) -> Response {
+pub async fn put_clat(State(ctx): State<HttpCtx>, Json(body): Json<serde_json::Value>) -> Response {
+    let cfg: ClatConfig = match crate::admin::whole_config::<ClatConfig, _>(&body, &[]) {
+        Ok(c) => c,
+        Err(e) => return bad(e),
+    };
     if let Err(e) = validate_clat_config(&cfg) {
         return bad(e);
     }

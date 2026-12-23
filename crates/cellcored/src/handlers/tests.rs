@@ -1540,7 +1540,7 @@ async fn wire_contracts_match_rust_handlers_and_request_structs() {
             let lan_json = resp_json(crate::dataplane::dhcp_lan::get_lan().await).await;
             assert_wire_contract("GET /api/v1/dataplane/lan", &lan_json, &contracts);
 
-            let fw_json = resp_json(crate::dataplane::firewall_nft::get_firewall().await).await;
+            let fw_json = resp_json(crate::dataplane::firewall_nft::get_firewall(State(ctx.clone())).await).await;
             assert_wire_contract("GET /api/v1/dataplane/firewall", &fw_json, &contracts);
 
             // 7. GET /api/v1/security/audit & /api/v1/cellular/capabilities

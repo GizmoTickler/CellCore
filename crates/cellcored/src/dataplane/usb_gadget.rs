@@ -1,7 +1,7 @@
 //! Dynamic ConfigFS USB3 gadget personality switcher (`/sys/kernel/config/usb_gadget/g1`).
 //!
 //! Switches ONLY the USB data-network function slot (`gsi.ecm`, `gsi.mbim`,
-//! `gsi.rndis`, `ncm.0`) while strictly preserving ADB, diagnostic, and serial/AT
+//! `gsi.rndis`) while strictly preserving ADB, diagnostic, and serial/AT
 //! slots (`ffs.adb`, `ffs.diag`, `gser.*`, `cser.dun.*`) and atomically rolling
 //! back the symlink + UDC bind on any error.
 
@@ -28,8 +28,13 @@ use crate::{
 const GADGET_ROOT: &str = "/sys/kernel/config/usb_gadget/g1";
 const SETTINGS_JSON_PATH: &str = "/etc/cellcore/settings.json";
 
-/// Operator-selectable USB3 data-network gadget personalities.
-pub const SWITCHABLE_MODES: [&str; 4] = ["gsi.ecm", "gsi.mbim", "gsi.rndis", "ncm.0"];
+/// Operator-selectable USB3 data-network gadget personalities. `ncm.0` exists on the RM551E
+/// but its kernel refuses to attach it: it reserves one interface number where NCM needs two
+/// (`cdc_network: can't bind, err -19`).
+pub const SWITCHABLE_MODES: [&str; 3] = ["gsi.ecm", "gsi.mbim", "gsi.rndis"];
+
+/// Where the network function goes when none is linked. The vendor's compositions use `f10`.
+const NETWORK_SLOT: &str = "f10";
 
 /// All recognized USB network-data functions that occupy the switchable network slot.
 const NETWORK_FUNCTIONS: [&str; 7] = [
@@ -158,13 +163,6 @@ pub fn inspect_usb_gadget() -> UsbGadgetStatus {
     }
 }
 
-fn build_replacement_target(orig_target: &Path, new_mode: &str) -> PathBuf {
-    match orig_target.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(new_mode),
-        _ => PathBuf::from(format!("../../functions/{new_mode}")),
-    }
-}
-
 fn switch_usb_gadget_mode_fs_inner<F>(mode: &str, mut write_udc: F) -> Result<UsbGadgetStatus, String>
 where
     F: FnMut(&Path, &str) -> Result<(), String>,
@@ -191,16 +189,19 @@ where
     }
 
     let cfg_dir = root.join("configs/c.1");
-    let symlinks = read_config_symlinks(&cfg_dir);
-    let Some((slot_path, orig_target, orig_fn)) = symlinks
+    let current = read_config_symlinks(&cfg_dir)
         .into_iter()
-        .find(|(_, _, fname)| is_network_function(fname) && !is_protected_recovery_function(fname))
-    else {
-        return Err("no switchable USB network function slot found in configs/c.1".into());
+        .find(|(_, _, fname)| is_network_function(fname) && !is_protected_recovery_function(fname));
+    let (slot_path, orig_fn) = match current {
+        Some((path, _, fname)) => (path, Some(fname)),
+        None => (cfg_dir.join(NETWORK_SLOT), None),
     };
+    if orig_fn.is_none() && fs::symlink_metadata(&slot_path).is_ok() {
+        return Err(format!("USB gadget slot {NETWORK_SLOT} is used by something else"));
+    }
 
     // Already active: avoid unnecessary UDC unbind/rebind disconnect.
-    if orig_fn == mode {
+    if orig_fn.as_deref() == Some(mode) {
         return Ok(inspect_usb_gadget());
     }
 
@@ -208,47 +209,41 @@ where
         .unwrap_or_default()
         .trim()
         .to_string();
-    let new_target = build_replacement_target(&orig_target, mode);
+    // ConfigFS looks the target up from this process's working directory, so the relative path
+    // it shows for a link cannot be used to make one.
+    let link = |function: &str| unix_fs::symlink(root.join("functions").join(function), &slot_path);
+    let was = orig_fn.as_deref().unwrap_or("no network");
+    let undo = |write_udc: &mut F, why: String| -> String {
+        let _ = fs::remove_file(&slot_path);
+        let relinked = orig_fn.as_deref().map_or(Ok(()), link).map_err(|e| e.to_string());
+        let rebound = if cur_udc.is_empty() {
+            Ok(())
+        } else {
+            write_udc(&udc_path, &format!("{cur_udc}\n"))
+        };
+        match relinked.and(rebound) {
+            Ok(()) => format!("{why} (rolled back to {was})"),
+            Err(e) => format!("{why}, and going back to {was} failed too: {e}"),
+        }
+    };
 
     // 1. Unbind UDC (only if currently bound).
     if !cur_udc.is_empty() {
-        write_udc(&udc_path, "")
+        write_udc(&udc_path, "\n")
             .map_err(|e| format!("failed to unbind USB UDC before switch: {e}"))?;
     }
 
     // 2. Replace ONLY the network function symlink (never touch ffs.adb/ffs.diag/gser.*/cser.dun.*).
-    let swap_res = (|| -> Result<(), String> {
-        fs::remove_file(&slot_path)
-            .map_err(|e| format!("remove network slot {}: {e}", slot_path.display()))?;
-        unix_fs::symlink(&new_target, &slot_path).map_err(|e| {
-            format!(
-                "link {} -> {}: {e}",
-                slot_path.display(),
-                new_target.display()
-            )
-        })?;
-        Ok(())
-    })();
-
-    if let Err(swap_err) = swap_res {
-        let _ = fs::remove_file(&slot_path);
-        let _ = unix_fs::symlink(&orig_target, &slot_path);
-        if !cur_udc.is_empty() {
-            let _ = write_udc(&udc_path, &format!("{cur_udc}\n"));
-        }
-        return Err(format!("USB gadget switch failed (rolled back to {orig_fn}): {swap_err}"));
+    let swapped = if orig_fn.is_some() { fs::remove_file(&slot_path) } else { Ok(()) }.and_then(|()| link(mode));
+    if let Err(e) = swapped {
+        return Err(undo(&mut write_udc, format!("USB mode {mode} could not be set: {e}")));
     }
 
-    // 3. Rebind UDC; on failure roll back the symlink and rebind original personality.
+    // 3. Rebind UDC; on failure put the previous network function back.
     if !cur_udc.is_empty()
-        && let Err(rebind_err) = write_udc(&udc_path, &format!("{cur_udc}\n"))
+        && let Err(e) = write_udc(&udc_path, &format!("{cur_udc}\n"))
     {
-        let _ = fs::remove_file(&slot_path);
-        let _ = unix_fs::symlink(&orig_target, &slot_path);
-        let _ = write_udc(&udc_path, &format!("{cur_udc}\n"));
-        return Err(format!(
-            "USB UDC rebind failed for {mode} (rolled back to {orig_fn}): {rebind_err}"
-        ));
+        return Err(undo(&mut write_udc, format!("the USB controller did not accept {mode}: {e}")));
     }
 
     // Sanity check: confirm the slot now points to the requested mode.
@@ -411,7 +406,7 @@ mod tests {
             assert!(st0.adb_enabled);
             assert_eq!(
                 st0.supported_modes,
-                vec!["gsi.ecm", "gsi.mbim", "gsi.rndis", "ncm.0"]
+                vec!["gsi.ecm", "gsi.mbim", "gsi.rndis"]
             );
             assert_eq!(
                 st0.preserved_slots,
@@ -427,10 +422,9 @@ mod tests {
                 st1.preserved_slots,
                 vec!["ffs.diag", "gser.0", "cser.dun.0", "ffs.adb"]
             );
-            assert_eq!(
-                fs::read_link(cfg.join("f1")).unwrap(),
-                PathBuf::from("../../../../usb_gadget/g1/functions/gsi.mbim")
-            );
+            // ConfigFS only takes a full path here, unlike an ordinary folder.
+            let functions = sbx.root.join("sys/kernel/config/usb_gadget/g1/functions");
+            assert_eq!(fs::read_link(cfg.join("f1")).unwrap(), functions.join("gsi.mbim"));
             // Every preserved recovery/serial symlink is completely untouched.
             for (slot, func) in [
                 ("f2", "ffs.diag"),
@@ -444,12 +438,16 @@ mod tests {
                 );
             }
 
-            // Switch gsi.mbim -> ncm.0
-            let st2 = switch_usb_gadget_mode_fs("ncm.0").unwrap();
-            assert_eq!(st2.active_mode, "ncm.0");
+            // A gadget that lost its network function gets one again.
+            fs::remove_file(cfg.join("f1")).unwrap();
+            assert_eq!(inspect_usb_gadget().active_mode, "unknown");
+            let st2 = switch_usb_gadget_mode_fs("gsi.ecm").unwrap();
+            assert_eq!(st2.active_mode, "gsi.ecm");
             assert!(st2.adb_enabled);
+            assert_eq!(fs::read_link(cfg.join("f10")).unwrap(), functions.join("gsi.ecm"));
 
             // Reject unknown or non-switchable mode without touching anything
+            assert!(switch_usb_gadget_mode_fs("ncm.0").is_err());
             assert!(switch_usb_gadget_mode_fs("ffs.adb").is_err());
             assert!(switch_usb_gadget_mode_fs("gsi.bogus").is_err());
         });
@@ -482,7 +480,7 @@ mod tests {
             assert!(st.adb_enabled, "ffs.adb must remain intact");
             assert_eq!(
                 fs::read_link(cfg.join("f1")).unwrap(),
-                PathBuf::from("../../../../usb_gadget/g1/functions/gsi.ecm")
+                sbx.root.join("sys/kernel/config/usb_gadget/g1/functions/gsi.ecm")
             );
         });
     }

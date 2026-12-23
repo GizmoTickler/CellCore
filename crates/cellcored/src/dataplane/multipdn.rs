@@ -1125,8 +1125,12 @@ pub async fn get_slices() -> Response {
 
 pub async fn put_slices(
     State(ctx): State<HttpCtx>,
-    Json(cfg): Json<PdnSlicesConfig>,
+    Json(body): Json<serde_json::Value>,
 ) -> Response {
+    let cfg: PdnSlicesConfig = match crate::admin::whole_config::<PdnSlicesConfig, _>(&body, &[]) {
+        Ok(c) => c,
+        Err(e) => return bad(e),
+    };
     if let Err(e) = validate_slices_config(&cfg).and_then(|()| validate_for_this_gateway(&cfg)) {
         return bad(e);
     }

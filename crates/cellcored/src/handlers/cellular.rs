@@ -274,21 +274,15 @@ pub async fn post_modem_imei(
             ctx.app.push_daemon_log("IMEI updated via authenticated session [REDACTED]");
             ctx.app.secrets.write().await.imei = imei;
             if body.apply_now {
-                // a radio power cycle: not in the middle of a radio change
-                let _radio = crate::radio::lock(&ctx.app).await;
-                let _ = ctx.app.smd.exec("AT+CFUN=0", Priority::Interactive, Duration::from_secs(10)).await;
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                if !crate::telemetry::ensure_cfun_one_with_retries(&ctx.app, Duration::from_secs(12)).await {
-                    return err_resp(
-                        StatusCode::BAD_GATEWAY,
-                        "The IMEI was written, but the radio did not come back on. Restart the gateway",
-                    );
-                }
+                // The modem reads its identity when it starts; switching the radio off and on
+                // is not a start.
+                super::system::restart_gateway(&ctx.app, "IMEI change").await;
+            } else {
+                refresh_modem_snapshot(&ctx.app, Priority::Interactive, false).await;
             }
-            refresh_modem_snapshot(&ctx.app, Priority::Interactive, false).await;
             Json(serde_json::json!({
                 "status": "success",
-                "message": if body.apply_now { "IMEI updated and radio restarted" } else { "IMEI written to modem NVRAM" },
+                "message": if body.apply_now { "IMEI written; the gateway restarts now" } else { "IMEI written; the modem uses it after the next restart" },
             }))
             .into_response()
         }

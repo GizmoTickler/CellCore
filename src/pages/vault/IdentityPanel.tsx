@@ -108,7 +108,7 @@ export function IdentityPanel({ open }: { open: boolean }) {
           <TextField label="New IMEI" inputMode="numeric" value={imei} onChange={setImei} error={imei && !/^\d{15}$/.test(imei.trim()) ? "An IMEI has 15 digits." : null} />
           <TextField label="Administrator password" type="password" autoComplete="off" value={imeiPw} onChange={setImeiPw} />
         </div>
-        <Check label="Restart the radio now" hint="The link drops for a few seconds. Otherwise the new IMEI is used after the next restart." checked={applyNow} onChange={setApplyNow} />
+        <Check label="Restart the gateway now" hint="About 90 seconds without a connection. The modem uses the new IMEI only after a restart." checked={applyNow} onChange={setApplyNow} />
         {confirming ? (
           <PhraseConfirm
             phrase="WRITE-IMEI"
@@ -118,7 +118,7 @@ export function IdentityPanel({ open }: { open: boolean }) {
             onCancel={() => setConfirming(false)}
             onConfirm={() =>
               void act("imei", () => setModemImei({ imei: imei.trim(), password: imeiPw, applyNow }), {
-                ok: "IMEI written",
+                ok: applyNow ? "IMEI written, the gateway restarts" : "IMEI written, used after the next restart",
                 fail: "IMEI change failed",
               }).then((ok) => {
                 setConfirming(false);

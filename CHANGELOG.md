@@ -9,7 +9,7 @@
 - **Clock (`timesync.rs`):** CellCore sets the clock itself. OpenWrt's time service starts in a sandbox this modem's kernel cannot create, so it never ran, and time servers saved in the console were not used. Up to eight servers are asked and one that disagrees with the rest is outvoted. The page shows the last check and how far the clock was off; metrics `cellcore_clock_synced` and `cellcore_clock_offset_seconds`. "Offer the time to the local network" works. A time service installed by the owner, such as `chronyd`, keeps the clock and is named on the page.
 - **Host name:** stays after a reboot.
 - **Firewall switches that did nothing (`dataplane/firewall_nft.rs`):** "Allow SSH from the LAN" and "Share the IPv6 prefix" now close what they say. The segment size limit covers tunnels too, LAN traffic sent through WARP gets its address translated, and devices that use this gateway as a Tailscale exit node or WireGuard gateway reach the internet.
-- **DMZ host:** one setting, on the Firewall page. Set under "Data connection" it was lost at the next firewall change.
+- **DMZ host:** one setting, on the Firewall page, where it is now visible without opening more settings. Set under "Data connection" it was lost at the next firewall change. The page warns when the carrier's IPv4 address is private: nothing on the internet can then reach a DMZ host or a port forward.
 - **Firewall trial:** a restart in the middle undoes it, a second change goes back to where the first began, and forwards or rules added meanwhile stay. `commitConfirm` works as documented. "Keep" after the time ran out says so.
 - **New LAN address:** the console answers there at once, next to the old one. Changed or disabled static routes leave the routing table, a route that could not be used is reported, and a reservation needs a free address inside the network.
 - **Settings that could not be written to flash** are reported instead of "saved". TTL rewriting turned off stays off in a backup.
@@ -24,7 +24,7 @@
 - **LinkWatch:** with few recovery attempts set, the slow tries go on to the later steps, SIM failover included. The return to the preferred SIM happens only with SIM failover on, so a SIM chosen by hand stays. The page warns when nothing would be recovered.
 - **Scheduled restart put off by a failover:** shown on the Failover page, and dropped when the schedule is turned off.
 - **Latency history:** 1 hour, 12 hours and 24 hours show the whole time they name.
-- **Smaller ones:** messages the network delivers directly can be deleted, clearing data usage allows its warnings again, a radio that does not come back after an IMEI change is reported, and a modem that does not answer is no longer shown as an empty list.
+- **Smaller ones:** messages the network delivers directly can be deleted, clearing data usage allows its warnings again, and a modem that does not answer is no longer shown as an empty list.
 - **Alerts that could not leave,** mostly because the link they report on was down, are kept for a day and sent when it is back (at most 20). A new CellCore version is announced once. The page warns when alerts are on with nowhere to go, when the mail program is missing, and when text messages are not looked for. A mail account and its password can be removed. The sample file the mail program brings no longer counts as an account.
 - **Units:** distances follow the chosen unit, and Fahrenheit applies to every temperature.
 - **Theme:** the button also goes back to the theme of the device. **Search (`⌘K`)** finds the Vault pages and says when nothing matches. Links into the Vault work every time and open the right tab.
@@ -58,6 +58,15 @@
 - **IPv4 translation "Auto"** stays off in passthrough when the carrier gives IPv4.
 - **"Lock the USB port"** says when the port is still active.
 - **Download limit while data flows:** no longer worked out from a modulation reading taken while the link was idle, and never shown below the speed the link carries at that moment.
+- **USB network mode (`dataplane/usb_gadget.rs`):** switching works. Every switch failed on the real modem, and going back failed too, which left USB without a network until the next restart. ECM and RNDIS join the LAN; MBIM gives the computer the modem itself. NCM is no longer offered: this modem's kernel cannot attach it.
+- **Carrier configurations (MBN):** all of them are listed. The modem names 25 at a time and CellCore never asked for the rest, so seven were missing and could not be chosen.
+- **SAR reset** is stored in the modem. A saved backoff step used to return with the next restart.
+- **IMEI:** the restart offered after a change is one of the gateway, since the modem reads its identity when it starts.
+- **USSD:** while the network has not answered, the page says so. The next code used to go out as a reply to a menu that was not there.
+- **Tunnel servers with IPv4 and IPv6 addresses:** WARP and WireGuard use one this gateway has a route to.
+- **Antenna Aim sound on iPhones:** starts in the tap, plays with the mute switch on, and comes back after a call. **gNB number:** outside T-Mobile US the 22-bit reading is shown as well.
+- **API:** requests that replace a whole configuration (`PUT` on `/api/v1/dataplane/firewall`, `lan`, `clat`, `shaper` and `slices`) are refused when a setting is missing or unknown. They used to put everything not named back to its default.
+- **After an update from a file,** the next update from the feed removes the web files it replaces.
 
 ## 6.1.1 — A Realistic Download Limit
 

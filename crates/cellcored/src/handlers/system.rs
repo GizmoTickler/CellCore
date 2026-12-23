@@ -300,14 +300,19 @@ pub fn build_msmtprc(sender: &str, password: &str) -> Result<String, String> {
 }
 
 pub async fn post_reboot(State(ctx): State<HttpCtx>) -> Response {
-    crate::obs::set_boot_reason("reboot from the web UI");
-    crate::telemetry::flush_persistent_state(&ctx.app).await;
+    restart_gateway(&ctx.app, "reboot from the web UI").await;
+    Json(serde_json::json!({ "status": "rebooting" })).into_response()
+}
+
+/// Restart the gateway a moment from now, so that the caller's answer still gets out.
+pub(super) async fn restart_gateway(app: &crate::state::AppState, reason: &str) {
+    crate::obs::set_boot_reason(reason);
+    crate::telemetry::flush_persistent_state(app).await;
     tokio::spawn(async {
         let _ = run_cmd("sync", &[], Duration::from_secs(3)).await;
         tokio::time::sleep(Duration::from_secs(1)).await;
         let _ = run_cmd("/sbin/reboot", &[], Duration::from_secs(3)).await;
     });
-    Json(serde_json::json!({ "status": "rebooting" })).into_response()
 }
 
 pub async fn get_ota(State(ctx): State<HttpCtx>) -> Response {

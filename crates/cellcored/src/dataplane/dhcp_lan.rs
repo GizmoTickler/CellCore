@@ -2028,7 +2028,11 @@ pub async fn get_lan() -> Response {
     }))
 }
 
-pub async fn put_lan(State(ctx): State<HttpCtx>, Json(mut cfg): Json<NetworkConfig>) -> Response {
+pub async fn put_lan(State(ctx): State<HttpCtx>, Json(body): Json<serde_json::Value>) -> Response {
+    let mut cfg: NetworkConfig = match crate::admin::whole_config::<NetworkConfig, _>(&body, &[]) {
+        Ok(c) => c,
+        Err(e) => return bad(e),
+    };
     if let Err(e) = validate_network_config(&cfg) {
         return bad(e);
     }

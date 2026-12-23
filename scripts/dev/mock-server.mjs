@@ -732,7 +732,7 @@ export function createMockServer({ dist = join(ROOT, "dist"), quiet = true } = {
         if (req.method === "PUT") {
           const body = await readBody(req);
           const mode = String(body.mode ?? "").trim();
-          const allowed = ["gsi.ecm", "gsi.mbim", "gsi.rndis", "ncm.0"];
+          const allowed = ["gsi.ecm", "gsi.mbim", "gsi.rndis"];
           if (!allowed.includes(mode)) {
             return json(res, 400, { status: "error", error: `mode must be one of ${allowed.join(", ")}` });
           }

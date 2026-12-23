@@ -147,7 +147,7 @@ export interface UssdStatusResponse {
   status: string;
   supported: boolean;
   serviceAvailable: boolean;
-  state: "idle" | "awaiting_reply" | "completed" | "timed_out" | "cancelled" | string;
+  state: "idle" | "waiting" | "awaiting_reply" | "completed" | "timed_out" | "cancelled" | string;
   awaitingReply: boolean;
   lastResponse?: string;
   notificationType?: string;

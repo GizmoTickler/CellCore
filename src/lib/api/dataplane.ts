@@ -98,6 +98,9 @@ export interface FirewallResponse {
     ipptActive: boolean;
     ipaOffloadActive: boolean;
     softwareFlowtableActive: boolean;
+    /** The IPv4 address the carrier gave, and whether the internet can reach it. */
+    wanIpv4?: string | null;
+    wanIpv4Public?: boolean | null;
   };
   revert: FirewallRevertStatus;
 }

@@ -43,6 +43,8 @@ pub const USSD_DCS_UCS2: u8 = 0x03;
 /// Strict active interactive USSD session timeout (seconds).
 pub const USSD_SESSION_TIMEOUT_SECS: u64 = 60;
 
+const STILL_WAITING: &str = "The network has not answered the last code yet. Wait for it, or cancel it first";
+
 const QMI_RPC_TIMEOUT: Duration = Duration::from_secs(12);
 const IND_WAIT_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_HISTORY_ENTRIES: usize = 24;
@@ -54,6 +56,9 @@ const MAX_UCS2_USSD_BYTES: usize = 160;
 pub enum UssdSessionState {
     #[default]
     Idle,
+    /// Sent; the network has not answered yet.
+    Waiting,
+    /// The network shows a menu and waits for a choice.
     AwaitingReply,
     Completed,
     TimedOut,
@@ -312,9 +317,13 @@ impl UssdSession {
         });
     }
 
+    fn is_open(&self) -> bool {
+        matches!(self.state, UssdSessionState::Waiting | UssdSessionState::AwaitingReply)
+    }
+
     /// Enforce strict 60-second active-session timeout guard.
     fn expire_if_stale(&mut self, now_mono: Instant, now_wall: u64) -> bool {
-        if self.state == UssdSessionState::AwaitingReply
+        if self.is_open()
             && let Some(last) = self.last_activity
             && now_mono.saturating_duration_since(last) >= Duration::from_secs(USSD_SESSION_TIMEOUT_SECS)
         {
@@ -334,7 +343,7 @@ impl UssdSession {
     }
 
     fn expires_in_secs(&self, now_mono: Instant) -> Option<u64> {
-        if self.state != UssdSessionState::AwaitingReply {
+        if !self.is_open() {
             return None;
         }
         let elapsed = self
@@ -345,7 +354,7 @@ impl UssdSession {
     }
 
     fn record_outgoing(&mut self, code: &str, now_mono: Instant, now_wall: u64) {
-        self.state = UssdSessionState::AwaitingReply;
+        self.state = UssdSessionState::Waiting;
         self.last_activity = Some(now_mono);
         self.updated_at = now_wall;
         self.push_history("outbound", code.to_string(), None, now_wall);
@@ -380,7 +389,7 @@ impl UssdSession {
     }
 
     fn apply_release(&mut self, now_wall: u64) {
-        if self.state == UssdSessionState::AwaitingReply {
+        if self.is_open() {
             self.state = UssdSessionState::Completed;
             self.last_activity = None;
             self.updated_at = now_wall;
@@ -526,6 +535,9 @@ pub async fn ussd_send(code: &str) -> Result<UssdStatusResponse, String> {
     {
         let mut s = h.session.write().await;
         s.expire_if_stale(Instant::now(), now_secs());
+        if s.state == UssdSessionState::Waiting {
+            return Err(STILL_WAITING.into());
+        }
         s.record_outgoing(&clean, Instant::now(), now_secs());
     }
 
@@ -658,7 +670,7 @@ pub async fn post_ussd(State(ctx): State<HttpCtx>, Json(req): Json<PostUssdReq>)
                 || e.contains("Unsupported USSD action")
             {
                 StatusCode::BAD_REQUEST
-            } else if e.contains("No active interactive USSD session") {
+            } else if e.contains("No active interactive USSD session") || e == STILL_WAITING {
                 StatusCode::CONFLICT
             } else {
                 StatusCode::BAD_GATEWAY
@@ -782,6 +794,10 @@ mod tests {
         let t0 = Instant::now();
         let mut s = UssdSession::default();
         s.record_outgoing("*932#", t0, 1_750_000_000);
+        // A slow network: the code is out, but there is no menu to reply to.
+        assert!(!s.snapshot_response(true, t0 + Duration::from_secs(20), 1_750_000_000).awaiting_reply);
+        assert_eq!(s.state, UssdSessionState::Waiting);
+        assert_eq!(s.expires_in_secs(t0 + Duration::from_secs(20)), Some(40));
         s.apply_indication(
             UssdIndication {
                 notification_type: UssdNotificationType::FurtherActionRequired,

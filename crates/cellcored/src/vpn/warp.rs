@@ -902,15 +902,14 @@ pub fn build_wg_config(st: &WarpState, p: &WgProfile) -> Result<WarpWgConfig, St
     })
 }
 
-async fn resolve_warp_endpoint(host: &str, port: u16) -> Result<SocketAddr, String> {
+async fn resolve_warp_endpoint(host: &str, port: u16, fwmark: u32) -> Result<SocketAddr, String> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(SocketAddr::new(ip, port));
     }
-    let mut addrs = tokio::net::lookup_host((host, port))
+    let addrs = tokio::net::lookup_host((host, port))
         .await
         .map_err(|e| format!("resolve WARP endpoint {host}:{port}: {e}"))?;
-    addrs
-        .next()
+    super::first_reachable(addrs, fwmark)
         .ok_or_else(|| format!("WARP endpoint {host}:{port} resolved to no addresses"))
 }
 
@@ -983,7 +982,7 @@ async fn apply_wg_interface_up(cfg: &WarpWgConfig) -> Result<(), String> {
         .map_err(|e| redact(&format!("invalid WARP private key: {e}"), &[&cfg.private_key]))?;
     let peer_pub = key_from_base64(&cfg.peer_public_key)
         .map_err(|e| format!("invalid WARP peer public key: {e}"))?;
-    let endpoint = resolve_warp_endpoint(&cfg.endpoint_host, cfg.endpoint_port).await?;
+    let endpoint = resolve_warp_endpoint(&cfg.endpoint_host, cfg.endpoint_port, cfg.fwmark).await?;
     let v4 = WgAllowedIp::parse_cidr(&cfg.address_v4)?;
     let v6 = match cfg.address_v6.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => Some(WgAllowedIp::parse_cidr(raw)?),

@@ -549,8 +549,12 @@ pub async fn get_shaper() -> Response {
 
 pub async fn put_shaper(
     State(ctx): State<HttpCtx>,
-    Json(cfg): Json<UlShaperConfig>,
+    Json(body): Json<serde_json::Value>,
 ) -> Response {
+    let cfg: UlShaperConfig = match crate::admin::whole_config::<UlShaperConfig, _>(&body, &[]) {
+        Ok(c) => c,
+        Err(e) => return bad(e),
+    };
     if let Err(e) = validate_ul_shaper_config(&cfg) {
         return bad(e);
     }

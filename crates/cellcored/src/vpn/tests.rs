@@ -17,7 +17,7 @@ use axum::{
     http::{Method, Request, StatusCode, header},
 };
 
-use super::{Paths, policy, set_paths};
+use super::{Paths, first_reachable, has_route, policy, set_paths};
 use crate::{
     admin::exec::BIN_OVERRIDE,
     auth::{AuthStore, now_secs},
@@ -966,4 +966,17 @@ async fn tailscale_service_stop_waits_for_async_procd_exit() {
     let (s, v) = e.call(Method::POST, "/api/v1/vpn/tailscale/service", r#"{"action":"stop"}"#).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["running"], false);
+}
+
+#[test]
+fn a_tunnel_server_is_reached_over_the_protocol_there_is_a_route_for() {
+    let local: SocketAddr = "127.0.0.1:2408".parse().unwrap();
+    // A documentation address: no route on a machine without IPv6.
+    let nowhere: SocketAddr = "[2001:db8:ffff::1]:2408".parse().unwrap();
+    if !has_route(nowhere, 0) {
+        assert_eq!(first_reachable([nowhere, local].into_iter(), 0), Some(local));
+    }
+    assert_eq!(first_reachable([local, nowhere].into_iter(), 0), Some(local));
+    assert_eq!(first_reachable([nowhere].into_iter(), 0), Some(nowhere), "better a try than nothing");
+    assert_eq!(first_reachable(std::iter::empty(), 0), None);
 }

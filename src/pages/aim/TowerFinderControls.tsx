@@ -132,6 +132,10 @@ export function TowerFinderControls({
             <div className="tabular font-semibold text-ink">
               {isNr ? serving?.gnbId ?? NO_DATA : serving?.enbId ?? NO_DATA}
             </div>
+            {/* The carrier picks the length and the phone side is not told. T-Mobile US uses 24 bits. */}
+            {isNr && serving?.gnbId22 != null && `${serving.mcc}-${serving.mnc}` !== "310-260" && (
+              <div className="tabular text-[10px] text-muted">or {serving.gnbId22} (22b)</div>
+            )}
           </div>
           <div>
             <div className="text-[10px] uppercase text-muted">Sector</div>

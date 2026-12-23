@@ -112,10 +112,22 @@ export function FirewallPanel() {
             }
           >
             {SWITCHES.map(([k, label]) => <CheckField key={k} label={label} checked={v[k]} onChange={(on) => set({ [k]: on })} />)}
+            <TextField
+              label="DMZ host IPv4"
+              value={v.dmzIp}
+              onChange={(dmzIp) => set({ dmzIp })}
+              placeholder="192.168.1.2"
+              hint={v.dmzIp.trim() ? "Gets everything from the internet that no port forward takes, SSH included" : "Off. A host entered here gets everything from the internet that no port forward takes"}
+              className="sm:max-w-md"
+            />
+            {rt?.wanIpv4Public === false && (v.dmzIp.trim() || stored.portForwards.some((p) => p.enabled)) && (
+              <p className="rounded-xl border border-warn/40 bg-warn-soft p-2.5 text-warn-ink">
+                The carrier gave this gateway the private address {rt.wanIpv4}. Nothing on the internet can reach a DMZ host or a port forward over IPv4 through it. For IPv6, add a firewall rule for the device instead.
+              </p>
+            )}
             <Disclosure title="More firewall settings">
               {MORE_SWITCHES.map(([k, label, hint]) => <CheckField key={k} label={label} hint={hint} checked={v[k]} onChange={(on) => set({ [k]: on })} />)}
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-                <TextField label="DMZ host IPv4" value={v.dmzIp} onChange={(dmzIp) => set({ dmzIp })} placeholder="192.168.1.2" hint="Empty turns it off" />
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                 <TextField label="SSH port" value={v.sshPort} onChange={(sshPort) => set({ sshPort })} error={portError} numeric />
                 <SelectField label="Offload" value={v.hwOffloadMode} onChange={(hwOffloadMode) => set({ hwOffloadMode })} options={v.hwOffloadMode === "none" ? [...OFFLOAD, ["none", "Hardware only (none)"]] : OFFLOAD} hint="The modem runs its hardware offload by itself" />
               </div>
