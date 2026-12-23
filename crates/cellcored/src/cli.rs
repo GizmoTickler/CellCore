@@ -719,11 +719,11 @@ fn validate_domain_args(command: &str, args: &[String]) -> Result<(), String> {
             if let Some(act) = first
                 && !matches!(
                     act,
-                    "status" | "list" | "download" | "enable" | "disable" | "nickname" | "delete"
+                    "status" | "list" | "download" | "enable" | "disable" | "nickname" | "delete" | "notifications"
                 )
             {
                 return Err(format!(
-                    "unknown esim action: {act} (expected status|list|download|enable|disable|nickname|delete)"
+                    "unknown esim action: {act} (expected status|list|download|enable|disable|nickname|delete|notifications)"
                 ));
             }
         }
@@ -1634,7 +1634,7 @@ fn run_esim_cmd(args: &[String], json: bool) -> i32 {
                     confirmation_code,
                     slot,
                 },
-                Duration::from_secs(60),
+                Duration::from_secs(180),
                 json,
             )
         }
@@ -1679,10 +1679,13 @@ fn run_esim_cmd(args: &[String], json: bool) -> i32 {
             };
             call_domain_ipc(&IpcRequest::EsimDelete { iccid, slot }, IPC_ACTION_TIMEOUT, json)
         }
+        "notifications" => {
+            call_domain_ipc(&IpcRequest::EsimNotifications { slot }, Duration::from_secs(60), json)
+        }
         _ => {
             emit_cli_error(
                 json,
-                "Usage: cellctl esim <status|list|download|enable|disable|nickname|delete> [--slot 1|2] [--json]",
+                "Usage: cellctl esim <status|list|download|enable|disable|nickname|delete|notifications> [--slot 1|2] [--json]",
             );
             2
         }

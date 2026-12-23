@@ -474,6 +474,11 @@ pub enum IpcRequest {
         #[serde(default)]
         slot: Option<u8>,
     },
+    /// Send the notices the carriers wait for (`cellctl esim notifications`).
+    EsimNotifications {
+        #[serde(default)]
+        slot: Option<u8>,
+    },
     /// Query native QMI_LOC GNSS status and cached fix (`cellctl gnss status`).
     GnssStatus,
     /// Enable or disable native QMI_LOC GNSS receiver (`cellctl gnss enable|disable`).
@@ -1217,7 +1222,8 @@ pub(crate) async fn dispatch_ipc(
                 confirmation_code,
                 slot,
             };
-            match crate::esim::esim_download(req).await {
+            let imei = Some(state.secrets.read().await.imei.clone()).filter(|i| !i.is_empty());
+            match crate::esim::esim_download_with_imei(req, imei.as_deref()).await {
                 Ok(resp) => {
                     state.audit.event(
                         "ipc",
@@ -1237,7 +1243,7 @@ pub(crate) async fn dispatch_ipc(
             };
             match crate::esim::esim_enable(req).await {
                 Ok(resp) => {
-                    crate::handlers::post_sim_slot(&state).await;
+                    crate::esim::after_profile_switch(&state, resp.slot).await;
                     state.audit.event(
                         "ipc",
                         "esim/enable",
@@ -1256,7 +1262,7 @@ pub(crate) async fn dispatch_ipc(
             };
             match crate::esim::esim_disable(req).await {
                 Ok(resp) => {
-                    crate::handlers::post_sim_slot(&state).await;
+                    crate::esim::after_profile_switch(&state, resp.slot).await;
                     state.audit.event(
                         "ipc",
                         "esim/disable",
@@ -1287,6 +1293,17 @@ pub(crate) async fn dispatch_ipc(
                     "ipc",
                     "esim/delete",
                     format!("Deleted eSIM profile {} on slot {} via cellctl", resp.iccid, resp.slot),
+                );
+                ok_json(&resp)
+            }
+            Err(e) => err_ipc(e.to_string()),
+        },
+        IpcRequest::EsimNotifications { slot } => match crate::esim::esim_send_notifications(slot).await {
+            Ok(resp) => {
+                state.audit.event(
+                    "ipc",
+                    "esim/notifications",
+                    format!("Sent {} carrier notice(s) from slot {} via cellctl", resp.flushed, resp.slot),
                 );
                 ok_json(&resp)
             }
@@ -3053,6 +3070,7 @@ lte_rsrq_db=\nnr_band=n41\nnr_rsrp_dbm=-101\nnr_sinr_db=9\nnr_rsrq_db=-11\n"
                 "esim-nickname",
             ),
             (IpcRequest::EsimDelete { iccid: "8901260000000000001".into(), slot: None }, "esim-delete"),
+            (IpcRequest::EsimNotifications { slot: None }, "esim-notifications"),
             (IpcRequest::GnssStatus, "gnss-status"),
             (IpcRequest::GnssSet { enabled: true, auto_sync: Some(true) }, "gnss-set"),
             (IpcRequest::UssdStatus, "ussd-status"),

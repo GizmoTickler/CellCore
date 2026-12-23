@@ -202,7 +202,16 @@ pub fn decode_bcd_iccid(raw: &[u8]) -> String {
     out
 }
 
-fn slot_state_str(v: u8) -> &'static str {
+/// `QmiUimPhysicalCardState`: not the numbering of `card_state_str`.
+fn physical_card_state_str(v: u32) -> &'static str {
+    match v {
+        1 => "absent",
+        2 => "present",
+        _ => "unknown",
+    }
+}
+
+fn slot_state_str(v: u32) -> &'static str {
     match v {
         0 => "inactive",
         1 => "active",
@@ -210,112 +219,81 @@ fn slot_state_str(v: u8) -> &'static str {
     }
 }
 
-/// Parse `QMI_UIM_GET_SLOTS_STATUS` (`0x0047`) response TLVs:
-/// - TLV `0x10`: physical slots status `[num_slots: u8, (physical_card_status: u8, physical_slot_status: u8, logical_slot: u8, iccid_len: u8, iccid[iccid_len])*]`
-/// - TLV `0x11`: extended slot info (optional, eUICC flag per slot)
-/// - TLV `0x12`: ATR list (optional, `[num_slots: u8, (atr_len: u8, atr[atr_len])*]`)
-/// - TLV `0x13`: EID list (optional, `[num_slots: u8, (eid_len: u8, eid[eid_len])*]`)
+/// Reads the counted lists of `QMI_UIM_GET_SLOTS_STATUS`; `None` once the data runs out.
+struct Fields<'a>(&'a [u8]);
+
+impl<'a> Fields<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let (head, tail) = self.0.split_at_checked(n)?;
+        self.0 = tail;
+        Some(head)
+    }
+
+    fn u8(&mut self) -> Option<u8> {
+        self.take(1).map(|b| b[0])
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        self.take(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    /// Bytes with a one-byte length in front.
+    fn bytes(&mut self) -> Option<&'a [u8]> {
+        let n = self.u8()?;
+        self.take(usize::from(n))
+    }
+}
+
+/// Parse `QMI_UIM_GET_SLOTS_STATUS` (`0x0047`) response TLVs, each a counted list with one
+/// entry per physical slot (layout as in libqmi, checked against a live RM551E-GL):
+/// - `0x10`: `card_state: u32, slot_state: u32, logical_slot: u8, iccid: len8 + bytes`
+/// - `0x11` (optional): `card_protocol: u32, applications: u8, atr: len8 + bytes, is_euicc: u8`
+/// - `0x12` (optional): `eid: len8 + bytes`
 pub fn parse_slots_status_tlvs(tlvs: &[(u8, Vec<u8>)]) -> Result<Vec<PhysicalSlotStatus>, QmiError> {
     let raw = find_tlv(tlvs, 0x10)
         .ok_or_else(|| QmiError::Malformed("UIM get_slots_status missing TLV 0x10".into()))?;
-    if raw.is_empty() {
-        return Ok(Vec::new());
-    }
-    let count = raw[0] as usize;
-    let mut pos = 1usize;
-    let mut slots = Vec::with_capacity(count);
+    let mut f = Fields(raw);
+    let count = f.u8().unwrap_or(0);
+    let mut slots = Vec::with_capacity(usize::from(count.min(8)));
     for idx in 0..count {
-        if pos + 4 > raw.len() {
+        let entry = (|| Some((f.u32()?, f.u32()?, f.u8()?, f.bytes()?)))();
+        let Some((card, state, logical, iccid)) = entry else {
             return Err(QmiError::Malformed("truncated UIM physical slot entry".into()));
-        }
-        let card_st = raw[pos];
-        let slot_st = raw[pos + 1];
-        let logical = raw[pos + 2];
-        let iccid_len = raw[pos + 3] as usize;
-        pos += 4;
-        if pos + iccid_len > raw.len() {
-            return Err(QmiError::Malformed("truncated UIM physical slot ICCID".into()));
-        }
-        let iccid = if iccid_len > 0 {
-            let dec = decode_bcd_iccid(&raw[pos..pos + iccid_len]);
-            (!dec.is_empty()).then_some(dec)
-        } else {
-            None
         };
-        pos += iccid_len;
+        let iccid = decode_bcd_iccid(iccid);
         slots.push(PhysicalSlotStatus {
-            physical_slot: (idx + 1) as u8,
-            card_state: card_state_str(card_st),
-            slot_state: slot_state_str(slot_st),
-            logical_slot: (slot_st == 1 && logical > 0).then_some(logical),
-            iccid,
+            physical_slot: idx + 1,
+            card_state: physical_card_state_str(card),
+            slot_state: slot_state_str(state),
+            // The modem names a logical slot for an unused slot too; it reaches another card.
+            logical_slot: (state == 1 && logical > 0).then_some(logical),
+            iccid: (!iccid.is_empty()).then_some(iccid),
             is_euicc: false,
             atr: None,
             eid: None,
         });
     }
 
-    // Optional TLV 0x11: Slot Info / eUICC flags ([count: u8, (card_protocol: u8, num_slots: u8, is_euicc: u8, ...)])
-    if let Some(ext) = find_tlv(tlvs, 0x11)
-        && !ext.is_empty()
-    {
-        let n = (ext[0] as usize).min(slots.len());
-        let stride = (ext.len() - 1).checked_div(n).unwrap_or(0);
-        if stride >= 1 {
-            for (i, slot) in slots.iter_mut().take(n).enumerate() {
-                let off = 1 + i * stride;
-                // libqmi uim_slot_info_type: byte 0 = card_protocol (or is_euicc in compact 1-byte form)
-                slot.is_euicc = if stride >= 3 {
-                    ext[off + 2] != 0
-                } else {
-                    ext[off] != 0
-                };
-            }
+    if let Some(raw) = find_tlv(tlvs, 0x11) {
+        let mut f = Fields(raw);
+        let n = usize::from(f.u8().unwrap_or(0));
+        for slot in slots.iter_mut().take(n) {
+            let entry = (|| Some((f.u32()?, f.u8()?, f.bytes()?, f.u8()?)))();
+            let Some((_, _, atr, euicc)) = entry else { break };
+            slot.atr = (!atr.is_empty()).then(|| hex::encode_upper(atr));
+            slot.is_euicc = euicc != 0;
         }
     }
 
-    // Optional TLV 0x12: ATR bytes per slot ([count: u8, (len: u8, bytes[len])*])
-    if let Some(atrs) = find_tlv(tlvs, 0x12)
-        && !atrs.is_empty()
-    {
-        let n = (atrs[0] as usize).min(slots.len());
-        let mut apos = 1usize;
+    if let Some(raw) = find_tlv(tlvs, 0x12) {
+        let mut f = Fields(raw);
+        let n = usize::from(f.u8().unwrap_or(0));
         for slot in slots.iter_mut().take(n) {
-            if apos >= atrs.len() {
-                break;
-            }
-            let len = atrs[apos] as usize;
-            apos += 1;
-            if apos + len > atrs.len() {
-                break;
-            }
-            if len > 0 {
-                slot.atr = Some(hex::encode_upper(&atrs[apos..apos + len]));
-            }
-            apos += len;
-        }
-    }
-
-    // Optional TLV 0x13: EID bytes per slot ([count: u8, (len: u8, bytes[len])*])
-    if let Some(eids) = find_tlv(tlvs, 0x13)
-        && !eids.is_empty()
-    {
-        let n = (eids[0] as usize).min(slots.len());
-        let mut epos = 1usize;
-        for slot in slots.iter_mut().take(n) {
-            if epos >= eids.len() {
-                break;
-            }
-            let len = eids[epos] as usize;
-            epos += 1;
-            if epos + len > eids.len() {
-                break;
-            }
-            if len > 0 {
-                slot.eid = Some(hex::encode_upper(&eids[epos..epos + len]));
+            let Some(eid) = f.bytes() else { break };
+            if !eid.is_empty() {
+                slot.eid = Some(hex::encode_upper(eid));
                 slot.is_euicc = true;
             }
-            epos += len;
         }
     }
 
@@ -338,7 +316,7 @@ pub async fn switch_slot(
 ) -> Result<(), QmiError> {
     let mut w = TlvWriter::new();
     w.push_u8(0x01, logical_slot);
-    w.push_u32(0x10, physical_slot);
+    w.push_u32(0x02, physical_slot);
     let tlvs = client
         .rpc(UIM_SWITCH_SLOT, w.finish(), Duration::from_secs(10))
         .await?;
@@ -751,23 +729,19 @@ mod tests {
                     // 2 physical slots: slot 1 active with ICCID 89012600123456789012; slot 2 inactive eUICC
                     let mut raw = vec![2u8];
                     let bcd: [u8; 10] = [0x98, 0x10, 0x62, 0x00, 0x21, 0x43, 0x65, 0x87, 0x09, 0x21];
-                    raw.extend_from_slice(&[1, 1, 1, 10]);
+                    raw.extend_from_slice(&[2, 0, 0, 0, 1, 0, 0, 0, 1, 10]);
                     raw.extend_from_slice(&bcd);
-                    raw.extend_from_slice(&[1, 0, 0, 0]);
+                    raw.extend_from_slice(&[2, 0, 0, 0, 0, 0, 0, 0, 1, 0]);
                     w.push_bytes(0x10, &raw).unwrap();
-
-                    // ATR for slot 1 and slot 2
-                    let mut atr = vec![2u8, 2, 0x3B, 0x9F, 0];
-                    w.push_bytes(0x12, &atr).unwrap();
+                    // Slot 1: a USIM with its ATR. Slot 2: no ATR while it is not powered.
+                    w.push_bytes(0x11, &[2, 2, 0, 0, 0, 1, 2, 0x3B, 0x9F, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
                     // EID for slot 2 (marks slot 2 as eUICC)
-                    let mut eid = vec![2u8, 0, 4, 0x89, 0x04, 0x90, 0x32];
-                    w.push_bytes(0x13, &eid).unwrap();
-                    let _ = (&mut atr, &mut eid);
+                    w.push_bytes(0x12, &[2, 0, 4, 0x89, 0x04, 0x90, 0x32]).unwrap();
                 }
                 UIM_SWITCH_SLOT => {
                     let parsed = parse_tlvs(req)?;
                     assert_eq!(find_tlv(&parsed, 0x01), Some(&[1u8][..]));
-                    assert_eq!(find_tlv(&parsed, 0x10), Some(&2u32.to_le_bytes()[..]));
+                    assert_eq!(find_tlv(&parsed, 0x02), Some(&2u32.to_le_bytes()[..]));
                 }
                 UIM_READ_TRANSPARENT => {
                     let bcd: [u8; 10] = [0x98, 0x10, 0x62, 0x00, 0x21, 0x43, 0x65, 0x87, 0x09, 0xF1];
@@ -801,6 +775,8 @@ mod tests {
         assert!(!slots[0].is_euicc);
         assert!(slots[1].is_euicc);
         assert_eq!(slots[1].eid.as_deref(), Some("89049032"));
+        assert_eq!((slots[0].card_state, slots[1].card_state), ("present", "present"));
+        assert_eq!((slots[1].slot_state, slots[1].logical_slot), ("inactive", None));
 
         switch_slot(&mock, 1, 2).await.unwrap();
         let iccid = read_iccid(&mock, 1).await.unwrap();
@@ -808,6 +784,32 @@ mod tests {
         verify_pin(&mock, SESSION_CARD_SLOT_1, 1, "1234").await.unwrap();
         power_down(&mock, 1).await.unwrap();
         power_up(&mock, 1).await.unwrap();
+    }
+
+    /// Shape of the reply of both gateways on 2026-12-23 (one SIM, second slot empty), with
+    /// the ICCID and ATR replaced. Read with one-byte fields it said: only slot 2 has a card.
+    #[test]
+    fn slot_status_of_a_live_modem_with_one_sim() {
+        let mut slots = vec![2u8, 2, 0, 0, 0, 1, 0, 0, 0, 1, 10];
+        slots.extend_from_slice(&[0x98, 0x10, 0x62, 0x00, 0x21, 0x43, 0x65, 0x87, 0x09, 0xF1]);
+        slots.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 1, 0]);
+        let mut info = vec![2u8, 2, 0, 0, 0, 0, 22];
+        info.extend_from_slice(&[0x3B; 22]);
+        info.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!((slots.len(), info.len()), (31, 37));
+        let tlvs = vec![(0x12, vec![2, 0, 0]), (0x11, info), (0x10, slots.clone())];
+        let got = parse_slots_status_tlvs(&tlvs).unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!((got[0].card_state, got[0].slot_state, got[0].logical_slot), ("present", "active", Some(1)));
+        assert_eq!(got[0].iccid.as_deref(), Some("8901260012345678901"));
+        assert_eq!((got[1].card_state, got[1].slot_state, got[1].logical_slot), ("absent", "inactive", None));
+        assert!(!got[0].is_euicc && !got[1].is_euicc && got[1].eid.is_none());
+
+        slots.truncate(25);
+        assert!(parse_slots_status_tlvs(&[(0x10, slots)]).is_err());
+        // Optional lists that end early leave the rest unknown instead of failing.
+        let short = vec![(0x10, vec![1, 2, 0, 0, 0, 1, 0, 0, 0, 1, 0]), (0x11, vec![1, 2, 0]), (0x12, vec![1])];
+        assert!(!parse_slots_status_tlvs(&short).unwrap()[0].is_euicc);
     }
 
     #[tokio::test]

@@ -12,6 +12,7 @@ import {
 } from "@/lib/api";
 import { downloadEsimProfile, getEsimStatus } from "@/lib/api/esim";
 import { NO_DATA } from "@/lib/format";
+import { SimSwitchStrip } from "@/pages/dataplane/SimSwitchStrip";
 import { useGatewayStore } from "@/stores/gateway-store";
 import { navigate } from "@/stores/route-store";
 import { useToastStore } from "@/stores/toast-store";
@@ -47,6 +48,7 @@ export function WizardStepSilicon() {
   const [busy, setBusy] = useState<string | null>(null);
   const [pinExpanded, setPinExpanded] = useState(false);
   const [simPin, setSimPin] = useState("");
+  const [slotAsked, setSlotAsked] = useState<1 | 2 | null>(null);
   const [lpaCode, setLpaCode] = useState("");
   const [lpaConfirm, setLpaConfirm] = useState("");
 
@@ -65,8 +67,8 @@ export function WizardStepSilicon() {
   const activeSlot: 1 | 2 = modeQ.data?.simSlot === 2 || modem?.identity?.simSlot === 2 ? 2 : 1;
 
   const esimQ = useQuery({
-    queryKey: ["esim-status", activeSlot],
-    queryFn: () => getEsimStatus(activeSlot),
+    queryKey: ["esim-status", null],
+    queryFn: () => getEsimStatus(),
     retry: false,
   });
 
@@ -165,15 +167,15 @@ export function WizardStepSilicon() {
     setBusy("esim");
     try {
       const conf = lpaConfirm.trim();
-      await downloadEsimProfile({
+      const res = await downloadEsimProfile({
         activationCode: code,
         ...(conf ? { confirmationCode: conf } : {}),
-        slot: activeSlot,
+        slot: esimQ.data?.slot,
       });
       setLpaCode("");
       setLpaConfirm("");
-      push("eSIM profile downloaded", "success", `Installed on SIM Slot ${activeSlot}`);
-      void qc.invalidateQueries({ queryKey: ["esim-status", activeSlot] });
+      push("eSIM profile downloaded", "success", `It is on the card in slot ${res.slot}, still off. Turn it on in the eSIM manager.`);
+      void qc.invalidateQueries({ queryKey: ["esim-status"] });
     } catch (e) {
       push("eSIM activation failed", "error", e instanceof Error ? e.message : String(e));
     } finally {
@@ -272,7 +274,7 @@ export function WizardStepSilicon() {
                   type="button"
                   disabled={busy != null}
                   aria-pressed={activeSlot === slot}
-                  onClick={() => void onSwitchSlot(slot)}
+                  onClick={() => setSlotAsked(slot === activeSlot ? null : slot)}
                   className={`og-btn og-btn-sm ${activeSlot === slot ? "og-btn-primary" : "og-btn-ghost"}`}
                 >
                   {busy === `slot-${slot}` ? "Switching…" : `Slot ${slot}`}
@@ -281,6 +283,16 @@ export function WizardStepSilicon() {
             </div>
           }
         >
+          {slotAsked && (
+            <div className="mb-3">
+              <SimSwitchStrip
+                slot={slotAsked}
+                busy={busy != null}
+                onConfirm={() => { setSlotAsked(null); void onSwitchSlot(slotAsked); }}
+                onCancel={() => setSlotAsked(null)}
+              />
+            </div>
+          )}
           <div className="grid grid-cols-2 gap-2.5">
             <MetricTile label="Active Slot" value={`Slot ${activeSlot}`} hint={`Mode: ${modeQ.data?.modePref || "AUTO"}`} mono />
             <MetricTile label="ICCID" value={modem?.identity?.maskedIccid || NO_DATA} hint={modem?.operator || "No carrier"} mono />
@@ -387,12 +399,12 @@ export function WizardStepSilicon() {
                 disabled={!euiccPresent || busy != null || !lpaCode.trim()}
                 className="og-btn og-btn-primary og-btn-sm shrink-0"
               >
-                {busy === "esim" ? "Downloading…" : "Activate eSIM"}
+                {busy === "esim" ? "Downloading…" : "Download eSIM"}
               </button>
             </div>
             {!euiccPresent && (
               <p className="text-muted">
-                Install an eUICC-capable eSIM card or switch slots to download an SGP.22 profile directly.
+                {esimQ.data?.reason || "A removable eSIM card is needed to download a profile."}
               </p>
             )}
           </form>

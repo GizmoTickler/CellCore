@@ -77,7 +77,7 @@ export const viewRoutes = {
     slot: 1,
     eid: ctx.scenario === "noservice" ? null : "89049032001008882600012345678901",
     svn: ctx.scenario === "noservice" ? null : "2.2.0",
-    reason: ctx.scenario === "noservice" ? "No SIM or eUICC card present in slot 1" : null,
+    reason: ctx.scenario === "noservice" ? "No SIM or eSIM card in slot 1" : null,
     profiles:
       empty(ctx) || ctx.scenario === "noservice"
         ? []
@@ -101,7 +101,11 @@ export const viewRoutes = {
               profileClass: "operational",
             },
           ],
-    pendingNotifications: 0,
+    pendingNotifications: ctx.scenario === "noservice" ? null : 1,
+    slots: [
+      { slot: 1, card: ctx.scenario === "noservice" ? "absent" : "present", active: true, euicc: ctx.scenario !== "noservice" },
+      { slot: 2, card: "absent", active: false, euicc: false },
+    ],
   }),
   "/api/v1/cellular/gnss": (ctx) => {
     const noFix = empty(ctx) || ctx.scenario === "offline" || ctx.scenario === "radio-off";

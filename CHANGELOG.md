@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **eSIM downloads (`esim/smdp.rs`):** the industry root certificate (GSMA RSP2 Root CI1) is built in, for these downloads only. Every carrier's download server is signed with it, so until now each download failed the certificate check.
+- **eSIM card in slot 2:** works. The modem's report of its SIM slots was misread, so the empty slot could be picked and a card in slot 2 never answered. The page and `GET /api/v1/cellular/esim` (`slots`) now show what each slot holds, and say when the eSIM card is not the one in use.
+- **Turning an eSIM profile on or off:** asks first, counts as done when the card restarts with its answer, and tells the carrier once the link is back. Notices that could not be delivered are shown and can be sent again (`POST /api/v1/cellular/esim/notifications`, `cellctl esim notifications`).
+- **eSIM page:** an activation code can be read from a picture of the QR code in browsers that can do so (Chrome on Android, ChromeOS and macOS). An ordinary SIM is called that instead of an error number, and a list that could not be read is no longer shown as empty.
+- **SIM switch:** asks before the modem moves to the other SIM, in RF Studio and the setup guide too.
 - **Download limit while data flows:** no longer worked out from a modulation reading taken while the link was idle, and never shown below the speed the link carries at that moment.
 
 ## 6.1.1 — A Realistic Download Limit

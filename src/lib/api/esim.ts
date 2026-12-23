@@ -17,9 +17,28 @@ export interface EsimStatusResponse {
   slot: number;
   eid: string | null;
   svn: string | null;
+  /** Why there is nothing to manage, or what could not be read. */
   reason: string | null;
   profiles: EsimProfile[];
-  pendingNotifications: number;
+  /** Null when the card did not tell. */
+  pendingNotifications: number | null;
+  slots: EsimSlot[];
+}
+
+export interface EsimSlot {
+  slot: number;
+  card: "present" | "absent" | "unknown" | string;
+  /** Only the card in the slot in use can be managed. */
+  active: boolean;
+  euicc: boolean;
+}
+
+export interface EsimNotificationsResponse {
+  status: string;
+  slot: number;
+  flushed: number;
+  pending: number;
+  errors: string[];
 }
 
 export interface EsimDownloadReq {
@@ -38,7 +57,8 @@ export interface EsimDownloadResponse {
   serviceProviderName?: string | null;
   isdpAid?: string | null;
   notificationsFlushed: number;
-  notificationsPending: number;
+  /** Null: not known, or sent later because the link restarts with the new profile. */
+  notificationsPending: number | null;
 }
 
 export interface EsimToggleReq {
@@ -62,7 +82,8 @@ export interface EsimActionResponse {
   nickname?: string | null;
   refresh?: boolean | null;
   notificationsFlushed: number;
-  notificationsPending: number;
+  /** Null: not known, or sent later because the link restarts with the new profile. */
+  notificationsPending: number | null;
 }
 
 export const getEsimStatus = (slot?: number) => {
@@ -78,6 +99,11 @@ export const enableEsimProfile = (body: EsimToggleReq) =>
 
 export const disableEsimProfile = (body: EsimToggleReq) =>
   apiPostJson<EsimActionResponse>("/api/v1/cellular/esim/disable", body);
+
+export const sendEsimNotifications = (slot?: number) => {
+  const qs = slot ? `?slot=${slot}` : "";
+  return apiPostJson<EsimNotificationsResponse>(`/api/v1/cellular/esim/notifications${qs}`, {});
+};
 
 export const setEsimNickname = (body: EsimNicknameReq) =>
   apiPostJson<EsimActionResponse>("/api/v1/cellular/esim/nickname", body);

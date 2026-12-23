@@ -12,7 +12,10 @@ pub mod smdp;
 
 use std::{
     fmt,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -66,13 +69,29 @@ pub struct EsimStatusResponse {
     pub slot: u8,
     pub eid: Option<String>,
     pub svn: Option<String>,
+    /// Why there is nothing to manage, or what could not be read.
     pub reason: Option<String>,
     pub profiles: Vec<EsimProfile>,
-    pub pending_notifications: usize,
+    /// `None` when the card did not tell.
+    pub pending_notifications: Option<usize>,
+    /// What each card slot holds.
+    pub slots: Vec<EsimSlot>,
+}
+
+/// One physical card slot, as the modem reports it.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EsimSlot {
+    pub slot: u8,
+    /// `present`, `absent` or `unknown`.
+    pub card: &'static str,
+    /// The modem uses this slot now. Only the card in it can be managed.
+    pub active: bool,
+    pub euicc: bool,
 }
 
 impl EsimStatusResponse {
-    fn absent(slot: u8, reason: impl Into<String>) -> Self {
+    fn absent(slot: u8, reason: impl Into<String>, slots: Vec<EsimSlot>) -> Self {
         Self {
             status: "ok",
             supported: true,
@@ -82,7 +101,8 @@ impl EsimStatusResponse {
             svn: None,
             reason: Some(reason.into()),
             profiles: Vec::new(),
-            pending_notifications: 0,
+            pending_notifications: None,
+            slots,
         }
     }
 }
@@ -109,7 +129,7 @@ pub struct EsimDownloadResponse {
     pub service_provider_name: Option<String>,
     pub isdp_aid: Option<String>,
     pub notifications_flushed: usize,
-    pub notifications_pending: usize,
+    pub notifications_pending: Option<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -143,7 +163,19 @@ pub struct EsimActionResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refresh: Option<bool>,
     pub notifications_flushed: usize,
-    pub notifications_pending: usize,
+    /// `None`: not known, or sent later because the link restarts with the new profile.
+    pub notifications_pending: Option<usize>,
+}
+
+/// Answer of `POST /api/v1/cellular/esim/notifications`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EsimNotificationsResponse {
+    pub status: &'static str,
+    pub slot: u8,
+    pub flushed: usize,
+    pub pending: usize,
+    pub errors: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -223,62 +255,110 @@ async fn open_uim_client() -> Result<Arc<dyn QmiClient>, QmiError> {
     Ok(client)
 }
 
-/// Resolve the target logical slot (`1` or `2`) and detect absent SIMs early
-/// via `UIM_GET_SLOTS_STATUS` when available.
+async fn uim_client() -> Result<Arc<dyn QmiClient>, EsimOpError> {
+    open_uim_client()
+        .await
+        .map_err(|e| EsimOpError::Unavailable(format!("QMI UIM unavailable: {e}")))
+}
+
+/// The card to talk to: the slot people see, and the number the modem reaches it by. The two
+/// differ: a modem with one SIM in use has logical slot 1 only, whichever slot that SIM is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Target {
+    slot: u8,
+    logical: u8,
+}
+
+/// No card to manage: the slot asked about, and why.
+#[derive(Debug, PartialEq, Eq)]
+struct NoCard {
+    slot: u8,
+    reason: String,
+}
+
+impl From<NoCard> for EsimOpError {
+    fn from(n: NoCard) -> Self {
+        Self::Unavailable(n.reason)
+    }
+}
+
+fn pick_target(slots: &[uim::PhysicalSlotStatus], requested: Option<u8>) -> Result<Target, NoCard> {
+    if slots.is_empty() {
+        // The modem does not report its slots: take the caller's word.
+        let slot = requested.unwrap_or(1);
+        return Ok(Target { slot, logical: slot });
+    }
+    let active = |s: &&uim::PhysicalSlotStatus| s.slot_state == "active";
+    let slot = match requested {
+        Some(n) => match slots.iter().find(|s| s.physical_slot == n) {
+            Some(s) => s,
+            None => return Err(NoCard { slot: n, reason: format!("This modem has no SIM slot {n}") }),
+        },
+        // The card in use if it is an eSIM card, else an eSIM card that is not in use (the
+        // answer then says so), else the card in use.
+        None => match slots
+            .iter()
+            .filter(active)
+            .find(|s| s.is_euicc)
+            .or_else(|| slots.iter().find(|s| s.is_euicc))
+            .or_else(|| slots.iter().find(active))
+            .or_else(|| slots.first())
+        {
+            Some(s) => s,
+            None => return Err(NoCard { slot: 1, reason: "No SIM or eSIM card in any slot".into() }),
+        },
+    };
+    let n = slot.physical_slot;
+    let reason = match (slot.slot_state, slot.card_state, slot.is_euicc) {
+        ("active", "absent", _) => format!("No SIM or eSIM card in slot {n}"),
+        ("active", ..) => {
+            return Ok(Target { slot: n, logical: slot.logical_slot.unwrap_or(1) });
+        }
+        (_, _, true) => format!("The eSIM card in slot {n} is not in use. Switch to slot {n} to manage it"),
+        (_, "absent", _) => format!("Slot {n} looks empty. If a card is in it, switch to slot {n} first"),
+        _ => format!("Slot {n} is not in use. Switch to slot {n} to manage the card in it"),
+    };
+    Err(NoCard { slot: n, reason })
+}
+
 async fn resolve_target_slot(
     client: &dyn QmiClient,
     requested: Option<u8>,
-) -> (u8, Option<String>) {
-    let Ok(slots) = uim::get_slots_status(client).await else {
-        return (requested.unwrap_or(1), None);
-    };
-    if slots.is_empty() {
-        return (requested.unwrap_or(1), None);
-    }
-
-    if let Some(req_slot) = requested {
-        let matched = slots
-            .iter()
-            .find(|s| s.logical_slot == Some(req_slot))
-            .or_else(|| slots.iter().find(|s| s.physical_slot == req_slot));
-        if let Some(st) = matched
-            && st.card_state == "absent"
-        {
-            return (
-                req_slot,
-                Some(format!("No SIM or eUICC card present in slot {req_slot}")),
-            );
-        }
-        return (req_slot, None);
-    }
-
-    // Auto-select: prefer active present eUICC slot, then any present eUICC, then active present slot.
-    if let Some(s) = slots
+) -> (Result<Target, NoCard>, Vec<EsimSlot>) {
+    let slots = uim::get_slots_status(client).await.unwrap_or_default();
+    let seen = slots
         .iter()
-        .find(|s| s.card_state == "present" && s.is_euicc && s.slot_state == "active")
-    {
-        return (s.logical_slot.unwrap_or(s.physical_slot), None);
-    }
-    if let Some(s) = slots.iter().find(|s| s.card_state == "present" && s.is_euicc) {
-        return (s.logical_slot.unwrap_or(s.physical_slot), None);
-    }
-    if let Some(s) = slots
-        .iter()
-        .find(|s| s.card_state == "present" && s.slot_state == "active")
-    {
-        return (s.logical_slot.unwrap_or(s.physical_slot), None);
-    }
-    if let Some(s) = slots.iter().find(|s| s.card_state == "present") {
-        return (s.logical_slot.unwrap_or(s.physical_slot), None);
-    }
+        .map(|s| EsimSlot {
+            slot: s.physical_slot,
+            card: s.card_state,
+            active: s.slot_state == "active",
+            euicc: s.is_euicc,
+        })
+        .collect();
+    (pick_target(&slots, requested), seen)
+}
 
-    (1, Some("No SIM or eUICC card present in any slot".into()))
+/// Find the card and open its eSIM manager.
+async fn open_card(
+    client: Arc<dyn QmiClient>,
+    requested: Option<u8>,
+    op_guard: Option<OwnedMutexGuard<()>>,
+) -> Result<(Es10Session, u8), EsimOpError> {
+    let target = resolve_target_slot(client.as_ref(), requested).await.0?;
+    let session = Es10Session::open_with_guard(client, target.logical, op_guard)
+        .await
+        .map_err(|e| EsimOpError::Unavailable(describe_open_failure(target.slot, &e)))?;
+    Ok((session, target.slot))
+}
+
+fn not_an_esim(slot: u8) -> String {
+    format!("The card in slot {slot} is an ordinary SIM, not an eSIM card")
 }
 
 fn describe_open_failure(slot: u8, err: &ApduError) -> String {
     match err {
         ApduError::StatusWord { sw1: 0x6A, sw2: 0x82 } => {
-            format!("SIM in slot {slot} is not an eUICC (ISD-R AID not found, SW=6A82)")
+            not_an_esim(slot)
         }
         ApduError::StatusWord { sw1: 0x6A, sw2: 0x81 }
         | ApduError::StatusWord { sw1: 0x68, sw2: 0x81 } => {
@@ -291,9 +371,8 @@ fn describe_open_failure(slot: u8, err: &ApduError) -> String {
             "QMI UIM service unavailable on this host".into()
         }
         ApduError::Qmi(QmiError::Protocol { code }) => match *code {
-            0x0052 | 0x000E | 0x0026 => {
-                format!("SIM in slot {slot} is not an eUICC (QMI UIM error {code:#06x})")
-            }
+            // 0x50 (file not found) is the answer of an ordinary SIM.
+            0x0050 | 0x0052 | 0x000E | 0x0026 => not_an_esim(slot),
             0x0025 | 0x0053 | 0x0054 => {
                 format!("No ready SIM/eUICC in slot {slot} (QMI UIM error {code:#06x})")
             }
@@ -353,6 +432,7 @@ pub async fn esim_status(slot: Option<u8>) -> Result<EsimStatusResponse, EsimOpE
             return Ok(EsimStatusResponse::absent(
                 slot.unwrap_or(1),
                 format!("QMI UIM unavailable: {e}"),
+                Vec::new(),
             ));
         }
     };
@@ -372,14 +452,15 @@ async fn esim_status_inner(
     requested_slot: Option<u8>,
     op_guard: Option<OwnedMutexGuard<()>>,
 ) -> EsimStatusResponse {
-    let (slot, absent_reason) = resolve_target_slot(client.as_ref(), requested_slot).await;
-    if let Some(reason) = absent_reason {
-        return EsimStatusResponse::absent(slot, reason);
-    }
+    let (target, slots) = resolve_target_slot(client.as_ref(), requested_slot).await;
+    let Target { slot, logical } = match target {
+        Ok(t) => t,
+        Err(NoCard { slot, reason }) => return EsimStatusResponse::absent(slot, reason, slots),
+    };
 
-    let session = match Es10Session::open_with_guard(client, slot, op_guard).await {
+    let session = match Es10Session::open_with_guard(client, logical, op_guard).await {
         Ok(s) => s,
-        Err(e) => return EsimStatusResponse::absent(slot, describe_open_failure(slot, &e)),
+        Err(e) => return EsimStatusResponse::absent(slot, describe_open_failure(slot, &e), slots),
     };
 
     let eid = match session.transceive(&asn1::encode_get_euicc_data_req()).await {
@@ -388,7 +469,8 @@ async fn esim_status_inner(
             let _ = session.close().await;
             return EsimStatusResponse::absent(
                 slot,
-                format!("eUICC GetEuiccData failed on slot {slot}: {e}"),
+                format!("The eSIM card in slot {slot} did not give its ID: {e}"),
+                slots,
             );
         }
     };
@@ -398,19 +480,16 @@ async fn esim_status_inner(
         Err(_) => None,
     };
 
-    let profiles = match session.transceive(&asn1::encode_get_profiles_info_req()).await {
-        Ok(raw) => asn1::decode_get_profiles_info_resp(&raw).unwrap_or_default(),
-        Err(_) => Vec::new(),
+    let (profiles, reason) = match read_profiles(&session).await {
+        Ok(p) => (p, None),
+        Err(e) => (Vec::new(), Some(format!("The list of profiles could not be read: {e}"))),
     };
-
     let pending_notifications = match session
         .transceive(&asn1::encode_list_notification_req())
         .await
     {
-        Ok(raw) => asn1::decode_list_notification_resp(&raw)
-            .map(|v| v.len())
-            .unwrap_or(0),
-        Err(_) => 0,
+        Ok(raw) => asn1::decode_list_notification_resp(&raw).map(|v| v.len()).ok(),
+        Err(_) => None,
     };
 
     let _ = session.close().await;
@@ -422,18 +501,81 @@ async fn esim_status_inner(
         slot,
         eid,
         svn,
-        reason: None,
+        reason,
         profiles,
         pending_notifications,
+        slots,
     }
 }
 
-/// Download and install an eSIM profile from an SM-DP+ activation code.
-#[allow(dead_code)]
-pub async fn esim_download(req: EsimDownloadReq) -> Result<EsimDownloadResponse, EsimOpError> {
-    esim_download_with_imei(req, None).await
+async fn read_profiles(session: &Es10Session) -> Result<Vec<EsimProfile>, String> {
+    let raw = session
+        .transceive(&asn1::encode_get_profiles_info_req())
+        .await
+        .map_err(|e| e.to_string())?;
+    asn1::decode_get_profiles_info_resp(&raw).map_err(|e| e.to_string())
 }
 
+/// Tell the carriers what changed on the card, as the eSIM rules ask. `None`: unknown how many
+/// are left, because the card did not list them.
+async fn send_notices(session: &Es10Session) -> (usize, Option<usize>) {
+    match smdp::flush_notifications(session, None).await {
+        Ok(r) => (r.flushed, Some(r.remaining)),
+        Err(_) => (0, None),
+    }
+}
+
+/// Send the waiting notices now (`POST /api/v1/cellular/esim/notifications`).
+pub async fn esim_send_notifications(slot: Option<u8>) -> Result<EsimNotificationsResponse, EsimOpError> {
+    let slot = validate_slot_opt(slot)?;
+    let op_guard = esim_op_lock().await;
+    let client = uim_client().await?;
+    let (session, slot) = open_card(client, slot, Some(op_guard)).await?;
+    let res = smdp::flush_notifications(&session, None).await;
+    let _ = session.close().await;
+    let r = res.map_err(map_smdp_err)?;
+    Ok(EsimNotificationsResponse {
+        status: "ok",
+        slot,
+        flushed: r.flushed,
+        pending: r.remaining,
+        errors: r.errors,
+    })
+}
+
+/// Waits before each try to send the notices after a profile switch: the link restarts first.
+const NOTICE_RETRY_SECS: [u64; 5] = [30, 60, 180, 600, 1800];
+static NOTICE_RUN: AtomicU64 = AtomicU64::new(0);
+
+/// After a profile was switched on or off: read the SIM's identity again, and send the
+/// carrier notices once the link is back. A later switch takes over from an earlier one.
+pub async fn after_profile_switch(app: &crate::state::AppState, slot: u8) {
+    crate::handlers::post_sim_slot(app).await;
+    let run = NOTICE_RUN.fetch_add(1, Ordering::AcqRel) + 1;
+    let app = app.clone();
+    tokio::spawn(async move {
+        let mut last = String::new();
+        for wait in NOTICE_RETRY_SECS {
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+            if NOTICE_RUN.load(Ordering::Acquire) != run {
+                return;
+            }
+            match esim_send_notifications(Some(slot)).await {
+                Ok(r) if r.pending == 0 => {
+                    if r.flushed > 0 {
+                        app.push_daemon_log(format!("esim: {} carrier notice(s) sent", r.flushed));
+                    }
+                    return;
+                }
+                Ok(r) => last = r.errors.join("; "),
+                Err(e) => last = e.to_string(),
+            }
+        }
+        app.push_daemon_log(format!("esim: carrier notices still waiting, send them from the eSIM page: {last}"));
+    });
+}
+
+/// Download and install an eSIM profile from an SM-DP+ activation code.
 pub async fn esim_download_with_imei(
     req: EsimDownloadReq,
     imei: Option<&str>,
@@ -450,9 +592,7 @@ pub async fn esim_download_with_imei(
     }
 
     let op_guard = esim_op_lock().await;
-    let client = open_uim_client()
-        .await
-        .map_err(|e| EsimOpError::Unavailable(format!("QMI UIM unavailable: {e}")))?;
+    let client = uim_client().await?;
     let smdp = SmdpClient::new();
     esim_download_inner(
         client,
@@ -496,13 +636,7 @@ async fn esim_download_inner(
     smdp_client: &SmdpClient,
     op_guard: Option<OwnedMutexGuard<()>>,
 ) -> Result<EsimDownloadResponse, EsimOpError> {
-    let (slot, absent_reason) = resolve_target_slot(client.as_ref(), requested_slot).await;
-    if let Some(reason) = absent_reason {
-        return Err(EsimOpError::Unavailable(reason));
-    }
-    let session = Es10Session::open_with_guard(client, slot, op_guard)
-        .await
-        .map_err(|e| EsimOpError::Unavailable(describe_open_failure(slot, &e)))?;
+    let (session, slot) = open_card(client, requested_slot, op_guard).await?;
 
     let outcome_res = smdp::download_profile(&session, code, confirmation_code, imei, smdp_client).await;
     let _ = session.close().await;
@@ -523,147 +657,81 @@ async fn esim_download_inner(
 }
 
 /// Enable an installed eSIM profile by ICCID (`ES10c.EnableProfile`, `BF31`).
+/// Call [`after_profile_switch`] when it worked.
 pub async fn esim_enable(req: EsimToggleReq) -> Result<EsimActionResponse, EsimOpError> {
-    let slot_opt = validate_slot_opt(req.slot)?;
-    let iccid = validate_iccid(&req.iccid)?;
-    let op_guard = esim_op_lock().await;
-    let client = open_uim_client()
-        .await
-        .map_err(|e| EsimOpError::Unavailable(format!("QMI UIM unavailable: {e}")))?;
-    esim_enable_inner(client, slot_opt, &iccid, req.refresh, true, Some(op_guard)).await
-}
-
-#[allow(dead_code)]
-pub async fn esim_enable_with_client(
-    client: Arc<dyn QmiClient>,
-    requested_slot: Option<u8>,
-    iccid: &str,
-    refresh: bool,
-    flush_remote_notifications: bool,
-) -> Result<EsimActionResponse, EsimOpError> {
-    esim_enable_inner(
-        client,
-        requested_slot,
-        iccid,
-        refresh,
-        flush_remote_notifications,
-        None,
-    )
-    .await
-}
-
-async fn esim_enable_inner(
-    client: Arc<dyn QmiClient>,
-    requested_slot: Option<u8>,
-    iccid: &str,
-    refresh: bool,
-    flush_remote_notifications: bool,
-    op_guard: Option<OwnedMutexGuard<()>>,
-) -> Result<EsimActionResponse, EsimOpError> {
-    let (slot, absent_reason) = resolve_target_slot(client.as_ref(), requested_slot).await;
-    if let Some(reason) = absent_reason {
-        return Err(EsimOpError::Unavailable(reason));
-    }
-    let cmd = asn1::encode_enable_profile_req(iccid, refresh).map_err(map_asn1_err)?;
-    let session = Es10Session::open_with_guard(client, slot, op_guard)
-        .await
-        .map_err(|e| EsimOpError::Unavailable(describe_open_failure(slot, &e)))?;
-
-    let resp = session
-        .transceive(&cmd)
-        .await
-        .map_err(|e| EsimOpError::BadGateway(e.to_string()));
-    let decoded = resp.and_then(|raw| asn1::decode_enable_profile_resp(&raw).map_err(map_asn1_err));
-    let flush = if decoded.is_ok() && flush_remote_notifications {
-        smdp::flush_notifications(&session, None).await.unwrap_or_default()
-    } else {
-        Default::default()
-    };
-    let _ = session.close().await;
-    decoded?;
-
-    Ok(EsimActionResponse {
-        status: "ok",
-        action: "enable",
-        slot,
-        iccid: iccid.to_string(),
-        nickname: None,
-        refresh: Some(refresh),
-        notifications_flushed: flush.flushed,
-        notifications_pending: flush.remaining,
-    })
+    esim_toggle(req, true).await
 }
 
 /// Disable an active eSIM profile by ICCID (`ES10c.DisableProfile`, `BF32`).
+/// Call [`after_profile_switch`] when it worked.
 pub async fn esim_disable(req: EsimToggleReq) -> Result<EsimActionResponse, EsimOpError> {
+    esim_toggle(req, false).await
+}
+
+async fn esim_toggle(req: EsimToggleReq, on: bool) -> Result<EsimActionResponse, EsimOpError> {
     let slot_opt = validate_slot_opt(req.slot)?;
     let iccid = validate_iccid(&req.iccid)?;
     let op_guard = esim_op_lock().await;
-    let client = open_uim_client()
-        .await
-        .map_err(|e| EsimOpError::Unavailable(format!("QMI UIM unavailable: {e}")))?;
-    esim_disable_inner(client, slot_opt, &iccid, req.refresh, true, Some(op_guard)).await
+    let client = uim_client().await?;
+    esim_toggle_inner(client, slot_opt, &iccid, req.refresh, on, op_guard).await
 }
 
-#[allow(dead_code)]
-pub async fn esim_disable_with_client(
+async fn esim_toggle_inner(
     client: Arc<dyn QmiClient>,
     requested_slot: Option<u8>,
     iccid: &str,
     refresh: bool,
-    flush_remote_notifications: bool,
+    on: bool,
+    op_guard: OwnedMutexGuard<()>,
 ) -> Result<EsimActionResponse, EsimOpError> {
-    esim_disable_inner(
-        client,
-        requested_slot,
-        iccid,
-        refresh,
-        flush_remote_notifications,
-        None,
-    )
-    .await
-}
-
-async fn esim_disable_inner(
-    client: Arc<dyn QmiClient>,
-    requested_slot: Option<u8>,
-    iccid: &str,
-    refresh: bool,
-    flush_remote_notifications: bool,
-    op_guard: Option<OwnedMutexGuard<()>>,
-) -> Result<EsimActionResponse, EsimOpError> {
-    let (slot, absent_reason) = resolve_target_slot(client.as_ref(), requested_slot).await;
-    if let Some(reason) = absent_reason {
-        return Err(EsimOpError::Unavailable(reason));
-    }
-    let cmd = asn1::encode_disable_profile_req(iccid, refresh).map_err(map_asn1_err)?;
-    let session = Es10Session::open_with_guard(client, slot, op_guard)
-        .await
-        .map_err(|e| EsimOpError::Unavailable(describe_open_failure(slot, &e)))?;
-
-    let resp = session
-        .transceive(&cmd)
-        .await
-        .map_err(|e| EsimOpError::BadGateway(e.to_string()));
-    let decoded = resp.and_then(|raw| asn1::decode_disable_profile_resp(&raw).map_err(map_asn1_err));
-    let flush = if decoded.is_ok() && flush_remote_notifications {
-        smdp::flush_notifications(&session, None).await.unwrap_or_default()
+    let cmd = if on {
+        asn1::encode_enable_profile_req(iccid, refresh)
     } else {
-        Default::default()
-    };
+        asn1::encode_disable_profile_req(iccid, refresh)
+    }
+    .map_err(map_asn1_err)?;
+    let (session, slot) = open_card(Arc::clone(&client), requested_slot, None).await?;
+    let resp = session.transceive(&cmd).await;
     let _ = session.close().await;
-    decoded?;
+    match resp {
+        Ok(raw) => if on {
+            asn1::decode_enable_profile_resp(&raw)
+        } else {
+            asn1::decode_disable_profile_resp(&raw)
+        }
+        .map_err(map_asn1_err)?,
+        // The modem restarts the card for the switch and may drop the answer with it.
+        Err(e) if !switched(&client, slot, iccid, on).await => {
+            return Err(EsimOpError::BadGateway(e.to_string()));
+        }
+        Err(_) => {}
+    }
+    drop(op_guard);
 
     Ok(EsimActionResponse {
         status: "ok",
-        action: "disable",
+        action: if on { "enable" } else { "disable" },
         slot,
         iccid: iccid.to_string(),
         nickname: None,
         refresh: Some(refresh),
-        notifications_flushed: flush.flushed,
-        notifications_pending: flush.remaining,
+        notifications_flushed: 0,
+        notifications_pending: None,
     })
+}
+
+/// Did the profile end up on (or off) although the answer to the switch was lost?
+async fn switched(client: &Arc<dyn QmiClient>, slot: u8, iccid: &str, on: bool) -> bool {
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let Ok((session, _)) = open_card(Arc::clone(client), Some(slot), None).await else { continue };
+        let profiles = read_profiles(&session).await;
+        let _ = session.close().await;
+        if let Ok(p) = profiles {
+            return p.iter().any(|p| p.iccid == iccid && (p.profile_state == "enabled") == on);
+        }
+    }
+    false
 }
 
 /// Update a profile's human-readable nickname (`ES10c.SetNickname`, `BF29`).
@@ -676,9 +744,7 @@ pub async fn esim_set_nickname(req: EsimNicknameReq) -> Result<EsimActionRespons
         ));
     }
     let op_guard = esim_op_lock().await;
-    let client = open_uim_client()
-        .await
-        .map_err(|e| EsimOpError::Unavailable(format!("QMI UIM unavailable: {e}")))?;
+    let client = uim_client().await?;
     esim_set_nickname_inner(client, slot_opt, &iccid, &req.nickname, Some(op_guard)).await
 }
 
@@ -699,14 +765,8 @@ async fn esim_set_nickname_inner(
     nickname: &str,
     op_guard: Option<OwnedMutexGuard<()>>,
 ) -> Result<EsimActionResponse, EsimOpError> {
-    let (slot, absent_reason) = resolve_target_slot(client.as_ref(), requested_slot).await;
-    if let Some(reason) = absent_reason {
-        return Err(EsimOpError::Unavailable(reason));
-    }
     let cmd = asn1::encode_set_nickname_req(iccid, nickname).map_err(map_asn1_err)?;
-    let session = Es10Session::open_with_guard(client, slot, op_guard)
-        .await
-        .map_err(|e| EsimOpError::Unavailable(describe_open_failure(slot, &e)))?;
+    let (session, slot) = open_card(client, requested_slot, op_guard).await?;
 
     let resp = session
         .transceive(&cmd)
@@ -724,7 +784,7 @@ async fn esim_set_nickname_inner(
         nickname: Some(nickname.to_string()),
         refresh: None,
         notifications_flushed: 0,
-        notifications_pending: 0,
+        notifications_pending: None,
     })
 }
 
@@ -733,9 +793,7 @@ pub async fn esim_delete(iccid: &str, slot: Option<u8>) -> Result<EsimActionResp
     let slot_opt = validate_slot_opt(slot)?;
     let iccid = validate_iccid(iccid)?;
     let op_guard = esim_op_lock().await;
-    let client = open_uim_client()
-        .await
-        .map_err(|e| EsimOpError::Unavailable(format!("QMI UIM unavailable: {e}")))?;
+    let client = uim_client().await?;
     esim_delete_inner(client, slot_opt, &iccid, true, Some(op_guard)).await
 }
 
@@ -763,24 +821,18 @@ async fn esim_delete_inner(
     flush_remote_notifications: bool,
     op_guard: Option<OwnedMutexGuard<()>>,
 ) -> Result<EsimActionResponse, EsimOpError> {
-    let (slot, absent_reason) = resolve_target_slot(client.as_ref(), requested_slot).await;
-    if let Some(reason) = absent_reason {
-        return Err(EsimOpError::Unavailable(reason));
-    }
     let cmd = asn1::encode_delete_profile_req(iccid).map_err(map_asn1_err)?;
-    let session = Es10Session::open_with_guard(client, slot, op_guard)
-        .await
-        .map_err(|e| EsimOpError::Unavailable(describe_open_failure(slot, &e)))?;
+    let (session, slot) = open_card(client, requested_slot, op_guard).await?;
 
     let resp = session
         .transceive(&cmd)
         .await
         .map_err(|e| EsimOpError::BadGateway(e.to_string()));
     let decoded = resp.and_then(|raw| asn1::decode_delete_profile_resp(&raw).map_err(map_asn1_err));
-    let flush = if decoded.is_ok() && flush_remote_notifications {
-        smdp::flush_notifications(&session, None).await.unwrap_or_default()
+    let (flushed, pending) = if decoded.is_ok() && flush_remote_notifications {
+        send_notices(&session).await
     } else {
-        Default::default()
+        (0, None)
     };
     let _ = session.close().await;
     decoded?;
@@ -792,8 +844,8 @@ async fn esim_delete_inner(
         iccid: iccid.to_string(),
         nickname: None,
         refresh: None,
-        notifications_flushed: flush.flushed,
-        notifications_pending: flush.remaining,
+        notifications_flushed: flushed,
+        notifications_pending: pending,
     })
 }
 
@@ -808,6 +860,7 @@ pub fn routes() -> Router<HttpCtx> {
         .route("/api/v1/cellular/esim/enable", post(post_esim_enable))
         .route("/api/v1/cellular/esim/disable", post(post_esim_disable))
         .route("/api/v1/cellular/esim/nickname", post(post_esim_nickname))
+        .route("/api/v1/cellular/esim/notifications", post(post_esim_notifications))
         .route("/api/v1/cellular/esim/profiles/{iccid}", delete(delete_esim_profile))
 }
 
@@ -851,7 +904,7 @@ async fn post_esim_enable(
 ) -> Response {
     match esim_enable(body).await {
         Ok(res) => {
-            crate::handlers::post_sim_slot(&ctx.app).await;
+            after_profile_switch(&ctx.app, res.slot).await;
             ctx.app.push_daemon_log(format!(
                 "esim: enabled profile {} on slot {}",
                 res.iccid, res.slot
@@ -873,7 +926,7 @@ async fn post_esim_disable(
 ) -> Response {
     match esim_disable(body).await {
         Ok(res) => {
-            crate::handlers::post_sim_slot(&ctx.app).await;
+            after_profile_switch(&ctx.app, res.slot).await;
             ctx.app.push_daemon_log(format!(
                 "esim: disabled profile {} on slot {}",
                 res.iccid, res.slot
@@ -899,6 +952,20 @@ async fn post_esim_nickname(
                 "cellular",
                 "esim_nickname",
                 format!("updated eSIM profile {} nickname on slot {}", res.iccid, res.slot),
+            );
+            Json(res).into_response()
+        }
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn post_esim_notifications(State(ctx): State<HttpCtx>, Query(q): Query<EsimSlotQuery>) -> Response {
+    match esim_send_notifications(q.slot).await {
+        Ok(res) => {
+            ctx.app.audit.event(
+                "cellular",
+                "esim_notifications",
+                format!("sent {} carrier notice(s) from slot {}, {} left", res.flushed, res.slot, res.pending),
             );
             Json(res).into_response()
         }
@@ -953,16 +1020,102 @@ mod tests {
         Ok(out)
     }
 
+    /// `(card_state, slot_state, is_euicc)` per slot, as the modem sends them.
+    fn slots_reply(slots: &[(u8, u8, bool)]) -> Result<Vec<(u8, Vec<u8>)>, QmiError> {
+        let mut status = vec![slots.len() as u8];
+        let mut info = status.clone();
+        for (card, state, euicc) in slots {
+            status.extend_from_slice(&[*card, 0, 0, 0, *state, 0, 0, 0, 1, 0]);
+            info.extend_from_slice(&[2, 0, 0, 0, 0, 0, u8::from(*euicc)]);
+        }
+        let mut w = TlvWriter::new();
+        w.push_bytes(0x10, &status)?;
+        w.push_bytes(0x11, &info)?;
+        let mut out = parse_tlvs(&make_result_ok_tlv())?;
+        out.extend(parse_tlvs(&w.finish())?);
+        Ok(out)
+    }
+
+    #[test]
+    fn the_right_card_is_picked() {
+        let slots = |list: &[(u8, u8, bool)]| {
+            uim::parse_slots_status_tlvs(&slots_reply(list).unwrap()).unwrap()
+        };
+        let slot2 = Target { slot: 2, logical: 1 };
+        // One ordinary SIM in slot 1: it is the card to ask, the empty slot 2 is not.
+        let one_sim = slots(&[(2, 1, false), (1, 0, false)]);
+        assert_eq!(pick_target(&one_sim, None), Ok(Target { slot: 1, logical: 1 }));
+        assert!(pick_target(&one_sim, Some(2)).unwrap_err().reason.contains("looks empty"));
+        assert!(pick_target(&one_sim, Some(3)).unwrap_err().reason.contains("no SIM slot 3"));
+        // An eSIM card in slot 2, before and after switching to it.
+        let waiting = slots(&[(2, 1, false), (2, 0, true)]);
+        for ask in [None, Some(2)] {
+            let no = pick_target(&waiting, ask).unwrap_err();
+            assert_eq!(no.slot, 2);
+            assert!(no.reason.contains("Switch to slot 2"), "{}", no.reason);
+        }
+        let in_use = slots(&[(2, 0, false), (2, 1, true)]);
+        assert_eq!(pick_target(&in_use, None), Ok(slot2));
+        assert_eq!(pick_target(&in_use, Some(2)), Ok(slot2));
+        // A modem that does not report slots is asked as told.
+        assert_eq!(pick_target(&[], Some(2)), Ok(Target { slot: 2, logical: 2 }));
+    }
+
+    /// The card says `91 XX` when it wants the modem to refresh after a switch; and when the
+    /// answer is lost in that restart, the profile's state decides.
+    #[tokio::test(start_paused = true)]
+    async fn a_switch_that_restarts_the_card_counts_as_done() {
+        let iccid = "8901260012345678901";
+        for lost in [false, true] {
+            for now_on in [true, false] {
+                let mock = Arc::new(MockQmiClient::new(move |msg_id, req| match msg_id {
+                    UIM_GET_SLOTS_STATUS => slots_reply(&[(2, 1, true)]),
+                    UIM_OPEN_LOGICAL_CHANNEL => {
+                        let mut w = TlvWriter::new();
+                        w.push_u8(0x10, 1);
+                        let mut out = parse_tlvs(&make_result_ok_tlv())?;
+                        out.extend(parse_tlvs(&w.finish())?);
+                        Ok(out)
+                    }
+                    UIM_CLOSE_LOGICAL_CHANNEL => parse_tlvs(&make_result_ok_tlv()),
+                    UIM_SEND_APDU => {
+                        let parsed = parse_tlvs(req)?;
+                        let data = &find_tlv(&parsed, 0x02).unwrap()[2 + 5..];
+                        if data.starts_with(&[0xBF, 0x31]) {
+                            if lost {
+                                return Err(QmiError::Timeout);
+                            }
+                            let mut r = asn1::encode_tlv(asn1::TAG_ENABLE_PROFILE, &asn1::encode_uint(0x80, 0));
+                            r.extend_from_slice(&[0x91, 0x0B]);
+                            let mut buf = (r.len() as u16).to_le_bytes().to_vec();
+                            buf.extend_from_slice(&r);
+                            let mut w = TlvWriter::new();
+                            w.push_bytes(0x10, &buf)?;
+                            let mut out = parse_tlvs(&make_result_ok_tlv())?;
+                            out.extend(parse_tlvs(&w.finish())?);
+                            return Ok(out);
+                        }
+                        let mut p = asn1::encode_tlv(asn1::TAG_ICCID_OR_EID, &asn1::encode_bcd_iccid(iccid).unwrap());
+                        p.extend_from_slice(&asn1::encode_uint(asn1::TAG_PROFILE_STATE, u64::from(now_on)));
+                        wrap_apdu_ok(&asn1::encode_tlv(
+                            asn1::TAG_GET_PROFILES_INFO,
+                            &asn1::encode_tlv(0xA0, &asn1::encode_tlv(asn1::TAG_PROFILE_INFO, &p)),
+                        ))
+                    }
+                    other => Err(QmiError::Malformed(format!("unexpected msg {other:#x}"))),
+                }));
+                let guard = Arc::new(Mutex::new(())).lock_owned().await;
+                let res = esim_toggle_inner(mock, None, iccid, true, true, guard).await;
+                assert_eq!(res.is_ok(), !lost || now_on, "lost={lost} now_on={now_on}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn simless_slot_returns_euicc_present_false_cleanly() {
         let mock = Arc::new(MockQmiClient::new(|msg_id, _| match msg_id {
             UIM_GET_SLOTS_STATUS => {
-                // 1 slot, card_state = 0 (absent)
-                let mut w = TlvWriter::new();
-                w.push_bytes(0x10, &[1, 0, 0, 0, 0])?;
-                let mut out = parse_tlvs(&make_result_ok_tlv())?;
-                out.extend(parse_tlvs(&w.finish())?);
-                Ok(out)
+                slots_reply(&[(1, 1, false)])
             }
             other => Err(QmiError::Malformed(format!("unexpected msg {other:#x}"))),
         }));
@@ -976,27 +1129,26 @@ mod tests {
         assert!(res.svn.is_none());
         assert!(res.reason.as_deref().unwrap_or("").contains("No SIM"));
         assert!(res.profiles.is_empty());
-        assert_eq!(res.pending_notifications, 0);
+        assert_eq!(res.pending_notifications, None);
     }
 
     #[tokio::test]
     async fn non_euicc_usim_returns_euicc_present_false_with_reason() {
         let mock = Arc::new(MockQmiClient::new(|msg_id, _| match msg_id {
             UIM_GET_SLOTS_STATUS => {
-                let mut w = TlvWriter::new();
-                w.push_bytes(0x10, &[1, 1, 1, 1, 0])?;
-                let mut out = parse_tlvs(&make_result_ok_tlv())?;
-                out.extend(parse_tlvs(&w.finish())?);
-                Ok(out)
+                slots_reply(&[(2, 1, false), (1, 0, false)])
             }
-            UIM_OPEN_LOGICAL_CHANNEL => parse_tlvs(&make_result_err_tlv(0x0052)),
+            // What both gateways answer for an ordinary SIM.
+            UIM_OPEN_LOGICAL_CHANNEL => parse_tlvs(&make_result_err_tlv(0x0050)),
             other => Err(QmiError::Malformed(format!("unexpected msg {other:#x}"))),
         }));
 
         let res = esim_status_with_client(mock, None).await;
         assert_eq!(res.status, "ok");
         assert!(!res.euicc_present);
-        assert!(res.reason.as_deref().unwrap_or("").contains("not an eUICC"));
+        assert_eq!(res.slot, 1);
+        assert!(res.reason.as_deref().unwrap_or("").contains("ordinary SIM"));
+        assert_eq!(res.slots.len(), 2);
     }
 
     #[tokio::test]
@@ -1009,14 +1161,12 @@ mod tests {
 
         let mock = Arc::new(MockQmiClient::new(move |msg_id, req| match msg_id {
             UIM_GET_SLOTS_STATUS => {
-                let mut w = TlvWriter::new();
-                w.push_bytes(0x10, &[1, 1, 1, 1, 0])?;
-                w.push_bytes(0x11, &[1, 2, 1, 1])?; // is_euicc = true
-                let mut out = parse_tlvs(&make_result_ok_tlv())?;
-                out.extend(parse_tlvs(&w.finish())?);
-                Ok(out)
+                // An ordinary SIM in slot 1, and the eSIM card in use in slot 2.
+                slots_reply(&[(2, 0, false), (2, 1, true)])
             }
             UIM_OPEN_LOGICAL_CHANNEL => {
+                // The card in use is always logical slot 1 on this modem.
+                assert_eq!(find_tlv(&parse_tlvs(req)?, 0x01), Some(&[1u8][..]));
                 let mut w = TlvWriter::new();
                 w.push_u8(0x10, 1);
                 w.push_bytes(0x11, &[0x90, 0x00])?;
@@ -1098,25 +1248,31 @@ mod tests {
         assert_eq!(status.profiles.len(), 1);
         assert_eq!(status.profiles[0].iccid, iccid);
         assert_eq!(status.profiles[0].profile_state, "enabled");
-        assert_eq!(status.pending_notifications, 1);
+        assert_eq!(status.pending_notifications, Some(1));
+        assert_eq!(status.slot, 2);
+        assert!(status.slots[1].euicc && status.slots[1].active && !status.slots[0].active);
 
-        let en = esim_enable_with_client(mock.clone(), Some(1), iccid, true, false)
+        let en = esim_toggle_inner(mock.clone(), Some(2), iccid, true, true, esim_op_lock().await)
             .await
             .unwrap();
-        assert_eq!(en.action, "enable");
+        assert_eq!((en.action, en.slot), ("enable", 2));
         assert_eq!(en.refresh, Some(true));
 
-        let dis = esim_disable_with_client(mock.clone(), Some(1), iccid, true, false)
+        let dis = esim_toggle_inner(mock.clone(), Some(2), iccid, true, false, esim_op_lock().await)
             .await
             .unwrap();
         assert_eq!(dis.action, "disable");
 
-        let nick = esim_set_nickname_with_client(mock.clone(), Some(1), iccid, "Backup")
+        let nick = esim_set_nickname_with_client(mock.clone(), Some(2), iccid, "Backup")
             .await
             .unwrap();
         assert_eq!(nick.nickname.as_deref(), Some("Backup"));
 
-        let del_err = esim_delete_with_client(mock.clone(), Some(1), iccid, false)
+        // The ordinary SIM waiting in slot 1 is never touched by mistake.
+        let other = esim_set_nickname_with_client(mock.clone(), Some(1), iccid, "Backup").await.unwrap_err();
+        assert!(matches!(&other, EsimOpError::Unavailable(m) if m.contains("not in use")), "{other}");
+
+        let del_err = esim_delete_with_client(mock.clone(), Some(2), iccid, false)
             .await
             .unwrap_err();
         assert!(matches!(del_err, EsimOpError::Conflict(_)));
@@ -1147,20 +1303,20 @@ mod tests {
             Err(EsimOpError::BadRequest(_))
         ));
         assert!(matches!(
-            esim_download(EsimDownloadReq {
+            esim_download_with_imei(EsimDownloadReq {
                 activation_code: "LPA:1$127.0.0.1$MATCH".into(),
                 confirmation_code: None,
                 slot: Some(1),
-            })
+            }, None)
             .await,
             Err(EsimOpError::BadRequest(_))
         ));
         assert!(matches!(
-            esim_download(EsimDownloadReq {
+            esim_download_with_imei(EsimDownloadReq {
                 activation_code: "LPA:1$smdp.example.com$MATCH$$1".into(),
                 confirmation_code: None,
                 slot: Some(1),
-            })
+            }, None)
             .await,
             Err(EsimOpError::BadRequest(_))
         ));

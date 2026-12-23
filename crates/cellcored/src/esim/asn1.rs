@@ -796,6 +796,15 @@ pub fn decode_get_euicc_challenge_resp(der: &[u8]) -> Result<[u8; 16], Asn1Error
     Ok(arr)
 }
 
+/// Error code of an `AuthenticateResponseError` / `DownloadResponseError`. Its sibling carries
+/// an explicit tag, so automatic tagging does not apply and the code is a plain `INTEGER`.
+fn response_error_code(fields: &[DerTlv<'_>]) -> u64 {
+    find_tag(fields, 0x02)
+        .or_else(|| find_tag(fields, 0x81))
+        .and_then(|t| decode_uint(t.value).ok())
+        .unwrap_or(127)
+}
+
 /// `ES10b.AuthenticateServer` (`BF38`).
 ///
 /// The four SM-DP+ parameters (`server_signed1`, `server_signature1`,
@@ -846,29 +855,19 @@ pub fn decode_authenticate_server_resp(der: &[u8]) -> Result<Vec<u8>, Asn1Error>
     let children = decode_all_tlvs(outer.value)?;
     if let Some(err_seq) = find_tag(&children, 0xA1) {
         let err_fields = decode_all_tlvs(err_seq.value)?;
-        let code = find_tag(&err_fields, 0x81)
-            .and_then(|t| decode_uint(t.value).ok())
-            .unwrap_or(127);
+        let code = response_error_code(&err_fields);
         return Err(Asn1Error::EuiccError {
             op: "AuthenticateServer",
             code,
             detail: match code {
-                1 => "incorrectInputValues",
+                1 => "invalidCertificate",
                 2 => "invalidSignature",
-                3 => "invalidTransactionId",
-                4 => "unsupportedCrtValues",
-                5 => "unsupportedRemoteOperationType",
-                6 => "unsupportedProfileClass",
-                7 => "scp03tStructureError",
-                8 => "scp03tSecurityError",
-                9 => "installFailedDueToIccidAlreadyExistsOnEuicc",
-                10 => "installFailedDueToInsufficientMemoryForProfile",
-                11 => "installFailedDueToInterruption",
-                12 => "installFailedDueToPEProcessingError",
-                13 => "installFailedDueToDataMismatch",
-                14 => "testProfileInstallFailedDueToInvalidNaaKey",
-                15 => "pprNotAllowed",
-                17 => "installFailedDueToUnknownError",
+                3 => "unsupportedCurve",
+                4 => "noSessionContext",
+                5 => "invalidOid",
+                6 => "euiccChallengeMismatch",
+                // The card was made for another certificate authority than this server's.
+                7 => "ciPKUnknown",
                 _ => "authenticateError",
             },
         });
@@ -943,9 +942,7 @@ pub fn decode_prepare_download_resp(der: &[u8]) -> Result<Vec<u8>, Asn1Error> {
     let children = decode_all_tlvs(outer.value)?;
     if let Some(err_seq) = find_tag(&children, 0xA1) {
         let err_fields = decode_all_tlvs(err_seq.value)?;
-        let code = find_tag(&err_fields, 0x81)
-            .and_then(|t| decode_uint(t.value).ok())
-            .unwrap_or(127);
+        let code = response_error_code(&err_fields);
         return Err(Asn1Error::EuiccError {
             op: "PrepareDownload",
             code,

@@ -1,7 +1,8 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { Sparkles } from "lucide-react";
 import type { CellularCapabilities } from "@/lib/api";
 import { NO_DATA } from "@/lib/format";
+import { SimSwitchStrip } from "@/pages/dataplane/SimSwitchStrip";
 import { useToastStore } from "@/stores/toast-store";
 
 const BAND_META: Record<string, string> = {
@@ -60,6 +61,7 @@ export function RfBandMatrixTab({
   /** Present while there are unapplied edits. */
   onDiscard?: () => void;
 }) {
+  const [simAsked, setSimAsked] = useState<"1" | "2" | null>(null);
   const hwLte = useMemo(() => {
     const sup = caps?.supportedLteBands;
     return (Array.isArray(sup) && sup.length > 0 ? sup.map(String) : FALLBACK_LTE)
@@ -208,7 +210,7 @@ export function RfBandMatrixTab({
                 disabled={busy !== null}
                 aria-pressed={simSlot === sl}
                 aria-label={`Switch to SIM ${sl}`}
-                onClick={() => onSwitchSim(sl)}
+                onClick={() => setSimAsked(sl === simSlot ? null : sl)}
                 className={`og-btn og-btn-sm flex-1 font-mono ${simSlot === sl ? "og-btn-primary" : ""}`}
               >
                 #{sl}
@@ -217,6 +219,14 @@ export function RfBandMatrixTab({
           </div>
         </div>
       </div>
+      {simAsked && (
+        <SimSwitchStrip
+          slot={Number(simAsked)}
+          busy={busy !== null}
+          onConfirm={() => { setSimAsked(null); onSwitchSim(simAsked); }}
+          onCancel={() => setSimAsked(null)}
+        />
+      )}
 
       {(
         [

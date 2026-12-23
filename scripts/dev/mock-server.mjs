@@ -410,11 +410,13 @@ export function createMockServer({ dist = join(ROOT, "dist"), quiet = true } = {
         return res.end("# HELP cellcore_up 1\ncellcore_up 1\n");
       }
 
-      /* ── v4.3.0 eSIM / eUICC (6 routes) ── */
+      /* ── v4.3.0 eSIM / eUICC (7 routes) ── */
       if (path === "/api/v1/cellular/esim" && req.method === "GET") {
         const st = ensureV43State(ctx).esim;
         const reqSlot = Number(url.searchParams.get("slot"));
-        return json(res, 200, reqSlot === 1 || reqSlot === 2 ? { ...st, slot: reqSlot } : st);
+        if (reqSlot !== 2) return json(res, 200, st);
+        const reason = "Slot 2 looks empty. If a card is in it, switch to slot 2 first";
+        return json(res, 200, { ...st, euiccPresent: false, slot: 2, eid: null, svn: null, reason, profiles: [], pendingNotifications: null });
       }
       if (path === "/api/v1/cellular/esim/download" && req.method === "POST") {
         const body = await readBody(req);
@@ -464,8 +466,8 @@ export function createMockServer({ dist = join(ROOT, "dist"), quiet = true } = {
           slot: Number(body.slot) === 2 ? 2 : st.slot || 1,
           iccid,
           refresh: body.refresh !== false,
-          notificationsFlushed: 1,
-          notificationsPending: 0,
+          notificationsFlushed: 0,
+          notificationsPending: null,
         });
       }
       if (path === "/api/v1/cellular/esim/disable" && req.method === "POST") {
@@ -481,9 +483,15 @@ export function createMockServer({ dist = join(ROOT, "dist"), quiet = true } = {
           slot: Number(body.slot) === 2 ? 2 : st.slot || 1,
           iccid,
           refresh: body.refresh !== false,
-          notificationsFlushed: 1,
-          notificationsPending: 0,
+          notificationsFlushed: 0,
+          notificationsPending: null,
         });
+      }
+      if (path === "/api/v1/cellular/esim/notifications" && req.method === "POST") {
+        const st = ensureV43State(ctx).esim;
+        const flushed = st.pendingNotifications ?? 0;
+        st.pendingNotifications = 0;
+        return json(res, 200, { status: "ok", slot: st.slot, flushed, pending: 0, errors: [] });
       }
       if (path === "/api/v1/cellular/esim/nickname" && req.method === "POST") {
         const body = await readBody(req);

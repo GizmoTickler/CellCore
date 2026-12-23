@@ -19,6 +19,9 @@ pub const INS_STORE_DATA: u8 = 0xE2;
 pub const INS_GET_RESPONSE: u8 = 0xC0;
 pub const P1_MORE_BLOCKS: u8 = 0x11;
 pub const P1_LAST_BLOCK: u8 = 0x91;
+/// `91 XX` (ETSI TS 102 221): done, and the card has a command for the terminal. A profile
+/// switch ends this way, the command being the SIM refresh.
+const SW1_OK_PROACTIVE: u8 = 0x91;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApduError {
@@ -176,7 +179,7 @@ pub async fn store_data(
         sw2 = next_sw2;
     }
 
-    if sw1 == 0x90 && sw2 == 0x00 {
+    if (sw1 == 0x90 && sw2 == 0x00) || sw1 == SW1_OK_PROACTIVE {
         Ok(out)
     } else {
         Err(ApduError::StatusWord { sw1, sw2 })

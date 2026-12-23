@@ -29,6 +29,10 @@ const SMDP_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Upper bound on SM-DP+ JSON responses (BPP base64 is typically 40–250 KiB).
 const MAX_SMDP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const ESIM_EXTRA_CA_DIR: &str = "/etc/cellcore/esim-ca";
+/// Root the carriers' eSIM download servers are signed with, as published on
+/// <https://www.gsma.com/solutions-and-impact/technologies/esim/gsma-root-ci/>.
+/// It is trusted for these downloads only; no public CA bundle has it.
+const GSMA_ROOTS: [&[u8]; 1] = [include_bytes!("ca/gsma-rsp2-root-ci1.pem")];
 const GSMA_ADMIN_PROTOCOL: &str = "gsma/rsp/v2.2.0";
 
 const PATH_INITIATE_AUTH: &str = "/gsma/rsp2/es9plus/initiateAuthentication";
@@ -426,12 +430,17 @@ pub fn validate_smdp_host(raw: &str) -> Result<SmdpEndpoint, SmdpError> {
     })
 }
 
-// ── System TLS Root Store (matching speedtest.rs + optional GSMA CI dir) ────
+// ── TLS Root Store (GSMA root + system bundle + optional operator dir) ──────
 
 static SMDP_TLS_CFG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
 
 fn build_smdp_tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
     let mut roots = rustls::RootCertStore::empty();
+    for pem in GSMA_ROOTS {
+        let der = CertificateDer::from_pem_slice(pem).map_err(|e| format!("GSMA root: {e}"))?;
+        roots.add(der).map_err(|e| format!("GSMA root: {e}"))?;
+    }
+    let gsma = roots.len();
     let bundle_paths = [
         "/etc/ssl/certs/ca-certificates.crt",
         "/etc/ssl/cert.pem",
@@ -444,12 +453,12 @@ fn build_smdp_tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
             for cert in iter.flatten() {
                 let _ = roots.add(cert);
             }
-            if !roots.is_empty() {
+            if roots.len() > gsma {
                 break;
             }
         }
     }
-    if roots.is_empty()
+    if roots.len() == gsma
         && let Ok(rd) = std::fs::read_dir("/etc/ssl/certs")
     {
         for ent in rd.flatten() {
@@ -466,7 +475,7 @@ fn build_smdp_tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
             }
         }
     }
-    // Optional operator-installed GSMA RSP2 CI root certificates.
+    // Optional further roots installed by the operator.
     let extra_dir = crate::paths::p(ESIM_EXTRA_CA_DIR);
     if let Ok(rd) = std::fs::read_dir(&extra_dir) {
         for ent in rd.flatten() {
@@ -482,9 +491,6 @@ fn build_smdp_tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
                 }
             }
         }
-    }
-    if roots.is_empty() {
-        return Err("No system CA root certificates found in /etc/ssl/certs".into());
     }
     let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
@@ -773,7 +779,8 @@ pub struct DownloadOutcome {
     pub service_provider_name: Option<String>,
     pub isdp_aid: Option<String>,
     pub notifications_flushed: usize,
-    pub notifications_pending: usize,
+    /// `None` when the card did not list them.
+    pub notifications_pending: Option<usize>,
 }
 
 /// Flush pending notifications on the eUICC by delivering each to its
@@ -1015,9 +1022,7 @@ pub async fn download_profile(
     let install_result = asn1::decode_profile_installation_result(&install_resp)?;
 
     // Step 8: Best-effort notification flush
-    let flush = flush_notifications(session, Some(client))
-        .await
-        .unwrap_or_default();
+    let flush = flush_notifications(session, Some(client)).await.ok();
 
     Ok(DownloadOutcome {
         transaction_id: tx_id,
@@ -1028,8 +1033,8 @@ pub async fn download_profile(
             .as_ref()
             .and_then(|p| p.service_provider_name.clone()),
         isdp_aid: install_result.aid,
-        notifications_flushed: flush.flushed,
-        notifications_pending: flush.remaining,
+        notifications_flushed: flush.as_ref().map_or(0, |f| f.flushed),
+        notifications_pending: flush.map(|f| f.remaining),
     })
 }
 
@@ -1047,6 +1052,24 @@ mod tests {
         test_support::MockQmiClient,
         uim::{UIM_CLOSE_LOGICAL_CHANNEL, UIM_OPEN_LOGICAL_CHANNEL, UIM_SEND_APDU},
     };
+
+    /// The library must accept the GSMA root although it marks its policies critical.
+    #[test]
+    fn gsma_root_is_trusted_for_downloads() {
+        assert!(build_smdp_tls_config().is_ok());
+    }
+
+    /// Needs the internet: `cargo test -p cellcored -- --ignored real_download_servers`.
+    #[tokio::test]
+    #[ignore = "contacts carrier download servers"]
+    async fn real_download_servers_pass_the_certificate_check() {
+        for host in ["t-mobile.idemia.io", "cust-005-v4-prod-atl2.gdsb.net", "rsp.truphone.com", "smdp.io"] {
+            let tcp = TcpStream::connect((host, 443)).await.unwrap();
+            let name = ServerName::try_from(host.to_string()).unwrap();
+            let res = TlsConnector::from(smdp_tls_config().unwrap()).connect(name, tcp).await;
+            assert!(res.is_ok(), "{host}: {:?}", res.err());
+        }
+    }
 
     #[test]
     fn parses_lpa_activation_codes() {
@@ -1403,7 +1426,7 @@ mod tests {
         assert_eq!(outcome.profile_name.as_deref(), Some("5G Backup"));
         assert_eq!(outcome.isdp_aid.as_deref(), Some("A000000559"));
         assert_eq!(outcome.notifications_flushed, 1);
-        assert_eq!(outcome.notifications_pending, 0);
+        assert_eq!(outcome.notifications_pending, Some(0));
         assert_eq!(notif_count.load(Ordering::Relaxed), 1);
         assert_eq!(bpp_seen.load(Ordering::Relaxed), expected_bpp_segments);
     }

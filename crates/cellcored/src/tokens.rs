@@ -134,6 +134,7 @@ pub const RW_MUTATE: &[&str] = &[
     "/api/v1/cellular/esim/enable",
     "/api/v1/cellular/esim/disable",
     "/api/v1/cellular/esim/nickname",
+    "/api/v1/cellular/esim/notifications",
     "/api/v1/cellular/esim/profiles/{iccid}",
     "/api/v1/cellular/gnss",
     "/api/v1/cellular/ussd",

@@ -121,6 +121,7 @@ See **[`docs/RELEASING.md`](docs/RELEASING.md)** for release gates and GitHub Re
 cellctl status                                           # one-screen RF, bearer & silicon summary (--json supported across 28 domains)
 cellctl phy-capacity --json                              # live DL/UL PHY ceiling, pre-congestion & IPAv5.5 offload posture
 cellctl esim list --json                                 # GSMA SGP.22 eUICC profiles over QMI_UIM
+cellctl esim notifications                               # deliver waiting carrier notices
 cellctl wg --json                                        # kernel WireGuard wg0..wg3 tunnel status via NETLINK_GENERIC
 cellctl verify --expect-version 5.5.0-1 --expect-wan 1   # daemon answers healthy on expected version with active WAN
 cellctl upgrade --check                                  # verify signed feed, show offered .ipk / bundle versions

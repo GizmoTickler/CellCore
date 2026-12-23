@@ -272,7 +272,8 @@
         "svn",
         "reason",
         "profiles",
-        "pendingNotifications"
+        "pendingNotifications",
+        "slots"
       ],
       "nestedKeys": {
         "profiles[]": [
@@ -283,6 +284,12 @@
           "serviceProviderName",
           "profileName",
           "profileClass"
+        ],
+        "slots[]": [
+          "slot",
+          "card",
+          "active",
+          "euicc"
         ]
       }
     },
