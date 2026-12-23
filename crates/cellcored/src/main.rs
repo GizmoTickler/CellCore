@@ -35,6 +35,7 @@ mod speedtest;
 mod sshd;
 mod state;
 mod telemetry;
+mod timesync;
 mod tokens;
 mod totp;
 mod tower_finder;
@@ -549,6 +550,7 @@ async fn async_main() {
         acme::spawn_renewal_task();
         firmware_ab::spawn_boot_auto_confirm(state.clone());
     }
+    timesync::spawn(state.clone());
     revert::spawn(state.clone());
     hardening::spawn_dropbear_boot_watchdog(state.clone());
     spawn_background_tasks(state.clone(), rf_refresh_rx);

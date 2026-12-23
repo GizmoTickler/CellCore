@@ -77,6 +77,18 @@ pub fn save_system_config(cfg: &SystemConfig) -> Result<(), String> {
     crate::state::atomic_write(Path::new(&path), &bytes, 0o600)
 }
 
+/// The system takes its name from `/etc/config/system` at every boot; the saved one wins.
+/// Returns the name when it had to be set.
+pub fn restore_hostname() -> Option<String> {
+    if !Path::new(&crate::paths::p(SYSTEM_CONFIG_PATH)).exists() {
+        return None;
+    }
+    let want = load_system_config().hostname;
+    let live = crate::paths::p("/proc/sys/kernel/hostname");
+    let now = fs::read_to_string(&live).ok()?;
+    (!want.is_empty() && now.trim() != want && fs::write(&live, format!("{want}\n")).is_ok()).then_some(want)
+}
+
 fn read_live_hostname() -> Option<String> {
     for p in ["/proc/sys/kernel/hostname", "/etc/hostname"] {
         if let Ok(s) = fs::read_to_string(crate::paths::p(p)) {
@@ -101,8 +113,8 @@ fn read_live_tz() -> Option<String> {
     None
 }
 
-/// Scan `/proc/<pid>/comm` for a running NTP daemon (`ntpd`, `chronyd`, `systemd-timesyncd`).
-fn find_ntpd_pid() -> Option<u32> {
+/// A time service other than ours that is running, with its process id.
+pub fn other_time_service() -> Option<(String, u32)> {
     let entries = fs::read_dir(crate::paths::p("/proc")).ok()?;
     for e in entries.flatten() {
         let name = e.file_name();
@@ -111,7 +123,7 @@ fn find_ntpd_pid() -> Option<u32> {
         let Ok(comm) = fs::read_to_string(e.path().join("comm")) else { continue };
         let c = comm.trim();
         if matches!(c, "ntpd" | "chronyd" | "systemd-timesyn") {
-            return Some(pid);
+            return Some((c.to_string(), pid));
         }
     }
     None
@@ -161,8 +173,10 @@ pub async fn get_system() -> Response {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let ntpd_pid = find_ntpd_pid();
-    let stratum_seen = Path::new(&crate::paths::p(TIME_VALID_MARKER)).exists()
+    let other = other_time_service();
+    let sync = crate::timesync::status();
+    let stratum_seen = sync.synced
+        || Path::new(&crate::paths::p(TIME_VALID_MARKER)).exists()
         || epoch >= crate::state::MIN_VALID_WALL_CLOCK_SECS;
     ok(serde_json::json!({
         "hostname": hostname,
@@ -178,11 +192,11 @@ pub async fn get_system() -> Response {
             "epoch": epoch,
             "local": local.trim(),
             "uptime": uptime as u64,
-            "ntpdRunning": ntpd_pid.is_some(),
-            "ntpdExitCode": serde_json::Value::Null,
-            "ntpdPid": ntpd_pid,
+            "ntpdRunning": other.is_some() || sync.keeper.as_deref() == Some("cellcore"),
+            "ntpdPid": other.map(|(_, pid)| pid),
             "stratumSeen": stratum_seen,
         },
+        "sync": sync,
     }))
 }
 
@@ -286,11 +300,8 @@ pub async fn post_system(State(ctx): State<HttpCtx>, Json(req): Json<SystemReq>)
     }
     crate::tz::invalidate_cache();
 
-    if ntp_changed && Path::new(&crate::paths::p("/etc/init.d/sysntpd")).exists() {
-        let action = if req.ntp_enabled { "restart" } else { "stop" };
-        if let Err(e) = run_ok("/etc/init.d/sysntpd", &[action], 20, 16 * KIB).await {
-            notes.push(format!("sysntpd {action}: {e}"));
-        }
+    if ntp_changed {
+        crate::timesync::settings_changed();
     }
 
     audit(
@@ -384,6 +395,12 @@ mod tests {
                 assert_eq!(cfg.hostname, "gateway-test");
                 assert_eq!(cfg.zonename, "America/New York");
                 assert_eq!(cfg.ntp_servers, vec!["time.cloudflare.com"]);
+
+                // The next boot brings the old name back; ours is set again, once.
+                assert_eq!(restore_hostname(), None);
+                fs::write(crate::paths::p("/proc/sys/kernel/hostname"), "old-host\n").unwrap();
+                assert_eq!(restore_hostname().as_deref(), Some("gateway-test"));
+                assert_eq!(restore_hostname(), None);
             })
             .await;
     }

@@ -532,7 +532,7 @@ pub fn render_nft_ruleset(cfg: &FirewallConfig, rt: ApplyRuntimeContext) -> Stri
         "        iifname {LAN_IFACES_NFT} meta l4proto {{ icmp, icmpv6 }} accept comment \"cellcore:lan-icmp\"\n"
     ));
     out.push_str(&format!(
-        "        iifname {LAN_IFACES_NFT} udp dport {{ 53, 67, 68 }} accept comment \"cellcore:lan-dns-dhcp\"\n"
+        "        iifname {LAN_IFACES_NFT} udp dport {{ 53, 67, 68, 123 }} accept comment \"cellcore:lan-dns-dhcp\"\n"
     ));
     out.push_str(&format!(
         "        iifname {LAN_IFACES_NFT} tcp dport {{ 53, 80, 443 }} accept comment \"cellcore:lan-mgmt\"\n"
@@ -1219,7 +1219,7 @@ mod tests {
         assert!(!nft_ipa.contains("flowtable f"), "flowtable must be suppressed when IPA is active");
         assert!(nft_ipa.contains("tcp dport { 53, 80, 443 } accept"));
         assert!(nft_ipa.contains("tcp dport 22 accept"));
-        assert!(nft_ipa.contains("udp dport { 53, 67, 68 } accept"));
+        assert!(nft_ipa.contains("udp dport { 53, 67, 68, 123 } accept"));
         assert!(nft_ipa.contains("\"eth0\", \"eth0.*\", \"eth1\", \"eth1.*\", \"eth2\", \"eth2.*\", \"rndis0\", \"ecm0\""));
         assert!(nft_ipa.contains("iifname { \"tailscale0\", \"wg*\", \"warp*\" } accept comment \"cellcore:tunnel-in\""));
         assert!(nft_ipa.contains("oifname { \"tailscale0\", \"wg*\", \"warp*\" } accept comment \"cellcore:lan-to-tunnel\""));

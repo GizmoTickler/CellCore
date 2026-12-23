@@ -473,7 +473,17 @@ export const sysadminRoutes = {
     zonename: "America/Chicago",
     timezone: "CST6CDT,M3.2.0,M11.1.0",
     ntp: { present: true, enabled: true, server: false, servers: ["0.openwrt.pool.ntp.org", "1.openwrt.pool.ntp.org", "time.cloudflare.com"] },
-    time: { epoch: sec(ctx), local: new Date(ctx.now).toString().slice(0, 24), uptime: 412_340, ntpdRunning: ctx.scenario !== "degraded", ntpdExitCode: ctx.scenario === "degraded" ? 1 : null, stratumSeen: ctx.scenario !== "degraded" },
+    time: { epoch: sec(ctx), local: new Date(ctx.now).toString().slice(0, 24), uptime: 412_340, ntpdRunning: true, ntpdPid: null, stratumSeen: ctx.scenario !== "degraded" },
+    sync: {
+      keeper: "cellcore",
+      synced: ctx.scenario !== "degraded",
+      lastSync: ctx.scenario === "degraded" ? null : sec(ctx) - 412,
+      offsetMs: ctx.scenario === "degraded" ? null : 3.42,
+      source: ctx.scenario === "degraded" ? null : "time.cloudflare.com",
+      stratum: ctx.scenario === "degraded" ? null : 3,
+      lastError: ctx.scenario === "degraded" ? "time.cloudflare.com: name not found" : null,
+      serving: false,
+    },
   }),
   [`${A}/system/timezones`]: { zones: ["America/Chicago", "America/Denver", "America/Los_Angeles", "America/New_York", "Asia/Kolkata", "Europe/Berlin", "Europe/London", "UTC"] },
   [`${A}/access`]: (ctx) => ({

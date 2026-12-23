@@ -1072,6 +1072,13 @@ pub fn render(m: &MetricsInput) -> String {
     p.head("dhcp_conflicts_total", "Addresses not offered because another device already used them.", "counter");
     p.sample("dhcp_conflicts_total", &[], dhcp.conflicts as f64);
     let ssh = crate::sshd::status();
+    let clock = crate::timesync::status();
+    p.head("clock_synced", "1 when CellCore has checked the clock against a time server, 0 before that, when time sync is off, or when another time service keeps the clock.", "gauge");
+    p.sample("clock_synced", &[], f64::from(u8::from(clock.synced)));
+    if let Some(ms) = clock.offset_ms {
+        p.head("clock_offset_seconds", "How far the clock was off at the last check.", "gauge");
+        p.sample("clock_offset_seconds", &[], ms / 1000.0);
+    }
     p.head("ssh_serving", "1 while the SSH server built into cellcored answers, 0 while it is dropbear's turn.", "gauge");
     p.sample("ssh_serving", &[], f64::from(u8::from(ssh.serving)));
     p.head("ssh_connections", "Open SSH connections.", "gauge");

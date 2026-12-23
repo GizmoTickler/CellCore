@@ -52,6 +52,10 @@ pub fn run_boot_reconcile(enforce_uhttpd_loopback: bool) -> ReconcileReport {
     let mut actions = Vec::new();
     let mut warnings = Vec::new();
 
+    if let Some(name) = crate::admin::system::restore_hostname() {
+        actions.push(format!("Host name set to {name}"));
+    }
+
     // 1. PCIe ASPM policy -> performance (prevents RTL8125 TX watchdog timeouts)
     let aspm_path_s = crate::paths::p("/sys/module/pcie_aspm/parameters/policy");
     let aspm_path = Path::new(&aspm_path_s);

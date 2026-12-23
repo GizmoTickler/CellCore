@@ -82,9 +82,21 @@ export interface AdminSystemResponse {
     local: string;
     uptime: number;
     ntpdRunning: boolean;
-    ntpdExitCode: number | null;
     ntpdPid?: number | null;
     stratumSeen: boolean;
+  };
+  sync: {
+    /** "cellcore", the name of another time service, or null when time sync is off. */
+    keeper: string | null;
+    synced: boolean;
+    lastSync: number | null;
+    /** How far the clock was off at the last check. */
+    offsetMs: number | null;
+    source: string | null;
+    stratum: number | null;
+    lastError: string | null;
+    /** The local network gets answers. */
+    serving: boolean;
   };
 }
 

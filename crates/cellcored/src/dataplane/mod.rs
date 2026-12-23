@@ -1215,6 +1215,9 @@ pub fn run_dataplane_restore_cli() -> i32 {
             if rt.block_on(dhcp_lan::restore_dnsmasq_if_unserved()) {
                 actions.push("Restored dnsmasq".into());
             }
+            if rt.block_on(crate::timesync::restore_sysntpd()) {
+                actions.push("Restored sysntpd".into());
+            }
             if actions.is_empty() {
                 println!("ok=1 restored=0 note=no_persisted_native_state");
             } else {

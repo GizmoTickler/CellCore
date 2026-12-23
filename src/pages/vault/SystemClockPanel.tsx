@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Plus, Trash2 } from "lucide-react";
 import { saveAdminSystem, type AdminSystemResponse } from "@/lib/api";
-import { formatDuration } from "@/lib/format";
+import { formatAgo, formatDuration } from "@/lib/format";
 import { Callout } from "@/components/ui";
 import { StatusPill } from "@/components/shell/OrbitalPrimitives";
 import { TimezoneCombobox } from "./TimezoneCombobox";
@@ -9,11 +9,14 @@ import { Check, Info, TextField, useAction, useDraft } from "./form";
 
 const HOST = /^(?!-)[A-Za-z0-9-]{1,63}(?<!-)$/;
 
+const offsetText = (ms: number) => (Math.abs(ms) >= 1000 ? `${(ms / 1000).toFixed(1)} s` : `${ms.toFixed(1)} ms`);
+
 /** Host name, time zone and time sync. `servers` are edited as text rows, at most eight. */
 export function SystemClockPanel({ system, zones }: { system: AdminSystemResponse; zones: string[] }) {
   const { act, busy } = useAction();
   const [notes, setNotes] = useState<string[]>([]);
-  const { ntp, time } = system;
+  const { ntp, time, sync } = system;
+  const other = sync.keeper != null && sync.keeper !== "cellcore" ? sync.keeper : null;
   const d = useDraft({ hostname: system.hostname, zonename: system.zonename, ntpEnabled: ntp.enabled, ntpServer: ntp.server, ntpServers: ntp.servers });
   const v = d.v;
   const servers = v.ntpServers.map((s) => s.trim()).filter(Boolean);
@@ -37,21 +40,26 @@ export function SystemClockPanel({ system, zones }: { system: AdminSystemRespons
       <div className="space-y-2 rounded-xl border border-rule bg-fill/50 p-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="font-semibold text-ink">Clock</span>
-          <StatusPill tone={time.stratumSeen ? "good" : "warn"} dot>{time.stratumSeen ? "Time is set" : "Time not set yet"}</StatusPill>
+          <StatusPill tone={sync.synced || other ? "good" : ntp.enabled || !time.stratumSeen ? "warn" : "neutral"} dot>
+            {sync.synced ? "In sync" : other ? `Kept by ${other}` : !ntp.enabled ? "Time sync off" : "Not checked yet"}
+          </StatusPill>
         </div>
         <Info
           rows={[
             ["Local time", time.local],
             ["Up for", formatDuration(time.uptime)],
-            ["Time service", time.ntpdRunning ? "Running" : "Stopped"],
-            ["Process", time.ntpdPid],
+            ["Last check", sync.lastSync != null ? formatAgo(Math.max(0, time.epoch - sync.lastSync)) : null],
+            ["Was off by", sync.offsetMs != null ? offsetText(sync.offsetMs) : null],
+            ["Time server", sync.source],
+            ["Answers the local network", ntp.server ? (sync.serving && sync.synced ? "Yes" : "Not now") : null],
           ]}
         />
-        {!time.ntpdRunning && ntp.enabled && (
-          <Callout tone="warn" title="Time sync is on, but its service is not running">
-            {time.ntpdExitCode != null ? `It exited with code ${time.ntpdExitCode}.` : "Save these settings to start it again after changing a server."}
+        {other && (
+          <Callout tone="info" title={`${other} keeps the clock on this gateway`}>
+            It was set up outside CellCore, so CellCore leaves the clock to it. The time servers and the switches below take effect once {other} is stopped.
           </Callout>
         )}
+        {sync.lastError && !other && <Callout tone="warn" title="The clock could not be checked">{sync.lastError}</Callout>}
       </div>
       <TextField label="Host name" value={v.hostname} onChange={(x) => d.set("hostname", x)} error={HOST.test(v.hostname.trim()) ? null : "Use 1 to 63 letters, digits or hyphens. No dots, and no hyphen at either end."} />
       <div className="space-y-1">

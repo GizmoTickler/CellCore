@@ -160,6 +160,70 @@ pub fn annotate_mimo_rank_drop_warning(
     Some(msg)
 }
 
+/// Readings in a row, taken while data flows, before a layer count is believed.
+const RANK_SETTLE_READINGS: u8 = 3;
+
+/// The scheduler picks the layers for each transmission and drops to one when there is little to
+/// send, so single readings go up and down all day. Only a count that holds under load counts.
+#[derive(Debug, Default)]
+struct RankWatch {
+    settled: u32,
+    candidate: u32,
+    seen: u8,
+}
+
+impl RankWatch {
+    const fn new() -> Self {
+        Self { settled: 0, candidate: 0, seen: 0 }
+    }
+
+    /// `(before, now)` once a lower count has settled.
+    fn observe(&mut self, rank: u32, loaded: bool) -> Option<(u32, u32)> {
+        if !loaded || rank == 0 {
+            return None;
+        }
+        if rank == self.candidate {
+            self.seen = self.seen.saturating_add(1);
+        } else {
+            (self.candidate, self.seen) = (rank, 1);
+        }
+        if self.seen < RANK_SETTLE_READINGS || rank == self.settled {
+            return None;
+        }
+        let before = std::mem::replace(&mut self.settled, rank);
+        (rank < before).then_some((before, rank))
+    }
+}
+
+static RANK_WATCH: std::sync::Mutex<RankWatch> = std::sync::Mutex::new(RankWatch::new());
+
+fn warn_on_lasting_rank_drop(
+    app: &crate::state::AppState,
+    phy: &mut PhyDiagnostics,
+    dsp: &crate::qmi::dsp::DspTelemetrySnapshot,
+    loaded: bool,
+) {
+    let Some(rank) = phy.nr5g_active_rank.or(phy.nr5g_mimo_layers) else { return };
+    let drop = RANK_WATCH.lock().unwrap_or_else(|e| e.into_inner()).observe(rank, loaded);
+    let Some((prev, cur)) = drop else { return };
+    let Some(warn) = annotate_mimo_rank_drop_warning(prev, cur, dsp) else { return };
+    let thermal_level = dsp_thermal_mitigation_level(dsp);
+    phy.mimo_rank_drop_warning = Some(warn.clone());
+    app.push_daemon_log(&warn);
+    crate::obs::emit(
+        crate::obs::EventKind::AntennaDegraded,
+        crate::obs::Severity::Warning,
+        warn,
+        serde_json::json!({
+            "previousRank": prev,
+            "currentRank": cur,
+            "thermalMitigation": thermal_level,
+            "sarRfState": dsp.sar_rf_state,
+            "thermalCorrelated": thermal_level > 0 || dsp.sar_rf_state.is_some_and(|s| s > 0),
+        }),
+    );
+}
+
 pub fn set_cached_sfe_state(enabled: Option<bool>) {
     let val = match enabled {
         Some(true) => 1,
@@ -1678,14 +1742,13 @@ pub async fn poll_phy_telemetry(app: &crate::state::AppState) -> Result<PhyDiagn
         *g = Some(cur_ctx.clone());
         prev
     };
-    let (prev_rrc_conn, prev_qos, prev_ambr_caps, prev_ambr_str, prev_rank) = {
+    let (prev_rrc_conn, prev_qos, prev_ambr_caps, prev_ambr_str) = {
         let p = app.phy_diag.read().await;
         (
             p.rrc_state.as_ref().is_some_and(|r| r.state_code == 2),
             p.qos_bearers.clone(),
             p.ambr_caps.clone(),
             p.nr5g_ambr.clone(),
-            p.nr5g_active_rank.or(p.nr5g_mimo_layers),
         )
     };
     let poll_connected_only =
@@ -1805,27 +1868,10 @@ pub async fn poll_phy_telemetry(app: &crate::state::AppState) -> Result<PhyDiagn
             phy.nr5g_ambr = prev_ambr_str;
         }
     }
-    if let (Some(prev), Some(cur)) = (prev_rank, phy.nr5g_active_rank.or(phy.nr5g_mimo_layers))
-        && let Some(warn) = annotate_mimo_rank_drop_warning(prev, cur, &dsp_snap)
-    {
-        let thermal_level = dsp_thermal_mitigation_level(&dsp_snap);
-        phy.mimo_rank_drop_warning = Some(warn.clone());
-        app.push_daemon_log(&warn);
-        crate::obs::emit(
-            crate::obs::EventKind::AntennaDegraded,
-            crate::obs::Severity::Warning,
-            warn,
-            serde_json::json!({
-                "previousRank": prev,
-                "currentRank": cur,
-                "thermalMitigation": thermal_level,
-                "sarRfState": dsp_snap.sar_rf_state,
-                "thermalCorrelated": thermal_level > 0 || dsp_snap.sar_rf_state.is_some_and(|s| s > 0),
-            }),
-        );
-    }
+    let loaded = app.has_live_wan_traffic().await;
+    warn_on_lasting_rank_drop(app, &mut phy, &dsp_snap, loaded);
     crate::obs::events::on_phy_diagnostics(&phy);
-    crate::dataplane::phy_capacity::note_phy_reading(app.has_live_wan_traffic().await);
+    crate::dataplane::phy_capacity::note_phy_reading(loaded);
     *app.phy_diag.write().await = phy.clone();
     app.phy_diag_updated_ms
         .store(crate::state::mono_ms(), Ordering::Release);
@@ -1870,31 +1916,10 @@ pub async fn read_tuning_snapshot(app: &crate::state::AppState) -> Result<(Radio
     }
     let dsp_snap = app.dsp_telemetry.read().await.clone();
     phy.overheat_ind = resolve_overheat_ind(&dsp_snap);
-    let prev_rank = {
-        let p = app.phy_diag.read().await;
-        p.nr5g_active_rank.or(p.nr5g_mimo_layers)
-    };
-    if let (Some(prev), Some(cur)) = (prev_rank, phy.nr5g_active_rank.or(phy.nr5g_mimo_layers))
-        && let Some(warn) = annotate_mimo_rank_drop_warning(prev, cur, &dsp_snap)
-    {
-        let thermal_level = dsp_thermal_mitigation_level(&dsp_snap);
-        phy.mimo_rank_drop_warning = Some(warn.clone());
-        app.push_daemon_log(&warn);
-        crate::obs::emit(
-            crate::obs::EventKind::AntennaDegraded,
-            crate::obs::Severity::Warning,
-            warn,
-            serde_json::json!({
-                "previousRank": prev,
-                "currentRank": cur,
-                "thermalMitigation": thermal_level,
-                "sarRfState": dsp_snap.sar_rf_state,
-                "thermalCorrelated": thermal_level > 0 || dsp_snap.sar_rf_state.is_some_and(|s| s > 0),
-            }),
-        );
-    }
+    let loaded = app.has_live_wan_traffic().await;
+    warn_on_lasting_rank_drop(app, &mut phy, &dsp_snap, loaded);
     crate::obs::events::on_phy_diagnostics(&phy);
-    crate::dataplane::phy_capacity::note_phy_reading(app.has_live_wan_traffic().await);
+    crate::dataplane::phy_capacity::note_phy_reading(loaded);
     *app.phy_diag.write().await = phy.clone();
     app.phy_diag_updated_ms
         .store(crate::state::mono_ms(), Ordering::Release);
@@ -3156,6 +3181,31 @@ mod phy_join_tests {
             parse_ssb_beams(&qnwcfg_reply_lines(joined, Some("ssb_beam_id")).unwrap()),
             parse_ssb_beams("+QNWCFG: \"ssb_beam_id\",1,4,4,-90,-11,340")
         );
+    }
+
+    #[test]
+    fn only_a_layer_drop_that_lasts_under_load_is_reported() {
+        let mut w = RankWatch::default();
+        for _ in 0..3 {
+            assert_eq!(w.observe(2, true), None);
+        }
+        // Quiet link: one layer, for as long as it likes.
+        for _ in 0..50 {
+            assert_eq!(w.observe(1, false), None);
+        }
+        // Readings that jump around under load: a third layer now and then, one for a moment.
+        for r in [3, 2, 3, 3, 2, 1, 2, 1, 1, 2, 2, 2] {
+            assert_eq!(w.observe(r, true), None, "{r}");
+        }
+        // One layer that stays is reported once.
+        assert_eq!(w.observe(1, true), None);
+        assert_eq!(w.observe(1, true), None);
+        assert_eq!(w.observe(1, true), Some((2, 1)));
+        assert_eq!(w.observe(1, true), None);
+        // Going up again is not a warning.
+        for _ in 0..4 {
+            assert_eq!(w.observe(4, true), None);
+        }
     }
 
     #[test]

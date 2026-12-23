@@ -6,6 +6,9 @@
 - **eSIM card in slot 2:** works. The modem's report of its SIM slots was misread, so the empty slot could be picked and a card in slot 2 never answered. The page and `GET /api/v1/cellular/esim` (`slots`) now show what each slot holds, and say when the eSIM card is not the one in use.
 - **Turning an eSIM profile on or off:** asks first, counts as done when the card restarts with its answer, and tells the carrier once the link is back. Notices that could not be delivered are shown and can be sent again (`POST /api/v1/cellular/esim/notifications`, `cellctl esim notifications`).
 - **eSIM page:** an activation code can be read from a picture of the QR code in browsers that can do so (Chrome on Android, ChromeOS and macOS). An ordinary SIM is called that instead of an error number, and a list that could not be read is no longer shown as empty.
+- **Clock (`timesync.rs`):** CellCore sets the clock itself. OpenWrt's time service starts in a sandbox this modem's kernel cannot create, so it never ran, and time servers saved in the console were not used. Up to eight servers are asked and one that disagrees with the rest is outvoted. The page shows the last check and how far the clock was off; metrics `cellcore_clock_synced` and `cellcore_clock_offset_seconds`. "Offer the time to the local network" works. A time service installed by the owner, such as `chronyd`, keeps the clock and is named on the page.
+- **Host name:** stays after a reboot.
+- **"Antenna degraded" for a lower layer count:** only when it lasts for three readings while data flows. The network uses fewer layers whenever there is little to send, so this fired all day on a healthy link.
 - **SIM switch:** asks before the modem moves to the other SIM, in RF Studio and the setup guide too.
 - **Download limit while data flows:** no longer worked out from a modulation reading taken while the link was idle, and never shown below the speed the link carries at that moment.
 

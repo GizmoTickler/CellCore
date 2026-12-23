@@ -34,7 +34,8 @@
         "zonename",
         "timezone",
         "ntp",
-        "time"
+        "time",
+        "sync"
       ],
       "nestedKeys": {
         "ntp": [
@@ -48,9 +49,18 @@
           "local",
           "uptime",
           "ntpdRunning",
-          "ntpdExitCode",
           "ntpdPid",
           "stratumSeen"
+        ],
+        "sync": [
+          "keeper",
+          "synced",
+          "lastSync",
+          "offsetMs",
+          "source",
+          "stratum",
+          "lastError",
+          "serving"
         ]
       }
     },
