@@ -165,8 +165,8 @@ pub fn normalize_stored_ttl(raw: &str) -> (String, Option<String>) {
 }
 
 /// A band list as older releases could store it: ',' separators and band
-/// `0` entries (no band). The zeros are dropped and `,` is rewritten to `:`
-/// (both with a warning). Other entries are kept as they are (and checked by
+/// `0` entries (no band). `,` is read as `:`, which means the same and is not
+/// worth a warning on every read; zeros are dropped with one. Other entries are kept as they are (and checked by
 /// [`clean_profile_bands`]).
 pub fn normalize_stored_bands(label: &str, raw: &str) -> (String, Option<String>) {
     let t = raw.trim();
@@ -177,13 +177,7 @@ pub fn normalize_stored_bands(label: &str, raw: &str) -> (String, Option<String>
     let zero = |p: &&str| !p.is_empty() && p.bytes().all(|b| b == b'0');
     let kept: Vec<&str> = parts.iter().copied().filter(|p| !zero(p)).collect();
     let dropped_zero = kept.len() != parts.len();
-    let had_comma = t.contains(',');
-    let note = match (dropped_zero, had_comma) {
-        (true, true) => Some(format!("band 0 dropped and ',' converted to ':' in the stored {label} list {t:?}")),
-        (true, false) => Some(format!("band 0 dropped from the stored {label} list {t:?}")),
-        (false, true) => Some(format!("comma-separated stored {label} list {t:?} converted to ':'")),
-        (false, false) => None,
-    };
+    let note = dropped_zero.then(|| format!("band 0 dropped from the stored {label} list {t:?}"));
     (kept.join(":"), note)
 }
 
@@ -1198,12 +1192,10 @@ mod tests {
     #[test]
     fn stored_and_input_band_normalization_warnings() {
         assert_eq!(normalize_stored_bands("LTE", "2:66"), ("2:66".into(), None));
-        let (clean, note) = normalize_stored_bands("LTE", "2,66");
-        assert_eq!(clean, "2:66");
-        assert!(note.as_deref().is_some_and(|w| w.contains("','") || w.contains("comma")), "{note:?}");
+        assert_eq!(normalize_stored_bands("LTE", "2,66"), ("2:66".into(), None));
         let (clean, note) = normalize_stored_bands("LTE", "0,2,66");
         assert_eq!(clean, "2:66");
-        assert!(note.as_deref().is_some_and(|w| w.contains("band 0") && w.contains("','")), "{note:?}");
+        assert!(note.as_deref().is_some_and(|w| w.contains("band 0")), "{note:?}");
         let (clean, note) = normalize_stored_bands("LTE", "2:0:66");
         assert_eq!(clean, "2:66");
         assert!(note.as_deref().is_some_and(|w| w.contains("band 0")), "{note:?}");

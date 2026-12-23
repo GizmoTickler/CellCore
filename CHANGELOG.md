@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **APN profiles:** band lists stored with commas by older versions no longer show a warning on every page load. A dropped band 0 still does.
+
 ## 6.0.0 — SSH Built Into CellCore
 
 - **SSH server in the daemon (`sshd/`):** commands, terminals, `scp`, `sftp` and port forwarding (`-L`, `-R` on the gateway's own loopback, `-D`), with post-quantum key exchange. It keeps the port, the authorized keys with their restrictions, and the gateway's ed25519 host key, so nothing changes for clients. `sftp` is new, so `scp` works without `-O`.

@@ -1311,9 +1311,8 @@ async fn legacy_profile_values_are_normalised_on_read() {
     let warnings = v["warnings"].as_array().cloned().unwrap_or_default();
     assert!(warnings.iter().any(|w| w.as_str().unwrap().contains("064")), "{v}");
     assert!(warnings.iter().any(|w| w.as_str().unwrap().contains("band 0")), "{v}");
-    assert!(warnings.iter().any(|w| w.as_str().unwrap().contains("','")), "comma-separated 0,41 warning: {v}");
 
-    // Verify GET warnings for both "2,66" (comma only) and "0,2,66" (band 0 + comma)
+    // The separator alone ("2,66") is not worth a warning; a dropped band 0 is.
     sbx.seed_profiles(&json!([{
         "index": 0,
         "name": "CommaOnly",
@@ -1335,7 +1334,7 @@ async fn legacy_profile_values_are_normalised_on_read() {
     assert_eq!(v2["profiles"][0]["lte_bands"], "2:66", "{v2}");
     assert_eq!(v2["profiles"][0]["nsa_nr5g_bands"], "2:66", "{v2}");
     let w2 = v2["warnings"].as_array().cloned().unwrap_or_default();
-    assert!(w2.iter().any(|w| w.as_str().unwrap().contains("\"2,66\"")), "{v2}");
+    assert_eq!(w2.len(), 1, "{v2}");
     assert!(w2.iter().any(|w| w.as_str().unwrap().contains("\"0,2,66\"") && w.as_str().unwrap().contains("band 0")), "{v2}");
 
     // Restore legacy profile for editing test below
@@ -1369,7 +1368,7 @@ async fn legacy_profile_values_are_normalised_on_read() {
     assert_eq!(s, StatusCode::OK, "{r}");
     let msg = r["results"][0]["message"].as_str().unwrap_or_default();
     assert!(msg.contains("064"), "the normalisation is reported: {r}");
-    assert!(msg.contains("','"), "comma conversion is reported: {r}");
+    assert!(msg.contains("band 0"), "the dropped band is reported: {r}");
     let restored = sbx.read_profiles();
     assert_eq!(restored[0]["ttl"], "64", "{restored:?}");
     assert_eq!(restored[0]["lte_bands"], "", "{restored:?}");
