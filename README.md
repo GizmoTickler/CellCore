@@ -2,7 +2,7 @@
 
 <div align="center">
   <h3>Vendor-neutral static Rust cellular carrier-edge appliance (<code>cellcored</code>) &amp; React 19 Orbital Glass Studio v2 SPA</h3>
-  <p>Zero-OpenWrt, LuCI-free single-binary <code>aarch64-unknown-linux-musl</code> daemon (<code>&lt;= 14 MiB</code> VmRSS) and <code>.br</code>-only web console (<code>&lt; 400 KiB</code> flash) built and hardware-verified for <strong>Quectel <code>RM551E-GL</code></strong> (Qualcomm <strong>SDX75</strong> OpenWrt), with experimental HAL scaffolding for other QMI/Linux modems.</p>
+  <p>Zero-OpenWrt, LuCI-free single-binary <code>aarch64-unknown-linux-musl</code> daemon (<code>&lt;= 6 MiB</code> working memory) and <code>.br</code>-only web console (<code>&lt; 400 KiB</code> flash) built and hardware-verified for <strong>Quectel <code>RM551E-GL</code></strong> (Qualcomm <strong>SDX75</strong> OpenWrt), with experimental HAL scaffolding for other QMI/Linux modems.</p>
 </div>
 
 ---
