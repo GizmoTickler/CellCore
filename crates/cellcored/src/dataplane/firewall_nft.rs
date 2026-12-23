@@ -141,6 +141,10 @@ pub struct ApplyRuntimeContext {
     pub active_clat_v6: Option<Ipv6Addr>,
     /// Active generic WireGuard tunnel interfaces (`wg0`..`wg3`) with `masquerade: true`.
     pub wg_masquerade_ifaces: Vec<String>,
+    /// Tunnels that may carry LAN traffic, with their packet size.
+    pub tunnel_mtus: Vec<(String, u16)>,
+    /// LAN traffic leaves through WARP.
+    pub warp_for_lan: bool,
 }
 
 static ACTIVE_CLAT_V6: OnceLock<Mutex<Option<Ipv6Addr>>> = OnceLock::new();
@@ -198,6 +202,52 @@ static PENDING_REVERT: OnceLock<Mutex<Option<PendingRevert>>> = OnceLock::new();
 
 fn pending_slot() -> &'static Mutex<Option<PendingRevert>> {
     PENDING_REVERT.get_or_init(|| Mutex::new(None))
+}
+
+/// The policy to go back to, on disk while a change is on trial: a restart in the middle of a
+/// trial means nobody kept it.
+const TRIAL_PATH: &str = "/etc/cellcore/firewall-trial.json";
+
+fn save_trial(previous: &FirewallConfig) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(previous).map_err(|e| e.to_string())?;
+    crate::state::atomic_write(Path::new(&crate::paths::p(TRIAL_PATH)), &bytes, 0o600)
+        .map_err(|e| format!("the way back could not be saved, so nothing was changed: {e}"))
+}
+
+fn forget_trial() {
+    let _ = fs::remove_file(crate::paths::p(TRIAL_PATH));
+}
+
+/// At start, before the firewall is applied: undo a change that was still on trial.
+pub fn undo_interrupted_trial() -> bool {
+    let Some(prev) = fs::read_to_string(crate::paths::p(TRIAL_PATH))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<FirewallConfig>(&raw).ok())
+    else {
+        forget_trial();
+        return false;
+    };
+    let done = save_firewall_config(&prev).is_ok();
+    if done {
+        forget_trial();
+    }
+    done
+}
+
+/// Change the stored forwards or rules. While a policy is on trial they are changed in the way
+/// back as well: they are saved for good and must outlive the trial.
+async fn edit_entries(edit: impl Fn(&mut FirewallConfig)) -> Result<(), Box<Response>> {
+    let mut cfg = load_firewall_config();
+    edit(&mut cfg);
+    validate_firewall_config(&cfg).map_err(|e| Box::new(bad(e)))?;
+    apply_firewall_atomic(&cfg, current_runtime_context()).await.map_err(|e| Box::new(server(e)))?;
+    save_firewall_config(&cfg).map_err(|e| Box::new(server(e)))?;
+    let mut g = pending_slot().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(p) = g.as_mut() {
+        edit(&mut p.previous);
+        save_trial(&p.previous).map_err(|e| Box::new(server(e)))?;
+    }
+    Ok(())
 }
 
 pub fn pending_revert_status() -> PendingRevertStatus {
@@ -542,6 +592,12 @@ pub fn render_nft_ruleset(cfg: &FirewallConfig, rt: ApplyRuntimeContext) -> Stri
             "        iifname {LAN_IFACES_NFT} tcp dport {} accept comment \"cellcore:lan-ssh\"\n",
             cfg.ssh_port
         ));
+    } else {
+        // Before the general LAN rule, or that one lets SSH in all the same.
+        out.push_str(&format!(
+            "        iifname {LAN_IFACES_NFT} tcp dport {} drop comment \"cellcore:lan-ssh-off\"\n",
+            cfg.ssh_port
+        ));
     }
     if cfg.lan_safe_guard {
         out.push_str(&format!(
@@ -619,6 +675,15 @@ pub fn render_nft_ruleset(cfg: &FirewallConfig, rt: ApplyRuntimeContext) -> Stri
         out.push_str(&format!(
             "        iifname {WAN_IFACES_NFT} meta nfproto ipv6 tcp flags syn / syn,rst tcp option maxseg size > {mss6} tcp option maxseg size set {mss6} comment \"cellcore:mss-clamp-v6-in\"\n"
         ));
+        for (iface, mtu) in &rt.tunnel_mtus {
+            for (family, mss) in [("ipv4", mtu.saturating_sub(40)), ("ipv6", mtu.saturating_sub(60))] {
+                for dir in ["oifname", "iifname"] {
+                    out.push_str(&format!(
+                        "        {dir} \"{iface}\" meta nfproto {family} tcp flags syn / syn,rst tcp option maxseg size > {mss} tcp option maxseg size set {mss} comment \"cellcore:mss-clamp-tunnel\"\n"
+                    ));
+                }
+            }
+        }
     }
     out.push_str("        ct state { established, related } accept\n");
 
@@ -635,6 +700,12 @@ pub fn render_nft_ruleset(cfg: &FirewallConfig, rt: ApplyRuntimeContext) -> Stri
             out.push_str(&line);
             out.push('\n');
         }
+    }
+
+    if !cfg.ipv6_prefix_sharing && !rt.ippt_active {
+        out.push_str(&format!(
+            "        iifname {LAN_IFACES_NFT} oifname {WAN_IFACES_NFT} meta nfproto ipv6 drop comment \"cellcore:lan-v6-off\"\n"
+        ));
     }
 
     // Default LAN -> WAN and LAN <-> Tunnel forwarding
@@ -655,6 +726,10 @@ pub fn render_nft_ruleset(cfg: &FirewallConfig, rt: ApplyRuntimeContext) -> Stri
     ));
     out.push_str(&format!(
         "        iifname {TUNNEL_IFACES_NFT} oifname {LAN_IFACES_NFT} accept comment \"cellcore:tunnel-to-lan\"\n"
+    ));
+    // Tailscale exit node, WireGuard peers that send everything through this gateway.
+    out.push_str(&format!(
+        "        iifname {TUNNEL_IFACES_NFT} oifname {WAN_IFACES_NFT} accept comment \"cellcore:tunnel-to-wan\"\n"
     ));
     // In IPPT mode, allow inbound WAN -> LAN forwarded traffic to the passthrough host
     if rt.ippt_active {
@@ -737,6 +812,10 @@ pub fn render_nft_ruleset(cfg: &FirewallConfig, rt: ApplyRuntimeContext) -> Stri
         out.push_str(&format!(
             "        oifname {WAN_IFACES_NFT} meta nfproto ipv4 masquerade comment \"cellcore:wan-masquerade\"\n"
         ));
+    }
+    // Cloudflare takes packets from the tunnel's own address only.
+    if cfg.enabled && rt.warp_for_lan {
+        out.push_str("        oifname \"warp*\" masquerade comment \"cellcore:warp-masquerade\"\n");
     }
     let wg_masq: Vec<&str> = rt
         .wg_masquerade_ifaces
@@ -834,6 +913,8 @@ pub fn current_runtime_context() -> ApplyRuntimeContext {
         wan_mtu: detect_live_wan_mtu(),
         active_clat_v6: get_active_clat_v6(),
         wg_masquerade_ifaces: get_wg_masquerade_ifaces(),
+        tunnel_mtus: crate::vpn::tunnel_mtus(),
+        warp_for_lan: crate::vpn::load_state().policy == crate::vpn::policy::Mode::Lan,
     }
 }
 
@@ -924,21 +1005,17 @@ pub async fn apply_firewall_atomic(
 
 fn schedule_auto_revert(prev: FirewallConfig, window_secs: u64) {
     let expires_at = now_secs().saturating_add(window_secs);
-    let prev_clone = prev.clone();
     let handle = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(window_secs)).await;
-        let still_pending = {
-            let mut g = pending_slot().lock().unwrap_or_else(|e| e.into_inner());
-            if g.as_ref().is_some_and(|p| p.expires_at == expires_at) {
-                g.take();
-                true
-            } else {
-                false
-            }
-        };
-        if still_pending {
-            let _ = save_firewall_config(&prev_clone);
-            let _ = apply_firewall_atomic(&prev_clone, current_runtime_context()).await;
+        let _g = mutate_lock().await;
+        let mine = pending_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|p| p.expires_at == expires_at);
+        if mine {
+            // Not aborted by taking the entry: this task is the one that ends it.
+            let _ = tokio::spawn(revert_pending_firewall()).await;
         }
     });
     let mut g = pending_slot().lock().unwrap_or_else(|e| e.into_inner());
@@ -953,28 +1030,79 @@ fn schedule_auto_revert(prev: FirewallConfig, window_secs: u64) {
 
 pub fn confirm_pending_revert() -> bool {
     let mut g = pending_slot().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(old) = g.take() {
-        old.abort.abort();
-        true
-    } else {
-        false
-    }
+    let Some(old) = g.take() else { return false };
+    old.abort.abort();
+    forget_trial();
+    true
+}
+
+/// The policy a running trial goes back to.
+fn trial_previous() -> Option<FirewallConfig> {
+    pending_slot().lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|p| p.previous.clone())
 }
 
 pub async fn revert_pending_firewall() -> Result<bool, String> {
-    let prev = {
-        let mut g = pending_slot().lock().unwrap_or_else(|e| e.into_inner());
-        g.take().map(|p| {
-            p.abort.abort();
-            p.previous
-        })
-    };
-    let Some(prev_cfg) = prev else {
+    let pending = pending_slot().lock().unwrap_or_else(|e| e.into_inner()).take();
+    let Some(PendingRevert { previous, abort, .. }) = pending else {
         return Ok(false);
     };
-    save_firewall_config(&prev_cfg)?;
-    apply_firewall_atomic(&prev_cfg, current_runtime_context()).await?;
+    // Saved before the timer stops, which may be the caller of this function.
+    save_firewall_config(&previous)?;
+    forget_trial();
+    let applied = apply_firewall_atomic(&previous, current_runtime_context()).await;
+    // With the firewall off, the data session brings its own address translation.
+    super::request_native_firewall_heal();
+    mirror_dmz_to_dataplane(previous.dmz_ip.clone()).await;
+    abort.abort();
+    applied?;
     Ok(true)
+}
+
+/// The DMZ host is one setting that two pages show: "Data connection" keeps a copy.
+pub(crate) async fn mirror_dmz_to_dataplane(dmz: Option<String>) {
+    let dmz = dmz.map(|d| d.trim().to_string()).filter(|d| !d.is_empty());
+    let mut dp = super::load_config();
+    if dp.dmz_ip == dmz {
+        return;
+    }
+    dp.dmz_ip = dmz;
+    let to_save = dp.clone();
+    if let Ok(Ok(())) = crate::paths::spawn_blocking(move || super::save_config(&to_save)).await {
+        let h = super::hub();
+        *h.config.write().await = dp;
+        h.wake.notify_one();
+    }
+}
+
+/// A DMZ host changed under "Data connection": the firewall is what applies it.
+pub(super) async fn set_dmz(dmz: Option<String>) -> Result<(), String> {
+    let _g = mutate_lock().await;
+    let mut cfg = load_firewall_config();
+    if cfg.dmz_ip == dmz {
+        return Ok(());
+    }
+    cfg.dmz_ip = dmz.clone();
+    validate_firewall_config(&cfg)?;
+    if Path::new(&crate::paths::p(super::nat::NFT_BIN)).exists() {
+        apply_firewall_atomic(&cfg, current_runtime_context()).await?;
+    }
+    save_firewall_config(&cfg)?;
+    if let Some(p) = pending_slot().lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        p.previous.dmz_ip = dmz;
+        save_trial(&p.previous)?;
+    }
+    Ok(())
+}
+
+/// Once at start: older versions kept a DMZ host set under "Data connection" there only.
+pub fn adopt_dataplane_dmz() {
+    let mut cfg = load_firewall_config();
+    if cfg.dmz_ip.is_none()
+        && let Some(dmz) = super::load_config().dmz_ip.filter(|d| !d.trim().is_empty())
+    {
+        cfg.dmz_ip = Some(dmz);
+        let _ = save_firewall_config(&cfg);
+    }
 }
 
 // ── HTTP routes (`/api/v1/dataplane/firewall/*`) ─────────────────────────────
@@ -1015,6 +1143,9 @@ pub struct PutFirewallReq {
     pub config: FirewallConfig,
     #[serde(default)]
     pub safe_apply: bool,
+    /// The name radio changes use for the same thing.
+    #[serde(default)]
+    pub commit_confirm: bool,
     #[serde(default)]
     pub revert_secs: Option<u64>,
 }
@@ -1027,17 +1158,31 @@ pub async fn put_firewall(
         return bad(e);
     }
     let _g = mutate_lock().await;
-    let prev = load_firewall_config();
+    let on_trial = req.safe_apply || req.commit_confirm;
+    // A second change during a trial goes back to where the first one started.
+    let prev = trial_previous().unwrap_or_else(load_firewall_config);
+    if on_trial && let Err(e) = save_trial(&prev) {
+        return server(e);
+    }
     if let Err(e) = apply_firewall_atomic(&req.config, current_runtime_context()).await {
+        if on_trial && trial_previous().is_none() {
+            forget_trial();
+        }
         return server(e);
     }
     if let Err(e) = save_firewall_config(&req.config) {
         return server(e);
     }
-    if req.safe_apply {
+    // With the firewall off, the data session brings its own address translation.
+    super::request_native_firewall_heal();
+    if on_trial {
         let secs = req.revert_secs.unwrap_or(DEFAULT_REVERT_SECS).clamp(15, 300);
         schedule_auto_revert(prev, secs);
+    } else {
+        // Saved for good, whatever was on trial before.
+        confirm_pending_revert();
     }
+    mirror_dmz_to_dataplane(req.config.dmz_ip.clone()).await;
     audit(
         &ctx,
         format!(
@@ -1063,20 +1208,13 @@ pub async fn upsert_port_forward(
         return bad(e);
     }
     let _g = mutate_lock().await;
-    let mut cfg = load_firewall_config();
-    if let Some(slot) = cfg.port_forwards.iter_mut().find(|x| x.id == pf.id) {
-        *slot = pf.clone();
-    } else {
-        cfg.port_forwards.push(pf.clone());
-    }
-    if let Err(e) = validate_firewall_config(&cfg) {
-        return bad(e);
-    }
-    if let Err(e) = apply_firewall_atomic(&cfg, current_runtime_context()).await {
-        return server(e);
-    }
-    if let Err(e) = save_firewall_config(&cfg) {
-        return server(e);
+    if let Err(resp) = edit_entries(|cfg| match cfg.port_forwards.iter_mut().find(|x| x.id == pf.id) {
+        Some(slot) => *slot = pf.clone(),
+        None => cfg.port_forwards.push(pf.clone()),
+    })
+    .await
+    {
+        return *resp;
     }
     audit(&ctx, format!("firewall: upsert port-forward {}", pf.id));
     ok(serde_json::json!({ "status": "ok", "portForward": pf }))
@@ -1087,17 +1225,11 @@ pub async fn delete_port_forward(
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     let _g = mutate_lock().await;
-    let mut cfg = load_firewall_config();
-    let before = cfg.port_forwards.len();
-    cfg.port_forwards.retain(|x| x.id != id);
-    if cfg.port_forwards.len() == before {
+    if !load_firewall_config().port_forwards.iter().any(|x| x.id == id) {
         return bad(format!("unknown port forward {id:?}"));
     }
-    if let Err(e) = apply_firewall_atomic(&cfg, current_runtime_context()).await {
-        return server(e);
-    }
-    if let Err(e) = save_firewall_config(&cfg) {
-        return server(e);
+    if let Err(resp) = edit_entries(|cfg| cfg.port_forwards.retain(|x| x.id != id)).await {
+        return *resp;
     }
     audit(&ctx, format!("firewall: delete port-forward {id}"));
     ok(serde_json::json!({ "status": "ok", "deleted": id }))
@@ -1111,20 +1243,13 @@ pub async fn upsert_rule(
         return bad(e);
     }
     let _g = mutate_lock().await;
-    let mut cfg = load_firewall_config();
-    if let Some(slot) = cfg.rules.iter_mut().find(|x| x.id == rule.id) {
-        *slot = rule.clone();
-    } else {
-        cfg.rules.push(rule.clone());
-    }
-    if let Err(e) = validate_firewall_config(&cfg) {
-        return bad(e);
-    }
-    if let Err(e) = apply_firewall_atomic(&cfg, current_runtime_context()).await {
-        return server(e);
-    }
-    if let Err(e) = save_firewall_config(&cfg) {
-        return server(e);
+    if let Err(resp) = edit_entries(|cfg| match cfg.rules.iter_mut().find(|x| x.id == rule.id) {
+        Some(slot) => *slot = rule.clone(),
+        None => cfg.rules.push(rule.clone()),
+    })
+    .await
+    {
+        return *resp;
     }
     audit(&ctx, format!("firewall: upsert rule {}", rule.id));
     ok(serde_json::json!({ "status": "ok", "rule": rule }))
@@ -1135,17 +1260,11 @@ pub async fn delete_rule(
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     let _g = mutate_lock().await;
-    let mut cfg = load_firewall_config();
-    let before = cfg.rules.len();
-    cfg.rules.retain(|x| x.id != id);
-    if cfg.rules.len() == before {
+    if !load_firewall_config().rules.iter().any(|x| x.id == id) {
         return bad(format!("unknown firewall rule {id:?}"));
     }
-    if let Err(e) = apply_firewall_atomic(&cfg, current_runtime_context()).await {
-        return server(e);
-    }
-    if let Err(e) = save_firewall_config(&cfg) {
-        return server(e);
+    if let Err(resp) = edit_entries(|cfg| cfg.rules.retain(|x| x.id != id)).await {
+        return *resp;
     }
     audit(&ctx, format!("firewall: delete rule {id}"));
     ok(serde_json::json!({ "status": "ok", "deleted": id }))
@@ -1175,6 +1294,80 @@ pub async fn post_revert(State(ctx): State<HttpCtx>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_switch_changes_the_rules() {
+        let render = |edit: &dyn Fn(&mut FirewallConfig)| {
+            let mut cfg = FirewallConfig::default();
+            edit(&mut cfg);
+            render_nft_ruleset(&cfg, ApplyRuntimeContext::default())
+        };
+        let default = render(&|_| {});
+        let at = |text: &str, what: &str| text.find(what).unwrap_or_else(|| panic!("{what} missing in\n{text}"));
+
+        // SSH off for the LAN: dropped, and before the rule that lets the LAN in.
+        assert!(!default.contains("lan-ssh-off"));
+        let ssh_off = render(&|c| {
+            c.ssh_allow_lan = false;
+            c.ssh_port = 2222;
+        });
+        assert!(ssh_off.contains("tcp dport 2222 drop comment \"cellcore:lan-ssh-off\""));
+        assert!(at(&ssh_off, "lan-ssh-off") < at(&ssh_off, "lan-default"));
+        assert!(at(&ssh_off, "lan-mgmt") < at(&ssh_off, "lan-default"), "the console stays reachable");
+
+        // No IPv6 for the LAN: dropped before the rule that forwards the LAN.
+        assert!(!default.contains("lan-v6-off"));
+        let v6_off = render(&|c| c.ipv6_prefix_sharing = false);
+        assert!(at(&v6_off, "lan-v6-off") < at(&v6_off, "lan-to-wan"));
+
+        assert!(default.contains("tunnel-to-wan"), "a way out for exit-node traffic");
+        assert!(!default.contains("mss-clamp-tunnel") && !default.contains("warp-masquerade"));
+        let rt = ApplyRuntimeContext {
+            tunnel_mtus: vec![("wg0".into(), 1420), ("warp".into(), 1280)],
+            warp_for_lan: true,
+            ..Default::default()
+        };
+        let tunnels = render_nft_ruleset(&FirewallConfig::default(), rt.clone());
+        for (iface, v4, v6) in [("wg0", 1380, 1360), ("warp", 1240, 1220)] {
+            for (family, mss) in [("ipv4", v4), ("ipv6", v6)] {
+                let want = format!("oifname \"{iface}\" meta nfproto {family} tcp flags syn / syn,rst tcp option maxseg size > {mss} tcp option maxseg size set {mss}");
+                assert!(tunnels.contains(&want), "{want}");
+            }
+        }
+        assert!(tunnels.contains("oifname \"warp*\" masquerade"));
+        let no_clamp = FirewallConfig { tcp_mss_clamp: false, ..Default::default() };
+        assert!(!render_nft_ruleset(&no_clamp, rt).contains("mss-clamp"));
+    }
+
+    #[test]
+    fn a_restart_during_a_trial_undoes_it() {
+        let sbx = crate::paths::TestSandbox::new("firewall-trial");
+        crate::paths::TEST_ENV.sync_scope(sbx.env(), || {
+            assert!(!undo_interrupted_trial(), "nothing on trial");
+            let before = FirewallConfig { ssh_port: 2022, ..Default::default() };
+            let on_trial = FirewallConfig { wan_default_drop: false, ..before.clone() };
+            save_trial(&before).unwrap();
+            save_firewall_config(&on_trial).unwrap();
+            assert!(undo_interrupted_trial());
+            assert_eq!(load_firewall_config(), before);
+            assert!(!undo_interrupted_trial(), "once");
+        });
+    }
+
+    #[test]
+    fn a_dmz_kept_by_an_older_version_moves_to_the_firewall() {
+        let sbx = crate::paths::TestSandbox::new("firewall-dmz");
+        crate::paths::TEST_ENV.sync_scope(sbx.env(), || {
+            let dp = super::super::DataplaneConfig { dmz_ip: Some("192.168.1.9".into()), ..Default::default() };
+            super::super::save_config(&dp).unwrap();
+            adopt_dataplane_dmz();
+            assert_eq!(load_firewall_config().dmz_ip.as_deref(), Some("192.168.1.9"));
+            // The firewall's own choice is not overwritten.
+            save_firewall_config(&FirewallConfig { dmz_ip: Some("192.168.1.5".into()), ..Default::default() }).unwrap();
+            adopt_dataplane_dmz();
+            assert_eq!(load_firewall_config().dmz_ip.as_deref(), Some("192.168.1.5"));
+        });
+    }
 
     #[test]
     #[allow(clippy::field_reassign_with_default)]

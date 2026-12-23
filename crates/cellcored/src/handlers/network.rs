@@ -22,11 +22,11 @@ use crate::{
     parsers::{MpdnRule, QmapLanIpInfo, is_valid_mac, parse_mpdn_rules, parse_qmap_lan_ip},
     proc_exec::{detect_wan_rmnet_ifaces_blocking, run_cmd, run_cmd_blocking},
     smd::Priority,
-    state::{save_json_atomic_async, save_json_compact_atomic_async, save_json_compact_tmpfs_async},
+    state::{save_json_compact_atomic_async, save_json_compact_tmpfs_async},
     telemetry::{DATA_USAGE_PATH, DATA_USAGE_TMP_PATH},
 };
 
-use super::{SETTINGS_JSON_PATH, TAILSCALE_INIT, bootstrap::is_read_token, err_resp};
+use super::{TAILSCALE_INIT, bootstrap::is_read_token, err_resp, not_saved, save_settings};
 
 /// Hardware-fixed `eth0` supported link modes cached after the first successful
 /// non-empty `ethtool eth0` read so `GET /api/v1/network/lan` never forks on polls.
@@ -1250,7 +1250,9 @@ pub async fn post_network_lan(State(ctx): State<HttpCtx>, Json(body): Json<Netwo
                 s.eth_link_speed = limit;
                 s.clone()
             };
-            let _ = save_json_atomic_async(SETTINGS_JSON_PATH, snap, 0o600).await;
+            if let Some(resp) = save_settings(snap).await {
+                return resp;
+            }
             Json(serde_json::json!({ "status": "success" })).into_response()
         }
         NetworkMutateReq::Ttl { enabled, ttl, hl } => {
@@ -1274,17 +1276,31 @@ pub async fn post_network_lan(State(ctx): State<HttpCtx>, Json(body): Json<Netwo
                     "iptables -t mangle -C POSTROUTING -o rmnet+ -j TTL --ttl-set {ttl} 2>/dev/null || iptables -t mangle -A POSTROUTING -o rmnet+ -j TTL --ttl-set {ttl}\n\
                      ip6tables -t mangle -C POSTROUTING -o rmnet+ -j HL --hl-set {hl} 2>/dev/null || ip6tables -t mangle -A POSTROUTING -o rmnet+ -j HL --hl-set {hl}\n"
                 );
-                let _ = crate::state::atomic_write(Path::new("/etc/firewall.user.ttl"), script.as_bytes(), 0o644);
-                let _ = run_cmd("iptables", &["-t", "mangle", "-A", "POSTROUTING", "-o", "rmnet+", "-j", "TTL", "--ttl-set", &ttl.to_string()], Duration::from_secs(3)).await;
-                let _ = run_cmd("ip6tables", &["-t", "mangle", "-A", "POSTROUTING", "-o", "rmnet+", "-j", "HL", "--hl-set", &hl.to_string()], Duration::from_secs(3)).await;
-                let mut s = ctx.app.settings.write().await;
-                s.ttl_value = Some(ttl);
-                s.hl_value = Some(hl);
+                if let Some(resp) = not_saved(crate::state::atomic_write(
+                    Path::new(&crate::paths::p("/etc/firewall.user.ttl")),
+                    script.as_bytes(),
+                    0o644,
+                )) {
+                    return resp;
+                }
+                let (ttl_s, hl_s) = (ttl.to_string(), hl.to_string());
+                for (bin, target, flag, value) in [("iptables", "TTL", "--ttl-set", &ttl_s), ("ip6tables", "HL", "--hl-set", &hl_s)] {
+                    let args = ["-t", "mangle", "-A", "POSTROUTING", "-o", "rmnet+", "-j", target, flag, value];
+                    if let Err(e) = run_cmd(bin, &args, Duration::from_secs(3)).await {
+                        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("The {target} rule was refused: {e}"));
+                    }
+                }
             } else {
                 let _ = fs::remove_file(crate::paths::p("/etc/firewall.user.ttl"));
+            }
+            let snap = {
                 let mut s = ctx.app.settings.write().await;
-                s.ttl_value = None;
-                s.hl_value = None;
+                s.ttl_value = enabled.then_some(ttl);
+                s.hl_value = enabled.then_some(hl);
+                s.clone()
+            };
+            if let Some(resp) = save_settings(snap).await {
+                return resp;
             }
             Json(serde_json::json!({ "status": "success" })).into_response()
         }
@@ -1306,7 +1322,9 @@ pub async fn post_network_lan(State(ctx): State<HttpCtx>, Json(body): Json<Netwo
             clean_live_tcpmss_rules(&ifaces).await;
             let val_s = val.to_string();
             for iface in &ifaces {
-                let _ = run_cmd("ip", &["link", "set", iface, "mtu", &val_s], Duration::from_secs(3)).await;
+                if let Err(e) = run_cmd("ip", &["link", "set", iface, "mtu", &val_s], Duration::from_secs(3)).await {
+                    return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("{iface} did not take the MTU: {e}"));
+                }
             }
             if enabled {
                 let script = crate::reconcile::build_mtu_firewall_script(&ifaces, u32::from(val));
@@ -1326,14 +1344,18 @@ pub async fn post_network_lan(State(ctx): State<HttpCtx>, Json(body): Json<Netwo
                     s.mtu_value = Some(val);
                     s.clone()
                 };
-                let _ = save_json_atomic_async(SETTINGS_JSON_PATH, snap, 0o600).await;
+                if let Some(resp) = save_settings(snap).await {
+                    return resp;
+                }
             } else {
                 let snap = {
                     let mut s = ctx.app.settings.write().await;
                     s.mtu_value = None;
                     s.clone()
                 };
-                let _ = save_json_atomic_async(SETTINGS_JSON_PATH, snap, 0o600).await;
+                if let Some(resp) = save_settings(snap).await {
+                    return resp;
+                }
             }
             Json(serde_json::json!({ "status": "success" })).into_response()
         }
@@ -1369,7 +1391,9 @@ pub async fn post_network_lan(State(ctx): State<HttpCtx>, Json(body): Json<Netwo
                 return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
             }
             let _ = reconcile_lan_netlink(&net_cfg);
-            let _ = save_json_atomic_async(SETTINGS_JSON_PATH, snap, 0o600).await;
+            if let Some(resp) = save_settings(snap).await {
+                return resp;
+            }
             Json(serde_json::json!({ "status": "success" })).into_response()
         }
         NetworkMutateReq::TailscaleToggle { enabled } => {
@@ -1433,8 +1457,11 @@ pub async fn post_data_usage(State(ctx): State<HttpCtx>, Json(body): Json<DataUs
         }
         u.clone()
     };
-    let _ = save_json_compact_atomic_async(DATA_USAGE_PATH, snap.clone(), 0o600).await;
+    let saved = save_json_compact_atomic_async(DATA_USAGE_PATH, snap.clone(), 0o600).await;
     let _ = save_json_compact_tmpfs_async(DATA_USAGE_TMP_PATH, snap.clone(), 0o600).await;
+    if let Some(resp) = not_saved(saved) {
+        return resp;
+    }
     Json(serde_json::json!({ "status": "success", "dataUsage": snap })).into_response()
 }
 
@@ -1445,8 +1472,11 @@ pub async fn delete_data_usage(State(ctx): State<HttpCtx>) -> Response {
         u.monthly.clear();
         u.clone()
     };
-    let _ = save_json_compact_atomic_async(DATA_USAGE_PATH, snap.clone(), 0o600).await;
+    let saved = save_json_compact_atomic_async(DATA_USAGE_PATH, snap.clone(), 0o600).await;
     let _ = save_json_compact_tmpfs_async(DATA_USAGE_TMP_PATH, snap.clone(), 0o600).await;
+    if let Some(resp) = not_saved(saved) {
+        return resp;
+    }
     Json(serde_json::json!({ "status": "success", "dataUsage": snap })).into_response()
 }
 

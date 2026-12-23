@@ -7,6 +7,7 @@ import { NAV } from "@/lib/nav";
 import { cn } from "@/lib/utils";
 import { useAuthStore } from "@/stores/auth-store";
 import { DOCK_ROUTES, useDockStore } from "@/stores/dock-store";
+import { safeModeReason } from "@/lib/setup-state";
 import { useGatewayStore } from "@/stores/gateway-store";
 import { useObsStore } from "@/stores/obs-store";
 import { useReconnectStore } from "@/stores/reconnect-store";
@@ -240,7 +241,7 @@ export function OrbitalShell({ route, children }: { route: Section; children: Re
           <div className="pointer-events-auto mx-auto mt-2 flex max-w-[1600px] items-center justify-between gap-2 rounded-xl border border-bad/40 bg-bad-soft px-4 py-2 text-xs text-bad-ink">
             <span className="flex items-center gap-2 font-medium">
               <ShieldAlert className="h-4 w-4 shrink-0" aria-hidden />
-              Safe mode is active — automatic radio mutations are paused.
+              Safe mode. {safeModeReason(safeMode)}
             </span>
             <button
               type="button"

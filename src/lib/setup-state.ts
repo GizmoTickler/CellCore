@@ -77,7 +77,7 @@ export function mergeSafeMode(prev: SafeModeStatus | null, next: SafeModeStatus 
 export function safeModeReason(s: SafeModeStatus): string {
   const mins = Math.max(1, Math.round(s.windowSecs / 60));
   const exits = s.abnormalExits >= s.threshold ? s.abnormalExits : s.threshold;
-  return `CellCore stopped unexpectedly ${exits} times in ${mins} min. The native data plane, WARP and certificate renewal are paused.`;
+  return `CellCore stopped unexpectedly ${exits} times in ${mins} min. Its data connection, VPN tunnels and certificate renewal are paused; the modem runs the connection.`;
 }
 
 /** Password rules shown in the guide and in Security; the daemon enforces its own as well. */

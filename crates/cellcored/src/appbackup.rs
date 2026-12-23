@@ -89,6 +89,13 @@ pub struct Bundle {
     /// Kernel WireGuard tunnels (`/etc/cellcore/wireguard.json`); keys redacted unless authorized.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wireguard: Option<crate::vpn::wireguard::WireGuardStore>,
+    /// Alert choices, failover detection and usage alerts (`/etc/cellcore/observability.json`);
+    /// receiver addresses and their secrets only together with the keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alerts: Option<crate::obs::config::ObsConfig>,
+    /// Host name, time zone and time servers (`/etc/cellcore/system.json`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<crate::admin::system::SystemConfig>,
     /// Legacy profile values normalised when the bundle was read (not part of
     /// the file): reported with the restore.
     #[serde(skip)]
@@ -266,12 +273,16 @@ pub enum Item {
     Clat,
     Slices,
     Wireguard,
+    Alerts,
+    System,
 }
 
 /// Apply order: non-radio first, radio-affecting next, raw radio last
 /// (carrier firmware, then mode, then bands, then cell lock, then dataplane & tuning).
-pub const APPLY_ORDER: [Item; 20] = [
+pub const APPLY_ORDER: [Item; 22] = [
     Item::Preferences,
+    Item::System,
+    Item::Alerts,
     Item::Latency,
     Item::Quecwatch,
     Item::Maintenance,
@@ -308,6 +319,8 @@ impl Item {
             Item::Clat => "clat",
             Item::Slices => "slices",
             Item::Wireguard => "wireguard",
+            Item::Alerts => "alerts",
+            Item::System => "system",
             Item::Profiles => "profiles",
             Item::CellLockSchedule => "cellLockSchedule",
             Item::RadioMbn => "radio.mbn",
@@ -337,6 +350,8 @@ impl Item {
             Item::Clat => "464XLAT (CLAT IPv6-only transition)",
             Item::Slices => "Multi-PDN 802.1Q VLAN slices",
             Item::Wireguard => "WireGuard tunnels",
+            Item::Alerts => "Alerts, failover detection and usage warnings",
+            Item::System => "Host name, time zone and time servers",
             Item::Profiles => "APN profiles",
             Item::CellLockSchedule => "Cell-lock schedule",
             Item::RadioMbn => "Carrier firmware (MBN) selection",
@@ -387,7 +402,9 @@ pub(crate) fn item_is_session_only(item: Item) -> bool {
         | Item::Network
         | Item::UlShaper
         | Item::Clat
-        | Item::Slices => false,
+        | Item::Slices
+        | Item::Alerts
+        | Item::System => false,
     }
 }
 
@@ -667,6 +684,16 @@ pub fn validate(b: &Bundle) -> Result<(), Vec<String>> {
     {
         e.push(format!("wireguard: {msg}"));
     }
+    if let Some(alerts) = &b.alerts
+        && let Err(msg) = crate::obs::restored_config(&Default::default(), alerts)
+    {
+        e.push(format!("alerts: {msg}"));
+    }
+    if let Some(system) = &b.system
+        && let Err(msg) = crate::admin::system::validate_system(&system.into())
+    {
+        e.push(format!("system: {msg}"));
+    }
     if e.is_empty() { Ok(()) } else { Err(e) }
 }
 
@@ -771,6 +798,7 @@ pub async fn collect_with_secrets(
     with_radio: bool,
 ) -> Bundle {
     let s = app.settings.read().await.clone();
+    let ttl_on = Path::new(&crate::paths::p("/etc/firewall.user.ttl")).exists();
     let du = app.data_usage.read().await.clone();
     let recipient = fs::read_to_string(crate::paths::p(RECIPIENT_PATH)).unwrap_or_default().trim().to_string();
     let profiles = list_profiles()
@@ -860,8 +888,9 @@ pub async fn collect_with_secrets(
             quota_bytes: du.quota_bytes,
         },
         policy: Policy {
-            ttl: s.ttl_value,
-            hl: s.hl_value,
+            // Older versions did not save that rewriting was turned off.
+            ttl: s.ttl_value.filter(|_| ttl_on),
+            hl: s.hl_value.filter(|_| ttl_on),
             mtu: s.mtu_value,
             dns_servers: s.custom_dns.clone(),
             eth_link_speed: Some(s.eth_link_speed.clone()),
@@ -890,6 +919,8 @@ pub async fn collect_with_secrets(
         clat,
         slices,
         wireguard,
+        alerts: Some(crate::obs::exported_config(include_secrets)),
+        system: Some(crate::admin::system::load_system_config()),
         legacy_notes: Vec::new(),
     }
 }
@@ -927,6 +958,19 @@ pub fn item_value(b: &Bundle, item: Item) -> Option<Value> {
         Item::UlShaper => json!(b.ul_shaper.as_ref()?),
         Item::Clat => json!(b.clat.as_ref()?),
         Item::Slices => json!(b.slices.as_ref()?),
+        Item::System => json!(b.system.as_ref()?),
+        Item::Alerts => {
+            // Never the secrets, and no difference to report for receivers left out of the file.
+            let mut v = b.alerts.as_ref()?.public_view();
+            if let Some(n) = v.get_mut("notify").and_then(Value::as_object_mut) {
+                for sink in ["webhook", "ntfy"] {
+                    if n.get(sink).and_then(|s| s["url"].as_str()).is_none_or(str::is_empty) {
+                        n.remove(sink);
+                    }
+                }
+            }
+            v
+        }
         Item::Wireguard => {
             let mut wg = b.wireguard.as_ref()?.clone();
             for t in &mut wg.tunnels {
@@ -1010,7 +1054,9 @@ pub fn preview(current: &Bundle, wanted: &Bundle) -> Vec<ItemPreview> {
                     | Item::UlShaper
                     | Item::Clat
                     | Item::Slices
-                    | Item::Wireguard => "Not included in this legacy bundle".into(),
+                    | Item::Wireguard
+                    | Item::Alerts
+                    | Item::System => "Not in this file: it was made by an older version".into(),
                     Item::RadioTuning => "Not in this bundle (legacy export or modem did not answer)".into(),
                     _ => "Not in this bundle (the modem did not answer at export time)".into(),
                 });
@@ -1430,6 +1476,8 @@ impl Applier for HandlerApplier {
                 )
                 .await?;
                 crate::dataplane::firewall_nft::save_firewall_config(fw)?;
+                crate::dataplane::firewall_nft::confirm_pending_revert();
+                crate::dataplane::firewall_nft::mirror_dmz_to_dataplane(fw.dmz_ip.clone()).await;
             }
             Item::Network => {
                 let net = b.network.as_ref().ok_or("no network section")?;
@@ -1448,6 +1496,16 @@ impl Applier for HandlerApplier {
                 crate::dataplane::ul_shaper::validate_ul_shaper_config(shaper)?;
                 crate::dataplane::ul_shaper::save_ul_shaper_config(shaper)?;
                 crate::dataplane::ul_shaper::notify_wake();
+            }
+            Item::Alerts => {
+                crate::obs::restore_from_backup(b.alerts.as_ref().ok_or("no alerts section")?).await?;
+            }
+            Item::System => {
+                let system = b.system.as_ref().ok_or("no system section")?;
+                let notes = crate::admin::system::apply_system(&self.ctx, &system.into())?;
+                if !notes.is_empty() {
+                    return Err(notes.join("; "));
+                }
             }
             Item::Clat => {
                 let clat = b.clat.as_ref().ok_or("no clat section")?;
@@ -1820,6 +1878,8 @@ pub mod tests {
             network: None,
             ul_shaper: None,
             clat: None,
+            alerts: None,
+            system: None,
             slices: None,
             wireguard: None,
             legacy_notes: Vec::new(),
@@ -2087,7 +2147,7 @@ pub mod tests {
         let items = preview(&cur, &parsed);
         let dp_item = items.iter().find(|i| i.id == "dataplane").unwrap();
         assert!(!dp_item.applicable && !dp_item.default_selected);
-        assert!(dp_item.note.as_deref().unwrap_or("").contains("legacy"));
+        assert!(dp_item.note.as_deref().unwrap_or("").contains("older version"));
         let rt_item = items.iter().find(|i| i.id == "radioTuning").unwrap();
         assert!(!rt_item.applicable && !rt_item.default_selected);
     }
@@ -2279,6 +2339,38 @@ pub mod tests {
     }
 
     #[test]
+    fn alert_settings_travel_without_the_receivers_unless_asked_for() {
+        let mut full = crate::obs::config::ObsConfig::default();
+        full.notify.enabled = true;
+        full.notify.rate_per_hour = 7;
+        full.notify.kinds.insert("handover".into(), true);
+        full.notify.ntfy = crate::obs::config::NtfySink { enabled: true, url: "https://ntfy.sh/mine".into(), token: "tk_1".into() };
+        full.failover.sustain_secs = 45;
+
+        // The gateway being restored has its own receiver: a file without one leaves it alone.
+        let mut wanted = full.clone();
+        wanted.notify.ntfy = Default::default();
+        let mut here = crate::obs::config::ObsConfig::default();
+        here.notify.ntfy = crate::obs::config::NtfySink { enabled: true, url: "https://ntfy.sh/here".into(), token: "tk_2".into() };
+        let next = crate::obs::restored_config(&here, &wanted).unwrap();
+        assert_eq!(next.notify.ntfy, here.notify.ntfy);
+        assert_eq!((next.notify.rate_per_hour, next.failover.sustain_secs), (7, 45));
+        assert_eq!(next.notify.kinds.get("handover"), Some(&true));
+
+        // With the receiver in the file, it comes back whole.
+        assert_eq!(crate::obs::restored_config(&here, &full).unwrap().notify.ntfy, full.notify.ntfy);
+
+        // The preview never shows a token, and a bad file is refused.
+        let mut b = sample();
+        b.alerts = Some(full.clone());
+        assert!(!item_value(&b, Item::Alerts).unwrap().to_string().contains("tk_1"));
+        b.alerts.as_mut().unwrap().failover.sustain_secs = 1;
+        b.system = Some(crate::admin::system::SystemConfig { hostname: "bad name".into(), ..Default::default() });
+        let errs = validate(&b).unwrap_err().join("; ");
+        assert!(errs.contains("alerts: sustainSecs") && errs.contains("system: Hostname"), "{errs}");
+    }
+
+    #[test]
     fn v420_legacy_bundle_without_v430_fields_parses_validates_and_previews() {
         let mut v420 = serde_json::to_value(sample()).unwrap();
         let obj = v420.as_object_mut().unwrap();
@@ -2310,7 +2402,7 @@ pub mod tests {
         for id in ["ulShaper", "clat", "slices", "wireguard"] {
             let it = items.iter().find(|i| i.id == id).unwrap();
             assert!(!it.applicable && !it.default_selected, "{id} should not be applicable in v4.2.0 bundle");
-            assert!(it.note.as_deref().unwrap_or("").contains("legacy"), "{id} note: {:?}", it.note);
+            assert!(it.note.as_deref().unwrap_or("").contains("older version"), "{id} note: {:?}", it.note);
         }
     }
 
@@ -2326,6 +2418,8 @@ pub mod tests {
             "/bin/ethtool",
             "#!/bin/sh\nif [ \"$1\" = \"eth0\" ]; then\n  cat <<'EOF'\nSettings for eth0:\n\tSupported link modes:   100baseT/Full\n\t                        1000baseT/Full\n\t                        2500baseT/Full\n\t                        5000baseT/Full\n\t                        10000baseT/Full\nEOF\nfi\nexit 0\n",
         );
+
+        sbx.write_exec("/bin/ip", "#!/bin/sh\nexit 0\n");
 
         let auth = crate::auth::AuthStore::new(sbx.root.join("sessions"));
         let app = AppState::for_tests(sbx.root.clone(), auth);
@@ -2514,7 +2608,9 @@ pub mod tests {
             Bytes::from(serde_json::to_vec(&apply_payload).unwrap()),
         )
         .await;
-        assert_eq!(apply_resp.status(), StatusCode::OK);
+        let status = apply_resp.status();
+        let body = axum::body::to_bytes(apply_resp.into_body(), MAX_BUNDLE_BYTES).await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
 
         {
             let s = app.settings.read().await;

@@ -38,7 +38,7 @@ const EVENT_GROUPS: ReadonlyArray<{ title: string; keys: ReadonlyArray<string> }
   },
   {
     title: "Security and system",
-    keys: ["air_cipher_null", "login_throttled", "ota_install", "safe_mode", "daemon_start", "scheduled_reboot", "work_deferred", "forced_action"],
+    keys: ["air_cipher_null", "login_throttled", "ota_install", "certificate", "safe_mode", "daemon_start", "scheduled_reboot", "work_deferred", "forced_action"],
   },
 ];
 

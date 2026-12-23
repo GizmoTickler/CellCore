@@ -243,6 +243,9 @@ pub async fn apply_config_from_backup(app: &AppState, mut next: DataplaneConfig)
         .await
         .map_err(|e| format!("save dataplane config task panicked: {e}"))?
         .map_err(|e| format!("save dataplane config: {e}"))?;
+    if next.dmz_ip != prev.dmz_ip {
+        super::firewall_nft::set_dmz(next.dmz_ip.clone()).await?;
+    }
     if next.kernel_tuning != prev.kernel_tuning || next.iface != prev.iface {
         let iface_s = next.iface.clone();
         let kt = next.kernel_tuning;
@@ -480,6 +483,12 @@ pub(super) async fn post_config(
         return r;
     }
 
+    if next.dmz_ip != prev.dmz_ip
+        && let Err(e) = super::firewall_nft::set_dmz(next.dmz_ip.clone()).await
+    {
+        return server(format!("the DMZ host was not set: {e}"));
+    }
+
     let next_to_save = next.clone();
     match crate::paths::spawn_blocking(move || save_config(&next_to_save)).await {
         Ok(Ok(())) => {}
@@ -585,6 +594,9 @@ pub(super) async fn post_reconnect(
     }
 
     let h = hub();
+    if h.config.read().await.mode == DataplaneMode::Coexist {
+        return crate::admin::conflict("In coexist mode the modem's own connection manager runs the session, so CellCore cannot reconnect it");
+    }
     *h.reconnect_queue.lock().unwrap_or_else(|e| e.into_inner()) = Some(family.to_string());
     h.wake.notify_one();
     let mode = h.config.read().await.mode;

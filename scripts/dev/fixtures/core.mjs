@@ -360,7 +360,7 @@ const EVENT_TYPES = [
   "handover", "band_change", "rat_change", "ca_change", "registration_lost", "registration_regained", "bearer_change", "public_ip_change",
   "quecwatch_recovery", "r10_action", "scheduled_reboot", "daemon_start", "ota_install", "failover_start", "failover_end", "work_deferred",
   "forced_action", "usage_threshold", "standby_leak", "sms_received", "vpn", "antenna_degraded", "thermal_throttle", "sar_backoff",
-  "air_cipher_null", "modem_ssr", "cell_lock_bypassed", "login_throttled", "radio_reverted", "safe_mode",
+  "air_cipher_null", "modem_ssr", "cell_lock_bypassed", "login_throttled", "radio_reverted", "safe_mode", "certificate",
 ];
 
 export function failover(ctx) {

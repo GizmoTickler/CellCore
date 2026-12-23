@@ -123,17 +123,20 @@ export function AdminBackupPanel() {
     <div className="space-y-4 text-xs">
       <div className="space-y-3 rounded-xl border border-rule bg-fill/50 p-3">
         <div className="font-semibold text-ink">Save the settings to a file</div>
-        <p className="text-ink-2">Passwords, tokens and the certificate are never included.</p>
+        <p className="text-ink-2">
+          Never included: passwords, API tokens, two-step verification, SSH settings and keys, certificate settings, and Tailscale, WARP and Cloudflare Tunnel. Set these up again
+          after a restore. The file is not encrypted.
+        </p>
         <Check label="Include SIM identifiers (ICCID)" hint="Needed to match connection profiles on another device." checked={identifiers} onChange={setIdentifiers} />
-        <Check label="Include WireGuard keys" checked={secrets} onChange={setSecrets} />
+        <Check label="Include WireGuard keys and alert receivers" hint="Receivers are the webhook and ntfy addresses with their tokens. Without this they stay as they are when you restore." checked={secrets} onChange={setSecrets} />
         {secrets && (
-          <Callout tone="bad" title="The file will contain your WireGuard private keys and preshared keys">
+          <Callout tone="bad" title="The file will contain WireGuard keys and the addresses and tokens alerts go to">
             Anyone with the file can join your tunnels as this gateway. Store it encrypted and delete copies you do not need.
           </Callout>
         )}
         <div className="flex justify-end">
           <button type="button" disabled={busy != null} onClick={download} className={`og-btn og-btn-sm ${secrets ? "og-btn-danger" : "og-btn-primary"}`}>
-            <Download className="h-3.5 w-3.5" aria-hidden /> {secrets ? "Export with WireGuard keys" : "Export"}
+            <Download className="h-3.5 w-3.5" aria-hidden /> {secrets ? "Export with keys" : "Export"}
           </button>
         </div>
       </div>

@@ -302,6 +302,20 @@ pub fn redact(text: &str, secrets: &[&str]) -> String {
     out
 }
 
+/// Tunnels that are set up, with the packet size each was given.
+pub fn tunnel_mtus() -> Vec<(String, u16)> {
+    let mut out: Vec<(String, u16)> =
+        wireguard::load_store().tunnels.into_iter().filter(|t| t.enabled).map(|t| (t.id, t.mtu)).collect();
+    let warp = load_state();
+    if warp.installed {
+        out.push((WG_IF.into(), warp.mtu));
+    }
+    if tailscale::installed() {
+        out.push(("tailscale0".into(), 1280));
+    }
+    out
+}
+
 // ── policy mode cache for other modules ────────────────────────────────────
 
 static MODE: AtomicU8 = AtomicU8::new(0);
@@ -389,7 +403,11 @@ pub fn start(state: &AppState) {
             app.push_daemon_log(format!("vpn: boot rule reconcile failed: {e}"));
         }
         let mut n: u64 = 0;
+        let mut boot_done = false;
         loop {
+            if !boot_done && n.is_multiple_of(3) {
+                boot_done = warp::connect_at_boot().await;
+            }
             warp::tick(crate::auth::now_secs()).await;
             n = n.wrapping_add(1);
             // Rules are re-asserted every minute (another tool may flush them).

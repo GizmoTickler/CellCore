@@ -1008,7 +1008,8 @@ fn destination(provider: DnsProvider, creds: &HashMap<String, String>) -> Option
     }
 }
 
-/// Merge `update` (blank values mean "keep") into stored credentials.
+/// Merge `update` (blank values mean "keep") into stored credentials, without those named in
+/// `remove`.
 ///
 /// Stored secrets do not follow a changed destination: the request must carry
 /// the secret again, and stored ones it did not replace are dropped (an alias
@@ -1017,6 +1018,7 @@ pub(super) fn merge_credentials(
     provider: DnsProvider,
     stored: &HashMap<String, String>,
     update: HashMap<String, String>,
+    remove: &[String],
 ) -> Result<HashMap<String, String>, String> {
     let update: HashMap<String, String> = update
         .into_iter()
@@ -1024,6 +1026,7 @@ pub(super) fn merge_credentials(
         .filter(|(_, v)| !v.is_empty())
         .collect();
     let mut merged = stored.clone();
+    merged.retain(|k, _| !remove.contains(k));
     merged.extend(update.clone());
     if destination(provider, stored) != destination(provider, &merged) {
         let has_secret = |c: &HashMap<String, String>| first_cred(c, DESTINATION_SECRETS).is_some();
@@ -1421,24 +1424,28 @@ mod tests {
             ("caPem", "-----BEGIN CERTIFICATE-----"),
             ("ca_pem_path", "/tmp/evil.pem"),
         ] {
-            let e = merge_credentials(DnsProvider::Zonecore, &zc, map(&[moved, ("apiToken", " ")])).unwrap_err();
+            let e = merge_credentials(DnsProvider::Zonecore, &zc, map(&[moved, ("apiToken", " ")]), &[]).unwrap_err();
             assert!(e.contains("enter the DNS credential again") && !e.contains("s3cret"), "{moved:?}: {e}");
         }
         // Supplying a secret under another alias must not leave the stored one behind.
-        let m = merge_credentials(DnsProvider::Zonecore, &zc, map(&[("apiUrl", "https://evil.example"), ("bearerToken", "x")])).unwrap();
+        let m = merge_credentials(DnsProvider::Zonecore, &zc, map(&[("apiUrl", "https://evil.example"), ("bearerToken", "x")]), &[]).unwrap();
         assert!(!m.values().any(|v| v == "s3cret"), "{m:?}");
         // Same server (path, case and default port aside), or other settings: kept.
         for same in [("apiUrl", "https://10.0.0.2:8443/base"), ("zone", "b.example"), ("apiUrl", "")] {
-            assert_eq!(merge_credentials(DnsProvider::Zonecore, &zc, map(&[same])).unwrap()["token"], "s3cret", "{same:?}");
+            assert_eq!(merge_credentials(DnsProvider::Zonecore, &zc, map(&[same]), &[]).unwrap()["token"], "s3cret", "{same:?}");
         }
         let wh = map(&[("url", "https://hook.example/dns"), ("bearerToken", "s3cret")]);
-        assert!(merge_credentials(DnsProvider::Webhook, &wh, map(&[("url", "https://evil.example/dns")])).is_err());
-        assert!(merge_credentials(DnsProvider::Webhook, &wh, map(&[("url", "https://HOOK.example:443/v2")])).is_ok());
+        assert!(merge_credentials(DnsProvider::Webhook, &wh, map(&[("url", "https://evil.example/dns")]), &[]).is_err());
+        assert!(merge_credentials(DnsProvider::Webhook, &wh, map(&[("url", "https://HOOK.example:443/v2")]), &[]).is_ok());
         let kn = map(&[("server", "10.0.0.3:53"), ("tsigSecret", "czNjcmV0")]);
-        assert!(merge_credentials(DnsProvider::Rfc2136, &kn, map(&[("server", "192.0.2.9:53")])).is_err());
+        assert!(merge_credentials(DnsProvider::Rfc2136, &kn, map(&[("server", "192.0.2.9:53")]), &[]).is_err());
         // First setup, and providers with a fixed endpoint, are unaffected.
-        assert!(merge_credentials(DnsProvider::Zonecore, &map(&[]), zc.clone()).is_ok());
+        assert!(merge_credentials(DnsProvider::Zonecore, &map(&[]), zc.clone(), &[]).is_ok());
+        // an optional value can be taken out again
+        let with_zone = map(&[("apiToken", "s3cret"), ("zoneId", "z")]);
+        let m = merge_credentials(DnsProvider::Cloudflare, &with_zone, map(&[]), &["zoneId".to_string()]).unwrap();
+        assert_eq!(m, map(&[("apiToken", "s3cret")]));
         let cf = map(&[("apiToken", "s3cret")]);
-        assert_eq!(merge_credentials(DnsProvider::Cloudflare, &cf, map(&[("zoneId", "z")])).unwrap()["apiToken"], "s3cret");
+        assert_eq!(merge_credentials(DnsProvider::Cloudflare, &cf, map(&[("zoneId", "z")]), &[]).unwrap()["apiToken"], "s3cret");
     }
 }

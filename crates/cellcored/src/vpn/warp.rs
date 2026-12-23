@@ -876,6 +876,25 @@ async fn resolve_warp_endpoint(host: &str, port: u16) -> Result<SocketAddr, Stri
         .ok_or_else(|| format!("WARP endpoint {host}:{port} resolved to no addresses"))
 }
 
+/// Bring the tunnel up after a start, if "Connect at boot" is on. `true` when there is nothing
+/// left to do; the caller asks again later otherwise, since the link may still be down.
+pub(super) async fn connect_at_boot() -> bool {
+    let st = load_state();
+    if !st.installed || !st.autostart || device_present() || USER_DECIDED.load(Ordering::Relaxed) {
+        return true;
+    }
+    match apply_wg_interface_up(&load_wg_config()).await {
+        Ok(()) => true,
+        Err(e) => {
+            crate::obs::lock(&RUNTIME).last_error = Some(e);
+            false
+        }
+    }
+}
+
+/// Connect or Disconnect was pressed since the start: the boot setting has had its say.
+static USER_DECIDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 async fn apply_wg_interface_up(cfg: &WarpWgConfig) -> Result<(), String> {
     if cfg.private_key.is_empty() || cfg.peer_public_key.is_empty() || cfg.address_v4.is_empty() {
         return Err("WARP WireGuard configuration is incomplete; install WARP first".into());
@@ -1022,6 +1041,9 @@ pub async fn post_install(
         return server(e);
     }
     let mut errors = Vec::new();
+    if let Err(e) = crate::dataplane::firewall_nft::reapply_live_firewall().await {
+        errors.push(e);
+    }
     if st.autostart
         && let Err(e) = apply_wg_interface_up(&wg_cfg).await
     {
@@ -1065,6 +1087,7 @@ pub async fn post_connection(State(ctx): State<HttpCtx>, Json(req): Json<ConnReq
         }
         _ => return bad("action must be up or down"),
     }
+    USER_DECIDED.store(true, Ordering::Relaxed);
     // Withdraw/restore the steering route right away instead of on the next tick.
     let _ = tick(now_secs()).await;
     audit(&ctx, format!("vpn: WARP interface {}", req.action));
@@ -1125,6 +1148,10 @@ pub async fn post_policy(State(ctx): State<HttpCtx>, Json(req): Json<PolicyReq>)
         }
     };
     let action = tick(now_secs()).await;
+    if (prev == Mode::Lan) != (req.mode == Mode::Lan) {
+        // LAN traffic needs its addresses translated on the way into the tunnel.
+        let _ = crate::dataplane::firewall_nft::reapply_live_firewall().await;
+    }
     let fo = failover::is_active();
     emit(
         EventKind::Vpn,
@@ -1190,7 +1217,9 @@ pub async fn post_remove(
         errors.push(e);
     }
     let _ = std::fs::remove_file(super::etc_cellcore_path("warp.json"));
-    crate::dataplane::request_native_firewall_heal();
+    if let Err(e) = crate::dataplane::firewall_nft::reapply_live_firewall().await {
+        errors.push(format!("firewall: {e}"));
+    }
     st.installed = false;
     if req.delete_account {
         if let Some(d) = st.teams.as_ref()

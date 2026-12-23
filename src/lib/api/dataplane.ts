@@ -208,7 +208,11 @@ export const upsertFirewallRule = (rule: FirewallRule) =>
   apiPostJson<Record<string, unknown>>("/api/v1/dataplane/firewall/rules", rule);
 export const deleteFirewallRule = (id: string) =>
   apiDeleteJson<Record<string, unknown>>(`/api/v1/dataplane/firewall/rules/${encodeURIComponent(id)}`);
-export const confirmDataplaneFirewall = () => apiPostJson<Record<string, unknown>>("/api/v1/dataplane/firewall/confirm", {});
+export const confirmDataplaneFirewall = async () => {
+  const res = await apiPostJson<{ confirmed?: boolean }>("/api/v1/dataplane/firewall/confirm", {});
+  if (res.confirmed === false) throw new Error("The trial had already ended. Check which rules are in use now.");
+  return res;
+};
 export const revertDataplaneFirewall = () => apiPostJson<Record<string, unknown>>("/api/v1/dataplane/firewall/revert", {});
 
 // Pure-Rust LAN / Static Routes / Embedded DHCPv4 / Dynamic-MAC IPPT (/api/v1/dataplane/lan*)

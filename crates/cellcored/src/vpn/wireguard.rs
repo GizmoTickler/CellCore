@@ -793,7 +793,8 @@ pub async fn sync_wg_firewall_masquerade() {
     ifaces.dedup();
     let prev = crate::dataplane::firewall_nft::get_wg_masquerade_ifaces();
     crate::dataplane::firewall_nft::set_wg_masquerade_ifaces(ifaces.clone());
-    if prev != ifaces || !ifaces.is_empty() {
+    // The rules also hold each tunnel's packet size.
+    if prev != ifaces || load_store().tunnels.iter().any(|t| t.enabled) {
         let _ = crate::dataplane::firewall_nft::reapply_live_firewall().await;
     }
 }
@@ -819,6 +820,19 @@ pub async fn reconcile_all() -> Vec<String> {
         }
     }
     sync_wg_firewall_masquerade().await;
+    errs
+}
+
+/// Try the tunnels again that are on but not there: at boot the name of the other end often
+/// cannot be looked up yet. Returns what still fails.
+pub async fn bring_up_missing() -> Vec<String> {
+    let mut errs = Vec::new();
+    for t in load_store().tunnels.iter().filter(|t| t.enabled) {
+        let present = std::path::Path::new(&crate::paths::p(&format!("/sys/class/net/{}", t.id))).exists();
+        if !present && let Err(e) = apply_tunnel_up(t).await {
+            errs.push(format!("{}: {e}", t.id));
+        }
+    }
     errs
 }
 

@@ -40,6 +40,10 @@ use crate::{
 pub const SETTINGS_PATH: &str = "/etc/cellcore/tailscale.json";
 
 pub const INIT: &str = "/etc/init.d/tailscale";
+
+pub fn installed() -> bool {
+    have(INIT)
+}
 pub const CONFIRM_EXIT: &str = "USE EXIT NODE";
 pub const CONFIRM_SHIELDS: &str = "SHIELDS UP";
 pub const CONFIRM_LOGOUT: &str = "LOG OUT TAILSCALE";
@@ -300,7 +304,12 @@ pub async fn post_service(State(ctx): State<HttpCtx>, Json(req): Json<ServiceReq
     if !ok_now {
         return server(format!("tailscale {} did not take effect: {}", req.action, out.err_summary(INIT)));
     }
-    ok(serde_json::json!({ "status": "ok", "running": running, "enabledAtBoot": enabled }))
+    // Settings saved while it was stopped are waiting for this.
+    let mut warning = None;
+    if matches!(action, "start" | "restart") {
+        warning = apply_saved().await.err().map(|e| format!("Tailscale runs, but the saved settings were not applied: {e}"));
+    }
+    ok(serde_json::json!({ "status": "ok", "running": running, "enabledAtBoot": enabled, "warning": warning }))
 }
 
 #[derive(Deserialize, Default)]
@@ -343,6 +352,28 @@ async fn apply_live(s: &Settings, fields: &[&str]) -> Result<(), String> {
     }
     let a: Vec<&str> = argv.iter().map(String::as_str).collect();
     run_ok("tailscale", &a, 20, 64 * KIB).await.map(|_| ())
+}
+
+/// Give a logged-in daemon the stored settings. Logged out there is nothing to set yet; the
+/// login does it.
+async fn apply_saved() -> Result<(), String> {
+    let mut state = String::new();
+    for _ in 0..20 {
+        if let Ok(s) = ts_status().await {
+            state = s.backend_state;
+            if state != "NoState" && state != "Starting" {
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    if state != "Running" && state != "Stopped" {
+        return Ok(());
+    }
+    let settings = load_settings();
+    let flags = set_flags().await;
+    let fields: Vec<&str> = ALL_FIELDS.iter().copied().filter(|f| flags.is_empty() || flags.iter().any(|x| x == f)).collect();
+    apply_live(&settings, &fields).await
 }
 
 pub async fn post_login(

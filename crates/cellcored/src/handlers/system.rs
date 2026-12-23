@@ -16,11 +16,11 @@ use serde::Deserialize;
 use crate::{
     http::HttpCtx,
     reconcile::{run_boot_reconcile, set_usb_gadget_enabled},
-    state::{ETC_QM_DIR, redact_sensitive, save_json_atomic_async},
+    state::{ETC_QM_DIR, redact_sensitive},
     proc_exec::run_cmd,
 };
 
-use super::{SETTINGS_JSON_PATH, err_resp};
+use super::err_resp;
 
 pub async fn get_system_internals(State(ctx): State<HttpCtx>) -> Response {
     Json(ctx.app.internals.read().await.clone()).into_response()
@@ -252,18 +252,22 @@ pub async fn post_maintenance(State(ctx): State<HttpCtx>, Json(body): Json<Maint
             }
             s.clone()
         };
-        let _ = save_json_atomic_async(SETTINGS_JSON_PATH, snap, 0o600).await;
+        if let Some(resp) = super::save_settings(snap).await {
+            return resp;
+        }
     }
     if let Some((cfg, recip)) = smtp {
         // 0600 from creation: the file holds the SMTP password.
         if let Err(e) = crate::state::atomic_write(Path::new("/etc/msmtprc"), cfg.as_bytes(), 0o600) {
             return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
         }
-        let _ = crate::state::atomic_write(
+        if let Err(e) = crate::state::atomic_write(
             Path::new("/etc/cellcore_alert_recipient"),
             format!("{recip}\n").as_bytes(),
             0o600,
-        );
+        ) {
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
     }
     Json(serde_json::json!({ "status": "success" })).into_response()
 }
@@ -412,7 +416,9 @@ pub async fn post_settings(State(ctx): State<HttpCtx>, Json(body): Json<Settings
     };
     let etc_dir = crate::paths::p(ETC_QM_DIR);
     let _ = tokio::task::spawn_blocking(move || fs::create_dir_all(&etc_dir)).await;
-    let _ = save_json_atomic_async(SETTINGS_JSON_PATH, snap.clone(), 0o600).await;
+    if let Some(resp) = super::save_settings(snap.clone()).await {
+        return resp;
+    }
     Json(serde_json::json!({ "status": "success", "settings": snap })).into_response()
 }
 

@@ -49,10 +49,12 @@ pub enum EventKind {
     RadioReverted,
     /// The daemon started in safe mode after repeated abnormal exits.
     SafeMode,
+    /// The HTTPS certificate could not be renewed, or runs out with renewal off.
+    Certificate,
 }
 
 impl EventKind {
-    pub const ALL: [EventKind; 30] = [
+    pub const ALL: [EventKind; 31] = [
         EventKind::Handover,
         EventKind::BandChange,
         EventKind::RatChange,
@@ -83,6 +85,7 @@ impl EventKind {
         EventKind::LoginThrottled,
         EventKind::RadioReverted,
         EventKind::SafeMode,
+        EventKind::Certificate,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -117,6 +120,7 @@ impl EventKind {
             EventKind::LoginThrottled => "login_throttled",
             EventKind::RadioReverted => "radio_reverted",
             EventKind::SafeMode => "safe_mode",
+            EventKind::Certificate => "certificate",
         }
     }
 
@@ -148,6 +152,7 @@ impl EventKind {
                 | EventKind::LoginThrottled
                 | EventKind::RadioReverted
                 | EventKind::SafeMode
+                | EventKind::Certificate
         )
     }
 }

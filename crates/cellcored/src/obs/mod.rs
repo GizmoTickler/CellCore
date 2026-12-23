@@ -47,7 +47,7 @@ use crate::{
     },
 };
 
-pub use api::{metrics_routes, routes};
+pub use api::{exported_config, metrics_routes, restore_from_backup, restored_config, routes};
 pub use events::{EventKind, Severity, emit};
 
 pub const OBS_STATE_PATH: &str = "/etc/cellcore/obs_state.json";

@@ -311,7 +311,12 @@ use crate::qmi::wds::WDS_PKT_SRVC_STATUS_IND;
                 assert_eq!(s, StatusCode::BAD_REQUEST);
                 let (s, _) = call_router(&router, &rw, Method::POST, "/api/v1/dataplane/reconnect", Some("application/json"), r#"{"family":"gre"}"#).await;
                 assert_eq!(s, StatusCode::BAD_REQUEST);
+                // the vendor's connection manager owns the session in coexist mode
                 let (s, v) = call_router(&router, &rw, Method::POST, "/api/v1/dataplane/reconnect", None, "").await;
+                assert_eq!(s, StatusCode::CONFLICT, "{v}");
+                super::hub().config.write().await.mode = DataplaneMode::Native;
+                let (s, v) = call_router(&router, &rw, Method::POST, "/api/v1/dataplane/reconnect", None, "").await;
+                *super::hub().config.write().await = DataplaneConfig::default();
                 assert_eq!(s, StatusCode::OK, "{v}");
                 assert_eq!(v["triggered"], true);
             })
@@ -2184,7 +2189,9 @@ use crate::qmi::wds::WDS_PKT_SRVC_STATUS_IND;
         );
         sbx.write_exec("/usr/sbin/nft", &nft_script);
         sbx.write_exec("/bin/nft", &nft_script);
-        // Default firewall.json has enabled=true -> apply_native_nat delegates to firewall_nft.
+        // Default firewall.json has enabled=true -> apply_native_nat delegates to firewall_nft,
+        // which takes the DMZ host from its own settings.
+        sbx.write(firewall_nft::FIREWALL_CONFIG_PATH, r#"{"dmzIp":"192.168.1.50"}"#);
         crate::paths::TEST_ENV
             .scope(sbx.env(), async {
                 let mut nh = NativeHandles::new();

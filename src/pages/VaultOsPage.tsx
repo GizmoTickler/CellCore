@@ -46,6 +46,8 @@ const rec = (v: unknown): Rec => (v && typeof v === "object" ? (v as Rec) : {});
 const arr = (v: unknown): Rec[] => (Array.isArray(v) ? (v as Rec[]) : []);
 const s = (v: unknown, fb = NO_DATA): string => (typeof v === "string" && v.trim() ? v : fb);
 const n = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
+const certTone = (days: number | null) => (days == null ? "neutral" : days <= 7 ? "bad" : days <= 14 ? "warn" : "good");
+const certLeft = (days: number | null) => (days == null ? NO_DATA : days <= 0 ? "Expired" : days === 1 ? "1 day" : `${days} days`);
 
 export function VaultOsPage() {
   const openWizard = useGatewayStore((st) => st.openWizard);
@@ -141,8 +143,8 @@ export function VaultOsPage() {
                 <Lock className="h-3.5 w-3.5 text-accent" aria-hidden />
                 HTTPS certificate
               </span>
-              <StatusPill tone={activeCert.daysRemaining != null ? "good" : "neutral"}>
-                <span className="tabular">{n(activeCert.daysRemaining) != null ? `${activeCert.daysRemaining} days` : NO_DATA}</span>
+              <StatusPill tone={certTone(n(activeCert.daysRemaining))}>
+                <span className="tabular">{certLeft(n(activeCert.daysRemaining))}</span>
               </StatusPill>
             </div>
             <span className="mt-1 truncate font-mono text-[11px] text-muted">{s(activeCert.issuer, "Set up a trusted certificate")}</span>

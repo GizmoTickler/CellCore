@@ -32,7 +32,8 @@ export type EventType =
   | "cell_lock_bypassed"
   | "login_throttled"
   | "radio_reverted"
-  | "safe_mode";
+  | "safe_mode"
+  | "certificate";
 
 export interface ObsEvent {
   id: number;

@@ -51,7 +51,7 @@ Top-level navigation uses a single **Floating Omnibar** on desktop (`>= 1024 px`
 | `/aim` | **Antenna Aim** | Zero-scroll `390×844` iOS Rooftop Aim Cockpit: polar compass + `10°` petal heatmap, WebAudio SINR pitch tone, haptics, WGS-84 Sightline map + Timing Advance ring, `Keep 4×4 RX Awake`, and 4-Port `JackMapper` |
 | `/network` | **Dataplane & Edge** | Native QRTR/Netlink bearer control, IPAv5.5/flowtable posture, PHY-coupled UL Smart Queue, `464XLAT` CLAT, RFC 7278 IPv6 `/64` relay, Multi-PDN `802.1Q` VLAN slices, SIM/eSIM (`SGP.22` LPAd)/APN, LAN DHCPv4/IPPT, and `table inet cellcore` firewall/DMZ/port forwards |
 | `/tunnels` | **Mesh & Zero Trust** | Pure-Rust kernel WireGuard (`wg0..wg3` + SVG QR export), Cloudflare WARP (consumer & Zero Trust + IPv6 leak-block), Tailscale, and Cloudflare Tunnel (`cloudflared`) |
-| `/appliance` | **Vault & OS** | A/B firmware slots, signed `.ipk` / `.tar.gz` OTA, ACME TLS (incl. Google Trust Services EAB & ZoneCore DNS-01), RFC 6238 TOTP MFA, scoped API tokens, security hardening, GNSS/SMS/USSD, LinkWatch, 3-sink notifications, and encrypted config backup |
+| `/appliance` | **Vault & OS** | A/B firmware slots, signed `.ipk` / `.tar.gz` OTA, ACME TLS (incl. Google Trust Services EAB & ZoneCore DNS-01), RFC 6238 TOTP MFA, scoped API tokens, security hardening, GNSS/SMS/USSD, LinkWatch, 3-sink notifications, and config backup (plain JSON, secrets only on request) |
 
 First-boot provisioning (`setupRequired: true` in `/api/v1/bootstrap`) launches the 4-step vendor-neutral **First-Boot Setup Wizard** before entering the Studio.
 

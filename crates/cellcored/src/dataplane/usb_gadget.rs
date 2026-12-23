@@ -279,7 +279,9 @@ pub async fn set_usb_gadget_mode(app: &AppState, mode: &str) -> Result<UsbGadget
         s.clone()
     };
     app.internals.write().await.usb_udc = status.udc.clone();
-    let _ = save_json_atomic_async(SETTINGS_JSON_PATH, snap, 0o600).await;
+    save_json_atomic_async(SETTINGS_JSON_PATH, snap, 0o600)
+        .await
+        .map_err(|e| format!("The USB mode is in use now, but could not be saved: {e}"))?;
     status.configured_mode = Some(status.active_mode.clone());
     Ok(status)
 }

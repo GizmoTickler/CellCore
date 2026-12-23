@@ -393,6 +393,10 @@ async fn async_main() {
         if let Err(e) = dataplane::dhcp_lan::reconcile_lan_netlink(&net_cfg) {
             eprintln!("cellcored: LAN netlink reconcile warning: {e}");
         }
+        // The saved address was only just added, after the addresses to serve were looked up.
+        if let Ok(ip) = net_cfg.lan_ip.trim().parse() {
+            http::listen_on_lan(ip);
+        }
         imported
     })
     .await
@@ -407,6 +411,10 @@ async fn async_main() {
     let (reconcile_res, fw_res) = tokio::join!(
         tokio::task::spawn_blocking(move || run_boot_reconcile(enforce_uhttpd_loopback)),
         async {
+            if dataplane::firewall_nft::undo_interrupted_trial() {
+                eprintln!("cellcored: a firewall change was still on trial at the restart: undone");
+            }
+            dataplane::firewall_nft::adopt_dataplane_dmz();
             let fw_cfg = dataplane::firewall_nft::load_firewall_config();
             let fw_rt = dataplane::firewall_nft::current_runtime_context();
             dataplane::firewall_nft::apply_firewall_atomic(&fw_cfg, fw_rt).await
@@ -542,10 +550,21 @@ async fn async_main() {
         tokio::spawn(async move {
             let _ = dataplane::multipdn::reconcile_from_disk().await;
             let wg_errs = vpn::wireguard::reconcile_all().await;
-            for err in wg_errs {
+            for err in &wg_errs {
                 boot_app.push_daemon_log(format!("WireGuard boot reconcile warning: {err}"));
             }
             qmi::loc::ensure_started_from_settings(&boot_app).await;
+            if !wg_errs.is_empty() {
+                let mut wait = 15;
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                    if vpn::wireguard::bring_up_missing().await.is_empty() {
+                        boot_app.push_daemon_log("WireGuard: all tunnels are up now");
+                        break;
+                    }
+                    wait = (wait * 2).min(300);
+                }
+            }
         });
         acme::spawn_renewal_task();
         firmware_ab::spawn_boot_auto_confirm(state.clone());

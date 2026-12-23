@@ -7,7 +7,7 @@ mod tls;
 mod ws;
 
 use std::{
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     os::fd::FromRawFd,
     sync::Arc,
     time::Duration,
@@ -87,6 +87,15 @@ use ws::{
 pub struct HttpCtx {
     pub app: AppState,
     pub enforce_uhttpd_loopback: bool,
+}
+
+static LAN_ADDRESS: std::sync::LazyLock<tokio::sync::watch::Sender<Option<std::net::Ipv4Addr>>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::channel(None).0);
+
+/// The LAN got this address: answer there too. Addresses already served stay served, since the
+/// change may have been a mistake and the old one is where the owner is connected.
+pub fn listen_on_lan(ip: std::net::Ipv4Addr) {
+    LAN_ADDRESS.send_replace(Some(ip));
 }
 
 pub async fn serve_http_and_https(
@@ -182,11 +191,13 @@ pub async fn serve_http_and_https(
             .unwrap_or_else(|| "localhost".to_string()),
     );
 
-    for addr in https_addrs {
+    let mut served: Vec<IpAddr> = https_addrs.iter().map(SocketAddr::ip).collect();
+    let tls_slots = Arc::clone(&slots);
+    let listen_tls = move |addr: SocketAddr| -> Result<(), String> {
         let listener = bind_tcp_freebind(addr)?;
         let r = router.clone();
         let tls_ref = Arc::clone(&tls_cfg);
-        let slots = Arc::clone(&slots);
+        let slots = Arc::clone(&tls_slots);
         let hs_slots = Arc::clone(&slots);
         tokio::spawn(accept_loop(listener, slots, move |stream, peer, permit| {
             let srv = r.clone();
@@ -205,6 +216,10 @@ pub async fn serve_http_and_https(
                 }
             }
         }));
+        Ok(())
+    };
+    for addr in https_addrs {
+        listen_tls(addr)?;
     }
 
     // Cleartext port: the ACME HTTP-01 challenge and a redirect to HTTPS,
@@ -213,7 +228,7 @@ pub async fn serve_http_and_https(
     // the setting off the port answers 404 instead of redirecting.
     let redirect_router = cleartext_router(Arc::clone(&fallback_host), Arc::clone(&state.https_redirect_cached));
 
-    for addr in http_addrs {
+    let listen_cleartext = move |addr: SocketAddr| -> Result<(), String> {
         let listener = bind_tcp_freebind(addr)?;
         let r_redir = redirect_router.clone();
         let slots = Arc::clone(&slots);
@@ -224,6 +239,35 @@ pub async fn serve_http_and_https(
                 serve_connection_with(stream, r_redir, peer, limits, false).await;
             }
         }));
+        Ok(())
+    };
+    for addr in http_addrs {
+        listen_cleartext(addr)?;
+    }
+
+    // Only on the real ports: with addresses from the environment the caller decides.
+    if enforce_uhttpd_loopback {
+        let mut new_address = LAN_ADDRESS.subscribe();
+        let app = state;
+        tokio::spawn(async move {
+            loop {
+                let ip = *new_address.borrow_and_update();
+                if let Some(ip) = ip.map(IpAddr::V4)
+                    && !served.contains(&ip)
+                {
+                    match listen_tls((ip, 443).into()).and_then(|()| listen_cleartext((ip, 80).into())) {
+                        Ok(()) => {
+                            served.push(ip);
+                            app.push_daemon_log(format!("console: also answering at {ip}"));
+                        }
+                        Err(e) => app.push_daemon_log(format!("console: cannot answer at {ip}: {e}")),
+                    }
+                }
+                if new_address.changed().await.is_err() {
+                    return;
+                }
+            }
+        });
     }
 
     Ok(())

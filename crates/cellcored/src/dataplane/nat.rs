@@ -687,15 +687,12 @@ pub(super) async fn apply_native_nat(
     }
     let mtu = link_mtu.clamp(1280, 1500);
     if Path::new(&crate::paths::p(NFT_BIN)).exists() {
-        let mut fw_cfg = super::firewall_nft::load_firewall_config();
+        let fw_cfg = super::firewall_nft::load_firewall_config();
         if fw_cfg.enabled {
             // Single atomic firewall owner: delete any stale duplicate qm_native_nat table
-            // and legacy fw4 include, then delegate to `table inet cellcore` with live MTU/IPPT/DMZ.
+            // and legacy fw4 include, then delegate to `table inet cellcore` with live MTU/IPPT.
             let _ = run(NFT_BIN, &["delete", "table", "inet", "qm_native_nat"], ExecOpts::new(5, 16 * KIB)).await;
             remove_native_fw4_include();
-            if let Some(ip) = dmz_ip {
-                fw_cfg.dmz_ip = Some(ip.to_string());
-            }
             let mut rt = super::firewall_nft::current_runtime_context();
             rt.wan_mtu = Some(mtu as u16);
             match super::firewall_nft::apply_firewall_atomic(&fw_cfg, rt).await {

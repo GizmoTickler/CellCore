@@ -211,6 +211,9 @@ export function AcmePanel({ open }: { open: boolean }) {
     ["apiUrl", "url", "server", "tlsSni", "caPem"].some((k) => providerSpec.fields.some((f) => f.key === k) && (credValues[k] ?? "").trim()) &&
     !providerSpec.fields.some((f) => f.secret && (credValues[f.key] ?? "").trim());
 
+  const forget = (key: string, label: string) =>
+    void act("acme-forget", () => saveAcmeConfig({ removeDnsCredentials: [key] }), `${label} removed`, false);
+
   const handleSave = (clearEab = false) => {
     const dnsCredentials: Record<string, string> = {};
     if (validation === "dns-01") {
@@ -369,9 +372,9 @@ export function AcmePanel({ open }: { open: boolean }) {
           <div>
             <div className="font-semibold text-ink">HTTP-01 challenge</div>
             <p className="mt-0.5 text-[11px] text-muted">
-              No DNS credentials required. Ensure TCP port 80 on the target domain reaches this appliance so{" "}
-              <code className="font-mono text-ink">/.well-known/acme-challenge/</code> is served directly by{" "}
-              <code className="font-mono text-ink">cellcored</code>. Wildcard domains require DNS-01.
+              Needs no DNS credentials, but the certificate authority must reach port 80 of this gateway. That port is always closed on the
+              cellular side, so this works only when another internet connection forwards it here. Otherwise use DNS-01, which is also needed for
+              wildcard domains.
             </p>
           </div>
         </div>
@@ -398,7 +401,16 @@ export function AcmePanel({ open }: { open: boolean }) {
                 <label key={f.key} className={`space-y-1 ${f.multiline ? "sm:col-span-2" : ""}`}>
                   <span className="flex items-center justify-between gap-1 text-[11px] text-muted">
                     <span>{f.label}{f.optional ? " (opt)" : ""}</span>
-                    {isStored && <span className="font-mono text-[10px] text-good-ink">stored</span>}
+                    {isStored && (
+                      <span className="text-[10px] text-good-ink">
+                        stored
+                        {f.optional && (
+                          <button type="button" disabled={busy != null} onClick={() => forget(f.key, f.label)} aria-label={`Remove the stored ${f.label}`} className="ml-1.5 text-muted underline hover:text-ink">
+                            remove
+                          </button>
+                        )}
+                      </span>
+                    )}
                   </span>
                   {f.multiline ? (
                     <textarea
@@ -447,7 +459,12 @@ export function AcmePanel({ open }: { open: boolean }) {
 
       {saveError && <Callout tone="bad" title="Not saved">{saveError}</Callout>}
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-rule pt-2.5">
-        <ConfirmButton label="Reset settings" confirmLabel="Reset certificate settings" disabled={busy != null} onConfirm={() => void act("acme-del", () => deleteAcmeConfig(), "Certificate settings reset", true)} />
+        <ConfirmButton
+          label="Remove certificate"
+          confirmLabel="Remove it and use a self-signed one"
+          disabled={busy != null || str(cert.source) !== "acme"}
+          onConfirm={() => void act("acme-del", () => deleteAcmeConfig(), "Certificate removed, renewal is off; the settings are kept", true)}
+        />
         <div className="flex gap-1.5">
           <button
             type="button"

@@ -112,7 +112,7 @@ export function LanDhcpPanel() {
           <TextField label="LAN interface" value={v.lanIface} onChange={(lanIface) => set({ lanIface })} />
           <TextField className="col-span-2 sm:col-span-3" label="DNS servers for the gateway's LAN" value={v.dns} onChange={(dns) => set({ dns })} placeholder="1.1.1.1, 9.9.9.9" hint="Handed out after the DHCP servers below. With neither, devices use the carrier's." />
         </div>
-        {moved && <p className="rounded-lg border border-warn/40 bg-warn-soft px-2.5 py-1.5 text-warn-ink">Changing the gateway address can move this console. Open it at the new address afterwards.</p>}
+        {moved && <p className="rounded-lg border border-warn/40 bg-warn-soft px-2.5 py-1.5 text-warn-ink">The new address is added beside the old one, and this console answers at both. Devices use the new one after they renew their lease.</p>}
       </Panel>
 
       <Panel title="DHCP">

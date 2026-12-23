@@ -8,6 +8,16 @@
 - **eSIM page:** an activation code can be read from a picture of the QR code in browsers that can do so (Chrome on Android, ChromeOS and macOS). An ordinary SIM is called that instead of an error number, and a list that could not be read is no longer shown as empty.
 - **Clock (`timesync.rs`):** CellCore sets the clock itself. OpenWrt's time service starts in a sandbox this modem's kernel cannot create, so it never ran, and time servers saved in the console were not used. Up to eight servers are asked and one that disagrees with the rest is outvoted. The page shows the last check and how far the clock was off; metrics `cellcore_clock_synced` and `cellcore_clock_offset_seconds`. "Offer the time to the local network" works. A time service installed by the owner, such as `chronyd`, keeps the clock and is named on the page.
 - **Host name:** stays after a reboot.
+- **Firewall switches that did nothing (`dataplane/firewall_nft.rs`):** "Allow SSH from the LAN" and "Share the IPv6 prefix" now close what they say. The segment size limit covers tunnels too, LAN traffic sent through WARP gets its address translated, and devices that use this gateway as a Tailscale exit node or WireGuard gateway reach the internet.
+- **DMZ host:** one setting, on the Firewall page. Set under "Data connection" it was lost at the next firewall change.
+- **Firewall trial:** a restart in the middle undoes it, a second change goes back to where the first began, and forwards or rules added meanwhile stay. `commitConfirm` works as documented. "Keep" after the time ran out says so.
+- **New LAN address:** the console answers there at once, next to the old one. Changed or disabled static routes leave the routing table, a route that could not be used is reported, and a reservation needs a free address inside the network.
+- **Settings that could not be written to flash** are reported instead of "saved". TTL rewriting turned off stays off in a backup.
+- **Tunnels:** WARP "Connect at boot" works. WireGuard tunnels that could not start at boot, because the name of the other end could not be looked up yet, are tried again. Tailscale settings changed while it was stopped apply when it starts.
+- **Certificates:** an alert when renewal fails, once a day, and when a certificate that is not renewed has 14 days left (event `certificate`). A changed account address reaches the certificate authority, optional DNS values can be removed (`removeDnsCredentials`), and "Remove certificate" says what it does.
+- **Backup:** includes alert choices, failover detection, usage warnings, host name, time zone and time servers, and names what is left out. Webhook and ntfy addresses only together with the WireGuard keys.
+- **"Apply recommended fixes":** shows what is still not right afterwards.
+- **Safe mode:** the banner says what is paused.
 - **"Antenna degraded" for a lower layer count:** only when it lasts for three readings while data flows. The network uses fewer layers whenever there is little to send, so this fired all day on a healthy link.
 - **SIM switch:** asks before the modem moves to the other SIM, in RF Studio and the setup guide too.
 - **Download limit while data flows:** no longer worked out from a modulation reading taken while the link was idle, and never shown below the speed the link carries at that moment.

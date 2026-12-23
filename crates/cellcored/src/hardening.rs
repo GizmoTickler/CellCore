@@ -2133,6 +2133,9 @@ pub fn bind_dropbear_lan_only() -> Result<String, String> {
     {
         let _ = run_hardening_cmd("/etc/init.d/dropbear", &["start"], Duration::from_secs(6));
     }
+    if matches!(probe_tcp_port_listener(port), Some((false, _))) {
+        return Err(format!("SSH is closed to the internet, but nothing answers on port {port} now"));
+    }
 
     // Ensure standalone POSIX S99 init safeguard is installed & enabled so Dropbear
     // starts after boot even if cellcored itself is ever absent or stopped.
@@ -2261,9 +2264,7 @@ pub fn execute_hardening_action(action: &str) -> Result<Vec<String>, String> {
             log.push(regenerate_ssh_host_keys()?);
         }
         "harden_all" | "all" => {
-            if let Ok(m) = bind_dropbear_lan_only() {
-                log.push(m);
-            }
+            log.push(bind_dropbear_lan_only().unwrap_or_else(|e| e));
             let fixed = tighten_sensitive_permissions();
             if !fixed.is_empty() {
                 log.push(format!("Tightened 0600 on: {}", fixed.join(", ")));

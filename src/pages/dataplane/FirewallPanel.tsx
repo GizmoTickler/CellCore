@@ -15,11 +15,13 @@ const SWITCHES = [
   ["natMasquerade", "Share one address (NAT)", undefined],
 ] as const;
 const MORE_SWITCHES = [
-  ["lanSafeGuard", "Always keep LAN access to this console", undefined],
+  ["lanSafeGuard", "Accept all other LAN traffic to the gateway", "The console, DHCP, DNS and time are always open to the LAN"],
   ["sshAllowLan", "Allow SSH from the LAN", undefined],
   ["tcpMssClamp", "Fit TCP segments to the link (MSS clamp)", undefined],
-  ["ipv6PrefixSharing", "Share the IPv6 prefix with the LAN", "Forwards LAN IPv6 without NAT"],
+  ["ipv6PrefixSharing", "Share the IPv6 prefix with the LAN", "Off blocks IPv6 from the LAN to the internet"],
 ] as const;
+
+const OFFLOAD: [string, string][] = [["ipa", "Hardware only"], ["software", "Software when the hardware is idle"]];
 
 function toView(c: FirewallConfig) {
   const { portForwards: _pf, rules: _r, ...policy } = c;
@@ -115,7 +117,7 @@ export function FirewallPanel() {
               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
                 <TextField label="DMZ host IPv4" value={v.dmzIp} onChange={(dmzIp) => set({ dmzIp })} placeholder="192.168.1.2" hint="Empty turns it off" />
                 <TextField label="SSH port" value={v.sshPort} onChange={(sshPort) => set({ sshPort })} error={portError} numeric />
-                <SelectField label="Offload" value={v.hwOffloadMode} onChange={(hwOffloadMode) => set({ hwOffloadMode })} options={[["ipa", "Hardware"], ["software", "Software"], ["none", "None"]]} />
+                <SelectField label="Offload" value={v.hwOffloadMode} onChange={(hwOffloadMode) => set({ hwOffloadMode })} options={v.hwOffloadMode === "none" ? [...OFFLOAD, ["none", "Hardware only (none)"]] : OFFLOAD} hint="The modem runs its hardware offload by itself" />
               </div>
             </Disclosure>
             <div className="flex flex-wrap items-end justify-between gap-2 border-t border-rule pt-2.5">

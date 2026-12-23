@@ -4,7 +4,7 @@ import type { PhyCapacitySnapshot } from "@/lib/api/dataplane";
 import { NO_DATA } from "@/lib/format";
 import { MetricTile, StatusPill, StudioCard } from "@/components/shell/OrbitalPrimitives";
 import type { NetworkLanView } from "@/types/cellcore";
-import { useAction } from "./use-form";
+import { answerNotes, useAction } from "./use-form";
 
 type Rec = Record<string, unknown>;
 const rec = (v: unknown): Rec => (v && typeof v === "object" ? (v as Rec) : {});
@@ -115,7 +115,14 @@ export function OffloadCard({ config, snapshot, lan, phy }: { config: Rec; snaps
             type="button"
             disabled={busy != null || !known}
             onClick={() =>
-              void run("sfe", () => saveDataplaneConfig({ sfeFastpath: !sfeEnabled }), `Software fast path turned ${!sfeEnabled ? "on" : "off"}`, ["dataplane-status"])
+              void run("sfe", () => saveDataplaneConfig({ sfeFastpath: !sfeEnabled }), (res) => {
+                const snap = res.snapshot as { sfeLoaded?: boolean } | undefined;
+                if (!sfeEnabled && snap?.sfeLoaded === false) {
+                  const why = answerNotes(snap, "warnings").find((w) => w.startsWith("SFE"));
+                  return { title: "Software fast path did not start", detail: why, tone: "error" };
+                }
+                return { title: `Software fast path turned ${sfeEnabled ? "off" : "on"}` };
+              }, ["dataplane-status"])
             }
             className="og-btn og-btn-sm shrink-0"
           >

@@ -838,6 +838,18 @@ pub fn remove_static_route_kernel(r: &StaticRoute) -> Result<(), String> {
     }
 }
 
+/// The routes in use that `next` no longer has, or has in another form.
+fn stale_routes<'a>(prev: &'a NetworkConfig, next: &NetworkConfig) -> Vec<&'a StaticRoute> {
+    prev.static_routes.iter().filter(|r| r.enabled && !next.static_routes.contains(r)).collect()
+}
+
+/// Take those back: the reconciler only adds, because it must not touch routes it did not set.
+fn remove_stale_routes(prev: &NetworkConfig, next: &NetworkConfig) {
+    for old in stale_routes(prev, next) {
+        let _ = remove_static_route_kernel(old);
+    }
+}
+
 // ── RFC 2131 DHCPv4 Wire Packet Codec & Engine ───────────────────────────────
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1993,8 +2005,11 @@ pub async fn put_lan(State(ctx): State<HttpCtx>, Json(mut cfg): Json<NetworkConf
     // Switching it off means `dnsmasq` stays, also after the next restart.
     cfg.dhcp.keep_dnsmasq = !cfg.dhcp.enabled && (prev.dhcp.enabled || prev.dhcp.keep_dnsmasq || cfg.dhcp.keep_dnsmasq);
     let mut notes = match crate::paths::spawn_blocking({
-        let c = cfg.clone();
-        move || reconcile_lan_netlink(&c)
+        let (old, c) = (prev.clone(), cfg.clone());
+        move || {
+            remove_stale_routes(&old, &c);
+            reconcile_lan_netlink(&c)
+        }
     })
     .await
     {
@@ -2004,6 +2019,9 @@ pub async fn put_lan(State(ctx): State<HttpCtx>, Json(mut cfg): Json<NetworkConf
     };
     if let Err(e) = save_network_config(&cfg) {
         return server(e);
+    }
+    if let Ok(ip) = cfg.lan_ip.trim().parse::<Ipv4Addr>() {
+        crate::http::listen_on_lan(ip);
     }
     let ippt_changed = cfg.ippt.enabled != prev.ippt.enabled
         || !cfg.ippt.mac.trim().eq_ignore_ascii_case(prev.ippt.mac.trim());
@@ -2033,7 +2051,8 @@ pub async fn upsert_static_route(
         return bad(e);
     }
     let _g = mutate_lock().await;
-    let mut cfg = load_network_config();
+    let prev = load_network_config();
+    let mut cfg = prev.clone();
     if let Some(slot) = cfg.static_routes.iter_mut().find(|r| r.id == route.id) {
         *slot = route.clone();
     } else {
@@ -2042,14 +2061,16 @@ pub async fn upsert_static_route(
     if let Err(e) = validate_network_config(&cfg) {
         return bad(e);
     }
-    if let Err(e) = reconcile_lan_netlink(&cfg) {
-        return server(e);
-    }
     if let Err(e) = save_network_config(&cfg) {
         return server(e);
     }
+    remove_stale_routes(&prev, &cfg);
+    let notes = match reconcile_lan_netlink(&cfg) {
+        Ok(n) => n,
+        Err(e) => return server(e),
+    };
     audit(&ctx, format!("lan: upsert static-route {} ({})", route.id, route.target));
-    ok(serde_json::json!({ "status": "ok", "route": route }))
+    ok(serde_json::json!({ "status": "ok", "route": route, "notes": notes }))
 }
 
 pub async fn delete_static_route(
@@ -2070,6 +2091,23 @@ pub async fn delete_static_route(
     ok(serde_json::json!({ "status": "ok", "deleted": id }))
 }
 
+/// Not part of `validate_network_config`: a stored reservation that fails this must not keep
+/// the whole LAN setup from loading.
+fn check_reservation_address(res: &DhcpReservation, cfg: &NetworkConfig) -> Result<(), String> {
+    let ip = parse_ipv4(res.ip.trim()).ok_or_else(|| format!("invalid address {:?}", res.ip))?;
+    let lan_ip = parse_ipv4(cfg.lan_ip.trim()).ok_or("the LAN has no address")?;
+    if !ipv4_in_subnet(ip, lan_ip, cfg.lan_prefix) {
+        return Err(format!("{ip} is outside the local network {lan_ip}/{}", cfg.lan_prefix));
+    }
+    if ip == lan_ip {
+        return Err(format!("{ip} is this gateway's own address"));
+    }
+    if let Some(other) = cfg.dhcp.reservations.iter().find(|r| r.id != res.id && parse_ipv4(r.ip.trim()) == Some(ip)) {
+        return Err(format!("{ip} is already reserved for {}", other.mac));
+    }
+    Ok(())
+}
+
 pub async fn upsert_reservation(
     State(ctx): State<HttpCtx>,
     Json(mut res): Json<DhcpReservation>,
@@ -2080,6 +2118,9 @@ pub async fn upsert_reservation(
     }
     let _g = mutate_lock().await;
     let mut cfg = load_network_config();
+    if let Err(e) = check_reservation_address(&res, &cfg) {
+        return bad(e);
+    }
     if let Some(slot) = cfg.dhcp.reservations.iter_mut().find(|r| r.id == res.id) {
         *slot = res.clone();
     } else {
@@ -2505,6 +2546,52 @@ mod tests {
             default_pool_for_lan("not-an-ip", 24),
             ("192.168.1.100".into(), "192.168.1.200".into())
         );
+    }
+
+    #[test]
+    fn a_changed_or_disabled_route_is_taken_back() {
+        let route = |id: &str, target: &str, enabled| StaticRoute {
+            id: id.into(),
+            name: String::new(),
+            target: target.into(),
+            gateway: Some("192.168.1.2".into()),
+            interface: None,
+            metric: None,
+            enabled,
+        };
+        let with = |routes: Vec<StaticRoute>| NetworkConfig { static_routes: routes, ..NetworkConfig::default() };
+        let prev = with(vec![
+            route("same", "10.1.0.0/16", true),
+            route("moved", "10.2.0.0/16", true),
+            route("off", "10.3.0.0/16", true),
+            route("never-on", "10.4.0.0/16", false),
+            route("deleted", "10.5.0.0/16", true),
+        ]);
+        let next = with(vec![
+            route("same", "10.1.0.0/16", true),
+            route("moved", "10.20.0.0/16", true),
+            route("off", "10.3.0.0/16", false),
+        ]);
+        let ids: Vec<&str> = stale_routes(&prev, &next).iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["moved", "off", "deleted"]);
+    }
+
+    #[test]
+    fn a_reservation_needs_a_free_address_in_the_local_network() {
+        let res = |id: &str, ip: &str| DhcpReservation {
+            id: id.into(),
+            mac: "02:00:00:00:00:01".into(),
+            ip: ip.into(),
+            hostname: String::new(),
+        };
+        let mut cfg = NetworkConfig { lan_ip: "192.168.1.1".into(), lan_prefix: 24, ..NetworkConfig::default() };
+        cfg.dhcp.reservations = vec![res("a", "192.168.1.50")];
+        assert!(check_reservation_address(&res("b", "192.168.1.51"), &cfg).is_ok());
+        // changing a reservation without moving it
+        assert!(check_reservation_address(&res("a", "192.168.1.50"), &cfg).is_ok());
+        assert!(check_reservation_address(&res("b", "192.168.1.50"), &cfg).unwrap_err().contains("already reserved"));
+        assert!(check_reservation_address(&res("b", "192.168.2.9"), &cfg).unwrap_err().contains("outside"));
+        assert!(check_reservation_address(&res("b", "192.168.1.1"), &cfg).unwrap_err().contains("own address"));
     }
 
     #[test]

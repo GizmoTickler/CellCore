@@ -3,7 +3,7 @@ import { Plus } from "lucide-react";
 import { deleteLanStaticRoute, upsertLanStaticRoute, type StaticRouteEntry } from "@/lib/api";
 import { EntryFormActions, EntryRow, orNull } from "./EntryRow";
 import { CheckField, Panel, TextField } from "./form";
-import { intIn, useAction } from "./use-form";
+import { answerNotes, intIn, useAction } from "./use-form";
 
 const REFRESH = ["dataplane-lan", "net-rt"];
 type Draft = Omit<StaticRouteEntry, "metric"> & { metric: string };
@@ -15,7 +15,10 @@ export function StaticRoutes({ routes }: { routes: StaticRouteEntry[] }) {
   const [d, setD] = useState<Draft | null>(null);
   const set = (p: Partial<Draft>) => setD((cur) => (cur ? { ...cur, ...p } : cur));
   const save = (r: StaticRouteEntry, done: string, close: boolean) =>
-    void run("save", () => upsertLanStaticRoute(r), done, REFRESH, close ? () => setD(null) : undefined);
+    void run("save", () => upsertLanStaticRoute(r), (res) => {
+      const problems = answerNotes(res, "notes").filter((n) => n.startsWith("warning: ")).map((n) => n.slice(9));
+      return problems.length ? { title: `${done}, but not everything is in use`, detail: problems.join(". "), tone: "info" } : { title: done };
+    }, REFRESH, close ? () => setD(null) : undefined);
   const metricError = d?.metric.trim() && intIn(d.metric, 0, MAX_METRIC) == null ? "A whole number, or empty" : undefined;
   const noPath = !d?.gateway?.trim() && !d?.interface?.trim();
 

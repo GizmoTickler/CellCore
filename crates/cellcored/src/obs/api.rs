@@ -166,6 +166,68 @@ fn in_range(v: Option<u64>, lo: u64, hi: u64, what: &str) -> Result<Option<u64>,
     }
 }
 
+fn check_standby_floor(bytes: u64) -> Result<(), String> {
+    if bytes != 0 && !(1024 * 1024..=1024u64.pow(4)).contains(&bytes) {
+        return Err("standbyFloorBytes must be 0 (off) or between 1 MiB and 1 TiB".into());
+    }
+    Ok(())
+}
+
+/// The settings a backup leads to. Without an address in it, a receiver stays as it is here:
+/// addresses are only exported together with the other secrets.
+pub fn restored_config(cur: &config::ObsConfig, wanted: &config::ObsConfig) -> Result<config::ObsConfig, String> {
+    let f = &wanted.failover;
+    for (v, lo, hi, what) in [
+        (f.baseline_bps, 64_000, 10_000_000_000, "baselineBps"),
+        (f.sustain_secs, 10, 3600, "sustainSecs"),
+        (f.release_secs, 30, 86_400, "releaseSecs"),
+        (f.hint_ttl_secs, 60, 3600, "hintTtlSecs"),
+        (f.activity_pps, 0, 1_000_000, "activityPps"),
+        (f.activity_min_bps, 0, 10_000_000_000, "activityMinBps"),
+    ] {
+        in_range(Some(v), lo, hi, what)?;
+    }
+    check_standby_floor(wanted.usage.standby_floor_bytes)?;
+    let mut notify = serde_json::to_value(&wanted.notify).map_err(|e| e.to_string())?;
+    if let Some(o) = notify.as_object_mut() {
+        for (sink, url) in [("webhook", &wanted.notify.webhook.url), ("ntfy", &wanted.notify.ntfy.url)] {
+            if url.is_empty() {
+                o.remove(sink);
+            }
+        }
+    }
+    let req: NotifyReq = serde_json::from_value(notify).map_err(|e| e.to_string())?;
+    Ok(config::ObsConfig {
+        failover: wanted.failover.clone(),
+        usage: wanted.usage.clone(),
+        notify: apply_notify(&cur.notify, req)?,
+    })
+}
+
+/// What a backup holds of the current settings.
+pub fn exported_config(with_secrets: bool) -> config::ObsConfig {
+    let mut c = lock(&obs().config).clone();
+    if !with_secrets {
+        c.notify.webhook = config::WebhookSink::default();
+        c.notify.ntfy = config::NtfySink::default();
+    }
+    c
+}
+
+pub async fn restore_from_backup(wanted: &config::ObsConfig) -> Result<(), String> {
+    let sms_started = {
+        let mut c = lock(&obs().config);
+        let next = restored_config(&c, wanted)?;
+        let started = next.notify.sms_forward.enabled && !c.notify.sms_forward.enabled;
+        *c = next;
+        started
+    };
+    if sms_started {
+        notify::sms_forward_enabled_changed(true);
+    }
+    save_config_async().await
+}
+
 async fn post_failover_config(Json(b): Json<FailoverCfgReq>) -> Response {
     let checked = (|| -> Result<_, String> {
         Ok((
@@ -225,11 +287,8 @@ pub struct UsageAlertsReq {
 }
 
 async fn post_usage_alerts(State(ctx): State<HttpCtx>, Json(b): Json<UsageAlertsReq>) -> Response {
-    if let Some(f) = b.standby_floor_bytes
-        && f != 0
-        && !(1024 * 1024..=1024u64.pow(4)).contains(&f)
-    {
-        return bad("standbyFloorBytes must be 0 (off) or between 1 MiB and 1 TiB");
+    if let Some(Err(e)) = b.standby_floor_bytes.map(check_standby_floor) {
+        return bad(e);
     }
     {
         let mut c = lock(&obs().config);

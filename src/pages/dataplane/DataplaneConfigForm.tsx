@@ -13,7 +13,7 @@ function toView(c: DataplaneConfigView) {
   return {
     ...c,
     muxId: String(c.muxId), epType: String(c.epType), epIfaceId: String(c.epIfaceId), profileIndex: String(c.profileIndex),
-    ipptVlan: String(c.ipptVlan), routeTable: String(c.routeTable), ipptMac: c.ipptMac ?? "", dmzIp: c.dmzIp ?? "",
+    ipptVlan: String(c.ipptVlan), routeTable: String(c.routeTable), ipptMac: c.ipptMac ?? "",
     flowOffload: Boolean(c.flowOffload),
   };
 }
@@ -71,7 +71,6 @@ export function DataplaneConfigForm({ config, wdsProfiles }: { config: Dataplane
         ) : (
           <TextField label="Modem data profile (1 to 24)" value={v.profileIndex} onChange={(profileIndex) => set({ profileIndex })} error={numError("profileIndex")} numeric />
         )}
-        <TextField label="DMZ host IPv4" value={v.dmzIp} onChange={(dmzIp) => set({ dmzIp })} placeholder="192.168.1.2" hint="Empty turns the DMZ off" />
       </div>
 
       <CheckField label="IP passthrough" hint="Gives the carrier address to one device behind the gateway." checked={v.ippt} onChange={(ippt) => set({ ippt })} />
@@ -80,16 +79,16 @@ export function DataplaneConfigForm({ config, wdsProfiles }: { config: Dataplane
           <TextField label="Device MAC address" value={v.ipptMac} onChange={(ipptMac) => set({ ipptMac })} placeholder="aa:bb:cc:dd:ee:ff" hint="Empty learns the first device" />
           <SelectField label="Passthrough port" value={v.ipptDevType} onChange={(d) => set({ ipptDevType: d as DataplaneConfigView["ipptDevType"] })} options={[["eth0", "eth0"], ["eth1", "eth1"], ["usb", "USB"], ["any", "Any port"]]} />
           <TextField label="VLAN" value={v.ipptVlan} onChange={(ipptVlan) => set({ ipptVlan })} error={numError("ipptVlan")} hint="0 for untagged" numeric />
-          <CheckField className="sm:col-span-3" label="Skip NAT for the passthrough device" checked={v.ipptSkipNat} onChange={(ipptSkipNat) => set({ ipptSkipNat })} />
+          <CheckField className="sm:col-span-3" label="Skip NAT for the passthrough device" hint="Always the case while the firewall is on" checked={v.ipptSkipNat} onChange={(ipptSkipNat) => set({ ipptSkipNat })} />
         </div>
       )}
 
       <Disclosure title="Offload, DNS and IPv6 sharing">
         <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-          <CheckField label="Keep hardware offload" checked={v.preserveIpaOffload} onChange={(preserveIpaOffload) => set({ preserveIpaOffload })} />
+          <CheckField label="Keep the software shortcuts off" hint="They would take traffic from the hardware offload" checked={v.preserveIpaOffload} onChange={(preserveIpaOffload) => set({ preserveIpaOffload })} />
           <CheckField label="Share the IPv6 prefix with the LAN" checked={v.ipv6PrefixSharing} onChange={(ipv6PrefixSharing) => set({ ipv6PrefixSharing })} />
           <CheckField label="Use the carrier's DNS servers" checked={v.manageDns} onChange={(manageDns) => set({ manageDns })} />
-          <CheckField label="Software flow offload" hint="Only used without hardware offload" checked={v.flowOffload} onChange={(flowOffload) => set({ flowOffload })} />
+          <CheckField label="Software flow offload" hint="Only while the firewall is off; otherwise it is set there" checked={v.flowOffload} onChange={(flowOffload) => set({ flowOffload })} />
         </div>
       </Disclosure>
 

@@ -213,6 +213,8 @@ pub struct AcmeConfig {
     pub propagation_seconds: u64,
     pub renew_before_days: u32,
     pub account_urls: HashMap<String, String>,
+    /// The contact address each of those accounts was last given.
+    pub account_contacts: HashMap<String, String>,
 }
 
 impl Default for AcmeConfig {
@@ -232,6 +234,7 @@ impl Default for AcmeConfig {
             propagation_seconds: 30,
             renew_before_days: 30,
             account_urls: HashMap::new(),
+            account_contacts: HashMap::new(),
         }
     }
 }
@@ -1036,7 +1039,19 @@ async fn register_acme_account(
     let loc = resp.location.ok_or("ACME newAccount missing Location header")?;
     cfg.account_urls.insert(acct_cache_key.to_string(), loc.clone());
     let _ = persist_account_url_update(acct_cache_key, Some(&loc));
+    // An account that already existed keeps its old address (RFC 8555, 7.3.1), so only a new one
+    // is known to have this one.
+    if resp.status == 201 {
+        remember_contact(acct_cache_key, cfg.email.trim());
+    }
     Ok(loc)
+}
+
+fn remember_contact(acct_cache_key: &str, email: &str) {
+    let _ = update_config_locked(|cur| {
+        cur.account_contacts.insert(acct_cache_key.to_string(), email.to_string());
+        Ok(())
+    });
 }
 
 async fn issue_inner(
@@ -1084,6 +1099,19 @@ async fn issue_inner(
         )
         .await?
     };
+
+    let email = cfg.email.trim().to_string();
+    if used_cached_acct && cfg.account_contacts.get(&acct_cache_key) != Some(&email) {
+        let contact: Vec<String> = if email.is_empty() { Vec::new() } else { vec![format!("mailto:{email}")] };
+        let payload = serde_json::json!({ "contact": contact });
+        let told = post_jws(&acct_key_path, &kid, new_nonce_url, &mut nonce, Some(&kid), None, Some(&payload)).await;
+        match told {
+            Ok(r) if (200..300).contains(&r.status) => remember_contact(&acct_cache_key, &email),
+            // Not needed for the certificate; asked again next time.
+            Ok(r) => append_log(format!("The account's contact address was not changed (HTTP {})", r.status)).await,
+            Err(e) => append_log(format!("The account's contact address was not changed: {e}")).await,
+        }
+    }
 
     // Create new order (re-registering if cached account was pruned by CA)
     let identifiers: Vec<serde_json::Value> = cfg
@@ -1307,18 +1335,40 @@ pub fn is_wall_clock_ready_for_acme(now_secs: u64) -> bool {
     now_secs >= crate::state::MIN_VALID_WALL_CLOCK_SECS
 }
 
+/// The alert for a certificate that needs the owner, or `None`.
+fn expiry_alert(days: Option<i64>, renewal_error: Option<&str>) -> Option<(crate::obs::Severity, String)> {
+    let severity = if days.is_some_and(|d| d <= 7) { crate::obs::Severity::Critical } else { crate::obs::Severity::Warning };
+    let state = match days {
+        Some(d) if d <= 0 => "has expired".to_string(),
+        Some(1) => "expires in 1 day".to_string(),
+        Some(d) => format!("expires in {d} days"),
+        None => "is not there yet".to_string(),
+    };
+    match renewal_error {
+        Some(e) => Some((severity, format!("The HTTPS certificate {state} and could not be renewed: {e}"))),
+        None if days.is_some_and(|d| d <= 14) => {
+            Some((severity, format!("The HTTPS certificate {state} and is not renewed automatically")))
+        }
+        None => None,
+    }
+}
+
 /// Background renewal loop: checks every 6 hours and renews automatically when due.
+/// What needs the owner is reported once a day.
 pub fn spawn_renewal_task() {
     tokio::spawn(async {
         tokio::time::sleep(Duration::from_secs(120)).await;
+        let mut last_alert = 0u64;
         loop {
             if !is_wall_clock_ready_for_acme(crate::auth::now_secs()) {
                 tokio::time::sleep(Duration::from_secs(30)).await;
                 continue;
             }
             let cfg = load_config();
+            let active = inspect_active_cert().await;
+            let domains = cfg.domains.clone();
+            let mut alert = None;
             if cfg.enabled && !cfg.domains.is_empty() {
-                let active = inspect_active_cert().await;
                 let needs_renew = active.source != "acme"
                     || active
                         .days_remaining
@@ -1327,8 +1377,19 @@ pub fn spawn_renewal_task() {
                     eprintln!("cellcored: acme: automatic renewal triggered");
                     if let Err(e) = issue_certificate(cfg).await {
                         eprintln!("cellcored: acme: automatic renewal failed: {e}");
+                        alert = expiry_alert(active.days_remaining.filter(|_| active.source == "acme"), Some(&e));
                     }
                 }
+            } else if active.source == "acme" {
+                alert = expiry_alert(active.days_remaining, None);
+            }
+            let now = crate::auth::now_secs();
+            if let Some((severity, title)) = alert
+                && now.saturating_sub(last_alert) >= 23 * 3600
+            {
+                last_alert = now;
+                let detail = serde_json::json!({ "daysRemaining": active.days_remaining, "domains": domains });
+                crate::obs::emit(crate::obs::EventKind::Certificate, severity, title, detail);
             }
             tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
         }
@@ -1392,6 +1453,8 @@ pub struct PutAcmeReq {
     pub clear_eab: bool,
     pub dns_provider: Option<DnsProvider>,
     pub dns_credentials: Option<HashMap<String, String>>,
+    /// Stored DNS values to forget, by the names in `savedDnsCredentialKeys`.
+    pub remove_dns_credentials: Vec<String>,
     pub propagation_seconds: Option<u64>,
     pub renew_before_days: Option<u32>,
 }
@@ -1404,8 +1467,10 @@ pub async fn put_acme(State(ctx): State<HttpCtx>, Json(req): Json<PutAcmeReq>) -
         if provider != cfg.dns_provider {
             cfg.dns_credentials.clear();
         }
-        if let Some(creds) = req.dns_credentials {
-            cfg.dns_credentials = dns::merge_credentials(provider, &cfg.dns_credentials, creds).inspect_err(|_| refused = true)?;
+        if req.dns_credentials.is_some() || !req.remove_dns_credentials.is_empty() {
+            let creds = req.dns_credentials.unwrap_or_default();
+            cfg.dns_credentials = dns::merge_credentials(provider, &cfg.dns_credentials, creds, &req.remove_dns_credentials)
+                .inspect_err(|_| refused = true)?;
         }
         cfg.dns_provider = provider;
         if let Some(e) = req.enabled {
@@ -2049,6 +2114,20 @@ mod tests {
         assert_eq!(eab["signature"].as_str().unwrap(), b64url(&mac));
         // A key that is not base64 is refused before anything is sent.
         assert!(build_eab_jws("kid", "not base64 !!", url, &jwk).is_err());
+    }
+
+    #[test]
+    fn an_owner_hears_about_a_certificate_only_when_it_needs_them() {
+        use crate::obs::Severity;
+        assert_eq!(expiry_alert(Some(60), None), None);
+        let (sev, text) = expiry_alert(Some(14), None).unwrap();
+        assert_eq!(sev, Severity::Warning);
+        assert_eq!(text, "The HTTPS certificate expires in 14 days and is not renewed automatically");
+        let (sev, text) = expiry_alert(Some(25), Some("DNS refused")).unwrap();
+        assert_eq!(sev, Severity::Warning);
+        assert_eq!(text, "The HTTPS certificate expires in 25 days and could not be renewed: DNS refused");
+        assert_eq!(expiry_alert(Some(3), Some("x")).unwrap().0, Severity::Critical);
+        assert!(expiry_alert(Some(-1), Some("x")).unwrap().1.contains("has expired"));
     }
 
     #[test]

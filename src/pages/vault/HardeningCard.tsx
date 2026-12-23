@@ -49,6 +49,7 @@ export function HardeningCard({ report, error, loading, onRetry }: { report?: Se
   const { act, busy } = useAction();
   const [confirming, setConfirming] = useState<string | null>(null);
   const [applied, setApplied] = useState<string[] | null>(null);
+  const [left, setLeft] = useState<string[]>([]);
 
   const checks = report?.checks ?? [];
   const optIn = report?.optInActions ?? [];
@@ -62,8 +63,11 @@ export function HardeningCard({ report, error, loading, onRetry }: { report?: Se
       async () => {
         const res = await applySecurityHarden({ action });
         setApplied(Array.isArray(res.actions) ? res.actions.map((a) => str(a)) : []);
+        // The gateway checks itself again afterwards: what it still finds was not fixed.
+        const now = res.audit as SecurityAuditReport | undefined;
+        setLeft((now?.checks ?? []).filter((c) => c.status !== "pass" && (action === "harden_all" ? c.fixAction && !optIn.includes(c.fixAction) : c.fixAction === action)).map((c) => c.title));
       },
-      { ok: `${label}: done`, fail: `${label} failed`, keys: [["security-audit"], ["sys-internals"], ["system-usb-gadget"], ["ow-acc"], ["dataplane-firewall"]] }
+      { ok: `${label}: applied`, fail: `${label} failed`, keys: [["security-audit"], ["sys-internals"], ["system-usb-gadget"], ["ow-acc"], ["dataplane-firewall"]] }
     ).then(() => setConfirming(null));
 
   const confirmBox = (action: string, where: string) => {
@@ -92,7 +96,7 @@ export function HardeningCard({ report, error, loading, onRetry }: { report?: Se
     >
       <QueryErrorBanner title="Security checks unavailable" error={error} onRetry={onRetry} className="mb-3" />
       {applied && (
-        <Callout tone="good" role="status" className="mb-3" title="Applied" action={<button type="button" onClick={() => setApplied(null)} className="og-btn og-btn-sm">Dismiss</button>}>
+        <Callout tone={left.length ? "warn" : "good"} role="status" className="mb-3" title={left.length ? `Still not right: ${left.join(", ")}` : "Applied"} action={<button type="button" onClick={() => setApplied(null)} className="og-btn og-btn-sm">Dismiss</button>}>
           {applied.length ? applied.map((a) => <div key={a}>{a}</div>) : "The gateway reported no change."}
         </Callout>
       )}

@@ -15,6 +15,21 @@ pub(super) fn err_resp(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(serde_json::json!({ "status": "error", "error": msg.into() }))).into_response()
 }
 
+/// The answer when settings are in use but did not reach the flash; `None` when they did.
+pub(super) fn not_saved(res: Result<(), String>) -> Option<Response> {
+    res.err().map(|e| {
+        err_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("The change is in use now, but could not be saved and is lost at the next restart: {e}"),
+        )
+    })
+}
+
+/// Write `settings.json`; `Some` is the error to answer with.
+pub(super) async fn save_settings(snap: crate::state::DaemonSettings) -> Option<Response> {
+    not_saved(crate::state::save_json_atomic_async(SETTINGS_JSON_PATH, snap, 0o600).await)
+}
+
 #[allow(unused_imports)]
 pub use auth::{LoginReq, PasswordChangeReq, SETUP_STATE_PATH, SetupCompleteReq, SetupState, delete_setup_complete, get_auth_status, post_change_password, post_login, post_logout, post_setup_complete, settle_setup_marker_at_start, setup_required, setup_state};
 #[allow(unused_imports)]

@@ -18,7 +18,7 @@ use crate::{
     telemetry::icmp_ping_once,
 };
 
-use super::{SETTINGS_JSON_PATH, err_resp};
+use super::err_resp;
 
 /// has lost every cell (the NAS state lingers until its timers run out), so a
 /// registered stat alone is not trusted: when the modem's last poll reports no
@@ -386,7 +386,9 @@ pub async fn post_quecwatch(State(ctx): State<HttpCtx>, Json(body): Json<LinkWat
         }
         s.clone()
     };
-    let _ = save_json_atomic_async(SETTINGS_JSON_PATH, snap, 0o600).await;
+    if let Some(resp) = super::save_settings(snap).await {
+        return resp;
+    }
     Json(serde_json::json!({ "status": "success" })).into_response()
 }
 
@@ -458,7 +460,9 @@ pub async fn post_latency(State(ctx): State<HttpCtx>, Json(body): Json<LatencyCf
         }
         s.clone()
     };
-    let _ = save_json_atomic_async(SETTINGS_JSON_PATH, snap, 0o600).await;
+    if let Some(resp) = super::save_settings(snap).await {
+        return resp;
+    }
     Json(serde_json::json!({ "status": "success" })).into_response()
 }
 

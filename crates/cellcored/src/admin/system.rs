@@ -18,7 +18,7 @@ const ZONEINFO: &str = include_str!("zoneinfo.tsv");
 const TIME_VALID_MARKER: &str = "/var/state/dnsmasqsec";
 pub const SYSTEM_CONFIG_PATH: &str = "/etc/cellcore/system.json";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SystemConfig {
     pub hostname: String,
@@ -238,15 +238,35 @@ pub fn validate_system(req: &SystemReq) -> Result<&'static str, String> {
     Ok(tz)
 }
 
+impl From<&SystemConfig> for SystemReq {
+    fn from(c: &SystemConfig) -> Self {
+        SystemReq {
+            hostname: c.hostname.clone(),
+            zonename: c.zonename.clone(),
+            ntp_enabled: c.ntp_enabled,
+            ntp_server: c.ntp_server,
+            ntp_servers: c.ntp_servers.clone(),
+        }
+    }
+}
+
 pub async fn post_system(State(ctx): State<HttpCtx>, Json(req): Json<SystemReq>) -> Response {
-    let tz = match validate_system(&req) {
-        Ok(tz) => tz,
-        Err(e) => return bad(e),
-    };
+    if let Err(e) = validate_system(&req) {
+        return bad(e);
+    }
+    let _g = mutate_lock().await;
+    match apply_system(&ctx, &req) {
+        Ok(notes) => ok(serde_json::json!({ "status": "ok", "notes": notes })),
+        Err(e) => server(e),
+    }
+}
+
+/// Validate, save and put in use. The caller holds `mutate_lock`.
+pub fn apply_system(ctx: &HttpCtx, req: &SystemReq) -> Result<Vec<String>, String> {
+    let tz = validate_system(req)?;
     let canonical_zone = resolve_zone(&req.zonename)
         .map(|(z, _)| z)
         .unwrap_or(req.zonename.as_str());
-    let _g = mutate_lock().await;
     let prev = load_system_config();
     let ntp_changed = prev.ntp_servers != req.ntp_servers
         || prev.ntp_enabled != req.ntp_enabled
@@ -260,9 +280,7 @@ pub async fn post_system(State(ctx): State<HttpCtx>, Json(req): Json<SystemReq>)
         ntp_server: req.ntp_server,
         ntp_servers: req.ntp_servers.clone(),
     };
-    if let Err(e) = save_system_config(&next) {
-        return server(e);
-    }
+    save_system_config(&next)?;
 
     let mut notes = Vec::new();
     // Persist /etc/hostname and update live kernel hostname via /proc/sys/kernel/hostname
@@ -305,7 +323,7 @@ pub async fn post_system(State(ctx): State<HttpCtx>, Json(req): Json<SystemReq>)
     }
 
     audit(
-        &ctx,
+        ctx,
         format!(
             "system: hostname={} zone={} ntp={} servers={}",
             req.hostname,
@@ -314,7 +332,7 @@ pub async fn post_system(State(ctx): State<HttpCtx>, Json(req): Json<SystemReq>)
             req.ntp_servers.join(",")
         ),
     );
-    ok(serde_json::json!({ "status": "ok", "notes": notes }))
+    Ok(notes)
 }
 
 #[cfg(test)]
