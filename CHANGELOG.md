@@ -1,8 +1,9 @@
 # Changelog
 
-## Unreleased
+## 6.0.1 — Quieter APN Profiles
 
 - **APN profiles:** band lists stored with commas by older versions no longer show a warning on every page load. A dropped band 0 still does.
+- **Memory rule (`AGENTS.md`):** the limit is now 6 MiB of working memory (`RssAnon`), not 14 MiB in total, most of which is the program file itself.
 
 ## 6.0.0 — SSH Built Into CellCore
 
