@@ -676,7 +676,11 @@ pub fn render_nft_ruleset(cfg: &FirewallConfig, rt: ApplyRuntimeContext) -> Stri
     out.push_str(&format!(
         "        type filter hook forward priority 0; policy {fwd_policy};\n"
     ));
-    out.push_str("        ct state invalid drop\n");
+    // Not between LAN devices: with a static route to another router on the LAN the replies take
+    // the direct way back, so this gateway sees one half of each connection and calls it invalid.
+    for side in ["iifname", "oifname"] {
+        out.push_str(&format!("        {side} != {LAN_IFACES_NFT} ct state invalid drop\n"));
+    }
     if let Some(clat_v6) = rt.active_clat_v6 {
         out.push_str(&format!(
             "        ip6 daddr {clat_v6} drop comment \"cellcore:clat-kernel-suppress\"\n"
@@ -1580,6 +1584,9 @@ mod tests {
             assert!(!nft.contains("iifname \"rmnet_data2\" oifname \"eth0.100\" accept"));
             let only = at("oifname { \"eth0.200\", \"rmnet_data3\" } drop");
             assert!(only < at("cellcore:lan-to-lan"), "a slice does not reach the LAN");
+            let forward = &nft[at("chain forward")..];
+            assert!(!forward.contains("        ct state invalid drop"), "half a LAN connection passes:\n{nft}");
+            assert!(forward.contains("iifname != { \"br-lan\"") && forward.contains("oifname != { \"br-lan\""));
             assert!(only < at("cellcore:lan-to-wan"), "before the general rules let them out elsewhere");
             if ippt_active {
                 assert!(only < at("cellcore:ippt-forward"));

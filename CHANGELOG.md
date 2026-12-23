@@ -52,7 +52,7 @@
 - **Data profiles in the modem:** can be added, changed and deleted, with the user name and password some carriers ask for (`POST /api/v1/dataplane/profiles`, `DELETE /api/v1/dataplane/profiles/{index}`). The stored password is never shown.
 - **SIM switch:** asks before the modem moves to the other SIM, in RF Studio and the setup guide too. The data session starts again with the new SIM however it was switched, and the bands shown are that SIM's.
 - **Preferred SIM without service:** each return that lasts less than an hour doubles the wait for the next one, up to a day. It used to go back and lose the link again at every interval.
-- **Static routes to another router on the LAN** carry traffic of LAN devices; the firewall dropped it. A route for every address shows a warning.
+- **Static routes to another router on the LAN** carry traffic of LAN devices; the firewall dropped it. That includes connections whose replies take the direct way back. A route for every address shows a warning.
 - **Text message forwarding** includes messages stored on the SIM. **Alert before a scheduled restart** has ten seconds to leave.
 - **Mail account:** a sign-in name that is not the sender's address (`smtpUser`).
 - **IPv4 translation "Auto"** stays off in passthrough when the carrier gives IPv4.
