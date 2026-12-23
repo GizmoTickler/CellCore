@@ -1026,6 +1026,10 @@ pub async fn tick_scheduled_reboot(state: &AppState) {
                     "Scheduled reboot",
                     serde_json::json!({ "time": cfg.scheduled_reboot_time, "day": weekday, "ran": true }),
                 );
+                if crate::obs::alert_goes_out(crate::obs::EventKind::ScheduledReboot) {
+                    // The restart would take it away again.
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                }
                 crate::obs::set_boot_reason("scheduled reboot");
                 crate::telemetry::flush_persistent_state(state).await;
                 let _ = run_cmd("sync", &[], Duration::from_secs(3)).await;

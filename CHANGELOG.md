@@ -47,10 +47,16 @@
 - **Interfaces:** only actions that work are offered, and "Reconnect" replaces a "Renew" that did nothing. Routes show source, MTU and origin, and the routing rules are listed. A LAN interface name that does not exist is refused.
 - **Two-step verification:** new recovery codes (`POST /api/v1/auth/totp/recovery-codes`), with a warning when two or fewer are left.
 - **Updates without internet:** install a signed release file from the console (`POST /api/v1/system/ota/bundle`, then `action: "upgradeBundle"`). **Uploaded firmware packages** can be deleted.
-- **Tailscale:** shows when the sign-in ends and warns 14 days ahead.
+- **Tailscale:** shows when the sign-in ends and warns 14 days ahead. Routes and an exit node that wait for approval in the admin console are named.
 - **VLAN slices:** a session that was refused or dropped is started again, less and less often, and "Try again" does it at once. A slice could be given the channel of the main connection, which would have cut it off, and new slices suggested exactly that one; both are fixed. Devices on a slice get their addresses and DNS servers from it, IPv6 included. NAT or passthrough follows the slice and no longer the main connection. Devices use only their own session: not the main one while the slice is down, and not the LAN. The page shows devices and traffic, and slice traffic counts towards data usage.
 - **Data profiles in the modem:** can be added, changed and deleted, with the user name and password some carriers ask for (`POST /api/v1/dataplane/profiles`, `DELETE /api/v1/dataplane/profiles/{index}`). The stored password is never shown.
-- **SIM switch:** asks before the modem moves to the other SIM, in RF Studio and the setup guide too.
+- **SIM switch:** asks before the modem moves to the other SIM, in RF Studio and the setup guide too. The data session starts again with the new SIM however it was switched, and the bands shown are that SIM's.
+- **Preferred SIM without service:** each return that lasts less than an hour doubles the wait for the next one, up to a day. It used to go back and lose the link again at every interval.
+- **Static routes to another router on the LAN** carry traffic of LAN devices; the firewall dropped it. A route for every address shows a warning.
+- **Text message forwarding** includes messages stored on the SIM. **Alert before a scheduled restart** has ten seconds to leave.
+- **Mail account:** a sign-in name that is not the sender's address (`smtpUser`).
+- **IPv4 translation "Auto"** stays off in passthrough when the carrier gives IPv4.
+- **"Lock the USB port"** says when the port is still active.
 - **Download limit while data flows:** no longer worked out from a modulation reading taken while the link was idle, and never shown below the speed the link carries at that moment.
 
 ## 6.1.1 — A Realistic Download Limit

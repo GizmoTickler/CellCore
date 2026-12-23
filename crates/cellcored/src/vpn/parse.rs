@@ -318,6 +318,9 @@ pub struct TsStatus {
     pub exit_node_in_use: Option<String>,
     /// When this gateway must sign in again (RFC 3339). `None`: the key does not expire.
     pub key_expiry: Option<String>,
+    /// What the tailnet lets this node carry; routes it offers are missing until an admin approves them.
+    #[serde(skip)]
+    pub allowed_ips: Vec<String>,
 }
 
 fn s(v: &serde_json::Value, k: &str) -> String {
@@ -378,6 +381,10 @@ pub fn parse_ts_status(text: &str) -> Result<TsStatus, String> {
             .get("Self")
             .map(|x| s(x, "KeyExpiry"))
             .filter(|t| !t.is_empty() && !t.starts_with("0001-01-01")),
+        allowed_ips: v["Self"]["AllowedIPs"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+            .unwrap_or_default(),
     })
 }
 

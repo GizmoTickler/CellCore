@@ -680,20 +680,19 @@ fn build_tpdu(
 /// SIM is inserted or AT storage is unreadable.
 #[allow(dead_code)]
 pub async fn at_list_inbox(app: &AppState) -> Vec<SmsMessage> {
+    at_poll_inbox(app, Priority::Interactive).await.unwrap_or_default()
+}
+
+/// `None`: the modem did not answer, which is not an empty inbox.
+pub async fn at_poll_inbox(app: &AppState, prio: Priority) -> Option<Vec<SmsMessage>> {
     let cmds = vec![
         ("AT+CMGF=0".into(), Duration::from_secs(4)),
         ("AT+CPMS=\"ME\",\"ME\",\"ME\"".into(), Duration::from_secs(4)),
         ("AT+CMGL=4".into(), Duration::from_secs(10)),
     ];
-    let Ok(res) = app.smd.exec_batch(cmds, Priority::Interactive).await else {
-        return Vec::new();
-    };
-    let cmgl = res
-        .get(2)
-        .and_then(|r| r.as_ref().ok())
-        .map(|r| r.body.as_str())
-        .unwrap_or("");
-    parse_cmgl_response(cmgl)
+    let res = app.smd.exec_batch(cmds, prio).await.ok()?;
+    let cmgl = res.get(2)?.as_ref().ok()?;
+    Some(parse_cmgl_response(&cmgl.body))
 }
 
 /// Fallback `/dev/smd11` AT SMS send (`AT+CMGS`). Used strictly when QRTR `QMI_WMS` is unavailable.

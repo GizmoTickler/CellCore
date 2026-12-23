@@ -187,6 +187,20 @@ pub fn save_settings(s: &Settings) -> Result<(), String> {
     save_json_atomic(&p, s, 0o600)
 }
 
+/// Routes and exit node offers do nothing until an admin of the tailnet approves them.
+fn awaiting_approval(want: &Settings, s: &parse::TsStatus) -> Option<String> {
+    // Older versions do not say; every node is at least allowed its own address.
+    if s.backend_state != "Running" || s.allowed_ips.is_empty() {
+        return None;
+    }
+    let ok = |net: &str| s.allowed_ips.iter().any(|a| a == net);
+    let mut open: Vec<&str> = want.advertise_routes.iter().map(String::as_str).filter(|r| !ok(r)).collect();
+    if want.advertise_exit_node && !ok("0.0.0.0/0") {
+        open.push("exit node");
+    }
+    (!open.is_empty()).then(|| format!("Not approved in the Tailscale admin console yet: {}.", open.join(", ")))
+}
+
 async fn lan_cidr() -> Option<String> {
     let dev = super::load_state().lan_dev;
     let out = run_ok("ip", &["-4", "-o", "addr", "show", "dev", &dev], 5, 16 * KIB).await.ok()?;
@@ -246,6 +260,9 @@ pub async fn get_tailscale(auth: Option<Extension<AuthCtx>>) -> Response {
     }
     if settings.advertise_exit_node {
         warnings.push("This modem offers itself as an exit node: tailnet devices that pick it use cellular data.".into());
+    }
+    if let Some(w) = status.as_ref().and_then(|s| awaiting_approval(&settings, s)) {
+        warnings.push(w);
     }
     if settings.shields_up {
         warnings.push("Shields up: nothing on the tailnet can connect to this modem (including Tailscale SSH).".into());
@@ -662,6 +679,20 @@ mod tests {
 
     fn req(j: &str) -> SettingsReq {
         serde_json::from_str(j).unwrap()
+    }
+
+    #[test]
+    fn offered_routes_that_wait_for_an_admin_are_named() {
+        let want = Settings {
+            advertise_routes: vec!["192.168.224.0/22".into(), "10.0.0.0/8".into()],
+            advertise_exit_node: true,
+            ..Default::default()
+        };
+        let st = |ips: &str| parse::parse_ts_status(&format!(r#"{{"BackendState":"Running","Self":{{"AllowedIPs":{ips}}}}}"#)).unwrap();
+        let w = awaiting_approval(&want, &st(r#"["100.64.0.7/32","192.168.224.0/22"]"#)).unwrap();
+        assert!(w.contains("10.0.0.0/8, exit node") && !w.contains("192.168"), "{w}");
+        assert!(awaiting_approval(&want, &st(r#"["100.64.0.7/32","192.168.224.0/22","10.0.0.0/8","0.0.0.0/0","::/0"]"#)).is_none());
+        assert!(awaiting_approval(&want, &st("null")).is_none(), "not said is not refused");
     }
 
     #[test]

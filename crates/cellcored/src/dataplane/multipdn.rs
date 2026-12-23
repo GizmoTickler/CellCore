@@ -570,6 +570,7 @@ fn teardown_applied_slice_netlink(a: &AppliedSlice) {
         && let Some(rl) = netlink::resolve_rmnet_link(&links, &a.rmnet_iface, a.cfg.mux_id)
     {
         let _ = netlink::flush_iface_addrs(&rl.name, rl.ifindex, None);
+        let _ = netlink::set_link_up(&rl.name, rl.ifindex, false);
     }
 }
 

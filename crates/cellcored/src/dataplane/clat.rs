@@ -1717,13 +1717,15 @@ fn verify_roundtrip_v4(pkt: &[u8], clat_v6: Ipv6Addr, prefix: [u8; 12]) -> bool 
 pub fn detect_wan_ipv6_state() -> Option<(String, i32, u32, Ipv6Addr, bool)> {
     let links = netlink::list_links().ok()?;
     let addrs = netlink::list_addrs().ok()?;
+    let slices = super::multipdn::active_rmnet_ifaces();
     let mut candidates: Vec<&netlink::NetlinkLink> = links
         .iter()
-        .filter(|l| l.name.starts_with("rmnet_data") && l.up && l.lower_up)
+        .filter(|l| l.name.starts_with("rmnet_data") && l.up && l.lower_up && !slices.contains(&l.name))
         .collect();
     candidates.sort_by(|a, b| a.name.cmp(&b.name));
     for link in candidates {
-        let mut has_v4 = false;
+        // In passthrough the carrier's IPv4 address is on the device behind us, not here.
+        let mut has_v4 = super::is_wds_v4_connected();
         let mut v6_addr: Option<Ipv6Addr> = None;
         for a in addrs.iter().filter(|a| a.ifindex == link.ifindex && a.scope < 253) {
             match a.address.parse::<IpAddr>() {

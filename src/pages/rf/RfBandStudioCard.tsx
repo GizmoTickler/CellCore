@@ -60,6 +60,8 @@ export function RfBandForm({ confirmSecs, onTrial }: { confirmSecs: number | und
   const onSwitchSim = (sl: "1" | "2") =>
     run(`sim-${sl}`, "The SIM was not switched", async () => {
       await applyCellularMode({ simSlot: Number(sl) });
+      // Bands are kept per SIM too.
+      void qc.invalidateQueries({ queryKey: ["cellular-bands"] });
       await qc.invalidateQueries({ queryKey: ["cellular-mode"] });
       useToastStore.getState().push(`Switched to SIM ${sl}`, "success");
     });

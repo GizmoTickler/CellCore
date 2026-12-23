@@ -28,7 +28,6 @@ use super::{
 use crate::{
     admin::exec::{ExecOpts, KIB, run},
     auth::now_secs,
-    smd::Priority,
     state::AppState,
 };
 
@@ -493,6 +492,8 @@ pub struct EmailSummary {
     pub smtp_host: String,
     pub smtp_port: u16,
     pub smtp_sender: String,
+    /// Empty when it is the sender's address.
+    pub smtp_user: String,
 }
 
 /// The mail program brings a sample file with a made-up server; that is no account.
@@ -517,6 +518,7 @@ pub fn read_email_summary() -> EmailSummary {
     let mut smtp_host = String::from("smtp.gmail.com");
     let mut smtp_port = 587u16;
     let mut smtp_sender = String::new();
+    let mut smtp_user = String::new();
     let raw = read_msmtprc_raw();
     let smtp_configured = raw.is_some();
     if let Some(txt) = raw {
@@ -533,6 +535,8 @@ pub fn read_email_summary() -> EmailSummary {
                 {
                     smtp_port = p;
                 }
+            } else if let Some(v) = trimmed.strip_prefix("user ") {
+                smtp_user = v.trim().to_string();
             } else if let Some(v) = trimmed.strip_prefix("from ") {
                 let f = v.trim();
                 if !f.is_empty() {
@@ -541,7 +545,10 @@ pub fn read_email_summary() -> EmailSummary {
             }
         }
     }
-    EmailSummary { smtp_configured, recipient, smtp_host, smtp_port, smtp_sender }
+    if smtp_user == smtp_sender {
+        smtp_user.clear();
+    }
+    EmailSummary { smtp_configured, recipient, smtp_host, smtp_port, smtp_sender, smtp_user }
 }
 
 pub fn read_msmtprc_password() -> Option<String> {
@@ -557,7 +564,8 @@ pub fn read_msmtprc_password() -> Option<String> {
     None
 }
 
-pub fn build_msmtprc_custom(host: &str, port: u16, sender: &str, password: &str) -> Result<String, String> {
+/// `user` empty: signs in as the sender.
+pub fn build_msmtprc_custom(host: &str, port: u16, sender: &str, user: &str, password: &str) -> Result<String, String> {
     let host = host.trim();
     if host.is_empty()
         || host.len() > 253
@@ -573,6 +581,11 @@ pub fn build_msmtprc_custom(host: &str, port: u16, sender: &str, password: &str)
     if !crate::handlers::is_plain_email(sender) {
         return Err("Invalid SMTP sender address".into());
     }
+    let user = match user.trim() {
+        "" => sender,
+        u if u.len() > 128 || u.chars().any(|c| c.is_control() || c.is_whitespace()) => return Err("Invalid SMTP user name".into()),
+        u => u,
+    };
     if password.is_empty() || password.len() > 256 || password.chars().any(|c| c.is_control()) {
         return Err("Invalid SMTP password".into());
     }
@@ -581,7 +594,7 @@ pub fn build_msmtprc_custom(host: &str, port: u16, sender: &str, password: &str)
     }
     let starttls = if port == 465 { "tls_starttls off\n" } else { "" };
     Ok(format!(
-        "defaults\nauth on\ntls on\n{starttls}tls_trust_file /etc/ssl/certs/ca-certificates.crt\n\naccount default\nhost {host}\nport {port}\nfrom {sender}\nuser {sender}\npassword {password}\n"
+        "defaults\nauth on\ntls on\n{starttls}tls_trust_file /etc/ssl/certs/ca-certificates.crt\n\naccount default\nhost {host}\nport {port}\nfrom {sender}\nuser {user}\npassword {password}\n"
     ))
 }
 
@@ -914,20 +927,12 @@ pub async fn sms_forward_tick(state: &AppState) {
 /// Perform one SMS inbox poll over SMD and emit `EventKind::SmsReceived` for
 /// newly arrived messages (oldest-first for watermark stability, capped per tick).
 pub async fn sms_forward_poll_once(state: &AppState) {
-    let cmds = vec![
-        ("AT+CMGF=0".into(), std::time::Duration::from_secs(4)),
-        ("AT+CPMS=\"ME\",\"ME\",\"ME\"".into(), std::time::Duration::from_secs(4)),
-        ("AT+CMGL=4".into(), std::time::Duration::from_secs(10)),
-    ];
-    let Ok(res) = state.smd.exec_batch(cmds, Priority::Background).await else {
+    // The same list the inbox shows, messages on the SIM included. It is sorted newest-first;
+    // iterate oldest-first so oldest keys evict first if the ring ever fills, and the watermark
+    // advances monotonically.
+    let Some(mut msgs) = crate::qmi::wms::poll_inbox(state).await else {
         return;
     };
-    let Some(Ok(cmgl)) = res.get(2) else {
-        return;
-    };
-    // parse_cmgl_response sorts newest-first; iterate oldest-first so oldest keys
-    // evict first if the ring ever fills, and watermark advances monotonically.
-    let mut msgs = crate::sms::parse_cmgl_response(&cmgl.body);
     msgs.reverse();
     let items: Vec<(String, String)> = msgs
         .iter()
@@ -936,7 +941,9 @@ pub async fn sms_forward_poll_once(state: &AppState) {
     let new = {
         let mut p = lock(&obs().persisted);
         let mut wm = lock(&SMS_WATERMARK);
-        let mut init = p.sms_seen_initialized;
+        // Older versions did not look at the SIM: what is there already is not new.
+        let mut init = p.sms_seen_initialized && p.sms_seen_sim;
+        p.sms_seen_sim = true;
         let n = sms_new_with_watermark(&mut p.sms_seen, &mut init, &mut wm, &items);
         p.sms_seen_initialized = init;
         n
@@ -977,6 +984,15 @@ mod tests {
     fn the_sample_mail_file_is_no_account() {
         assert!(is_sample("account default\nhost mail.oursite.example\nport 465\n"));
         assert!(!is_sample("account default\nhost smtp.gmail.com\nport 587\n"));
+    }
+
+    #[test]
+    fn a_mail_account_can_sign_in_with_another_name() {
+        let own = build_msmtprc_custom("smtp.example.net", 587, "gw@example.net", "apikey", "pw").unwrap();
+        assert!(own.contains("from gw@example.net\nuser apikey\n"), "{own}");
+        let same = build_msmtprc_custom("smtp.example.net", 587, "gw@example.net", " ", "pw").unwrap();
+        assert!(same.contains("user gw@example.net\n"), "{same}");
+        assert!(build_msmtprc_custom("smtp.example.net", 587, "gw@example.net", "a\npasswordeval x", "pw").is_err());
     }
 
     #[test]

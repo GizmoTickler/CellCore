@@ -754,6 +754,10 @@ pub fn render_nft_ruleset(cfg: &FirewallConfig, rt: ApplyRuntimeContext) -> Stri
         ));
     }
 
+    // Static routes to another router on the LAN
+    out.push_str(&format!(
+        "        iifname {LAN_IFACES_NFT} oifname {LAN_IFACES_NFT} accept comment \"cellcore:lan-to-lan\"\n"
+    ));
     // Default LAN -> WAN and LAN <-> Tunnel forwarding
     out.push_str(&format!(
         "        iifname {LAN_IFACES_NFT} oifname {WAN_IFACES_NFT} accept comment \"cellcore:lan-to-wan\"\n"
@@ -1560,6 +1564,7 @@ mod tests {
             at("iifname \"rmnet_data3\" oifname \"eth0.200\" accept");
             assert!(!nft.contains("iifname \"rmnet_data2\" oifname \"eth0.100\" accept"));
             let only = at("oifname { \"eth0.200\", \"rmnet_data3\" } drop");
+            assert!(only < at("cellcore:lan-to-lan"), "a slice does not reach the LAN");
             assert!(only < at("cellcore:lan-to-wan"), "before the general rules let them out elsewhere");
             if ippt_active {
                 assert!(only < at("cellcore:ippt-forward"));

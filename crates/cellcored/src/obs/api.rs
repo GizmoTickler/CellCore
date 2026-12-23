@@ -313,6 +313,7 @@ async fn get_notify() -> Response {
         em.insert("smtpHost".into(), serde_json::json!(email.smtp_host));
         em.insert("smtpPort".into(), serde_json::json!(email.smtp_port));
         em.insert("smtpSender".into(), serde_json::json!(email.smtp_sender));
+        em.insert("smtpUser".into(), serde_json::json!(email.smtp_user));
         em.insert("smtpConfigured".into(), serde_json::json!(email.smtp_configured));
         em.insert("programInstalled".into(), serde_json::json!(notify::mail_program_installed()));
     }
@@ -376,6 +377,8 @@ pub struct EmailReq {
     smtp_host: Option<String>,
     smtp_port: Option<u16>,
     smtp_sender: Option<String>,
+    /// Absent = keep, "" = the sender's address.
+    smtp_user: Option<String>,
     smtp_password: Option<String>,
     /// Forget the mail account and its password.
     remove_account: bool,
@@ -414,7 +417,7 @@ pub fn prepare_email_files(e: &EmailReq) -> Result<PendingEmailFiles, String> {
     let cur = notify::read_email_summary();
     let wants_smtp_write = e.smtp_sender.as_deref().is_some_and(|s| !s.trim().is_empty())
         || e.smtp_password.as_deref().is_some_and(|s| !s.is_empty())
-        || (cur.smtp_configured && (e.smtp_host.as_deref().is_some_and(|s| !s.trim().is_empty()) || e.smtp_port.is_some()));
+        || (cur.smtp_configured && (e.smtp_host.as_deref().is_some_and(|s| !s.trim().is_empty()) || e.smtp_port.is_some() || e.smtp_user.is_some()));
     if wants_smtp_write {
         let host = e
             .smtp_host
@@ -438,7 +441,7 @@ pub fn prepare_email_files(e: &EmailReq) -> Result<PendingEmailFiles, String> {
             _ => notify::read_msmtprc_password()
                 .ok_or_else(|| "SMTP password is required when configuring SMTP for the first time".to_string())?,
         };
-        out.msmtprc = Some(notify::build_msmtprc_custom(host, port, sender, &password)?);
+        out.msmtprc = Some(notify::build_msmtprc_custom(host, port, sender, e.smtp_user.as_deref().unwrap_or(&cur.smtp_user), &password)?);
     }
     Ok(out)
 }

@@ -133,6 +133,8 @@ export interface NotifyConfigView {
     smtpHost?: string;
     smtpPort?: number;
     smtpSender?: string;
+    /** Empty when it is the sender's address. */
+    smtpUser?: string;
     smtpConfigured?: boolean; programInstalled?: boolean;
   };
   webhook: { enabled: boolean; url: string; format: "json" | "alertmanager"; headers: Array<{ name: string; valueSet: boolean }> };

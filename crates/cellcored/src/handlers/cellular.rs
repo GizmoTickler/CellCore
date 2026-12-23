@@ -544,6 +544,8 @@ pub async fn post_sim_slot(app: &AppState) {
         .store(crate::state::mono_ms(), std::sync::atomic::Ordering::Release);
     // The cached reads (`simSlot`, `apnRaw`, bands) describe the other SIM.
     super::forget_radio_mode(app);
+    // The data session belongs to the SIM that is gone.
+    let _ = crate::dataplane::trigger_native_reconnect_if_active().await;
 }
 
 

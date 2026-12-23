@@ -790,7 +790,7 @@ pub fn spawn_background_tasks(state: AppState, rf_refresh_rx: mpsc::Receiver<()>
         let mut qw_cooldown_tries = 0u32;
         let mut last_ping: Option<Instant> = None;
         let mut was_qw_enabled = false;
-        let mut non_preferred_sim_since: Option<Instant> = None;
+        let mut sim_failback = linkwatch::Failback::default();
 
         loop {
             st_icmp.hb_linkwatch_ms.store(mono_ms(), Ordering::Release);
@@ -888,7 +888,7 @@ pub fn spawn_background_tasks(state: AppState, rf_refresh_rx: mpsc::Receiver<()>
                 &st_icmp,
                 if sim_failover_on { preferred_sim_slot } else { 0 },
                 sim_failback_mins,
-                &mut non_preferred_sim_since,
+                &mut sim_failback,
                 Instant::now(),
             )
             .await;

@@ -51,6 +51,12 @@ pub use api::{exported_config, metrics_routes, restore_from_backup, restored_con
 pub use events::{EventKind, Severity, emit};
 pub use notify::mail_account_set;
 
+/// Whether an alert of this kind is sent anywhere.
+pub fn alert_goes_out(kind: EventKind) -> bool {
+    let c = lock(&obs().config);
+    c.notify.enabled && c.notify.kind_enabled(kind)
+}
+
 pub const OBS_STATE_PATH: &str = "/etc/cellcore/obs_state.json";
 pub const OBS_CONFIG_PATH: &str = "/etc/cellcore/observability.json";
 pub const EVENTS_PATH: &str = "/etc/cellcore/events.json";
@@ -98,6 +104,8 @@ pub struct PersistedObs {
     pub deferred_reboot_at: Option<u64>,
     pub sms_seen: VecDeque<String>,
     pub sms_seen_initialized: bool,
+    #[serde(default)]
+    pub sms_seen_sim: bool,
 }
 
 pub struct Obs {

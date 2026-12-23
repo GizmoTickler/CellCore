@@ -564,6 +564,32 @@ pub async fn list_inbox(app: &AppState) -> (Vec<SmsMessage>, &'static str) {
     (at_list_inbox(app).await, TRANSPORT_AT_FALLBACK)
 }
 
+/// The inbox for a background look. `None`: it could not be read. The modem announces new messages,
+/// but an announcement can get lost, so the list is read again after two minutes in any case.
+pub async fn poll_inbox(app: &AppState) -> Option<Vec<SmsMessage>> {
+    const READ_AGAIN_MS: u64 = 120_000;
+    static READ_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !wms_service_available() {
+        return crate::sms::at_poll_inbox(app, crate::smd::Priority::Background).await;
+    }
+    let h = hub();
+    let client = h.ensure_client().await.ok()?;
+    let now = crate::state::mono_ms();
+    if now.saturating_sub(READ_AT.load(Ordering::Acquire)) >= READ_AGAIN_MS {
+        h.dirty.store(true, Ordering::Release);
+        READ_AT.store(now, Ordering::Release);
+    }
+    match h.refresh_if_dirty(client.as_ref()).await {
+        Ok(msgs) => Some(msgs),
+        Err(e) => {
+            if matches!(e, QmiError::Io(_) | QmiError::Timeout | QmiError::Ssr) {
+                h.invalidate_client().await;
+            }
+            None
+        }
+    }
+}
+
 /// Send an SMS (single or multipart GSM-7 / UCS-2): prefers `QMI_WMS_RAW_SEND`,
 /// falling back to `AT+CMGS` strictly when QRTR `SVC_WMS` is unavailable.
 pub async fn send_sms(

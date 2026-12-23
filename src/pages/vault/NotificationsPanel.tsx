@@ -92,6 +92,7 @@ export function NotificationsPanel({ open, messages }: { open: boolean; messages
   const [smtpHost, setSmtpHost] = useState("smtp.gmail.com");
   const [smtpPort, setSmtpPort] = useState("587");
   const [smtpSender, setSmtpSender] = useState("");
+  const [smtpUser, setSmtpUser] = useState("");
   const [smtpPassword, setSmtpPassword] = useState("");
   const [smsFwdEnabled, setSmsFwdEnabled] = useState(false);
   const [smsFwdInterval, setSmsFwdInterval] = useState("300");
@@ -134,6 +135,7 @@ export function NotificationsPanel({ open, messages }: { open: boolean; messages
     setSmtpHost(c.email?.smtpHost || "smtp.gmail.com");
     setSmtpPort(String(c.email?.smtpPort ?? 587));
     setSmtpSender(c.email?.smtpSender || "");
+    setSmtpUser(c.email?.smtpUser || "");
     setSmtpPassword("");
     setSmsFwdEnabled(Boolean(c.smsForward?.enabled));
     setSmsFwdInterval(String(c.smsForward?.intervalSecs ?? 300));
@@ -183,7 +185,7 @@ export function NotificationsPanel({ open, messages }: { open: boolean; messages
     if (wantsSmtp) {
       emailPayload.smtpHost = smtpHost.trim() || "smtp.gmail.com";
       emailPayload.smtpPort = Math.max(1, Math.min(65535, Number(smtpPort) || 587));
-      if (smtpSender.trim()) emailPayload.smtpSender = smtpSender.trim();
+      Object.assign(emailPayload, { smtpUser: smtpUser.trim() }, smtpSender.trim() ? { smtpSender: smtpSender.trim() } : {});
       if (smtpPassword) emailPayload.smtpPassword = smtpPassword;
     }
     return {
@@ -380,9 +382,10 @@ export function NotificationsPanel({ open, messages }: { open: boolean; messages
               <input value={emailRecipient} onChange={(e) => { setEmailRecipient(e.target.value); setDirty(true); }} placeholder="Recipient (ops@example.com)" aria-label="Alert recipient email" className="og-input sm:col-span-2 font-mono text-xs" />
               <input type="number" min={1} max={65535} value={smtpPort} onChange={(e) => { setSmtpPort(e.target.value); setDirty(true); }} placeholder="587" aria-label="SMTP port" className="og-input font-mono tabular text-xs" />
             </div>
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               <input value={smtpHost} onChange={(e) => { setSmtpHost(e.target.value); setDirty(true); }} placeholder="smtp.gmail.com" aria-label="SMTP host" className="og-input font-mono text-xs" />
               <input value={smtpSender} onChange={(e) => { setSmtpSender(e.target.value); setDirty(true); }} placeholder="Sender (alerts@example.com)" aria-label="SMTP sender email" className="og-input font-mono text-xs" />
+              <input value={smtpUser} onChange={(e) => { setSmtpUser(e.target.value); setDirty(true); }} placeholder="User name, if not the sender" aria-label="SMTP user name" autoCapitalize="off" className="og-input font-mono text-xs" />
               <input type="password" value={smtpPassword} onChange={(e) => { setSmtpPassword(e.target.value); setDirty(true); }} placeholder={smtpConfigured ? "Password stored (blank keeps)" : "SMTP app password"} aria-label="SMTP password" className="og-input font-mono text-xs" />
             </div>
             {!mailProgram && <p className="text-muted">Email needs the program msmtp, which is not installed. Install it with "opkg install msmtp", or use webhook or ntfy.</p>}

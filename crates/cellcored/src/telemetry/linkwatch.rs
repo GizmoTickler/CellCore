@@ -212,32 +212,58 @@ pub(super) async fn try_verified_sim_switch(state: &AppState, target_slot: u8, r
     }
 }
 
+/// A preferred SIM that is there but has no service: going back to it only costs another outage.
+/// Each return that did not last doubles the wait for the next one.
+#[derive(Debug, Default)]
+pub(super) struct Failback {
+    away_since: Option<Instant>,
+    returned_at: Option<Instant>,
+    short_lived: u32,
+}
+
+impl Failback {
+    /// A return counts as good once it held this long.
+    const HELD: Duration = Duration::from_secs(3600);
+    const MAX_WAIT: Duration = Duration::from_secs(24 * 3600);
+
+    /// Not on the preferred SIM: how long it has to stay that way.
+    fn wait(&mut self, mins: u64, now: Instant) -> Duration {
+        if self.away_since.is_none() {
+            let held = self.returned_at.is_none_or(|t| now.saturating_duration_since(t) >= Self::HELD);
+            self.short_lived = if held { 0 } else { self.short_lived + 1 };
+        }
+        let base = Duration::from_secs(mins.max(1) * 60);
+        base.saturating_mul(2u32.saturating_pow(self.short_lived)).min(Self::MAX_WAIT.max(base))
+    }
+}
+
 pub(super) async fn tick_preferred_sim_failback(
     state: &AppState,
     preferred_sim_slot: u8,
     sim_failback_mins: u64,
-    non_preferred_since: &mut Option<Instant>,
+    fb: &mut Failback,
     now: Instant,
 ) {
     if !(1..=2).contains(&preferred_sim_slot) || crate::obs::failover::is_active() {
-        *non_preferred_since = None;
+        fb.away_since = None;
         return;
     }
     let cur_slot = state.modem.read().await.identity.sim_slot;
     if !(1..=2).contains(&cur_slot) || cur_slot == i32::from(preferred_sim_slot) {
-        *non_preferred_since = None;
+        fb.away_since = None;
         return;
     }
-    let since = *non_preferred_since.get_or_insert(now);
-    if now.saturating_duration_since(since) < Duration::from_secs(sim_failback_mins.max(1) * 60)
-    {
+    let wait = fb.wait(sim_failback_mins, now);
+    let since = *fb.away_since.get_or_insert(now);
+    if now.saturating_duration_since(since) < wait {
         return;
     }
-    *non_preferred_since = Some(now);
+    fb.away_since = Some(now);
     let _guard = crate::radio::lock_bounded(state, Duration::from_secs(8)).await;
     if try_verified_sim_switch(state, preferred_sim_slot, "Preferred SIM failback").await {
         crate::handlers::forget_radio_mode(state);
-        *non_preferred_since = None;
+        fb.away_since = None;
+        fb.returned_at = Some(now);
     }
 }
 
@@ -1031,3 +1057,32 @@ pub fn ping_argv(host: &str) -> [&str; 6] {
     ["-c", "1", "-W", "2", "--", host]
 }
 
+#[cfg(test)]
+mod failback_tests {
+    use super::*;
+
+    #[test]
+    fn a_preferred_sim_without_service_is_tried_less_and_less_often() {
+        let t0 = Instant::now();
+        let at = |mins: u64| t0 + Duration::from_secs(mins * 60);
+        let mut f = Failback::default();
+        assert_eq!(f.wait(30, at(0)), Duration::from_secs(1800));
+
+        // It went back, and LinkWatch left it again ten minutes later.
+        for (n, wait_mins) in [(1u32, 60u64), (2, 120), (3, 240)] {
+            f.returned_at = Some(at(100));
+            f.away_since = None;
+            assert_eq!(f.wait(30, at(110)), Duration::from_secs(wait_mins * 60));
+            f.away_since = Some(at(110));
+            assert_eq!(f.wait(30, at(500)), Duration::from_secs(wait_mins * 60), "asked again in the same absence");
+            assert_eq!(f.short_lived, n);
+        }
+        f.short_lived = 40;
+        assert_eq!(f.wait(30, at(600)), Failback::MAX_WAIT);
+
+        // A return that held for hours starts over.
+        f.returned_at = Some(at(100));
+        f.away_since = None;
+        assert_eq!(f.wait(30, at(400)), Duration::from_secs(1800));
+    }
+}

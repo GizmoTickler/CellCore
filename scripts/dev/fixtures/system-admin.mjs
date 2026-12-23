@@ -68,6 +68,7 @@ function notify(ctx) {
         smtpHost: "smtp.gmail.com",
         smtpPort: 587,
         smtpSender: off ? "" : "gateway@example.net",
+        smtpUser: "",
         smtpConfigured: !off,
         programInstalled: true,
       },

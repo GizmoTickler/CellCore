@@ -9,6 +9,7 @@ const REFRESH = ["dataplane-lan", "net-rt"];
 type Draft = Omit<StaticRouteEntry, "metric"> & { metric: string };
 const EMPTY: Draft = { id: "", name: "", target: "", gateway: "", interface: "br-lan", metric: "", enabled: true };
 const MAX_METRIC = 4_294_967_295;
+const DEFAULT_ROUTE = /^(default|[0-9a-f.:]+\/0)$/i;
 
 export function StaticRoutes({ routes }: { routes: StaticRouteEntry[] }) {
   const { busy, run } = useAction("Static route not saved");
@@ -36,6 +37,9 @@ export function StaticRoutes({ routes }: { routes: StaticRouteEntry[] }) {
             <TextField label="Interface" value={d.interface ?? ""} onChange={(x) => set({ interface: x })} placeholder="br-lan" />
             <TextField label="Metric" value={d.metric} onChange={(metric) => set({ metric })} error={metricError} hint="Lower wins; empty for the default" numeric />
           </div>
+          {DEFAULT_ROUTE.test(d.target.trim()) && (
+            <p className="rounded-lg border border-warn/40 bg-warn-soft px-2.5 py-1.5 text-warn-ink">This covers every address: internet traffic can leave through this route and no longer over cellular.</p>
+          )}
           <CheckField label="Route is on" checked={d.enabled} onChange={(enabled) => set({ enabled })} />
           <EntryFormActions
             busy={busy != null}

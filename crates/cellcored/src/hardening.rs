@@ -1500,8 +1500,15 @@ fn check_wan_firewall() -> SecurityCheck {
 fn check_usb_gadget() -> SecurityCheck {
     let marker = Path::new(&crate::paths::p(USB_DISABLED_MARKER)).exists();
     let (udc, _ctrl, _adb) = crate::reconcile::current_usb_gadget_udc();
-    let locked = marker || udc.is_empty() || udc == "none" || udc == "disabled";
-    if locked {
+    if marker && !usb_unbound(&udc) {
+        SecurityCheck {
+            id: "usb_lockdown".into(),
+            title: "USB debug port".into(),
+            status: "warn".into(),
+            detail: format!("Set to locked, but '{udc}' is still active. It is locked at the next restart"),
+            fix_action: Some("lock_usb".into()),
+        }
+    } else if usb_unbound(&udc) {
         SecurityCheck {
             id: "usb_lockdown".into(),
             title: "USB gadget port locked down".into(),
@@ -2213,6 +2220,10 @@ pub fn spawn_dropbear_boot_watchdog(app: AppState) {
     });
 }
 
+fn usb_unbound(udc: &str) -> bool {
+    udc.is_empty() || udc == "none" || udc == "disabled"
+}
+
 pub fn set_usb_lockdown(lock: bool) -> Result<String, String> {
     let marker = Path::new(USB_DISABLED_MARKER);
     let mapped_marker = crate::paths::p(USB_DISABLED_MARKER);
@@ -2221,6 +2232,10 @@ pub fn set_usb_lockdown(lock: bool) -> Result<String, String> {
         let udc = crate::paths::p("/sys/kernel/config/usb_gadget/g1/UDC");
         if Path::new(&udc).exists() {
             let _ = fs::write(&udc, "\n");
+        }
+        let still = crate::reconcile::current_usb_gadget_udc().0;
+        if !usb_unbound(&still) {
+            return Err(format!("The USB port is still active ({still}); it is locked at the next restart"));
         }
         Ok("USB gadget unbound and locked down across reboots".into())
     } else {
