@@ -871,6 +871,9 @@ pub struct DhcpPacket {
     pub lease_secs: Option<u32>,
     pub domain: Option<String>,
     pub classless_default_gw: Option<Ipv4Addr>,
+    /// The gateway's own LAN, sent beside the default route: a device with only the carrier's
+    /// /32 would have no route of its own to it.
+    pub classless_lan: Option<(Ipv4Addr, u8)>,
 }
 
 pub fn format_mac(mac: [u8; 6]) -> String {
@@ -920,6 +923,7 @@ pub fn parse_dhcp_packet(buf: &[u8]) -> Option<DhcpPacket> {
     let mut lease_secs = None;
     let mut domain = None;
     let mut classless_default_gw = None;
+    let mut classless_lan = None;
 
     let mut i = 240;
     while i < buf.len() {
@@ -977,6 +981,14 @@ pub fn parse_dhcp_packet(buf: &[u8]) -> Option<DhcpPacket> {
             }
             OPT_CLASSLESS_STATIC_ROUTE if len >= 5 && val[0] == 0 => {
                 classless_default_gw = Some(Ipv4Addr::new(val[1], val[2], val[3], val[4]));
+                if let Some((&prefix @ 1..=32, rest)) = val[5..].split_first() {
+                    let n = usize::from(prefix).div_ceil(8);
+                    if rest.len() >= n {
+                        let mut net = [0u8; 4];
+                        net[..n].copy_from_slice(&rest[..n]);
+                        classless_lan = Some((Ipv4Addr::from(net), prefix));
+                    }
+                }
             }
             _ => {}
         }
@@ -1002,6 +1014,7 @@ pub fn parse_dhcp_packet(buf: &[u8]) -> Option<DhcpPacket> {
         lease_secs,
         domain,
         classless_default_gw,
+        classless_lan,
     })
 }
 
@@ -1056,8 +1069,15 @@ pub fn encode_dhcp_reply(pkt: &DhcpPacket) -> Vec<u8> {
         }
         // RFC 3442 Option 121: 0.0.0.0/0 -> gateway (essential for /32 IPPT clients)
         if let Some(gw) = pkt.classless_default_gw {
-            out.extend_from_slice(&[OPT_CLASSLESS_STATIC_ROUTE, 5, 0]);
-            out.extend_from_slice(&gw.octets());
+            let mut routes = vec![0];
+            routes.extend_from_slice(&gw.octets());
+            if let Some((net, prefix @ 1..=32)) = pkt.classless_lan {
+                routes.push(prefix);
+                routes.extend_from_slice(&net.octets()[..usize::from(prefix).div_ceil(8)]);
+                routes.extend_from_slice(&gw.octets());
+            }
+            out.extend_from_slice(&[OPT_CLASSLESS_STATIC_ROUTE, routes.len() as u8]);
+            out.extend_from_slice(&routes);
         }
     }
     out.push(OPT_END);
@@ -1192,11 +1212,22 @@ pub fn handle_dhcp_packet(
     st.leases.retain(|_, l| l.expires_at > now);
 
     // ── Dynamic-MAC /32 IPPT mode ────────────────────────────────────────────
-    if cfg.ippt.enabled {
-        let Some(wan_ip) = st.live_ippt.wan_ipv4 else {
-            // No live WAN IPv4 bearer yet: stay silent so downstream retries quickly.
-            return (None, None);
+    if cfg.ippt.enabled && st.live_ippt.wan_ipv4.is_none() {
+        // No carrier address to pass on. A LAN address for a minute instead keeps the gateway
+        // reachable from behind the device, which is when it is needed most.
+        let own = cfg.ippt.mac.trim();
+        let only = if own.is_empty() || own.eq_ignore_ascii_case("auto") {
+            st.learned_ippt_mac.clone()
+        } else {
+            Some(own.to_ascii_lowercase())
         };
+        if only.is_some_and(|m| m != mac) {
+            return (None, None);
+        }
+    }
+    if cfg.ippt.enabled
+        && let Some(wan_ip) = st.live_ippt.wan_ipv4
+    {
         let target_mac = if cfg.ippt.mac.trim().is_empty() || cfg.ippt.mac.eq_ignore_ascii_case("auto")
         {
             st.learned_ippt_mac.get_or_insert_with(|| mac.clone()).clone()
@@ -1208,6 +1239,8 @@ pub fn handle_dhcp_packet(
             return (None, None);
         }
         let lease_secs = cfg.ippt.lease_secs.clamp(60, 120);
+        let own_lan = (!lan_ip.is_link_local() && (1..=32).contains(&cfg.lan_prefix))
+            .then(|| (super::multipdn::mask_ipv4_network(lan_ip, cfg.lan_prefix), cfg.lan_prefix));
         let dns = if !st.live_ippt.wan_dns.is_empty() {
             st.live_ippt.wan_dns.clone()
         } else {
@@ -1233,6 +1266,7 @@ pub fn handle_dhcp_packet(
                     lease_secs: Some(lease_secs),
                     domain: Some(cfg.dhcp.domain.clone()),
                     classless_default_gw: Some(lan_ip),
+                    classless_lan: own_lan,
                 };
                 return (Some(offer), None);
             }
@@ -1274,6 +1308,7 @@ pub fn handle_dhcp_packet(
                     lease_secs: Some(lease_secs),
                     domain: Some(cfg.dhcp.domain.clone()),
                     classless_default_gw: Some(lan_ip),
+                    classless_lan: own_lan,
                 };
                 return (Some(ack), Some((wan_ip, req.chaddr)));
             }
@@ -1300,6 +1335,7 @@ pub fn handle_dhcp_packet(
                     lease_secs: None,
                     domain: Some(cfg.dhcp.domain.clone()),
                     classless_default_gw: Some(lan_ip),
+                    classless_lan: own_lan,
                 };
                 return (Some(ack), None);
             }
@@ -1314,6 +1350,7 @@ pub fn handle_dhcp_packet(
     let mask = prefix_to_mask(cfg.lan_prefix);
     let (dns, source) = resolve_dns_v4(cfg, lan_ip, &st.carrier_dns);
     let lease_secs = cfg.dhcp.lease_secs.max(60).min(match source {
+        _ if cfg.ippt.enabled => 60,
         DnsSource::Configured => u32::MAX,
         DnsSource::Carrier => CARRIER_DNS_LEASE_SECS,
         DnsSource::None => NO_DNS_LEASE_SECS,
@@ -1342,6 +1379,7 @@ pub fn handle_dhcp_packet(
                 lease_secs: Some(lease_secs),
                 domain: Some(cfg.dhcp.domain.clone()),
                 classless_default_gw: None,
+                classless_lan: None,
             };
             (Some(offer), None)
         }
@@ -1396,6 +1434,7 @@ pub fn handle_dhcp_packet(
                 lease_secs: Some(lease_secs),
                 domain: Some(cfg.dhcp.domain.clone()),
                 classless_default_gw: None,
+                classless_lan: None,
             };
             (Some(ack), None)
         }
@@ -1433,6 +1472,7 @@ pub fn handle_dhcp_packet(
                 lease_secs: None,
                 domain: Some(cfg.dhcp.domain.clone()),
                 classless_default_gw: None,
+                classless_lan: None,
             };
             (Some(ack), None)
         }
@@ -1459,6 +1499,7 @@ fn build_nak(req: &DhcpPacket, lan_ip: Ipv4Addr) -> DhcpPacket {
         lease_secs: None,
         domain: None,
         classless_default_gw: None,
+        classless_lan: None,
     }
 }
 
@@ -2284,6 +2325,7 @@ mod tests {
             lease_secs: None,
             domain: None,
             classless_default_gw: None,
+            classless_lan: None,
         }
     }
 
@@ -2492,6 +2534,9 @@ mod tests {
         let wire = encode_dhcp_reply(&offer);
         let parsed = parse_dhcp_packet(&wire).unwrap();
         assert_eq!(parsed.classless_default_gw, Some(Ipv4Addr::new(192, 168, 50, 1)));
+        // ... and the way to the gateway's own LAN.
+        assert_eq!(parsed.classless_lan, Some((Ipv4Addr::new(192, 168, 50, 0), 24)));
+        assert!(wire.windows(15).any(|w| w == [121, 13, 0, 192, 168, 50, 1, 24, 192, 168, 50, 192, 168, 50, 1]));
 
         // REQUEST triggers IPPT netlink hook
         let (ack, hook) = handle_dhcp_packet(
@@ -2512,6 +2557,25 @@ mod tests {
         let (offer_b, _) = handle_dhcp_packet(&make_client_pkt(DHCPDISCOVER, mac_b, None), &cfg, &mut st, now);
         assert!(offer_b.is_some());
         assert_eq!(st.learned_ippt_mac.as_deref(), Some("02:de:ad:be:ef:02"));
+
+        // The link goes down: the renewal is refused, and the device gets a LAN address for a
+        // minute, so the gateway stays reachable from behind it. Nobody else gets one.
+        let carrier = Ipv4Addr::new(198, 51, 100, 77);
+        cfg.lan_prefix = 24;
+        cfg.dhcp.enabled = true;
+        cfg.dhcp.start_ip = "192.168.50.10".into();
+        cfg.dhcp.end_ip = "192.168.50.20".into();
+        st.live_ippt.wan_ipv4 = None;
+        let ask = |st: &mut DhcpServerState, cfg: &NetworkConfig, kind, mac, ip| handle_dhcp_packet(&make_client_pkt(kind, mac, ip), cfg, st, now).0;
+        assert_eq!(ask(&mut st, &cfg, DHCPREQUEST, mac_b, Some(carrier)).unwrap().msg_type, DHCPNAK);
+        let lan = ask(&mut st, &cfg, DHCPDISCOVER, mac_b, None).expect("a LAN address");
+        assert_eq!((lan.yiaddr.octets()[..3].to_vec(), lan.lease_secs), (vec![192, 168, 50], Some(60)));
+        assert_eq!(ask(&mut st, &cfg, DHCPREQUEST, mac_b, Some(lan.yiaddr)).unwrap().msg_type, DHCPACK);
+        assert!(ask(&mut st, &cfg, DHCPDISCOVER, mac_a, None).is_none());
+        // And back again.
+        st.live_ippt.wan_ipv4 = Some(carrier);
+        assert_eq!(ask(&mut st, &cfg, DHCPREQUEST, mac_b, Some(lan.yiaddr)).unwrap().msg_type, DHCPNAK);
+        assert_eq!(ask(&mut st, &cfg, DHCPDISCOVER, mac_b, None).unwrap().yiaddr, carrier);
     }
 
     #[test]

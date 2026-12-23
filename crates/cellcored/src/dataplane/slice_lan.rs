@@ -238,6 +238,7 @@ mod tests {
             lease_secs: None,
             domain: None,
             classless_default_gw: None,
+            classless_lan: None,
         }
     }
 

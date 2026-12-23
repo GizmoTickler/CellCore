@@ -2860,7 +2860,12 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                                 }
 
                                 if cfg.manage_dns {
-                                    let dns = collect_runtime_dns(v4_rt.as_ref(), v6_rt.as_ref());
+                                    let mut dns = collect_runtime_dns(v4_rt.as_ref(), v6_rt.as_ref());
+                                    if cfg.ippt {
+                                        // The gateway has no IPv4 of its own then: servers it can
+                                        // reach come first, or every lookup waits for the others.
+                                        dns.sort_by_key(|s| !s.contains(':'));
+                                    }
                                     if cfg_changed || dns != nh.applied_dns {
                                         match apply_native_dns(&mut nh.saved_resolv, &dns).await {
                                             Ok(true) => nh.applied_dns = dns,

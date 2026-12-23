@@ -845,6 +845,17 @@ use crate::{
     }
 
     #[test]
+    fn passthrough_leaves_the_gateway_only_ipv6_to_test_with() {
+        use super::linkwatch::own_link;
+        assert_eq!(own_link(true, true, false), OwnLink::Any);
+        assert_eq!(own_link(false, true, false), OwnLink::Ipv6Only);
+        assert_eq!(own_link(true, true, true), OwnLink::Ipv6Only);
+        assert_eq!(own_link(true, false, true), OwnLink::Nothing);
+        // No session at all is a fault, passthrough or not.
+        assert_eq!(own_link(false, false, true), OwnLink::Any);
+    }
+
+    #[test]
     fn linkwatch_targets_support_secondary_fallback_and_ipv6_only() {
         assert_eq!(
             linkwatch_probe_targets("8.8.8.8", false),

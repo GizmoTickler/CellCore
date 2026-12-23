@@ -565,7 +565,24 @@ pub fn linkwatch_probe_targets(primary: &str, ipv6_only: bool) -> Vec<String> {
     out
 }
 
-pub(super) async fn is_bearer_ipv6_only(state: &AppState) -> bool {
+/// What the gateway itself can send pings over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnLink {
+    Any,
+    Ipv6Only,
+    /// Passthrough on an IPv4-only link: the address belongs to the device behind the gateway.
+    Nothing,
+}
+
+pub fn own_link(has_v4: bool, has_v6: bool, passthrough: bool) -> OwnLink {
+    match (has_v4 && !passthrough, has_v6) {
+        (false, true) => OwnLink::Ipv6Only,
+        (false, false) if passthrough && has_v4 => OwnLink::Nothing,
+        _ => OwnLink::Any,
+    }
+}
+
+pub(super) async fn current_own_link(state: &AppState) -> OwnLink {
     let m = state.modem.read().await;
     let has_v4 = m.bearers.iter().any(|b| {
         b.ipv4
@@ -577,7 +594,9 @@ pub(super) async fn is_bearer_ipv6_only(state: &AppState) -> bool {
             .as_deref()
             .is_some_and(|ip| !ip.is_empty() && ip != "::")
     });
-    has_v6 && !has_v4
+    drop(m);
+    let passthrough = crate::paths::spawn_blocking(|| crate::dataplane::load_config().ippt).await.unwrap_or(false);
+    own_link(has_v4, has_v6, passthrough)
 }
 
 pub(super) struct CachedRawIcmpSock {

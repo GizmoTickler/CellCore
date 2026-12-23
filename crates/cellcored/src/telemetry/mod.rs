@@ -109,7 +109,7 @@ use cell_lock::{RecoveryGuard, STARTUP_LOCK_CHECK_ATTEMPTS, push_alert};
 #[allow(unused_imports)]
 use linkwatch::{
     LINKWATCH_IDLE_SLEEP, LINKWATCH_WATCHED_SLEEP, bind_socket_to_cellular_wan,
-    detect_cached_cellular_wan_iface, invalidate_cached_wan_iface, is_bearer_ipv6_only,
+    detect_cached_cellular_wan_iface, invalidate_cached_wan_iface, OwnLink, current_own_link,
     ping_subprocess_fallback, tick_preferred_sim_failback, try_verified_sim_switch,
 };
 #[allow(unused_imports)]
@@ -831,7 +831,13 @@ pub fn spawn_background_tasks(state: AppState, rf_refresh_rx: mpsc::Receiver<()>
             {
                 last_ping = Some(now_inst);
                 seq = seq.wrapping_add(1).max(1);
-                let host = st_icmp.settings.read().await.ping_host.clone();
+                let mut host = st_icmp.settings.read().await.ping_host.clone();
+                if host.trim().parse::<std::net::Ipv4Addr>().is_ok()
+                    && current_own_link(&st_icmp).await == OwnLink::Ipv6Only
+                    && let Some(v6) = linkwatch_probe_targets("", true).into_iter().next()
+                {
+                    host = v6;
+                }
                 let res = icmp_ping_once(&host, seq).await;
                 let ts_ms = now_secs() * 1000;
                 let pt = match res {
@@ -918,13 +924,21 @@ pub fn spawn_background_tasks(state: AppState, rf_refresh_rx: mpsc::Receiver<()>
                 let in_sim_settle =
                     sim_sw_ms > 0 && mono_ms().saturating_sub(sim_sw_ms) < SIM_ATTACH_SETTLE_MS;
                 let probe_interval = Duration::from_secs(qw_interval_sec.max(15));
-                if !in_sim_settle
-                    && last_qw_probe.is_none_or(|t| now_inst.saturating_duration_since(t) >= probe_interval)
-                {
+                let due = !in_sim_settle
+                    && last_qw_probe.is_none_or(|t| now_inst.saturating_duration_since(t) >= probe_interval);
+                let own = if due { current_own_link(&st_icmp).await } else { OwnLink::Any };
+                if due && own == OwnLink::Nothing {
+                    // Pings could only fail, and the recovery steps would restart a healthy modem.
+                    last_qw_probe = Some(now_inst);
+                    qw_fail_streak = 0;
+                    let mut qw = st_icmp.quecwatch.write().await;
+                    qw.status = "idle".into();
+                    qw.message = "Not checked: in passthrough on an IPv4-only link the gateway has no address of its own".into();
+                    qw.timestamp = now_wall;
+                } else if due {
                     last_qw_probe = Some(now_inst);
                     let qw_target = st_icmp.settings.read().await.quecwatch_target.clone();
-                    let ipv6_only = is_bearer_ipv6_only(&st_icmp).await;
-                    let targets = linkwatch_probe_targets(&qw_target, ipv6_only);
+                    let targets = linkwatch_probe_targets(&qw_target, own == OwnLink::Ipv6Only);
                     let mut res: Result<(String, f64), String> = Err("No LinkWatch targets".into());
                     for tgt in &targets {
                         seq = seq.wrapping_add(1).max(1);
