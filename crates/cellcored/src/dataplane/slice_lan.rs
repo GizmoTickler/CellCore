@@ -134,7 +134,7 @@ fn server_config(iface: &str, d: &Dhcp) -> NetworkConfig {
 
 fn take_over(st: &mut DhcpServerState, d: &Dhcp) {
     st.carrier_dns.clone_from(&d.dns);
-    st.live_ippt = IpptLiveContext { wan_ipv4: d.carrier_ip, wan_dns: d.dns.clone() };
+    st.live_ippt = IpptLiveContext { wan_ipv4: d.carrier_ip, wan_dns: d.dns.clone(), ..Default::default() };
 }
 
 async fn serve_dhcp(id: String, iface: String, mut rx: watch::Receiver<Option<Dhcp>>) {

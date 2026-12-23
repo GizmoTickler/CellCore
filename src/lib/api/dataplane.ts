@@ -172,6 +172,8 @@ export interface LanResponse {
     configuredMac: string;
     learnedMac: string | null;
     wanIpv4: string | null;
+    /** The link is down; the device keeps the address it had. */
+    wanIpv4Held?: boolean;
   };
 }
 

@@ -195,6 +195,32 @@ pub struct DhcpLease {
 pub struct IpptLiveContext {
     pub wan_ipv4: Option<Ipv4Addr>,
     pub wan_dns: Vec<Ipv4Addr>,
+    /// The session is down and `wan_ipv4` is the address it had.
+    pub held: bool,
+    /// Since when only IPv6 has been there.
+    #[serde(skip)]
+    pub(super) ipv6_only_since: Option<Instant>,
+}
+
+/// A carrier that gives no IPv4 any more leaves it to IPv4 translation, for which the
+/// passthrough device needs a LAN address.
+const HOLD_NEXT_TO_IPV6: Duration = Duration::from_secs(120);
+
+impl IpptLiveContext {
+    /// The passthrough device keeps its address through an outage: its lease holds the way to the
+    /// gateway too, and with the same address again after the outage, its traffic flows at once. A
+    /// device that was given another one asks only when half its lease is over, up to a minute later.
+    fn next(&self, wan_ipv4: Option<Ipv4Addr>, wan_dns: Vec<Ipv4Addr>, passthrough: bool, ipv6_up: bool, now: Instant) -> Self {
+        if wan_ipv4.is_some() || self.wan_ipv4.is_none() || !passthrough {
+            return Self { wan_ipv4, wan_dns, ..Default::default() };
+        }
+        let ipv6_only_since = ipv6_up.then(|| self.ipv6_only_since.unwrap_or(now));
+        if ipv6_only_since.is_some_and(|t| now.duration_since(t) >= HOLD_NEXT_TO_IPV6) {
+            return Self { wan_dns, ..Default::default() };
+        }
+        let wan_dns = if wan_dns.is_empty() { self.wan_dns.clone() } else { wan_dns };
+        Self { wan_ipv4: self.wan_ipv4, wan_dns, held: true, ipv6_only_since }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -330,7 +356,7 @@ pub fn update_live_ippt_wan(wan_ipv4: Option<Ipv4Addr>, wan_dns: Vec<Ipv4Addr>) 
     if !wan_dns.is_empty() {
         st.carrier_dns.clone_from(&wan_dns);
     }
-    st.live_ippt = IpptLiveContext { wan_ipv4, wan_dns };
+    st.live_ippt = st.live_ippt.next(wan_ipv4, wan_dns, super::passthrough(), super::is_wds_v6_connected(), Instant::now());
 }
 
 pub fn learned_ippt_mac() -> Option<String> {
@@ -2044,7 +2070,7 @@ pub fn routes() -> Router<HttpCtx> {
 
 pub async fn get_lan() -> Response {
     let cfg = load_network_config();
-    let (leases, learned, wan_ip, server_info) = {
+    let (leases, learned, (wan_ip, held), server_info) = {
         let st = lock_state();
         let now = now_secs();
         let active: Vec<DhcpLease> = st
@@ -2053,7 +2079,7 @@ pub async fn get_lan() -> Response {
             .filter(|l| l.expires_at > now)
             .cloned()
             .collect();
-        (active, st.learned_ippt_mac.clone(), st.live_ippt.wan_ipv4.map(|ip| ip.to_string()), server_status(&cfg, &st))
+        (active, st.learned_ippt_mac.clone(), (st.live_ippt.wan_ipv4, st.live_ippt.held), server_status(&cfg, &st))
     };
     ok(serde_json::json!({
         "status": "ok",
@@ -2065,6 +2091,7 @@ pub async fn get_lan() -> Response {
             "configuredMac": cfg.ippt.mac,
             "learnedMac": learned,
             "wanIpv4": wan_ip,
+            "wanIpv4Held": held,
         },
     }))
 }
@@ -2515,6 +2542,7 @@ mod tests {
         st.live_ippt = IpptLiveContext {
             wan_ipv4: Some(Ipv4Addr::new(198, 51, 100, 77)),
             wan_dns: vec![Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(9, 9, 9, 9)],
+            ..Default::default()
         };
         let now = 1_750_000_000;
 
@@ -2558,9 +2586,28 @@ mod tests {
         assert!(offer_b.is_some());
         assert_eq!(st.learned_ippt_mac.as_deref(), Some("02:de:ad:be:ef:02"));
 
-        // The link goes down: the renewal is refused, and the device gets a LAN address for a
-        // minute, so the gateway stays reachable from behind it. Nobody else gets one.
+        // The link goes down: the device keeps the address, and has it when the link is back.
         let carrier = Ipv4Addr::new(198, 51, 100, 77);
+        let (t0, dns) = (Instant::now(), st.live_ippt.wan_dns.clone());
+        let live = st.live_ippt.clone();
+        st.live_ippt = live.next(None, vec![], true, false, t0);
+        assert!(st.live_ippt.held && st.live_ippt.wan_dns == dns);
+        assert_eq!(handle_dhcp_packet(&make_client_pkt(DHCPREQUEST, mac_b, Some(carrier)), &cfg, &mut st, now).0.unwrap().msg_type, DHCPACK);
+        let day = st.live_ippt.next(None, vec![], true, false, t0 + Duration::from_secs(86_400));
+        assert_eq!(day.wan_ipv4, Some(carrier));
+        // The next session's address counts, whatever it is.
+        let other = Ipv4Addr::new(198, 51, 100, 78);
+        assert_eq!((day.next(Some(other), vec![], true, true, t0).wan_ipv4, day.next(Some(other), vec![], true, true, t0).held), (Some(other), false));
+        // Only IPv6 comes back: two minutes for IPv4, then the way is free for translation.
+        let v6 = day.next(None, vec![], true, true, t0);
+        assert_eq!(v6.next(None, vec![], true, true, t0 + Duration::from_secs(119)).wan_ipv4, Some(carrier));
+        assert_eq!(v6.next(None, vec![], true, true, t0 + Duration::from_secs(120)).wan_ipv4, None);
+        // Passthrough switched off: nothing is kept for the next time.
+        assert_eq!(day.next(None, vec![], false, false, t0).wan_ipv4, None);
+
+        // No address known yet, after a start for example: a renewal is refused, and the device
+        // gets a LAN address for a minute, so the gateway stays reachable from behind it. Nobody
+        // else gets one.
         cfg.lan_prefix = 24;
         cfg.dhcp.enabled = true;
         cfg.dhcp.start_ip = "192.168.50.10".into();
