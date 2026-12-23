@@ -10,11 +10,13 @@ const IPA: Record<string, [string, PillTone]> = {
 };
 
 export function OffloadMatrix({
-  ts, cf, warp, ipaState, bypassed,
+  ts, cf, warp, wgFull, ipaState, bypassed,
 }: {
   ts?: TailscaleView;
   cf?: CloudflaredView;
   warp?: WarpView;
+  /** The WireGuard tunnel that takes all traffic, if one is up. */
+  wgFull?: string;
   ipaState?: string;
   bypassed: boolean;
 }) {
@@ -38,6 +40,7 @@ export function OffloadMatrix({
     ],
     ["Tailscale exit node", "Taken over", false, !ts ? NO_DATA : (exitNode ?? "Not in use"), exitNode ? "warn" : "neutral"],
     ["WARP for LAN traffic", "Taken over", false, !warp ? NO_DATA : lan ? "In use" : "Not in use", lan ? "warn" : "neutral"],
+    ["WireGuard full tunnel", "Taken over", false, wgFull ?? "Not in use", wgFull ? "warn" : "neutral"],
   ];
   return (
     <StudioCard

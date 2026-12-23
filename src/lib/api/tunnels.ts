@@ -67,6 +67,8 @@ export interface WireGuardStatusResponse {
 }
 
 export interface WireGuardMutateResponse {
+  /** What an imported file asked for that is not carried over. */
+  notes?: string[];
   status: string;
   privateKey?: string;
   publicKey?: string;

@@ -1078,6 +1078,25 @@ async fn wg_import_conf_inner(
     .await
 }
 
+/// What an imported file asks for that is not carried over, in words for the owner.
+fn conf_leftovers(conf: &str) -> Vec<String> {
+    let has = |key: &str| {
+        conf.lines()
+            .filter_map(|l| l.split('#').next()?.split_once('='))
+            .find(|(k, v)| k.trim().eq_ignore_ascii_case(key) && !v.trim().is_empty())
+            .map(|(_, v)| v.trim().to_string())
+    };
+    let mut out = Vec::new();
+    if let Some(dns) = has("DNS") {
+        out.push(format!("DNS servers in the file ({dns}) are not used. Set them for the LAN if you want them."));
+    }
+    let scripts: Vec<&str> = ["Table", "PreUp", "PostUp", "PreDown", "PostDown"].into_iter().filter(|k| has(k).is_some()).collect();
+    if !scripts.is_empty() {
+        out.push(format!("Not carried over: {}.", scripts.join(", ")));
+    }
+    out
+}
+
 /// Import a `wg-quick` `.conf` text as a new or updated WireGuard tunnel.
 pub async fn wg_import_conf(
     id: Option<String>,
@@ -1201,7 +1220,7 @@ pub async fn post_wireguard(State(ctx): State<HttpCtx>, Json(req): Json<PostWire
                 {
                     Ok(view) => {
                         audit(&ctx, format!("vpn: imported WireGuard tunnel {}", view.id));
-                        ok(serde_json::json!({ "status": "ok", "tunnel": view }))
+                        ok(serde_json::json!({ "status": "ok", "tunnel": view, "notes": conf_leftovers(conf) }))
                     }
                     Err(e) => bad(e),
                 };
@@ -1290,6 +1309,15 @@ pub fn routes() -> Router<HttpCtx> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_import_names_what_it_leaves_out() {
+        assert!(conf_leftovers("[Interface]\nAddress = 10.0.0.2/32\nDNS =\n# DNS = 1.1.1.1\n").is_empty());
+        let notes = conf_leftovers("[Interface]\nDNS = 10.64.0.1\nPostUp = iptables -A x\nTable = off\n");
+        assert_eq!(notes.len(), 2);
+        assert!(notes[0].contains("10.64.0.1"));
+        assert_eq!(notes[1], "Not carried over: Table, PostUp.");
+    }
 
     #[test]
     fn wg_quick_conf_import_export_and_secret_redaction() {

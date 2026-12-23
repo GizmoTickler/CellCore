@@ -182,7 +182,7 @@ export function WireGuardEditorSheet({
           options={[["split", "Split: only the allowed networks"], ["full_tunnel", "Full tunnel: all traffic"]]}
           hint={routeNote}
         />
-        <CheckField label="Translate LAN addresses (NAT)" hint="Needed unless the other side has a route back to your LAN." checked={draft.masquerade} onChange={(v) => patch({ masquerade: v })} />
+        <CheckField label="Translate LAN addresses (NAT)" hint="Needed unless the other side has a route back to your LAN. IPv4 only: LAN devices keep their own IPv6 addresses in the tunnel." checked={draft.masquerade} onChange={(v) => patch({ masquerade: v })} />
         {isNew && <CheckField label="Turn the tunnel on after creating it" checked={draft.enabled} onChange={(v) => patch({ enabled: v })} />}
 
         <Section title="Private key">

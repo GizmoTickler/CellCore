@@ -4,7 +4,7 @@ import { Callout } from "@/components/ui";
 import { formatAgo, formatBytes, formatDuration } from "@/lib/format";
 import { CheckField, DangerAction, Disclosure, Facts, Section, SelectField, TextField, Warnings } from "./parts";
 import type { WarpView } from "./types";
-import { useEdits, useTunnelAction, WARP_ACCOUNT_KEY, WARP_KEY } from "./use-tunnels";
+import { useEdits, useTunnelAction, WARP_ACCOUNT_KEY, WARP_KEY, warpAnswers } from "./use-tunnels";
 import { WarpAccountSection } from "./WarpAccountSection";
 
 const IPV6_MODE: Record<string, string> = { off: "Off", tunnel: "Through WARP", block_leak: "Blocked (no tunnel address)" };
@@ -64,8 +64,7 @@ export function WarpSheet({ data }: { data: WarpView }) {
       <Section title="Status">
         <Facts
           rows={[
-            ["Tunnel", !iface.installed ? "Not installed" : iface.up ? "Up" : "Down"],
-            ["Uptime", formatDuration(iface.uptime)],
+            ["Tunnel", !iface.installed ? "Not installed" : !iface.up ? "Down" : warpAnswers(data) ? "Up" : "Up, but Cloudflare does not answer"],
             ["Last handshake", formatAgo(iface.handshakeAge)],
             ["Connected endpoint", iface.endpoint],
             ["Received", formatBytes(iface.rxBytes)],
@@ -90,7 +89,7 @@ export function WarpSheet({ data }: { data: WarpView }) {
         {!account.kind && <p className="text-xs text-muted">Register a device or join a team first.</p>}
         <CheckField
           label="Connect at boot"
-          hint="When on, applying these settings also connects the tunnel."
+          hint="Applying these settings also connects the tunnel when this is on. A tunnel that is up takes them at once."
           checked={net.form.autostart}
           onChange={(v) => net.set("autostart", v)}
         />

@@ -44,6 +44,12 @@ pub const INIT: &str = "/etc/init.d/tailscale";
 pub fn installed() -> bool {
     have(INIT)
 }
+
+/// LAN traffic leaves through another tailnet device.
+pub fn exit_node_in_use() -> bool {
+    installed() && !load_settings().exit_node.is_empty()
+}
+
 pub const CONFIRM_EXIT: &str = "USE EXIT NODE";
 pub const CONFIRM_SHIELDS: &str = "SHIELDS UP";
 pub const CONFIRM_LOGOUT: &str = "LOG OUT TAILSCALE";
@@ -53,7 +59,12 @@ pub const EXIT_WARNING: &str = "Every connection this modem makes, and LAN traff
 tailnet device: latency goes up, the public IP becomes that device's, and if that device or its uplink fails the \
 traffic stops until the exit node is cleared. On a backup WAN that can take upstream failover down with it.";
 
-static FLAGS: Mutex<Option<Vec<String>>> = Mutex::new(None);
+/// The options `tailscale set` knows, with the date of the program that listed them.
+static FLAGS: Mutex<Option<(Option<std::time::SystemTime>, Vec<String>)>> = Mutex::new(None);
+
+fn program_date() -> Option<std::time::SystemTime> {
+    paths().bin_dirs.iter().find_map(|d| std::fs::metadata(d.join("tailscale")).ok()?.modified().ok())
+}
 
 const STATUS_CACHE_TTL: Duration = Duration::from_secs(10);
 
@@ -102,10 +113,12 @@ fn update_pulse_cache(enabled: bool, running: bool, logged_in: Option<bool>) {
     }
 }
 
-/// Flags `tailscale set` accepts on this build (cached for the daemon's life;
-/// a package upgrade restarts nothing here, so the cache is dropped on install).
+/// Flags `tailscale set` accepts on this build (asked again after the program was replaced).
 pub async fn set_flags() -> Vec<String> {
-    if let Some(f) = crate::obs::lock(&FLAGS).clone() {
+    let date = program_date();
+    if let Some((of, f)) = crate::obs::lock(&FLAGS).clone()
+        && of == date
+    {
         return f;
     }
     let f = match run("tailscale", &["set", "--help"], ExecOpts::new(10, 64 * crate::admin::exec::KIB)).await {
@@ -113,7 +126,7 @@ pub async fn set_flags() -> Vec<String> {
         Err(_) => Vec::new(),
     };
     if !f.is_empty() {
-        *crate::obs::lock(&FLAGS) = Some(f.clone());
+        *crate::obs::lock(&FLAGS) = Some((date, f.clone()));
     }
     f
 }
@@ -324,7 +337,8 @@ pub fn set_argv(s: &Settings, fields: &[&str]) -> Vec<String> {
     let mut a = vec!["set".to_string()];
     for f in fields {
         match *f {
-            "hostname" if !s.hostname.is_empty() => a.push(format!("--hostname={}", s.hostname)),
+            // Empty goes back to the gateway's own host name.
+            "hostname" => a.push(format!("--hostname={}", s.hostname)),
             "accept-routes" => a.push(format!("--accept-routes={}", s.accept_routes)),
             "advertise-routes" => a.push(format!("--advertise-routes={}", s.advertise_routes.join(","))),
             "advertise-exit-node" => a.push(format!("--advertise-exit-node={}", s.advertise_exit_node)),
@@ -627,6 +641,10 @@ pub async fn post_settings(State(ctx): State<HttpCtx>, Json(req): Json<SettingsR
         return fail(StatusCode::BAD_GATEWAY, format!("tailscale refused the change (nothing saved): {e}"));
     }
     audit(&ctx, format!("vpn: tailscale settings changed: {}", fields.join(",")));
+    if new.exit_node.is_empty() != cur.exit_node.is_empty() {
+        // LAN traffic to an exit node needs this gateway's tailnet address.
+        let _ = crate::dataplane::firewall_nft::reapply_live_firewall().await;
+    }
     if fields.contains(&"exit-node") {
         crate::obs::emit(
             crate::obs::EventKind::Vpn,
@@ -669,7 +687,7 @@ mod tests {
         assert_eq!(set_argv(&s, &["advertise-routes", "ssh"]), vec!["set", "--advertise-routes=192.168.224.0/22", "--ssh=false"]);
         let cleared = Settings::default();
         assert_eq!(set_argv(&cleared, &["exit-node", "advertise-routes"]), vec!["set", "--exit-node=", "--advertise-routes="]);
-        assert_eq!(set_argv(&cleared, &["hostname"]), vec!["set"], "empty hostname is left alone");
+        assert_eq!(set_argv(&cleared, &["hostname"]), vec!["set", "--hostname="], "empty goes back to the gateway's own name");
     }
 
     #[test]

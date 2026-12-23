@@ -215,11 +215,6 @@ async fn live_rules() -> Result<Vec<(u32, String)>, String> {
     Ok(parse::parse_ip_rules(&run_ok("ip", &["-4", "rule", "show"], 5, 256 * KIB).await?))
 }
 
-async fn iface_status() -> serde_json::Value {
-    let up = device_present();
-    serde_json::json!({ "up": up })
-}
-
 async fn live_rules_v6() -> Vec<(u32, String)> {
     match run("ip", &["-6", "rule", "show"], ExecOpts::new(5, 256 * KIB)).await {
         Ok(o) if o.ok() => parse::parse_ip_rules(&o.stdout_str()),
@@ -416,6 +411,8 @@ pub async fn tick(now: u64) -> RouteAction {
     rt.route_installed = installed_now;
     if err.is_some() {
         rt.last_error = err.clone();
+    } else if usable {
+        rt.last_error = None;
     }
     if changed && st.policy != Mode::Off {
         rt.last_transition = now;
@@ -450,7 +447,6 @@ pub async fn get_warp() -> Response {
     let st = load_state();
     let acct = consumer_account();
     let dump = if device_present() { wg_dump().await } else { None };
-    let iface = iface_status().await;
     let now = now_secs();
     let rt = super::runtime();
     let peer = dump.as_ref().and_then(|d| d.peers.first());
@@ -499,8 +495,7 @@ pub async fn get_warp() -> Response {
         "interface": {
             "installed": st.installed,
             "autostart": st.autostart,
-            "up": iface.get("up").and_then(|v| v.as_bool()).unwrap_or(false),
-            "uptime": iface.get("uptime").and_then(|v| v.as_u64()),
+            "up": device_present(),
             "devicePresent": device_present(),
             "mtu": st.mtu,
             "keepalive": st.keepalive,
@@ -569,6 +564,41 @@ fn has_any_account(st: &WarpState) -> bool {
     consumer_account().is_some() || st.teams.is_some()
 }
 
+/// The registered device, as Cloudflare knows it: id and token.
+fn device_credentials(st: &WarpState) -> Option<(String, String)> {
+    let (id, token) = match st.teams.as_ref() {
+        Some(d) => (d.device_id.clone(), d.device_token.clone()),
+        None => {
+            let id = consumer_account()?.device_id;
+            (id, parse::wgcf_access_token(&std::fs::read_to_string(account_file()).ok()?)?)
+        }
+    };
+    (!id.is_empty() && !token.is_empty()).then_some((id, token))
+}
+
+/// Take a device that is no longer used off the Cloudflare account.
+async fn unregister(device: Option<(String, String)>) -> Result<(), String> {
+    let Some((id, token)) = device else { return Ok(()) };
+    match curl_stdin(teams::delete_config(&id, &token), 30).await {
+        Ok(_) => Ok(()),
+        Err(e) => Err(format!("The old device is still on the Cloudflare account: {}", redact(&e, &[&token]))),
+    }
+}
+
+/// Give an installed tunnel the keys of the account just set up. A tunnel that is up changes over
+/// at once.
+async fn use_new_account(st: &WarpState) -> Result<(), String> {
+    if !st.installed {
+        return Ok(());
+    }
+    let cfg = build_wg_config(st, &build_profile(st)?)?;
+    save_wg_config(&cfg).map_err(|e| redact(&e, &[&cfg.private_key]))?;
+    if device_present() {
+        apply_wg_interface_up(&cfg).await?;
+    }
+    Ok(())
+}
+
 async fn wgcf_generate() -> Result<(), String> {
     let (cfg, prof) = (s(&account_file()), s(&profile_file()));
     run_ok("wgcf", &["generate", "--config", &cfg, "--profile", &prof], 60, 64 * KIB).await?;
@@ -602,6 +632,7 @@ pub async fn post_register(
     if let Err(e) = ensure_state_dir() {
         return server(e);
     }
+    let replaced = device_credentials(&st);
     let _ = std::fs::remove_file(account_file());
     let _ = std::fs::remove_file(profile_file());
     let cfg = s(&account_file());
@@ -622,8 +653,11 @@ pub async fn post_register(
     if let Err(e) = save_state(&st) {
         return server(e);
     }
+    let mut warn: Vec<String> = Vec::new();
+    warn.extend(use_new_account(&st).await.err());
+    warn.extend(unregister(replaced).await.err());
     audit(&ctx, "vpn: WARP consumer device registered");
-    ok(serde_json::json!({ "status": "ok", "needsInstall": !st.installed, "deviceId": consumer_account().map(|a| a.device_id) }))
+    ok(serde_json::json!({ "status": "ok", "needsInstall": !st.installed, "deviceId": consumer_account().map(|a| a.device_id), "warnings": warn }))
 }
 
 #[derive(Deserialize)]
@@ -655,8 +689,9 @@ pub async fn post_license(State(ctx): State<HttpCtx>, Json(req): Json<LicenseReq
         return fail(axum::http::StatusCode::BAD_GATEWAY, redact(&e, &[&key]));
     }
     let bound = consumer_account().is_some_and(|a| a.license_key == key);
+    let warn: Vec<String> = use_new_account(&load_state()).await.err().into_iter().collect();
     audit(&ctx, format!("vpn: WARP+ license applied (bound={bound})"));
-    ok(serde_json::json!({ "status": "ok", "licenseSet": bound }))
+    ok(serde_json::json!({ "status": "ok", "licenseSet": bound, "warnings": warn }))
 }
 
 // ── Zero Trust ──────────────────────────────────────────────────────────────
@@ -773,6 +808,7 @@ pub async fn post_teams(State(ctx): State<HttpCtx>, Json(req): Json<TeamsReq>) -
         Ok(d) => d,
         Err(e) => return fail(axum::http::StatusCode::BAD_GATEWAY, redact(&e, &sref)),
     };
+    let replaced = device_credentials(&st);
     let _ = std::fs::remove_file(account_file());
     let _ = std::fs::remove_file(profile_file());
     st.kind = Some(WarpKind::Teams);
@@ -782,11 +818,13 @@ pub async fn post_teams(State(ctx): State<HttpCtx>, Json(req): Json<TeamsReq>) -
         return server(e);
     }
     audit(&ctx, format!("vpn: enrolled into Zero Trust team {team} as {}", dev.device_id));
-    let mut warn = Vec::new();
+    let mut warn: Vec<String> = Vec::new();
+    warn.extend(use_new_account(&st).await.err());
+    warn.extend(unregister(replaced).await.err());
     if !dev.client_id.is_empty() {
-        warn.push("Cloudflare assigned reserved bytes to this device; the kernel WireGuard module cannot send them. Most Zero Trust orgs accept the tunnel anyway; verify the handshake after Install.");
+        warn.push("Cloudflare assigned reserved bytes to this device; the kernel WireGuard module cannot send them. Most Zero Trust orgs accept the tunnel anyway; verify the handshake after Install.".into());
     }
-    ok(serde_json::json!({ "status": "ok", "needsInstall": true, "teams": dev.public_json(), "warnings": warn }))
+    ok(serde_json::json!({ "status": "ok", "needsInstall": !st.installed, "teams": dev.public_json(), "warnings": warn }))
 }
 
 // ── install as a native wireguard interface ────────────────────────────────
@@ -890,6 +928,31 @@ pub(super) async fn connect_at_boot() -> bool {
             false
         }
     }
+}
+
+/// Connect, Disconnect or Restart from the console or `cellctl`.
+pub async fn connection(action: &str) -> Result<(), String> {
+    let _g = mutate_lock().await;
+    let st = load_state();
+    if !st.installed {
+        return Err("Install the WARP interface first".into());
+    }
+    USER_DECIDED.store(true, Ordering::Relaxed);
+    if matches!(action, "down" | "restart") {
+        apply_wg_interface_down().await?;
+    }
+    if matches!(action, "up" | "restart") {
+        let mut cfg = load_wg_config();
+        if cfg.private_key.is_empty() {
+            cfg = build_wg_config(&st, &build_profile(&st)?)?;
+            save_wg_config(&cfg)?;
+        }
+        apply_wg_interface_up(&cfg).await?;
+        crate::obs::lock(&RUNTIME).last_error = None;
+    }
+    // Withdraw/restore the steering route right away instead of on the next tick.
+    let _ = tick(now_secs()).await;
+    Ok(())
 }
 
 /// Connect or Disconnect was pressed since the start: the boot setting has had its say.
@@ -1026,7 +1089,7 @@ pub async fn post_install(
         Err(e) => return conflict(e),
     };
     if crate::dataplane::firewall_nft::pending_revert_status().pending {
-        return conflict("A firewall change is waiting for confirmation in Admin › Firewall; confirm or revert it first");
+        return conflict("A firewall change is waiting for confirmation on the Firewall page; confirm or revert it first");
     }
     let wg_cfg = match build_wg_config(&st, &profile) {
         Ok(c) => c,
@@ -1044,7 +1107,8 @@ pub async fn post_install(
     if let Err(e) = crate::dataplane::firewall_nft::reapply_live_firewall().await {
         errors.push(e);
     }
-    if st.autostart
+    // A running tunnel takes the new settings too.
+    if (st.autostart || device_present())
         && let Err(e) = apply_wg_interface_up(&wg_cfg).await
     {
         errors.push(e);
@@ -1059,37 +1123,15 @@ pub struct ConnReq {
 }
 
 pub async fn post_connection(State(ctx): State<HttpCtx>, Json(req): Json<ConnReq>) -> Response {
-    let _g = mutate_lock().await;
-    let st = load_state();
-    if !st.installed {
+    if !matches!(req.action.as_str(), "up" | "down") {
+        return bad("action must be up or down");
+    }
+    if !load_state().installed {
         return conflict("Install the WARP interface first");
     }
-    match req.action.as_str() {
-        "up" => {
-            let mut wg_cfg = load_wg_config();
-            if wg_cfg.private_key.is_empty() {
-                match build_profile(&st).and_then(|p| build_wg_config(&st, &p)) {
-                    Ok(c) => {
-                        let _ = save_wg_config(&c);
-                        wg_cfg = c;
-                    }
-                    Err(e) => return server(e),
-                }
-            }
-            if let Err(e) = apply_wg_interface_up(&wg_cfg).await {
-                return server(e);
-            }
-        }
-        "down" => {
-            if let Err(e) = apply_wg_interface_down().await {
-                return server(e);
-            }
-        }
-        _ => return bad("action must be up or down"),
+    if let Err(e) = connection(&req.action).await {
+        return server(e);
     }
-    USER_DECIDED.store(true, Ordering::Relaxed);
-    // Withdraw/restore the steering route right away instead of on the next tick.
-    let _ = tick(now_secs()).await;
     audit(&ctx, format!("vpn: WARP interface {}", req.action));
     ok(serde_json::json!({ "status": "ok" }))
 }
@@ -1201,7 +1243,7 @@ pub async fn post_remove(
     }
     let _g = mutate_lock().await;
     if crate::dataplane::firewall_nft::pending_revert_status().pending {
-        return conflict("A firewall change is waiting for confirmation in Admin › Firewall; confirm or revert it first");
+        return conflict("A firewall change is waiting for confirmation on the Firewall page; confirm or revert it first");
     }
     let mut st = load_state();
     st.policy = Mode::Off;
@@ -1222,12 +1264,7 @@ pub async fn post_remove(
     }
     st.installed = false;
     if req.delete_account {
-        if let Some(d) = st.teams.as_ref()
-            && !d.device_token.is_empty()
-            && let Err(e) = curl_stdin(teams::delete_config(&d.device_id, &d.device_token), 30).await
-        {
-            errors.push(format!("Cloudflare unenroll: {}", redact(&e, &[&d.device_token])));
-        }
+        errors.extend(unregister(device_credentials(&st)).await.err());
         let _ = std::fs::remove_file(account_file());
         let _ = std::fs::remove_file(profile_file());
         st.kind = None;

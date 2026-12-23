@@ -21,6 +21,9 @@ mod pkg;
 mod tailscale;
 mod warp;
 
+pub use tailscale::exit_node_in_use as tailscale_exit_node_in_use;
+pub use warp::connection as warp_connection;
+
 use std::{
     path::{Path, PathBuf},
     sync::{

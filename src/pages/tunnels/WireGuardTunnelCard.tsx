@@ -1,10 +1,9 @@
 import { useState } from "react";
-import { Pencil, Power, QrCode, Shield } from "lucide-react";
+import { FileText, Pencil, Power, Shield } from "lucide-react";
 import { deleteWireGuard, toggleWireGuard, type WireGuardTunnelView } from "@/lib/api";
 import { CopyButton } from "@/components/ui";
 import { StatusPill } from "@/components/shell/OrbitalPrimitives";
 import { formatAgo, formatBytes, NO_DATA } from "@/lib/format";
-import { qrToSvgPath } from "@/lib/qr-svg";
 import { DangerAction, Facts } from "./parts";
 import { useTunnelAction } from "./use-tunnels";
 
@@ -12,53 +11,40 @@ const REFRESH = [["vpn-wireguard"]];
 const shortKey = (key: string) => (!key ? NO_DATA : key.length > 20 ? `${key.slice(0, 12)}…${key.slice(-6)}` : key);
 
 function ExportedConf({ tunnel }: { tunnel: WireGuardTunnelView }) {
-  let qr: ReturnType<typeof qrToSvgPath> | null = null;
-  try {
-    qr = qrToSvgPath(tunnel.exportedConf, "L", 4);
-  } catch {
-    // Too long for a QR code; the text below says so.
-  }
   return (
-    <div className="mt-2.5 grid grid-cols-1 gap-3 rounded-xl border border-rule bg-fill/45 p-3 sm:grid-cols-[176px_minmax(0,1fr)]">
-      <div className="flex flex-col items-center justify-center">
-        {qr ? (
-          <div className="w-40 rounded-lg border border-rule bg-white p-2 shadow-sm">
-            <svg viewBox={qr.viewBox} role="img" aria-label={`QR code of the ${tunnel.id} configuration`} shapeRendering="crispEdges" className="block h-auto w-full">
-              <rect width="100%" height="100%" fill="#ffffff" />
-              <path d={qr.path} fill="#000000" />
-            </svg>
-          </div>
-        ) : (
-          <p className="text-center text-[11px] text-muted">Too long for a QR code. Copy the text instead.</p>
-        )}
+    <div className="mt-2.5 min-w-0 space-y-1.5 rounded-xl border border-rule bg-fill/45 p-3">
+      <div className="flex items-center justify-between gap-2">
+        <span className="font-semibold text-ink">This gateway's side of the tunnel</span>
+        <CopyButton value={tunnel.exportedConf} label="Copy configuration" />
       </div>
-      <div className="min-w-0 space-y-1.5">
-        <div className="flex items-center justify-between gap-2">
-          <span className="font-semibold text-ink">Configuration</span>
-          <CopyButton value={tunnel.exportedConf} label="Copy configuration" />
-        </div>
-        <p className="text-[11px] text-muted">Private and preshared keys are left out. Fill them in before using it.</p>
-        <pre tabIndex={0} role="region" aria-label={`${tunnel.id} configuration`} className="max-h-44 overflow-auto rounded-lg border border-rule bg-raised p-2 font-mono text-[10px] text-ink-2">
-          {tunnel.exportedConf}
-        </pre>
-      </div>
+      <p className="text-[11px] text-muted">Private and preshared keys are left out. Fill them in before using it elsewhere.</p>
+      <pre tabIndex={0} role="region" aria-label={`${tunnel.id} configuration`} className="max-h-44 overflow-auto rounded-lg border border-rule bg-raised p-2 font-mono text-[10px] text-ink-2">
+        {tunnel.exportedConf}
+      </pre>
     </div>
   );
+}
+
+/** WireGuard is silent without traffic, so an old handshake means idle; none at all means no answer. */
+function linkState(t: WireGuardTunnelView): ["good" | "warn" | "neutral", string] {
+  if (!t.up) return t.enabled ? ["warn", "On, not up"] : ["neutral", "Off"];
+  const ages = t.peers.map((p) => p.handshakeAge).filter((a): a is number => a != null);
+  if (!ages.length) return ["warn", "No answer yet"];
+  return Math.min(...ages) <= 180 ? ["good", "Up"] : ["neutral", "Idle"];
 }
 
 export function WireGuardTunnelCard({ tunnel: t, onEdit }: { tunnel: WireGuardTunnelView; onEdit: () => void }) {
   const { busy, run } = useTunnelAction();
   const [showConf, setShowConf] = useState(false);
   const port = t.listenPort || t.liveListenPort;
+  const state = linkState(t);
   return (
     <div className="rounded-xl border border-rule bg-raised/60 p-3 text-xs">
       <div className="flex flex-wrap items-center gap-1.5">
         <Shield className="h-3.5 w-3.5 text-accent" aria-hidden />
         <span className="font-mono font-semibold text-ink">{t.id}</span>
         {t.name && t.name !== t.id && <span className="min-w-0 break-words font-medium text-ink-2">{t.name}</span>}
-        <StatusPill tone={t.up ? "good" : t.enabled ? "warn" : "neutral"} dot>
-          {t.up ? "Up" : t.enabled ? "On, not up" : "Off"}
-        </StatusPill>
+        <StatusPill tone={state[0]} dot>{state[1]}</StatusPill>
         <StatusPill tone={t.routingMode === "full_tunnel" ? "warn" : "neutral"}>{t.routingMode === "full_tunnel" ? "Full tunnel" : "Split"}</StatusPill>
         <StatusPill>{t.masquerade === false ? "Routed" : "NAT"}</StatusPill>
       </div>
@@ -79,7 +65,7 @@ export function WireGuardTunnelCard({ tunnel: t, onEdit }: { tunnel: WireGuardTu
         </button>
         {t.exportedConf && (
           <button type="button" onClick={() => setShowConf(!showConf)} aria-expanded={showConf} className="og-btn og-btn-sm">
-            <QrCode className="h-3.5 w-3.5" aria-hidden />
+            <FileText className="h-3.5 w-3.5" aria-hidden />
             Configuration
           </button>
         )}

@@ -22,6 +22,10 @@ export type ApiRequestOptions = RequestInit & {
   totpCode?: string;
 };
 
+const NO_CODE = "Nothing was done: this needs a two-step verification code";
+const stepUpReason = (tried: string | undefined, data: Record<string, unknown>) =>
+  tried ? "That code was not accepted. Enter the one shown now." : typeof data.message === "string" ? data.message : undefined;
+
 async function executeFetch<T>(path: string, options: ApiRequestOptions): Promise<T> {
   const { skipAuthRedirect, skipTotpPrompt, skipConfirmPrompt, skipFailoverPrompt, totpCode, headers: extraHeaders, ...rest } = options;
   const { csrfToken } = useAuthStore.getState();
@@ -67,11 +71,12 @@ async function executeFetch<T>(path: string, options: ApiRequestOptions): Promis
       }
     }
 
-    if (res.status === 403 && data?.error === "totp_required" && !skipTotpPrompt && !totpCode) {
-      const code = await useTotpStore.getState().requestCode(path, typeof data.message === "string" ? data.message : undefined);
-      if (code) {
-        return executeFetch<T>(path, { ...options, totpCode: code, skipTotpPrompt: true });
+    if (res.status === 403 && data?.error === "totp_required") {
+      if (!skipTotpPrompt) {
+        const code = await useTotpStore.getState().requestCode(path, stepUpReason(totpCode, data));
+        if (code) return executeFetch<T>(path, { ...options, totpCode: code });
       }
+      msg = NO_CODE;
     }
 
     const confirmRequired =
@@ -173,9 +178,12 @@ async function fetchRaw(path: string, options: ApiRequestOptions): Promise<Respo
   } catch {
     /* not a JSON error body */
   }
-  if (res.status === 403 && data?.error === "totp_required" && !skipTotpPrompt && !totpCode) {
-    const code = await useTotpStore.getState().requestCode(path, typeof data.message === "string" ? data.message : undefined);
-    if (code) return fetchRaw(path, { ...options, totpCode: code, skipTotpPrompt: true });
+  if (res.status === 403 && data?.error === "totp_required") {
+    if (!skipTotpPrompt) {
+      const code = await useTotpStore.getState().requestCode(path, stepUpReason(totpCode, data));
+      if (code) return fetchRaw(path, { ...options, totpCode: code });
+    }
+    throw new ApiError(res.status, NO_CODE, data);
   }
   const msg = typeof data?.error === "string" ? data.error : typeof data?.message === "string" ? data.message : `HTTP ${res.status} (${path})`;
   throw new ApiError(res.status, msg, data);

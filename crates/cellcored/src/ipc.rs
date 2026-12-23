@@ -1978,14 +1978,14 @@ async fn dispatch_tunnel_action(state: &AppState, tunnel: &str, action: &str) ->
         return err_ipc("action must be 'start', 'stop', or 'restart'");
     }
     let res = match t.as_str() {
-        "warp" => match a.as_str() {
-            "start" => run_cmd("ifup", &["warp0"], Duration::from_secs(10)).await,
-            "stop" => run_cmd("ifdown", &["warp0"], Duration::from_secs(10)).await,
-            _ => {
-                let _ = run_cmd("ifdown", &["warp0"], Duration::from_secs(10)).await;
-                run_cmd("ifup", &["warp0"], Duration::from_secs(10)).await
-            }
-        },
+        "warp" => {
+            let action = match a.as_str() {
+                "start" => "up",
+                "stop" => "down",
+                other => other,
+            };
+            crate::vpn::warp_connection(action).await.map(|()| format!("WARP {a}: done"))
+        }
         "cloudflared" => run_cmd("/etc/init.d/cloudflared", &[a.as_str()], Duration::from_secs(10)).await,
         "tailscale" => run_cmd("/etc/init.d/tailscale", &[a.as_str()], Duration::from_secs(10)).await,
         _ => return err_ipc("tunnel must be 'warp', 'cloudflared', or 'tailscale'"),

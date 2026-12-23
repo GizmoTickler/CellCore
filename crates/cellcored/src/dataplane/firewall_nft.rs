@@ -145,6 +145,8 @@ pub struct ApplyRuntimeContext {
     pub tunnel_mtus: Vec<(String, u16)>,
     /// LAN traffic leaves through WARP.
     pub warp_for_lan: bool,
+    /// LAN traffic leaves through a Tailscale exit node.
+    pub tailscale_exit_node: bool,
 }
 
 static ACTIVE_CLAT_V6: OnceLock<Mutex<Option<Ipv6Addr>>> = OnceLock::new();
@@ -817,6 +819,10 @@ pub fn render_nft_ruleset(cfg: &FirewallConfig, rt: ApplyRuntimeContext) -> Stri
     if cfg.enabled && rt.warp_for_lan {
         out.push_str("        oifname \"warp*\" masquerade comment \"cellcore:warp-masquerade\"\n");
     }
+    // An exit node drops what does not come from a tailnet address.
+    if cfg.enabled && rt.tailscale_exit_node {
+        out.push_str("        oifname \"tailscale*\" masquerade comment \"cellcore:tailscale-masquerade\"\n");
+    }
     let wg_masq: Vec<&str> = rt
         .wg_masquerade_ifaces
         .iter()
@@ -914,6 +920,7 @@ pub fn current_runtime_context() -> ApplyRuntimeContext {
         active_clat_v6: get_active_clat_v6(),
         wg_masquerade_ifaces: get_wg_masquerade_ifaces(),
         tunnel_mtus: crate::vpn::tunnel_mtus(),
+        tailscale_exit_node: crate::vpn::tailscale_exit_node_in_use(),
         warp_for_lan: crate::vpn::load_state().policy == crate::vpn::policy::Mode::Lan,
     }
 }
@@ -1322,6 +1329,9 @@ mod tests {
 
         assert!(default.contains("tunnel-to-wan"), "a way out for exit-node traffic");
         assert!(!default.contains("mss-clamp-tunnel") && !default.contains("warp-masquerade"));
+        assert!(!default.contains("tailscale-masquerade"));
+        let exit = ApplyRuntimeContext { tailscale_exit_node: true, ..Default::default() };
+        assert!(render_nft_ruleset(&FirewallConfig::default(), exit).contains("tailscale-masquerade"));
         let rt = ApplyRuntimeContext {
             tunnel_mtus: vec![("wg0".into(), 1420), ("warp".into(), 1280)],
             warp_for_lan: true,

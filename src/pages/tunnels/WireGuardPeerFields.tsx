@@ -38,7 +38,7 @@ export function WireGuardPeerFields({
         hint="Networks reached through this peer, separated by commas."
       />
       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
-        <TextField label="Endpoint" value={peer.endpoint} onChange={(v) => onChange({ endpoint: v })} error={err("endpoint")} placeholder="vpn.example.com:51820" hint="Empty if this peer connects to the gateway." />
+        <TextField label="Endpoint" value={peer.endpoint} onChange={(v) => onChange({ endpoint: v })} error={err("endpoint")} placeholder="vpn.example.com:51820" hint="Empty if this peer connects to the gateway. That needs a fixed listen port and a firewall rule that lets the port in from the internet." />
         <TextField label="Keepalive (seconds)" inputMode="numeric" value={peer.keepalive} onChange={(v) => onChange({ keepalive: v })} error={err("keepalive")} hint="0 turns it off." />
       </div>
       <SelectField label="Preshared key" value={peer.pskMode} onChange={(v) => onChange({ pskMode: v as PskMode, psk: "" })} error={err("pskMode")} options={pskOptions} />

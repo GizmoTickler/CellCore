@@ -1,18 +1,17 @@
 import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
 import { KeyRound, Plus } from "lucide-react";
-import { getWireGuardStatus, mutateWireGuard, type WireGuardTunnelView } from "@/lib/api";
+import { mutateWireGuard, type WireGuardTunnelView } from "@/lib/api";
 import { CopyButton, QueryErrorBanner } from "@/components/ui";
 import { StatusPill, StudioCard } from "@/components/shell/OrbitalPrimitives";
 import { Disclosure } from "./parts";
-import { useTunnelAction } from "./use-tunnels";
+import { useTunnelAction, useWireGuard } from "./use-tunnels";
 import { WireGuardEditorSheet } from "./WireGuardEditorSheet";
 import { WireGuardImportForm } from "./WireGuardImportForm";
 import { WireGuardTunnelCard } from "./WireGuardTunnelCard";
 
 export function WireGuardPanel() {
   const { busy, run } = useTunnelAction();
-  const wgQ = useQuery({ queryKey: ["vpn-wireguard"], queryFn: getWireGuardStatus, refetchInterval: 15_000 });
+  const wgQ = useWireGuard();
   const [keys, setKeys] = useState<{ publicKey: string; privateKey: string } | null>(null);
   const [editing, setEditing] = useState<WireGuardTunnelView | "new" | null>(null);
 

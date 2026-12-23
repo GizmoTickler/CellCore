@@ -1,7 +1,7 @@
 import { useCallback, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ApiError } from "@/lib/api/client";
-import { getCloudflaredStatus, getTailscaleStatus, getVpnPackages, getWarpStatus, runVpnPackageAction } from "@/lib/api";
+import { getCloudflaredStatus, getTailscaleStatus, getVpnPackages, getWarpStatus, getWireGuardStatus, runVpnPackageAction } from "@/lib/api";
 import { useToastStore } from "@/stores/toast-store";
 import type { CloudflaredView, TailscaleView, VpnPackages, WarpView } from "./types";
 
@@ -18,6 +18,9 @@ const JOB_MS = 2_000;
 export const useTailscale = () =>
   useQuery({ queryKey: TS_KEY, queryFn: () => getTailscaleStatus<TailscaleView>(), refetchInterval: IDLE_MS });
 export const useWarp = () => useQuery({ queryKey: WARP_KEY, queryFn: () => getWarpStatus<WarpView>(), refetchInterval: IDLE_MS });
+export const useWireGuard = () => useQuery({ queryKey: ["vpn-wireguard"], queryFn: getWireGuardStatus, refetchInterval: IDLE_MS });
+/** The interface being there does not mean anything gets through: a recent handshake does. */
+export const warpAnswers = (w: WarpView) => w.interface.up && w.interface.handshakeAge != null && w.interface.handshakeAge <= w.policy.staleSecs;
 export const useCloudflared = () =>
   useQuery({
     queryKey: CF_KEY,

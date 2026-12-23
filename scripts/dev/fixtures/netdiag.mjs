@@ -186,7 +186,7 @@ export const netdiagRoutes = {
       ? { kind: null, consumer: null, teams: null }
       : { kind: "consumer", consumer: { deviceId: "8f3c2a91-77d0-4c1e-b6a2-0d5e9a41c7f3", licenseSet: false, profileReady: true }, teams: null },
     interface: {
-      installed: !empty(ctx), autostart: true, up: !empty(ctx), uptime: 79140, devicePresent: !empty(ctx), mtu: 1280, keepalive: 25, addressV6: "2606:4700:110:8a36::2/128", endpointOverride: null,
+      installed: !empty(ctx), autostart: true, up: !empty(ctx), devicePresent: !empty(ctx), mtu: 1280, keepalive: 25, addressV6: "2606:4700:110:8a36::2/128", endpointOverride: null,
       publicKey: "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=", endpoint: "162.159.192.1:2408", handshakeAge: empty(ctx) ? null : 47, rxBytes: 48211930, txBytes: 9310442,
     },
     policy: {

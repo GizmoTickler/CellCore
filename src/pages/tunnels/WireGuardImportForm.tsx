@@ -13,6 +13,7 @@ export function WireGuardImportForm({ ids, usedIds }: { ids: string[]; usedIds: 
   const [enabled, setEnabled] = useState(false);
   const [masquerade, setMasquerade] = useState(true);
   const [replaceId, setReplaceId] = useState<string | null>(null);
+  const [notes, setNotes] = useState<string[]>([]);
 
   const id = chosen ?? ids.find((x) => !usedIds.includes(x)) ?? ids[0] ?? "wg0";
   const occupied = usedIds.includes(id);
@@ -27,6 +28,7 @@ export function WireGuardImportForm({ ids, usedIds }: { ids: string[]; usedIds: 
       [["vpn-wireguard"]]
     );
     if (!res) return;
+    setNotes(res.notes ?? []);
     setConf("");
     setName("");
     setChosen(null);
@@ -49,6 +51,11 @@ export function WireGuardImportForm({ ids, usedIds }: { ids: string[]; usedIds: 
       />
       <CheckField label="Turn the tunnel on after importing" checked={enabled} onChange={setEnabled} />
       <CheckField label="Translate LAN addresses (NAT)" checked={masquerade} onChange={setMasquerade} />
+      {notes.length > 0 && (
+        <Callout tone="warn" title="Imported, but not everything in the file is used" action={<button type="button" onClick={() => setNotes([])} className="og-btn og-btn-sm">Dismiss</button>}>
+          {notes.map((n) => <p key={n}>{n}</p>)}
+        </Callout>
+      )}
       {occupied && (
         <Callout tone="warn" title={`${id} already has a tunnel`}>
           <p className="mb-2">Importing replaces its settings, peers and private key. The old key cannot be recovered.</p>

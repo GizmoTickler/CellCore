@@ -101,7 +101,6 @@ export interface WarpView {
     installed: boolean;
     autostart: boolean;
     up: boolean;
-    uptime: number | null;
     mtu: number;
     keepalive: number;
     addressV6: string | null;

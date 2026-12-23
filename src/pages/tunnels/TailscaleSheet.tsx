@@ -149,7 +149,7 @@ export function TailscaleSheet({ data }: { data: TailscaleView }) {
       </Section>
 
       <Section title="Settings">
-        <TextField label="Hostname" value={form.hostname} onChange={(v) => set("hostname", v)} disabled={missing("hostname")} hint={unsupportedHint("hostname")} maxLength={63} />
+        <TextField label="Hostname" value={form.hostname} onChange={(v) => set("hostname", v)} disabled={missing("hostname")} hint={unsupportedHint("hostname") ?? "Empty uses the gateway's own name."} maxLength={63} />
         <TextField
           label="Advertised subnet routes"
           value={form.advertiseRoutes}

@@ -132,6 +132,13 @@ pub fn parse_wgcf_account(text: &str) -> WgcfAccount {
     a
 }
 
+/// The token that proves this device to Cloudflare, from the same file.
+pub fn wgcf_access_token(text: &str) -> Option<String> {
+    let (_, v) = text.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == "access_token")?;
+    let v = v.trim().trim_matches(|c| c == '\'' || c == '"');
+    (!v.is_empty()).then(|| v.to_string())
+}
+
 /// A WireGuard client profile (`wgcf generate` output or one we built).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WgProfile {
@@ -422,6 +429,8 @@ mod tests {
         let a = parse_wgcf_account(t);
         assert_eq!(a.device_id, "dev-1");
         assert!(a.has_access_token && a.has_private_key);
+        assert_eq!(wgcf_access_token(t).as_deref(), Some("aaaa-bbbb"));
+        assert_eq!(wgcf_access_token("access_token = ''\n"), None);
         assert_eq!(a.license_key, "a1B2c3D4-e5F6g7H8-i9J0k1L2");
         let a2 = parse_wgcf_account("device_id = \"x\"\naccess_token = \"\"\n");
         assert!(!a2.has_access_token && !a2.has_private_key);

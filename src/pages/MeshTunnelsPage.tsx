@@ -9,7 +9,7 @@ import { useSubRoute } from "@/stores/route-store";
 import { OffloadMatrix } from "./tunnels/OffloadMatrix";
 import { PackagesCard } from "./tunnels/PackagesCard";
 import { TunnelInspectorSheet, type TunnelMode } from "./tunnels/TunnelInspectorSheet";
-import { CF_KEY, TS_KEY, useCloudflared, useTailscale, useTunnelAction, useWarp, WARP_KEY } from "./tunnels/use-tunnels";
+import { CF_KEY, TS_KEY, useCloudflared, useTailscale, useTunnelAction, useWarp, useWireGuard, WARP_KEY, warpAnswers } from "./tunnels/use-tunnels";
 import { WireGuardPanel } from "./tunnels/WireGuardPanel";
 
 const WARP_MODE = { off: "no traffic", modem: "gateway traffic", lan: "gateway and LAN" } as const;
@@ -27,13 +27,14 @@ export function MeshTunnelsPage() {
   const tsQ = useTailscale();
   const cfQ = useCloudflared();
   const warpQ = useWarp();
+  const wgFull = useWireGuard().data?.tunnels.find((t) => t.up && t.routingMode === "full_tunnel");
   const phyQ = useQuery({ queryKey: ["phy-capacity"], queryFn: getPhyCapacity, refetchInterval: 30_000 });
 
   const ts = tsQ.data;
   const cf = cfQ.data;
   const warp = warpQ.data;
   const exitNode = ts?.status?.exitNodeInUse ?? null;
-  const bypassed = exitNode != null || (warp?.policy.mode === "lan" && warp.interface.up);
+  const bypassed = exitNode != null || (warp?.policy.mode === "lan" && warp.interface.up) || wgFull != null;
 
   const configure = (mode: TunnelMode, name: string) => (
     <button type="button" onClick={() => setSheet(mode)} aria-label={`Configure ${name}`} className="og-btn og-btn-primary og-btn-sm">
@@ -65,7 +66,7 @@ export function MeshTunnelsPage() {
           void warpQ.refetch();
         }}
       />
-      <OffloadMatrix ts={ts} cf={cf} warp={warp} ipaState={phyQ.data?.ipaState} bypassed={Boolean(bypassed)} />
+      <OffloadMatrix ts={ts} cf={cf} warp={warp} wgFull={wgFull?.id} ipaState={phyQ.data?.ipaState} bypassed={Boolean(bypassed)} />
 
       <StudioCard
         title="Tailscale"
@@ -122,8 +123,8 @@ export function MeshTunnelsPage() {
         title="Cloudflare WARP"
         subtitle="Encrypted outbound tunnel for the gateway or the whole LAN"
         badge={
-          <StatusPill tone={warp?.interface.up ? (warp.policy.failingBack ? "warn" : "good") : "neutral"} dot>
-            {!warp ? "Checking" : !warp.interface.installed ? "Not installed" : warp.interface.up ? `Up, ${WARP_MODE[warp.policy.mode]}` : "Down"}
+          <StatusPill tone={warp?.interface.up ? (warp.policy.failingBack || !warpAnswers(warp) ? "warn" : "good") : "neutral"} dot>
+            {!warp ? "Checking" : !warp.interface.installed ? "Not installed" : !warp.interface.up ? "Down" : warpAnswers(warp) ? `Up, ${WARP_MODE[warp.policy.mode]}` : "Up, no answer"}
           </StatusPill>
         }
         action={

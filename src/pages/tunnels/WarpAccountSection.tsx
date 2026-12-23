@@ -31,7 +31,7 @@ export function WarpAccountSection({ data, busy, run }: { data: WarpView; busy: 
 
   async function enroll() {
     const cred = method === "token" ? { teamToken: teamToken.trim() } : { clientId: clientId.trim(), clientSecret: clientSecret.trim() };
-    const res = await run("teams", () => setWarpTeams({ team: team.trim(), ...cred }), "Joined the team. Install the interface next.", REFRESH);
+    const res = await run("teams", () => setWarpTeams({ team: team.trim(), ...cred }), (r) => (r.needsInstall ? "Joined the team. Install the interface next." : "Joined the team. The tunnel uses it now."), REFRESH);
     if (!res) return;
     setTeamToken("");
     setClientId("");
@@ -74,6 +74,7 @@ export function WarpAccountSection({ data, busy, run }: { data: WarpView; busy: 
             ["Device ID", account.teams?.deviceId],
             ["Tunnel address", account.teams?.addressV4],
             ["Endpoint", account.teams?.endpoint],
+            ["Tunnel protocol of the team", account.teams?.tunnelProtocol],
           ]}
         />
       )}
@@ -94,7 +95,7 @@ export function WarpAccountSection({ data, busy, run }: { data: WarpView; busy: 
       <button
         type="button"
         disabled={busy != null || !tools.wgcf}
-        onClick={() => void run("register", () => registerWarp({}), "WARP device registered", REFRESH)}
+        onClick={() => void run("register", () => registerWarp({}), (r) => (r.needsInstall ? "WARP device registered. Install the interface next." : "WARP device registered. The tunnel uses it now."), REFRESH)}
         className={`og-btn og-btn-sm ${account.kind ? "" : "og-btn-primary"}`}
       >
         {busy === "register" ? "Registering…" : account.kind ? "Register a new consumer device" : "Register consumer device"}

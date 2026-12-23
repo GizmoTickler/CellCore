@@ -732,6 +732,10 @@ pub async fn post_service(State(ctx): State<HttpCtx>, Json(req): Json<ServiceReq
     if !bin_path().is_file() {
         return bad("cloudflared is not installed yet");
     }
+    let starts = matches!(req.action.as_str(), "start" | "restart");
+    if starts && !std::fs::metadata(token_path()).is_ok_and(|m| m.len() > 0) {
+        return crate::admin::conflict("Enter the tunnel token first; without it the tunnel does not start");
+    }
     let _g = mutate_lock().await;
     if !init_path().is_file() {
         let cfg = load_config();
@@ -753,6 +757,13 @@ pub async fn post_service(State(ctx): State<HttpCtx>, Json(req): Json<ServiceReq
                 let mut cfg = load_config();
                 cfg.autostart = req.action == "enable";
                 let _ = save_config(&cfg);
+            }
+            if starts {
+                // The init script answers before the program runs, and a refused token ends it at once.
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                if !is_running() {
+                    return server("cloudflared stopped right after its start; its reason is in the system log");
+                }
             }
             audit(&ctx, format!("vpn: cloudflared service {}", req.action));
             ok(serde_json::json!({ "action": req.action }))

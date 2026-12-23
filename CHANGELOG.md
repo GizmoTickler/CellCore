@@ -14,6 +14,12 @@
 - **New LAN address:** the console answers there at once, next to the old one. Changed or disabled static routes leave the routing table, a route that could not be used is reported, and a reservation needs a free address inside the network.
 - **Settings that could not be written to flash** are reported instead of "saved". TTL rewriting turned off stays off in a backup.
 - **Tunnels:** WARP "Connect at boot" works. WireGuard tunnels that could not start at boot, because the name of the other end could not be looked up yet, are tried again. Tailscale settings changed while it was stopped apply when it starts.
+- **WARP accounts:** a new registration, licence or team reaches an installed tunnel at once, and the device it replaces is taken off the Cloudflare account, consumer ones too. Changed settings reach a running tunnel. Old errors clear, and `cellctl tunnels warp start|stop|restart` works.
+- **Tunnel status:** a tunnel nobody answers on is no longer shown as up. The offload table counts a WireGuard full tunnel. LAN traffic through a Tailscale exit node gets a tailnet address, and an empty Tailscale host name goes back to the gateway's own.
+- **WireGuard import** names the DNS servers and scripts it does not carry over. The QR code is gone: it held no key, so no app could use it.
+- **Cloudflare Tunnel "Start"** is refused without a token, and reports a program that stops right away.
+- **Two-step verification:** a mistyped code is asked for again.
+- **Security checks** look at the WARP, WireGuard and tunnel secrets where they are, "Fix" also covers SSH host keys, and kernel settings that are lost at the next restart count as a warning.
 - **Certificates:** an alert when renewal fails, once a day, and when a certificate that is not renewed has 14 days left (event `certificate`). A changed account address reaches the certificate authority, optional DNS values can be removed (`removeDnsCredentials`), and "Remove certificate" says what it does.
 - **Backup:** includes alert choices, failover detection, usage warnings, host name, time zone and time servers, and names what is left out. Webhook and ntfy addresses only together with the WireGuard keys.
 - **"Apply recommended fixes":** shows what is still not right afterwards.

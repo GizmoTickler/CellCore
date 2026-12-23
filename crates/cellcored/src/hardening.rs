@@ -86,10 +86,16 @@ const SENSITIVE_FILES: &[&str] = &[
     "/etc/cellcore/dataplane.json",
     "/etc/cellcore/observability.json",
     "/etc/msmtprc",
-    "/etc/cellcore/warp/",
+    "/etc/cellcore/vpn/",
+    "/etc/cellcore/warp.json",
+    "/etc/cellcore/wireguard.json",
+    "/etc/cellcore/totp.json",
+    "/etc/cloudflared/token",
     "/etc/ssl/acme/privkey.pem",
     "/etc/cellcore/tls/key.pem",
     "/etc/dropbear/authorized_keys",
+    "/etc/dropbear/dropbear_ed25519_host_key",
+    "/etc/dropbear/dropbear_rsa_host_key",
 ];
 
 fn read_proc_trimmed(path: &str) -> Option<String> {
@@ -1544,11 +1550,12 @@ fn check_kernel_sysctls() -> SecurityCheck {
         SecurityCheck {
             id: "kernel_sysctls".into(),
             title: "Kernel security sysctls".into(),
-            status: "pass".into(),
+            // Values that are gone after the next restart are not a finished protection.
+            status: if pinned { "pass" } else { "warn" }.into(),
             detail: if pinned {
                 "kptr_restrict=2, dmesg_restrict=1, ASLR=2, syncookies=1, rp_filter=2, redirects=0 (re-applied at every boot)".into()
             } else {
-                "kptr_restrict=2, dmesg_restrict=1, ASLR=2, syncookies=1, rp_filter=2, redirects=0 (in effect now; apply once to have them re-applied at every boot)".into()
+                "kptr_restrict=2, dmesg_restrict=1, ASLR=2, syncookies=1, rp_filter=2, redirects=0 (in effect now, but lost at the next restart)".into()
             },
             fix_action: (!pinned).then(|| "apply_sysctls".into()),
         }
@@ -2510,7 +2517,7 @@ mod tests {
         fs::write(&msmtp, "password secret\n").unwrap();
         fs::set_permissions(&msmtp, fs::Permissions::from_mode(0o644)).unwrap();
 
-        let warp_dir = sbx.root.join("etc/cellcore/warp");
+        let warp_dir = sbx.root.join("etc/cellcore/vpn");
         fs::create_dir_all(&warp_dir).unwrap();
         let warp_key = warp_dir.join("account.json");
         fs::write(&warp_key, "{}").unwrap();
@@ -2524,8 +2531,8 @@ mod tests {
             assert!(fixed.contains(&"/etc/cellcore/acme.json".to_string()));
             assert!(fixed.contains(&"/etc/cellcore/observability.json".to_string()));
             assert!(fixed.contains(&"/etc/msmtprc".to_string()));
-            assert!(fixed.contains(&"/etc/cellcore/warp/".to_string()));
-            assert!(fixed.contains(&"/etc/cellcore/warp/account.json".to_string()));
+            assert!(fixed.contains(&"/etc/cellcore/vpn/".to_string()));
+            assert!(fixed.contains(&"/etc/cellcore/vpn/account.json".to_string()));
             let after = check_file_permissions();
             assert_eq!(after.status, "pass");
             assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
