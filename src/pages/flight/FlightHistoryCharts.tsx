@@ -65,7 +65,8 @@ function WanLatencyChart() {
     refetchInterval: win === "realtime" ? 15_000 : 60_000,
   });
 
-  const points = useMemo(() => (latencyQ.data?.data ?? []).slice(-90), [latencyQ.data?.data]);
+  // Everything the gateway kept for the window: a shorter piece would not be the time it is named after.
+  const points = useMemo(() => latencyQ.data?.data ?? [], [latencyQ.data?.data]);
   const cfg = latencyQ.data?.config;
 
   const stats = useMemo(() => {

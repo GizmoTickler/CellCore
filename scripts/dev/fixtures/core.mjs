@@ -379,6 +379,7 @@ export function failover(ctx) {
     episode: active ? { startedAt: s - 780, bytes: 612 * MB, source: "hint" } : null,
     lastEpisode: ctx.scenario === "empty" ? null : { startedAt: s - 52 * 3600 - 2460, endedAt: s - 52 * 3600, durationSecs: 2460, bytes: 1_840_000_000, source: "hint" },
     episodesTotal: ctx.scenario === "empty" ? 0 : 3,
+    deferredRebootAt: null,
     config: { throughputDetect: true, baselineBps: 2_000_000, sustainSecs: 30, releaseSecs: 120, hintTtlSecs: 60, activityPps: 50, activityMinBps: 64_000 },
   };
 }

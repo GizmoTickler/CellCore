@@ -62,6 +62,7 @@ export function MbnPanel({ profiles, autoSel, onClose }: { profiles: MbnProfile[
         <TextField label="Time to keep the change (seconds)" value={windowSecs} onChange={setWindowSecs} error={rangeError(windowSecs, 15, 600)} hint="Counts from when the link is back" numeric />
       </div>
 
+      {autoSel && <p className="text-xs text-muted">The modem chooses the profile by SIM. Turn automatic off to use one of your own.</p>}
       {armed ? (
         <ConfirmStrip text={armed.text} confirmLabel={armed.label} busy={busy != null} onCancel={() => setArmed(null)} onConfirm={() => apply(armed.action)} />
       ) : (
@@ -90,7 +91,7 @@ export function MbnPanel({ profiles, autoSel, onClose }: { profiles: MbnProfile[
           </button>
           <button
             type="button"
-            disabled={blocked || !name.trim()}
+            disabled={blocked || !name.trim() || autoSel === true}
             onClick={() => setArmed({ action: { action: "select", profileName: name.trim() }, text: `Load ${name.trim()} and restart the modem?`, label: "Load and restart" })}
             className="og-btn og-btn-primary og-btn-sm"
           >

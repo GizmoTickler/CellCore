@@ -187,7 +187,7 @@ export function WizardStepTopology() {
           commitConfirm: true,
         });
         ingestRadioChange(res);
-        trialStarted = true;
+        trialStarted = Boolean(res.pendingRevert);
       } catch (e) {
         applyErr = e instanceof Error ? e.message : String(e);
       }
@@ -199,10 +199,10 @@ export function WizardStepTopology() {
         );
       } else {
         push(
-          trialStarted ? "APN and network type on trial" : "Carrier APN profile saved",
+          trialStarted ? "APN saved, network type on trial" : "Carrier APN profile saved",
           "success",
           trialStarted
-            ? `${apnName.trim()} (${pdpType}) · keep or revert it from the banner.`
+            ? `${apnName.trim()} (${pdpType}) is in use and stays. Keep or revert the network type from the banner.`
             : `${apnName.trim()} (${pdpType})`
         );
       }

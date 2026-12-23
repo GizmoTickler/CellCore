@@ -80,7 +80,10 @@ export function LinkwatchPanel({ open }: { open: boolean }) {
       {q.data && (
         <>
           <Check label="Watch the link and recover it automatically" checked={v.enabled} onChange={(x) => d.set("enabled", x)} />
-          <TextField label="Probe target (IP or host name)" value={v.pingTarget} onChange={(x) => d.set("pingTarget", x)} />
+          {v.enabled && !v.connectionRefresh && !v.autoSimFailover && (
+            <p className="rounded-lg border border-warn/40 bg-warn-soft px-2.5 py-1.5 text-xs text-warn-ink">Nothing is recovered: choose the reconnect below, SIM failover, or both.</p>
+          )}
+          <TextField label="Probe target (IP or host name)" hint="A reply from 1.1.1.1 or 8.8.8.8 also counts as reachable, so one server that is down starts nothing." value={v.pingTarget} onChange={(x) => d.set("pingTarget", x)} />
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <NumField label="Probe every (seconds)" min={15} max={3600} value={v.pingInterval} onChange={(x) => d.set("pingInterval", x)} />
             <NumField label="Failed probes before recovery" min={1} max={20} value={v.pingFailures} onChange={(x) => d.set("pingFailures", x)} />
@@ -88,12 +91,12 @@ export function LinkwatchPanel({ open }: { open: boolean }) {
           </div>
           <Check
             label="Reconnect the data session, then the radio"
-            hint="After the last attempt it waits 15 minutes between tries."
+            hint="After the last attempt it goes on with a stronger step every 15 minutes."
             checked={v.connectionRefresh}
             onChange={(x) => d.set("connectionRefresh", x)}
           />
           <Disclosure title="SIM failover" note={v.autoSimFailover ? "On" : "Off"}>
-            <Check label="Switch to the other SIM when recovery fails" checked={v.autoSimFailover} onChange={(x) => d.set("autoSimFailover", x)} />
+            <Check label="Switch to the other SIM when recovery fails" hint="Also needed for the return to the preferred SIM." checked={v.autoSimFailover} onChange={(x) => d.set("autoSimFailover", x)} />
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <SelectField label="Preferred SIM" value={v.preferredSimSlot} onChange={(x) => d.set("preferredSimSlot", x)} options={[["0", "None, stay on the current SIM"], ["1", "SIM 1"], ["2", "SIM 2"]]} />
               <NumField label="Return to it after (minutes)" min={1} max={1440} value={v.simFailbackMins} onChange={(x) => d.set("simFailbackMins", x)} />

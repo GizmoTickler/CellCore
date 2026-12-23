@@ -779,6 +779,9 @@ pub fn spawn_background_tasks(state: AppState, rf_refresh_rx: mpsc::Receiver<()>
         let mut qw_retries = 0u32;
         let mut last_qw_probe: Option<Instant> = None;
         let mut last_qw_cooldown_try: Option<Instant> = None;
+        // The slow tries go on up the ladder: with few attempts set, the later stages (another
+        // SIM, a cell lock lifted) would otherwise never have their turn.
+        let mut qw_cooldown_tries = 0u32;
         let mut last_ping: Option<Instant> = None;
         let mut was_qw_enabled = false;
         let mut non_preferred_sim_since: Option<Instant> = None;
@@ -873,9 +876,11 @@ pub fn spawn_background_tasks(state: AppState, rf_refresh_rx: mpsc::Receiver<()>
             }
 
             // Preferred SIM failback (monotonic timer, skipped during active failover)
+            // Part of SIM failover: without it, only the owner changes the SIM.
+            let sim_failover_on = qw_enabled && st_icmp.settings.read().await.quecwatch_auto_sim_failover;
             tick_preferred_sim_failback(
                 &st_icmp,
-                preferred_sim_slot,
+                if sim_failover_on { preferred_sim_slot } else { 0 },
                 sim_failback_mins,
                 &mut non_preferred_sim_since,
                 Instant::now(),
@@ -890,6 +895,7 @@ pub fn spawn_background_tasks(state: AppState, rf_refresh_rx: mpsc::Receiver<()>
                 qw_fail_streak = 0;
                 qw_high_lat_streak = 0;
                 qw_retries = 0;
+                qw_cooldown_tries = 0;
                 last_qw_probe = None;
                 last_qw_cooldown_try = None;
             } else {
@@ -898,6 +904,7 @@ pub fn spawn_background_tasks(state: AppState, rf_refresh_rx: mpsc::Receiver<()>
                     qw_fail_streak = 0;
                     qw_high_lat_streak = 0;
                     qw_retries = 0;
+                    qw_cooldown_tries = 0;
                     last_qw_probe = None;
                     last_qw_cooldown_try = None;
                 }
@@ -929,6 +936,7 @@ pub fn spawn_background_tasks(state: AppState, rf_refresh_rx: mpsc::Receiver<()>
                         Ok((hit_target, rtt)) => {
                             qw_fail_streak = 0;
                             qw_retries = 0;
+                            qw_cooldown_tries = 0;
                             last_qw_cooldown_try = None;
                             let rtt_u64 = rtt.round() as u64;
                             if qw_high_latency && rtt_u64 > qw_latency_ceiling {
@@ -955,14 +963,17 @@ pub fn spawn_background_tasks(state: AppState, rf_refresh_rx: mpsc::Receiver<()>
                                     >= Duration::from_secs(LINKWATCH_COOLDOWN_SECS)
                                 {
                                     last_qw_cooldown_try = Some(now_inst);
-                                    let cd_attempt = qw_retries.saturating_add(1);
+                                    qw_cooldown_tries = qw_cooldown_tries.saturating_add(1);
+                                    let cd_attempt = qw_retries.saturating_add(qw_cooldown_tries);
                                     qw.message = format!(
                                         "Cooldown recovery retry (every 15m after {} retries): {err}",
                                         qw_max_retries
                                     );
                                     drop(qw);
                                     let rec_cfg = st_icmp.settings.read().await.clone();
-                                    let _ = trigger_quecwatch_recovery(&st_icmp, &rec_cfg, cd_attempt).await;
+                                    if !trigger_quecwatch_recovery(&st_icmp, &rec_cfg, cd_attempt).await {
+                                        qw_cooldown_tries -= 1;
+                                    }
                                     qw_fail_streak = 0;
                                 } else {
                                     let rem = LINKWATCH_COOLDOWN_SECS.saturating_sub(

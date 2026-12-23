@@ -914,6 +914,25 @@ pub async fn trigger_native_reconnect_if_active() -> bool {
     trigger_native_reconnect_on(&hub()).await
 }
 
+/// The list of modem data profiles is read again at the next look.
+static PROFILES_STALE: AtomicBool = AtomicBool::new(false);
+
+/// The APN of modem profile 1 was written: a running session only takes it when it starts again.
+/// Says so when it does not concern the session at all.
+pub async fn apn_changed() -> Option<String> {
+    PROFILES_STALE.store(true, Ordering::Release);
+    let h = hub();
+    let index = h.config.read().await.profile_index;
+    if is_native_mode() && index != 1 {
+        h.wake.notify_one();
+        return Some(format!(
+            "The APN was written to modem profile 1, but the data session uses profile {index} (Data connection)."
+        ));
+    }
+    trigger_native_reconnect_if_active().await;
+    None
+}
+
 async fn trigger_native_reconnect_on(h: &DataplaneHub) -> bool {
     let native = h.config.read().await.mode == DataplaneMode::Native;
     if !native_is_driven(native, h.supervisor_running.load(Ordering::Acquire)) {

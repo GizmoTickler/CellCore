@@ -119,7 +119,7 @@ export function IdentityPanel({ open }: { open: boolean }) {
             onConfirm={() =>
               void act("imei", () => setModemImei({ imei: imei.trim(), password: imeiPw, applyNow }), {
                 ok: "IMEI written",
-                fail: "IMEI was not written",
+                fail: "IMEI change failed",
               }).then((ok) => {
                 setConfirming(false);
                 setImeiPw("");

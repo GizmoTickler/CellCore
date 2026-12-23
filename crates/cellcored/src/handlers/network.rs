@@ -1472,6 +1472,7 @@ pub async fn delete_data_usage(State(ctx): State<HttpCtx>) -> Response {
         u.monthly.clear();
         u.clone()
     };
+    crate::obs::usage_cycle::forget_sent_thresholds();
     let saved = save_json_compact_atomic_async(DATA_USAGE_PATH, snap.clone(), 0o600).await;
     let _ = save_json_compact_tmpfs_async(DATA_USAGE_TMP_PATH, snap.clone(), 0o600).await;
     if let Some(resp) = not_saved(saved) {

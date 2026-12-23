@@ -54,7 +54,7 @@ export function ProfilesCard({ data, loading, error, onRetry, onAdd, onEdit, onM
       ))}
       {profiles.length === 0 ? (
         <p className="rounded-xl border border-rule bg-fill/40 px-3 py-4 text-center text-xs text-muted">
-          {loading ? "Loading profiles…" : error ? "Profiles could not be read." : "No APN profiles yet. The modem uses the carrier's default."}
+          {loading ? "Loading profiles…" : error ? "Profiles could not be read." : "No APN profiles yet. The modem keeps the APN it has."}
         </p>
       ) : (
         <ul className="space-y-2">
@@ -66,7 +66,7 @@ export function ProfilesCard({ data, loading, error, onRetry, onAdd, onEdit, onM
                 <div className="min-w-0 flex-1 basis-56">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="font-semibold text-ink">{p.name}</span>
-                    <StatusPill tone={paused ? "warn" : "good"}>{paused ? "Paused" : "Active"}</StatusPill>
+                    <StatusPill tone={paused ? "warn" : index === data?.profileInUse ? "good" : "neutral"}>{paused ? "Paused" : index === data?.profileInUse ? "Used for this SIM" : "Stored"}</StatusPill>
                   </div>
                   <div className="mt-0.5 break-all font-mono text-ink-2">{p.apn || NO_DATA}</div>
                   <div className="mt-0.5 text-[11px] text-muted">{details(p)}</div>
@@ -76,7 +76,7 @@ export function ProfilesCard({ data, loading, error, onRetry, onAdd, onEdit, onM
                     type="button"
                     disabled={busy != null}
                     aria-label={`${paused ? "Resume" : "Pause"} ${p.name}`}
-                    onClick={() => void run(`pause-${index}`, () => setProfilePause({ index, paused: !paused }), paused ? "Profile resumed" : "Profile paused", ["cellular-profiles"])}
+                    onClick={() => void run(`pause-${index}`, () => setProfilePause({ index, paused: !paused }), () => (paused ? { title: "Profile resumed" } : { title: "Profile paused", detail: "The modem keeps the APN it has now.", tone: "info" }), ["cellular-profiles"])}
                     className="og-btn og-btn-ghost og-btn-sm"
                   >
                     {paused ? "Resume" : "Pause"}

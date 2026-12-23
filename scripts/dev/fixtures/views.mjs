@@ -47,6 +47,7 @@ export const viewRoutes = {
       { index: 2, selected: false, activated: false, name: "VoLTE-ATT", version: "0x0501033C", date: "2024-11-21" },
     ],
     mbnAutoSel: true,
+    profileInUse: 0,
     apnRaw: '+CGDCONT: 1,"IPV4V6","fast.t-mobile.com","0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0",0,0,0,0\r\n+CGDCONT: 2,"IPV4V6","ims","0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0",0,0,0,0\r\n\r\nOK',
   }),
   "/api/v1/cellular/bands": {

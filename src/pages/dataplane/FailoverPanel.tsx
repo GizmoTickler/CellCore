@@ -103,6 +103,11 @@ export function FailoverPanel() {
             ["Failovers so far", fo.episodesTotal],
           ]}
         />
+        {fo.deferredRebootAt != null && (
+          <p className="rounded-lg border border-warn/40 bg-warn-soft px-2.5 py-1.5 text-warn-ink">
+            A scheduled restart was put off at {formatDateTime(fo.deferredRebootAt)} and follows after 10 minutes back in standby. Turn the restart schedule off to cancel it.
+          </p>
+        )}
       </Panel>
 
       <Panel title="Set the role by hand">

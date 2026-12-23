@@ -172,7 +172,12 @@ export interface LanResponse {
 }
 
 export const getDataplaneStatus = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/dataplane/status");
-export const getDataplaneProfiles = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/dataplane/profiles");
+export const getDataplaneProfiles = async <T = Record<string, unknown>>() => {
+  const res = await apiFetch<T & { source?: string }>("/api/v1/dataplane/profiles");
+  // An empty list because the modem did not answer is not an empty list.
+  if (res.source?.startsWith("unavailable")) throw new Error(`The modem did not answer (${res.source.replace(/^unavailable:?\s*/, "") || "no reason given"})`);
+  return res;
+};
 export const saveDataplaneConfig = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/dataplane/config", body);
 export const reconnectDataplane = (body: Record<string, unknown> = {}) => apiPostJson<Record<string, unknown>>("/api/v1/dataplane/reconnect", body);
 export const getPhyCapacity = () => apiFetch<PhyCapacitySnapshot>("/api/v1/dataplane/phy-capacity");

@@ -270,7 +270,12 @@ pub async fn post_modem_imei(
                 let _radio = crate::radio::lock(&ctx.app).await;
                 let _ = ctx.app.smd.exec("AT+CFUN=0", Priority::Interactive, Duration::from_secs(10)).await;
                 tokio::time::sleep(Duration::from_secs(2)).await;
-                let _ = ctx.app.smd.exec("AT+CFUN=1", Priority::Interactive, Duration::from_secs(12)).await;
+                if !crate::telemetry::ensure_cfun_one_with_retries(&ctx.app, Duration::from_secs(12)).await {
+                    return err_resp(
+                        StatusCode::BAD_GATEWAY,
+                        "The IMEI was written, but the radio did not come back on. Restart the gateway",
+                    );
+                }
             }
             refresh_modem_snapshot(&ctx.app, Priority::Interactive, false).await;
             Json(serde_json::json!({
@@ -310,11 +315,11 @@ pub async fn get_profiles(State(ctx): State<HttpCtx>) -> Response {
         Ok(list) if !list.is_empty() => list,
         _ => parse_mbn_list(&mbn_raw),
     };
-    let mbn_auto_sel = parse_scalar_at_value(&autosel_raw, "+QMBNCFG:")
-        .split(',')
-        .next_back()
-        .map(|s| s.trim() == "1")
-        .unwrap_or(false);
+    // `null` when the modem did not say: that is neither on nor off.
+    let mbn_auto_sel = autosel_raw
+        .contains("+QMBNCFG:")
+        .then(|| parse_scalar_at_value(&autosel_raw, "+QMBNCFG:").split(',').next_back().is_some_and(|s| s.trim() == "1"));
+    let in_use = crate::profiles::profile_in_use(&profiles, &ctx.app.secrets.read().await.iccid).map(|p| p.index);
 
     Json(serde_json::json!({
         "status": "success",
@@ -322,6 +327,7 @@ pub async fn get_profiles(State(ctx): State<HttpCtx>) -> Response {
         "warnings": warnings,
         "mbnProfiles": mbn_profiles,
         "mbnAutoSel": mbn_auto_sel,
+        "profileInUse": in_use,
         "apnRaw": apn_raw,
     }))
     .into_response()

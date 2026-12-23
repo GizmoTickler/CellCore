@@ -104,9 +104,12 @@ pub async fn list_profiles() -> Vec<QuecProfileItem> {
 /// The stored profiles, with legacy values normalised (see
 /// [`normalize_stored`]), and a warning for each value that was.
 pub async fn list_profiles_noting() -> (Vec<QuecProfileItem>, Vec<String>) {
-    let raw_items = load_profiles_raw().unwrap_or_default();
-    let mut out = Vec::with_capacity(raw_items.len());
     let mut warnings = Vec::new();
+    let raw_items = load_profiles_raw().unwrap_or_else(|e| {
+        warnings.push(format!("The stored profiles could not be read: {e}"));
+        Vec::new()
+    });
+    let mut out = Vec::with_capacity(raw_items.len());
     for (index, mut item) in raw_items.into_iter().enumerate() {
         if item.name.is_empty() || item.apn.is_empty() {
             continue;
@@ -444,6 +447,13 @@ pub async fn upsert_profile_noting(
         return Err(ProfileError::NotFound(idx));
     }
 
+    // Backups find a profile by its name.
+    let same_name = |(i, q): (usize, &QuecProfileItem)| Some(i) != edit_index && q.name.eq_ignore_ascii_case(&p.name);
+    let renamed = current.as_ref().is_none_or(|c| !c.name.eq_ignore_ascii_case(&p.name));
+    if renamed && items.iter().enumerate().any(same_name) {
+        return Err(ProfileError::Invalid(format!("There is already a profile named {:?}; give this one another name", p.name)));
+    }
+
     let next = QuecProfileItem {
         index: edit_index.unwrap_or(items.len()),
         name: p.name,
@@ -627,18 +637,18 @@ fn mono_secs() -> u64 {
     crate::state::mono_ms() / 1000
 }
 
+/// The profile the gateway keeps the modem on: the one for this SIM, else the first for any SIM.
+pub fn profile_in_use<'a>(profiles: &'a [QuecProfileItem], iccid: &str) -> Option<&'a QuecProfileItem> {
+    if iccid.is_empty() {
+        return None;
+    }
+    let live = || profiles.iter().filter(|p| p.paused != "1");
+    live().find(|p| p.iccid == iccid).or_else(|| live().find(|p| p.iccid.is_empty()))
+}
+
 async fn sync_active_iccid_profile(state: &AppState, mono_now: u64) {
     let iccid = state.secrets.read().await.iccid.clone();
-    if iccid.is_empty() {
-        return;
-    }
-    let profiles = list_profiles().await;
-    let Some(prof) = profiles
-        .iter()
-        .find(|p| p.iccid == iccid && p.paused != "1")
-        .or_else(|| profiles.iter().find(|p| p.iccid.is_empty() && p.paused != "1"))
-        .cloned()
-    else {
+    let Some(prof) = profile_in_use(&list_profiles().await, &iccid).cloned() else {
         return;
     };
     // MBN select / APN rewrite: not in the middle of a radio change.
@@ -683,9 +693,14 @@ async fn sync_active_iccid_profile(state: &AppState, mono_now: u64) {
         let last = DRIFT_MEMO.lock().ok().and_then(|m| m.apn_applied.clone());
         if apn_apply_needed(current, &pdp, &apn, last.as_ref(), mono_now) {
             let cmd = format!("AT+CGDCONT=1,\"{pdp}\",\"{apn}\"");
-            let _ = state.smd.exec(cmd, Priority::Background, Duration::from_secs(5)).await;
+            let written = state.smd.exec(cmd, Priority::Background, Duration::from_secs(5)).await.is_ok_and(|r| r.ok);
+            // A modem that keeps putting its own value back must not cost the session every hour.
+            let first = last.is_none_or(|(p, a, _)| p != pdp || a != apn);
             if let Ok(mut m) = DRIFT_MEMO.lock() {
                 m.apn_applied = Some((pdp, apn.clone(), mono_now));
+            }
+            if written && first {
+                crate::dataplane::apn_changed().await;
             }
             // `apnRaw` in the cached mode read predates this write.
             crate::handlers::invalidate_modem_read_caches(state);
@@ -1139,6 +1154,32 @@ mod tests {
         let other = vec![mbn("ROW_Generic", true, true)];
         assert!(mbn_select_needed(&other, "Commercial-TMO", None));
         assert!(!mbn_select_needed(&other, "Commercial-TMO", Some("Commercial-TMO")), "select once per run");
+    }
+
+    #[test]
+    fn the_profile_of_the_sim_comes_before_one_for_any_sim() {
+        let p = |name: &str, iccid: &str, paused: &str| QuecProfileItem {
+            index: 0,
+            name: name.into(),
+            iccid: iccid.into(),
+            imei: String::new(),
+            apn: "a".into(),
+            pdp_type: "IP".into(),
+            lte_bands: String::new(),
+            sa_nr5g_bands: String::new(),
+            nsa_nr5g_bands: String::new(),
+            network_type: String::new(),
+            ttl: String::new(),
+            mobile_provider: String::new(),
+            mbn_profile: String::new(),
+            paused: paused.into(),
+        };
+        let all = [p("any", "", "0"), p("mine", "8901", "0"), p("other", "8902", "0")];
+        let used = |list: &[QuecProfileItem], iccid: &str| profile_in_use(list, iccid).map(|p| p.name.clone());
+        assert_eq!(used(&all, "8901").as_deref(), Some("mine"));
+        assert_eq!(used(&all, "8909").as_deref(), Some("any"));
+        assert_eq!(used(&all, ""), None, "no SIM, nothing in use");
+        assert_eq!(used(&[p("mine", "8901", "1")], "8901"), None, "paused");
     }
 
     #[test]

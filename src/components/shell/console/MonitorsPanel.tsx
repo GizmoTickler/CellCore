@@ -95,9 +95,10 @@ export function MonitorsPanel({ active }: DockPanelProps) {
               Ping continuously and record history
             </label>
             <label className="flex items-center gap-2 text-ink">
-              <input type="checkbox" className="og-check" checked={form.keepAlive} onChange={(e) => edit("keepAlive", e.target.checked)} />
+              <input type="checkbox" className="og-check" checked={form.keepAlive} disabled={!form.enabled} onChange={(e) => edit("keepAlive", e.target.checked)} />
               Keep the data session awake
             </label>
+            <p className="text-[11px] text-muted">Pings every second instead, so it needs the continuous ping and ignores the interval below.</p>
             <div className="grid grid-cols-[1fr_7rem] gap-2">
               <label className="space-y-1">
                 <span className="text-muted">Target</span>
@@ -109,6 +110,7 @@ export function MonitorsPanel({ active }: DockPanelProps) {
                   type="number"
                   min={2}
                   max={60}
+                  disabled={form.enabled && form.keepAlive}
                   value={Number.isFinite(form.interval) ? form.interval : ""}
                   aria-invalid={!validInterval}
                   onChange={(e) => edit("interval", e.target.valueAsNumber)}

@@ -1195,9 +1195,11 @@ pub async fn post_mode(State(ctx): State<HttpCtx>, Json(body): Json<ModeMutateRe
     // The writes are done and the trial is armed: let a queued radio change
     // start while this one reads the result back.
     drop(radio_guard);
+    let apn_written = result.as_ref().is_ok_and(|applied| applied.iter().any(|n| n == "apn"));
+    let note = if apn_written { crate::dataplane::apn_changed().await } else { None };
     refresh_modem_snapshot(&ctx.app, Priority::Interactive, false).await;
     match result {
-        Ok(applied) => Json(serde_json::json!({ "status": "success", "applied": applied, "pendingRevert": pending })).into_response(),
+        Ok(applied) => Json(serde_json::json!({ "status": "success", "applied": applied, "pendingRevert": pending, "note": note })).into_response(),
         Err(resp) => *resp,
     }
 }

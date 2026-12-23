@@ -47,7 +47,8 @@ export function ApnProfileForm({ profile, mbnProfiles, onClose }: { profile: Que
         const warnings = await saveProfileFields(clean, profile);
         if (applyNow) {
           try {
-            await applyCellularMode({ apn: clean.apn, pdpType: clean.pdpType });
+            const res = await applyCellularMode({ apn: clean.apn, pdpType: clean.pdpType });
+            if (typeof res.note === "string") warnings.push(res.note);
           } catch (e) {
             throw new Error(`The profile was saved, but the modem did not take the APN: ${e instanceof Error ? e.message : String(e)}`);
           }
@@ -71,7 +72,7 @@ export function ApnProfileForm({ profile, mbnProfiles, onClose }: { profile: Que
       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
         <TextField label="Profile name" value={f.name} onChange={(name) => set({ name })} placeholder="Main carrier" mono={false} />
         <TextField label="APN" value={f.apn} onChange={(apn) => set({ apn })} placeholder="internet" />
-        <SelectField label="IP type" value={f.pdpType} onChange={(pdpType) => set({ pdpType })} options={PDP_OPTIONS} />
+        <SelectField label="IP type" value={f.pdpType} onChange={(pdpType) => set({ pdpType })} options={PDP_OPTIONS} hint="Stored in the modem. A session CellCore runs itself uses the IP family under Data connection." />
         <TextField label="SIM ICCID" value={f.iccid} onChange={(iccid) => set({ iccid })} error={errors.iccid} hint="Empty matches any SIM" numeric />
       </div>
 
@@ -84,13 +85,13 @@ export function ApnProfileForm({ profile, mbnProfiles, onClose }: { profile: Que
           <TextField label="5G non-standalone bands" value={f.nsaNr5gBands} onChange={(nsaNr5gBands) => set({ nsaNr5gBands })} error={errors.nsa} placeholder="41, 77" />
           <TextField label="Mobile provider" value={f.mobileProvider} onChange={(mobileProvider) => set({ mobileProvider })} mono={false} hint="Up to 32 characters" />
           <TextField label="IMEI" value={f.imei} onChange={(imei) => set({ imei })} error={errors.imei} hint="Stored with the profile" numeric />
-          <SelectField label="Carrier profile (MBN)" value={f.mbnProfile} onChange={(mbnProfile) => set({ mbnProfile })} options={mbnOptions} />
+          <SelectField label="Carrier profile (MBN)" value={f.mbnProfile} onChange={(mbnProfile) => set({ mbnProfile })} options={mbnOptions} hint="Selected again whenever this SIM is found, also after a choice by hand" />
         </div>
       </Disclosure>
 
       <CheckField
         label="Use this APN on the modem now"
-        hint="Takes effect immediately and has no automatic revert. Without it, the gateway applies the profile that matches the SIM on its next check."
+        hint="Reconnects the data session for a few seconds, with no automatic revert. Without it, the gateway applies the profile that matches the SIM on its next check."
         checked={applyNow}
         onChange={setApplyNow}
       />

@@ -91,6 +91,8 @@ export interface FailoverStatus {
   episode: FailoverEpisode | null;
   lastEpisode: FailoverSummary | null;
   episodesTotal: number;
+  /** When a scheduled reboot was put off because of a failover; it follows once that is over. */
+  deferredRebootAt?: number | null;
   config: FailoverConfig;
 }
 

@@ -489,6 +489,23 @@ impl WmsHub {
     }
 }
 
+/// Messages handed over directly are in no modem storage: they get a number below zero, so each
+/// can still be deleted.
+static NEXT_DIRECT_INDEX: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// Drop directly delivered messages; returns the numbers that were there.
+async fn delete_direct(segments: &RwLock<VecDeque<DecodedSegment>>, indices: &[i32]) -> Vec<i32> {
+    let mut gone = Vec::new();
+    segments.write().await.retain(|s| {
+        let hit = s.index < 0 && indices.contains(&s.index);
+        if hit {
+            gone.push(s.index);
+        }
+        !hit
+    });
+    gone
+}
+
 async fn run_wms_ind_loop(mut ind_rx: mpsc::Receiver<QmiIndication>, client: Arc<dyn QmiClient>) {
     let h = hub();
     while let Some(ind) = ind_rx.recv().await {
@@ -505,7 +522,8 @@ async fn run_wms_ind_loop(mut ind_rx: mpsc::Receiver<QmiIndication>, client: Arc
                 format: WMS_FORMAT_3GPP,
                 raw_data,
             }) => {
-                if let Some(seg) = decode_tpdu_bytes(-1, &raw_data, STORAGE_NV, TRANSPORT_QMI_WMS) {
+                let index = NEXT_DIRECT_INDEX.fetch_sub(1, Ordering::Relaxed);
+                if let Some(seg) = decode_tpdu_bytes(index, &raw_data, STORAGE_NV, TRANSPORT_QMI_WMS) {
                     let mut q = h.direct_segments.write().await;
                     if q.len() >= MAX_DIRECT_SEGMENTS {
                         q.pop_front();
@@ -589,7 +607,7 @@ pub async fn delete_sms(
         if let Ok(client) = h.ensure_client().await {
             let explicit_storage = storage_hint.and_then(WmsStorage::from_name);
             let idx_map = h.index_storage.read().await.clone();
-            let mut deleted = Vec::new();
+            let mut deleted = delete_direct(&h.direct_segments, indices).await;
             for &idx in indices {
                 let Ok(idx_u32) = u32::try_from(idx) else {
                     continue;
@@ -708,6 +726,24 @@ mod tests {
         pdu.push(ud.len() as u8);
         pdu.extend_from_slice(&ud);
         pdu
+    }
+
+    #[tokio::test]
+    async fn a_directly_delivered_message_can_be_deleted_by_its_own_number() {
+        let seg = |index| DecodedSegment {
+            index,
+            sender: "+1".into(),
+            timestamp: String::new(),
+            text: String::new(),
+            concat: None,
+            raw_pdu: String::new(),
+            storage: String::new(),
+            transport: String::new(),
+        };
+        let q = RwLock::new(VecDeque::from([seg(-1), seg(-2), seg(-3)]));
+        assert_eq!(delete_direct(&q, &[-2, 7, -9]).await, [-2]);
+        let left: Vec<i32> = q.read().await.iter().map(|s| s.index).collect();
+        assert_eq!(left, [-1, -3]);
     }
 
     #[tokio::test]

@@ -602,7 +602,7 @@ pub(super) async fn probe_readonly_qmi(
         profiles_fetched_at,
     } = ph;
     let want_ep = (cfg.ep_type, cfg.ep_iface_id);
-    let need_profiles = *profiles_fetched_at == 0 || now_secs().saturating_sub(*profiles_fetched_at) >= 600;
+    let need_profiles = super::PROFILES_STALE.swap(false, Ordering::AcqRel) || *profiles_fetched_at == 0 || now_secs().saturating_sub(*profiles_fetched_at) >= 600;
     let need_coexist_wds = cfg.mode == DataplaneMode::Coexist;
 
     let dms_fut = async {

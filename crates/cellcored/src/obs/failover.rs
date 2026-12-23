@@ -581,7 +581,10 @@ pub fn clear_hint() -> String {
 
 pub fn status_json() -> serde_json::Value {
     let cfg = lock(&obs().config).failover.clone();
-    let episodes = lock(&obs().persisted).failover_episodes;
+    let (episodes, deferred_reboot_at) = {
+        let p = lock(&obs().persisted);
+        (p.failover_episodes, p.deferred_reboot_at)
+    };
     let f = lock(&obs().failover);
     let mono_now = Instant::now();
     let hint = f.hint.map(|(r, at)| {
@@ -605,6 +608,7 @@ pub fn status_json() -> serde_json::Value {
         "episode": f.episode,
         "lastEpisode": f.last_episode,
         "episodesTotal": episodes,
+        "deferredRebootAt": deferred_reboot_at,
         "config": cfg,
     })
 }
@@ -724,10 +728,25 @@ pub fn deferred_reboot_action(deferred_at: u64, now: u64, active: bool, standby_
     DeferredReboot::Wait
 }
 
+fn forget_deferred_reboot() {
+    lock(&obs().persisted).deferred_reboot_at = None;
+    {
+        let mut f = lock(&obs().failover);
+        f.deferred_reboot_mono_ms = None;
+        f.deferred_reboot_prior_age_secs = 0;
+    }
+    obs().mark_state_dirty();
+}
+
 pub async fn check_deferred_reboot(state: &AppState, now: u64) {
     let Some(at) = lock(&obs().persisted).deferred_reboot_at else {
         return;
     };
+    if !state.settings.read().await.scheduled_reboot_enabled {
+        forget_deferred_reboot();
+        state.push_daemon_log("Deferred scheduled reboot dropped: the schedule was turned off");
+        return;
+    }
     let mono_now_s = crate::state::mono_ms() / 1000;
     let (active, since_mono_s, deferred_mono_s, prior_age_s) = {
         let mut f = lock(&obs().failover);
@@ -753,13 +772,7 @@ pub async fn check_deferred_reboot(state: &AppState, now: u64) {
     match action {
         DeferredReboot::Wait => {}
         DeferredReboot::Drop => {
-            lock(&obs().persisted).deferred_reboot_at = None;
-            {
-                let mut f = lock(&obs().failover);
-                f.deferred_reboot_mono_ms = None;
-                f.deferred_reboot_prior_age_secs = 0;
-            }
-            obs().mark_state_dirty();
+            forget_deferred_reboot();
             emit(
                 EventKind::ScheduledReboot,
                 Severity::Warning,
@@ -788,13 +801,7 @@ pub async fn check_deferred_reboot(state: &AppState, now: u64) {
                 ));
                 return;
             }
-            lock(&obs().persisted).deferred_reboot_at = None;
-            {
-                let mut f = lock(&obs().failover);
-                f.deferred_reboot_mono_ms = None;
-                f.deferred_reboot_prior_age_secs = 0;
-            }
-            obs().mark_state_dirty();
+            forget_deferred_reboot();
             emit(
                 EventKind::ScheduledReboot,
                 Severity::Info,
@@ -829,6 +836,7 @@ pub fn disruptive_action(method: &Method, path: &str) -> Option<&'static str> {
         ("POST" | "DELETE", "/api/v1/cellular/cell-lock") => Some("cell lock"),
         ("POST", "/api/v1/cellular/tuning") => Some("radio tuning"),
         ("POST", "/api/v1/cellular/mbn") => Some("MBN change"),
+        ("POST", "/api/v1/modem/imei") => Some("IMEI change"),
         ("POST", "/api/v1/cellular/esim/enable") => Some("eSIM profile enable"),
         ("POST", "/api/v1/cellular/esim/disable") => Some("eSIM profile disable"),
         ("DELETE", p) if p.starts_with("/api/v1/cellular/esim/profiles/") => Some("eSIM profile delete"),

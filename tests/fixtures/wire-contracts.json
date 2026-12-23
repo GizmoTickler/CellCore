@@ -561,7 +561,7 @@
       "": ["algorithm", "digits", "enabled", "enrolledAt", "lockedForSecs", "pending", "periodSecs", "recoveryCodesRemaining", "status", "stepUpActive", "stepUpTtlSecs"]
     },
     "GET /api/v1/cellular/profiles": {
-      "": ["apnRaw", "mbnAutoSel", "mbnProfiles", "profiles", "status", "warnings"]
+      "": ["apnRaw", "mbnAutoSel", "mbnProfiles", "profileInUse", "profiles", "status", "warnings"]
     },
     "GET /api/v1/diagnostics/latency": {
       "": ["config", "data", "window"],
@@ -578,7 +578,7 @@
       "events": ["detail", "id", "severity", "title", "ts", "type"]
     },
     "GET /api/v1/failover": {
-      "": ["active", "activityPps", "avgBps", "avgPps", "baselineBps", "config", "episode", "episodesTotal", "hint", "lastEpisode", "since", "source", "throughputActive"],
+      "": ["active", "activityPps", "avgBps", "avgPps", "baselineBps", "config", "deferredRebootAt", "episode", "episodesTotal", "hint", "lastEpisode", "since", "source", "throughputActive"],
       "config": ["activityMinBps", "activityPps", "baselineBps", "hintTtlSecs", "releaseSecs", "sustainSecs", "throughputDetect"]
     },
     "GET /api/v1/network/data-usage": {

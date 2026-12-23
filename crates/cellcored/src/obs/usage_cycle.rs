@@ -166,6 +166,12 @@ pub struct ThresholdMemo {
     pub fired: Vec<u8>,
 }
 
+/// The counters were cleared: the warnings of this cycle can be due again.
+pub fn forget_sent_thresholds() {
+    lock(&obs().persisted).usage.thresholds = ThresholdMemo::default();
+    obs().mark_state_dirty();
+}
+
 /// The highest threshold newly crossed this cycle (lower ones crossed at
 /// the same time are marked fired without their own event). A new cycle
 /// or a changed quota starts a fresh memo.

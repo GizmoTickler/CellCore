@@ -10,7 +10,10 @@ export interface CellularProfilesView {
   profiles?: QuecProfileItem[];
   warnings?: string[];
   mbnProfiles?: MbnProfile[];
-  mbnAutoSel?: boolean;
+  /** `null` when the modem did not say. */
+  mbnAutoSel?: boolean | null;
+  /** Index of the profile the gateway keeps this SIM on. */
+  profileInUse?: number | null;
 }
 
 /** Every field `POST /api/v1/cellular/profiles` stores. The route replaces the whole record. */

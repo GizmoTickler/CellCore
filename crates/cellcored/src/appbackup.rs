@@ -185,6 +185,9 @@ pub struct Profile {
     pub name: String,
     /// Empty unless the bundle includes identifiers.
     pub iccid: String,
+    /// The profile is for whatever SIM is in, not one whose number was left out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub any_sim: bool,
     pub imei: String,
     pub apn: String,
     pub pdp_type: String,
@@ -801,12 +804,25 @@ pub async fn collect_with_secrets(
     let ttl_on = Path::new(&crate::paths::p("/etc/firewall.user.ttl")).exists();
     let du = app.data_usage.read().await.clone();
     let recipient = fs::read_to_string(crate::paths::p(RECIPIENT_PATH)).unwrap_or_default().trim().to_string();
+    let mut names: Vec<String> = Vec::new();
     let profiles = list_profiles()
         .await
         .into_iter()
         .take(MAX_PROFILES)
         .map(|p| Profile {
-            name: p.name,
+            // A restore finds profiles by name, so older ones that share a name get a number.
+            name: {
+                let taken = |n: &str, names: &[String]| names.iter().any(|x| x.eq_ignore_ascii_case(n));
+                let mut name = p.name.clone();
+                let mut n = 2;
+                while taken(&name, &names) {
+                    name = format!("{} ({n})", p.name);
+                    n += 1;
+                }
+                names.push(name.clone());
+                name
+            },
+            any_sim: p.iccid.is_empty(),
             iccid: if include_identifiers { p.iccid } else { String::new() },
             imei: if include_identifiers { p.imei } else { String::new() },
             apn: p.apn,
@@ -1043,7 +1059,20 @@ pub fn preview(current: &Bundle, wanted: &Bundle) -> Vec<ItemPreview> {
         .map(|item| {
             let want = item_value(wanted, item);
             let cur = item_value(current, item).unwrap_or(Value::Null);
-            let changes = want.as_ref().map(|w| diff(&cur, w)).unwrap_or_default();
+            let mut changes = want.as_ref().map(|w| diff(&cur, w)).unwrap_or_default();
+            match item {
+                // A restore adds and updates profiles; it never deletes one.
+                Item::Profiles => changes.retain(|c| {
+                    !current.profiles.iter().any(|p| {
+                        c.field.strip_prefix(p.name.as_str()).is_some_and(|rest| rest.starts_with('.'))
+                            && !wanted.profiles.iter().any(|w| w.name.eq_ignore_ascii_case(&p.name))
+                    })
+                }),
+                Item::Maintenance if wanted.maintenance.alert_recipient.is_empty() => {
+                    changes.retain(|c| c.field != "alertRecipient");
+                }
+                _ => {}
+            }
             let mut note = None;
             let mut applicable = want.is_some();
             if want.is_none() {
@@ -1065,7 +1094,7 @@ pub fn preview(current: &Bundle, wanted: &Bundle) -> Vec<ItemPreview> {
                 let unmatched = wanted
                     .profiles
                     .iter()
-                    .filter(|p| p.iccid.is_empty() && !current.profiles.iter().any(|c| c.name.eq_ignore_ascii_case(&p.name)))
+                    .filter(|p| p.iccid.is_empty() && !p.any_sim && !current.profiles.iter().any(|c| c.name.eq_ignore_ascii_case(&p.name)))
                     .count();
                 if unmatched > 0 {
                     note = Some(format!(
@@ -1074,8 +1103,21 @@ pub fn preview(current: &Bundle, wanted: &Bundle) -> Vec<ItemPreview> {
                 }
                 applicable = !wanted.profiles.is_empty();
             }
+            if item == Item::Wireguard
+                && let Some(wg) = &wanted.wireguard
+            {
+                let known = |id: &str| current.wireguard.as_ref().is_some_and(|c| c.tunnels.iter().any(|t| t.id == id));
+                let new_keys: Vec<&str> =
+                    wg.tunnels.iter().filter(|t| t.private_key.is_empty() && !known(&t.id)).map(|t| t.id.as_str()).collect();
+                if !new_keys.is_empty() {
+                    note = Some(format!(
+                        "The file holds no key for {}: it gets a new one, and the other side must be given the new public key",
+                        new_keys.join(", ")
+                    ));
+                }
+            }
             if item == Item::Maintenance && wanted.maintenance.smtp_configured && !current.maintenance.smtp_configured {
-                note = Some("The SMTP password is never exported: re-enter it under Maintenance to send alerts".into());
+                note = Some("The SMTP password is never exported: enter it again under Alerts to send mail".into());
             }
             ItemPreview {
                 id: item.id(),
@@ -1333,7 +1375,9 @@ impl Applier for HandlerApplier {
                 let (mut done, mut skipped) = (0, 0);
                 for p in &b.profiles {
                     let found = existing.iter().find(|e| e.name.eq_ignore_ascii_case(&p.name));
-                    let (iccid, imei) = if p.iccid.is_empty() {
+                    let (iccid, imei) = if p.any_sim {
+                        (String::new(), if p.imei.is_empty() { found.map(|e| e.imei.clone()).unwrap_or_default() } else { p.imei.clone() })
+                    } else if p.iccid.is_empty() {
                         match found {
                             Some(e) => (e.iccid.clone(), if p.imei.is_empty() { e.imei.clone() } else { p.imei.clone() }),
                             None => {
@@ -1838,6 +1882,7 @@ pub mod tests {
             profiles: vec![Profile {
                 name: "T-Mobile".into(),
                 iccid: String::new(),
+                any_sim: false,
                 imei: String::new(),
                 apn: "fast.t-mobile.com".into(),
                 pdp_type: "IPV4V6".into(),

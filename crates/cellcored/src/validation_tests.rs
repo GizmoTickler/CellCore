@@ -816,8 +816,11 @@ async fn profile_names_and_network_types_accept_benign_text() {
 async fn profile_bands_and_ttl_are_strict() {
     let (t, m, sbx) = setup_modem("prof-num", Radio::new("2", "41", "41", "AUTO", 0)).await;
     sbx.seed_profiles(&profile0());
+    // a name of its own each time, so that only the value under test decides
+    let count = std::cell::Cell::new(0);
     let base = |k: &str, v: &str| {
-        let mut b = json!({ "name": "x", "iccid": ICCID, "apn": "a" });
+        count.set(count.get() + 1);
+        let mut b = json!({ "name": format!("x{}", count.get()), "iccid": ICCID, "apn": "a" });
         b[k] = json!(v);
         b
     };
@@ -1379,17 +1382,23 @@ async fn legacy_profile_values_are_normalised_on_read() {
 async fn new_network_types_are_canonical() {
     let (t, sbx) = setup_sandboxed("prof-net", None).await;
     sbx.seed_profiles(&profile0());
-    for (net, stored) in [("AUTO", "AUTO"), ("lte", "LTE"), ("Nr5g", "NR5G"), ("lte:nr5g", "LTE:NR5G"), ("NR5G:LTE", "NR5G:LTE"), ("", "")] {
-        let (s, v) = post(&t, "/api/v1/cellular/profiles", json!({ "name": "x", "iccid": ICCID, "apn": "a", "networkType": net })).await;
+    for (n, (net, stored)) in [("AUTO", "AUTO"), ("lte", "LTE"), ("Nr5g", "NR5G"), ("lte:nr5g", "LTE:NR5G"), ("NR5G:LTE", "NR5G:LTE"), ("", "")].into_iter().enumerate() {
+        let (s, v) = post(&t, "/api/v1/cellular/profiles", json!({ "name": format!("x{n}"), "iccid": ICCID, "apn": "a", "networkType": net })).await;
         assert_eq!(s, StatusCode::OK, "{net:?}: {v}");
         let items = sbx.read_profiles();
         let last = items.last().expect("saved profile");
         assert_eq!(last["network_type"], stored, "{net:?}: {last}");
     }
     for net in ["WCDMA:LTE", "GSM", "LTE:LTE", "LTE:", ":NR5G", "AUTO:LTE", "5G", "LTE1"] {
-        let (s, v) = post(&t, "/api/v1/cellular/profiles", json!({ "name": "x", "iccid": ICCID, "apn": "a", "networkType": net })).await;
+        let (s, v) = post(&t, "/api/v1/cellular/profiles", json!({ "name": "refused", "iccid": ICCID, "apn": "a", "networkType": net })).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{net:?}: {v}");
     }
+    // backups find a profile by its name, so there is one of each; an edit may keep its own
+    let (s, v) = post(&t, "/api/v1/cellular/profiles", json!({ "name": "X0", "iccid": ICCID, "apn": "a" })).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["error"].as_str().unwrap_or_default().contains("already a profile named"), "{v}");
+    let (s, v) = post(&t, "/api/v1/cellular/profiles", json!({ "index": 0, "name": "TMO", "iccid": ICCID, "apn": "fast.t-mobile.com" })).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
     // editing a profile to a legacy value it does not already hold is new input
     let (s, v) = post(&t, "/api/v1/cellular/profiles", json!({ "index": 0, "name": "TMO", "iccid": ICCID, "apn": "fast.t-mobile.com", "networkType": "WCDMA:LTE" })).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");

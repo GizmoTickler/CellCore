@@ -20,8 +20,13 @@
 - **Cloudflare Tunnel "Start"** is refused without a token, and reports a program that stops right away.
 - **Two-step verification:** a mistyped code is asked for again.
 - **Security checks** look at the WARP, WireGuard and tunnel secrets where they are, "Fix" also covers SSH host keys, and kernel settings that are lost at the next restart count as a warning.
+- **APN:** "Use this APN now" reconnects the data session, which is when a new APN counts, and says so when the session uses another modem profile. The list marks the profile used for this SIM. Two profiles cannot share a name.
+- **LinkWatch:** with few recovery attempts set, the slow tries go on to the later steps, SIM failover included. The return to the preferred SIM happens only with SIM failover on, so a SIM chosen by hand stays. The page warns when nothing would be recovered.
+- **Scheduled restart put off by a failover:** shown on the Failover page, and dropped when the schedule is turned off.
+- **Latency history:** 1 hour, 12 hours and 24 hours show the whole time they name.
+- **Smaller ones:** messages the network delivers directly can be deleted, clearing data usage allows its warnings again, a radio that does not come back after an IMEI change is reported, and a modem that does not answer is no longer shown as an empty list.
 - **Certificates:** an alert when renewal fails, once a day, and when a certificate that is not renewed has 14 days left (event `certificate`). A changed account address reaches the certificate authority, optional DNS values can be removed (`removeDnsCredentials`), and "Remove certificate" says what it does.
-- **Backup:** includes alert choices, failover detection, usage warnings, host name, time zone and time servers, and names what is left out. Webhook and ntfy addresses only together with the WireGuard keys.
+- **Backup:** includes alert choices, failover detection, usage warnings, host name, time zone and time servers, and names what is left out. Profiles for any SIM come back, and the preview lists only what a restore changes. Webhook and ntfy addresses only together with the WireGuard keys.
 - **"Apply recommended fixes":** shows what is still not right afterwards.
 - **Safe mode:** the banner says what is paused.
 - **"Antenna degraded" for a lower layer count:** only when it lasts for three readings while data flows. The network uses fewer layers whenever there is little to send, so this fired all day on a healthy link.
