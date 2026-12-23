@@ -1,5 +1,8 @@
 //! Multi-PDN 5G SA `802.1Q` VLAN Slicing (`rmnet_data*` + pure-Rust `AF_NETLINK` VLAN & FIB rules).
 //!
+//! A slice has its own carrier session, its own VLAN and its own routing table, and its devices use
+//! nothing else. [`keep_running`] brings a session back that was refused or lost.
+//!
 //! Zero external binaries (`/sbin/ip`, `/sbin/vconfig`, `/sbin/uci` are never spawned).
 //! Opt-in default `slices = []` guarantees zero changes on existing routers until an
 //! operator explicitly configures a slice.
@@ -20,7 +23,7 @@ use axum::{
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 use crate::{
     admin::{
@@ -32,12 +35,16 @@ use crate::{
     qmi::{
         QmiError, QmiIndication, SVC_WDS,
         qrtr::{self, QrtrBus, QrtrServiceClient},
-        wds::{self, StartParams, WdsRuntimeSettings},
+        wds::{self, PktConnStatus, StartParams, WdsRuntimeSettings},
     },
     state::{atomic_write, mono_ms},
 };
 
-use super::resolve_dual_stack_link_mtu;
+use super::{
+    ipv6::mask_ipv6_prefix,
+    lan_ra, resolve_dual_stack_link_mtu,
+    slice_lan::{self, SliceDevice},
+};
 
 pub const SLICES_CONFIG_PATH: &str = "/etc/cellcore/slices.json";
 pub const MAX_PDN_SLICES: usize = 4;
@@ -60,7 +67,7 @@ pub struct PdnSliceConfig {
     /// `"ipv4"` | `"ipv6"` | `"ipv4v6"`.
     #[serde(default = "default_ip_family")]
     pub ip_family: String,
-    /// QMAPv5 mux ID (`2..=8`; mux 1 is reserved for primary WAN).
+    /// QMAPv5 mux ID (`2..=8`), never the one the main connection uses.
     pub mux_id: u8,
     /// 802.1Q VLAN ID (`2..=4094`).
     pub vlan_id: u16,
@@ -115,35 +122,114 @@ pub struct PdnSliceRuntime {
     pub active: bool,
     pub last_error: Option<String>,
     pub updated_at_ms: u64,
+    /// Since the interface was created.
+    pub rx_bytes: Option<u64>,
+    pub tx_bytes: Option<u64>,
+    /// Devices that got an address from this slice's DHCP server.
+    pub devices: Vec<SliceDevice>,
 }
 
+/// A slice as it was set up; anything that differs is taken down and set up again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AppliedSlice {
-    id: String,
+    /// Without its name, which changes nothing.
+    cfg: PdnSliceConfig,
     vlan_iface: String,
     rmnet_iface: String,
-    mux_id: u8,
-    profile_index: u8,
-    ip_family: String,
     route_table: u32,
     rule_priority: u32,
-    v4_rule: bool,
-    v6_rule: bool,
 }
 
-struct SliceWdsSession {
-    mux_id: u8,
-    profile_index: u8,
-    ip_family: String,
-    v4_client: Option<Arc<QrtrServiceClient>>,
-    v4_handle: Option<u32>,
-    v6_client: Option<Arc<QrtrServiceClient>>,
-    v6_handle: Option<u32>,
+impl AppliedSlice {
+    fn wanted(idx: usize, s: &PdnSliceConfig) -> Self {
+        Self {
+            cfg: PdnSliceConfig { name: String::new(), ..s.clone() },
+            vlan_iface: slice_vlan_iface(&s.parent_iface, s.vlan_id),
+            rmnet_iface: slice_rmnet_iface(s.mux_id),
+            route_table: slice_route_table(idx),
+            rule_priority: slice_rule_priority(idx),
+        }
+    }
+
+    fn status(&self, state: &str, vlan_up: bool, last_error: Option<String>) -> PdnSliceRuntime {
+        PdnSliceRuntime {
+            id: self.cfg.id.clone(),
+            enabled: self.cfg.enabled,
+            vlan_iface: self.vlan_iface.clone(),
+            rmnet_iface: self.rmnet_iface.clone(),
+            route_table: self.route_table,
+            rule_priority: self.rule_priority,
+            vlan_up,
+            bearer_state: state.into(),
+            ipv4: None,
+            ipv6: None,
+            active: false,
+            last_error,
+            updated_at_ms: mono_ms(),
+            rx_bytes: None,
+            tx_bytes: None,
+            devices: Vec::new(),
+        }
+    }
+}
+
+/// One started call. The modem ends it once its client is gone.
+#[derive(Clone)]
+struct Call {
+    client: Arc<QrtrServiceClient>,
+    handle: u32,
+}
+
+impl Call {
+    async fn is_up(&self) -> bool {
+        if !self.client.is_alive() {
+            return false;
+        }
+        match wds::get_pkt_srvc_status(self.client.as_ref()).await {
+            Ok(s) => matches!(s.status, PktConnStatus::Connected | PktConnStatus::Suspended) && !s.reconfig_required,
+            // A busy modem is no reason to end a call.
+            Err(QmiError::Timeout) => true,
+            Err(_) => false,
+        }
+    }
+
+    async fn end(self) {
+        if self.client.is_alive() {
+            let _ = tokio::time::timeout(
+                SLICE_WDS_STOP_TIMEOUT,
+                wds::stop_network_interface(self.client.as_ref(), self.handle),
+            )
+            .await;
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct SliceSession {
+    v4: Option<Call>,
+    v6: Option<Call>,
+}
+
+impl SliceSession {
+    /// Everything that was started still runs. A family the carrier refused does not count.
+    async fn is_up(&self) -> bool {
+        let mut any = false;
+        for call in self.v4.iter().chain(self.v6.iter()) {
+            if !call.is_up().await {
+                return false;
+            }
+            any = true;
+        }
+        any
+    }
 }
 
 static APPLIED_SLICES: OnceLock<Mutex<Vec<AppliedSlice>>> = OnceLock::new();
 static RUNTIME_STATUS: OnceLock<Mutex<Vec<PdnSliceRuntime>>> = OnceLock::new();
-static SLICE_SESSIONS: OnceLock<Mutex<HashMap<String, SliceWdsSession>>> = OnceLock::new();
+static SLICE_SESSIONS: OnceLock<Mutex<HashMap<String, SliceSession>>> = OnceLock::new();
+/// One change at a time, whoever asks for it.
+static RECONCILE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static CHANGED: Notify = Notify::const_new();
 
 fn applied_slot() -> &'static Mutex<Vec<AppliedSlice>> {
     APPLIED_SLICES.get_or_init(|| Mutex::new(Vec::new()))
@@ -153,7 +239,7 @@ fn runtime_slot() -> &'static Mutex<Vec<PdnSliceRuntime>> {
     RUNTIME_STATUS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-fn sessions_slot() -> &'static Mutex<HashMap<String, SliceWdsSession>> {
+fn sessions_slot() -> &'static Mutex<HashMap<String, SliceSession>> {
     SLICE_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -185,7 +271,9 @@ pub fn save_slices_config(cfg: &PdnSlicesConfig) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(cfg)
         .map_err(|e| format!("serialize slices.json: {e}"))?;
     let path = crate::paths::p(SLICES_CONFIG_PATH);
-    atomic_write(Path::new(&path), &bytes, 0o600)
+    atomic_write(Path::new(&path), &bytes, 0o600)?;
+    CHANGED.notify_one();
+    Ok(())
 }
 
 fn validate_slug(id: &str) -> Result<(), String> {
@@ -222,7 +310,7 @@ pub fn validate_slice(s: &PdnSliceConfig) -> Result<(), String> {
     }
     if !(2..=8).contains(&s.mux_id) {
         return Err(format!(
-            "slice {}: muxId {} out of range (expected 2..=8; mux 1 is primary WAN)",
+            "slice {}: muxId {} out of range (expected 2..=8)",
             s.id, s.mux_id
         ));
     }
@@ -278,7 +366,101 @@ pub fn validate_slices_config(cfg: &PdnSlicesConfig) -> Result<(), String> {
             return Err(format!("duplicate muxId {}", s.mux_id));
         }
     }
+    let nets: Vec<(&str, Ipv4Addr, u8)> = cfg.slices.iter().filter_map(|s| lan_subnet(s).map(|(ip, p)| (s.id.as_str(), ip, p))).collect();
+    for (i, (id, ip, p)) in nets.iter().enumerate() {
+        if let Some((other, ..)) = nets[..i].iter().find(|(_, o_ip, o_p)| overlap((*ip, *p), (*o_ip, *o_p))) {
+            return Err(format!("slices {other} and {id} use the same addresses"));
+        }
+    }
     Ok(())
+}
+
+/// The address and size of the subnet a NAT slice serves.
+fn lan_subnet(s: &PdnSliceConfig) -> Option<(Ipv4Addr, u8)> {
+    (s.forwarding_mode == "nat").then(|| s.subnet_cidr.as_deref().and_then(parse_v4_cidr)).flatten()
+}
+
+fn overlap(a: (Ipv4Addr, u8), b: (Ipv4Addr, u8)) -> bool {
+    let p = a.1.min(b.1);
+    mask_ipv4_network(a.0, p) == mask_ipv4_network(b.0, p)
+}
+
+/// Why a slice cannot run next to the main connection, if so.
+fn clash_with_main(s: &PdnSliceConfig, main_mux: u8, main_iface: &str) -> Option<String> {
+    (s.mux_id == main_mux || slice_rmnet_iface(s.mux_id) == main_iface).then(|| {
+        format!("slice {}: mux ID {} belongs to the main connection; choose another", s.id, s.mux_id)
+    })
+}
+
+/// What only this gateway can tell: the main connection and the LAN are not to be touched.
+fn validate_for_this_gateway(cfg: &PdnSlicesConfig) -> Result<(), String> {
+    let main = crate::dataplane::load_config();
+    let lan = crate::dataplane::dhcp_lan::load_network_config();
+    let lan_net = lan.lan_ip.parse::<Ipv4Addr>().ok().map(|ip| (ip, lan.lan_prefix));
+    for s in cfg.slices.iter().filter(|s| s.enabled) {
+        if let Some(e) = clash_with_main(s, main.mux_id, &main.iface) {
+            return Err(e);
+        }
+        if let (Some(net), Some(lan)) = (lan_subnet(s), lan_net)
+            && overlap(net, lan)
+        {
+            return Err(format!("slice {}: its subnet is already used by the LAN", s.id));
+        }
+    }
+    Ok(())
+}
+
+/// For the main connection's settings: is this channel taken by a slice?
+pub fn slice_using(mux_id: u8, iface: &str) -> Option<String> {
+    load_slices_config()
+        .slices
+        .into_iter()
+        .find(|s| s.enabled && clash_with_main(s, mux_id, iface).is_some())
+        .map(|s| s.name)
+}
+
+/// The name of a slice that starts its session from this modem profile.
+pub(super) fn slice_with_profile(index: u8) -> Option<String> {
+    load_slices_config().slices.into_iter().find(|s| s.profile_index == index).map(|s| s.name)
+}
+
+/// A modem profile was changed: slices that use it start again with it.
+pub(super) async fn profile_changed(index: u8) {
+    let _one = RECONCILE.lock().await;
+    for s in load_slices_config().slices.iter().filter(|s| s.enabled && s.profile_index == index) {
+        stop_slice_wds_session(&s.id).await;
+    }
+    CHANGED.notify_one();
+}
+
+/// The two interfaces of a slice, for the firewall.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SliceLinks {
+    pub vlan: String,
+    pub rmnet: String,
+    pub passthrough: bool,
+}
+
+fn links_of(cfg: &PdnSlicesConfig) -> Vec<SliceLinks> {
+    let main = crate::dataplane::load_config();
+    cfg.slices
+        .iter()
+        .filter(|s| s.enabled && clash_with_main(s, main.mux_id, &main.iface).is_none())
+        .map(|s| SliceLinks {
+            vlan: slice_vlan_iface(&s.parent_iface, s.vlan_id),
+            rmnet: slice_rmnet_iface(s.mux_id),
+            passthrough: s.forwarding_mode == "ippt",
+        })
+        .collect()
+}
+
+pub fn configured_links() -> Vec<SliceLinks> {
+    links_of(&load_slices_config())
+}
+
+/// Carrier interfaces of slices that are set up, for traffic counting.
+pub fn active_rmnet_ifaces() -> Vec<String> {
+    applied_slot().lock().unwrap_or_else(|e| e.into_inner()).iter().map(|a| a.rmnet_iface.clone()).collect()
 }
 
 fn parse_v4_cidr(cidr: &str) -> Option<(Ipv4Addr, u8)> {
@@ -339,40 +521,35 @@ pub(crate) fn classify_qmi_bearer_error(err: &QmiError) -> (&'static str, String
     }
 }
 
-async fn stop_wds_session_handles(session: SliceWdsSession) {
-    if let (Some(cli), Some(hdl)) = (session.v4_client, session.v4_handle)
-        && cli.is_alive()
-    {
-        let _ = tokio::time::timeout(
-            SLICE_WDS_STOP_TIMEOUT,
-            wds::stop_network_interface(cli.as_ref(), hdl),
-        )
-        .await;
-    }
-    if let (Some(cli), Some(hdl)) = (session.v6_client, session.v6_handle)
-        && cli.is_alive()
-    {
-        let _ = tokio::time::timeout(
-            SLICE_WDS_STOP_TIMEOUT,
-            wds::stop_network_interface(cli.as_ref(), hdl),
-        )
-        .await;
-    }
-}
-
 async fn stop_slice_wds_session(id: &str) {
     let removed = sessions_slot()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(id);
-    if let Some(sess) = removed {
-        stop_wds_session_handles(sess).await;
+    if let Some(SliceSession { v4, v6 }) = removed {
+        for call in v4.into_iter().chain(v6) {
+            call.end().await;
+        }
     }
+}
+
+fn wants_v4(s: &PdnSliceConfig) -> bool {
+    matches!(s.ip_family.as_str(), "ipv4" | "ipv4v6")
+}
+
+fn wants_v6(s: &PdnSliceConfig) -> bool {
+    matches!(s.ip_family.as_str(), "ipv6" | "ipv4v6")
+}
+
+/// Our address on the VLAN of a passthrough slice: the device's way out, seen by nobody else.
+fn passthrough_gateway(vlan_id: u16) -> Ipv4Addr {
+    let [hi, lo] = vlan_id.to_be_bytes();
+    Ipv4Addr::new(169, 254, 100 + hi, lo)
 }
 
 fn teardown_applied_slice_netlink(a: &AppliedSlice) {
     let _ = netlink::flush_table_routes(a.route_table);
-    if a.v4_rule {
+    if wants_v4(&a.cfg) {
         let _ = netlink::del_iif_rule(
             libc::AF_INET as u8,
             &a.vlan_iface,
@@ -380,7 +557,7 @@ fn teardown_applied_slice_netlink(a: &AppliedSlice) {
             a.rule_priority,
         );
     }
-    if a.v6_rule {
+    if wants_v6(&a.cfg) {
         let _ = netlink::del_iif_rule(
             libc::AF_INET6 as u8,
             &a.vlan_iface,
@@ -390,19 +567,14 @@ fn teardown_applied_slice_netlink(a: &AppliedSlice) {
     }
     let _ = netlink::delete_link_by_name(&a.vlan_iface);
     if let Ok(links) = netlink::list_links()
-        && let Some(rl) = netlink::resolve_rmnet_link(&links, &a.rmnet_iface, a.mux_id)
+        && let Some(rl) = netlink::resolve_rmnet_link(&links, &a.rmnet_iface, a.cfg.mux_id)
     {
         let _ = netlink::flush_iface_addrs(&rl.name, rl.ifindex, None);
     }
 }
 
-fn setup_slice_links_blocking(
-    s: &PdnSliceConfig,
-    vlan_iface: &str,
-    rmnet_iface: &str,
-    route_table: u32,
-    rule_priority: u32,
-) -> Result<AppliedSlice, String> {
+fn setup_slice_links_blocking(a: &AppliedSlice) -> Result<(), String> {
+    let AppliedSlice { cfg: s, vlan_iface, rmnet_iface, route_table, rule_priority } = a;
     let links = netlink::list_links()?;
     let parent_link = links
         .iter()
@@ -416,21 +588,18 @@ fn setup_slice_links_blocking(
     let vlan_link = netlink::create_vlan_link(parent_link.ifindex, vlan_iface, s.vlan_id)?;
     netlink::set_virtual_link_up(vlan_iface, vlan_link.ifindex, true)?;
 
-    if s.forwarding_mode == "nat"
-        && let Some(ref cidr) = s.subnet_cidr
-        && !cidr.trim().is_empty()
-        && let Some((ip, plen)) = parse_v4_cidr(cidr)
-    {
+    if let Some((ip, plen)) = lan_subnet(s) {
         netlink::replace_virtual_addr(vlan_iface, vlan_link.ifindex, IpAddr::V4(ip), plen)?;
+    } else if s.forwarding_mode == "ippt" {
+        let ip = passthrough_gateway(s.vlan_id);
+        netlink::replace_virtual_addr(vlan_iface, vlan_link.ifindex, IpAddr::V4(ip), 32)?;
     }
 
-    let v4_rule = matches!(s.ip_family.as_str(), "ipv4" | "ipv4v6");
-    let v6_rule = matches!(s.ip_family.as_str(), "ipv6" | "ipv4v6");
-    if v4_rule {
-        netlink::add_iif_rule(libc::AF_INET as u8, vlan_iface, route_table, rule_priority)?;
+    if wants_v4(s) {
+        netlink::add_iif_rule(libc::AF_INET as u8, vlan_iface, *route_table, *rule_priority)?;
     }
-    if v6_rule {
-        netlink::add_iif_rule(libc::AF_INET6 as u8, vlan_iface, route_table, rule_priority)?;
+    if wants_v6(s) {
+        netlink::add_iif_rule(libc::AF_INET6 as u8, vlan_iface, *route_table, *rule_priority)?;
     }
 
     // Ensure the QMAP child rmnet link (`rmnet_data{mux_id - 1}`) exists on `rmnet_ipa0` and is UP.
@@ -444,18 +613,7 @@ fn setup_slice_links_blocking(
         let _ = netlink::set_link_up(&created_link.name, created_link.ifindex, true);
     }
 
-    Ok(AppliedSlice {
-        id: s.id.clone(),
-        vlan_iface: vlan_iface.to_string(),
-        rmnet_iface: rmnet_iface.to_string(),
-        mux_id: s.mux_id,
-        profile_index: s.profile_index,
-        ip_family: s.ip_family.clone(),
-        route_table,
-        rule_priority,
-        v4_rule,
-        v6_rule,
-    })
+    Ok(())
 }
 
 async fn start_slice_wds_family(
@@ -492,126 +650,106 @@ async fn start_slice_wds_family(
     Ok((cli, handle, rt))
 }
 
+/// What the carrier gave, and why a family that was asked for is missing.
+#[derive(Default)]
+struct Bearer {
+    v4: Option<WdsRuntimeSettings>,
+    v6: Option<WdsRuntimeSettings>,
+    missing: Option<String>,
+}
+
+/// Start what is not running yet; a call that is up is left alone.
 async fn ensure_slice_wds_bearer(
     s: &PdnSliceConfig,
     ep_type: u32,
     ep_iface_id: u32,
-) -> Result<(Option<WdsRuntimeSettings>, Option<WdsRuntimeSettings>), (&'static str, String)> {
-    let wants_v4 = matches!(s.ip_family.as_str(), "ipv4" | "ipv4v6");
-    let wants_v6 = matches!(s.ip_family.as_str(), "ipv6" | "ipv4v6");
-
-    // Reuse an already-connected live session for this slice if parameters match.
-    let existing = {
-        let g = sessions_slot().lock().unwrap_or_else(|e| e.into_inner());
-        match g.get(&s.id) {
-            Some(sess)
-                if sess.mux_id == s.mux_id
-                    && sess.profile_index == s.profile_index
-                    && sess.ip_family == s.ip_family =>
-            {
-                let v4_ok = !wants_v4
-                    || sess.v4_client.as_ref().is_some_and(|c| c.is_alive())
-                        && sess.v4_handle.is_some();
-                let v6_ok = !wants_v6
-                    || sess.v6_client.as_ref().is_some_and(|c| c.is_alive())
-                        && sess.v6_handle.is_some();
-                if v4_ok && v6_ok {
-                    Some((sess.v4_client.clone(), sess.v6_client.clone()))
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
-    };
-
-    if let Some((v4_cli, v6_cli)) = existing {
-        let v4_rt = match v4_cli {
-            Some(ref c) => wds::get_runtime_settings(c.as_ref()).await.ok(),
-            None => None,
-        };
-        let v6_rt = match v6_cli {
-            Some(ref c) => wds::get_runtime_settings(c.as_ref()).await.ok(),
-            None => None,
-        };
-        if v4_rt.is_some() || v6_rt.is_some() {
-            return Ok((v4_rt, v6_rt));
-        }
-        // Session went stale; tear it down before bringing up a fresh one.
-        stop_slice_wds_session(&s.id).await;
-    } else {
-        stop_slice_wds_session(&s.id).await;
-    }
-
+) -> Result<Bearer, (&'static str, String)> {
+    let mut session = sessions_slot().lock().unwrap_or_else(|e| e.into_inner()).remove(&s.id).unwrap_or_default();
     let bus = qrtr::shared_bus().map_err(|e| classify_qmi_bearer_error(&e))?;
-
-    type WdsStartResult = Result<(Arc<QrtrServiceClient>, u32, WdsRuntimeSettings), QmiError>;
-    let mut v4_res: Option<WdsStartResult> = None;
-    let mut v6_res: Option<WdsStartResult> = None;
-
-    if wants_v4 {
-        v4_res = Some(
-            start_slice_wds_family(&bus, ep_type, ep_iface_id, s.mux_id, s.profile_index, 4).await,
-        );
-    }
-    if wants_v6 {
-        v6_res = Some(
-            start_slice_wds_family(&bus, ep_type, ep_iface_id, s.mux_id, s.profile_index, 6).await,
-        );
-    }
-
-    let mut sess = SliceWdsSession {
-        mux_id: s.mux_id,
-        profile_index: s.profile_index,
-        ip_family: s.ip_family.clone(),
-        v4_client: None,
-        v4_handle: None,
-        v6_client: None,
-        v6_handle: None,
-    };
-    let mut v4_rt = None;
-    let mut v6_rt = None;
+    let mut out = Bearer::default();
     let mut first_err: Option<QmiError> = None;
 
-    if let Some(r) = v4_res {
-        match r {
-            Ok((cli, hdl, rt)) => {
-                sess.v4_client = Some(cli);
-                sess.v4_handle = Some(hdl);
-                v4_rt = Some(rt);
+    for (family, wanted) in [(4u8, wants_v4(s)), (6, wants_v6(s))] {
+        if !wanted {
+            continue;
+        }
+        let call = if family == 4 { &mut session.v4 } else { &mut session.v6 };
+        let mut settings = None;
+        if let Some(c) = call.as_ref()
+            && c.is_up().await
+        {
+            settings = wds::get_runtime_settings(c.client.as_ref()).await.ok();
+        }
+        if settings.is_none() {
+            if let Some(old) = call.take() {
+                old.end().await;
             }
-            Err(e) => {
-                if first_err.is_none() {
-                    first_err = Some(e);
+            match start_slice_wds_family(&bus, ep_type, ep_iface_id, s.mux_id, s.profile_index, family).await {
+                Ok((client, handle, rt)) => {
+                    *call = Some(Call { client, handle });
+                    settings = Some(rt);
+                }
+                Err(e) => {
+                    out.missing.get_or_insert_with(|| format!("The carrier gave no IPv{family} address: {e}"));
+                    first_err.get_or_insert(e);
                 }
             }
         }
-    }
-    if let Some(r) = v6_res {
-        match r {
-            Ok((cli, hdl, rt)) => {
-                sess.v6_client = Some(cli);
-                sess.v6_handle = Some(hdl);
-                v6_rt = Some(rt);
-            }
-            Err(e) => {
-                if first_err.is_none() {
-                    first_err = Some(e);
-                }
-            }
-        }
+        if family == 4 { out.v4 = settings } else { out.v6 = settings }
     }
 
-    if v4_rt.is_some() || v6_rt.is_some() {
-        sessions_slot()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(s.id.clone(), sess);
-        Ok((v4_rt, v6_rt))
+    if out.v4.is_some() || out.v6.is_some() {
+        sessions_slot().lock().unwrap_or_else(|e| e.into_inner()).insert(s.id.clone(), session);
+        Ok(out)
     } else {
         let err = first_err.unwrap_or_else(|| QmiError::Io("WDS bearer failed to connect".into()));
         Err(classify_qmi_bearer_error(&err))
     }
+}
+
+/// The carrier's address goes to the device on the VLAN, for packets from anywhere. An address from
+/// before is taken away.
+fn route_passthrough_address(vlan_iface: &str, vlan_ifindex: i32, ip: Option<Ipv4Addr>) -> Result<(), String> {
+    for old in netlink::list_routes(Some(netlink::TABLE_MAIN))? {
+        if old.oif == Some(vlan_ifindex)
+            && old.family == libc::AF_INET as u8
+            && old.dst_len == 32
+            && let Some(dst) = old.dst.split('/').next().and_then(|d| d.parse::<Ipv4Addr>().ok())
+            && Some(dst) != ip
+        {
+            let _ = netlink::del_static_route_v4(dst, 32, None, Some(vlan_ifindex), netlink::TABLE_MAIN, None);
+        }
+    }
+    match ip {
+        Some(ip) => netlink::replace_host_route_v4_in_table(vlan_iface, ip, netlink::TABLE_MAIN),
+        None => Ok(()),
+    }
+}
+
+/// What devices on the slice are given.
+fn lan_side(s: &PdnSliceConfig, b: &Bearer) -> (Option<slice_lan::Dhcp>, Option<lan_ra::Announcement>) {
+    let passthrough = s.forwarding_mode == "ippt";
+    let v4 = b.v4.as_ref();
+    let dns = |list: [Option<&String>; 2]| list.into_iter().flatten().filter_map(|d| d.parse::<Ipv4Addr>().ok()).collect();
+    let dhcp = if passthrough { Some((passthrough_gateway(s.vlan_id), 32)) } else { lan_subnet(s) }
+        .filter(|_| wants_v4(s))
+        .map(|(ip, prefix)| slice_lan::Dhcp {
+            ip,
+            prefix,
+            passthrough: passthrough
+                .then(|| s.ippt_mac.as_deref().map(str::trim).filter(|m| !m.is_empty()).map(str::to_string)),
+            carrier_ip: v4.and_then(|r| r.ipv4_addr.as_deref()?.parse().ok()),
+            dns: v4.map(|r| dns([r.ipv4_dns1.as_ref(), r.ipv4_dns2.as_ref()])).unwrap_or_default(),
+        });
+    let ra = b.v6.as_ref().and_then(|r| {
+        let ip: Ipv6Addr = r.ipv6_addr.as_deref()?.parse().ok()?;
+        Some(lan_ra::Announcement {
+            prefix: mask_ipv6_prefix(ip, 64),
+            rdnss: [&r.ipv6_dns1, &r.ipv6_dns2].into_iter().flatten().filter_map(|d| d.parse().ok()).collect(),
+            mtu: r.mtu.filter(|m| (1280..=1500).contains(m)).unwrap_or(1428),
+        })
+    });
+    (dhcp, ra)
 }
 
 fn program_slice_bearer_routes_blocking(
@@ -674,6 +812,7 @@ fn program_slice_bearer_routes_blocking(
                 mtu4,
             )?;
             netlink::replace_host_route_v4_in_table(vlan_iface, v4_ip, route_table)?;
+            route_passthrough_address(vlan_iface, vlan_link.ifindex, Some(v4_ip))?;
             netlink::set_proxy_arp(vlan_iface, true)?;
             if let Some(ref mac_raw) = s.ippt_mac
                 && let Some(mac) = parse_mac_bytes(mac_raw)
@@ -758,219 +897,121 @@ fn program_slice_bearer_routes_blocking(
     Ok((ipv4_out, ipv6_out))
 }
 
+fn vlan_exists(a: &AppliedSlice) -> bool {
+    Path::new(&crate::paths::p(&format!("/sys/class/net/{}", a.vlan_iface))).exists()
+}
+
+/// A slice that runs as it should, with its status from when it was set up.
+async fn running_status(a: &AppliedSlice) -> Option<PdnSliceRuntime> {
+    let same = applied_slot().lock().unwrap_or_else(|e| e.into_inner()).contains(a);
+    if !same || !vlan_exists(a) {
+        return None;
+    }
+    let status = {
+        let g = runtime_slot().lock().unwrap_or_else(|e| e.into_inner());
+        g.iter().find(|r| r.id == a.cfg.id && r.active).cloned()
+    }?;
+    let session = sessions_slot().lock().unwrap_or_else(|e| e.into_inner()).get(&a.cfg.id).cloned()?;
+    session.is_up().await.then_some(status)
+}
+
+/// Set up one slice: VLAN and rules, carrier session, routes, addresses for its devices.
+async fn bring_up(a: &AppliedSlice, ep_type: u32, ep_iface_id: u32) -> (bool, PdnSliceRuntime) {
+    let links = a.clone();
+    let linked = tokio::task::spawn_blocking(move || setup_slice_links_blocking(&links))
+        .await
+        .unwrap_or_else(|e| Err(format!("setup_slice_links task panicked: {e}")));
+    if let Err(e) = linked {
+        return (false, a.status("error", false, Some(e)));
+    }
+    let bearer = match ensure_slice_wds_bearer(&a.cfg, ep_type, ep_iface_id).await {
+        Ok(b) => b,
+        Err((state, msg)) => {
+            // No route out while there is no session.
+            let table = a.route_table;
+            let _ = tokio::task::spawn_blocking(move || netlink::flush_table_routes(table)).await;
+            // Devices keep the address they have; it works again once the session is back.
+            slice_lan::serve_if_new(&a.cfg.id, &a.vlan_iface, lan_side(&a.cfg, &Bearer::default()).0);
+            return (true, a.status(state, true, Some(msg)));
+        }
+    };
+    let (dhcp, ra) = lan_side(&a.cfg, &bearer);
+    let missing = bearer.missing.clone();
+    let c = a.clone();
+    let routed = tokio::task::spawn_blocking(move || {
+        program_slice_bearer_routes_blocking(
+            &c.cfg,
+            &c.vlan_iface,
+            &c.rmnet_iface,
+            c.route_table,
+            bearer.v4.as_ref(),
+            bearer.v6.as_ref(),
+        )
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("program_slice_bearer_routes task panicked: {e}")));
+    let status = match routed {
+        Ok((None, None)) => a.status("error", true, Some("The carrier's answer held no address".into())),
+        Ok((ipv4, ipv6)) => {
+            slice_lan::serve(&a.cfg.id, &a.vlan_iface, dhcp, ra);
+            PdnSliceRuntime { ipv4, ipv6, active: true, ..a.status("connected", true, missing) }
+        }
+        Err(e) => a.status("error", true, Some(e)),
+    };
+    (true, status)
+}
+
 /// Reconcile Multi-PDN VLAN links, FIB policy rules, secondary QMI WDS bearers,
-/// and dedicated per-slice routing tables (`260..=263`) against `cfg`.
+/// and dedicated per-slice routing tables (`260..=263`) against `cfg`. Slices that run are not
+/// touched.
 pub async fn reconcile_slices(cfg: &PdnSlicesConfig) -> Result<Vec<PdnSliceRuntime>, String> {
     validate_slices_config(cfg)?;
-    let desired: Vec<AppliedSlice> = cfg
+    let _one = RECONCILE.lock().await;
+    let main = crate::dataplane::load_config();
+    let wanted: Vec<(AppliedSlice, Option<String>)> = cfg
         .slices
         .iter()
         .enumerate()
-        .filter(|(_, s)| s.enabled)
-        .map(|(idx, s)| AppliedSlice {
-            id: s.id.clone(),
-            vlan_iface: slice_vlan_iface(&s.parent_iface, s.vlan_id),
-            rmnet_iface: slice_rmnet_iface(s.mux_id),
-            mux_id: s.mux_id,
-            profile_index: s.profile_index,
-            ip_family: s.ip_family.clone(),
-            route_table: slice_route_table(idx),
-            rule_priority: slice_rule_priority(idx),
-            v4_rule: matches!(s.ip_family.as_str(), "ipv4" | "ipv4v6"),
-            v6_rule: matches!(s.ip_family.as_str(), "ipv6" | "ipv4v6"),
-        })
+        .map(|(idx, s)| (AppliedSlice::wanted(idx, s), clash_with_main(s, main.mux_id, &main.iface)))
         .collect();
+    let keep = |a: &AppliedSlice| wanted.iter().any(|(w, clash)| w == a && w.cfg.enabled && clash.is_none());
 
-    // 1. Tear down any previously managed slices that were removed, disabled, or modified.
-    let to_teardown: Vec<AppliedSlice> = {
+    // 1. Take down what was removed, switched off or changed.
+    let stale: Vec<AppliedSlice> = {
         let mut prev = applied_slot().lock().unwrap_or_else(|e| e.into_inner());
-        let mut stale = Vec::new();
-        for old in prev.iter() {
-            if !desired.iter().any(|d| d == old) {
-                stale.push(old.clone());
-            }
-        }
-        prev.retain(|old| desired.iter().any(|d| d == old));
+        let (kept, stale) = std::mem::take(&mut *prev).into_iter().partition(|a| keep(a));
+        *prev = kept;
         stale
     };
-    for old in &to_teardown {
-        stop_slice_wds_session(&old.id).await;
+    for old in &stale {
+        slice_lan::stop(&old.cfg.id).await;
+        stop_slice_wds_session(&old.cfg.id).await;
     }
-    if !to_teardown.is_empty() {
-        let stale_netlink = to_teardown;
-        let _ = tokio::task::spawn_blocking(move || {
-            for old in &stale_netlink {
-                teardown_applied_slice_netlink(old);
+    if !stale.is_empty() {
+        let _ = tokio::task::spawn_blocking(move || stale.iter().for_each(teardown_applied_slice_netlink)).await;
+    }
+
+    // 2. Set up the rest.
+    let mut statuses = Vec::with_capacity(wanted.len());
+    for (a, clash) in &wanted {
+        let status = if !a.cfg.enabled {
+            a.status("disabled", false, None)
+        } else if let Some(e) = clash {
+            a.status("error", false, Some(e.clone()))
+        } else if let Some(running) = running_status(a).await {
+            running
+        } else {
+            let (linked, status) = bring_up(a, main.ep_type, main.ep_iface_id).await;
+            let mut applied = applied_slot().lock().unwrap_or_else(|e| e.into_inner());
+            if linked && !applied.contains(a) {
+                applied.push(a.clone());
             }
-        })
-        .await;
-    }
-
-    // Stop any orphaned WDS sessions whose slice ID is no longer enabled.
-    let enabled_ids: HashSet<&str> = desired.iter().map(|d| d.id.as_str()).collect();
-    let orphan_ids: Vec<String> = sessions_slot()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .keys()
-        .filter(|id| !enabled_ids.contains(id.as_str()))
-        .cloned()
-        .collect();
-    for oid in orphan_ids {
-        stop_slice_wds_session(&oid).await;
-    }
-
-    let dp_cfg = crate::dataplane::load_config();
-    let mut statuses = Vec::with_capacity(cfg.slices.len());
-    let mut new_applied = Vec::new();
-    let now = mono_ms();
-
-    // 2. Reconcile each slice: VLAN + iif rules + QMAP rmnet link -> QMI WDS -> table 260..263.
-    for (idx, s) in cfg.slices.iter().enumerate() {
-        let vlan_iface = slice_vlan_iface(&s.parent_iface, s.vlan_id);
-        let rmnet_iface = slice_rmnet_iface(s.mux_id);
-        let route_table = slice_route_table(idx);
-        let rule_priority = slice_rule_priority(idx);
-
-        if !s.enabled {
-            statuses.push(PdnSliceRuntime {
-                id: s.id.clone(),
-                enabled: false,
-                vlan_iface,
-                rmnet_iface,
-                route_table,
-                rule_priority,
-                vlan_up: false,
-                bearer_state: "disabled".into(),
-                ipv4: None,
-                ipv6: None,
-                active: false,
-                last_error: None,
-                updated_at_ms: now,
-            });
-            continue;
-        }
-
-        let s_clone = s.clone();
-        let vlan_c = vlan_iface.clone();
-        let rmnet_c = rmnet_iface.clone();
-        let link_res = tokio::task::spawn_blocking(move || {
-            setup_slice_links_blocking(&s_clone, &vlan_c, &rmnet_c, route_table, rule_priority)
-        })
-        .await
-        .map_err(|e| format!("setup_slice_links task panicked: {e}"))?;
-
-        let applied = match link_res {
-            Ok(app) => app,
-            Err(e) => {
-                statuses.push(PdnSliceRuntime {
-                    id: s.id.clone(),
-                    enabled: true,
-                    vlan_iface,
-                    rmnet_iface,
-                    route_table,
-                    rule_priority,
-                    vlan_up: false,
-                    bearer_state: "error".into(),
-                    ipv4: None,
-                    ipv6: None,
-                    active: false,
-                    last_error: Some(e),
-                    updated_at_ms: now,
-                });
-                continue;
-            }
+            status
         };
-        new_applied.push(applied);
-
-        match ensure_slice_wds_bearer(s, dp_cfg.ep_type, dp_cfg.ep_iface_id).await {
-            Ok((v4_rt, v6_rt)) => {
-                let s_rt = s.clone();
-                let vlan_rt = vlan_iface.clone();
-                let rmnet_rt = rmnet_iface.clone();
-                let route_res = tokio::task::spawn_blocking(move || {
-                    program_slice_bearer_routes_blocking(
-                        &s_rt,
-                        &vlan_rt,
-                        &rmnet_rt,
-                        route_table,
-                        v4_rt.as_ref(),
-                        v6_rt.as_ref(),
-                    )
-                })
-                .await
-                .map_err(|e| format!("program_slice_bearer_routes task panicked: {e}"))?;
-
-                match route_res {
-                    Ok((ipv4, ipv6)) => {
-                        let bearer_connected = ipv4.is_some() || ipv6.is_some();
-                        statuses.push(PdnSliceRuntime {
-                            id: s.id.clone(),
-                            enabled: true,
-                            vlan_iface,
-                            rmnet_iface,
-                            route_table,
-                            rule_priority,
-                            vlan_up: true,
-                            bearer_state: if bearer_connected {
-                                "connected".into()
-                            } else {
-                                "error".into()
-                            },
-                            ipv4,
-                            ipv6,
-                            active: bearer_connected,
-                            last_error: if bearer_connected {
-                                None
-                            } else {
-                                Some("WDS runtime settings returned no IPv4 or IPv6 address".into())
-                            },
-                            updated_at_ms: mono_ms(),
-                        });
-                    }
-                    Err(e) => {
-                        statuses.push(PdnSliceRuntime {
-                            id: s.id.clone(),
-                            enabled: true,
-                            vlan_iface,
-                            rmnet_iface,
-                            route_table,
-                            rule_priority,
-                            vlan_up: true,
-                            bearer_state: "error".into(),
-                            ipv4: None,
-                            ipv6: None,
-                            active: false,
-                            last_error: Some(e),
-                            updated_at_ms: mono_ms(),
-                        });
-                    }
-                }
-            }
-            Err((state_str, err_msg)) => {
-                // Ensure no stale routes remain in table `260 + idx` when no WAN bearer is up.
-                let _ = tokio::task::spawn_blocking(move || netlink::flush_table_routes(route_table)).await;
-                statuses.push(PdnSliceRuntime {
-                    id: s.id.clone(),
-                    enabled: true,
-                    vlan_iface,
-                    rmnet_iface,
-                    route_table,
-                    rule_priority,
-                    vlan_up: true,
-                    bearer_state: state_str.into(),
-                    ipv4: None,
-                    ipv6: None,
-                    active: false,
-                    last_error: Some(err_msg),
-                    updated_at_ms: mono_ms(),
-                });
-            }
-        }
+        statuses.push(status);
     }
-
-    *applied_slot().lock().unwrap_or_else(|e| e.into_inner()) = new_applied;
-    *runtime_slot().lock().unwrap_or_else(|e| e.into_inner()) = statuses.clone();
-    Ok(statuses)
+    runtime_slot().lock().unwrap_or_else(|e| e.into_inner()).clone_from(&statuses);
+    Ok(with_live_figures(statuses))
 }
 
 /// Reconcile slices from `/etc/cellcore/slices.json` on startup or CLI invocation.
@@ -979,11 +1020,77 @@ pub async fn reconcile_from_disk() -> Result<Vec<PdnSliceRuntime>, String> {
     reconcile_slices(&cfg).await
 }
 
+const CHECK_EVERY: Duration = Duration::from_secs(30);
+
+/// A carrier that refuses is asked less and less often.
+fn next_check(failures: u32) -> Duration {
+    CHECK_EVERY * 2u32.saturating_pow(failures.saturating_sub(1)).min(10)
+}
+
+/// Look after the slices for as long as the daemon runs. Without any, this only waits.
+pub async fn keep_running(state: crate::state::AppState) {
+    let mut failures = 0;
+    loop {
+        let cfg = load_slices_config();
+        let on: Vec<AppliedSlice> =
+            cfg.slices.iter().enumerate().filter(|(_, s)| s.enabled).map(|(i, s)| AppliedSlice::wanted(i, s)).collect();
+        if on.is_empty() {
+            failures = 0;
+            CHANGED.notified().await;
+            continue;
+        }
+        let mut down = Vec::new();
+        for a in &on {
+            if running_status(a).await.is_none() {
+                down.push(a.cfg.id.clone());
+            }
+        }
+        if down.is_empty() {
+            failures = 0;
+        } else {
+            let now = reconcile_slices(&cfg).await.unwrap_or_default();
+            let back: Vec<&str> =
+                now.iter().filter(|r| r.active && down.contains(&r.id)).map(|r| r.id.as_str()).collect();
+            if !back.is_empty() {
+                state.push_daemon_log(format!("VLAN slices connected: {}", back.join(", ")));
+            }
+            failures = if back.len() == down.len() { 0 } else { failures + 1 };
+        }
+        let _ = tokio::time::timeout(next_check(failures), CHANGED.notified()).await;
+    }
+}
+
+fn with_live_figures(mut list: Vec<PdnSliceRuntime>) -> Vec<PdnSliceRuntime> {
+    for r in list.iter_mut().filter(|r| r.enabled && r.vlan_up) {
+        let count = |dir: &str| {
+            fs::read_to_string(crate::paths::p(&format!("/sys/class/net/{}/statistics/{dir}_bytes", r.rmnet_iface)))
+                .ok()?
+                .trim()
+                .parse()
+                .ok()
+        };
+        (r.rx_bytes, r.tx_bytes) = (count("rx"), count("tx"));
+        let (devices, dhcp_error) = slice_lan::devices(&r.id);
+        r.devices = devices;
+        if r.last_error.is_none() {
+            r.last_error = dhcp_error.map(|e| format!("Devices get no address: {e}"));
+        }
+    }
+    list
+}
+
 pub fn current_runtime() -> Vec<PdnSliceRuntime> {
-    runtime_slot()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
+    with_live_figures(runtime_slot().lock().unwrap_or_else(|e| e.into_inner()).clone())
+}
+
+/// Save new slices and put them in place, together with the firewall rules they need.
+pub async fn store_and_apply(cfg: &PdnSlicesConfig) -> Result<Vec<PdnSliceRuntime>, String> {
+    let before = configured_links();
+    save_slices_config(cfg)?;
+    if links_of(cfg) != before {
+        super::firewall_nft::reapply_live_firewall().await.map_err(|e| format!("saved, but the firewall refused: {e}"))?;
+    }
+    reconcile_slices(cfg).await
 }
 
 /// CLI / diagnostics status summary.
@@ -1011,6 +1118,7 @@ pub async fn get_slices() -> Response {
         "status": "ok",
         "config": load_slices_config(),
         "runtime": current_runtime(),
+        "mainMuxId": crate::dataplane::load_config().mux_id,
     }))
 }
 
@@ -1018,17 +1126,14 @@ pub async fn put_slices(
     State(ctx): State<HttpCtx>,
     Json(cfg): Json<PdnSlicesConfig>,
 ) -> Response {
-    if let Err(e) = validate_slices_config(&cfg) {
+    if let Err(e) = validate_slices_config(&cfg).and_then(|()| validate_for_this_gateway(&cfg)) {
         return bad(e);
     }
     let _g = mutate_lock().await;
-    let runtime = match reconcile_slices(&cfg).await {
+    let runtime = match store_and_apply(&cfg).await {
         Ok(rt) => rt,
         Err(e) => return server(e),
     };
-    if let Err(e) = save_slices_config(&cfg) {
-        return server(e);
-    }
     audit(
         &ctx,
         format!("multipdn: reconciled {} slice(s)", cfg.slices.len()),
@@ -1056,16 +1161,13 @@ pub async fn upsert_slice(
     } else {
         cfg.slices.push(slice.clone());
     }
-    if let Err(e) = validate_slices_config(&cfg) {
+    if let Err(e) = validate_slices_config(&cfg).and_then(|()| validate_for_this_gateway(&cfg)) {
         return bad(e);
     }
-    let runtime = match reconcile_slices(&cfg).await {
+    let runtime = match store_and_apply(&cfg).await {
         Ok(rt) => rt,
         Err(e) => return server(e),
     };
-    if let Err(e) = save_slices_config(&cfg) {
-        return server(e);
-    }
     audit(
         &ctx,
         format!(
@@ -1099,13 +1201,10 @@ pub async fn delete_slice(
     if cfg.slices.len() == before {
         return bad(format!("unknown slice {id:?}"));
     }
-    let runtime = match reconcile_slices(&cfg).await {
+    let runtime = match store_and_apply(&cfg).await {
         Ok(rt) => rt,
         Err(e) => return server(e),
     };
-    if let Err(e) = save_slices_config(&cfg) {
-        return server(e);
-    }
     audit(&ctx, format!("multipdn: deleted slice {id}"));
     ok(serde_json::json!({
         "status": "ok",
@@ -1149,6 +1248,12 @@ mod tests {
                 sample_slice("voip", 5, 400),
             ],
         };
+        let same_addresses = validate_slices_config(&cfg).unwrap_err();
+        assert!(same_addresses.contains("iot and work use the same addresses"), "{same_addresses}");
+        let mut cfg = cfg;
+        for (i, s) in cfg.slices.iter_mut().enumerate() {
+            s.subnet_cidr = Some(format!("10.200.{}.1/24", 10 + i));
+        }
         assert!(validate_slices_config(&cfg).is_ok());
         assert_eq!(slice_route_table(0), 260);
         assert_eq!(slice_route_table(3), 263);
@@ -1159,8 +1264,13 @@ mod tests {
 
         // 5th slice rejected
         let mut too_many = cfg.clone();
-        too_many.slices.push(sample_slice("extra", 6, 500));
-        assert!(validate_slices_config(&too_many).is_err());
+        too_many.slices.push(PdnSliceConfig { subnet_cidr: None, ..sample_slice("extra", 6, 500) });
+        assert!(validate_slices_config(&too_many).unwrap_err().contains("at most"));
+
+        // The main connection keeps its channel, whichever that is.
+        assert!(clash_with_main(&cfg.slices[0], 2, "rmnet_data1").is_some());
+        assert!(clash_with_main(&cfg.slices[0], 1, "rmnet_data1").is_some());
+        assert!(clash_with_main(&cfg.slices[0], 1, "rmnet_data0").is_none());
 
         // Duplicate VLAN rejected
         let dup_vlan = PdnSlicesConfig {
@@ -1189,6 +1299,49 @@ mod tests {
 
         // Invalid slug
         assert!(validate_slice(&sample_slice("UPPER_BAD", 2, 100)).is_err());
+    }
+
+    #[test]
+    fn devices_on_a_slice_get_what_its_own_session_brought() {
+        let mut s = sample_slice("iot", 3, 300);
+        let b = Bearer {
+            v4: Some(WdsRuntimeSettings {
+                ipv4_addr: Some("100.64.1.9".into()),
+                ipv4_dns1: Some("10.177.0.34".into()),
+                ..Default::default()
+            }),
+            v6: Some(WdsRuntimeSettings {
+                ipv6_addr: Some("2607:fb90:1:2:3:4:5:6".into()),
+                ipv6_dns1: Some("fd00:976a::9".into()),
+                mtu: Some(1428),
+                ..Default::default()
+            }),
+            missing: None,
+        };
+        let (dhcp, ra) = lan_side(&s, &b);
+        let dhcp = dhcp.unwrap();
+        assert_eq!((dhcp.ip.to_string().as_str(), dhcp.prefix, &dhcp.passthrough), ("10.200.10.1", 24, &None));
+        assert_eq!(dhcp.dns, vec![Ipv4Addr::new(10, 177, 0, 34)]);
+        let ra = ra.unwrap();
+        assert_eq!((ra.prefix.to_string().as_str(), ra.rdnss.len(), ra.mtu), ("2607:fb90:1:2::", 1, 1428));
+
+        // No subnet: nothing to hand out. Passthrough: the carrier's address, to one device.
+        s.subnet_cidr = None;
+        assert!(lan_side(&s, &b).0.is_none());
+        s.forwarding_mode = "ippt".into();
+        s.ippt_mac = Some(" ".into());
+        let dhcp = lan_side(&s, &b).0.unwrap();
+        assert_eq!((dhcp.ip.to_string().as_str(), dhcp.prefix, dhcp.passthrough), ("169.254.101.44", 32, Some(None)));
+        assert_eq!(dhcp.carrier_ip, Some(Ipv4Addr::new(100, 64, 1, 9)));
+        s.ip_family = "ipv6".into();
+        assert!(lan_side(&s, &b).0.is_none());
+    }
+
+    #[test]
+    fn a_refused_slice_is_asked_less_and_less_often() {
+        let secs: Vec<u64> = (0..8).map(|n| next_check(n).as_secs()).collect();
+        assert_eq!(secs, [30, 30, 60, 120, 240, 300, 300, 300]);
+        assert_eq!(next_check(u32::MAX).as_secs(), 300);
     }
 
     #[test]
@@ -1247,6 +1400,9 @@ mod tests {
             active: false,
             last_error: Some("QMI error code 14".into()),
             updated_at_ms: 1,
+            rx_bytes: None,
+            tx_bytes: None,
+            devices: Vec::new(),
         };
         let json = serde_json::to_value(&rt).unwrap();
         assert_eq!(json["vlanUp"], true);

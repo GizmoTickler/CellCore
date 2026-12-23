@@ -1,4 +1,5 @@
 import { apiDeleteJson, apiFetch, apiPostJson, apiPutJson, openApiEventSource } from "./client";
+import type { WdsProfileSummary } from "@/types/cellcore";
 
 export interface PhyCapacitySnapshot {
   updatedAtMs: number;
@@ -178,6 +179,20 @@ export const getDataplaneProfiles = async <T = Record<string, unknown>>() => {
   if (res.source?.startsWith("unavailable")) throw new Error(`The modem did not answer (${res.source.replace(/^unavailable:?\s*/, "") || "no reason given"})`);
   return res;
 };
+/** A profile in the modem. Without `index` a new one is made; without `password` the stored one stays. */
+export interface ModemProfileReq {
+  index?: number;
+  name: string;
+  apn: string;
+  pdpType: string;
+  auth: string;
+  username: string;
+  password?: string;
+}
+export const saveModemProfile = (body: ModemProfileReq) =>
+  apiPostJson<{ status: string; profile: WdsProfileSummary | null; note: string | null }>("/api/v1/dataplane/profiles", body);
+export const deleteModemProfile = (index: number) =>
+  apiDeleteJson<{ status: string; deleted: number }>(`/api/v1/dataplane/profiles/${index}`);
 export const saveDataplaneConfig = (body: Record<string, unknown>) => apiPostJson<Record<string, unknown>>("/api/v1/dataplane/config", body);
 export const reconnectDataplane = (body: Record<string, unknown> = {}) => apiPostJson<Record<string, unknown>>("/api/v1/dataplane/reconnect", body);
 export const getPhyCapacity = () => apiFetch<PhyCapacitySnapshot>("/api/v1/dataplane/phy-capacity");
@@ -409,12 +424,17 @@ export interface PdnSliceRuntime {
   ipv6?: string | null;
   lastError: string | null;
   updatedAtMs: number;
+  rxBytes: number | null;
+  txBytes: number | null;
+  devices: { mac: string; ip: string; hostname: string; expiresAt: number }[];
 }
 
 export interface PdnSlicesResponse {
   status: string;
   config: PdnSlicesConfig;
   runtime: PdnSliceRuntime[];
+  /** The main connection's mux ID, which no slice can use. */
+  mainMuxId?: number;
 }
 
 export interface PdnSliceUpsertResponse {

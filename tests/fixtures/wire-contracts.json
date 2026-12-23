@@ -429,7 +429,8 @@
       "keys": [
         "status",
         "config",
-        "runtime"
+        "runtime",
+        "mainMuxId"
       ],
       "nestedKeys": {
         "config": [
@@ -448,7 +449,10 @@
           "ipv4",
           "ipv6",
           "lastError",
-          "updatedAtMs"
+          "updatedAtMs",
+          "rxBytes",
+          "txBytes",
+          "devices"
         ]
       }
     },

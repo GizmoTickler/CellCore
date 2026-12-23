@@ -96,6 +96,10 @@ pub struct Bundle {
     /// Host name, time zone and time servers (`/etc/cellcore/system.json`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system: Option<crate::admin::system::SystemConfig>,
+    /// Home position and marked towers for antenna aiming (`/etc/cellcore/tower_finder.json`); the
+    /// OpenCelliD key only together with the keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub towers: Option<crate::tower_finder::TowerFinderConfig>,
     /// Legacy profile values normalised when the bundle was read (not part of
     /// the file): reported with the restore.
     #[serde(skip)]
@@ -278,14 +282,16 @@ pub enum Item {
     Wireguard,
     Alerts,
     System,
+    Towers,
 }
 
 /// Apply order: non-radio first, radio-affecting next, raw radio last
 /// (carrier firmware, then mode, then bands, then cell lock, then dataplane & tuning).
-pub const APPLY_ORDER: [Item; 22] = [
+pub const APPLY_ORDER: [Item; 23] = [
     Item::Preferences,
     Item::System,
     Item::Alerts,
+    Item::Towers,
     Item::Latency,
     Item::Quecwatch,
     Item::Maintenance,
@@ -324,6 +330,7 @@ impl Item {
             Item::Wireguard => "wireguard",
             Item::Alerts => "alerts",
             Item::System => "system",
+            Item::Towers => "towers",
             Item::Profiles => "profiles",
             Item::CellLockSchedule => "cellLockSchedule",
             Item::RadioMbn => "radio.mbn",
@@ -355,6 +362,7 @@ impl Item {
             Item::Wireguard => "WireGuard tunnels",
             Item::Alerts => "Alerts, failover detection and usage warnings",
             Item::System => "Host name, time zone and time servers",
+            Item::Towers => "Home position and marked towers",
             Item::Profiles => "APN profiles",
             Item::CellLockSchedule => "Cell-lock schedule",
             Item::RadioMbn => "Carrier firmware (MBN) selection",
@@ -407,7 +415,8 @@ pub(crate) fn item_is_session_only(item: Item) -> bool {
         | Item::Clat
         | Item::Slices
         | Item::Alerts
-        | Item::System => false,
+        | Item::System
+        | Item::Towers => false,
     }
 }
 
@@ -697,6 +706,11 @@ pub fn validate(b: &Bundle) -> Result<(), Vec<String>> {
     {
         e.push(format!("system: {msg}"));
     }
+    if let Some(towers) = &b.towers
+        && let Err(msg) = crate::tower_finder::validate_config(towers)
+    {
+        e.push(format!("towers: {msg}"));
+    }
     if e.is_empty() { Ok(()) } else { Err(e) }
 }
 
@@ -937,6 +951,7 @@ pub async fn collect_with_secrets(
         wireguard,
         alerts: Some(crate::obs::exported_config(include_secrets)),
         system: Some(crate::admin::system::load_system_config()),
+        towers: Some(crate::tower_finder::exported_config(include_secrets).await),
         legacy_notes: Vec::new(),
     }
 }
@@ -975,6 +990,10 @@ pub fn item_value(b: &Bundle, item: Item) -> Option<Value> {
         Item::Clat => json!(b.clat.as_ref()?),
         Item::Slices => json!(b.slices.as_ref()?),
         Item::System => json!(b.system.as_ref()?),
+        Item::Towers => {
+            let t = b.towers.as_ref()?;
+            json!({ "home": t.home, "pinnedTowers": t.pinned_towers })
+        }
         Item::Alerts => {
             // Never the secrets, and no difference to report for receivers left out of the file.
             let mut v = b.alerts.as_ref()?.public_view();
@@ -1085,7 +1104,8 @@ pub fn preview(current: &Bundle, wanted: &Bundle) -> Vec<ItemPreview> {
                     | Item::Slices
                     | Item::Wireguard
                     | Item::Alerts
-                    | Item::System => "Not in this file: it was made by an older version".into(),
+                    | Item::System
+                    | Item::Towers => "Not in this file: it was made by an older version".into(),
                     Item::RadioTuning => "Not in this bundle (legacy export or modem did not answer)".into(),
                     _ => "Not in this bundle (the modem did not answer at export time)".into(),
                 });
@@ -1544,6 +1564,9 @@ impl Applier for HandlerApplier {
             Item::Alerts => {
                 crate::obs::restore_from_backup(b.alerts.as_ref().ok_or("no alerts section")?).await?;
             }
+            Item::Towers => {
+                crate::tower_finder::restore_from_backup(b.towers.as_ref().ok_or("no towers section")?).await?;
+            }
             Item::System => {
                 let system = b.system.as_ref().ok_or("no system section")?;
                 let notes = crate::admin::system::apply_system(&self.ctx, &system.into())?;
@@ -1560,8 +1583,10 @@ impl Applier for HandlerApplier {
             Item::Slices => {
                 let slices = b.slices.as_ref().ok_or("no slices section")?;
                 crate::dataplane::multipdn::validate_slices_config(slices)?;
-                crate::dataplane::multipdn::save_slices_config(slices)?;
-                let _ = crate::dataplane::multipdn::reconcile_from_disk().await;
+                let applied = crate::dataplane::multipdn::store_and_apply(slices).await;
+                if crate::dataplane::multipdn::load_slices_config() != *slices {
+                    return Err(applied.err().unwrap_or_else(|| "the slices were not saved".into()));
+                }
             }
             Item::Wireguard => {
                 let wg = b.wireguard.clone().ok_or("no wireguard section")?;
@@ -1925,6 +1950,7 @@ pub mod tests {
             clat: None,
             alerts: None,
             system: None,
+            towers: None,
             slices: None,
             wireguard: None,
             legacy_notes: Vec::new(),
@@ -2413,6 +2439,24 @@ pub mod tests {
         b.system = Some(crate::admin::system::SystemConfig { hostname: "bad name".into(), ..Default::default() });
         let errs = validate(&b).unwrap_err().join("; ");
         assert!(errs.contains("alerts: sustainSecs") && errs.contains("system: Hostname"), "{errs}");
+    }
+
+    #[test]
+    fn the_home_position_is_shown_but_never_the_key() {
+        let mut b = sample();
+        b.towers = Some(
+            serde_json::from_value(json!({
+                "home": { "lat": 40.0, "lon": -83.0 },
+                "opencellidApiKey": "pk.secret",
+                "pinnedTowers": [{ "id": "t", "label": "n41", "lat": 40.1, "lon": -83.1 }],
+            }))
+            .unwrap(),
+        );
+        assert!(validate(&b).is_ok());
+        let shown = item_value(&b, Item::Towers).unwrap().to_string();
+        assert!(shown.contains("n41") && !shown.contains("pk.secret"), "{shown}");
+        b.towers.as_mut().unwrap().pinned_towers[0].lat = 400.0;
+        assert!(validate(&b).unwrap_err().join(" ").contains("towers: tower \"n41\""));
     }
 
     #[test]

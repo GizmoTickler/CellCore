@@ -64,6 +64,8 @@ const QMI_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// `QMI_LOC_EVENT_GNSS_SV_INFO_IND` TLV `0x10` packed `qmiLocSvInfoStructT_v02` size.
 const SV_INFO_ENTRY_LEN: usize = 28;
+/// The longer list in TLV `0x11`, the only one the SDX75 sends: the same entry and one more byte.
+const SV_INFO_LONG_ENTRY_LEN: usize = 29;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -300,8 +302,24 @@ pub fn session_status_str(code: u32) -> &'static str {
     }
 }
 
-fn classify_fix(session_status: u32, lat: Option<f64>, lon: Option<f64>, alt: Option<f32>) -> &'static str {
-    if matches!(session_status, 2 | 3) {
+/// A count, then that many satellite numbers.
+fn parse_satellite_ids(v: &[u8]) -> Vec<u16> {
+    let Some((n, ids)) = v.split_first() else { return Vec::new() };
+    ids.as_chunks::<2>().0.iter().take(usize::from(*n)).map(|b| u16::from_le_bytes(*b)).collect()
+}
+
+/// While it searches, the receiver already names a place: a guess that can be thousands of
+/// kilometres off, and says so.
+const USABLE_GUESS_M: f32 = 200.0;
+/// The best position it knows can be one from a cell, kilometres off.
+const USABLE_POSITION_M: f32 = 1_000.0;
+/// Home is only set to a position this close.
+const HOME_WITHIN_M: f64 = 100.0;
+
+fn classify_fix(session_status: u32, lat: Option<f64>, lon: Option<f64>, alt: Option<f32>, unc_m: Option<f32>) -> &'static str {
+    let done = session_status == 0 && unc_m.is_none_or(|u| u <= USABLE_POSITION_M);
+    let close = session_status == 1 && unc_m.is_some_and(|u| u <= USABLE_GUESS_M);
+    if !done && !close {
         return "no_fix";
     }
     let valid = matches!(
@@ -317,10 +335,16 @@ fn classify_fix(session_status: u32, lat: Option<f64>, lon: Option<f64>, alt: Op
     }
 }
 
-/// Encode `QMI_LOC_REG_EVENTS` (`0x0021`) request TLVs.
+/// Encode `QMI_LOC_REG_EVENTS` (`0x0021`) request TLVs. The SDX75 refuses a client that does not
+/// say who it is (error 48, seen on a gateway).
 pub fn encode_reg_events(event_mask: u64) -> Vec<u8> {
+    const CLIENT_ID: [u8; 4] = *b"CELL";
+    /// `QMI_LOC_CLIENT_TYPE_AFW`: part of the system.
+    const CLIENT_TYPE: u32 = 1;
     let mut w = TlvWriter::new();
     w.push_u64(0x01, event_mask);
+    let _ = w.push_bytes(0x10, &CLIENT_ID);
+    w.push_u32(0x11, CLIENT_TYPE);
     w.finish()
 }
 
@@ -362,12 +386,9 @@ pub fn parse_position_report_ind(tlvs: &[(u8, Vec<u8>)]) -> GnssPositionReport {
     let heading = read_f32_le(tlvs, 0x20).filter(|v| (0.0..=360.0).contains(v));
     let dop = find_tlv(tlvs, 0x24).and_then(parse_dop_tlv);
     let ts_utc = read_u64_le(tlvs, 0x25);
-    let satellites = find_tlv(tlvs, 0x2C)
-        .and_then(|v| v.split_first())
-        .map(|(n, ids)| ids.as_chunks::<2>().0.iter().take(usize::from(*n)).map(|b| u16::from_le_bytes(*b)).collect())
-        .unwrap_or_default();
+    let satellites = find_tlv(tlvs, 0x2C).map(parse_satellite_ids).unwrap_or_default();
 
-    let fix = classify_fix(session_status, lat, lon, alt);
+    let fix = classify_fix(session_status, lat, lon, alt, hor_unc);
     let has_fix = fix != "no_fix";
     GnssPositionReport {
         session_status,
@@ -386,7 +407,8 @@ pub fn parse_position_report_ind(tlvs: &[(u8, Vec<u8>)]) -> GnssPositionReport {
     }
 }
 
-/// Decode `QMI_LOC_GET_BEST_AVAILABLE_POSITION_IND` (`0x0067`) TLVs.
+/// Decode `QMI_LOC_GET_BEST_AVAILABLE_POSITION_IND` (`0x0067`) TLVs. libqmi does not describe this
+/// one; the fields were told apart on an RM551E, next to a position report with the same place.
 /// Returns `(transaction_id, GnssPositionReport)`.
 pub fn parse_best_available_position_ind(tlvs: &[(u8, Vec<u8>)]) -> (Option<u32>, GnssPositionReport) {
     let status = read_u32_le(tlvs, 0x01)
@@ -396,11 +418,13 @@ pub fn parse_best_available_position_ind(tlvs: &[(u8, Vec<u8>)]) -> (Option<u32>
     let lat = read_f64_le(tlvs, 0x11).filter(|v| (-90.0..=90.0).contains(v));
     let lon = read_f64_le(tlvs, 0x12).filter(|v| (-180.0..=180.0).contains(v));
     let hor_unc = read_f32_le(tlvs, 0x13).filter(|v| *v >= 0.0);
-    let alt = read_f32_le(tlvs, 0x14).or_else(|| read_f32_le(tlvs, 0x1E));
+    let alt = read_f32_le(tlvs, 0x14);
+    let alt_msl = read_f32_le(tlvs, 0x20);
     let ts_utc = read_u64_le(tlvs, 0x16);
-    let dop = find_tlv(tlvs, 0x20).and_then(parse_dop_tlv);
+    let dop = find_tlv(tlvs, 0x29).and_then(parse_dop_tlv);
+    let satellites = find_tlv(tlvs, 0x2D).map(parse_satellite_ids).unwrap_or_default();
 
-    let fix = classify_fix(status, lat, lon, alt);
+    let fix = classify_fix(status, lat, lon, alt, hor_unc);
     let has_fix = fix != "no_fix";
     let report = GnssPositionReport {
         session_status: status,
@@ -410,17 +434,18 @@ pub fn parse_best_available_position_ind(tlvs: &[(u8, Vec<u8>)]) -> (Option<u32>
         longitude: has_fix.then_some(lon).flatten(),
         hor_unc_circular_m: has_fix.then_some(hor_unc).flatten(),
         altitude_wrt_ellipsoid_m: has_fix.then_some(alt).flatten(),
-        altitude_msl_m: None,
+        altitude_msl_m: has_fix.then_some(alt_msl).flatten(),
         speed_horizontal_mps: None,
         heading_deg: None,
         timestamp_utc_ms: ts_utc,
         dop: has_fix.then_some(dop).flatten(),
-        satellites: Vec::new(),
+        satellites,
     };
     (tx_id, report)
 }
 
-/// Decode `QMI_LOC_EVENT_GNSS_SV_INFO_IND` (`0x0025`) TLV `0x10` satellite list.
+/// Decode `QMI_LOC_EVENT_GNSS_SV_INFO_IND` (`0x0025`) satellite list. A satellite heard on two
+/// frequencies is listed twice and counts once.
 ///
 /// Each entry follows Qualcomm `qmiLocSvInfoStructT_v02` (28 bytes):
 /// `[validMask:u32, system:u32, gnssSvId:u16, healthStatus:u8, svStatus:u32,
@@ -429,7 +454,8 @@ pub fn parse_best_available_position_ind(tlvs: &[(u8, Vec<u8>)]) -> (Option<u32>
 /// SV status: `1`=idle, `2`=searching, `3`=tracking.
 pub fn parse_gnss_sv_info_ind(tlvs: &[(u8, Vec<u8>)]) -> GnssSvSummary {
     let mut summary = GnssSvSummary::default();
-    let Some(raw) = find_tlv(tlvs, 0x10) else {
+    let list = |id, len| find_tlv(tlvs, id).map(|raw| (raw, len));
+    let Some((raw, entry_len)) = list(0x11, SV_INFO_LONG_ENTRY_LEN).or_else(|| list(0x10, SV_INFO_ENTRY_LEN)) else {
         return summary;
     };
     if raw.is_empty() {
@@ -438,17 +464,18 @@ pub fn parse_gnss_sv_info_ind(tlvs: &[(u8, Vec<u8>)]) -> GnssSvSummary {
     let count = raw[0] as usize;
     let mut pos = 1usize;
     let mut peak_cn0: Option<f32> = None;
+    let mut counted = std::collections::HashSet::new();
 
     for _ in 0..count {
-        if pos + SV_INFO_ENTRY_LEN > raw.len() {
+        if pos + entry_len > raw.len() {
             break;
         }
-        let e = &raw[pos..pos + SV_INFO_ENTRY_LEN];
-        pos += SV_INFO_ENTRY_LEN;
+        let e = &raw[pos..pos + entry_len];
+        pos += entry_len;
 
         let valid_mask = u32::from_le_bytes([e[0], e[1], e[2], e[3]]);
         let system = u32::from_le_bytes([e[4], e[5], e[6], e[7]]);
-        let _sv_id = u16::from_le_bytes([e[8], e[9]]);
+        let sv_id = u16::from_le_bytes([e[8], e[9]]);
         let sv_status = u32::from_le_bytes([e[11], e[12], e[13], e[14]]);
         let cno = f32::from_le_bytes([e[24], e[25], e[26], e[27]]);
 
@@ -457,7 +484,7 @@ pub fn parse_gnss_sv_info_ind(tlvs: &[(u8, Vec<u8>)]) -> GnssSvSummary {
         let cno_ok = valid_mask == 0 || (valid_mask & 0x80) != 0;
 
         // A satellite the receiver only looks for is not in view.
-        let visible = status_ok && sv_status == 3;
+        let visible = status_ok && sv_status == 3 && counted.insert((system, sv_id));
 
         if visible {
             summary.satellites_visible = summary.satellites_visible.saturating_add(1);
@@ -634,7 +661,7 @@ impl GnssHub {
     }
 
     async fn maybe_auto_sync(&self, lat: f64, lon: f64, alt_m: Option<f64>, unc_m: Option<f64>, force: bool) {
-        if !self.auto_sync.load(Ordering::Acquire) {
+        if !self.auto_sync.load(Ordering::Acquire) || unc_m.is_some_and(|u| u > HOME_WITHIN_M) {
             return;
         }
         let should_write = if force {
@@ -943,6 +970,7 @@ mod tests {
         w2.push_u32(0x01, 1); // in_progress
         w2.push_bytes(0x10, &40.0f64.to_le_bytes()).unwrap();
         w2.push_bytes(0x11, &(-74.0f64).to_le_bytes()).unwrap();
+        w2.push_bytes(0x12, &30.0f32.to_le_bytes()).unwrap();
         let rep2 = parse_position_report_ind(&parse_tlvs(&w2.finish()).unwrap());
         assert_eq!(rep2.fix_status, "2d");
         assert_eq!(rep2.altitude_wrt_ellipsoid_m, None);
@@ -984,6 +1012,34 @@ mod tests {
         assert_eq!(summary.peak_cn0_db_hz, Some(44.7));
     }
 
+    #[test]
+    fn a_first_guess_is_not_a_position() {
+        let (la, lo) = (Some(40.0), Some(-83.0));
+        assert_eq!(classify_fix(1, la, lo, Some(1.0), Some(7_800_000.0)), "no_fix");
+        assert_eq!(classify_fix(1, la, lo, Some(1.0), None), "no_fix");
+        assert_eq!(classify_fix(1, la, lo, Some(1.0), Some(12.0)), "3d");
+        assert_eq!(classify_fix(0, la, lo, None, Some(8.0)), "2d");
+        assert_eq!(classify_fix(0, la, lo, Some(1.0), Some(5_000.0)), "no_fix");
+        assert_eq!(classify_fix(4, la, lo, Some(1.0), Some(8.0)), "no_fix");
+    }
+
+    /// As sent by an RM551E: 29 bytes an entry, GPS 4 heard on L1 and L5, one Galileo satellite.
+    #[test]
+    fn a_satellite_heard_on_two_frequencies_counts_once() {
+        let mut raw = vec![4u8];
+        for e in [
+            "fb000000010000000200000300000002d21a9e40684818433333e74100",
+            "fb00000001000000040000030000000210282442eb9d3c439a99e14100",
+            "fb00000001000000040000030000000210282442eb9d3c439a99d54100",
+            "ff000000020000003101010300000001500aae4176bc9e430000084200",
+        ] {
+            raw.extend((0..e.len()).step_by(2).map(|i| u8::from_str_radix(&e[i..i + 2], 16).unwrap()));
+        }
+        let s = parse_gnss_sv_info_ind(&[(0x01, vec![0]), (0x11, raw)]);
+        assert_eq!((s.satellites_visible, s.constellations.gps.visible, s.constellations.galileo.visible), (3, 2, 1));
+        assert_eq!(s.peak_cn0_db_hz, Some(34.0));
+    }
+
     #[tokio::test]
     async fn best_available_position_req_and_ind_roundtrip() {
         let mock = MockQmiClient::new(|msg_id, req_bytes| {
@@ -991,6 +1047,8 @@ mod tests {
             match msg_id {
                 LOC_REG_EVENTS => {
                     assert_eq!(read_u64_le(&req, 0x01), Some(0x03));
+                    assert_eq!(find_tlv(&req, 0x10), Some(b"CELL".as_slice()));
+                    assert_eq!(read_u32_le(&req, 0x11), Some(1));
                 }
                 LOC_START => {
                     assert_eq!(read_u8(&req, 0x01), Some(1));
@@ -1025,11 +1083,17 @@ mod tests {
         w.push_bytes(0x13, &7.5f32.to_le_bytes()).unwrap();
         w.push_bytes(0x14, &165.0f32.to_le_bytes()).unwrap();
         w.push_u64(0x16, 1_750_000_000_000);
+        w.push_bytes(0x20, &198.4f32.to_le_bytes()).unwrap();
+        w.push_bytes(0x29, &[1.7f32, 1.4, 0.9].map(f32::to_le_bytes).concat()).unwrap();
+        w.push_bytes(0x2D, &[2, 7, 0, 0x31, 1]).unwrap();
         let (tx_id, rep) = parse_best_available_position_ind(&parse_tlvs(&w.finish()).unwrap());
         assert_eq!(tx_id, Some(99));
         assert_eq!(rep.fix_status, "3d");
         assert!((rep.latitude.unwrap() - 39.1031).abs() < 1e-6);
         assert!((rep.longitude.unwrap() + 84.5120).abs() < 1e-6);
         assert!((rep.altitude_wrt_ellipsoid_m.unwrap() - 165.0).abs() < 1e-4);
+        assert_eq!(rep.altitude_msl_m, Some(198.4));
+        assert_eq!(rep.dop.unwrap().hdop, 1.4);
+        assert_eq!(rep.satellites, vec![7, 305]);
     }
 }

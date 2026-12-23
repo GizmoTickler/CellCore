@@ -23,7 +23,8 @@ use super::*;
 pub fn routes() -> Router<HttpCtx> {
     Router::new()
         .route("/api/v1/dataplane/status", get(get_status))
-        .route("/api/v1/dataplane/profiles", get(get_profiles))
+        .route("/api/v1/dataplane/profiles", get(get_profiles).post(modem_profiles::post_profile))
+        .route("/api/v1/dataplane/profiles/{index}", axum::routing::delete(modem_profiles::delete_profile))
         .route("/api/v1/dataplane/config", post(post_config))
         .route("/api/v1/dataplane/reconnect", post(post_reconnect))
         .route("/api/v1/dataplane/phy-capacity", get(super::phy_capacity::get_phy_capacity))
@@ -376,6 +377,11 @@ pub(super) async fn post_config(
         {
             next.mux_id = m as u8;
         }
+    }
+    if (next.mux_id != prev.mux_id || next.iface != prev.iface)
+        && let Some(slice) = super::multipdn::slice_using(next.mux_id, &next.iface)
+    {
+        return bad(format!("The VLAN slice {slice} uses this mux ID. Give the slice another one first."));
     }
     if let Some(ept) = req.ep_type {
         if !(1..=16).contains(&ept) {

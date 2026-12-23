@@ -826,6 +826,7 @@ fn rule_text(payload: &[u8]) -> Option<String> {
         6 => "blackhole".into(),
         7 => "unreachable".into(),
         8 => "prohibit".into(),
+        12 => "failed policy".into(),
         a => format!("action {a}"),
     };
     let v6 = if family == libc::AF_INET6 { "IPv6 " } else { "" };

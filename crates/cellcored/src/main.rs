@@ -555,6 +555,7 @@ async fn async_main() {
                 boot_app.push_daemon_log(format!("WireGuard boot reconcile warning: {err}"));
             }
             tokio::spawn(qmi::loc::keep_running(boot_app.clone()));
+            tokio::spawn(dataplane::multipdn::keep_running(boot_app.clone()));
             if !wg_errs.is_empty() {
                 let mut wait = 15;
                 loop {

@@ -12,7 +12,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV4},
-    os::fd::AsRawFd,
+    os::fd::{AsRawFd, FromRawFd},
     path::Path,
     sync::{
         Arc, Mutex, OnceLock,
@@ -48,7 +48,7 @@ pub const NETWORK_CONFIG_PATH: &str = "/etc/cellcore/network.json";
 pub const DHCP_LEASES_PATH: &str = "/tmp/cellcore/dhcp_leases.json";
 const DHCP_MAGIC_COOKIE: [u8; 4] = [99, 130, 83, 99];
 const DHCP_SERVER_PORT: u16 = 67;
-const DHCP_CLIENT_PORT: u16 = 68;
+pub(super) const DHCP_CLIENT_PORT: u16 = 68;
 
 // RFC 2131 / RFC 2132 DHCPv4 message types
 pub const DHCPDISCOVER: u8 = 1;
@@ -212,7 +212,7 @@ pub struct DhcpServerState {
 impl DhcpServerState {
     /// The modem starts with a wrong clock and jumps, often by days, once it
     /// has a network. Leases move with it instead of all expiring at once.
-    fn follow_clock(&mut self, wall: u64, mono: Instant) {
+    pub(super) fn follow_clock(&mut self, wall: u64, mono: Instant) {
         if let Some((w0, m0)) = self.clock {
             let expected = w0.saturating_add(mono.duration_since(m0).as_secs());
             if wall.abs_diff(expected) > 30 {
@@ -242,7 +242,7 @@ const CARRIER_DNS_LEASE_SECS: u32 = 3_600;
 /// No DNS server known yet: have the device ask again soon.
 const NO_DNS_LEASE_SECS: u32 = 120;
 /// How long an address somebody else uses is not handed out.
-const AVOID_SECS: u64 = 600;
+pub(super) const AVOID_SECS: u64 = 600;
 
 static WAKE: Notify = Notify::const_new();
 static STOPPING: AtomicBool = AtomicBool::new(false);
@@ -438,7 +438,7 @@ pub fn build_snapshot_from_kernel(
     cfg
 }
 
-fn default_pool_for_lan_v4(lan_ip: Ipv4Addr, prefix: u8) -> (Ipv4Addr, Ipv4Addr) {
+pub(super) fn default_pool_for_lan_v4(lan_ip: Ipv4Addr, prefix: u8) -> (Ipv4Addr, Ipv4Addr) {
     let p = prefix.clamp(8, 30);
     let mask = u32::MAX << (32 - u32::from(p));
     let lan_u = u32::from(lan_ip);
@@ -1139,7 +1139,7 @@ fn pick_pool_ip(
 
 /// The address a DISCOVER would be offered without anyone vouching for it: no
 /// reservation, no lease. Worth asking the network whether it is really free.
-fn unproven_offer(req: &DhcpPacket, cfg: &NetworkConfig, st: &DhcpServerState, now: u64) -> Option<Ipv4Addr> {
+pub(super) fn unproven_offer(req: &DhcpPacket, cfg: &NetworkConfig, st: &DhcpServerState, now: u64) -> Option<Ipv4Addr> {
     if req.msg_type != DHCPDISCOVER || !cfg.dhcp.enabled || cfg.ippt.enabled {
         return None;
     }
@@ -1161,7 +1161,7 @@ fn arp_owner(proc_net_arp: &str, iface: &str, ip: Ipv4Addr) -> Option<String> {
 
 /// True when a device other than `mac` answers for `ip`. Sending it anything
 /// makes the kernel ask for its hardware address.
-async fn used_by_another(sock: &UdpSocket, iface: &str, ip: Ipv4Addr, mac: &str) -> bool {
+pub(super) async fn used_by_another(sock: &UdpSocket, iface: &str, ip: Ipv4Addr, mac: &str) -> bool {
     const DISCARD_PORT: u16 = 9;
     let owner = || arp_owner(&fs::read_to_string(crate::paths::p("/proc/net/arp")).unwrap_or_default(), iface, ip);
     let _ = sock.send_to(&[0], SocketAddrV4::new(ip, DISCARD_PORT)).await;
@@ -1905,7 +1905,7 @@ impl Drop for ServingGuard {
 
 /// A device renewing its lease listens on the address it has, where a
 /// broadcast may never reach it. Everyone else has no address yet.
-fn reply_address(rep: &DhcpPacket) -> Ipv4Addr {
+pub(super) fn reply_address(rep: &DhcpPacket) -> Ipv4Addr {
     if rep.msg_type != DHCPNAK && !rep.ciaddr.is_unspecified() {
         rep.ciaddr
     } else {
@@ -1949,11 +1949,14 @@ fn server_status(cfg: &NetworkConfig, st: &DhcpServerState) -> serde_json::Value
     })
 }
 
-fn bind_dhcp_socket(lan_iface: &str) -> Result<UdpSocket, String> {
-    let std_sock = std::net::UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, DHCP_SERVER_PORT))
-        .map_err(|e| format!("bind UDP :{DHCP_SERVER_PORT}: {e}"))?;
+/// Tied to its interface before the port is taken, so several of them can serve side by side.
+pub(super) fn bind_dhcp_socket(lan_iface: &str) -> Result<UdpSocket, String> {
+    let raw = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, 0) };
+    if raw < 0 {
+        return Err(format!("UDP socket: {}", std::io::Error::last_os_error()));
+    }
+    let std_sock = unsafe { std::net::UdpSocket::from_raw_fd(raw) };
     std_sock.set_broadcast(true).map_err(|e| format!("SO_BROADCAST: {e}"))?;
-    std_sock.set_nonblocking(true).map_err(|e| format!("nonblocking: {e}"))?;
     let if_c = std::ffi::CString::new(lan_iface).map_err(|_| "invalid lan_iface")?;
     let rc = unsafe {
         libc::setsockopt(
@@ -1966,6 +1969,15 @@ fn bind_dhcp_socket(lan_iface: &str) -> Result<UdpSocket, String> {
     };
     if rc != 0 {
         return Err(format!("SO_BINDTODEVICE({lan_iface}): {}", std::io::Error::last_os_error()));
+    }
+    let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    addr.sin_family = libc::AF_INET as libc::sa_family_t;
+    addr.sin_port = DHCP_SERVER_PORT.to_be();
+    let rc = unsafe {
+        libc::bind(raw, (&raw const addr).cast(), std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t)
+    };
+    if rc != 0 {
+        return Err(format!("bind UDP :{DHCP_SERVER_PORT} on {lan_iface}: {}", std::io::Error::last_os_error()));
     }
     UdpSocket::from_std(std_sock).map_err(|e| format!("tokio UdpSocket: {e}"))
 }

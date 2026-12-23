@@ -166,6 +166,8 @@ pub const RW_MUTATE: &[&str] = &[
     "/api/v1/notify",
     "/api/v1/notify/test",
     "/api/v1/dataplane/config",
+    "/api/v1/dataplane/profiles",
+    "/api/v1/dataplane/profiles/{index}",
     "/api/v1/dataplane/reconnect",
     "/api/v1/dataplane/rrc-wake",
     "/api/v1/dataplane/shaper",

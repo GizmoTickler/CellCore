@@ -23,6 +23,7 @@ pub const WDS_GET_CURRENT_CHANNEL_RATE: u16 = 0x0023;
 pub const WDS_GET_PKT_STATISTICS: u16 = 0x0024;
 pub const WDS_CREATE_PROFILE: u16 = 0x0027;
 pub const WDS_MODIFY_PROFILE_SETTINGS: u16 = 0x0028;
+pub const WDS_DELETE_PROFILE: u16 = 0x0029;
 pub const WDS_GET_PROFILE_LIST: u16 = 0x002A;
 pub const WDS_GET_PROFILE_SETTINGS: u16 = 0x002B;
 pub const WDS_GET_RUNTIME_SETTINGS: u16 = 0x002D;
@@ -521,6 +522,14 @@ pub async fn modify_profile_settings(
     let tlvs = client
         .rpc(WDS_MODIFY_PROFILE_SETTINGS, w.finish(), Duration::from_secs(5))
         .await?;
+    check_result_tlv(&tlvs)
+}
+
+/// Delete a 3GPP profile (`WDS_DELETE_PROFILE`, `0x0029`).
+pub async fn delete_profile(client: &dyn QmiClient, profile_index: u8) -> Result<(), QmiError> {
+    let mut w = TlvWriter::new();
+    w.push_bytes(0x01, &[0u8, profile_index])?;
+    let tlvs = client.rpc(WDS_DELETE_PROFILE, w.finish(), Duration::from_secs(5)).await?;
     check_result_tlv(&tlvs)
 }
 

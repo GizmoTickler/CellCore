@@ -2140,13 +2140,10 @@ async fn dispatch_slices_delete(state: &AppState, id: &str) -> IpcResponse {
     if cfg.slices.len() == before {
         return err_ipc(format!("unknown slice {id:?}"));
     }
-    let runtime = match crate::dataplane::multipdn::reconcile_slices(&cfg).await {
+    let runtime = match crate::dataplane::multipdn::store_and_apply(&cfg).await {
         Ok(rt) => rt,
         Err(e) => return err_ipc(e),
     };
-    if let Err(e) = crate::dataplane::multipdn::save_slices_config(&cfg) {
-        return err_ipc(e);
-    }
     state.audit.event(
         "ipc",
         "slices/delete",

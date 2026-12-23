@@ -24,7 +24,8 @@ function FieldFrame({ id, label, hint, error, className, children }: FieldBase &
   );
 }
 
-export function TextField({ value, onChange, error, placeholder, numeric = false, mono = true, ...base }: FieldBase & {
+export function TextField({ value, onChange, error, placeholder, numeric = false, mono = true, type, ...base }: FieldBase & {
+  type?: "password";
   value: string;
   onChange: (v: string) => void;
   error?: string;
@@ -37,12 +38,13 @@ export function TextField({ value, onChange, error, placeholder, numeric = false
     <FieldFrame {...base} id={id} error={error}>
       <input
         id={id}
+        type={type}
         value={value}
         onChange={(e) => onChange(e.target.value)}
         placeholder={placeholder}
         disabled={base.disabled}
         inputMode={numeric ? "numeric" : undefined}
-        autoComplete="off"
+        autoComplete={type ? "new-password" : "off"}
         autoCapitalize="off"
         spellCheck={false}
         aria-invalid={error ? true : undefined}

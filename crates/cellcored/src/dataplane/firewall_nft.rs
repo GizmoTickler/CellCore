@@ -147,6 +147,8 @@ pub struct ApplyRuntimeContext {
     pub warp_for_lan: bool,
     /// LAN traffic leaves through a Tailscale exit node.
     pub tailscale_exit_node: bool,
+    /// VLAN slices, each with a way in or out of its own.
+    pub slices: Vec<crate::dataplane::multipdn::SliceLinks>,
 }
 
 static ACTIVE_CLAT_V6: OnceLock<Mutex<Option<Ipv6Addr>>> = OnceLock::new();
@@ -732,6 +734,20 @@ pub fn render_nft_ruleset(cfg: &FirewallConfig, rt: ApplyRuntimeContext) -> Stri
         }
     }
 
+    // A slice's devices use its own session and nothing else, whatever the main connection does.
+    if fwd_policy == "drop" {
+        for s in &rt.slices {
+            let (vlan, wan) = (&s.vlan, &s.rmnet);
+            out.push_str(&format!("        iifname \"{vlan}\" oifname \"{wan}\" accept comment \"cellcore:slice-out\"\n"));
+            if s.passthrough {
+                out.push_str(&format!("        iifname \"{wan}\" oifname \"{vlan}\" accept comment \"cellcore:slice-passthrough\"\n"));
+            }
+            for side in ["iifname", "oifname"] {
+                out.push_str(&format!("        {side} {{ \"{vlan}\", \"{wan}\" }} drop comment \"cellcore:slice-only\"\n"));
+            }
+        }
+    }
+
     if !cfg.ipv6_prefix_sharing && !rt.ippt_active {
         out.push_str(&format!(
             "        iifname {LAN_IFACES_NFT} oifname {WAN_IFACES_NFT} meta nfproto ipv6 drop comment \"cellcore:lan-v6-off\"\n"
@@ -783,6 +799,9 @@ pub fn render_nft_ruleset(cfg: &FirewallConfig, rt: ApplyRuntimeContext) -> Stri
     // ── prerouting NAT (port forwards + optional DMZ) ────────────────────────
     out.push_str("    chain prerouting {\n");
     out.push_str("        type nat hook prerouting priority dstnat; policy accept;\n");
+    for s in rt.slices.iter().filter(|s| s.passthrough) {
+        out.push_str(&format!("        iifname \"{}\" return comment \"cellcore:slice-passthrough\"\n", s.rmnet));
+    }
     if cfg.enabled && !rt.ippt_active {
         let mut pf_tcp_ports = Vec::new();
         let mut pf_udp_ports = Vec::new();
@@ -815,6 +834,10 @@ pub fn render_nft_ruleset(cfg: &FirewallConfig, rt: ApplyRuntimeContext) -> Stri
             && !dmz.trim().is_empty()
         {
             let dmz_ip = dmz.trim();
+            // The DMZ host is on the LAN, which a slice does not reach.
+            for s in rt.slices.iter().filter(|s| !s.passthrough) {
+                out.push_str(&format!("        iifname \"{}\" return comment \"cellcore:slice-no-dmz\"\n", s.rmnet));
+            }
             // Exclude explicitly port-forwarded ports from DMZ catch-all
             if !pf_tcp_ports.is_empty() {
                 out.push_str(&format!(
@@ -838,6 +861,10 @@ pub fn render_nft_ruleset(cfg: &FirewallConfig, rt: ApplyRuntimeContext) -> Stri
     // ── postrouting NAT (IPv4-only masquerade, skipped in IPPT mode) ─────────
     out.push_str("    chain postrouting {\n");
     out.push_str("        type nat hook postrouting priority srcnat; policy accept;\n");
+    for s in rt.slices.iter().filter(|_| cfg.enabled) {
+        let verdict = if s.passthrough { "return" } else { "meta nfproto ipv4 masquerade" };
+        out.push_str(&format!("        oifname \"{}\" {verdict} comment \"cellcore:slice-nat\"\n", s.rmnet));
+    }
     if cfg.enabled && cfg.nat_masquerade && !rt.ippt_active {
         out.push_str(&format!(
             "        oifname {WAN_IFACES_NFT} meta nfproto ipv4 masquerade comment \"cellcore:wan-masquerade\"\n"
@@ -950,6 +977,7 @@ pub fn current_runtime_context() -> ApplyRuntimeContext {
         tunnel_mtus: crate::vpn::tunnel_mtus(),
         tailscale_exit_node: crate::vpn::tailscale_exit_node_in_use(),
         warp_for_lan: crate::vpn::load_state().policy == crate::vpn::policy::Mode::Lan,
+        slices: crate::dataplane::multipdn::configured_links(),
     }
 }
 
@@ -1511,6 +1539,36 @@ mod tests {
         assert!(nft_ippt.contains("cellcore:ippt-forward"));
         assert!(nft_ippt.contains("tcp option maxseg size > 1452 tcp option maxseg size set 1452"));
         assert!(nft_ippt.contains("tcp option maxseg size > 1432 tcp option maxseg size set 1432"));
+
+        // Slices follow their own setting, also next to a main connection in the other mode.
+        let slice = |vlan: &str, rmnet: &str, passthrough| crate::dataplane::multipdn::SliceLinks {
+            vlan: vlan.into(),
+            rmnet: rmnet.into(),
+            passthrough,
+        };
+        for ippt_active in [false, true] {
+            let nft = render_nft_ruleset(
+                &cfg,
+                ApplyRuntimeContext {
+                    ippt_active,
+                    slices: vec![slice("eth0.100", "rmnet_data2", false), slice("eth0.200", "rmnet_data3", true)],
+                    ..Default::default()
+                },
+            );
+            let at = |needle: &str| nft.find(needle).unwrap_or_else(|| panic!("{needle} missing in\n{nft}"));
+            at("oifname \"rmnet_data2\" meta nfproto ipv4 masquerade");
+            at("iifname \"rmnet_data3\" oifname \"eth0.200\" accept");
+            assert!(!nft.contains("iifname \"rmnet_data2\" oifname \"eth0.100\" accept"));
+            let only = at("oifname { \"eth0.200\", \"rmnet_data3\" } drop");
+            assert!(only < at("cellcore:lan-to-wan"), "before the general rules let them out elsewhere");
+            if ippt_active {
+                assert!(only < at("cellcore:ippt-forward"));
+            } else {
+                assert!(at("oifname \"rmnet_data3\" return") < at("cellcore:wan-masquerade"));
+                assert!(at("iifname \"rmnet_data3\" return") < at("dnat ip to"));
+                assert!(at("cellcore:slice-no-dmz") < at("comment \"cellcore:dmz\""));
+            }
+        }
 
         // CLAT kernel-suppress + WireGuard masquerade runtime rules
         let clat_v6: Ipv6Addr = "2001:db8:4300::c1a7".parse().unwrap();

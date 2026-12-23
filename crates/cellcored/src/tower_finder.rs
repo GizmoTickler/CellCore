@@ -86,7 +86,7 @@ pub struct PinnedTower {
     pub saved_at: u64,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TowerFinderConfig {
     #[serde(default)]
@@ -172,6 +172,48 @@ async fn save_config(cfg: &TowerFinderConfig) -> Result<(), String> {
         .map_err(|e| format!("save join error: {e}"))??;
     *store_lock().write().await = Some(cfg.clone());
     Ok(())
+}
+
+/// For the settings file. A position from GNSS is found again by itself.
+pub async fn exported_config(with_secrets: bool) -> TowerFinderConfig {
+    let mut c = get_config().await;
+    c.gnss_origin = None;
+    if !with_secrets {
+        c.opencellid_api_key.clear();
+    }
+    c
+}
+
+pub fn validate_config(c: &TowerFinderConfig) -> Result<(), String> {
+    if c.home.as_ref().is_some_and(|h| !valid_coords(h.lat, h.lon)) {
+        return Err("home is not a position on earth".into());
+    }
+    if c.pinned_towers.len() > MAX_PINNED_TOWERS {
+        return Err(format!("more than {MAX_PINNED_TOWERS} towers"));
+    }
+    if let Some(t) = c.pinned_towers.iter().find(|t| !valid_coords(t.lat, t.lon)) {
+        return Err(format!("tower {:?} is not at a position on earth", t.label));
+    }
+    if !valid_key(&c.opencellid_api_key) {
+        return Err("invalid OpenCelliD key".into());
+    }
+    Ok(())
+}
+
+/// A key left out of the file stays as it is.
+pub async fn restore_from_backup(wanted: &TowerFinderConfig) -> Result<(), String> {
+    validate_config(wanted)?;
+    let now = get_config().await;
+    let mut next = wanted.clone();
+    next.gnss_origin = now.gnss_origin;
+    if next.opencellid_api_key.is_empty() {
+        next.opencellid_api_key = now.opencellid_api_key;
+    }
+    save_config(&next).await
+}
+
+fn valid_key(k: &str) -> bool {
+    k.len() <= 128 && !k.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
 fn valid_coords(lat: f64, lon: f64) -> bool {
@@ -503,7 +545,7 @@ pub async fn put_tower_finder(
         cfg.opencellid_api_key.clear();
     } else if let Some(k) = req.opencellid_api_key {
         let trimmed = k.trim();
-        if trimmed.len() > 128 || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        if !valid_key(trimmed) {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({ "status": "error", "error": "Invalid OpenCelliD API key format" })),

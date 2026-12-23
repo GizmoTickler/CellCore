@@ -11,11 +11,13 @@ mod ipa;
 mod ipv6;
 pub mod lan_ra;
 mod liveness;
+mod modem_profiles;
 pub mod multipdn;
 mod nat;
 pub mod phy_capacity;
 mod qmi_loop;
 pub mod session_hold;
+pub mod slice_lan;
 pub mod ul_shaper;
 pub mod usb_gadget;
 

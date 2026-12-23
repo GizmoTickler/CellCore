@@ -125,10 +125,10 @@ export function AdminBackupPanel() {
         <div className="font-semibold text-ink">Save the settings to a file</div>
         <p className="text-ink-2">
           Never included: passwords, API tokens, two-step verification, SSH settings and keys, certificate settings, and Tailscale, WARP and Cloudflare Tunnel. Set these up again
-          after a restore. The file is not encrypted.
+          after a restore. Your home position from antenna aiming is included. The file is not encrypted.
         </p>
         <Check label="Include SIM identifiers (ICCID)" hint="Needed to match connection profiles on another device." checked={identifiers} onChange={setIdentifiers} />
-        <Check label="Include WireGuard keys and alert receivers" hint="Receivers are the webhook and ntfy addresses with their tokens. Without this they stay as they are when you restore." checked={secrets} onChange={setSecrets} />
+        <Check label="Include WireGuard keys, alert receivers and the OpenCelliD key" hint="Receivers are the webhook and ntfy addresses with their tokens. Without this all of these stay as they are when you restore." checked={secrets} onChange={setSecrets} />
         {secrets && (
           <Callout tone="bad" title="The file will contain WireGuard keys and the addresses and tokens alerts go to">
             Anyone with the file can join your tunnels as this gateway. Store it encrypted and delete copies you do not need.

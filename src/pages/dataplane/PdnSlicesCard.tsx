@@ -1,19 +1,42 @@
 import { useState, type FormEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowDown, ArrowUp, Plus, Trash2 } from "lucide-react";
+import { getDataplaneProfiles } from "@/lib/api";
 import { deletePdnSlice, getPdnSlices, replacePdnSlices, upsertPdnSlice, type PdnSliceConfig, type PdnSliceRuntime } from "@/lib/api/dataplane";
-import { NO_DATA } from "@/lib/format";
+import { formatBytes, NO_DATA } from "@/lib/format";
 import { QueryErrorBanner } from "@/components/ui";
 import { StatusPill, StudioCard, type PillTone } from "@/components/shell/OrbitalPrimitives";
+import type { WdsProfileSummary } from "@/types/cellcore";
+import { CARRIER_OWN } from "./cellular-actions";
 import { orNull } from "./EntryRow";
-import { CheckField, Rows, SelectField, TextField } from "./form";
+import { CheckField, Rows, SelectField, TextField, withStored } from "./form";
 import { intIn, rangeError, useAction } from "./use-form";
+
+type Slices = PdnSliceConfig[];
 
 const REFRESH = ["dataplane-slices"];
 const NUMS = { profileIndex: ["Modem data profile (1 to 24)", 1, 24], muxId: ["Mux ID (2 to 8)", 2, 8], vlanId: ["VLAN (2 to 4094)", 2, 4094] } as const;
 type NumKey = keyof typeof NUMS;
 type Draft = Omit<PdnSliceConfig, NumKey> & Record<NumKey, string>;
-const NEW: Draft = { id: "", name: "", enabled: true, profileIndex: "2", ipFamily: "ipv4v6", muxId: "2", vlanId: "100", parentIface: "eth0", forwardingMode: "nat", ipptMac: null, subnetCidr: null };
+const NEW: Draft = { id: "", name: "", enabled: true, profileIndex: "", ipFamily: "ipv4v6", muxId: "", vlanId: "", parentIface: "eth0", forwardingMode: "nat", ipptMac: null, subnetCidr: null };
+
+/** A new slice with numbers and addresses that nothing uses yet. */
+function newDraft(slices: Slices, mainMux: number | undefined, profiles: WdsProfileSummary[]): Draft {
+  const free = (from: number, taken: (number | undefined)[]) => {
+    let n = from;
+    while (taken.includes(n)) n += 1;
+    return n;
+  };
+  const net = free(10, slices.map((s) => Number(/^10\.200\.(\d+)\./.exec(s.subnetCidr ?? "")?.[1])));
+  const own = profiles.find((p) => p.index !== 1 && !CARRIER_OWN.test(p.apn) && !slices.some((s) => s.profileIndex === p.index));
+  return {
+    ...NEW,
+    profileIndex: own ? String(own.index) : "",
+    muxId: String(free(2, [mainMux, ...slices.map((s) => s.muxId)])),
+    vlanId: String(free(100, slices.map((s) => s.vlanId))),
+    subnetCidr: `10.200.${net}.1/24`,
+  };
+}
 
 const BEARER: Record<string, [text: string, tone: PillTone]> = {
   connected: ["Connected", "good"],
@@ -29,6 +52,8 @@ export function PdnSlicesCard() {
   const [d, setD] = useState<{ draft: Draft; isNew: boolean } | null>(null);
   const [armed, setArmed] = useState<string | null>(null);
   const slices = q.data?.config.slices ?? [];
+  const profQ = useQuery({ queryKey: ["dataplane-profiles"], queryFn: () => getDataplaneProfiles<{ profiles?: WdsProfileSummary[] }>() });
+  const modem = profQ.data?.profiles ?? [];
   const runtime = new Map((q.data?.runtime ?? []).map((r) => [r.id, r]));
   const blocked = busy != null;
 
@@ -46,7 +71,7 @@ export function PdnSlicesCard() {
       subtitle="Up to 4 more carrier sessions, each on its own VLAN"
       action={
         q.data && !d && (
-          <button type="button" disabled={slices.length >= 4} onClick={() => setD({ draft: NEW, isNew: true })} className="og-btn og-btn-sm">
+          <button type="button" disabled={slices.length >= 4} onClick={() => setD({ draft: newDraft(slices, q.data.mainMuxId, modem), isNew: true })} className="og-btn og-btn-sm">
             <Plus className="h-3.5 w-3.5" aria-hidden />Add slice
           </button>
         )
@@ -59,7 +84,9 @@ export function PdnSlicesCard() {
             key={d.draft.id || "new"}
             initial={d.draft}
             isNew={d.isNew}
-            takenIds={slices.map((s) => s.id)}
+            others={slices.filter((s) => d.isNew || s.id !== d.draft.id)}
+            mainMux={q.data?.mainMuxId}
+            profiles={modem}
             busy={blocked}
             onCancel={() => setD(null)}
             onSave={(s) => void run("save", () => upsertPdnSlice(s.id, s), "Slice saved", REFRESH, () => setD(null))}
@@ -77,11 +104,16 @@ export function PdnSlicesCard() {
                   ["Forwarding", sl.forwardingMode === "ippt" ? `Passthrough${sl.ipptMac ? ` to ${sl.ipptMac}` : ""}` : `NAT${sl.subnetCidr ? `, ${sl.subnetCidr}` : ""}`],
                   ["Modem side", `${rt?.rmnetIface ?? NO_DATA}, mux ${sl.muxId}, profile ${sl.profileIndex}`],
                   ["LAN side", rt?.vlanIface ?? `${sl.parentIface}.${sl.vlanId}`],
+                  ["Devices", sl.enabled && rt ? rt.devices.length === 0 ? "None with an address yet" : <span className="break-all">{rt.devices.map((x) => `${x.hostname || x.mac} (${x.ip})`).join(", ")}</span> : null],
+                  ["Traffic", rt?.rxBytes != null ? `${formatBytes(rt.rxBytes)} down, ${formatBytes(rt.txBytes)} up` : null],
                   ["Routing", rt ? `table ${rt.routeTable}, rule priority ${rt.rulePriority}` : null],
                 ]}
               />
               {rt?.lastError && <p className="break-words text-warn-ink">{rt.lastError}</p>}
               <div className="flex flex-wrap items-center justify-end gap-1">
+                {sl.enabled && rt && !rt.active && armed !== sl.id && (
+                  <button type="button" disabled={blocked} onClick={() => replace(slices, "Tried again")} className="og-btn og-btn-ghost og-btn-sm">Try again</button>
+                )}
                 {armed === sl.id ? (
                   <>
                     <button type="button" onClick={() => setArmed(null)} className="og-btn og-btn-sm">Cancel</button>
@@ -116,13 +148,19 @@ function SliceHead({ slice, rt }: { slice: PdnSliceConfig; rt: PdnSliceRuntime |
   );
 }
 
-function SliceForm({ initial, isNew, takenIds, busy, onSave, onCancel }: { initial: Draft; isNew: boolean; takenIds: string[]; busy: boolean; onSave: (s: PdnSliceConfig) => void; onCancel: () => void }) {
+function SliceForm({ initial, isNew, others, mainMux, profiles, busy, onSave, onCancel }: { initial: Draft; isNew: boolean; others: Slices; mainMux: number | undefined; profiles: WdsProfileSummary[]; busy: boolean; onSave: (s: PdnSliceConfig) => void; onCancel: () => void }) {
   const [d, setD] = useState(initial);
   const set = (p: Partial<Draft>) => setD((cur) => ({ ...cur, ...p }));
   const id = d.id.trim().toLowerCase();
-  const idError = isNew && takenIds.includes(id) ? "Already used" : undefined;
+  const idError = isNew && others.some((s) => s.id === id) ? "Already used" : undefined;
+  const numError = (k: NumKey) => {
+    const n = Number(d[k]);
+    if (k === "muxId" && n === mainMux) return "Used by the main connection";
+    if (k !== "profileIndex" && others.some((s) => s[k] === n)) return "Used by another slice";
+    return rangeError(d[k], NUMS[k][1], NUMS[k][2]);
+  };
   const ippt = d.forwardingMode === "ippt";
-  const invalid = !id || Boolean(idError) || (Object.keys(NUMS) as NumKey[]).some((k) => rangeError(d[k], NUMS[k][1], NUMS[k][2]));
+  const invalid = !id || Boolean(idError) || (Object.keys(NUMS) as NumKey[]).some((k) => numError(k));
   const submit = (e: FormEvent) => {
     e.preventDefault();
     if (invalid || busy) return;
@@ -136,15 +174,24 @@ function SliceForm({ initial, isNew, takenIds, busy, onSave, onCancel }: { initi
         <TextField label="Slice ID" value={d.id} onChange={(x) => set({ id: x })} disabled={!isNew} error={idError} placeholder="iot" />
         <TextField label="Slice name" value={d.name} onChange={(name) => set({ name })} mono={false} />
         <SelectField label="IP family" value={d.ipFamily} onChange={(ipFamily) => set({ ipFamily })} options={[["ipv4v6", "IPv4 and IPv6"], ["ipv4", "IPv4 only"], ["ipv6", "IPv6 only"]]} />
-        {(Object.keys(NUMS) as NumKey[]).map((k) => (
-          <TextField key={k} label={NUMS[k][0]} value={d[k]} onChange={(x) => set({ [k]: x })} error={rangeError(d[k], NUMS[k][1], NUMS[k][2])} numeric />
+        {profiles.length > 0 && (
+          <SelectField
+            label="Modem data profile"
+            value={d.profileIndex}
+            onChange={(profileIndex) => set({ profileIndex })}
+            options={[...(d.profileIndex ? [] : [["", "Choose one"] as const]), ...withStored(profiles.map((p) => [String(p.index), `${p.index}: ${p.apn || "no APN"}`] as const), d.profileIndex)]}
+            hint="Add and change them under Data session"
+          />
+        )}
+        {(Object.keys(NUMS) as NumKey[]).filter((k) => k !== "profileIndex" || profiles.length === 0).map((k) => (
+          <TextField key={k} label={NUMS[k][0]} value={d[k]} onChange={(x) => set({ [k]: x })} error={numError(k)} numeric />
         ))}
         <SelectField label="LAN port" value={d.parentIface} onChange={(parentIface) => set({ parentIface })} options={[["eth0", "eth0"], ["br-lan", "br-lan"]]} />
         <SelectField label="Forwarding" value={d.forwardingMode} onChange={(forwardingMode) => set({ forwardingMode })} options={[["nat", "NAT"], ["ippt", "Passthrough"]]} />
         {ippt ? (
-          <TextField label="Passthrough MAC" value={d.ipptMac ?? ""} onChange={(ipptMac) => set({ ipptMac })} placeholder="aa:bb:cc:dd:ee:ff" hint="Optional" />
+          <TextField label="Passthrough MAC" value={d.ipptMac ?? ""} onChange={(ipptMac) => set({ ipptMac })} placeholder="aa:bb:cc:dd:ee:ff" hint="Leave empty for the first device that asks" />
         ) : (
-          <TextField label="VLAN subnet" value={d.subnetCidr ?? ""} onChange={(subnetCidr) => set({ subnetCidr })} placeholder="10.200.10.1/24" hint="Optional" />
+          <TextField label="VLAN subnet" value={d.subnetCidr ?? ""} onChange={(subnetCidr) => set({ subnetCidr })} placeholder="10.200.10.1/24" hint="Devices get addresses from it. Without one, they get no IPv4." />
         )}
       </div>
       <div className="flex flex-wrap items-center justify-between gap-2">

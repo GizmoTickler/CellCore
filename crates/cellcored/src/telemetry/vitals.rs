@@ -59,9 +59,25 @@ pub struct UsageFlushTracker {
     pub pending_tmp_dirty: bool,
     pub last_tmp_flush: Option<Instant>,
     pub last_etc_flush: Option<Instant>,
+    /// VLAN slices use the same plan: their counters at the last look.
+    slice_counters: HashMap<String, (u64, u64)>,
 }
 
 impl UsageFlushTracker {
+    /// Traffic of VLAN slices since the last look goes into the same total.
+    fn count_slices(&mut self, ifaces: &[TrafficInterfaceStats], slices: &[String]) {
+        self.slice_counters.retain(|name, _| slices.contains(name));
+        for i in ifaces.iter().filter(|i| slices.contains(&i.name)) {
+            let now = (i.rx.bytes_total, i.tx.bytes_total);
+            if let Some(before) = self.slice_counters.insert(i.name.clone(), now) {
+                // A counter that went back started again from zero.
+                let since = |now: u64, before: u64| now.checked_sub(before).unwrap_or(now);
+                self.pending_pre_ntp_rx = self.pending_pre_ntp_rx.saturating_add(since(now.0, before.0));
+                self.pending_pre_ntp_tx = self.pending_pre_ntp_tx.saturating_add(since(now.1, before.1));
+            }
+        }
+    }
+
     pub fn new_at_boot(now: Instant) -> Self {
         Self {
             last_tmp_flush: Some(now),
@@ -483,7 +499,9 @@ pub(super) async fn poll_network_and_usage(
         });
     }
 
-    let primary = pick_primary_rmnet(&ifaces);
+    let slices = crate::dataplane::multipdn::active_rmnet_ifaces();
+    let primary = pick_primary_rmnet(&ifaces, &slices);
+    tracker.count_slices(&ifaces, &slices);
     let lan = ifaces
         .iter()
         .find(|i| i.name == "eth0")
@@ -601,7 +619,8 @@ pub(super) async fn poll_network_and_usage(
     }
 }
 
-pub(super) fn pick_primary_rmnet(ifaces: &[TrafficInterfaceStats]) -> Option<&TrafficInterfaceStats> {
+/// The main connection's interface, which is none of those in `slices`.
+pub(super) fn pick_primary_rmnet<'a>(ifaces: &'a [TrafficInterfaceStats], slices: &[String]) -> Option<&'a TrafficInterfaceStats> {
     fn pick_from_pool<'a>(pool: &[&'a TrafficInterfaceStats]) -> Option<&'a TrafficInterfaceStats> {
         pool.iter()
             .copied()
@@ -624,7 +643,7 @@ pub(super) fn pick_primary_rmnet(ifaces: &[TrafficInterfaceStats]) -> Option<&Tr
 
     let wan_ifaces: Vec<&TrafficInterfaceStats> = ifaces
         .iter()
-        .filter(|i| is_cellular_wan_iface(&i.name))
+        .filter(|i| is_cellular_wan_iface(&i.name) && !slices.contains(&i.name))
         .collect();
     if wan_ifaces.is_empty() {
         return None;
@@ -1580,18 +1599,30 @@ Ip6InDelivers                   \t8899
             mk_iface("rmnet_data15", "unknown", 0, 0, 0, 0),
             mk_iface("rmnet_data1", "unknown", 1_705_519_928, 300_695_690, 8_000, 12_000),
         ];
-        assert_eq!(pick_primary_rmnet(&quectel).unwrap().name, "rmnet_data1");
+        assert_eq!(pick_primary_rmnet(&quectel, &[]).unwrap().name, "rmnet_data1");
+
+        // A busier VLAN slice is not the main connection, but uses the same plan.
+        let slices = vec!["rmnet_data2".to_string()];
+        let mut with_slice = quectel.clone();
+        with_slice.push(mk_iface("rmnet_data2", "unknown", 9_000_000_000, 100, 90_000, 0));
+        assert_eq!(pick_primary_rmnet(&with_slice, &slices).unwrap().name, "rmnet_data1");
+        let mut t = UsageFlushTracker::default();
+        t.count_slices(&with_slice, &slices);
+        assert_eq!((t.pending_pre_ntp_rx, t.pending_pre_ntp_tx), (0, 0), "what came before is not known to be new");
+        with_slice.last_mut().unwrap().rx.bytes_total += 500;
+        t.count_slices(&with_slice, &slices);
+        assert_eq!((t.pending_pre_ntp_rx, t.pending_pre_ntp_tx), (500, 0));
 
         // Pure hardware-offloaded raw IP fallback when all rmnet_data* stay 0.
         let ipa_only = vec![
             mk_iface("rmnet_ipa0", "unknown", 500_000_000, 100_000_000, 1_000_000, 500_000),
             mk_iface("rmnet_data0", "unknown", 0, 0, 0, 0),
         ];
-        assert_eq!(pick_primary_rmnet(&ipa_only).unwrap().name, "rmnet_ipa0");
+        assert_eq!(pick_primary_rmnet(&ipa_only, &[]).unwrap().name, "rmnet_ipa0");
 
         // Fibocom FM190W / MBIM / MediaTek wwan0 + usb0/ecm0/mhi_swip0 support.
         let fibocom = vec![mk_iface("wwan0", "unknown", 90_000_000, 20_000_000, 500_000, 100_000)];
-        assert_eq!(pick_primary_rmnet(&fibocom).unwrap().name, "wwan0");
+        assert_eq!(pick_primary_rmnet(&fibocom, &[]).unwrap().name, "wwan0");
         assert!(is_downstream_host_iface("eth0"));
         assert!(is_downstream_host_iface("br-lan"));
         assert!(is_downstream_host_iface("usb0"));

@@ -2,10 +2,10 @@ import { useState } from "react";
 import { RefreshCw } from "lucide-react";
 import { reconnectDataplane } from "@/lib/api";
 import { formatWhen, NO_DATA } from "@/lib/format";
-import { QueryErrorBanner } from "@/components/ui";
-import { ScrollTableWrap, StatusPill, StudioCard, type PillTone } from "@/components/shell/OrbitalPrimitives";
+import { StatusPill, StudioCard, type PillTone } from "@/components/shell/OrbitalPrimitives";
 import type { DataplaneSnapshotView, LanRaStatus, WdsFamilySnapshot, WdsProfileSummary } from "@/types/cellcore";
-import { Disclosure, Panel, Rows, SelectField } from "./form";
+import { Panel, Rows, SelectField } from "./form";
+import { ModemProfiles } from "./ModemProfiles";
 import { useAction } from "./use-form";
 
 export function supervisorText(state: string | undefined): { text: string; tone: PillTone } {
@@ -110,33 +110,7 @@ export function BearerCard({ snapshot, wdsProfiles, activeProfile, profilesError
       </div>
 
       <div className="mt-3">
-        <Disclosure title="Data profiles in the modem" note={`${wdsProfiles.length}`}>
-          <QueryErrorBanner title="Modem data profiles unavailable" error={profilesError} onRetry={onRetryProfiles} />
-          {wdsProfiles.length === 0 ? (
-            <p className="text-xs text-muted">None reported yet.</p>
-          ) : (
-            <ScrollTableWrap label="Modem data profiles">
-              <table className="w-full text-left text-xs">
-                <thead className="border-b border-rule bg-fill/60 text-muted">
-                  <tr>{["Number", "APN", "Name", "Type", "Sign-in", "CID"].map((h) => <th key={h} scope="col" className="whitespace-nowrap px-2.5 py-1.5 font-medium">{h}</th>)}</tr>
-                </thead>
-                <tbody className="divide-y divide-rule font-mono text-ink">
-                  {wdsProfiles.map((p) => (
-                    <tr key={p.index}>
-                      <td className="whitespace-nowrap px-2.5 py-1.5">{p.index}{p.index === activeProfile && <> <StatusPill tone="good">Chosen</StatusPill></>}</td>
-                      <td className="px-2.5 py-1.5">{p.apn || NO_DATA}</td>
-                      <td className="px-2.5 py-1.5">{p.name || NO_DATA}</td>
-                      <td className="px-2.5 py-1.5">{p.pdpType ?? NO_DATA}</td>
-                      <td className="px-2.5 py-1.5">{p.auth ?? NO_DATA}{p.username ? ` (${p.username}${p.hasPassword ? ", password set" : ""})` : ""}</td>
-                      <td className="px-2.5 py-1.5">{p.cid ?? NO_DATA}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </ScrollTableWrap>
-          )}
-          <p className="text-[11px] text-muted">Choose which one the gateway uses under LAN and passthrough, Data connection.</p>
-        </Disclosure>
+        <ModemProfiles profiles={wdsProfiles} active={activeProfile} error={profilesError} onRetry={onRetryProfiles} />
       </div>
     </StudioCard>
   );

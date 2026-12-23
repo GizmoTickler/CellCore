@@ -93,3 +93,6 @@ export async function applyMbnTrial(action: MbnAction, confirmSeconds?: number):
   }
   return { title: "Carrier profile change on trial", detail: "Keep it from the banner once the link is back, or it is reverted." };
 }
+
+/** APNs of the modem profiles the carrier's firmware uses for calls, text messages and emergencies. */
+export const CARRIER_OWN = /^(ims|sos|xcap|hos|admin|vzwims|vzwadmin|vzwapp|vzwemergency)$/i;

@@ -187,9 +187,10 @@ fn is_valid_solicitation(pkt: &[u8], hop_limit: Option<i32>) -> bool {
     true
 }
 
-fn lan_ifindex() -> io::Result<u32> {
-    match unsafe { libc::if_nametoindex(c"br-lan".as_ptr()) } {
-        0 => Err(io::Error::new(io::ErrorKind::NotFound, "br-lan not found")),
+fn ifindex_of(iface: &str) -> io::Result<u32> {
+    let name = std::ffi::CString::new(iface).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    match unsafe { libc::if_nametoindex(name.as_ptr()) } {
+        0 => Err(io::Error::new(io::ErrorKind::NotFound, format!("{iface} not found"))),
         i => Ok(i),
     }
 }
@@ -209,12 +210,13 @@ fn set_opt<T>(fd: &OwnedFd, level: libc::c_int, name: libc::c_int, val: &T) -> i
 
 struct RaSocket {
     fd: AsyncFd<OwnedFd>,
+    iface: String,
     ifindex: u32,
 }
 
 impl RaSocket {
-    fn open() -> io::Result<Self> {
-        let ifindex = lan_ifindex()?;
+    fn open(iface: &str) -> io::Result<Self> {
+        let ifindex = ifindex_of(iface)?;
         let raw = unsafe {
             libc::socket(
                 libc::AF_INET6,
@@ -231,7 +233,10 @@ impl RaSocket {
         filter[usize::from(ND_ROUTER_SOLICIT >> 5)] &= !(1 << (ND_ROUTER_SOLICIT & 31));
         set_opt(&fd, libc::IPPROTO_ICMPV6, ICMP6_FILTER, &filter)?;
         let mut name = [0u8; libc::IFNAMSIZ];
-        name[..LAN_IFACE.len()].copy_from_slice(LAN_IFACE.as_bytes());
+        if iface.len() >= name.len() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        name[..iface.len()].copy_from_slice(iface.as_bytes());
         set_opt(&fd, libc::SOL_SOCKET, libc::SO_BINDTODEVICE, &name)?;
         set_opt(&fd, libc::IPPROTO_IPV6, libc::IPV6_MULTICAST_HOPS, &255i32)?;
         set_opt(&fd, libc::IPPROTO_IPV6, libc::IPV6_MULTICAST_IF, &ifindex)?;
@@ -242,12 +247,12 @@ impl RaSocket {
             ipv6mr_interface: ifindex as _,
         };
         set_opt(&fd, libc::IPPROTO_IPV6, libc::IPV6_ADD_MEMBERSHIP, &group)?;
-        Ok(Self { fd: unsafe { AsyncFd::register(fd) }?, ifindex })
+        Ok(Self { fd: unsafe { AsyncFd::register(fd) }?, iface: iface.to_string(), ifindex })
     }
 
     /// The interface was removed and created again since the socket was opened.
     fn stale(&self) -> bool {
-        lan_ifindex().ok() != Some(self.ifindex)
+        ifindex_of(&self.iface).ok() != Some(self.ifindex)
     }
 
     fn send(&self, pkt: &[u8]) -> io::Result<()> {
@@ -308,8 +313,8 @@ fn recv_with_hop_limit(fd: &OwnedFd) -> io::Result<(Vec<u8>, Option<i32>)> {
     Ok((buf, hops))
 }
 
-fn lan_mac() -> Option<[u8; 6]> {
-    let raw = fs::read_to_string(crate::paths::p("/sys/class/net/br-lan/address")).ok()?;
+fn mac_of(iface: &str) -> Option<[u8; 6]> {
+    let raw = fs::read_to_string(crate::paths::p(&format!("/sys/class/net/{iface}/address"))).ok()?;
     let mut mac = [0u8; 6];
     let mut parts = raw.trim().split(':');
     for b in &mut mac {
@@ -343,9 +348,9 @@ fn lan_address(prefix: Ipv6Addr) -> Ipv6Addr {
 
 /// Give the gateway an address in the prefix on the LAN and make the LAN the
 /// preferred way to it. Both are no-ops when already in place.
-fn ensure_lan_side(prefix: Ipv6Addr) -> Result<(), String> {
-    let ifindex = lan_ifindex().map_err(|e| e.to_string())? as i32;
-    netlink::ensure_lan_addr_v6(LAN_IFACE, ifindex, lan_address(prefix), 64)?;
+fn ensure_lan_side(iface: &str, prefix: Ipv6Addr) -> Result<(), String> {
+    let ifindex = ifindex_of(iface).map_err(|e| e.to_string())? as i32;
+    netlink::ensure_lan_addr_v6(iface, ifindex, lan_address(prefix), 64)?;
     netlink::replace_static_route_v6(
         mask_ipv6_prefix(prefix, 64),
         64,
@@ -356,12 +361,12 @@ fn ensure_lan_side(prefix: Ipv6Addr) -> Result<(), String> {
     )
 }
 
-fn drop_lan_side(prefix: Ipv6Addr) {
-    let Ok(ifindex) = lan_ifindex() else { return };
+fn drop_lan_side(iface: &str, prefix: Ipv6Addr) {
+    let Ok(ifindex) = ifindex_of(iface) else { return };
     let ifindex = ifindex as i32;
     let net = mask_ipv6_prefix(prefix, 64);
     let _ = netlink::del_static_route_v6(net, 64, None, Some(ifindex), netlink::TABLE_MAIN, Some(LAN_ROUTE_METRIC));
-    let _ = netlink::del_lan_addr_v6(LAN_IFACE, ifindex, lan_address(prefix), 64);
+    let _ = netlink::del_lan_addr_v6(iface, ifindex, lan_address(prefix), 64);
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
@@ -389,7 +394,7 @@ pub(super) async fn run_task(state: crate::state::AppState) {
                     if current.as_ref() != Some(&next) {
                         if let Some(old) = current.as_ref().filter(|c| c.prefix != next.prefix) {
                             let old = old.prefix;
-                            blocking(move || drop_lan_side(old)).await;
+                            blocking(move || drop_lan_side(LAN_IFACE, old)).await;
                         }
                         state.push_daemon_log(format!(
                             "dataplane: announcing IPv6 prefix {}/64 on {LAN_IFACE}",
@@ -417,7 +422,7 @@ pub(super) async fn run_task(state: crate::state::AppState) {
             continue;
         };
         if sock.as_ref().is_none_or(RaSocket::stale) {
-            sock = match RaSocket::open() {
+            sock = match RaSocket::open(LAN_IFACE) {
                 Ok(s) => Some(s),
                 Err(e) => {
                     with_status(|s| s.last_error = Some(e.to_string()));
@@ -428,10 +433,10 @@ pub(super) async fn run_task(state: crate::state::AppState) {
         let now = Instant::now();
         if withdraw_at.is_some_and(|t| t <= now) {
             if let Some(s) = sock.as_ref() {
-                let _ = s.send(&build(&adv, lan_mac(), true));
+                let _ = s.send(&build(&adv, mac_of(LAN_IFACE), true));
             }
             let prefix = adv.prefix;
-            blocking(move || drop_lan_side(prefix)).await;
+            blocking(move || drop_lan_side(LAN_IFACE, prefix)).await;
             state.push_daemon_log(format!("dataplane: withdrew IPv6 prefix {prefix}/64 from {LAN_IFACE}"));
             with_status(|s| {
                 s.active = false;
@@ -443,9 +448,9 @@ pub(super) async fn run_task(state: crate::state::AppState) {
         }
         if sched.next <= now {
             let prefix = adv.prefix;
-            let side = blocking(move || ensure_lan_side(prefix)).await.unwrap_or(Ok(()));
+            let side = blocking(move || ensure_lan_side(LAN_IFACE, prefix)).await.unwrap_or(Ok(()));
             let sent = match sock.as_ref() {
-                Some(s) => match s.send(&build(&adv, lan_mac(), false)) {
+                Some(s) => match s.send(&build(&adv, mac_of(LAN_IFACE), false)) {
                     // Nothing is plugged in, so the LAN has no link-local
                     // address to send from. Not a fault: wait for a device.
                     Err(e) if e.raw_os_error() == Some(libc::EADDRNOTAVAIL) => {
@@ -509,6 +514,72 @@ pub(super) async fn run_task(state: crate::state::AppState) {
                 }
             },
             _ = tokio::time::sleep_until(wake) => {}
+        }
+    }
+}
+
+/// Announce a prefix on one more LAN (a VLAN slice) until the sender is gone. A new prefix
+/// replaces the old one; with the sender gone the prefix is withdrawn.
+pub(super) async fn announce_on(iface: String, mut rx: watch::Receiver<Option<Announcement>>) {
+    let mut sock: Option<RaSocket> = None;
+    let mut current: Option<Announcement> = None;
+    let mut sched = Schedule::new(Instant::now());
+    loop {
+        let gone = rx.has_changed().is_err();
+        let want = if gone { None } else { rx.borrow_and_update().clone() };
+        if want != current {
+            if let Some(old) = current.take()
+                && want.as_ref().is_none_or(|w| w.prefix != old.prefix)
+            {
+                if let Some(s) = sock.as_ref() {
+                    let _ = s.send(&build(&old, mac_of(&iface), true));
+                }
+                let name = iface.clone();
+                blocking(move || drop_lan_side(&name, old.prefix)).await;
+            }
+            current = want;
+            sched.restart(Instant::now());
+        }
+        if gone {
+            return;
+        }
+        let Some(adv) = current.clone() else {
+            sock = None;
+            let _ = rx.changed().await;
+            continue;
+        };
+        if sock.as_ref().is_none_or(RaSocket::stale) {
+            sock = RaSocket::open(&iface).ok();
+        }
+        let now = Instant::now();
+        if sched.next <= now {
+            let (name, prefix) = (iface.clone(), adv.prefix);
+            let side = blocking(move || ensure_lan_side(&name, prefix)).await.unwrap_or(Ok(()));
+            let sent = sock.as_ref().is_some_and(|s| s.send(&build(&adv, mac_of(&iface), false)).is_ok());
+            if side.is_ok() && sent {
+                sched.sent(now, random_below((MAX_INTERVAL - MIN_INTERVAL).as_millis() as u64));
+            } else {
+                sock = None;
+                sched.next = now + RETRY_AFTER_ERROR;
+            }
+            continue;
+        }
+        let solicited = async {
+            match sock.as_ref() {
+                Some(s) => s.solicitation().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            _ = rx.changed() => {}
+            r = solicited => match r {
+                Ok(()) => sched.solicited(Instant::now(), random_below(MAX_SOLICITED_DELAY_MS)),
+                Err(_) => {
+                    sock = None;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            },
+            _ = tokio::time::sleep_until(sched.next) => {}
         }
     }
 }
