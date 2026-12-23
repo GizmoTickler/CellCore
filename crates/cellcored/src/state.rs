@@ -298,6 +298,11 @@ pub struct SpeedtestRun {
     pub ts: u64,
     pub download_mbps: f64,
     pub upload_mbps: f64,
+    /// Slowest and fastest second of the measured part.
+    pub download_low_mbps: Option<f64>,
+    pub download_high_mbps: Option<f64>,
+    pub upload_low_mbps: Option<f64>,
+    pub upload_high_mbps: Option<f64>,
     pub ping_ms: f64,
     pub jitter_ms: f64,
     pub packet_loss: Option<f64>,
@@ -326,6 +331,10 @@ pub struct SpeedtestLiveState {
     pub jitter_ms: Option<f64>,
     pub download_mbps: Option<f64>,
     pub upload_mbps: Option<f64>,
+    pub download_low_mbps: Option<f64>,
+    pub download_high_mbps: Option<f64>,
+    pub upload_low_mbps: Option<f64>,
+    pub upload_high_mbps: Option<f64>,
     pub dl_latency_iqm: Option<f64>,
     pub ul_latency_iqm: Option<f64>,
     pub bufferbloat_grade: Option<String>,
@@ -341,6 +350,13 @@ pub struct SpeedtestLiveState {
     pub samples: Vec<SpeedtestSample>,
 }
 
+impl SpeedtestLiveState {
+    pub fn set_ranges(&mut self, dl: Option<(f64, f64)>, ul: Option<(f64, f64)>) {
+        (self.download_low_mbps, self.download_high_mbps) = dl.unzip();
+        (self.upload_low_mbps, self.upload_high_mbps) = ul.unzip();
+    }
+}
+
 impl Default for SpeedtestLiveState {
     fn default() -> Self {
         Self {
@@ -351,6 +367,10 @@ impl Default for SpeedtestLiveState {
             jitter_ms: None,
             download_mbps: None,
             upload_mbps: None,
+            download_low_mbps: None,
+            download_high_mbps: None,
+            upload_low_mbps: None,
+            upload_high_mbps: None,
             dl_latency_iqm: None,
             ul_latency_iqm: None,
             bufferbloat_grade: None,

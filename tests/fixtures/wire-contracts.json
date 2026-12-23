@@ -579,8 +579,8 @@
     },
     "GET /api/v1/speedtest/history": {
       "": ["history", "live"],
-      "history": ["bufferbloatGrade", "dlLatencyIqm", "downloadMbps", "externalIp", "id", "isp", "jitterMs", "packetLoss", "pingMs", "resultUrl", "serverId", "serverLocation", "serverName", "timestamp", "ts", "ulLatencyIqm", "uploadMbps"],
-      "live": ["bufferbloatGrade", "dlLatencyIqm", "downloadMbps", "error", "externalIp", "isp", "jitterMs", "packetLoss", "phase", "pingMs", "progress", "resultUrl", "running", "samples", "serverLocation", "serverName", "ulLatencyIqm", "uploadMbps"]
+      "history": ["bufferbloatGrade", "dlLatencyIqm", "downloadHighMbps", "downloadLowMbps", "downloadMbps", "externalIp", "id", "isp", "jitterMs", "packetLoss", "pingMs", "resultUrl", "serverId", "serverLocation", "serverName", "timestamp", "ts", "ulLatencyIqm", "uploadHighMbps", "uploadLowMbps", "uploadMbps"],
+      "live": ["bufferbloatGrade", "dlLatencyIqm", "downloadHighMbps", "downloadLowMbps", "downloadMbps", "error", "externalIp", "isp", "jitterMs", "packetLoss", "phase", "pingMs", "progress", "resultUrl", "running", "samples", "serverLocation", "serverName", "ulLatencyIqm", "uploadHighMbps", "uploadLowMbps", "uploadMbps"]
     },
     "GET /api/v1/system/logs?source=cellcore": {
       "": ["hiddenVendorLines", "logs", "source"]

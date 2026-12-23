@@ -369,7 +369,7 @@ pub(super) async fn run_pipeline(
     let durs = durs.unwrap_or(NativePhaseDurations { dl_secs: PHASE_SECS, ul_secs: PHASE_SECS, warmup_secs: 2.0 });
     let probes = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
     let proto = Proto::Mlab(Arc::clone(&session));
-    let (dl_mbps, dl_iqm) = run_native_transfer_phase(
+    let dl = run_native_transfer_phase(
         state, addr, &proto, dev.clone(), "download", 10, 45, durs.dl_secs, durs.warmup_secs,
         Arc::clone(&probes.0), Arc::clone(&probes.1), cancel_rx.clone(),
     )
@@ -386,7 +386,7 @@ pub(super) async fn run_pipeline(
             st.open_error.clone(),
         )
     };
-    if dl_mbps <= 0.0 {
+    if dl.mbps <= 0.0 {
         return Err(match open_error {
             Some(e) => format!("M-Lab server {}: {e}", session.target.machine),
             None => format!("The M-Lab server ({}) sent no data", session.target.machine),
@@ -400,7 +400,7 @@ pub(super) async fn run_pipeline(
         broadcast(state, &live);
     }
     tokio::time::sleep(Duration::from_millis(400)).await;
-    let (ul_mbps, ul_iqm) = run_native_transfer_phase(
+    let ul = run_native_transfer_phase(
         state, addr, &proto, dev, "upload", 58, 40, durs.ul_secs, durs.warmup_secs,
         Arc::clone(&probes.0), Arc::clone(&probes.1), cancel_rx.clone(),
     )
@@ -416,10 +416,8 @@ pub(super) async fn run_pipeline(
             engine: "mlab",
             idle_ping: ping,
             idle_jitter: jitter,
-            dl_mbps,
-            ul_mbps,
-            dl_iqm,
-            ul_iqm,
+            dl,
+            ul,
             probes_sent: 0,
             probes_failed: 0,
             isp: None,

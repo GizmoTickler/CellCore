@@ -1,8 +1,10 @@
 # Changelog
 
-## Unreleased
+## 6.1.0 — Steadier Speed Tests
 
 - **Speed test chart:** samples carry their exact time. Four a second were drawn on the same whole second, which made steps that were not there.
+- **Cloudflare download runs for 20 seconds instead of 10:** a shared cell swings by a third within seconds, and a longer average moves less from run to run. A run at 1 Gbps now uses about 2.7 GB. The M-Lab test is unchanged.
+- **Slowest and fastest second:** shown under the download and upload figures and in past runs, in `cellctl speedtest`, and as `downloadLowMbps`, `downloadHighMbps`, `uploadLowMbps` and `uploadHighMbps` in `GET /api/v1/speedtest/history`. The main figures are still averages, so they compare with earlier runs.
 
 ## 6.0.1 — Quieter APN Profiles
 

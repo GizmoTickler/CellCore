@@ -31,6 +31,14 @@ const PHASE: Record<string, string> = {
 
 const ms = (v: number | null | undefined) => (v == null ? NO_DATA : v.toFixed(1));
 
+/** Slowest to fastest second, or nothing for runs that did not record it. */
+const range = (low: number | null | undefined, high: number | null | undefined) => (low == null || high == null ? undefined : `${formatMbps(low)}–${formatMbps(high)}`);
+
+const rangeHint: typeof range = (low, high) => {
+  const r = range(low, high);
+  return r && `Range ${r}`;
+};
+
 /** The history record names the transport, not the menu choice: both Cloudflare variants are "native". */
 const engineName = (e: string | null | undefined) => (e === "mlab" ? "M-Lab" : e === "native" || e?.startsWith("cloudflare") ? "Cloudflare" : (e ?? NO_DATA));
 
@@ -43,6 +51,8 @@ function RunRow({ run }: { run: SpeedtestRun }) {
     ["Provider", run.isp ?? NO_DATA],
     ["External IP", run.externalIp ?? NO_DATA],
   ];
+  const [dl, ul] = [range(run.downloadLowMbps, run.downloadHighMbps), range(run.uploadLowMbps, run.uploadHighMbps)];
+  if (dl || ul) facts.unshift(["Slowest–fastest second down / up", `${dl ?? NO_DATA} / ${ul ?? NO_DATA} Mbps`]);
   if (run.rf) {
     facts.push(
       ["Radio", `${run.rf.rat} ${run.rf.band}${run.rf.pci != null ? ` · PCI ${run.rf.pci}` : ""}`],
@@ -159,6 +169,7 @@ export function SpeedtestPanel({ active }: DockPanelProps) {
             : candidates.length > 0
               ? `Server chosen automatically: ${candidates.map((c) => c.location || c.name).filter((x, i, a) => a.indexOf(x) === i).join(" · ")}`
               : "Server chosen automatically"}
+          {engine !== "mlab" && ". A run at 1 Gbps uses about 2.7 GB of data."}
         </span>
       </div>
 
@@ -186,8 +197,8 @@ export function SpeedtestPanel({ active }: DockPanelProps) {
             <span className="tabular font-mono text-ink-2">{live.progress}%</span>
           </div>
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
-            <MetricTile label="Download" value={formatMbps(live.downloadMbps)} unit="Mbps" />
-            <MetricTile label="Upload" value={formatMbps(live.uploadMbps)} unit="Mbps" />
+            <MetricTile label="Download" value={formatMbps(live.downloadMbps)} unit="Mbps" hint={rangeHint(live.downloadLowMbps, live.downloadHighMbps)} />
+            <MetricTile label="Upload" value={formatMbps(live.uploadMbps)} unit="Mbps" hint={rangeHint(live.uploadLowMbps, live.uploadHighMbps)} />
             <MetricTile label="Ping" value={ms(live.pingMs)} unit="ms" hint={`Jitter ${ms(live.jitterMs)} ms`} />
             <MetricTile label="Loaded" value={`${ms(live.dlLatencyIqm)} / ${ms(live.ulLatencyIqm)}`} unit="ms" hint="Down / up" />
             <MetricTile label="Loss" value={live.packetLoss == null ? NO_DATA : live.packetLoss.toFixed(1)} unit="%" />

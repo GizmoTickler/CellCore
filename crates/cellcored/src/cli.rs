@@ -2112,6 +2112,10 @@ fn format_speedtest_result(live: &serde_json::Value) -> String {
     line("server_location", s("serverLocation"));
     line("download_mbps", n("downloadMbps"));
     line("upload_mbps", n("uploadMbps"));
+    line("download_low_mbps", n("downloadLowMbps"));
+    line("download_high_mbps", n("downloadHighMbps"));
+    line("upload_low_mbps", n("uploadLowMbps"));
+    line("upload_high_mbps", n("uploadHighMbps"));
     line("ping_ms", n("pingMs"));
     line("jitter_ms", n("jitterMs"));
     line("download_latency_ms", n("dlLatencyIqm"));
@@ -2582,8 +2586,8 @@ mod tests {
         );
         let evil = serde_json::json!({ "serverName": "A\u{1b}[31m\nengine=fake" });
         assert_eq!(format_speedtest_result(&evil), "server=A[31mengine=fake\n");
-        let cf = serde_json::json!({ "engine": "native", "downloadMbps": 900.0 });
-        assert_eq!(format_speedtest_result(&cf), "engine=cloudflare\ndownload_mbps=900\n");
+        let cf = serde_json::json!({ "engine": "native", "downloadMbps": 900.0, "downloadLowMbps": 690.5, "downloadHighMbps": 1110.0 });
+        assert_eq!(format_speedtest_result(&cf), "engine=cloudflare\ndownload_mbps=900\ndownload_low_mbps=690.5\ndownload_high_mbps=1110\n");
         assert_eq!(
             speedtest_phase_line("ping", &live).as_deref(),
             Some("server: M-Lab (Columbus, US); measuring latency…")

@@ -300,6 +300,7 @@ function runningSpeedtest(ctx) {
     jitterMs: 2.1,
     downloadMbps: null,
     uploadMbps: null,
+    downloadLowMbps: null, downloadHighMbps: null, uploadLowMbps: null, uploadHighMbps: null,
     dlLatencyIqm: 46,
     ulLatencyIqm: null,
     bufferbloatGrade: null,
@@ -315,7 +316,7 @@ function runningSpeedtest(ctx) {
 
 /** Routes that must win over the core fixtures. Scenario "speedtest" freezes a run in flight. */
 export const netdiagOverrides = {
-  "/api/v1/speedtest/history": (ctx) => (ctx.scenario === "speedtest" ? { live: runningSpeedtest(ctx), history: speedtestHistory(ctx) } : { live: { running: false, phase: "idle", progress: 0, pingMs: null, jitterMs: null, downloadMbps: null, uploadMbps: null, dlLatencyIqm: null, ulLatencyIqm: null, bufferbloatGrade: null, packetLoss: null, isp: null, serverName: null, serverLocation: null, externalIp: null, resultUrl: null, error: null, samples: [] }, history: speedtestHistory(ctx) }),
+  "/api/v1/speedtest/history": (ctx) => (ctx.scenario === "speedtest" ? { live: runningSpeedtest(ctx), history: speedtestHistory(ctx) } : { live: { running: false, phase: "idle", progress: 0, pingMs: null, jitterMs: null, downloadMbps: null, uploadMbps: null, downloadLowMbps: null, downloadHighMbps: null, uploadLowMbps: null, uploadHighMbps: null, dlLatencyIqm: null, ulLatencyIqm: null, bufferbloatGrade: null, packetLoss: null, isp: null, serverName: null, serverLocation: null, externalIp: null, resultUrl: null, error: null, samples: [] }, history: speedtestHistory(ctx) }),
 };
 
 const AT_REPLIES = {

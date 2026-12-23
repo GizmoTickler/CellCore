@@ -38,7 +38,8 @@ const NATIVE_DL_STREAMS: usize = 8;
 const NATIVE_UL_STREAMS: usize = 6;
 const NATIVE_DL_CHUNK_BYTES: usize = 90_000_000;
 const NATIVE_UL_CHUNK_BYTES: usize = 16 * 1024 * 1024;
-const NATIVE_DL_SECS: u64 = 10;
+/// Long enough to average over the swings of a shared cell.
+const NATIVE_DL_SECS: u64 = 20;
 const NATIVE_UL_SECS: u64 = 8;
 const NATIVE_WARMUP_SECS: f64 = 2.0;
 
@@ -1468,14 +1469,14 @@ async fn run_native_pipeline(
         meas_id,
         probe_path,
     };
-    let (dl_mbps, dl_iqm) = run_native_transfer_phase(
+    let dl = run_native_transfer_phase(
         state,
         addr,
         &proto,
         bypass_dev.clone(),
         "download",
         20,
-        40,
+        54,
         durs.dl_secs,
         durs.warmup_secs,
         Arc::clone(&probes_sent),
@@ -1491,14 +1492,14 @@ async fn run_native_pipeline(
     tokio::time::sleep(Duration::from_millis(400)).await;
 
     // --- Phase 3: Multi-Stream Upload + Loaded Latency ---
-    let (ul_mbps, ul_iqm) = run_native_transfer_phase(
+    let ul = run_native_transfer_phase(
         state,
         addr,
         &proto,
         bypass_dev,
         "upload",
-        60,
-        38,
+        74,
+        24,
         durs.ul_secs,
         durs.warmup_secs,
         Arc::clone(&probes_sent),
@@ -1518,10 +1519,8 @@ async fn run_native_pipeline(
             engine: "native",
             idle_ping,
             idle_jitter,
-            dl_mbps,
-            ul_mbps,
-            dl_iqm,
-            ul_iqm,
+            dl,
+            ul,
             probes_sent: probes_sent.load(Ordering::Relaxed),
             probes_failed: probes_failed.load(Ordering::Relaxed),
             isp: Some("Cloudflare Anycast".into()),
@@ -1543,15 +1542,23 @@ async fn run_native_pipeline(
     Ok(())
 }
 
+/// One direction's figures.
+#[derive(Debug, Clone, Copy, Default)]
+struct PhaseResult {
+    /// Average after the warm-up.
+    mbps: f64,
+    loaded_latency: Option<f64>,
+    /// Slowest and fastest second after the warm-up.
+    range: Option<(f64, f64)>,
+}
+
 /// A finished run's figures.
 struct RunSummary {
     engine: &'static str,
     idle_ping: Option<f64>,
     idle_jitter: Option<f64>,
-    dl_mbps: f64,
-    ul_mbps: f64,
-    dl_iqm: Option<f64>,
-    ul_iqm: Option<f64>,
+    dl: PhaseResult,
+    ul: PhaseResult,
     probes_sent: u64,
     probes_failed: u64,
     isp: Option<String>,
@@ -1563,7 +1570,7 @@ struct RunSummary {
 
 /// Publish the result to the live state and prepend it to the saved history.
 async fn record_run(state: &AppState, hist_path: &str, r: RunSummary) {
-    let grade = compute_bufferbloat_grade(r.idle_ping, r.dl_iqm, r.ul_iqm);
+    let grade = compute_bufferbloat_grade(r.idle_ping, r.dl.loaded_latency, r.ul.loaded_latency);
     let packet_loss = compute_probe_loss_pct(r.probes_sent, r.probes_failed);
     let ts = now_secs();
 
@@ -1574,10 +1581,11 @@ async fn record_run(state: &AppState, hist_path: &str, r: RunSummary) {
         live.progress = 100;
         live.ping_ms = r.idle_ping;
         live.jitter_ms = r.idle_jitter;
-        live.download_mbps = Some(r.dl_mbps);
-        live.upload_mbps = Some(r.ul_mbps);
-        live.dl_latency_iqm = r.dl_iqm;
-        live.ul_latency_iqm = r.ul_iqm;
+        live.download_mbps = Some(r.dl.mbps);
+        live.upload_mbps = Some(r.ul.mbps);
+        live.set_ranges(r.dl.range, r.ul.range);
+        live.dl_latency_iqm = r.dl.loaded_latency;
+        live.ul_latency_iqm = r.ul.loaded_latency;
         live.bufferbloat_grade = Some(grade.clone());
         live.packet_loss = packet_loss;
         live.server_name = r.server_name.clone();
@@ -1597,13 +1605,17 @@ async fn record_run(state: &AppState, hist_path: &str, r: RunSummary) {
         id: format!("st-{ts}"),
         timestamp: format_now_hms(),
         ts,
-        download_mbps: r.dl_mbps,
-        upload_mbps: r.ul_mbps,
+        download_mbps: r.dl.mbps,
+        upload_mbps: r.ul.mbps,
+        download_low_mbps: r.dl.range.map(|v| v.0),
+        download_high_mbps: r.dl.range.map(|v| v.1),
+        upload_low_mbps: r.ul.range.map(|v| v.0),
+        upload_high_mbps: r.ul.range.map(|v| v.1),
         ping_ms: r.idle_ping.unwrap_or(0.0),
         jitter_ms: r.idle_jitter.unwrap_or(0.0),
         packet_loss,
-        dl_latency_iqm: r.dl_iqm,
-        ul_latency_iqm: r.ul_iqm,
+        dl_latency_iqm: r.dl.loaded_latency,
+        ul_latency_iqm: r.ul.loaded_latency,
         bufferbloat_grade: grade,
         isp: r.isp,
         server_id: r.server_id,
@@ -1638,7 +1650,7 @@ async fn run_native_transfer_phase(
     probes_sent: Arc<AtomicU64>,
     probes_failed: Arc<AtomicU64>,
     mut cancel_rx: watch::Receiver<bool>,
-) -> Result<(f64, Option<f64>), String> {
+) -> Result<PhaseResult, String> {
     let (phase_stop_tx, phase_stop_rx) = watch::channel(false);
     let bytes_total = Arc::new(AtomicU64::new(0));
     let rtt_samples = Arc::new(Mutex::new(Vec::<f64>::new()));
@@ -1725,6 +1737,7 @@ async fn run_native_transfer_phase(
     let mut window: std::collections::VecDeque<(Instant, u64)> = std::collections::VecDeque::with_capacity(8);
     window.push_back((start, 0));
     let mut warmup_mark: Option<(Instant, u64)> = None;
+    let mut range: Option<(f64, f64)> = None;
 
     loop {
         tokio::select! {
@@ -1755,6 +1768,11 @@ async fn run_native_transfer_phase(
 
         if warmup_mark.is_none() && elapsed.as_secs_f64() >= warmup_secs {
             warmup_mark = Some((now, cur_bytes));
+        }
+        // Whole seconds only, and none that reaches back into the warm-up.
+        if warmup_mark.is_some_and(|(t0, _)| win_t >= t0) && dt >= 0.9 {
+            let (low, high) = range.unwrap_or((smooth_mbps, smooth_mbps));
+            range = Some((low.min(smooth_mbps), high.max(smooth_mbps)));
         }
 
         let iqm = rtt_samples.lock().ok().and_then(|g| compute_iqm(&g));
@@ -1821,8 +1839,8 @@ async fn run_native_transfer_phase(
             round2(((final_bytes as f64) * 8.0) / (secs * 1_000_000.0))
         }
     };
-    let final_iqm = rtt_samples.lock().ok().and_then(|g| compute_iqm(&g));
-    Ok((steady_mbps, final_iqm))
+    let loaded_latency = rtt_samples.lock().ok().and_then(|g| compute_iqm(&g));
+    Ok(PhaseResult { mbps: steady_mbps, loaded_latency, range })
 }
 
 // ---------------------------------------------------------------------------
@@ -2196,7 +2214,7 @@ mod tests {
         crate::paths::TEST_ENV
             .scope(env.env(), async {
                 let durs = NativePhaseDurations {
-                    dl_secs: 1,
+                    dl_secs: 2,
                     ul_secs: 1,
                     warmup_secs: 0.1,
                 };
@@ -2219,9 +2237,13 @@ mod tests {
                 assert_eq!(live.packet_loss, Some(0.0), "{live:?}");
                 assert!(live.download_mbps.unwrap_or(0.0) > 1.0, "{live:?}");
                 assert!(live.upload_mbps.unwrap_or(0.0) > 1.0, "{live:?}");
+                let (low, high) = (live.download_low_mbps.unwrap(), live.download_high_mbps.unwrap());
+                assert!(low > 0.0 && low <= high, "{live:?}");
+                assert!(live.samples.windows(2).all(|w| w[0].ts < w[1].ts), "each sample has its own time");
                 let hist = app.speedtest_history.read().await;
                 assert_eq!(hist.len(), 1);
                 assert_eq!(hist[0].engine.as_deref(), Some("native"));
+                assert_eq!((hist[0].download_low_mbps, hist[0].download_high_mbps), (Some(low), Some(high)));
                 // Immediately after completion, settle window keeps self-traffic active
                 assert!(is_self_traffic_active());
             })

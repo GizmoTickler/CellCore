@@ -91,6 +91,11 @@ export interface SpeedtestRun {
   ts: number;
   downloadMbps: number;
   uploadMbps: number;
+  /** Slowest and fastest second; runs before 6.1.0 have none. */
+  downloadLowMbps?: number | null;
+  downloadHighMbps?: number | null;
+  uploadLowMbps?: number | null;
+  uploadHighMbps?: number | null;
   pingMs: number;
   jitterMs: number;
   packetLoss?: number | null;
@@ -115,6 +120,10 @@ export interface SpeedtestLiveState {
   jitterMs: number | null;
   downloadMbps: number | null;
   uploadMbps: number | null;
+  downloadLowMbps?: number | null;
+  downloadHighMbps?: number | null;
+  uploadLowMbps?: number | null;
+  uploadHighMbps?: number | null;
   dlLatencyIqm?: number | null;
   ulLatencyIqm?: number | null;
   bufferbloatGrade?: string | null;
