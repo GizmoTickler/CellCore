@@ -480,7 +480,7 @@ pub(crate) fn mask_ipv4_network(ip: Ipv4Addr, plen: u8) -> Ipv4Addr {
     Ipv4Addr::from(u32::from(ip) & mask)
 }
 
-fn parse_mac_bytes(raw: &str) -> Option<[u8; 6]> {
+pub(super) fn parse_mac_bytes(raw: &str) -> Option<[u8; 6]> {
     let parts: Vec<&str> = raw.trim().split(':').collect();
     if parts.len() != 6 {
         return None;

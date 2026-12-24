@@ -63,11 +63,11 @@ export function OffloadCard({ config, snapshot, lan, phy }: { config: Rec; snaps
         <MetricTile
           label="Offloaded packets"
           value={hwStatsPkts != null ? hwStatsPkts.toLocaleString() : NO_DATA}
-          hint={offloadPct != null ? `${Math.round(offloadPct)}% of Ethernet traffic` : "LAN traffic in hardware"}
+          hint={offloadPct != null ? `${Math.round(offloadPct)}% of cellular traffic` : "LAN traffic in hardware"}
           tone={ipaState === "ipa_active" ? "good" : "neutral"}
         />
         <MetricTile
-          label="Hardware sent"
+          label="Sent by the processor"
           value={ipaHwTxPkts != null ? ipaHwTxPkts.toLocaleString() : NO_DATA}
           hint={ipa.activeClients != null ? `${Number(ipa.activeClients)} clients` : "Packets"}
         />

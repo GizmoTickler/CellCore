@@ -147,7 +147,9 @@ const RTPROT_BOOT_VAL: u8 = 3;
 const RTPROT_STATIC_VAL: u8 = 4;
 const RT_SCOPE_UNIVERSE_VAL: u8 = 0;
 const RT_SCOPE_LINK_VAL: u8 = 253;
+const RT_SCOPE_NOWHERE_VAL: u8 = 255;
 const RTN_UNICAST_VAL: u8 = 1;
+const RTN_LOCAL_VAL: u8 = 2;
 const RT_TABLE_COMPAT_VAL: u8 = 252;
 
 const IFF_UP_BIT: u32 = 1 << 0;
@@ -1425,6 +1427,58 @@ pub fn replace_addr(iface: &str, ifindex: i32, ip: IpAddr, prefix_len: u8) -> Re
     send_recv_netlink(&b.finish()).map(|_| ())
 }
 
+/// Take one IPv4 address off a cellular interface.
+pub fn del_addr_v4(iface: &str, ifindex: i32, ip: Ipv4Addr, prefix_len: u8) -> Result<(), String> {
+    validate_managed_iface(iface)?;
+    let msg = IfAddrMsg {
+        ifa_family: libc::AF_INET as u8,
+        ifa_prefixlen: prefix_len.min(32),
+        ifa_flags: 0,
+        ifa_scope: RT_SCOPE_UNIVERSE_VAL,
+        ifa_index: ifindex as u32,
+    };
+    let bytes = unsafe {
+        std::slice::from_raw_parts(&msg as *const IfAddrMsg as *const u8, mem::size_of::<IfAddrMsg>())
+    };
+    let mut b = NlBuilder::new(RTM_DELADDR_OP, NLM_F_REQUEST_BIT | NLM_F_ACK_BIT, 13, bytes);
+    b.push_attr(IFA_LOCAL_ATTR, &ip.octets());
+    match send_recv_netlink_errno(&b.finish()) {
+        Ok(_) | Err((Some(libc::EADDRNOTAVAIL), _)) => Ok(()),
+        Err((_, e)) => Err(e),
+    }
+}
+
+/// Make the kernel stop taking traffic to `ip` for its own, though a cellular interface has it.
+pub fn del_local_route_v4(iface: &str, ifindex: i32, ip: Ipv4Addr) -> Result<(), String> {
+    validate_managed_iface(iface)?;
+    match send_recv_netlink_errno(&build_del_local_route_v4_msg(ifindex, ip)) {
+        Ok(_) | Err((Some(libc::ESRCH | libc::ENOENT), _)) => Ok(()),
+        Err((_, e)) => Err(e),
+    }
+}
+
+pub(crate) fn build_del_local_route_v4_msg(ifindex: i32, ip: Ipv4Addr) -> Vec<u8> {
+    let msg = RtMsg {
+        rtm_family: libc::AF_INET as u8,
+        rtm_dst_len: 32,
+        rtm_src_len: 0,
+        rtm_tos: 0,
+        rtm_table: TABLE_LOCAL as u8,
+        rtm_protocol: 0,
+        rtm_scope: RT_SCOPE_NOWHERE_VAL,
+        rtm_type: RTN_LOCAL_VAL,
+        rtm_flags: 0,
+    };
+    let bytes = unsafe {
+        std::slice::from_raw_parts(&msg as *const RtMsg as *const u8, mem::size_of::<RtMsg>())
+    };
+    let mut b = NlBuilder::new(RTM_DELROUTE_OP, NLM_F_REQUEST_BIT | NLM_F_ACK_BIT, 20, bytes);
+    b.push_u32(RTA_TABLE_ATTR, TABLE_LOCAL);
+    b.push_attr(RTA_DST_ATTR, &ip.octets());
+    b.push_i32(RTA_OIF_ATTR, ifindex);
+    b.finish()
+}
+
 pub fn flush_iface_addrs(iface: &str, ifindex: i32, family: Option<u8>) -> Result<(), String> {
     validate_managed_iface(iface)?;
     let addrs = list_addrs()?;
@@ -2113,6 +2167,29 @@ pub fn replace_neigh_v4(iface: &str, ifindex: i32, ip: Ipv4Addr, mac: [u8; 6]) -
     validate_lan_iface(iface)?;
     let req = build_neigh_v4_msg(ifindex, ip, mac);
     send_recv_netlink(&req).map(|_| ())
+}
+
+/// Forget the hardware address of a LAN device.
+pub fn del_neigh_v4(iface: &str, ifindex: i32, ip: Ipv4Addr) -> Result<(), String> {
+    validate_lan_iface(iface)?;
+    let msg = NdMsg {
+        ndm_family: libc::AF_INET as u8,
+        _pad1: 0,
+        _pad2: 0,
+        ndm_ifindex: ifindex,
+        ndm_state: 0,
+        ndm_flags: 0,
+        ndm_type: 0,
+    };
+    let bytes = unsafe {
+        std::slice::from_raw_parts(&msg as *const NdMsg as *const u8, mem::size_of::<NdMsg>())
+    };
+    let mut b = NlBuilder::new(RTM_DELNEIGH_OP, NLM_F_REQUEST_BIT | NLM_F_ACK_BIT, 36, bytes);
+    b.push_attr(NDA_DST_ATTR, &ip.octets());
+    match send_recv_netlink_errno(&b.finish()) {
+        Ok(_) | Err((Some(libc::ENOENT), _)) => Ok(()),
+        Err((_, e)) => Err(e),
+    }
 }
 
 /// Enable or disable `proxy_arp` on a LAN interface via procfs (zero subprocess forks).

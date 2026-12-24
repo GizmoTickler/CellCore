@@ -42,6 +42,8 @@ pub(super) fn persist_native_handoff_state(nh: &NativeHandles, cfg: &DataplaneCo
     st.ipa_ippt_dev_type = Some(cfg.ippt_dev_type.clone());
     st.ipa_ippt_vlan = cfg.ippt_vlan;
     st.ipa_v6_sharing_active = nh.ipa_v6_sharing_prefix.is_some();
+    st.ipa_v6_sharing_prefix = nh.ipa_v6_sharing_prefix.clone();
+    st.ippt_armed = nh.ippt_armed.clone();
     let conn_mono = NATIVE_CONNECTED_SINCE.load(Ordering::Acquire);
     st.connected_since_epoch = if active && conn_mono > 0 {
         native_wan_uptime_secs().map(|up| now_secs().saturating_sub(up))
@@ -105,6 +107,8 @@ pub(super) struct NativeHandles {
     pub(super) ipa_ippt_active: bool,
     pub(super) ipa_ippt_mac: Option<String>,
     pub(super) ipa_v6_sharing_prefix: Option<String>,
+    pub(super) ippt_armed: Option<ippt_offload::Armed>,
+    pub(super) offload_deaf_logged: bool,
     pub(super) created_rmnet_iface: Option<String>,
     pub(super) mwan3_stopped: bool,
     pub(super) native_nat: Option<NativeNatState>,
@@ -176,6 +180,8 @@ impl NativeHandles {
             ipa_ippt_active: false,
             ipa_ippt_mac: None,
             ipa_v6_sharing_prefix: None,
+            ippt_armed: None,
+            offload_deaf_logged: false,
             created_rmnet_iface: None,
             mwan3_stopped: false,
             native_nat: None,
@@ -293,6 +299,7 @@ pub(super) async fn teardown_ipa_and_routes(
         }
         nh.ipa_ippt_active = false;
         nh.ipa_ippt_mac = None;
+        nh.ippt_armed = None;
     }
     if tear_v4
         && (nh.ippt_dnsmasq_active || Path::new(&crate::paths::p(IPPT_DNSMASQ_CONF_PATH)).exists())
@@ -1055,6 +1062,8 @@ pub(super) struct AppliedNetlinkState {
     pub(super) v6_addr_str: Option<String>,
     pub(super) v6_dns: Vec<Ipv6Addr>,
     pub(super) ippt_host_ip: Option<Ipv4Addr>,
+    /// The hardware path of passthrough was left as it is.
+    pub(super) ippt_kept: bool,
 }
 
 pub(super) async fn apply_native_netlink(
@@ -1064,6 +1073,7 @@ pub(super) async fn apply_native_netlink(
     apply_v4: bool,
     apply_v6: bool,
     mtu_changed: bool,
+    armed_ip: Option<Ipv4Addr>,
 ) -> Result<AppliedNetlinkState, String> {
     let iface = cfg.iface.clone();
     let mux_id = cfg.mux_id;
@@ -1094,19 +1104,26 @@ pub(super) async fn apply_native_netlink(
 
         let mut out_v4_ip = None;
         let mut out_ippt_host_ip = None;
+        let mut out_ippt_kept = false;
         if apply_v4
             && let Some(rt4) = v4.as_ref()
             && let Some(ip_s) = rt4.ipv4_addr.as_deref()
             && let Ok(ip) = ip_s.parse::<Ipv4Addr>()
         {
             out_v4_ip = Some(ip);
-            netlink::flush_iface_addrs(&resolved_iface, ifindex, Some(libc::AF_INET as u8))?;
+            out_ippt_kept = do_ippt_route
+                && armed_ip == Some(ip)
+                && ippt_offload::only_placeholder(&netlink::list_addrs()?, ifindex);
+            if !out_ippt_kept {
+                netlink::flush_iface_addrs(&resolved_iface, ifindex, Some(libc::AF_INET as u8))?;
+            }
+            let lan = links.iter().find(|l| l.name == "br-lan");
             if do_ippt_route {
                 // Native IPPT: NEVER assign the passthrough WAN IPv4 onto `rmnet_data*`
                 // (which traps return traffic in `table local`). Use a device-only default
                 // route out of `rmnet_data*`, a `/32` host route on `br-lan`, and proxy-ARP.
                 netlink::replace_default_route_v4(&resolved_iface, ifindex, None, table, None, mtu4)?;
-                if let Some(br) = links.iter().find(|l| l.name == "br-lan") {
+                if let Some(br) = lan {
                     netlink::replace_passthrough_host_route_v4("br-lan", br.ifindex, ip, table)?;
                     out_ippt_host_ip = Some(ip);
                 }
@@ -1120,6 +1137,10 @@ pub(super) async fn apply_native_netlink(
                     }
                 }
             } else {
+                if let Some(br) = lan {
+                    // Left over when the device renewed its lease while passthrough was switched off.
+                    let _ = netlink::del_passthrough_host_route_v4("br-lan", br.ifindex, ip, table);
+                }
                 let plen = rt4.ipv4_prefix_len.unwrap_or(32);
                 netlink::replace_addr(&resolved_iface, ifindex, IpAddr::V4(ip), plen)?;
                 let gw = rt4
@@ -1183,6 +1204,7 @@ pub(super) async fn apply_native_netlink(
             v6_addr_str: out_v6_addr_str,
             v6_dns: out_v6_dns,
             ippt_host_ip: out_ippt_host_ip,
+            ippt_kept: out_ippt_kept,
         })
     })
     .await
@@ -1819,6 +1841,9 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
         nh.saved_resolv = prev.saved_resolv;
         nh.ippt_dnsmasq_active = prev.ippt_dnsmasq_active;
         nh.ipa_ippt_active = prev.ipa_ippt_active;
+        nh.ipa_ippt_mac = prev.ippt_armed.as_ref().map(|a| a.mac.clone());
+        nh.ippt_armed = prev.ippt_armed;
+        nh.ipa_v6_sharing_prefix = prev.ipa_v6_sharing_prefix;
         nh.last_resolved_iface = prev.iface;
         nh.last_applied_v4_ip = prev.last_v4_ip;
         nh.last_applied_v6_ip = prev.last_v6_ip;
@@ -2716,6 +2741,7 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                             apply_v4,
                             apply_v6,
                             mtu_changed,
+                            nh.ippt_armed.as_ref().map(|a| a.ip),
                         )
                         .await
                         {
@@ -2731,6 +2757,9 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                                     nh.last_v4_ip = new_v4.clone();
                                     if new_v4.is_some() {
                                         nh.last_applied_v4_ip = new_v4;
+                                    }
+                                    if !applied.ippt_kept {
+                                        nh.ippt_armed = None;
                                     }
                                     nh.ippt_host_ip = applied.ippt_host_ip;
                                     nh.ippt_proxy_arp_active = applied.ippt_host_ip.is_some();
@@ -2804,19 +2833,6 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                                     && cfg.ippt
                                     && let Some(mac) = ippt_mac.as_deref()
                                 {
-                                    let mut ipa_cfg = cfg.clone();
-                                    ipa_cfg.iface = resolved_iface.clone();
-                                    let args = build_ipa_ippass_enable_args(&ipa_cfg, mac);
-                                    match run_ipa_cli(&args).await {
-                                        Ok(true) => {
-                                            nh.ipa_ippt_active = true;
-                                            nh.ipa_ippt_mac = Some(mac.to_string());
-                                        }
-                                        Ok(false) => {
-                                            snap.warnings.push("/usr/bin/ipa not found; hardware IPAv5 IPPT not programmed".into());
-                                        }
-                                        Err(e) => snap.warnings.push(e),
-                                    }
                                     if let Some(v4_ip) = applied.v4_ip {
                                         let gw = v4_rt
                                             .as_ref()
@@ -2841,9 +2857,9 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                                     && cfg.ipv6_prefix_sharing
                                     && let Some(v6_s) = applied.v6_addr_str.as_deref()
                                     && let Some(prefix64) = ipv6_upper64_prefix(v6_s)
+                                    && nh.ipa_v6_sharing_prefix.as_deref() != Some(prefix64.as_str())
                                 {
-                                    let args = build_ipa_v6_sharing_enable_args(&prefix64, &resolved_iface);
-                                    match run_ipa_cli(&args).await {
+                                    match super::ipa::share_v6_prefix(&prefix64, &resolved_iface).await {
                                         Ok(true) => nh.ipa_v6_sharing_prefix = Some(prefix64),
                                         Ok(false) => {}
                                         Err(e) => snap.warnings.push(e),
@@ -2939,6 +2955,32 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                             {
                                 state.push_daemon_log("dataplane: healed missing fw4/nft/iptables native rules");
                             }
+                        }
+                    }
+
+                    // Also when the device is learned only now, or is another one.
+                    if cfg.ippt
+                        && let Some(rt4) = v4_rt.as_ref()
+                        && let Some(ip) = rt4.ipv4_addr.as_deref().and_then(|s| s.parse::<Ipv4Addr>().ok())
+                        && let Some(iface) = nh.last_resolved_iface.clone()
+                        && let Some(mac) = cfg.ippt_mac.clone().or_else(super::dhcp_lan::learned_ippt_mac)
+                    {
+                        let want = ippt_offload::Armed { ip, mac };
+                        if nh.ippt_armed.as_ref() != Some(&want) {
+                            let mtu = own_mtu.or(rt4.mtu).filter(|m| (1280..=1500).contains(m));
+                            let path = ippt_offload::Path { iface, table: cfg.route_table, mtu };
+                            match ippt_offload::arm(&cfg, &path, &want).await {
+                                Ok(true) => {
+                                    nh.ipa_ippt_active = true;
+                                    nh.ipa_ippt_mac = Some(want.mac.clone());
+                                    state.push_daemon_log("dataplane: passthrough handed to the modem's packet hardware");
+                                }
+                                Ok(false) => snap.warnings.push("/usr/bin/ipa not found; passthrough runs through the processor".into()),
+                                Err(e) => snap.warnings.push(format!("passthrough runs through the processor: {e}")),
+                            }
+                            // Once per session and device, whatever came of it.
+                            nh.ippt_armed = Some(want);
+                            persist_native_handoff_state(&nh, &cfg, true);
                         }
                     }
 
@@ -3118,6 +3160,13 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
         idle_procs = Some([snap.kernel.ipacm_running, snap.kernel.qcmap_running, snap.kernel.netmgrd_running]);
         if cfg.preserve_ipa_offload && !snap.kernel.ipa_dev_present {
             snap.warnings.push("/dev/ipa device not present".into());
+        }
+        if snap.kernel.ipa_offload.commands_unread {
+            let w = "The modem's hardware offload no longer takes commands. Traffic may run through the processor and be slower until the gateway restarts.";
+            if !std::mem::replace(&mut nh.offload_deaf_logged, true) {
+                state.push_daemon_log(format!("dataplane: {w}"));
+            }
+            snap.warnings.push(w.into());
         }
         // Full dumps are the safety net. While the kernel reports changes as events, dump
         // only when something changed, and otherwise once every 4th pass (~60 s).

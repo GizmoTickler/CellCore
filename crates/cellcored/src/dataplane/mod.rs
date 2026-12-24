@@ -8,6 +8,7 @@ pub mod dhcp_lan;
 mod dnsmasq_takeover;
 pub mod firewall_nft;
 mod ipa;
+mod ippt_offload;
 mod ipv6;
 pub mod lan_ra;
 mod liveness;
@@ -320,7 +321,10 @@ pub struct IpaOffloadTelemetry {
     /// Deduplicated hardware-offloaded tethering packets from `/sys/kernel/debug/ipa/hw_stats/tethering`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hw_stats_packets: Option<u64>,
-    /// IPA hardware TX packet counter (`hw_tx`) from `/sys/kernel/debug/ipa/stats`.
+    /// The vendor's offload program no longer reads commands; only a restart of the gateway helps.
+    #[serde(default)]
+    pub commands_unread: bool,
+    /// Packets the processor handed to the modem (`hw_tx` in `/sys/kernel/debug/ipa/stats`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ipa_hw_tx_packets: Option<u64>,
     /// IPA software fallback TX packet counter (`sw_tx`) from `/sys/kernel/debug/ipa/stats`.
@@ -603,6 +607,9 @@ pub struct PersistedNativeState {
     pub ipa_ippt_dev_type: Option<String>,
     pub ipa_ippt_vlan: u16,
     pub ipa_v6_sharing_active: bool,
+    /// Shared and set up like this when the daemon stopped: the next one does not do it again.
+    pub ipa_v6_sharing_prefix: Option<String>,
+    pub ippt_armed: Option<ippt_offload::Armed>,
     /// Original sysctl values captured strictly BEFORE applying high-throughput tuning.
     pub baseline_sysctls: Vec<(String, String)>,
     pub baseline_irq_affinities: HashMap<String, String>,

@@ -741,8 +741,7 @@ fn classify_snapshot_offload(dp: &DataplaneSnapshot) -> (&'static str, &'static 
             ipa_eth_cons_ring_util: ipa.ipa_eth_cons_ring_util,
             cons_delta: None,
             hw_stats_packets: ipa.hw_stats_packets,
-            ipa_hw_tx_packets: ipa.ipa_hw_tx_packets,
-            ipa_sw_tx_packets: ipa.ipa_sw_tx_packets,
+            measured_pct: base_pct,
             sfe_loaded: dp.sfe_loaded || dp.hw_offload_mode == "sfe",
             sw_flowtable_active: dp.flow_offload_active || ipa.ipa_state == "sw_flowtable",
         });

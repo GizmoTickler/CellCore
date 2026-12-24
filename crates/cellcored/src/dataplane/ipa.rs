@@ -232,6 +232,62 @@ pub(crate) fn build_ipa_v6_sharing_disable_args(iface: &str) -> Vec<String> {
 }
 
 
+/// Share the carrier's IPv6 prefix with the LAN in hardware. Sharing twice in a row makes `ipacm`
+/// stop reading commands until the gateway restarts, so what was shared before is ended first.
+pub(super) async fn share_v6_prefix(prefix64: &str, iface: &str) -> Result<bool, String> {
+    if !run_ipa_cli(&build_ipa_v6_sharing_disable_args(iface)).await? {
+        return Ok(false);
+    }
+    run_ipa_cli(&build_ipa_v6_sharing_enable_args(prefix64, iface)).await
+}
+
+/// Commands for passthrough and prefix sharing that `ipacm` was sent and has not read.
+fn parse_unread_commands(text: &str) -> u64 {
+    text.lines()
+        .filter(|l| l.contains("IPA_PDN_IP_PASSTHROUGH_MODE_CONFIG") || l.contains("IPA_SET_EXT_ROUTER_MODE_EVENT"))
+        .filter_map(|l| {
+            let count = |key: &str| l.split_once(key)?.1.split_whitespace().next()?.parse::<u64>().ok();
+            Some(count(" W:")?.saturating_sub(count(" R:")?))
+        })
+        .sum()
+}
+
+/// `ipacm` has stopped listening: commands were waiting this time and the last time, too.
+fn commands_unread() -> bool {
+    static BEFORE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let now = fs::read_to_string(crate::paths::p("/sys/kernel/debug/ipa/msg")).is_ok_and(|t| parse_unread_commands(&t) > 0);
+    BEFORE.swap(now, std::sync::atomic::Ordering::Relaxed) && now
+}
+
+/// How much of the cellular traffic the hardware carries, from two readings of its own counter
+/// and of the interface that sees only what the processor handles.
+#[derive(Debug, Default)]
+struct ShareMeter {
+    base: Option<(u64, u64)>,
+    pct: Option<f64>,
+}
+
+impl ShareMeter {
+    /// Fewer packets than this say nothing.
+    const ENOUGH: u64 = 5_000;
+
+    fn read(&mut self, hw: u64, cpu: u64) -> Option<f64> {
+        match self.base {
+            Some((h, c)) if hw >= h && cpu >= c => {
+                let (dh, dc) = (hw - h, cpu - c);
+                if dh + dc >= Self::ENOUGH {
+                    self.pct = Some((dh as f64 * 1000.0 / (dh + dc) as f64).round() / 10.0);
+                    self.base = Some((hw, cpu));
+                }
+            }
+            _ => *self = Self { base: Some((hw, cpu)), pct: None },
+        }
+        self.pct
+    }
+}
+
+static SHARE: Mutex<ShareMeter> = Mutex::new(ShareMeter { base: None, pct: None });
+
 pub(super) async fn run_ipa_cli(args: &[String]) -> Result<bool, String> {
     let bin = "/usr/bin/ipa";
     if !Path::new(&crate::paths::p(bin)).exists() {
@@ -1097,8 +1153,8 @@ pub(crate) struct IpaClassifyInput {
     pub ipa_eth_cons_ring_util: Option<u64>,
     pub cons_delta: Option<u64>,
     pub hw_stats_packets: Option<u64>,
-    pub ipa_hw_tx_packets: Option<u64>,
-    pub ipa_sw_tx_packets: Option<u64>,
+    /// Measured share of the cellular traffic in hardware ([`ShareMeter`]).
+    pub measured_pct: Option<f64>,
     pub sfe_loaded: bool,
     pub sw_flowtable_active: bool,
 }
@@ -1127,14 +1183,9 @@ pub(crate) fn classify_ipa_offload(i: IpaClassifyInput) -> (&'static str, &'stat
         let tethering_active = i.hw_stats_packets.is_some_and(|p| p > 0);
         let cons_ring_active = i.ipa_eth_cons_ring_util.is_some_and(|c| c > 0) && i.cons_delta != Some(0);
         if tethering_active || cons_ring_active {
-            let pct = match (i.ipa_hw_tx_packets, i.ipa_sw_tx_packets) {
-                (Some(hw), Some(sw)) if hw.saturating_add(sw) > 0 => {
-                    let raw = (hw as f64) * 100.0 / (hw.saturating_add(sw) as f64);
-                    Some((raw.clamp(0.0, 100.0) * 10.0).round() / 10.0)
-                }
-                _ => Some(100.0),
-            };
-            return ("ipav5", "ipa_active", pct);
+            // Hardware that carried traffic once, and carries none now.
+            let state = if i.measured_pct.is_some_and(|p| p < 1.0) { "sw_routed" } else { "ipa_active" };
+            return ("ipav5", state, i.measured_pct);
         }
         if i.sfe_loaded {
             return ("sfe", "sw_flowtable", None);
@@ -1192,7 +1243,7 @@ fn collect_ipa_eth_ring_util_stats() -> (Option<u64>, Option<u64>) {
     (cons, prod)
 }
 
-pub(super) fn collect_ipa_offload_telemetry() -> IpaOffloadTelemetry {
+pub(super) fn collect_ipa_offload_telemetry(iface: Option<&str>) -> IpaOffloadTelemetry {
     let eth_offload_driver = fs::read_to_string(crate::paths::p("/sys/kernel/debug/ipa/eth/status"))
         .ok()
         .and_then(|s| parse_ipa_eth_driver(&s));
@@ -1246,8 +1297,10 @@ pub(super) fn collect_ipa_offload_telemetry() -> IpaOffloadTelemetry {
         ipa_eth_cons_ring_util,
         cons_delta,
         hw_stats_packets,
-        ipa_hw_tx_packets,
-        ipa_sw_tx_packets,
+        measured_pct: iface
+            .and_then(super::liveness::read_iface_pkt_counters)
+            .zip(hw_stats_packets)
+            .and_then(|((tx, rx), hw)| SHARE.lock().unwrap_or_else(|e| e.into_inner()).read(hw, tx + rx)),
         sfe_loaded: is_sfe_loaded(),
         sw_flowtable_active: false,
     });
@@ -1277,6 +1330,7 @@ pub(super) fn collect_ipa_offload_telemetry() -> IpaOffloadTelemetry {
         hw_stats_packets,
         ipa_hw_tx_packets,
         ipa_sw_tx_packets,
+        commands_unread: commands_unread(),
     }
 }
 
@@ -1383,7 +1437,7 @@ pub(super) fn collect_kernel_telemetry_with_procs(
         ipacm_running: procs[0],
         qcmap_running: procs[1],
         netmgrd_running: procs[2],
-        ipa_offload: collect_ipa_offload_telemetry(),
+        ipa_offload: collect_ipa_offload_telemetry(active_iface),
         active_tuning: profile,
         tuning_warnings: warnings,
     }
@@ -1550,10 +1604,10 @@ mod ipa_v55_tests {
         sbx_prod.write("/sys/kernel/debug/ipa/ip4_nat", "");
         sbx_prod.write("/sys/kernel/debug/ipa/ip6_rt", "");
         crate::paths::TEST_ENV.sync_scope(sbx_prod.env(), || {
-            let ipa = collect_ipa_offload_telemetry();
+            let ipa = collect_ipa_offload_telemetry(None);
             assert_eq!(ipa.hw_offload_mode, "ipav5");
             assert_eq!(ipa.ipa_state, "ipa_active");
-            assert_eq!(ipa.eth_hardware_offload_pct, Some(100.0));
+            assert_eq!(ipa.eth_hardware_offload_pct, None, "one reading is no measurement");
             assert_eq!(ipa.hw_stats_packets, Some(1300));
             assert_eq!(ipa.ipa_hw_tx_packets, Some(125_878));
             assert_eq!(ipa.ipa_sw_tx_packets, Some(0));
@@ -1570,12 +1624,27 @@ mod ipa_v55_tests {
         sbx_stg.write("/sys/kernel/debug/ipa/hw_stats/tethering", REAL_SDX75_TETHERING_IDLE);
         sbx_stg.write("/sys/kernel/debug/ipa/stats", REAL_SDX75_CORE_STATS_IDLE);
         crate::paths::TEST_ENV.sync_scope(sbx_stg.env(), || {
-            let ipa = collect_ipa_offload_telemetry();
+            let ipa = collect_ipa_offload_telemetry(None);
             assert_eq!(ipa.hw_offload_mode, "ipav5");
             assert_eq!(ipa.ipa_state, "ipa_dma_ready");
             assert_eq!(ipa.eth_hardware_offload_pct, None);
             assert_eq!(ipa.hw_stats_packets, Some(0));
         });
+
+        // On mgateway1 the counter stood still while the processor moved 2.5 million packets.
+        let mut m = ShareMeter::default();
+        assert_eq!(m.read(23_852_991, 37_360_331), None);
+        assert_eq!(m.read(23_852_991, 37_361_000), None, "too few to say");
+        assert_eq!(m.read(23_852_991, 39_854_386), Some(0.0));
+        assert_eq!(m.read(28_880_000, 39_872_000), Some(99.7));
+        assert_eq!(m.read(28_880_010, 39_872_010), Some(99.7), "kept while the link is quiet");
+        assert_eq!(m.read(176, 368), None, "counters start again with the gateway");
+        let i = IpaClassifyInput { ipa_hw_present: true, hw_stats_packets: Some(1300), measured_pct: Some(0.0), ..Default::default() };
+        assert_eq!(classify_ipa_offload(i), ("ipav5", "sw_routed", Some(0.0)));
+
+        let msg = "msg[19:                ECM_CONNECT] W:1 R:1\nmsg[44:IPA_PDN_IP_PASSTHROUGH_MODE_CONFIG] W:109 R:0\nmsg[59:IPA_SET_EXT_ROUTER_MODE_EVENT] W:49 R:4\n";
+        assert_eq!(parse_unread_commands(msg), 109 + 45);
+        assert_eq!(parse_unread_commands(&msg.replace("R:0", "R:109").replace("R:4", "R:49")), 0);
 
         // Software & SFE fallback classifications
         assert_eq!(

@@ -1,5 +1,12 @@
 # Changelog
 
+## 6.2.1 — Passthrough at Full Speed
+
+- **IP passthrough** runs through the modem's packet hardware like NAT does (`dataplane/ippt_offload.rs`). It ran through the processor, which ends at about 700 Mbit/s. The vendor's offload program expects the carrier's address, the switch and a placeholder address in this order, and CellCore gave it only the switch.
+- **Hardware offload that got stuck:** CellCore told the offload program to share the IPv6 prefix again after each of its own restarts. The second time in a row makes that program stop reading commands until the gateway restarts, so it never heard of passthrough, and offload could be lost in NAT mode too. What was shared before is now ended first, and nothing is repeated after a restart. If the program has stopped reading all the same, the Network page says that the gateway needs a restart (`ipaOffload.commandsUnread`).
+- **Share of traffic in hardware** is measured (`ethHardwareOffloadPct`, metric `cellcore_ipa_hardware_offload_pct`, `hw_offload_pct` in `r10-modem-ctl status`): the hardware's own packet counter against what the processor saw. It used to say 100% whatever happened. It is empty until enough traffic has passed.
+- **After passthrough is switched off,** no route to the old device is left behind.
+
 ## 6.2.0 — Controls That Do What They Say
 
 - **eSIM downloads (`esim/smdp.rs`):** the industry root certificate (GSMA RSP2 Root CI1) is built in, for these downloads only. Every carrier's download server is signed with it, so until now each download failed the certificate check.
