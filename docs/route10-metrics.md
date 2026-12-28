@@ -4,6 +4,31 @@ Upstream dual-WAN routers (such as an Alta Route10 or Linux edge gateway) can sc
 
 ---
 
+## V7 downstream observations (proposed, not served)
+
+Only the in-memory model exists. Neither endpoint is registered. Existing
+tokens, SSH commands and role hints do not submit observations.
+
+- GET `/api/v1/assurance/router`: return a daemon epoch, generation
+  (boot, SIM, bearer, mode), per-family sequence, 60-second refresh
+  interval and 180-second maximum validity. Re-poll after reconnect.
+- POST `/api/v1/assurance/observations`: require a paired reporter
+  limited to these two operations. Bind identity at authentication, not
+  from JSON. Require current epoch and generation, positive per-family
+  sequence, family (v4/v6), downstream vantage, cellular path, ageMs,
+  ttlMs, owner (router/none/unknown) and passed boolean. Reject extra
+  fields, including destinations and commands. Never substitute fiber.
+- Require newer sequence and sample time, ageMs below ttlMs and no
+  greater than uptime. Expire at monotonic receipt plus ttlMs minus
+  ageMs. Keep sequence fences after expiry. Unknown or inconsistent
+  shaping ownership prevents verification. No router shaper does not
+  imply exclusive local control.
+- Discard both slots and invalidate the binding on revocation or
+  generation change. On reporter loss mark expired samples stale and
+  withhold dependent trials without changing routing. To resume v6
+  behavior stop the reporter, revoke pairing and retain the existing
+  status poll, role hints and emergency controls.
+
 ## `r10-modem-ctl` Subcommands
 
 | Command | Output | Modem Cost |
