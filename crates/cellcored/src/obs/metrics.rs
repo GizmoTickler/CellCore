@@ -101,6 +101,7 @@ pub struct MetricsInput {
     pub usage: UsageView,
     pub notify: NotifyView,
     pub dataplane: crate::dataplane::DataplaneMetricsView,
+    pub wan_evidence: Option<[crate::dataplane::WanEvidence; 4]>,
     pub phy: crate::radio_tuning::PhyDiagnostics,
     pub dsp: crate::qmi::dsp::DspTelemetrySnapshot,
     pub tls_cert: crate::acme::ActiveCertInfo,
@@ -296,6 +297,7 @@ pub async fn gather_as(state: &AppState, scrape: bool) -> MetricsInput {
         failover,
         usage,
         notify,
+        wan_evidence: (dataplane.mode == "native").then(crate::dataplane::wan_evidence),
         dataplane,
         phy,
         dsp,
@@ -449,6 +451,35 @@ pub fn parse_eth_speed_mbps(raw: &str) -> Option<f64> {
         return None;
     }
     s[..end].parse::<f64>().ok()
+}
+
+fn render_wan_evidence(p: &mut Prom, views: &[crate::dataplane::WanEvidence; 4]) {
+    use cellcore_model::{Family, Vantage, Verdict};
+    let labels = |view: &crate::dataplane::WanEvidence| {
+        let family = match view.family { Family::V4 => "v4", Family::V6 => "v6" };
+        let vantage = match view.vantage { Vantage::Gateway => "gateway", Vantage::Downstream => "downstream" };
+        (family, vantage)
+    };
+    p.head("wan_family_evidence", "Current transport verdict by family and vantage; only the active verdict is emitted.", "gauge");
+    for view in views {
+        let (family, vantage) = labels(view);
+        let verdict = match view.verdict {
+            Verdict::Disconnected => "disconnected",
+            Verdict::Unverified => "unverified",
+            Verdict::Verified => "verified",
+            Verdict::Failed => "failed",
+            Verdict::Stale => "stale",
+            Verdict::Unsupported => "unsupported",
+        };
+        p.sample("wan_family_evidence", &[("family", family), ("vantage", vantage), ("verdict", verdict)], 1.0);
+    }
+    p.head("wan_family_evidence_age_seconds", "Monotonic age of the applicable transport observation; omitted without a sample.", "gauge");
+    for view in views {
+        if let Some(ms) = view.age_ms {
+            let (family, vantage) = labels(view);
+            p.sample("wan_family_evidence_age_seconds", &[("family", family), ("vantage", vantage)], ms as f64 / 1000.0);
+        }
+    }
 }
 
 pub fn render(m: &MetricsInput) -> String {
@@ -889,7 +920,10 @@ pub fn render(m: &MetricsInput) -> String {
         p.head("dataplane_wds_connected", "1 when the native QMI WDS session for the IP family is connected.", "gauge");
         p.sample("dataplane_wds_connected", &[("family", "v4")], b(dp.wds_v4_connected));
         p.sample("dataplane_wds_connected", &[("family", "v6")], b(dp.wds_v6_connected));
-        p.head("wan_family_usable", "1 when active data-plane liveness probe confirms the IP family is passing traffic.", "gauge");
+        if let Some(views) = &m.wan_evidence {
+            render_wan_evidence(&mut p, views);
+        }
+        p.head("wan_family_usable", "Deprecated: legacy probe result or WDS connected flag when absent; not proof of service. Use wan_family_evidence.", "gauge");
         p.sample("wan_family_usable", &[("family", "v4")], b(dp.wds_v4_usable.unwrap_or(dp.wds_v4_connected)));
         p.sample("wan_family_usable", &[("family", "v6")], b(dp.wds_v6_usable.unwrap_or(dp.wds_v6_connected)));
         if dp.wds_tx_drops.is_some() || dp.wds_rx_drops.is_some() {
@@ -1471,6 +1505,154 @@ mod tests {
         assert_eq!(parse_eth_speed_mbps("down"), Some(0.0));
         assert_eq!(parse_eth_speed_mbps("1000Mb/s"), Some(1000.0));
         assert_eq!(parse_eth_speed_mbps(""), None);
+    }
+
+    #[test]
+    fn v7_00_replay_v4() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/v7/manifest.json");
+        let cases: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(path).expect("missing v7 fixtures")).unwrap();
+        assert_eq!(cases.len(), 8);
+        for case in cases {
+            for frame in case["frames"].as_array().unwrap() {
+                let mut m = sample_input();
+                m.dataplane.mode = "native";
+                m.dataplane.wds_v4_connected = frame["connected"].as_bool().unwrap();
+                m.dataplane.wds_v4_usable = serde_json::from_value(frame["probe"].clone()).unwrap();
+                m.now += frame["offset_ms"].as_u64().unwrap() / 1000;
+                m.failover.active = case["case"] == "active-failover";
+                // Legacy connected/None maps to 1, not proof of service.
+                let text = render(&m);
+                let (v4, _) = crate::ipc::resolve_wan_family_usable(
+                    m.dataplane.wds_v4_usable, None, true, m.dataplane.wds_v4_connected, false, 0,
+                );
+                assert_eq!(frame["legacy"], v4, "{}", case["case"]);
+                assert_eq!(line_value(&text, "cellcore_wan_family_usable{family=\"v4\"}").unwrap(), v4.to_string());
+                assert_eq!(line_value(&text, "cellcore_failover_active ").unwrap(), u8::from(m.failover.active).to_string());
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn v7_00_cached_contracts() {
+        use axum::{body::Body, http::Request};
+        use crate::ipc::{IpcRequest, dispatch_ipc};
+        use futures_util::StreamExt;
+        use std::{sync::atomic::Ordering, time::Duration};
+        use tower::ServiceExt;
+
+        let sbx = crate::paths::TestSandbox::new("v7-cached");
+        let auth = crate::auth::AuthStore::new(sbx.root.join("sessions"));
+        let app = AppState::for_tests(sbx.root.clone(), auth);
+        let session = app.auth.create_session().await.unwrap();
+        let log = sbx.write("children", "");
+        for tool in ["ubus", "uci", "ip", "ifconfig", "qmicli", "cat", "sh", "ethtool"] {
+            sbx.write_exec(&format!("bin/{tool}"), "#!/bin/sh\necho called >> \"${0%/*}/../children\"\nexit 1\n");
+        }
+        let at_count = || app.smd.stats().commands_total.load(Ordering::Relaxed);
+        let before = at_count();
+        let core = "wan_up wan_uptime l3_device modem_uptime_s at_token_ok cfun rsrp_dbm rat band mode \
+                    lte_band lte_rsrp_dbm lte_rsrq_db nr_band nr_rsrp_dbm nr_sinr_db nr_rsrq_db";
+        let suffix = "wan_v4_usable wan_v6_usable dl_phy_ceiling_mbps ul_phy_ceiling_mbps \
+                      pre_congestion_signal ul_power_headroom_db hw_offload_mode hw_offload_pct";
+        for paused in [false, true] {
+            app.antenna_align.write().await.active = paused;
+            let status = dispatch_ipc(app.clone(), IpcRequest::R10Status, false).await;
+            assert!(status.ok && status.output.ends_with('\n'));
+            let keys = status.output.lines().map(|line| line.split_once('=').unwrap().0).collect::<Vec<_>>();
+            let pause = if paused { " maintenance_pause" } else { "" };
+            assert_eq!(keys.join(" "), format!("{core}{pause} {suffix}"));
+            assert_eq!(status.output.lines().any(|s| s == "maintenance_pause=1"), paused);
+        }
+
+        let router = crate::obs::metrics_routes().merge(crate::dataplane::routes())
+            .with_state(crate::http::HttpCtx { app: app.clone(), enforce_uhttpd_loopback: true });
+        let get = async |uri: &'static str| {
+            let request = Request::builder().uri(uri).header("cookie", format!("qm_session={}", session.token))
+                .body(Body::empty()).unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), 200);
+            response
+        };
+        for (op, uri, mime) in [
+            ("metrics", "/api/v1/metrics", "text/plain; version=0.0.4; charset=utf-8"),
+            ("phy-capacity", "/api/v1/dataplane/phy-capacity", "application/json"),
+        ] {
+            let parsed = crate::cli::parse_cellctl_args(&[op.to_string(), "--json".into()]).unwrap();
+            assert!(parsed.json && parsed.args.is_empty());
+            assert_eq!(parsed.command, op);
+            let req = serde_json::from_value(serde_json::json!({"op": parsed.command})).unwrap();
+            let cli = dispatch_ipc(app.clone(), req, false).await;
+            assert!(cli.ok);
+            let response = get(uri).await;
+            assert_eq!(response.headers()["content-type"], mime);
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            for text in [cli.output.as_str(), std::str::from_utf8(&bytes).unwrap()] {
+                if op == "metrics" {
+                    assert!(line_value(text, "cellcore_failover_active ").is_some());
+                } else {
+                    let cap: serde_json::Value = serde_json::from_str(text).unwrap();
+                    assert!(cap["dlPhyCeilingMbps"].is_number() && cap["preCongestionSignal"].is_string());
+                }
+            }
+        }
+        let response = get("/api/v1/dataplane/phy-capacity/stream").await;
+        assert_eq!(response.headers()["content-type"], "text/event-stream");
+        let mut stream = response.into_body().into_data_stream();
+        let start = tokio::time::Instant::now();
+        let first = stream.next().await.unwrap().unwrap();
+        assert!(first.starts_with(b"event: phy_capacity\ndata: "));
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        // One shared fanout snapshot can follow the per-client initial event.
+        let mut saw_heartbeat = false;
+        for _ in 0..2 {
+            let last = tokio::time::Instant::now();
+            let frame = tokio::time::timeout(Duration::from_millis(5010), stream.next()).await.unwrap().unwrap().unwrap();
+            if frame.starts_with(b": heartbeat") {
+                assert!((5000..=5002).contains(&last.elapsed().as_millis()));
+                saw_heartbeat = true;
+                break;
+            }
+            assert!(frame.starts_with(b"event: phy_capacity"));
+        }
+        assert!(saw_heartbeat);
+        assert_eq!(at_count() - before, 0);
+        assert_eq!(std::fs::read_to_string(log).unwrap().lines().count(), 0);
+    }
+
+    #[test]
+    fn v7_01_evidence_is_scoped_and_missing_age_is_not_zero() {
+        use crate::dataplane::WanEvidence;
+        use cellcore_model::{Family::*, Vantage::*, Verdict::*};
+        let mut m = sample_input();
+        m.dataplane.mode = "native";
+        m.dataplane.wds_v4_connected = true;
+        m.dataplane.wds_v6_connected = true;
+        m.wan_evidence = Some([
+            WanEvidence { family: V4, vantage: Gateway, verdict: Unsupported, age_ms: None },
+            WanEvidence { family: V4, vantage: Downstream, verdict: Unverified, age_ms: None },
+            WanEvidence { family: V6, vantage: Gateway, verdict: Verified, age_ms: Some(1250) },
+            WanEvidence { family: V6, vantage: Downstream, verdict: Unverified, age_ms: None },
+        ]);
+        let t = render(&m);
+        assert_eq!(t.matches("\ncellcore_wan_family_evidence{").count(), 4);
+        assert_eq!(t.matches("\ncellcore_wan_family_evidence_age_seconds{").count(), 1);
+        assert!(t.contains("cellcore_wan_family_evidence_age_seconds{family=\"v6\",vantage=\"gateway\"} 1.25\n"));
+        for (family, vantage, verdict) in [
+            ("v4", "gateway", "unsupported"), ("v4", "downstream", "unverified"),
+            ("v6", "gateway", "verified"), ("v6", "downstream", "unverified"),
+        ] {
+            assert!(t.contains(&format!("cellcore_wan_family_evidence{{family=\"{family}\",vantage=\"{vantage}\",verdict=\"{verdict}\"}} 1\n")));
+        }
+    }
+
+    #[test]
+    fn v7_01_legacy_help_warns_about_bearer_fallback() {
+        let mut m = sample_input();
+        m.dataplane.mode = "native";
+        m.dataplane.wds_v4_connected = true;
+        let t = render(&m);
+        assert_eq!(line_value(&t, "cellcore_wan_family_usable{family=\"v4\"}").as_deref(), Some("1"));
+        assert!(t.contains("# HELP cellcore_wan_family_usable Deprecated"));
     }
 
     #[test]

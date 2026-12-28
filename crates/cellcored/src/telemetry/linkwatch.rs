@@ -188,10 +188,27 @@ pub(crate) async fn is_sim_slot_present(state: &AppState, target_slot: u8) -> bo
 }
 
 pub(super) async fn try_verified_sim_switch(state: &AppState, target_slot: u8, reason: &str) -> bool {
+    switch_if_current(state, target_slot, reason, || true).await
+}
+
+pub(super) async fn switch_if_current(
+    state: &AppState,
+    target_slot: u8,
+    reason: &str,
+    current: impl Fn() -> bool,
+) -> bool {
+    if !current() {
+        return false;
+    }
     if !is_sim_slot_present(state, target_slot).await {
         state.push_daemon_log(format!(
             "{reason}: skipped switch to SIM slot {target_slot} (no SIM detected)"
         ));
+        return false;
+    }
+    // Presence discovery itself awaits UIM. Do not use the pre-wait
+    // failback policy or slot snapshot to authorize the subsequent write.
+    if !current() {
         return false;
     }
     match state
@@ -237,6 +254,26 @@ impl Failback {
     }
 }
 
+// Optional failback only. Never wait behind a settings or telemetry writer
+// while holding the radio lock. A busy or inconsistent view means defer.
+fn failback_current(state: &AppState, from: i32, target: u8, minutes: u64) -> bool {
+    let Ok(settings) = state.settings.try_read() else {
+        return false;
+    };
+    if !settings.quecwatch_enabled
+        || !settings.quecwatch_auto_sim_failover
+        || settings.preferred_sim_slot != target
+        || settings.sim_failback_mins != minutes
+    {
+        return false;
+    }
+    drop(settings);
+    state.modem.try_read().is_ok_and(|m| m.identity.sim_slot == from)
+        && state.last_sim_slot.load(Ordering::Acquire) == from
+        && !crate::revert::is_pending(state)
+        && !crate::obs::failover::is_active()
+}
+
 pub(super) async fn tick_preferred_sim_failback(
     state: &AppState,
     preferred_sim_slot: u8,
@@ -259,8 +296,18 @@ pub(super) async fn tick_preferred_sim_failback(
         return;
     }
     fb.away_since = Some(now);
-    let _guard = crate::radio::lock_bounded(state, Duration::from_secs(8)).await;
-    if try_verified_sim_switch(state, preferred_sim_slot, "Preferred SIM failback").await {
+    let generations = || crate::dataplane::assurance_paths().1.map(|(_, generation)| generation);
+    let before = generations();
+    let switched = state.sim_switched_at_ms.load(Ordering::Acquire);
+    let Some(_guard) = crate::radio::lock_bounded(state, Duration::from_secs(8)).await else {
+        return;
+    };
+    let current = || {
+        generations() == before
+            && state.sim_switched_at_ms.load(Ordering::Acquire) == switched
+            && failback_current(state, cur_slot, preferred_sim_slot, sim_failback_mins)
+    };
+    if switch_if_current(state, preferred_sim_slot, "Preferred SIM failback", current).await {
         crate::handlers::forget_radio_mode(state);
         fb.away_since = None;
         fb.returned_at = Some(now);

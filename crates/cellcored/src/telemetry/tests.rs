@@ -1512,6 +1512,60 @@ use crate::{
             .await;
     }
 
+    #[tokio::test]
+    async fn v7_02_sim_authority_lost_during_discovery_prevents_write() {
+        let sb = crate::paths::TestSandbox::new("failback_discovery");
+        let (modem, smd) = telemetry_modem();
+        crate::paths::TEST_ENV.scope(sb.env(), async {
+            let auth = crate::auth::AuthStore::new(sb.root.join("sessions"));
+            let app = AppState::for_tests_with_smd(sb.root.clone(), auth, smd);
+            let first = std::cell::Cell::new(true);
+            assert!(!linkwatch::switch_if_current(&app, 2, "test", || first.replace(false)).await);
+            assert_eq!(take_log(&modem), ["AT+QSIMSTAT?"]);
+        }).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn v7_02_preferred_sim_timeout_does_not_touch_the_modem() {
+        let sb = crate::paths::TestSandbox::new("failback_contention");
+        let (modem, smd) = telemetry_modem();
+        crate::paths::TEST_ENV.scope(sb.env(), async {
+            let auth = crate::auth::AuthStore::new(sb.root.join("sessions"));
+            let app = AppState::for_tests_with_smd(sb.root.clone(), auth, smd);
+            app.modem.write().await.identity.sim_slot = 1;
+            app.last_sim_slot.store(1, Ordering::Release);
+            {
+                let mut s = app.settings.write().await;
+                s.quecwatch_enabled = true;
+                s.quecwatch_auto_sim_failover = true;
+                s.preferred_sim_slot = 2;
+                s.sim_failback_mins = 1;
+            }
+            let mut fb = linkwatch::Failback::default();
+            let start = Instant::now();
+            let guard = app.radio_lock.lock().await;
+            tick_preferred_sim_failback(&app, 2, 1, &mut fb, start).await;
+            tick_preferred_sim_failback(&app, 2, 1, &mut fb, start + Duration::from_secs(61)).await;
+            assert!(app.radio_lock.try_lock().is_err());
+            assert_eq!(take_log(&modem), Vec::<String>::new());
+            drop(guard);
+            // A stale tick must not override a newer user preference.
+            app.settings.write().await.preferred_sim_slot = 1;
+            tick_preferred_sim_failback(&app, 2, 1, &mut fb, start + Duration::from_secs(122)).await;
+            assert!(take_log(&modem).is_empty());
+            app.settings.write().await.preferred_sim_slot = 2;
+            let guard = app.radio_lock.lock().await;
+            let tick = tick_preferred_sim_failback(&app, 2, 1, &mut fb, start + Duration::from_secs(183));
+            let change = async {
+                tokio::task::yield_now().await;
+                app.sim_switched_at_ms.store(1, Ordering::Release);
+                drop(guard);
+            };
+            tokio::join!(biased; tick, change);
+            assert!(take_log(&modem).is_empty());
+        }).await;
+    }
+
     /// An interactive full refresh runs ahead of a queued telemetry batch.
     /// A fast tick that was already under way must not put back the CFUN,
     /// SIM slot, bearer or timing-advance values it saw before its batch.

@@ -1330,6 +1330,7 @@ pub(super) fn handle_modem_ssr(
     reason: &str,
 ) {
     // The modem restarted: whatever was read from it before may no longer hold.
+    evidence::begin(state);
     crate::handlers::forget_radio_mode(state);
     // Nothing may keep the old session alive behind a deliberate disconnect.
     session_hold::release();
@@ -1787,6 +1788,7 @@ impl Drop for AbortOnDrop {
 }
 
 pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
+    evidence::begin(&state);
     h.supervisor_running.store(true, Ordering::Release);
     let _run_guard = SupervisorRunGuard(Arc::clone(&h));
 
@@ -1882,6 +1884,7 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
         let mut cached_tick_procs: Option<[bool; 3]> = None;
         let cfg = h.config.read().await.clone();
         let passthrough = cfg.mode == DataplaneMode::Native && cfg.ippt;
+        evidence::configure(cfg.mode == DataplaneMode::Native, passthrough);
         PASSTHROUGH.store(passthrough, Ordering::Release);
         if passthrough {
             liveness::forget_v4_verdicts(&mut nh);
@@ -2547,6 +2550,7 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                             match res {
                                 Ok((c, hdl, rt)) => {
                                     nh.v4_session = nh.v4_session.wrapping_add(1);
+                                    evidence::replace_bearer(cellcore_model::Family::V4);
                                     nh.v4_client = Some(c);
                                     nh.v4_handle = Some(hdl);
                                     nh.v4_backoff.reset();
@@ -2581,6 +2585,7 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                             match res {
                                 Ok((c, hdl, rt)) => {
                                     nh.v6_session = nh.v6_session.wrapping_add(1);
+                                    evidence::replace_bearer(cellcore_model::Family::V6);
                                     nh.v6_client = Some(c);
                                     nh.v6_handle = Some(hdl);
                                     nh.v6_backoff.reset();
@@ -2653,6 +2658,13 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                     let cur_sig = AppliedCfgSig::from(&cfg);
                     let v4_changed = v4_rt.as_ref().and_then(|r| r.ipv4_addr.clone()) != nh.last_v4_ip;
                     let v6_changed = ipv6_bearer_changed(v6_rt.as_ref(), nh.last_v6_key.as_ref());
+                    // A reconfiguration may replace an address without dropping WDS.
+                    if v4_changed && nh.last_v4_ip.is_some() {
+                        evidence::replace_bearer(cellcore_model::Family::V4);
+                    }
+                    if v6_changed && nh.last_v6_key.is_some() {
+                        evidence::replace_bearer(cellcore_model::Family::V6);
+                    }
                     let own_mtu = crate::paths::spawn_blocking(crate::reconcile::mtu_override).await.ok().flatten();
                     let desired_mtu = own_mtu.unwrap_or_else(|| {
                         resolve_dual_stack_link_mtu(
@@ -3643,4 +3655,3 @@ mod ippt_wan_tests {
 }
 
 // ── REST Handlers ───────────────────────────────────────────────────────────
-

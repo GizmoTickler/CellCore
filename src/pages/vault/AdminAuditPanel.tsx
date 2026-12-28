@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
-import { getAuditLog, getDiagnosticsSnapshot, getMetricsText } from "@/lib/api";
+import { getAssurance, getAssuranceIncidents, getAuditLog, getDiagnosticsSnapshot, getMetricsText } from "@/lib/api";
 import { formatDateTime, formatWhen, NO_DATA } from "@/lib/format";
 import { CopyButton, QueryErrorBanner } from "@/components/ui";
 import { StatusPill } from "@/components/shell/OrbitalPrimitives";
@@ -141,6 +141,8 @@ export function AdminAuditPanel({ open }: { open: boolean }) {
       )}
 
       <TextTool label="Metrics (Prometheus)" button="Load metrics" load={getMetricsText} />
+      <TextTool label="WAN transport evidence" button="Load evidence" load={async () => JSON.stringify(await getAssurance(), null, 2)} />
+      <TextTool label="WAN incident history" button="Load incidents" load={async () => JSON.stringify(await getAssuranceIncidents(), null, 2)} />
       <TextTool label="Diagnostics snapshot" button="Take a snapshot" load={async () => JSON.stringify(await getDiagnosticsSnapshot(), null, 2)} />
     </div>
   );

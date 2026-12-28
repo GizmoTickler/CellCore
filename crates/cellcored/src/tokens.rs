@@ -210,6 +210,8 @@ pub const RW_MUTATE: &[&str] = &[
 /// IMEI, and tower-finder omits everything that gives away where the gateway is.
 pub const READ_ALLOW: &[&str] = &[
     "/api/v1/metrics",
+    "/api/v1/assurance",
+    "/api/v1/assurance/incidents",
     "/api/v1/bootstrap",
     "/api/v1/overview/pulse",
     "/api/v1/failover",

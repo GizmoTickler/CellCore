@@ -46,8 +46,14 @@ fn flock(f: &fs::File, op: libc::c_int) -> bool {
 
 /// Pid of the running holder, if there is one.
 pub(super) fn active() -> Option<i32> {
-    let mut f = fs::File::open(crate::paths::p(HOLD_LOCK)).ok()?;
+    holder_for_file(fs::File::open(crate::paths::p(HOLD_LOCK)).ok()?)
+}
+
+fn holder_for_file(mut f: fs::File) -> Option<i32> {
     if flock(&f, libc::LOCK_SH) {
+        // Closing this descriptor alone leaves the shared lock alive
+        // across a concurrent fork, blocking a new exclusive holder.
+        flock(&f, libc::LOCK_UN);
         return None;
     }
     let mut s = String::new();
@@ -329,6 +335,23 @@ fn hold_until_done(pidfd: &OwnedFd, socks: Vec<OwnedFd>, servers: &[SockAddrQrtr
 mod tests {
     use super::*;
     use crate::qmi::codec::{TlvWriter, make_result_ok_tlv};
+
+    #[test]
+    fn v7_02_session_check_does_not_leave_an_inherited_shared_lock() {
+        let _sb = crate::paths::TestSandbox::new("hold_inherited");
+        let path = crate::paths::p(HOLD_LOCK);
+        fs::create_dir_all(Path::new(&path).parent().unwrap()).unwrap();
+        fs::write(&path, "4242\n").unwrap();
+        let probe = fs::File::open(&path).unwrap();
+        let inherited = probe.try_clone().unwrap();
+        assert_eq!(holder_for_file(probe), None);
+        let holder = fs::File::open(&path).unwrap();
+        assert!(flock(&holder, libc::LOCK_EX));
+        assert_eq!(active(), Some(4242));
+        drop(inherited);
+        assert_eq!(active(), Some(4242));
+        assert!(flock(&holder, libc::LOCK_UN));
+    }
 
     #[test]
     fn only_a_locked_file_counts_as_a_holder() {

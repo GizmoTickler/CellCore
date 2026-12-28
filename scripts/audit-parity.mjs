@@ -11,7 +11,7 @@
  * 5. Any file under `src/` uses `window.confirm`, `window.prompt`, `window.alert`, or imports/defines a centered `Modal`/`ConfirmDialog`.
  * 6. Any file under `src/` contains legacy `--qm-` CSS variables or mockup placeholder text (`Lorem ipsum`, `TBD`, `TODO: wire`).
  * 7. Any `.ts`, `.tsx`, or `.css` file under `src/` exceeds 500 LOC.
- * 8. `dist/` (when present) contains any `.map` file or exceeds the 400 KiB `.br` flash budget.
+ * 8. `dist/` (when present) contains source maps. The release job separately checks packaged /www.
  */
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
@@ -287,12 +287,6 @@ if (existsSync(DIST)) {
     if (f.endsWith(".map")) {
       failures.push(`Forbidden sourcemap in dist/: ${relative(ROOT, f)}`);
     }
-  }
-  const brTotal = distFiles
-    .filter((f) => f.endsWith(".br") || f.endsWith(".html") || f.endsWith(".woff2"))
-    .reduce((acc, f) => acc + statSync(f).size, 0);
-  if (brTotal > 400 * 1024) {
-    failures.push(`Staged .br + static asset budget exceeded (${(brTotal / 1024).toFixed(1)} KiB > 400 KiB)`);
   }
 }
 

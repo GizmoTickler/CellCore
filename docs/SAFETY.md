@@ -2,6 +2,57 @@
 
 CellCore is designed for remote carrier-edge deployments where a bad RF lock, firewall edit, or crash loop could sever the only management link to the site.
 
+## V7 coordinator migration inventory (test model, not live enforcement)
+
+The first cohort conflicts on the same physical radio. An elapsed wait is
+not a lease. The existing fallback paths remain in place until a stalled
+writer can be supervised and a verified rollback can finish without a
+second writer. Do not enable automatic policy writes on this basis.
+
+In the test coordinator, admission alone permits only cancellation before
+the first CFUN or SIM write. It is not proof of completion or restoration.
+If a command may have started, require positive radio or slot readback
+followed by reconnect quiescence. A rejected terminal report must retain
+ownership. Route10 and restoration still use external acknowledgements in
+this model; they have not been migrated to supervised device adapters.
+
+Radio or slot readback does not authorize a WDS reconnect. The test
+coordinator rechecks role, generation, pending restoration, cancellation
+and deadline before dispatch. If refused, the owner must confirm that
+no reconnect is pending before yielding. If already started, it must
+instead wait for the actual worker to finish, even after timeout or
+emergency preemption. Neither case grants another writer on a timer.
+The native reconnect helper currently enqueues "all" and wakes the
+supervisor. Its successful return is not proof of worker completion
+or a healthy bearer. A live adapter still needs an action-correlated
+acknowledgement from that worker.
+
+| Existing entry point | Resource / current wait | Required boundary |
+| --- | --- | --- |
+| telemetry/linkwatch.rs: preferred SIM failback | SIM + WDS; defer if the 8 s radio lock wait expires | Recheck policy, SIM, generation, pending trials and serving role after locking and after presence discovery. Exclusive coordinator lease, independent slot readback and worker acknowledgement still pending. |
+| telemetry/linkwatch.rs: stage 2 | CFUN + both WDS families; continues after 8 s | Before CFUN=0 may cancel; after it, restore and verify CFUN=1 before transfer. |
+| telemetry/linkwatch.rs: stage 4 | SIM + both families; continues after 8 s | Confirm actual slot and reconnect before transfer. |
+| ipc.rs: WAN restart / modem reset | CFUN, then native WDS or WAN; continues after 5 s | Preserve Route10 priority across the reconnect phase even after the legacy radio guard drops. |
+| telemetry/cell_lock.rs and band_escape.rs | Lock / band writes with bounded waits | Require recorded prior settings and a safe restoration boundary. |
+| handlers/radio.rs, handlers/cellular.rs, radio_tuning.rs, profiles.rs | Operator and profile changes, mixed lock paths | Align with revert.rs and mbn_trial.rs; do not nest admission waits inside radio or config locks. |
+| dataplane/qmi_loop.rs | Native WDS session lifecycle | Observe replacement and SSR generations. A standalone WDS retry cannot overlap a SIM or CFUN mutation. |
+| profiles.rs: tick_cell_lock_scheduler | Scheduled LTE/NR writes; failover check precedes radio lock | Recheck role and generation after locking. An engaged marker alone does not prove restoration after a partial batch. |
+| profiles.rs: tick_scheduled_reboot | Whole-device reboot; checks uptime, slot, flash and serving role, then persists minute | Recheck role and pending work before shutdown. The persisted minute prevents replay; it is not a lease. |
+
+Proposed order: read generation and role, request admission, release the
+table mutex, acquire existing guards, then recheck before mutation.
+Keep the logical lease, not the table mutex, across asynchronous work.
+Pending restoration takes precedence on startup. The model does not prove
+physical quiescence, persist a journal, or interrupt an in-flight AT command.
+The test-only coordinator marks CFUN state uncertain before a shutdown
+command and SIM state uncertain before a slot write. Neither path can
+release ownership until radio-online or slot readback is acknowledged,
+then reconnect work has stopped. A deadline or cancellation does not waive
+either acknowledgement. Reconnect quiescence does not prove WAN health.
+The current stage-two path ignores the result of CFUN restoration and drops
+its guard before reconnect. Runtime migration still needs actual readbacks,
+bounded escalation, restart handling, and indirect writer coverage.
+
 ---
 
 ## 1. Keep-or-Revert Trials (Radio & Firewall)

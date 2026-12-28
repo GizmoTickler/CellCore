@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/cellcored"]
+members = ["crates/cellcored", "crates/cellcore-model"]
 resolver = "2"
 
 [profile.release]

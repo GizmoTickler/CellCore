@@ -1,0 +1,30 @@
+[
+  {"case": "no-sim", "vantage": "modem", "frames": [
+    {"generation": 1, "offset_ms": 0, "connected": false, "probe": null, "legacy": 0, "service": "unavailable"}
+  ]},
+  {"case": "idle-standby", "vantage": "router", "frames": [
+    {"generation": 1, "offset_ms": 0, "connected": true, "probe": true, "legacy": 1, "service": "standby"}
+  ]},
+  {"case": "active-failover", "vantage": "client", "frames": [
+    {"generation": 1, "offset_ms": 0, "connected": true, "probe": true, "legacy": 1, "service": "serving"}
+  ]},
+  {"case": "connected-unknown-v4", "vantage": "modem", "frames": [
+    {"generation": 1, "offset_ms": 0, "connected": true, "probe": null, "legacy": 1, "service": "unknown"}
+  ]},
+  {"case": "nat-to-passthrough", "vantage": "client", "frames": [
+    {"generation": 1, "offset_ms": 0, "connected": true, "probe": true, "legacy": 1, "service": "nat-serving"},
+    {"generation": 2, "offset_ms": 100, "connected": true, "probe": null, "legacy": 1, "service": "passthrough-unverified"}
+  ]},
+  {"case": "dns-only-failure", "vantage": "client", "frames": [
+    {"generation": 1, "offset_ms": 0, "connected": true, "probe": true, "legacy": 1, "service": "dns-failed"}
+  ]},
+  {"case": "handover", "vantage": "client", "frames": [
+    {"generation": 1, "offset_ms": 0, "connected": true, "probe": true, "legacy": 1, "service": "serving"},
+    {"generation": 1, "offset_ms": 100, "connected": true, "probe": false, "legacy": 0, "service": "interrupted"},
+    {"generation": 1, "offset_ms": 500, "connected": true, "probe": true, "legacy": 1, "service": "serving"}
+  ]},
+  {"case": "process-restart", "vantage": "modem", "frames": [
+    {"generation": 1, "offset_ms": 0, "connected": true, "probe": true, "legacy": 1, "service": "serving"},
+    {"generation": 2, "offset_ms": 1000, "connected": true, "probe": null, "legacy": 1, "service": "unknown"}
+  ]}
+]

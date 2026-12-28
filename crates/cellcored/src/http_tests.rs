@@ -580,6 +580,42 @@ async fn login_sets_a_script_proof_cookie_and_is_audited_and_throttled() {
 }
 
 #[tokio::test]
+async fn v7_03_assurance_reads_are_protected_and_cached() {
+    let dir = web_root("assurance");
+    let ctx = HttpCtx::for_tests(&dir);
+    let app = ctx.app.clone();
+    let (_, token) = app.tokens.create("monitor", crate::tokens::TokenKind::Read, None).unwrap();
+    let auth = format!("Bearer {token}");
+    let router = build_router(ctx);
+    let commands = || app.smd.stats().commands_total.load(std::sync::atomic::Ordering::Relaxed);
+    let before = commands();
+    for path in ["/api/v1/assurance", "/api/v1/assurance/incidents"] {
+        assert_eq!(send(&router, Method::GET, path, &[], "").await.status(), StatusCode::UNAUTHORIZED);
+        for _ in 0..2 {
+            let response = send(&router, Method::GET, path, &[("authorization", &auth)], "").await;
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let body = json(response).await;
+            assert_eq!(body["schemaVersion"], 1);
+            assert!(body["epoch"].is_string());
+            if path.ends_with("incidents") {
+                assert!(body["cursor"].is_u64());
+                assert!(body["transitions"].as_array().unwrap().len() <= 64);
+                assert!(body["incidents"].as_array().unwrap().len() <= 16);
+            } else {
+                assert_eq!(body["paths"].as_array().unwrap().len(), 4);
+            }
+            for forbidden in ["imsi", "iccid", "phoneNumber", "destination", "rawCommands"] {
+                assert!(!body.to_string().contains(forbidden));
+            }
+        }
+    }
+    let bad = send(&router, Method::GET, "/api/v1/assurance/incidents?after=-1", &[("authorization", &auth)], "").await;
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(commands(), before);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn read_tokens_get_telemetry_without_identifiers_or_client_lists() {
     let dir = web_root("readtok");
     let ctx = HttpCtx::for_tests(&dir);

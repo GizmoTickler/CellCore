@@ -1552,6 +1552,20 @@ struct PhaseResult {
     range: Option<(f64, f64)>,
 }
 
+/// Whole seconds only, and none that reaches back into the warm-up.
+fn record_rate_window(
+    range: &mut Option<(f64, f64)>,
+    warmup_mark: Option<(Instant, u64)>,
+    win_t: Instant,
+    dt: f64,
+    smooth_mbps: f64,
+) {
+    if warmup_mark.is_some_and(|(t0, _)| win_t >= t0) && dt >= 0.9 {
+        let (low, high) = range.unwrap_or((smooth_mbps, smooth_mbps));
+        *range = Some((low.min(smooth_mbps), high.max(smooth_mbps)));
+    }
+}
+
 /// A finished run's figures.
 struct RunSummary {
     engine: &'static str,
@@ -1769,11 +1783,7 @@ async fn run_native_transfer_phase(
         if warmup_mark.is_none() && elapsed.as_secs_f64() >= warmup_secs {
             warmup_mark = Some((now, cur_bytes));
         }
-        // Whole seconds only, and none that reaches back into the warm-up.
-        if warmup_mark.is_some_and(|(t0, _)| win_t >= t0) && dt >= 0.9 {
-            let (low, high) = range.unwrap_or((smooth_mbps, smooth_mbps));
-            range = Some((low.min(smooth_mbps), high.max(smooth_mbps)));
-        }
+        record_rate_window(&mut range, warmup_mark, win_t, dt, smooth_mbps);
 
         let iqm = rtt_samples.lock().ok().and_then(|g| compute_iqm(&g));
         let frac = (elapsed.as_secs_f64() / total_dur.as_secs_f64()).clamp(0.0, 1.0);
@@ -2138,6 +2148,25 @@ mod tests {
         server.abort();
     }
 
+    #[test]
+    fn rate_range_requires_whole_post_warmup_windows_and_keeps_extrema() {
+        let start = Instant::now();
+        let ready = start + Duration::from_millis(250);
+        let mark = Some((ready, 100));
+        let mut range = None;
+        record_rate_window(&mut range, None, start, 1.0, 999.0);
+        record_rate_window(&mut range, mark, start, 1.0, 999.0);
+        record_rate_window(&mut range, mark, ready, 0.899, 999.0);
+        assert_eq!(range, None);
+        record_rate_window(&mut range, mark, ready, 0.9, 20.0);
+        assert_eq!(range, Some((20.0, 20.0)));
+        for (i, rate) in [30.0, 10.0, 25.0].into_iter().enumerate() {
+            let window = ready + Duration::from_secs(i as u64 + 1);
+            record_rate_window(&mut range, mark, window, 1.0, rate);
+        }
+        assert_eq!(range, Some((10.0, 30.0)));
+    }
+
     #[tokio::test]
     async fn native_speedtest_runs_end_to_end_against_local_http_server() {
         let _serial = TEST_SERIAL.lock().await;
@@ -2237,13 +2266,28 @@ mod tests {
                 assert_eq!(live.packet_loss, Some(0.0), "{live:?}");
                 assert!(live.download_mbps.unwrap_or(0.0) > 1.0, "{live:?}");
                 assert!(live.upload_mbps.unwrap_or(0.0) > 1.0, "{live:?}");
-                let (low, high) = (live.download_low_mbps.unwrap(), live.download_high_mbps.unwrap());
-                assert!(low > 0.0 && low <= high, "{live:?}");
                 assert!(live.samples.windows(2).all(|w| w[0].ts < w[1].ts), "each sample has its own time");
                 let hist = app.speedtest_history.read().await;
                 assert_eq!(hist.len(), 1);
                 assert_eq!(hist[0].engine.as_deref(), Some("native"));
-                assert_eq!((hist[0].download_low_mbps, hist[0].download_high_mbps), (Some(low), Some(high)));
+                // A busy executor can skip every eligible window in these short
+                // phases. A range must still be paired and match actual samples.
+                for (phase, bounds, saved) in [
+                    ("download", (live.download_low_mbps, live.download_high_mbps), (hist[0].download_low_mbps, hist[0].download_high_mbps)),
+                    ("upload", (live.upload_low_mbps, live.upload_high_mbps), (hist[0].upload_low_mbps, hist[0].upload_high_mbps)),
+                ] {
+                    let rates: Vec<_> = live.samples.iter().filter(|s| s.phase == phase).map(|s| s.mbps).collect();
+                    assert!(rates.iter().any(|&rate| rate > 0.0), "{phase}: {live:?}");
+                    assert_eq!(saved, bounds, "{phase}");
+                    match bounds {
+                        (Some(low), Some(high)) => {
+                            assert!(low > 0.0 && low <= high, "{phase}: {live:?}");
+                            assert!(rates.contains(&low) && rates.contains(&high), "{phase}: {live:?}");
+                        }
+                        (None, None) => {}
+                        _ => panic!("partial {phase} range: {bounds:?}"),
+                    }
+                }
                 // Immediately after completion, settle window keeps self-traffic active
                 assert!(is_self_traffic_active());
             })

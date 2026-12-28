@@ -2,6 +2,8 @@ import { apiDeleteJson, apiFetch, apiFetchText, apiPostJson, openApiWebSocket } 
 
 export const openTelemetryWs = () => openApiWebSocket("/api/v1/ws");
 export const getMetricsText = () => apiFetchText("/api/v1/metrics");
+export const getAssurance = () => apiFetch<unknown>("/api/v1/assurance");
+export const getAssuranceIncidents = () => apiFetch<unknown>("/api/v1/assurance/incidents");
 
 export const getDiagnosticsHealth = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/diagnostics/health");
 export const getDiagnosticsSnapshot = <T = Record<string, unknown>>() => apiFetch<T>("/api/v1/diagnostics/snapshot");

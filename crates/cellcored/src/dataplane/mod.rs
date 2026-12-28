@@ -6,6 +6,8 @@ pub mod clat;
 mod config;
 pub mod dhcp_lan;
 mod dnsmasq_takeover;
+mod evidence;
+pub(crate) use evidence::{WanEvidence, assurance_history, assurance_paths, event_stamp, wan_evidence};
 pub mod firewall_nft;
 mod ipa;
 mod ippt_offload;
@@ -679,8 +681,8 @@ pub(crate) fn kernel_telemetry_due(loop_tick: u64, watched: bool, have_previous:
 static NATIVE_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Passthrough is on: the carrier's IPv4 address belongs to the device behind the gateway.
 static PASSTHROUGH: AtomicBool = AtomicBool::new(false);
-static NATIVE_WDS_V4_CONNECTED: AtomicBool = AtomicBool::new(false);
-static NATIVE_WDS_V6_CONNECTED: AtomicBool = AtomicBool::new(false);
+static NATIVE_WDS_V4_CONNECTED: evidence::Connection = evidence::Connection::new(cellcore_model::Family::V4);
+static NATIVE_WDS_V6_CONNECTED: evidence::Connection = evidence::Connection::new(cellcore_model::Family::V6);
 /// Per-family active data-plane usability: `0 = unknown`, `1 = down`, `2 = usable`.
 static WDS_V4_USABLE: AtomicU8 = AtomicU8::new(0);
 static WDS_V6_USABLE: AtomicU8 = AtomicU8::new(0);
@@ -1285,4 +1287,3 @@ pub fn run_dataplane_restore_cli() -> i32 {
         }
     }
 }
-

@@ -34,6 +34,8 @@ pub fn metrics_routes() -> Router<HttpCtx> {
 
 pub fn routes() -> Router<HttpCtx> {
     Router::new()
+        .route("/api/v1/assurance", get(crate::assurance::paths))
+        .route("/api/v1/assurance/incidents", get(crate::assurance::incidents))
         .route("/api/v1/events", get(get_events))
         .route("/api/v1/failover", get(get_failover))
         .route("/api/v1/failover/config", post(post_failover_config))

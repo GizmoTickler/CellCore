@@ -1,6 +1,7 @@
 mod acme;
 mod admin;
 mod appbackup;
+mod assurance;
 mod at_recovery;
 mod atguard;
 mod audit;
@@ -43,6 +44,9 @@ mod tz;
 #[cfg(test)]
 mod fakeat;
 mod radio;
+// Shadow contract only until emergency handoff is proven for every writer.
+#[cfg(test)]
+mod safety;
 mod radio_tuning;
 #[cfg(test)]
 mod validation_tests;

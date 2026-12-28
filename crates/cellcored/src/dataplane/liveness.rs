@@ -462,23 +462,32 @@ pub(super) fn liveness_probe_due_in(nh: &NativeHandles, now_ms: u64) -> Option<D
 /// Run one liveness round in its own task; the supervisor stays free to handle
 /// indications and bus events while the connects are pending.
 pub(super) fn spawn_liveness_probe(nh: &NativeHandles, iface: String, tx: mpsc::Sender<LivenessResult>) {
+    use cellcore_model::Family;
     // In passthrough the gateway has no IPv4 address to test with: every test would fail and
     // have a healthy session reconnected. Both families share the radio, so IPv6 speaks for it.
     let check_v4 = nh.v4_client.is_some() && NATIVE_WDS_V4_CONNECTED.load(Ordering::Acquire) && !passthrough();
     let check_v6 = nh.v6_client.is_some() && NATIVE_WDS_V6_CONNECTED.load(Ordering::Acquire);
     let (v4_session, v6_session) = (nh.v4_session, nh.v6_session);
+    // Tag before spawning. Record each completion without waiting for the
+    // other family or the supervisor queue; leave the v6 recovery fold intact.
+    let tag4 = check_v4.then(|| evidence::dispatch(Family::V4));
+    let tag6 = check_v6.then(|| evidence::dispatch(Family::V6));
     tokio::spawn(async move {
         let (v4, v6) = tokio::join!(
             async {
-                if check_v4 {
-                    Some(probe_family_liveness(&iface, false).await)
+                if let Some(tag) = tag4 {
+                    let ok = probe_family_liveness(&iface, false).await;
+                    evidence::receive(Family::V4, tag, ok);
+                    Some(ok)
                 } else {
                     None
                 }
             },
             async {
-                if check_v6 {
-                    Some(probe_family_liveness(&iface, true).await)
+                if let Some(tag) = tag6 {
+                    let ok = probe_family_liveness(&iface, true).await;
+                    evidence::receive(Family::V6, tag, ok);
+                    Some(ok)
                 } else {
                     None
                 }
@@ -588,4 +597,3 @@ mod stall_tests {
         assert!(d.observe(175, 205, 27_500));
     }
 }
-

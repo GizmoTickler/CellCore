@@ -314,7 +314,11 @@ pub const NOTIFY_QUEUE_CRITICAL_RESERVE: usize = 8;
 /// blocks (the notifier queue is bounded; a full queue drops and counts).
 pub fn emit(kind: EventKind, severity: Severity, title: impl Into<String>, detail: serde_json::Value) {
     let o = obs();
+    let stamp = crate::dataplane::event_stamp(kind);
     let ev = lock(&o.events).push(kind, severity, title.into(), detail, now_secs());
+    if let Some(stamp) = stamp {
+        stamp.published(ev.id);
+    }
     if o.has_ws_clients() {
         o.broadcast(&serde_json::json!({ "channel": "event", "event": ev }));
     }
