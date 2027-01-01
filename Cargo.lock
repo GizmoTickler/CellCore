@@ -241,7 +241,7 @@ dependencies = [
 
 [[package]]
 name = "cellcored"
-version = "7.0.1"
+version = "7.0.2"
 dependencies = [
  "axum",
  "brotli-decompressor",

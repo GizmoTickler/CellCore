@@ -1,5 +1,10 @@
 # Changelog
 
+## 7.0.2 — Steady Multi-Stream Cloudflare Uploads & Tail-ACK Precision
+
+- **Staggered `64–84 MiB` upload chunks (`crates/cellcored/src/speedtest.rs`):** Raises the base Cloudflare `/__up` POST chunk size from `16 MiB` to `64 MiB` with a `+4 MiB` per-stream stagger (`64–84 MiB`, `444 MiB` aggregate, each under Cloudflare's `100 MB` proxy tier cap) and adaptive halving down to `16 MiB` on `HTTP 413`. Eliminates the synchronized `6 × 16 MiB` (`96 MiB`) mid-phase HTTP/1.1 turnaround stall around `t ≈ 5–6.5 s` that previously cratered multi-stream cellular uploads when edge responses slowed, recycled keep-alive sockets, or rate-limited.
+- **Continuous `TCP_INFO` tail-ACK crediting & anomaly visibility (`crates/cellcored/src/speedtest.rs`):** Anchors `last_acked` after TLS handshake, continues crediting `tcpi_bytes_acked` on a `125 ms` ticker during pinned `read_http_headers()` waits without cancelling partial header reads, flushes final ACKs before `429`/`Connection: close`/error teardown, backs off cleanly on non-2xx upload responses, and records one daemon log line when upload `429`, non-2xx, or reconnect anomalies occur.
+
 ## 7.0.1 — Live Assurance Refresh, Passthrough IPv4 Downstream Truth & UI Polish
 
 - **Automatic assurance refresh & live TTL countdown (`src/stores/obs-store.ts`, `src/stores/ws-store.ts`, `src/lib/link-verdict.ts`, `src/pages/flight/ServiceAssuranceCard.tsx`):** Polls `/api/v1/assurance`, `/api/v1/assurance/incidents`, and `/api/v1/assurance/router` continuously while the WebSocket is connected and the tab is visible (`5–15 s` adaptive cadence ahead of failover `13 s` and standby `123 s` TTLs), eliminating false `Assurance expired` states on healthy gateways while preserving genuine client-side expiry and hidden-tab pause.
