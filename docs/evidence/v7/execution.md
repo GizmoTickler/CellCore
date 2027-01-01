@@ -1,5 +1,19 @@
 # CellCore 7.0 execution journal
 
+## 2027-01-01 | M6 Hardware Qualification & `7.0.0-1` RC Preparation (`V7-11` on `integ/v7`)
+
+- **RC Preparation & Release Validation (`52660c3939f0b054a8a2a565fe71dc2d732db488`):**
+  - Implemented `scripts/tests/test-v7-release.sh` (`--self-test` `410` checks, single-manifest schema check, and `--verify-files DIR` regular non-symlink SHA-256 verification matching `docs/evidence/v7/release-manifest.md`).
+  - Aligned all 6 version-locked declarations to `7.0.0` / `7.0.0-1` (`crates/cellcored/Cargo.toml`, `Cargo.lock`, `package.json`, `package-lock.json`, `packaging/sdxpinn-cellcore/CONTROL/control`, `CHANGELOG.md`) and synced `README.md`, `docs/{RELEASING.md,API.md,SAFETY.md,controller.md,route10-metrics.md}`, and `plans/README.md`.
+  - Built and staged `/scratch/cellcore-v7/rc/candidate.ipk` (`5,775,073` bytes, SHA-256 `32bc12338332853c2d07c8737e43265c0adcfeb2a55bceb72bf12a48ae72d52b`) from immutable RC commit `52660c39` (`daemonBytes: 11,039,864`, `webBytes: 429,789`).
+- **Full Host + `gcp-burst` Verification (`7.0.0-1`):**
+  - Host: `cargo clippy`, `cargo test --workspace --locked` (`1,236` passed), musl build (`11,039,864` B), `npm ci && npm audit && npm test && npm run build` (`103` unit + `audit-parity OK`), `test-v7-baseline.sh --strict`, `test-ssh.sh`, `test_route10_reply.py`, `test_feed_tools.py`, `test-release.sh` (`93`), `test-install.sh` (`92`), `test-flash-and-bootstrap.sh` (`56`), `cellcore-replay` (`check`/`score`/`diagnose`), Playwright (`20` passed), `check-versions.sh`, `check-stale-names.sh`: all exit `0`.
+  - `gcp-burst` Debian 13 Spot VM: `cargo-deny 0.19.0` (`advisories ok, bans ok, licenses ok, sources ok`), `ShellCheck 0.10.0` (`scripts/ci/check-shell.sh`), `sqlite3 3.46.1` (`crates/cellcore-controller/tests/storage.sh: PASS`): all exit `0`.
+- **Hardware Qualification (`mgateway0` FIRST, then `mgateway1`, with `N-1` Rollback):**
+  - `mgateway0` (`192.168.228.1`, no cellular plan): pre-flight backup + `6.2.1-1` rescue hash match; `7.0.0-1` verified (`ok=1`), TLSv1.3, `401`/`200` auth, `50` `.br` / `0` `.map`, `25`-key `r10-modem-ctl status` (`0` extra AT commands), `no_bearer` inactive-plan verdicts, `shadowPolicy.allowedToWrite=false`, steady `RssAnon` `3,840–3,844 KiB`, USB/ADB intact (`a600000.dwc3`, `adbd`), `N-1` rollback to `6.2.1-1` verified.
+  - `mgateway1` (`192.168.224.1`, live SIM + Route10): pre-flight Route10 `mwan3` `wan` online + `6.2.1-1` rescue hash match + backup; hitless `7.0.0-1` upgrade (`ok=1 wan_up=1 iface=rmnet_data1`, NR5G-SA `n41`, `ipa_active`), `0` extra AT commands, downstream `v4`/`v6` `verified` via ephemeral `TokenKind::Reporter` (immediately revoked, `401` confirmed), `pendingTrialRestart` preserved across `/etc/init.d/cellcored restart` and cancelled with `reviewToken`, non-disruptive Route10 checks (`mwan3 wan online`, `cake=true`, `cellular_watchdog_healthy=1`), steady `RssAnon` `3,840–3,844 KiB`, USB/ADB intact (`a600000.dwc3`, `adbd`), `N-1` rollback to `6.2.1-1` (`wan_up=1`) verified.
+  - Validated `/scratch/cellcore-v7/rc/{manifest.json,candidate.ipk,staging.report,live.report,rollback.report,reliability.report}` with `test-v7-release.sh --verify-files` (`exit 0`). Stopped at Owner Authorization Gate before `main`/`staging`/`feed/`/tag/release actions.
+
 ## 2027-01-01 | M5 Integration Merge & Full Host Verification (`V7-10` on `integ/v7`)
 
 - **Merged & Integrated:**

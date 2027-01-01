@@ -37,3 +37,7 @@
 ## D-07: Qualification Without Artificial Calendar Wait + Owner Authorization Gate
 - **Decision:** Per owner policy (`2026-12-27 19:30 EST` and `ORIGINAL_REQUEST.md` R4), no 30-day calendar wait is required; qualification relies on functional, resource, hardware (`mgateway0` staging before `mgateway1` live-SIM), recovery, and rollback evidence. Explicit owner approval remains mandatory before merging to `main`/`staging`, publishing feeds, official signing via `scripts/release.sh`, tagging, or publishing GitHub Releases.
 - **Reason:** Separates engineering verification from release authorization without relaxing any safety or hardware check.
+
+## D-08: Immutable `7.0.0-1` RC Artifact & Two-Commit Evidence Discipline
+- **Decision:** Commit the `7.0.0-1` version bump, `scripts/tests/test-v7-release.sh`, and release docs into an immutable RC commit (`52660c3939f0b054a8a2a565fe71dc2d732db488`) on `integ/v7` first, build `/scratch/cellcore-v7/rc/candidate.ipk` from that exact tree + `SOURCE_DATE_EPOCH`, qualify `mgateway0` then `mgateway1` + `N-1` rollback against that exact package, and record the resulting redacted hardware evidence and `manifest.json` digests in a follow-up evidence commit on `integ/v7` without touching `main`, `staging`, or `feed/`.
+- **Reason:** Ensures `manifest.json`'s `revision` SHA-1 and `candidate.ipk`'s `packageSha256` match an immutable, signed Git tree 100% while strictly honoring the Owner Authorization Gate.

@@ -1,6 +1,6 @@
 # Host controller: offline storage contract
 
-> **Implementation status (M4 verified):** `crates/cellcore-controller` is implemented as a standalone workspace member (`migrations/001.sql`, `tests/storage.sh`, and offline `ControllerStore` simulation), completely excluded from `cellcored` (`cargo tree --locked -p cellcored` has zero controller or SQLite dependencies). Remaining host SQLite CLI verification (`storage.sh` with `sqlite3`) runs in CI / `gcp-burst`.
+> **Implementation status (7.0.0 verified):** `crates/cellcore-controller` is implemented as a standalone workspace member (`migrations/001.sql`, `tests/storage.sh`, and offline `ControllerStore` simulation), completely excluded from `cellcored` (`cargo tree --locked -p cellcored` has zero controller or SQLite dependencies). Verified with `sqlite3 3.46.1` (`storage.sh`: PASS) and `cargo test --locked -p cellcore-controller` (`3/3` PASS).
 
 This is a SQLite prototype, not a controller service or an enrollment API.
 Nothing installs on the modem. There is no network listener, sender, remote
