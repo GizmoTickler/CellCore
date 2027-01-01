@@ -1,5 +1,22 @@
 # CellCore 7.0 execution journal
 
+## 2027-01-01 | M5 Integration Merge & Full Host Verification (`V7-10` on `integ/v7`)
+
+- **Merged & Integrated:**
+  - Merged `wip/v7-m5-studio` (`4af96f39fa765d018133fb917e9b068e9d3990a7`, 23 frontend/fixture/test files, zero Rust edits) cleanly with `--no-ff -S` into `integ/v7` on top of M2 safety repair commit `4275c364` (alongside M4 `58168e8` and M2+M3 `f80927a`).
+  - Delivered `V7-10` Orbital Glass Studio UI: `useLinkVerdict` server-evidence integration (single shared verdict across header, sidebar, dock, and Flight Deck, labeling v6 fallback as limited evidence and separating management vs. gateway vs. downstream), `ServiceAssuranceCard`, `AssuranceInspectorSheet` right-inspector incident timeline + capacity/confidence/policy surfaces, `reviewToken`/`cleanupOnly`/`recoveryBlocked` handling in `CommitConfirmBanner` / `revert-store.ts` / `radio-trial.ts`, `wire-contracts.json` updates, `src/lib/__tests__/v7-assurance.test.mjs`, `scripts/tests/test-v7-{revert-store,trial-fixture}.mjs`, and `tests/v7-assurance.spec.ts`.
+- **Joint Host Verification (`CARGO_TARGET_DIR=/scratch/cellcore-v7/target`, `6.2.1-1`):**
+  - `cargo clippy --workspace --all-targets --locked -- -D warnings`: exit `0`.
+  - `cargo test --workspace --locked`: exit `0` (`3` `cellcore-controller` + `42` `cellcore-model` + `6` `cellcore-replay` unit + `4` `replay_suite` + `1,181` `cellcored` = `1,236` passed, `0` failed, `8` existing ignores).
+  - `cargo build --release --target aarch64-unknown-linux-musl --locked -p cellcored`: exit `0`, `11,039,864` bytes (`<= 12,582,912`, `1,543,048` B headroom), SHA-256 `a0dfbfd2499caf27e91bcb050f5bb4b9f00b02012b177773a4d41cdadae170f0`.
+  - `npm ci && npm audit --omit=dev --audit-level=high`: exit `0` (`0` vulnerabilities).
+  - `npm test`: exit `0` (`103/103` unit tests + `audit-parity OK`: `198` tuples, `204` exports, `204` reachable `src/` files `<= 500 LOC`, `0` orphans, `0` modals, `0` `--qm-*/.qm-*` tokens).
+  - `node --test scripts/tests/test-v7-revert-store.mjs scripts/tests/test-v7-trial-fixture.mjs`: exit `0` (`6/6` passed).
+  - `npm run build && bash scripts/tests/test-v7-baseline.sh --strict`: exit `0` (`cellcored: 11,039,864` bytes, staged `/www`: `429,822` bytes `<= 655,360` with `225,538` B headroom, zero `.map`, `8/8` fixtures).
+  - `CHROMIUM=/usr/sbin/chromium-browser npx --no-install playwright test tests/v7-assurance.spec.ts tests/console-dock.spec.ts`: exit `0` (`20` passed in `44.1s`).
+  - `cargo run --locked -p cellcore-replay -- check tests/fixtures/v7` (`9` trace pairs), `score tests/fixtures/v7/capacity-holdout.json` (`promotionAllowed: false`), and `diagnose tests/fixtures/v7/diagnosis.ndjson` (`top3Accuracy: 1.0`, `6` abstentions): all exit `0`.
+  - `scripts/ci/check-shell.sh && scripts/ci/check-versions.sh && scripts/ci/check-stale-names.sh`: exit `0` (`6.2.1-1`).
+
 ## 2027-01-01 | M2 Safety Review Remediation (`V7-02` Coordinator Wedges & Cohort Bypasses on `integ/v7`)
 
 - **Fixed (`integ/v7`):**

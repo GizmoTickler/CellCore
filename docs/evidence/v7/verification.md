@@ -111,6 +111,25 @@
 
 ---
 
+## 2.5 M5 Integration & Full Host Verification Log (`integ/v7`, `V7-10`, Version `6.2.1-1`, includes `4275c364`)
+
+| Check Command | Result | Key Metrics / Output |
+|---|---|---|
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS (`0`) | Zero warnings (`cellcore-model` + `cellcore-replay` + `cellcore-controller` + `cellcored`) |
+| `cargo test --workspace --locked` | PASS (`0`) | `3` `cellcore-controller` + `42` `cellcore-model` + `6` `cellcore-replay` unit + `4` `replay_suite` + `1,181` `cellcored` = `1,236` passed, `0` failed, `8` existing ignores |
+| `cargo build --release --target aarch64-unknown-linux-musl --locked -p cellcored` | PASS (`0`) | Static stripped ELF64 AArch64 (`11,039,864` bytes, SHA-256 `a0dfbfd2499caf27e91bcb050f5bb4b9f00b02012b177773a4d41cdadae170f0`) |
+| `npm ci && npm audit --omit=dev --audit-level=high` | PASS (`0`) | `0` vulnerabilities |
+| `npm test` | PASS (`0`) | `103/103` unit tests + `audit-parity OK` (`198` tuples, `204` exports, `204` reachable `src/` files `<= 500 LOC`, `0` orphans, `0` modals, `0` `--qm-*/.qm-*`) |
+| `node --test scripts/tests/test-v7-revert-store.mjs scripts/tests/test-v7-trial-fixture.mjs` | PASS (`0`) | `6/6` passed |
+| `npm run build && bash scripts/tests/test-v7-baseline.sh --strict` | PASS (`0`) | `cellcored: 11,039,864` bytes (`<= 12,582,912`), staged `/www`: `429,822` bytes (`<= 655,360`, `225,538` B headroom, zero `.map`), `8/8` fixtures |
+| `CHROMIUM=/usr/sbin/chromium-browser npx --no-install playwright test tests/v7-assurance.spec.ts tests/console-dock.spec.ts` | PASS (`0`) | `20` passed (`44.1s`) |
+| `cargo run --locked -p cellcore-replay -- check tests/fixtures/v7` | PASS (`0`) | `checked 9 deterministic trace pairs` |
+| `cargo run --locked -p cellcore-replay -- score tests/fixtures/v7/capacity-holdout.json` | PASS (`0`) | `promotionAllowed: false`, down `precision: 1.0, recall: 1.0`, up `precision: 1.0, recall: 1.0` |
+| `cargo run --locked -p cellcore-replay -- diagnose tests/fixtures/v7/diagnosis.ndjson` | PASS (`0`) | `total: 15, eligible: 9, top1Eligible: 9, top3Eligible: 9, top3Accuracy: 1.0, abstentions: 6` |
+| `scripts/ci/check-shell.sh && scripts/ci/check-versions.sh && scripts/ci/check-stale-names.sh` | PASS (`0`) | `13` bash + `7` sh syntax OK, `versions agree: 6.2.1-1`, `13 allowlisted files, nothing new` |
+
+---
+
 ## 3. Milestone Sign-Off Tracker
 
 | Milestone | Scope | Status | Verification Summary |
@@ -120,5 +139,5 @@
 | **M2** | Production Recovery Coordinator & Safety (`V7-02`) | PASS (host gates) | Merged `wip/v7-m2-coordinator` + cold-start safety remediation (`Terminal::Failed`, Stage 4 generation ordering, `ipc`/`profiles`/`linkwatch` lease enforcement); `39` `v7_02_` + `32/32` Stage 2/4 stress + `1,236` workspace + `test_route10_reply.py` PASS + musl `11,039,864` B. |
 | **M3** | Deterministic Replay, Capacity & Diagnosis (`V7-04..06`) | PASS (host gates) | Merged `wip/v7-m3-replay`; `39` `cellcore-model` + `10` `cellcore-replay`; `check` (9 pairs byte-identical), `score`, `diagnose` (`top3Accuracy: 1.0`) PASS. |
 | **M4** | Shadow Policy, Route10 & Controller (`V7-07..09`) | PASS (host gates) | `policy.rs` + `ul_shaper.rs` shadow evaluation, `TokenKind::Reporter` + router endpoints, `diagnosis` in incidents, `cellcore-controller` (`1,230` Rust + `93` JS + musl `11,037,944` B; `sqlite3` CLI `storage.sh` queued for CI/`gcp-burst`). |
-| **M5** | Orbital Glass Studio UI & Playwright (`V7-10`) | PENDING | — |
+| **M5** | Orbital Glass Studio UI & Playwright (`V7-10`) | PASS (host gates) | Merged `wip/v7-m5-studio` on `4275c364`; `103` Node + `6` script + `20` Playwright/Axe tests + `audit-parity OK` (`204` files `<= 500 LOC`); staged `/www` `429,822` B + musl `11,039,864` B. |
 | **M6** | Hardware Qualification & `7.0.0-1` RC (`V7-11`) | PENDING | — |
