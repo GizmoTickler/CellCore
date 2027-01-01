@@ -37,11 +37,29 @@ const NATIVE_HTTP_PORT: u16 = 80;
 const NATIVE_DL_STREAMS: usize = 8;
 const NATIVE_UL_STREAMS: usize = 6;
 const NATIVE_DL_CHUNK_BYTES: usize = 90_000_000;
-const NATIVE_UL_CHUNK_BYTES: usize = 16 * 1024 * 1024;
+/// Base upload POST size (`64 MiB`, staggered `+4 MiB` per stream up to `84 MiB`
+/// across 6 streams = `444 MiB` total, staying under Cloudflare's `100 MB` proxy limit).
+/// Keeps an 8 s cellular upload inside a single uninterrupted POST per stream and
+/// prevents synchronized multi-stream HTTP/1.1 turnaround stalls even on faster links.
+const NATIVE_UL_CHUNK_BYTES: usize = 64 * 1024 * 1024;
+const NATIVE_UL_CHUNK_STAGGER_BYTES: usize = 4 * 1024 * 1024;
+const NATIVE_UL_FALLBACK_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 /// Long enough to average over the swings of a shared cell.
 const NATIVE_DL_SECS: u64 = 20;
 const NATIVE_UL_SECS: u64 = 8;
 const NATIVE_WARMUP_SECS: f64 = 2.0;
+
+fn ul_chunk_bytes_for_stream(stream_idx: usize) -> usize {
+    NATIVE_UL_CHUNK_BYTES + (stream_idx % NATIVE_UL_STREAMS) * NATIVE_UL_CHUNK_STAGGER_BYTES
+}
+
+fn fallback_ul_chunk_bytes(current: usize) -> Option<usize> {
+    if current <= NATIVE_UL_FALLBACK_CHUNK_BYTES {
+        None
+    } else {
+        Some((current / 2).max(NATIVE_UL_FALLBACK_CHUNK_BYTES))
+    }
+}
 
 pub const SERVER_ID_CLOUDFLARE_HTTPS: i64 = 1;
 pub const SERVER_ID_CLOUDFLARE_HTTP: i64 = 2;
@@ -973,6 +991,39 @@ pub fn compute_probe_loss_pct(sent: u64, failed: u64) -> Option<f64> {
     Some(round2(((failed.min(sent) as f64) / (sent as f64)) * 100.0))
 }
 
+#[derive(Default)]
+struct UlPhaseStats {
+    chunks_done: AtomicU64,
+    http_429: AtomicU64,
+    http_other_err: AtomicU64,
+    reconnects: AtomicU64,
+}
+
+impl UlPhaseStats {
+    fn has_anomalies(&self) -> bool {
+        self.http_429.load(Ordering::Relaxed) > 0
+            || self.http_other_err.load(Ordering::Relaxed) > 0
+            || self.reconnects.load(Ordering::Relaxed) > 0
+    }
+}
+
+fn credit_tcp_bytes_acked(
+    fd: std::os::fd::RawFd,
+    last_acked: &mut u64,
+    bytes_total: &AtomicU64,
+) -> bool {
+    if let Some(acked) = read_tcp_bytes_acked(fd) {
+        let delta = acked.saturating_sub(*last_acked);
+        if delta > 0 {
+            bytes_total.fetch_add(delta, Ordering::Relaxed);
+            *last_acked = acked;
+        }
+        true
+    } else {
+        false
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn native_ul_worker(
     addr: SocketAddr,
@@ -982,12 +1033,12 @@ async fn native_ul_worker(
     meas_id: u64,
     bypass_dev: Option<String>,
     payload: Arc<[u8]>,
+    initial_chunk_bytes: usize,
     bytes_total: Arc<AtomicU64>,
+    stats: Option<Arc<UlPhaseStats>>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
-    let header = format!(
-        "POST /__up?measId={meas_id} HTTP/1.1\r\nHost: {host}\r\nReferer: https://speed.cloudflare.com/\r\nUser-Agent: CellCore-NativeSpeedtest/1.2\r\nContent-Type: application/octet-stream\r\nContent-Length: {NATIVE_UL_CHUNK_BYTES}\r\nConnection: keep-alive\r\n\r\n"
-    );
+    let mut chunk_bytes = initial_chunk_bytes.max(1);
     while !*stop_rx.borrow() {
         // Bound the not-yet-sent backlog (128 KiB per stream) so cellular uploads don't
         // show a fake initial buffer-fill spike followed by a drain stall.
@@ -996,25 +1047,37 @@ async fn native_ul_worker(
             res = connect_native_stream(addr, &host, use_tls, tls_cfg.as_ref(), bypass_dev.as_deref(), Some(128 * 1024)) => res,
         };
         let Ok(mut stream) = conn else {
+            if let Some(ref s) = stats {
+                s.reconnects.fetch_add(1, Ordering::Relaxed);
+            }
             tokio::select! {
                 _ = stop_rx.changed() => break,
                 _ = tokio::time::sleep(Duration::from_millis(120)) => continue,
             }
         };
-        let mut last_acked: u64 = 0;
-        let mut use_tcp_info = read_tcp_bytes_acked(stream.as_raw_fd()).is_some();
+        let fd = stream.as_raw_fd();
+        let (mut use_tcp_info, mut last_acked) = match read_tcp_bytes_acked(fd) {
+            Some(acked) => (true, acked),
+            None => (false, 0),
+        };
+        let header = format!(
+            "POST /__up?measId={meas_id} HTTP/1.1\r\nHost: {host}\r\nReferer: https://speed.cloudflare.com/\r\nUser-Agent: CellCore-NativeSpeedtest/1.2\r\nContent-Type: application/octet-stream\r\nContent-Length: {chunk_bytes}\r\nConnection: keep-alive\r\n\r\n"
+        );
         while !*stop_rx.borrow() {
             let hdr_write = tokio::select! {
                 _ = stop_rx.changed() => break,
                 res = stream.write_all(header.as_bytes()) => res,
             };
             if hdr_write.is_err() {
+                if let Some(ref s) = stats {
+                    s.reconnects.fetch_add(1, Ordering::Relaxed);
+                }
                 break;
             }
             let mut sent = 0usize;
             let mut failed = false;
-            while sent < NATIVE_UL_CHUNK_BYTES && !*stop_rx.borrow() {
-                let to_send = (NATIVE_UL_CHUNK_BYTES - sent).min(payload.len());
+            while sent < chunk_bytes && !*stop_rx.borrow() {
+                let to_send = (chunk_bytes - sent).min(payload.len());
                 tokio::select! {
                     _ = stop_rx.changed() => break,
                     res = stream.write_all(&payload[..to_send]) => {
@@ -1024,13 +1087,7 @@ async fn native_ul_worker(
                         }
                         sent += to_send;
                         if use_tcp_info {
-                            if let Some(acked) = read_tcp_bytes_acked(stream.as_raw_fd()) {
-                                let delta = acked.saturating_sub(last_acked);
-                                if delta > 0 {
-                                    bytes_total.fetch_add(delta, Ordering::Relaxed);
-                                    last_acked = acked;
-                                }
-                            } else {
+                            if !credit_tcp_bytes_acked(fd, &mut last_acked, &bytes_total) {
                                 use_tcp_info = false;
                                 bytes_total.fetch_add(to_send as u64, Ordering::Relaxed);
                             }
@@ -1040,32 +1097,83 @@ async fn native_ul_worker(
                     }
                 }
             }
-            if use_tcp_info
-                && let Some(acked) = read_tcp_bytes_acked(stream.as_raw_fd())
-            {
-                let delta = acked.saturating_sub(last_acked);
-                if delta > 0 {
-                    bytes_total.fetch_add(delta, Ordering::Relaxed);
-                    last_acked = acked;
-                }
+            if use_tcp_info {
+                credit_tcp_bytes_acked(fd, &mut last_acked, &bytes_total);
             }
-            if failed || *stop_rx.borrow() {
+            if failed {
+                if let Some(ref s) = stats {
+                    s.reconnects.fetch_add(1, Ordering::Relaxed);
+                }
                 break;
             }
-            // Drain the short 200 OK response before reusing keep-alive socket.
-            let hdr_res = tokio::select! {
-                _ = stop_rx.changed() => break,
-                res = read_http_headers(&mut stream) => res,
+            if *stop_rx.borrow() {
+                break;
+            }
+            // Drain the short 200 OK response before reusing keep-alive socket,
+            // continuing to credit in-flight TCP ACKs while the edge drains the tail.
+            let hdr_res = {
+                let hdr_fut = read_http_headers(&mut stream);
+                tokio::pin!(hdr_fut);
+                let mut ack_tick = tokio::time::interval_at(
+                    tokio::time::Instant::now() + Duration::from_millis(125),
+                    Duration::from_millis(125),
+                );
+                ack_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => break None,
+                        _ = ack_tick.tick(), if use_tcp_info => {
+                            credit_tcp_bytes_acked(fd, &mut last_acked, &bytes_total);
+                        }
+                        res = &mut hdr_fut => break Some(res),
+                    }
+                }
+            };
+            if use_tcp_info {
+                credit_tcp_bytes_acked(fd, &mut last_acked, &bytes_total);
+            }
+            let Some(hdr_res) = hdr_res else {
+                break;
             };
             let Ok((hdr, rest)) = hdr_res else {
+                if let Some(ref s) = stats {
+                    s.reconnects.fetch_add(1, Ordering::Relaxed);
+                }
                 break;
             };
             let status = parse_http_status(&hdr);
+            if status == 413
+                && let Some(smaller) = fallback_ul_chunk_bytes(chunk_bytes)
+            {
+                chunk_bytes = smaller;
+                if let Some(ref s) = stats {
+                    s.http_other_err.fetch_add(1, Ordering::Relaxed);
+                    s.reconnects.fetch_add(1, Ordering::Relaxed);
+                }
+                break;
+            }
             if status == 429 {
+                if let Some(ref s) = stats {
+                    s.http_429.fetch_add(1, Ordering::Relaxed);
+                    s.reconnects.fetch_add(1, Ordering::Relaxed);
+                }
                 tokio::select! {
                     _ = stop_rx.changed() => break,
                     _ = tokio::time::sleep(Duration::from_millis(400)) => break,
                 }
+            }
+            if !(200..300).contains(&status) {
+                if let Some(ref s) = stats {
+                    s.http_other_err.fetch_add(1, Ordering::Relaxed);
+                    s.reconnects.fetch_add(1, Ordering::Relaxed);
+                }
+                tokio::select! {
+                    _ = stop_rx.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => break,
+                }
+            }
+            if let Some(ref s) = stats {
+                s.chunks_done.fetch_add(1, Ordering::Relaxed);
             }
             if let Some(cl) = parse_content_length(&hdr)
                 && cl > rest.len()
@@ -1086,6 +1194,9 @@ async fn native_ul_worker(
                 }
             }
             if header_requests_close(&hdr) {
+                if let Some(ref s) = stats {
+                    s.reconnects.fetch_add(1, Ordering::Relaxed);
+                }
                 break;
             }
         }
@@ -1679,8 +1790,10 @@ async fn run_native_transfer_phase(
     } else {
         Some(vec![0x5Au8; NATIVE_UL_PAYLOAD_BYTES].into())
     };
+    let ul_stats = (phase != "download" && matches!(proto, Proto::Cloudflare { .. }))
+        .then(|| Arc::new(UlPhaseStats::default()));
     let mut workers = JoinSet::new();
-    for _ in 0..streams {
+    for stream_idx in 0..streams {
         let b = Arc::clone(&bytes_total);
         let rx = phase_stop_rx.clone();
         let dev = bypass_dev.clone();
@@ -1707,7 +1820,9 @@ async fn run_native_transfer_phase(
                     *meas_id,
                     dev,
                     payload,
+                    ul_chunk_bytes_for_stream(stream_idx),
                     b,
+                    ul_stats.clone(),
                     rx,
                 ));
             }
@@ -1838,6 +1953,17 @@ async fn run_native_transfer_phase(
             }
         }
     }
+    if let Some(ul_stats) = ul_stats
+        && ul_stats.has_anomalies()
+    {
+        state.push_daemon_log(format!(
+            "speedtest upload anomalies: chunks={} http_429={} http_err={} reconnects={}",
+            ul_stats.chunks_done.load(Ordering::Relaxed),
+            ul_stats.http_429.load(Ordering::Relaxed),
+            ul_stats.http_other_err.load(Ordering::Relaxed),
+            ul_stats.reconnects.load(Ordering::Relaxed),
+        ));
+    }
 
     let steady_mbps = match warmup_mark {
         Some((t0, b0)) if end.duration_since(t0).as_secs_f64() >= 0.5 => {
@@ -1960,7 +2086,9 @@ pub async fn bench_loopback() -> Result<String, String> {
                     i as u64,
                     None,
                     payload.clone(),
+                    ul_chunk_bytes_for_stream(i),
                     bytes,
+                    None,
                     stop_rx,
                 ));
             } else {
@@ -2469,5 +2597,186 @@ mod tests {
         assert_eq!(resolve_start_target(None, Some(SERVER_ID_CLOUDFLARE_HTTP)), Ok(Engine::CloudflareHttp));
         assert_eq!(resolve_start_target(None, Some(SERVER_ID_MLAB_BASE)), Ok(Engine::Mlab));
         assert!(resolve_start_target(None, Some(42)).is_err());
+    }
+
+    #[test]
+    fn ul_chunk_sizes_are_staggered_and_under_cloudflare_body_limit() {
+        let sizes: Vec<usize> = (0..NATIVE_UL_STREAMS).map(ul_chunk_bytes_for_stream).collect();
+        assert_eq!(sizes.len(), 6);
+        // Every stream gets a distinct size and stays under Cloudflare's 100 MB proxy cap.
+        for (i, &sz) in sizes.iter().enumerate() {
+            assert!(sz >= 64 * 1024 * 1024, "stream {i} chunk {sz}");
+            assert!(sz < 100_000_000, "stream {i} chunk {sz} exceeds 100 MB cap");
+            assert!(sizes[..i].iter().all(|&prev| prev != sz), "duplicate chunk size {sz}");
+        }
+        let total: usize = sizes.iter().sum();
+        assert!(total >= 400 * 1024 * 1024, "total first-POST capacity {total} too small for 8 s UL");
+
+        assert_eq!(fallback_ul_chunk_bytes(64 * 1024 * 1024), Some(32 * 1024 * 1024));
+        assert_eq!(fallback_ul_chunk_bytes(32 * 1024 * 1024), Some(16 * 1024 * 1024));
+        assert_eq!(fallback_ul_chunk_bytes(16 * 1024 * 1024), None);
+    }
+
+    #[tokio::test]
+    async fn ul_worker_credits_tail_acks_during_slow_response_and_connection_close() {
+        const CHUNK: usize = 512 * 1024;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (hdr, rest) = read_tcp_http_headers(&mut sock).await.unwrap();
+            let cl = parse_content_length(&hdr).unwrap();
+            assert_eq!(cl, CHUNK);
+            let mut rem = cl.saturating_sub(rest.len());
+            let mut buf = [0u8; 32 * 1024];
+            while rem > 0 {
+                let take = rem.min(buf.len());
+                let n = sock.read(&mut buf[..take]).await.unwrap();
+                assert!(n > 0);
+                rem -= n;
+            }
+            // Hold response briefly so the worker's header-wait ACK ticker fires before close.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            let _ = done_tx.send(());
+        });
+
+        let payload: Arc<[u8]> = vec![0x5Au8; NATIVE_UL_PAYLOAD_BYTES].into();
+        let bytes = Arc::new(AtomicU64::new(0));
+        let stats = Arc::new(UlPhaseStats::default());
+        let (stop_tx, stop_rx) = watch::channel(false);
+
+        let worker = tokio::spawn(native_ul_worker(
+            addr,
+            "127.0.0.1".into(),
+            false,
+            None,
+            7,
+            None,
+            payload,
+            CHUNK,
+            Arc::clone(&bytes),
+            Some(Arc::clone(&stats)),
+            stop_rx,
+        ));
+
+        // Wait until the server sent the response and the worker processed Connection: close.
+        tokio::time::timeout(Duration::from_secs(5), &mut done_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        for _ in 0..50 {
+            if stats.chunks_done.load(Ordering::Relaxed) >= 1
+                && stats.reconnects.load(Ordering::Relaxed) >= 1
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let _ = stop_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(3), worker).await.unwrap().unwrap();
+        server.await.unwrap();
+
+        assert!(
+            bytes.load(Ordering::Relaxed) >= CHUNK as u64,
+            "expected >= {CHUNK} acked bytes, got {}",
+            bytes.load(Ordering::Relaxed)
+        );
+        assert_eq!(stats.chunks_done.load(Ordering::Relaxed), 1);
+        assert!(stats.reconnects.load(Ordering::Relaxed) >= 1);
+        assert_eq!(stats.http_429.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.http_other_err.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn ul_worker_adapts_on_413_and_tracks_429_and_503() {
+        const INITIAL_CHUNK: usize = 32 * 1024 * 1024;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_lengths = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let seen_srv = Arc::clone(&seen_lengths);
+        let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let responses = [
+                "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok",
+            ];
+            let mut buf = vec![0u8; 256 * 1024];
+            for (idx, resp) in responses.iter().enumerate() {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (hdr, rest) = read_tcp_http_headers(&mut sock).await.unwrap();
+                let cl = parse_content_length(&hdr).unwrap();
+                seen_srv.lock().unwrap().push(cl);
+                let mut rem = cl.saturating_sub(rest.len());
+                while rem > 0 {
+                    let take = rem.min(buf.len());
+                    let n = sock.read(&mut buf[..take]).await.unwrap();
+                    assert!(n > 0, "step {idx} truncated");
+                    rem -= n;
+                }
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+            let _ = done_tx.send(());
+        });
+
+        let payload: Arc<[u8]> = vec![0x5Au8; NATIVE_UL_PAYLOAD_BYTES].into();
+        let bytes = Arc::new(AtomicU64::new(0));
+        let stats = Arc::new(UlPhaseStats::default());
+        let (stop_tx, stop_rx) = watch::channel(false);
+
+        let worker = tokio::spawn(native_ul_worker(
+            addr,
+            "127.0.0.1".into(),
+            false,
+            None,
+            99,
+            None,
+            payload,
+            INITIAL_CHUNK,
+            Arc::clone(&bytes),
+            Some(Arc::clone(&stats)),
+            stop_rx,
+        ));
+
+        tokio::time::timeout(Duration::from_secs(10), &mut done_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        for _ in 0..50 {
+            if stats.chunks_done.load(Ordering::Relaxed) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let _ = stop_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(3), worker).await.unwrap().unwrap();
+        server.await.unwrap();
+
+        let lengths = seen_lengths.lock().unwrap().clone();
+        assert_eq!(
+            lengths,
+            vec![
+                32 * 1024 * 1024,
+                16 * 1024 * 1024,
+                16 * 1024 * 1024,
+                16 * 1024 * 1024,
+            ]
+        );
+        assert_eq!(stats.http_429.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.http_other_err.load(Ordering::Relaxed), 2); // 413 + 503
+        assert_eq!(stats.chunks_done.load(Ordering::Relaxed), 1);
+        assert!(stats.reconnects.load(Ordering::Relaxed) >= 3);
+        let expected_min = (32 + 16 + 16 + 16) as u64 * 1024 * 1024;
+        assert!(
+            bytes.load(Ordering::Relaxed) >= expected_min,
+            "expected >= {expected_min} acked bytes across retries, got {}",
+            bytes.load(Ordering::Relaxed)
+        );
     }
 }
