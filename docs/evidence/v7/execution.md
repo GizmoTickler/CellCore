@@ -1,5 +1,23 @@
 # CellCore 7.0 execution journal
 
+## 2027-01-01 | Official `7.0.0-1` Release Publication & Live Deployment (`V7-11` SHIPPED)
+
+- **Owner Authorization:** Owner authorized skipping an induced live WAN-cutover failover test and proceeding with official release build, signing, staging & production feed publication, gateway upgrades (`mgateway0` -> `mgateway1`), signed tag `v7.0.0-1`, and GitHub Release publication.
+- **Official Signed Release Build (`686511c1c97eea407d1d38052dda13866db99c31`, signed tag `v7.0.0-1`):**
+  - Fast-forwarded `main` to `a1ac985e52704a0c78771eb376df1a77977f1842` in isolated `/scratch/cellcore-v7/release-main` and executed `scripts/release.sh build 7.0.0-1` (`cargo-deny 0.19.0`, `npm ci`, `npm audit`, `cargo test --workspace --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, bit-for-bit reproducible `aarch64-unknown-linux-musl` `cellcored` `11,052,344` B SHA-256 `82615aa1a57fcae815a6faa3cfe762f24a9304e395217dfac0bcfe0b41b1c07b`, `test-ssh.sh`, `test_feed_tools.py`, `test-release.sh`, `test-install.sh`, `test-flash-and-bootstrap.sh`, `npm test`, `npm run build`, `usign` Ed25519 signing via 1Password `14647e6bee9674ba` into shredded tmpfs).
+  - Signed artifacts (`N-1` `6.2.1-1` retained in feed):
+    - `feed/sdxpinn-cellcore_7.0.0-1_sdxpinn.ipk`: `5,782,466` B, SHA-256 `b54de97a5e7ff676d5cbf5e8493e035eb539ebf148401d14055cd2ad9cdce20a`
+    - `feed/cellcore-7.0.0-1-aarch64-musl.tar.gz`: `5,793,055` B, SHA-256 `f47e24d99e10d176be2c6cf58edbda6bd040bafb0af738a510d4a2b553c9c985`
+    - `feed/Packages`: SHA-256 `5e5d8c1e43039bc947a3d8547df3f8c41e4fc429f0ca613dd16b608454253bac`
+    - `feed/Packages.sig`: SHA-256 `08c26a8b93c594d24b836a8bad0d0513143ebca24e522077fb76ac40ae37e5f0`
+    - `install.sh`: SHA-256 `a1271d13c9a905988c358dfe725d4f40282dd525f6ed5c27f8278b0a67ec2ecc`
+  - Published GitHub Release: `https://github.com/GizmoTickler/CellCore/releases/tag/v7.0.0-1` (5 signed artifacts attached).
+- **Live Fleet Deployment & Post-Deploy Verification:**
+  - Pre-upgrade safety: verified UXG Frontier primary fiber WAN UP (`port 7`, `10000` Mbps), backed up `/etc/cellcore` off-device (`chmod 600`), and staged verified `6.2.1-1` rescue packages (`/etc/cellcore-rescue/cellcore.ipk` SHA-256 `5298415594234486f00180210e6f97ffbfb6035b482de9d7ebc99d5f52d974c7` + `cellcore.version`) on both gateways.
+  - **`mgateway0` (`staging` feed -> `7.0.0-1`):** `scripts/release.sh publish staging 7.0.0-1` + `deploy staging 7.0.0-1` passed (`ota-upgrade.json` `state=succeeded`, `rollback=none`, `cellctl verify --expect-version 7.0.0-1` `ok=1 version=7.0.0 pid=16554`, steady `RssAnon` `3,700–3,812 KiB <= 6,144 KiB`, `cellcore_at_commands_total=33` static / `0` idle AT/min, `25` `r10-modem-ctl` keys, `50` `.br` / `0` `.map`, unauth `401`, HTTP/2 `200`, `a600000.dwc3` + `/sbin/adbd` intact).
+  - **`mgateway1` (`main` feed -> `7.0.0-1`):** `scripts/release.sh publish production 7.0.0-1` + `deploy production 7.0.0-1` passed (`ota-upgrade.json` `state=succeeded`, `rollback=none`, `cellctl verify --expect-version 7.0.0-1 --expect-wan 1` `ok=1 version=7.0.0 pid=22478 wan_up=1 iface=rmnet_data1`, NR5G-SA `n41` RSRP `-72 dBm` SINR `24 dB`, `ipa_active`, `shadowPolicy.allowedToWrite=false`, `v6 gateway=verified` / `v4 gateway=unsupported` / `downstream=unverified`, steady `RssAnon` `3,948–4,032 KiB <= 6,144 KiB`, `cellcore_at_commands_total=33` static / `0` idle AT/min, `25` `r10-modem-ctl` keys, `50` `.br` / `0` `.map`, unauth `401`, `a600000.dwc3` + `/sbin/adbd` intact).
+  - **Route10:** `mwan3 status` `interface wan is online and tracking is active`, `cake=true`, `bloat=0/5`, zero session disruption.
+
 ## 2027-01-01 | M6 Hardware Re-Qualification against Final `ec786b9f` `7.0.0-1` RC (`V7-11` on `integ/v7`)
 
 - **Refreshed Immutable RC Candidate (`ec786b9f2b5031b6c344b6594db400289804ddae`):**

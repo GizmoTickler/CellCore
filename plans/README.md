@@ -28,7 +28,7 @@ Each file is a stand-alone implementation handoff with source evidence, changes 
 | [V7-08](008-router.md) | Verify the customer path with Route10 | 03, 07 | L/High | DONE (`7.0.0-1`): `TokenKind::Reporter`, `/api/v1/assurance/router`, `/api/v1/assurance/observations`, mock tests, and live `mgateway1` + Route10 verification passed. |
 | [V7-09](009-controller.md) | Ship a read-only fleet preview separately | 01, 02, 03 | L/Medium | DONE (preview only): Standalone `crates/cellcore-controller` (`3/3` Rust tests, `storage.sh` `sqlite3 3.46.1` PASS) verified and excluded from `cellcored` packaging. |
 | [V7-10](010-studio.md) | Make one verdict visible everywhere | 06, 07, 08 | L/Medium | DONE (`7.0.0-1`): Shared `useLinkVerdict`, assurance/timeline/policy/trial Studio UI, `audit-parity OK`, `20` Playwright/Axe tests, and `.br`-only gateway serving verified. |
-| [V7-11](011-qualification.md) | Qualify and promote one immutable build | 00–08, 10; 09 if shipped | L/High | DONE (RC qualified; awaiting owner approval): `test-v7-release.sh` (`410` self-tests + `--verify-files`), `7.0.0-1` RC (`52660c39`), `mgateway0` + `mgateway1` + `N-1` rollback verified. Release push/sign/tag gated on owner approval. |
+| [V7-11](011-qualification.md) | Qualify and promote one immutable build | 00–08, 10; 09 if shipped | L/High | RELEASE QUALIFIED & SHIPPED (`7.0.0-1`): Signed release commit `686511c1`, tag & GitHub Release `v7.0.0-1`, `staging` + `main` feeds live, `mgateway0` (`RssAnon=3,812 KiB`) & `mgateway1` (`wan_up=1`, NR5G-SA `n41`, `RssAnon=4,032 KiB`, Route10 `mwan3` online + `cake=true`) upgraded and verified. |
 
 ## Local implementation checkpoints · 27 December 2026
 

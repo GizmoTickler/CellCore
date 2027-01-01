@@ -65,4 +65,19 @@ manifest and compare their bytes with the recorded digests before approval.
 | `reliability.reportSha256` | `549b926b2e863c5ef4bdc8006e1abc67b98aae704cc3667bf5658f6a74cbebe3` |
 | `unknowns` / `unsafeWrites` / `unexplainedRestarts` | `[]` / `0` / `0` |
 
-Verified locally via `bash scripts/tests/test-v7-release.sh --self-test` (`410 passed, 0 failed`) and `bash scripts/tests/test-v7-release.sh --verify-files /scratch/cellcore-v7/rc` (`exit 0`). Official `main`/`staging` promotion, `scripts/release.sh build|publish|deploy`, tagging, and GitHub Release creation remain gated on explicit owner authorization.
+Verified locally via `bash scripts/tests/test-v7-release.sh --self-test` (`410 passed, 0 failed`) and `bash scripts/tests/test-v7-release.sh --verify-files /scratch/cellcore-v7/rc` (`exit 0`).
+
+## Published Official `7.0.0-1` Release Artifacts (Signed)
+
+| Field | Value |
+| --- | --- |
+| Release commit (`main` & `staging`) | `686511c1c97eea407d1d38052dda13866db99c31` (signed SSH commit, `release: sdxpinn-cellcore 7.0.0-1`) |
+| Signed Git tag & GitHub Release | `v7.0.0-1` — `https://github.com/GizmoTickler/CellCore/releases/tag/v7.0.0-1` |
+| Feed signing key (`usign`) | `14647e6bee9674ba` |
+| `feed/sdxpinn-cellcore_7.0.0-1_sdxpinn.ipk` | `5,782,466` B, SHA-256 `b54de97a5e7ff676d5cbf5e8493e035eb539ebf148401d14055cd2ad9cdce20a` |
+| `feed/cellcore-7.0.0-1-aarch64-musl.tar.gz` | `5,793,055` B, SHA-256 `f47e24d99e10d176be2c6cf58edbda6bd040bafb0af738a510d4a2b553c9c985` |
+| `feed/Packages` | `2,726` B, SHA-256 `5e5d8c1e43039bc947a3d8547df3f8c41e4fc429f0ca613dd16b608454253bac` |
+| `feed/Packages.sig` | `151` B, SHA-256 `08c26a8b93c594d24b836a8bad0d0513143ebca24e522077fb76ac40ae37e5f0` |
+| `install.sh` | `25,487` B, SHA-256 `a1271d13c9a905988c358dfe725d4f40282dd525f6ed5c27f8278b0a67ec2ecc` |
+| `N-1` retained rollback package | `6.2.1-1` (`sdxpinn-cellcore_6.2.1-1_sdxpinn.ipk` + `cellcore-6.2.1-1-aarch64-musl.tar.gz`) |
+| Live fleet verification | `mgateway0` (`pid=16554`, `RssAnon=3,812 KiB`, `0` idle AT/min, USB/ADB intact); `mgateway1` (`pid=22478`, `wan_up=1` NR5G-SA `n41`, `RssAnon=4,032 KiB`, `0` idle AT/min, USB/ADB intact, Route10 `mwan3 wan online` + `cake=true`) |
