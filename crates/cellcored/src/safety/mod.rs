@@ -1,9 +1,6 @@
 //! Live production recovery coordinator backed by the pure `cellcore-model`
 //! admission and fencing state machine.
 
-#[path = "../../../cellcore-model/src/coordinator.rs"]
-pub mod coordinator;
-
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
@@ -11,7 +8,9 @@ use std::{
 
 use tokio::sync::Notify;
 
-pub use coordinator::{Action, Context, Gate, Lease, Phase, Proof, Refusal, Terminal};
+pub use cellcore_model::coordinator::{
+    Action, Context, Gate, Lease, Phase, Proof, Refusal, Terminal,
+};
 
 #[derive(Debug)]
 struct CoordinatorInner {

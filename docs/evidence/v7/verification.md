@@ -59,14 +59,31 @@
 
 ---
 
+## 2.2 M2+M3 Integration Verification Log (`integ/v7`, Version `6.2.1-1`)
+
+| Check Command | Result | Key Metrics / Output |
+|---|---|---|
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS (`0`) | Zero warnings (`cellcore-model` `#![no_std]` + `cellcore-replay` + `cellcored`) |
+| `cargo test --locked -p cellcore-model` | PASS (`0`) | `39` passed, `0` failed (`coordinator` wired in `lib.rs`) |
+| `cargo test --workspace --locked` | PASS (`0`) | `39` `cellcore-model` + `6` `cellcore-replay` unit + `4` `replay_suite` + `1,170` `cellcored` = `1,219` passed, `0` failed, `8` existing ignores |
+| `CELLCORE_BIN=... python3 scripts/tests/test_route10_reply.py` | PASS (`0`) | `test_route10_reply: PASS` (all 3 scenarios passed) |
+| `cargo run --locked -p cellcore-replay -- check tests/fixtures/v7` | PASS (`0`) | Ran twice, byte-identical (`checked 9 deterministic trace pairs`) |
+| `cargo run --locked -p cellcore-replay -- score tests/fixtures/v7/capacity-holdout.json` | PASS (`0`) | `promotionAllowed: false`, down `precision: 1.0, recall: 1.0`, up `precision: 1.0, recall: 1.0` |
+| `cargo run --locked -p cellcore-replay -- diagnose tests/fixtures/v7/diagnosis.ndjson` | PASS (`0`) | `total: 15, eligible: 9, top1Eligible: 9, top3Eligible: 9, top3Accuracy: 1.0, abstentions: 6` |
+| `cargo build --release --target aarch64-unknown-linux-musl --locked -p cellcored` | PASS (`0`) | Static stripped ELF64 AArch64 (`11,003,352` bytes, SHA-256 `09e9e2f1e254892b4d43144553241a7735a08a906312f270b0ba86061df699b0`) |
+| `npm test && npm run build && bash scripts/tests/test-v7-baseline.sh --strict` | PASS (`0`) | `93/93` frontend tests, `audit-parity OK` (`199` tuples), `cellcored: 11003352 bytes`, `staged /www: 422041 bytes` |
+| `scripts/ci/check-shell.sh && scripts/ci/check-versions.sh && scripts/ci/check-stale-names.sh` | PASS (`0`) | `13` bash + `7` sh syntax OK, `versions agree: 6.2.1-1`, `13 allowlisted files, nothing new` |
+
+---
+
 ## 3. Milestone Sign-Off Tracker
 
 | Milestone | Scope | Status | Verification Summary |
 |---|---|---|---|
 | **M0** | Branch Reconciliation & Baseline Verification (`V7-00`) | PASS (host gates) | Reconciled `fcaf45e` + `5dae6b7` into `integ/v7`; all host Rust/JS/CI/baseline checks passed at `6.2.1-1`. |
 | **M1** | Service State & Assurance Hardening (`V7-01`, `V7-03`) | PASS (host gates) | `expiresInMs`, prepaid checkpoint reread, displaced-dir `FileJournal` verify, smaller TLS lease bounds; `1,177` Rust + `93` JS + `32/32` budget + musl `10,910,344` B. |
-| **M2** | Production Recovery Coordinator & Safety (`V7-02`) | PENDING | — |
-| **M3** | Deterministic Replay, Capacity & Diagnosis (`V7-04..06`) | PENDING | — |
+| **M2** | Production Recovery Coordinator & Safety (`V7-02`) | PASS (host gates) | Merged `wip/v7-m2-coordinator`; wired `cellcore-model::coordinator`; `test_route10_reply.py` PASS; `1,170` `cellcored` + musl `11,003,352` B. |
+| **M3** | Deterministic Replay, Capacity & Diagnosis (`V7-04..06`) | PASS (host gates) | Merged `wip/v7-m3-replay`; `39` `cellcore-model` + `10` `cellcore-replay`; `check` (9 pairs byte-identical), `score`, `diagnose` (`top3Accuracy: 1.0`) PASS. |
 | **M4** | Shadow Policy, Route10 & Controller (`V7-07..09`) | PENDING | — |
 | **M5** | Orbital Glass Studio UI & Playwright (`V7-10`) | PENDING | — |
 | **M6** | Hardware Qualification & `7.0.0-1` RC (`V7-11`) | PENDING | — |

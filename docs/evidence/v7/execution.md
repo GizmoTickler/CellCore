@@ -1,5 +1,22 @@
 # CellCore 7.0 execution journal
 
+## 2027-01-01 | M2+M3 Integration Merge (`V7-02`, `V7-04`, `V7-05`, `V7-06` on `integ/v7`)
+
+- **Merged & Integrated:**
+  - Merged `wip/v7-m2-coordinator` (`7527640cb098f5396598cfb22bc4d5f1646b7910`) and `wip/v7-m3-replay` (`8a8377ae90eb505711dcb7fe095212c9d61d3458`) cleanly with `--no-ff -S` into `integ/v7`.
+  - Wired `pub mod coordinator;` into `#![no_std]` `crates/cellcore-model/src/lib.rs` and switched `crates/cellcored/src/safety/mod.rs` to `use cellcore_model::coordinator::*`.
+- **Joint Verification (`CARGO_TARGET_DIR=/scratch/cellcore-v7/target`, `6.2.1-1`):**
+  - `cargo clippy --workspace --all-targets --locked -- -D warnings`: exit `0`.
+  - `cargo test --locked -p cellcore-model`: exit `0` (`39` passed, `0` failed).
+  - `cargo test --workspace --locked`: exit `0` (`39` `cellcore-model` + `6` `cellcore-replay` unit + `4` `replay_suite` + `1,170` `cellcored` = `1,219` passed, `0` failed, `8` existing ignores).
+  - `cargo build --locked -p cellcored && CELLCORE_BIN="$CARGO_TARGET_DIR/debug/cellcored" python3 scripts/tests/test_route10_reply.py`: `test_route10_reply: PASS` (all 3 scenarios passed).
+  - `cargo run --locked -p cellcore-replay -- check tests/fixtures/v7`: ran twice, byte-identical (`checked 9 deterministic trace pairs`).
+  - `cargo run --locked -p cellcore-replay -- score tests/fixtures/v7/capacity-holdout.json`: exit `0` (`promotionAllowed: false`, `autoApplyEnabled: false`; down `precision: 1.0, recall: 1.0, maeGainBps: 150000000.0`; up `precision: 1.0, recall: 1.0, maeGainBps: 14500000.0`).
+  - `cargo run --locked -p cellcore-replay -- diagnose tests/fixtures/v7/diagnosis.ndjson`: exit `0` (`total: 15, eligible: 9, top1Eligible: 9, top3Eligible: 9, top3Accuracy: 1.0, abstentions: 6`).
+  - `cargo build --release --target aarch64-unknown-linux-musl --locked -p cellcored`: exit `0`, `11,003,352` bytes (`<= 12,582,912`, `1,579,560` B headroom), SHA-256 `09e9e2f1e254892b4d43144553241a7735a08a906312f270b0ba86061df699b0`.
+  - `npm test && npm run build && bash scripts/tests/test-v7-baseline.sh --strict`: exit `0` (`93/93` frontend tests, `audit-parity OK` `199` tuples, staged `/www` `422,041` bytes `<= 655,360`).
+  - `scripts/ci/check-shell.sh && scripts/ci/check-versions.sh && scripts/ci/check-stale-names.sh`: exit `0` (`6.2.1-1`).
+
 ## 2027-01-01 | M1 — Service State & Assurance Hardening (`V7-01`, `V7-03`)
 
 - **Implemented (`integ/v7`):**

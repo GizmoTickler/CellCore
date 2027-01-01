@@ -2,6 +2,7 @@
 #![no_std]
 
 pub mod capacity;
+pub mod coordinator;
 pub mod diagnosis;
 pub mod incidents;
 pub mod service_checks;
