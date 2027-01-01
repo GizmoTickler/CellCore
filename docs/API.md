@@ -8,7 +8,48 @@
   - The `/cellular/{bands,mode,cell-lock,tuning}` caches are dropped after every radio write the daemon makes, including automatic ones (keep-or-revert rollback, cell-lock dead-man bypass/restore, schedules, SIM switch, profile APN/MBN sync), and expire after 5 minutes as a backstop for changes made outside the daemon. Only a request re-reads the modem; nothing is refreshed in the background.
   - `GET /cellular/tuning` caches the `tuning` settings only. `phy` always comes from the telemetry poller's latest readings; if nothing has polled the PHY for 60 s (no viewer connected), the request reads the modem. `?refresh=1` always does.
 
+## Radio trial storage errors (7.x)
+
+> **Implementation status (M0 baseline):** Planned for V7-02 reconstruction (M2). `HTTP 507` pre-write refusals, `reviewToken` (`409 trial_changed`), strict object-only trial JSON validation, `cleanupOnly`, and `recoveryBlocked` are not yet enforced by the current `integ/v7` daemon.
+
+For a keep-or-revert request on `/api/v1/cellular/{bands,mode,cell-lock,mbn,tuning}`, including DELETE to unlock a cell, HTTP `507 Insufficient Storage` means the daemon failed to prepare the rollback record **before dispatching any change**. The JSON response is `{"status":"error","error":"The rollback record could not be stored. Nothing was changed."}`. Read-only baseline queries may already have run. A previous trial, if present, is not confirmed by this failure.
+
+Keep the requested confirmation window. Check persistent storage and the existing pending trial before resubmitting; never retry automatically without protection. A failure after dispatch is different: inspect the pending state and actual modem configuration rather than assuming no change.
+
+The operation and response body distinguish two other storage failures from a pre-write refusal:
+
+- `POST /api/v1/cellular/revert/confirm` and `/cancel`: echo the opaque `pendingRevert.reviewToken` in the JSON body as `reviewToken`, including on forced Keep. It covers the trial revision, not the ticking countdown. HTTP 409 `trial_changed` means the reviewed revision is no longer pending. Refresh and review again; do not automatically replay the action or transfer force approval. The token is a concurrency precondition, not authorization.
+- **Trial request format:** A nonempty body must be a JSON object. The only permitted fields are `reviewToken` (nonblank string) and `force` (boolean, meaningful only for Keep). For example, send `{"reviewToken":"<reviewed revision>","force":true}` only after explicit approval to keep a disconnected link. Arrays, null, duplicate or unknown fields, invalid types and malformed JSON return HTTP 400 without consuming the trial. A zero-byte body or `{}` remains valid for legacy clients, but omitting the token cannot detect replacement before the request reached the daemon.
+- `POST /api/v1/cellular/revert/confirm`: HTTP 507, `code: "rollback_storage"`, `confirmed: false` means the daemon could not durably clear the trial. The countdown continues. Read the current status before retrying. A Keep that waited behind a change to the trial returns 409 rather than accepting a different configuration.
+- `POST /api/v1/cellular/mbn`: HTTP 507 with `code: "rollback_storage"` after selection means the write occurred but the updated trial could not be recorded. The daemon stops the requested restart and attempts restoration. Inspect `pendingRevert` and `lastRevert`, not the status number alone.
+
+Optional `pendingRevert.cleanupOnly: true` means modem work has ended but removal of the rollback record is still pending. The daemon retries storage, not the modem commands. Do not offer Keep or a force override. The field is absent outside cleanup. On a lost response, reread `GET /api/v1/cellular/revert`; disconnecting does not cancel a dispatched confirmation.
+
+If `GET /api/v1/cellular/revert` reports `recoveryBlocked: true`, the daemon could not load the saved rollback state at startup. A null `pendingRevert` in this case is not evidence that the previous change ended. Keep the record for recovery and check persistent storage before attempting another trial.
+
+## Cached directional rates (7.x)
+
+> **Implementation status (M0 baseline):** Planned for V7-05 reconstruction (M3). `phy_capacity.rs` and `obs/metrics.rs` do not yet emit `downlinkRate`, `uplinkRate`, or `cellcore_wan_observed_counter_bps`.
+
+The PHY snapshot and its SSE stream add `downlinkRate` and `uplinkRate`.
+When `basis` is `primaryInterfaceCounter`, `deliveredBps` is a positive
+primary cellular interface counter rate, not application goodput or a
+measurement of available capacity. `ageMs` uses the traffic sampler's
+whole-second wall timestamp, not the PHY monotonic update clock.
+Samples older than 2,000 ms, future timestamps, interface mismatches,
+down interfaces and ambiguous zero/reset readings do not yield a rate.
+Unavailable directions have null rates and age. Offloaded transit can
+indicate activity but cannot be split into upload and download rates.
+The corresponding `cellcore_wan_observed_counter_bps` metric omits missing
+directions. Existing throughput metrics and router keys are unchanged.
+
+The sampler cannot prove scheduling grants or independent sustained
+demand. `scheduledBps`, `sustainableBps` and `sustainableRangeBps` stay
+null and `qualifiedSamples` stays zero. The PHY ceiling is not substituted.
+
 ## Assurance snapshots (7.x)
+
+> **Implementation status (M0 baseline):** `GET /api/v1/assurance` and `GET /api/v1/assurance/incidents` are live for gateway transport observations (`READ_ALLOW`). `expiresInMs` (M1), prepaid ledger checkpoint reread (M1), and incident `diagnosis` (M3/M4) are planned and not yet emitted. The filesystem budget adapter, schedule dispatch, and one-shot service runner remain `#[cfg(test)]`-only.
 
 Both GETs require authentication and accept a read token. They return
 `schemaVersion: 1` and a daemon-lifetime opaque `epoch`. Neither schedules
@@ -17,7 +58,11 @@ work, issues AT commands, nor counts a read as a probe result.
 - `/api/v1/assurance`: `coverage` is `gateway_transport` or `none`.
   Each of the four IPv4/IPv6 × gateway/downstream paths includes a
   generation (boot, SIM, bearer, mode counters), verdict, reason codes and
-  monotonic `ageMs` (null without an applicable sample). A gateway pass
+  monotonic `ageMs` and `expiresInMs` (both null without an applicable
+  sample). Remaining validity uses the original dispatch cadence and
+  saturates at zero. Count elapsed time from local request start, not
+  response arrival. Missing lifetime cannot sustain a verified verdict.
+  A gateway pass
   cannot verify a downstream client, DNS, TLS or HTTP.
 - `/api/v1/assurance/incidents`: returns up to 16 incident summaries and
   64 transitions. Start without parameters, then send
@@ -30,6 +75,15 @@ work, issues AT commands, nor counts a read as a probe result.
   and in the same path generation. These are contextual references, not
   causes. They are frozen at open; events can subsequently leave the
   event ring. Restored event logs do not populate this context.
+  The additive `diagnosis` object reports `ruleVersion`, `primaryAtOpen`,
+  `rankedAtOpen` (up to three items) and `vetoCfunAtOpen`. These describe
+  the opening snapshot, never a current authorization. Each candidate has
+  a reason code, confidence band, two supporting IDs, optional contrary ID,
+  a suggested check and remaining validity in milliseconds (zero at expiry).
+  Unknown codes must not trigger an action. Untyped IDs alone yield
+  `unknown` and an empty list. The current gateway transport producer
+  supplies contextual IDs only; typed diagnoses are tested with synthetic
+  events, not enabled for automatic remediation.
 
 Three distinct failed results spanning at least 10 seconds open a gateway
 transport incident. Two passes at least one normal interval apart recover
@@ -55,7 +109,10 @@ liveness traffic:
   wait before replenishment. Unused reserved credit is lost. A missing
   checkpoint or changed limit grants zero credit until that wait expires.
   An unreadable or invalid checkpoint prevents startup of the check
-  ledger. A failed save blocks further admissions until storage is reopened.
+  ledger. Before spending prepaid credit or saving a new reservation, the
+  ledger rereads the checkpoint and compares it with its last known state.
+  A mismatch, read error or failed save blocks admissions until storage is
+  reopened. This adds no writes on the prepaid path.
 - Never interpret an admission denial as service failure or trigger a
   bearer reset. Recheck the deadline and current approval and path after
   blocking storage work and before sending any traffic.
@@ -86,8 +143,9 @@ and excess inbound datagrams cannot be accounted for by this cap. Before
 enabling the runner, provision one private state directory outside
 configuration restores, verify actual write amplification on hardware and
 enforce the approved wire-cost bound in the transport.
-The checkpoint detects accidental damage, not restoration of an older
-valid file. It must not be restored from a configuration backup.
+The checkpoint detects accidental damage. A new owner cannot distinguish
+an older valid file from current state, so never restore this file from a
+configuration backup.
 
 To run the isolated Linux test, build the test executable outside the
 namespace. The resulting namespace has no external network interface.

@@ -1,0 +1,54 @@
+# CellCore v7.0 Verification Tracker (M0–M6)
+
+## 1. Host Environment & Tooling Inventory (2027-01-01)
+
+| Tool / Target | Observed Version / Availability | Notes |
+|---|---|---|
+| Rust toolchain (`rustc` / `cargo`) | `rustc 1.100.1 (20ddd0171 2026-11-25)` / `cargo 1.100.1 (3acc79c0c 2026-11-05)` | Targets `x86_64-unknown-linux-gnu` + `aarch64-unknown-linux-musl` |
+| C/LLVM cross-toolchain | `clang version 22.1.8`, `llvm-ar` (`v26.14.0` LLVM) | Used for static `aarch64-unknown-linux-musl` + `ring` |
+| Node / npm / Python | `node v24.x` / `npm 11.21.3` / `Python 3.14.11` | `npm ci` installs `@playwright/test` + `@axe-core/playwright` |
+| Browser binary | `/usr/sbin/chromium-browser` present | `/usr/bin/chromium` absent; pass `CHROMIUM=/usr/sbin/chromium-browser` for Playwright |
+| Bundled `usign` | `scripts/feed/usign_x64` (SHA-256 verified by `release-lib.sh`) | System `usign` not installed globally |
+| Missing globally on host | `cargo-deny`, `shellcheck`, `sqlite3` | Must be executed via `gcp-burst`/CI before M6 sign-off |
+| Build workspace | `/scratch/cellcore-v7/integ-v7` (`CARGO_TARGET_DIR=/scratch/cellcore-v7/target`) | `1.2 TiB` free on `/scratch` |
+
+---
+
+## 2. M0 Verification Log (`integ/v7` Reconciled Baseline, Version `6.2.1-1`)
+
+| Check Command | Result | Key Metrics / Output |
+|---|---|---|
+| `bash scripts/tests/test-v7-baseline.sh --limits` | PASS (`0`) | `daemon`: accepted `12,582,912`, rejected `12,582,913`; `web`: accepted `655,360`, rejected `655,361` |
+| `bash scripts/tests/test-v7-baseline.sh --fixtures` | PASS (`0`) | `v7 baseline: 8 fixtures validated` |
+| `scripts/ci/check-shell.sh` | PASS (`0`) | `13` bash, `7` sh scripts syntax-checked (`shellcheck` not installed on host) |
+| `scripts/ci/check-versions.sh` | PASS (`0`) | `versions agree: 6.2.1-1`, feed & `README.md` hash match |
+| `scripts/ci/check-stale-names.sh` | PASS (`0`) | `13 allowlisted files, nothing new` |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS (`0`) | Zero warnings (`cellcore-model` + `cellcored`) |
+| `cargo test --workspace --locked` | PASS (`0`) | `27` `cellcore-model` + `1,144` `cellcored` = `1,171` passed, `0` failed, `8` existing ignores |
+| `cargo build --release --target aarch64-unknown-linux-musl --locked -p cellcored` | PASS (`0`) | Static stripped ELF64 AArch64 (`10,909,896` bytes, SHA-256 `10a0ed199abd1ccbce7432ed2c7debf58536868c7de06b809464a3cd24991bd6`) |
+| `bash scripts/tests/test-v7-baseline.sh --daemon` | PASS (`0`) | `10,909,896 <= 12,582,912` (`1,673,016` B headroom), static ARM64 ELF verified |
+| `npm ci && npm audit --omit=dev --audit-level=high` | PASS (`0`) | `0` vulnerabilities |
+| `npm test` | PASS (`0`) | `93/93` frontend tests + `audit-parity OK` (`199` tuples, `203` exports, `202` files `<= 500 LOC`) |
+| `npm run build && bash scripts/tests/test-v7-baseline.sh --web` | PASS (`0`) | Staged `/www`: `422,041` bytes (`<= 655,360`, `233,319` B headroom), zero `.map` files |
+| `bash scripts/tests/test-v7-baseline.sh --strict` | PASS (`0`) | Full `--daemon` + `--web` combined gate passed |
+| `cargo build --locked -p cellcored && CELLCORE_BIN=... scripts/tests/test-ssh.sh` | PASS (`0`) | `SSH tests passed` (`dropbear` client check skipped: not installed) |
+| `python3 scripts/tests/test_feed_tools.py` | PASS (`0`) | `9/9` passed |
+| `bash scripts/tests/test-release.sh` | PASS (`0`) | `93/93` passed |
+| `bash scripts/tests/test-install.sh` | PASS (`0`) | `92/92` passed |
+| `bash scripts/tests/test-flash-and-bootstrap.sh` | PASS (`0`) | `56/56` passed |
+| `cargo deny check advisories licenses bans sources` | PENDING (`gcp-burst`/CI) | `cargo-deny` not installed globally on host |
+| `sqlite3` controller check / `cellcore-replay` / Playwright / `test-v7-release.sh` | PENDING (M3–M6) | Stage-gated for M3–M6 |
+
+---
+
+## 3. Milestone Sign-Off Tracker
+
+| Milestone | Scope | Status | Verification Summary |
+|---|---|---|---|
+| **M0** | Branch Reconciliation & Baseline Verification (`V7-00`) | PASS (host gates) | Reconciled `fcaf45e` + `5dae6b7` into `integ/v7`; all host Rust/JS/CI/baseline checks passed at `6.2.1-1`. |
+| **M1** | Service State & Assurance Hardening (`V7-01`, `V7-03`) | PENDING | — |
+| **M2** | Production Recovery Coordinator & Safety (`V7-02`) | PENDING | — |
+| **M3** | Deterministic Replay, Capacity & Diagnosis (`V7-04..06`) | PENDING | — |
+| **M4** | Shadow Policy, Route10 & Controller (`V7-07..09`) | PENDING | — |
+| **M5** | Orbital Glass Studio UI & Playwright (`V7-10`) | PENDING | — |
+| **M6** | Hardware Qualification & `7.0.0-1` RC (`V7-11`) | PENDING | — |
