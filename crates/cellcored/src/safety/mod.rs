@@ -274,14 +274,35 @@ impl OwnedLeaseGuard {
             false
         }
     }
+
+    pub fn finish_with_fallback(mut self, reason: Terminal) -> Terminal {
+        let Some(lease) = self.lease.take() else {
+            return reason;
+        };
+        if self.coord.finish(lease, reason) {
+            return reason;
+        }
+        for fb in [
+            Terminal::CancelledBeforeWrite,
+            Terminal::Restored,
+            Terminal::Failed,
+        ] {
+            if fb != reason && self.coord.finish(lease, fb) {
+                return fb;
+            }
+        }
+        self.lease = Some(lease);
+        reason
+    }
 }
 
 impl Drop for OwnedLeaseGuard {
     fn drop(&mut self) {
         if let Some(lease) = self.lease.take()
             && !self.coord.finish(lease, Terminal::CancelledBeforeWrite)
+            && !self.coord.finish(lease, Terminal::Restored)
         {
-            let _ = self.coord.finish(lease, Terminal::Restored);
+            let _ = self.coord.finish(lease, Terminal::Failed);
         }
     }
 }
@@ -614,5 +635,22 @@ mod tests {
             .try_acquire(Route10, false, Duration::from_secs(5))
             .unwrap();
         assert!(second.finish(Terminal::Completed));
+    }
+
+    #[test]
+    fn v7_02_terminal_failed_cannot_bypass_admitted_and_releases_post_write_phases() {
+        let mut gate = Gate::default();
+        let adm = gate.acquire(CfunRecovery, 1, IDLE, 0, 10).unwrap();
+        // Admitted leases must cancel cleanly rather than failing prematurely.
+        assert!(!gate.finish(adm, Terminal::Failed));
+        gate.begin_write(adm, IDLE, 1).unwrap();
+        // RadioMayBeOff cannot claim Completed or Restored, only Failed when recovery exhausts.
+        assert!(!gate.finish(adm, Terminal::Completed));
+        assert!(!gate.finish(adm, Terminal::Restored));
+        assert!(gate.finish(adm, Terminal::Failed));
+        assert_eq!(gate.last, Some((adm, Terminal::Failed)));
+        assert!(gate.active_owner().is_none());
+        let next = gate.acquire(Route10, 1, IDLE, 2, 12).unwrap();
+        assert!(gate.finish(next, Terminal::Completed));
     }
 }

@@ -226,7 +226,6 @@ async fn retire_unconfirmed_sim_identity(state: &AppState, reason: &str) {
         .sim_switched_at_ms
         .store(crate::state::mono_ms(), Ordering::Release);
     crate::handlers::forget_radio_mode(state);
-    state.coordinator.bump_generation();
     state.push_daemon_log(format!(
         "{reason}: SIM slot write reply lost and slot readback failed; retired stale SIM identity without CFUN fallback"
     ));
@@ -263,8 +262,7 @@ pub(super) async fn switch_if_current_outcome(
         .await
     {
         Ok(r) if r.ok => {
-            crate::handlers::post_sim_slot(state).await;
-            state.coordinator.bump_generation();
+            crate::handlers::post_sim_slot_state(state).await;
             state.push_daemon_log(format!("{reason}: switched to SIM slot {target_slot}"));
             SimSwitchOutcome::Accepted
         }
@@ -281,8 +279,7 @@ pub(super) async fn switch_if_current_outcome(
                 && let Some(actual) = parse_quimslot_reply(&r.body)
             {
                 if actual == i32::from(target_slot) {
-                    crate::handlers::post_sim_slot(state).await;
-                    state.coordinator.bump_generation();
+                    crate::handlers::post_sim_slot_state(state).await;
                     state.push_daemon_log(format!(
                         "{reason}: confirmed SIM slot {target_slot} active after lost switch reply"
                     ));
@@ -448,18 +445,23 @@ pub(super) async fn tick_preferred_sim_failback(
             fb.returned_at = Some(now);
             let _ = lease.acknowledge(Proof::SlotVerified);
             if lease.begin_reconnect(crate::obs::failover::is_active()).is_ok() {
+                let _ = crate::dataplane::trigger_native_reconnect_if_active().await;
                 let _ = lease.acknowledge(Proof::ReconnectFinished);
-                let _ = lease.finish(Terminal::Completed);
+                let _ = lease.finish_with_fallback(Terminal::Completed);
             } else {
                 let _ = lease.acknowledge(Proof::NoReconnectPending);
-                let _ = lease.finish(Terminal::Restored);
+                let _ = lease.finish_with_fallback(Terminal::Restored);
             }
+            state.coordinator.bump_generation();
         }
         SimSwitchOutcome::Rejected | SimSwitchOutcome::Unconfirmed => {
             let _ = lease.acknowledge(Proof::SlotVerified);
             let _ = lease.begin_reconnect(true);
             let _ = lease.acknowledge(Proof::NoReconnectPending);
-            let _ = lease.finish(Terminal::Restored);
+            let _ = lease.finish_with_fallback(Terminal::Restored);
+            if outcome == SimSwitchOutcome::Unconfirmed {
+                state.coordinator.bump_generation();
+            }
         }
     }
 }
@@ -479,18 +481,25 @@ pub(super) async fn run_stage2_cfun_cycle(state: &AppState) {
         )
         .await
     {
-        Ok(l) => Some(l),
+        Ok(l) => l,
         Err(Refusal::Serving | Refusal::RestoreFirst | Refusal::Stale) => return,
-        Err(_) if state.coordinator.active_owner().is_some() => return,
-        Err(_) => None,
+        Err(_) if state.coordinator.active_owner().is_none() => {
+            match state.coordinator.try_acquire(
+                Action::CfunRecovery,
+                crate::obs::failover::is_active(),
+                Duration::from_secs(60),
+            ) {
+                Ok(l) => l,
+                Err(_) => return,
+            }
+        }
+        Err(_) => return,
     };
     let guard = crate::radio::lock_bounded_owned(state, Duration::from_secs(8)).await;
     if guard.is_none() {
         state.push_daemon_log("LinkWatch: radio_lock busy for 8s; continuing CFUN recovery");
     }
-    if let Some(ref l) = lease
-        && l.begin_write(crate::obs::failover::is_active()).is_err()
-    {
+    if lease.begin_write(crate::obs::failover::is_active()).is_err() {
         return;
     }
     let st = state.clone();
@@ -502,43 +511,42 @@ pub(super) async fn run_stage2_cfun_cycle(state: &AppState) {
             .exec("AT+CFUN=0", Priority::Emergency, Duration::from_secs(10))
             .await;
         tokio::time::sleep(Duration::from_secs(2)).await;
-        let radio_ok = ensure_cfun_one_with_retries(&st, Duration::from_secs(12)).await;
+        let mut radio_ok = ensure_cfun_one_with_retries(&st, Duration::from_secs(12)).await;
+        if !radio_ok {
+            // Bounded post-failure readback: confirm whether CFUN=1 actually landed
+            // before concluding radio remains unconfirmed/off.
+            radio_ok = matches!(
+                st.smd.exec("AT+CFUN?", Priority::Emergency, Duration::from_secs(4)).await,
+                Ok(r) if r.ok && crate::telemetry::poller::parse_cfun_reply(&r.body) == Some(1)
+            );
+        }
         crate::handlers::forget_radio_mode(&st);
         drop(guard);
-        if let Some(l) = lease {
-            if radio_ok {
-                let _ = l.acknowledge(Proof::RadioOnline);
-                if l.begin_reconnect(crate::obs::failover::is_active()).is_ok() {
-                    if crate::dataplane::is_native_mode()
-                        && crate::dataplane::trigger_native_reconnect_if_active().await
-                    {
-                        st.push_daemon_log(
-                            "LinkWatch Stage 2: triggered immediate native WDS bearer reconnect after CFUN cycle",
-                        );
-                    } else {
-                        tokio::time::sleep(Duration::from_secs(4)).await;
-                        let _ = run_cmd("ubus", &["call", "network.interface.wan", "up"], Duration::from_secs(3)).await;
-                        let _ = run_cmd("ubus", &["call", "network.interface.wan_v6", "up"], Duration::from_secs(3)).await;
-                    }
-                    let _ = l.acknowledge(Proof::ReconnectFinished);
-                    let _ = l.finish(Terminal::Completed);
+        if radio_ok {
+            let _ = lease.acknowledge(Proof::RadioOnline);
+            if lease.begin_reconnect(crate::obs::failover::is_active()).is_ok() {
+                if crate::dataplane::is_native_mode()
+                    && crate::dataplane::trigger_native_reconnect_if_active().await
+                {
+                    st.push_daemon_log(
+                        "LinkWatch Stage 2: triggered immediate native WDS bearer reconnect after CFUN cycle",
+                    );
                 } else {
-                    let _ = l.acknowledge(Proof::NoReconnectPending);
-                    let _ = l.finish(Terminal::Restored);
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                    let _ = run_cmd("ubus", &["call", "network.interface.wan", "up"], Duration::from_secs(3)).await;
+                    let _ = run_cmd("ubus", &["call", "network.interface.wan_v6", "up"], Duration::from_secs(3)).await;
                 }
-            }
-        } else if radio_ok {
-            if crate::dataplane::is_native_mode()
-                && crate::dataplane::trigger_native_reconnect_if_active().await
-            {
-                st.push_daemon_log(
-                    "LinkWatch Stage 2: triggered immediate native WDS bearer reconnect after CFUN cycle",
-                );
+                let _ = lease.acknowledge(Proof::ReconnectFinished);
+                let _ = lease.finish_with_fallback(Terminal::Completed);
             } else {
-                tokio::time::sleep(Duration::from_secs(4)).await;
-                let _ = run_cmd("ubus", &["call", "network.interface.wan", "up"], Duration::from_secs(3)).await;
-                let _ = run_cmd("ubus", &["call", "network.interface.wan_v6", "up"], Duration::from_secs(3)).await;
+                let _ = lease.acknowledge(Proof::NoReconnectPending);
+                let _ = lease.finish_with_fallback(Terminal::Restored);
             }
+        } else {
+            let _ = lease.finish(Terminal::Failed);
+            st.push_daemon_log(
+                "LinkWatch Stage 2: AT+CFUN=1 and readback failed; released coordinator lease as Failed",
+            );
         }
         let _ = done_tx.send(());
     });
@@ -594,20 +602,27 @@ pub(super) async fn run_stage4_dual_sim_failover(state: &AppState) -> Stage4Outc
         )
         .await
     {
-        Ok(l) => Some(l),
+        Ok(l) => l,
         Err(Refusal::Serving | Refusal::RestoreFirst | Refusal::Stale) => {
             return Stage4Outcome::Rejected;
         }
-        Err(_) if state.coordinator.active_owner().is_some() => return Stage4Outcome::Unconfirmed,
-        Err(_) => None,
+        Err(_) if state.coordinator.active_owner().is_none() => {
+            match state.coordinator.try_acquire(
+                Action::PreferredSim,
+                crate::obs::failover::is_active(),
+                Duration::from_secs(60),
+            ) {
+                Ok(l) => l,
+                Err(_) => return Stage4Outcome::Unconfirmed,
+            }
+        }
+        Err(_) => return Stage4Outcome::Unconfirmed,
     };
     let guard = crate::radio::lock_bounded_owned(state, Duration::from_secs(8)).await;
     if guard.is_none() {
         state.push_daemon_log("LinkWatch: radio_lock busy for 8s; continuing SIM failover");
     }
-    if let Some(ref l) = lease
-        && l.begin_write(crate::obs::failover::is_active()).is_err()
-    {
+    if lease.begin_write(crate::obs::failover::is_active()).is_err() {
         return Stage4Outcome::Rejected;
     }
     let st = state.clone();
@@ -630,42 +645,44 @@ pub(super) async fn run_stage4_dual_sim_failover(state: &AppState) -> Stage4Outc
         crate::handlers::forget_radio_mode(&st);
         let stage4_out = match switch_res {
             SimSwitchOutcome::Accepted => {
-                if let Some(l) = lease {
-                    let _ = l.acknowledge(Proof::SlotVerified);
-                    let _ = l.begin_reconnect(crate::obs::failover::is_active());
-                    let _ = l.acknowledge(Proof::ReconnectFinished);
-                    let _ = l.finish(Terminal::Completed);
+                let _ = lease.acknowledge(Proof::SlotVerified);
+                if lease.begin_reconnect(crate::obs::failover::is_active()).is_ok() {
+                    drop(_guard);
+                    if crate::dataplane::is_native_mode()
+                        && crate::dataplane::trigger_native_reconnect_if_active().await
+                    {
+                        st.push_daemon_log(
+                            "LinkWatch Stage 4: triggered immediate native WDS bearer reconnect after SIM switch",
+                        );
+                    }
+                    let _ = lease.acknowledge(Proof::ReconnectFinished);
+                    let _ = lease.finish_with_fallback(Terminal::Completed);
+                } else {
+                    drop(_guard);
+                    let _ = lease.acknowledge(Proof::NoReconnectPending);
+                    let _ = lease.finish_with_fallback(Terminal::Restored);
                 }
+                st.coordinator.bump_generation();
                 Stage4Outcome::Switched
             }
             SimSwitchOutcome::Rejected => {
-                if let Some(l) = lease {
-                    let _ = l.acknowledge(Proof::SlotVerified);
-                    let _ = l.begin_reconnect(true);
-                    let _ = l.acknowledge(Proof::NoReconnectPending);
-                    let _ = l.finish(Terminal::Restored);
-                }
+                drop(_guard);
+                let _ = lease.acknowledge(Proof::SlotVerified);
+                let _ = lease.begin_reconnect(true);
+                let _ = lease.acknowledge(Proof::NoReconnectPending);
+                let _ = lease.finish_with_fallback(Terminal::Restored);
                 Stage4Outcome::Rejected
             }
             SimSwitchOutcome::Unconfirmed => {
-                if let Some(l) = lease {
-                    let _ = l.acknowledge(Proof::SlotVerified);
-                    let _ = l.begin_reconnect(true);
-                    let _ = l.acknowledge(Proof::NoReconnectPending);
-                    let _ = l.finish(Terminal::Restored);
-                }
+                drop(_guard);
+                let _ = lease.acknowledge(Proof::SlotVerified);
+                let _ = lease.begin_reconnect(true);
+                let _ = lease.acknowledge(Proof::NoReconnectPending);
+                let _ = lease.finish_with_fallback(Terminal::Restored);
+                st.coordinator.bump_generation();
                 Stage4Outcome::Unconfirmed
             }
         };
-        drop(_guard);
-        if stage4_out == Stage4Outcome::Switched
-            && crate::dataplane::is_native_mode()
-            && crate::dataplane::trigger_native_reconnect_if_active().await
-        {
-            st.push_daemon_log(
-                "LinkWatch Stage 4: triggered immediate native WDS bearer reconnect after SIM switch",
-            );
-        }
         let _ = done_tx.send(stage4_out);
     });
     done_rx.await.unwrap_or(Stage4Outcome::Unconfirmed)

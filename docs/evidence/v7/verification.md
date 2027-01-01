@@ -96,13 +96,28 @@
 
 ---
 
+## 2.4 M2 Safety Review Remediation Log (`integ/v7`, `V7-02`, Version `6.2.1-1`)
+
+| Check Command | Result | Key Metrics / Output |
+|---|---|---|
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS (`0`) | Zero warnings (`cellcore-model` `#![no_std]` + `cellcore-replay` + `cellcore-controller` + `cellcored`) |
+| `cargo test --workspace --locked v7_02_` | PASS (`0`) | `1` `cellcore-model` + `38` `cellcored` = `39` passed, `0` failed |
+| `for i in $(seq 1 32); do cargo test --workspace --locked v7_02_stage4_; done` | PASS (`0`) | `32/32` passed (`run_stage4_dual_sim_failover` + `tick_preferred_sim_failback` + `Unconfirmed`/`Rejected`) |
+| `for i in $(seq 1 32); do cargo test --workspace --locked v7_02_stage2_cfun_failure_releases_coordinator_and_maintenance_pause; done` | PASS (`0`) | `32/32` passed (releases `Terminal::Failed`, `active_owner().is_none()`, `is_maintenance_pause_active == false`) |
+| `cargo test --workspace --locked` | PASS (`0`) | `3` `cellcore-controller` + `42` `cellcore-model` + `6` `cellcore-replay` unit + `4` `replay_suite` + `1,181` `cellcored` = `1,236` passed, `0` failed, `8` existing ignores |
+| `cargo build --locked -p cellcored && CELLCORE_BIN=... python3 scripts/tests/test_route10_reply.py` | PASS (`0`) | `test_route10_reply: PASS` |
+| `cargo build --release --target aarch64-unknown-linux-musl --locked -p cellcored` | PASS (`0`) | Static stripped ELF64 AArch64 (`11,039,864` bytes, SHA-256 `a0dfbfd2499caf27e91bcb050f5bb4b9f00b02012b177773a4d41cdadae170f0`) |
+| `scripts/ci/check-shell.sh && scripts/ci/check-versions.sh && scripts/ci/check-stale-names.sh` | PASS (`0`) | `13` bash + `7` sh syntax OK, `versions agree: 6.2.1-1`, `13 allowlisted files, nothing new` |
+
+---
+
 ## 3. Milestone Sign-Off Tracker
 
 | Milestone | Scope | Status | Verification Summary |
 |---|---|---|---|
 | **M0** | Branch Reconciliation & Baseline Verification (`V7-00`) | PASS (host gates) | Reconciled `fcaf45e` + `5dae6b7` into `integ/v7`; all host Rust/JS/CI/baseline checks passed at `6.2.1-1`. |
 | **M1** | Service State & Assurance Hardening (`V7-01`, `V7-03`) | PASS (host gates) | `expiresInMs`, prepaid checkpoint reread, displaced-dir `FileJournal` verify, smaller TLS lease bounds; `1,177` Rust + `93` JS + `32/32` budget + musl `10,910,344` B. |
-| **M2** | Production Recovery Coordinator & Safety (`V7-02`) | PASS (host gates) | Merged `wip/v7-m2-coordinator`; wired `cellcore-model::coordinator`; `test_route10_reply.py` PASS; `1,170` `cellcored` + musl `11,003,352` B. |
+| **M2** | Production Recovery Coordinator & Safety (`V7-02`) | PASS (host gates) | Merged `wip/v7-m2-coordinator` + cold-start safety remediation (`Terminal::Failed`, Stage 4 generation ordering, `ipc`/`profiles`/`linkwatch` lease enforcement); `39` `v7_02_` + `32/32` Stage 2/4 stress + `1,236` workspace + `test_route10_reply.py` PASS + musl `11,039,864` B. |
 | **M3** | Deterministic Replay, Capacity & Diagnosis (`V7-04..06`) | PASS (host gates) | Merged `wip/v7-m3-replay`; `39` `cellcore-model` + `10` `cellcore-replay`; `check` (9 pairs byte-identical), `score`, `diagnose` (`top3Accuracy: 1.0`) PASS. |
 | **M4** | Shadow Policy, Route10 & Controller (`V7-07..09`) | PASS (host gates) | `policy.rs` + `ul_shaper.rs` shadow evaluation, `TokenKind::Reporter` + router endpoints, `diagnosis` in incidents, `cellcore-controller` (`1,230` Rust + `93` JS + musl `11,037,944` B; `sqlite3` CLI `storage.sh` queued for CI/`gcp-burst`). |
 | **M5** | Orbital Glass Studio UI & Playwright (`V7-10`) | PENDING | — |

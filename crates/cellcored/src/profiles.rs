@@ -865,84 +865,97 @@ pub async fn tick_cell_lock_scheduler(
         } else {
             action
         };
-        // Engaging / releasing a lock is a radio change: one at a time.
-        let _radio = if action != SchedAction::Nothing {
-            Some(crate::radio::lock(state).await)
-        } else {
-            None
-        };
-        // Drops after the last QNWLOCK write, still under the radio lock.
-        let _inv = (action != SchedAction::Nothing)
-            .then(|| crate::handlers::ReadCacheInvalidateGuard(state));
-        match action {
-            SchedAction::Engage => {
-                let mut any_sent = false;
-                let mut all_ok = true;
-                if !cfg.cell_lock_nr5g.is_empty() {
-                    any_sent = true;
-                    let cmd = format!("AT+QNWLOCK=\"common/5g\",{}", cfg.cell_lock_nr5g);
-                    if !matches!(state.smd.exec(cmd, Priority::Background, Duration::from_secs(5)).await, Ok(r) if r.ok) {
-                        all_ok = false;
-                    }
-                }
-                if !cfg.cell_lock_lte.is_empty() {
-                    any_sent = true;
-                    let cmd = format!("AT+QNWLOCK=\"common/4g\",{}", cfg.cell_lock_lte);
-                    if !matches!(state.smd.exec(cmd, Priority::Background, Duration::from_secs(5)).await, Ok(r) if r.ok) {
-                        all_ok = false;
-                    }
-                }
-                if !nr_arfcn.is_empty() {
-                    any_sent = true;
-                    if crate::radio_tuning::write_nr_arfcn_lock(state, &nr_arfcn, Priority::Background)
-                        .await
-                        .is_err()
-                    {
-                        all_ok = false;
-                    }
-                }
-                if any_sent && all_ok {
-                    let _ = crate::state::atomic_write_tmpfs(std::path::Path::new(&marker_path), b"1\n", 0o600);
-                    state.push_daemon_log("Scheduled Cell Lock engaged");
-                } else {
-                    state.push_daemon_log("Scheduled Cell Lock engage failed (AT did not return OK); will retry");
-                }
-            }
-            SchedAction::Release => {
-                let ok5 = matches!(
-                    state
-                        .smd
-                        .exec("AT+QNWLOCK=\"common/5g\",0", Priority::Background, Duration::from_secs(5))
-                        .await,
-                    Ok(r) if r.ok
-                );
-                let ok4 = matches!(
-                    state
-                        .smd
-                        .exec("AT+QNWLOCK=\"common/4g\",0", Priority::Background, Duration::from_secs(5))
-                        .await,
-                    Ok(r) if r.ok
-                );
-                let ok_arfcn = if nr_arfcn.is_empty() {
-                    true
-                } else {
-                    crate::radio_tuning::remember_nr_arfcn_lock(state, &nr_arfcn).await;
-                    let res = crate::radio_tuning::write_nr_arfcn_lock(state, &[], Priority::Background)
-                        .await
-                        .is_ok();
-                    // Preserve configured nr_arfcn list in cache so the next schedule window can re-engage it.
-                    crate::radio_tuning::set_cached_nr_arfcn_lock(state, nr_arfcn.clone());
-                    res
-                };
-                if ok5 && ok4 && ok_arfcn {
-                    let _ = fs::remove_file(&marker_path);
-                    state.push_daemon_log("Scheduled Cell Lock cleared");
-                } else {
-                    state.push_daemon_log("Scheduled Cell Lock release failed (AT did not return OK); will retry");
-                }
-            }
-            SchedAction::Nothing => {}
+        if action == SchedAction::Nothing || crate::revert::is_pending(state) {
+            return;
         }
+        let Ok(sched_lease) = state.coordinator.try_acquire(
+            crate::safety::Action::CellLockScheduler,
+            crate::obs::failover::is_active(),
+            Duration::from_secs(20),
+        ) else {
+            return;
+        };
+        // Engaging / releasing a lock is a radio change: one at a time.
+        {
+            let _radio = crate::radio::lock(state).await;
+            if crate::revert::is_pending(state)
+                || sched_lease.check(crate::obs::failover::is_active()).is_err()
+            {
+                return;
+            }
+            // Drops after the last QNWLOCK write, still under the radio lock.
+            let _inv = crate::handlers::ReadCacheInvalidateGuard(state);
+            match action {
+                SchedAction::Engage => {
+                    let mut any_sent = false;
+                    let mut all_ok = true;
+                    if !cfg.cell_lock_nr5g.is_empty() {
+                        any_sent = true;
+                        let cmd = format!("AT+QNWLOCK=\"common/5g\",{}", cfg.cell_lock_nr5g);
+                        if !matches!(state.smd.exec(cmd, Priority::Background, Duration::from_secs(5)).await, Ok(r) if r.ok) {
+                            all_ok = false;
+                        }
+                    }
+                    if !cfg.cell_lock_lte.is_empty() {
+                        any_sent = true;
+                        let cmd = format!("AT+QNWLOCK=\"common/4g\",{}", cfg.cell_lock_lte);
+                        if !matches!(state.smd.exec(cmd, Priority::Background, Duration::from_secs(5)).await, Ok(r) if r.ok) {
+                            all_ok = false;
+                        }
+                    }
+                    if !nr_arfcn.is_empty() {
+                        any_sent = true;
+                        if crate::radio_tuning::write_nr_arfcn_lock(state, &nr_arfcn, Priority::Background)
+                            .await
+                            .is_err()
+                        {
+                            all_ok = false;
+                        }
+                    }
+                    if any_sent && all_ok {
+                        let _ = crate::state::atomic_write_tmpfs(std::path::Path::new(&marker_path), b"1\n", 0o600);
+                        state.push_daemon_log("Scheduled Cell Lock engaged");
+                    } else {
+                        state.push_daemon_log("Scheduled Cell Lock engage failed (AT did not return OK); will retry");
+                    }
+                }
+                SchedAction::Release => {
+                    let ok5 = matches!(
+                        state
+                            .smd
+                            .exec("AT+QNWLOCK=\"common/5g\",0", Priority::Background, Duration::from_secs(5))
+                            .await,
+                        Ok(r) if r.ok
+                    );
+                    let ok4 = matches!(
+                        state
+                            .smd
+                            .exec("AT+QNWLOCK=\"common/4g\",0", Priority::Background, Duration::from_secs(5))
+                            .await,
+                        Ok(r) if r.ok
+                    );
+                    let ok_arfcn = if nr_arfcn.is_empty() {
+                        true
+                    } else {
+                        crate::radio_tuning::remember_nr_arfcn_lock(state, &nr_arfcn).await;
+                        let res = crate::radio_tuning::write_nr_arfcn_lock(state, &[], Priority::Background)
+                            .await
+                            .is_ok();
+                        // Preserve configured nr_arfcn list in cache so the next schedule window can re-engage it.
+                        crate::radio_tuning::set_cached_nr_arfcn_lock(state, nr_arfcn.clone());
+                        res
+                    };
+                    if ok5 && ok4 && ok_arfcn {
+                        let _ = fs::remove_file(&marker_path);
+                        state.push_daemon_log("Scheduled Cell Lock cleared");
+                    } else {
+                        state.push_daemon_log("Scheduled Cell Lock release failed (AT did not return OK); will retry");
+                    }
+                }
+                SchedAction::Nothing => {}
+            }
+        }
+        let _ = sched_lease.finish_with_fallback(crate::safety::Terminal::Completed);
     }
 }
 
@@ -1661,6 +1674,78 @@ mod tests {
             crate::state::atomic_write(&path, &bytes, 0o600).unwrap();
             let raw = fs::read_to_string(&path).unwrap();
             assert!(!raw.contains("iccid") && !raw.contains("imsi") && !raw.contains("8901"));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn v7_02_scheduler_engage_and_release_require_coordinator_admission() {
+        with_fake_modem("sched-coord-gate", async |app, sbx| {
+            std::fs::create_dir_all(sbx.root.join("tmp/cellcore")).unwrap();
+            app.sched_boot_checked.store(true, std::sync::atomic::Ordering::Release);
+            let cfg = crate::state::DaemonSettings {
+                cell_lock_sched_enabled: true,
+                cell_lock_start_time: "08:00".into(),
+                cell_lock_end_time: "18:00".into(),
+                cell_lock_nr5g: "589,521310,30,41".into(),
+                ..Default::default()
+            };
+            let marker = sbx.root.join("tmp/cellcore/cell_lock_sched_engaged");
+
+            // 1. RestoreFirst refuses Engage with 0 AT writes.
+            app.coordinator.set_restore_pending(true);
+            tick_cell_lock_scheduler(&app, &cfg, 10 * 60).await;
+            assert!(!marker.exists());
+            assert_eq!(
+                app.smd.stats().commands_total.load(std::sync::atomic::Ordering::Relaxed),
+                0
+            );
+            app.coordinator.set_restore_pending(false);
+
+            // 2. Active OperatorRadio lease blocks Engage cleanly.
+            let op = app
+                .coordinator
+                .try_acquire(crate::safety::Action::OperatorRadio, false, Duration::from_secs(5))
+                .unwrap();
+            tick_cell_lock_scheduler(&app, &cfg, 10 * 60).await;
+            assert!(!marker.exists());
+            assert_eq!(
+                app.smd.stats().commands_total.load(std::sync::atomic::Ordering::Relaxed),
+                0
+            );
+            assert!(op.finish(crate::safety::Terminal::Completed));
+
+            // 3. Pending revert trial blocks Engage & Release cleanly.
+            let _ = crate::revert::arm(
+                &app,
+                &["mode"],
+                60,
+                crate::revert::Parts::default(),
+                crate::revert::Stage::Window,
+            )
+            .await
+            .unwrap();
+            tick_cell_lock_scheduler(&app, &cfg, 10 * 60).await;
+            assert!(!marker.exists());
+            assert_eq!(
+                app.smd.stats().commands_total.load(std::sync::atomic::Ordering::Relaxed),
+                0
+            );
+            let _ = crate::revert::confirm(&app).await;
+
+            // 4. Held OperatorRadio lease also blocks Release outside window with 0 AT writes.
+            crate::state::atomic_write_tmpfs(&marker, b"1\n", 0o600).unwrap();
+            let op2 = app
+                .coordinator
+                .try_acquire(crate::safety::Action::OperatorRadio, false, Duration::from_secs(5))
+                .unwrap();
+            tick_cell_lock_scheduler(&app, &cfg, 20 * 60).await;
+            assert!(marker.exists());
+            assert_eq!(
+                app.smd.stats().commands_total.load(std::sync::atomic::Ordering::Relaxed),
+                0
+            );
+            assert!(op2.finish(crate::safety::Terminal::Completed));
         })
         .await;
     }

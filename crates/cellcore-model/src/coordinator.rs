@@ -74,6 +74,7 @@ pub enum Terminal {
     Completed,
     Restored,
     CancelledBeforeWrite,
+    Failed,
 }
 
 /// Lifecycle phase of the currently admitted lease.
@@ -300,6 +301,15 @@ impl Gate {
                 lease.action,
                 Action::Restore | Action::Route10 | Action::OperatorRadio | Action::CellLockScheduler
             ),
+            (
+                Phase::RadioMayBeOff
+                | Phase::SlotUnconfirmed
+                | Phase::ReadBack
+                | Phase::Draining
+                | Phase::Drained
+                | Phase::Reconnecting,
+                Terminal::Failed,
+            ) => true,
             _ => false,
         };
         if owner.lease != lease || !allowed {

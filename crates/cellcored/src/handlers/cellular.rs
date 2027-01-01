@@ -542,9 +542,9 @@ pub(super) async fn post_mbn_trial(app: &AppState, action: crate::mbn_trial::Mbn
 
 
 /// Clear cached SIM identity (`iccid`, `imsi`, `spn`) and record the monotonic
-/// SIM-switch timestamp so the next telemetry poll immediately re-queries
-/// `AT+ICCID` / `AT+CIMI` and syncs the matching `QuecProfile`.
-pub async fn post_sim_slot(app: &AppState) {
+/// Clear cached SIM state and refresh `sim_switched_at_ms` without triggering a
+/// dataplane reconnect (used when callers gate reconnect via `RecoveryCoordinator`).
+pub async fn post_sim_slot_state(app: &AppState) {
     {
         let mut sec = app.secrets.write().await;
         sec.iccid.clear();
@@ -558,6 +558,12 @@ pub async fn post_sim_slot(app: &AppState) {
     crate::dataplane::note_sim_epoch_change(switched_ms);
     // The cached reads (`simSlot`, `apnRaw`, bands) describe the other SIM.
     super::forget_radio_mode(app);
+}
+
+/// SIM-switch timestamp so the next telemetry poll immediately re-queries
+/// `AT+ICCID` / `AT+CIMI` and syncs the matching `QuecProfile`.
+pub async fn post_sim_slot(app: &AppState) {
+    post_sim_slot_state(app).await;
     // The data session belongs to the SIM that is gone.
     let _ = crate::dataplane::trigger_native_reconnect_if_active().await;
 }

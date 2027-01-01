@@ -1718,7 +1718,14 @@ async fn dispatch_bands_set(
     sa: Option<Vec<String>>,
     reset: bool,
 ) -> IpcResponse {
+    let _op_lease = match crate::handlers::acquire_operator_radio_lease(state).await {
+        Ok(l) => l,
+        Err(e) => return err_ipc(e),
+    };
     let _radio = crate::radio::lock(state).await;
+    if let Err(e) = _op_lease.check(false) {
+        return err_ipc(format!("Band change cancelled or superseded ({e:?})"));
+    }
     let _inv = crate::handlers::ReadCacheInvalidateGuard(state);
     let (cur, _) = match crate::handlers::read_radio_fields(state).await {
         Ok(v) => v,
@@ -1802,7 +1809,14 @@ async fn dispatch_mode_set(
     {
         return err_ipc("nr5g_disable must be 0, 1, 2, or 3");
     }
+    let _op_lease = match crate::handlers::acquire_operator_radio_lease(state).await {
+        Ok(l) => l,
+        Err(e) => return err_ipc(e),
+    };
     let _radio = crate::radio::lock(state).await;
+    if let Err(e) = _op_lease.check(false) {
+        return err_ipc(format!("Mode change cancelled or superseded ({e:?})"));
+    }
     let _inv = crate::handlers::ReadCacheInvalidateGuard(state);
     let (cur, _) = match crate::handlers::read_radio_fields(state).await {
         Ok(v) => v,
@@ -3589,5 +3603,42 @@ lte_rsrq_db=\nnr_band=n41\nnr_rsrp_dbm=-101\nnr_sinr_db=9\nnr_rsrq_db=-11\n"
         let resp = dispatch_ipc(app, IpcRequest::R10WanRestart, false).await;
         assert!(!resp.ok, "RestoreFirst must refuse Route10 via IPC error");
         assert!(resp.error.as_deref().unwrap_or("").contains("RestoreFirst"));
+    }
+
+    #[tokio::test]
+    async fn v7_02_ipc_dispatch_bands_and_mode_set_respect_coordinator_restore_first() {
+        let sbx = crate::paths::TestSandbox::new("ipc-bands-mode-coord");
+        let auth = crate::auth::AuthStore::new(sbx.root.join("sessions"));
+        let app = AppState::for_tests(sbx.root.clone(), auth);
+
+        app.coordinator.set_restore_pending(true);
+        let b_resp = dispatch_bands_set(
+            &app,
+            Some(vec!["2".into()]),
+            None,
+            None,
+            false,
+        )
+        .await;
+        assert!(!b_resp.ok, "RestoreFirst must refuse dispatch_bands_set: {b_resp:?}");
+        assert!(
+            b_resp.error.as_deref().unwrap_or("").contains("restoration"),
+            "{:?}",
+            b_resp.error
+        );
+
+        let m_resp = dispatch_mode_set(&app, Some("LTE".into()), None).await;
+        assert!(!m_resp.ok, "RestoreFirst must refuse dispatch_mode_set: {m_resp:?}");
+        assert!(
+            m_resp.error.as_deref().unwrap_or("").contains("restoration"),
+            "{:?}",
+            m_resp.error
+        );
+        assert_eq!(
+            app.smd.stats().commands_total.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "refused IPC bands/mode writes must execute 0 AT commands"
+        );
+        assert!(app.coordinator.active_owner().is_none());
     }
 }

@@ -2935,3 +2935,222 @@ mod align_beam_tests {
         }
         assert!(!crate::ipc::is_maintenance_pause_active(&app).await);
     }
+
+    #[tokio::test]
+    async fn v7_02_stage2_cfun_failure_releases_coordinator_and_maintenance_pause() {
+        // Real UnixSocketPair fake modem: AT+CFUN=0 succeeds, then AT+CFUN=1 (all 3 attempts)
+        // and AT+CFUN? fail -> coordinator MUST NOT stay wedged in Phase::RadioMayBeOff!
+        let sbx = crate::paths::TestSandbox::new("v702-stage2-cfun-fail");
+        let (a, mut b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let cfun_one_tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tries_srv = Arc::clone(&cfun_one_tries);
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let mut acc = Vec::new();
+            let mut buf = [0u8; 512];
+            while let Ok(n) = b.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                acc.extend_from_slice(&buf[..n]);
+                while let Some(pos) = acc.iter().position(|&c| c == b'\r') {
+                    let line: Vec<u8> = acc.drain(..=pos).collect();
+                    if acc.first() == Some(&b'\n') {
+                        acc.remove(0);
+                    }
+                    let cmd = String::from_utf8_lossy(&line).trim().to_string();
+                    if cmd.is_empty() {
+                        continue;
+                    }
+                    if cmd == "AT+CFUN=1" {
+                        tries_srv.fetch_add(1, Ordering::AcqRel);
+                        let _ = b.write_all(b"AT+CFUN=1\r\r\nERROR\r\n");
+                        continue;
+                    }
+                    if cmd == "AT+CFUN?" {
+                        let _ = b.write_all(b"AT+CFUN?\r\r\nERROR\r\n");
+                        continue;
+                    }
+                    let _ = b.write_all(format!("{cmd}\r\r\nOK\r\n").as_bytes());
+                }
+            }
+        });
+        let fd_opt = std::sync::Mutex::new(Some(std::os::unix::io::IntoRawFd::into_raw_fd(a)));
+        let smd = crate::smd::SmdClient::spawn_with_opener(Box::new(move || {
+            fd_opt.lock().unwrap().take().ok_or_else(|| "closed".into())
+        }));
+        crate::paths::TEST_ENV
+            .scope(sbx.env(), async {
+                let auth = crate::auth::AuthStore::new(sbx.root.join("sessions"));
+                let app = AppState::for_tests_with_smd(sbx.root.clone(), auth, smd);
+                linkwatch::run_stage2_cfun_cycle(&app).await;
+                assert_eq!(cfun_one_tries.load(Ordering::Acquire), 3);
+                assert!(
+                    app.coordinator.active_owner().is_none(),
+                    "failed Stage 2 CFUN recovery must release coordinator instead of wedging in RadioMayBeOff: {:?}",
+                    app.coordinator.active_owner()
+                );
+                assert!(
+                    !crate::ipc::is_maintenance_pause_active(&app).await,
+                    "maintenance pause must clear after failed Stage 2 recovery"
+                );
+                assert_eq!(
+                    app.coordinator.last_terminal().map(|(_, t)| t),
+                    Some(crate::safety::Terminal::Failed)
+                );
+                let next = app
+                    .coordinator
+                    .try_acquire(crate::safety::Action::Route10, false, Duration::from_secs(5))
+                    .expect("subsequent Route10 acquisition must succeed");
+                assert!(next.finish(crate::safety::Terminal::Completed));
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn v7_02_stage4_dual_sim_accepted_and_failback_clear_coordinator() {
+        // Real UnixSocketPair fake modem: Accepted SIM switch via BOTH run_stage4_dual_sim_failover
+        // and tick_preferred_sim_failback must complete cleanly with active_owner() == None
+        // (never wedging in Phase::Draining).
+        let sbx = crate::paths::TestSandbox::new("v702-stage4-accepted");
+        let (a, mut b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let active_slot = Arc::new(std::sync::atomic::AtomicI32::new(1));
+        let slot_srv = Arc::clone(&active_slot);
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let mut acc = Vec::new();
+            let mut buf = [0u8; 512];
+            while let Ok(n) = b.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                acc.extend_from_slice(&buf[..n]);
+                while let Some(pos) = acc.iter().position(|&c| c == b'\r') {
+                    let line: Vec<u8> = acc.drain(..=pos).collect();
+                    if acc.first() == Some(&b'\n') {
+                        acc.remove(0);
+                    }
+                    let cmd = String::from_utf8_lossy(&line).trim().to_string();
+                    if cmd.is_empty() {
+                        continue;
+                    }
+                    if cmd == "AT+QUIMSLOT?" {
+                        let s = slot_srv.load(Ordering::Acquire);
+                        let _ = b.write_all(format!("AT+QUIMSLOT?\r\r\n+QUIMSLOT: {s}\r\nOK\r\n").as_bytes());
+                        continue;
+                    }
+                    if let Some(target) = cmd.strip_prefix("AT+QUIMSLOT=") {
+                        if let Ok(n) = target.trim().parse::<i32>() {
+                            slot_srv.store(n, Ordering::Release);
+                        }
+                        let _ = b.write_all(format!("{cmd}\r\r\nOK\r\n").as_bytes());
+                        continue;
+                    }
+                    if cmd == "AT+QSIMSTAT?" {
+                        let _ = b.write_all(b"AT+QSIMSTAT?\r\r\n+QSIMSTAT: 0,1\r\nOK\r\n");
+                        continue;
+                    }
+                    let _ = b.write_all(format!("{cmd}\r\r\nOK\r\n").as_bytes());
+                }
+            }
+        });
+        let fd_opt = std::sync::Mutex::new(Some(std::os::unix::io::IntoRawFd::into_raw_fd(a)));
+        let smd = crate::smd::SmdClient::spawn_with_opener(Box::new(move || {
+            fd_opt.lock().unwrap().take().ok_or_else(|| "closed".into())
+        }));
+        crate::paths::TEST_ENV
+            .scope(sbx.env(), async {
+                let auth = crate::auth::AuthStore::new(sbx.root.join("sessions"));
+                let app = AppState::for_tests_with_smd(sbx.root.clone(), auth, smd);
+
+                // 1. Stage 4 dual-SIM switch (1 -> 2):
+                let gen0 = app.coordinator.generation();
+                let out = linkwatch::run_stage4_dual_sim_failover(&app).await;
+                assert_eq!(out, linkwatch::Stage4Outcome::Switched);
+                assert_eq!(active_slot.load(Ordering::Acquire), 2);
+                assert!(
+                    app.coordinator.active_owner().is_none(),
+                    "Stage 4 accepted switch must not wedge coordinator in Draining: {:?}",
+                    app.coordinator.active_owner()
+                );
+                assert!(!crate::ipc::is_maintenance_pause_active(&app).await);
+                assert_eq!(
+                    app.coordinator.last_terminal().map(|(_, t)| t),
+                    Some(crate::safety::Terminal::Completed)
+                );
+                assert!(app.coordinator.generation() > gen0);
+
+                // 2. Preferred SIM failback (2 -> 1):
+                let gen1 = app.coordinator.generation();
+                {
+                    let mut m = app.modem.write().await;
+                    m.identity.sim_slot = 2;
+                }
+                app.last_sim_slot.store(2, Ordering::Release);
+                {
+                    let mut s = app.settings.write().await;
+                    s.quecwatch_enabled = true;
+                    s.quecwatch_auto_sim_failover = true;
+                    s.preferred_sim_slot = 1;
+                    s.sim_failback_mins = 1;
+                }
+                let mut fb = linkwatch::Failback::default();
+                let t0 = Instant::now();
+                linkwatch::tick_preferred_sim_failback(&app, 1, 1, &mut fb, t0).await;
+                linkwatch::tick_preferred_sim_failback(&app, 1, 1, &mut fb, t0 + Duration::from_secs(61)).await;
+                assert_eq!(active_slot.load(Ordering::Acquire), 1);
+                assert!(
+                    app.coordinator.active_owner().is_none(),
+                    "Preferred SIM failback must not wedge coordinator: {:?}",
+                    app.coordinator.active_owner()
+                );
+                assert_eq!(
+                    app.coordinator.last_terminal().map(|(_, t)| t),
+                    Some(crate::safety::Terminal::Completed)
+                );
+                assert!(app.coordinator.generation() > gen1);
+
+                let next = app
+                    .coordinator
+                    .try_acquire(crate::safety::Action::Route10, false, Duration::from_secs(5))
+                    .expect("subsequent Route10 acquisition must succeed");
+                assert!(next.finish(crate::safety::Terminal::Completed));
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn v7_02_stage2_and_stage4_never_execute_without_coordinator_lease() {
+        let sbx = crate::paths::TestSandbox::new("v702-no-lease-bypass");
+        let (modem, smd) = telemetry_modem();
+        crate::paths::TEST_ENV
+            .scope(sbx.env(), async {
+                let auth = crate::auth::AuthStore::new(sbx.root.join("sessions"));
+                let app = AppState::for_tests_with_smd(sbx.root.clone(), auth, smd);
+
+                // 1. RestoreFirst refuses immediately with zero AT commands.
+                app.coordinator.set_restore_pending(true);
+                linkwatch::run_stage2_cfun_cycle(&app).await;
+                assert_eq!(
+                    linkwatch::run_stage4_dual_sim_failover(&app).await,
+                    linkwatch::Stage4Outcome::Rejected
+                );
+                assert!(take_log(&modem).is_empty());
+                app.coordinator.set_restore_pending(false);
+
+                // 2. Held OperatorRadio lease causing cooperative wait timeout must refuse
+                // rather than falling back to lease = None.
+                let held = app
+                    .coordinator
+                    .try_acquire(crate::safety::Action::OperatorRadio, false, Duration::from_secs(10))
+                    .expect("operator lease");
+                assert_eq!(
+                    linkwatch::run_stage4_dual_sim_failover(&app).await,
+                    linkwatch::Stage4Outcome::Unconfirmed
+                );
+                assert!(take_log(&modem).is_empty(), "must not issue AT writes while coordinator held");
+                assert!(app.coordinator.active_owner().is_some());
+                assert!(held.finish(crate::safety::Terminal::Completed));
+            })
+            .await;
+    }
