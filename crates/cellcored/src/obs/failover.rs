@@ -47,6 +47,25 @@ pub fn is_active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
 }
 
+/// Authoritative standby-role knowledge for shadow policy evaluation:
+/// - `Some(true)`: fresh upstream router hint confirms `Standby`
+/// - `Some(false)`: fresh hint or sustained throughput confirms `Active`
+/// - `None`: no fresh router role hint while idle (unknown)
+pub fn known_standby_role() -> Option<bool> {
+    let cfg = lock(&obs().config).failover.clone();
+    let f = lock(&obs().failover);
+    let mono_now = Instant::now();
+    if let Some((role, at)) = f.hint
+        && mono_now.saturating_duration_since(at) <= Duration::from_secs(cfg.hint_ttl_secs)
+    {
+        return Some(role == Role::Standby);
+    }
+    if f.active {
+        return Some(false);
+    }
+    None
+}
+
 /// Fire a lightweight detached async RRC wake probe via `rmnet_data*` so the
 /// cellular modem transitions RRC Idle -> Connected immediately when failover
 /// begins, before user TCP SYNs hit the link.

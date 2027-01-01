@@ -4,10 +4,9 @@ Upstream dual-WAN routers (such as an Alta Route10 or Linux edge gateway) can sc
 
 ---
 
-## V7 downstream observations (proposed, not served)
+## V7 downstream observations (`GET /api/v1/assurance/router` & `POST /api/v1/assurance/observations`)
 
-Only the in-memory model exists. Neither endpoint is registered. Existing
-tokens, SSH commands and role hints do not submit observations.
+> **Implementation status (M4 verified):** `GET /api/v1/assurance/router` (`read`/`rw`/`reporter`) and `POST /api/v1/assurance/observations` (`TokenKind::Reporter` only) are live and integrated with `GET /api/v1/assurance` and `GET /api/v1/assurance/incidents`. Existing `read`/`rw` tokens, SSH commands, and role hints do not submit observations.
 
 - GET `/api/v1/assurance/router`: return a daemon epoch, generation
   (boot, SIM, bearer, mode), per-family sequence, 60-second refresh

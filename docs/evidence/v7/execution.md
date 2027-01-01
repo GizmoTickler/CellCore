@@ -1,5 +1,24 @@
 # CellCore 7.0 execution journal
 
+## 2027-01-01 | M4 — Shadow Policy, Route10 Integration & Standalone Controller (`V7-07`, `V7-08`, `V7-09` on `integ/v7`)
+
+- **Implemented (`integ/v7`):**
+  - **`V7-07` Shadow Shaping Policy (`crates/cellcore-model/src/policy.rs`, `crates/cellcored/src/dataplane/ul_shaper.rs`):** Implemented `#![no_std]` `PolicyMode` (`Observe` default, `Recommend` shadow-only, `Assist` gated on explicit consent + sole ownership + known standby role + durable baseline + Route10 ownership proof + `<= 10%` reduction / `30m` cooldown / `3/day` limits, `Autonomous` permanently disabled in 7.0), `PolicyProposal`, `PolicyDenial`, `PolicyDecision`, `PairedComparison` (`>= 20%` p95 latency gain, `<= 10%` goodput loss, zero reachability loss), and `ShadowTrialHarness`. Wired passive shadow evaluation (`ShadowPolicyStatus`) into `ul_shaper.rs` and `GET /api/v1/dataplane/shaper` (`runtime.shadowPolicy`) with zero silent or autonomous shaper writes (`allowedToWrite` always `false`).
+  - **`V7-08` Route10 Downstream Contract & Diagnosis/Router Wiring (`tokens.rs`, `secroutes.rs`, `obs/{api,failover}.rs`, `dataplane/evidence.rs`, `assurance/mod.rs`, `http_tests.rs`):** Added `TokenKind::Reporter` (`REPORTER_ONLY_MUTATE` = `["/api/v1/assurance/observations"]`, `READ_ALLOW` includes `GET /api/v1/assurance/router`, without widening `Read` or `Rw` permissions). Implemented `GET /api/v1/assurance/router` (`refreshIntervalMs: 60000`, `maxTtlMs: 180000`) and `POST /api/v1/assurance/observations` with auth-bound reporter identity, strict `#[serde(deny_unknown_fields)]` JSON parsing, fiber/stale/out-of-order/invalid-owner rejection, monotonic expiry, revocation discard, generation rotation, downstream `incidents::Reducer`, and `diagnosis` serialization on `GET /api/v1/assurance/incidents`. Added `MACHINE_ONLY_ROUTES` exemption for `POST /api/v1/assurance/observations` in `scripts/audit-parity.mjs` and generic upstream router parity in `src/lib/api/diagnostics.ts` (`getAssuranceRouter`) + `src/pages/vault/AdminAuditPanel.tsx`.
+  - **`V7-09` Standalone Host Controller (`crates/cellcore-controller/*`, `Cargo.toml`, `Cargo.lock`):** Added independent `cellcore-controller` workspace member with `migrations/001.sql` (`STRICT` tables, `PRAGMA foreign_keys = ON` guard, `ON CONFLICT DO NOTHING` + `BEFORE UPDATE` abort trigger), `tests/storage.sh`, and pure-std `ControllerStore` offline simulation (`100` devices x `1h` + `24h` disconnect gap, bounded RAM queue, backoff with jitter, per-device cert fingerprint rotation/revocation, viewer/admin isolation, no PII). Verified `cargo tree --locked -p cellcored` excludes `cellcore-controller` and `sqlite`.
+- **Verification (`CARGO_TARGET_DIR=/scratch/cellcore-v7/target`, `6.2.1-1`):**
+  - `cargo clippy --workspace --all-targets --locked -- -D warnings`: exit `0`.
+  - `cargo test --workspace --locked v7_07_`: exit `0` (`3` `cellcore-model` + `1` `cellcored` = `4` passed).
+  - `cargo test --workspace --locked v7_08_`: exit `0` (`3` `cellcored` passed).
+  - `cargo test --workspace --locked v7_09_`: exit `0` (`3` `cellcore-controller` passed).
+  - `cargo test --workspace --locked http::contract_tests::`: exit `0` (`29` passed).
+  - `cargo test --workspace --locked every_declared_route_follows_the_token_type_rules`: exit `0` (`1` passed).
+  - `cargo test --workspace --locked`: exit `0` (`3` `cellcore-controller` + `42` `cellcore-model` + `6` `cellcore-replay` unit + `4` `replay_suite` + `1,175` `cellcored` = `1,230` passed, `0` failed, `8` existing ignores).
+  - `cargo tree --locked -p cellcored`: verified zero `cellcore-controller` or `sqlite` dependencies.
+  - `cargo build --release --target aarch64-unknown-linux-musl --locked -p cellcored`: exit `0`, `11,037,944` bytes (`<= 12,582,912`, `1,544,968` B headroom), SHA-256 `034802f7b781995da8170985b2f381a1e68dd25f5d5459e64a1a146c3cda49a7`.
+  - `npm test && npm run build && bash scripts/tests/test-v7-baseline.sh --strict`: exit `0` (`93/93` frontend tests, `audit-parity OK` `198` tuples, staged `/www` `422,141` bytes `<= 655,360`, zero `.map`).
+  - `scripts/ci/check-shell.sh && scripts/ci/check-versions.sh && scripts/ci/check-stale-names.sh`: exit `0` (`6.2.1-1`).
+
 ## 2027-01-01 | M2+M3 Integration Merge (`V7-02`, `V7-04`, `V7-05`, `V7-06` on `integ/v7`)
 
 - **Merged & Integrated:**

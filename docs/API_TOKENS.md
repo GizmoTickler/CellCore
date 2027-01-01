@@ -1,6 +1,6 @@
 # Scoped API Tokens & TOTP Step-Up MFA
 
-CellCore provides two default-deny Bearer token tiers for automation and Prometheus scraping (`crates/cellcored/src/tokens.rs`), paired with interactive browser-session isolation and optional RFC 6238 **TOTP step-up MFA** (`crates/cellcored/src/totp.rs`).
+CellCore provides three default-deny Bearer token tiers for automation, Prometheus scraping, and paired upstream router observations (`crates/cellcored/src/tokens.rs`), paired with interactive browser-session isolation and optional RFC 6238 **TOTP step-up MFA** (`crates/cellcored/src/totp.rs`).
 
 ---
 
@@ -28,7 +28,8 @@ Every HTTP route in `cellcored` must be explicitly classified in `tokens.rs` —
 | Tier | Allowed | Denied |
 |---|---|---|
 | `read` (monitoring) | Only `GET` routes in `READ_ALLOW`: `/api/v1/metrics`, RF/modem telemetry, proactive PHY capacity (`/api/v1/dataplane/phy-capacity` + SSE stream), bootstrap (MSISDN masked), `cellular/capabilities` (IMEI masked), `cellular/tower-finder` (no `home`, `gnssOrigin`, `activeTarget`, or coordinates in `cellmapperUrl`), `network/lan` (no ARP clients, `tailscale.loginUrl` null), failover, cellular/dataplane/shaper/CLAT/slices/VPN status, keep-or-revert trial status, and safe-mode status | All mutations (`POST`/`PUT`/`DELETE`), `/api/v1/ws` WebSocket, and `READ_DENY`: audit log, events, `/api/v1/modem/secrets`, SMS, USSD, eSIM ICCIDs, GNSS coordinates, logs, processes, DHCP leases, LAN client inventory, APN credentials, OTA, ACME, notifications, and `?identifiers=1` backup export |
-| `rw` (operations) | Every `GET` a browser session can call (except `SESSION_ONLY`), plus operational mutations in `RW_MUTATE`: radio bands/mode/cell-lock/MBN/tuning/scan/align, trial confirm/cancel, eSIM profile download/enable/disable/nickname/delete, GNSS, USSD, SMS, LAN/DHCPv4/IPPT, `table inet cellcore` firewall, UL shaper, 464XLAT CLAT, Multi-PDN slices, ConfigFS USB3 mode, non-dangerous AT commands, speedtest, LinkWatch, ACME config/issue, notifications, config-backup preview/apply, safe-mode exit, and reboot | `SESSION_ONLY` and `SESSION_ONLY_MUTATE` routes below, plus `/api/v1/ws` |
+| `rw` (operations) | Every `GET` a browser session can call (except `SESSION_ONLY`), plus operational mutations in `RW_MUTATE`: radio bands/mode/cell-lock/MBN/tuning/scan/align, trial confirm/cancel, eSIM profile download/enable/disable/nickname/delete, GNSS, USSD, SMS, LAN/DHCPv4/IPPT, `table inet cellcore` firewall, UL shaper, 464XLAT CLAT, Multi-PDN slices, ConfigFS USB3 mode, non-dangerous AT commands, speedtest, LinkWatch, ACME config/issue, notifications, config-backup preview/apply, safe-mode exit, and reboot | `SESSION_ONLY`, `SESSION_ONLY_MUTATE`, and `REPORTER_ONLY_MUTATE` (`/api/v1/assurance/observations`) routes, plus `/api/v1/ws` |
+| `reporter` (upstream router) | Only `GET /api/v1/assurance/router` and `POST /api/v1/assurance/observations` (paired upstream router downstream observation reports) | All other `GET`s, all other mutations, and `/api/v1/ws` |
 
 ---
 

@@ -9,12 +9,17 @@ mod runner;
 use crate::{
     admin::{ok, server},
     dataplane,
+    dataplane::ul_shaper::{RouterSnapshot, router_snapshot, sync_router_reporter_token},
+    http::HttpCtx,
     state::mono_ms,
 };
-use axum::{extract::Query, response::Response};
+use axum::{
+    extract::{Query, State},
+    response::Response,
+};
 use cellcore_model::{
     Family, Generation, Vantage, Verdict,
-    incidents::{Change, History},
+    incidents::{Change, History, Service},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -26,6 +31,10 @@ static EPOCH: LazyLock<Option<String>> = LazyLock::new(|| {
     getrandom::getrandom(&mut bytes).ok()?;
     Some(format!("{:032x}", u128::from_le_bytes(bytes)))
 });
+
+pub(crate) fn current_epoch() -> Option<&'static str> {
+    EPOCH.as_deref()
+}
 
 fn family(f: Family) -> &'static str {
     match f {
@@ -46,25 +55,47 @@ fn change(c: Change) -> &'static str {
     }
 }
 
-fn paths_snapshot(
+fn vantage_str(v: Vantage) -> &'static str {
+    match v {
+        Vantage::Gateway => "gateway",
+        Vantage::Downstream => "downstream",
+    }
+}
+
+fn service_str(s: Service) -> &'static str {
+    match s {
+        Service::Transport => "transport",
+        Service::Dns => "dns",
+        Service::Tcp => "tcp",
+        Service::Tls => "tls",
+        Service::Http => "http",
+    }
+}
+
+fn paths_snapshot_with_router(
     epoch: &str,
     native: bool,
     views: [(crate::dataplane::WanEvidence, Generation); 4],
+    router: Option<&RouterSnapshot>,
 ) -> Value {
     let paths = views.map(|(v, g)| {
-        let vantage = match v.vantage {
-            Vantage::Gateway => "gateway",
-            Vantage::Downstream => "downstream",
-        };
+        let vantage = vantage_str(v.vantage);
+        let downstream_reason = router.map(|r| match v.family {
+            Family::V4 => r.v4.unverified_reason,
+            Family::V6 => r.v6.unverified_reason,
+        });
         let (verdict, reason) = match v.verdict {
             _ if !native => ("unsupported", "native_inactive"),
             Verdict::Disconnected => ("disconnected", "no_bearer"),
             Verdict::Unsupported => ("unsupported", "passthrough"),
-            Verdict::Unverified if v.vantage == Vantage::Downstream => {
-                ("unverified", "no_router_evidence")
-            }
+            Verdict::Unverified if v.vantage == Vantage::Downstream => (
+                "unverified",
+                downstream_reason.unwrap_or("no_router_evidence"),
+            ),
             Verdict::Unverified => ("unverified", "no_observation"),
             Verdict::Stale => ("stale", "expired"),
+            Verdict::Verified if v.vantage == Vantage::Downstream => ("verified", "router_pass"),
+            Verdict::Failed if v.vantage == Vantage::Downstream => ("failed", "router_fail"),
             Verdict::Verified => ("verified", "transport_pass"),
             Verdict::Failed => ("failed", "transport_fail"),
         };
@@ -79,18 +110,53 @@ fn paths_snapshot(
     json!({"schemaVersion":1, "epoch":epoch, "coverage":if native { "gateway_transport" } else { "none" }, "paths":paths})
 }
 
-pub(crate) async fn paths() -> Response {
+#[cfg(test)]
+fn paths_snapshot(
+    epoch: &str,
+    native: bool,
+    views: [(crate::dataplane::WanEvidence, Generation); 4],
+) -> Value {
+    paths_snapshot_with_router(epoch, native, views, None)
+}
+
+pub(crate) async fn paths(State(ctx): State<HttpCtx>) -> Response {
     let Some(epoch) = EPOCH.as_deref() else {
         return server("Assurance epoch unavailable");
     };
+    sync_router_reporter_token(|id| ctx.app.tokens.is_active(id));
     let (native, views) = dataplane::assurance_paths();
-    ok(paths_snapshot(epoch, native, views))
+    let r_snap = router_snapshot();
+    ok(paths_snapshot_with_router(epoch, native, views, Some(&r_snap)))
 }
 
 #[derive(Deserialize, Default)]
 pub(crate) struct Page {
     after: Option<u64>,
     epoch: Option<String>,
+}
+
+fn diagnosis_json(s: &cellcore_model::incidents::Summary, now: u64) -> Value {
+    let diag = s.diagnosis_at(now);
+    let ranked: Vec<Value> = diag
+        .candidates()
+        .map(|c| {
+            let support: Vec<u64> = c.supporting_ids.into_iter().filter(|&id| id != 0).collect();
+            json!({
+                "cause": c.cause.as_str(),
+                "confidence": c.confidence.as_str(),
+                "supportingIds": support,
+                "contraryId": c.contrary_id,
+                "nextCheck": c.next_check,
+            })
+        })
+        .collect();
+    json!({
+        "ruleVersion": diag.rule_version,
+        "primaryAtOpen": diag.primary_at_open.as_str(),
+        "rankedAtOpen": ranked,
+        "vetoCfunAtOpen": diag.veto_cfun_at_open,
+        "expiresInMs": diag.expires_in_ms,
+    })
 }
 
 fn page(history: &History, q: Page, epoch: &str, now: u64) -> Value {
@@ -105,20 +171,27 @@ fn page(history: &History, q: Page, epoch: &str, now: u64) -> Value {
     let incidents: Vec<_> = history.summaries().map(|s| {
         let state = s.end.map_or("open", |(_, c)| change(c));
         let nearby: Vec<_> = s.nearby_event_ids.into_iter().filter(|id| *id != 0).collect();
+        let reason = match s.key.vantage {
+            Vantage::Downstream => "downstream_failure_streak",
+            Vantage::Gateway => "transport_failure_streak",
+        };
         json!({"id":s.id, "generation":generation(s.key.generation), "family":family(s.key.family),
-            "vantage":"gateway", "service":"transport", "ageMs":now.saturating_sub(s.opened_ms),
+            "vantage":vantage_str(s.key.vantage), "service":service_str(s.key.service),
+            "ageMs":now.saturating_sub(s.opened_ms),
             "endAgeMs":s.end.map(|(at,_)| now.saturating_sub(at)), "state":state,
-            "nearbyEventIds":nearby, "reasonCodes":["transport_failure_streak"]})
+            "nearbyEventIds":nearby, "reasonCodes":[reason],
+            "diagnosis": diagnosis_json(s, now)})
     }).collect();
     json!({"schemaVersion":1, "epoch":epoch, "cursor":cursor, "reset":reset,
         "lostSummaries":history.lost_summaries, "lostTransitions":history.lost_events,
         "incidents":incidents, "transitions":transitions})
 }
 
-pub(crate) async fn incidents(Query(q): Query<Page>) -> Response {
+pub(crate) async fn incidents(State(ctx): State<HttpCtx>, Query(q): Query<Page>) -> Response {
     let Some(epoch) = EPOCH.as_deref() else {
         return server("Assurance epoch unavailable");
     };
+    sync_router_reporter_token(|id| ctx.app.tokens.is_active(id));
     let history = dataplane::assurance_history();
     ok(page(&history, q, epoch, mono_ms()))
 }
@@ -299,5 +372,45 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Relaxed),
             before
         );
+    }
+
+    #[test]
+    fn v7_06_assurance_incidents_serializes_diagnosis_and_expiry() {
+        use cellcore_model::diagnosis::{
+            DiagnosisScope, MAX_SIGNAL_AGE_MS, OpeningSnapshot, Signal, SignalKind, diagnose,
+        };
+        let mut h = History::default();
+        let key = Key {
+            generation: Generation {
+                boot_epoch: 1,
+                sim: 1,
+                bearer: 1,
+                mode: 1,
+            },
+            family: Family::V4,
+            vantage: Vantage::Downstream,
+            service: Service::Dns,
+        };
+        let diag = diagnose(&OpeningSnapshot {
+            incident_id: 1,
+            scope: DiagnosisScope::Dns,
+            signals: &[
+                Signal { id: 101, kind: SignalKind::DnsFail, age_ms: 10 },
+                Signal { id: 102, kind: SignalKind::GatewayTransportOk, age_ms: 10 },
+            ],
+            validity_ms: MAX_SIGNAL_AGE_MS,
+        });
+        h.record_with_diagnosis(key, 1_000, Change::Opened, [101, 102, 0, 0], &diag)
+            .unwrap();
+        let resp = page(&h, Page::default(), "ep-1", 6_000);
+        let inc = &resp["incidents"][0];
+        assert_eq!(inc["vantage"], "downstream");
+        assert_eq!(inc["service"], "dns");
+        assert_eq!(inc["diagnosis"]["ruleVersion"], 1);
+        assert_eq!(inc["diagnosis"]["primaryAtOpen"], "dns");
+        assert_eq!(inc["diagnosis"]["vetoCfunAtOpen"], true);
+        assert_eq!(inc["diagnosis"]["expiresInMs"], 25_000);
+        assert_eq!(inc["diagnosis"]["rankedAtOpen"][0]["cause"], "dns");
+        assert_eq!(inc["diagnosis"]["rankedAtOpen"][0]["supportingIds"], json!([101, 102]));
     }
 }

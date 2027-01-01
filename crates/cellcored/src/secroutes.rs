@@ -325,10 +325,10 @@ mod tests {
 
     #[tokio::test]
     async fn every_declared_route_follows_the_token_type_rules() {
-        use crate::tokens::{READ_ALLOW, READ_DENY, RW_MUTATE, SESSION_ONLY, SESSION_ONLY_MUTATE, is_session_only, token_may_access};
+        use crate::tokens::{READ_ALLOW, READ_DENY, REPORTER_ONLY_MUTATE, RW_MUTATE, SESSION_ONLY, SESSION_ONLY_MUTATE, is_session_only, token_may_access};
         let routes = declared_routes();
         assert!(routes.len() > 80, "route scan found only {}", routes.len());
-        for must in ["/api/v1/metrics", "/api/v1/notify", "/api/v1/failover/config", "/api/v1/cellular/capabilities", "/api/v1/dataplane/firewall", "/api/v1/dataplane/lan", "/api/v1/admin/access", "/api/v1/modem/at", "/api/v1/system/config-backup/apply", "/api/v1/security/tokens/{id}", "/api/v1/system/password", "/api/v1/vpn/warp", "/api/v1/vpn/warp/teams", "/api/v1/vpn/warp/policy", "/api/v1/vpn/tailscale/settings", "/api/v1/vpn/packages"] {
+        for must in ["/api/v1/metrics", "/api/v1/assurance/router", "/api/v1/assurance/observations", "/api/v1/notify", "/api/v1/failover/config", "/api/v1/cellular/capabilities", "/api/v1/dataplane/firewall", "/api/v1/dataplane/lan", "/api/v1/admin/access", "/api/v1/modem/at", "/api/v1/system/config-backup/apply", "/api/v1/security/tokens/{id}", "/api/v1/system/password", "/api/v1/vpn/warp", "/api/v1/vpn/warp/teams", "/api/v1/vpn/warp/policy", "/api/v1/vpn/tailscale/settings", "/api/v1/vpn/packages"] {
             assert!(routes.iter().any(|(_, p)| p == must), "scan missed {must}");
         }
         let is_get = |p: &str| routes.iter().any(|(m, rp)| *m == Method::GET && rp == p);
@@ -337,7 +337,7 @@ mod tests {
         for p in READ_ALLOW.iter().chain(READ_DENY) {
             assert!(is_get(p), "{p} is listed for read tokens but is not a real GET route");
         }
-        for p in RW_MUTATE.iter().chain(SESSION_ONLY_MUTATE) {
+        for p in RW_MUTATE.iter().chain(SESSION_ONLY_MUTATE).chain(REPORTER_ONLY_MUTATE) {
             assert!(is_mut(p), "{p} is listed as a mutation but no such route exists");
         }
         for p in SESSION_ONLY {
@@ -355,30 +355,37 @@ mod tests {
             let classes = if get {
                 [hard, READ_ALLOW.contains(&s), READ_DENY.contains(&s)].iter().filter(|x| **x).count()
             } else {
-                [hard, RW_MUTATE.contains(&s), SESSION_ONLY_MUTATE.contains(&s)].iter().filter(|x| **x).count()
+                [hard, RW_MUTATE.contains(&s), SESSION_ONLY_MUTATE.contains(&s), REPORTER_ONLY_MUTATE.contains(&s)].iter().filter(|x| **x).count()
             };
             if classes != 1 {
                 unclassified.push(format!("{m} {p} ({classes} classes)"));
             }
             let rw = token_may_access(TokenKind::Rw, m, p, None).is_ok();
             let read = token_may_access(TokenKind::Read, m, p, None).is_ok();
+            let reporter = token_may_access(TokenKind::Reporter, m, p, None).is_ok();
             assert_eq!(rw, !hard && (get || RW_MUTATE.contains(&s)), "rw {m} {p}");
             assert_eq!(read, get && !hard && READ_ALLOW.contains(&s), "read {m} {p}");
+            assert_eq!(reporter, !hard && ((get && s == "/api/v1/assurance/router") || (*m == Method::POST && REPORTER_ONLY_MUTATE.contains(&s))), "reporter {m} {p}");
         }
         assert!(unclassified.is_empty(), "routes without exactly one token class:\n{}", unclassified.join("\n"));
-        // a route nobody listed is refused for both types
-        for k in [TokenKind::Read, TokenKind::Rw] {
+        // a route nobody listed is refused for all token types (GETs require explicit allowlist for Read & Reporter)
+        for k in [TokenKind::Read, TokenKind::Rw, TokenKind::Reporter] {
             assert!(token_may_access(k, &Method::POST, "/api/v1/some/new/route", None).is_err());
         }
-        assert!(token_may_access(TokenKind::Read, &Method::GET, "/api/v1/some/new/route", None).is_err());
+        for k in [TokenKind::Read, TokenKind::Reporter] {
+            assert!(token_may_access(k, &Method::GET, "/api/v1/some/new/route", None).is_err());
+        }
 
         // and through the real router where it has no side effects: every
         // mutation with a read token, every denylisted GET with a read token,
-        // and the session-only pair with an rw token are refused before any handler
+        // the session-only & reporter-only routes with an rw token, and
+        // everything except the two router endpoints with a reporter token are
+        // refused before any handler
         let t = setup("enum");
         let (_, rd) = t.app.tokens.create("reader", TokenKind::Read, None).unwrap();
         let (_, rw) = t.app.tokens.create("writer", TokenKind::Rw, None).unwrap();
-        let (hr, hw) = (format!("Bearer {rd}"), format!("Bearer {rw}"));
+        let (_, rep) = t.app.tokens.create("reporter", TokenKind::Reporter, None).unwrap();
+        let (hr, hw, hrep) = (format!("Bearer {rd}"), format!("Bearer {rw}"), format!("Bearer {rep}"));
         let mut checked = 0;
         for (m, p) in &protected {
             let uri = p.replace("{id}", "0123456789abcdef");
@@ -392,9 +399,19 @@ mod tests {
                 assert_eq!(s, StatusCode::FORBIDDEN, "rw token reached {m} {p}: {v}");
                 checked += 1;
             }
+            let reporter_allowed = (*m == Method::GET && p == "/api/v1/assurance/router")
+                || (*m == Method::POST && REPORTER_ONLY_MUTATE.contains(&p.as_str()));
+            if !reporter_allowed {
+                let (s, v) = send(&t, m.clone(), &uri, &[("authorization", &hrep)], "{}", PEER).await;
+                assert_eq!(s, StatusCode::FORBIDDEN, "reporter token reached {m} {p}: {v}");
+                checked += 1;
+            }
         }
         assert!(checked > 50, "{checked}");
         assert_eq!(t.app.audit.len(), 0, "refused token requests never reach a handler");
+        // Verify Read and Rw explicitly receive 403 on POST /api/v1/assurance/observations
+        assert_eq!(send(&t, Method::POST, "/api/v1/assurance/observations", &[("authorization", &hr)], "{}", PEER).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(send(&t, Method::POST, "/api/v1/assurance/observations", &[("authorization", &hw)], "{}", PEER).await.0, StatusCode::FORBIDDEN);
         // export with identifiers: read refused, decided on the query too
         let (s, _) = send(&t, Method::GET, "/api/v1/system/config-backup/export?identifiers=1", &[("authorization", &hr)], "", PEER).await;
         assert_eq!(s, StatusCode::FORBIDDEN);

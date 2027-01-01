@@ -5,6 +5,7 @@ pub mod capacity;
 pub mod coordinator;
 pub mod diagnosis;
 pub mod incidents;
+pub mod policy;
 pub mod service_checks;
 
 /// Rotate the boot epoch when the monotonic clock or generation counters reset.

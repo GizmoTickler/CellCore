@@ -76,6 +76,26 @@
 
 ---
 
+## 2.3 M4 Verification Log (`integ/v7`, `V7-07`, `V7-08`, `V7-09`, Version `6.2.1-1`)
+
+| Check Command | Result | Key Metrics / Output |
+|---|---|---|
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS (`0`) | Zero warnings (`cellcore-model` `#![no_std]` + `cellcore-replay` + `cellcore-controller` + `cellcored`) |
+| `cargo test --workspace --locked v7_07_` | PASS (`0`) | `3` `cellcore-model` + `1` `cellcored` = `4` passed, `0` failed |
+| `cargo test --workspace --locked v7_08_` | PASS (`0`) | `3` `cellcored` passed, `0` failed |
+| `cargo test --workspace --locked v7_09_` | PASS (`0`) | `3` `cellcore-controller` passed, `0` failed |
+| `cargo test --workspace --locked http::contract_tests::` | PASS (`0`) | `29` passed, `0` failed |
+| `cargo test --workspace --locked every_declared_route_follows_the_token_type_rules` | PASS (`0`) | `1` passed, `0` failed (`Read`/`Rw` receive `403` on `POST /api/v1/assurance/observations`; `Reporter` scoped to router endpoints only) |
+| `cargo test --locked -p cellcore-controller` | PASS (`0`) | `3` passed, `0` failed |
+| `cargo test --workspace --locked` | PASS (`0`) | `3` `cellcore-controller` + `42` `cellcore-model` + `6` `cellcore-replay` unit + `4` `replay_suite` + `1,175` `cellcored` = `1,230` passed, `0` failed, `8` existing ignores |
+| `cargo tree --locked -p cellcored` | PASS (`0`) | Confirmed zero `cellcore-controller` or `sqlite` dependencies in `cellcored` |
+| `cargo build --release --target aarch64-unknown-linux-musl --locked -p cellcored` | PASS (`0`) | Static stripped ELF64 AArch64 (`11,037,944` bytes, SHA-256 `034802f7b781995da8170985b2f381a1e68dd25f5d5459e64a1a146c3cda49a7`) |
+| `npm test && npm run build && bash scripts/tests/test-v7-baseline.sh --strict` | PASS (`0`) | `93/93` frontend tests, `audit-parity OK` (`198` tuples, `204` exports, `202` files `<= 500 LOC`), `cellcored: 11037944 bytes`, `staged /www: 422141 bytes` |
+| `scripts/ci/check-shell.sh && scripts/ci/check-versions.sh && scripts/ci/check-stale-names.sh` | PASS (`0`) | `13` bash + `7` sh syntax OK, `versions agree: 6.2.1-1`, `13 allowlisted files, nothing new` |
+| `bash crates/cellcore-controller/tests/storage.sh` | PENDING (`sqlite3` absent on host) | Syntax verified (`bash -n` exit `0`); live `sqlite3` CLI run queued for CI / `gcp-burst` |
+
+---
+
 ## 3. Milestone Sign-Off Tracker
 
 | Milestone | Scope | Status | Verification Summary |
@@ -84,6 +104,6 @@
 | **M1** | Service State & Assurance Hardening (`V7-01`, `V7-03`) | PASS (host gates) | `expiresInMs`, prepaid checkpoint reread, displaced-dir `FileJournal` verify, smaller TLS lease bounds; `1,177` Rust + `93` JS + `32/32` budget + musl `10,910,344` B. |
 | **M2** | Production Recovery Coordinator & Safety (`V7-02`) | PASS (host gates) | Merged `wip/v7-m2-coordinator`; wired `cellcore-model::coordinator`; `test_route10_reply.py` PASS; `1,170` `cellcored` + musl `11,003,352` B. |
 | **M3** | Deterministic Replay, Capacity & Diagnosis (`V7-04..06`) | PASS (host gates) | Merged `wip/v7-m3-replay`; `39` `cellcore-model` + `10` `cellcore-replay`; `check` (9 pairs byte-identical), `score`, `diagnose` (`top3Accuracy: 1.0`) PASS. |
-| **M4** | Shadow Policy, Route10 & Controller (`V7-07..09`) | PENDING | — |
+| **M4** | Shadow Policy, Route10 & Controller (`V7-07..09`) | PASS (host gates) | `policy.rs` + `ul_shaper.rs` shadow evaluation, `TokenKind::Reporter` + router endpoints, `diagnosis` in incidents, `cellcore-controller` (`1,230` Rust + `93` JS + musl `11,037,944` B; `sqlite3` CLI `storage.sh` queued for CI/`gcp-burst`). |
 | **M5** | Orbital Glass Studio UI & Playwright (`V7-10`) | PENDING | — |
 | **M6** | Hardware Qualification & `7.0.0-1` RC (`V7-11`) | PENDING | — |

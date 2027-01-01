@@ -4,7 +4,7 @@ CellCore is designed for remote carrier-edge deployments where a bad RF lock, fi
 
 ## V7 shadow shaping policy
 
-> **Implementation status (M0 baseline):** Planned for V7-07 reconstruction (M4). `policy.rs` and shadow shaping review are not yet present in `cellcore-model` or `cellcored`.
+> **Implementation status (M4 verified):** `crates/cellcore-model/src/policy.rs` (`#![no_std]` `PolicyMode`, `PolicyProposal`, `PolicyDenial`, `PolicyDecision`, `ShadowTrialHarness`, `evaluate_shaping_policy()`, `evaluate_paired_window()`) is live and shadow policy status is exposed on `GET /api/v1/dataplane/shaper` (`runtime.shadowPolicy`) with zero silent or autonomous shaper writes (`allowedToWrite` stays `false`; `Autonomous` remains permanently disabled in 7.0).
 
 The model reviews local uplink proposals without an executor or writer.
 Observe is the default. Recommend can only describe a proposal; Assist

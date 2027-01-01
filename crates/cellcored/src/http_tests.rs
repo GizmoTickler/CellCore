@@ -1182,3 +1182,254 @@ async fn tls_handshakes_are_bounded_globally_and_per_address() {
     drop((_a2, _b1, _c1));
     assert!(t.hs_per_ip.lock().unwrap().is_empty());
 }
+
+static V7_08_CACHE_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+struct ResetEvidenceCache;
+impl Drop for ResetEvidenceCache {
+    fn drop(&mut self) {
+        crate::dataplane::ul_shaper::reset_cache_for_tests();
+    }
+}
+
+#[tokio::test]
+async fn v7_08_mock_router_fiber_healthy_cellular_v4_failed_reconnect_and_revocation() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+    let _lock = V7_08_CACHE_LOCK.lock().await;
+    let _reset = ResetEvidenceCache;
+    crate::dataplane::ul_shaper::reset_cache_for_tests();
+    crate::dataplane::ul_shaper::set_test_native_state(true, true, true, true);
+
+    let dir = web_root("v7_08_router");
+    let ctx = HttpCtx::for_tests(&dir);
+    let app = ctx.app.clone();
+    let (_, read_tok) = app.tokens.create("mon", crate::tokens::TokenKind::Read, None).unwrap();
+    let (_, rw_tok) = app.tokens.create("ops", crate::tokens::TokenKind::Rw, None).unwrap();
+    let (rep_info, rep_tok) = app
+        .tokens
+        .create("upstream-router", crate::tokens::TokenKind::Reporter, None)
+        .unwrap();
+    let (rep2_info, rep2_tok) = app
+        .tokens
+        .create("upstream-router-2", crate::tokens::TokenKind::Reporter, None)
+        .unwrap();
+
+    let auth_read = format!("Bearer {read_tok}");
+    let auth_rw = format!("Bearer {rw_tok}");
+    let auth_rep = format!("Bearer {rep_tok}");
+    let auth_rep2 = format!("Bearer {rep2_tok}");
+    let router = build_router(ctx);
+
+    // 1. Poll GET /api/v1/assurance/router with Reporter token to obtain epoch + generation.
+    let r = send(&router, Method::GET, "/api/v1/assurance/router", &[("authorization", &auth_rep)], "").await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let r_body = json(r).await;
+    let epoch = r_body["epoch"].as_str().unwrap().to_string();
+    assert_eq!(r_body["refreshIntervalMs"], 60_000);
+    assert_eq!(r_body["maxTtlMs"], 180_000);
+    let v4_gen = r_body["families"]["v4"]["generation"].clone();
+    let v6_gen = r_body["families"]["v6"]["generation"].clone();
+
+    // 2. Read and Rw tokens receive 403 on POST /api/v1/assurance/observations.
+    let v4_fail_payload = serde_json::json!({
+        "epoch": epoch,
+        "generation": v4_gen,
+        "sequence": 1,
+        "family": "v4",
+        "vantage": "downstream",
+        "path": "cellular",
+        "ageMs": 500,
+        "ttlMs": 60000,
+        "owner": "router",
+        "passed": false
+    })
+    .to_string();
+    assert_eq!(
+        send(&router, Method::POST, "/api/v1/assurance/observations", &[("authorization", &auth_read)], &v4_fail_payload)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send(&router, Method::POST, "/api/v1/assurance/observations", &[("authorization", &auth_rw)], &v4_fail_payload)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 3. Reject fiber observations, extra/unknown fields, and invalid owners.
+    let fiber_payload = serde_json::json!({
+        "epoch": epoch,
+        "generation": v4_gen,
+        "sequence": 1,
+        "family": "v4",
+        "vantage": "downstream",
+        "path": "fiber",
+        "ageMs": 500,
+        "ttlMs": 60000,
+        "owner": "router",
+        "passed": true
+    })
+    .to_string();
+    assert_eq!(
+        send(&router, Method::POST, "/api/v1/assurance/observations", &[("authorization", &auth_rep)], &fiber_payload)
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let extra_field_payload = serde_json::json!({
+        "epoch": epoch,
+        "generation": v4_gen,
+        "sequence": 1,
+        "family": "v4",
+        "vantage": "downstream",
+        "path": "cellular",
+        "ageMs": 500,
+        "ttlMs": 60000,
+        "owner": "router",
+        "passed": true,
+        "reporterId": "spoofed",
+        "destination": "1.1.1.1"
+    })
+    .to_string();
+    assert_eq!(
+        send(&router, Method::POST, "/api/v1/assurance/observations", &[("authorization", &auth_rep)], &extra_field_payload)
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let bad_owner_payload = serde_json::json!({
+        "epoch": epoch,
+        "generation": v4_gen,
+        "sequence": 1,
+        "family": "v4",
+        "vantage": "downstream",
+        "path": "cellular",
+        "ageMs": 500,
+        "ttlMs": 60000,
+        "owner": "modem",
+        "passed": true
+    })
+    .to_string();
+    assert_eq!(
+        send(&router, Method::POST, "/api/v1/assurance/observations", &[("authorization", &auth_rep)], &bad_owner_payload)
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // 4. Mock router reports cellular IPv4 failed (even though fiber may be healthy) & IPv6 passed.
+    let resp4 = send(&router, Method::POST, "/api/v1/assurance/observations", &[("authorization", &auth_rep)], &v4_fail_payload).await;
+    assert_eq!(resp4.status(), StatusCode::OK);
+    let v6_ok_payload = serde_json::json!({
+        "epoch": epoch,
+        "generation": v6_gen,
+        "sequence": 1,
+        "family": "v6",
+        "vantage": "downstream",
+        "path": "cellular",
+        "ageMs": 400,
+        "ttlMs": 60000,
+        "owner": "router",
+        "passed": true
+    })
+    .to_string();
+    let resp6 = send(&router, Method::POST, "/api/v1/assurance/observations", &[("authorization", &auth_rep)], &v6_ok_payload).await;
+    assert_eq!(resp6.status(), StatusCode::OK);
+
+    // Verify GET /api/v1/assurance reflects downstream v4 failed & downstream v6 verified while gateway v4 is unsupported (passthrough).
+    let assurance = json(send(&router, Method::GET, "/api/v1/assurance", &[("authorization", &auth_read)], "").await).await;
+    let paths = assurance["paths"].as_array().unwrap();
+    let v4_gw = paths.iter().find(|p| p["family"] == "v4" && p["vantage"] == "gateway").unwrap();
+    let v4_ds = paths.iter().find(|p| p["family"] == "v4" && p["vantage"] == "downstream").unwrap();
+    let v6_ds = paths.iter().find(|p| p["family"] == "v6" && p["vantage"] == "downstream").unwrap();
+    assert_eq!(v4_gw["verdict"], "unsupported");
+    assert_eq!(v4_ds["verdict"], "failed");
+    assert_eq!(v6_ds["verdict"], "verified");
+    assert!(v4_ds["expiresInMs"].as_u64().unwrap() > 0);
+
+    // Duplicate / out-of-order sequence rejected (409).
+    assert_eq!(
+        send(&router, Method::POST, "/api/v1/assurance/observations", &[("authorization", &auth_rep)], &v4_fail_payload)
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    // Conflicting second reporter token rejected while first reporter is bound.
+    let conflict_payload = serde_json::json!({
+        "epoch": epoch,
+        "generation": v4_gen,
+        "sequence": 2,
+        "family": "v4",
+        "vantage": "downstream",
+        "path": "cellular",
+        "ageMs": 200,
+        "ttlMs": 60000,
+        "owner": "router",
+        "passed": true
+    })
+    .to_string();
+    assert_eq!(
+        send(&router, Method::POST, "/api/v1/assurance/observations", &[("authorization", &auth_rep2)], &conflict_payload)
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+
+    // 5. Simulate bearer reconnect on v4: generation advances, old sequence/generation rejected, fresh sequence=1 accepted.
+    crate::dataplane::ul_shaper::set_test_native_state(true, true, false, true);
+    crate::dataplane::ul_shaper::set_test_native_state(true, true, true, true);
+    assert_eq!(
+        send(&router, Method::POST, "/api/v1/assurance/observations", &[("authorization", &auth_rep)], &conflict_payload)
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let r2 = json(send(&router, Method::GET, "/api/v1/assurance/router", &[("authorization", &auth_rep)], "").await).await;
+    let new_v4_gen = r2["families"]["v4"]["generation"].clone();
+    assert_ne!(new_v4_gen, v4_gen);
+    let reconnected_ok = serde_json::json!({
+        "epoch": epoch,
+        "generation": new_v4_gen,
+        "sequence": 1,
+        "family": "v4",
+        "vantage": "downstream",
+        "path": "cellular",
+        "ageMs": 100,
+        "ttlMs": 60000,
+        "owner": "router",
+        "passed": true
+    })
+    .to_string();
+    assert_eq!(
+        send(&router, Method::POST, "/api/v1/assurance/observations", &[("authorization", &auth_rep)], &reconnected_ok)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    // 6. Revoking reporter token discards both slots and allows replacement reporter token to bind.
+    app.tokens.revoke(&rep_info.id).unwrap();
+    let after_revoke = json(send(&router, Method::GET, "/api/v1/assurance/router", &[("authorization", &auth_read)], "").await).await;
+    assert_eq!(after_revoke["reporterBound"], false);
+    assert_eq!(after_revoke["families"]["v4"]["verdict"], "unverified");
+    assert_eq!(after_revoke["families"]["v6"]["verdict"], "unverified");
+    assert_eq!(
+        send(&router, Method::POST, "/api/v1/assurance/observations", &[("authorization", &auth_rep)], &reconnected_ok)
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        send(&router, Method::POST, "/api/v1/assurance/observations", &[("authorization", &auth_rep2)], &reconnected_ok)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    app.tokens.revoke(&rep2_info.id).unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    })
+    .await
+    .expect("v7_08 mock router test timed out");
+}

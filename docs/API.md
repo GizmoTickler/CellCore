@@ -49,7 +49,7 @@ null and `qualifiedSamples` stays zero. The PHY ceiling is not substituted.
 
 ## Assurance snapshots (7.x)
 
-> **Implementation status (M1 verified):** `GET /api/v1/assurance` (including `expiresInMs`) and `GET /api/v1/assurance/incidents` are live for gateway transport observations (`READ_ALLOW`), and `cellcore-model::service_checks::Ledger` enforces prepaid checkpoint reread without extra writes. Incident `diagnosis` remains planned for M3/M4. The filesystem budget adapter, schedule dispatch, and one-shot service runner remain `#[cfg(test)]`-only.
+> **Implementation status (M4 verified):** `GET /api/v1/assurance` (including `expiresInMs` and downstream router verdicts), `GET /api/v1/assurance/incidents` (including opening `diagnosis`), `GET /api/v1/assurance/router`, and `POST /api/v1/assurance/observations` (`TokenKind::Reporter` only) are live, and `cellcore-model::service_checks::Ledger` enforces prepaid checkpoint reread without extra writes. The filesystem budget adapter, schedule dispatch, and one-shot service runner remain `#[cfg(test)]`-only.
 
 Both GETs require authentication and accept a read token. They return
 `schemaVersion: 1` and a daemon-lifetime opaque `epoch`. Neither schedules

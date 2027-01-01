@@ -202,6 +202,8 @@ pub const RW_MUTATE: &[&str] = &[
     "/api/v1/vpn/cloudflared/remove",
 ];
 
+pub const REPORTER_ONLY_MUTATE: &[&str] = &["/api/v1/assurance/observations"];
+
 /// Every GET a `read` token may make: status and telemetry for monitoring
 /// (Prometheus `/api/v1/metrics`, bootstrap, failover, cellular, dataplane
 /// and VPN status). Shared payloads are redacted for read tokens by their
@@ -212,6 +214,7 @@ pub const READ_ALLOW: &[&str] = &[
     "/api/v1/metrics",
     "/api/v1/assurance",
     "/api/v1/assurance/incidents",
+    "/api/v1/assurance/router",
     "/api/v1/bootstrap",
     "/api/v1/overview/pulse",
     "/api/v1/failover",
@@ -303,6 +306,9 @@ pub enum TokenKind {
     Read,
     /// Operations: reads plus the mutations in [`RW_MUTATE`].
     Rw,
+    /// Paired downstream router observer: may only read `/api/v1/assurance/router`
+    /// and post `/api/v1/assurance/observations`.
+    Reporter,
 }
 
 impl TokenKind {
@@ -310,12 +316,13 @@ impl TokenKind {
         match self {
             TokenKind::Read => "read",
             TokenKind::Rw => "rw",
+            TokenKind::Reporter => "reporter",
         }
     }
 }
 
 /// Whether a token of `kind` may call `method route` (route = matched template).
-/// Default deny: an unlisted route is refused for both types.
+/// Default deny: an unlisted route is refused for every token type.
 pub fn token_may_access(kind: TokenKind, method: &Method, route: &str, _query: Option<&str>) -> Result<(), &'static str> {
     if is_session_only(route) {
         return Err("This route requires an interactive login session (credentials and root access are not available to API tokens)");
@@ -328,6 +335,8 @@ pub fn token_may_access(kind: TokenKind, method: &Method, route: &str, _query: O
         TokenKind::Rw => {
             if reading || RW_MUTATE.contains(&route) {
                 Ok(())
+            } else if REPORTER_ONLY_MUTATE.contains(&route) {
+                Err("Downstream assurance observations require a paired reporter token")
             } else if SESSION_ONLY_MUTATE.contains(&route) {
                 Err("This change requires an interactive login session (it controls credentials or runs code as root)")
             } else {
@@ -345,6 +354,15 @@ pub fn token_may_access(kind: TokenKind, method: &Method, route: &str, _query: O
                 return Err("This route is not available to read-only tokens");
             }
             Ok(())
+        }
+        TokenKind::Reporter => {
+            if (reading && route == "/api/v1/assurance/router")
+                || (*method == Method::POST && REPORTER_ONLY_MUTATE.contains(&route))
+            {
+                Ok(())
+            } else {
+                Err("Reporter tokens may only read /api/v1/assurance/router and post /api/v1/assurance/observations")
+            }
         }
     }
 }
@@ -714,6 +732,7 @@ impl TokenStore {
             let _ = crate::state::atomic_write_tmpfs(Path::new(&tmp_p), &json, 0o600);
         }
         self.revocations.send_modify(|n| *n = n.wrapping_add(1));
+        crate::dataplane::ul_shaper::invalidate_router_reporter(id);
         Ok(Some(removed_name))
     }
 
@@ -1264,5 +1283,35 @@ mod tests {
         assert!(st.list()[0].last_used_at.is_none());
         lock(&st.inner).tokens[0].expires_at = Some(now_secs() - 1);
         assert!(!st.is_active(&info.id));
+    }
+
+    #[test]
+    fn v7_08_reporter_token_scope_is_minimal_and_does_not_widen_read_or_rw() {
+        let rep = TokenKind::Reporter;
+        assert!(token_may_access(rep, &Method::GET, "/api/v1/assurance/router", None).is_ok());
+        assert!(token_may_access(rep, &Method::POST, "/api/v1/assurance/observations", None).is_ok());
+        for (m, p) in [
+            (Method::GET, "/api/v1/assurance"),
+            (Method::GET, "/api/v1/assurance/incidents"),
+            (Method::GET, "/api/v1/bootstrap"),
+            (Method::GET, "/api/v1/metrics"),
+            (Method::GET, "/api/v1/failover"),
+            (Method::POST, "/api/v1/failover/role"),
+            (Method::POST, "/api/v1/failover/recovery"),
+            (Method::POST, "/api/v1/modem/at"),
+            (Method::GET, "/api/v1/security/tokens"),
+            (Method::POST, "/api/v1/security/tokens"),
+        ] {
+            assert!(
+                token_may_access(rep, &m, p, None).is_err(),
+                "reporter token must not access {m} {p}"
+            );
+        }
+        // Read and Rw gain zero new mutation rights.
+        assert!(token_may_access(TokenKind::Read, &Method::POST, "/api/v1/assurance/observations", None).is_err());
+        assert!(token_may_access(TokenKind::Rw, &Method::POST, "/api/v1/assurance/observations", None).is_err());
+        // Both Read and Rw may inspect /api/v1/assurance/router.
+        assert!(token_may_access(TokenKind::Read, &Method::GET, "/api/v1/assurance/router", None).is_ok());
+        assert!(token_may_access(TokenKind::Rw, &Method::GET, "/api/v1/assurance/router", None).is_ok());
     }
 }

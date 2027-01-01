@@ -12,6 +12,151 @@ use std::sync::{
     atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
 };
 
+pub(crate) const ROUTER_REFRESH_INTERVAL_MS: u64 = 60_000;
+pub(crate) const ROUTER_MAX_TTL_MS: u64 = 180_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RouterShapingOwner {
+    Router,
+    None,
+    Unknown,
+}
+
+impl RouterShapingOwner {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Router => "router",
+            Self::None => "none",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub(crate) fn parse(s: &str) -> Option<Self> {
+        match s {
+            "router" => Some(Self::Router),
+            "none" => Some(Self::None),
+            "unknown" => Some(Self::Unknown),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RouterObservationInput {
+    pub reporter_id: String,
+    pub epoch_matches: bool,
+    pub generation: Generation,
+    pub sequence: u64,
+    pub family: Family,
+    pub vantage_is_downstream: bool,
+    pub path_is_cellular: bool,
+    pub age_ms: u64,
+    pub ttl_ms: u64,
+    pub owner: RouterShapingOwner,
+    pub passed: bool,
+    pub uptime_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RouterObservationReject {
+    NotNative,
+    EpochMismatch,
+    InvalidVantage,
+    InvalidPath,
+    InvalidSequence,
+    InvalidTtl,
+    ExpiredObservation,
+    AgeExceedsUptime,
+    GenerationMismatch,
+    ConflictingReporter,
+    StaleOrDuplicateSequence,
+}
+
+impl RouterObservationReject {
+    pub(crate) const fn is_conflict(self) -> bool {
+        matches!(
+            self,
+            Self::NotNative
+                | Self::EpochMismatch
+                | Self::GenerationMismatch
+                | Self::ConflictingReporter
+                | Self::StaleOrDuplicateSequence
+        )
+    }
+
+    pub(crate) const fn code(self) -> &'static str {
+        match self {
+            Self::NotNative => "native_inactive",
+            Self::EpochMismatch => "epoch_mismatch",
+            Self::InvalidVantage => "invalid_vantage",
+            Self::InvalidPath => "invalid_path",
+            Self::InvalidSequence => "invalid_sequence",
+            Self::InvalidTtl => "invalid_ttl",
+            Self::ExpiredObservation => "expired_observation",
+            Self::AgeExceedsUptime => "age_exceeds_uptime",
+            Self::GenerationMismatch => "stale_generation",
+            Self::ConflictingReporter => "conflicting_reporter",
+            Self::StaleOrDuplicateSequence => "stale_sequence",
+        }
+    }
+
+    pub(crate) const fn message(self) -> &'static str {
+        match self {
+            Self::NotNative => "Native dataplane mode is not active",
+            Self::EpochMismatch => "Assurance epoch does not match current daemon epoch",
+            Self::InvalidVantage => "Observation vantage must be \"downstream\"",
+            Self::InvalidPath => "Observation path must be \"cellular\" (fiber observations are not accepted)",
+            Self::InvalidSequence => "Observation sequence must be >= 1",
+            Self::InvalidTtl => "Observation ttlMs must be between 1 and 180000",
+            Self::ExpiredObservation => "Observation ageMs must be strictly less than ttlMs",
+            Self::AgeExceedsUptime => "Observation ageMs exceeds device uptime",
+            Self::GenerationMismatch => "Observation generation does not match current path generation",
+            Self::ConflictingReporter => "Another active reporter token is already bound",
+            Self::StaleOrDuplicateSequence => "Observation sequence is stale, duplicate, or out-of-order",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RouterFamilyView {
+    pub generation: Generation,
+    pub last_sequence: u64,
+    pub verdict: Verdict,
+    pub age_ms: Option<u64>,
+    pub ttl_ms: Option<u64>,
+    pub expires_in_ms: Option<u64>,
+    pub owner: RouterShapingOwner,
+    pub unverified_reason: &'static str,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RouterSnapshot {
+    pub native: bool,
+    pub shaping_owner: RouterShapingOwner,
+    pub router_ownership_proven: bool,
+    pub reporter_bound: bool,
+    pub v4: RouterFamilyView,
+    pub v6: RouterFamilyView,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DownstreamSample {
+    generation: Generation,
+    sequence: u64,
+    received_mono_ms: u64,
+    age_at_receipt_ms: u64,
+    ttl_ms: u64,
+    owner: RouterShapingOwner,
+    passed: bool,
+}
+
+#[derive(Default)]
+struct DownstreamSlot {
+    last_sequence: u64,
+    sample: Option<DownstreamSample>,
+    track: Option<(Key, Reducer)>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WanEvidence {
     pub family: Family,
@@ -28,6 +173,7 @@ struct Bearer {
     slot: ProbeSlot,
     pending: Option<(Dispatch, u64)>,
     track: Option<(Key, Reducer)>,
+    downstream: DownstreamSlot,
 }
 
 impl Bearer {
@@ -73,6 +219,7 @@ struct Cache {
     native: bool,
     v4: Bearer,
     v6: Bearer,
+    reporter_id: Option<String>,
     history: History,
     // Only the existing slot and switch markers, never SIM identifiers.
     markers: Option<(Arc<AtomicI32>, Arc<AtomicU64>)>,
@@ -167,6 +314,13 @@ impl Cache {
         }
     }
 
+    fn bearer_ref(&self, family: Family) -> &Bearer {
+        match family {
+            Family::V4 => &self.v4,
+            Family::V6 => &self.v6,
+        }
+    }
+
     fn rotate(&mut self, family: Family) {
         self.rotate_at(family, mono_ms());
     }
@@ -184,18 +338,186 @@ impl Cache {
     }
 
     fn retire(&mut self, family: Family, now: u64) {
-        let bearer = self.bearer(family);
-        bearer.recent = [(0, 0); 4];
-        bearer.pending = None;
-        if let Some((key, mut reducer)) = bearer.track.take() {
+        let next_gen = self.scope(family).generation;
+        let (gw_track, ds_track) = {
+            let bearer = self.bearer(family);
+            bearer.recent = [(0, 0); 4];
+            bearer.pending = None;
+            bearer.downstream.sample = None;
+            bearer.downstream.last_sequence = 0;
+            (bearer.track.take(), bearer.downstream.track.take())
+        };
+        if let Some((key, mut reducer)) = gw_track {
             let next = Key {
-                generation: self.scope(family).generation,
+                generation: next_gen,
                 ..key
             };
             if let Some(change) = reducer.rotate(next) {
                 self.history.record(key, now, change);
             }
         }
+        if let Some((key, mut reducer)) = ds_track {
+            let next = Key {
+                generation: next_gen,
+                ..key
+            };
+            if let Some(change) = reducer.rotate(next) {
+                self.history.record(key, now, change);
+            }
+        }
+    }
+
+    fn invalidate_reporter(&mut self, token_id: Option<&str>, now: u64) {
+        let matches = match (token_id, self.reporter_id.as_deref()) {
+            (None, _) => true,
+            (Some(want), Some(bound)) => want == bound,
+            (Some(_), None) => false,
+        };
+        if !matches {
+            return;
+        }
+        self.reporter_id = None;
+        for family in [Family::V4, Family::V6] {
+            let next_gen = self.scope(family).generation;
+            let ds_track = {
+                let bearer = self.bearer(family);
+                bearer.downstream.sample = None;
+                bearer.downstream.last_sequence = 0;
+                bearer.downstream.track.take()
+            };
+            if let Some((key, mut reducer)) = ds_track {
+                let next = Key {
+                    generation: Generation {
+                        bearer: next_gen.bearer.wrapping_add(1),
+                        ..next_gen
+                    },
+                    ..key
+                };
+                if let Some(change) = reducer.rotate(next) {
+                    self.history.record(key, now, change);
+                }
+            }
+        }
+    }
+
+    fn sync_reporter_active<F: FnOnce(&str) -> bool>(&mut self, is_active: F, now: u64) {
+        if let Some(id) = self.reporter_id.as_deref()
+            && !is_active(id)
+        {
+            self.invalidate_reporter(None, now);
+        }
+    }
+
+    fn fresh_downstream_sample(&self, family: Family, now: u64) -> Option<(DownstreamSample, u64, u64)> {
+        let expected_gen = self.scope(family).generation;
+        let sample = self.bearer_ref(family).downstream.sample?;
+        if sample.generation != expected_gen {
+            return None;
+        }
+        let elapsed = now.saturating_sub(sample.received_mono_ms);
+        let age_ms = sample.age_at_receipt_ms.saturating_add(elapsed);
+        if age_ms >= sample.ttl_ms {
+            return None;
+        }
+        Some((sample, age_ms, sample.ttl_ms - age_ms))
+    }
+
+    fn downstream_ownership_conflict(&self, family: Family, sample: DownstreamSample, now: u64) -> bool {
+        let other = match family {
+            Family::V4 => Family::V6,
+            Family::V6 => Family::V4,
+        };
+        if let Some((other_sample, _, _)) = self.fresh_downstream_sample(other, now) {
+            return other_sample.owner != sample.owner;
+        }
+        false
+    }
+
+    fn record_router_observation(
+        &mut self,
+        input: &RouterObservationInput,
+        now: u64,
+    ) -> Result<(), RouterObservationReject> {
+        if !self.native {
+            return Err(RouterObservationReject::NotNative);
+        }
+        if !input.epoch_matches {
+            return Err(RouterObservationReject::EpochMismatch);
+        }
+        if !input.vantage_is_downstream {
+            return Err(RouterObservationReject::InvalidVantage);
+        }
+        if !input.path_is_cellular {
+            return Err(RouterObservationReject::InvalidPath);
+        }
+        if input.sequence == 0 {
+            return Err(RouterObservationReject::InvalidSequence);
+        }
+        if input.ttl_ms == 0 || input.ttl_ms > ROUTER_MAX_TTL_MS {
+            return Err(RouterObservationReject::InvalidTtl);
+        }
+        if input.age_ms >= input.ttl_ms {
+            return Err(RouterObservationReject::ExpiredObservation);
+        }
+        if input.uptime_ms.is_some_and(|u| input.age_ms > u) {
+            return Err(RouterObservationReject::AgeExceedsUptime);
+        }
+        let scope = self.scope(input.family);
+        if input.generation != scope.generation {
+            return Err(RouterObservationReject::GenerationMismatch);
+        }
+        if let Some(bound) = self.reporter_id.as_deref()
+            && bound != input.reporter_id
+        {
+            return Err(RouterObservationReject::ConflictingReporter);
+        }
+        let bearer = self.bearer(input.family);
+        if input.sequence <= bearer.downstream.last_sequence {
+            return Err(RouterObservationReject::StaleOrDuplicateSequence);
+        }
+
+        if self.reporter_id.is_none() {
+            self.reporter_id = Some(input.reporter_id.clone());
+        }
+        let sample = DownstreamSample {
+            generation: scope.generation,
+            sequence: input.sequence,
+            received_mono_ms: now,
+            age_at_receipt_ms: input.age_ms,
+            ttl_ms: input.ttl_ms,
+            owner: input.owner,
+            passed: input.passed,
+        };
+        {
+            let b = self.bearer(input.family);
+            b.downstream.last_sequence = input.sequence;
+            b.downstream.sample = Some(sample);
+        }
+        let conflict = self.downstream_ownership_conflict(input.family, sample, now);
+        let verdict = if sample.owner == RouterShapingOwner::Unknown || conflict {
+            Verdict::Unverified
+        } else if sample.passed {
+            Verdict::Verified
+        } else {
+            Verdict::Failed
+        };
+        let key = Key {
+            generation: scope.generation,
+            family: input.family,
+            vantage: Vantage::Downstream,
+            service: Service::Transport,
+        };
+        let nearby = self.bearer_ref(input.family).nearby(now);
+        let b = self.bearer(input.family);
+        let (_, reducer) = b
+            .downstream
+            .track
+            .get_or_insert_with(|| (key, Reducer::new(key, 10_000, ROUTER_REFRESH_INTERVAL_MS)));
+        reducer.set_cadence(ROUTER_REFRESH_INTERVAL_MS);
+        if let Some(change) = reducer.observe(key, now, verdict) {
+            self.history.record_with_context(key, now, change, nearby);
+        }
+        Ok(())
     }
 
     fn scope(&self, family: Family) -> Scope {
@@ -275,7 +597,139 @@ impl Cache {
         valid
     }
 
+    fn downstream_view_detail(
+        &self,
+        family: Family,
+        connected: bool,
+        now: u64,
+    ) -> RouterFamilyView {
+        let generation = self.scope(family).generation;
+        let bearer = self.bearer_ref(family);
+        let last_sequence = bearer.downstream.last_sequence;
+        if !connected || !self.native {
+            return RouterFamilyView {
+                generation,
+                last_sequence,
+                verdict: Verdict::Disconnected,
+                age_ms: None,
+                ttl_ms: None,
+                expires_in_ms: None,
+                owner: RouterShapingOwner::Unknown,
+                unverified_reason: "no_bearer",
+            };
+        }
+        let Some(sample) = bearer.downstream.sample.filter(|s| s.generation == generation) else {
+            return RouterFamilyView {
+                generation,
+                last_sequence,
+                verdict: Verdict::Unverified,
+                age_ms: None,
+                ttl_ms: None,
+                expires_in_ms: None,
+                owner: RouterShapingOwner::Unknown,
+                unverified_reason: "no_router_evidence",
+            };
+        };
+        let elapsed = now.saturating_sub(sample.received_mono_ms);
+        let age_ms = sample.age_at_receipt_ms.saturating_add(elapsed);
+        let expires_in_ms = sample.ttl_ms.saturating_sub(age_ms);
+        if age_ms >= sample.ttl_ms {
+            return RouterFamilyView {
+                generation,
+                last_sequence,
+                verdict: Verdict::Stale,
+                age_ms: Some(age_ms),
+                ttl_ms: Some(sample.ttl_ms),
+                expires_in_ms: Some(0),
+                owner: sample.owner,
+                unverified_reason: "expired",
+            };
+        }
+        if sample.owner == RouterShapingOwner::Unknown {
+            return RouterFamilyView {
+                generation,
+                last_sequence,
+                verdict: Verdict::Unverified,
+                age_ms: Some(age_ms),
+                ttl_ms: Some(sample.ttl_ms),
+                expires_in_ms: Some(expires_in_ms),
+                owner: sample.owner,
+                unverified_reason: "unknown_shaping_owner",
+            };
+        }
+        if self.downstream_ownership_conflict(family, sample, now) {
+            return RouterFamilyView {
+                generation,
+                last_sequence,
+                verdict: Verdict::Unverified,
+                age_ms: Some(age_ms),
+                ttl_ms: Some(sample.ttl_ms),
+                expires_in_ms: Some(expires_in_ms),
+                owner: RouterShapingOwner::Unknown,
+                unverified_reason: "inconsistent_shaping_owner",
+            };
+        }
+        let verdict = if sample.passed {
+            Verdict::Verified
+        } else {
+            Verdict::Failed
+        };
+        RouterFamilyView {
+            generation,
+            last_sequence,
+            verdict,
+            age_ms: Some(age_ms),
+            ttl_ms: Some(sample.ttl_ms),
+            expires_in_ms: Some(expires_in_ms),
+            owner: sample.owner,
+            unverified_reason: if sample.passed {
+                "router_pass"
+            } else {
+                "router_fail"
+            },
+        }
+    }
+
+    fn router_snapshot(&self, v4_connected: bool, v6_connected: bool, now: u64) -> RouterSnapshot {
+        let v4 = self.downstream_view_detail(Family::V4, v4_connected, now);
+        let v6 = self.downstream_view_detail(Family::V6, v6_connected, now);
+        let fresh_owners: Vec<RouterShapingOwner> = [v4, v6]
+            .into_iter()
+            .filter(|v| matches!(v.verdict, Verdict::Verified | Verdict::Failed))
+            .map(|v| v.owner)
+            .collect();
+        let (shaping_owner, router_ownership_proven) = if !self.native || fresh_owners.is_empty() {
+            (RouterShapingOwner::Unknown, false)
+        } else {
+            let first = fresh_owners[0];
+            let all_same = fresh_owners.iter().all(|&o| o == first);
+            if all_same && first != RouterShapingOwner::Unknown {
+                (first, true)
+            } else {
+                (RouterShapingOwner::Unknown, false)
+            }
+        };
+        RouterSnapshot {
+            native: self.native,
+            shaping_owner,
+            router_ownership_proven,
+            reporter_bound: self.reporter_id.is_some(),
+            v4,
+            v6,
+        }
+    }
+
     fn view(&self, family: Family, vantage: Vantage, connected: bool, now: u64) -> WanEvidence {
+        if vantage == Vantage::Downstream {
+            let detail = self.downstream_view_detail(family, connected, now);
+            return WanEvidence {
+                family,
+                vantage,
+                verdict: detail.verdict,
+                age_ms: detail.age_ms,
+                expires_in_ms: detail.expires_in_ms,
+            };
+        }
         let scope = Scope {
             vantage,
             ..self.scope(family)
@@ -341,6 +795,44 @@ pub(super) fn dispatch(family: Family) -> Dispatch {
 
 pub(super) fn receive(family: Family, tag: Dispatch, ok: bool) {
     cache().receive(family, tag, mono_ms(), ok);
+}
+
+pub(crate) fn record_router_observation(
+    input: &RouterObservationInput,
+) -> Result<(), RouterObservationReject> {
+    cache().record_router_observation(input, mono_ms())
+}
+
+pub(crate) fn invalidate_router_reporter(token_id: &str) {
+    cache().invalidate_reporter(Some(token_id), mono_ms());
+}
+
+pub(crate) fn sync_router_reporter_token<F: FnOnce(&str) -> bool>(is_active: F) {
+    cache().sync_reporter_active(is_active, mono_ms());
+}
+
+pub(crate) fn router_snapshot() -> RouterSnapshot {
+    let c = cache();
+    let v4 = super::is_wds_v4_connected();
+    let v6 = super::is_wds_v6_connected();
+    c.router_snapshot(v4, v6, mono_ms())
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_native_state(native: bool, passthrough: bool, v4_up: bool, v6_up: bool) {
+    cache().configure(native, passthrough);
+    super::NATIVE_WDS_V4_CONNECTED.store(v4_up, Ordering::Release);
+    super::NATIVE_WDS_V6_CONNECTED.store(v6_up, Ordering::Release);
+}
+
+#[cfg(test)]
+pub(crate) fn reset_cache_for_tests() {
+    {
+        let mut c = cache();
+        *c = Cache::default();
+    }
+    super::NATIVE_WDS_V4_CONNECTED.store(false, Ordering::Release);
+    super::NATIVE_WDS_V6_CONNECTED.store(false, Ordering::Release);
 }
 
 /// One lock, one monotonic instant, four bounded-label transport views.
@@ -609,5 +1101,112 @@ mod tests {
             assert_eq!(disconnected.age_ms, None);
             assert_eq!(disconnected.expires_in_ms, None);
         }
+    }
+
+    #[test]
+    fn v7_08_router_observations_fence_sequences_expire_and_detect_ownership_conflicts() {
+        let mut c = connected();
+        let gen4 = c.scope(V4).generation;
+        let gen6 = c.scope(V6).generation;
+
+        let make = |family, generation, seq, age_ms, ttl_ms, owner, passed| RouterObservationInput {
+            reporter_id: "rep-1".into(),
+            epoch_matches: true,
+            generation,
+            sequence: seq,
+            family,
+            vantage_is_downstream: true,
+            path_is_cellular: true,
+            age_ms,
+            ttl_ms,
+            owner,
+            passed,
+            uptime_ms: Some(1_000_000),
+        };
+
+        // Reject fiber path, invalid TTL, age >= ttl, age > uptime, zero seq.
+        let mut bad_path = make(V4, gen4, 1, 100, 60_000, RouterShapingOwner::Router, true);
+        bad_path.path_is_cellular = false;
+        assert_eq!(
+            c.record_router_observation(&bad_path, 1_000),
+            Err(RouterObservationReject::InvalidPath)
+        );
+        assert_eq!(
+            c.record_router_observation(&make(V4, gen4, 1, 100, 180_001, RouterShapingOwner::Router, true), 1_000),
+            Err(RouterObservationReject::InvalidTtl)
+        );
+        assert_eq!(
+            c.record_router_observation(&make(V4, gen4, 1, 60_000, 60_000, RouterShapingOwner::Router, true), 1_000),
+            Err(RouterObservationReject::ExpiredObservation)
+        );
+        let mut bad_up = make(V4, gen4, 1, 2_000, 60_000, RouterShapingOwner::Router, true);
+        bad_up.uptime_ms = Some(1_500);
+        assert_eq!(
+            c.record_router_observation(&bad_up, 1_000),
+            Err(RouterObservationReject::AgeExceedsUptime)
+        );
+
+        // Valid v4 observation at t=1000 (age 500, ttl 60_000 -> expires at +59_500).
+        c.record_router_observation(
+            &make(V4, gen4, 1, 500, 60_000, RouterShapingOwner::Router, true),
+            1_000,
+        )
+        .unwrap();
+        let v = c.view(V4, Downstream, true, 10_500);
+        assert_eq!(v.verdict, Verified);
+        assert_eq!(v.age_ms, Some(10_000));
+        assert_eq!(v.expires_in_ms, Some(50_000));
+
+        // Conflicting reporter rejected.
+        let mut other_rep = make(V6, gen6, 1, 100, 60_000, RouterShapingOwner::Router, true);
+        other_rep.reporter_id = "rep-2".into();
+        assert_eq!(
+            c.record_router_observation(&other_rep, 10_500),
+            Err(RouterObservationReject::ConflictingReporter)
+        );
+
+        // Inconsistent owner on v6 (None vs Router on v4) prevents verification on both.
+        c.record_router_observation(
+            &make(V6, gen6, 1, 100, 60_000, RouterShapingOwner::None, true),
+            10_500,
+        )
+        .unwrap();
+        assert_eq!(c.view(V4, Downstream, true, 10_500).verdict, Unverified);
+        assert_eq!(c.view(V6, Downstream, true, 10_500).verdict, Unverified);
+        assert!(!c.router_snapshot(true, true, 10_500).router_ownership_proven);
+
+        // Reconcile owner to Router on v6 -> both verified & router_ownership_proven.
+        c.record_router_observation(
+            &make(V6, gen6, 2, 100, 60_000, RouterShapingOwner::Router, true),
+            11_000,
+        )
+        .unwrap();
+        assert_eq!(c.view(V4, Downstream, true, 11_000).verdict, Verified);
+        assert_eq!(c.view(V6, Downstream, true, 11_000).verdict, Verified);
+        let rs = c.router_snapshot(true, true, 11_000);
+        assert!(rs.router_ownership_proven);
+        assert_eq!(rs.shaping_owner, RouterShapingOwner::Router);
+
+        // Expiry preserves sequence fence: seq <= 2 still rejected after ttl expires!
+        assert_eq!(c.view(V4, Downstream, true, 60_500).verdict, Stale);
+        assert_eq!(c.view(V4, Downstream, true, 60_500).expires_in_ms, Some(0));
+        assert_eq!(
+            c.record_router_observation(&make(V4, gen4, 1, 100, 60_000, RouterShapingOwner::Router, true), 61_000),
+            Err(RouterObservationReject::StaleOrDuplicateSequence)
+        );
+        // Unknown owner prevents verification.
+        c.record_router_observation(
+            &make(V4, gen4, 2, 100, 60_000, RouterShapingOwner::Unknown, true),
+            61_000,
+        )
+        .unwrap();
+        assert_eq!(c.view(V4, Downstream, true, 61_000).verdict, Unverified);
+
+        // Revocation discards both slots and allows a new reporter to bind.
+        c.invalidate_reporter(Some("rep-1"), 62_000);
+        assert_eq!(c.view(V4, Downstream, true, 62_000).verdict, Unverified);
+        assert_eq!(c.view(V6, Downstream, true, 62_000).verdict, Unverified);
+        c.record_router_observation(&other_rep, 62_000).unwrap();
+        assert_eq!(c.view(V6, Downstream, true, 62_000).verdict, Verified);
     }
 }

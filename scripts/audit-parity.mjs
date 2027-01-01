@@ -32,6 +32,10 @@ const ROUTE_ALIASES = new Set([
   "POST /api/v1/admin/network/static-route",
   "DELETE /api/v1/admin/network/static-route",
 ]);
+// Machine-to-machine endpoints restricted to paired reporter tokens (not called by browser UI)
+const MACHINE_ONLY_ROUTES = new Set([
+  "POST /api/v1/assurance/observations",
+]);
 
 function walk(dir, filter) {
   const out = [];
@@ -208,7 +212,7 @@ const backendTuples = extractBackendRouteTuples();
 const { wiredTuples, exportsList } = extractApiTuplesAndExports();
 
 for (const tuple of [...backendTuples].sort()) {
-  if (ROUTE_ALIASES.has(tuple)) continue;
+  if (ROUTE_ALIASES.has(tuple) || MACHINE_ONLY_ROUTES.has(tuple)) continue;
   if (!wiredTuples.has(tuple)) {
     failures.push(`Unwired backend (METHOD, PATH) tuple (missing from src/lib/api/*.ts): ${tuple}`);
   }
@@ -365,5 +369,5 @@ if (failures.length > 0) {
 }
 
 console.log(
-  `audit-parity OK: ${backendTuples.size - ROUTE_ALIASES.size} (METHOD, PATH) tuples wired, ${exportsList.length} API exports live, ${srcFiles.length} reachable src files <= ${MAX_LOC} LOC, 0 orphans, 0 modals, 0 --qm-*/.qm-* tokens.`
+  `audit-parity OK: ${backendTuples.size - ROUTE_ALIASES.size - MACHINE_ONLY_ROUTES.size} (METHOD, PATH) tuples wired, ${exportsList.length} API exports live, ${srcFiles.length} reachable src files <= ${MAX_LOC} LOC, 0 orphans, 0 modals, 0 --qm-*/.qm-* tokens.`
 );

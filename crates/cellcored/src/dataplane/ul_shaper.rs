@@ -33,6 +33,21 @@ use crate::{
     netlink::{self, QdiscInfo, TC_H_ROOT},
     state::{AppState, atomic_write, mono_ms},
 };
+use cellcore_model::policy::{
+    PolicyDecision, PolicyMode, PolicyProposal, ShapingOwner, evaluate_shaping_policy,
+};
+
+pub(crate) use super::evidence::{
+    ROUTER_MAX_TTL_MS, ROUTER_REFRESH_INTERVAL_MS, RouterFamilyView, RouterObservationInput,
+    RouterShapingOwner, RouterSnapshot, invalidate_router_reporter, record_router_observation,
+    router_snapshot, sync_router_reporter_token,
+};
+#[cfg(test)]
+pub(crate) use super::evidence::{reset_cache_for_tests, set_test_native_state};
+
+const SHADOW_POLICY_REVISION: u32 = 1;
+const SHADOW_PROPOSAL_TTL_MS: u64 = 60_000;
+const SHADOW_QUEUE_EVIDENCE_TTL_MS: u64 = 30_000;
 
 pub const UL_SHAPER_CONFIG_PATH: &str = "/etc/cellcore/ul_shaper.json";
 
@@ -96,6 +111,43 @@ impl Default for UlShaperConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShadowPolicyStatus {
+    pub action_id: u64,
+    /// Always `"observe"` or `"recommend"` in 7.0; `Assist` & `Autonomous` never write.
+    pub effective_mode: String,
+    pub allowed_to_write: bool,
+    pub would_recommend: bool,
+    pub policy_revision: u32,
+    pub expires_in_ms: u64,
+    pub owner: String,
+    pub router_ownership_proven: bool,
+    pub denial: Option<String>,
+    pub reduction_permille: u16,
+    pub baseline_ul_mbps: f64,
+    pub proposed_ul_mbps: f64,
+}
+
+impl Default for ShadowPolicyStatus {
+    fn default() -> Self {
+        Self {
+            action_id: 0,
+            effective_mode: PolicyMode::Observe.as_str().into(),
+            allowed_to_write: false,
+            would_recommend: false,
+            policy_revision: SHADOW_POLICY_REVISION,
+            expires_in_ms: 0,
+            owner: ShapingOwner::Unknown.as_str().into(),
+            router_ownership_proven: false,
+            denial: Some("no_preexisting_shaper".into()),
+            reduction_permille: 0,
+            baseline_ul_mbps: 0.0,
+            proposed_ul_mbps: 0.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UlShaperRuntime {
@@ -112,6 +164,7 @@ pub struct UlShaperRuntime {
     pub updated_at_ms: u64,
     pub last_error: Option<String>,
     pub qdiscs: Vec<QdiscInfo>,
+    pub shadow_policy: ShadowPolicyStatus,
     /// The ECN choice the installed queue was built with. `cake` marks by itself and has none.
     #[serde(skip)]
     pub applied_ecn: bool,
@@ -395,32 +448,192 @@ fn resolve_target_iface(cfg: &UlShaperConfig) -> Option<String> {
         .or_else(netlink::detect_active_rmnet_wan_live)
 }
 
+/// Pure shadow-mode shaping policy review (zero live writes, never acquires a writer).
+#[allow(clippy::too_many_arguments)]
+fn compute_shadow_policy_status(
+    cfg: &UlShaperConfig,
+    shaper_active: bool,
+    applied_ul_mbps: f64,
+    cap: &phy_capacity::PhyCapacitySnapshot,
+    rtt_inflation_ms: Option<f64>,
+    router_snap: &RouterSnapshot,
+    standby_role: Option<bool>,
+    pending_trial: bool,
+    emergency_active: bool,
+    now_ms: u64,
+    action_id: u64,
+) -> ShadowPolicyStatus {
+    let (_, paths) = super::assurance_paths();
+    let generation = paths[0].1;
+    let baseline_mbps = if applied_ul_mbps > 0.0 && applied_ul_mbps.is_finite() {
+        applied_ul_mbps
+    } else if cfg.static_ul_mbps > 0.0 && cfg.static_ul_mbps.is_finite() {
+        cfg.static_ul_mbps
+    } else {
+        0.0
+    };
+    let baseline_tenths = (baseline_mbps * 10.0).round().clamp(0.0, u32::MAX as f64) as u32;
+    let congestion_seen = (!cap.pre_congestion_signal.is_empty() && cap.pre_congestion_signal != "none")
+        || rtt_inflation_ms.is_some_and(|inf| inf > cfg.rtt_inflation_ms);
+    let proposed_tenths = if congestion_seen && baseline_tenths > 10 {
+        ((u64::from(baseline_tenths) * 9) / 10).max(1) as u32
+    } else {
+        baseline_tenths
+    };
+
+    let owner = match router_snap.shaping_owner {
+        RouterShapingOwner::Router => ShapingOwner::Router,
+        RouterShapingOwner::None if cfg.mode != "off" && shaper_active => ShapingOwner::Modem,
+        RouterShapingOwner::None => ShapingOwner::None,
+        RouterShapingOwner::Unknown => ShapingOwner::Unknown,
+    };
+
+    let queue_evidence_age_ms = if cap.updated_at_ms > 0 && now_ms >= cap.updated_at_ms {
+        Some(now_ms - cap.updated_at_ms)
+    } else {
+        None
+    };
+
+    let proposal = PolicyProposal {
+        action_id,
+        policy_revision: SHADOW_POLICY_REVISION,
+        current_policy_revision: SHADOW_POLICY_REVISION,
+        proposed_mode: if congestion_seen {
+            PolicyMode::Recommend
+        } else {
+            PolicyMode::Observe
+        },
+        generation,
+        current_generation: generation,
+        issued_ms: now_ms,
+        expires_ms: now_ms.saturating_add(SHADOW_PROPOSAL_TTL_MS),
+        now_ms,
+        baseline_ul_mbps_tenths: baseline_tenths,
+        proposed_ul_mbps_tenths: proposed_tenths,
+        has_preexisting_shaper: cfg.mode != "off" && shaper_active,
+        has_restoration_rate: baseline_tenths > 0,
+        owner,
+        owner_consent: cfg.mode != "off",
+        standby_role,
+        pending_trial,
+        emergency_active,
+        router_ownership_proven: router_snap.router_ownership_proven,
+        queue_evidence_age_ms,
+        queue_evidence_ttl_ms: SHADOW_QUEUE_EVIDENCE_TTL_MS,
+        trials_today: 0,
+        last_trial_ended_ms: None,
+    };
+    let decision: PolicyDecision = evaluate_shaping_policy(&proposal);
+    ShadowPolicyStatus {
+        action_id: decision.action_id,
+        effective_mode: decision.effective_mode.as_str().to_string(),
+        allowed_to_write: false, // 7.0 shadow mode never dispatches live shaper writes
+        would_recommend: decision.would_recommend,
+        policy_revision: decision.policy_revision,
+        expires_in_ms: decision.expires_in_ms,
+        owner: decision.owner.as_str().to_string(),
+        router_ownership_proven: router_snap.router_ownership_proven,
+        denial: decision.denial.map(|d| d.as_str().to_string()),
+        reduction_permille: decision.reduction_permille,
+        baseline_ul_mbps: f64::from(baseline_tenths) / 10.0,
+        proposed_ul_mbps: f64::from(proposed_tenths) / 10.0,
+    }
+}
+
+/// Evaluate shadow policy against current `AppState` (zero writes, zero AT commands).
+pub async fn evaluate_shadow_policy_for_state(app: &AppState) -> ShadowPolicyStatus {
+    let cfg = load_ul_shaper_config();
+    let rt = current_runtime();
+    let cap = phy_capacity::current_phy_capacity(app).await;
+    let rtt_inf = estimate_rtt_inflation_ms(app).await;
+    super::evidence::sync_router_reporter_token(|id| app.tokens.is_active(id));
+    let router_snap = super::evidence::router_snapshot();
+    let standby_role = crate::obs::failover::known_standby_role();
+    let pending_trial = crate::revert::is_pending(app) || app.coordinator.restore_pending();
+    let emergency_active = crate::obs::failover::is_active();
+    let now_ms = mono_ms();
+    let action_id = rt.shadow_policy.action_id.wrapping_add(1).max(1);
+    compute_shadow_policy_status(
+        &cfg,
+        rt.active,
+        rt.applied_ul_mbps,
+        &cap,
+        rtt_inf,
+        &router_snap,
+        standby_role,
+        pending_trial,
+        emergency_active,
+        now_ms,
+        action_id,
+    )
+}
+
 /// Reconcile a single pass of the UL shaper against `cfg` and current `AppState`.
 pub async fn reconcile_once(app: &AppState, cfg: &UlShaperConfig) {
     let prev = current_runtime();
+    super::evidence::sync_router_reporter_token(|id| app.tokens.is_active(id));
+    let router_snap = super::evidence::router_snapshot();
+    let standby_role = crate::obs::failover::known_standby_role();
+    let pending_trial = crate::revert::is_pending(app) || app.coordinator.restore_pending();
+    let emergency_active = crate::obs::failover::is_active();
+
     if cfg.mode == "off" {
         if let Some(prev_if) = prev.iface.as_deref()
             && prev.active
         {
             let _ = detach_shaper(prev_if).await;
         }
+        let cap = phy_capacity::current_phy_capacity(app).await;
+        let rtt_inf = estimate_rtt_inflation_ms(app).await;
+        let now_ms = mono_ms();
+        let shadow_policy = compute_shadow_policy_status(
+            cfg,
+            false,
+            0.0,
+            &cap,
+            rtt_inf,
+            &router_snap,
+            standby_role,
+            pending_trial,
+            emergency_active,
+            now_ms,
+            prev.shadow_policy.action_id.wrapping_add(1).max(1),
+        );
         let mut rt = runtime_slot().lock().unwrap_or_else(|e| e.into_inner());
         *rt = UlShaperRuntime {
             active: false,
             iface: None,
             backend: "none".into(),
-            updated_at_ms: mono_ms(),
+            updated_at_ms: now_ms,
+            shadow_policy,
             ..Default::default()
         };
         return;
     }
 
     let Some(iface) = resolve_target_iface(cfg) else {
+        let cap = phy_capacity::current_phy_capacity(app).await;
+        let rtt_inf = estimate_rtt_inflation_ms(app).await;
+        let now_ms = mono_ms();
+        let shadow_policy = compute_shadow_policy_status(
+            cfg,
+            false,
+            0.0,
+            &cap,
+            rtt_inf,
+            &router_snap,
+            standby_role,
+            pending_trial,
+            emergency_active,
+            now_ms,
+            prev.shadow_policy.action_id.wrapping_add(1).max(1),
+        );
         let mut rt = runtime_slot().lock().unwrap_or_else(|e| e.into_inner());
         rt.active = false;
         rt.backend = "none".into();
-        rt.updated_at_ms = mono_ms();
+        rt.updated_at_ms = now_ms;
         rt.last_error = Some("no active cellular WAN interface detected".into());
+        rt.shadow_policy = shadow_policy;
         return;
     };
 
@@ -454,6 +667,20 @@ pub async fn reconcile_once(app: &AppState, cfg: &UlShaperConfig) {
             .await
         {
             Ok(Ok(receipt)) => {
+                let now_ms = mono_ms();
+                let shadow_policy = compute_shadow_policy_status(
+                    cfg,
+                    true,
+                    receipt.applied_mbps,
+                    &cap,
+                    rtt_inf,
+                    &router_snap,
+                    standby_role,
+                    pending_trial,
+                    emergency_active,
+                    now_ms,
+                    prev.shadow_policy.action_id.wrapping_add(1).max(1),
+                );
                 let mut rt = runtime_slot().lock().unwrap_or_else(|e| e.into_inner());
                 *rt = UlShaperRuntime {
                     active: true,
@@ -465,13 +692,28 @@ pub async fn reconcile_once(app: &AppState, cfg: &UlShaperConfig) {
                     last_pre_congestion_signal: cap.pre_congestion_signal,
                     last_rtt_inflation_ms: rtt_inf,
                     backed_off,
-                    updated_at_ms: mono_ms(),
+                    updated_at_ms: now_ms,
                     last_error: None,
                     applied_ecn: ecn,
                     qdiscs: receipt.qdiscs,
+                    shadow_policy,
                 };
             }
             Ok(Err(e)) => {
+                let now_ms = mono_ms();
+                let shadow_policy = compute_shadow_policy_status(
+                    cfg,
+                    false,
+                    0.0,
+                    &cap,
+                    rtt_inf,
+                    &router_snap,
+                    standby_role,
+                    pending_trial,
+                    emergency_active,
+                    now_ms,
+                    prev.shadow_policy.action_id.wrapping_add(1).max(1),
+                );
                 let mut rt = runtime_slot().lock().unwrap_or_else(|e| e.into_inner());
                 rt.active = false;
                 rt.iface = Some(iface);
@@ -480,8 +722,9 @@ pub async fn reconcile_once(app: &AppState, cfg: &UlShaperConfig) {
                 rt.last_pre_congestion_signal = cap.pre_congestion_signal;
                 rt.last_rtt_inflation_ms = rtt_inf;
                 rt.backed_off = backed_off;
-                rt.updated_at_ms = mono_ms();
+                rt.updated_at_ms = now_ms;
                 rt.last_error = Some(e);
+                rt.shadow_policy = shadow_policy;
             }
             Err(e) => {
                 let mut rt = runtime_slot().lock().unwrap_or_else(|e| e.into_inner());
@@ -490,13 +733,28 @@ pub async fn reconcile_once(app: &AppState, cfg: &UlShaperConfig) {
             }
         }
     } else {
+        let now_ms = mono_ms();
+        let shadow_policy = compute_shadow_policy_status(
+            cfg,
+            true,
+            prev.applied_ul_mbps,
+            &cap,
+            rtt_inf,
+            &router_snap,
+            standby_role,
+            pending_trial,
+            emergency_active,
+            now_ms,
+            prev.shadow_policy.action_id.wrapping_add(1).max(1),
+        );
         let mut rt = runtime_slot().lock().unwrap_or_else(|e| e.into_inner());
         rt.target_ul_mbps = target_mbps;
         rt.last_phy_ceiling_mbps = cap.ul_phy_ceiling_mbps;
         rt.last_pre_congestion_signal = cap.pre_congestion_signal;
         rt.last_rtt_inflation_ms = rtt_inf;
         rt.backed_off = backed_off;
-        rt.updated_at_ms = mono_ms();
+        rt.updated_at_ms = now_ms;
+        rt.shadow_policy = shadow_policy;
     }
 }
 
@@ -527,7 +785,7 @@ pub fn routes() -> Router<HttpCtx> {
     Router::new().route("/api/v1/dataplane/shaper", get(get_shaper).put(put_shaper))
 }
 
-pub async fn get_shaper() -> Response {
+pub async fn get_shaper(State(ctx): State<HttpCtx>) -> Response {
     let cfg = load_ul_shaper_config();
     let mut rt = current_runtime();
     if let Some(ref iface) = rt.iface {
@@ -540,6 +798,7 @@ pub async fn get_shaper() -> Response {
             rt.qdiscs = qdiscs;
         }
     }
+    rt.shadow_policy = evaluate_shadow_policy_for_state(&ctx.app).await;
     ok(serde_json::json!({
         "status": "ok",
         "config": cfg,
@@ -649,5 +908,118 @@ mod tests {
         let (burst_low, limit_low) = compute_tbf_burst_limit(mbps_to_bytes_per_sec(5.0));
         assert_eq!(burst_low, 16_384);
         assert_eq!(limit_low, 65_536);
+    }
+
+    #[test]
+    fn v7_07_shadow_policy_evaluates_without_writes_and_blocks_router_or_active_role() {
+        let cfg = UlShaperConfig {
+            mode: "phy_coupled".into(),
+            static_ul_mbps: 50.0,
+            ..Default::default()
+        };
+        let cap = phy_capacity::PhyCapacitySnapshot {
+            updated_at_ms: 10_000,
+            pre_congestion_signal: "ul_power_limited".into(),
+            ..Default::default()
+        };
+        let gen_id = cellcore_model::Generation {
+            boot_epoch: 1,
+            sim: 1,
+            bearer: 1,
+            mode: 1,
+        };
+        let fv = super::super::evidence::RouterFamilyView {
+            generation: gen_id,
+            last_sequence: 1,
+            verdict: cellcore_model::Verdict::Verified,
+            age_ms: Some(100),
+            ttl_ms: Some(60_000),
+            expires_in_ms: Some(59_900),
+            owner: RouterShapingOwner::None,
+            unverified_reason: "router_pass",
+        };
+        let router_none = RouterSnapshot {
+            native: true,
+            shaping_owner: RouterShapingOwner::None,
+            router_ownership_proven: true,
+            reporter_bound: true,
+            v4: fv,
+            v6: fv,
+        };
+
+        // Standby + modem sole ownership + fresh queue evidence -> shadow Recommend (never writes!)
+        let rec = compute_shadow_policy_status(
+            &cfg,
+            true,
+            50.0,
+            &cap,
+            Some(5.0),
+            &router_none,
+            Some(true),
+            false,
+            false,
+            12_000,
+            42,
+        );
+        assert_eq!(rec.effective_mode, "recommend");
+        assert!(!rec.allowed_to_write);
+        assert!(rec.would_recommend);
+        assert_eq!(rec.denial, None);
+        assert_eq!(rec.reduction_permille, 100);
+        assert_eq!(rec.owner, "modem");
+
+        // Router owns shaping -> denied NoSoleOwnership
+        let mut router_owns = router_none;
+        router_owns.shaping_owner = RouterShapingOwner::Router;
+        let denied_owner = compute_shadow_policy_status(
+            &cfg,
+            true,
+            50.0,
+            &cap,
+            Some(5.0),
+            &router_owns,
+            Some(true),
+            false,
+            false,
+            12_000,
+            43,
+        );
+        assert_eq!(denied_owner.effective_mode, "observe");
+        assert!(!denied_owner.allowed_to_write);
+        assert!(!denied_owner.would_recommend);
+        assert_eq!(denied_owner.denial.as_deref(), Some("no_sole_ownership"));
+
+        // Active failover -> denied ActiveProductionRole
+        let denied_role = compute_shadow_policy_status(
+            &cfg,
+            true,
+            50.0,
+            &cap,
+            Some(5.0),
+            &router_none,
+            Some(false),
+            false,
+            false,
+            12_000,
+            44,
+        );
+        assert_eq!(denied_role.denial.as_deref(), Some("active_production_role"));
+        assert!(!denied_role.allowed_to_write);
+
+        // Pending radio trial -> denied PendingTrial
+        let denied_trial = compute_shadow_policy_status(
+            &cfg,
+            true,
+            50.0,
+            &cap,
+            Some(5.0),
+            &router_none,
+            Some(true),
+            true,
+            false,
+            12_000,
+            45,
+        );
+        assert_eq!(denied_trial.denial.as_deref(), Some("pending_trial"));
     }
 }

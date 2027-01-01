@@ -5,12 +5,14 @@
 use std::collections::BTreeMap;
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
+    body::Bytes,
     extract::{Query, State},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use cellcore_model::{Family, Generation, Verdict};
 use serde::Deserialize;
 
 use super::{
@@ -20,7 +22,13 @@ use super::{
 };
 use crate::{
     admin::{bad, ok, server},
-    http::HttpCtx,
+    dataplane::ul_shaper::{
+        ROUTER_MAX_TTL_MS, ROUTER_REFRESH_INTERVAL_MS, RouterFamilyView, RouterObservationInput,
+        RouterShapingOwner, RouterSnapshot, record_router_observation, router_snapshot,
+        sync_router_reporter_token,
+    },
+    http::{AuthCtx, HttpCtx},
+    tokens::TokenKind,
 };
 
 /// `GET /api/v1/metrics` (Prometheus text).
@@ -36,6 +44,8 @@ pub fn routes() -> Router<HttpCtx> {
     Router::new()
         .route("/api/v1/assurance", get(crate::assurance::paths))
         .route("/api/v1/assurance/incidents", get(crate::assurance::incidents))
+        .route("/api/v1/assurance/router", get(get_assurance_router))
+        .route("/api/v1/assurance/observations", post(post_assurance_observations))
         .route("/api/v1/events", get(get_events))
         .route("/api/v1/failover", get(get_failover))
         .route("/api/v1/failover/config", post(post_failover_config))
@@ -45,6 +55,171 @@ pub fn routes() -> Router<HttpCtx> {
         .route("/api/v1/network/data-usage/alerts", post(post_usage_alerts))
         .route("/api/v1/notify", get(get_notify).post(post_notify))
         .route("/api/v1/notify/test", post(post_notify_test))
+}
+
+fn verdict_label(v: Verdict) -> &'static str {
+    match v {
+        Verdict::Disconnected => "disconnected",
+        Verdict::Unverified => "unverified",
+        Verdict::Verified => "verified",
+        Verdict::Failed => "failed",
+        Verdict::Stale => "stale",
+        Verdict::Unsupported => "unsupported",
+    }
+}
+
+fn router_family_json(v: &RouterFamilyView) -> serde_json::Value {
+    serde_json::json!({
+        "generation": {
+            "boot": v.generation.boot_epoch,
+            "sim": v.generation.sim,
+            "bearer": v.generation.bearer,
+            "mode": v.generation.mode,
+        },
+        "lastSequence": v.last_sequence,
+        "verdict": verdict_label(v.verdict),
+        "ageMs": v.age_ms,
+        "ttlMs": v.ttl_ms,
+        "expiresInMs": v.expires_in_ms,
+        "owner": v.owner.as_str(),
+        "reasonCodes": [v.unverified_reason],
+    })
+}
+
+fn router_snapshot_json(snap: &RouterSnapshot, epoch: &str) -> serde_json::Value {
+    serde_json::json!({
+        "schemaVersion": 1,
+        "epoch": epoch,
+        "refreshIntervalMs": ROUTER_REFRESH_INTERVAL_MS,
+        "maxTtlMs": ROUTER_MAX_TTL_MS,
+        "native": snap.native,
+        "shapingOwner": snap.shaping_owner.as_str(),
+        "routerOwnershipProven": snap.router_ownership_proven,
+        "reporterBound": snap.reporter_bound,
+        "families": {
+            "v4": router_family_json(&snap.v4),
+            "v6": router_family_json(&snap.v6),
+        },
+    })
+}
+
+async fn get_assurance_router(State(ctx): State<HttpCtx>) -> Response {
+    let Some(epoch) = crate::assurance::current_epoch() else {
+        return server("Assurance epoch unavailable");
+    };
+    sync_router_reporter_token(|id| ctx.app.tokens.is_active(id));
+    let snap = router_snapshot();
+    ok(router_snapshot_json(&snap, epoch))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RouterGenerationReq {
+    boot: u64,
+    sim: u64,
+    bearer: u64,
+    mode: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RouterObservationReq {
+    epoch: String,
+    generation: RouterGenerationReq,
+    sequence: u64,
+    family: String,
+    vantage: String,
+    path: String,
+    age_ms: u64,
+    ttl_ms: u64,
+    owner: String,
+    passed: bool,
+}
+
+async fn post_assurance_observations(
+    State(ctx): State<HttpCtx>,
+    Extension(auth): Extension<AuthCtx>,
+    body: Bytes,
+) -> Response {
+    let Some(tok) = auth.token.as_ref().filter(|t| t.kind == TokenKind::Reporter) else {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "status": "error",
+                "error": "Downstream assurance observations require a paired reporter token",
+            })),
+        )
+            .into_response();
+    };
+    let Some(epoch) = crate::assurance::current_epoch() else {
+        return server("Assurance epoch unavailable");
+    };
+    let req: RouterObservationReq = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return bad(format!("Invalid observation payload: {e}")),
+    };
+    let family = match req.family.as_str() {
+        "v4" => Family::V4,
+        "v6" => Family::V6,
+        _ => return bad("Observation family must be \"v4\" or \"v6\""),
+    };
+    let Some(owner) = RouterShapingOwner::parse(&req.owner) else {
+        return bad("Observation owner must be \"router\", \"none\", or \"unknown\"");
+    };
+
+    sync_router_reporter_token(|id| ctx.app.tokens.is_active(id));
+    let uptime_secs = ctx.app.device_uptime.read().await.uptime_seconds;
+    let uptime_ms = if uptime_secs > 0 {
+        Some(uptime_secs.saturating_mul(1_000))
+    } else {
+        Some(crate::ipc::read_proc_uptime_secs().saturating_mul(1_000))
+    };
+
+    let input = RouterObservationInput {
+        reporter_id: tok.id.clone(),
+        epoch_matches: req.epoch == epoch,
+        generation: Generation {
+            boot_epoch: req.generation.boot,
+            sim: req.generation.sim,
+            bearer: req.generation.bearer,
+            mode: req.generation.mode,
+        },
+        sequence: req.sequence,
+        family,
+        vantage_is_downstream: req.vantage == "downstream",
+        path_is_cellular: req.path == "cellular",
+        age_ms: req.age_ms,
+        ttl_ms: req.ttl_ms,
+        owner,
+        passed: req.passed,
+        uptime_ms,
+    };
+
+    if let Err(reject) = record_router_observation(&input) {
+        let status = if reject.is_conflict() {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        return (
+            status,
+            Json(serde_json::json!({
+                "status": "error",
+                "code": reject.code(),
+                "error": reject.message(),
+            })),
+        )
+            .into_response();
+    }
+
+    let snap = router_snapshot();
+    ok(serde_json::json!({
+        "status": "ok",
+        "epoch": epoch,
+        "family": req.family,
+        "sequence": req.sequence,
+        "router": router_snapshot_json(&snap, epoch),
+    }))
 }
 
 async fn get_metrics(State(ctx): State<HttpCtx>) -> Response {
