@@ -1,0 +1,13 @@
+seq=1 boot=1 gen=1 t=0 v4 link(connected=true) -> Unverified
+seq=2 boot=1 gen=1 t=0 v6 link(connected=true) -> Unverified
+seq=3 boot=1 gen=1 t=100 v4 dispatch(id=3,cad=5000,to=2000) -> Unverified
+seq=4 boot=1 gen=1 t=100 v6 dispatch(id=4,cad=5000,to=2000) -> Unverified
+seq=5 boot=1 gen=1 t=150 v4 reply(req=3,ok=true,accepted) -> Verified label=Healthy
+seq=6 boot=1 gen=1 t=160 v4 reply(req=4,ok=false,ignored) -> Verified
+seq=7 boot=1 gen=1 t=200 v6 reply(req=4,ok=false,accepted) -> Failed label=Outage
+seq=8 boot=1 gen=1 t=5100 v6 dispatch(id=8,cad=5000,to=2000) -> Failed
+seq=9 boot=1 gen=1 t=5200 v6 reply(req=8,ok=false,accepted) -> Failed label=Outage
+seq=10 boot=1 gen=1 t=10200 v6 dispatch(id=10,cad=5000,to=2000) -> Failed
+seq=11 boot=1 gen=1 t=10300 v6 reply(req=10,ok=false,accepted) -> Failed Opened label=Outage
+seq=12 boot=1 gen=1 t=10400 v4 missing -> Verified label=Healthy
+summary rows=12 covered=8 coverage=66.7% first_failure=7 incidents=1/0/0

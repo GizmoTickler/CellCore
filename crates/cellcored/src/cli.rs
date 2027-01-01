@@ -243,11 +243,18 @@ pub fn run_r10_modem_ctl(args: &[String]) -> i32 {
         }
         "wan-restart" | "modem-reset" => {
             let req = if cmd == "wan-restart" { IpcRequest::R10WanRestart } else { IpcRequest::R10ModemReset };
-            if let Ok(resp) = call_daemon_sync_timeout(&req, IPC_ACTION_TIMEOUT)
-                && resp.ok
-            {
-                out(&resp.output);
-                return 0;
+            match call_daemon_sync_timeout(&req, IPC_ACTION_TIMEOUT) {
+                Ok(resp) if resp.ok => {
+                    out(&resp.output);
+                    return 0;
+                }
+                Ok(resp) => {
+                    return err_line(&format!(
+                        "error=action_refused action={cmd} {}",
+                        resp.error.unwrap_or_else(|| "refused".into())
+                    ));
+                }
+                Err(_) => {}
             }
             match try_direct_access(&daemon_lock_path(), true) {
                 Some(_lock) => {
@@ -2851,6 +2858,41 @@ mod tests {
     fn peer_pid_comes_from_the_socket_credentials() {
         let (a, _b) = UnixStream::pair().unwrap();
         assert_eq!(peer_pid(&a), Some(process::id()));
+    }
+
+    #[test]
+    fn r10_explicit_ipc_refusal_never_falls_back_to_direct_at() {
+        use std::os::unix::net::UnixListener;
+
+        let sbx = crate::paths::TestSandbox::new("r10_refusal");
+        let sock_path = sbx.root.join("var/run/cellcored.sock");
+        fs::create_dir_all(sock_path.parent().unwrap()).unwrap();
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let srv = std::thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut line = String::new();
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let _ = reader.read_line(&mut line);
+                    let resp = serde_json::json!({
+                        "ok": false,
+                        "output": "",
+                        "error": "recovery_blocked"
+                    });
+                    let _ = writeln!(stream, "{resp}");
+                }
+            }
+        });
+
+        let rc1 = crate::paths::TEST_ENV.sync_scope(sbx.env(), || {
+            run_r10_modem_ctl(&["wan-restart".into()])
+        });
+        let rc2 = crate::paths::TEST_ENV.sync_scope(sbx.env(), || {
+            run_r10_modem_ctl(&["modem-reset".into()])
+        });
+        assert_ne!(rc1, 0, "explicit IPC refusal for wan-restart must fail nonzero");
+        assert_ne!(rc2, 0, "explicit IPC refusal for modem-reset must fail nonzero");
+        let _ = srv.join();
     }
 
     fn domain_probe_ipc_request(domain: &str) -> IpcRequest {

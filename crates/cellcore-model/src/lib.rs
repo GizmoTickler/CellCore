@@ -1,6 +1,8 @@
 //! Pure, monotonic evidence for a single WAN view.
 #![no_std]
 
+pub mod capacity;
+pub mod diagnosis;
 pub mod incidents;
 pub mod service_checks;
 

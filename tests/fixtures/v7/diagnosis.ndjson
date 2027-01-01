@@ -1,0 +1,15 @@
+{"schema":1,"incidentId":1,"origin":"synthetic","scope":"transport","signals":[{"id":101,"kind":"sim_absent","ageMs":50},{"id":102,"kind":"registration_lost","ageMs":50}],"label":"no_sim"}
+{"schema":1,"incidentId":2,"origin":"synthetic","scope":"transport","signals":[{"id":103,"kind":"sinr_collapse","ageMs":120},{"id":104,"kind":"rsrp_degraded","ageMs":120}],"label":"rf_degradation"}
+{"schema":1,"incidentId":3,"origin":"synthetic","scope":"transport","signals":[{"id":105,"kind":"scc_deactivated","ageMs":200},{"id":106,"kind":"mimo_rank_drop","ageMs":200}],"label":"scheduling_pressure"}
+{"schema":1,"incidentId":4,"origin":"synthetic","scope":"transport","signals":[{"id":107,"kind":"queueing_delay","ageMs":150},{"id":108,"kind":"wds_pkt_drops","ageMs":150}],"label":"queueing"}
+{"schema":1,"incidentId":5,"origin":"synthetic","scope":"transport","signals":[{"id":109,"kind":"offload_fallback","ageMs":300},{"id":110,"kind":"software_flow_path","ageMs":300}],"label":"offload_fallback"}
+{"schema":1,"incidentId":6,"origin":"synthetic","scope":"downstream","signals":[{"id":111,"kind":"downstream_outage","ageMs":100},{"id":112,"kind":"gateway_transport_ok","ageMs":100}],"label":"downstream_path"}
+{"schema":1,"incidentId":7,"origin":"synthetic","scope":"dns","signals":[{"id":113,"kind":"dns_fail","ageMs":80},{"id":114,"kind":"gateway_transport_ok","ageMs":80}],"label":"dns"}
+{"schema":1,"incidentId":8,"origin":"synthetic","scope":"tcp","signals":[{"id":115,"kind":"tunnel_down","ageMs":250},{"id":116,"kind":"tunnel_handshake_stale","ageMs":250}],"label":"tunnel"}
+{"schema":1,"incidentId":9,"origin":"synthetic","scope":"transport","signals":[{"id":117,"kind":"thermal_throttle","ageMs":400},{"id":118,"kind":"sar_backoff","ageMs":400}],"label":"thermal"}
+{"schema":1,"incidentId":10,"origin":"synthetic","scope":"transport","signals":[{"id":201,"kind":"contextual_event","ageMs":100},{"id":202,"kind":"contextual_event","ageMs":100}],"label":"unknown"}
+{"schema":1,"incidentId":11,"origin":"synthetic","scope":"transport","signals":[{"id":203,"kind":"sinr_collapse","ageMs":100}],"label":"unknown"}
+{"schema":1,"incidentId":12,"origin":"synthetic","scope":"transport","signals":[{"id":204,"kind":"sim_absent","ageMs":100},{"id":205,"kind":"registration_lost","ageMs":100},{"id":206,"kind":"registration_ok","ageMs":50}],"label":"unknown"}
+{"schema":1,"incidentId":13,"origin":"synthetic","scope":"downstream","signals":[{"id":207,"kind":"router_report_stale","ageMs":100},{"id":208,"kind":"gateway_transport_ok","ageMs":100}],"label":"unknown"}
+{"schema":1,"incidentId":14,"origin":"synthetic","scope":"transport","signals":[{"id":209,"kind":"thermal_throttle","ageMs":35000},{"id":210,"kind":"sar_backoff","ageMs":35000}],"label":"unknown"}
+{"schema":1,"incidentId":15,"origin":"synthetic","scope":"dns","signals":[{"id":211,"kind":"dns_fail","ageMs":100},{"id":212,"kind":"dns_ok","ageMs":50}],"label":"unknown"}

@@ -1,0 +1,14 @@
+{"schema":1,"sequence":1,"boot":1,"generation":1,"family":4,"elapsedMs":0,"event":{"type":"link","connected":true}}
+{"schema":1,"sequence":2,"boot":1,"generation":1,"family":4,"elapsedMs":100,"event":{"type":"dispatch","cadence":5000,"timeout":1000}}
+{"schema":1,"sequence":3,"boot":1,"generation":1,"family":4,"elapsedMs":200,"event":{"type":"reply","request":2,"ok":true},"label":"healthy"}
+{"schema":1,"sequence":4,"boot":1,"generation":1,"family":4,"elapsedMs":11200,"event":{"type":"missing"}}
+{"schema":1,"sequence":5,"boot":1,"generation":1,"family":4,"elapsedMs":12000,"event":{"type":"dispatch","cadence":5000,"timeout":1000}}
+{"schema":1,"sequence":6,"boot":1,"generation":1,"family":4,"elapsedMs":12100,"event":{"type":"reply","request":5,"ok":false},"label":"outage"}
+{"schema":1,"sequence":7,"boot":1,"generation":1,"family":4,"elapsedMs":17100,"event":{"type":"dispatch","cadence":5000,"timeout":1000}}
+{"schema":1,"sequence":8,"boot":1,"generation":1,"family":4,"elapsedMs":17200,"event":{"type":"reply","request":7,"ok":false},"label":"outage"}
+{"schema":1,"sequence":9,"boot":1,"generation":1,"family":4,"elapsedMs":22100,"event":{"type":"dispatch","cadence":5000,"timeout":1000}}
+{"schema":1,"sequence":10,"boot":1,"generation":1,"family":4,"elapsedMs":22200,"event":{"type":"reply","request":9,"ok":false},"label":"outage"}
+{"schema":1,"sequence":11,"boot":1,"generation":1,"family":4,"elapsedMs":27100,"event":{"type":"dispatch","cadence":5000,"timeout":1000}}
+{"schema":1,"sequence":12,"boot":1,"generation":1,"family":4,"elapsedMs":27200,"event":{"type":"reply","request":11,"ok":true}}
+{"schema":1,"sequence":13,"boot":1,"generation":1,"family":4,"elapsedMs":32200,"event":{"type":"dispatch","cadence":5000,"timeout":1000}}
+{"schema":1,"sequence":14,"boot":1,"generation":1,"family":4,"elapsedMs":32300,"event":{"type":"reply","request":13,"ok":true},"label":"healthy"}

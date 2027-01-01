@@ -85,6 +85,8 @@ pub struct MetricsInput {
     pub modem: ModemSnapshot,
     pub rx_bps: u64,
     pub tx_bps: u64,
+    pub observed_dl_bps: Option<u64>,
+    pub observed_ul_bps: Option<u64>,
     pub interfaces: Vec<TrafficInterfaceStats>,
     pub ping: Vec<PingPoint>,
     pub memory: MemoryTelemetry,
@@ -161,7 +163,8 @@ pub async fn gather_as(state: &AppState, scrape: bool) -> MetricsInput {
         LAST_SCRAPE_MONO_MS.store(mono_now_ms, Ordering::Relaxed);
     }
     let modem = state.modem.read().await.clone();
-    let (rx_bps, tx_bps, interfaces) = {
+    let dp_snap = crate::dataplane::current_snapshot().await;
+    let (rx_bps, tx_bps, interfaces, observed_dl_bps, observed_ul_bps) = {
         let tr = state.traffic.read().await;
         let (rx, tx) = tr
             .interfaces
@@ -169,7 +172,18 @@ pub async fn gather_as(state: &AppState, scrape: bool) -> MetricsInput {
             .find(|i| i.name == tr.primary_iface)
             .map(|p| (p.rx.bps, p.tx.bps))
             .unwrap_or((0, 0));
-        (rx, tx, tr.interfaces.clone())
+        let (dl, ul) = crate::dataplane::phy_capacity::observed_directional_rates(
+            &tr,
+            &dp_snap,
+            now.saturating_mul(1_000),
+        );
+        (
+            rx,
+            tx,
+            tr.interfaces.clone(),
+            dl.and_then(|r| r.delivered_bps),
+            ul.and_then(|r| r.delivered_bps),
+        )
     };
     let ping: Vec<PingPoint> = {
         let rt = state.ping_realtime.read().await;
@@ -282,6 +296,8 @@ pub async fn gather_as(state: &AppState, scrape: bool) -> MetricsInput {
         modem,
         rx_bps,
         tx_bps,
+        observed_dl_bps,
+        observed_ul_bps,
         interfaces,
         ping,
         memory,
@@ -718,6 +734,19 @@ pub fn render(m: &MetricsInput) -> String {
     p.head("wan_throughput_bps", "Current rmnet throughput (bit/s).", "gauge");
     p.sample("wan_throughput_bps", &[("direction", "rx")], m.rx_bps as f64);
     p.sample("wan_throughput_bps", &[("direction", "tx")], m.tx_bps as f64);
+    if m.observed_dl_bps.is_some() || m.observed_ul_bps.is_some() {
+        p.head(
+            "wan_observed_counter_bps",
+            "Fresh primary cellular interface counter rate (bit/s); not application goodput or available capacity. Missing directions omitted.",
+            "gauge",
+        );
+        if let Some(dl) = m.observed_dl_bps {
+            p.sample("wan_observed_counter_bps", &[("direction", "dl")], dl as f64);
+        }
+        if let Some(ul) = m.observed_ul_bps {
+            p.sample("wan_observed_counter_bps", &[("direction", "ul")], ul as f64);
+        }
+    }
     let u = &m.usage;
     p.head("data_cycle_bytes", "Bytes used in the current billing cycle.", "gauge");
     p.sample("data_cycle_bytes", &[("direction", "rx")], u.cycle_rx as f64);
@@ -1675,5 +1704,27 @@ mod tests {
         assert_eq!(line_value(&t, "cellcore_qmi_wds_pkt_drops_total{direction=\"rx\"}").as_deref(), Some("34"));
         assert_eq!(line_value(&t, "cellcore_qmi_wds_pkt_overflows_total{direction=\"tx\"}").as_deref(), Some("5"));
         assert_eq!(line_value(&t, "cellcore_qmi_wds_pkt_overflows_total{direction=\"rx\"}").as_deref(), Some("7"));
+    }
+
+    #[test]
+    fn v7_05_observed_counter_bps_metric_omits_missing_directions() {
+        let mut m = sample_input();
+        assert!(!render(&m).contains("cellcore_wan_observed_counter_bps"));
+
+        m.observed_dl_bps = Some(250_000_000);
+        m.observed_ul_bps = None;
+        let dl_only = render(&m);
+        assert_eq!(
+            line_value(&dl_only, "cellcore_wan_observed_counter_bps{direction=\"dl\"}").as_deref(),
+            Some("250000000")
+        );
+        assert!(!dl_only.contains("cellcore_wan_observed_counter_bps{direction=\"ul\"}"));
+
+        m.observed_ul_bps = Some(40_000_000);
+        let both = render(&m);
+        assert_eq!(
+            line_value(&both, "cellcore_wan_observed_counter_bps{direction=\"ul\"}").as_deref(),
+            Some("40000000")
+        );
     }
 }

@@ -86,6 +86,34 @@ const RRC_WAKE_STAGE1_DELAY: Duration = Duration::from_millis(250);
 /// Stage 2 additional delay after second UDP pulse (`+400 ms` = `650 ms` total).
 const RRC_WAKE_STAGE2_DELAY: Duration = Duration::from_millis(400);
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectionalRateSnapshot {
+    pub delivered_bps: Option<u64>,
+    pub scheduled_bps: Option<u64>,
+    pub sustainable_bps: Option<u64>,
+    pub sustainable_range_bps: Option<(u64, u64)>,
+    pub basis: String,
+    pub age_ms: Option<u64>,
+    pub qualified_samples: u32,
+    pub confidence: String,
+}
+
+impl DirectionalRateSnapshot {
+    pub fn from_model(rate: cellcore_model::capacity::DirectionalRate) -> Self {
+        Self {
+            delivered_bps: rate.delivered_bps,
+            scheduled_bps: rate.scheduled_bps,
+            sustainable_bps: rate.sustainable_bps,
+            sustainable_range_bps: rate.sustainable_range_bps,
+            basis: rate.basis.as_str().to_string(),
+            age_ms: rate.age_ms,
+            qualified_samples: rate.qualified_samples,
+            confidence: rate.confidence.as_str().to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct PhyCapacitySnapshot {
@@ -152,6 +180,10 @@ pub struct PhyCapacitySnapshot {
     pub scheduled_ul_mcs: Option<u8>,
     pub dl_bler_pct: Option<f64>,
     pub sinr_db: Option<f64>,
+    #[serde(default)]
+    pub downlink_rate: Option<DirectionalRateSnapshot>,
+    #[serde(default)]
+    pub uplink_rate: Option<DirectionalRateSnapshot>,
 }
 
 #[derive(Debug, Default)]
@@ -1096,6 +1128,8 @@ fn compute_with_tracker_tx_rx(
         scheduled_ul_mcs,
         dl_bler_pct: dl_bler_pct.map(round1),
         sinr_db: sinr_db.map(round1),
+        downlink_rate: None,
+        uplink_rate: None,
     }
 }
 
@@ -1150,6 +1184,60 @@ fn drop_idle_dl_mcs(phy: &mut PhyDiagnostics, live_wan_traffic: bool, read_under
     }
 }
 
+/// Compute cached directional counter rates from `TrafficRuntime` without issuing
+/// AT commands or splitting offloaded transit across upload/download.
+pub fn observed_directional_rates(
+    tr: &crate::state::TrafficRuntime,
+    dp: &DataplaneSnapshot,
+    now_wall_ms: u64,
+) -> (Option<DirectionalRateSnapshot>, Option<DirectionalRateSnapshot>) {
+    let sample_wall_ms = tr.history.back().map(|p| p.ts);
+    let primary_iface = tr.primary_iface.as_str();
+    let iface_stat = tr.interfaces.iter().find(|i| i.name == primary_iface);
+    let has_cellular_links = dp.links.iter().any(|l| is_cellular_wan_iface(&l.name));
+    let link_ok = if has_cellular_links {
+        dp.links
+            .iter()
+            .any(|l| l.name == primary_iface && l.up && l.lower_up)
+    } else {
+        true
+    };
+    let primary_matches = is_cellular_wan_iface(primary_iface) && iface_stat.is_some();
+    let iface_up = link_ok
+        && iface_stat.is_some_and(|i| {
+            !matches!(
+                i.state.to_ascii_lowercase().as_str(),
+                "down" | "dormant" | "notpresent" | "lowerlayerdown"
+            )
+        });
+
+    let (rx_bytes, rx_bps, tx_bytes, tx_bps) = iface_stat
+        .map(|i| (i.rx.bytes_total, i.rx.bps, i.tx.bytes_total, i.tx.bps))
+        .unwrap_or((0, 0, 0, 0));
+
+    let dl = cellcore_model::capacity::observe_primary_counter(
+        now_wall_ms,
+        sample_wall_ms,
+        primary_matches,
+        iface_up,
+        rx_bytes,
+        rx_bps,
+    )
+    .map(DirectionalRateSnapshot::from_model);
+
+    let ul = cellcore_model::capacity::observe_primary_counter(
+        now_wall_ms,
+        sample_wall_ms,
+        primary_matches,
+        iface_up,
+        tx_bytes,
+        tx_bps,
+    )
+    .map(DirectionalRateSnapshot::from_model);
+
+    (dl, ul)
+}
+
 /// Synthesize the current `PhyCapacitySnapshot` directly from cached `AppState`
 /// and `dataplane::current_snapshot()` (zero AT commands or subprocess forks).
 pub async fn current_phy_capacity(app: &AppState) -> PhyCapacitySnapshot {
@@ -1158,7 +1246,15 @@ pub async fn current_phy_capacity(app: &AppState) -> PhyCapacitySnapshot {
     let dsp = app.dsp_telemetry.read().await.clone();
     let live_wan_traffic = app.has_live_wan_traffic().await;
     drop_idle_dl_mcs(&mut phy, live_wan_traffic, MCS_READ_UNDER_LOAD.load(Ordering::Acquire));
-    let carried_mbps = app.traffic.read().await.history.back().map_or(0.0, |p| p.rx_bps as f64 / 1e6);
+    let (downlink_rate, uplink_rate) = {
+        let tr = app.traffic.read().await;
+        let now_wall_ms = crate::auth::now_secs().saturating_mul(1_000);
+        observed_directional_rates(&tr, &dp, now_wall_ms)
+    };
+    let carried_mbps = downlink_rate
+        .as_ref()
+        .and_then(|r| r.delivered_bps)
+        .map_or(0.0, |bps| bps as f64 / 1e6);
     let tx_rx_in_traffic = if live_wan_traffic {
         Some(true)
     } else {
@@ -1182,9 +1278,11 @@ pub async fn current_phy_capacity(app: &AppState) -> PhyCapacitySnapshot {
         Instant::now(),
     );
     // A limit below what the link carries right now cannot be right.
-    if cap.is_estimate {
+    if cap.is_estimate && carried_mbps > 0.0 {
         cap.dl_phy_ceiling_mbps = cap.dl_phy_ceiling_mbps.max(round1(carried_mbps));
     }
+    cap.downlink_rate = downlink_rate;
+    cap.uplink_rate = uplink_rate;
     cap
 }
 
@@ -1218,6 +1316,14 @@ fn ceiling_shifted_10pct(prev: f64, cur: f64) -> bool {
     ((cur - prev).abs() / prev) >= SSE_CEILING_SHIFT_RATIO
 }
 
+fn rate_shifted(prev: &Option<DirectionalRateSnapshot>, cur: &Option<DirectionalRateSnapshot>) -> bool {
+    match (prev.as_ref().and_then(|r| r.delivered_bps), cur.as_ref().and_then(|r| r.delivered_bps)) {
+        (None, None) => false,
+        (Some(a), Some(b)) => ceiling_shifted_10pct(a as f64, b as f64),
+        _ => true,
+    }
+}
+
 fn should_push_sse_update(prev: &PhyCapacitySnapshot, cur: &PhyCapacitySnapshot) -> bool {
     prev.pre_congestion_signal != cur.pre_congestion_signal
         || prev.rrc_camp_posture != cur.rrc_camp_posture
@@ -1228,6 +1334,8 @@ fn should_push_sse_update(prev: &PhyCapacitySnapshot, cur: &PhyCapacitySnapshot)
         || (prev.total_bw_mhz - cur.total_bw_mhz).abs() >= 0.5
         || ceiling_shifted_10pct(prev.dl_phy_ceiling_mbps, cur.dl_phy_ceiling_mbps)
         || ceiling_shifted_10pct(prev.ul_phy_ceiling_mbps, cur.ul_phy_ceiling_mbps)
+        || rate_shifted(&prev.downlink_rate, &cur.downlink_rate)
+        || rate_shifted(&prev.uplink_rate, &cur.uplink_rate)
 }
 
 struct PhySseHub {
@@ -2105,8 +2213,90 @@ mod tests {
         *app.modem.write().await = nr_sa_modem("n41", "TDD", 20.0, 10.0, 1);
         let before = current_phy_capacity(&app).await.dl_phy_ceiling_mbps;
         assert!(before > 0.0 && before < 900.0, "{before}");
-        app.traffic.write().await.history.push_back(crate::state::TrafficHistoryPoint { ts: 1, rx_bps: 900_000_000, tx_bps: 0 });
-        assert_eq!(current_phy_capacity(&app).await.dl_phy_ceiling_mbps, 900.0);
+        // Stale traffic history (e.g. ts: 1) must NOT clamp the PHY ceiling.
+        {
+            let mut tr = app.traffic.write().await;
+            tr.interfaces.push(crate::state::TrafficInterfaceStats {
+                name: "rmnet_data1".into(),
+                state: "up".into(),
+                rx: crate::state::TrafficDirectionStats {
+                    bytes_total: 100_000_000,
+                    bps: 900_000_000,
+                    ..Default::default()
+                },
+                tx: Default::default(),
+            });
+            tr.history.push_back(crate::state::TrafficHistoryPoint { ts: 1, rx_bps: 900_000_000, tx_bps: 0 });
+        }
+        let stale_cap = current_phy_capacity(&app).await;
+        assert_eq!(stale_cap.dl_phy_ceiling_mbps, before);
+        assert_eq!(stale_cap.downlink_rate, None);
+
+        // Fresh traffic sample clamps the ceiling and populates downlinkRate without scheduled/sustainable.
+        let now_ms = crate::auth::now_secs() * 1_000;
+        app.traffic.write().await.history.push_back(crate::state::TrafficHistoryPoint {
+            ts: now_ms,
+            rx_bps: 900_000_000,
+            tx_bps: 0,
+        });
+        let fresh_cap = current_phy_capacity(&app).await;
+        assert_eq!(fresh_cap.dl_phy_ceiling_mbps, 900.0);
+        let dl = fresh_cap.downlink_rate.as_ref().expect("fresh downlinkRate");
+        assert_eq!(dl.delivered_bps, Some(900_000_000));
+        assert_eq!(dl.scheduled_bps, None);
+        assert_eq!(dl.sustainable_bps, None);
+        assert_eq!(dl.sustainable_range_bps, None);
+        assert_eq!(dl.qualified_samples, 0);
+        assert_eq!(dl.basis, "primaryInterfaceCounter");
+        assert_eq!(fresh_cap.uplink_rate, None);
+    }
+
+    #[test]
+    fn v7_05_directional_rates_handle_staleness_offload_and_mismatches() {
+        use crate::state::{TrafficDirectionStats, TrafficHistoryPoint, TrafficInterfaceStats, TrafficRuntime};
+        let dp = DataplaneSnapshot::default();
+        let mut tr = TrafficRuntime {
+            primary_iface: "rmnet_data1".into(),
+            transit_bps: 500_000_000,
+            interfaces: vec![TrafficInterfaceStats {
+                name: "rmnet_data1".into(),
+                state: "up".into(),
+                rx: TrafficDirectionStats {
+                    bytes_total: 10_000,
+                    bps: 120_000_000,
+                    ..Default::default()
+                },
+                tx: TrafficDirectionStats {
+                    bytes_total: 0,
+                    bps: 0,
+                    ..Default::default()
+                },
+            }],
+            ..Default::default()
+        };
+        tr.history.push_back(TrafficHistoryPoint {
+            ts: 10_000,
+            rx_bps: 120_000_000,
+            tx_bps: 0,
+        });
+
+        // Fresh sample (1,000 ms old): DL present, UL zero-reading omitted; transit not split.
+        let (dl, ul) = observed_directional_rates(&tr, &dp, 11_000);
+        assert_eq!(dl.as_ref().and_then(|r| r.delivered_bps), Some(120_000_000));
+        assert_eq!(dl.as_ref().and_then(|r| r.age_ms), Some(1_000));
+        assert_eq!(ul, None);
+
+        // Stale sample (> 2,000 ms) -> None.
+        assert_eq!(observed_directional_rates(&tr, &dp, 12_001), (None, None));
+        // Future sample -> None.
+        assert_eq!(observed_directional_rates(&tr, &dp, 9_999), (None, None));
+        // Down interface -> None.
+        tr.interfaces[0].state = "down".into();
+        assert_eq!(observed_directional_rates(&tr, &dp, 11_000), (None, None));
+        // Interface mismatch -> None.
+        tr.interfaces[0].state = "up".into();
+        tr.primary_iface = "rmnet_data0".into();
+        assert_eq!(observed_directional_rates(&tr, &dp, 11_000), (None, None));
     }
 
     #[test]

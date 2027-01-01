@@ -128,6 +128,28 @@ impl EventKind {
         EventKind::ALL.iter().copied().find(|k| k.as_str() == s)
     }
 
+    /// Map an observability event kind into `cellcore_model::diagnosis::SignalKind`
+    /// when it carries an unambiguous typed diagnosis signal.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn diagnosis_signal(self) -> Option<cellcore_model::diagnosis::SignalKind> {
+        use cellcore_model::diagnosis::SignalKind;
+        match self {
+            EventKind::RegistrationLost => Some(SignalKind::RegistrationLost),
+            EventKind::RegistrationRegained => Some(SignalKind::RegistrationOk),
+            EventKind::AntennaDegraded => Some(SignalKind::AntennaDegraded),
+            EventKind::ThermalThrottle => Some(SignalKind::ThermalThrottle),
+            EventKind::SarBackoff => Some(SignalKind::SarBackoff),
+            EventKind::Handover
+            | EventKind::BandChange
+            | EventKind::RatChange
+            | EventKind::CaChange
+            | EventKind::BearerChange
+            | EventKind::FailoverStart
+            | EventKind::FailoverEnd => Some(SignalKind::ContextualEvent),
+            _ => None,
+        }
+    }
+
     /// Notification default when the owner has not set this type: the
     /// things worth a phone buzz on a backup link, not routine radio churn.
     pub fn notify_default(self) -> bool {
@@ -1298,5 +1320,23 @@ mod tests {
         // Re-entering fires again.
         v.any_throttling = Some(true);
         assert_eq!(kinds(&d.observe(&v, 13)), vec![EventKind::ThermalThrottle]);
+    }
+
+    #[test]
+    fn v7_06_event_kind_signal_mapping_separates_typed_and_contextual_events() {
+        use cellcore_model::diagnosis::SignalKind;
+        assert_eq!(
+            EventKind::RegistrationLost.diagnosis_signal(),
+            Some(SignalKind::RegistrationLost)
+        );
+        assert_eq!(
+            EventKind::ThermalThrottle.diagnosis_signal(),
+            Some(SignalKind::ThermalThrottle)
+        );
+        assert_eq!(
+            EventKind::Handover.diagnosis_signal(),
+            Some(SignalKind::ContextualEvent)
+        );
+        assert_eq!(EventKind::SmsReceived.diagnosis_signal(), None);
     }
 }
