@@ -1,0 +1,8 @@
+seq=1 boot=1 gen=1 t=0 v4 link(connected=true) -> Unverified
+seq=2 boot=1 gen=1 t=100 v4 dispatch(id=2,cad=5000,to=1000) -> Unverified
+seq=3 boot=1 gen=1 t=200 v4 reply(req=2,ok=true,accepted) -> Verified label=Healthy
+seq=4 boot=1 gen=1 t=11200 v4 missing -> Stale label=Outage
+seq=5 boot=1 gen=1 t=20000 v4 missing -> Stale label=Outage
+seq=6 boot=1 gen=1 t=25000 v4 dispatch(id=6,cad=5000,to=1000) -> Stale
+seq=7 boot=1 gen=1 t=25100 v4 reply(req=6,ok=false,accepted) -> Failed label=Outage
+summary rows=7 covered=2 coverage=28.6% first_failure=7 incidents=0/0/0

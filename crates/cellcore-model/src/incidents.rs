@@ -1,4 +1,8 @@
 //! One reducer per configured service, family and vantage. No polling or I/O.
+use crate::diagnosis::{
+    self, CauseCode, ConfidenceBand, DiagnosisCandidate, DiagnosisResult, DiagnosisScope,
+    MAX_SIGNAL_AGE_MS, OpeningSnapshot, Signal, SignalKind, next_check_for,
+};
 use crate::{Family, Generation, Vantage, Verdict};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,13 +117,106 @@ impl Reducer {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SummaryCandidate {
+    pub cause: CauseCode,
+    pub confidence: ConfidenceBand,
+    /// Packed 4-bit indices into `Summary::nearby_event_ids` (0..=3, or 0xf = none).
+    pub support_pair: u8,
+    /// Index into `Summary::nearby_event_ids` (0..=3), or `u8::MAX` for none.
+    pub contrary_idx: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SummaryDiagnosis {
+    pub rule_version: u8,
+    pub primary_at_open: CauseCode,
+    pub veto_cfun_at_open: bool,
+    pub validity_secs: u8,
+    pub candidates: [Option<SummaryCandidate>; 3],
+}
+
+impl SummaryDiagnosis {
+    fn from_result(res: &DiagnosisResult, nearby_event_ids: [u64; 4]) -> Self {
+        let index_of = |id: u64| -> u8 {
+            if id == 0 {
+                return 0x0f;
+            }
+            nearby_event_ids
+                .iter()
+                .position(|&x| x == id)
+                .map_or(0x0f, |i| i as u8)
+        };
+        let mut candidates = [None; 3];
+        for (dst, src) in candidates.iter_mut().zip(res.ranked_at_open.iter()) {
+            *dst = src.map(|c| SummaryCandidate {
+                cause: c.cause,
+                confidence: c.confidence,
+                support_pair: (index_of(c.supporting_ids[0]) & 0x0f)
+                    | ((index_of(c.supporting_ids[1]) & 0x0f) << 4),
+                contrary_idx: c.contrary_id.map_or(u8::MAX, index_of),
+            });
+        }
+        Self {
+            rule_version: res.rule_version.min(u8::MAX as u32) as u8,
+            primary_at_open: res.primary_at_open,
+            veto_cfun_at_open: res.veto_cfun_at_open,
+            validity_secs: (res.expires_in_ms / 1_000).min(u8::MAX as u64) as u8,
+            candidates,
+        }
+    }
+
+    pub fn to_result(self, nearby_event_ids: [u64; 4], elapsed_since_open_ms: u64) -> DiagnosisResult {
+        let lookup = |idx: u8| -> u64 {
+            if idx < 4 {
+                nearby_event_ids[usize::from(idx)]
+            } else {
+                0
+            }
+        };
+        let mut ranked = [None; 3];
+        for (dst, src) in ranked.iter_mut().zip(self.candidates.iter()) {
+            *dst = src.map(|c| {
+                let s0 = lookup(c.support_pair & 0x0f);
+                let s1 = lookup((c.support_pair >> 4) & 0x0f);
+                let contrary = (c.contrary_idx < 4)
+                    .then(|| lookup(c.contrary_idx))
+                    .filter(|&id| id != 0);
+                DiagnosisCandidate {
+                    cause: c.cause,
+                    confidence: c.confidence,
+                    supporting_ids: [s0, s1],
+                    contrary_id: contrary,
+                    next_check: next_check_for(c.cause),
+                }
+            });
+        }
+        let ttl_ms = u64::from(self.validity_secs) * 1_000;
+        DiagnosisResult {
+            rule_version: u32::from(self.rule_version),
+            primary_at_open: self.primary_at_open,
+            ranked_at_open: ranked,
+            veto_cfun_at_open: self.veto_cfun_at_open,
+            expires_in_ms: ttl_ms.saturating_sub(elapsed_since_open_ms),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Summary {
     pub id: u64,
     pub key: Key,
     pub opened_ms: u64,
     /// Nearby event-ring IDs at open, newest first. Zero is an empty slot.
     pub nearby_event_ids: [u64; 4],
+    pub diagnosis: SummaryDiagnosis,
     pub end: Option<(u64, Change)>,
+}
+
+impl Summary {
+    pub fn diagnosis_at(&self, now_ms: u64) -> DiagnosisResult {
+        self.diagnosis
+            .to_result(self.nearby_event_ids, now_ms.saturating_sub(self.opened_ms))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,6 +275,47 @@ impl History {
         change: Change,
         nearby_event_ids: [u64; 4],
     ) -> Option<u64> {
+        let mut signals = [Signal {
+            id: 0,
+            kind: SignalKind::ContextualEvent,
+            age_ms: 0,
+        }; 4];
+        let mut count = 0usize;
+        for &id in &nearby_event_ids {
+            if id != 0 {
+                signals[count] = Signal {
+                    id,
+                    kind: SignalKind::ContextualEvent,
+                    age_ms: 0,
+                };
+                count += 1;
+            }
+        }
+        let scope = match (key.vantage, key.service) {
+            (Vantage::Downstream, Service::Transport) => DiagnosisScope::Downstream,
+            (_, Service::Transport) => DiagnosisScope::Transport,
+            (_, Service::Dns) => DiagnosisScope::Dns,
+            (_, Service::Tcp) => DiagnosisScope::Tcp,
+            (_, Service::Tls) => DiagnosisScope::Tls,
+            (_, Service::Http) => DiagnosisScope::Http,
+        };
+        let diag = diagnosis::diagnose(&OpeningSnapshot {
+            incident_id: self.cursor.saturating_add(1),
+            scope,
+            signals: &signals[..count],
+            validity_ms: MAX_SIGNAL_AGE_MS,
+        });
+        self.record_with_diagnosis(key, at_ms, change, nearby_event_ids, &diag)
+    }
+
+    pub fn record_with_diagnosis(
+        &mut self,
+        key: Key,
+        at_ms: u64,
+        change: Change,
+        nearby_event_ids: [u64; 4],
+        diagnosis: &DiagnosisResult,
+    ) -> Option<u64> {
         let cursor = self.cursor.checked_add(1)?;
         let active = self
             .summaries
@@ -202,6 +340,7 @@ impl History {
                 key,
                 opened_ms: at_ms,
                 nearby_event_ids,
+                diagnosis: SummaryDiagnosis::from_result(diagnosis, nearby_event_ids),
                 end: None,
             });
             cursor
@@ -429,5 +568,42 @@ mod tests {
             r.observe(DNS, 17, Verdict::Verified),
             Some(Change::Recovered)
         );
+    }
+
+    #[test]
+    fn v7_06_incident_summary_attaches_diagnosis_within_4k_history_bound() {
+        assert!(core::mem::size_of::<History>() <= 4096);
+        let mut h = History::default();
+        // Contextual IDs only -> Unknown and empty ranked list.
+        let id = h
+            .record_with_context(DNS, 100, Change::Opened, [42, 41, 0, 0])
+            .unwrap();
+        let s = h.summaries().find(|x| x.id == id).unwrap();
+        let untyped = s.diagnosis_at(100);
+        assert_eq!(untyped.primary_at_open, CauseCode::Unknown);
+        assert_eq!(untyped.ranked_at_open, [None; 3]);
+        assert!(!untyped.veto_cfun_at_open);
+        assert_eq!(h.record(DNS, 200, Change::Recovered), Some(id));
+
+        // Typed opening diagnosis preserved and expires cleanly.
+        let typed = diagnosis::diagnose(&OpeningSnapshot {
+            incident_id: 2,
+            scope: DiagnosisScope::Dns,
+            signals: &[
+                Signal { id: 77, kind: SignalKind::DnsFail, age_ms: 50 },
+                Signal { id: 88, kind: SignalKind::GatewayTransportOk, age_ms: 50 },
+            ],
+            validity_ms: MAX_SIGNAL_AGE_MS,
+        });
+        let id2 = h
+            .record_with_diagnosis(DNS, 300, Change::Opened, [88, 77, 0, 0], &typed)
+            .unwrap();
+        let s2 = h.summaries().find(|x| x.id == id2).unwrap();
+        let d2 = s2.diagnosis_at(310);
+        assert_eq!(d2.primary_at_open, CauseCode::Dns);
+        assert!(d2.veto_cfun_at_open);
+        assert_eq!(d2.ranked_at_open[0].unwrap().supporting_ids, [77, 88]);
+        assert_eq!(d2.expires_in_ms, 29_990);
+        assert_eq!(s2.diagnosis_at(40_000).expires_in_ms, 0);
     }
 }

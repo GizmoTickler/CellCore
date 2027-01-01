@@ -1,0 +1,7 @@
+seq=1 boot=1 gen=1 t=0 v4 link(connected=true) -> Unverified
+seq=2 boot=1 gen=1 t=100 v4 dispatch(id=2,cad=5000,to=1000) -> Unverified
+seq=3 boot=1 gen=1 t=1100 v4 reply(req=2,ok=true,rejected) -> Unverified
+seq=4 boot=1 gen=1 t=2000 v4 dispatch(id=4,cad=5000,to=1000) -> Unverified
+seq=5 boot=1 gen=1 t=2500 v4 reply(req=4,ok=true,accepted) -> Verified label=Healthy
+seq=6 boot=1 gen=1 t=2600 v4 reply(req=4,ok=false,ignored) -> Verified
+summary rows=6 covered=2 coverage=33.3% first_failure=none incidents=0/0/0

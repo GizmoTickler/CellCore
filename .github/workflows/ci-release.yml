@@ -73,6 +73,15 @@ jobs:
             exit 1
           fi
 
+      - name: Deterministic replay, capacity score & diagnosis controls
+        run: |
+          set -euo pipefail
+          cargo run --locked -p cellcore-replay -- check tests/fixtures/v7 > "$RUNNER_TEMP/replay-1.txt"
+          cargo run --locked -p cellcore-replay -- check tests/fixtures/v7 > "$RUNNER_TEMP/replay-2.txt"
+          cmp -s "$RUNNER_TEMP/replay-1.txt" "$RUNNER_TEMP/replay-2.txt"
+          cargo run --locked -p cellcore-replay -- score tests/fixtures/v7/capacity-holdout.json
+          cargo run --locked -p cellcore-replay -- diagnose tests/fixtures/v7/diagnosis.ndjson
+
       - name: Upload daemon binary
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

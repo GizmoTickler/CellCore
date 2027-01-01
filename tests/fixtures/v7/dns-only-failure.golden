@@ -1,0 +1,13 @@
+seq=1 boot=1 gen=1 t=0 v4 link(connected=true) -> Unverified
+seq=2 boot=1 gen=1 t=100 v4 dispatch(id=2,cad=5000,to=1000) -> Unverified
+seq=3 boot=1 gen=1 t=150 v4 reply(req=2,ok=true,accepted) -> Verified label=Healthy
+seq=4 boot=1 gen=1 t=200 v4 dnsDispatch(id=4,denied=Budget) -> Verified
+seq=5 boot=1 gen=1 t=86400000 v4 dnsDispatch(id=5,admitted) -> Stale
+seq=6 boot=1 gen=1 t=86400100 v4 dnsReply(req=5,res=negative,decision=Failed) -> Stale
+seq=7 boot=1 gen=1 t=86400200 v4 dispatch(id=7,cad=5000,to=1000) -> Stale
+seq=8 boot=1 gen=1 t=86400250 v4 reply(req=7,ok=true,accepted) -> Verified label=Healthy
+seq=9 boot=2 gen=1 t=0 v4 link(connected=true) -> Unverified
+seq=10 boot=2 gen=1 t=100 v4 dnsDispatch(id=10,admitted) -> Unverified
+seq=11 boot=2 gen=1 t=200 v4 dnsReply(req=10,res=missing,decision=Unverified) -> Unverified
+seq=12 boot=2 gen=1 t=300 v4 dnsDispatch(id=12,denied=Budget) -> Unverified
+summary rows=12 covered=3 coverage=25.0% first_failure=none incidents=0/0/0
