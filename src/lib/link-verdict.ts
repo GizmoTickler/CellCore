@@ -8,6 +8,13 @@
  * Pure module: no DOM, no React, no store access (unit-tested with `node --test`).
  */
 import { TIER_LABEL, overallTier, type SignalTier } from "./signal.ts";
+import type {
+  AssuranceIncident,
+  AssurancePath,
+  AssuranceResponse,
+  AssuranceRouterResponse,
+  AssuranceVerdict,
+} from "../types/obs.ts";
 
 export type LinkState =
   | "online"
@@ -75,6 +82,26 @@ export interface LinkVerdictInput {
   now: number;
   /** null = unknown (failover state not loaded). */
   failoverActive: boolean | null;
+  /** Optional v7 server assurance snapshot (/api/v1/assurance). */
+  assurance?: AssuranceResponse | null;
+  /** Browser timestamp (ms) when `assurance` was received; enables client-side expiry. */
+  assuranceReceivedAt?: number | null;
+  /** Optional v7 upstream router snapshot (/api/v1/assurance/router). */
+  routerAssurance?: AssuranceRouterResponse | null;
+  /** Optional v7 incident summaries (/api/v1/assurance/incidents). */
+  incidents?: readonly AssuranceIncident[];
+  /** True while a keep-or-revert radio trial is active. */
+  pendingTrial?: boolean;
+}
+
+export interface AssuranceLayerSummary {
+  label: string;
+  detail: string;
+  tone: VerdictTone;
+  v4Verdict?: AssuranceVerdict | null;
+  v6Verdict?: AssuranceVerdict | null;
+  expiresInMs?: number | null;
+  owner?: string | null;
 }
 
 export interface LinkVerdict {
@@ -86,6 +113,13 @@ export interface LinkVerdict {
   detail: string;
   /** Whether the readings behind the verdict are current. */
   live: boolean;
+  /** Whether v7 server assurance backs the verdict or v6 heuristics were used. */
+  evidenceMode: "v7_assurance" | "v6_limited";
+  /** Short status label for compact dock/header pills. */
+  dockLabel: string;
+  management: { label: string; detail: string; tone: VerdictTone; live: boolean };
+  gateway: AssuranceLayerSummary;
+  downstream: AssuranceLayerSummary;
   internet: { value: string; sub: string; tone: VerdictTone };
   signal: { value: string; sub: string; tone: VerdictTone; tier: SignalTier | null };
   session: { value: string; sub: string; tone: VerdictTone };
@@ -140,6 +174,103 @@ export function summarizeProbes(probes: readonly ProbeSample[], now: number): Pr
   };
 }
 
+interface EffectivePath {
+  verdict: AssuranceVerdict;
+  expiresInMs: number | null;
+  ageMs: number | null;
+  reasonCodes: string[];
+}
+
+function resolvePath(path: AssurancePath | undefined, elapsedMs: number): EffectivePath | null {
+  if (!path) return null;
+  const expiresInMs = path.expiresInMs == null ? null : Math.max(0, path.expiresInMs - elapsedMs);
+  const ageMs = path.ageMs == null ? null : path.ageMs + elapsedMs;
+  const expired = (path.verdict === "verified" || path.verdict === "failed") && expiresInMs === 0;
+  return {
+    verdict: expired ? "stale" : path.verdict,
+    expiresInMs,
+    ageMs,
+    reasonCodes: expired ? ["expired"] : path.reasonCodes,
+  };
+}
+
+function minPositiveTtl(paths: Array<EffectivePath | null>): number | null {
+  let min: number | null = null;
+  for (const p of paths) {
+    if (p?.expiresInMs != null) {
+      min = min == null ? p.expiresInMs : Math.min(min, p.expiresInMs);
+    }
+  }
+  return min;
+}
+
+function summarizeGatewayLayer(
+  v4: EffectivePath | null,
+  v6: EffectivePath | null,
+  coverage: string,
+  schemaOk: boolean,
+  hasAssurance: boolean
+): AssuranceLayerSummary {
+  const mk = (label: string, detail: string, tone: VerdictTone, exp: number | null = null): AssuranceLayerSummary => ({
+    label,
+    detail,
+    tone,
+    v4Verdict: schemaOk ? (v4?.verdict ?? null) : null,
+    v6Verdict: schemaOk ? (v6?.verdict ?? null) : null,
+    expiresInMs: exp,
+  });
+  if (!hasAssurance) return mk("Limited evidence", "Server assurance unavailable; relying on legacy probe heuristics.", "warn");
+  if (!schemaOk) return mk("Unsupported schema", "Server assurance schema version is not supported by this console.", "warn");
+  if (coverage === "none") return mk("Limited evidence", "Coexist dataplane active; native gateway transport assurance is inactive.", "warn");
+  const active = [v4, v6].filter((p): p is EffectivePath => Boolean(p && p.verdict !== "disconnected" && p.verdict !== "unsupported"));
+  const exp = minPositiveTtl([v4, v6]);
+  if (active.length === 0) return mk("Disconnected", "No connected IPv4 or IPv6 gateway bearer.", "bad", exp);
+  if (active.some((p) => p.verdict === "failed")) {
+    const allFailed = active.every((p) => p.verdict === "failed");
+    return mk(allFailed ? "Failed" : "Partial failure", allFailed ? "Gateway transport probes failed." : "One address family failed gateway transport checks.", allFailed ? "bad" : "warn", exp);
+  }
+  if (active.every((p) => p.verdict === "stale")) return mk("Evidence expired", "Gateway assurance evidence expired without fresh probe results.", "warn", exp);
+  if (active.every((p) => p.verdict === "verified")) {
+    const pt = v4?.verdict === "unsupported";
+    return mk(pt ? "Verified (IPv6)" : "Verified", pt ? "Gateway IPv6 transport verified; IPv4 is in passthrough mode." : "Gateway IPv4 and IPv6 transport verified.", "good", exp);
+  }
+  return mk(active.some((p) => p.verdict === "verified") ? "Partial" : "Unverified", "At least one connected gateway family lacks current transport verification.", "warn", exp);
+}
+
+function summarizeDownstreamLayer(
+  v4: EffectivePath | null,
+  v6: EffectivePath | null,
+  router: AssuranceRouterResponse | null | undefined,
+  schemaOk: boolean,
+  hasAssurance: boolean
+): AssuranceLayerSummary {
+  const owner = router?.shapingOwner ?? null;
+  const mk = (label: string, detail: string, tone: VerdictTone, exp: number | null = null): AssuranceLayerSummary => ({
+    label,
+    detail,
+    tone,
+    v4Verdict: schemaOk ? (v4?.verdict ?? null) : null,
+    v6Verdict: schemaOk ? (v6?.verdict ?? null) : null,
+    expiresInMs: exp,
+    owner,
+  });
+  if (!hasAssurance || !schemaOk) return mk("Not reported", "Upstream router observation requires v7 server assurance.", "muted");
+  const active = [v4, v6].filter((p): p is EffectivePath => Boolean(p && p.verdict !== "disconnected" && p.verdict !== "unsupported"));
+  const exp = minPositiveTtl([v4, v6]);
+  if (active.length === 0) return mk("Disconnected", "No active downstream cellular path.", "muted", exp);
+  if (active.some((p) => p.verdict === "failed")) return mk("Failed", "Upstream router reported downstream cellular path failure.", "bad", exp);
+  if (active.every((p) => p.verdict === "verified")) return mk("Verified", "Upstream router confirmed end-to-end cellular traffic.", "good", exp);
+  if (active.some((p) => p.verdict === "stale")) return mk("Stale", "Upstream router observation expired without a refresh.", "warn", exp);
+  return mk(
+    active.some((p) => p.verdict === "verified") ? "Partial" : "Unverified",
+    v4?.verdict === "unverified"
+      ? "Downstream IPv4 is unverified without a fresh upstream router report."
+      : "Waiting for upstream router downstream observation.",
+    "warn",
+    exp
+  );
+}
+
 export function linkVerdict(input: LinkVerdictInput): LinkVerdict {
   const tier = overallTier(input.rsrp, input.sinr);
   const probe = summarizeProbes(input.probes, input.now);
@@ -150,6 +281,29 @@ export function linkVerdict(input: LinkVerdictInput): LinkVerdict {
   const probesOk = probe.count > 0 && probe.failStreak === 0;
   const probesDown = probe.failStreak >= PROBE_DOWN_STREAK;
   const consoleLive = input.wsStatus === "connected" && !input.stale;
+
+  const hasAssurance = input.assurance != null;
+  const schemaOk = hasAssurance && input.assurance!.schemaVersion === 1 && input.assurance!.paths.length > 0;
+  const elapsedMs = input.assuranceReceivedAt != null ? Math.max(0, input.now - input.assuranceReceivedAt) : 0;
+  const findPath = (family: "v4" | "v6", vantage: "gateway" | "downstream") =>
+    schemaOk ? resolvePath(input.assurance!.paths.find((p) => p.family === family && p.vantage === vantage), elapsedMs) : null;
+  const gwV4 = findPath("v4", "gateway");
+  const gwV6 = findPath("v6", "gateway");
+  const dsV4 = findPath("v4", "downstream");
+  const dsV6 = findPath("v6", "downstream");
+  const coverage = schemaOk ? input.assurance!.coverage : "none";
+  const evidenceMode: LinkVerdict["evidenceMode"] = schemaOk && coverage === "gateway_transport" ? "v7_assurance" : "v6_limited";
+
+  const management: LinkVerdict["management"] = consoleLive
+    ? { label: "Live", detail: "Console WebSocket is receiving live gateway telemetry.", tone: "good", live: true }
+    : input.wsStatus === "connected"
+      ? { label: "Stale", detail: "Console connected, but no telemetry frame arrived recently.", tone: "warn", live: false }
+      : input.wsStatus === "connecting"
+        ? { label: input.everConnected ? "Reconnecting" : "Connecting", detail: "Opening telemetry connection to the gateway.", tone: "warn", live: false }
+        : { label: "Unreachable", detail: "Browser lost its connection to the gateway.", tone: "bad", live: false };
+
+  const gateway = summarizeGatewayLayer(gwV4, gwV6, coverage, schemaOk, hasAssurance);
+  const downstream = summarizeDownstreamLayer(dsV4, dsV6, input.routerAssurance, schemaOk, hasAssurance);
 
   const signal: LinkVerdict["signal"] =
     tier == null || input.rsrp == null
@@ -196,180 +350,118 @@ export function linkVerdict(input: LinkVerdictInput): LinkVerdict {
         tone: input.failoverActive ? "warn" : "good",
       };
 
-  const base = { internet, signal, session, path, lossPct: probe.lossPct, latencyMs: probe.latencyMs };
+  const finish = (
+    state: LinkState,
+    tone: VerdictTone,
+    headline: string,
+    detail: string,
+    live = true
+  ): LinkVerdict => {
+    const dockLabel = !live
+      ? management.label === "Unreachable"
+        ? "Offline"
+        : management.label
+      : state === "offline" || state === "no-service" || state === "radio-off" || state === "modem-silent"
+        ? "Offline"
+        : state === "degraded"
+          ? "Degraded"
+          : evidenceMode === "v6_limited" && hasAssurance
+            ? "Limited evidence"
+            : "Live";
+    return { state, tone, headline, detail, live, evidenceMode, dockLabel, management, gateway, downstream, internet, signal, session, path, lossPct: probe.lossPct, latencyMs: probe.latencyMs };
+  };
+
   const on = operator ? ` on ${operator}` : "";
 
   if (!consoleLive) {
     if (input.wsStatus === "connected") {
-      return {
-        ...base,
-        state: "console-stale",
-        tone: "warn",
-        live: false,
-        headline: "Gateway not responding",
-        detail: "The console is connected but no telemetry has arrived for several seconds. The readings below are the last known values.",
-      };
+      return finish("console-stale", "warn", "Gateway not responding", "The console is connected but no telemetry has arrived for several seconds. The readings below are the last known values.", false);
     }
     if (input.wsStatus === "connecting") {
-      return {
-        ...base,
-        state: "console-connecting",
-        tone: "warn",
-        live: false,
-        headline: input.everConnected ? "Reconnecting…" : "Connecting…",
-        detail: "Opening the live telemetry connection to the gateway.",
-      };
+      return finish("console-connecting", "warn", input.everConnected ? "Reconnecting…" : "Connecting…", "Opening the live telemetry connection to the gateway.", false);
     }
-    return {
-      ...base,
-      state: "console-down",
-      tone: "bad",
-      live: false,
-      headline: "Can't reach the gateway",
-      detail: "This browser lost its connection to the gateway. That says nothing about the cellular link itself; the readings below are the last known values.",
-    };
+    return finish("console-down", "bad", "Can't reach the gateway", "This browser lost its connection to the gateway. That says nothing about the cellular link itself; the readings below are the last known values.", false);
   }
 
   if (!input.hydrated) {
-    return {
-      ...base,
-      state: "checking",
-      tone: "muted",
-      live: true,
-      headline: "Checking the link…",
-      detail: "Waiting for the first radio report from the modem.",
-    };
+    return finish("checking", "muted", "Checking the link…", "Waiting for the first radio report from the modem.");
   }
 
   if (input.modemAnswering === false) {
     return {
-      ...base,
+      ...finish("modem-silent", "bad", "Modem not answering", "The modem stopped answering the gateway's commands, so whether it has a network is unknown. CellCore keeps retrying; if this lasts, restart the gateway from the account menu."),
       signal: { value: "No reading", sub: "Signal", tone: "muted", tier: null },
       session: { value: "Unknown", sub: "Data session", tone: "muted" },
       path: { value: "Unknown", sub: "Path", tone: "muted" },
-      state: "modem-silent",
-      tone: "bad",
-      live: true,
-      headline: "Modem not answering",
-      detail: "The modem stopped answering the gateway's commands, so whether it has a network is unknown. CellCore keeps retrying; if this lasts, restart the gateway from the account menu.",
     };
   }
 
   if (input.cfun != null && input.cfun !== 1) {
-    return {
-      ...base,
-      state: "radio-off",
-      tone: "bad",
-      live: true,
-      headline: "Radio is off",
-      detail: `The modem's radio is switched off (functionality level ${input.cfun}). Turn it back on under Cellular to reconnect.`,
-    };
+    return finish("radio-off", "bad", "Radio is off", `The modem's radio is switched off (functionality level ${input.cfun}). Turn it back on under Cellular to reconnect.`);
   }
 
   if (!input.hasServing) {
-    return {
-      ...base,
-      state: "no-service",
-      tone: "bad",
-      live: true,
-      headline: "No cellular service",
-      detail: "The modem is searching for a network. Check the SIM, the antennas and any band or cell lock.",
-    };
+    return finish("no-service", "bad", "No cellular service", "The modem is searching for a network. Check the SIM, the antennas and any band or cell lock.");
   }
 
   const tierWords = tier ? `${TIER_LABEL[tier]} ${rat} signal${on}` : `${rat}${on}`;
 
-  if (probesDown) {
-    const to = input.probeHost ? ` to ${input.probeHost}` : "";
-    return {
-      ...base,
-      state: "offline",
-      tone: "bad",
-      live: true,
-      headline: "No internet",
-      detail: attached
-        ? `The data session is up but the last ${probe.failStreak} probes${to} got no reply.`
-        : `The last ${probe.failStreak} probes${to} got no reply${input.session === "down" ? " and the modem reports no data session" : ""}.`,
-    };
+  if (evidenceMode === "v7_assurance") {
+    const openIncidents = (input.incidents ?? []).filter((i) => i.state === "open");
+    const dnsIncident = openIncidents.find((i) => i.service === "dns" || i.diagnosis?.primaryAtOpen === "dns");
+    const trialNote = input.pendingTrial ? " Radio trial active." : "";
+
+    if (gateway.tone === "bad") return finish("offline", "bad", "No internet", `${gateway.detail}${trialNote}`);
+    if (downstream.tone === "bad") return finish("offline", "bad", "Downstream path failed", `${downstream.detail} ${gateway.detail}${trialNote}`);
+    if (dnsIncident) return finish("degraded", "warn", "DNS degraded", `Gateway transport is up, but DNS checks are failing.${trialNote}`);
+    if (openIncidents.length > 0) return finish("degraded", "warn", "Service incident active", `${openIncidents.length} open assurance incident${openIncidents.length === 1 ? "" : "s"} (${openIncidents[0].service}).${trialNote}`);
+    if (gateway.label === "Evidence expired") return finish("degraded", "warn", "Assurance expired", `${gateway.detail}${trialNote}`);
+    if (gateway.tone === "warn") return finish("degraded", "warn", "Gateway unconfirmed", `${gateway.detail}${trialNote}`);
+    if (downstream.tone === "warn") return finish("degraded", "warn", downstream.label === "Stale" ? "Router report stale" : "Client path unverified", `${gateway.detail} ${downstream.detail}${trialNote}`);
   }
 
-  // Without a reported session the link is only called down when nothing contradicts it: probes
-  // that are being answered right now outrank the bearer list.
+  if (probesDown) {
+    const to = input.probeHost ? ` to ${input.probeHost}` : "";
+    return finish(
+      "offline",
+      "bad",
+      "No internet",
+      attached
+        ? `The data session is up but the last ${probe.failStreak} probes${to} got no reply.`
+        : `The last ${probe.failStreak} probes${to} got no reply${input.session === "down" ? " and the modem reports no data session" : ""}.`
+    );
+  }
+
   if (!attached && !probesOk) {
     if (input.session === "down") {
-      return {
-        ...base,
-        state: "offline",
-        tone: "bad",
-        live: true,
-        headline: "No internet",
-        detail: `Registered${on} but there is no data session. Check the APN profile and that the SIM plan is active.`,
-      };
+      return finish("offline", "bad", "No internet", `Registered${on} but there is no data session. Check the APN profile and that the SIM plan is active.`);
     }
-    return {
-      ...base,
-      state: "degraded",
-      tone: "warn",
-      live: true,
-      headline: "Connection not confirmed",
-      detail: `Registered${on}, but the modem did not report its data session${probe.count === 0 ? " and no internet probe has answered yet" : " and the latest probe got no reply"}.`,
-    };
+    return finish("degraded", "warn", "Connection not confirmed", `Registered${on}, but the modem did not report its data session${probe.count === 0 ? " and no internet probe has answered yet" : " and the latest probe got no reply"}.`);
   }
 
   if (probe.count > 0 && probe.failStreak === probe.count) {
-    // Fewer than PROBE_DOWN_STREAK samples, all lost: not enough to call the link down.
-    return {
-      ...base,
-      state: "degraded",
-      tone: "warn",
-      live: true,
-      headline: "Unstable connection",
-      detail: `The last ${probe.count === 1 ? "probe" : `${probe.count} probes`}${input.probeHost ? ` to ${input.probeHost}` : ""} got no reply; waiting for more before calling the link down. ${tierWords}.`,
-    };
+    return finish("degraded", "warn", "Unstable connection", `The last ${probe.count === 1 ? "probe" : `${probe.count} probes`}${input.probeHost ? ` to ${input.probeHost}` : ""} got no reply; waiting for more before calling the link down. ${tierWords}.`);
   }
 
   if (probe.lossPct != null && probe.lossPct >= LOSS_DEGRADED_PCT) {
-    return {
-      ...base,
-      state: "degraded",
-      tone: "warn",
-      live: true,
-      headline: "Unstable connection",
-      detail: `${probe.lossPct}% of recent probes were lost. ${tierWords}.`,
-    };
+    return finish("degraded", "warn", "Unstable connection", `${probe.lossPct}% of recent probes were lost. ${tierWords}.`);
   }
   if (probe.latencyMs != null && probe.latencyMs >= LATENCY_DEGRADED_MS) {
-    return {
-      ...base,
-      state: "degraded",
-      tone: "warn",
-      live: true,
-      headline: "Slow connection",
-      detail: `Replies take about ${probe.latencyMs} ms. ${tierWords}.`,
-    };
+    return finish("degraded", "warn", "Slow connection", `Replies take about ${probe.latencyMs} ms. ${tierWords}.`);
   }
   if (tier === "weak") {
-    return {
-      ...base,
-      state: "degraded",
-      tone: "warn",
-      live: true,
-      headline: "Online, weak signal",
-      detail: `${tierWords}. Speeds will be low and the link may drop; try Antenna Aim.`,
-    };
+    return finish("degraded", "warn", "Online, weak signal", `${tierWords}. Speeds will be low and the link may drop; try Antenna Aim.`);
   }
 
-  return {
-    ...base,
-    state: "online",
-    tone: "good",
-    live: true,
-    headline: "Online",
-    detail:
-      probe.count === 0
-        ? `${tierWords}. The data session is up; the internet probe has not reported yet.`
-        : `${tierWords}${probe.latencyMs != null ? `, ${probe.latencyMs} ms to the internet` : ""}.${
-            attached ? "" : " Probes are being answered, although the modem did not report a data session."
-          }`,
-  };
+  const limitedNote = hasAssurance && evidenceMode === "v6_limited" ? " (Limited evidence: v6 fallback)." : "";
+  return finish(
+    "online",
+    "good",
+    "Online",
+    probe.count === 0
+      ? `${tierWords}. The data session is up; the internet probe has not reported yet.${limitedNote}`
+      : `${tierWords}${probe.latencyMs != null ? `, ${probe.latencyMs} ms to the internet` : ""}.${
+          attached ? "" : " Probes are being answered, although the modem did not report a data session."
+        }${limitedNote}`
+  );
 }

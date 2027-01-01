@@ -12,7 +12,18 @@
  *   setup          a fresh install: setupRequired until the guide is finished or skipped
  *   rsa-cert       the served certificate has an RSA key; root's password hash is MD5
  */
-export const SAFETY_SCENARIOS = ["trial", "trial-retry", "trial-refused", "safe-mode", "setup", "rsa-cert"];
+export const SAFETY_SCENARIOS = [
+  "trial",
+  "trial-retry",
+  "trial-refused",
+  "trial-changed",
+  "cleanup-only",
+  "recovery-blocked",
+  "storage-507",
+  "safe-mode",
+  "setup",
+  "rsa-cert",
+];
 
 const sec = (ctx) => Math.floor(ctx.now / 1000);
 
@@ -20,14 +31,19 @@ const PREVIOUS = { lteBands: ["2", "4", "12", "66", "71"], nsaNr5gBands: ["41", 
 const APPLIED = { lteBands: ["2", "66"], nsaNr5gBands: ["41"], nr5gBands: ["41"], modePref: "AUTO", nr5gDisableMode: 0 };
 
 export function createSafetyState() {
-  return { scenario: null, pending: null, last: null, setupRequired: null, safeMode: null };
+  return { scenario: null, pending: null, last: null, setupRequired: null, safeMode: null, recoveryBlocked: false };
 }
 
-function trial(ctx, { what = ["bands"], windowSecs = 90, elapsed = 18, attempts = 0, lastError = "" } = {}) {
+function makeReviewToken(id, revision) {
+  return `${id}:${revision}:mock`;
+}
+
+function trial(ctx, { what = ["bands"], windowSecs = 90, elapsed = 18, attempts = 0, lastError = "", revision = 1, cleanupOnly = false, cleanupOutcome = "" } = {}) {
   const now = sec(ctx);
   const startedAt = now - elapsed;
+  const id = "9f3c1a2b7d4e";
   return {
-    id: "9f3c1a2b7d4e",
+    id,
     what,
     windowSecs,
     startedAt,
@@ -36,6 +52,10 @@ function trial(ctx, { what = ["bands"], windowSecs = 90, elapsed = 18, attempts 
     cellLock: null,
     attempts,
     lastError,
+    revision,
+    reviewToken: makeReviewToken(id, revision),
+    cleanupOnly,
+    cleanupOutcome,
   };
 }
 
@@ -43,12 +63,15 @@ function trial(ctx, { what = ["bands"], windowSecs = 90, elapsed = 18, attempts 
 function prime(st, ctx) {
   if (st.scenario === ctx.scenario) return;
   st.scenario = ctx.scenario;
+  st.recoveryBlocked = ctx.scenario === "recovery-blocked";
   st.pending =
-    ctx.scenario === "trial" || ctx.scenario === "trial-refused"
+    ctx.scenario === "trial" || ctx.scenario === "trial-refused" || ctx.scenario === "trial-changed" || ctx.scenario === "storage-507"
       ? trial(ctx)
-      : ctx.scenario === "trial-retry"
-        ? { ...trial(ctx, { elapsed: 150, attempts: 2, lastError: "AT+QNWPREFCFG timed out after 10 s" }), deadlineAt: sec(ctx) + 14 }
-        : null;
+      : ctx.scenario === "cleanup-only"
+        ? trial(ctx, { cleanupOnly: true, cleanupOutcome: "revert", lastError: "unlink /etc/cellcore/pending-revert.json: I/O error", deadlineAt: sec(ctx) + 20 })
+        : ctx.scenario === "trial-retry"
+          ? { ...trial(ctx, { elapsed: 150, attempts: 2, lastError: "AT+QNWPREFCFG timed out after 10 s" }), deadlineAt: sec(ctx) + 14 }
+          : null;
   st.last = ctx.scenario === "empty" ? null : { id: "51aa07c3e2f0", outcome: "confirmed", reason: "confirm", at: sec(ctx) - 26 * 3600, detail: "kept bands" };
   st.setupRequired = ctx.scenario === "setup";
   st.safeMode = { active: ctx.scenario === "safe-mode", abnormalExits: ctx.scenario === "safe-mode" ? 4 : 0, threshold: 4, windowSecs: 600, heldForUpgrade: false };
@@ -64,18 +87,29 @@ function pendingJson(p, ctx) {
 }
 
 function status(st, ctx) {
-  // A window that ran out in the mock reverts, as the daemon would (unless the scenario retries).
-  if (st.pending && st.pending.attempts === 0 && st.pending.deadlineAt <= sec(ctx)) {
+  // A window that ran out in the mock reverts, as the daemon would (unless the scenario retries or cleans up).
+  if (st.pending && !st.pending.cleanupOnly && st.pending.attempts === 0 && st.pending.deadlineAt <= sec(ctx)) {
     st.last = { id: st.pending.id, outcome: "reverted", reason: "timeout", at: sec(ctx), detail: `restored the previous ${st.pending.what.join(", ")}` };
     st.pending = null;
   }
-  return { pendingRevert: pendingJson(st.pending, ctx), lastRevert: st.last, defaultConfirmSecs: 90 };
+  return {
+    pendingRevert: pendingJson(st.pending, ctx),
+    lastRevert: st.last,
+    defaultConfirmSecs: 90,
+    recoveryBlocked: Boolean(st.recoveryBlocked),
+  };
 }
 
 /** Fields the bootstrap gains. */
 export function safetyBootstrap(st, ctx) {
   prime(st, ctx);
-  return { pendingRevert: status(st, ctx).pendingRevert, setupRequired: st.setupRequired, safeMode: st.safeMode };
+  const s = status(st, ctx);
+  return {
+    pendingRevert: s.pendingRevert,
+    recoveryBlocked: s.recoveryBlocked,
+    setupRequired: st.setupRequired,
+    safeMode: st.safeMode,
+  };
 }
 
 /** Fields a signed-in auth/status gains. */
@@ -115,6 +149,12 @@ const hasWindow = (body, url) => Boolean(body?.commitConfirm || body?.confirmSec
 /** A radio change: on trial when it asks for a window, refused with 409 when another trial runs and it does not. */
 function radioChange(st, ctx, what) {
   prime(st, ctx);
+  if (st.recoveryBlocked) {
+    return { __status: 409, status: "error", error: "Rollback recovery is blocked because pending-revert.json could not be loaded cleanly" };
+  }
+  if (st.pending?.cleanupOnly) {
+    return { __status: 409, status: "error", error: "A finished radio trial is waiting on rollback journal cleanup" };
+  }
   const windowed = hasWindow(ctx.body, ctx.url);
   if (!windowed && st.pending) {
     return { __status: 409, status: "error", error: "A radio change is waiting to be kept or reverted. Confirm or cancel it first (POST /api/v1/cellular/revert/confirm or /cancel)" };
@@ -122,13 +162,47 @@ function radioChange(st, ctx, what) {
   if (windowed) {
     const secs = Number(ctx.body?.confirmSeconds ?? ctx.url?.searchParams?.get("confirmSeconds")) || 90;
     if (st.pending) {
-      // Joins the trial: the countdown restarts, the revert target stays the first starting point.
-      st.pending = { ...st.pending, what: [...new Set([...st.pending.what, ...what])], windowSecs: secs, deadlineAt: sec(ctx) + secs };
+      // Joins the trial: the countdown restarts and revision/reviewToken advance; revert target stays the first starting point.
+      const revision = (st.pending.revision ?? 1) + 1;
+      st.pending = {
+        ...st.pending,
+        what: [...new Set([...st.pending.what, ...what])],
+        windowSecs: secs,
+        deadlineAt: sec(ctx) + secs,
+        revision,
+        reviewToken: makeReviewToken(st.pending.id, revision),
+      };
     } else {
-      st.pending = { ...trial(ctx, { what, windowSecs: secs, elapsed: 0 }), id: Math.random().toString(16).slice(2, 14) };
+      const id = Math.random().toString(16).slice(2, 14);
+      st.pending = { ...trial(ctx, { what, windowSecs: secs, elapsed: 0, revision: 1 }), id, reviewToken: makeReviewToken(id, 1) };
     }
   }
   return { status: "success", applied: what, pendingRevert: pendingJson(st.pending, ctx) };
+}
+
+function validateTrialActionBody(ctx, allowForce) {
+  if (ctx.bodyInvalid) return { ok: false, error: "Invalid trial action JSON" };
+  const raw = (ctx.rawBody ?? "").trim();
+  if (!raw) return { ok: true, force: false, reviewToken: null };
+  const b = ctx.body;
+  if (!b || typeof b !== "object" || Array.isArray(b)) {
+    return { ok: false, error: "Invalid trial action JSON: expected a JSON object" };
+  }
+  const allowed = allowForce ? new Set(["reviewToken", "force"]) : new Set(["reviewToken"]);
+  for (const key of Object.keys(b)) {
+    if (!allowed.has(key)) return { ok: false, error: `Invalid trial action JSON: unknown field \`${key}\`` };
+  }
+  if ("force" in b && typeof b.force !== "boolean") {
+    return { ok: false, error: "Invalid trial action JSON: `force` must be boolean" };
+  }
+  let reviewToken = null;
+  if ("reviewToken" in b) {
+    if (typeof b.reviewToken !== "string" || !b.reviewToken.trim()) {
+      return { ok: false, error: "Invalid trial action JSON: `reviewToken` must be a nonblank string" };
+    }
+    reviewToken = b.reviewToken;
+  }
+  return { ok: true, force: Boolean(b.force), reviewToken };
 }
 
 export function safetyRoutes(st) {
@@ -139,18 +213,47 @@ export function safetyRoutes(st) {
     },
     "POST /api/v1/cellular/revert/confirm": (ctx) => {
       prime(st, ctx);
+      const parsed = validateTrialActionBody(ctx, true);
+      if (!parsed.ok) return { __status: 400, status: "error", error: parsed.error };
       const p = status(st, ctx).pendingRevert;
       if (!p) return { status: "success", confirmed: false, ...status(st, ctx) };
+      if ((parsed.reviewToken && parsed.reviewToken !== p.reviewToken) || ctx.scenario === "trial-changed") {
+        if (ctx.scenario === "trial-changed") {
+          const rev = (st.pending.revision ?? 1) + 1;
+          st.pending = { ...st.pending, revision: rev, reviewToken: makeReviewToken(st.pending.id, rev) };
+        }
+        return { __status: 409, status: "error", code: "trial_changed", error: "The radio trial changed while it was being reviewed; refresh and review again.", ...status(st, ctx) };
+      }
+      if (p.cleanupOnly && p.cleanupOutcome === "revert") {
+        return { __status: 409, status: "error", code: "cleanup_only", confirmed: false, error: "The previous radio configuration was already restored; only rollback journal cleanup remains (retry cancel).", ...status(st, ctx) };
+      }
+      if (ctx.scenario === "storage-507") {
+        st.pending = { ...st.pending, cleanupOnly: true, cleanupOutcome: "confirm", lastError: "remove pending-revert.json failed" };
+        return { __status: 507, status: "error", code: "rollback_storage", confirmed: false, error: "Could not remove rollback record", ...status(st, ctx) };
+      }
       st.last = { id: p.id, outcome: "confirmed", reason: "confirm", at: sec(ctx), detail: `kept ${p.what.join(", ")}` };
       st.pending = null;
       return { status: "success", confirmed: true, ...status(st, ctx) };
     },
     "POST /api/v1/cellular/revert/cancel": (ctx) => {
       prime(st, ctx);
+      const parsed = validateTrialActionBody(ctx, false);
+      if (!parsed.ok) return { __status: 400, status: "error", error: parsed.error };
       const p = status(st, ctx).pendingRevert;
+      if (p && ((parsed.reviewToken && parsed.reviewToken !== p.reviewToken) || ctx.scenario === "trial-changed")) {
+        if (ctx.scenario === "trial-changed") {
+          const rev = (st.pending.revision ?? 1) + 1;
+          st.pending = { ...st.pending, revision: rev, reviewToken: makeReviewToken(st.pending.id, rev) };
+        }
+        return { __status: 409, status: "error", code: "trial_changed", error: "The radio trial changed while it was being reviewed; refresh and review again.", ...status(st, ctx) };
+      }
       if (p && (ctx.scenario === "trial-refused" || ctx.scenario === "trial-retry")) {
         st.pending = { ...st.pending, attempts: st.pending.attempts + 1, lastError: "modem answered ERROR to AT+QNWPREFCFG", deadlineAt: sec(ctx) + 20 };
         return { __status: 502, status: "error", reverted: false, error: "The previous setting could not be restored yet; the daemon keeps trying", ...status(st, ctx) };
+      }
+      if (p && ctx.scenario === "storage-507") {
+        st.pending = { ...st.pending, cleanupOnly: true, cleanupOutcome: "revert", lastError: "remove pending-revert.json failed" };
+        return { __status: 507, status: "error", code: "rollback_storage", reverted: false, error: "Rollback journal cleanup could not complete on flash; retry cancel without replaying radio changes", ...status(st, ctx) };
       }
       if (p) {
         st.last = { id: p.id, outcome: "reverted", reason: "cancel", at: sec(ctx), detail: `restored the previous ${p.what.join(", ")}` };

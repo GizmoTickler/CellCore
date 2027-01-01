@@ -58,7 +58,26 @@ const MIME = {
   ".txt": "text/plain; charset=utf-8",
 };
 
-export const SCENARIOS = ["online", "degraded", "offline", "noservice", "radio-off", "failover", "empty", "stale", "down", "login-error", "speedtest", ...SYSADMIN_SCENARIOS, ...SAFETY_SCENARIOS];
+export const SCENARIOS = [
+  "online",
+  "degraded",
+  "offline",
+  "noservice",
+  "radio-off",
+  "failover",
+  "empty",
+  "stale",
+  "down",
+  "login-error",
+  "speedtest",
+  "dns-degraded",
+  "passthrough-v4",
+  "v6-fallback",
+  "short-ttl",
+  "router-verified",
+  ...SYSADMIN_SCENARIOS,
+  ...SAFETY_SCENARIOS,
+];
 
 function cookies(req) {
   const out = {};
@@ -74,19 +93,24 @@ function json(res, status, body, headers = {}) {
   res.end(JSON.stringify(body));
 }
 
-function readBody(req) {
+function readBodyRaw(req) {
   return new Promise((done) => {
     const chunks = [];
     req.on("data", (c) => chunks.push(c));
     req.on("end", () => {
       const text = Buffer.concat(chunks).toString("utf8");
+      if (!text.trim()) return done({ text, body: {}, invalid: false });
       try {
-        done(JSON.parse(text));
+        done({ text, body: JSON.parse(text), invalid: false });
       } catch {
-        done({});
+        done({ text, body: {}, invalid: true });
       }
     });
   });
+}
+
+function readBody(req) {
+  return readBodyRaw(req).then((r) => r.body);
 }
 
 /** The inline script the document gets when the URL carries mock parameters. */
@@ -250,24 +274,25 @@ export function createMockServer({ dist = join(ROOT, "dist"), quiet = true } = {
       if (!authed) return json(res, 401, { error: "Not signed in" });
       if (path === "/api/v1/bootstrap") return json(res, 200, { ...bootstrap(ctx), ...safetyBootstrap(safety, ctx) });
       if (path === "/api/v1/dataplane/phy-capacity") {
+        const down = scenario === "offline" || scenario === "noservice" || scenario === "radio-off";
         return json(res, 200, {
           updatedAtMs: Date.now(),
-          dlPhyCeilingMbps: scenario === "offline" ? 0 : scenario === "degraded" ? 84.5 : 642.8,
-          ulPhyCeilingMbps: scenario === "offline" ? 0 : scenario === "degraded" ? 14.2 : 98.4,
-          isEstimate: scenario !== "offline",
-          ceilingConfidence: scenario === "offline" ? "none" : scenario === "degraded" ? "medium" : "high",
-          modelBasis: scenario === "offline" ? "offline" : scenario === "degraded" ? "channel_sinr_cqi" : "scheduled_mcs",
+          dlPhyCeilingMbps: down ? 0 : scenario === "degraded" ? 84.5 : 642.8,
+          ulPhyCeilingMbps: down ? 0 : scenario === "degraded" ? 14.2 : 98.4,
+          isEstimate: !down,
+          ceilingConfidence: down ? "none" : scenario === "degraded" ? "medium" : "high",
+          modelBasis: down ? "offline" : scenario === "degraded" ? "channel_sinr_cqi" : "scheduled_mcs",
           preCongestionSignal: scenario === "degraded" ? "ul_power_limited" : "none",
-          rrcCampPosture: scenario === "offline" ? "offline" : "active_5g_sa",
-          rrcState: scenario === "offline" ? "IDLE_CAMPED" : "CONNECTED",
-          ulPowerHeadroomDb: scenario === "offline" ? null : scenario === "degraded" ? 1.4 : 11.2,
-          ulMaxTxDbm: scenario === "offline" ? null : 29.0,
+          rrcCampPosture: down ? "offline" : "active_5g_sa",
+          rrcState: down ? "IDLE_CAMPED" : "CONNECTED",
+          ulPowerHeadroomDb: down ? null : scenario === "degraded" ? 1.4 : 11.2,
+          ulMaxTxDbm: down ? null : 29.0,
           ulPowerLimited: scenario === "degraded",
-          ulCaCarriers: scenario === "offline" ? 0 : 2,
-          ulMimoLayers: scenario === "offline" ? 0 : scenario === "degraded" ? 1 : 2,
+          ulCaCarriers: down ? 0 : 2,
+          ulMimoLayers: down ? 0 : scenario === "degraded" ? 1 : 2,
           hwOffloadMode: "ipav5",
           hwOffloadPct: 98.6,
-          ipaState: scenario === "offline" ? "ipa_dma_ready" : "ipa_active",
+          ipaState: down ? "ipa_dma_ready" : "ipa_active",
           activeCarriers: 4,
           configuredCarriers: 4,
           totalBwMhz: 210,
@@ -281,6 +306,30 @@ export function createMockServer({ dist = join(ROOT, "dist"), quiet = true } = {
           scheduledUlMcs: 18,
           dlBlerPct: 1.2,
           sinrDb: scenario === "degraded" ? 2.5 : 19.4,
+          downlinkRate: down
+            ? null
+            : {
+                deliveredBps: scenario === "degraded" ? 18_400_000 : 142_000_000,
+                scheduledBps: null,
+                sustainableBps: null,
+                sustainableRangeBps: null,
+                basis: "primaryInterfaceCounter",
+                ageMs: 1_000,
+                qualifiedSamples: 0,
+                confidence: "none",
+              },
+          uplinkRate: down
+            ? null
+            : {
+                deliveredBps: scenario === "degraded" ? 3_200_000 : 24_500_000,
+                scheduledBps: null,
+                sustainableBps: null,
+                sustainableRangeBps: null,
+                basis: "primaryInterfaceCounter",
+                ageMs: 1_000,
+                qualifiedSamples: 0,
+                confidence: "none",
+              },
         });
       }
       if (path === "/api/v1/dataplane/phy-capacity/stream") {
@@ -316,6 +365,26 @@ export function createMockServer({ dist = join(ROOT, "dist"), quiet = true } = {
           scheduledUlMcs: 18,
           dlBlerPct: 1.2,
           sinrDb: 19.4,
+          downlinkRate: {
+            deliveredBps: 142_000_000,
+            scheduledBps: null,
+            sustainableBps: null,
+            sustainableRangeBps: null,
+            basis: "primaryInterfaceCounter",
+            ageMs: 1_000,
+            qualifiedSamples: 0,
+            confidence: "none",
+          },
+          uplinkRate: {
+            deliveredBps: 24_500_000,
+            scheduledBps: null,
+            sustainableBps: null,
+            sustainableRangeBps: null,
+            basis: "primaryInterfaceCounter",
+            ageMs: 1_000,
+            qualifiedSamples: 0,
+            confidence: "none",
+          },
         });
         res.write(`data: ${payload}\n\n`);
         const hb = setInterval(() => {
@@ -907,8 +976,8 @@ export function createMockServer({ dist = join(ROOT, "dist"), quiet = true } = {
 
       const handler = routes[`${req.method} ${path}`] ?? (req.method === "GET" ? routes[path] : undefined);
       if (handler !== undefined) {
-        const body = req.method === "GET" ? null : await readBody(req);
-        const out = typeof handler === "function" ? await handler({ ...ctx, body }) : handler;
+        const raw = req.method === "GET" ? { text: "", body: null, invalid: false } : await readBodyRaw(req);
+        const out = typeof handler === "function" ? await handler({ ...ctx, body: raw.body, rawBody: raw.text, bodyInvalid: raw.invalid }) : handler;
         if (out && typeof out === "object" && "__status" in out) {
           const { __status, ...rest } = out;
           return json(res, __status, rest);

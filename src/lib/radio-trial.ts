@@ -73,6 +73,14 @@ export interface PendingRevert {
   /** What could not be verified after applying: tuning field names, or "mbn". Always restored by a revert. */
   unverified: string[];
   verifyNote: string;
+  /** Opaque revision token covering the persisted trial revision (never countdown ticks). */
+  reviewToken: string | null;
+  /** Monotonic persisted trial revision. */
+  revision: number | null;
+  /** True when modem work finished and only removing the rollback journal remains. */
+  cleanupOnly: boolean;
+  /** Decision that entered cleanup-only mode ("confirm" | "revert" | ""). */
+  cleanupOutcome: string;
 }
 
 export type RevertOutcome = "confirmed" | "reverted" | "superseded" | "failed";
@@ -92,6 +100,7 @@ export interface RevertStatus {
   pendingRevert: PendingRevert | null;
   lastRevert: LastRevert | null;
   defaultConfirmSecs: number;
+  recoveryBlocked?: boolean;
 }
 
 /** The window the console asks for. The daemon's default; long enough for a re-registration. */
@@ -115,6 +124,7 @@ export function parsePending(v: unknown): PendingRevert | null {
   if (!id || (deadlineAt == null && remainingSecs == null)) return null;
   const stage = STAGES.includes(o.stage as TrialStage) ? (o.stage as TrialStage) : "window";
   const strings = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+  const reviewToken = str(o.reviewToken).trim() || null;
   return {
     id,
     what: Array.isArray(o.what) ? o.what.filter((x): x is string => typeof x === "string") : [],
@@ -132,6 +142,10 @@ export function parsePending(v: unknown): PendingRevert | null {
     radioCycle: o.radioCycle === true,
     unverified: strings(o.unverified),
     verifyNote: str(o.verifyNote),
+    reviewToken,
+    revision: num(o.revision),
+    cleanupOnly: o.cleanupOnly === true,
+    cleanupOutcome: str(o.cleanupOutcome),
   };
 }
 
@@ -158,6 +172,7 @@ export function parseStatus(v: unknown): Partial<RevertStatus> {
   if ("lastRevert" in o) out.lastRevert = parseLast(o.lastRevert);
   const d = num(o.defaultConfirmSecs);
   if (d != null) out.defaultConfirmSecs = d;
+  if (typeof o.recoveryBlocked === "boolean") out.recoveryBlocked = o.recoveryBlocked;
   return out;
 }
 
@@ -296,9 +311,34 @@ export function keepRefusedLinkDown(status: number, data?: Record<string, unknow
   return typeof data.reason === "string" && data.reason ? data.reason : "link down";
 }
 
-/** The body of a Keep: forced only after the person saw the link-down warning. */
-export function keepBody(force: boolean): string {
-  return JSON.stringify(force ? { force: true } : {});
+/** The body of a Keep: includes reviewToken when reviewed, and force only after link-down warning. */
+export function keepBody(force: boolean, reviewToken?: string | null): string {
+  const payload: Record<string, unknown> = {};
+  const tok = typeof reviewToken === "string" ? reviewToken.trim() : "";
+  if (tok) payload.reviewToken = tok;
+  if (force) payload.force = true;
+  return JSON.stringify(payload);
+}
+
+/** The body of a Cancel/Revert: includes reviewToken when reviewed. */
+export function cancelBody(reviewToken?: string | null): string {
+  const tok = typeof reviewToken === "string" ? reviewToken.trim() : "";
+  return JSON.stringify(tok ? { reviewToken: tok } : {});
+}
+
+/** Keep or Cancel refused because the pending trial changed while being reviewed (409 `code: trial_changed`). */
+export function keepRefusedTrialChanged(status: number, data?: Record<string, unknown>): boolean {
+  return status === 409 && data?.code === "trial_changed";
+}
+
+/** Keep refused because a revert already ran on the modem and only cleanup remains (409 `code: cleanup_only`). */
+export function keepRefusedCleanupOnly(status: number, data?: Record<string, unknown>): boolean {
+  return status === 409 && data?.code === "cleanup_only";
+}
+
+/** Post-write or cleanup storage failure (507 `code: rollback_storage`). */
+export function rollbackStorageError(status: number, data?: Record<string, unknown>): boolean {
+  return status === 507 && data?.code === "rollback_storage";
 }
 
 /** The bar's warning once Keep was refused for a down link. */

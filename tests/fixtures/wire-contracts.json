@@ -392,7 +392,8 @@
           "backedOff",
           "updatedAtMs",
           "lastError",
-          "qdiscs"
+          "qdiscs",
+          "shadowPolicy"
         ]
       }
     },
@@ -541,7 +542,89 @@
         "scheduledDlMcs",
         "scheduledUlMcs",
         "dlBlerPct",
-        "sinrDb"
+        "sinrDb",
+        "downlinkRate",
+        "uplinkRate"
+      ],
+      "nestedKeys": {
+        "downlinkRate": [
+          "deliveredBps",
+          "scheduledBps",
+          "sustainableBps",
+          "sustainableRangeBps",
+          "basis",
+          "ageMs",
+          "qualifiedSamples",
+          "confidence"
+        ],
+        "uplinkRate": [
+          "deliveredBps",
+          "scheduledBps",
+          "sustainableBps",
+          "sustainableRangeBps",
+          "basis",
+          "ageMs",
+          "qualifiedSamples",
+          "confidence"
+        ]
+      }
+    },
+    "GET /api/v1/assurance": {
+      "keys": [
+        "schemaVersion",
+        "epoch",
+        "coverage",
+        "paths"
+      ],
+      "nestedKeys": {
+        "paths[]": [
+          "family",
+          "vantage",
+          "generation",
+          "ageMs",
+          "expiresInMs",
+          "verdict",
+          "reasonCodes"
+        ]
+      }
+    },
+    "GET /api/v1/assurance/incidents": {
+      "keys": [
+        "schemaVersion",
+        "epoch",
+        "cursor",
+        "reset",
+        "lostSummaries",
+        "lostTransitions",
+        "incidents",
+        "transitions"
+      ]
+    },
+    "GET /api/v1/assurance/router": {
+      "keys": [
+        "schemaVersion",
+        "epoch",
+        "refreshIntervalMs",
+        "maxTtlMs",
+        "native",
+        "shapingOwner",
+        "routerOwnershipProven",
+        "reporterBound",
+        "families"
+      ],
+      "nestedKeys": {
+        "families": [
+          "v4",
+          "v6"
+        ]
+      }
+    },
+    "GET /api/v1/cellular/revert": {
+      "keys": [
+        "pendingRevert",
+        "lastRevert",
+        "defaultConfirmSecs",
+        "recoveryBlocked"
       ]
     },
     "GET /api/v1/auth/totp/status": {
@@ -560,6 +643,17 @@
     }
   },
   "strictResponses": {
+    "GET /api/v1/assurance": {
+      "": ["coverage", "epoch", "paths", "schemaVersion"],
+      "paths": ["ageMs", "expiresInMs", "family", "generation", "reasonCodes", "vantage", "verdict"]
+    },
+    "GET /api/v1/assurance/incidents": {
+      "": ["cursor", "epoch", "incidents", "lostSummaries", "lostTransitions", "reset", "schemaVersion", "transitions"]
+    },
+    "GET /api/v1/assurance/router": {
+      "": ["epoch", "families", "maxTtlMs", "native", "refreshIntervalMs", "reporterBound", "routerOwnershipProven", "schemaVersion", "shapingOwner"],
+      "families": ["v4", "v6"]
+    },
     "GET /api/v1/admin/diag/jobs/{id}": {
       "": ["cancelled", "chunk", "done", "elapsedMs", "exitCode", "host", "id", "offset", "timedOut", "tool", "truncated"]
     },
@@ -715,7 +809,11 @@
     { "domain": "acme-providers", "files": ["src/pages/vault/AcmePanel.tsx"], "fields": ["dnsProvider", "dnsCredentials", "eabKid", "route53", "porkbun", "rfc2136", "zonecore", "cloudflare"] },
     { "domain": "tower-finder", "files": ["src/pages/aim/AimSightlineMap.tsx", "src/pages/aim/TowerFinderControls.tsx"], "fields": ["activeTarget", "pinnedTowers", "serving", "bearingDeg", "cellmapperUrl"] },
     { "domain": "data-usage-daily", "files": ["src/pages/flight/FlightHistoryCharts.tsx"], "fields": ["daily", "rxBytes", "txBytes"] },
-    { "domain": "totp-status", "files": ["src/lib/api/security.ts", "src/pages/vault/TotpPanel.tsx", "src/pages/VaultOsPage.tsx", "src/pages/wizard/WizardStepSecurity.tsx"], "fields": ["enabled", "recoveryCodesRemaining", "stepUpActive", "stepUpTtlSecs"] }
+    { "domain": "totp-status", "files": ["src/lib/api/security.ts", "src/pages/vault/TotpPanel.tsx", "src/pages/VaultOsPage.tsx", "src/pages/wizard/WizardStepSecurity.tsx"], "fields": ["enabled", "recoveryCodesRemaining", "stepUpActive", "stepUpTtlSecs"] },
+    { "domain": "v7-assurance", "files": ["src/types/obs.ts", "src/lib/link-verdict.ts", "src/pages/flight/ServiceAssuranceCard.tsx", "src/pages/flight/AssuranceInspectorSheet.tsx"], "fields": ["expiresInMs", "diagnosis", "primaryAtOpen", "rankedAtOpen", "vetoCfunAtOpen", "shapingOwner", "routerOwnershipProven"] },
+    { "domain": "v7-capacity-rates", "files": ["src/types/obs.ts", "src/pages/flight/ServiceAssuranceCard.tsx"], "fields": ["downlinkRate", "uplinkRate", "deliveredBps", "scheduledBps", "sustainableBps", "sustainableRangeBps", "qualifiedSamples", "confidence"] },
+    { "domain": "v7-shadow-policy", "files": ["src/types/obs.ts", "src/pages/flight/ServiceAssuranceCard.tsx"], "fields": ["shadowPolicy", "effectiveMode", "allowedToWrite", "wouldRecommend", "reductionPermille"] },
+    { "domain": "v7-revert-tokens", "files": ["src/lib/radio-trial.ts", "src/stores/revert-store.ts", "src/components/shell/CommitConfirmBanner.tsx"], "fields": ["reviewToken", "cleanupOnly", "recoveryBlocked"] }
   ],
   "forbiddenPatterns": [
     { "pattern": "otaQ\\.data\\??\\.(?:currentVersion|latestVersion)\\b", "reason": "GET /api/v1/system/ota returns installedVersion/availableVersion, not currentVersion/latestVersion" },

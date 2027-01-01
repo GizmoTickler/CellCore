@@ -9,6 +9,7 @@ import {
   getFailover,
   getOverviewPulse,
   getPhyCapacity,
+  getUlShaperStatus,
   refreshModem,
   startSpeedtest,
   stopSpeedtest,
@@ -25,10 +26,12 @@ import { useToastStore } from "@/stores/toast-store";
 import { useWsStore } from "@/stores/ws-store";
 import type { OverviewPulse } from "@/types/cellcore";
 import type { FailoverStatus, UsageCycle } from "@/types/obs";
+import { AssuranceInspectorSheet } from "./flight/AssuranceInspectorSheet";
 import { CaEnvelopeStrip } from "./flight/CaEnvelopeStrip";
 import { CellularSiliconSchematic } from "./flight/CellularSiliconSchematic";
 import { FlightHistoryCharts } from "./flight/FlightHistoryCharts";
 import { caTileMeta, ceilingMeta, congestionMeta, mimoTileMeta, offloadMeta, postureMeta } from "./flight/phy-format";
+import { ServiceAssuranceCard } from "./flight/ServiceAssuranceCard";
 import { TelemetryChart } from "./flight/TelemetryChart";
 
 interface DiagnosticsHealthCheck {
@@ -59,11 +62,20 @@ export function FlightDeckPage() {
 
   const wsConnected = useWsStore((s) => s.status === "connected");
   const wsFailover = useObsStore((s) => s.failover);
+  const assurance = useObsStore((s) => s.assurance);
+  const assuranceReceivedAt = useObsStore((s) => s.assuranceReceivedAt);
+  const routerAssurance = useObsStore((s) => s.routerAssurance);
+  const incidents = useObsStore((s) => s.incidents);
+  const transitions = useObsStore((s) => s.transitions);
+  const incidentsReceivedAt = useObsStore((s) => s.incidentsReceivedAt);
+  const refreshAssurance = useObsStore((s) => s.refreshAssurance);
   const [ssePhy, setSsePhy] = useState<PhyCapacitySnapshot | null>(null);
   const [sseLive, setSseLive] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [inspectorOpen, setInspectorOpen] = useState(false);
 
   const phyQ = useQuery({ queryKey: ["phy-capacity"], queryFn: getPhyCapacity, refetchInterval: sseLive ? false : 5_000 });
+  const shaperQ = useQuery({ queryKey: ["dataplane-shaper"], queryFn: getUlShaperStatus, refetchInterval: 15_000 });
   const pulseQ = useQuery({ queryKey: ["overview-pulse"], queryFn: () => getOverviewPulse<OverviewPulse>(), refetchInterval: 60_000 });
   const failoverQ = useQuery({ queryKey: ["failover-status"], queryFn: () => getFailover<FailoverStatus>(), refetchInterval: wsConnected ? false : 20_000 });
   const usageQ = useQuery({ queryKey: ["data-usage-cycle"], queryFn: () => getDataUsageCycle<UsageCycle>(), refetchInterval: 60_000 });
@@ -112,6 +124,7 @@ export function FlightDeckPage() {
   const health = healthQ.data ?? null;
   const atState = typeof health?.atChannel?.state === "string" ? health.atChannel.state : null;
   const ceiling = ceilingMeta(phy);
+  const openIncidents = incidents.filter((inc) => inc.state === "open");
   const firstError = phyQ.error ?? failoverQ.error ?? usageQ.error ?? pulseQ.error ?? healthQ.error;
   const verdictTone: PillTone =
     verdict.tone === "good" ? "good" : verdict.tone === "warn" ? "warn" : verdict.tone === "bad" ? "bad" : "neutral";
@@ -146,10 +159,19 @@ export function FlightDeckPage() {
       <StudioCard
         title="Cellular Silicon Datapath"
         subtitle="AF_QIPCRTR QMI pipeline from serving sector to upstream Ethernet edge"
-        badge={<StatusPill tone={verdictTone} dot>{verdict.headline}</StatusPill>}
+        badge={<StatusPill tone={verdictTone} dot data-testid="flight-verdict-headline">{verdict.headline}</StatusPill>}
       >
         <CellularSiliconSchematic modem={modem} phy={phy} internals={internals} atState={atState} />
       </StudioCard>
+
+      <ServiceAssuranceCard
+        verdict={verdict}
+        phy={phy}
+        shaperRuntime={shaperQ.data?.runtime ?? null}
+        routerAssurance={routerAssurance}
+        openIncidentsCount={openIncidents.length}
+        onOpenInspector={() => setInspectorOpen(true)}
+      />
 
       <StudioCard
         title="Live Throughput vs. Est. PHY Ceiling"
@@ -415,9 +437,46 @@ export function FlightDeckPage() {
             </div>
           )}
         </div>
+
+        <div className="rounded-xl border border-rule bg-raised/70 p-3 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-semibold text-ink">Assurance &amp; Diagnosis</span>
+            <StatusPill tone={openIncidents.length > 0 ? "warn" : verdict.evidenceMode === "v6_limited" ? "warn" : "good"} mono>
+              {openIncidents.length > 0 ? `${openIncidents.length} open` : verdict.evidenceMode === "v6_limited" ? "v6 limited" : "v7 active"}
+            </StatusPill>
+          </div>
+          <p className="mt-1 text-[11px] text-ink-2">
+            {openIncidents[0]?.diagnosis
+              ? `Primary at open: ${openIncidents[0].diagnosis.primaryAtOpen.replace(/_/g, " ")}`
+              : verdict.downstream.detail}
+          </p>
+          <button
+            type="button"
+            onClick={() => setInspectorOpen(true)}
+            className="og-btn og-btn-sm mt-2 w-full justify-center"
+          >
+            Open Incident Timeline
+          </button>
+        </div>
       </div>
     </StudioCard>
   );
 
-  return <div data-flight-sub={flightSub}><StudioSplit main={mainCol} inspector={inspectorCol} /></div>;
+  return (
+    <div data-flight-sub={flightSub}>
+      <StudioSplit main={mainCol} inspector={inspectorCol} />
+      <AssuranceInspectorSheet
+        open={inspectorOpen}
+        onClose={() => setInspectorOpen(false)}
+        verdict={verdict}
+        assurance={assurance}
+        assuranceReceivedAt={assuranceReceivedAt}
+        routerAssurance={routerAssurance}
+        incidents={incidents}
+        transitions={transitions}
+        incidentsReceivedAt={incidentsReceivedAt}
+        onRefresh={refreshAssurance}
+      />
+    </div>
+  );
 }
