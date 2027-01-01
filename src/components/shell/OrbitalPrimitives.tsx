@@ -69,17 +69,19 @@ export function StatusPill({
   mono = false,
   children,
   className,
+  ...rest
 }: {
   tone?: PillTone;
   dot?: boolean;
   mono?: boolean;
   children: React.ReactNode;
   className?: string;
-}) {
+} & React.HTMLAttributes<HTMLSpanElement>) {
   const dotColor =
     tone === "good" ? "bg-good" : tone === "warn" ? "bg-warn" : tone === "bad" ? "bg-bad" : tone === "accent" ? "bg-accent" : "bg-muted";
   return (
     <span
+      {...rest}
       className={cn(
         "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold tracking-[0.01em]",
         mono && "font-mono",

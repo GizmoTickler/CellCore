@@ -4,6 +4,7 @@ import { Command, LogOut, Moon, RefreshCw, ShieldAlert, Sun, SunMoon, User } fro
 import { BrandMark, Menu } from "@/components/ui";
 import { exitSafeMode, getCellularCapabilities, logoutSession, refreshModem } from "@/lib/api";
 import { NAV } from "@/lib/nav";
+import { useLinkVerdict } from "@/lib/use-link-verdict";
 import { cn } from "@/lib/utils";
 import { useAuthStore } from "@/stores/auth-store";
 import { DOCK_ROUTES, useDockStore } from "@/stores/dock-store";
@@ -72,6 +73,8 @@ export function OrbitalShell({ route, children }: { route: Section; children: Re
   const verLabel = appVer.startsWith("v") ? appVer : `v${appVer}`;
   const rat = !wsConnected ? "OFFLINE" : wsStale ? "STALE" : servingRat || "SEARCH";
   const failoverRole = failover == null ? "UNKNOWN" : failover.active ? "ACTIVE" : "STANDBY";
+  const verdict = useLinkVerdict();
+  const verdictPillTone = verdict.tone === "muted" ? "neutral" : verdict.tone;
 
   async function onSignOut() {
     try {
@@ -141,8 +144,16 @@ export function OrbitalShell({ route, children }: { route: Section; children: Re
             </a>
 
             <div className="flex shrink-0 items-center gap-1 lg:hidden">
-              <StatusPill tone={wsConnected ? "accent" : "bad"} dot mono className="max-w-[104px] truncate !px-2 !py-0.5 text-[10px]">
-                {rat}{caCount > 1 ? ` ${caCount}CA` : ""}
+              <StatusPill
+                tone={verdictPillTone}
+                dot
+                mono
+                data-testid="mobile-header-verdict-pill"
+                data-verdict-state={verdict.state}
+                title={`${verdict.headline} — ${verdict.detail}`}
+                className="max-w-[104px] truncate !px-2 !py-0.5 text-[10px]"
+              >
+                {verdict.live ? `${rat}${caCount > 1 ? ` ${caCount}CA` : ""}` : verdict.dockLabel}
               </StatusPill>
               <button
                 type="button"
@@ -215,8 +226,15 @@ export function OrbitalShell({ route, children }: { route: Section; children: Re
               <span className="sr-only"> Open command palette</span>
               <kbd className="rounded border border-rule bg-fill px-1.5 py-0.5 font-mono text-[10px] text-ink-2">⌘K</kbd>
             </button>
-            <StatusPill tone={wsConnected ? "accent" : "bad"} dot mono>
-              {rat}{caCount > 1 ? ` · ${caCount}CA` : ""}
+            <StatusPill
+              tone={verdictPillTone}
+              dot
+              mono
+              data-testid="header-verdict-pill"
+              data-verdict-state={verdict.state}
+              title={`${verdict.headline} — ${verdict.detail}`}
+            >
+              {verdict.dockLabel} · {rat}{caCount > 1 ? ` · ${caCount}CA` : ""}
             </StatusPill>
             <StatusPill tone={failoverRole === "ACTIVE" ? "warn" : "good"} mono>
               {failoverRole}

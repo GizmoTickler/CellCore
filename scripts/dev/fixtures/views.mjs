@@ -29,7 +29,7 @@ function latency(ctx) {
     const ok = down ? i > 12 : lossy ? i % 4 !== 0 : i !== 61;
     data.push({ timestamp: new Date(ts).toISOString(), ts, host: "1.1.1.1", latency: ok ? Math.round((lossy ? wave * 4.2 : wave) * 10) / 10 : 0, packetLoss: ok ? 0 : 100, ok });
   }
-  return { window: "1h", data: empty(ctx) ? [] : data, config: { enabled: true, host: "1.1.1.1", interval: 20, keepAlive: true } };
+  return { window: "1h", data: empty(ctx) ? [] : data, config: { enabled: true, host: "1.1.1.1", interval: 20, keepAlive: false } };
 }
 
 export const viewRoutes = {
@@ -221,6 +221,20 @@ export const viewRoutes = {
           updatedAtMs: ctx.now,
           lastError: null,
           qdiscs: [],
+          shadowPolicy: {
+            actionId: 1,
+            effectiveMode: "observe",
+            allowedToWrite: false,
+            wouldRecommend: false,
+            policyRevision: 1,
+            expiresInMs: 0,
+            owner: "none",
+            routerOwnershipProven: false,
+            denial: "no_preexisting_shaper",
+            reductionPermille: 0,
+            baselineUlMbps: 50.0,
+            proposedUlMbps: 50.0,
+          },
         }
       : {
           active: true,
@@ -234,6 +248,20 @@ export const viewRoutes = {
           backedOff: ctx.scenario === "degraded",
           updatedAtMs: ctx.now - 250,
           lastError: null,
+          shadowPolicy: {
+            actionId: 42,
+            effectiveMode: ctx.scenario === "degraded" ? "recommend" : "observe",
+            allowedToWrite: false,
+            wouldRecommend: ctx.scenario === "degraded",
+            policyRevision: 1,
+            expiresInMs: 55_000,
+            owner: "modem",
+            routerOwnershipProven: true,
+            denial: null,
+            reductionPermille: ctx.scenario === "degraded" ? 100 : 0,
+            baselineUlMbps: ctx.scenario === "degraded" ? 12.1 : 83.6,
+            proposedUlMbps: ctx.scenario === "degraded" ? 10.9 : 83.6,
+          },
           qdiscs: [
             {
               ifindex: 12,
@@ -392,6 +420,224 @@ export const viewRoutes = {
           },
         ],
   }),
+
+  "/api/v1/assurance": (ctx) => {
+    if (ctx.scenario === "v6-fallback") return { __status: 404, status: "error", error: "not found" };
+    const down = ctx.scenario === "offline" || ctx.scenario === "noservice" || ctx.scenario === "radio-off";
+    const passthrough = ctx.scenario === "passthrough-v4";
+    const shortTtl = ctx.scenario === "short-ttl";
+    const gen = { boot: 1, sim: 1, bearer: down ? 2 : 1, mode: 1 };
+    const ttl = shortTtl ? 3_000 : 55_000;
+    if (down) {
+      return {
+        schemaVersion: 1,
+        epoch: "mock-epoch-v7",
+        coverage: "gateway_transport",
+        paths: [
+          { family: "v4", vantage: "gateway", generation: gen, ageMs: null, expiresInMs: null, verdict: "disconnected", reasonCodes: ["no_bearer"] },
+          { family: "v4", vantage: "downstream", generation: gen, ageMs: null, expiresInMs: null, verdict: "disconnected", reasonCodes: ["no_bearer"] },
+          { family: "v6", vantage: "gateway", generation: gen, ageMs: null, expiresInMs: null, verdict: "disconnected", reasonCodes: ["no_bearer"] },
+          { family: "v6", vantage: "downstream", generation: gen, ageMs: null, expiresInMs: null, verdict: "disconnected", reasonCodes: ["no_bearer"] },
+        ],
+      };
+    }
+    return {
+      schemaVersion: 1,
+      epoch: "mock-epoch-v7",
+      coverage: "gateway_transport",
+      paths: [
+        {
+          family: "v4",
+          vantage: "gateway",
+          generation: gen,
+          ageMs: passthrough ? null : 1200,
+          expiresInMs: passthrough ? null : ttl,
+          verdict: passthrough ? "unsupported" : "verified",
+          reasonCodes: [passthrough ? "passthrough" : "transport_pass"],
+        },
+        {
+          family: "v4",
+          vantage: "downstream",
+          generation: gen,
+          ageMs: passthrough ? null : 3100,
+          expiresInMs: passthrough ? null : ttl,
+          verdict: passthrough ? "unverified" : "verified",
+          reasonCodes: [passthrough ? "no_router_evidence" : "router_pass"],
+        },
+        {
+          family: "v6",
+          vantage: "gateway",
+          generation: gen,
+          ageMs: 1200,
+          expiresInMs: ttl,
+          verdict: "verified",
+          reasonCodes: ["transport_pass"],
+        },
+        {
+          family: "v6",
+          vantage: "downstream",
+          generation: gen,
+          ageMs: 3100,
+          expiresInMs: ttl,
+          verdict: "verified",
+          reasonCodes: ["router_pass"],
+        },
+      ],
+    };
+  },
+  "/api/v1/assurance/incidents": (ctx) => {
+    if (ctx.scenario === "v6-fallback") return { __status: 404, status: "error", error: "not found" };
+    const gen = { boot: 1, sim: 1, bearer: 1, mode: 1 };
+    const isDns = ctx.scenario === "dns-degraded";
+    const isDown = ctx.scenario === "offline";
+    const isDegraded = ctx.scenario === "degraded";
+    const incidents = isDns
+      ? [
+          {
+            id: 71,
+            generation: gen,
+            family: "v4",
+            vantage: "downstream",
+            service: "dns",
+            ageMs: 14_000,
+            endAgeMs: null,
+            state: "open",
+            nearbyEventIds: [400, 399],
+            reasonCodes: ["downstream_failure_streak"],
+            diagnosis: {
+              ruleVersion: 1,
+              primaryAtOpen: "dns",
+              rankedAtOpen: [
+                {
+                  cause: "dns",
+                  confidence: "high",
+                  supportingIds: [101, 102],
+                  contraryId: null,
+                  nextCheck: "verify_dns_resolver_with_working_ip",
+                },
+              ],
+              vetoCfunAtOpen: true,
+              expiresInMs: 22_000,
+            },
+          },
+        ]
+      : isDown || isDegraded
+        ? [
+            {
+              id: 70,
+              generation: gen,
+              family: "v4",
+              vantage: "gateway",
+              service: "transport",
+              ageMs: 18_000,
+              endAgeMs: null,
+              state: "open",
+              nearbyEventIds: [400],
+              reasonCodes: ["transport_failure_streak"],
+              diagnosis: {
+                ruleVersion: 1,
+                primaryAtOpen: isDown ? "rf_degradation" : "scheduling_pressure",
+                rankedAtOpen: [
+                  {
+                    cause: isDown ? "rf_degradation" : "scheduling_pressure",
+                    confidence: "medium",
+                    supportingIds: [201, 202],
+                    contraryId: null,
+                    nextCheck: isDown ? "check_serving_rsrp_sinr_and_chains" : "check_ca_rank_and_ul_headroom",
+                  },
+                ],
+                vetoCfunAtOpen: false,
+                expiresInMs: 15_000,
+              },
+            },
+          ]
+        : ctx.scenario === "empty"
+          ? []
+          : [
+              {
+                id: 12,
+                generation: gen,
+                family: "v4",
+                vantage: "gateway",
+                service: "transport",
+                ageMs: 320_000,
+                endAgeMs: 240_000,
+                state: "recovered",
+                nearbyEventIds: [398],
+                reasonCodes: ["transport_failure_streak"],
+                diagnosis: {
+                  ruleVersion: 1,
+                  primaryAtOpen: "scheduling_pressure",
+                  rankedAtOpen: [
+                    {
+                      cause: "scheduling_pressure",
+                      confidence: "medium",
+                      supportingIds: [11, 12],
+                      contraryId: 13,
+                      nextCheck: "check_ca_rank_and_ul_headroom",
+                    },
+                  ],
+                  vetoCfunAtOpen: false,
+                  expiresInMs: 0,
+                },
+              },
+            ];
+    const transitions = incidents.map((inc, idx) => ({
+      cursor: idx + 1,
+      id: inc.id,
+      change: inc.state === "open" ? "opened" : "recovered",
+      ageMs: inc.endAgeMs ?? inc.ageMs,
+    }));
+    return {
+      schemaVersion: 1,
+      epoch: "mock-epoch-v7",
+      cursor: transitions.length,
+      reset: false,
+      lostSummaries: 0,
+      lostTransitions: 0,
+      incidents,
+      transitions,
+    };
+  },
+  "/api/v1/assurance/router": (ctx) => {
+    if (ctx.scenario === "v6-fallback") return { __status: 404, status: "error", error: "not found" };
+    const down = ctx.scenario === "offline" || ctx.scenario === "noservice" || ctx.scenario === "radio-off";
+    const passthrough = ctx.scenario === "passthrough-v4";
+    const gen = { boot: 1, sim: 1, bearer: down ? 2 : 1, mode: 1 };
+    const owner = passthrough ? "unknown" : "none";
+    return {
+      schemaVersion: 1,
+      epoch: "mock-epoch-v7",
+      refreshIntervalMs: 60_000,
+      maxTtlMs: 180_000,
+      native: !down,
+      shapingOwner: down ? "unknown" : owner,
+      routerOwnershipProven: !down && !passthrough,
+      reporterBound: !down,
+      families: {
+        v4: {
+          generation: gen,
+          lastSequence: down || passthrough ? 0 : 18,
+          verdict: down ? "disconnected" : passthrough ? "unverified" : "verified",
+          ageMs: down || passthrough ? null : 3100,
+          ttlMs: down || passthrough ? null : 60_000,
+          expiresInMs: down || passthrough ? null : 56_900,
+          owner: down ? "unknown" : owner,
+          reasonCodes: [down ? "no_bearer" : passthrough ? "no_router_evidence" : "router_pass"],
+        },
+        v6: {
+          generation: gen,
+          lastSequence: down ? 0 : 18,
+          verdict: down ? "disconnected" : "verified",
+          ageMs: down ? null : 3100,
+          ttlMs: down ? null : 60_000,
+          expiresInMs: down ? null : 56_900,
+          owner: down ? "unknown" : "none",
+          reasonCodes: [down ? "no_bearer" : "router_pass"],
+        },
+      },
+    };
+  },
 
   /* ── Diagnostics ── */
   "/api/v1/diagnostics/health": (ctx) => {

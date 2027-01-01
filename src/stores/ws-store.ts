@@ -273,7 +273,11 @@ const hydrateGate = createHydrateGate(async (speculative) => {
     set((state) => applyBootstrapPayload(state, boot));
     // Gateway-wide state the bootstrap carries: the first-run marker, safe mode, a change on trial.
     useGatewayStore.getState().ingest(boot);
-    if (boot && "pendingRevert" in boot) useRevertStore.getState().ingest({ pendingRevert: boot.pendingRevert });
+    if (boot && ("pendingRevert" in boot || "recoveryBlocked" in boot)) {
+      useRevertStore.getState().ingest(boot);
+    }
+    void useRevertStore.getState().refresh();
+    void useObsStore.getState().load();
     return true;
   } catch (err) {
     if (!speculative) {

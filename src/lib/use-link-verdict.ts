@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { linkVerdict, sessionState, type LinkVerdict } from "./link-verdict.ts";
 import { useObsStore } from "../stores/obs-store";
+import { useRevertStore } from "../stores/revert-store";
 import { useWsStore } from "../stores/ws-store";
 
 /**
@@ -21,16 +22,37 @@ export function useLinkVerdict(): LinkVerdict {
   const probes = useWsStore((s) => s.pingHistory);
   const probeHost = useWsStore((s) => s.ping?.host || null);
   const failoverActive = useObsStore((s) => (s.failover ? Boolean(s.failover.active) : null));
+  const assurance = useObsStore((s) => s.assurance);
+  const assuranceReceivedAt = useObsStore((s) => s.assuranceReceivedAt);
+  const routerAssurance = useObsStore((s) => s.routerAssurance);
+  const incidents = useObsStore((s) => s.incidents);
+  const pendingTrial = useRevertStore((s) => s.pending != null);
 
-  // Probe freshness depends on the clock: re-evaluate every 30 s even when no frame arrives.
+  // Probe & assurance freshness depend on the clock: re-evaluate every 30s and right when expiresInMs elapses.
   const [clock, setClock] = useState(() => Date.now());
   useEffect(() => {
     const id = window.setInterval(() => setClock(Date.now()), 30_000);
     return () => window.clearInterval(id);
   }, []);
 
+  useEffect(() => {
+    if (!assurance || assuranceReceivedAt == null) return;
+    let soonestMs: number | null = null;
+    for (const p of assurance.paths) {
+      if (p.expiresInMs != null && p.expiresInMs > 0) {
+        const rem = Math.max(0, assuranceReceivedAt + p.expiresInMs - Date.now());
+        if (rem > 0 && (soonestMs == null || rem < soonestMs)) soonestMs = rem;
+      }
+    }
+    if (soonestMs == null) return;
+    const t = window.setTimeout(() => setClock(Date.now()), soonestMs + 25);
+    return () => window.clearTimeout(t);
+  }, [assurance, assuranceReceivedAt]);
+
   return useMemo(() => {
     const hasServing = Boolean(serving && serving.rat && serving.rat !== "UNKNOWN" && serving.band && serving.band !== "-");
+    const lastProbeTs = probes.length ? probes[probes.length - 1].ts : 0;
+    const now = Math.max(clock, lastProbeTs, assuranceReceivedAt ?? 0);
     return linkVerdict({
       wsStatus,
       stale,
@@ -47,8 +69,33 @@ export function useLinkVerdict(): LinkVerdict {
       sinr: serving?.sinr ?? null,
       probes,
       probeHost,
-      now: Math.max(clock, probes.length ? probes[probes.length - 1].ts : 0),
+      now,
       failoverActive,
+      assurance,
+      assuranceReceivedAt,
+      routerAssurance,
+      incidents,
+      pendingTrial,
     });
-  }, [wsStatus, stale, everConnected, hydrated, modemAnswering, serving, operator, pccBand, session, cfun, probes, probeHost, clock, failoverActive]);
+  }, [
+    wsStatus,
+    stale,
+    everConnected,
+    hydrated,
+    modemAnswering,
+    serving,
+    operator,
+    pccBand,
+    session,
+    cfun,
+    probes,
+    probeHost,
+    clock,
+    failoverActive,
+    assurance,
+    assuranceReceivedAt,
+    routerAssurance,
+    incidents,
+    pendingTrial,
+  ]);
 }

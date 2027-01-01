@@ -3,6 +3,7 @@ import { Activity, ChevronDown, ChevronUp, FileText, Gauge, HeartPulse, Terminal
 import { ErrorBoundary } from "@/boot/ErrorBoundary";
 import { Skeleton } from "@/components/ui";
 import { lazyPreload } from "@/lib/lazy-preload";
+import { useLinkVerdict } from "@/lib/use-link-verdict";
 import { cn } from "@/lib/utils";
 import { clampDockHeight, DOCK_BAR_PX, DOCK_MIN_PX, maxDockHeight, useDockStore, type DockTab } from "@/stores/dock-store";
 import { navigate, useRouteStore } from "@/stores/route-store";
@@ -42,8 +43,8 @@ export function ConsoleDock() {
   const show = useDockStore((s) => s.show);
   const closeDock = useDockStore((s) => s.close);
   const setHeight = useDockStore((s) => s.setHeight);
-  const wsConnected = useWsStore((s) => s.status === "connected");
-  const wsStale = useWsStore((s) => s.stale);
+  const verdict = useLinkVerdict();
+  const verdictPillTone = verdict.tone === "muted" ? "neutral" : verdict.tone;
   const stRunning = useWsStore((s) => Boolean(s.speedtest?.running));
   const stProgress = useWsStore((s) => s.speedtest?.progress ?? 0);
 
@@ -208,8 +209,15 @@ export function ConsoleDock() {
               );
             })}
           </div>
-          <StatusPill tone={!wsConnected ? "bad" : wsStale ? "warn" : "good"} dot className="!hidden md:!inline-flex">
-            {!wsConnected ? "Offline" : wsStale ? "Stale" : "Live"}
+          <StatusPill
+            tone={verdictPillTone}
+            dot
+            data-testid="dock-verdict-pill"
+            data-verdict-state={verdict.state}
+            title={`${verdict.headline} — ${verdict.detail}`}
+            className="!hidden md:!inline-flex"
+          >
+            {verdict.dockLabel}
           </StatusPill>
           <button
             type="button"
