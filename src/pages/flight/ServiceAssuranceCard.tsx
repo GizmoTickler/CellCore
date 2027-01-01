@@ -32,7 +32,10 @@ function formatTtlMs(ms: number | null | undefined): string {
 
 function formatCode(code: string | null | undefined): string {
   if (!code) return NO_DATA;
-  return code.replace(/_/g, " ");
+  return code
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/_/g, " ")
+    .toLowerCase();
 }
 
 function DirectionalRateBox({ label, rate }: { label: string; rate: DirectionalRate | null }) {
@@ -42,13 +45,20 @@ function DirectionalRateBox({ label, rate }: { label: string; rate: DirectionalR
     rate?.sustainableRangeBps != null
       ? `${formatBitrate(rate.sustainableRangeBps[0])} – ${formatBitrate(rate.sustainableRangeBps[1])}`
       : null;
+  const samplePill = !rate
+    ? "no sample"
+    : rate.confidence === "none"
+      ? `${rate.qualifiedSamples} samples`
+      : `${rate.confidence} · ${rate.qualifiedSamples} samples`;
   return (
     <div className="rounded-xl border border-rule bg-raised/70 p-3 text-xs">
       <div className="flex items-center justify-between gap-2">
         <span className="font-semibold text-ink">{label}</span>
-        <StatusPill tone={rate?.confidence === "high" ? "good" : rate?.confidence === "medium" ? "accent" : "neutral"} mono>
-          {rate ? `${rate.confidence} conf · ${rate.qualifiedSamples} samples` : "no rate sample"}
-        </StatusPill>
+        <span className="shrink-0 whitespace-nowrap">
+          <StatusPill tone={rate?.confidence === "high" ? "good" : rate?.confidence === "medium" ? "accent" : "neutral"} mono>
+            {samplePill}
+          </StatusPill>
+        </span>
       </div>
       <div className="mt-2 grid grid-cols-2 gap-2">
         <div>
@@ -78,7 +88,15 @@ export function ServiceAssuranceCard({
   onOpenInspector,
 }: Props) {
   const [tick, setTick] = useState(() => Date.now());
+  const [gwTtlSnap, setGwTtlSnap] = useState<{ ms: number | null; at: number }>(() => ({
+    ms: verdict.gateway.expiresInMs ?? null,
+    at: Date.now(),
+  }));
   const hasTtl = verdict.gateway.expiresInMs != null || verdict.downstream.expiresInMs != null;
+
+  useEffect(() => {
+    setGwTtlSnap({ ms: verdict.gateway.expiresInMs ?? null, at: Date.now() });
+  }, [verdict.gateway.expiresInMs]);
 
   useEffect(() => {
     if (!hasTtl) return;
@@ -86,8 +104,12 @@ export function ServiceAssuranceCard({
     return () => window.clearInterval(id);
   }, [hasTtl]);
 
-  // `tick` forces re-evaluation of parent-provided verdict TTLs while card is mounted
-  void tick;
+  const liveGwTtlMs =
+    gwTtlSnap.ms == null
+      ? null
+      : gwTtlSnap.ms <= 0
+        ? 0
+        : Math.max(1_000, gwTtlSnap.ms - Math.max(0, tick - gwTtlSnap.at));
 
   const phyObj = phy as (PhyCapacitySnapshot & { downlinkRate?: unknown; uplinkRate?: unknown }) | null;
   const dlRate = parseDirectionalRate(phyObj?.downlinkRate);
@@ -130,8 +152,8 @@ export function ServiceAssuranceCard({
           value={verdict.gateway.label}
           tone={pillTone(verdict.gateway.tone)}
           hint={
-            verdict.gateway.expiresInMs != null
-              ? `TTL ${formatTtlMs(verdict.gateway.expiresInMs)} · v4:${verdict.gateway.v4Verdict ?? "—"} v6:${verdict.gateway.v6Verdict ?? "—"}`
+            liveGwTtlMs != null
+              ? `TTL ${formatTtlMs(liveGwTtlMs)} · v4:${verdict.gateway.v4Verdict ?? "—"} v6:${verdict.gateway.v6Verdict ?? "—"}`
               : verdict.gateway.detail
           }
         />
@@ -175,13 +197,21 @@ export function ServiceAssuranceCard({
               Owner: <strong className="font-mono text-ink">{shadow.owner}</strong>
               {shadow.routerOwnershipProven ? " (proven)" : ""}
             </span>
-            <span>
-              Rate:{" "}
-              <strong className="tabular font-mono text-ink">
-                {shadow.baselineUlMbps.toFixed(1)} → {shadow.proposedUlMbps.toFixed(1)} Mbps
-              </strong>
-              {shadow.reductionPermille > 0 ? ` (−${(shadow.reductionPermille / 10).toFixed(1)}%)` : ""}
-            </span>
+            {shadow.baselineUlMbps > 0 ? (
+              <span>
+                Rate:{" "}
+                <strong className="tabular font-mono text-ink">
+                  {shadow.reductionPermille > 0 || shadow.proposedUlMbps !== shadow.baselineUlMbps
+                    ? `${shadow.baselineUlMbps.toFixed(1)} → ${shadow.proposedUlMbps.toFixed(1)} Mbps`
+                    : `${shadow.baselineUlMbps.toFixed(1)} Mbps`}
+                </strong>
+                {shadow.reductionPermille > 0 ? ` (−${(shadow.reductionPermille / 10).toFixed(1)}%)` : ""}
+              </span>
+            ) : (
+              <span>
+                Modem shaper: <strong className="font-mono text-ink">off</strong>
+              </span>
+            )}
             {shadow.denial && (
               <span>
                 Status: <strong className="font-mono text-warn-ink">{formatCode(shadow.denial)}</strong>

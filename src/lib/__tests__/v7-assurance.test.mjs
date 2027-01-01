@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { linkVerdict } from "../link-verdict.ts";
+import { linkVerdict, nextAssuranceRefreshMs } from "../link-verdict.ts";
 import {
   cancelBody,
   keepBody,
@@ -197,6 +197,77 @@ test("v7 assurance: verified router report + verified gateway yields Online", ()
   assert.equal(v.gateway.label, "Verified");
   assert.equal(v.downstream.label, "Verified");
   assert.equal(v.downstream.owner, "none");
+});
+
+test("v7 assurance: passthrough IPv4-only verified router + verified gateway IPv6 yields Online", () => {
+  const ptAssurance = {
+    schemaVersion: 1,
+    epoch: "ep-v7",
+    coverage: "gateway_transport",
+    paths: [
+      { family: "v4", vantage: "gateway", generation: GEN, ageMs: null, expiresInMs: null, verdict: "unsupported", reasonCodes: ["passthrough"] },
+      { family: "v4", vantage: "downstream", generation: GEN, ageMs: 1000, expiresInMs: 119_000, verdict: "verified", reasonCodes: ["router_pass"] },
+      { family: "v6", vantage: "gateway", generation: GEN, ageMs: 1000, expiresInMs: 122_000, verdict: "verified", reasonCodes: ["transport_pass"] },
+      { family: "v6", vantage: "downstream", generation: GEN, ageMs: null, expiresInMs: null, verdict: "unsupported", reasonCodes: ["passthrough"] },
+    ],
+  };
+  const ptRouter = {
+    ...ROUTER_VERIFIED,
+    shapingOwner: "router",
+    routerOwnershipProven: true,
+    families: {
+      v4: { generation: GEN, lastSequence: 10, verdict: "verified", ageMs: 1000, ttlMs: 120_000, expiresInMs: 119_000, owner: "router", reasonCodes: ["router_pass"] },
+      v6: { generation: GEN, lastSequence: 0, verdict: "unsupported", ageMs: null, ttlMs: null, expiresInMs: null, owner: "unknown", reasonCodes: ["passthrough"] },
+    },
+  };
+  const v = linkVerdict({
+    ...BASE,
+    assurance: ptAssurance,
+    assuranceReceivedAt: NOW,
+    routerAssurance: ptRouter,
+  });
+  assert.equal(v.state, "online");
+  assert.equal(v.headline, "Online");
+  assert.equal(v.tone, "good");
+  assert.equal(v.gateway.label, "Verified (IPv6)");
+  assert.equal(v.downstream.label, "Verified (IPv4)");
+  assert.equal(v.downstream.owner, "router");
+});
+
+test("v7 assurance: nextAssuranceRefreshMs refreshes before standby & failover TTLs without breaking short-ttl expiry", () => {
+  assert.equal(nextAssuranceRefreshMs(null), 15_000);
+  // Standby (123s TTL) -> capped at 15s
+  assert.equal(
+    nextAssuranceRefreshMs({
+      ...ASSURANCE_VERIFIED,
+      paths: [{ ...ASSURANCE_VERIFIED.paths[0], expiresInMs: 123_000 }],
+    }),
+    15_000
+  );
+  // Failover (13s TTL -> 60% = 7.8s < 13s)
+  assert.equal(
+    nextAssuranceRefreshMs({
+      ...ASSURANCE_VERIFIED,
+      paths: [{ ...ASSURANCE_VERIFIED.paths[0], expiresInMs: 13_000 }],
+    }),
+    7_800
+  );
+  // Short TTL (3s) -> clamped at 5s so client-side expiry remains observable
+  assert.equal(
+    nextAssuranceRefreshMs({
+      ...ASSURANCE_VERIFIED,
+      paths: [{ ...ASSURANCE_VERIFIED.paths[0], expiresInMs: 3_000 }],
+    }),
+    5_000
+  );
+  // Already expired (0 ms) -> falls back to 15s (never busy-loops)
+  assert.equal(
+    nextAssuranceRefreshMs({
+      ...ASSURANCE_VERIFIED,
+      paths: [{ ...ASSURANCE_VERIFIED.paths[0], expiresInMs: 0 }],
+    }),
+    15_000
+  );
 });
 
 test("v7 assurance: client-side expiresInMs expiry transitions verified to stale without new frames", () => {

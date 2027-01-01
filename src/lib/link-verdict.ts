@@ -204,6 +204,27 @@ function minPositiveTtl(paths: Array<EffectivePath | null>): number | null {
   return min;
 }
 
+const ASSURANCE_REFRESH_MIN_MS = 5_000;
+const ASSURANCE_REFRESH_MAX_MS = 15_000;
+
+/**
+ * Compute the next background poll delay for `/api/v1/assurance` while the console
+ * is connected and visible. Refreshes well ahead of failover (13 s) and standby
+ * (123 s) TTLs, while clamping to >= 5 s so short-TTL client expiry stays observable
+ * and genuinely expired server snapshots never busy-loop.
+ */
+export function nextAssuranceRefreshMs(assurance: AssuranceResponse | null | undefined): number {
+  if (!assurance || assurance.paths.length === 0) return ASSURANCE_REFRESH_MAX_MS;
+  let soonestMs: number | null = null;
+  for (const p of assurance.paths) {
+    if (p.expiresInMs != null && p.expiresInMs > 0) {
+      soonestMs = soonestMs == null ? p.expiresInMs : Math.min(soonestMs, p.expiresInMs);
+    }
+  }
+  if (soonestMs == null) return ASSURANCE_REFRESH_MAX_MS;
+  return Math.min(ASSURANCE_REFRESH_MAX_MS, Math.max(ASSURANCE_REFRESH_MIN_MS, Math.floor(soonestMs * 0.6)));
+}
+
 function summarizeGatewayLayer(
   v4: EffectivePath | null,
   v6: EffectivePath | null,
@@ -259,7 +280,17 @@ function summarizeDownstreamLayer(
   const exp = minPositiveTtl([v4, v6]);
   if (active.length === 0) return mk("Disconnected", "No active downstream cellular path.", "muted", exp);
   if (active.some((p) => p.verdict === "failed")) return mk("Failed", "Upstream router reported downstream cellular path failure.", "bad", exp);
-  if (active.every((p) => p.verdict === "verified")) return mk("Verified", "Upstream router confirmed end-to-end cellular traffic.", "good", exp);
+  if (active.every((p) => p.verdict === "verified")) {
+    const pt = v6?.verdict === "unsupported";
+    return mk(
+      pt ? "Verified (IPv4)" : "Verified",
+      pt
+        ? "Upstream router confirmed downstream IPv4 cellular traffic; IPv6 is not offered in passthrough."
+        : "Upstream router confirmed end-to-end cellular traffic.",
+      "good",
+      exp
+    );
+  }
   if (active.some((p) => p.verdict === "stale")) return mk("Stale", "Upstream router observation expired without a refresh.", "warn", exp);
   return mk(
     active.some((p) => p.verdict === "verified") ? "Partial" : "Unverified",

@@ -1,5 +1,12 @@
 # Changelog
 
+## 7.0.1 — Live Assurance Refresh, Passthrough IPv4 Downstream Truth & UI Polish
+
+- **Automatic assurance refresh & live TTL countdown (`src/stores/obs-store.ts`, `src/stores/ws-store.ts`, `src/lib/link-verdict.ts`, `src/pages/flight/ServiceAssuranceCard.tsx`):** Polls `/api/v1/assurance`, `/api/v1/assurance/incidents`, and `/api/v1/assurance/router` continuously while the WebSocket is connected and the tab is visible (`5–15 s` adaptive cadence ahead of failover `13 s` and standby `123 s` TTLs), eliminating false `Assurance expired` states on healthy gateways while preserving genuine client-side expiry and hidden-tab pause.
+- **IP passthrough downstream IPv6 truth (`crates/cellcored/src/dataplane/evidence.rs`, `src/lib/link-verdict.ts`):** Reports downstream IPv6 as `unsupported` (`passthrough`) when IP passthrough disables LAN RA and RFC 7278 prefix sharing (`qmi_loop`), allowing honest IPv4-only upstream router reporters (such as Route10) to achieve `Verified (IPv4)` and `Online` without fabricating IPv6 evidence while still keeping unverified IPv4 degraded.
+- **Shadow shaping off-state (`crates/cellcored/src/dataplane/ul_shaper.rs`, `src/pages/flight/ServiceAssuranceCard.tsx`):** Stops synthesizing phantom `-10%` rate reductions against the unused `staticUlMbps` default when `mode == "off"` (`no_preexisting_shaper`), displaying `Modem shaper: off` cleanly.
+- **Millisecond counter freshness & mobile card polish (`crates/cellcored/src/auth.rs`, `telemetry/`, `dataplane/phy_capacity.rs`, `obs/metrics.rs`, `src/pages/flight/ServiceAssuranceCard.tsx`):** Uses millisecond wall timestamps and keeps watched/scraped `/proc/net/dev` sampling at `1 s` so directional counter rates stay within the `2,000 ms` freshness gate without flickering to `null`; humanizes camelCase basis labels (`primary interface counter`) and prevents mobile confidence-pill line wrapping.
+
 ## 7.0.0 — Service Intelligence, Coordinated Recovery & Orbital Glass Studio
 
 ### Highlights

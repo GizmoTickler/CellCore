@@ -175,7 +175,7 @@ pub async fn gather_as(state: &AppState, scrape: bool) -> MetricsInput {
         let (dl, ul) = crate::dataplane::phy_capacity::observed_directional_rates(
             &tr,
             &dp_snap,
-            now.saturating_mul(1_000),
+            crate::auth::now_ms(),
         );
         (
             rx,

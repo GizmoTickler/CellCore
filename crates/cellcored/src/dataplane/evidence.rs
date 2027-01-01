@@ -619,6 +619,19 @@ impl Cache {
             };
         }
         let Some(sample) = bearer.downstream.sample.filter(|s| s.generation == generation) else {
+            if self.passthrough && family == Family::V6 {
+                // IP passthrough disables LAN RA and RFC 7278 IPv6 prefix sharing (`qmi_loop`).
+                return RouterFamilyView {
+                    generation,
+                    last_sequence,
+                    verdict: Verdict::Unsupported,
+                    age_ms: None,
+                    ttl_ms: None,
+                    expires_in_ms: None,
+                    owner: RouterShapingOwner::Unknown,
+                    unverified_reason: "passthrough",
+                };
+            }
             return RouterFamilyView {
                 generation,
                 last_sequence,
@@ -1037,13 +1050,48 @@ mod tests {
         assert_eq!(c.view(V6, Gateway, true, 106).verdict, Verified);
         assert_eq!(c.view(V4, Gateway, true, 106).verdict, Unsupported);
         assert_eq!(c.view(V4, Gateway, false, 106).verdict, Disconnected);
-        for family in [V4, V6] {
-            let client = c.view(family, Downstream, true, 106);
-            assert_eq!(client.verdict, Unverified);
-            assert_eq!(client.age_ms, None);
-        }
+        let client_v4 = c.view(V4, Downstream, true, 106);
+        assert_eq!(client_v4.verdict, Unverified);
+        assert_eq!(client_v4.age_ms, None);
+        // Passthrough stops LAN RA and IPv6 prefix sharing, so downstream IPv6 is unsupported.
+        let client_v6 = c.view(V6, Downstream, true, 106);
+        assert_eq!(client_v6.verdict, Unsupported);
+        assert_eq!(client_v6.age_ms, None);
         c.configure(true, false);
         assert_eq!(c.view(V4, Gateway, true, 107).verdict, Unverified);
+        assert_eq!(c.view(V6, Downstream, true, 107).verdict, Unverified);
+    }
+
+    #[test]
+    fn v7_08_passthrough_router_v4_only_proves_downstream_and_ownership() {
+        let mut c = connected();
+        c.configure(true, true);
+        let gen4 = c.scope(V4).generation;
+        c.record_router_observation(
+            &RouterObservationInput {
+                reporter_id: "route10".into(),
+                epoch_matches: true,
+                generation: gen4,
+                sequence: 1,
+                family: V4,
+                vantage_is_downstream: true,
+                path_is_cellular: true,
+                age_ms: 500,
+                ttl_ms: 120_000,
+                owner: RouterShapingOwner::Router,
+                passed: true,
+                uptime_ms: Some(1_000_000),
+            },
+            2_000,
+        )
+        .unwrap();
+        let snap = c.router_snapshot(true, true, 3_000);
+        assert_eq!(snap.v4.verdict, Verified);
+        assert_eq!(snap.v6.verdict, Unsupported);
+        assert_eq!(snap.v6.unverified_reason, "passthrough");
+        assert!(snap.reporter_bound);
+        assert!(snap.router_ownership_proven);
+        assert_eq!(snap.shaping_owner, RouterShapingOwner::Router);
     }
 
     #[test]

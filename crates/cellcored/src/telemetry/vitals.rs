@@ -11,7 +11,6 @@ use tokio::{
 };
 
 use crate::{
-    auth::now_secs,
     reconcile::current_usb_gadget_udc,
     state::{
         AppState, DailyUsageEntry, DataUsageState, MemoryTelemetry, MonthlyUsageEntry,
@@ -552,8 +551,8 @@ pub(super) async fn poll_network_and_usage(
         elapsed_secs,
     );
 
-    let wall_now = now_secs();
-    let now_ms_val = wall_now * 1000;
+    let now_ms_val = crate::auth::now_ms();
+    let wall_now = now_ms_val / 1_000;
     // One local-date computation per tick, shared by the usage accounting
     // and the frame's usage summary.
     let ymd = format_today_ymd();
