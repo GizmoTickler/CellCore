@@ -80,6 +80,7 @@ impl Ticket {
 /// 24 hours. Do not instantiate a fresh ledger on a path or profile change.
 pub struct Ledger<J> {
     journal: J,
+    checkpoint: Option<Checkpoint>,
     prepaid: u64,
     failed: bool,
     limit: u64,
@@ -256,13 +257,13 @@ impl Schedule {
 
 impl<J: Journal> Ledger<J> {
     pub fn restore(now: u64, limit: u64, journal: J) -> Result<Self, Denied> {
-        let remaining = journal
-            .load()
-            .map_err(|_| Denied::Storage)?
+        let checkpoint = journal.load().map_err(|_| Denied::Storage)?;
+        let remaining = checkpoint
             .filter(|saved| saved.limit == limit)
             .map_or(0, |saved| saved.unreserved);
         Ok(Self {
             journal,
+            checkpoint,
             prepaid: 0,
             failed: false,
             limit,
@@ -278,6 +279,13 @@ impl<J: Journal> Ledger<J> {
     // refund unused prepaid credit after a crash or across a window edge.
     fn reserve(&mut self, cost: u64) -> Result<(), Denied> {
         let after = self.remaining.checked_sub(cost).ok_or(Denied::Budget)?;
+        match self.journal.load() {
+            Ok(saved) if saved == self.checkpoint => {}
+            _ => {
+                self.failed = true;
+                return Err(Denied::Storage);
+            }
+        }
         if cost > self.prepaid {
             let available = self.remaining - self.prepaid;
             let block = (cost - self.prepaid)
@@ -291,6 +299,7 @@ impl<J: Journal> Ledger<J> {
             // until a fresh owner reloads it; do not retry on every tick.
             self.failed = true;
             self.journal.commit(next).map_err(|_| Denied::Storage)?;
+            self.checkpoint = Some(next);
             self.failed = false;
             self.prepaid += block;
         }
@@ -376,13 +385,19 @@ mod tests {
     #[derive(Default)]
     struct Memory {
         saved: Option<Checkpoint>,
+        reads: core::cell::Cell<u32>,
         writes: u32,
         fail_after: Option<bool>,
+        fail_load: bool,
     }
 
     impl Journal for Memory {
         type Error = ();
         fn load(&self) -> Result<Option<Checkpoint>, ()> {
+            self.reads.set(self.reads.get() + 1);
+            if self.fail_load {
+                return Err(());
+            }
             Ok(self.saved)
         }
         fn commit(&mut self, next: Checkpoint) -> Result<(), ()> {
@@ -747,5 +762,51 @@ mod tests {
             Verdict::Verified
         );
         assert_eq!(l.admit(13, Some(a), a.target, Some(p)), Err(Denied::Budget));
+    }
+
+    #[test]
+    fn v7_03_prepaid_rereads_checkpoint_without_writes_and_blocks_mismatch() {
+        let (a, p) = fixture();
+        // 16_384 / 16 = 1_024? Make limit 32_768 so block = 2_048 -> 1 commit funds 2 tickets of 1_024.
+        let mut l = Ledger::new(0, 32_768, Some(32_768));
+        let reads_at_restore = l.journal.reads.get();
+        let t1 = l.admit(1, Some(a), a.target, Some(p)).unwrap();
+        assert_eq!(l.journal.writes, 1);
+        assert_eq!(l.journal.reads.get(), reads_at_restore + 1);
+        assert_eq!(l.finish(t1, 2, Some(p), Some(a), Some(true)), Verdict::Verified);
+
+        // Second ticket uses prepaid credit: rereads checkpoint, zero extra writes.
+        let t2 = l.admit(3, Some(a), a.target, Some(p)).unwrap();
+        assert_eq!(l.journal.writes, 1);
+        assert_eq!(l.journal.reads.get(), reads_at_restore + 2);
+        assert_eq!(l.finish(t2, 4, Some(p), Some(a), Some(true)), Verdict::Verified);
+
+        // Another block committed (prepaid = 0), then external checkpoint drift before prepaid hit.
+        let t3 = l.admit(5, Some(a), a.target, Some(p)).unwrap();
+        assert_eq!(l.journal.writes, 2);
+        assert_eq!(l.finish(t3, 6, Some(p), Some(a), Some(true)), Verdict::Verified);
+
+        let expected = l.journal.saved;
+        l.journal.saved = Some(Checkpoint {
+            limit: 32_768,
+            unreserved: 32_768,
+        });
+        assert_eq!(l.admit(7, Some(a), a.target, Some(p)), Err(Denied::Storage));
+        assert_eq!(l.journal.writes, 2);
+        assert!(!l.busy);
+
+        // Even restoring the old checkpoint leaves the ledger locked until reopened.
+        l.journal.saved = expected;
+        assert_eq!(l.admit(8, Some(a), a.target, Some(p)), Err(Denied::Storage));
+        assert_eq!(l.admit(DAY, Some(a), a.target, Some(p)), Err(Denied::Storage));
+
+        // Read error on prepaid path also fails closed permanently.
+        let mut l2 = Ledger::new(0, 32_768, Some(32_768));
+        let t = l2.admit(1, Some(a), a.target, Some(p)).unwrap();
+        assert_eq!(l2.finish(t, 2, Some(p), Some(a), Some(true)), Verdict::Verified);
+        l2.journal.fail_load = true;
+        assert_eq!(l2.admit(3, Some(a), a.target, Some(p)), Err(Denied::Storage));
+        l2.journal.fail_load = false;
+        assert_eq!(l2.admit(4, Some(a), a.target, Some(p)), Err(Denied::Storage));
     }
 }

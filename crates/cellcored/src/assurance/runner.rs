@@ -81,6 +81,13 @@ async fn scheduled<'a, J: Journal + Send + 'static>(
     if profile.approval != approval || profile.path != path || !profile.valid() {
         return Ok(Verdict::Unverified);
     }
+    if matches!(
+        profile.approval.target.check,
+        Check::Tls | Check::HttpsHead
+    ) && tls_lease_cap(profile, cost).is_none()
+    {
+        return Ok(Verdict::Unverified);
+    }
     let Some(mut permit) = reserve(profile) else {
         return Ok(Verdict::Unverified);
     };
@@ -105,7 +112,7 @@ async fn scheduled<'a, J: Journal + Send + 'static>(
     let result = tokio::select! {
         biased;
         _ = permit.revoked.changed() => return Ok(Verdict::Unverified),
-        result = run(ledger, approval.target, current, clock, roots) => result,
+        result = run_with_limit(ledger, approval.target, cost, current, clock, roots) => result,
     };
     if matches!(result, Err(Denied::Disabled)) || !matches!(permit.revoked.has_changed(), Ok(false))
     {
@@ -114,12 +121,35 @@ async fn scheduled<'a, J: Journal + Send + 'static>(
     result
 }
 
+fn tcp_open_min(peer: std::net::SocketAddr) -> u32 {
+    if peer.is_ipv4() { 160 } else { 240 }
+}
+
+fn tls_lease_cap(profile: Profile<'_>, wire_limit: u32) -> Option<usize> {
+    wire_limit
+        .min(profile.approval.wire_bytes)
+        .checked_sub(tcp_open_min(profile.approval.target.peer))
+        .filter(|&left| left > 0)
+        .map(|left| left as usize)
+}
+
 /// Move the ledger to a blocking worker only for the durable admission.
 /// Cancellation drops the owner rather than making an in-flight ticket
 /// reusable. Reopening the journal forfeits all unused prepaid bytes.
 async fn run<'a, J: Journal + Send + 'static>(
     ledger: &mut Option<Ledger<J>>,
     target: Target,
+    snapshot: impl Fn() -> Option<Profile<'a>>,
+    clock: impl Fn() -> u64,
+    roots: &rustls::RootCertStore,
+) -> Result<Verdict, Denied> {
+    run_with_limit(ledger, target, u32::MAX, snapshot, clock, roots).await
+}
+
+async fn run_with_limit<'a, J: Journal + Send + 'static>(
+    ledger: &mut Option<Ledger<J>>,
+    target: Target,
+    wire_limit: u32,
     snapshot: impl Fn() -> Option<Profile<'a>>,
     clock: impl Fn() -> u64,
     roots: &rustls::RootCertStore,
@@ -160,7 +190,7 @@ async fn run<'a, J: Journal + Send + 'static>(
         None
     } else {
         let left = Duration::from_millis(ticket.expires_at() - now);
-        tokio::time::timeout(left, exchange(profile, roots))
+        tokio::time::timeout(left, exchange(profile, wire_limit, roots))
             .await
             .ok()
             .flatten()
@@ -177,7 +207,11 @@ async fn run<'a, J: Journal + Send + 'static>(
     Ok(verdict)
 }
 
-async fn exchange(profile: Profile<'_>, roots: &rustls::RootCertStore) -> Option<bool> {
+async fn exchange(
+    profile: Profile<'_>,
+    wire_limit: u32,
+    roots: &rustls::RootCertStore,
+) -> Option<bool> {
     let a = profile.approval;
     let peer = a.target.peer;
     let device = profile.device.as_bytes();
@@ -193,8 +227,13 @@ async fn exchange(profile: Profile<'_>, roots: &rustls::RootCertStore) -> Option
             return None;
         }
         socket.connect(peer).await.ok()?;
-        return dns::query(&socket, profile).await;
+        return dns::query(&socket, profile, wire_limit.min(a.wire_bytes)).await;
     }
+    let tls_left = if matches!(a.target.check, Check::Tls | Check::HttpsHead) {
+        Some(tls_lease_cap(profile, wire_limit)?)
+    } else {
+        None
+    };
     let socket = if peer.is_ipv4() {
         TcpSocket::new_v4()
     } else {
@@ -224,7 +263,7 @@ async fn exchange(profile: Profile<'_>, roots: &rustls::RootCertStore) -> Option
     let connector = TlsConnector::from(Arc::new(config));
     let stream = Capped {
         stream,
-        left: a.wire_bytes as usize,
+        left: tls_left?,
     };
     let tls = match connector.connect(name, stream).await {
         Ok(tls) => tls,

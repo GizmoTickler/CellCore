@@ -10,7 +10,24 @@ use std::{
 
 pub(super) struct FileJournal {
     directory: File,
+    dir_path: PathBuf,
     path: PathBuf,
+}
+
+fn verify_directory(directory: &File, dir_path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let locked = directory.metadata()?;
+    if locked.nlink() == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "budget directory unlinked",
+        ));
+    }
+    let current = std::fs::symlink_metadata(dir_path)?;
+    if !current.is_dir() || (current.dev(), current.ino()) != (locked.dev(), locked.ino()) {
+        return Err(io::Error::other("budget directory displaced"));
+    }
+    Ok(())
 }
 
 impl FileJournal {
@@ -21,10 +38,16 @@ impl FileJournal {
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
             .open(directory)?;
         handle.try_lock()?;
+        verify_directory(&handle, directory)?;
         Ok(Self {
             directory: handle,
+            dir_path: directory.to_path_buf(),
             path: directory.join("assurance-budget.v1"),
         })
+    }
+
+    fn verify_directory(&self) -> io::Result<()> {
+        verify_directory(&self.directory, &self.dir_path)
     }
 }
 
@@ -40,13 +63,17 @@ impl Journal for FileJournal {
     type Error = io::Error;
 
     fn load(&self) -> io::Result<Option<Checkpoint>> {
+        self.verify_directory()?;
         let mut file = match OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&self.path)
         {
             Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.verify_directory()?;
+                return Ok(None);
+            }
             Err(e) => return Err(e),
         };
         let meta = file.metadata()?;
@@ -55,13 +82,16 @@ impl Journal for FileJournal {
         }
         let mut bytes = [0; 40];
         file.read_exact(&mut bytes)?;
+        self.verify_directory()?;
         Checkpoint::decode(&bytes)
             .map(Some)
             .ok_or_else(|| io::ErrorKind::InvalidData.into())
     }
 
     fn commit(&mut self, next: Checkpoint) -> io::Result<()> {
+        self.verify_directory()?;
         crate::state::atomic_write(&self.path, &next.encode(), 0o600).map_err(io::Error::other)?;
+        self.verify_directory()?;
         // The shared writer's directory sync is best-effort. Require its
         // success here before allowing any traffic against this reservation.
         self.directory.sync_all()
@@ -73,7 +103,7 @@ mod tests {
     use super::*;
     use crate::paths::TestSandbox;
     use cellcore_model::{
-        Family, Generation,
+        Family, Generation, Verdict,
         service_checks::{Approval, Check, Denied, Ledger, Path as Bound, Target},
     };
     use std::{
@@ -186,5 +216,79 @@ mod tests {
             Err(Denied::Storage)
         );
         assert!(!file.exists());
+    }
+
+    #[test]
+    fn v7_03_displaced_directory_blocks_prepaid_and_new_reservations() {
+        const DAY: u64 = 86_400_000;
+        let (a, p) = fixture();
+        // Scenario 1: displace directory after committing prepaid block (even with copied checkpoint).
+        {
+            let sb = TestSandbox::new("budget_displaced_copy");
+            let active = sb.root.join("budget");
+            let moved = sb.root.join("budget-moved");
+            fs::create_dir(&active).unwrap();
+            let journal = FileJournal::lock_budget_directory(&active).unwrap();
+            let mut l = Ledger::restore(0, 32_768, journal).unwrap();
+            let t1 = l.admit(DAY, Some(a), a.target, Some(p)).unwrap();
+            assert_eq!(l.finish(t1, DAY + 1, Some(p), Some(a), Some(true)), Verdict::Verified);
+            let t2 = l.admit(DAY + 2, Some(a), a.target, Some(p)).unwrap();
+            assert_eq!(l.finish(t2, DAY + 3, Some(p), Some(a), Some(true)), Verdict::Verified);
+            // Commit a fresh block so prepaid credit remains (2048 - 1024 = 1024).
+            let t3 = l.admit(DAY + 4, Some(a), a.target, Some(p)).unwrap();
+            assert_eq!(l.finish(t3, DAY + 5, Some(p), Some(a), Some(true)), Verdict::Verified);
+
+            // Displace directory and plant an identical checkpoint in the replacement dir.
+            let bytes = fs::read(active.join("assurance-budget.v1")).unwrap();
+            fs::rename(&active, &moved).unwrap();
+            fs::create_dir(&active).unwrap();
+            fs::write(active.join("assurance-budget.v1"), &bytes).unwrap();
+
+            assert_eq!(l.admit(DAY + 6, Some(a), a.target, Some(p)), Err(Denied::Storage));
+
+            // Even swapping the original directory back does not revive the compromised ledger.
+            fs::remove_dir_all(&active).unwrap();
+            fs::rename(&moved, &active).unwrap();
+            assert_eq!(l.admit(DAY + 7, Some(a), a.target, Some(p)), Err(Denied::Storage));
+        }
+
+        // Scenario 2: displace directory before first commit (no checkpoint yet), and symlink replace.
+        {
+            let sb = TestSandbox::new("budget_displaced_empty");
+            let active = sb.root.join("budget");
+            let moved = sb.root.join("budget-moved");
+            fs::create_dir(&active).unwrap();
+            let journal = FileJournal::lock_budget_directory(&active).unwrap();
+            let mut l = Ledger::restore(0, 32_768, journal).unwrap();
+            fs::rename(&active, &moved).unwrap();
+            symlink(&moved, &active).unwrap();
+            assert_eq!(l.admit(DAY, Some(a), a.target, Some(p)), Err(Denied::Storage));
+            assert!(!moved.join("assurance-budget.v1").exists());
+        }
+    }
+
+    #[test]
+    fn v7_03_external_checkpoint_tamper_blocks_prepaid_admissions() {
+        const DAY: u64 = 86_400_000;
+        let sb = TestSandbox::new("budget_tamper");
+        let sb_forged = TestSandbox::new("budget_tamper_src");
+        let (a, p) = fixture();
+        let forged_journal = FileJournal::lock_budget_directory(&sb_forged.root).unwrap();
+        let forged_file = forged_journal.path.clone();
+        let mut l_src = Ledger::restore(0, 65_536, forged_journal).unwrap();
+        let _ = l_src.admit(DAY, Some(a), a.target, Some(p)).unwrap();
+        let forged_bytes = fs::read(&forged_file).unwrap();
+        drop(l_src);
+
+        let journal = FileJournal::lock_budget_directory(&sb.root).unwrap();
+        let file = journal.path.clone();
+        let mut l = Ledger::restore(0, 32_768, journal).unwrap();
+        let t1 = l.admit(DAY, Some(a), a.target, Some(p)).unwrap();
+        assert_eq!(l.finish(t1, DAY + 1, Some(p), Some(a), Some(true)), Verdict::Verified);
+
+        // Tamper on-disk checkpoint to another valid checkpoint while prepaid credit remains.
+        crate::state::atomic_write(&file, &forged_bytes, 0o600).unwrap();
+        assert_eq!(l.admit(DAY + 2, Some(a), a.target, Some(p)), Err(Denied::Storage));
+        assert_eq!(l.admit(DAY + 3, Some(a), a.target, Some(p)), Err(Denied::Storage));
     }
 }

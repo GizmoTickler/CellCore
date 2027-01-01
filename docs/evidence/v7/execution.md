@@ -1,5 +1,22 @@
 # CellCore 7.0 execution journal
 
+## 2027-01-01 | M1 — Service State & Assurance Hardening (`V7-01`, `V7-03`)
+
+- **Implemented (`integ/v7`):**
+  - **`expiresInMs` in `/api/v1/assurance` (`crates/cellcored/src/dataplane/evidence.rs`, `assurance/mod.rs`, `obs/metrics.rs`):** Extended `WanEvidence` and `GET /api/v1/assurance` path objects with `expiresInMs` derived from each observation's original `Validity::ForMs(ttl)` (`2 * dispatch_cadence + timeout`) minus monotonic age at request start, saturating at `0` when `stale` and returning `null` when no observation exists (`unverified`/`disconnected`/`unsupported`).
+  - **Prepaid ledger checkpoint reread & displaced-directory tamper safety (`crates/cellcore-model/src/service_checks.rs`, `crates/cellcored/src/assurance/budget.rs`):** `Ledger` now tracks the last known `Checkpoint` from `restore()`/`commit()` and rereads `Journal::load()` before spending prepaid credit or committing a new block—failing closed with `Denied::Storage` (`self.failed = true`) on mismatch or I/O error with zero extra writes on valid prepaid hits. `FileJournal` now records `dir_path` and checks `(dev, ino)` + `nlink > 0` + `!is_symlink` against the locked `directory` FD on `lock_budget_directory()`, `load()`, and `commit()`. Also scoped `cancel_sb` in `v7_03_isolated_service_round_trip` after the new checkpoint reread exposed `TestSandbox` thread-local path redirection during `slow`'s commit.
+  - **Smaller TLS lease quotes (`crates/cellcored/src/assurance/runner.rs`, `runner/dns.rs`, `runner/tests.rs`):** Enforced `(wire_limit.min(a.wire_bytes) - tcp_open_min(peer))` (`160` B v4 / `240` B v6) on TLS `Capped` streams and rejected impossible TCP-header-only TLS/HTTPS quotes before `reserve()` is called.
+- **Verification (`CARGO_TARGET_DIR=/scratch/cellcore-v7/target`, `6.2.1-1`):**
+  - `cargo clippy --workspace --all-targets --locked -- -D warnings`: exit `0`.
+  - `cargo test --workspace --locked v7_01_`: exit `0` (`7` `cellcore-model` + `8` `cellcored` = `15` passed).
+  - `cargo test --workspace --locked v7_03_`: exit `0` (`21` `cellcore-model` + `20` `cellcored` = `41` passed, `1` ignored netns test).
+  - `v7_03_isolated_service_round_trip` (`unshare --user --map-root-user --net`): exit `0` (`1` passed, including IPv4/IPv6 smaller TLS lease enforcement).
+  - `cargo test --workspace --locked http::contract_tests::`: exit `0` (`28` passed).
+  - `for i in $(seq 1 32); do cargo test --workspace --locked assurance::budget; done`: `32/32` passed.
+  - `cargo test --workspace --locked`: exit `0` (`28` `cellcore-model` + `1,149` `cellcored` = `1,177` passed, `0` failed, `8` existing ignores).
+  - `cargo build --release --target aarch64-unknown-linux-musl --locked -p cellcored`: exit `0`, `10,910,344` bytes (`<= 12,582,912`, `1,672,568` B headroom), SHA-256 `c400ca66c5b2231948d4aefa09e9beec661ab90848a1ce7520cfa0468193c585`; `bash scripts/tests/test-v7-baseline.sh --daemon`: exit `0`.
+  - `npm test`: exit `0` (`93/93` frontend tests + `audit-parity OK` `199` tuples); `check-versions.sh` (`6.2.1-1`) & `check-stale-names.sh`: exit `0`.
+
 ## 2027-01-01 | Branch Reconciliation & Recovery (M0 — `integ/v7`)
 
 - **Reconciliation:** Created `/scratch/cellcore-v7/integ-v7` on branch `integ/v7` from `recovery/v7-461592d` (`fcaf45e547b9cc8c01429723faf79a74f4a9500e`, 38 recovered source/fixture files over `main` `d93e00dd1cd802fde1f46a32c360ab95d562bb5d`) and merged all 24 roadmap, plan, and documentation files from `origin/integ/v7-local` (`5dae6b79f01eb08397d26b5f10a516e6331a2013`). `PRIVACY.md` and `docs/evidence/v7/baseline.md` were byte-identical; the 19 disjoint plan/doc files were taken verbatim; `docs/API.md` and `docs/SAFETY.md` took the `5dae6b7` superset with explicit M0 implementation-status notes; `docs/evidence/v7/{recovery-matrix.md,verification.md,decisions.md}` were created. Version remains frozen at `6.2.1-1` until M6 RC.

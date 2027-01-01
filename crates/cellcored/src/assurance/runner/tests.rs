@@ -335,6 +335,34 @@ async fn v7_03_https_head_never_follows_redirects_or_reads_a_body() {
     assert_eq!(head_response(b"not HTTP\r\n\r\n", 512).await, None);
 }
 
+#[tokio::test]
+async fn v7_03_impossible_tls_quote_never_reaches_reserve_or_ledger() {
+    for peer in ["192.0.2.1:443", "[2001:db8::1]:443"] {
+        let sb = TestSandbox::new("tls_quote_min");
+        let mut owner = ledger(&sb, 65536);
+        let roots = rustls::RootCertStore::empty();
+        let p = profile(peer.parse().unwrap(), Check::Tls);
+        let mut schedule = Schedule::default();
+        schedule.configure(0, 1, &[p.approval]).unwrap();
+        let min = tcp_open_min(p.approval.target.peer);
+        for (i, quote) in [1, min - 1, min].into_iter().enumerate() {
+            let result = scheduled(
+                &mut schedule,
+                &mut owner,
+                |_| Some(p),
+                |_| Some(quote),
+                |_| panic!("impossible TLS quote {quote} must not reach reserve"),
+                || DAY + i as u64,
+                &roots,
+            )
+            .await;
+            assert_eq!(result, Ok(Verdict::Unverified));
+            assert!(owner.is_some());
+            assert!(!sb.root.join("assurance-budget.v1").exists());
+        }
+    }
+}
+
 fn certificates(sb: &TestSandbox) -> (TlsAcceptor, rustls::RootCertStore) {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
     let cert = sb.root.join("test-cert.pem");
@@ -503,63 +531,108 @@ async fn v7_03_isolated_service_round_trip() {
         assert_eq!(result, Ok(Verdict::Unverified));
         // Revoke after the server receives a query, without responding.
         // The cancelled operation cannot reuse the prepaid block.
-        let cancel_sb = TestSandbox::new(if addr.starts_with('[') {
-            "cancel6"
-        } else {
-            "cancel4"
-        });
-        let mut owner = ledger(&cancel_sb, 32768);
-        let (issuer, revoked) = tokio::sync::watch::channel(());
-        let query = profile(udp.local_addr().unwrap(), Check::Dns);
-        schedule.configure(0, 1, &[query.approval]).unwrap_err();
-        schedule.configure(clock(), 1, &[query.approval]).unwrap();
-        let now = clock() + 2;
-        let (cancelled, ()) = tokio::time::timeout(Duration::from_secs(6), async {
-            tokio::join!(
-                scheduled(
-                    &mut schedule,
-                    &mut owner,
-                    |_| Some(query),
-                    |_| Some(query.approval.wire_bytes),
-                    |_| Some(WirePermit {
-                        profile: query,
-                        bytes: query.approval.wire_bytes,
-                        revoked
-                    }),
-                    || now,
-                    &roots
-                ),
-                async {
-                    let mut buf = [0; 512];
-                    udp.recv_from(&mut buf).await.unwrap();
-                    issuer.send(()).unwrap();
-                }
-            )
-        })
-        .await
-        .unwrap();
-        assert_eq!(cancelled, Ok(Verdict::Unverified));
-        assert!(owner.is_none());
-        let mut reopened = Ledger::restore(
-            now,
-            32768,
-            FileJournal::lock_budget_directory(&cancel_sb.root).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            reopened.admit(
+        {
+            let cancel_sb = TestSandbox::new(if addr.starts_with('[') {
+                "cancel6"
+            } else {
+                "cancel4"
+            });
+            let mut owner = ledger(&cancel_sb, 32768);
+            let (issuer, revoked) = tokio::sync::watch::channel(());
+            let query = profile(udp.local_addr().unwrap(), Check::Dns);
+            schedule.configure(0, 1, &[query.approval]).unwrap_err();
+            schedule.configure(clock(), 1, &[query.approval]).unwrap();
+            let now = clock() + 2;
+            let (cancelled, ()) = tokio::time::timeout(Duration::from_secs(6), async {
+                tokio::join!(
+                    scheduled(
+                        &mut schedule,
+                        &mut owner,
+                        |_| Some(query),
+                        |_| Some(query.approval.wire_bytes),
+                        |_| Some(WirePermit {
+                            profile: query,
+                            bytes: query.approval.wire_bytes,
+                            revoked
+                        }),
+                        || now,
+                        &roots
+                    ),
+                    async {
+                        let mut buf = [0; 512];
+                        udp.recv_from(&mut buf).await.unwrap();
+                        issuer.send(()).unwrap();
+                    }
+                )
+            })
+            .await
+            .unwrap();
+            assert_eq!(cancelled, Ok(Verdict::Unverified));
+            assert!(owner.is_none());
+            let mut reopened = Ledger::restore(
                 now,
-                Some(query.approval),
-                query.approval.target,
-                Some(query.path)
-            ),
-            Err(Denied::Budget)
-        );
+                32768,
+                FileJournal::lock_budget_directory(&cancel_sb.root).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                reopened.admit(
+                    now,
+                    Some(query.approval),
+                    query.approval.target,
+                    Some(query.path)
+                ),
+                Err(Denied::Budget)
+            );
+        }
         let mut slow = profile(udp.local_addr().unwrap(), Check::Dns);
         slow.approval.deadline_ms = 30;
         assert_eq!(
             run(&mut l, slow.approval.target, || Some(slow), clock, &roots).await,
             Ok(Verdict::Unverified)
         );
+
+        // Smaller TLS lease quote: enforces (quote - tcp_open_min) on the TLS stream.
+        let small_sb = TestSandbox::new(if addr.starts_with('[') {
+            "small_tls6"
+        } else {
+            "small_tls4"
+        });
+        let mut small_ledger = ledger(&small_sb, 65536);
+        let listener = TcpListener::bind(addr).await.unwrap();
+        let p = profile(listener.local_addr().unwrap(), Check::Tls);
+        let lease_tls_cap = 100u32;
+        let small_quote = tcp_open_min(p.approval.target.peer) + lease_tls_cap;
+        let mut small_sched = Schedule::default();
+        small_sched.configure(0, 1, &[p.approval]).unwrap();
+        let (_issuer, revoked) = tokio::sync::watch::channel(());
+        let peer_task = async {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(2), sock.read_to_end(&mut buf)).await;
+            buf.len()
+        };
+        let (outcome, received) = tokio::time::timeout(Duration::from_secs(6), async {
+            tokio::join!(
+                scheduled(
+                    &mut small_sched,
+                    &mut small_ledger,
+                    |_| Some(p),
+                    |_| Some(small_quote),
+                    |_| Some(WirePermit {
+                        profile: p,
+                        bytes: small_quote,
+                        revoked,
+                    }),
+                    clock,
+                    &roots,
+                ),
+                peer_task
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(outcome, Ok(Verdict::Unverified));
+        assert!(received <= lease_tls_cap as usize, "peer received {received} bytes > {lease_tls_cap}");
     }
 }

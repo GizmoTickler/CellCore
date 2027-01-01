@@ -1628,10 +1628,10 @@ mod tests {
         m.dataplane.wds_v4_connected = true;
         m.dataplane.wds_v6_connected = true;
         m.wan_evidence = Some([
-            WanEvidence { family: V4, vantage: Gateway, verdict: Unsupported, age_ms: None },
-            WanEvidence { family: V4, vantage: Downstream, verdict: Unverified, age_ms: None },
-            WanEvidence { family: V6, vantage: Gateway, verdict: Verified, age_ms: Some(1250) },
-            WanEvidence { family: V6, vantage: Downstream, verdict: Unverified, age_ms: None },
+            WanEvidence { family: V4, vantage: Gateway, verdict: Unsupported, age_ms: None, expires_in_ms: None },
+            WanEvidence { family: V4, vantage: Downstream, verdict: Unverified, age_ms: None, expires_in_ms: None },
+            WanEvidence { family: V6, vantage: Gateway, verdict: Verified, age_ms: Some(1250), expires_in_ms: Some(121_750) },
+            WanEvidence { family: V6, vantage: Downstream, verdict: Unverified, age_ms: None, expires_in_ms: None },
         ]);
         let t = render(&m);
         assert_eq!(t.matches("\ncellcore_wan_family_evidence{").count(), 4);

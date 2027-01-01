@@ -18,6 +18,7 @@ pub(crate) struct WanEvidence {
     pub vantage: Vantage,
     pub verdict: Verdict,
     pub age_ms: Option<u64>,
+    pub expires_in_ms: Option<u64>,
 }
 
 #[derive(Default)]
@@ -290,17 +291,25 @@ impl Cache {
         } else {
             slot.verdict(scope, true, now)
         };
-        let age_ms = match verdict {
+        let (age_ms, expires_in_ms) = match verdict {
             Verdict::Verified | Verdict::Failed | Verdict::Stale => slot
                 .snapshot()
-                .and_then(|obs| now.checked_sub(obs.sampled_ms)),
-            _ => None,
+                .and_then(|obs| {
+                    let age = now.checked_sub(obs.sampled_ms)?;
+                    let cellcore_model::Validity::ForMs(ttl) = obs.validity else {
+                        return None;
+                    };
+                    Some((age, ttl.saturating_sub(age)))
+                })
+                .unzip(),
+            _ => (None, None),
         };
         WanEvidence {
             family,
             vantage,
             verdict,
             age_ms,
+            expires_in_ms,
         }
     }
 }
@@ -575,10 +584,30 @@ mod tests {
             assert!(c.receive(V4, tag, 10, false));
             let missed = c.dispatch(V4, 12, !active);
             assert!(!c.receive(V4, missed, 3012, true));
-            assert_eq!(c.view(V4, Gateway, true, 9 + ttl).verdict, Failed);
+            let fresh = c.view(V4, Gateway, true, 10);
+            assert_eq!(fresh.verdict, Failed);
+            assert_eq!(fresh.age_ms, Some(0));
+            assert_eq!(fresh.expires_in_ms, Some(ttl));
+            let decaying = c.view(V4, Gateway, true, 9 + ttl);
+            assert_eq!(decaying.verdict, Failed);
+            assert_eq!(decaying.age_ms, Some(ttl - 1));
+            assert_eq!(decaying.expires_in_ms, Some(1));
             let expired = c.view(V4, Gateway, true, 10 + ttl);
             assert_eq!(expired.verdict, Stale);
             assert_eq!(expired.age_ms, Some(ttl));
+            assert_eq!(expired.expires_in_ms, Some(0));
+            let overdue = c.view(V4, Gateway, true, 50 + ttl);
+            assert_eq!(overdue.verdict, Stale);
+            assert_eq!(overdue.age_ms, Some(ttl + 40));
+            assert_eq!(overdue.expires_in_ms, Some(0));
+            let absent = c.view(V4, Downstream, true, 10);
+            assert_eq!(absent.verdict, Unverified);
+            assert_eq!(absent.age_ms, None);
+            assert_eq!(absent.expires_in_ms, None);
+            let disconnected = c.view(V4, Gateway, false, 10);
+            assert_eq!(disconnected.verdict, Disconnected);
+            assert_eq!(disconnected.age_ms, None);
+            assert_eq!(disconnected.expires_in_ms, None);
         }
     }
 }

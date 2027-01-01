@@ -66,13 +66,18 @@ fn answer(q: &[u8], data: &[u8]) -> Option<bool> {
     tail.is_empty().then_some(true)
 }
 
-pub(super) async fn query(socket: &UdpSocket, profile: Profile<'_>) -> Option<bool> {
+pub(super) async fn query(
+    socket: &UdpSocket,
+    profile: Profile<'_>,
+    wire_limit: u32,
+) -> Option<bool> {
     let a = profile.approval;
     let mut id = [0; 2];
     getrandom::getrandom(&mut id).ok()?;
     let q = question(profile.name, id, a.target.peer.is_ipv6());
     let cap = a.response_bytes.min(512) as usize;
-    if cap < q.len() || q.len() + cap > a.wire_bytes as usize {
+    let budget = wire_limit.min(a.wire_bytes) as usize;
+    if cap < q.len() || q.len() + cap > budget {
         return None;
     }
     if socket.send(&q).await.ok()? != q.len() {

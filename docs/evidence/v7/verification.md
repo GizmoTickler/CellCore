@@ -41,12 +41,30 @@
 
 ---
 
+## 2.1 M1 Verification Log (`integ/v7` Assurance Hardening, Version `6.2.1-1`)
+
+| Check Command | Result | Key Metrics / Output |
+|---|---|---|
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS (`0`) | Zero warnings |
+| `cargo test --workspace --locked v7_01_` | PASS (`0`) | `7` `cellcore-model` + `8` `cellcored` = `15` passed, `0` failed |
+| `cargo test --workspace --locked v7_03_` | PASS (`0`) | `21` `cellcore-model` + `20` `cellcored` = `41` passed, `0` failed, `1` ignored (netns) |
+| `v7_03_isolated_service_round_trip` (`unshare --user --map-root-user --net`) | PASS (`0`) | `1` passed (`0.37s`), IPv4/IPv6 DNS/TCP/TLS/HTTPS + smaller TLS lease |
+| `cargo test --workspace --locked http::contract_tests::` | PASS (`0`) | `28` passed, `0` failed |
+| `for i in $(seq 1 32); do cargo test --workspace --locked assurance::budget; done` | PASS (`0`) | `32/32` repeated runs passed (displaced-directory & tamper resistance) |
+| `cargo test --workspace --locked` | PASS (`0`) | `28` `cellcore-model` + `1,149` `cellcored` = `1,177` passed, `0` failed, `8` existing ignores |
+| `cargo build --release --target aarch64-unknown-linux-musl --locked -p cellcored` | PASS (`0`) | Static stripped ELF64 AArch64 (`10,910,344` bytes, SHA-256 `c400ca66c5b2231948d4aefa09e9beec661ab90848a1ce7520cfa0468193c585`) |
+| `bash scripts/tests/test-v7-baseline.sh --daemon` | PASS (`0`) | `10,910,344 <= 12,582,912` (`1,672,568` B headroom), static ARM64 ELF verified |
+| `npm test` | PASS (`0`) | `93/93` frontend tests + `audit-parity OK` (`199` tuples, `203` exports, `202` files `<= 500 LOC`) |
+| `scripts/ci/check-versions.sh && scripts/ci/check-stale-names.sh` | PASS (`0`) | `versions agree: 6.2.1-1`, `13 allowlisted files, nothing new` |
+
+---
+
 ## 3. Milestone Sign-Off Tracker
 
 | Milestone | Scope | Status | Verification Summary |
 |---|---|---|---|
 | **M0** | Branch Reconciliation & Baseline Verification (`V7-00`) | PASS (host gates) | Reconciled `fcaf45e` + `5dae6b7` into `integ/v7`; all host Rust/JS/CI/baseline checks passed at `6.2.1-1`. |
-| **M1** | Service State & Assurance Hardening (`V7-01`, `V7-03`) | PENDING | — |
+| **M1** | Service State & Assurance Hardening (`V7-01`, `V7-03`) | PASS (host gates) | `expiresInMs`, prepaid checkpoint reread, displaced-dir `FileJournal` verify, smaller TLS lease bounds; `1,177` Rust + `93` JS + `32/32` budget + musl `10,910,344` B. |
 | **M2** | Production Recovery Coordinator & Safety (`V7-02`) | PENDING | — |
 | **M3** | Deterministic Replay, Capacity & Diagnosis (`V7-04..06`) | PENDING | — |
 | **M4** | Shadow Policy, Route10 & Controller (`V7-07..09`) | PENDING | — |
