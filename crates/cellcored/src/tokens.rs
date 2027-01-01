@@ -756,12 +756,13 @@ impl TokenStore {
     /// cannot be rewritten (full flash) it is removed instead; when that fails
     /// too the outcome says so, and clean shutdown or the next call retries.
     pub fn revoke_all(&self) -> RevokedAll {
-        let (count, persist_error, tmp_json) = {
+        let (count, revoked_ids, persist_error, tmp_json) = {
             let mut g = lock(&self.inner);
             let count = g.tokens.len();
             if count == 0 && !g.usage_dirty {
                 return RevokedAll { count: 0, persist_error: None };
             }
+            let revoked_ids: Vec<String> = g.tokens.iter().map(|t| t.id.clone()).collect();
             g.tokens.clear();
             let persist_error = self.persist(&g.tokens).err().filter(|_| {
                 !self.path.as_deref().is_some_and(|p| match std::fs::remove_file(p) {
@@ -771,11 +772,14 @@ impl TokenStore {
             });
             g.usage_dirty = persist_error.is_some();
             let tmp_json = self.path.is_some().then(|| Self::build_tmp_usage_json(&g.tokens)).flatten();
-            (count, persist_error, tmp_json)
+            (count, revoked_ids, persist_error, tmp_json)
         };
         if let Some(json) = tmp_json {
             let tmp_p = crate::paths::p(TOKEN_USAGE_TMP_PATH);
             let _ = crate::state::atomic_write_tmpfs(Path::new(&tmp_p), &json, 0o600);
+        }
+        for id in &revoked_ids {
+            crate::dataplane::ul_shaper::invalidate_router_reporter(id);
         }
         self.revocations.send_modify(|n| *n = n.wrapping_add(1));
         RevokedAll { count, persist_error }

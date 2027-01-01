@@ -1006,6 +1006,13 @@ pub async fn guard_middleware(req: Request, next: Next) -> Response {
 }
 
 #[cfg(test)]
+pub(crate) fn test_active_lock() -> &'static tokio::sync::Mutex<()> {
+    static GLOBAL_ACTIVE_TEST_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+        std::sync::OnceLock::new();
+    GLOBAL_ACTIVE_TEST_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1441,13 +1448,9 @@ mod tests {
         assert!(disruptive_action(&Method::GET, "/api/v1/system/usb-gadget").is_none());
     }
 
-    static GLOBAL_ACTIVE_TEST_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
-
     #[test]
     fn set_hint_updates_failover_active_synchronously() {
-        let _test_guard = GLOBAL_ACTIVE_TEST_LOCK
-            .get_or_init(|| tokio::sync::Mutex::new(()))
-            .blocking_lock();
+        let _test_guard = test_active_lock().blocking_lock();
         struct Reset;
         impl Drop for Reset {
             fn drop(&mut self) {
@@ -1478,10 +1481,7 @@ mod tests {
         use axum::{Router, routing::post};
         use tower::ServiceExt;
 
-        let _test_guard = GLOBAL_ACTIVE_TEST_LOCK
-            .get_or_init(|| tokio::sync::Mutex::new(()))
-            .lock()
-            .await;
+        let _test_guard = test_active_lock().lock().await;
 
         #[derive(Debug, Deserialize)]
         #[serde(deny_unknown_fields)]

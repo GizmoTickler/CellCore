@@ -658,62 +658,80 @@ async fn sync_active_iccid_profile(state: &AppState, mono_now: u64) {
     let Some(prof) = profile_in_use(&list_profiles().await, &iccid).cloned() else {
         return;
     };
+    if state.coordinator.restore_pending() {
+        return;
+    }
+    let Ok(sched_lease) = state.coordinator.try_acquire(
+        crate::safety::Action::CellLockScheduler,
+        crate::obs::failover::is_active(),
+        Duration::from_secs(30),
+    ) else {
+        return;
+    };
     // MBN select / APN rewrite: not in the middle of a radio change.
-    let _radio = crate::radio::lock(state).await;
-    // An MBN change on trial restarts the modem, which re-reads the SIM and
-    // lands here: selecting the profile's MBN now would decide the trial.
-    let mbn_trial = crate::revert::mbn_on_trial(state) || crate::revert::is_recovery_blocked(state);
-    if mbn_trial && !prof.mbn_profile.is_empty() {
-        state.push_daemon_log(format!("QuecProfiles: MBN {} skipped while a carrier configuration trial or rollback recovery guard is active", prof.mbn_profile));
-    }
-    if !mbn_trial
-        && !prof.mbn_profile.is_empty()
-        && !prof.mbn_profile.contains(['"', '\n', '\r'])
-        && let Ok(mbn_res) = state.smd.exec("AT+QMBNCFG=\"List\"", Priority::Background, Duration::from_secs(4)).await
     {
-        let mbns = parse_mbn_list(&mbn_res.body);
-        let ours = DRIFT_MEMO.lock().ok().and_then(|m| m.mbn_selected.clone());
-        if mbn_select_needed(&mbns, &prof.mbn_profile, ours.as_deref()) {
-            state.push_daemon_log(format!(
-                "QuecProfiles selecting MBN profile {} (AutoSel=0, applies after reboot)",
-                prof.mbn_profile
-            ));
-            let _ = state.smd.exec("AT+QMBNCFG=\"AutoSel\",0", Priority::Background, Duration::from_secs(4)).await;
-            let _ = state
-                .smd
-                .exec(
-                    format!("AT+QMBNCFG=\"Select\",\"{}\"", prof.mbn_profile),
-                    Priority::Background,
-                    Duration::from_secs(5),
-                )
-                .await;
-            if let Ok(mut m) = DRIFT_MEMO.lock() {
-                m.mbn_selected = Some(prof.mbn_profile.clone());
+        let _radio = crate::radio::lock(state).await;
+        if state.coordinator.restore_pending()
+            || sched_lease.check(crate::obs::failover::is_active()).is_err()
+        {
+            return;
+        }
+        // An MBN change on trial restarts the modem, which re-reads the SIM and
+        // lands here: selecting the profile's MBN now would decide the trial.
+        let mbn_trial = crate::revert::mbn_on_trial(state) || crate::revert::is_recovery_blocked(state);
+        if mbn_trial && !prof.mbn_profile.is_empty() {
+            state.push_daemon_log(format!("QuecProfiles: MBN {} skipped while a carrier configuration trial or rollback recovery guard is active", prof.mbn_profile));
+        }
+        if !mbn_trial
+            && !prof.mbn_profile.is_empty()
+            && !prof.mbn_profile.contains(['"', '\n', '\r'])
+            && let Ok(mbn_res) = state.smd.exec("AT+QMBNCFG=\"List\"", Priority::Background, Duration::from_secs(4)).await
+        {
+            let mbns = parse_mbn_list(&mbn_res.body);
+            let ours = DRIFT_MEMO.lock().ok().and_then(|m| m.mbn_selected.clone());
+            if mbn_select_needed(&mbns, &prof.mbn_profile, ours.as_deref()) {
+                state.push_daemon_log(format!(
+                    "QuecProfiles selecting MBN profile {} (AutoSel=0, applies after reboot)",
+                    prof.mbn_profile
+                ));
+                let _ = state.smd.exec("AT+QMBNCFG=\"AutoSel\",0", Priority::Background, Duration::from_secs(4)).await;
+                let _ = state
+                    .smd
+                    .exec(
+                        format!("AT+QMBNCFG=\"Select\",\"{}\"", prof.mbn_profile),
+                        Priority::Background,
+                        Duration::from_secs(5),
+                    )
+                    .await;
+                if let Ok(mut m) = DRIFT_MEMO.lock() {
+                    m.mbn_selected = Some(prof.mbn_profile.clone());
+                }
+                crate::handlers::forget_radio_mode(state);
             }
-            crate::handlers::forget_radio_mode(state);
+        }
+        if let (Ok(apn), Ok(pdp)) = (validate_apn(&prof.apn), validate_pdp_type(&prof.pdp_type))
+            && let Ok(cgd) = state.smd.exec("AT+CGDCONT?", Priority::Background, Duration::from_secs(4)).await
+        {
+            let current = parse_cgdcont(&cgd.body, 1);
+            let last = DRIFT_MEMO.lock().ok().and_then(|m| m.apn_applied.clone());
+            if apn_apply_needed(current, &pdp, &apn, last.as_ref(), mono_now) {
+                let cmd = format!("AT+CGDCONT=1,\"{pdp}\",\"{apn}\"");
+                let written = state.smd.exec(cmd, Priority::Background, Duration::from_secs(5)).await.is_ok_and(|r| r.ok);
+                // A modem that keeps putting its own value back must not cost the session every hour.
+                let first = last.is_none_or(|(p, a, _)| p != pdp || a != apn);
+                if let Ok(mut m) = DRIFT_MEMO.lock() {
+                    m.apn_applied = Some((pdp, apn.clone(), mono_now));
+                }
+                if written && first {
+                    crate::dataplane::apn_changed().await;
+                }
+                // `apnRaw` in the cached mode read predates this write.
+                crate::handlers::invalidate_modem_read_caches(state);
+                state.push_daemon_log(format!("QuecProfiles restored APN={apn}"));
+            }
         }
     }
-    if let (Ok(apn), Ok(pdp)) = (validate_apn(&prof.apn), validate_pdp_type(&prof.pdp_type))
-        && let Ok(cgd) = state.smd.exec("AT+CGDCONT?", Priority::Background, Duration::from_secs(4)).await
-    {
-        let current = parse_cgdcont(&cgd.body, 1);
-        let last = DRIFT_MEMO.lock().ok().and_then(|m| m.apn_applied.clone());
-        if apn_apply_needed(current, &pdp, &apn, last.as_ref(), mono_now) {
-            let cmd = format!("AT+CGDCONT=1,\"{pdp}\",\"{apn}\"");
-            let written = state.smd.exec(cmd, Priority::Background, Duration::from_secs(5)).await.is_ok_and(|r| r.ok);
-            // A modem that keeps putting its own value back must not cost the session every hour.
-            let first = last.is_none_or(|(p, a, _)| p != pdp || a != apn);
-            if let Ok(mut m) = DRIFT_MEMO.lock() {
-                m.apn_applied = Some((pdp, apn.clone(), mono_now));
-            }
-            if written && first {
-                crate::dataplane::apn_changed().await;
-            }
-            // `apnRaw` in the cached mode read predates this write.
-            crate::handlers::invalidate_modem_read_caches(state);
-            state.push_daemon_log(format!("QuecProfiles restored APN={apn}"));
-        }
-    }
+    let _ = sched_lease.finish_with_fallback(crate::safety::Terminal::Completed);
 }
 
 /// Immediately synchronize the MBN/APN profile for a newly detected SIM ICCID
@@ -1363,6 +1381,7 @@ mod tests {
         use std::os::unix::io::IntoRawFd;
         use std::os::unix::net::UnixStream;
 
+        let _failover_guard = crate::obs::failover::test_active_lock().lock().await;
         let sbx = crate::paths::TestSandbox::new("sched-boot-leak");
         std::fs::create_dir_all(sbx.root.join("tmp/cellcore")).unwrap();
         let lock_5g = std::sync::Arc::new(std::sync::Mutex::new("589,521310,30,41".to_string()));

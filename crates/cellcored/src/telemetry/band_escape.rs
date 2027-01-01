@@ -124,7 +124,24 @@ pub(crate) async fn tick_band_lock_escape(state: &AppState, tracker: &mut BandLo
                 tracker.unregistered_since = Some(now);
                 return;
             }
-            let _guard = crate::radio::lock_bounded(state, WRITE).await;
+            let Ok(lease) = state.coordinator.try_acquire(
+                crate::safety::Action::CellLockScheduler,
+                crate::obs::failover::is_active(),
+                Duration::from_secs(20),
+            ) else {
+                tracker.unregistered_since = Some(now);
+                return;
+            };
+            let Some(_guard) = crate::radio::lock_bounded(state, WRITE).await else {
+                tracker.unregistered_since = Some(now);
+                return;
+            };
+            if crate::revert::is_pending(state)
+                || lease.check(crate::obs::failover::is_active()).is_err()
+            {
+                tracker.unregistered_since = Some(now);
+                return;
+            }
             match escape(state).await {
                 Some(rec) => {
                     tracker.saved = Some(rec);
@@ -133,16 +150,39 @@ pub(crate) async fn tick_band_lock_escape(state: &AppState, tracker: &mut BandLo
                 }
                 None => tracker.unregistered_since = Some(now),
             }
+            let _ = lease.finish_with_fallback(crate::safety::Terminal::Completed);
         }
         BandEscapeAction::Restore => {
             let Some(rec) = tracker.saved.clone() else { return };
-            let _guard = crate::radio::lock_bounded(state, WRITE).await;
+            let _restore_scope = state.coordinator.enter_restore_scope();
+            let Ok(lease) = state
+                .coordinator
+                .acquire_cooperative(
+                    crate::safety::Action::Restore,
+                    || false,
+                    WRITE,
+                    Duration::from_secs(20),
+                )
+                .await
+            else {
+                tracker.healthy_standby_since = Some(now);
+                return;
+            };
+            let Some(_guard) = crate::radio::lock_bounded(state, WRITE).await else {
+                tracker.healthy_standby_since = Some(now);
+                return;
+            };
+            if lease.check(false).is_err() {
+                tracker.healthy_standby_since = Some(now);
+                return;
+            }
             if restore(state, &rec).await {
                 tracker.saved = None;
                 tracker.healthy_standby_since = None;
             } else {
                 tracker.healthy_standby_since = Some(now);
             }
+            let _ = lease.finish_with_fallback(crate::safety::Terminal::Restored);
         }
     }
 }
@@ -309,5 +349,41 @@ mod tests {
             })
             .await;
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn v7_02_band_escape_respects_coordinator_and_bounded_lock() {
+        let _failover_guard = crate::obs::failover::test_active_lock().lock().await;
+        let sbx = crate::paths::TestSandbox::new("v702-band-escape-coord");
+        let auth = crate::auth::AuthStore::new(sbx.root.join("sessions"));
+        let app = AppState::for_tests(sbx.root.clone(), auth);
+        {
+            let mut m = app.modem.write().await;
+            m.identity.cfun = 1;
+            m.identity.sim_slot = 1;
+        }
+        let t0 = Instant::now();
+        let mut tracker = BandLockEscapeTracker {
+            unregistered_since: Some(t0),
+            healthy_standby_since: Some(t0),
+            saved: Some(BandEscape {
+                active: true,
+                mode_pref: "NR5G".into(),
+                ..Default::default()
+            }),
+        };
+
+        let held_radio = crate::radio::lock(&app).await;
+        tick_band_lock_escape(
+            &app,
+            &mut tracker,
+            t0 + Duration::from_secs(BAND_ESCAPE_RESTORE_HEALTHY_SECS + 5),
+        )
+        .await;
+        assert!(tracker.saved.is_some());
+        assert!(!app.coordinator.restore_pending());
+        assert!(app.coordinator.active_owner().is_none());
+        assert_eq!(app.smd.stats().commands_total.load(std::sync::atomic::Ordering::Relaxed), 0);
+        drop(held_radio);
     }
 }

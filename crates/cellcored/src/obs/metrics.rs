@@ -313,7 +313,10 @@ pub async fn gather_as(state: &AppState, scrape: bool) -> MetricsInput {
         failover,
         usage,
         notify,
-        wan_evidence: (dataplane.mode == "native").then(crate::dataplane::wan_evidence),
+        wan_evidence: {
+            crate::dataplane::ul_shaper::sync_router_reporter_token(|id| state.tokens.is_active(id));
+            (dataplane.mode == "native").then(crate::dataplane::wan_evidence)
+        },
         dataplane,
         phy,
         dsp,

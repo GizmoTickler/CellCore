@@ -3117,3 +3117,47 @@ async fn v7_02_mbn_arm_storage_507_aborts_restart_and_initiates_repair() {
         m.writes()
     );
 }
+
+#[tokio::test]
+async fn v7_02_post_mbn_and_revert_respect_coordinator_fencing() {
+    let (t, m, _sbx) = setup_modem("v702-mbn-revert-coord", Radio::new("2:4:66", "41", "41:71", "AUTO", 0)).await;
+    m.with(|st| {
+        st.mbns = vec![
+            ("Commercial-TMO".into(), true, true),
+            ("Commercial-ATT".into(), false, false),
+        ];
+        st.mbn_autosel = true;
+    });
+
+    // 1. Non-trial post_mbn refuses with 409 when RestoreFirst / coordinator is held (0 AT writes).
+    let before = m.writes().len();
+    t.app.coordinator.set_restore_pending(true);
+    let (sc, _) = post(&t, "/api/v1/cellular/mbn", json!({ "action": "select", "profileName": "Commercial-ATT" })).await;
+    assert_eq!(sc, StatusCode::CONFLICT);
+    assert_eq!(m.writes().len(), before);
+    t.app.coordinator.set_restore_pending(false);
+
+    // 2. While revert_now_checked runs, Action::Restore + RestoreFirst fences competing writers cleanly.
+    let (s, _) = post(&t, "/api/v1/cellular/mode", json!({ "modePref": "LTE", "commitConfirm": true })).await;
+    assert_eq!(s, StatusCode::OK);
+    m.fail("mode_pref", Fail::Delay(80), None);
+    let cancel_fut = post(&t, "/api/v1/cellular/revert/cancel", Value::Null);
+    let check_fut = async {
+        for _ in 0..20 {
+            if t.app.coordinator.restore_pending() {
+                assert!(matches!(
+                    t.app
+                        .coordinator
+                        .try_acquire(crate::safety::Action::Route10, false, Duration::from_secs(1)),
+                    Err(crate::safety::Refusal::RestoreFirst)
+                ));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let ((sc, _), _) = tokio::join!(cancel_fut, check_fut);
+    assert_eq!(sc, StatusCode::OK);
+    assert!(!t.app.coordinator.restore_pending());
+    assert!(t.app.coordinator.active_owner().is_none());
+}

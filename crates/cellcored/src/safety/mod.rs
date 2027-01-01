@@ -16,6 +16,8 @@ pub use cellcore_model::coordinator::{
 struct CoordinatorInner {
     gate: Gate,
     generation: u64,
+    explicit_restore_pending: bool,
+    restore_depth: usize,
     restore_pending: bool,
 }
 
@@ -24,8 +26,28 @@ impl Default for CoordinatorInner {
         Self {
             gate: Gate::new(),
             generation: 1,
+            explicit_restore_pending: false,
+            restore_depth: 0,
             restore_pending: false,
         }
+    }
+}
+
+/// RAII scope keeping `restore_pending == true` across multi-step restore
+/// operations without clobbering sibling or explicit restore fences.
+#[derive(Debug)]
+pub struct RestoreScopeGuard {
+    coord: Arc<RecoveryCoordinator>,
+}
+
+impl Drop for RestoreScopeGuard {
+    fn drop(&mut self) {
+        {
+            let mut st = self.coord.inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.restore_depth = st.restore_depth.saturating_sub(1);
+            st.restore_pending = st.explicit_restore_pending || st.restore_depth > 0;
+        }
+        self.coord.notify.notify_waiters();
     }
 }
 
@@ -76,12 +98,26 @@ impl RecoveryCoordinator {
             .restore_pending
     }
 
+    #[cfg(test)]
     pub fn set_restore_pending(&self, pending: bool) {
         {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            st.restore_pending = pending;
+            st.explicit_restore_pending = pending;
+            st.restore_pending = st.explicit_restore_pending || st.restore_depth > 0;
         }
         self.notify.notify_waiters();
+    }
+
+    pub fn enter_restore_scope(self: &Arc<Self>) -> RestoreScopeGuard {
+        {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.restore_depth = st.restore_depth.saturating_add(1);
+            st.restore_pending = true;
+        }
+        self.notify.notify_waiters();
+        RestoreScopeGuard {
+            coord: Arc::clone(self),
+        }
     }
 
     pub fn active_owner(&self) -> Option<(Lease, Phase, bool)> {
@@ -137,7 +173,11 @@ impl RecoveryCoordinator {
             let serving = is_serving();
             let now = Self::now_ms();
             let deadline = now.saturating_add(budget_ms);
+            // Register the Notify waiter BEFORE dropping `self.inner` so any
+            // concurrent finish()/bump_generation()/restore wakeup is never lost.
             let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let res = {
                 let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 let generation = st.generation;
@@ -652,5 +692,41 @@ mod tests {
         assert!(gate.active_owner().is_none());
         let next = gate.acquire(Route10, 1, IDLE, 2, 12).unwrap();
         assert!(gate.finish(next, Terminal::Completed));
+    }
+
+    #[tokio::test]
+    async fn v7_02_notify_wakeup_no_lost_wakeup() {
+        // Hammer acquire_cooperative while a holder repeatedly releases synchronously
+        // right on the heels of contention, verifying zero lost wakeups force a 10s sleep.
+        for _ in 0..24 {
+            let coord = Arc::new(RecoveryCoordinator::new());
+            let first = coord
+                .try_acquire(PreferredSim, false, Duration::from_secs(15))
+                .unwrap();
+            let c2 = Arc::clone(&coord);
+            let t0 = tokio::time::Instant::now();
+            let waiter = tokio::spawn(async move {
+                c2.acquire_cooperative(
+                    Route10,
+                    || false,
+                    Duration::from_secs(10),
+                    Duration::from_secs(5),
+                )
+                .await
+            });
+            tokio::task::yield_now().await;
+            assert!(first.finish(Terminal::CancelledBeforeWrite));
+            let lease = tokio::time::timeout(Duration::from_millis(500), waiter)
+                .await
+                .expect("waiter must wake immediately instead of sleeping 10s on lost Notify")
+                .unwrap()
+                .expect("Route10 must acquire after cooperative release");
+            assert!(
+                t0.elapsed() < Duration::from_millis(500),
+                "lost wakeup caused {}ms stall",
+                t0.elapsed().as_millis()
+            );
+            assert!(lease.finish(Terminal::Completed));
+        }
     }
 }

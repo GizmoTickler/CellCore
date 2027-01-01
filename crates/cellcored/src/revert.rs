@@ -1058,20 +1058,48 @@ pub async fn revert_now_checked(
     reason: &'static str,
     expected_review_token: Option<String>,
 ) -> Result<Option<serde_json::Value>, RevertCancelErr> {
+    let restore_scope = app.coordinator.enter_restore_scope();
+    let Ok(restore_lease) = app
+        .coordinator
+        .acquire_cooperative(
+            crate::safety::Action::Restore,
+            || false,
+            Duration::from_secs(15),
+            Duration::from_secs(120),
+        )
+        .await
+    else {
+        drop(restore_scope);
+        app.push_daemon_log(format!(
+            "Radio revert ({reason}) deferred: coordinator Restore lease busy or stalled"
+        ));
+        return Ok(with_state(app, |s| s.pending.is_some()).then(|| status_json(app)));
+    };
     // One radio change at a time, from the read to the last write.
     let radio = std::sync::Arc::clone(&app.radio_lock).lock_owned().await;
+    if restore_lease.check(false).is_err() {
+        drop(radio);
+        drop(restore_lease);
+        drop(restore_scope);
+        return Ok(with_state(app, |s| s.pending.is_some()).then(|| status_json(app)));
+    }
     let app = app.clone();
     spawn_in_test_env(async move {
+        let _restore_scope = restore_scope;
+        let _restore_lease = restore_lease;
         let _radio = radio;
         let Some(p) = with_state(&app, |s| s.pending.clone()) else {
+            let _ = _restore_lease.finish_with_fallback(crate::safety::Terminal::Restored);
             return Ok(None);
         };
         if let Some(want) = expected_review_token.as_deref()
             && p.review_token != want
         {
+            let _ = _restore_lease.finish_with_fallback(crate::safety::Terminal::Restored);
             return Err(RevertCancelErr::TrialChanged);
         }
         if p.stage == Stage::Reverting {
+            let _ = _restore_lease.finish_with_fallback(crate::safety::Terminal::Restored);
             return Ok(Some(status_json(&app)));
         }
         let what = p.what.join(", ");
@@ -1245,6 +1273,7 @@ pub async fn revert_now_checked(
             app.wake_rf_loop();
         }
         broadcast(&app);
+        let _ = _restore_lease.finish_with_fallback(crate::safety::Terminal::Restored);
         Ok(Some(status_json(&app)))
     })
     .await
@@ -1283,11 +1312,25 @@ pub fn mbn_on_trial(app: &AppState) -> bool {
 /// (the revert keeps trying until the modem answers).
 async fn advance_restarting(app: &AppState, p: &Pending, due: bool) {
     let read = {
+        let Ok(lease) = app
+            .coordinator
+            .acquire_cooperative(
+                crate::safety::Action::Restore,
+                || false,
+                Duration::from_secs(4),
+                Duration::from_secs(30),
+            )
+            .await
+        else {
+            return;
+        };
         let _radio = crate::radio::lock(app).await;
-        if stage(app) != Some(Stage::Restarting) {
+        if stage(app) != Some(Stage::Restarting) || lease.check(false).is_err() {
             return;
         }
-        crate::mbn_trial::read(app).await
+        let res = crate::mbn_trial::read(app).await;
+        let _ = lease.finish_with_fallback(crate::safety::Terminal::Restored);
+        res
     };
     match read {
         Ok(observed) => {
@@ -1351,8 +1394,21 @@ async fn advance_settling(app: &AppState, p: &Pending, due: bool) {
 /// it loaded the previous configuration and finish. Silent past
 /// [`MODEM_BACK_TIMEOUT_SECS`]: a failed attempt, tried again later.
 async fn advance_reverting(app: &AppState, p: &Pending, due: bool) {
+    let _restore_scope = app.coordinator.enter_restore_scope();
+    let Ok(restore_lease) = app
+        .coordinator
+        .acquire_cooperative(
+            crate::safety::Action::Restore,
+            || false,
+            Duration::from_secs(10),
+            Duration::from_secs(60),
+        )
+        .await
+    else {
+        return;
+    };
     let _radio = crate::radio::lock(app).await;
-    if stage(app) != Some(Stage::Reverting) {
+    if stage(app) != Some(Stage::Reverting) || restore_lease.check(false).is_err() {
         return;
     }
     let reason = static_reason(&p.revert_reason);
@@ -1399,6 +1455,7 @@ async fn advance_reverting(app: &AppState, p: &Pending, due: bool) {
             );
             app.wake_rf_loop();
             broadcast(app);
+            let _ = restore_lease.finish_with_fallback(crate::safety::Terminal::Restored);
         }
         Err(e) if due => {
             let attempts = p.attempts + 1;

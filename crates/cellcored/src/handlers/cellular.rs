@@ -424,11 +424,22 @@ pub async fn post_mbn(State(ctx): State<HttpCtx>, Json(body): Json<MbnActionReq>
     if let Some(secs) = window {
         return post_mbn_trial(&ctx.app, action, secs).await;
     }
+    let op_lease = match crate::handlers::acquire_operator_radio_lease(&ctx.app).await {
+        Ok(l) => l,
+        Err(e) => return err_resp(StatusCode::CONFLICT, e),
+    };
+    let _radio = crate::radio::lock(&ctx.app).await;
     if let Err(e) = crate::revert::refuse_while_pending(&ctx.app, None, crate::revert::TrialKind::Mbn) {
         return err_resp(StatusCode::CONFLICT, e);
     }
+    if let Err(e) = op_lease.check(false) {
+        return err_resp(StatusCode::CONFLICT, format!("MBN change cancelled or superseded ({e:?})"));
+    }
     match crate::mbn_trial::apply_action(&ctx.app, &action).await {
-        Ok(body) => Json(serde_json::json!({ "status": "success", "response": body })).into_response(),
+        Ok(body) => {
+            let _ = op_lease.finish_with_fallback(crate::safety::Terminal::Completed);
+            Json(serde_json::json!({ "status": "success", "response": body })).into_response()
+        }
         Err((true, e)) => err_resp(StatusCode::BAD_GATEWAY, e),
         Err((false, e)) => err_resp(StatusCode::BAD_REQUEST, e),
     }
@@ -521,6 +532,7 @@ pub(super) async fn post_mbn_trial(app: &AppState, action: crate::mbn_trial::Mbn
     app.audit.event("cellular", "mbn", format!("{cmd} on trial ({secs}s window), modem restart"));
     let restarted = crate::mbn_trial::restart_modem(app).await;
     drop(radio);
+    drop(op_lease);
     if let Err(e) = restarted {
         app.push_daemon_log(format!("MBN change on trial: the modem could not be restarted to load it ({e}); putting the previous selection back"));
         crate::revert::revert_now(app, "restartFailed").await;

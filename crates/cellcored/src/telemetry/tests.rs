@@ -2820,6 +2820,14 @@ mod align_beam_tests {
     #[tokio::test]
     async fn v7_02_role_change_defers_without_cfun_fallback_or_admission() {
         // Real UnixSocketPair fake modem + NO tokio::time::pause()!
+        let _failover_guard = crate::obs::failover::test_active_lock().lock().await;
+        struct StandbyReset;
+        impl Drop for StandbyReset {
+            fn drop(&mut self) {
+                let _ = crate::obs::failover::set_hint(crate::obs::failover::Role::Standby);
+            }
+        }
+        let _standby_reset = StandbyReset;
         let sbx = crate::paths::TestSandbox::new("v702-role-real-sock");
         let (modem, smd) = telemetry_modem();
         crate::paths::TEST_ENV
@@ -2910,6 +2918,97 @@ mod align_beam_tests {
                 assert!(linkwatch::LinkWatchWriterSlot::try_acquire(&app).is_some());
             })
             .await;
+
+        // Real lost-reply AT+QUIMSLOT=2 (closed/EOF transport -> Err(_)) followed by
+        // ambiguous AT+QUIMSLOT? readback => SimSwitchOutcome::Unconfirmed & Stage4Outcome::Unconfirmed:
+        // retires secrets/spn_cache/sim_slot, bumps sim_switched_at_ms, zero AT+CFUN=0, zero reconnect.
+        let sbx2 = crate::paths::TestSandbox::new("v702-stage4-eof-unconfirmed");
+        let seen_cfun_eof = Arc::new(AtomicBool::new(false));
+        let cfun_eof_srv = Arc::clone(&seen_cfun_eof);
+        let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let opens_c = Arc::clone(&opens);
+        let qcount_eof = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let smd_eof = crate::smd::SmdClient::spawn_with_opener(Box::new(move || {
+            use std::io::{Read, Write};
+            let (ours, mut theirs) =
+                std::os::unix::net::UnixStream::pair().map_err(|e| e.to_string())?;
+            let _n = opens_c.fetch_add(1, Ordering::AcqRel);
+            let cfun_c = Arc::clone(&cfun_eof_srv);
+            let qc = Arc::clone(&qcount_eof);
+            std::thread::spawn(move || {
+                let mut acc = Vec::new();
+                let mut buf = [0u8; 512];
+                while let Ok(n) = theirs.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    acc.extend_from_slice(&buf[..n]);
+                    while let Some(pos) = acc.iter().position(|&c| c == b'\r') {
+                        let line: Vec<u8> = acc.drain(..=pos).collect();
+                        if acc.first() == Some(&b'\n') {
+                            acc.remove(0);
+                        }
+                        let cmd = String::from_utf8_lossy(&line).trim().to_string();
+                        if cmd.is_empty() {
+                            continue;
+                        }
+                        if cmd == "AT+CFUN=0" {
+                            cfun_c.store(true, Ordering::Release);
+                        }
+                        if cmd == "AT+QUIMSLOT=2" {
+                            // Genuine lost-reply transport drop (EOF -> SmdClient returns Err(_)).
+                            break;
+                        }
+                        if cmd == "AT+QUIMSLOT?" {
+                            // First query (Stage 4 initial read) sees slot 1; post-drop readback returns ambiguous ERROR.
+                            if qc.fetch_add(1, Ordering::AcqRel) == 0 {
+                                let _ = theirs.write_all(b"AT+QUIMSLOT?\r\r\n+QUIMSLOT: 1\r\nOK\r\n");
+                            } else {
+                                let _ = theirs.write_all(b"AT+QUIMSLOT?\r\r\nERROR\r\n");
+                            }
+                            continue;
+                        }
+                        if cmd == "AT+QSIMSTAT?" {
+                            let _ = theirs.write_all(b"AT+QSIMSTAT?\r\r\n+QSIMSTAT: 0,1\r\nOK\r\n");
+                            continue;
+                        }
+                        let _ = theirs.write_all(format!("{cmd}\r\r\nOK\r\n").as_bytes());
+                    }
+                }
+            });
+            Ok(std::os::unix::io::IntoRawFd::into_raw_fd(ours))
+        }));
+        crate::paths::TEST_ENV
+            .scope(sbx2.env(), async {
+                let auth = crate::auth::AuthStore::new(sbx2.root.join("sessions"));
+                let app = AppState::for_tests_with_smd(sbx2.root.clone(), auth, smd_eof);
+                {
+                    let mut m = app.modem.write().await;
+                    m.identity.sim_slot = 1;
+                    m.identity.masked_iccid = "****7890".into();
+                }
+                {
+                    let mut sec = app.secrets.write().await;
+                    sec.iccid = "89012600001234567890".into();
+                    sec.imsi = "310260000000001".into();
+                }
+                *app.spn_cache.write().await = ("310".into(), "260".into(), "TMO".into());
+                let before_sw = app.sim_switched_at_ms.load(Ordering::Acquire);
+                let out = linkwatch::run_stage4_dual_sim_failover(&app).await;
+                assert_eq!(out, linkwatch::Stage4Outcome::Unconfirmed);
+                assert!(!seen_cfun_eof.load(Ordering::Acquire), "must NOT fall back to CFUN=0");
+                assert_eq!(app.modem.read().await.identity.sim_slot, 0);
+                assert!(app.secrets.read().await.iccid.is_empty());
+                assert!(app.secrets.read().await.imsi.is_empty());
+                assert_eq!(*app.spn_cache.read().await, (String::new(), String::new(), String::new()));
+                assert!(app.sim_switched_at_ms.load(Ordering::Acquire) > before_sw);
+                assert!(app.coordinator.active_owner().is_none());
+                assert_eq!(
+                    app.coordinator.last_terminal().map(|(_, t)| t),
+                    Some(crate::safety::Terminal::Restored)
+                );
+            })
+            .await;
     }
 
     #[tokio::test]
@@ -2940,6 +3039,7 @@ mod align_beam_tests {
     async fn v7_02_stage2_cfun_failure_releases_coordinator_and_maintenance_pause() {
         // Real UnixSocketPair fake modem: AT+CFUN=0 succeeds, then AT+CFUN=1 (all 3 attempts)
         // and AT+CFUN? fail -> coordinator MUST NOT stay wedged in Phase::RadioMayBeOff!
+        let _failover_guard = crate::obs::failover::test_active_lock().lock().await;
         let sbx = crate::paths::TestSandbox::new("v702-stage2-cfun-fail");
         let (a, mut b) = std::os::unix::net::UnixStream::pair().unwrap();
         let cfun_one_tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -3012,6 +3112,7 @@ mod align_beam_tests {
         // Real UnixSocketPair fake modem: Accepted SIM switch via BOTH run_stage4_dual_sim_failover
         // and tick_preferred_sim_failback must complete cleanly with active_owner() == None
         // (never wedging in Phase::Draining).
+        let _failover_guard = crate::obs::failover::test_active_lock().lock().await;
         let sbx = crate::paths::TestSandbox::new("v702-stage4-accepted");
         let (a, mut b) = std::os::unix::net::UnixStream::pair().unwrap();
         let active_slot = Arc::new(std::sync::atomic::AtomicI32::new(1));

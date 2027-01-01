@@ -422,6 +422,16 @@ pub(crate) async fn bypass_cell_lock_temporarily(
     bypass_kind: CellLockBypassReason,
 ) -> bool {
     let _rec_guard = RecoveryGuard::acquire(state);
+    let Ok(lease) = state.coordinator.try_acquire(
+        crate::safety::Action::CellLockScheduler,
+        false,
+        Duration::from_secs(20),
+    ) else {
+        state.push_daemon_log(format!(
+            "Cell-lock bypass deferred ({reason}): coordinator busy or restore pending"
+        ));
+        return false;
+    };
     let (has_nr, has_lte) = {
         let cfg = state.settings.read().await;
         (!cfg.cell_lock_nr5g.is_empty(), !cfg.cell_lock_lte.is_empty())
@@ -433,7 +443,18 @@ pub(crate) async fn bypass_cell_lock_temporarily(
         nr_arfcn = live;
     }
     let has_nr_arfcn = !nr_arfcn.is_empty();
-    let _guard = crate::radio::lock_bounded(state, Duration::from_secs(6)).await;
+    let Some(_guard) = crate::radio::lock_bounded(state, Duration::from_secs(6)).await else {
+        state.push_daemon_log(format!(
+            "Cell-lock bypass deferred ({reason}): radio_lock busy for 6s"
+        ));
+        return false;
+    };
+    if lease.check(false).is_err() {
+        state.push_daemon_log(format!(
+            "Cell-lock bypass cancelled/superseded before AT write ({reason})"
+        ));
+        return false;
+    }
     let _inv = crate::handlers::ReadCacheInvalidateGuard(state);
     let cmds = vec![
         ("AT+QNWLOCK=\"common/5g\",0".into(), Duration::from_secs(5)),
@@ -462,6 +483,7 @@ pub(crate) async fn bypass_cell_lock_temporarily(
         ));
         return false;
     }
+    let _ = lease.finish_with_fallback(crate::safety::Terminal::Completed);
     if has_nr_arfcn {
         crate::radio_tuning::remember_nr_arfcn_lock(state, &nr_arfcn).await;
         set_bypassed_nr_arfcn(state, nr_arfcn);
@@ -486,10 +508,10 @@ pub(crate) async fn bypass_cell_lock_temporarily(
 pub(crate) async fn restore_cell_lock_from_settings(
     state: &AppState,
     cfg: &crate::state::DaemonSettings,
-) {
+) -> bool {
     let _rec_guard = RecoveryGuard::acquire(state);
-    state.coordinator.set_restore_pending(true);
-    let lease = state
+    let _restore_scope = state.coordinator.enter_restore_scope();
+    let Ok(lease) = state
         .coordinator
         .acquire_cooperative(
             crate::safety::Action::Restore,
@@ -497,13 +519,23 @@ pub(crate) async fn restore_cell_lock_from_settings(
             Duration::from_secs(6),
             Duration::from_secs(30),
         )
-        .await;
-    if lease.is_err() {
+        .await
+    else {
         state.push_daemon_log(
-            "Restore: coordinator busy for 6s; falling back to bounded radio lock",
+            "Restore: coordinator busy or refused; deferring cell-lock restoration without unleased writes",
         );
+        return false;
+    };
+    let Some(_guard) = crate::radio::lock_bounded(state, Duration::from_secs(6)).await else {
+        state.push_daemon_log(
+            "Restore: radio_lock busy for 6s; deferring cell-lock restoration",
+        );
+        return false;
+    };
+    if lease.check(false).is_err() {
+        state.push_daemon_log("Restore: lease superseded/stalled before AT write; aborting");
+        return false;
     }
-    let _guard = crate::radio::lock_bounded(state, Duration::from_secs(6)).await;
     let _inv = crate::handlers::ReadCacheInvalidateGuard(state);
     if !cfg.cell_lock_nr5g.is_empty() {
         let cmd = format!("AT+QNWLOCK=\"common/5g\",{}", cfg.cell_lock_nr5g);
@@ -527,10 +559,8 @@ pub(crate) async fn restore_cell_lock_from_settings(
         .exec(save_cmd, Priority::Background, Duration::from_secs(5))
         .await;
     clear_cell_lock_bypass_state(state);
-    state.coordinator.set_restore_pending(false);
-    if let Ok(g) = lease {
-        let _ = g.finish(crate::safety::Terminal::Restored);
-    }
+    let _ = lease.finish_with_fallback(crate::safety::Terminal::Restored);
+    drop(_restore_scope);
     let msg = "Cell-lock dead-man's-switch restored configured cell lock after target cell re-appeared";
     state.push_daemon_log(msg);
     push_alert(state, "cell_lock_deadman", msg).await;
@@ -540,6 +570,7 @@ pub(crate) async fn restore_cell_lock_from_settings(
         "Configured cell lock restored",
         serde_json::json!({ "bypassed": false, "reason": msg }),
     );
+    true
 }
 
 pub(super) async fn run_trial_cell_lock_restore(
@@ -550,7 +581,27 @@ pub(super) async fn run_trial_cell_lock_restore(
     let _rec_guard = RecoveryGuard::acquire(&state);
     let nr_arfcn = effective_nr_arfcn_lock(&state).await;
     {
-        let _guard = crate::radio::lock_bounded(&state, Duration::from_secs(6)).await;
+        let _restore_scope = state.coordinator.enter_restore_scope();
+        let Ok(lease) = state
+            .coordinator
+            .acquire_cooperative(
+                crate::safety::Action::Restore,
+                || false,
+                Duration::from_secs(6),
+                Duration::from_secs(30),
+            )
+            .await
+        else {
+            state.push_daemon_log("Cell-lock 60m trial re-probe deferred: coordinator busy");
+            return false;
+        };
+        let Some(_guard) = crate::radio::lock_bounded(&state, Duration::from_secs(6)).await else {
+            state.push_daemon_log("Cell-lock 60m trial re-probe deferred: radio_lock busy");
+            return false;
+        };
+        if lease.check(false).is_err() {
+            return false;
+        }
         // Once here (the attach wait below can take 25 s) and once at the end.
         let _inv = crate::handlers::ReadCacheInvalidateGuard(&state);
         if !cfg.cell_lock_nr5g.is_empty() {
@@ -576,6 +627,7 @@ pub(super) async fn run_trial_cell_lock_restore(
         if !nr_arfcn.is_empty() {
             let _ = crate::radio_tuning::write_nr_arfcn_lock(&state, &nr_arfcn, Priority::Background).await;
         }
+        let _ = lease.finish_with_fallback(crate::safety::Terminal::Restored);
     }
     if !trial_attach_wait.is_zero() {
         tokio::time::sleep(trial_attach_wait).await;
@@ -592,7 +644,27 @@ pub(super) async fn run_trial_cell_lock_restore(
                     && cfg.cell_lock_lte.is_empty()
                     && serving_matches_nr_arfcn(&s, &nr_arfcn))
         });
-    let _guard = crate::radio::lock_bounded(&state, Duration::from_secs(6)).await;
+    let _restore_scope = state.coordinator.enter_restore_scope();
+    let Ok(lease) = state
+        .coordinator
+        .acquire_cooperative(
+            crate::safety::Action::Restore,
+            || false,
+            Duration::from_secs(6),
+            Duration::from_secs(30),
+        )
+        .await
+    else {
+        state.push_daemon_log("Cell-lock 60m trial finish deferred: coordinator busy");
+        return false;
+    };
+    let Some(_guard) = crate::radio::lock_bounded(&state, Duration::from_secs(6)).await else {
+        state.push_daemon_log("Cell-lock 60m trial finish deferred: radio_lock busy");
+        return false;
+    };
+    if lease.check(false).is_err() {
+        return false;
+    }
     let _inv = crate::handlers::ReadCacheInvalidateGuard(&state);
     if matched {
         let save_cmd = format!(
@@ -605,6 +677,8 @@ pub(super) async fn run_trial_cell_lock_restore(
             .exec(save_cmd, Priority::Background, Duration::from_secs(5))
             .await;
         clear_cell_lock_bypass_state(&state);
+        let _ = lease.finish_with_fallback(crate::safety::Terminal::Restored);
+        drop(_restore_scope);
         let msg = "Cell-lock 60m trial re-probe attached to target PCI/ARFCN; restored cell lock";
         state.push_daemon_log(msg);
         push_alert(&state, "cell_lock_deadman", msg).await;
@@ -623,6 +697,7 @@ pub(super) async fn run_trial_cell_lock_restore(
             ("AT+QNWLOCK=\"save_ctrl\",0,0".into(), Duration::from_secs(4)),
         ];
         let _ = state.smd.exec_batch(clear_cmds, Priority::Emergency).await;
+        let _ = lease.finish_with_fallback(crate::safety::Terminal::Restored);
         state.push_daemon_log(
             "Cell-lock 60m trial re-probe did not attach to target PCI/ARFCN; keeping bypass active",
         );
@@ -751,9 +826,9 @@ pub(crate) async fn tick_cell_lock_deadman(
         if bypass_reason == CellLockBypassReason::LinkWatch {
             return;
         }
-        let _guard = crate::radio::lock_bounded(state, Duration::from_secs(6)).await;
-        restore_cell_lock_from_settings(state, &cfg).await;
-        tracker.reset();
+        if restore_cell_lock_from_settings(state, &cfg).await {
+            tracker.reset();
+        }
         return;
     }
     if crate::obs::failover::is_active() || tracker.trial_relock_inflight.load(Ordering::Acquire) {
@@ -803,9 +878,9 @@ pub(crate) async fn tick_cell_lock_deadman(
     }
 
     if visible {
-        let _guard = crate::radio::lock_bounded(state, Duration::from_secs(6)).await;
-        restore_cell_lock_from_settings(state, &cfg).await;
-        tracker.reset();
+        if restore_cell_lock_from_settings(state, &cfg).await {
+            tracker.reset();
+        }
         return;
     }
 
@@ -947,7 +1022,7 @@ mod nr_arfcn_tests {
 
                 // Restore puts nr5g_earfcn_lock back on the modem
                 let cfg = app.settings.read().await.clone();
-                restore_cell_lock_from_settings(&app, &cfg).await;
+                assert!(restore_cell_lock_from_settings(&app, &cfg).await);
                 assert_eq!(*earfcn_state.lock().unwrap(), "1,521310:30");
                 let after_restore = crate::handlers::modem_read_cache_epoch(&app);
                 assert_ne!(after_restore, after_bypass);
@@ -959,6 +1034,38 @@ mod nr_arfcn_tests {
                 crate::radio_tuning::set_cached_nr_arfcn_lock(&app, Vec::new());
             })
             .await;
+    }
+
+    #[tokio::test]
+    async fn v7_02_cell_lock_aborts_without_writes_when_bounded_lock_or_coordinator_busy() {
+        let sbx = crate::paths::TestSandbox::new("v702-cell-lock-abort");
+        let auth = crate::auth::AuthStore::new(sbx.root.join("sessions"));
+        let app = AppState::for_tests(sbx.root.clone(), auth);
+        let cfg = crate::state::DaemonSettings {
+            cell_lock_nr5g: "589,521310,30,41".into(),
+            ..Default::default()
+        };
+
+        // 1. Coordinator busy (RestoreFirst / OperatorRadio) -> bypass aborts cleanly with 0 AT writes.
+        let op = app
+            .coordinator
+            .try_acquire(crate::safety::Action::OperatorRadio, false, Duration::from_secs(10))
+            .unwrap();
+        assert!(!bypass_cell_lock_temporarily(&app, "test", CellLockBypassReason::Deadman).await);
+        assert_eq!(app.smd.stats().commands_total.load(Ordering::Relaxed), 0);
+        assert!(op.finish(crate::safety::Terminal::Completed));
+
+        // 2. Bounded radio_lock busy (held for 6s) -> bypass & restore & trial probe abort with 0 AT writes,
+        // and restore_pending is cleanly cleared on exit.
+        let held_radio = crate::radio::lock(&app).await;
+        assert!(!bypass_cell_lock_temporarily(&app, "test", CellLockBypassReason::Deadman).await);
+        assert!(!restore_cell_lock_from_settings(&app, &cfg).await);
+        assert!(!app.coordinator.restore_pending());
+        assert!(app.coordinator.active_owner().is_none());
+        assert!(!run_trial_cell_lock_restore(app.clone(), cfg, Duration::ZERO).await);
+        assert!(!app.coordinator.restore_pending());
+        assert_eq!(app.smd.stats().commands_total.load(Ordering::Relaxed), 0);
+        drop(held_radio);
     }
 }
 

@@ -1433,3 +1433,119 @@ async fn v7_08_mock_router_fiber_healthy_cellular_v4_failed_reconnect_and_revoca
     .await
     .expect("v7_08 mock router test timed out");
 }
+
+#[tokio::test]
+async fn v7_08_revoke_all_immediately_clears_router_evidence_on_metrics() {
+    let _lock = V7_08_CACHE_LOCK.lock().await;
+    let _reset = ResetEvidenceCache;
+    crate::dataplane::ul_shaper::reset_cache_for_tests();
+    crate::dataplane::ul_shaper::set_test_native_state(true, false, true, false);
+
+    let dir = web_root("v7_08_revoke_all_metrics");
+    let ctx = HttpCtx::for_tests(&dir);
+    let app = ctx.app.clone();
+    let (rep_info, rep_tok) = app
+        .tokens
+        .create("r10-revall", crate::tokens::TokenKind::Reporter, None)
+        .unwrap();
+    let (_, read_tok) = app
+        .tokens
+        .create("mon-revall", crate::tokens::TokenKind::Read, None)
+        .unwrap();
+    let router = build_router(ctx);
+    let auth_rep = format!("Bearer {rep_tok}");
+    let auth_read = format!("Bearer {read_tok}");
+
+    let r0 = json(send(&router, Method::GET, "/api/v1/assurance/router", &[("authorization", &auth_read)], "").await).await;
+    let epoch = r0["epoch"].as_str().unwrap().to_string();
+    let v4_gen = r0["families"]["v4"]["generation"].clone();
+    let ok_obs = serde_json::json!({
+        "epoch": epoch,
+        "generation": v4_gen,
+        "sequence": 1,
+        "family": "v4",
+        "vantage": "downstream",
+        "path": "cellular",
+        "ageMs": 100,
+        "ttlMs": 60000,
+        "owner": "router",
+        "passed": true
+    })
+    .to_string();
+    assert_eq!(
+        send(&router, Method::POST, "/api/v1/assurance/observations", &[("authorization", &auth_rep)], &ok_obs)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert!(
+        crate::dataplane::ul_shaper::router_snapshot().reporter_bound,
+        "downstream router reporter must be bound before revoke_all (token {})",
+        rep_info.id
+    );
+    assert_eq!(
+        crate::dataplane::wan_evidence()[1].verdict,
+        cellcore_model::Verdict::Verified,
+        "expected verified downstream cellular evidence before revoke_all"
+    );
+
+    // Trigger revoke_all(): bound router reporter must clear immediately without waiting for TTL.
+    let revoked = app.tokens.revoke_all();
+    assert_eq!(revoked.count, 2);
+    assert!(
+        !crate::dataplane::ul_shaper::router_snapshot().reporter_bound,
+        "revoke_all must immediately unbind router reporter"
+    );
+    assert_eq!(
+        crate::dataplane::wan_evidence()[1].verdict,
+        cellcore_model::Verdict::Unverified,
+        "revoke_all must immediately reset downstream cellular evidence to unverified"
+    );
+
+    // Also verify /api/v1/metrics gather_as resyncs reporter state if a stale observation remained.
+    let (_read2_info, read2_tok) = app
+        .tokens
+        .create("mon-revall-2", crate::tokens::TokenKind::Read, None)
+        .unwrap();
+    let auth_read2 = format!("Bearer {read2_tok}");
+    let metrics_after = send(&router, Method::GET, "/api/v1/metrics", &[("authorization", &auth_read2)], "").await;
+    assert_eq!(metrics_after.status(), StatusCode::OK);
+    let _ = axum::body::to_bytes(metrics_after.into_body(), 1024 * 1024).await.unwrap();
+
+    let (rep2, rep2_tok) = app
+        .tokens
+        .create("r10-revall-2", crate::tokens::TokenKind::Reporter, None)
+        .unwrap();
+    let auth_rep2 = format!("Bearer {rep2_tok}");
+    let r1 = json(send(&router, Method::GET, "/api/v1/assurance/router", &[("authorization", &auth_read2)], "").await).await;
+    let rep2_obs = serde_json::json!({
+        "epoch": r1["epoch"].as_str().unwrap(),
+        "generation": r1["families"]["v4"]["generation"].clone(),
+        "sequence": 1,
+        "family": "v4",
+        "vantage": "downstream",
+        "path": "cellular",
+        "ageMs": 100,
+        "ttlMs": 60000,
+        "owner": "router",
+        "passed": true
+    })
+    .to_string();
+    assert_eq!(
+        send(&router, Method::POST, "/api/v1/assurance/observations", &[("authorization", &auth_rep2)], &rep2_obs)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert!(crate::dataplane::ul_shaper::router_snapshot().reporter_bound);
+    app.tokens.revoke(&rep2.id).unwrap();
+    let metrics_final = send(&router, Method::GET, "/api/v1/metrics", &[("authorization", &auth_read2)], "").await;
+    assert_eq!(metrics_final.status(), StatusCode::OK);
+    assert!(!crate::dataplane::ul_shaper::router_snapshot().reporter_bound);
+    assert_eq!(
+        crate::dataplane::wan_evidence()[1].verdict,
+        cellcore_model::Verdict::Unverified
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
