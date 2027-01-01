@@ -1,5 +1,15 @@
 # CellCore 7.0 execution journal
 
+## 2027-01-01 | M6 Hardware Re-Qualification against Final `ec786b9f` `7.0.0-1` RC (`V7-11` on `integ/v7`)
+
+- **Refreshed Immutable RC Candidate (`ec786b9f2b5031b6c344b6594db400289804ddae`):**
+  - Rebuilt `ec786b9f` (post-Shard-A coordinator wakeup/lease/revoke_all fixes): `cargo clippy --workspace --all-targets --locked -- -D warnings` exit `0`, `cargo test --workspace --locked` (`1,241` passed: `3` controller + `42` model + `6+4` replay + `1,186` daemon, `0` failed, `8` existing ignores).
+  - Rebuilt static `aarch64-unknown-linux-musl` binary (`11,052,344` bytes `<= 12,582,912`, SHA-256 `82615aa1a57fcae815a6faa3cfe762f24a9304e395217dfac0bcfe0b41b1c07b`), `npm run build` (`429,789` B staged `/www`), `test-v7-baseline.sh --strict` exit `0`, and `/scratch/cellcore-v7/rc/candidate.ipk` (`5,782,369` bytes, SHA-256 `0056bbdd4a5c580a291188f078fde19468a2b2592e6de755ee3a47f855c1e8b9`) with `SOURCE_DATE_EPOCH` from `ec786b9f`.
+- **Hardware Re-Qualification (`mgateway0` -> `mgateway1` -> `N-1` Rollback):**
+  - `mgateway0` (`192.168.228.1`): pre-flight rescue hash verified; `7.0.0-1` verified (`pid=13634`, TLSv1.3, `401`/`200`, `50` `.br` / `0` `.map`, `25`-key CLI `0` extra AT, `no_bearer`, `shadowPolicy.allowedToWrite=false`, steady `RssAnon` `3,808–3,836 KiB`, `a600000.dwc3` + `adbd` intact); `N-1` rollback to `6.2.1-1` (`pid=14382`) verified.
+  - `mgateway1` (`192.168.224.1`): Route10 `mwan3` `wan` online pre-flight + rescue hash verified; hitless `7.0.0-1` (`pid=19271`, `wan_up=1`, `rmnet_data1`, NR5G-SA `n41`, `ipa_active`, TLSv1.3, `25`-key CLI `0` extra AT, `shadowPolicy.allowedToWrite=false`); ephemeral `Reporter` token (`downstream v4/v6=verified`, immediately revoked `401`); `pendingTrialRestart` preserved across `/etc/init.d/cellcored restart` (`pid 19796 -> 19872`) and cancelled via `reviewToken`; non-disruptive Route10 checks (`mwan3 wan online`, `cake=true`, `cellular_watchdog_healthy=1`); steady `RssAnon` `3,924–3,996 KiB`; `a600000.dwc3` + `adbd` intact; `N-1` rollback to `6.2.1-1` (`pid=20688`, `wan_up=1`) verified.
+  - Refreshed `/scratch/cellcore-v7/rc/{manifest.json,staging.report,live.report,rollback.report,reliability.report}` and verified `bash scripts/tests/test-v7-release.sh --verify-files /scratch/cellcore-v7/rc` (`exit 0`).
+
 ## 2027-01-01 | M6 Hardware Qualification & `7.0.0-1` RC Preparation (`V7-11` on `integ/v7`)
 
 - **RC Preparation & Release Validation (`52660c3939f0b054a8a2a565fe71dc2d732db488`):**

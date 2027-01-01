@@ -52,17 +52,17 @@ manifest and compare their bytes with the recorded digests before approval.
 | Field | Value |
 | --- | --- |
 | `evidenceKind` | `hardware` |
-| `revision` | `52660c3939f0b054a8a2a565fe71dc2d732db488` (`integ/v7`) |
+| `revision` | `ec786b9f2b5031b6c344b6594db400289804ddae` (`integ/v7`) |
 | `version` | `7.0.0-1` |
 | `rollbackVersion` | `6.2.1-1` (`feed/sdxpinn-cellcore_6.2.1-1_sdxpinn.ipk` SHA-256 `5298415594234486f00180210e6f97ffbfb6035b482de9d7ebc99d5f52d974c7`) |
-| `packageSha256` | `32bc12338332853c2d07c8737e43265c0adcfeb2a55bceb72bf12a48ae72d52b` (`/scratch/cellcore-v7/rc/candidate.ipk`, `5,775,073` bytes) |
-| `measurements.daemonBytes` | `11,039,864` (`<= 12,582,912`, `1,543,048` B headroom; musl binary SHA-256 `af09df1d76c9c5f2d5fed83d6ec26c84462627a0089fe022e5bfa1cc20f6823d`) |
+| `packageSha256` | `0056bbdd4a5c580a291188f078fde19468a2b2592e6de755ee3a47f855c1e8b9` (`/scratch/cellcore-v7/rc/candidate.ipk`, `5,782,369` bytes) |
+| `measurements.daemonBytes` | `11,052,344` (`<= 12,582,912`, `1,530,568` B headroom; musl binary SHA-256 `82615aa1a57fcae815a6faa3cfe762f24a9304e395217dfac0bcfe0b41b1c07b`) |
 | `measurements.webBytes` | `429,789` (`<= 655,360`, `225,571` B headroom; `50` `.br` / `0` `.map`) |
-| `measurements.steadyAnonKiB` | `3,844` (`<= 6,144`, `2,300` KiB headroom across `mgateway0` & `mgateway1`) |
-| `staging.reportSha256` | `18d3b77138474ad96e5d3bb4f2cfb1deb181295a612287676df40e73d024e408` |
-| `live.reportSha256` | `a92c4099340308e0019cee73fbc13f11a8cf29dd804c88002af550de3de36787` |
-| `rollback.reportSha256` | `3009c8a7b122b407ed638d955d0c59b8aeb9f3efaa2028ff928651a427f35f80` |
-| `reliability.reportSha256` | `9cc56f08a1f3a94041ad15d4ec64aaee58c4914f9716e69dfaea263b71054c7c` |
+| `measurements.steadyAnonKiB` | `3,996` (`<= 6,144`, `2,148` KiB headroom across `mgateway0` & `mgateway1`) |
+| `staging.reportSha256` | `e9b2562dfb515578b34b0483d2bae9ee215c158a9100b79250ee5d2418895dc5` |
+| `live.reportSha256` | `7a10d282a209025199359f813f70f1047fccfd7b65a42ea45f8995f9a0687127` |
+| `rollback.reportSha256` | `7026a14322635a2fe45fa320baa4a23d82f2496eb3828ee097871a795b76454c` |
+| `reliability.reportSha256` | `549b926b2e863c5ef4bdc8006e1abc67b98aae704cc3667bf5658f6a74cbebe3` |
 | `unknowns` / `unsafeWrites` / `unexplainedRestarts` | `[]` / `0` / `0` |
 
 Verified locally via `bash scripts/tests/test-v7-release.sh --self-test` (`410 passed, 0 failed`) and `bash scripts/tests/test-v7-release.sh --verify-files /scratch/cellcore-v7/rc` (`exit 0`). Official `main`/`staging` promotion, `scripts/release.sh build|publish|deploy`, tagging, and GitHub Release creation remain gated on explicit owner authorization.
