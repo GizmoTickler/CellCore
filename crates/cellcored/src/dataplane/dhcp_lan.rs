@@ -1826,6 +1826,7 @@ pub(crate) async fn sync_ippt_to_dataplane_and_firewall(ippt: &IpptLanConfig) ->
         Some(trimmed.to_ascii_lowercase())
     };
 
+    let _cfg_guard = super::CONFIG_PUBLISH_LOCK.lock().await;
     let mut dp = super::load_config();
     if dp.ippt != ippt.enabled || dp.ippt_mac != want_mac {
         dp.ippt = ippt.enabled;
@@ -1834,7 +1835,8 @@ pub(crate) async fn sync_ippt_to_dataplane_and_firewall(ippt: &IpptLanConfig) ->
         match crate::paths::spawn_blocking(move || super::save_config(&dp_save)).await {
             Ok(Ok(())) => {
                 let h = super::hub();
-                *h.config.write().await = dp;
+                *h.config.write().await = dp.clone();
+                super::update_reconnect_context_for_config(&dp);
                 h.wake.notify_one();
                 notes.push(format!("synchronized dataplane.json ippt={}", ippt.enabled));
             }

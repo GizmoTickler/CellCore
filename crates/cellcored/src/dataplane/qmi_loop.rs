@@ -382,8 +382,174 @@ pub(super) async fn teardown_ipa_and_dns(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WdsStopOutcome {
+    ConfirmedDisconnected,
+    StopUnconfirmed,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct StopGenerationGuard {
+    supervisor_id: u64,
+    sim_epoch: u64,
+    qrtr_ssr: u64,
+    ctx: super::BearerContextSig,
+}
+
+impl StopGenerationGuard {
+    async fn capture(h: &DataplaneHub, bus: Option<&Arc<QrtrBus>>, supervisor_id: u64) -> Self {
+        let cfg = h.config.read().await.clone();
+        Self {
+            supervisor_id,
+            sim_epoch: super::current_sim_epoch(),
+            qrtr_ssr: bus.map_or(0, |b| b.snapshot().ssr_count),
+            ctx: super::BearerContextSig::from(&cfg),
+        }
+    }
+
+    async fn is_current(&self, h: &DataplaneHub, bus: Option<&Arc<QrtrBus>>) -> bool {
+        if h.shutdown_requested.load(Ordering::Acquire) {
+            return false;
+        }
+        if h.supervisor_gen.load(Ordering::Acquire) != self.supervisor_id {
+            return false;
+        }
+        if super::current_sim_epoch() != self.sim_epoch {
+            return false;
+        }
+        if let Some(b) = bus
+            && b.snapshot().ssr_count != self.qrtr_ssr
+        {
+            return false;
+        }
+        let cfg = h.config.read().await.clone();
+        super::BearerContextSig::from(&cfg) == self.ctx
+    }
+}
+
+/// Issue `WDS_STOP_NETWORK_INTERFACE` and confirm via `get_pkt_srvc_status` (3s
+/// deadline) that the session transitioned to `Disconnected`.
+pub(super) async fn stop_wds_verified(cli: &QrtrServiceClient, handle: u32) -> WdsStopOutcome {
+    if wds::stop_network_interface(cli, handle).await.is_err() {
+        return WdsStopOutcome::StopUnconfirmed;
+    }
+    match tokio::time::timeout(Duration::from_secs(3), wds::get_pkt_srvc_status(cli)).await {
+        Ok(Ok(st)) if st.status == PktConnStatus::Disconnected => WdsStopOutcome::ConfirmedDisconnected,
+        _ => WdsStopOutcome::StopUnconfirmed,
+    }
+}
+
+/// Stop runtime handles with generation checks before each stop, between family
+/// stops, and before cleanup, confirming disconnected status within 3s.
+async fn teardown_native_handles_verified(
+    state: &AppState,
+    h: &DataplaneHub,
+    bus: Option<&Arc<QrtrBus>>,
+    supervisor_id: u64,
+    nh: &mut NativeHandles,
+    cfg: &DataplaneConfig,
+    remove_fw4_include: bool,
+) -> bool {
+    let gen_snap = StopGenerationGuard::capture(h, bus, supervisor_id).await;
+    session_hold::release();
+    NATIVE_CONNECTED_SINCE.store(0, Ordering::Release);
+    NATIVE_UPTIME_CARRIED_MS.store(0, Ordering::Release);
+    NATIVE_WDS_V4_CONNECTED.store(false, Ordering::Release);
+    NATIVE_WDS_V6_CONNECTED.store(false, Ordering::Release);
+    set_wds_family_usable(false, None);
+    set_wds_family_usable(true, None);
+    nh.v4_usable = None;
+    nh.v6_usable = None;
+    nh.v4_probe_failures = 0;
+    nh.v6_probe_failures = 0;
+    nh.last_liveness_probe_ms = 0;
+    nh.last_wds_stats_ms = 0;
+    nh.wds_tx_drops = None;
+    nh.wds_rx_drops = None;
+    nh.wds_tx_overflows = None;
+    nh.wds_rx_overflows = None;
+    nh.prev_v6_prefix = None;
+    let iface = nh
+        .last_resolved_iface
+        .clone()
+        .or_else(|| nh.last_applied_sig.as_ref().map(|s| s.iface.clone()))
+        .unwrap_or_else(|| cfg.iface.clone());
+    let table = nh
+        .last_applied_sig
+        .as_ref()
+        .map(|s| s.route_table)
+        .unwrap_or(cfg.route_table);
+
+    let mut warnings = Vec::new();
+    teardown_ipa_and_dns(nh, cfg, true, false, &mut warnings).await;
+    cleanup_orphaned_native_firewall_rules(&mut warnings, remove_fw4_include).await;
+    if remove_fw4_include {
+        nh.fw4_include_refused_for = None;
+    }
+    nh.last_tuned_iface = None;
+    nh.v4_zombie_pending = false;
+    nh.v6_zombie_pending = false;
+    nh.force_reapply_v4 = false;
+    nh.force_reapply_v6 = false;
+    nh.drift_recheck_at_ms = 0;
+
+    let mut all_confirmed = true;
+    let mut abort_cleanup = false;
+    if let (Some(cli), Some(hdl)) = (nh.v4_client.as_ref(), nh.v4_handle.take()) {
+        if gen_snap.is_current(h, bus).await {
+            if stop_wds_verified(cli.as_ref(), hdl).await == WdsStopOutcome::StopUnconfirmed {
+                all_confirmed = false;
+                state.push_daemon_log("dataplane: WDS v4 stop unconfirmed within 3s");
+            }
+        } else {
+            abort_cleanup = true;
+        }
+    }
+    if !abort_cleanup
+        && let (Some(cli), Some(hdl)) = (nh.v6_client.as_ref(), nh.v6_handle.take())
+    {
+        if gen_snap.is_current(h, bus).await {
+            if stop_wds_verified(cli.as_ref(), hdl).await == WdsStopOutcome::StopUnconfirmed {
+                all_confirmed = false;
+                state.push_daemon_log("dataplane: WDS v6 stop unconfirmed within 3s");
+            }
+        } else {
+            abort_cleanup = true;
+        }
+    }
+    nh.v4_client = None;
+    nh.v6_client = None;
+    nh.last_v4_ip = None;
+    nh.last_v6_ip = None;
+    nh.last_v6_key = None;
+    nh.last_applied_v4_ip = None;
+    nh.last_applied_v6_ip = None;
+    nh.last_applied_v6_key = None;
+    nh.last_link_mtu = 1500;
+    nh.last_applied_sig = None;
+    nh.last_resolved_iface = None;
+    nh.v4_backoff.reset();
+    nh.v6_backoff.reset();
+    nh.v4_next_retry_ms = 0;
+    nh.v6_next_retry_ms = 0;
+    nh.v4_last_error = None;
+    nh.v6_last_error = None;
+    nh.netlink_backoff.reset();
+
+    if !abort_cleanup && gen_snap.is_current(h, bus).await {
+        flush_rmnet_stale_state(iface, table).await;
+    }
+
+    if let Some(created_iface) = nh.created_rmnet_iface.take() {
+        let del = created_iface.clone();
+        let _ = tokio::task::spawn_blocking(move || netlink::delete_rmnet_link(&del)).await;
+    }
+    all_confirmed
+}
+
 /// `remove_fw4_include`: false only when native mode restarts the bearer on the same
 /// interface, where the validated include is still correct and is kept.
+/// Explicit exit teardown retains its single stop attempt without a new 3s read.
 pub(super) async fn teardown_native_handles(
     state: &AppState,
     nh: &mut NativeHandles,
@@ -1023,9 +1189,35 @@ pub(super) async fn bring_up_native_family(
     fam_snap: &mut WdsFamilySnapshot,
     warnings: &mut Vec<String>,
 ) -> Result<(Arc<QrtrServiceClient>, u32, WdsRuntimeSettings), QmiError> {
+    let ssr_before = bus.snapshot().ssr_count;
+    let mut watch_rx = bus.subscribe();
     let cli = bus
         .open_service(SVC_WDS, tag, ind_tx.clone(), Duration::from_secs(3))
         .await?;
+    // Watch WDS service lifetime across discovery -> open -> bind: reject if
+    // withdrawn, replaced, or restarted before binding mux data port.
+    if bus.snapshot().ssr_count != ssr_before
+        || bus.endpoint_for(SVC_WDS).as_ref() != Some(&cli.ep)
+        || !cli.is_alive()
+    {
+        return Err(QmiError::Ssr);
+    }
+    while let Ok(ev) = watch_rx.try_recv() {
+        match ev {
+            QrtrBusEvent::Ssr { .. } => return Err(QmiError::Ssr),
+            QrtrBusEvent::ServiceRemoved { service, node, port }
+                if service == cli.ep.service && node == cli.ep.node && port == cli.ep.port =>
+            {
+                return Err(QmiError::Ssr);
+            }
+            QrtrBusEvent::ServiceReplaced { old, new }
+                if old == cli.ep || (new.service == cli.ep.service && new != cli.ep) =>
+            {
+                return Err(QmiError::Ssr);
+            }
+            _ => {}
+        }
+    }
     let mux_id = resolve_effective_mux_id(cfg).await;
     match wds::bind_mux_data_port(cli.as_ref(), cfg.ep_type, cfg.ep_iface_id, mux_id).await {
         Ok(()) => {}
@@ -1217,6 +1409,9 @@ pub(crate) fn bus_event_should_wake(ev: &QrtrBusEvent, need_services: bool) -> b
         QrtrBusEvent::ServiceAdded(_) => need_services,
         // A core service going away (without a full SSR) invalidates its clients: re-poll now.
         QrtrBusEvent::ServiceRemoved { service, .. } => qmi::qrtr::is_core_modem_service(*service),
+        QrtrBusEvent::ServiceReplaced { old, .. } => {
+            need_services || qmi::qrtr::is_core_modem_service(old.service)
+        }
     }
 }
 
@@ -1789,6 +1984,12 @@ impl Drop for AbortOnDrop {
 
 pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
     evidence::begin(&state);
+    let supervisor_id = h.supervisor_gen.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+    super::note_sim_epoch_change(state.sim_switched_at_ms.load(Ordering::Acquire).max(1));
+    h.reconnect_queue
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .set_supervisor_id(supervisor_id);
     h.supervisor_running.store(true, Ordering::Release);
     let _run_guard = SupervisorRunGuard(Arc::clone(&h));
 
@@ -1876,6 +2077,7 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
     }
 
     loop {
+        super::note_sim_epoch_change(state.sim_switched_at_ms.load(Ordering::Acquire).max(1));
         if h.shutdown_requested.load(Ordering::Acquire) {
             break;
         }
@@ -2022,7 +2224,16 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                 nh.wds_tx_overflows = None;
                 nh.wds_rx_overflows = None;
                 if nh.has_native_state() {
-                    teardown_native_handles(&state, &mut nh, &cfg, true).await;
+                    let _ = teardown_native_handles_verified(
+                        &state,
+                        &h,
+                        bus.as_ref(),
+                        supervisor_id,
+                        &mut nh,
+                        &cfg,
+                        true,
+                    )
+                    .await;
                 } else if native_was_running {
                     // Native mode was active but had no bearer left to tear down (e.g. a bearer
                     // restart that kept the include): fw4 must not keep re-creating the rule.
@@ -2063,11 +2274,20 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                     // Still native: the fw4 include stays unless the interface is changing,
                     // so the restarted bearer does not have to re-validate it.
                     let iface_changing = nh.last_applied_sig.as_ref().is_none_or(|s| s.iface != cfg.iface);
-                    teardown_native_handles(&state, &mut nh, &cfg, iface_changing).await;
+                    let _ = teardown_native_handles_verified(
+                        &state,
+                        &h,
+                        bus.as_ref(),
+                        supervisor_id,
+                        &mut nh,
+                        &cfg,
+                        iface_changing,
+                    )
+                    .await;
                 } else {
                     if !cfg.ip_family.wants_v4() && (nh.v4_client.is_some() || nh.last_v4_ip.is_some()) {
                         if let (Some(cli), Some(hdl)) = (&nh.v4_client, nh.v4_handle.take()) {
-                            let _ = wds::stop_network_interface(cli.as_ref(), hdl).await;
+                            let _ = stop_wds_verified(cli.as_ref(), hdl).await;
                         }
                         nh.v4_client = None;
                         nh.last_v4_ip = None;
@@ -2078,7 +2298,7 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                     }
                     if !cfg.ip_family.wants_v6() && (nh.v6_client.is_some() || nh.last_v6_ip.is_some()) {
                         if let (Some(cli), Some(hdl)) = (&nh.v6_client, nh.v6_handle.take()) {
-                            let _ = wds::stop_network_interface(cli.as_ref(), hdl).await;
+                            let _ = stop_wds_verified(cli.as_ref(), hdl).await;
                         }
                         nh.v6_client = None;
                         nh.last_v6_ip = None;
@@ -2090,34 +2310,56 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                     }
                 }
 
-                let manual_family = h.reconnect_queue.lock().unwrap_or_else(|e| e.into_inner()).take();
-                if let Some(ref f) = manual_family {
+                let run_sim_epoch = super::current_sim_epoch();
+                let manual_batch = h
+                    .reconnect_queue
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take_next_for_run(supervisor_id, run_sim_epoch, &cfg);
+                if let Some((batch_id, fam)) = manual_batch {
+                    let gen_guard = StopGenerationGuard::capture(&h, bus.as_ref(), supervisor_id).await;
                     let flush_if = nh.last_resolved_iface.clone().unwrap_or_else(|| cfg.iface.clone());
                     let flush_tbl = nh.last_applied_sig.as_ref().map(|s| s.route_table).unwrap_or(cfg.route_table);
-                    if f == "all" || f == "ipv4" {
-                        if let (Some(cli), Some(hdl)) = (&nh.v4_client, nh.v4_handle.take()) {
-                            let _ = wds::stop_network_interface(cli.as_ref(), hdl).await;
+                    let mut stop_ok = true;
+                    let mut aborted = false;
+                    if fam.v4 {
+                        if !gen_guard.is_current(&h, bus.as_ref()).await {
+                            aborted = true;
+                        } else {
+                            if let (Some(cli), Some(hdl)) = (&nh.v4_client, nh.v4_handle.take())
+                                && stop_wds_verified(cli.as_ref(), hdl).await == WdsStopOutcome::StopUnconfirmed
+                            {
+                                stop_ok = false;
+                                state.push_daemon_log("dataplane: WDS v4 reconnect stop unconfirmed within 3s");
+                            }
+                            nh.v4_client = None;
+                            nh.last_v4_ip = None;
+                            nh.v4_backoff.reset();
+                            nh.v4_next_retry_ms = 0;
+                            nh.v4_last_error = None;
+                            NATIVE_WDS_V4_CONNECTED.store(false, Ordering::Release);
                         }
-                        nh.v4_client = None;
-                        nh.last_v4_ip = None;
-                        nh.v4_backoff.reset();
-                        nh.v4_next_retry_ms = 0;
-                        nh.v4_last_error = None;
-                        NATIVE_WDS_V4_CONNECTED.store(false, Ordering::Release);
                     }
-                    if f == "all" || f == "ipv6" {
-                        if let (Some(cli), Some(hdl)) = (&nh.v6_client, nh.v6_handle.take()) {
-                            let _ = wds::stop_network_interface(cli.as_ref(), hdl).await;
+                    if !aborted && fam.v6 {
+                        if !gen_guard.is_current(&h, bus.as_ref()).await {
+                            aborted = true;
+                        } else {
+                            if let (Some(cli), Some(hdl)) = (&nh.v6_client, nh.v6_handle.take())
+                                && stop_wds_verified(cli.as_ref(), hdl).await == WdsStopOutcome::StopUnconfirmed
+                            {
+                                stop_ok = false;
+                                state.push_daemon_log("dataplane: WDS v6 reconnect stop unconfirmed within 3s");
+                            }
+                            nh.v6_client = None;
+                            nh.last_v6_ip = None;
+                            nh.last_v6_key = None;
+                            nh.v6_backoff.reset();
+                            nh.v6_next_retry_ms = 0;
+                            nh.v6_last_error = None;
+                            NATIVE_WDS_V6_CONNECTED.store(false, Ordering::Release);
                         }
-                        nh.v6_client = None;
-                        nh.last_v6_ip = None;
-                        nh.last_v6_key = None;
-                        nh.v6_backoff.reset();
-                        nh.v6_next_retry_ms = 0;
-                        nh.v6_last_error = None;
-                        NATIVE_WDS_V6_CONNECTED.store(false, Ordering::Release);
                     }
-                    let flush_fam = match f.as_str() {
+                    let flush_fam = match fam.as_str() {
                         "ipv4" => Some(libc::AF_INET as u8),
                         "ipv6" => Some(libc::AF_INET6 as u8),
                         _ => None,
@@ -2126,8 +2368,21 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                         NATIVE_CONNECTED_SINCE.store(0, Ordering::Release);
                         NATIVE_UPTIME_CARRIED_MS.store(0, Ordering::Release);
                     }
-                    flush_rmnet_stale_family(flush_if, flush_tbl, flush_fam).await;
-                    nh.netlink_backoff.reset();
+                    if !aborted && gen_guard.is_current(&h, bus.as_ref()).await {
+                        flush_rmnet_stale_family(flush_if, flush_tbl, flush_fam).await;
+                        nh.netlink_backoff.reset();
+                    }
+                    let outcome = if aborted {
+                        super::ReconnectProgress::Retired
+                    } else if stop_ok {
+                        super::ReconnectProgress::Completed
+                    } else {
+                        super::ReconnectProgress::StopUnconfirmed
+                    };
+                    h.reconnect_queue
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .finish_running(batch_id, supervisor_id, run_sim_epoch, outcome);
                 }
 
                 NATIVE_MODE_ACTIVE.store(true, Ordering::Release);
@@ -2549,6 +2804,10 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                             snap.wds_v4 = v4_snap_tmp;
                             match res {
                                 Ok((c, hdl, rt)) => {
+                                    // Discard stale family usability and failure streak BEFORE advertising the new client.
+                                    set_wds_family_usable(false, None);
+                                    nh.v4_usable = None;
+                                    nh.v4_probe_failures = 0;
                                     nh.v4_session = nh.v4_session.wrapping_add(1);
                                     evidence::replace_bearer(cellcore_model::Family::V4);
                                     nh.v4_client = Some(c);
@@ -2584,6 +2843,10 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
                             snap.wds_v6 = v6_snap_tmp;
                             match res {
                                 Ok((c, hdl, rt)) => {
+                                    // Discard stale family usability and failure streak BEFORE advertising the new client.
+                                    set_wds_family_usable(true, None);
+                                    nh.v6_usable = None;
+                                    nh.v6_probe_failures = 0;
                                     nh.v6_session = nh.v6_session.wrapping_add(1);
                                     evidence::replace_bearer(cellcore_model::Family::V6);
                                     nh.v6_client = Some(c);
@@ -3255,6 +3518,7 @@ pub(super) async fn supervisor_loop(state: AppState, h: Arc<DataplaneHub>) {
         );
         super::phy_capacity::notify_phy_capacity_changed();
 
+        super::note_sim_epoch_change(state.sim_switched_at_ms.load(Ordering::Acquire).max(1));
         if h.shutdown_requested.load(Ordering::Acquire) {
             break;
         }

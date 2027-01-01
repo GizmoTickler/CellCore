@@ -26,14 +26,16 @@ pub(super) struct PersistedCellLockBypass {
     nr_arfcn: Vec<String>,
 }
 
-static BYPASSED_NR_ARFCN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-
-fn set_bypassed_nr_arfcn(list: Vec<String>) {
-    *BYPASSED_NR_ARFCN.lock().unwrap_or_else(|e| e.into_inner()) = list;
+fn set_bypassed_nr_arfcn(state: &AppState, list: Vec<String>) {
+    *state
+        .bypassed_nr_arfcn
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = list;
 }
 
-fn get_bypassed_nr_arfcn() -> Vec<String> {
-    BYPASSED_NR_ARFCN
+fn get_bypassed_nr_arfcn(state: &AppState) -> Vec<String> {
+    state
+        .bypassed_nr_arfcn
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone()
@@ -41,8 +43,8 @@ fn get_bypassed_nr_arfcn() -> Vec<String> {
 
 /// Active `nr_arfcn` frequency lock list, checking any temporarily bypassed
 /// snapshot first so dead-man's-switch re-probing remembers `nr_arfcn`-only locks.
-async fn effective_nr_arfcn_lock(state: &AppState) -> Vec<String> {
-    let bypassed = get_bypassed_nr_arfcn();
+pub(crate) async fn effective_nr_arfcn_lock(state: &AppState) -> Vec<String> {
+    let bypassed = get_bypassed_nr_arfcn(state);
     if !bypassed.is_empty() {
         return bypassed;
     }
@@ -68,32 +70,52 @@ pub(crate) fn serving_matches_nr_arfcn(serving: &ServingCellInfo, nr_arfcn: &[St
         || serving.nsa_nr5g_arfcn.is_some_and(|a| targets.contains(&a))
 }
 
-/// Load persisted cell-lock bypass state from tmpfs (`/tmp/cellcore/cell_lock_bypassed.json`).
-pub fn load_initial_cell_lock_bypass() -> (bool, CellLockBypassReason) {
+/// Load persisted cell-lock bypass state from tmpfs (`/tmp/cellcore/cell_lock_bypassed.json`),
+/// returning the bypassed NR-ARFCN snapshot without writing any process-global state.
+pub fn load_initial_cell_lock_bypass_with_arfcn() -> (bool, CellLockBypassReason, Vec<String>) {
     let p = crate::paths::p(CELL_LOCK_BYPASS_TMP_PATH);
     if let Ok(raw) = fs::read_to_string(&p)
         && let Ok(rec) = serde_json::from_str::<PersistedCellLockBypass>(&raw)
         && rec.bypassed
     {
-        if !rec.nr_arfcn.is_empty() {
-            set_bypassed_nr_arfcn(rec.nr_arfcn);
-        }
-        return (true, CellLockBypassReason::from_u8(rec.reason));
+        return (true, CellLockBypassReason::from_u8(rec.reason), rec.nr_arfcn);
     }
-    (false, CellLockBypassReason::None)
+    (false, CellLockBypassReason::None, Vec::new())
 }
 
-pub(super) fn persist_cell_lock_bypass_state(bypassed: bool, reason: CellLockBypassReason) {
+/// Load persisted cell-lock bypass state from tmpfs (`/tmp/cellcore/cell_lock_bypassed.json`).
+#[cfg(test)]
+pub fn load_initial_cell_lock_bypass() -> (bool, CellLockBypassReason) {
+    let (bypassed, reason, _) = load_initial_cell_lock_bypass_with_arfcn();
+    (bypassed, reason)
+}
+
+/// Explicitly reload tmpfs cell-lock bypass state into `state`.
+pub(crate) fn reload_cell_lock_bypass_from_disk(state: &AppState) -> (bool, CellLockBypassReason) {
+    let (bypassed, reason, arfcn) = load_initial_cell_lock_bypass_with_arfcn();
+    state.cell_lock_bypassed.store(bypassed, Ordering::Release);
+    state
+        .cell_lock_bypass_reason
+        .store(reason.to_u8(), Ordering::Release);
+    set_bypassed_nr_arfcn(state, arfcn);
+    (bypassed, reason)
+}
+
+pub(super) fn persist_cell_lock_bypass_state(
+    state: &AppState,
+    bypassed: bool,
+    reason: CellLockBypassReason,
+) {
     if bypassed {
         let rec = PersistedCellLockBypass {
             bypassed: true,
             reason: reason.to_u8(),
             ts: now_secs(),
-            nr_arfcn: get_bypassed_nr_arfcn(),
+            nr_arfcn: get_bypassed_nr_arfcn(state),
         };
         let _ = save_json_compact_tmpfs(CELL_LOCK_BYPASS_TMP_PATH, &rec, 0o600);
     } else {
-        set_bypassed_nr_arfcn(Vec::new());
+        set_bypassed_nr_arfcn(state, Vec::new());
         let _ = fs::remove_file(crate::paths::p(CELL_LOCK_BYPASS_TMP_PATH));
     }
 }
@@ -103,7 +125,7 @@ pub(crate) fn clear_cell_lock_bypass_state(state: &AppState) {
     state
         .cell_lock_bypass_reason
         .store(CellLockBypassReason::None.to_u8(), Ordering::Release);
-    persist_cell_lock_bypass_state(false, CellLockBypassReason::None);
+    persist_cell_lock_bypass_state(state, false, CellLockBypassReason::None);
 }
 
 /// Record that a saved lock is missing on the modem: the same state as a
@@ -114,7 +136,7 @@ pub(super) async fn mark_cell_lock_lost(state: &AppState) {
     state
         .cell_lock_bypass_reason
         .store(CellLockBypassReason::Lost.to_u8(), Ordering::Release);
-    persist_cell_lock_bypass_state(true, CellLockBypassReason::Lost);
+    persist_cell_lock_bypass_state(state, true, CellLockBypassReason::Lost);
     let msg = "The modem no longer holds the saved cell lock (cleared while the daemon was not running); it will be restored once the target cell is visible";
     state.push_daemon_log(msg);
     push_alert(state, "cell_lock_deadman", msg).await;
@@ -126,18 +148,27 @@ pub(super) async fn mark_cell_lock_lost(state: &AppState) {
     );
 }
 
-pub(super) struct RecoveryGuard(Arc<AtomicBool>);
+pub(crate) struct RecoveryGuard {
+    in_progress: Arc<AtomicBool>,
+    depth: Arc<std::sync::atomic::AtomicUsize>,
+}
 
 impl RecoveryGuard {
-    pub(super) fn acquire(flag: &Arc<AtomicBool>) -> Self {
-        flag.store(true, Ordering::Release);
-        Self(Arc::clone(flag))
+    pub(crate) fn acquire(state: &AppState) -> Self {
+        state.maintenance_pause.fetch_add(1, Ordering::AcqRel);
+        state.recovery_in_progress.store(true, Ordering::Release);
+        Self {
+            in_progress: Arc::clone(&state.recovery_in_progress),
+            depth: Arc::clone(&state.maintenance_pause),
+        }
     }
 }
 
 impl Drop for RecoveryGuard {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        if self.depth.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.in_progress.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -390,7 +421,7 @@ pub(crate) async fn bypass_cell_lock_temporarily(
     reason: &str,
     bypass_kind: CellLockBypassReason,
 ) -> bool {
-    let _rec_guard = RecoveryGuard::acquire(&state.recovery_in_progress);
+    let _rec_guard = RecoveryGuard::acquire(state);
     let (has_nr, has_lte) = {
         let cfg = state.settings.read().await;
         (!cfg.cell_lock_nr5g.is_empty(), !cfg.cell_lock_lte.is_empty())
@@ -433,14 +464,14 @@ pub(crate) async fn bypass_cell_lock_temporarily(
     }
     if has_nr_arfcn {
         crate::radio_tuning::remember_nr_arfcn_lock(state, &nr_arfcn).await;
-        set_bypassed_nr_arfcn(nr_arfcn);
-        crate::radio_tuning::set_cached_nr_arfcn_lock(Vec::new());
+        set_bypassed_nr_arfcn(state, nr_arfcn);
+        crate::radio_tuning::set_cached_nr_arfcn_lock(state, Vec::new());
     }
     state.cell_lock_bypassed.store(true, Ordering::Release);
     state
         .cell_lock_bypass_reason
         .store(bypass_kind.to_u8(), Ordering::Release);
-    persist_cell_lock_bypass_state(true, bypass_kind);
+    persist_cell_lock_bypass_state(state, true, bypass_kind);
     state.push_daemon_log(reason);
     push_alert(state, "cell_lock_deadman", reason).await;
     crate::obs::emit(
@@ -456,7 +487,23 @@ pub(crate) async fn restore_cell_lock_from_settings(
     state: &AppState,
     cfg: &crate::state::DaemonSettings,
 ) {
-    let _rec_guard = RecoveryGuard::acquire(&state.recovery_in_progress);
+    let _rec_guard = RecoveryGuard::acquire(state);
+    state.coordinator.set_restore_pending(true);
+    let lease = state
+        .coordinator
+        .acquire_cooperative(
+            crate::safety::Action::Restore,
+            || false,
+            Duration::from_secs(6),
+            Duration::from_secs(30),
+        )
+        .await;
+    if lease.is_err() {
+        state.push_daemon_log(
+            "Restore: coordinator busy for 6s; falling back to bounded radio lock",
+        );
+    }
+    let _guard = crate::radio::lock_bounded(state, Duration::from_secs(6)).await;
     let _inv = crate::handlers::ReadCacheInvalidateGuard(state);
     if !cfg.cell_lock_nr5g.is_empty() {
         let cmd = format!("AT+QNWLOCK=\"common/5g\",{}", cfg.cell_lock_nr5g);
@@ -480,6 +527,10 @@ pub(crate) async fn restore_cell_lock_from_settings(
         .exec(save_cmd, Priority::Background, Duration::from_secs(5))
         .await;
     clear_cell_lock_bypass_state(state);
+    state.coordinator.set_restore_pending(false);
+    if let Ok(g) = lease {
+        let _ = g.finish(crate::safety::Terminal::Restored);
+    }
     let msg = "Cell-lock dead-man's-switch restored configured cell lock after target cell re-appeared";
     state.push_daemon_log(msg);
     push_alert(state, "cell_lock_deadman", msg).await;
@@ -496,7 +547,7 @@ pub(super) async fn run_trial_cell_lock_restore(
     cfg: crate::state::DaemonSettings,
     trial_attach_wait: Duration,
 ) -> bool {
-    let _rec_guard = RecoveryGuard::acquire(&state.recovery_in_progress);
+    let _rec_guard = RecoveryGuard::acquire(&state);
     let nr_arfcn = effective_nr_arfcn_lock(&state).await;
     {
         let _guard = crate::radio::lock_bounded(&state, Duration::from_secs(6)).await;
@@ -876,8 +927,8 @@ mod nr_arfcn_tests {
             .scope(sbx.env(), async {
                 let auth = crate::auth::AuthStore::new(sbx.root.join("sessions"));
                 let app = AppState::for_tests_with_smd(sbx.root.clone(), auth, smd);
-                crate::radio_tuning::set_cached_nr_arfcn_lock(vec!["521310:30".into()]);
-                set_bypassed_nr_arfcn(Vec::new());
+                crate::radio_tuning::set_cached_nr_arfcn_lock(&app, vec!["521310:30".into()]);
+                set_bypassed_nr_arfcn(&app, Vec::new());
 
                 let epoch = crate::handlers::modem_read_cache_epoch(&app);
                 // Bypass clears nr5g_earfcn_lock and saves it in tmpfs
@@ -905,7 +956,7 @@ mod nr_arfcn_tests {
                 assert_ne!(crate::handlers::modem_read_cache_epoch(&app), after_restore);
                 clear_cell_lock_bypass_state(&app);
                 assert!(!app.cell_lock_bypassed.load(Ordering::Acquire));
-                crate::radio_tuning::set_cached_nr_arfcn_lock(Vec::new());
+                crate::radio_tuning::set_cached_nr_arfcn_lock(&app, Vec::new());
             })
             .await;
     }

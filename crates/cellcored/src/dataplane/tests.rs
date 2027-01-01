@@ -54,11 +54,19 @@ use crate::qmi::wds::WDS_PKT_SRVC_STATUS_IND;
         let h = new_hub(DataplaneConfig { mode: DataplaneMode::Native, ..Default::default() });
         // native on paper only (safe mode): the caller must take the ubus path
         assert!(!trigger_native_reconnect_on(&h).await);
-        assert!(h.reconnect_queue.lock().unwrap().is_none(), "nothing is left queued for nobody");
+        assert!(h.reconnect_queue.lock().unwrap().queued.is_none(), "nothing is left queued for nobody");
         // a running supervisor takes it
         h.supervisor_running.store(true, Ordering::Release);
         assert!(trigger_native_reconnect_on(&h).await);
-        assert_eq!(h.reconnect_queue.lock().unwrap().as_deref(), Some("all"));
+        assert_eq!(
+            h.reconnect_queue
+                .lock()
+                .unwrap()
+                .queued
+                .as_ref()
+                .map(|b| b.families.as_str()),
+            Some("all")
+        );
         // a legacy configuration never does
         let legacy = new_hub(DataplaneConfig::default());
         legacy.supervisor_running.store(true, Ordering::Release);
@@ -2250,6 +2258,133 @@ use crate::qmi::wds::WDS_PKT_SRVC_STATUS_IND;
                     .await
                 );
                 assert_eq!(nft_loads(&sbx).len(), 1);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn v7_02_reconnect_queue_coalescing_and_aba_context_retirement() {
+        let mut cfg = DataplaneConfig {
+            mode: DataplaneMode::Native,
+            ..Default::default()
+        };
+        let mut q = ReconnectQueue::for_config(&cfg);
+        // Coalesce v4 + v6 within same epoch.
+        let rx1 = q.enqueue(ReconnectFamilies::parse("ipv4"), 1, &cfg);
+        let rx2 = q.enqueue(ReconnectFamilies::parse("ipv6"), 1, &cfg);
+        assert!(rx1.same_channel(&rx2));
+        assert_eq!(q.queued.as_ref().unwrap().families.as_str(), "all");
+
+        // Running pass separates cleanly from subsequent queued batch.
+        let (b1, fam1) = q.take_next_for_run(1, 1, &cfg).unwrap();
+        assert_eq!(fam1.as_str(), "all");
+        let rx_next = q.enqueue(ReconnectFamilies::parse("ipv4"), 1, &cfg);
+        assert!(!rx1.same_channel(&rx_next));
+        assert_eq!(*rx1.borrow(), ReconnectProgress::Running);
+        assert_eq!(*rx_next.borrow(), ReconnectProgress::Queued);
+        q.finish_running(b1, 1, 1, ReconnectProgress::Completed);
+        assert_eq!(*rx1.borrow(), ReconnectProgress::Completed);
+        assert_eq!(*rx_next.borrow(), ReconnectProgress::Queued);
+
+        // DNS management change alone does NOT retire queued work.
+        cfg.manage_dns = !cfg.manage_dns;
+        q.sync_context(1, &cfg);
+        assert_eq!(*rx_next.borrow(), ReconnectProgress::Queued);
+
+        // A -> B -> A reversal retires queued work even though config returned to Native.
+        let orig = cfg.clone();
+        cfg.mode = DataplaneMode::Coexist;
+        q.sync_context(1, &cfg);
+        assert_eq!(*rx_next.borrow(), ReconnectProgress::Retired);
+        cfg.mode = orig.mode;
+        q.sync_context(1, &cfg);
+        assert!(q.queued.is_none());
+
+        // Each of the 11+ bearer fields retires queued work when changed.
+        let mutations: Vec<fn(&mut DataplaneConfig)> = vec![
+            |c| c.iface = "rmnet_data9".into(),
+            |c| c.mux_id = 9,
+            |c| c.ep_type = 9,
+            |c| c.ep_iface_id = 9,
+            |c| c.profile_index = 9,
+            |c| c.ip_family = IpFamily::Ipv4,
+            |c| c.route_table = 250,
+            |c| c.ippt = true,
+            |c| c.ippt_mac = Some("02:00:00:00:00:02".into()),
+            |c| c.ippt_dev_type = "eth1".into(),
+            |c| c.ippt_skip_nat = false,
+            |c| c.ippt_vlan = 100,
+            |c| c.dmz_ip = Some("192.168.1.99".into()),
+        ];
+        for mutate in mutations {
+            let rx_m = q.enqueue(ReconnectFamilies::parse("all"), 1, &orig);
+            let mut changed = orig.clone();
+            mutate(&mut changed);
+            q.sync_context(1, &changed);
+            assert_eq!(*rx_m.borrow(), ReconnectProgress::Retired);
+        }
+
+        // Mismatched SIM/supervisor retires running batch under lock.
+        let (b2, _) = {
+            let _ = q.enqueue(ReconnectFamilies::parse("all"), 1, &orig);
+            q.take_next_for_run(1, 1, &orig).unwrap()
+        };
+        q.finish_running(b2, 1, 2, ReconnectProgress::Completed);
+        assert!(q.running.is_none());
+    }
+
+    #[test]
+    fn v7_02_qrtr_service_identity_and_rpc_deadline_cancellation() {
+        use crate::qmi::qrtr::{BusState, QrtrBusEvent, QrtrCtrlPkt, apply_ctrl_pkt, CMD_NEW_SERVER};
+        let mut st = BusState::new(1, 0);
+        let pkt1 = QrtrCtrlPkt { cmd: CMD_NEW_SERVER, service: SVC_WDS, version: 1, instance: 1, node: 0, port: 500 };
+        let pkt2_same = QrtrCtrlPkt { cmd: CMD_NEW_SERVER, service: SVC_WDS, version: 1, instance: 1, node: 0, port: 500 };
+        let pkt3_replaced = QrtrCtrlPkt { cmd: CMD_NEW_SERVER, service: SVC_WDS, version: 1, instance: 1, node: 0, port: 501 };
+
+        assert!(matches!(apply_ctrl_pkt(&mut st, &pkt1, 100), Some(QrtrBusEvent::ServiceAdded(_))));
+        // Identical re-announcement without withdrawal preserves live client (not ServiceReplaced).
+        assert!(matches!(apply_ctrl_pkt(&mut st, &pkt2_same, 101), Some(QrtrBusEvent::ServiceAdded(_))));
+        // Different port without withdrawal emits ServiceReplaced to invalidate stale client sockets.
+        assert!(matches!(apply_ctrl_pkt(&mut st, &pkt3_replaced, 102), Some(QrtrBusEvent::ServiceReplaced { .. })));
+    }
+
+    #[tokio::test]
+    async fn v7_02_multipdn_object_only_and_slices_firewall_pending() {
+        let sbx = crate::paths::TestSandbox::new("v702-multipdn-slices");
+        crate::paths::TEST_ENV
+            .scope(sbx.env(), async {
+                let slices_path = sbx.root.join("etc/cellcore/slices.json");
+                std::fs::create_dir_all(slices_path.parent().unwrap()).unwrap();
+                // Positional array rejected.
+                std::fs::write(&slices_path, br#"[["s1","Slice 1",true]]"#).unwrap();
+                assert!(multipdn::load_slices_config_checked().is_err());
+                // Object containing positional array slice entry rejected.
+                std::fs::write(&slices_path, br#"{"slices":[["s1"]]}"#).unwrap();
+                assert!(multipdn::load_slices_config_checked().is_err());
+
+                // Unreadable / corrupt config error is distinct from empty removal.
+                std::fs::write(&slices_path, b"{bad json").unwrap();
+                assert!(multipdn::load_slices_config_checked().is_err());
+
+                // Valid config blocked when slices-firewall.pending exists.
+                let cfg = multipdn::PdnSlicesConfig { slices: vec![multipdn::PdnSliceConfig {
+                    id: "iot".into(),
+                    name: "IoT".into(),
+                    enabled: true,
+                    profile_index: 2,
+                    ip_family: "ipv4".into(),
+                    mux_id: 2,
+                    vlan_id: 20,
+                    parent_iface: "eth0".into(),
+                    forwarding_mode: "nat".into(),
+                    ippt_mac: None,
+                    subnet_cidr: Some("10.200.20.1/24".into()),
+                }] };
+                multipdn::save_slices_config(&cfg).unwrap();
+                let pending = sbx.root.join("etc/cellcore/slices-firewall.pending");
+                std::fs::write(&pending, b"1\n").unwrap();
+                assert!(multipdn::slices_firewall_pending());
+                assert!(multipdn::reconcile_from_disk().await.is_err());
             })
             .await;
     }

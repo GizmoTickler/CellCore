@@ -2049,7 +2049,8 @@ async fn keeping_a_trial_while_the_link_is_down_needs_force() {
     assert_eq!((v["code"].clone(), v["reason"].clone()), (json!("link_down"), json!("no serving cell")), "{v}");
     assert!(v["pendingRevert"].is_object(), "nothing was kept: {v}");
 
-    // A serving cell but every bearer disconnected is down too.
+    // A serving cell with CFUN offline refuses first as offline; setting CFUN=1
+    // then tests the disconnected-bearer ("no data session") path.
     {
         let mut snap = t.app.modem.write().await;
         snap.serving = Some(crate::parsers::ServingCellInfo {
@@ -2061,6 +2062,11 @@ async fn keeping_a_trial_while_the_link_is_down_needs_force() {
             status: "DISCONNECTED".into(),
             ..Default::default()
         }];
+    }
+    let (s, v) = post(&t, "/api/v1/cellular/revert/confirm", Value::Null).await;
+    assert_eq!((s, v["reason"].clone()), (StatusCode::CONFLICT, json!("radio offline (CFUN != 1)")), "{v}");
+    {
+        t.app.modem.write().await.identity.cfun = 1;
     }
     let (s, v) = post(&t, "/api/v1/cellular/revert/confirm", Value::Null).await;
     assert_eq!((s, v["reason"].clone()), (StatusCode::CONFLICT, json!("no data session")), "{v}");
@@ -2935,4 +2941,179 @@ async fn uploaded_packages_can_be_deleted_and_unsigned_updates_are_refused() {
     assert_eq!((s, v["confirm"].clone()), (StatusCode::PRECONDITION_REQUIRED, json!("UPGRADE")), "{v}");
     let (s, v) = post(&t, "/api/v1/system/ota", json!({ "action": "upgradeBundle", "confirm": "UPGRADE" })).await;
     assert_eq!(s, StatusCode::CONFLICT, "nothing uploaded: {v}");
+}
+
+async fn send_raw(t: &T, method: Method, uri: &str, raw: &str) -> (StatusCode, Value) {
+    let len = (!raw.is_empty()).then_some(raw.len());
+    let fut = tower::ServiceExt::oneshot(
+        t.router.clone(),
+        request(t, method, uri, Body::from(raw.to_string()), len, true),
+    );
+    let resp = TEST_ENV.scope(t.env.clone(), fut).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+#[tokio::test]
+async fn v7_02_trial_prewrite_storage_507_on_dir_sync_and_cell_lock_delete() {
+    let start = Radio::new("2:4:66", "41", "41:71", "AUTO", 0);
+    let (t, m, sbx) = setup_modem("v702-prewrite-507", start.clone()).await;
+    m.with(|st| {
+        st.lock5g = Some("589,521310,30,41".into());
+        st.lock4g = Some("1,66786,100".into());
+        st.report_locks = true;
+    });
+    {
+        let mut s = t.app.settings.write().await;
+        s.cell_lock_lte = "1,66786,100".into();
+        s.cell_lock_nr5g = "589,521310,30,41".into();
+    }
+    let cellcore_dir = sbx.root().join("etc/cellcore");
+    // Post-rename directory sync failure on bands prewrite -> HTTP 507, zero AT writes.
+    crate::state::inject_dir_sync_fault(&cellcore_dir, 1);
+    let before_writes = m.writes().len();
+    let (s, v) = post(&t, "/api/v1/cellular/bands", json!({ "lteBands": ["2"], "nsaNr5gBands": ["41"], "nr5gBands": ["41"], "confirmSeconds": 90 })).await;
+    assert_eq!(s, StatusCode::INSUFFICIENT_STORAGE, "{v}");
+    assert_eq!(v["code"], "rollback_storage", "{v}");
+    assert_eq!(m.writes().len(), before_writes, "no radio write allowed on 507");
+
+    // Same on cell-lock DELETE -> HTTP 507, zero AT unlock writes.
+    crate::state::inject_dir_sync_fault(&cellcore_dir, 1);
+    let (s, v) = send(&t, Method::DELETE, "/api/v1/cellular/cell-lock?rat=lte&confirmSeconds=90", Value::Null).await;
+    assert_eq!(s, StatusCode::INSUFFICIENT_STORAGE, "{v}");
+    assert_eq!(m.writes().len(), before_writes, "no cell unlock allowed on 507");
+
+    // Ensure no leftover pending record from refused prepare.
+    assert!(!cellcore_dir.join("pending-revert.json").exists());
+}
+
+#[tokio::test]
+async fn v7_02_trial_json_validation_and_review_token_409() {
+    let start = Radio::new("2:4:66", "41", "41:71", "AUTO", 0);
+    let (t, m, _sbx) = setup_modem("v702-trial-json-tok", start).await;
+    let (s, v) = post(&t, "/api/v1/cellular/mode", json!({ "modePref": "LTE", "commitConfirm": true })).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let tok1 = v["pendingRevert"]["reviewToken"].as_str().expect("reviewToken present").to_string();
+    assert!(!tok1.trim().is_empty());
+
+    // Countdown tick / status query does NOT change reviewToken.
+    let (s, st_v) = send(&t, Method::GET, "/api/v1/cellular/revert", Value::Null).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(st_v["pendingRevert"]["reviewToken"], tok1);
+
+    // Invalid JSON bodies return HTTP 400 without consuming the pending trial.
+    for (uri, raw) in [
+        ("/api/v1/cellular/revert/confirm", "[]"),
+        ("/api/v1/cellular/revert/confirm", "null"),
+        ("/api/v1/cellular/revert/confirm", r#"{"unknown":true}"#),
+        ("/api/v1/cellular/revert/confirm", r#"{"force":true,"force":false}"#),
+        ("/api/v1/cellular/revert/confirm", r#"{"reviewToken":"   "}"#),
+        ("/api/v1/cellular/revert/confirm", "{bad"),
+        ("/api/v1/cellular/revert/cancel", r#"{"force":true}"#),
+        ("/api/v1/cellular/revert/cancel", "[]"),
+    ] {
+        let (sc, err_v) = send_raw(&t, Method::POST, uri, raw).await;
+        assert_eq!(sc, StatusCode::BAD_REQUEST, "{uri} {raw}: {err_v}");
+        assert!(crate::revert::is_pending(&t.app), "trial must stay pending after 400 on {raw}");
+    }
+
+    // Wrong reviewToken returns HTTP 409 trial_changed without replaying modem writes.
+    let writes_before = m.writes().len();
+    let (sc, v409) = post(&t, "/api/v1/cellular/revert/confirm", json!({ "reviewToken": "stale-tok", "force": true })).await;
+    assert_eq!((sc, v409["code"].clone()), (StatusCode::CONFLICT, json!("trial_changed")), "{v409}");
+    let (sc, v409c) = post(&t, "/api/v1/cellular/revert/cancel", json!({ "reviewToken": "stale-tok" })).await;
+    assert_eq!((sc, v409c["code"].clone()), (StatusCode::CONFLICT, json!("trial_changed")), "{v409c}");
+    assert_eq!(m.writes().len(), writes_before, "409 must not replay modem commands");
+
+    // Merging a second change updates reviewToken even when ID is unchanged.
+    let (s, v2) = post(
+        &t,
+        "/api/v1/cellular/bands",
+        json!({ "lteBands": ["66"], "nsaNr5gBands": ["41"], "nr5gBands": ["41"], "modePref": "LTE", "commitConfirm": true }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v2}");
+    let tok2 = v2["pendingRevert"]["reviewToken"].as_str().unwrap().to_string();
+    assert_ne!(tok2, tok1, "merge must bump reviewToken");
+
+    // Old reviewToken is rejected; new reviewToken confirms cleanly.
+    let (sc, _) = post(&t, "/api/v1/cellular/revert/confirm", json!({ "reviewToken": tok1, "force": true })).await;
+    assert_eq!(sc, StatusCode::CONFLICT);
+    let (sc, vk) = post(&t, "/api/v1/cellular/revert/confirm", json!({ "reviewToken": tok2, "force": true })).await;
+    assert_eq!((sc, vk["confirmed"].clone()), (StatusCode::OK, json!(true)), "{vk}");
+}
+
+#[tokio::test]
+async fn v7_02_confirm_unlink_507_cleanup_only_and_recovery_blocked() {
+    let start = Radio::new("2:4:66", "41", "41:71", "AUTO", 0);
+    let (t, m, sbx) = setup_modem("v702-cleanup-blocked", start).await;
+    let (s, v) = post(&t, "/api/v1/cellular/mode", json!({ "modePref": "LTE", "commitConfirm": true })).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let id1 = v["pendingRevert"]["id"].clone();
+    let pending_path = sbx.root().join("etc/cellcore/pending-revert.json");
+    let backup_bytes = std::fs::read(&pending_path).unwrap();
+    std::fs::remove_file(&pending_path).unwrap();
+    // Replace file with directory so unlink via remove_file returns EISDIR/IsADirectory.
+    std::fs::create_dir(&pending_path).unwrap();
+
+    let (s, v507) = post(&t, "/api/v1/cellular/revert/confirm", json!({ "force": true })).await;
+    assert_eq!(s, StatusCode::INSUFFICIENT_STORAGE, "{v507}");
+    assert_eq!(v507["code"], "rollback_storage", "{v507}");
+    assert_eq!(v507["confirmed"], json!(false), "{v507}");
+    assert_eq!(v507["pendingRevert"]["id"], id1);
+    assert_eq!(v507["pendingRevert"]["cleanupOnly"], json!(true));
+
+    // New trial must be refused while cleanupOnly=true.
+    let (sc, _) = post(&t, "/api/v1/cellular/mode", json!({ "modePref": "AUTO", "commitConfirm": true })).await;
+    assert_eq!(sc, StatusCode::CONFLICT);
+
+    // Restore journal file and retry cancel without replaying modem writes.
+    std::fs::remove_dir(&pending_path).unwrap();
+    crate::state::atomic_write(&pending_path, &backup_bytes, 0o600).unwrap();
+    let writes_before = m.writes().len();
+    let (sc, vc) = post(&t, "/api/v1/cellular/revert/cancel", Value::Null).await;
+    assert_eq!(sc, StatusCode::OK, "{vc}");
+    assert_eq!(m.writes().len(), writes_before, "cleanupOnly cancel must NOT replay modem writes");
+    assert!(!pending_path.exists());
+
+    // Corrupt journal at startup sets recoveryBlocked=true without deleting the file.
+    std::fs::write(&pending_path, b"{not valid json").unwrap();
+    let loaded = tokio::task::spawn_blocking({
+        let app = t.app.clone();
+        let env = t.env.clone();
+        move || crate::paths::TEST_ENV.sync_scope(env, || crate::revert::load_persisted(&app))
+    })
+    .await
+    .unwrap();
+    assert!(!loaded);
+    assert!(pending_path.exists(), "corrupt journal must be preserved");
+    let (sg, vg) = send(&t, Method::GET, "/api/v1/cellular/revert", Value::Null).await;
+    assert_eq!(sg, StatusCode::OK);
+    assert_eq!(vg["recoveryBlocked"], json!(true), "{vg}");
+    let (sr, _) = post(&t, "/api/v1/cellular/mode", json!({ "modePref": "AUTO", "commitConfirm": true })).await;
+    assert_eq!(sr, StatusCode::CONFLICT, "blocked while corrupt journal exists");
+}
+
+#[tokio::test]
+async fn v7_02_mbn_arm_storage_507_aborts_restart_and_initiates_repair() {
+    let (t, m, sbx) = setup_modem("v702-mbn-arm-507", Radio::new("2:4:66", "41", "41:71", "AUTO", 0)).await;
+    m.with(|st| {
+        st.mbns = vec![
+            ("Commercial-TMO".into(), true, true),
+            ("Commercial-ATT".into(), false, false),
+        ];
+        st.mbn_autosel = true;
+    });
+    // prepare() does call #1 (succeeds); arm() does call #2 (fails dir sync -> HTTP 507, NO restart, repair runs).
+    crate::state::inject_dir_sync_fault(&sbx.root().join("etc/cellcore"), 2);
+    let (s, v) = post(&t, "/api/v1/cellular/mbn", json!({ "action": "select", "profileName": "Commercial-ATT", "confirmSeconds": 90 })).await;
+    assert_eq!(s, StatusCode::INSUFFICIENT_STORAGE, "{v}");
+    assert_eq!(v["code"], "rollback_storage", "{v}");
+    assert_eq!(v["restarting"], json!(false), "{v}");
+    assert!(
+        !m.writes().iter().any(|w| w == crate::fakeat::RESTART_CMD),
+        "must NOT restart modem when post-write MBN arm fails: {:?}",
+        m.writes()
+    );
 }

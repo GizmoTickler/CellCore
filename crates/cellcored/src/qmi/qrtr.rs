@@ -49,7 +49,7 @@ pub(crate) fn forward_indication(ind_tx: &mpsc::Sender<QmiIndication>, ind: QmiI
     }
 }
 
-type PendingWaiters = Mutex<HashMap<(u16, u16), oneshot::Sender<QmiRpcResult>>>;
+type PendingWaiters = Mutex<HashMap<(u16, u16), (u64, oneshot::Sender<QmiRpcResult>)>>;
 
 pub const AF_QIPCRTR: libc::c_int = 42;
 #[allow(dead_code)]
@@ -142,6 +142,7 @@ impl QrtrCtrlPkt {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QrtrBusEvent {
     ServiceAdded(ServiceEndpoint),
+    ServiceReplaced { old: ServiceEndpoint, new: ServiceEndpoint },
     ServiceRemoved { service: u32, node: u32, port: u32 },
     Ssr { node: u32, reason: String },
 }
@@ -239,8 +240,14 @@ pub(crate) fn apply_ctrl_pkt(
                 st.modem_node_pinned = true;
             }
             if pkt.node == st.modem_node {
-                st.modem_services.insert(pkt.service, ep.clone());
+                let prev = st.modem_services.insert(pkt.service, ep.clone());
                 st.ssr_latched = false;
+                if let Some(old) = prev
+                    && (old.version, old.instance, old.node, old.port)
+                        != (ep.version, ep.instance, ep.node, ep.port)
+                {
+                    return Some(QrtrBusEvent::ServiceReplaced { old, new: ep });
+                }
                 return Some(QrtrBusEvent::ServiceAdded(ep));
             }
             None
@@ -655,8 +662,29 @@ impl QrtrBus {
         ind_tx: mpsc::Sender<QmiIndication>,
         wait_timeout: Duration,
     ) -> Result<Arc<QrtrServiceClient>, QmiError> {
+        let mut bus_rx = self.subscribe();
         let ep = self.wait_service(service, wait_timeout).await?;
         let (fd, local) = open_bound_qrtr_socket()?;
+        if self.endpoint_for(service).as_ref() != Some(&ep) {
+            return Err(QmiError::Ssr);
+        }
+        // Check whether a removal/replacement/SSR arrived after wait_service before reader start.
+        while let Ok(ev) = bus_rx.try_recv() {
+            match ev {
+                QrtrBusEvent::Ssr { .. } => return Err(QmiError::Ssr),
+                QrtrBusEvent::ServiceRemoved { service: s, node, port }
+                    if s == ep.service && node == ep.node && port == ep.port =>
+                {
+                    return Err(QmiError::Ssr);
+                }
+                QrtrBusEvent::ServiceReplaced { old, new }
+                    if old == ep || (new.service == ep.service && new != ep) =>
+                {
+                    return Err(QmiError::Ssr);
+                }
+                _ => {}
+            }
+        }
         let afd = Arc::new(
             unsafe { AsyncFd::register(fd) }
                 .map_err(|e| QmiError::Io(format!("AsyncFd service: {e}")))?,
@@ -667,10 +695,11 @@ impl QrtrBus {
             local_port: local.sq_port,
             afd,
             next_tx_id: AtomicU16::new(1),
+            next_reg_id: AtomicU64::new(1),
             pending: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
         });
-        let reader_task = spawn_reader(Arc::clone(&inner), self.subscribe(), ind_tx);
+        let reader_task = spawn_reader(Arc::clone(&inner), bus_rx, ind_tx);
         Ok(Arc::new(QrtrServiceClient {
             ep,
             tag,
@@ -751,6 +780,7 @@ struct QrtrClientInner {
     local_port: u32,
     afd: Arc<AsyncFd<OwnedFd>>,
     next_tx_id: AtomicU16,
+    next_reg_id: AtomicU64,
     pending: PendingWaiters,
     closed: AtomicBool,
 }
@@ -763,7 +793,7 @@ impl QrtrClientInner {
     fn fail_all_pending(&self, err: QmiError) {
         self.closed.store(true, Ordering::Relaxed);
         let mut g = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        for (_, tx) in g.drain() {
+        for (_, (_, tx)) in g.drain() {
             let _ = tx.send(Err(err.clone()));
         }
     }
@@ -774,6 +804,13 @@ impl QrtrClientInner {
             id = self.next_tx_id.fetch_add(1, Ordering::Relaxed);
         }
         id
+    }
+
+    fn remove_matching(&self, tx_id: u16, msg_id: u16, reg_id: u64) {
+        let mut g = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if g.get(&(tx_id, msg_id)).is_some_and(|(id, _)| *id == reg_id) {
+            g.remove(&(tx_id, msg_id));
+        }
     }
 }
 
@@ -818,6 +855,12 @@ fn spawn_reader(
                             inner.fail_all_pending(QmiError::Ssr);
                             break;
                         }
+                        Ok(QrtrBusEvent::ServiceReplaced { old, new })
+                            if old == inner.ep || (new.service == inner.ep.service && new != inner.ep) =>
+                        {
+                            inner.fail_all_pending(QmiError::Ssr);
+                            break;
+                        }
                         Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
@@ -831,7 +874,12 @@ fn spawn_reader(
                             }
                             if let Ok(sdu) = decode_sdu(&buf[..n]) {
                                 if sdu.ctl_flags == QMI_FLAG_RESPONSE {
-                                    let waiter = inner.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&(sdu.tx_id, sdu.msg_id));
+                                    let waiter = inner
+                                        .pending
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .remove(&(sdu.tx_id, sdu.msg_id))
+                                        .map(|(_, tx)| tx);
                                     if let Some(tx) = waiter {
                                         let _ = tx.send(Ok(sdu.tlvs));
                                     }
@@ -863,6 +911,22 @@ impl QrtrServiceClient {
     }
 }
 
+struct PendingRegistrationGuard<'a> {
+    inner: &'a QrtrClientInner,
+    tx_id: u16,
+    msg_id: u16,
+    reg_id: u64,
+    armed: bool,
+}
+
+impl Drop for PendingRegistrationGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.inner.remove_matching(self.tx_id, self.msg_id, self.reg_id);
+        }
+    }
+}
+
 impl QmiClient for QrtrServiceClient {
     fn rpc<'a>(
         &'a self,
@@ -875,37 +939,39 @@ impl QmiClient for QrtrServiceClient {
                 return Err(QmiError::Ssr);
             }
             let tx_id = self.inner.alloc_tx_id();
+            let reg_id = self.inner.next_reg_id.fetch_add(1, Ordering::Relaxed);
             let frame = encode_request(tx_id, msg_id, &req_tlvs)?;
             let (tx, rx) = oneshot::channel();
             {
                 let mut g = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
-                g.insert((tx_id, msg_id), tx);
+                g.insert((tx_id, msg_id), (reg_id, tx));
             }
+            let mut reg_guard = PendingRegistrationGuard {
+                inner: &self.inner,
+                tx_id,
+                msg_id,
+                reg_id,
+                armed: true,
+            };
             let dst = SockAddrQrtr {
                 sq_family: AF_QIPCRTR as u16,
                 _pad: 0,
                 sq_node: self.ep.node,
                 sq_port: self.ep.port,
             };
-            if let Err(e) = qrtr_send_to(&self.inner.afd, dst, &frame).await {
-                self.inner
-                    .pending
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&(tx_id, msg_id));
-                return Err(e);
-            }
-            match tokio::time::timeout(timeout, rx).await {
-                Ok(Ok(r)) => r,
-                Ok(Err(_)) => Err(QmiError::Ssr),
-                Err(_) => {
-                    self.inner
-                        .pending
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&(tx_id, msg_id));
-                    Err(QmiError::Timeout)
+            let res = tokio::time::timeout(timeout, async {
+                qrtr_send_to(&self.inner.afd, dst, &frame).await?;
+                match rx.await {
+                    Ok(r) => r,
+                    Err(_) => Err(QmiError::Ssr),
                 }
+            })
+            .await;
+            reg_guard.armed = false;
+            self.inner.remove_matching(tx_id, msg_id, reg_id);
+            match res {
+                Ok(r) => r,
+                Err(_) => Err(QmiError::Timeout),
             }
         })
     }

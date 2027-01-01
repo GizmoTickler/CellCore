@@ -439,6 +439,10 @@ pub async fn post_mbn(State(ctx): State<HttpCtx>, Json(body): Json<MbnActionReq>
 /// window starts once the modem is back and the link has had its chance.
 pub(super) async fn post_mbn_trial(app: &AppState, action: crate::mbn_trial::MbnAction, secs: u32) -> Response {
     use crate::revert::{Parts, Stage, Trial, TrialKind};
+    let op_lease = match crate::handlers::acquire_operator_radio_lease(app).await {
+        Ok(l) => l,
+        Err(e) => return err_resp(StatusCode::CONFLICT, e),
+    };
     let radio = crate::radio::lock(app).await;
     if let Err(e) = crate::revert::refuse_while_pending(app, Some(secs), TrialKind::Mbn) {
         return err_resp(StatusCode::CONFLICT, e);
@@ -466,8 +470,10 @@ pub(super) async fn post_mbn_trial(app: &AppState, action: crate::mbn_trial::Mbn
     let prepared = match crate::revert::prepare(app, &["mbn"], secs, parts()).await {
         Ok(()) => true,
         Err(e) => {
-            app.push_daemon_log(format!("Pending revert could not be stored before the MBN change ({e}); it is not protected against a daemon restart"));
-            false
+            app.push_daemon_log(format!(
+                "Refusing MBN trial because rollback record could not be stored ({e})"
+            ));
+            return crate::handlers::rollback_storage_507();
         }
     };
     let cmd = action.command();
@@ -496,8 +502,20 @@ pub(super) async fn post_mbn_trial(app: &AppState, action: crate::mbn_trial::Mbn
     let pending = match crate::revert::arm(app, &["mbn"], secs, parts(), Stage::Restarting).await {
         Ok(v) => v,
         Err(e) => {
-            app.push_daemon_log(format!("Pending revert could not be stored ({e}); it will not survive a daemon restart"));
-            crate::revert::pending_value(app)
+            app.push_daemon_log(format!(
+                "MBN change applied, but post-write rollback storage failed ({e}); skipping restart and initiating repair"
+            ));
+            drop(radio);
+            drop(op_lease);
+            let _ = crate::revert::revert_now(app, "armStorageFailed").await;
+            let mut v = crate::revert::status_json(app);
+            v["status"] = serde_json::json!("error");
+            v["code"] = serde_json::json!("rollback_storage");
+            v["restarting"] = serde_json::json!(false);
+            v["error"] = serde_json::json!(format!(
+                "The rollback record could not be stored after the MBN write ({e}); modem restart aborted and repair started"
+            ));
+            return (StatusCode::INSUFFICIENT_STORAGE, Json(v)).into_response();
         }
     };
     app.audit.event("cellular", "mbn", format!("{cmd} on trial ({secs}s window), modem restart"));
@@ -534,8 +552,10 @@ pub async fn post_sim_slot(app: &AppState) {
     }
     *app.spn_cache.write().await = (String::new(), String::new(), String::new());
     app.last_sim_slot.store(0, std::sync::atomic::Ordering::Release);
+    let switched_ms = crate::state::mono_ms();
     app.sim_switched_at_ms
-        .store(crate::state::mono_ms(), std::sync::atomic::Ordering::Release);
+        .store(switched_ms, std::sync::atomic::Ordering::Release);
+    crate::dataplane::note_sim_epoch_change(switched_ms);
     // The cached reads (`simSlot`, `apnRaw`, bands) describe the other SIM.
     super::forget_radio_mode(app);
     // The data session belongs to the SIM that is gone.

@@ -41,9 +41,13 @@ pub use band_escape::{
 };
 #[allow(unused_imports)]
 pub use cell_lock::{
-    CellLockTarget, is_modem_registered, is_within_cell_lock_schedule, load_initial_cell_lock_bypass,
-    serving_matches_cell_lock, target_cell_lock_params, target_cell_lock_pcis,
+    CellLockTarget, is_modem_registered, is_within_cell_lock_schedule,
+    load_initial_cell_lock_bypass_with_arfcn, serving_matches_cell_lock, target_cell_lock_params,
+    target_cell_lock_pcis,
 };
+#[cfg(test)]
+pub use cell_lock::load_initial_cell_lock_bypass;
+pub(crate) use cell_lock::reload_cell_lock_bypass_from_disk;
 #[allow(unused_imports)]
 pub use linkwatch::{
     bind_socket_to_cellular_wan_with, decide_sim_slot_presence, icmp_checksum, icmp_ping_once,
@@ -69,9 +73,9 @@ pub(crate) use cell_lock::{
 pub(crate) use band_escape::tick_band_lock_escape;
 #[allow(unused_imports)]
 pub(crate) use linkwatch::{
-    OwnLink, current_own_link, pick_family,
-    ensure_cfun_one_with_retries, is_sim_slot_present, linkwatch_sleep,
-    trigger_quecwatch_recovery,
+    LinkWatchWriterSlot, OwnLink, ProbePolicySnapshot, ProbeStreakTracker, current_own_link,
+    ensure_cfun_one_with_retries, is_sim_slot_present, linkwatch_sleep, pick_family,
+    trigger_quecwatch_recovery, trigger_quecwatch_recovery_for_policy,
 };
 #[cfg(test)]
 #[allow(unused_imports)]
@@ -111,8 +115,10 @@ use cell_lock::{RecoveryGuard, STARTUP_LOCK_CHECK_ATTEMPTS, push_alert};
 use linkwatch::{
     LINKWATCH_IDLE_SLEEP, LINKWATCH_WATCHED_SLEEP, bind_socket_to_cellular_wan,
     detect_cached_cellular_wan_iface, invalidate_cached_wan_iface,
-    ping_subprocess_fallback, tick_preferred_sim_failback, try_verified_sim_switch,
+    ping_subprocess_fallback, tick_preferred_sim_failback,
 };
+#[cfg(test)]
+use linkwatch::try_verified_sim_switch;
 #[allow(unused_imports)]
 use poller::{
     CMD_CFUN, CMD_CGCONTRDP, CMD_FAST_COMPOUND, CMD_FAST_NOSIG, CMD_MIMO_INFO, CMD_QCAINFO,
@@ -781,14 +787,8 @@ pub fn spawn_background_tasks(state: AppState, rf_refresh_rx: mpsc::Receiver<()>
         let mut last_hour_flush = Instant::now();
         let mut last_twelve_flush = Instant::now();
         let mut last_daily_flush = Instant::now();
-        let mut qw_fail_streak = 0u32;
-        let mut qw_high_lat_streak = 0u32;
-        let mut qw_retries = 0u32;
+        let mut qw_streaks = ProbeStreakTracker::default();
         let mut last_qw_probe: Option<Instant> = None;
-        let mut last_qw_cooldown_try: Option<Instant> = None;
-        // The slow tries go on up the ladder: with few attempts set, the later stages (another
-        // SIM, a cell lock lifted) would otherwise never have their turn.
-        let mut qw_cooldown_tries = 0u32;
         let mut last_ping: Option<Instant> = None;
         let mut was_qw_enabled = false;
         let mut sim_failback = linkwatch::Failback::default();
@@ -803,10 +803,6 @@ pub fn spawn_background_tasks(state: AppState, rf_refresh_rx: mpsc::Receiver<()>
                 sim_failback_mins,
                 qw_enabled,
                 qw_interval_sec,
-                qw_high_latency,
-                qw_latency_ceiling,
-                qw_max_retries,
-                qw_failures,
             ) = {
                 let s = st_icmp.settings.read().await;
                 let period = if s.keep_alive_enabled {
@@ -821,10 +817,6 @@ pub fn spawn_background_tasks(state: AppState, rf_refresh_rx: mpsc::Receiver<()>
                     s.sim_failback_mins,
                     s.quecwatch_enabled,
                     s.quecwatch_interval_sec,
-                    s.quecwatch_high_latency,
-                    s.quecwatch_latency_ceiling,
-                    s.quecwatch_max_retries,
-                    s.quecwatch_failures,
                 )
             };
             if ping_enabled
@@ -905,21 +897,13 @@ pub fn spawn_background_tasks(state: AppState, rf_refresh_rx: mpsc::Receiver<()>
             let now_inst = Instant::now();
             if !qw_enabled {
                 was_qw_enabled = false;
-                qw_fail_streak = 0;
-                qw_high_lat_streak = 0;
-                qw_retries = 0;
-                qw_cooldown_tries = 0;
+                qw_streaks.reset_all();
                 last_qw_probe = None;
-                last_qw_cooldown_try = None;
             } else {
                 if !was_qw_enabled {
                     was_qw_enabled = true;
-                    qw_fail_streak = 0;
-                    qw_high_lat_streak = 0;
-                    qw_retries = 0;
-                    qw_cooldown_tries = 0;
+                    qw_streaks.reset_all();
                     last_qw_probe = None;
-                    last_qw_cooldown_try = None;
                 }
                 let sim_sw_ms = st_icmp.sim_switched_at_ms.load(Ordering::Acquire);
                 let in_sim_settle =
@@ -931,102 +915,153 @@ pub fn spawn_background_tasks(state: AppState, rf_refresh_rx: mpsc::Receiver<()>
                 if due && own == OwnLink::Nothing {
                     // Pings could only fail, and the recovery steps would restart a healthy modem.
                     last_qw_probe = Some(now_inst);
-                    qw_fail_streak = 0;
+                    if let Some(measured) = ProbePolicySnapshot::try_capture(&st_icmp, own) {
+                        qw_streaks.get_mut(&measured.key).fail_streak = 0;
+                    }
                     let mut qw = st_icmp.quecwatch.write().await;
                     qw.status = "idle".into();
                     qw.message = "Not checked: in passthrough on an IPv4-only link the gateway has no address of its own".into();
                     qw.timestamp = now_wall;
                 } else if due {
                     last_qw_probe = Some(now_inst);
-                    let qw_target = st_icmp.settings.read().await.quecwatch_target.clone();
-                    let targets = linkwatch_probe_targets(&qw_target, own == OwnLink::Ipv6Only);
-                    let mut res: Result<(String, f64), String> = Err("No LinkWatch targets".into());
-                    for tgt in &targets {
-                        seq = seq.wrapping_add(1).max(1);
-                        match icmp_ping_once(tgt, seq).await {
-                            Ok(rtt) => {
-                                res = Ok((tgt.clone(), rtt));
-                                break;
-                            }
-                            Err(e) => {
-                                res = Err(format!("{tgt}: {e}"));
-                            }
-                        }
-                    }
-                    match res {
-                        Ok((hit_target, rtt)) => {
-                            qw_fail_streak = 0;
-                            qw_retries = 0;
-                            qw_cooldown_tries = 0;
-                            last_qw_cooldown_try = None;
-                            let rtt_u64 = rtt.round() as u64;
-                            if qw_high_latency && rtt_u64 > qw_latency_ceiling {
-                                qw_high_lat_streak += 1;
-                            } else {
-                                qw_high_lat_streak = 0;
-                            }
-                            let mut qw = st_icmp.quecwatch.write().await;
-                            qw.status = if qw_high_lat_streak > 0 { "degraded".into() } else { "healthy".into() };
-                            qw.message = format!("ICMP reachability OK via {hit_target} ({rtt_u64} ms)");
-                            qw.current_latency = rtt_u64;
-                            qw.retry = 0;
-                            qw.timestamp = now_wall;
-                        }
-                        Err(err) => {
-                            qw_fail_streak += 1;
-                            let mut qw = st_icmp.quecwatch.write().await;
-                            qw.current_latency = 0;
-                            qw.timestamp = now_wall;
-                            if qw_retries >= qw_max_retries {
-                                qw.status = "cooldown".into();
-                                let anchor = *last_qw_cooldown_try.get_or_insert(now_inst);
-                                if now_inst.saturating_duration_since(anchor)
-                                    >= Duration::from_secs(LINKWATCH_COOLDOWN_SECS)
-                                {
-                                    last_qw_cooldown_try = Some(now_inst);
-                                    qw_cooldown_tries = qw_cooldown_tries.saturating_add(1);
-                                    let cd_attempt = qw_retries.saturating_add(qw_cooldown_tries);
-                                    qw.message = format!(
-                                        "Cooldown recovery retry (every 15m after {} retries): {err}",
-                                        qw_max_retries
-                                    );
-                                    drop(qw);
-                                    let rec_cfg = st_icmp.settings.read().await.clone();
-                                    if !trigger_quecwatch_recovery(&st_icmp, &rec_cfg, cd_attempt).await {
-                                        qw_cooldown_tries -= 1;
-                                    }
-                                    qw_fail_streak = 0;
-                                } else {
-                                    let rem = LINKWATCH_COOLDOWN_SECS.saturating_sub(
-                                        now_inst.saturating_duration_since(anchor).as_secs(),
-                                    );
-                                    qw.message = format!("Max retries reached; next cooldown retry in {rem}s ({err})");
+                    let measured_opt = ProbePolicySnapshot::try_capture(&st_icmp, own);
+                    let targets = measured_opt
+                        .as_ref()
+                        .map(|m| m.resolved_targets.clone())
+                        .unwrap_or_else(|| {
+                            linkwatch_probe_targets(
+                                &st_icmp.settings.try_read().map(|s| s.quecwatch_target.clone()).unwrap_or_default(),
+                                own == OwnLink::Ipv6Only,
+                            )
+                        });
+                    if let Some(measured) = measured_opt {
+                        let mut res: Result<(String, f64), String> = Err("No LinkWatch targets".into());
+                        for tgt in &targets {
+                            seq = seq.wrapping_add(1).max(1);
+                            match icmp_ping_once(tgt, seq).await {
+                                Ok(rtt) => {
+                                    res = Ok((tgt.clone(), rtt));
+                                    break;
                                 }
-                            } else {
-                                qw.status = "failing".into();
-                                qw.message = format!("Probe failed ({qw_fail_streak}/{}): {err}", qw_failures);
-                                if qw_fail_streak >= qw_failures {
-                                    qw_retries += 1;
-                                    qw.retry = qw_retries;
-                                    qw.status = "recovering".into();
-                                    qw.message = format!("Triggering recovery attempt {qw_retries}/{}", qw_max_retries);
-                                    drop(qw);
-                                    let rec_cfg = st_icmp.settings.read().await.clone();
-                                    if !trigger_quecwatch_recovery(&st_icmp, &rec_cfg, qw_retries).await {
-                                        // Deferred while carrying failover traffic: Route10's
-                                        // own watchdog owns recovery; do not burn a retry.
-                                        qw_retries -= 1;
-                                        let mut qw = st_icmp.quecwatch.write().await;
-                                        qw.retry = qw_retries;
+                                Err(e) => {
+                                    res = Err(format!("{tgt}: {e}"));
+                                }
+                            }
+                        }
+                        // Recheck SIM, target, enablement, interval, latency settings,
+                        // IP family scope, and recovery policy immediately at publication.
+                        let own_after = current_own_link(&st_icmp).await;
+                        let published_policy = ProbePolicySnapshot::try_capture(&st_icmp, own_after);
+                        if let Some(ref cur_policy) = published_policy
+                            && cur_policy.key == measured.key
+                            && cur_policy.key.policy.qw_enabled
+                        {
+                            let scoped = qw_streaks.get_mut(&measured.key);
+                            match res {
+                                Ok((hit_target, rtt)) => {
+                                    scoped.fail_streak = 0;
+                                    scoped.retries = 0;
+                                    scoped.cooldown_tries = 0;
+                                    scoped.last_cooldown_try = None;
+                                    let rtt_u64 = rtt.round() as u64;
+                                    if cur_policy.key.policy.qw_high_latency
+                                        && rtt_u64 > cur_policy.key.policy.qw_latency_ceiling
+                                    {
+                                        scoped.high_lat_streak += 1;
+                                    } else {
+                                        scoped.high_lat_streak = 0;
+                                    }
+                                    let high_lat = scoped.high_lat_streak > 0;
+                                    let mut qw = st_icmp.quecwatch.write().await;
+                                    qw.status = if high_lat { "degraded".into() } else { "healthy".into() };
+                                    qw.message = format!("ICMP reachability OK via {hit_target} ({rtt_u64} ms)");
+                                    qw.current_latency = rtt_u64;
+                                    qw.retry = 0;
+                                    qw.timestamp = now_wall;
+                                }
+                                Err(err) => {
+                                    scoped.fail_streak += 1;
+                                    let max_retries = cur_policy.key.policy.qw_max_retries;
+                                    let threshold = cur_policy.key.policy.qw_failures;
+                                    let fail_streak = scoped.fail_streak;
+                                    let retries = scoped.retries;
+                                    let mut qw = st_icmp.quecwatch.write().await;
+                                    qw.current_latency = 0;
+                                    qw.timestamp = now_wall;
+                                    if retries >= max_retries {
+                                        qw.status = "cooldown".into();
+                                        let anchor = *scoped.last_cooldown_try.get_or_insert(now_inst);
+                                        if now_inst.saturating_duration_since(anchor)
+                                            >= Duration::from_secs(LINKWATCH_COOLDOWN_SECS)
+                                        {
+                                            scoped.last_cooldown_try = Some(now_inst);
+                                            scoped.cooldown_tries = scoped.cooldown_tries.saturating_add(1);
+                                            let cd_attempt = retries.saturating_add(scoped.cooldown_tries);
+                                            qw.message = format!(
+                                                "Cooldown recovery retry (every 15m after {} retries): {err}",
+                                                max_retries
+                                            );
+                                            drop(qw);
+                                            let rec_cfg = st_icmp.settings.read().await.clone();
+                                            if !trigger_quecwatch_recovery_for_policy(
+                                                &st_icmp,
+                                                &rec_cfg,
+                                                cd_attempt,
+                                                &measured,
+                                            )
+                                            .await
+                                            {
+                                                qw_streaks.get_mut(&measured.key).cooldown_tries -= 1;
+                                            }
+                                            qw_streaks.get_mut(&measured.key).fail_streak = 0;
+                                        } else {
+                                            let rem = LINKWATCH_COOLDOWN_SECS.saturating_sub(
+                                                now_inst.saturating_duration_since(anchor).as_secs(),
+                                            );
+                                            qw.message = format!("Max retries reached; next cooldown retry in {rem}s ({err})");
+                                        }
+                                    } else {
                                         qw.status = "failing".into();
-                                        qw.message = "Recovery deferred: carrying failover traffic (Route10 handles recovery)".into();
-                                    } else if qw_retries >= qw_max_retries {
-                                        last_qw_cooldown_try = Some(Instant::now());
+                                        qw.message = format!("Probe failed ({fail_streak}/{}): {err}", threshold);
+                                        if fail_streak >= threshold {
+                                            scoped.retries += 1;
+                                            let cur_retry = scoped.retries;
+                                            qw.retry = cur_retry;
+                                            qw.status = "recovering".into();
+                                            qw.message = format!("Triggering recovery attempt {cur_retry}/{}", max_retries);
+                                            drop(qw);
+                                            let rec_cfg = st_icmp.settings.read().await.clone();
+                                            if !trigger_quecwatch_recovery_for_policy(
+                                                &st_icmp,
+                                                &rec_cfg,
+                                                cur_retry,
+                                                &measured,
+                                            )
+                                            .await
+                                            {
+                                                let sc = qw_streaks.get_mut(&measured.key);
+                                                sc.retries = sc.retries.saturating_sub(1);
+                                                let mut qw = st_icmp.quecwatch.write().await;
+                                                qw.retry = sc.retries;
+                                                qw.status = "failing".into();
+                                                qw.message = "Recovery deferred: carrying failover traffic or policy changed".into();
+                                            } else if cur_retry >= max_retries {
+                                                qw_streaks.get_mut(&measured.key).last_cooldown_try = Some(Instant::now());
+                                            }
+                                            qw_streaks.get_mut(&measured.key).fail_streak = 0;
+                                        }
                                     }
-                                    qw_fail_streak = 0;
                                 }
                             }
+                        } else {
+                            st_icmp.push_daemon_log(
+                                "LinkWatch: discarded stale probe result after policy/SIM/IP-scope change or lock contention without resetting retry budget",
+                            );
                         }
+                    } else {
+                        st_icmp.push_daemon_log(
+                            "LinkWatch: skipped probe publication on lock contention without resetting retry budget",
+                        );
                     }
                 }
             }

@@ -259,12 +259,39 @@ pub fn slice_rmnet_iface(mux_id: u8) -> String {
     format!("rmnet_data{}", mux_id.saturating_sub(1))
 }
 
-pub fn load_slices_config() -> PdnSlicesConfig {
+pub const SLICES_FIREWALL_PENDING_PATH: &str = "/etc/cellcore/slices-firewall.pending";
+
+pub fn slices_firewall_pending() -> bool {
+    Path::new(&crate::paths::p(SLICES_FIREWALL_PENDING_PATH)).exists()
+}
+
+pub fn load_slices_config_checked() -> Result<PdnSlicesConfig, String> {
     let path = crate::paths::p(SLICES_CONFIG_PATH);
-    fs::read_to_string(&path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<PdnSlicesConfig>(&raw).ok())
-        .unwrap_or_default()
+    let raw = match fs::read_to_string(&path) {
+        Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PdnSlicesConfig::default());
+        }
+        Err(e) => return Err(format!("read {path}: {e}")),
+    };
+    let val: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("parse {path}: {e}"))?;
+    let Some(obj) = val.as_object() else {
+        return Err(format!("{path} must be a JSON object"));
+    };
+    if let Some(arr) = obj.get("slices") {
+        let Some(items) = arr.as_array() else {
+            return Err(format!("{path} `slices` field must be an array"));
+        };
+        if !items.iter().all(|v| v.is_object()) {
+            return Err(format!("{path} slice entries must be JSON objects"));
+        }
+    }
+    serde_json::from_value::<PdnSlicesConfig>(val).map_err(|e| format!("decode {path}: {e}"))
+}
+
+pub fn load_slices_config() -> PdnSlicesConfig {
+    load_slices_config_checked().unwrap_or_default()
 }
 
 pub fn save_slices_config(cfg: &PdnSlicesConfig) -> Result<(), String> {
@@ -963,12 +990,8 @@ async fn bring_up(a: &AppliedSlice, ep_type: u32, ep_iface_id: u32) -> (bool, Pd
     (true, status)
 }
 
-/// Reconcile Multi-PDN VLAN links, FIB policy rules, secondary QMI WDS bearers,
-/// and dedicated per-slice routing tables (`260..=263`) against `cfg`. Slices that run are not
-/// touched.
-pub async fn reconcile_slices(cfg: &PdnSlicesConfig) -> Result<Vec<PdnSliceRuntime>, String> {
+async fn reconcile_slices_locked(cfg: &PdnSlicesConfig) -> Result<Vec<PdnSliceRuntime>, String> {
     validate_slices_config(cfg)?;
-    let _one = RECONCILE.lock().await;
     let main = crate::dataplane::load_config();
     let wanted: Vec<(AppliedSlice, Option<String>)> = cfg
         .slices
@@ -1016,10 +1039,24 @@ pub async fn reconcile_slices(cfg: &PdnSlicesConfig) -> Result<Vec<PdnSliceRunti
     Ok(with_live_figures(statuses))
 }
 
+/// Reconcile Multi-PDN VLAN links, FIB policy rules, secondary QMI WDS bearers,
+/// and dedicated per-slice routing tables (`260..=263`) against `cfg`. Slices that run are not
+/// touched.
+#[allow(dead_code)]
+pub async fn reconcile_slices(cfg: &PdnSlicesConfig) -> Result<Vec<PdnSliceRuntime>, String> {
+    validate_slices_config(cfg)?;
+    let _one = RECONCILE.lock().await;
+    reconcile_slices_locked(cfg).await
+}
+
 /// Reconcile slices from `/etc/cellcore/slices.json` on startup or CLI invocation.
 pub async fn reconcile_from_disk() -> Result<Vec<PdnSliceRuntime>, String> {
-    let cfg = load_slices_config();
-    reconcile_slices(&cfg).await
+    let _one = RECONCILE.lock().await;
+    if slices_firewall_pending() {
+        return Err("slices firewall apply is pending (/etc/cellcore/slices-firewall.pending); refusing to apply slices".into());
+    }
+    let cfg = load_slices_config_checked()?;
+    reconcile_slices_locked(&cfg).await
 }
 
 const CHECK_EVERY: Duration = Duration::from_secs(30);
@@ -1033,7 +1070,18 @@ fn next_check(failures: u32) -> Duration {
 pub async fn keep_running(state: crate::state::AppState) {
     let mut failures = 0;
     loop {
-        let cfg = load_slices_config();
+        if slices_firewall_pending() {
+            let _ = tokio::time::timeout(next_check(failures + 1), CHANGED.notified()).await;
+            continue;
+        }
+        let cfg = match load_slices_config_checked() {
+            Ok(c) => c,
+            Err(e) => {
+                state.push_daemon_log(format!("multipdn: {e}; keeping existing slice state"));
+                let _ = tokio::time::timeout(next_check(failures + 1), CHANGED.notified()).await;
+                continue;
+            }
+        };
         let on: Vec<AppliedSlice> =
             cfg.slices.iter().enumerate().filter(|(_, s)| s.enabled).map(|(i, s)| AppliedSlice::wanted(i, s)).collect();
         if on.is_empty() {
@@ -1050,7 +1098,17 @@ pub async fn keep_running(state: crate::state::AppState) {
         if down.is_empty() {
             failures = 0;
         } else {
-            let now = reconcile_slices(&cfg).await.unwrap_or_default();
+            let now = {
+                let _one = RECONCILE.lock().await;
+                if slices_firewall_pending() {
+                    Vec::new()
+                } else {
+                    match load_slices_config_checked() {
+                        Ok(fresh) => reconcile_slices_locked(&fresh).await.unwrap_or_default(),
+                        Err(_) => Vec::new(),
+                    }
+                }
+            };
             let back: Vec<&str> =
                 now.iter().filter(|r| r.active && down.contains(&r.id)).map(|r| r.id.as_str()).collect();
             if !back.is_empty() {
@@ -1086,13 +1144,32 @@ pub fn current_runtime() -> Vec<PdnSliceRuntime> {
 }
 
 /// Save new slices and put them in place, together with the firewall rules they need.
+/// Enforces `admin save -> firewall -> reconcile` under `RECONCILE`, writing
+/// `/etc/cellcore/slices-firewall.pending` before saving changed slices and clearing
+/// it only after firewall apply succeeds.
 pub async fn store_and_apply(cfg: &PdnSlicesConfig) -> Result<Vec<PdnSliceRuntime>, String> {
+    validate_slices_config(cfg)?;
+    let _one = RECONCILE.lock().await;
     let before = configured_links();
-    save_slices_config(cfg)?;
-    if links_of(cfg) != before {
-        super::firewall_nft::reapply_live_firewall().await.map_err(|e| format!("saved, but the firewall refused: {e}"))?;
+    let changed_links = links_of(cfg) != before;
+    let need_fw = changed_links || slices_firewall_pending();
+    if changed_links {
+        let pending_path = crate::paths::p(SLICES_FIREWALL_PENDING_PATH);
+        atomic_write(Path::new(&pending_path), b"1\n", 0o600)?;
     }
-    reconcile_slices(cfg).await
+    save_slices_config(cfg)?;
+    if need_fw {
+        super::firewall_nft::reapply_live_firewall()
+            .await
+            .map_err(|e| format!("saved, but the firewall refused: {e}"))?;
+        let pending_path = crate::paths::p(SLICES_FIREWALL_PENDING_PATH);
+        match fs::remove_file(&pending_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("clear slices firewall pending marker: {e}")),
+        }
+    }
+    reconcile_slices_locked(cfg).await
 }
 
 /// CLI / diagnostics status summary.
@@ -1128,6 +1205,17 @@ pub async fn put_slices(
     State(ctx): State<HttpCtx>,
     Json(body): Json<serde_json::Value>,
 ) -> Response {
+    let Some(obj) = body.as_object() else {
+        return bad("slices config must be a JSON object");
+    };
+    if let Some(arr) = obj.get("slices") {
+        let Some(items) = arr.as_array() else {
+            return bad("`slices` must be an array");
+        };
+        if !items.iter().all(|v| v.is_object()) {
+            return bad("each slice entry must be a JSON object");
+        }
+    }
     let cfg: PdnSlicesConfig = match crate::admin::whole_config::<PdnSlicesConfig, _>(&body, &[]) {
         Ok(c) => c,
         Err(e) => return bad(e),
@@ -1154,14 +1242,24 @@ pub async fn put_slices(
 pub async fn upsert_slice(
     State(ctx): State<HttpCtx>,
     AxumPath(id): AxumPath<String>,
-    Json(mut slice): Json<PdnSliceConfig>,
+    Json(body): Json<serde_json::Value>,
 ) -> Response {
+    if !body.is_object() {
+        return bad("slice payload must be a JSON object");
+    }
+    let mut slice: PdnSliceConfig = match serde_json::from_value(body) {
+        Ok(s) => s,
+        Err(e) => return bad(format!("invalid slice JSON: {e}")),
+    };
     slice.id = id;
     if let Err(e) = validate_slice(&slice) {
         return bad(e);
     }
     let _g = mutate_lock().await;
-    let mut cfg = load_slices_config();
+    let mut cfg = match load_slices_config_checked() {
+        Ok(c) => c,
+        Err(e) => return server(e),
+    };
     if let Some(slot) = cfg.slices.iter_mut().find(|s| s.id == slice.id) {
         *slot = slice.clone();
     } else {
@@ -1201,7 +1299,10 @@ pub async fn delete_slice(
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     let _g = mutate_lock().await;
-    let mut cfg = load_slices_config();
+    let mut cfg = match load_slices_config_checked() {
+        Ok(c) => c,
+        Err(e) => return server(e),
+    };
     let before = cfg.slices.len();
     cfg.slices.retain(|s| s.id != id);
     if cfg.slices.len() == before {

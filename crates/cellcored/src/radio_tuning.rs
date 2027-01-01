@@ -29,13 +29,10 @@ const MAX_NR_ARFCN: u32 = 3_279_165;
 /// 30 s PHY polls never hammer slow `at_fwd`.
 static SFE_AT_CACHE: AtomicI8 = AtomicI8::new(-1);
 
-/// Process-global cache of the active `AT+QNWCFG="nr5g_earfcn_lock"` frequency lock list
-/// so cell-lock dead-man's-switch, scheduler, and keep-or-revert trials detect and restore
-/// `nr_arfcn`-only frequency locks without polling `/dev/smd11` on every tick.
-static SAVED_NR_ARFCN_LOCK: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-
-pub(crate) fn set_cached_nr_arfcn_lock(list: Vec<String>) {
-    *SAVED_NR_ARFCN_LOCK.lock().unwrap_or_else(|e| e.into_inner()) = list;
+pub(crate) fn set_cached_nr_arfcn_lock(app: &crate::state::AppState, list: Vec<String>) {
+    *app.saved_nr_arfcn_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = list;
 }
 
 /// Store the channel lock the owner wants (empty: none), so a release by the schedule or the
@@ -65,7 +62,7 @@ pub(crate) async fn cached_nr_arfcn_lock(app: &crate::state::AppState) -> Vec<St
     {
         return tuning.nr5g_earfcn_lock.clone();
     }
-    SAVED_NR_ARFCN_LOCK
+    app.saved_nr_arfcn_lock
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone()
@@ -86,7 +83,7 @@ pub(crate) async fn read_live_nr_arfcn_lock(app: &crate::state::AppState) -> Opt
         .ok()
         .filter(|r| r.ok)?;
     let list = parse_arfcn_list(&r.body, "nr5g_earfcn_lock");
-    set_cached_nr_arfcn_lock(list.clone());
+    set_cached_nr_arfcn_lock(app, list.clone());
     Some(list)
 }
 
@@ -101,7 +98,7 @@ pub(crate) async fn write_nr_arfcn_lock(
     match app.smd.exec(&cmd, prio, WRITE_TIMEOUT).await {
         Ok(r) if r.ok => {
             let canonical = arfcn_pairs(&val);
-            set_cached_nr_arfcn_lock(canonical);
+            set_cached_nr_arfcn_lock(app, canonical);
             Ok(())
         }
         Ok(r) => {
@@ -115,7 +112,7 @@ pub(crate) async fn write_nr_arfcn_lock(
                     .filter(|q| q.ok)
                     .is_some_and(|q| parse_arfcn_list(&q.body, "nr5g_earfcn_lock").is_empty());
             if already_cleared {
-                set_cached_nr_arfcn_lock(Vec::new());
+                set_cached_nr_arfcn_lock(app, Vec::new());
                 Ok(())
             } else {
                 Err(format!("nr5g_earfcn_lock rejected by modem: {}", r.body.trim()))
@@ -784,20 +781,9 @@ pub(crate) fn parse_event_a3(body: &str) -> (Option<bool>, Option<i8>) {
     (enabled, offset)
 }
 
-/// Parse `+QUIMSLOT: <slot>` (1 or 2).
+/// Parse `+QUIMSLOT: <slot>` (1 or 2) using the unified strict parser.
 pub(crate) fn parse_quimslot(body: &str) -> Option<u8> {
-    for line in body.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("+QUIMSLOT:") {
-            let tok = rest.trim().split(',').next()?.trim().trim_matches('"');
-            if let Ok(slot) = tok.parse::<u8>()
-                && (1..=2).contains(&slot)
-            {
-                return Some(slot);
-            }
-        }
-    }
-    None
+    crate::telemetry::parse_quimslot_reply(body).and_then(|s| u8::try_from(s).ok())
 }
 
 /// Parse `+QSIMDET: <enable>,<insert_level>`.
@@ -1924,7 +1910,7 @@ pub async fn read_tuning_snapshot(app: &crate::state::AppState) -> Result<(Radio
         }
     }
     let (tuning, mut phy) = parse_snapshot(&bodies);
-    set_cached_nr_arfcn_lock(tuning.nr5g_earfcn_lock.clone());
+    set_cached_nr_arfcn_lock(app, tuning.nr5g_earfcn_lock.clone());
     let registered = {
         let m = app.modem.read().await;
         m.identity.cfun == 1 && crate::telemetry::is_modem_registered(m.serving.as_ref())
@@ -2258,12 +2244,15 @@ async fn apply_tuning_patch_ext(
     let validated = validate_patch(&req).map_err(|e| (StatusCode::BAD_REQUEST, e, Vec::new()))?;
     let next_earfcn_lock = validated.earfcn_lock.as_deref().map(arfcn_pairs);
 
+    let _op_lease = crate::handlers::acquire_operator_radio_lease(app)
+        .await
+        .map_err(|e| (StatusCode::CONFLICT, e, Vec::new()))?;
     let _radio = crate::radio::lock(app).await;
     let writes = tuning_writes(app, &req, validated).await;
     let mut applied = exec_tuning_writes(app, writes).await?;
     if let Some(list) = next_earfcn_lock {
         remember_nr_arfcn_lock(app, &list).await;
-        set_cached_nr_arfcn_lock(list);
+        set_cached_nr_arfcn_lock(app, list);
     }
 
     if sar_backoff_lock_zero == Some(true) {
@@ -2558,7 +2547,7 @@ pub(crate) async fn revert_tuning(
     };
     if let Some(list) = next_earfcn_lock {
         remember_nr_arfcn_lock(app, &list).await;
-        set_cached_nr_arfcn_lock(list);
+        set_cached_nr_arfcn_lock(app, list);
     }
     *app.tuning_cache.write().await = None;
     if cycle && let Err(e) = radio_cycle(app).await {
@@ -2592,6 +2581,10 @@ async fn apply_tuning_trial(app: &crate::state::AppState, req: RadioTuningPatch,
     let requested = match canonical_map(&req) {
         Ok(m) => m,
         Err(e) => return bad(e),
+    };
+    let _op_lease = match crate::handlers::acquire_operator_radio_lease(app).await {
+        Ok(l) => l,
+        Err(e) => return conflict(e),
     };
     let radio = crate::radio::lock(app).await;
     if let Err(e) = crate::revert::refuse_while_pending(app, Some(secs), TrialKind::Tuning) {
@@ -2652,8 +2645,10 @@ async fn apply_tuning_trial(app: &crate::state::AppState, req: RadioTuningPatch,
     let prepared = match crate::revert::prepare(app, &["tuning"], secs, parts(trial.clone(), Vec::new(), String::new())).await {
         Ok(()) => true,
         Err(e) => {
-            app.push_daemon_log(format!("Pending revert could not be stored before the tuning change ({e}); it is not protected against a daemon restart"));
-            false
+            app.push_daemon_log(format!(
+                "Refusing tuning trial because rollback record could not be stored ({e})"
+            ));
+            return crate::handlers::rollback_storage_507();
         }
     };
     let next_earfcn_lock = validated.earfcn_lock.as_deref().map(arfcn_pairs);
@@ -2662,7 +2657,7 @@ async fn apply_tuning_trial(app: &crate::state::AppState, req: RadioTuningPatch,
         Ok(w) => {
             if let Some(list) = next_earfcn_lock {
                 remember_nr_arfcn_lock(app, &list).await;
-                set_cached_nr_arfcn_lock(list);
+                set_cached_nr_arfcn_lock(app, list);
             }
             w
         }

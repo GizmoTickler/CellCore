@@ -523,6 +523,17 @@ pub async fn lock_bounded(app: &AppState, max_wait: std::time::Duration) -> Opti
     tokio::time::timeout(max_wait, app.radio_lock.lock()).await.ok()
 }
 
+/// Acquire an owned radio lock guard suitable for moving into a detached worker
+/// task, waiting at most `max_wait` (`None` if timed out).
+pub async fn lock_bounded_owned(
+    app: &AppState,
+    max_wait: std::time::Duration,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    tokio::time::timeout(max_wait, std::sync::Arc::clone(&app.radio_lock).lock_owned())
+        .await
+        .ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

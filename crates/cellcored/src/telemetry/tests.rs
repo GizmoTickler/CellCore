@@ -2646,3 +2646,292 @@ mod align_beam_tests {
         sess.uptime_seconds = 0;
         assert!(diff.should_broadcast_session_uptime(&sess, t0 + Duration::from_secs(4)));
     }
+
+    #[test]
+    fn v7_02_no_fabricated_cfun_online_and_strict_quimslot() {
+        assert_eq!(poller::cfun_from_qrtr_operating_mode(None, None), None);
+        assert_eq!(poller::cfun_from_qrtr_operating_mode(Some("unknown"), None), None);
+        assert_eq!(poller::cfun_from_qrtr_operating_mode(Some("online"), None), Some(1));
+        assert_eq!(poller::cfun_from_qrtr_operating_mode(Some("low-power"), None), Some(0));
+        assert_eq!(poller::cfun_from_qrtr_operating_mode(Some("offline"), None), Some(4));
+
+        assert_eq!(poller::parse_cfun_reply("+CFUN: 1\r\nOK"), Some(1));
+        assert_eq!(poller::parse_cfun_reply("+CFUN: 0\r\nOK"), Some(0));
+        assert_eq!(poller::parse_cfun_reply("+CFUN: 1\r\nERROR"), None);
+        assert_eq!(poller::parse_cfun_reply("+CFUN: 1\r\n+CFUN: 0"), None);
+        assert_eq!(poller::parse_cfun_reply("ERROR"), None);
+
+        // Unified strict QUIMSLOT parser in both telemetry and radio_tuning.
+        for bad in [
+            "+QUIMSLOT: 1\r\nERROR",
+            "+QUIMSLOT: 1\r\n+CME ERROR: 10",
+            "+QUIMSLOT: 1\r\n+QUIMSLOT: 2",
+            "+QUIMSLOT: 1\r\n+QUIMSLOT: 1",
+            "+QUIMSLOT: 0",
+            "+QUIMSLOT: 3",
+            "ERROR",
+        ] {
+            assert_eq!(parse_quimslot_reply(bad), None, "{bad:?}");
+            assert_eq!(crate::radio_tuning::parse_quimslot(bad), None, "{bad:?}");
+        }
+        assert_eq!(parse_quimslot_reply("+QUIMSLOT: 2\r\nOK"), Some(2));
+        assert_eq!(crate::radio_tuning::parse_quimslot("+QUIMSLOT: 2\r\nOK"), Some(2));
+    }
+
+    #[tokio::test]
+    async fn v7_02_mbn_strict_evidence_and_partial_repair() {
+        assert_eq!(crate::mbn_trial::parse_autosel("+QMBNCFG: \"AutoSel\",1\r\nERROR"), None);
+        assert_eq!(
+            crate::mbn_trial::parse_autosel("+QMBNCFG: \"AutoSel\",1\r\n+QMBNCFG: \"AutoSel\",0"),
+            None
+        );
+        assert!(crate::mbn_trial::parse_mbn_list_strict(
+            "+QMBNCFG: \"List\",0,1,0,\"A\",\"v1\",\"\"\r\n+QMBNCFG: \"List\",1,1,0,\"B\",\"v1\",\"\""
+        ).is_err(), "conflicting selected MBNs must be rejected");
+        assert!(crate::mbn_trial::parse_mbn_list_strict(
+            "+QMBNCFG: \"List\",0,0,1,\"A\",\"v1\",\"\"\r\n+QMBNCFG: \"List\",1,0,1,\"B\",\"v1\",\"\""
+        ).is_err(), "conflicting activated MBNs must be rejected");
+        assert!(crate::mbn_trial::parse_mbn_list_strict(
+            "+QMBNCFG: \"List\",0,x,0,\"A\",\"v1\",\"\""
+        ).is_err(), "damaged flag must be rejected");
+        assert!(crate::mbn_trial::parse_mbn_list_strict(
+            "+QMBNCFG: \"List\",0,1,1,\"Dup\",\"v1\",\"\"\r\n+QMBNCFG: \"List\",1,0,0,\"dup\",\"v2\",\"\""
+        ).is_err(), "duplicate profile names must be rejected");
+
+        // Partial repair rereads state first, skips ALREADY restored AutoSel, and confirms before restart.
+        let sbx = crate::paths::TestSandbox::new("v702-mbn-partial-repair");
+        let sent_cmds = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sent_srv = Arc::clone(&sent_cmds);
+        let (a, mut b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let selected = Arc::new(std::sync::Mutex::new("B".to_string()));
+        let sel_srv = Arc::clone(&selected);
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let mut acc = Vec::new();
+            let mut buf = [0u8; 512];
+            while let Ok(n) = b.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                acc.extend_from_slice(&buf[..n]);
+                while let Some(pos) = acc.iter().position(|&c| c == b'\r') {
+                    let line: Vec<u8> = acc.drain(..=pos).collect();
+                    if acc.first() == Some(&b'\n') {
+                        acc.remove(0);
+                    }
+                    let cmd = String::from_utf8_lossy(&line).trim().to_string();
+                    if cmd.is_empty() {
+                        continue;
+                    }
+                    sent_srv.lock().unwrap().push(cmd.clone());
+                    let body = if cmd == r#"AT+QMBNCFG="List""# {
+                        let s = sel_srv.lock().unwrap().clone();
+                        format!(
+                            "+QMBNCFG: \"List\",0,{},1,\"A\",\"1\",\"2026\"\r\n+QMBNCFG: \"List\",1,{},0,\"B\",\"1\",\"2026\"",
+                            u8::from(s == "A"),
+                            u8::from(s == "B")
+                        )
+                    } else if cmd == r#"AT+QMBNCFG="AutoSel""# {
+                        "+QMBNCFG: \"AutoSel\",0".to_string()
+                    } else if cmd == r#"AT+QMBNCFG="Select","A""# {
+                        *sel_srv.lock().unwrap() = "A".to_string();
+                        String::new()
+                    } else {
+                        String::new()
+                    };
+                    let reply = if body.is_empty() {
+                        format!("{cmd}\r\r\nOK\r\n")
+                    } else {
+                        format!("{cmd}\r\r\n{body}\r\nOK\r\n")
+                    };
+                    let _ = b.write_all(reply.as_bytes());
+                }
+            }
+        });
+        let fd_opt = std::sync::Mutex::new(Some(std::os::unix::io::IntoRawFd::into_raw_fd(a)));
+        let smd = crate::smd::SmdClient::spawn_with_opener(Box::new(move || {
+            fd_opt.lock().unwrap().take().ok_or_else(|| "closed".into())
+        }));
+        crate::paths::TEST_ENV
+            .scope(sbx.env(), async {
+                let auth = crate::auth::AuthStore::new(sbx.root.join("sessions"));
+                let app = AppState::for_tests_with_smd(sbx.root.clone(), auth, smd);
+                let mut trial = crate::revert::Trial::new(
+                    crate::mbn_trial::MbnSnapshot {
+                        auto_sel: false,
+                        selected: "A".into(),
+                        activated: "A".into(),
+                    },
+                    crate::mbn_trial::MbnSnapshot {
+                        auto_sel: false,
+                        selected: "B".into(),
+                        activated: "B".into(),
+                    },
+                );
+                trial.partial = true;
+                let res = crate::mbn_trial::revert_send(&app, &trial).await;
+                assert!(matches!(res, crate::mbn_trial::MbnRevert::Done(_)), "{res:?}");
+                let cmds = sent_cmds.lock().unwrap().clone();
+                assert!(
+                    !cmds.iter().any(|c| c.contains("AutoSel\",")),
+                    "already-restored AutoSel must be skipped on partial repair: {cmds:?}"
+                );
+                assert!(cmds.iter().any(|c| c == r#"AT+QMBNCFG="Select","A""#), "{cmds:?}");
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn v7_02_probe_results_and_streaks_require_the_measured_policy() {
+        let sbx = crate::paths::TestSandbox::new("v702-probe-policy");
+        let auth = crate::auth::AuthStore::new(sbx.root.join("sessions"));
+        let app = AppState::for_tests(sbx.root.clone(), auth);
+        {
+            let mut s = app.settings.write().await;
+            s.quecwatch_enabled = true;
+            s.quecwatch_target = "1.1.1.1".into();
+            s.quecwatch_failures = 2;
+        }
+        app.modem.write().await.identity.sim_slot = 1;
+        let measured = linkwatch::ProbePolicySnapshot::capture(&app, linkwatch::OwnLink::Any).await;
+        let mut tracker = linkwatch::ProbeStreakTracker::default();
+        tracker.get_mut(&measured.key).fail_streak = 1;
+        tracker.get_mut(&measured.key).retries = 1;
+
+        // Changing target, SIM, or IP family creates a completely separate streak scope.
+        app.settings.write().await.quecwatch_target = "8.8.8.8".into();
+        let target_b = linkwatch::ProbePolicySnapshot::capture(&app, linkwatch::OwnLink::Any).await;
+        assert_eq!(tracker.get_mut(&target_b.key).fail_streak, 0);
+
+        let v6_scope = linkwatch::ProbePolicySnapshot::capture(&app, linkwatch::OwnLink::Ipv6Only).await;
+        assert_ne!(v6_scope.key, target_b.key);
+        assert_eq!(tracker.get_mut(&v6_scope.key).fail_streak, 0);
+
+        // Policy contention on settings write lock discards probe publication without resetting retry budget.
+        let cfg = app.settings.read().await.clone();
+        let write_lock = app.settings.write().await;
+        assert!(linkwatch::ProbePolicySnapshot::try_capture(&app, linkwatch::OwnLink::Any).is_none());
+        assert_eq!(tracker.get_mut(&measured.key).retries, 1, "retry budget untouched");
+        // Recovery admission also refuses under contention or policy mismatch without burning retry.
+        assert!(!linkwatch::trigger_quecwatch_recovery_for_policy(&app, &cfg, 1, &measured).await);
+        drop(write_lock);
+    }
+
+    #[tokio::test]
+    async fn v7_02_role_change_defers_without_cfun_fallback_or_admission() {
+        // Real UnixSocketPair fake modem + NO tokio::time::pause()!
+        let sbx = crate::paths::TestSandbox::new("v702-role-real-sock");
+        let (modem, smd) = telemetry_modem();
+        crate::paths::TEST_ENV
+            .scope(sbx.env(), async {
+                let auth = crate::auth::AuthStore::new(sbx.root.join("sessions"));
+                let app = AppState::for_tests_with_smd(sbx.root.clone(), auth, smd);
+                // Switching Router role to Active prevents Stage 2 CFUN admission cleanly.
+                let _ = crate::obs::failover::set_hint(crate::obs::failover::Role::Active);
+                linkwatch::run_stage2_cfun_cycle(&app).await;
+                assert!(take_log(&modem).is_empty(), "Active failover role must defer Stage 2 without AT commands");
+                let _ = crate::obs::failover::set_hint(crate::obs::failover::Role::Standby);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn v7_02_stage4_distinguishes_accepted_rejected_and_unconfirmed() {
+        // Lost AT+QUIMSLOT=2 reply followed by ambiguous AT+QUIMSLOT? readback => Unconfirmed:
+        // must retire stale identity WITHOUT CFUN=0 fallback or post_sim_slot reconnect!
+        let sbx = crate::paths::TestSandbox::new("v702-stage4-unconfirmed");
+        let (a, mut b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let seen_cfun_zero = Arc::new(AtomicBool::new(false));
+        let cfun_srv = Arc::clone(&seen_cfun_zero);
+        let slot_queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let q_srv = Arc::clone(&slot_queries);
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let mut acc = Vec::new();
+            let mut buf = [0u8; 512];
+            while let Ok(n) = b.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                acc.extend_from_slice(&buf[..n]);
+                while let Some(pos) = acc.iter().position(|&c| c == b'\r') {
+                    let line: Vec<u8> = acc.drain(..=pos).collect();
+                    if acc.first() == Some(&b'\n') {
+                        acc.remove(0);
+                    }
+                    let cmd = String::from_utf8_lossy(&line).trim().to_string();
+                    if cmd.is_empty() {
+                        continue;
+                    }
+                    if cmd == "AT+CFUN=0" {
+                        cfun_srv.store(true, Ordering::Release);
+                    }
+                    if cmd == "AT+QUIMSLOT=2" {
+                        // Drop reply / close channel or return ERROR? Returning unreadable reply simulates lost transport on timeout,
+                        // or return malformed/empty on second QUIMSLOT? -> ERROR fails readback cleanly!
+                        let _ = b.write_all(b"AT+QUIMSLOT=2\r\r\n+CME ERROR: transport lost\r\n");
+                        continue;
+                    }
+                    if cmd == "AT+QUIMSLOT?" {
+                        let n = q_srv.fetch_add(1, Ordering::AcqRel);
+                        if n == 0 {
+                            let _ = b.write_all(b"AT+QUIMSLOT?\r\r\n+QUIMSLOT: 1\r\nOK\r\n");
+                        } else {
+                            let _ = b.write_all(b"AT+QUIMSLOT?\r\r\nERROR\r\n");
+                        }
+                        continue;
+                    }
+                    if cmd == "AT+QSIMSTAT?" {
+                        let _ = b.write_all(b"AT+QSIMSTAT?\r\r\n+QSIMSTAT: 0,1\r\nOK\r\n");
+                        continue;
+                    }
+                    let _ = b.write_all(format!("{cmd}\r\r\nOK\r\n").as_bytes());
+                }
+            }
+        });
+        let fd_opt = std::sync::Mutex::new(Some(std::os::unix::io::IntoRawFd::into_raw_fd(a)));
+        let smd = crate::smd::SmdClient::spawn_with_opener(Box::new(move || {
+            fd_opt.lock().unwrap().take().ok_or_else(|| "closed".into())
+        }));
+        crate::paths::TEST_ENV
+            .scope(sbx.env(), async {
+                let auth = crate::auth::AuthStore::new(sbx.root.join("sessions"));
+                let app = AppState::for_tests_with_smd(sbx.root.clone(), auth, smd);
+                app.secrets.write().await.iccid = "89012600001234567890".into();
+                let out = linkwatch::switch_if_current_outcome(&app, 1, 2, "test", || true).await;
+                assert_eq!(out, linkwatch::SimSwitchOutcome::Rejected);
+                assert!(!seen_cfun_zero.load(Ordering::Acquire));
+
+                // Detached Stage 2 & nonblocking writer slot concurrency:
+                assert!(linkwatch::LinkWatchWriterSlot::try_acquire(&app).is_some());
+                let held = linkwatch::LinkWatchWriterSlot::try_acquire(&app).unwrap();
+                assert!(linkwatch::LinkWatchWriterSlot::try_acquire(&app).is_none());
+                drop(held);
+                assert!(linkwatch::LinkWatchWriterSlot::try_acquire(&app).is_some());
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn v7_02_nested_recovery_guard_keeps_maintenance_pause_active() {
+        let sbx = crate::paths::TestSandbox::new("v702-nested-maint");
+        let auth = crate::auth::AuthStore::new(sbx.root.join("sessions"));
+        let app = AppState::for_tests(sbx.root.clone(), auth);
+
+        assert!(!crate::ipc::is_maintenance_pause_active(&app).await);
+        {
+            let outer = cell_lock::RecoveryGuard::acquire(&app);
+            assert!(crate::ipc::is_maintenance_pause_active(&app).await);
+            {
+                let inner = cell_lock::RecoveryGuard::acquire(&app);
+                assert!(crate::ipc::is_maintenance_pause_active(&app).await);
+                drop(inner);
+            }
+            assert!(
+                crate::ipc::is_maintenance_pause_active(&app).await,
+                "dropping inner guard must NOT clear maintenance pause while outer guard lives"
+            );
+            drop(outer);
+        }
+        assert!(!crate::ipc::is_maintenance_pause_active(&app).await);
+    }

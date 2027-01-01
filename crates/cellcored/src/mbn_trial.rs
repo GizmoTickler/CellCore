@@ -79,13 +79,19 @@ impl MbnAction {
     }
 }
 
-async fn open_pdc_client() -> Result<(std::sync::Arc<qrtr::QrtrServiceClient>, tokio::sync::mpsc::Receiver<crate::qmi::QmiIndication>), String> {
-    let bus = qrtr::shared_bus().map_err(|e| format!("QRTR bus unavailable: {e}"))?;
+#[derive(Debug, Clone)]
+enum PdcError {
+    Unavailable(String),
+    Dispatched { uncertain: bool, msg: String },
+}
+
+async fn open_pdc_client() -> Result<(std::sync::Arc<qrtr::QrtrServiceClient>, tokio::sync::mpsc::Receiver<crate::qmi::QmiIndication>), PdcError> {
+    let bus = qrtr::shared_bus().map_err(|e| PdcError::Unavailable(format!("QRTR bus unavailable: {e}")))?;
     let (ind_tx, ind_rx) = tokio::sync::mpsc::channel(16);
     let client = bus
         .open_service(SVC_PDC, "PDC-mbn", ind_tx, Duration::from_secs(3))
         .await
-        .map_err(|e| format!("QMI PDC service unavailable: {e}"))?;
+        .map_err(|e| PdcError::Unavailable(format!("QMI PDC service unavailable: {e}")))?;
     Ok((client, ind_rx))
 }
 
@@ -113,9 +119,11 @@ async fn resolve_pdc_config_name(
 }
 
 /// List software MBN profiles over pure-Rust `AF_QIPCRTR` `QMI_PDC` (`0x24`).
-/// Returns `Err` when `QMI_PDC` is unavailable so callers can fall back to `AT+QMBNCFG`.
+/// Returns `Err` when `QMI_PDC` is unavailable or returns duplicate/ambiguous records.
 pub async fn list_profiles_pdc() -> Result<Vec<MbnProfile>, String> {
-    let (client, mut ind_rx) = open_pdc_client().await?;
+    let (client, mut ind_rx) = open_pdc_client().await.map_err(|e| match e {
+        PdcError::Unavailable(m) | PdcError::Dispatched { msg: m, .. } => m,
+    })?;
     let listed = pdc::list_configs(client.as_ref(), &mut ind_rx, pdc::PDC_CONFIG_TYPE_SOFTWARE, 1)
         .await
         .map_err(|e| format!("PDC list_configs: {e}"))?;
@@ -126,7 +134,12 @@ pub async fn list_profiles_pdc() -> Result<Vec<MbnProfile>, String> {
         .await
         .map_err(|e| format!("PDC get_selected_config: {e}"))?;
     let mut profiles = Vec::with_capacity(listed.len());
+    let mut seen_ids: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+    let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (idx, cfg) in listed.iter().enumerate() {
+        if !seen_ids.insert(cfg.id.clone()) {
+            return Err("QMI PDC returned duplicate MBN config IDs".into());
+        }
         let token = 10u32.saturating_add(idx as u32);
         let (name, version) = resolve_pdc_config_name(
             client.as_ref(),
@@ -136,6 +149,9 @@ pub async fn list_profiles_pdc() -> Result<Vec<MbnProfile>, String> {
             token,
         )
         .await;
+        if !seen_names.insert(name.to_ascii_lowercase()) {
+            return Err(format!("QMI PDC returned duplicate MBN config name '{name}'"));
+        }
         let is_active = selected.active_id.as_deref() == Some(cfg.id.as_slice());
         let is_selected = selected.pending_id.as_deref() == Some(cfg.id.as_slice())
             || (selected.pending_id.is_none() && is_active);
@@ -151,17 +167,48 @@ pub async fn list_profiles_pdc() -> Result<Vec<MbnProfile>, String> {
     Ok(profiles)
 }
 
-async fn pdc_read_snapshot(app: &AppState) -> Result<MbnSnapshot, String> {
+async fn read_autosel_strict(app: &AppState) -> Result<bool, String> {
+    let auto = app
+        .smd
+        .exec("AT+QMBNCFG=\"AutoSel\"", Priority::Interactive, Duration::from_secs(4))
+        .await
+        .map_err(|e| format!("MBN AutoSel: {e}"))?;
+    if !auto.ok {
+        return Err(format!("MBN AutoSel refused: {}", auto.body.trim()));
+    }
+    parse_autosel(&auto.body)
+        .ok_or_else(|| format!("MBN AutoSel ambiguous or unreadable: {}", auto.body.trim()))
+}
+
+async fn pdc_read_snapshot(app: &AppState) -> Result<MbnSnapshot, PdcError> {
     let (client, mut ind_rx) = open_pdc_client().await?;
     let listed = pdc::list_configs(client.as_ref(), &mut ind_rx, pdc::PDC_CONFIG_TYPE_SOFTWARE, 1)
         .await
-        .map_err(|e| format!("PDC list_configs: {e}"))?;
+        .map_err(|e| PdcError::Dispatched {
+            uncertain: false,
+            msg: format!("PDC list_configs: {e}"),
+        })?;
     if listed.is_empty() {
-        return Err("QMI PDC reported no MBN profiles".into());
+        return Err(PdcError::Dispatched {
+            uncertain: false,
+            msg: "QMI PDC reported no MBN profiles".into(),
+        });
+    }
+    let mut seen_ids: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+    for cfg in &listed {
+        if !seen_ids.insert(cfg.id.clone()) {
+            return Err(PdcError::Dispatched {
+                uncertain: false,
+                msg: "QMI PDC reported duplicate MBN profile IDs".into(),
+            });
+        }
     }
     let sel = pdc::get_selected_config(client.as_ref(), &mut ind_rx, pdc::PDC_CONFIG_TYPE_SOFTWARE, 2)
         .await
-        .map_err(|e| format!("PDC get_selected_config: {e}"))?;
+        .map_err(|e| PdcError::Dispatched {
+            uncertain: false,
+            msg: format!("PDC get_selected_config: {e}"),
+        })?;
 
     let activated = match (sel.active_id.as_deref(), sel.active_id_hex.as_deref()) {
         (Some(id), Some(hex_id)) => {
@@ -179,15 +226,14 @@ async fn pdc_read_snapshot(app: &AppState) -> Result<MbnSnapshot, String> {
         }
         _ => activated.clone(),
     };
-    // AutoSel is a Quectel AT-only knob; query it best-effort without failing PDC reads.
-    let auto_sel = app
-        .smd
-        .exec("AT+QMBNCFG=\"AutoSel\"", Priority::Interactive, Duration::from_secs(3))
+    // PDC has no AutoSel flag: require unambiguous AT+QMBNCFG="AutoSel" readback
+    // rather than treating PDC selection as AutoSel evidence.
+    let auto_sel = read_autosel_strict(app)
         .await
-        .ok()
-        .filter(|r| r.ok)
-        .and_then(|r| parse_autosel(&r.body))
-        .unwrap_or(false);
+        .map_err(|msg| PdcError::Dispatched {
+            uncertain: false,
+            msg,
+        })?;
 
     Ok(MbnSnapshot {
         auto_sel,
@@ -196,17 +242,24 @@ async fn pdc_read_snapshot(app: &AppState) -> Result<MbnSnapshot, String> {
     })
 }
 
-async fn pdc_select_and_activate(name: &str) -> Result<String, String> {
+async fn pdc_select_and_activate(name: &str) -> Result<String, PdcError> {
     let (client, mut ind_rx) = open_pdc_client().await?;
     let listed = pdc::list_configs(client.as_ref(), &mut ind_rx, pdc::PDC_CONFIG_TYPE_SOFTWARE, 1)
         .await
-        .map_err(|e| format!("PDC list_configs: {e}"))?;
+        .map_err(|e| PdcError::Dispatched {
+            uncertain: false,
+            msg: format!("PDC list_configs: {e}"),
+        })?;
 
     let mut matched_id: Option<Vec<u8>> = None;
+    let mut seen_ids: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+    let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (idx, cfg) in listed.iter().enumerate() {
-        if cfg.id_hex.eq_ignore_ascii_case(name) {
-            matched_id = Some(cfg.id.clone());
-            break;
+        if !seen_ids.insert(cfg.id.clone()) {
+            return Err(PdcError::Dispatched {
+                uncertain: false,
+                msg: "QMI PDC returned duplicate MBN config IDs".into(),
+            });
         }
         let token = 10u32.saturating_add(idx as u32);
         let (desc, _) = resolve_pdc_config_name(
@@ -217,43 +270,144 @@ async fn pdc_select_and_activate(name: &str) -> Result<String, String> {
             token,
         )
         .await;
-        if desc.eq_ignore_ascii_case(name) {
+        if !seen_names.insert(desc.to_ascii_lowercase()) {
+            return Err(PdcError::Dispatched {
+                uncertain: false,
+                msg: format!("QMI PDC returned duplicate MBN config name '{desc}'"),
+            });
+        }
+        if cfg.id_hex.eq_ignore_ascii_case(name) || desc.eq_ignore_ascii_case(name) {
+            if matched_id.is_some() {
+                return Err(PdcError::Dispatched {
+                    uncertain: false,
+                    msg: format!("PDC config '{name}' matches multiple profiles"),
+                });
+            }
             matched_id = Some(cfg.id.clone());
-            break;
         }
     }
-    let id = matched_id.ok_or_else(|| format!("PDC config '{name}' not found"))?;
+    let id = matched_id.ok_or_else(|| PdcError::Dispatched {
+        uncertain: false,
+        msg: format!("PDC config '{name}' not found"),
+    })?;
     pdc::set_selected_config(client.as_ref(), pdc::PDC_CONFIG_TYPE_SOFTWARE, &id, 100)
         .await
-        .map_err(|e| format!("PDC set_selected_config: {e}"))?;
+        .map_err(|e| PdcError::Dispatched {
+            uncertain: true,
+            msg: format!("PDC set_selected_config: {e}"),
+        })?;
     pdc::activate_config(client.as_ref(), pdc::PDC_CONFIG_TYPE_SOFTWARE, 101)
         .await
-        .map_err(|e| format!("PDC activate_config: {e}"))?;
+        .map_err(|e| PdcError::Dispatched {
+            uncertain: true,
+            msg: format!("PDC activate_config: {e}"),
+        })?;
     Ok(format!("QMI PDC selected and activated {name}"))
 }
 
-async fn pdc_deactivate() -> Result<String, String> {
+async fn pdc_deactivate() -> Result<String, PdcError> {
     let (client, _ind_rx) = open_pdc_client().await?;
     pdc::deactivate_config(client.as_ref(), pdc::PDC_CONFIG_TYPE_SOFTWARE, 102)
         .await
-        .map_err(|e| format!("PDC deactivate_config: {e}"))?;
+        .map_err(|e| PdcError::Dispatched {
+            uncertain: true,
+            msg: format!("PDC deactivate_config: {e}"),
+        })?;
     Ok("QMI PDC deactivated software config".into())
 }
 
-/// Apply an MBN action, preferring pure-Rust `QMI_PDC` over `AF_QIPCRTR` and
-/// falling back to `AT+QMBNCFG` only when `QMI_PDC` is unavailable.
+/// Strictly parse AT `AT+QMBNCFG="List"` output, rejecting damaged flags,
+/// `ERROR` replies, duplicate profile names, conflicting selections (>1), or
+/// conflicting activations (>1).
+pub(crate) fn parse_mbn_list_strict(body: &str) -> Result<Vec<MbnProfile>, String> {
+    use crate::parsers::{clean_at_lines_iter, split_csv_fields, unquote};
+
+    for raw in body.lines() {
+        let up = raw.trim().to_ascii_uppercase();
+        if up == "ERROR"
+            || up.starts_with("+CME ERROR")
+            || up.starts_with("+CMS ERROR")
+            || up == "COMMAND NOT SUPPORT"
+        {
+            return Err("MBN list reply contained ERROR".into());
+        }
+    }
+    let mut out = Vec::new();
+    let mut seen_names = std::collections::HashSet::new();
+    let mut selected_count = 0usize;
+    let mut activated_count = 0usize;
+    for line in clean_at_lines_iter(body) {
+        let Some(rest) = line.strip_prefix("+QMBNCFG:") else {
+            continue;
+        };
+        let f = split_csv_fields(rest);
+        let tag = f.first().map(|s| s.trim().trim_matches('"')).unwrap_or("");
+        if !tag.eq_ignore_ascii_case("list") {
+            continue;
+        }
+        let Some(index) = f.get(1).and_then(|s| s.trim().parse::<i32>().ok()) else {
+            return Err(format!("damaged MBN index in line: {line}"));
+        };
+        let sel = match f.get(2).and_then(|s| s.trim().parse::<i32>().ok()) {
+            Some(0) => false,
+            Some(1) => {
+                selected_count += 1;
+                true
+            }
+            _ => return Err(format!("damaged MBN selected flag in line: {line}")),
+        };
+        let act = match f.get(3).and_then(|s| s.trim().parse::<i32>().ok()) {
+            Some(0) => false,
+            Some(1) => {
+                activated_count += 1;
+                true
+            }
+            _ => return Err(format!("damaged MBN activated flag in line: {line}")),
+        };
+        let name = unquote(f.get(4).map(String::as_str));
+        if name.is_empty() {
+            return Err(format!("missing MBN profile name in line: {line}"));
+        }
+        if !seen_names.insert(name.to_ascii_lowercase()) {
+            return Err(format!("duplicate MBN profile name '{name}'"));
+        }
+        if selected_count > 1 {
+            return Err("conflicting multiple selected MBN profiles".into());
+        }
+        if activated_count > 1 {
+            return Err("conflicting multiple activated MBN profiles".into());
+        }
+        out.push(MbnProfile {
+            index,
+            selected: sel,
+            activated: act,
+            name,
+            version: unquote(f.get(5).map(String::as_str)),
+            date: unquote(f.get(6).map(String::as_str)),
+        });
+    }
+    let _ = parse_mbn_list; // retain baseline helper compatibility
+    if out.is_empty() {
+        return Err("the modem reported no MBN profiles".into());
+    }
+    Ok(out)
+}
+
+/// Apply an MBN action, preferring pure-Rust `QMI_PDC` over `AF_QIPCRTR`.
+/// Falls back to `AT+QMBNCFG` ONLY when `QMI_PDC` is unavailable; failure
+/// after PDC dispatch never replays over AT.
 pub async fn apply_action(app: &AppState, action: &MbnAction) -> Result<String, (bool, String)> {
     match action {
-        MbnAction::Select(name) => {
-            if let Ok(msg) = pdc_select_and_activate(name).await {
-                return Ok(msg);
-            }
-        }
-        MbnAction::Deactivate => {
-            if let Ok(msg) = pdc_deactivate().await {
-                return Ok(msg);
-            }
-        }
+        MbnAction::Select(name) => match pdc_select_and_activate(name).await {
+            Ok(msg) => return Ok(msg),
+            Err(PdcError::Dispatched { uncertain, msg }) => return Err((uncertain, msg)),
+            Err(PdcError::Unavailable(_)) => {}
+        },
+        MbnAction::Deactivate => match pdc_deactivate().await {
+            Ok(msg) => return Ok(msg),
+            Err(PdcError::Dispatched { uncertain, msg }) => return Err((uncertain, msg)),
+            Err(PdcError::Unavailable(_)) => {}
+        },
         MbnAction::AutoSel(_) => {}
     }
     let cmd = action.command();
@@ -265,10 +419,12 @@ pub async fn apply_action(app: &AppState, action: &MbnAction) -> Result<String, 
 }
 
 /// Read the MBN list and AutoSel, preferring `QMI_PDC` over `AF_QIPCRTR` and
-/// falling back to `AT+QMBNCFG` when `QMI_PDC` is unavailable.
+/// falling back to `AT+QMBNCFG` only when `QMI_PDC` is unavailable.
 pub async fn read(app: &AppState) -> Result<MbnSnapshot, String> {
-    if let Ok(snap) = pdc_read_snapshot(app).await {
-        return Ok(snap);
+    match pdc_read_snapshot(app).await {
+        Ok(snap) => return Ok(snap),
+        Err(PdcError::Dispatched { msg, .. }) => return Err(msg),
+        Err(PdcError::Unavailable(_)) => {}
     }
     let list = app
         .smd
@@ -278,16 +434,8 @@ pub async fn read(app: &AppState) -> Result<MbnSnapshot, String> {
     if !list.ok {
         return Err(format!("MBN list refused: {}", list.body.trim()));
     }
-    let profiles = parse_mbn_list(&list.body);
-    if profiles.is_empty() {
-        return Err("the modem reported no MBN profiles".into());
-    }
-    let auto = app
-        .smd
-        .exec("AT+QMBNCFG=\"AutoSel\"", Priority::Interactive, Duration::from_secs(4))
-        .await
-        .map_err(|e| format!("MBN AutoSel: {e}"))?;
-    let auto_sel = parse_autosel(&auto.body).filter(|_| auto.ok).ok_or_else(|| format!("MBN AutoSel unreadable: {}", auto.body.trim()))?;
+    let profiles = parse_mbn_list_strict(&list.body)?;
+    let auto_sel = read_autosel_strict(app).await?;
     Ok(MbnSnapshot {
         auto_sel,
         selected: profiles.iter().find(|m| m.selected).map(|m| m.name.clone()).unwrap_or_default(),
@@ -295,16 +443,41 @@ pub async fn read(app: &AppState) -> Result<MbnSnapshot, String> {
     })
 }
 
-/// `+QMBNCFG: "AutoSel",<0|1>`.
+/// `+QMBNCFG: "AutoSel",<0|1>` parsed strictly (rejecting ERROR or conflicting lines).
 pub fn parse_autosel(body: &str) -> Option<bool> {
-    body.lines().find_map(|l| {
-        let rest = l.trim().strip_prefix("+QMBNCFG:")?;
-        match rest.rsplit(',').next()?.trim() {
-            "1" => Some(true),
-            "0" => Some(false),
-            _ => None,
+    let mut found: Option<bool> = None;
+    for raw in body.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
         }
-    })
+        let up = trimmed.to_ascii_uppercase();
+        if up == "ERROR"
+            || up.starts_with("+CME ERROR")
+            || up.starts_with("+CMS ERROR")
+            || up == "COMMAND NOT SUPPORT"
+        {
+            return None;
+        }
+        let Some(rest) = trimmed.strip_prefix("+QMBNCFG:") else {
+            continue;
+        };
+        let mut parts = rest.split(',').map(str::trim);
+        let key = parts.next()?.trim_matches('"');
+        if !key.eq_ignore_ascii_case("AutoSel") {
+            continue;
+        }
+        let val = match parts.next()?.trim_matches('"') {
+            "1" => true,
+            "0" => false,
+            _ => return None,
+        };
+        if parts.next().is_some() || found.is_some() {
+            return None;
+        }
+        found = Some(val);
+    }
+    found
 }
 
 /// Restart the modem so a selected MBN is loaded. Production: QMI DMS offline
@@ -377,18 +550,40 @@ pub async fn revert_send(app: &AppState, trial: &Trial<MbnSnapshot>) -> MbnRever
         return MbnRevert::Superseded(format!("the carrier configuration is now {} (changed since the trial began)", cur.describe()));
     }
     let mut cmds = Vec::new();
-    if cur.auto_sel != want.auto_sel || trial.partial {
+    // Skip any setting already confirmed restored on the modem, even on partial retry.
+    if cur.auto_sel != want.auto_sel {
         cmds.push(MbnAction::AutoSel(want.auto_sel));
     }
-    if cur.selected != want.selected || trial.partial {
+    if cur.selected != want.selected {
         cmds.push(if want.selected.is_empty() { MbnAction::Deactivate } else { MbnAction::Select(want.selected.clone()) });
     }
     let mut sent = Vec::new();
-    for a in cmds {
+    for a in &cmds {
         let cmd = a.command();
-        match apply_action(app, &a).await {
+        match apply_action(app, a).await {
             Ok(_) => sent.push(cmd),
             Err((_, msg)) => return MbnRevert::Failed(msg),
+        }
+    }
+    if !cmds.is_empty() {
+        let confirmed = match read(app).await {
+            Ok(c) => c,
+            Err(e) => {
+                return MbnRevert::Failed(format!(
+                    "the MBN state could not be re-read to confirm revert before restart: {e}"
+                ));
+            }
+        };
+        if confirmed.auto_sel != want.auto_sel || confirmed.selected != want.selected {
+            return MbnRevert::Failed(format!(
+                "MBN readback before restart did not confirm revert (got {}; expected selected={}, AutoSel={})",
+                confirmed.describe(),
+                if want.selected.is_empty() { "none" } else { &want.selected },
+                if want.auto_sel { "on" } else { "off" }
+            ));
+        }
+        if confirmed.activated == want.activated {
+            return MbnRevert::Done(sent);
         }
     }
     if cur.activated == want.activated {
