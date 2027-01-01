@@ -44,8 +44,6 @@ mod tz;
 #[cfg(test)]
 mod fakeat;
 mod radio;
-// Shadow contract only until emergency handoff is proven for every writer.
-#[cfg(test)]
 mod safety;
 mod radio_tuning;
 #[cfg(test)]
@@ -75,7 +73,7 @@ use crate::{
         load_json_or_default, load_settings_from_uci_and_disk,
     },
     telemetry::{
-        flush_persistent_state, load_initial_cell_lock_bypass, load_initial_data_usage,
+        flush_persistent_state, load_initial_data_usage,
         spawn_background_tasks, spawn_liveness_watchdog,
     },
 };
@@ -444,7 +442,8 @@ async fn async_main() {
     let speedtest_history = load_json_or_default(SPEEDTEST_HISTORY_PATH);
     let settings = load_settings_from_uci_and_disk();
     let initial_https_redirect = settings.https_redirect;
-    let (init_bypassed, init_bypass_reason) = load_initial_cell_lock_bypass();
+    let (init_bypassed, init_bypass_reason, init_bypassed_arfcn) =
+        crate::telemetry::load_initial_cell_lock_bypass_with_arfcn();
 
     let internals = SystemInternals {
         last_reconcile: Some(report),
@@ -503,6 +502,11 @@ async fn async_main() {
         cell_lock_bypass_reason: Arc::new(std::sync::atomic::AtomicU8::new(init_bypass_reason.to_u8())),
         aim_viewers: Arc::default(),
         recovery_in_progress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        maintenance_pause: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        linkwatch_writer_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        coordinator: Arc::new(safety::RecoveryCoordinator::new()),
+        bypassed_nr_arfcn: Arc::new(std::sync::Mutex::new(init_bypassed_arfcn)),
+        saved_nr_arfcn_lock: Arc::new(std::sync::Mutex::new(Vec::new())),
         https_redirect_cached: Arc::new(std::sync::atomic::AtomicBool::new(initial_https_redirect)),
         hb_rf_ms: Arc::new(std::sync::atomic::AtomicU64::new(init_hb)),
         hb_net_ms: Arc::new(std::sync::atomic::AtomicU64::new(init_hb)),
@@ -533,6 +537,9 @@ async fn async_main() {
     if setup_required {
         state.push_daemon_log("First-run setup is pending");
     }
+    let boot_revert_state = state.clone();
+    let _ = tokio::task::spawn_blocking(move || revert::load_persisted(&boot_revert_state)).await;
+
     obs::start(&state);
     if safemode::active() {
         // Crash loop: management plane and AT channel only (see safemode.rs).
@@ -576,7 +583,7 @@ async fn async_main() {
         firmware_ab::spawn_boot_auto_confirm(state.clone());
     }
     timesync::spawn(state.clone());
-    revert::spawn(state.clone());
+    revert::spawn_tick(state.clone());
     hardening::spawn_dropbear_boot_watchdog(state.clone());
     spawn_background_tasks(state.clone(), rf_refresh_rx);
     at_recovery::spawn(state.clone());

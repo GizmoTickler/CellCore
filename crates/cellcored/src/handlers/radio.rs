@@ -11,7 +11,7 @@ use serde::Deserialize;
 use crate::{
     auth::now_secs,
     http::HttpCtx,
-    parsers::{parse_neighbor_cells, parse_qnw_band_list, parse_qscan_entries, parse_scalar_at_value},
+    parsers::{parse_neighbor_cells, parse_qnw_band_list, parse_qscan_entries},
     smd::Priority,
     state::{AppState, format_now_hms},
     telemetry::refresh_modem_snapshot,
@@ -774,6 +774,30 @@ pub(crate) async fn apply_band_lock_qmi(
     Ok(applied)
 }
 
+pub(crate) async fn acquire_operator_radio_lease(
+    app: &AppState,
+) -> Result<crate::safety::OwnedLeaseGuard, String> {
+    match app
+        .coordinator
+        .acquire_cooperative(
+            crate::safety::Action::OperatorRadio,
+            || false,
+            Duration::from_secs(10),
+            Duration::from_secs(90),
+        )
+        .await
+    {
+        Ok(l) => Ok(l),
+        Err(crate::safety::Refusal::RestoreFirst) => Err(
+            "A pending cell-lock restoration takes priority over new radio changes; retry shortly"
+                .into(),
+        ),
+        Err(e) => Err(format!(
+            "Another radio recovery or operator mutation is active ({e:?}); retry shortly"
+        )),
+    }
+}
+
 pub async fn post_bands(State(ctx): State<HttpCtx>, Json(body): Json<BandLockReq>) -> Response {
     let _inv = ReadCacheInvalidateGuard(&ctx.app);
     // Everything is validated before the first write. Bands and mode are one
@@ -808,6 +832,10 @@ pub async fn post_bands(State(ctx): State<HttpCtx>, Json(body): Json<BandLockReq
         Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
     };
     // One radio change at a time, from the read to the last write (and repair).
+    let _op_lease = match acquire_operator_radio_lease(&ctx.app).await {
+        Ok(l) => l,
+        Err(e) => return err_resp(StatusCode::CONFLICT, e),
+    };
     let _radio = crate::radio::lock(&ctx.app).await;
     if let Err(e) = crate::revert::refuse_while_pending(&ctx.app, window, crate::revert::TrialKind::Radio) {
         return err_resp(StatusCode::CONFLICT, e);
@@ -884,8 +912,10 @@ pub async fn post_bands(State(ctx): State<HttpCtx>, Json(body): Json<BandLockReq
                 } else {
                     &["bands"]
                 };
-                let prepared =
-                    prepare_radio_trial(&ctx.app, window, what, pre.as_ref(), &target).await;
+                let prepared = match prepare_radio_trial(&ctx.app, window, what, pre.as_ref(), &target).await {
+                    Ok(p) => p,
+                    Err(resp) => return *resp,
+                };
                 match apply_band_lock_qmi(nas_c.as_ref(), &target, mode.is_some()).await {
                     Ok(applied) => {
                         note_mode(&ctx.app, target.mode.clone(), target.disable);
@@ -957,7 +987,10 @@ pub async fn post_bands(State(ctx): State<HttpCtx>, Json(body): Json<BandLockReq
     let steps = plan_radio_steps_from(cur.as_ref(), Some(&lists), mode.as_deref(), body.nr5g_disable_mode);
     let writes = steps.into_iter().map(|s| crate::radio::PlannedWrite::radio(s, known_different)).collect();
     let what: &[&str] = if mode.is_some() || body.nr5g_disable_mode.is_some() { &["bands", "mode"] } else { &["bands"] };
-    let prepared = prepare_radio_trial(&ctx.app, window, what, pre.as_ref(), &target).await;
+    let prepared = match prepare_radio_trial(&ctx.app, window, what, pre.as_ref(), &target).await {
+        Ok(p) => p,
+        Err(resp) => return *resp,
+    };
     match run_radio_change(&ctx, "Band lock", pre.as_ref(), Some(&target), writes).await {
         Ok(applied) => {
             if pre.is_some() || mode.is_some() {
@@ -1097,6 +1130,10 @@ pub async fn post_mode(State(ctx): State<HttpCtx>, Json(body): Json<ModeMutateRe
         Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
     };
     // One radio change at a time, from the read to the last write (and repair).
+    let _op_lease = match acquire_operator_radio_lease(&ctx.app).await {
+        Ok(l) => l,
+        Err(e) => return err_resp(StatusCode::CONFLICT, e),
+    };
     let radio_guard = crate::radio::lock(&ctx.app).await;
     if mode_change && let Err(e) = crate::revert::refuse_while_pending(&ctx.app, window, crate::revert::TrialKind::Radio) {
         return err_resp(StatusCode::CONFLICT, e);
@@ -1147,8 +1184,7 @@ pub async fn post_mode(State(ctx): State<HttpCtx>, Json(body): Json<ModeMutateRe
     };
     if let Some(slot) = body.sim_slot {
         let prev_slot = prev_body("+QUIMSLOT:")
-            .and_then(|b| parse_scalar_at_value(&b, "+QUIMSLOT:").trim().parse::<i32>().ok())
-            .filter(|s| (1..=2).contains(s));
+            .and_then(|b| crate::telemetry::parse_quimslot_reply(&b));
         if prev_slot != Some(slot) {
             let undo = prev_slot.map(|s| format!("AT+QUIMSLOT={s}"));
             writes.push(crate::radio::PlannedWrite::sim_slot(slot, undo, prev_slot.is_some(), Duration::from_secs(8)));
@@ -1173,7 +1209,10 @@ pub async fn post_mode(State(ctx): State<HttpCtx>, Json(body): Json<ModeMutateRe
         );
     }
     let prepared = match target.as_ref() {
-        Some(t) => prepare_radio_trial(&ctx.app, window, &["mode"], pre.as_ref(), t).await,
+        Some(t) => match prepare_radio_trial(&ctx.app, window, &["mode"], pre.as_ref(), t).await {
+            Ok(p) => p,
+            Err(resp) => return *resp,
+        },
         None => false,
     };
     let result = run_radio_change(&ctx, "Network settings", pre.as_ref(), target.as_ref(), writes).await;
@@ -1208,24 +1247,53 @@ pub async fn post_mode(State(ctx): State<HttpCtx>, Json(body): Json<ModeMutateRe
     }
 }
 
+pub(crate) fn rollback_storage_507() -> Response {
+    (
+        StatusCode::INSUFFICIENT_STORAGE,
+        Json(serde_json::json!({
+            "status": "error",
+            "code": "rollback_storage",
+            "error": crate::revert::ROLLBACK_PREPARE_ERR,
+        })),
+    )
+        .into_response()
+}
+
+fn trial_changed_409(app: &AppState) -> Response {
+    let mut v = crate::revert::status_json(app);
+    v["status"] = serde_json::json!("error");
+    v["code"] = serde_json::json!("trial_changed");
+    v["error"] = serde_json::json!(
+        "The pending radio trial changed before this request ran. Review the current pending trial before retrying"
+    );
+    (StatusCode::CONFLICT, Json(v)).into_response()
+}
+
 /// Before the first write of a radio change that asked for a confirm
 /// window: put the trial on flash, so a daemon that dies between two of the
-/// writes still reverts at its next start. Returns whether a record was
-/// written (and so has to be replaced by [`arm_radio_trial`] or withdrawn).
-pub(super) async fn prepare_radio_trial(app: &AppState, window: Option<u32>, what: &[&str], pre: Option<&RadioConfig>, target: &RadioConfig) -> bool {
+/// writes still reverts at its next start. Returns `Err(Response)` (HTTP 507)
+/// BEFORE any modem write if the rollback record cannot be durably prepared.
+pub(super) async fn prepare_radio_trial(
+    app: &AppState,
+    window: Option<u32>,
+    what: &[&str],
+    pre: Option<&RadioConfig>,
+    target: &RadioConfig,
+) -> Result<bool, Box<Response>> {
     let (Some(secs), Some(pre)) = (window, pre) else {
-        return false;
+        return Ok(false);
     };
     if pre.same(target) {
-        return false;
+        return Ok(false);
     }
     let trial = crate::revert::Trial::new(pre.into(), target.into());
     match crate::revert::prepare(app, what, secs, crate::revert::Parts::radio(trial)).await {
-        Ok(()) => true,
+        Ok(()) => Ok(true),
         Err(e) => {
-            // The in-memory countdown still protects the change once applied.
-            app.push_daemon_log(format!("Pending revert could not be stored before the change ({e}); it is not protected against a daemon restart"));
-            false
+            app.push_daemon_log(format!(
+                "Refusing radio change because rollback record could not be stored ({e})"
+            ));
+            Err(Box::new(rollback_storage_507()))
         }
     }
 }
@@ -1274,22 +1342,27 @@ pub async fn post_radio_revert_confirm(
     axum::extract::RawQuery(query): axum::extract::RawQuery,
     body: axum::body::Bytes,
 ) -> Response {
-    // Keeping a change while the link is down would make the outage stick:
-    // that needs `force: true` (body) or `?force=true`.
-    let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
-    let force = body.get("force").and_then(|f| f.as_bool()) == Some(true)
-        || crate::obs::failover::query_force(query.as_deref());
-    if crate::revert::stage(&ctx.app) == Some(crate::revert::Stage::Reverting) {
-        return reverting_conflict(&ctx.app);
-    }
-    if !force && crate::revert::is_pending(&ctx.app) {
-        // Before the window a restarted modem has not shown a working link yet.
-        let reason = match crate::revert::stage(&ctx.app) {
-            Some(crate::revert::Stage::Restarting) => Some("the modem is restarting"),
-            Some(crate::revert::Stage::Settling) => Some("waiting for the link after the restart"),
-            _ => crate::revert::link_down_reason(&*ctx.app.modem.read().await),
-        };
-        if let Some(reason) = reason {
+    let parsed = match crate::revert::parse_trial_action_body(&body, true) {
+        Ok(b) => b,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+    };
+    let force = parsed.force || crate::obs::failover::query_force(query.as_deref());
+    match crate::revert::confirm_with_options(&ctx.app, parsed.review_token, force).await {
+        crate::revert::ConfirmOutcome::Kept => {
+            let mut v = crate::revert::status_json(&ctx.app);
+            v["status"] = serde_json::json!("success");
+            v["confirmed"] = serde_json::json!(true);
+            Json(v).into_response()
+        }
+        crate::revert::ConfirmOutcome::Nothing => {
+            let mut v = crate::revert::status_json(&ctx.app);
+            v["status"] = serde_json::json!("success");
+            v["confirmed"] = serde_json::json!(false);
+            Json(v).into_response()
+        }
+        crate::revert::ConfirmOutcome::Reverting => reverting_conflict(&ctx.app),
+        crate::revert::ConfirmOutcome::TrialChanged => trial_changed_409(&ctx.app),
+        crate::revert::ConfirmOutcome::LinkDown(reason) => {
             let mut v = crate::revert::status_json(&ctx.app);
             v["status"] = serde_json::json!("error");
             v["code"] = serde_json::json!("link_down");
@@ -1297,18 +1370,25 @@ pub async fn post_radio_revert_confirm(
             v["error"] = serde_json::json!(format!(
                 "The cellular link is down ({reason}). Keeping this change would keep the link down; send force: true to keep it anyway, or let it revert"
             ));
-            return (StatusCode::CONFLICT, Json(v)).into_response();
+            (StatusCode::CONFLICT, Json(v)).into_response()
+        }
+        crate::revert::ConfirmOutcome::CleanupConflict(reason) => {
+            let mut v = crate::revert::status_json(&ctx.app);
+            v["status"] = serde_json::json!("error");
+            v["code"] = serde_json::json!("cleanup_only");
+            v["confirmed"] = serde_json::json!(false);
+            v["error"] = serde_json::json!(reason);
+            (StatusCode::CONFLICT, Json(v)).into_response()
+        }
+        crate::revert::ConfirmOutcome::StorageError(e) => {
+            let mut v = crate::revert::status_json(&ctx.app);
+            v["status"] = serde_json::json!("error");
+            v["code"] = serde_json::json!("rollback_storage");
+            v["confirmed"] = serde_json::json!(false);
+            v["error"] = serde_json::json!(format!("Could not remove rollback record: {e}"));
+            (StatusCode::INSUFFICIENT_STORAGE, Json(v)).into_response()
         }
     }
-    let confirmed = match crate::revert::confirm(&ctx.app).await {
-        crate::revert::Confirmed::Kept => true,
-        crate::revert::Confirmed::Nothing => false,
-        crate::revert::Confirmed::Reverting => return reverting_conflict(&ctx.app),
-    };
-    let mut v = crate::revert::status_json(&ctx.app);
-    v["status"] = serde_json::json!("success");
-    v["confirmed"] = serde_json::json!(confirmed);
-    Json(v).into_response()
 }
 
 /// Keep refused: the previous setting is already being restored (the modem
@@ -1322,9 +1402,20 @@ pub(super) fn reverting_conflict(app: &AppState) -> Response {
 }
 
 /// POST /api/v1/cellular/revert/cancel: put the previous setting back now.
-pub async fn post_radio_revert_cancel(State(ctx): State<HttpCtx>) -> Response {
-    let reverted = crate::revert::revert_now(&ctx.app, "cancel").await.is_some();
-    if reverted {
+pub async fn post_radio_revert_cancel(
+    State(ctx): State<HttpCtx>,
+    body: axum::body::Bytes,
+) -> Response {
+    let parsed = match crate::revert::parse_trial_action_body(&body, false) {
+        Ok(b) => b,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+    };
+    let res = match crate::revert::revert_now_checked(&ctx.app, "cancel", parsed.review_token).await {
+        Ok(r) => r,
+        Err(crate::revert::RevertCancelErr::TrialChanged) => return trial_changed_409(&ctx.app),
+    };
+    let reverted = res.is_some();
+    if reverted && !crate::revert::is_cleanup_only(&ctx.app) {
         refresh_modem_snapshot(&ctx.app, Priority::Interactive, false).await;
     }
     let mut v = crate::revert::status_json(&ctx.app);
@@ -1339,6 +1430,13 @@ pub async fn post_radio_revert_cancel(State(ctx): State<HttpCtx>) -> Response {
     v["status"] = serde_json::json!(if failed { "error" } else { "success" });
     v["reverted"] = serde_json::json!(reverted && !failed);
     if failed {
+        if crate::revert::is_cleanup_only(&ctx.app) {
+            v["code"] = serde_json::json!("rollback_storage");
+            v["error"] = serde_json::json!(
+                "Rollback journal cleanup could not complete on flash; retry cancel without replaying radio changes"
+            );
+            return (StatusCode::INSUFFICIENT_STORAGE, Json(v)).into_response();
+        }
         v["error"] = serde_json::json!("The previous setting could not be restored yet; the daemon keeps trying");
         return (StatusCode::BAD_GATEWAY, Json(v)).into_response();
     }
@@ -1499,15 +1597,17 @@ pub(super) async fn prepare_cell_lock_trial(
     window: Option<u32>,
     before: &crate::revert::CellLockSnapshot,
     intended: crate::revert::CellLockSnapshot,
-) -> bool {
+) -> Result<bool, Box<Response>> {
     let Some(secs) = window else {
-        return false;
+        return Ok(false);
     };
     match crate::revert::prepare(app, &["cellLock"], secs, crate::revert::Parts::cell_lock(crate::revert::Trial::new(before.clone(), intended))).await {
-        Ok(()) => true,
+        Ok(()) => Ok(true),
         Err(e) => {
-            app.push_daemon_log(format!("Pending revert could not be stored before the change ({e}); it is not protected against a daemon restart"));
-            false
+            app.push_daemon_log(format!(
+                "Refusing cell-lock change because rollback record could not be stored ({e})"
+            ));
+            Err(Box::new(rollback_storage_507()))
         }
     }
 }
@@ -1631,6 +1731,10 @@ pub async fn post_cell_lock(State(ctx): State<HttpCtx>, Json(body): Json<CellLoc
         Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
     };
     // A cell lock changes the radio: one radio change at a time.
+    let _op_lease = match acquire_operator_radio_lease(&ctx.app).await {
+        Ok(l) => l,
+        Err(e) => return err_resp(StatusCode::CONFLICT, e),
+    };
     let _radio = crate::radio::lock(&ctx.app).await;
     if let Err(e) = crate::revert::refuse_while_pending(&ctx.app, window, crate::revert::TrialKind::CellLock) {
         return err_resp(StatusCode::CONFLICT, e);
@@ -1652,7 +1756,10 @@ pub async fn post_cell_lock(State(ctx): State<HttpCtx>, Json(body): Json<CellLoc
                 nr5g_persist: body.persist.unwrap_or(before.nr5g_persist),
                 ..before.clone()
             };
-            prepared = prepare_cell_lock_trial(&ctx.app, window, &before, intended).await;
+            prepared = match prepare_cell_lock_trial(&ctx.app, window, &before, intended).await {
+                Ok(p) => p,
+                Err(resp) => return *resp,
+            };
             let refused = match ctx.app.smd.exec(cmd, Priority::Interactive, Duration::from_secs(10)).await {
                 Ok(r) if r.ok => None,
                 Ok(r) => Some(err_resp(StatusCode::UNPROCESSABLE_ENTITY, format!("Modem rejected the 5G cell lock: {}", r.body.trim()))),
@@ -1690,7 +1797,10 @@ pub async fn post_cell_lock(State(ctx): State<HttpCtx>, Json(body): Json<CellLoc
                 lte_persist: body.persist.unwrap_or(before.lte_persist),
                 ..before.clone()
             };
-            prepared = prepare_cell_lock_trial(&ctx.app, window, &before, intended).await;
+            prepared = match prepare_cell_lock_trial(&ctx.app, window, &before, intended).await {
+                Ok(p) => p,
+                Err(resp) => return *resp,
+            };
             let refused = match ctx.app.smd.exec(cmd, Priority::Interactive, Duration::from_secs(10)).await {
                 Ok(r) if r.ok => None,
                 Ok(r) => Some(err_resp(StatusCode::UNPROCESSABLE_ENTITY, format!("Modem rejected the LTE cell lock: {}", r.body.trim()))),
@@ -1808,6 +1918,10 @@ pub async fn delete_cell_lock(State(ctx): State<HttpCtx>, Query(q): Query<RatQue
         Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
     };
     // Unlocking changes the radio: one radio change at a time.
+    let _op_lease = match acquire_operator_radio_lease(&ctx.app).await {
+        Ok(l) => l,
+        Err(e) => return err_resp(StatusCode::CONFLICT, e),
+    };
     let _radio = crate::radio::lock(&ctx.app).await;
     if let Err(e) = crate::revert::refuse_while_pending(&ctx.app, window, crate::revert::TrialKind::CellLock) {
         return err_resp(StatusCode::CONFLICT, e);
@@ -1821,7 +1935,14 @@ pub async fn delete_cell_lock(State(ctx): State<HttpCtx>, Query(q): Query<RatQue
             intended.nr5g.clear();
         }
     }
-    let prepared = intended != before && prepare_cell_lock_trial(&ctx.app, window, &before, intended).await;
+    let prepared = if intended != before {
+        match prepare_cell_lock_trial(&ctx.app, window, &before, intended).await {
+            Ok(p) => p,
+            Err(resp) => return *resp,
+        }
+    } else {
+        false
+    };
     for (rat, label) in rats {
         let key = if *rat == "lte" { "common/4g" } else { "common/5g" };
         let read_cmd = format!("AT+QNWLOCK=\"{key}\"");

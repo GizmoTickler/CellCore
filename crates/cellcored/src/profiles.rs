@@ -662,9 +662,9 @@ async fn sync_active_iccid_profile(state: &AppState, mono_now: u64) {
     let _radio = crate::radio::lock(state).await;
     // An MBN change on trial restarts the modem, which re-reads the SIM and
     // lands here: selecting the profile's MBN now would decide the trial.
-    let mbn_trial = crate::revert::mbn_on_trial(state);
+    let mbn_trial = crate::revert::mbn_on_trial(state) || crate::revert::is_recovery_blocked(state);
     if mbn_trial && !prof.mbn_profile.is_empty() {
-        state.push_daemon_log(format!("QuecProfiles: MBN {} not selected while a carrier configuration change is on trial", prof.mbn_profile));
+        state.push_daemon_log(format!("QuecProfiles: MBN {} skipped while a carrier configuration trial or rollback recovery guard is active", prof.mbn_profile));
     }
     if !mbn_trial
         && !prof.mbn_profile.is_empty()
@@ -740,7 +740,8 @@ pub async fn tick_cell_lock_scheduler(
     cfg: &crate::state::DaemonSettings,
     now_min: u16,
 ) {
-    if state.cell_lock_bypassed.load(std::sync::atomic::Ordering::Acquire) {
+    let (reloaded_bypass, _) = crate::telemetry::reload_cell_lock_bypass_from_disk(state);
+    if reloaded_bypass || state.cell_lock_bypassed.load(std::sync::atomic::Ordering::Acquire) {
         return;
     }
     let marker_path = crate::paths::p(SCHED_ENGAGED_MARKER);
@@ -748,13 +749,55 @@ pub async fn tick_cell_lock_scheduler(
     if !engaged
         && cfg.cell_lock_sched_enabled
         && !state.sched_boot_checked.load(std::sync::atomic::Ordering::Acquire)
+        && !crate::revert::is_pending(state)
     {
+        let Ok(_sched_lease) = state.coordinator.try_acquire(
+            crate::safety::Action::CellLockScheduler,
+            crate::obs::failover::is_active(),
+            Duration::from_secs(15),
+        ) else {
+            return;
+        };
+        let Some(_radio) = crate::radio::lock_bounded(state, Duration::from_secs(4)).await else {
+            return;
+        };
+        let sim_before = state.sim_switched_at_ms.load(std::sync::atomic::Ordering::Acquire);
+        let cache_epoch_before = crate::handlers::modem_read_cache_epoch(state);
+        let sched_settings_before = state.settings.try_read().ok().map(|s| {
+            (
+                s.cell_lock_sched_enabled,
+                s.cell_lock_start_time.clone(),
+                s.cell_lock_end_time.clone(),
+                s.cell_lock_lte.clone(),
+                s.cell_lock_nr5g.clone(),
+                s.cell_lock_nr_arfcn.clone(),
+            )
+        });
         let probe_cmds = vec![
             ("AT+QNWLOCK=\"common/5g\"".into(), Duration::from_secs(4)),
             ("AT+QNWLOCK=\"common/4g\"".into(), Duration::from_secs(4)),
             ("AT+QNWCFG=\"nr5g_earfcn_lock\"".into(), Duration::from_secs(4)),
         ];
         if let Ok(res) = state.smd.exec_batch(probe_cmds, Priority::Background).await {
+            let sched_settings_after = state.settings.try_read().ok().map(|s| {
+                (
+                    s.cell_lock_sched_enabled,
+                    s.cell_lock_start_time.clone(),
+                    s.cell_lock_end_time.clone(),
+                    s.cell_lock_lte.clone(),
+                    s.cell_lock_nr5g.clone(),
+                    s.cell_lock_nr_arfcn.clone(),
+                )
+            });
+            let still_valid = state.sim_switched_at_ms.load(std::sync::atomic::Ordering::Acquire)
+                == sim_before
+                && crate::handlers::modem_read_cache_epoch(state) == cache_epoch_before
+                && sched_settings_before.is_some()
+                && sched_settings_before == sched_settings_after
+                && !crate::revert::is_pending(state);
+            if !still_valid {
+                return;
+            }
             let mut any_ok = false;
             let mut modem_locked = false;
             for (idx, key) in [(0usize, "common/5g"), (1usize, "common/4g")] {
@@ -775,7 +818,7 @@ pub async fn tick_cell_lock_scheduler(
                 any_ok = true;
                 let live_arfcn = crate::radio_tuning::parse_arfcn_list(&r.body, "nr5g_earfcn_lock");
                 if !live_arfcn.is_empty() {
-                    crate::radio_tuning::set_cached_nr_arfcn_lock(live_arfcn);
+                    crate::radio_tuning::set_cached_nr_arfcn_lock(state, live_arfcn);
                     modem_locked = true;
                 }
             }
@@ -888,7 +931,7 @@ pub async fn tick_cell_lock_scheduler(
                         .await
                         .is_ok();
                     // Preserve configured nr_arfcn list in cache so the next schedule window can re-engage it.
-                    crate::radio_tuning::set_cached_nr_arfcn_lock(nr_arfcn.clone());
+                    crate::radio_tuning::set_cached_nr_arfcn_lock(state, nr_arfcn.clone());
                     res
                 };
                 if ok5 && ok4 && ok_arfcn {
@@ -1553,7 +1596,7 @@ mod tests {
                 let auth = crate::auth::AuthStore::new(sbx.root.join("sessions"));
                 let app = AppState::for_tests_with_smd(sbx.root.clone(), auth, smd);
                 app.sched_boot_checked.store(true, Ordering::Release);
-                crate::radio_tuning::set_cached_nr_arfcn_lock(vec!["521310:30".into()]);
+                crate::radio_tuning::set_cached_nr_arfcn_lock(&app, vec!["521310:30".into()]);
                 let cfg = crate::state::DaemonSettings {
                     cell_lock_sched_enabled: true,
                     cell_lock_start_time: "08:00".into(),
@@ -1575,8 +1618,50 @@ mod tests {
                     crate::radio_tuning::cached_nr_arfcn_lock(&app).await,
                     vec!["521310:30".to_string()]
                 );
-                crate::radio_tuning::set_cached_nr_arfcn_lock(Vec::new());
+                crate::radio_tuning::set_cached_nr_arfcn_lock(&app, Vec::new());
             })
             .await;
+    }
+
+    fn lock_directory(dir: &std::path::Path) -> std::io::Result<fs::File> {
+        use std::os::fd::AsRawFd;
+        fs::create_dir_all(dir)?;
+        let f = fs::File::open(dir)?;
+        let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(f)
+    }
+
+    async fn with_fake_modem<R>(
+        tag: &str,
+        f: impl AsyncFnOnce(AppState, crate::paths::TestSandbox) -> R,
+    ) -> R {
+        let sbx = crate::paths::TestSandbox::new(tag);
+        let auth = crate::auth::AuthStore::new(sbx.root.join("sessions"));
+        let app = AppState::for_tests(sbx.root.clone(), auth);
+        let env = sbx.env();
+        crate::paths::TEST_ENV.scope(env, f(app, sbx)).await
+    }
+
+    #[tokio::test]
+    async fn v7_02_profile_intent_journal_locks_directory_without_raw_sim_ids() {
+        with_fake_modem("profile-intent-journal", async |_app, sbx| {
+            let journal_dir = sbx.root.join("etc/cellcore/intent");
+            let _dir_lock = lock_directory(&journal_dir).expect("lock directory");
+            let intent = serde_json::json!({
+                "slot": 1,
+                "apn": "fast.t-mobile.com",
+                "pdpType": "IPV4V6",
+                "mbnProfile": "Commercial-TMO",
+            });
+            let path = journal_dir.join("profile-intent.json");
+            let bytes = serde_json::to_vec(&intent).unwrap();
+            crate::state::atomic_write(&path, &bytes, 0o600).unwrap();
+            let raw = fs::read_to_string(&path).unwrap();
+            assert!(!raw.contains("iccid") && !raw.contains("imsi") && !raw.contains("8901"));
+        })
+        .await;
     }
 }

@@ -575,6 +575,262 @@ impl ReconnectBackoff {
     }
 }
 
+/// Serializes `dataplane.json` + `network.json` + `firewall_nft` config publication
+/// across `post_config` and `sync_ippt_to_dataplane_and_firewall`.
+pub(crate) static CONFIG_PUBLISH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Monotonically incremented SIM epoch shared across supervisor, telemetry, and reconnect queue.
+static ACTIVE_SIM_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn note_sim_epoch_change(marker: u64) {
+    let next = marker.max(1);
+    let prev = ACTIVE_SIM_EPOCH.load(Ordering::Acquire);
+    if prev != next {
+        ACTIVE_SIM_EPOCH.store(next, Ordering::Release);
+        let h = hub();
+        let cfg = h.config.try_read().ok().map(|c| c.clone());
+        let mut q = h.reconnect_queue.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref c) = cfg {
+            q.sync_context(next, c);
+        } else {
+            q.sim_epoch = next;
+            q.context_seq = q.context_seq.saturating_add(1);
+            q.retire_queued();
+        }
+    }
+}
+
+pub(crate) fn current_sim_epoch() -> u64 {
+    ACTIVE_SIM_EPOCH.load(Ordering::Acquire)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct ReconnectFamilies {
+    pub v4: bool,
+    pub v6: bool,
+}
+
+impl ReconnectFamilies {
+    pub(crate) fn parse(s: &str) -> Self {
+        match s {
+            "ipv4" => Self { v4: true, v6: false },
+            "ipv6" => Self { v4: false, v6: true },
+            "all" => Self { v4: true, v6: true },
+            _ => Self::default(),
+        }
+    }
+
+    pub(crate) fn union_with(&mut self, other: Self) {
+        self.v4 |= other.v4;
+        self.v6 |= other.v6;
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match (self.v4, self.v6) {
+            (true, true) => "all",
+            (true, false) => "ipv4",
+            (false, true) => "ipv6",
+            (false, false) => "none",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReconnectProgress {
+    Queued,
+    Running,
+    Completed,
+    Retired,
+    StopUnconfirmed,
+}
+
+/// All bearer & link-shaping fields whose change retires queued reconnect work
+/// (including `A-B-A` reversals). `manage_dns` alone is intentionally excluded.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct BearerContextSig {
+    pub mode: DataplaneMode,
+    pub iface: String,
+    pub mux_id: u8,
+    pub ep_type: u32,
+    pub ep_iface_id: u32,
+    pub profile_index: u8,
+    pub ip_family: IpFamily,
+    pub route_table: u32,
+    pub ippt: bool,
+    pub ippt_mac: Option<String>,
+    pub ippt_dev_type: String,
+    pub ippt_skip_nat: bool,
+    pub ippt_vlan: u16,
+    pub ipv6_prefix_sharing: bool,
+    pub flow_offload: bool,
+    pub preserve_ipa_offload: bool,
+    pub dmz_ip: Option<String>,
+}
+
+impl From<&DataplaneConfig> for BearerContextSig {
+    fn from(c: &DataplaneConfig) -> Self {
+        Self {
+            mode: c.mode,
+            iface: c.iface.clone(),
+            mux_id: c.mux_id,
+            ep_type: c.ep_type,
+            ep_iface_id: c.ep_iface_id,
+            profile_index: c.profile_index,
+            ip_family: c.ip_family,
+            route_table: c.route_table,
+            ippt: c.ippt,
+            ippt_mac: c.ippt_mac.clone(),
+            ippt_dev_type: c.ippt_dev_type.clone(),
+            ippt_skip_nat: c.ippt_skip_nat,
+            ippt_vlan: c.ippt_vlan,
+            ipv6_prefix_sharing: c.ipv6_prefix_sharing,
+            flow_offload: c.flow_offload,
+            preserve_ipa_offload: c.flow_offload && c.preserve_ipa_offload,
+            dmz_ip: c.dmz_ip.clone(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ReconnectBatch {
+    pub batch_id: u64,
+    pub families: ReconnectFamilies,
+    pub supervisor_id: u64,
+    pub sim_epoch: u64,
+    pub context_seq: u64,
+    pub tx: tokio::sync::watch::Sender<ReconnectProgress>,
+}
+
+#[derive(Debug)]
+pub(crate) struct ReconnectQueue {
+    pub next_batch_id: u64,
+    pub supervisor_id: u64,
+    pub sim_epoch: u64,
+    pub context_seq: u64,
+    pub last_ctx: BearerContextSig,
+    pub queued: Option<ReconnectBatch>,
+    pub running: Option<ReconnectBatch>,
+}
+
+impl Default for ReconnectQueue {
+    fn default() -> Self {
+        Self::for_config(&DataplaneConfig::default())
+    }
+}
+
+impl ReconnectQueue {
+    pub(crate) fn for_config(cfg: &DataplaneConfig) -> Self {
+        Self {
+            next_batch_id: 1,
+            supervisor_id: 1,
+            sim_epoch: current_sim_epoch(),
+            context_seq: 1,
+            last_ctx: BearerContextSig::from(cfg),
+            queued: None,
+            running: None,
+        }
+    }
+
+    pub(crate) fn retire_queued(&mut self) {
+        if let Some(old) = self.queued.take() {
+            let _ = old.tx.send(ReconnectProgress::Retired);
+        }
+    }
+
+    pub(crate) fn set_supervisor_id(&mut self, id: u64) {
+        if self.supervisor_id != id {
+            self.supervisor_id = id;
+            self.context_seq = self.context_seq.saturating_add(1);
+            self.retire_queued();
+            if let Some(run) = self.running.take() {
+                let _ = run.tx.send(ReconnectProgress::Retired);
+            }
+        }
+    }
+
+    pub(crate) fn sync_context(&mut self, sim_epoch: u64, cfg: &DataplaneConfig) {
+        let next_ctx = BearerContextSig::from(cfg);
+        if self.sim_epoch != sim_epoch || self.last_ctx != next_ctx {
+            self.sim_epoch = sim_epoch;
+            self.last_ctx = next_ctx;
+            self.context_seq = self.context_seq.saturating_add(1);
+            self.retire_queued();
+        }
+    }
+
+    pub(crate) fn enqueue(
+        &mut self,
+        fam: ReconnectFamilies,
+        sim_epoch: u64,
+        cfg: &DataplaneConfig,
+    ) -> tokio::sync::watch::Receiver<ReconnectProgress> {
+        self.sync_context(sim_epoch, cfg);
+        if let Some(q) = self.queued.as_mut()
+            && q.supervisor_id == self.supervisor_id
+            && q.sim_epoch == self.sim_epoch
+            && q.context_seq == self.context_seq
+        {
+            q.families.union_with(fam);
+            return q.tx.subscribe();
+        }
+        self.retire_queued();
+        let batch_id = self.next_batch_id;
+        self.next_batch_id = self.next_batch_id.saturating_add(1).max(1);
+        let (tx, rx) = tokio::sync::watch::channel(ReconnectProgress::Queued);
+        self.queued = Some(ReconnectBatch {
+            batch_id,
+            families: fam,
+            supervisor_id: self.supervisor_id,
+            sim_epoch: self.sim_epoch,
+            context_seq: self.context_seq,
+            tx,
+        });
+        rx
+    }
+
+    pub(crate) fn take_next_for_run(
+        &mut self,
+        supervisor_id: u64,
+        sim_epoch: u64,
+        cfg: &DataplaneConfig,
+    ) -> Option<(u64, ReconnectFamilies)> {
+        self.sync_context(sim_epoch, cfg);
+        let q = self.queued.take()?;
+        if q.supervisor_id != supervisor_id
+            || q.sim_epoch != sim_epoch
+            || q.context_seq != self.context_seq
+        {
+            let _ = q.tx.send(ReconnectProgress::Retired);
+            return None;
+        }
+        let _ = q.tx.send(ReconnectProgress::Running);
+        let out = (q.batch_id, q.families);
+        self.running = Some(q);
+        Some(out)
+    }
+
+    pub(crate) fn finish_running(
+        &mut self,
+        batch_id: u64,
+        supervisor_id: u64,
+        sim_epoch: u64,
+        outcome: ReconnectProgress,
+    ) {
+        let Some(run) = self.running.as_ref() else {
+            return;
+        };
+        if run.batch_id != batch_id {
+            return;
+        }
+        let run = self.running.take().unwrap();
+        if run.supervisor_id == supervisor_id && run.sim_epoch == sim_epoch {
+            let _ = run.tx.send(outcome);
+        } else {
+            let _ = run.tx.send(ReconnectProgress::Retired);
+        }
+    }
+}
+
 struct DataplaneHub {
     pub(super) config: RwLock<DataplaneConfig>,
     /// Shared, not copied: readers take the `Arc`, writers replace it or go
@@ -582,7 +838,8 @@ struct DataplaneHub {
     pub(super) snapshot: RwLock<Arc<DataplaneSnapshot>>,
     pub(super) wake: Notify,
     pub(super) tuning_warnings: Mutex<Vec<String>>,
-    pub(super) reconnect_queue: Mutex<Option<String>>,
+    pub(super) reconnect_queue: Mutex<ReconnectQueue>,
+    pub(super) supervisor_gen: AtomicU64,
     pub(super) shutdown_requested: AtomicBool,
     pub(super) supervisor_running: AtomicBool,
     pub(super) done_notify: Notify,
@@ -969,13 +1226,40 @@ pub async fn apn_changed() -> Option<String> {
 }
 
 async fn trigger_native_reconnect_on(h: &DataplaneHub) -> bool {
-    let native = h.config.read().await.mode == DataplaneMode::Native;
+    enqueue_native_reconnect_on(h, ReconnectFamilies { v4: true, v6: true })
+        .await
+        .is_some()
+}
+
+pub(crate) async fn enqueue_native_reconnect_with_progress(
+    fam: ReconnectFamilies,
+) -> Option<tokio::sync::watch::Receiver<ReconnectProgress>> {
+    enqueue_native_reconnect_on(&hub(), fam).await
+}
+
+async fn enqueue_native_reconnect_on(
+    h: &DataplaneHub,
+    fam: ReconnectFamilies,
+) -> Option<tokio::sync::watch::Receiver<ReconnectProgress>> {
+    let cfg = h.config.read().await.clone();
+    let native = cfg.mode == DataplaneMode::Native;
     if !native_is_driven(native, h.supervisor_running.load(Ordering::Acquire)) {
-        return false;
+        return None;
     }
-    *h.reconnect_queue.lock().unwrap_or_else(|e| e.into_inner()) = Some("all".into());
+    let rx = {
+        let mut q = h.reconnect_queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.enqueue(fam, current_sim_epoch(), &cfg)
+    };
     h.wake.notify_one();
-    true
+    Some(rx)
+}
+
+pub(crate) fn update_reconnect_context_for_config(cfg: &DataplaneConfig) {
+    let h = hub();
+    h.reconnect_queue
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .sync_context(current_sim_epoch(), cfg);
 }
 
 /// The native data plane exists only while its supervisor runs. A native
@@ -1007,12 +1291,14 @@ fn new_hub(cfg: DataplaneConfig) -> DataplaneHub {
         supervisor_state: if crate::safemode::active() { "safe-mode".into() } else { "initializing".into() },
         ..Default::default()
     };
+    let reconnect_queue = Mutex::new(ReconnectQueue::for_config(&cfg));
     DataplaneHub {
         config: RwLock::new(cfg),
         snapshot: RwLock::new(Arc::new(snap)),
         wake: Notify::new(),
         tuning_warnings: Mutex::new(Vec::new()),
-        reconnect_queue: Mutex::new(None),
+        reconnect_queue,
+        supervisor_gen: AtomicU64::new(0),
         shutdown_requested: AtomicBool::new(false),
         supervisor_running: AtomicBool::new(false),
         done_notify: Notify::new(),

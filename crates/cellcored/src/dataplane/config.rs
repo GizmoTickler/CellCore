@@ -348,6 +348,7 @@ pub(super) async fn post_config(
     Json(req): Json<ConfigReq>,
 ) -> Response {
     let h = hub();
+    let _cfg_guard = super::CONFIG_PUBLISH_LOCK.lock().await;
     let prev = h.config.read().await.clone();
     let mut next = prev.clone();
     let iface_updated = req.iface.is_some();
@@ -524,6 +525,7 @@ pub(super) async fn post_config(
         Vec::new()
     };
     *h.config.write().await = next.clone();
+    super::update_reconnect_context_for_config(&next);
     let ippt_warns = if next.ippt != prev.ippt || next.ippt_mac != prev.ippt_mac {
         sync_ippt_to_network_and_firewall(next.ippt, next.ippt_mac.as_deref()).await
     } else {
@@ -532,6 +534,7 @@ pub(super) async fn post_config(
     if next.mode == DataplaneMode::Native {
         mark_native_configured(&h);
     }
+    drop(_cfg_guard);
     h.wake.notify_one();
 
     ctx.app.push_daemon_log(format!(
@@ -600,12 +603,13 @@ pub(super) async fn post_reconnect(
     }
 
     let h = hub();
-    if h.config.read().await.mode == DataplaneMode::Coexist {
+    let cfg = h.config.read().await.clone();
+    if cfg.mode == DataplaneMode::Coexist {
         return crate::admin::conflict("In coexist mode the modem's own connection manager runs the session, so CellCore cannot reconnect it");
     }
-    *h.reconnect_queue.lock().unwrap_or_else(|e| e.into_inner()) = Some(family.to_string());
-    h.wake.notify_one();
-    let mode = h.config.read().await.mode;
+    let fam = ReconnectFamilies::parse(family);
+    let _ = enqueue_native_reconnect_with_progress(fam).await;
+    let mode = cfg.mode;
     ctx.app.audit.event(
         "dataplane",
         "reconnect",

@@ -42,6 +42,7 @@ pub use diagnostics::{LatencyCfgReq, LinkWatchUpdateReq, SpeedtestStartReq, Wind
 pub use network::{DataUsageConfigReq, NetworkMutateReq, check_partner_speed_limit, delete_data_usage, get_data_usage, get_network_lan, parse_partner_advertised_speeds, post_data_usage, post_network_lan};
 #[allow(unused_imports)]
 pub use radio::{AlignReq, BandLockReq, BandRat, CellLockReq, CellScanReq, ModeMutateReq, RadioCache, RadioConfig, RadioStep, RatQuery, active_band_rats, band_batch_failure, check_bands_cover_mode, clean_band_list, delete_cell_lock, delete_cell_scan, forget_radio_mode, get_antenna_align, get_bands, get_cell_lock, get_cell_scan, get_mode, get_radio_revert, get_safe_mode, is_known_band, modem_band_set, note_raw_at_command, plan_radio_steps, plan_radio_steps_from, post_antenna_align, post_bands, post_cell_lock, post_cell_scan, post_mode, post_radio_revert_cancel, post_radio_revert_confirm, post_safe_mode_exit, qscan_command_for_mode, reported_bands, validate_lte_lock, validate_nr5g_lock};
+pub(crate) use radio::{acquire_operator_radio_lease, rollback_storage_507};
 #[allow(unused_imports)]
 pub use system::{LogsQuery, MaintenanceReq, OtaReq, SettingsReq, UsbGadgetReq, WEEKDAYS, build_msmtprc, clean_reboot_days, get_logs, get_maintenance, get_ota, get_settings, get_system_internals, is_plain_email, post_maintenance, post_ota, post_ota_bundle, post_reboot, post_reconcile, post_settings, post_usb_gadget};
 

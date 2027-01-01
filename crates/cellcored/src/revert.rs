@@ -281,6 +281,21 @@ pub struct Pending {
     pub attempts: u32,
     /// Why the last attempt failed (empty before the first failure).
     pub last_error: String,
+    /// True once a Keep or Revert decision succeeded on the modem and only
+    /// deleting `/etc/cellcore/pending-revert.json` remains. Retries must unlink
+    /// without replaying modem commands.
+    #[serde(default)]
+    pub cleanup_only: bool,
+    /// Decision that entered cleanup-only mode (`"confirm"` or `"revert"`).
+    #[serde(default)]
+    pub cleanup_outcome: String,
+    /// Monotonic revision of this trial record (incremented on merge/replace,
+    /// never on countdown ticks).
+    #[serde(default)]
+    pub revision: u64,
+    /// Opaque concurrency precondition token covering the persisted trial revision.
+    #[serde(default)]
+    pub review_token: String,
     /// Monotonic deadline of this process; not stored.
     #[serde(skip)]
     deadline_mono_ms: u64,
@@ -338,6 +353,95 @@ pub struct RevertState {
     pending: Option<Pending>,
     last: Option<Last>,
     wake: std::sync::Arc<tokio::sync::Notify>,
+    recovery_blocked: bool,
+    recovery_blocked_reason: Option<String>,
+}
+
+pub const ROLLBACK_PREPARE_ERR: &str = "The rollback record could not be stored. Nothing was changed.";
+
+fn fresh_review_token(id: &str, revision: u64) -> String {
+    let nonce = crate::auth::random_hex(4).unwrap_or_else(|_| format!("{:x}", mono_ms()));
+    format!("{id}:{revision}:{nonce}")
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct TrialActionBody {
+    pub force: bool,
+    pub review_token: Option<String>,
+}
+
+/// Strictly parse `/api/v1/cellular/revert/{confirm,cancel}` request bodies.
+/// Empty or `{}` is valid for legacy callers; non-empty bodies must be JSON
+/// objects with no duplicate keys, no unknown keys, a nonblank string
+/// `reviewToken`, and (when `allow_force`) boolean `force`.
+pub fn parse_trial_action_body(raw: &[u8], allow_force: bool) -> Result<TrialActionBody, String> {
+    use serde::de::{DeserializeSeed, Deserializer, Error as DeError, MapAccess, Visitor};
+    use std::fmt;
+
+    if raw.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(TrialActionBody::default());
+    }
+
+    struct StrictSeed(bool);
+    struct BodyVisitor(bool);
+
+    impl<'de> DeserializeSeed<'de> for StrictSeed {
+        type Value = TrialActionBody;
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+            deserializer.deserialize_any(BodyVisitor(self.0))
+        }
+    }
+
+    impl<'de> Visitor<'de> for BodyVisitor {
+        type Value = TrialActionBody;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a JSON object with optional reviewToken/force fields")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut seen_force = false;
+            let mut seen_token = false;
+            let mut out = TrialActionBody::default();
+            while let Some(key) = map.next_key::<String>()? {
+                match key.as_str() {
+                    "force" => {
+                        if !self.0 {
+                            return Err(DeError::custom("unknown field `force`"));
+                        }
+                        if seen_force {
+                            return Err(DeError::custom("duplicate field `force`"));
+                        }
+                        seen_force = true;
+                        out.force = map.next_value::<bool>()?;
+                    }
+                    "reviewToken" => {
+                        if seen_token {
+                            return Err(DeError::custom("duplicate field `reviewToken`"));
+                        }
+                        seen_token = true;
+                        let tok = map.next_value::<String>()?;
+                        if tok.trim().is_empty() {
+                            return Err(DeError::custom("`reviewToken` must not be blank"));
+                        }
+                        out.review_token = Some(tok);
+                    }
+                    other => {
+                        return Err(DeError::custom(format!("unknown field `{other}`")));
+                    }
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_slice(raw);
+    let parsed = StrictSeed(allow_force)
+        .deserialize(&mut de)
+        .map_err(|e| format!("Invalid trial action JSON: {e}"))?;
+    de.end()
+        .map_err(|e| format!("Invalid trailing trial action JSON: {e}"))?;
+    Ok(parsed)
 }
 
 fn with_state<R>(app: &AppState, f: impl FnOnce(&mut RevertState) -> R) -> R {
@@ -361,8 +465,36 @@ pub fn requested_window(confirm_seconds: Option<u32>, commit_confirm: Option<boo
 /// A change with a window joins the pending trial only when both are band /
 /// mode / cell-lock changes; MBN and tuning trials stand alone (each needs
 /// its own restart to be judged).
+pub fn is_recovery_blocked(app: &AppState) -> bool {
+    with_state(app, |s| s.recovery_blocked)
+}
+
+pub fn is_cleanup_only(app: &AppState) -> bool {
+    with_state(app, |s| s.pending.as_ref().is_some_and(|p| p.cleanup_only))
+}
+
 pub fn refuse_while_pending(app: &AppState, window: Option<u32>, kind: TrialKind) -> Result<(), String> {
-    let Some(kinds) = with_state(app, |s| s.pending.as_ref().map(|p| p.kinds().collect::<Vec<_>>())) else {
+    let (blocked, blocked_reason, cleanup_only, kinds) = with_state(app, |s| {
+        (
+            s.recovery_blocked,
+            s.recovery_blocked_reason.clone(),
+            s.pending.as_ref().is_some_and(|p| p.cleanup_only),
+            s.pending.as_ref().map(|p| p.kinds().collect::<Vec<_>>()),
+        )
+    });
+    if blocked {
+        return Err(blocked_reason.unwrap_or_else(|| {
+            "Rollback recovery is blocked because /etc/cellcore/pending-revert.json could not be loaded cleanly"
+                .into()
+        }));
+    }
+    if cleanup_only {
+        return Err(
+            "A finished radio trial is waiting on rollback journal cleanup; retry confirm or cancel before starting another change"
+                .into(),
+        );
+    }
+    let Some(kinds) = kinds else {
         return Ok(());
     };
     if window.is_none() {
@@ -391,7 +523,7 @@ fn pending_json(p: &Pending) -> serde_json::Value {
     v
 }
 
-/// `{ pendingRevert, lastRevert, defaultConfirmSecs }` for GET
+/// `{ pendingRevert, lastRevert, defaultConfirmSecs, recoveryBlocked }` for GET
 /// /api/v1/cellular/revert, the bootstrap payload and the `radio_revert`
 /// WebSocket frame.
 pub fn status_json(app: &AppState) -> serde_json::Value {
@@ -400,6 +532,7 @@ pub fn status_json(app: &AppState) -> serde_json::Value {
             "pendingRevert": s.pending.as_ref().map(pending_json),
             "lastRevert": s.last,
             "defaultConfirmSecs": DEFAULT_CONFIRM_SECS,
+            "recoveryBlocked": s.recovery_blocked,
         })
     })
 }
@@ -473,6 +606,10 @@ fn merge(existing: Option<Pending>, what: &[&str], window_secs: u32, parts: Part
     p.enter(Stage::Window, (now_wall, now_mono));
     p.attempts = 0;
     p.last_error.clear();
+    p.cleanup_only = false;
+    p.cleanup_outcome.clear();
+    p.revision = p.revision.saturating_add(1).max(1);
+    p.review_token = fresh_review_token(&p.id, p.revision);
     p.radio = join(p.radio.take(), parts.radio);
     p.cell_lock = join(p.cell_lock.take(), parts.cell_lock);
     p.mbn = join(p.mbn.take(), parts.mbn);
@@ -494,9 +631,24 @@ fn merge(existing: Option<Pending>, what: &[&str], window_secs: u32, parts: Part
 /// or [`abandon`], in which case the next start reverts it.
 pub async fn prepare(app: &AppState, what: &[&str], window_secs: u32, parts: Parts) -> Result<(), String> {
     let id = crate::auth::random_hex(6).unwrap_or_else(|_| format!("{:x}", mono_ms()));
-    let existing = with_state(app, |s| s.pending.clone());
+    let existing = with_state(app, |s| {
+        if s.recovery_blocked {
+            return Err("rollback recovery blocked".to_string());
+        }
+        if s.pending.as_ref().is_some_and(|p| p.cleanup_only) {
+            return Err("rollback journal cleanup pending".to_string());
+        }
+        Ok(s.pending.clone())
+    })?;
+    let rollback = existing.clone();
     let record = merge(existing, what, window_secs, parts.partial(), (crate::auth::now_secs(), mono_ms()), id);
-    persist_async(Some(record)).await
+    if let Err(e) = persist_async(Some(record)).await {
+        // If temp->pending rename succeeded before directory fsync failed, do not
+        // leave a partial/unapplied journal for a change that was refused pre-write.
+        let _ = persist_async(rollback).await;
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// The change announced with [`prepare`] did not happen (refused and rolled
@@ -627,35 +779,116 @@ pub fn is_pending(app: &AppState) -> bool {
     with_state(app, |s| s.pending.is_some())
 }
 
-/// Keep the pending change.
-///
-/// Takes the radio lock, as a revert does: a confirm that arrives while the
-/// timeout revert is already writing waits for it and then answers with
-/// what really happened (`None`, and `lastRevert` says "reverted"), instead
-/// of reporting "kept" for a change that is being undone.
-pub async fn confirm(app: &AppState) -> Confirmed {
-    let _radio = crate::radio::lock(app).await;
-    let Some(p) = with_state(app, |s| s.pending.clone()) else {
-        return Confirmed::Nothing;
-    };
-    if p.stage == Stage::Reverting {
-        return Confirmed::Reverting;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfirmOutcome {
+    Kept,
+    Nothing,
+    Reverting,
+    TrialChanged,
+    LinkDown(&'static str),
+    StorageError(String),
+    CleanupConflict(String),
+}
+
+fn spawn_in_test_env<F>(fut: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    #[cfg(test)]
+    if let Ok(env) = crate::paths::TEST_ENV.try_with(Clone::clone) {
+        return tokio::spawn(crate::paths::TEST_ENV.scope(env, fut));
     }
-    finish(app, &p.id, "confirmed", "confirm", format!("kept {}", p.what.join(", ")));
-    let _ = persist_async(None).await;
-    app.push_daemon_log(format!("Radio change ({}) kept", p.what.join(", ")));
-    broadcast(app);
-    Confirmed::Kept
+    tokio::spawn(fut)
+}
+
+/// Keep the pending change with optional `reviewToken` concurrency check and
+/// `force` override. Runs inside a spawned task so an HTTP client disconnect
+/// while waiting for `radio_lock` cannot strand journal cleanup.
+pub async fn confirm_with_options(
+    app: &AppState,
+    expected_review_token: Option<String>,
+    force: bool,
+) -> ConfirmOutcome {
+    let radio = std::sync::Arc::clone(&app.radio_lock).lock_owned().await;
+    let app = app.clone();
+    spawn_in_test_env(async move {
+        let _radio = radio;
+        let Some(p) = with_state(&app, |s| s.pending.clone()) else {
+            return ConfirmOutcome::Nothing;
+        };
+        if let Some(want) = expected_review_token.as_deref()
+            && p.review_token != want
+        {
+            return ConfirmOutcome::TrialChanged;
+        }
+        if p.stage == Stage::Reverting {
+            return ConfirmOutcome::Reverting;
+        }
+        if p.cleanup_only && p.cleanup_outcome == "revert" {
+            return ConfirmOutcome::CleanupConflict(
+                "The previous radio configuration was already restored; only rollback journal cleanup remains (retry cancel)"
+                    .into(),
+            );
+        }
+        if !force && !p.cleanup_only {
+            let reason = match p.stage {
+                Stage::Restarting => Some("the modem is restarting"),
+                Stage::Settling => Some("waiting for the link after the restart"),
+                _ => link_down_reason(&*app.modem.read().await),
+            };
+            if let Some(reason) = reason {
+                return ConfirmOutcome::LinkDown(reason);
+            }
+        }
+        if let Err(e) = persist_async(None).await {
+            let wake = with_state(&app, |s| {
+                if let Some(cur) = s.pending.as_mut().filter(|cur| cur.id == p.id) {
+                    cur.cleanup_only = true;
+                    cur.cleanup_outcome = "confirm".into();
+                    cur.last_error = e.clone();
+                }
+                s.wake.clone()
+            });
+            wake.notify_one();
+            app.push_daemon_log(format!(
+                "Radio change ({}) rollback record could not be removed ({e}); entering cleanup-only retry state",
+                p.what.join(", ")
+            ));
+            broadcast(&app);
+            return ConfirmOutcome::StorageError(e);
+        }
+        finish(&app, &p.id, "confirmed", "confirm", format!("kept {}", p.what.join(", ")));
+        app.push_daemon_log(format!("Radio change ({}) kept", p.what.join(", ")));
+        broadcast(&app);
+        ConfirmOutcome::Kept
+    })
+    .await
+    .unwrap_or_else(|e| ConfirmOutcome::StorageError(format!("confirm task failed: {e}")))
+}
+
+/// Keep the pending change (unforced, no reviewToken precondition).
+pub async fn confirm(app: &AppState) -> Confirmed {
+    match confirm_with_options(app, None, true).await {
+        ConfirmOutcome::Kept => Confirmed::Kept,
+        ConfirmOutcome::Nothing => Confirmed::Nothing,
+        ConfirmOutcome::Reverting => Confirmed::Reverting,
+        ConfirmOutcome::StorageError(e) | ConfirmOutcome::CleanupConflict(e) => Confirmed::StorageError(e),
+        ConfirmOutcome::TrialChanged => Confirmed::Reverting,
+        ConfirmOutcome::LinkDown(_) => Confirmed::Reverting,
+    }
 }
 
 /// What a keep did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Confirmed {
     Kept,
     /// Nothing was pending (it ended before the keep arrived).
     Nothing,
     /// The trial is already being reverted (stage `reverting`): nothing kept.
     Reverting,
+    /// Durable removal of the rollback journal failed (`cleanupOnly: true` set).
+    StorageError(String),
 }
 
 /// Outcome of putting one pending change back.
@@ -813,134 +1046,213 @@ async fn update_pending(app: &AppState, id: &str, f: impl FnOnce(&mut Pending)) 
 /// An MBN revert that needs a modem restart does not finish here: the trial
 /// moves to [`Stage::Reverting`] and [`tick`] finishes it once the modem
 /// answers again. A call while a trial is in that stage changes nothing.
-pub async fn revert_now(app: &AppState, reason: &'static str) -> Option<serde_json::Value> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RevertCancelErr {
+    TrialChanged,
+}
+
+/// Like [`revert_now`], but validates an optional `reviewToken` under the radio
+/// lock before dispatching or replaying any modem command.
+pub async fn revert_now_checked(
+    app: &AppState,
+    reason: &'static str,
+    expected_review_token: Option<String>,
+) -> Result<Option<serde_json::Value>, RevertCancelErr> {
     // One radio change at a time, from the read to the last write.
-    let _radio = crate::radio::lock(app).await;
-    let p = with_state(app, |s| s.pending.clone())?;
-    if p.stage == Stage::Reverting {
-        return Some(status_json(app));
-    }
-    // Every path below may have written to the modem: drop the cached GET
-    // reads after the last write, still under the radio lock.
-    let _inv = crate::handlers::ReadCacheInvalidateGuard(app);
-    let (mut radio_failed, mut lock_failed, mut mbn_failed, mut tuning_failed) = (false, false, false, false);
-    let mut results: Vec<Reverted> = Vec::new();
-    if let Some(t) = p.radio.as_ref() {
-        let io = SmdRadio { app };
-        let r = revert_radio(&io, t).await;
-        radio_failed = matches!(r, Reverted::Failed(_));
-        results.push(r);
-        crate::handlers::forget_radio_mode(app);
-    }
-    if let Some(t) = p.cell_lock.as_ref() {
-        let r = revert_cell_lock(app, t).await;
-        lock_failed = matches!(r, Reverted::Failed(_));
-        results.push(r);
-    }
-    if let Some(t) = p.tuning.as_ref() {
-        let r = crate::radio_tuning::revert_tuning(app, t, &p.unverified, p.radio_cycle).await;
-        tuning_failed = matches!(r, Reverted::Failed(_));
-        results.push(r);
-    }
-    if let Some(t) = p.mbn.as_ref() {
-        // An MBN the modem did not load as asked is ours to undo whatever it reads now.
-        let t = if p.unverified.iter().any(|u| u == "mbn") { Trial { partial: true, ..t.clone() } } else { t.clone() };
-        let r = match crate::mbn_trial::revert_send(app, &t).await {
-            MbnRevert::Restarting(sent) => {
-                app.push_daemon_log(format!(
-                    "Radio change ({}) {}: previous carrier configuration selected again ({}); the modem restarts to load it",
-                    p.what.join(", "),
-                    if reason == "cancel" { "cancelled" } else { "was not kept in time" },
-                    sent.join("; ")
-                ));
-                update_pending(app, &p.id, |cur| {
-                    cur.enter(Stage::Reverting, (crate::auth::now_secs(), mono_ms()));
-                    cur.revert_reason = reason.to_string();
-                })
-                .await;
-                return Some(status_json(app));
-            }
-            MbnRevert::Done(sent) => Reverted::Done(sent),
-            MbnRevert::Superseded(e) => Reverted::Superseded(e),
-            MbnRevert::Failed(e) => Reverted::Failed(e),
+    let radio = std::sync::Arc::clone(&app.radio_lock).lock_owned().await;
+    let app = app.clone();
+    spawn_in_test_env(async move {
+        let _radio = radio;
+        let Some(p) = with_state(&app, |s| s.pending.clone()) else {
+            return Ok(None);
         };
-        mbn_failed = matches!(r, Reverted::Failed(_));
-        results.push(r);
-    }
-    let failed: Vec<String> = results.iter().filter_map(|r| if let Reverted::Failed(e) = r { Some(e.clone()) } else { None }).collect();
-    let superseded: Vec<String> =
-        results.iter().filter_map(|r| if let Reverted::Superseded(e) = r { Some(e.clone()) } else { None }).collect();
-    let what = p.what.join(", ");
-    if !failed.is_empty() {
-        // Never given up, never dropped from flash: the person this is for
-        // may have no other way in than the link this change took down.
-        let attempts = p.attempts + 1;
-        let detail = failed.join("; ");
-        let delay = retry_delay_secs(attempts);
-        let again = with_state(app, |s| {
-            s.pending.as_mut().filter(|cur| cur.id == p.id).map(|cur| {
-                cur.attempts = attempts;
-                cur.last_error = detail.clone();
-                // What failed may be half-restored: send every step next time.
-                if let Some(t) = cur.radio.as_mut() {
-                    t.partial |= radio_failed;
-                }
-                if let Some(t) = cur.cell_lock.as_mut() {
-                    t.partial |= lock_failed;
-                }
-                if let Some(t) = cur.mbn.as_mut() {
-                    t.partial |= mbn_failed;
-                }
-                if let Some(t) = cur.tuning.as_mut() {
-                    t.partial |= tuning_failed;
-                }
-                cur.stage = Stage::Window;
-                cur.deadline_mono_ms = mono_ms() + delay * 1000;
-                cur.deadline_at = crate::auth::now_secs() + delay;
-                (cur.clone(), s.wake.clone())
-            })
-        });
-        if let Some((cur, wake)) = again {
-            wake.notify_one();
-            let _ = persist_async(Some(cur)).await;
+        if let Some(want) = expected_review_token.as_deref()
+            && p.review_token != want
+        {
+            return Err(RevertCancelErr::TrialChanged);
         }
-        app.push_daemon_log(format!(
-            "Reverting the radio change ({what}) failed (attempt {attempts}): {detail}; trying again in {delay}s"
-        ));
-        if attempts == REVERT_QUICK_ATTEMPTS {
+        if p.stage == Stage::Reverting {
+            return Ok(Some(status_json(&app)));
+        }
+        let what = p.what.join(", ");
+        if p.cleanup_only {
+            match persist_async(None).await {
+                Ok(()) => {
+                    let (outcome, detail) = if p.cleanup_outcome == "confirm" {
+                        ("confirmed", format!("kept {what}"))
+                    } else {
+                        ("reverted", format!("restored the previous {what}"))
+                    };
+                    finish(&app, &p.id, outcome, reason, detail);
+                    app.push_daemon_log(format!(
+                        "Radio change ({what}) cleanup finished without replaying modem writes"
+                    ));
+                    broadcast(&app);
+                    return Ok(Some(status_json(&app)));
+                }
+                Err(e) => {
+                    let attempts = p.attempts + 1;
+                    let delay = retry_delay_secs(attempts);
+                    let wake = with_state(&app, |s| {
+                        if let Some(cur) = s.pending.as_mut().filter(|cur| cur.id == p.id) {
+                            cur.attempts = attempts;
+                            cur.last_error = e.clone();
+                            cur.stage = Stage::Window;
+                            cur.deadline_mono_ms = mono_ms() + delay * 1000;
+                            cur.deadline_at = crate::auth::now_secs() + delay;
+                        }
+                        s.wake.clone()
+                    });
+                    wake.notify_one();
+                    app.push_daemon_log(format!(
+                        "Radio change ({what}) rollback journal cleanup failed ({e}); trying again in {delay}s"
+                    ));
+                    broadcast(&app);
+                    return Ok(Some(status_json(&app)));
+                }
+            }
+        }
+        // Every path below may have written to the modem: drop the cached GET
+        // reads after the last write, still under the radio lock.
+        let _inv = crate::handlers::ReadCacheInvalidateGuard(&app);
+        let (mut radio_failed, mut lock_failed, mut mbn_failed, mut tuning_failed) = (false, false, false, false);
+        let mut results: Vec<Reverted> = Vec::new();
+        if let Some(t) = p.radio.as_ref() {
+            let io = SmdRadio { app: &app };
+            let r = revert_radio(&io, t).await;
+            radio_failed = matches!(r, Reverted::Failed(_));
+            results.push(r);
+            crate::handlers::forget_radio_mode(&app);
+        }
+        if let Some(t) = p.cell_lock.as_ref() {
+            let r = revert_cell_lock(&app, t).await;
+            lock_failed = matches!(r, Reverted::Failed(_));
+            results.push(r);
+        }
+        if let Some(t) = p.tuning.as_ref() {
+            let r = crate::radio_tuning::revert_tuning(&app, t, &p.unverified, p.radio_cycle).await;
+            tuning_failed = matches!(r, Reverted::Failed(_));
+            results.push(r);
+        }
+        if let Some(t) = p.mbn.as_ref() {
+            // An MBN the modem did not load as asked is ours to undo whatever it reads now.
+            let t = if p.unverified.iter().any(|u| u == "mbn") { Trial { partial: true, ..t.clone() } } else { t.clone() };
+            let r = match crate::mbn_trial::revert_send(&app, &t).await {
+                MbnRevert::Restarting(sent) => {
+                    app.push_daemon_log(format!(
+                        "Radio change ({what}) {}: previous carrier configuration selected again ({}); the modem restarts to load it",
+                        if reason == "cancel" { "cancelled" } else { "was not kept in time" },
+                        sent.join("; ")
+                    ));
+                    update_pending(&app, &p.id, |cur| {
+                        cur.enter(Stage::Reverting, (crate::auth::now_secs(), mono_ms()));
+                        cur.revert_reason = reason.to_string();
+                    })
+                    .await;
+                    return Ok(Some(status_json(&app)));
+                }
+                MbnRevert::Done(sent) => Reverted::Done(sent),
+                MbnRevert::Superseded(e) => Reverted::Superseded(e),
+                MbnRevert::Failed(e) => Reverted::Failed(e),
+            };
+            mbn_failed = matches!(r, Reverted::Failed(_));
+            results.push(r);
+        }
+        let failed: Vec<String> = results.iter().filter_map(|r| if let Reverted::Failed(e) = r { Some(e.clone()) } else { None }).collect();
+        let superseded: Vec<String> =
+            results.iter().filter_map(|r| if let Reverted::Superseded(e) = r { Some(e.clone()) } else { None }).collect();
+        if !failed.is_empty() {
+            let attempts = p.attempts + 1;
+            let detail = failed.join("; ");
+            let delay = retry_delay_secs(attempts);
+            let again = with_state(&app, |s| {
+                s.pending.as_mut().filter(|cur| cur.id == p.id).map(|cur| {
+                    cur.attempts = attempts;
+                    cur.last_error = detail.clone();
+                    if let Some(t) = cur.radio.as_mut() {
+                        t.partial |= radio_failed;
+                    }
+                    if let Some(t) = cur.cell_lock.as_mut() {
+                        t.partial |= lock_failed;
+                    }
+                    if let Some(t) = cur.mbn.as_mut() {
+                        t.partial |= mbn_failed;
+                    }
+                    if let Some(t) = cur.tuning.as_mut() {
+                        t.partial |= tuning_failed;
+                    }
+                    cur.stage = Stage::Window;
+                    cur.deadline_mono_ms = mono_ms() + delay * 1000;
+                    cur.deadline_at = crate::auth::now_secs() + delay;
+                    (cur.clone(), s.wake.clone())
+                })
+            });
+            if let Some((cur, wake)) = again {
+                wake.notify_one();
+                let _ = persist_async(Some(cur)).await;
+            }
+            app.push_daemon_log(format!(
+                "Reverting the radio change ({what}) failed (attempt {attempts}): {detail}; trying again in {delay}s"
+            ));
+            if attempts == REVERT_QUICK_ATTEMPTS {
+                crate::obs::emit(
+                    EventKind::RadioReverted,
+                    Severity::Critical,
+                    "Radio change could not be reverted yet",
+                    serde_json::json!({ "what": p.what, "reason": reason, "error": detail, "attempts": attempts, "stillTrying": true }),
+                );
+            }
+        } else {
+            let (outcome, detail, severity) = if superseded.is_empty() {
+                ("reverted", format!("restored the previous {what}"), Severity::Warning)
+            } else {
+                ("superseded", superseded.join("; "), Severity::Info)
+            };
+            if let Err(e) = persist_async(None).await {
+                let wake = with_state(&app, |s| {
+                    if let Some(cur) = s.pending.as_mut().filter(|cur| cur.id == p.id) {
+                        cur.cleanup_only = true;
+                        cur.cleanup_outcome = "revert".into();
+                        cur.last_error = e.clone();
+                        cur.stage = Stage::Window;
+                        cur.deadline_mono_ms = mono_ms() + retry_delay_secs(cur.attempts + 1) * 1000;
+                        cur.deadline_at = crate::auth::now_secs() + retry_delay_secs(cur.attempts + 1);
+                    }
+                    s.wake.clone()
+                });
+                wake.notify_one();
+                app.push_daemon_log(format!(
+                    "Radio change ({what}) reverted on modem, but rollback journal unlink failed ({e}); keeping cleanup-only retry"
+                ));
+                broadcast(&app);
+                return Ok(Some(status_json(&app)));
+            }
+            finish(&app, &p.id, outcome, reason, detail.clone());
+            app.push_daemon_log(format!(
+                "Radio change ({what}) {}: {detail}",
+                match reason {
+                    "cancel" => "cancelled",
+                    "restartFailed" => "undone (the modem could not be restarted to load it)",
+                    _ => "was not kept in time",
+                }
+            ));
             crate::obs::emit(
                 EventKind::RadioReverted,
-                Severity::Critical,
-                "Radio change could not be reverted yet",
-                serde_json::json!({ "what": p.what, "reason": reason, "error": detail, "attempts": attempts, "stillTrying": true }),
+                severity,
+                if outcome == "reverted" { "Radio change reverted" } else { "Radio change not reverted (changed again since)" },
+                serde_json::json!({ "what": p.what, "reason": reason, "outcome": outcome, "detail": detail, "windowSecs": p.window_secs }),
             );
+            app.wake_rf_loop();
         }
-    } else {
-        let (outcome, detail, severity) = if superseded.is_empty() {
-            ("reverted", format!("restored the previous {what}"), Severity::Warning)
-        } else {
-            ("superseded", superseded.join("; "), Severity::Info)
-        };
-        finish(app, &p.id, outcome, reason, detail.clone());
-        let _ = persist_async(None).await;
-        app.push_daemon_log(format!(
-            "Radio change ({what}) {}: {detail}",
-            match reason {
-                "cancel" => "cancelled",
-                "restartFailed" => "undone (the modem could not be restarted to load it)",
-                _ => "was not kept in time",
-            }
-        ));
-        crate::obs::emit(
-            EventKind::RadioReverted,
-            severity,
-            if outcome == "reverted" { "Radio change reverted" } else { "Radio change not reverted (changed again since)" },
-            serde_json::json!({ "what": p.what, "reason": reason, "outcome": outcome, "detail": detail, "windowSecs": p.window_secs }),
-        );
-        app.wake_rf_loop();
-    }
-    broadcast(app);
-    Some(status_json(app))
+        broadcast(&app);
+        Ok(Some(status_json(&app)))
+    })
+    .await
+    .unwrap_or(Ok(None))
+}
+
+pub async fn revert_now(app: &AppState, reason: &'static str) -> Option<serde_json::Value> {
+    revert_now_checked(app, reason, None).await.ok().flatten()
 }
 
 /// Whether a fresh link report (taken after `since_mono_ms`) shows a serving
@@ -1060,8 +1372,24 @@ async fn advance_reverting(app: &AppState, p: &Pending, due: bool) {
             };
             // The modem restarted and loaded another carrier configuration.
             crate::handlers::forget_radio_mode(app);
+            if let Err(e) = persist_async(None).await {
+                let wake = with_state(app, |s| {
+                    if let Some(cur) = s.pending.as_mut().filter(|cur| cur.id == p.id) {
+                        cur.cleanup_only = true;
+                        cur.cleanup_outcome = "revert".into();
+                        cur.last_error = e.clone();
+                        cur.stage = Stage::Window;
+                        cur.deadline_mono_ms = mono_ms() + retry_delay_secs(cur.attempts + 1) * 1000;
+                        cur.deadline_at = crate::auth::now_secs() + retry_delay_secs(cur.attempts + 1);
+                    }
+                    s.wake.clone()
+                });
+                wake.notify_one();
+                app.push_daemon_log(format!("Radio change ({what}) reverted, but rollback journal unlink failed ({e})"));
+                broadcast(app);
+                return;
+            }
             finish(app, &p.id, "reverted", reason, detail.clone());
-            let _ = persist_async(None).await;
             app.push_daemon_log(format!("Radio change ({what}) reverted: {detail}"));
             crate::obs::emit(
                 EventKind::RadioReverted,
@@ -1110,17 +1438,57 @@ pub fn remaining_after_restart(p: &Pending, now_wall: u64) -> u32 {
 /// Load a change that was pending when the previous daemon stopped.
 pub fn load_persisted(app: &AppState) -> bool {
     let path = crate::paths::p(PENDING_PATH);
-    let Ok(raw) = std::fs::read(&path) else {
-        return false;
+    let raw = match std::fs::read(&path) {
+        Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            with_state(app, |s| {
+                s.recovery_blocked = false;
+                s.recovery_blocked_reason = None;
+            });
+            return false;
+        }
+        Err(e) => {
+            let reason = format!("could not read {path}: {e}");
+            with_state(app, |s| {
+                s.recovery_blocked = true;
+                s.recovery_blocked_reason = Some(reason.clone());
+            });
+            app.push_daemon_log(format!(
+                "Rollback journal error ({reason}); preserving record and blocking new trials"
+            ));
+            return false;
+        }
     };
     let Ok(mut p) = serde_json::from_slice::<Pending>(&raw) else {
-        // Unreadable: nothing can be restored from it.
-        let _ = std::fs::remove_file(&path);
+        // Corrupt/unreadable: preserve record and block new trials rather than deleting evidence.
+        with_state(app, |s| {
+            s.recovery_blocked = true;
+            s.recovery_blocked_reason = Some(format!(
+                "Rollback journal {path} is malformed; preserving record and blocking new trials"
+            ));
+        });
+        app.push_daemon_log(format!(
+            "Rollback journal {path} could not be parsed; preserving record and blocking new trials"
+        ));
         return false;
     };
-    if p.id.is_empty() || p.kinds().next().is_none() {
-        let _ = std::fs::remove_file(&path);
+    if p.id.is_empty() || (p.kinds().next().is_none() && !p.cleanup_only) {
+        with_state(app, |s| {
+            s.recovery_blocked = true;
+            s.recovery_blocked_reason = Some(format!(
+                "Rollback journal {path} has an incomplete trial record; preserving record and blocking new trials"
+            ));
+        });
+        app.push_daemon_log(format!(
+            "Rollback journal {path} is incomplete; preserving record and blocking new trials"
+        ));
         return false;
+    }
+    if p.revision == 0 {
+        p.revision = 1;
+    }
+    if p.review_token.trim().is_empty() {
+        p.review_token = fresh_review_token(&p.id, p.revision);
     }
     // A new daemon gets a fresh set of quick attempts.
     p.attempts = 0;
@@ -1148,6 +1516,8 @@ pub fn load_persisted(app: &AppState) -> bool {
         }
     }
     let wake = with_state(app, |s| {
+        s.recovery_blocked = false;
+        s.recovery_blocked_reason = None;
         s.pending = Some(p);
         s.wake.clone()
     });
@@ -1234,11 +1604,9 @@ pub async fn tick(app: &AppState) {
     }
 }
 
-/// Start the countdown task. Called once from `main`.
-pub fn spawn(app: AppState) {
+/// Start only the periodic countdown task (after `load_persisted` completed at boot).
+pub fn spawn_tick(app: AppState) {
     tokio::spawn(async move {
-        let boot = app.clone();
-        let _ = tokio::task::spawn_blocking(move || load_persisted(&boot)).await;
         let wake = with_state(&app, |s| s.wake.clone());
         loop {
             match next_look(&app) {
@@ -1252,6 +1620,16 @@ pub fn spawn(app: AppState) {
                 }
             }
         }
+    });
+}
+
+/// Start the countdown task. Called once from `main`.
+#[allow(dead_code)]
+pub fn spawn(app: AppState) {
+    tokio::spawn(async move {
+        let boot = app.clone();
+        let _ = tokio::task::spawn_blocking(move || load_persisted(&boot)).await;
+        spawn_tick(app);
     });
 }
 

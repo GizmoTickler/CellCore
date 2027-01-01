@@ -770,6 +770,16 @@ pub struct AppState {
     pub aim_viewers: Arc<std::sync::atomic::AtomicUsize>,
     /// True while LinkWatch or cell-lock deadman recovery is actively manipulating the modem.
     pub recovery_in_progress: Arc<std::sync::atomic::AtomicBool>,
+    /// Nested recovery activity depth counter (`> 0` holds IPC maintenance pause active).
+    pub maintenance_pause: Arc<std::sync::atomic::AtomicUsize>,
+    /// Single nonblocking LinkWatch writer slot claimed before waiting on radio/SMD.
+    pub linkwatch_writer_active: Arc<std::sync::atomic::AtomicBool>,
+    /// Production recovery coordinator gate shared across recovery/operator/scheduler/Route10 writers.
+    pub coordinator: Arc<crate::safety::RecoveryCoordinator>,
+    /// AppState-scoped temporarily bypassed NR-ARFCN lock list (isolated per daemon/test instance).
+    pub bypassed_nr_arfcn: Arc<std::sync::Mutex<Vec<String>>>,
+    /// AppState-scoped cached live/saved NR-ARFCN lock list (isolated per daemon/test instance).
+    pub saved_nr_arfcn_lock: Arc<std::sync::Mutex<Vec<String>>>,
     /// Lock-free cached copy of `settings.https_redirect` for hot-path HTTP/HSTS middleware.
     pub https_redirect_cached: Arc<std::sync::atomic::AtomicBool>,
     /// Monotonic heartbeat timestamp (`mono_ms()`) of the RF snapshot loop.
@@ -876,6 +886,11 @@ impl AppState {
             cell_lock_bypass_reason: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             aim_viewers: Arc::default(),
             recovery_in_progress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            maintenance_pause: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            linkwatch_writer_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            coordinator: Arc::new(crate::safety::RecoveryCoordinator::new()),
+            bypassed_nr_arfcn: Arc::new(std::sync::Mutex::new(Vec::new())),
+            saved_nr_arfcn_lock: Arc::new(std::sync::Mutex::new(Vec::new())),
             https_redirect_cached: Arc::new(std::sync::atomic::AtomicBool::new(
                 DaemonSettings::default().https_redirect,
             )),
@@ -1098,10 +1113,51 @@ pub fn create_private_tmp(tmp: &Path, mode: u32) -> std::io::Result<fs::File> {
     Ok(f)
 }
 
-fn fsync_dir(dir: &Path) {
-    if let Ok(d) = fs::File::open(dir) {
-        let _ = d.sync_all();
+#[cfg(test)]
+static DIR_SYNC_FAULTS: std::sync::Mutex<Option<std::collections::BTreeMap<std::path::PathBuf, usize>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub fn inject_dir_sync_fault(dir: &Path, countdown: usize) {
+    let mut guard = DIR_SYNC_FAULTS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(std::collections::BTreeMap::new);
+    if countdown == 0 {
+        map.remove(dir);
+    } else {
+        map.insert(dir.to_path_buf(), countdown);
     }
+}
+
+pub(crate) fn fsync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    {
+        let fail = {
+            let mut guard = DIR_SYNC_FAULTS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(map) = guard.as_mut() {
+                if let Some(cnt) = map.get_mut(dir) {
+                    if *cnt <= 1 {
+                        map.remove(dir);
+                        true
+                    } else {
+                        *cnt -= 1;
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if fail {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                "injected directory sync failure",
+            ));
+        }
+    }
+    let d = fs::File::open(dir)?;
+    d.sync_all()
 }
 
 /// Crash-safe replace: write a uniquely named temp file in the same directory
@@ -1133,7 +1189,7 @@ pub fn durable_rename(src: &Path, dst: &Path) -> std::io::Result<()> {
         let _ = f.sync_all();
     }
     fs::rename(src, dst)?;
-    fsync_dir(dst.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")));
+    fsync_dir(dst.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
     Ok(())
 }
 
@@ -1177,7 +1233,7 @@ fn atomic_write_inner(path: &Path, data: &[u8], mode: u32, sync: bool) -> Result
         return Err(format!("atomic write {}: {e}", path.display()));
     }
     if sync {
-        fsync_dir(parent);
+        fsync_dir(parent).map_err(|e| format!("sync {}: {e}", parent.display()))?;
     }
     Ok(())
 }

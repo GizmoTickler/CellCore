@@ -33,6 +33,8 @@ pub const R10_STATUS_BUDGET: Duration = Duration::from_secs(18);
 /// is still running keeps going in the background and is reported as
 /// `state=in_progress`.
 pub const R10_ACTION_REPLY_BUDGET: Duration = Duration::from_secs(20);
+pub const R10_ADMISSION_WARN: Duration = Duration::from_secs(5);
+pub const R10_ADMISSION_TIMEOUT: Duration = Duration::from_secs(15);
 /// A gate older than this is considered wedged and may be re-taken.
 const R10_ACTION_MAX_AGE: Duration = Duration::from_secs(120);
 
@@ -53,18 +55,30 @@ impl R10Action {
 
 /// At most one recovery action (wan-restart / modem-reset) runs at a time;
 /// a request arriving while one is running is reported, not re-run.
-#[derive(Default)]
 pub struct ActionGate {
-    running: Mutex<Option<(R10Action, Instant)>>,
+    running: Mutex<Option<(u64, R10Action, Instant)>>,
+    next_run_id: std::sync::atomic::AtomicU64,
+}
+
+impl Default for ActionGate {
+    fn default() -> Self {
+        Self {
+            running: Mutex::new(None),
+            next_run_id: std::sync::atomic::AtomicU64::new(1),
+        }
+    }
 }
 
 pub struct ActionToken {
     gate: Arc<ActionGate>,
+    run_id: u64,
 }
 
 impl Drop for ActionToken {
     fn drop(&mut self) {
-        if let Ok(mut g) = self.gate.running.lock() {
+        if let Ok(mut g) = self.gate.running.lock()
+            && g.as_ref().is_some_and(|(id, _, _)| *id == self.run_id)
+        {
             *g = None;
         }
     }
@@ -73,26 +87,35 @@ impl Drop for ActionToken {
 impl ActionGate {
     pub fn try_start(gate: &Arc<ActionGate>, action: R10Action) -> Result<ActionToken, (R10Action, Duration)> {
         let mut g = gate.running.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((running, since)) = *g
+        if let Some((_, running, since)) = *g
             && since.elapsed() < R10_ACTION_MAX_AGE
         {
             return Err((running, since.elapsed()));
         }
-        *g = Some((action, Instant::now()));
-        Ok(ActionToken { gate: Arc::clone(gate) })
+        let run_id = gate
+            .next_run_id
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            .max(1);
+        *g = Some((run_id, action, Instant::now()));
+        Ok(ActionToken {
+            gate: Arc::clone(gate),
+            run_id,
+        })
     }
 }
 
 static R10_GATE: LazyLock<Arc<ActionGate>> = LazyLock::new(|| Arc::new(ActionGate::default()));
 
-/// Run `work` under `gate`, replying within `budget`. The work itself is
-/// spawned, so it completes even if the Route10 client disconnects.
-///
-/// `on_start` runs only when this request actually starts the action (it is
-/// where the caller records the execution: daemon log, event, audit), so a
-/// request answered `state=in_progress` never looks like a second run.
-/// `on_busy` runs instead when the request is refused.
-pub async fn run_gated_action<F, S, B>(gate: &Arc<ActionGate>, action: R10Action, budget: Duration, on_start: S, on_busy: B, work: F) -> String
+/// Run `work` under `gate`, replying within `budget` and propagating worker
+/// join failures (panic / abort) as `Err` instead of false `result=ok`.
+pub async fn run_gated_action_checked<F, S, B>(
+    gate: &Arc<ActionGate>,
+    action: R10Action,
+    budget: Duration,
+    on_start: S,
+    on_busy: B,
+    work: F,
+) -> Result<String, String>
 where
     F: Future<Output = ()> + Send + 'static,
     S: FnOnce(),
@@ -101,12 +124,12 @@ where
     match ActionGate::try_start(gate, action) {
         Err((running, elapsed)) => {
             on_busy(running, elapsed);
-            format!(
+            Ok(format!(
                 "result=ok action={} state=in_progress running={} elapsed_s={}\n",
                 action.name(),
                 running.name(),
                 elapsed.as_secs()
-            )
+            ))
         }
         Ok(token) => {
             on_start();
@@ -115,11 +138,26 @@ where
                 work.await;
             });
             match tokio::time::timeout(budget, handle).await {
-                Ok(_) => format!("result=ok action={}\n", action.name()),
-                Err(_) => format!("result=ok action={}\nstate=in_progress\n", action.name()),
+                Ok(Ok(())) => Ok(format!("result=ok action={}\n", action.name())),
+                Ok(Err(join_err)) => Err(format!("recovery worker failed: {join_err}")),
+                Err(_) => Ok(format!("result=ok action={}\nstate=in_progress\n", action.name())),
             }
         }
     }
+}
+
+/// Backwards-compatible wrapper used by unit tests; callers requiring explicit
+/// worker-failure IPC errors use [`run_gated_action_checked`].
+#[cfg(test)]
+pub async fn run_gated_action<F, S, B>(gate: &Arc<ActionGate>, action: R10Action, budget: Duration, on_start: S, on_busy: B, work: F) -> String
+where
+    F: Future<Output = ()> + Send + 'static,
+    S: FnOnce(),
+    B: FnOnce(R10Action, Duration),
+{
+    run_gated_action_checked(gate, action, budget, on_start, on_busy, work)
+        .await
+        .unwrap_or_else(|e| format!("error=worker_failed detail={e}\n"))
 }
 
 /// A reboot is issued at most once: a retried / concurrent `reboot` while
@@ -705,46 +743,111 @@ pub(crate) async fn dispatch_ipc(
                 error: None,
             }
         }
-        IpcRequest::R10WanRestart => {
+        IpcRequest::R10WanRestart | IpcRequest::R10ModemReset => {
+            let is_reset = matches!(req, IpcRequest::R10ModemReset);
+            let r10_action = if is_reset {
+                R10Action::ModemReset
+            } else {
+                R10Action::WanRestart
+            };
+            let started = Instant::now();
+            let lease = match state
+                .coordinator
+                .acquire_cooperative(
+                    crate::safety::Action::Route10,
+                    || false,
+                    R10_ADMISSION_WARN,
+                    Duration::from_secs(60),
+                )
+                .await
+            {
+                Ok(l) => l,
+                Err(crate::safety::Refusal::Busy | crate::safety::Refusal::Cancelling) => {
+                    state.push_daemon_log(format!(
+                        "r10-modem-ctl: {} waiting >{}s for recovery coordinator admission",
+                        r10_action.name(),
+                        R10_ADMISSION_WARN.as_secs()
+                    ));
+                    let rem = R10_ADMISSION_TIMEOUT.saturating_sub(started.elapsed());
+                    match state
+                        .coordinator
+                        .acquire_cooperative(
+                            crate::safety::Action::Route10,
+                            || false,
+                            rem,
+                            Duration::from_secs(60),
+                        )
+                        .await
+                    {
+                        Ok(l) => l,
+                        Err(err) => {
+                            return IpcResponse {
+                                ok: false,
+                                output: String::new(),
+                                error: Some(format!(
+                                    "refused: coordinator unavailable for {} within {}s ({err:?})",
+                                    r10_action.name(),
+                                    R10_ADMISSION_TIMEOUT.as_secs()
+                                )),
+                            };
+                        }
+                    }
+                }
+                Err(err) => {
+                    return IpcResponse {
+                        ok: false,
+                        output: String::new(),
+                        error: Some(format!(
+                            "refused: coordinator rejected {} ({err:?})",
+                            r10_action.name()
+                        )),
+                    };
+                }
+            };
+            let rem_budget = R10_ACTION_REPLY_BUDGET.saturating_sub(started.elapsed());
             let st = state.clone();
-            let output = run_gated_action(
+            let res = run_gated_action_checked(
                 &R10_GATE,
-                R10Action::WanRestart,
-                R10_ACTION_REPLY_BUDGET,
+                r10_action,
+                rem_budget,
                 || {
-                    state.push_daemon_log("modem-ctl: Stage 1 wan-restart");
-                    crate::obs::events::r10_action("wan-restart");
-                    state.audit.event("ipc", "r10/wan-restart", "External recovery stage 1: WAN restart");
+                    if is_reset {
+                        state.push_daemon_log("modem-ctl: Stage 2 modem-reset (CFUN=0 -> CFUN=1)");
+                        crate::obs::events::r10_action("modem-reset");
+                        state.audit.event(
+                            "ipc",
+                            "r10/modem-reset",
+                            "External recovery stage 2: modem reset (CFUN=0 -> CFUN=1)",
+                        );
+                    } else {
+                        state.push_daemon_log("modem-ctl: Stage 1 wan-restart");
+                        crate::obs::events::r10_action("wan-restart");
+                        state.audit.event("ipc", "r10/wan-restart", "External recovery stage 1: WAN restart");
+                    }
                 },
-                |running, elapsed| log_r10_busy(&state, R10Action::WanRestart, running, elapsed),
-                wan_restart_sequence(st),
+                |running, elapsed| log_r10_busy(&state, r10_action, running, elapsed),
+                async move {
+                    let _lease = lease;
+                    if is_reset {
+                        modem_reset_sequence(st).await;
+                    } else {
+                        wan_restart_sequence(st).await;
+                    }
+                    let _ = _lease.finish(crate::safety::Terminal::Completed);
+                },
             )
             .await;
-            IpcResponse {
-                ok: true,
-                output,
-                error: None,
-            }
-        }
-        IpcRequest::R10ModemReset => {
-            let st = state.clone();
-            let output = run_gated_action(
-                &R10_GATE,
-                R10Action::ModemReset,
-                R10_ACTION_REPLY_BUDGET,
-                || {
-                    state.push_daemon_log("modem-ctl: Stage 2 modem-reset (CFUN=0 -> CFUN=1)");
-                    crate::obs::events::r10_action("modem-reset");
-                    state.audit.event("ipc", "r10/modem-reset", "External recovery stage 2: modem reset (CFUN=0 -> CFUN=1)");
+            match res {
+                Ok(output) => IpcResponse {
+                    ok: true,
+                    output,
+                    error: None,
                 },
-                |running, elapsed| log_r10_busy(&state, R10Action::ModemReset, running, elapsed),
-                modem_reset_sequence(st),
-            )
-            .await;
-            IpcResponse {
-                ok: true,
-                output,
-                error: None,
+                Err(e) => IpcResponse {
+                    ok: false,
+                    output: String::new(),
+                    error: Some(e),
+                },
             }
         }
         IpcRequest::R10Reboot => {
@@ -982,6 +1085,20 @@ pub(crate) async fn dispatch_ipc(
                 crate::revert::Confirmed::Kept => "kept",
                 crate::revert::Confirmed::Nothing => "nothing_pending",
                 crate::revert::Confirmed::Reverting => "already_reverting",
+                crate::revert::Confirmed::StorageError(e) => {
+                    return IpcResponse {
+                        ok: false,
+                        output: serde_json::json!({
+                            "status": "error",
+                            "code": "rollback_storage",
+                            "confirmed": false,
+                            "error": e,
+                            "revert": crate::revert::status_json(&state),
+                        })
+                        .to_string(),
+                        error: Some(e),
+                    };
+                }
             };
             ok_json(&serde_json::json!({
                 "status": "ok",
@@ -2632,16 +2749,29 @@ pub(crate) fn resolve_wan_family_usable(
 }
 
 pub(crate) async fn is_maintenance_pause_active(state: &AppState) -> bool {
-    if state
-        .recovery_in_progress
-        .load(std::sync::atomic::Ordering::Acquire)
-    {
+    let active_now = || {
+        state
+            .maintenance_pause
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+            || state
+                .recovery_in_progress
+                .load(std::sync::atomic::Ordering::Acquire)
+            || state.coordinator.active_owner().is_some()
+    };
+    if active_now() {
         return true;
     }
     if state.antenna_align.read().await.active {
         return true;
     }
-    state.quecwatch.read().await.status == "recovering"
+    if active_now() {
+        return true;
+    }
+    if state.quecwatch.read().await.status == "recovering" {
+        return true;
+    }
+    active_now()
 }
 
 /// Combine netlink rmnet liveness with native QMI WDS bearer state so Route10
@@ -3416,5 +3546,48 @@ lte_rsrq_db=\nnr_band=n41\nnr_rsrp_dbm=-101\nnr_sinr_db=9\nnr_rsrq_db=-11\n"
             0,
             "R10Status must issue 0 AT commands"
         );
+    }
+
+    #[tokio::test]
+    async fn v7_02_action_token_per_run_identity_and_join_error_and_budget() {
+        // 1. Late token drop from expired run #1 must NOT clear run #2's active gate.
+        let gate = Arc::new(ActionGate::default());
+        let t1 = ActionGate::try_start(&gate, R10Action::WanRestart).unwrap();
+        {
+            let mut g = gate.running.lock().unwrap();
+            if let Some((id, act, _)) = *g {
+                *g = Some((id, act, Instant::now() - R10_ACTION_MAX_AGE - Duration::from_secs(1)));
+            }
+        }
+        let _t2 = ActionGate::try_start(&gate, R10Action::ModemReset).unwrap();
+        drop(t1);
+        assert!(
+            ActionGate::try_start(&gate, R10Action::WanRestart).is_err(),
+            "expired t1 drop must not clear active t2 gate"
+        );
+        drop(_t2);
+
+        // 2. Worker panic/join error returns Err (IPC ok=false), never result=ok.
+        let res = run_gated_action_checked(
+            &gate,
+            R10Action::WanRestart,
+            Duration::from_secs(1),
+            || {},
+            |_, _| {},
+            async {
+                panic!("simulated worker panic");
+            },
+        )
+        .await;
+        assert!(res.is_err(), "worker join error must fail explicitly: {res:?}");
+
+        // 3. Held Restore coordinator refuses Route10 cleanly inside admission budget.
+        let sbx = crate::paths::TestSandbox::new("ipc-r10-coord");
+        let auth = crate::auth::AuthStore::new(sbx.root.join("sessions"));
+        let app = AppState::for_tests(sbx.root.clone(), auth);
+        app.coordinator.set_restore_pending(true);
+        let resp = dispatch_ipc(app, IpcRequest::R10WanRestart, false).await;
+        assert!(!resp.ok, "RestoreFirst must refuse Route10 via IPC error");
+        assert!(resp.error.as_deref().unwrap_or("").contains("RestoreFirst"));
     }
 }

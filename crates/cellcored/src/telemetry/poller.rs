@@ -91,13 +91,45 @@ pub(crate) fn strip_qrtr_redundant_commands(cmds: &mut Vec<(String, Duration)>) 
     });
 }
 
-fn cfun_from_qrtr_operating_mode(op: Option<&str>, fallback: i32) -> i32 {
-    match op.map(|s| s.to_ascii_lowercase()).as_deref() {
-        Some("online") => 1,
-        Some("low-power" | "lpm") => 0,
-        Some("offline") => 4,
-        _ => fallback.max(1),
+pub(super) fn cfun_from_qrtr_operating_mode(op: Option<&str>, fallback: Option<i32>) -> Option<i32> {
+    match op.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("online") => Some(1),
+        Some("low-power" | "lpm") => Some(0),
+        Some("offline") => Some(4),
+        _ => fallback,
     }
+}
+
+/// Strictly parse `+CFUN: <n>` without fabricating online defaults on failure,
+/// `ERROR` replies, or duplicate contradictory lines.
+pub(crate) fn parse_cfun_reply(body: &str) -> Option<i32> {
+    let mut found: Option<i32> = None;
+    for raw in body.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let up = trimmed.to_ascii_uppercase();
+        if up == "ERROR"
+            || up.starts_with("+CME ERROR")
+            || up.starts_with("+CMS ERROR")
+            || up == "COMMAND NOT SUPPORT"
+        {
+            return None;
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("+CFUN:")
+            .or_else(|| trimmed.strip_prefix("+cfun:"))
+        {
+            let tok = rest.trim().split(',').next()?.trim().trim_matches('"');
+            let val = tok.parse::<i32>().ok().filter(|v| (0..=7).contains(v))?;
+            if found.is_some() {
+                return None;
+            }
+            found = Some(val);
+        }
+    }
+    found
 }
 
 fn is_usable_bearer_ipv4(raw: &str) -> bool {
@@ -492,10 +524,9 @@ pub(crate) fn apply_qrtr_snapshot_to_modem_with_ext(
     modem.updated_at = now_secs();
     modem.updated_mono_ms = mono_ms();
     modem.answering = Some(true);
-    modem.identity.cfun = cfun_from_qrtr_operating_mode(
-        dp.operating_mode.as_deref(),
-        modem.identity.cfun,
-    );
+    if let Some(cfun) = cfun_from_qrtr_operating_mode(dp.operating_mode.as_deref(), None) {
+        modem.identity.cfun = cfun;
+    }
     if modem.identity.manufacturer.is_empty()
         && let Some(mfr) = ext.device_mfr.as_deref().filter(|s| !s.is_empty())
     {
@@ -1146,6 +1177,7 @@ pub(crate) fn modem_answered(raw_map: &BTreeMap<String, String>, channel_failed:
 
 /// Keep the subscriber number with the other SIM secrets and return the
 /// masked form the snapshot (and so the WebSocket) carries.
+#[allow(dead_code)]
 pub(crate) async fn store_phone_number(state: &AppState, number: String) -> String {
     let masked = if number.is_empty() { String::new() } else { mask_secret_id(&number) };
     state.secrets.write().await.phone_number = number;
@@ -1433,6 +1465,7 @@ pub(crate) async fn refresh_modem_snapshot_tiered(
 
     let dp_snap = crate::dataplane::current_snapshot().await;
     let qrtr_fresh = qrtr_snapshot_is_fresh(&dp_snap);
+    let mut poll_sim_switched_ms = state.sim_switched_at_ms.load(Ordering::Acquire);
 
     let (identity_incomplete, thermals_empty, cached_wwan_raw, cached_thermals, prev_rat, prev_plmn, have_slow_tier, prev_has_cell, prev_mimo_info) = {
         let m = state.modem.read().await;
@@ -1960,18 +1993,11 @@ pub(crate) async fn refresh_modem_snapshot_tiered(
     // AT+CFUN?/AT+QUIMSLOT?, derive CFUN from DMS operating_mode.
     let cfun = if full {
         if raw_map.contains_key(CMD_CFUN) {
-            Some(
-                parse_scalar_at_value(&get_resp("CFUN"), "+CFUN:")
-                    .parse::<i32>()
-                    .unwrap_or(1),
-            )
+            parse_cfun_reply(&get_resp("CFUN"))
         } else if skip_qrtr_dups {
-            Some(cfun_from_qrtr_operating_mode(
-                dp_snap.operating_mode.as_deref(),
-                1,
-            ))
+            cfun_from_qrtr_operating_mode(dp_snap.operating_mode.as_deref(), None)
         } else {
-            Some(1)
+            None
         }
     } else {
         None
@@ -1998,17 +2024,35 @@ pub(crate) async fn refresh_modem_snapshot_tiered(
     let mut trigger_profile_sync = false;
     let mut extra_cnum: Option<String> = None;
 
-    if sim_slot_changed {
+    let mut identity_current =
+        state.sim_switched_at_ms.load(Ordering::Acquire) == poll_sim_switched_ms;
+
+    if sim_slot_changed && identity_current {
+        let switched_ms = mono_ms().max(poll_sim_switched_ms.wrapping_add(1));
+        if state
+            .sim_switched_at_ms
+            .compare_exchange(
+                poll_sim_switched_ms,
+                switched_ms,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
         {
-            let mut sec = state.secrets.write().await;
-            sec.iccid.clear();
-            sec.imsi.clear();
+            poll_sim_switched_ms = switched_ms;
+            {
+                let mut sec = state.secrets.write().await;
+                sec.iccid.clear();
+                sec.imsi.clear();
+            }
+            *state.spn_cache.write().await = (String::new(), String::new(), String::new());
+            crate::dataplane::note_sim_epoch_change(switched_ms);
+        } else {
+            identity_current = false;
         }
-        *state.spn_cache.write().await = (String::new(), String::new(), String::new());
-        state.sim_switched_at_ms.store(mono_ms(), Ordering::Release);
     }
 
-    if need_static {
+    if identity_current && need_static {
         let prev_imei = tokio::task::spawn_blocking(|| {
             let v: serde_json::Value = crate::state::load_json_or_default("/etc/cellcore/imei_backup.json");
             v.get("previousImei")
@@ -2039,7 +2083,7 @@ pub(crate) async fn refresh_modem_snapshot_tiered(
             sec.imsi = imsi_val;
         }
         sec.previous_imei = prev_imei;
-    } else if sim_slot_changed {
+    } else if identity_current && sim_slot_changed {
         // SIM slot changed since previous poll and AT+ICCID wasn't in this batch yet: query immediately!
         if let Ok(sim_res) = state
             .smd
@@ -2068,7 +2112,7 @@ pub(crate) async fn refresh_modem_snapshot_tiered(
             }
             extra_cnum = Some(crate::parsers::parse_cnum_number(r_cnum));
         }
-    } else if need_sim_identity {
+    } else if identity_current && need_sim_identity {
         let mut sec = state.secrets.write().await;
         let iccid_val = parse_scalar_at_value(&get_resp("ICCID"), "+ICCID:");
         if !iccid_val.is_empty() {
@@ -2101,8 +2145,8 @@ pub(crate) async fn refresh_modem_snapshot_tiered(
         *state.dsp_telemetry.write().await = crate::qmi::dsp::DspTelemetrySnapshot::default();
     }
 
-    let sec_snap = state.secrets.read().await.clone();
     let mut modem = state.modem.write().await;
+    let sec_snap = state.secrets.read().await.clone();
     let radio_changed = radio_fingerprint(serving.as_ref(), &carriers)
         != radio_fingerprint(modem.serving.as_ref(), &modem.carriers);
     modem.updated_at = now_secs();
@@ -2169,7 +2213,9 @@ pub(crate) async fn refresh_modem_snapshot_tiered(
     if let Some(cfun) = cfun {
         modem.identity.cfun = cfun;
     }
-    if let Some(sim_slot) = sim_slot {
+    if let Some(sim_slot) = sim_slot
+        && state.sim_switched_at_ms.load(Ordering::Acquire) == poll_sim_switched_ms
+    {
         modem.identity.sim_slot = sim_slot;
     }
     modem.identity.has_previous_imei = sec_snap.previous_imei.is_some();
@@ -2177,7 +2223,8 @@ pub(crate) async fn refresh_modem_snapshot_tiered(
     modem.identity.masked_iccid = mask_secret_id(&sec_snap.iccid);
     modem.identity.masked_imsi = mask_secret_id(&sec_snap.imsi);
 
-    if need_static {
+    let still_same_sim = state.sim_switched_at_ms.load(Ordering::Acquire) == poll_sim_switched_ms;
+    if still_same_sim && need_static {
         let cgmi = parse_identity_value(&get_resp("CGMI"), "+CGMI:");
         if !cgmi.is_empty() {
             modem.identity.manufacturer = cgmi;
@@ -2195,9 +2242,13 @@ pub(crate) async fn refresh_modem_snapshot_tiered(
             modem.identity.rel = rel;
         }
         let cnum = crate::parsers::parse_cnum_number(&get_resp("CNUM"));
-        modem.identity.phone_number = store_phone_number(state, cnum).await;
-    } else if let Some(cnum) = extra_cnum {
-        modem.identity.phone_number = store_phone_number(state, cnum).await;
+        let masked_cnum = if cnum.is_empty() { String::new() } else { mask_secret_id(&cnum) };
+        state.secrets.write().await.phone_number = cnum;
+        modem.identity.phone_number = masked_cnum;
+    } else if still_same_sim && let Some(cnum) = extra_cnum {
+        let masked_cnum = if cnum.is_empty() { String::new() } else { mask_secret_id(&cnum) };
+        state.secrets.write().await.phone_number = cnum;
+        modem.identity.phone_number = masked_cnum;
     }
 
     if native_mode {

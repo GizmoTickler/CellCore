@@ -1,258 +1,289 @@
-//! Deterministic admission contract. No modem I/O or runtime ownership yet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Action {
-    PreferredSim,
-    CfunRecovery,
-    Route10,
-    Restore,
-}
+//! Live production recovery coordinator backed by the pure `cellcore-model`
+//! admission and fencing state machine.
 
-impl Action {
-    fn priority(self) -> u8 {
-        match self {
-            Self::PreferredSim => 0,
-            Self::CfunRecovery => 1,
-            Self::Route10 => 2,
-            Self::Restore => 3,
-        }
-    }
-}
+#[path = "../../../cellcore-model/src/coordinator.rs"]
+pub mod coordinator;
 
-#[derive(Clone, Copy)]
-struct Context {
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use tokio::sync::Notify;
+
+pub use coordinator::{Action, Context, Gate, Lease, Phase, Proof, Refusal, Terminal};
+
+#[derive(Debug)]
+struct CoordinatorInner {
+    gate: Gate,
     generation: u64,
-    serving: bool,
     restore_pending: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Lease {
-    id: u64,
-    generation: u64,
-    action: Action,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Refusal {
-    Busy,
-    Cancelling,
-    Stalled,
-    Stale,
-    Serving,
-    RestoreFirst,
-    Expired,
-    Exhausted,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Terminal {
-    Completed,
-    Restored,
-    CancelledBeforeWrite,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Phase {
-    Admitted,
-    RadioMayBeOff,
-    SlotUnconfirmed,
-    ReadBack,
-    Draining,
-    Drained,
-    Reconnecting,
-    Quiescent,
-}
-
-#[derive(Clone, Copy)]
-enum Proof {
-    RadioOnline,
-    SlotVerified,
-    NoReconnectPending,
-    ReconnectFinished,
-}
-
-struct Owner {
-    lease: Lease,
-    deadline: u64,
-    cancelling: bool,
-    phase: Phase,
-}
-
-struct Reservation {
-    action: Action,
-    generation: u64,
-    deadline: u64,
-}
-
-#[derive(Default)]
-struct Gate {
-    sequence: u64,
-    owner: Option<Owner>,
-    last: Option<(Lease, Terminal)>,
-    reserved: Option<Reservation>,
-}
-
-impl Gate {
-    fn eligible(action: Action, generation: u64, ctx: Context) -> Result<(), Refusal> {
-        if ctx.generation != generation {
-            return Err(Refusal::Stale);
+impl Default for CoordinatorInner {
+    fn default() -> Self {
+        Self {
+            gate: Gate::new(),
+            generation: 1,
+            restore_pending: false,
         }
-        if ctx.restore_pending && action != Action::Restore {
-            return Err(Refusal::RestoreFirst);
+    }
+}
+
+/// Process-wide coordinator for mutually exclusive radio recovery and mutation paths.
+#[derive(Debug)]
+pub struct RecoveryCoordinator {
+    inner: Mutex<CoordinatorInner>,
+    notify: Notify,
+}
+
+impl Default for RecoveryCoordinator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RecoveryCoordinator {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(CoordinatorInner::default()),
+            notify: Notify::new(),
         }
-        if ctx.serving && matches!(action, Action::PreferredSim | Action::CfunRecovery) {
-            return Err(Refusal::Serving);
-        }
-        Ok(())
     }
 
-    // All actions in this first cohort conflict on radio ownership. Only a
-    // holder reporting a safe boundary can free the slot, never a clock tick.
-    fn acquire(
-        &mut self,
+    #[allow(dead_code)]
+    pub fn generation(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation
+    }
+
+    pub fn bump_generation(&self) -> u64 {
+        let g = {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.generation = st.generation.saturating_add(1).max(1);
+            st.generation
+        };
+        self.notify.notify_waiters();
+        g
+    }
+
+    #[allow(dead_code)]
+    pub fn restore_pending(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .restore_pending
+    }
+
+    pub fn set_restore_pending(&self, pending: bool) {
+        {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.restore_pending = pending;
+        }
+        self.notify.notify_waiters();
+    }
+
+    pub fn active_owner(&self) -> Option<(Lease, Phase, bool)> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .gate
+            .active_owner()
+    }
+
+    fn now_ms() -> u64 {
+        crate::state::mono_ms()
+    }
+
+    pub fn try_acquire(
+        self: &Arc<Self>,
         action: Action,
-        generation: u64,
-        ctx: Context,
-        now: u64,
-        deadline: u64,
-    ) -> Result<Lease, Refusal> {
-        Self::eligible(action, generation, ctx)?;
-        if deadline <= now {
-            return Err(Refusal::Expired);
-        }
-        if let Some(waiter) = &self.reserved {
-            if waiter.deadline <= now
-                || Self::eligible(waiter.action, waiter.generation, ctx).is_err()
-            {
-                self.reserved = None;
-            } else if waiter.action.priority() > action.priority() {
-                return Err(Refusal::Busy);
-            }
-        }
-        if let Some(owner) = &mut self.owner {
-            if action.priority() > owner.lease.action.priority() {
-                owner.cancelling = true;
-                self.reserved = Some(Reservation {
-                    action,
+        serving: bool,
+        hold_budget: Duration,
+    ) -> Result<OwnedLeaseGuard, Refusal> {
+        let now = Self::now_ms();
+        let budget_ms = u64::try_from(hold_budget.as_millis()).unwrap_or(u64::MAX).max(1);
+        let deadline = now.saturating_add(budget_ms);
+        let lease = {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let generation = st.generation;
+            let ctx = Context {
+                generation,
+                serving,
+                restore_pending: st.restore_pending,
+            };
+            st.gate.acquire(action, generation, ctx, now, deadline)?
+        };
+        Ok(OwnedLeaseGuard {
+            coord: Arc::clone(self),
+            lease: Some(lease),
+        })
+    }
+
+    /// Cooperatively wait up to `wait_budget` for any active writer to reach a
+    /// safe terminal boundary, rechecking `is_serving()` and current
+    /// generation after every wakeup. A timeout never grants a second writer.
+    pub async fn acquire_cooperative(
+        self: &Arc<Self>,
+        action: Action,
+        is_serving: impl Fn() -> bool,
+        wait_budget: Duration,
+        hold_budget: Duration,
+    ) -> Result<OwnedLeaseGuard, Refusal> {
+        let start = tokio::time::Instant::now();
+        let budget_ms = u64::try_from(hold_budget.as_millis()).unwrap_or(u64::MAX).max(1);
+        loop {
+            let serving = is_serving();
+            let now = Self::now_ms();
+            let deadline = now.saturating_add(budget_ms);
+            let notified = self.notify.notified();
+            let res = {
+                let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let generation = st.generation;
+                let ctx = Context {
                     generation,
-                    deadline,
-                });
+                    serving,
+                    restore_pending: st.restore_pending,
+                };
+                st.gate.acquire(action, generation, ctx, now, deadline)
+            };
+            match res {
+                Ok(lease) => {
+                    return Ok(OwnedLeaseGuard {
+                        coord: Arc::clone(self),
+                        lease: Some(lease),
+                    });
+                }
+                Err(err @ (Refusal::Busy | Refusal::Cancelling)) => {
+                    let elapsed = start.elapsed();
+                    if elapsed >= wait_budget {
+                        return Err(err);
+                    }
+                    let rem = wait_budget.saturating_sub(elapsed);
+                    let _ = tokio::time::timeout(rem, notified).await;
+                }
+                Err(err) => return Err(err),
             }
-            if now >= owner.deadline {
-                return Err(Refusal::Stalled);
-            }
-            if action.priority() > owner.lease.action.priority() {
-                return Err(Refusal::Cancelling);
-            }
-            return Err(Refusal::Busy);
         }
-        self.sequence = self.sequence.checked_add(1).ok_or(Refusal::Exhausted)?;
-        let lease = Lease {
-            id: self.sequence,
-            generation,
-            action,
+    }
+
+    pub fn check(&self, lease: Lease, serving: bool) -> Result<(), Refusal> {
+        let now = Self::now_ms();
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let ctx = Context {
+            generation: st.generation,
+            serving,
+            restore_pending: st.restore_pending,
         };
-        self.reserved = None;
-        self.owner = Some(Owner {
-            lease,
-            deadline,
-            cancelling: false,
-            phase: Phase::Admitted,
-        });
-        Ok(lease)
+        st.gate.check(lease, ctx, now)
     }
 
-    // Check again after every wait and before beginning any new mutation.
-    // A refusal cannot excuse the current owner from completing restoration.
-    fn check(&self, lease: Lease, ctx: Context, now: u64) -> Result<(), Refusal> {
-        let owner = self
-            .owner
-            .as_ref()
-            .filter(|o| o.lease == lease)
-            .ok_or(Refusal::Stale)?;
-        if now >= owner.deadline {
-            return Err(Refusal::Stalled);
-        }
-        if owner.cancelling {
-            return Err(Refusal::Cancelling);
-        }
-        Self::eligible(lease.action, lease.generation, ctx)
-    }
-
-    fn begin_write(&mut self, lease: Lease, ctx: Context, now: u64) -> Result<(), Refusal> {
-        self.check(lease, ctx, now)?;
-        let owner = self.owner.as_mut().ok_or(Refusal::Stale)?;
-        if owner.phase != Phase::Admitted {
-            return Err(Refusal::Busy);
-        }
-        // Record uncertainty before issuing the first command, even if
-        // the reply is subsequently lost.
-        owner.phase = match lease.action {
-            Action::CfunRecovery => Phase::RadioMayBeOff,
-            Action::PreferredSim => Phase::SlotUnconfirmed,
-            // No modeled mutation path yet for these writers.
-            Action::Restore | Action::Route10 => return Err(Refusal::Busy),
+    pub fn begin_write(&self, lease: Lease, serving: bool) -> Result<(), Refusal> {
+        let now = Self::now_ms();
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let ctx = Context {
+            generation: st.generation,
+            serving,
+            restore_pending: st.restore_pending,
         };
-        Ok(())
+        st.gate.begin_write(lease, ctx, now)
     }
 
-    // Readback is evidence, not authority to start a second mutation.
-    // Once refused, drain rather than retrying if the context oscillates.
-    fn begin_reconnect(&mut self, lease: Lease, ctx: Context, now: u64) -> Result<(), Refusal> {
-        let decision = self.check(lease, ctx, now);
-        let owner = self
-            .owner
-            .as_mut()
-            .filter(|o| o.lease == lease)
-            .ok_or(Refusal::Stale)?;
-        if owner.phase != Phase::ReadBack {
-            return Err(Refusal::Busy);
+    pub fn acknowledge(&self, lease: Lease, proof: Proof) -> bool {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.gate.acknowledge(lease, proof)
+    }
+
+    pub fn begin_reconnect(&self, lease: Lease, serving: bool) -> Result<(), Refusal> {
+        let now = Self::now_ms();
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let ctx = Context {
+            generation: st.generation,
+            serving,
+            restore_pending: st.restore_pending,
+        };
+        st.gate.begin_reconnect(lease, ctx, now)
+    }
+
+    pub fn finish(&self, lease: Lease, reason: Terminal) -> bool {
+        let ok = {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.gate.finish(lease, reason)
+        };
+        if ok {
+            self.notify.notify_waiters();
         }
-        owner.phase = if decision.is_ok() {
-            Phase::Reconnecting
+        ok
+    }
+
+    #[allow(dead_code)]
+    pub fn last_terminal(&self) -> Option<(Lease, Terminal)> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .gate
+            .last
+    }
+}
+
+/// Owned coordinator lease released deterministically on explicit terminal
+/// transitions or safe cancellation on drop.
+#[derive(Debug)]
+pub struct OwnedLeaseGuard {
+    coord: Arc<RecoveryCoordinator>,
+    lease: Option<Lease>,
+}
+
+impl OwnedLeaseGuard {
+    #[allow(dead_code)]
+    pub fn lease(&self) -> Option<Lease> {
+        self.lease
+    }
+
+    pub fn check(&self, serving: bool) -> Result<(), Refusal> {
+        let lease = self.lease.ok_or(Refusal::Stale)?;
+        self.coord.check(lease, serving)
+    }
+
+    pub fn begin_write(&self, serving: bool) -> Result<(), Refusal> {
+        let lease = self.lease.ok_or(Refusal::Stale)?;
+        self.coord.begin_write(lease, serving)
+    }
+
+    pub fn acknowledge(&self, proof: Proof) -> bool {
+        let Some(lease) = self.lease else {
+            return false;
+        };
+        self.coord.acknowledge(lease, proof)
+    }
+
+    pub fn begin_reconnect(&self, serving: bool) -> Result<(), Refusal> {
+        let lease = self.lease.ok_or(Refusal::Stale)?;
+        self.coord.begin_reconnect(lease, serving)
+    }
+
+    pub fn finish(mut self, reason: Terminal) -> bool {
+        let Some(lease) = self.lease else {
+            return false;
+        };
+        if self.coord.finish(lease, reason) {
+            self.lease = None;
+            true
         } else {
-            Phase::Draining
-        };
-        decision
-    }
-
-    // The original owner may still report restoration after cancellation
-    // or expiry. These acknowledgements never authorize another write.
-    fn acknowledge(&mut self, lease: Lease, proof: Proof) -> bool {
-        let Some(owner) = self.owner.as_mut().filter(|o| o.lease == lease) else {
-            return false;
-        };
-        owner.phase = match (owner.phase, proof) {
-            (Phase::RadioMayBeOff, Proof::RadioOnline)
-            | (Phase::SlotUnconfirmed, Proof::SlotVerified) => Phase::ReadBack,
-            (Phase::Draining, Proof::NoReconnectPending) => Phase::Drained,
-            (Phase::Reconnecting, Proof::ReconnectFinished) => Phase::Quiescent,
-            _ => return false,
-        };
-        true
-    }
-
-    fn finish(&mut self, lease: Lease, reason: Terminal) -> bool {
-        let Some(owner) = self.owner.as_ref() else {
-            return false;
-        };
-        // Admission proves ownership, not an effect. The two external
-        // writers still have no modeled write path; limit each to its own
-        // terminal acknowledgement until their adapters are migrated.
-        let allowed = match (owner.phase, reason) {
-            (Phase::Admitted, Terminal::CancelledBeforeWrite)
-            | (Phase::Drained | Phase::Quiescent, Terminal::Restored) => true,
-            (Phase::Quiescent, Terminal::Completed) => !owner.cancelling,
-            (Phase::Admitted, Terminal::Completed) => lease.action == Action::Route10,
-            (Phase::Admitted, Terminal::Restored) => lease.action == Action::Restore,
-            _ => false,
-        };
-        if owner.lease != lease || !allowed {
-            return false;
+            false
         }
-        self.owner = None;
-        self.last = Some((lease, reason));
-        true
+    }
+}
+
+impl Drop for OwnedLeaseGuard {
+    fn drop(&mut self) {
+        if let Some(lease) = self.lease.take()
+            && !self.coord.finish(lease, Terminal::CancelledBeforeWrite)
+        {
+            let _ = self.coord.finish(lease, Terminal::Restored);
+        }
     }
 }
 
@@ -557,5 +588,32 @@ mod tests {
         let second = gate.acquire(Route10, 1, IDLE, 12, 30).unwrap();
         assert!(!gate.finish(first, Terminal::Completed));
         assert_eq!(gate.check(second, IDLE, 13), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn v7_02_live_coordinator_waits_for_cooperative_finish_and_never_breaks_lock_on_timeout() {
+        let coord = Arc::new(RecoveryCoordinator::new());
+        let first = coord
+            .try_acquire(PreferredSim, false, Duration::from_secs(5))
+            .unwrap();
+        let c2 = Arc::clone(&coord);
+        let waiter = tokio::spawn(async move {
+            c2.acquire_cooperative(
+                Route10,
+                || false,
+                Duration::from_millis(40),
+                Duration::from_secs(5),
+            )
+            .await
+        });
+        // Waiter times out while first holds lease -> refused, no second writer granted.
+        let refused = waiter.await.unwrap().expect_err("timeout must refuse");
+        assert!(matches!(refused, Refusal::Cancelling | Refusal::Busy | Refusal::Stalled));
+        assert_eq!(first.check(false), Err(Refusal::Cancelling));
+        assert!(first.finish(Terminal::CancelledBeforeWrite));
+        let second = coord
+            .try_acquire(Route10, false, Duration::from_secs(5))
+            .unwrap();
+        assert!(second.finish(Terminal::Completed));
     }
 }

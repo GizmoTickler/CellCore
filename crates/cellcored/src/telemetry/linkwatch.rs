@@ -1,12 +1,17 @@
 use std::{
+    collections::HashMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs},
     os::fd::AsRawFd,
-    sync::atomic::{AtomicU16, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU16, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use crate::{
-    parsers::{clean_at_lines, parse_scalar_at_value},
+    parsers::clean_at_lines,
+    safety::{Action, Proof, Refusal, Terminal},
     smd::Priority,
     state::{AppState, CellLockBypassReason, format_now_hms},
     proc_exec::run_cmd,
@@ -152,13 +157,8 @@ pub(crate) async fn is_sim_slot_present(state: &AppState, target_slot: u8) -> bo
             .await
             .ok()
             .and_then(|r| {
-                r.ok.then(|| {
-                    parse_scalar_at_value(&r.body, "+QUIMSLOT:")
-                        .trim()
-                        .parse::<u8>()
-                        .ok()
-                })
-                .flatten()
+                r.ok.then(|| parse_quimslot_reply(&r.body).and_then(|v| u8::try_from(v).ok()))
+                    .flatten()
             });
         if active_slot != Some(target_slot) {
             return false;
@@ -187,29 +187,71 @@ pub(crate) async fn is_sim_slot_present(state: &AppState, target_slot: u8) -> bo
     }
 }
 
+#[cfg(test)]
 pub(super) async fn try_verified_sim_switch(state: &AppState, target_slot: u8, reason: &str) -> bool {
     switch_if_current(state, target_slot, reason, || true).await
 }
 
-pub(super) async fn switch_if_current(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SimSwitchOutcome {
+    Accepted,
+    Rejected,
+    Unconfirmed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stage4Outcome {
+    Switched,
+    Rejected,
+    Unconfirmed,
+}
+
+/// Retire stale SIM identity after an unconfirmed slot write without queuing a
+/// data reconnect or falling back to CFUN=0/1. Strict lock order: `modem -> secrets -> spn_cache`.
+async fn retire_unconfirmed_sim_identity(state: &AppState, reason: &str) {
+    {
+        let mut m = state.modem.write().await;
+        m.identity.sim_slot = 0;
+        m.identity.masked_iccid.clear();
+        m.identity.masked_imsi.clear();
+        m.identity.phone_number.clear();
+        let mut sec = state.secrets.write().await;
+        sec.iccid.clear();
+        sec.imsi.clear();
+        sec.phone_number.clear();
+        *state.spn_cache.write().await = (String::new(), String::new(), String::new());
+    }
+    state.last_sim_slot.store(0, Ordering::Release);
+    state
+        .sim_switched_at_ms
+        .store(crate::state::mono_ms(), Ordering::Release);
+    crate::handlers::forget_radio_mode(state);
+    state.coordinator.bump_generation();
+    state.push_daemon_log(format!(
+        "{reason}: SIM slot write reply lost and slot readback failed; retired stale SIM identity without CFUN fallback"
+    ));
+}
+
+pub(super) async fn switch_if_current_outcome(
     state: &AppState,
+    prev_slot: i32,
     target_slot: u8,
     reason: &str,
     current: impl Fn() -> bool,
-) -> bool {
+) -> SimSwitchOutcome {
     if !current() {
-        return false;
+        return SimSwitchOutcome::Rejected;
     }
     if !is_sim_slot_present(state, target_slot).await {
         state.push_daemon_log(format!(
             "{reason}: skipped switch to SIM slot {target_slot} (no SIM detected)"
         ));
-        return false;
+        return SimSwitchOutcome::Rejected;
     }
     // Presence discovery itself awaits UIM. Do not use the pre-wait
     // failback policy or slot snapshot to authorize the subsequent write.
     if !current() {
-        return false;
+        return SimSwitchOutcome::Rejected;
     }
     match state
         .smd
@@ -222,10 +264,75 @@ pub(super) async fn switch_if_current(
     {
         Ok(r) if r.ok => {
             crate::handlers::post_sim_slot(state).await;
+            state.coordinator.bump_generation();
             state.push_daemon_log(format!("{reason}: switched to SIM slot {target_slot}"));
-            true
+            SimSwitchOutcome::Accepted
         }
-        _ => false,
+        Ok(_) => SimSwitchOutcome::Rejected,
+        Err(_) => {
+            // Lost/timed-out reply: issue a single bounded slot query to
+            // distinguish accepted switch vs unapplied/rejected vs unconfirmed.
+            let check = state
+                .smd
+                .exec("AT+QUIMSLOT?", Priority::Emergency, Duration::from_secs(4))
+                .await;
+            if let Ok(r) = check
+                && r.ok
+                && let Some(actual) = parse_quimslot_reply(&r.body)
+            {
+                if actual == i32::from(target_slot) {
+                    crate::handlers::post_sim_slot(state).await;
+                    state.coordinator.bump_generation();
+                    state.push_daemon_log(format!(
+                        "{reason}: confirmed SIM slot {target_slot} active after lost switch reply"
+                    ));
+                    SimSwitchOutcome::Accepted
+                } else if actual == prev_slot {
+                    state.push_daemon_log(format!(
+                        "{reason}: AT+QUIMSLOT? confirmed original slot {prev_slot} remained active; switching failed"
+                    ));
+                    SimSwitchOutcome::Rejected
+                } else {
+                    retire_unconfirmed_sim_identity(state, reason).await;
+                    SimSwitchOutcome::Unconfirmed
+                }
+            } else {
+                retire_unconfirmed_sim_identity(state, reason).await;
+                SimSwitchOutcome::Unconfirmed
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) async fn switch_if_current(
+    state: &AppState,
+    target_slot: u8,
+    reason: &str,
+    current: impl Fn() -> bool,
+) -> bool {
+    let prev = state.last_sim_slot.load(Ordering::Acquire);
+    switch_if_current_outcome(state, prev, target_slot, reason, current).await
+        == SimSwitchOutcome::Accepted
+}
+
+/// Single nonblocking daemon-wide LinkWatch recovery writer slot claimed
+/// before awaiting locks or modem I/O.
+pub(crate) struct LinkWatchWriterSlot(Arc<AtomicBool>);
+
+impl LinkWatchWriterSlot {
+    pub(crate) fn try_acquire(state: &AppState) -> Option<Self> {
+        state
+            .linkwatch_writer_active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(Arc::clone(&state.linkwatch_writer_active)))
+    }
+}
+
+impl Drop for LinkWatchWriterSlot {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -296,6 +403,21 @@ pub(super) async fn tick_preferred_sim_failback(
         return;
     }
     fb.away_since = Some(now);
+    let Some(_slot) = LinkWatchWriterSlot::try_acquire(state) else {
+        return;
+    };
+    let Ok(lease) = state
+        .coordinator
+        .acquire_cooperative(
+            Action::PreferredSim,
+            crate::obs::failover::is_active,
+            Duration::from_secs(4),
+            Duration::from_secs(45),
+        )
+        .await
+    else {
+        return;
+    };
     let generations = || crate::dataplane::assurance_paths().1.map(|(_, generation)| generation);
     let before = generations();
     let switched = state.sim_switched_at_ms.load(Ordering::Acquire);
@@ -306,78 +428,388 @@ pub(super) async fn tick_preferred_sim_failback(
         generations() == before
             && state.sim_switched_at_ms.load(Ordering::Acquire) == switched
             && failback_current(state, cur_slot, preferred_sim_slot, sim_failback_mins)
+            && lease.check(crate::obs::failover::is_active()).is_ok()
     };
-    if switch_if_current(state, preferred_sim_slot, "Preferred SIM failback", current).await {
-        crate::handlers::forget_radio_mode(state);
-        fb.away_since = None;
-        fb.returned_at = Some(now);
+    if lease.begin_write(crate::obs::failover::is_active()).is_err() {
+        return;
+    }
+    let outcome = switch_if_current_outcome(
+        state,
+        cur_slot,
+        preferred_sim_slot,
+        "Preferred SIM failback",
+        current,
+    )
+    .await;
+    match outcome {
+        SimSwitchOutcome::Accepted => {
+            crate::handlers::forget_radio_mode(state);
+            fb.away_since = None;
+            fb.returned_at = Some(now);
+            let _ = lease.acknowledge(Proof::SlotVerified);
+            if lease.begin_reconnect(crate::obs::failover::is_active()).is_ok() {
+                let _ = lease.acknowledge(Proof::ReconnectFinished);
+                let _ = lease.finish(Terminal::Completed);
+            } else {
+                let _ = lease.acknowledge(Proof::NoReconnectPending);
+                let _ = lease.finish(Terminal::Restored);
+            }
+        }
+        SimSwitchOutcome::Rejected | SimSwitchOutcome::Unconfirmed => {
+            let _ = lease.acknowledge(Proof::SlotVerified);
+            let _ = lease.begin_reconnect(true);
+            let _ = lease.acknowledge(Proof::NoReconnectPending);
+            let _ = lease.finish(Terminal::Restored);
+        }
     }
 }
 
 pub(super) async fn run_stage2_cfun_cycle(state: &AppState) {
-    let guard = crate::radio::lock_bounded(state, Duration::from_secs(8)).await;
+    let Some(slot) = LinkWatchWriterSlot::try_acquire(state) else {
+        state.push_daemon_log("LinkWatch Stage 2: writer slot busy; skipping duplicate CFUN recovery");
+        return;
+    };
+    let lease = match state
+        .coordinator
+        .acquire_cooperative(
+            Action::CfunRecovery,
+            crate::obs::failover::is_active,
+            Duration::from_secs(4),
+            Duration::from_secs(60),
+        )
+        .await
+    {
+        Ok(l) => Some(l),
+        Err(Refusal::Serving | Refusal::RestoreFirst | Refusal::Stale) => return,
+        Err(_) if state.coordinator.active_owner().is_some() => return,
+        Err(_) => None,
+    };
+    let guard = crate::radio::lock_bounded_owned(state, Duration::from_secs(8)).await;
     if guard.is_none() {
         state.push_daemon_log("LinkWatch: radio_lock busy for 8s; continuing CFUN recovery");
     }
-    let _ = state
-        .smd
-        .exec("AT+CFUN=0", Priority::Emergency, Duration::from_secs(10))
-        .await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let _ = ensure_cfun_one_with_retries(state, Duration::from_secs(12)).await;
-    crate::handlers::forget_radio_mode(state);
-    drop(guard);
-    if crate::dataplane::is_native_mode()
-        && crate::dataplane::trigger_native_reconnect_if_active().await
+    if let Some(ref l) = lease
+        && l.begin_write(crate::obs::failover::is_active()).is_err()
     {
-        state.push_daemon_log(
-            "LinkWatch Stage 2: triggered immediate native WDS bearer reconnect after CFUN cycle",
-        );
-    } else {
-        tokio::time::sleep(Duration::from_secs(4)).await;
-        let _ = run_cmd("ubus", &["call", "network.interface.wan", "up"], Duration::from_secs(3)).await;
-        let _ = run_cmd("ubus", &["call", "network.interface.wan_v6", "up"], Duration::from_secs(3)).await;
+        return;
     }
+    let st = state.clone();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _slot = slot;
+        let _ = st
+            .smd
+            .exec("AT+CFUN=0", Priority::Emergency, Duration::from_secs(10))
+            .await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let radio_ok = ensure_cfun_one_with_retries(&st, Duration::from_secs(12)).await;
+        crate::handlers::forget_radio_mode(&st);
+        drop(guard);
+        if let Some(l) = lease {
+            if radio_ok {
+                let _ = l.acknowledge(Proof::RadioOnline);
+                if l.begin_reconnect(crate::obs::failover::is_active()).is_ok() {
+                    if crate::dataplane::is_native_mode()
+                        && crate::dataplane::trigger_native_reconnect_if_active().await
+                    {
+                        st.push_daemon_log(
+                            "LinkWatch Stage 2: triggered immediate native WDS bearer reconnect after CFUN cycle",
+                        );
+                    } else {
+                        tokio::time::sleep(Duration::from_secs(4)).await;
+                        let _ = run_cmd("ubus", &["call", "network.interface.wan", "up"], Duration::from_secs(3)).await;
+                        let _ = run_cmd("ubus", &["call", "network.interface.wan_v6", "up"], Duration::from_secs(3)).await;
+                    }
+                    let _ = l.acknowledge(Proof::ReconnectFinished);
+                    let _ = l.finish(Terminal::Completed);
+                } else {
+                    let _ = l.acknowledge(Proof::NoReconnectPending);
+                    let _ = l.finish(Terminal::Restored);
+                }
+            }
+        } else if radio_ok {
+            if crate::dataplane::is_native_mode()
+                && crate::dataplane::trigger_native_reconnect_if_active().await
+            {
+                st.push_daemon_log(
+                    "LinkWatch Stage 2: triggered immediate native WDS bearer reconnect after CFUN cycle",
+                );
+            } else {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                let _ = run_cmd("ubus", &["call", "network.interface.wan", "up"], Duration::from_secs(3)).await;
+                let _ = run_cmd("ubus", &["call", "network.interface.wan_v6", "up"], Duration::from_secs(3)).await;
+            }
+        }
+        let _ = done_tx.send(());
+    });
+    let _ = done_rx.await;
 }
 
-/// Strictly parse `+QUIMSLOT: <1|2>`. Returns `None` on empty, error, or
-/// out-of-range replies so transient AT failures never fabricate slot `1`.
+/// Strictly parse `+QUIMSLOT: <1|2>`. Returns `None` on empty, `ERROR`
+/// (even after a slot line), duplicate/contradictory slot lines, or
+/// out-of-range values so transient/ambiguous AT failures never fabricate a slot.
 pub fn parse_quimslot_reply(body: &str) -> Option<i32> {
-    parse_scalar_at_value(body, "+QUIMSLOT:")
-        .trim()
-        .parse::<i32>()
-        .ok()
-        .filter(|s| (1..=2).contains(s))
+    let mut found: Option<i32> = None;
+    for raw in body.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let up = trimmed.to_ascii_uppercase();
+        if up == "ERROR"
+            || up.starts_with("+CME ERROR")
+            || up.starts_with("+CMS ERROR")
+            || up == "COMMAND NOT SUPPORT"
+        {
+            return None;
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("+QUIMSLOT:")
+            .or_else(|| trimmed.strip_prefix("+quimslot:"))
+        {
+            let mut parts = rest.split(',').map(str::trim);
+            let tok = parts.next()?.trim_matches('"');
+            let slot = tok.parse::<i32>().ok().filter(|s| (1..=2).contains(s))?;
+            if found.is_some() {
+                return None;
+            }
+            found = Some(slot);
+        }
+    }
+    found
 }
 
-pub(super) async fn run_stage4_dual_sim_failover(state: &AppState) -> bool {
-    let guard = crate::radio::lock_bounded(state, Duration::from_secs(8)).await;
+pub(super) async fn run_stage4_dual_sim_failover(state: &AppState) -> Stage4Outcome {
+    let Some(slot) = LinkWatchWriterSlot::try_acquire(state) else {
+        state.push_daemon_log("LinkWatch Stage 4: writer slot busy; deferring SIM failover");
+        return Stage4Outcome::Unconfirmed;
+    };
+    let lease = match state
+        .coordinator
+        .acquire_cooperative(
+            Action::PreferredSim,
+            crate::obs::failover::is_active,
+            Duration::from_secs(4),
+            Duration::from_secs(60),
+        )
+        .await
+    {
+        Ok(l) => Some(l),
+        Err(Refusal::Serving | Refusal::RestoreFirst | Refusal::Stale) => {
+            return Stage4Outcome::Rejected;
+        }
+        Err(_) if state.coordinator.active_owner().is_some() => return Stage4Outcome::Unconfirmed,
+        Err(_) => None,
+    };
+    let guard = crate::radio::lock_bounded_owned(state, Duration::from_secs(8)).await;
     if guard.is_none() {
         state.push_daemon_log("LinkWatch: radio_lock busy for 8s; continuing SIM failover");
     }
-    let switched = if let Ok(cur_slot_res) = state
-        .smd
-        .exec("AT+QUIMSLOT?", Priority::Emergency, Duration::from_secs(4))
-        .await
-        && cur_slot_res.ok
-        && let Some(cur) = parse_quimslot_reply(&cur_slot_res.body)
+    if let Some(ref l) = lease
+        && l.begin_write(crate::obs::failover::is_active()).is_err()
     {
-        let next_slot: u8 = if cur == 1 { 2 } else { 1 };
-        try_verified_sim_switch(state, next_slot, "LinkWatch Dual-SIM failover").await
-    } else {
-        false
-    };
-    crate::handlers::forget_radio_mode(state);
-    drop(guard);
-    if switched
-        && crate::dataplane::is_native_mode()
-        && crate::dataplane::trigger_native_reconnect_if_active().await
-    {
-        state.push_daemon_log(
-            "LinkWatch Stage 4: triggered immediate native WDS bearer reconnect after SIM switch",
-        );
+        return Stage4Outcome::Rejected;
     }
-    switched
+    let st = state.clone();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<Stage4Outcome>();
+    tokio::spawn(async move {
+        let _slot = slot;
+        let _guard = guard;
+        let switch_res = if let Ok(cur_slot_res) = st
+            .smd
+            .exec("AT+QUIMSLOT?", Priority::Emergency, Duration::from_secs(4))
+            .await
+            && cur_slot_res.ok
+            && let Some(cur) = parse_quimslot_reply(&cur_slot_res.body)
+        {
+            let next_slot: u8 = if cur == 1 { 2 } else { 1 };
+            switch_if_current_outcome(&st, cur, next_slot, "LinkWatch Dual-SIM failover", || true).await
+        } else {
+            SimSwitchOutcome::Rejected
+        };
+        crate::handlers::forget_radio_mode(&st);
+        let stage4_out = match switch_res {
+            SimSwitchOutcome::Accepted => {
+                if let Some(l) = lease {
+                    let _ = l.acknowledge(Proof::SlotVerified);
+                    let _ = l.begin_reconnect(crate::obs::failover::is_active());
+                    let _ = l.acknowledge(Proof::ReconnectFinished);
+                    let _ = l.finish(Terminal::Completed);
+                }
+                Stage4Outcome::Switched
+            }
+            SimSwitchOutcome::Rejected => {
+                if let Some(l) = lease {
+                    let _ = l.acknowledge(Proof::SlotVerified);
+                    let _ = l.begin_reconnect(true);
+                    let _ = l.acknowledge(Proof::NoReconnectPending);
+                    let _ = l.finish(Terminal::Restored);
+                }
+                Stage4Outcome::Rejected
+            }
+            SimSwitchOutcome::Unconfirmed => {
+                if let Some(l) = lease {
+                    let _ = l.acknowledge(Proof::SlotVerified);
+                    let _ = l.begin_reconnect(true);
+                    let _ = l.acknowledge(Proof::NoReconnectPending);
+                    let _ = l.finish(Terminal::Restored);
+                }
+                Stage4Outcome::Unconfirmed
+            }
+        };
+        drop(_guard);
+        if stage4_out == Stage4Outcome::Switched
+            && crate::dataplane::is_native_mode()
+            && crate::dataplane::trigger_native_reconnect_if_active().await
+        {
+            st.push_daemon_log(
+                "LinkWatch Stage 4: triggered immediate native WDS bearer reconnect after SIM switch",
+            );
+        }
+        let _ = done_tx.send(stage4_out);
+    });
+    done_rx.await.unwrap_or(Stage4Outcome::Unconfirmed)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ProbePolicySignature {
+    pub qw_enabled: bool,
+    pub qw_interval_sec: u64,
+    pub qw_high_latency: bool,
+    pub qw_latency_ceiling: u64,
+    pub qw_max_retries: u32,
+    pub qw_failures: u32,
+    pub qw_connection_refresh: bool,
+    pub qw_auto_sim_failover: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ProbeScopeKey {
+    pub sim_slot: i32,
+    pub sim_switched_at_ms: u64,
+    pub ip_scope: u8,
+    pub target: String,
+    pub policy: ProbePolicySignature,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProbePolicySnapshot {
+    pub key: ProbeScopeKey,
+    pub resolved_targets: Vec<String>,
+}
+
+impl ProbePolicySnapshot {
+    pub(crate) fn from_parts(
+        sim_slot: i32,
+        sim_switched_at_ms: u64,
+        own: OwnLink,
+        s: &crate::state::DaemonSettings,
+    ) -> Self {
+        let ip_scope = match own {
+            OwnLink::Any => 0,
+            OwnLink::Ipv6Only => 1,
+            OwnLink::Nothing => 2,
+        };
+        let target = s.quecwatch_target.trim().to_string();
+        let resolved_targets = if own == OwnLink::Nothing {
+            Vec::new()
+        } else {
+            linkwatch_probe_targets(&target, own == OwnLink::Ipv6Only)
+        };
+        Self {
+            key: ProbeScopeKey {
+                sim_slot,
+                sim_switched_at_ms,
+                ip_scope,
+                target,
+                policy: ProbePolicySignature {
+                    qw_enabled: s.quecwatch_enabled,
+                    qw_interval_sec: s.quecwatch_interval_sec,
+                    qw_high_latency: s.quecwatch_high_latency,
+                    qw_latency_ceiling: s.quecwatch_latency_ceiling,
+                    qw_max_retries: s.quecwatch_max_retries,
+                    qw_failures: s.quecwatch_failures,
+                    qw_connection_refresh: s.quecwatch_connection_refresh,
+                    qw_auto_sim_failover: s.quecwatch_auto_sim_failover,
+                },
+            },
+            resolved_targets,
+        }
+    }
+
+    pub(crate) fn try_capture(state: &AppState, own: OwnLink) -> Option<Self> {
+        let settings = state.settings.try_read().ok()?;
+        let modem = state.modem.try_read().ok()?;
+        let sim_slot = modem.identity.sim_slot;
+        drop(modem);
+        let sim_switched_at_ms = state.sim_switched_at_ms.load(Ordering::Acquire);
+        Some(Self::from_parts(sim_slot, sim_switched_at_ms, own, &settings))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn capture(state: &AppState, own: OwnLink) -> Self {
+        let sim_switched_at_ms = state.sim_switched_at_ms.load(Ordering::Acquire);
+        let sim_slot = state.modem.read().await.identity.sim_slot;
+        let settings = state.settings.read().await;
+        Self::from_parts(sim_slot, sim_switched_at_ms, own, &settings)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn matches_settings(
+        &self,
+        sim_slot: i32,
+        sim_switched_at_ms: u64,
+        own: OwnLink,
+        s: &crate::state::DaemonSettings,
+    ) -> bool {
+        let current = Self::from_parts(sim_slot, sim_switched_at_ms, own, s);
+        self.key == current.key
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub(crate) struct ScopeCounters {
+    pub fail_streak: u32,
+    pub high_lat_streak: u32,
+    pub retries: u32,
+    pub cooldown_tries: u32,
+    pub last_cooldown_try: Option<Instant>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ProbeStreakTracker {
+    scopes: HashMap<ProbeScopeKey, ScopeCounters>,
+}
+
+impl ProbeStreakTracker {
+    pub(crate) fn get_mut(&mut self, key: &ProbeScopeKey) -> &mut ScopeCounters {
+        if !self.scopes.contains_key(key) && self.scopes.len() >= 16 {
+            self.scopes.clear();
+        }
+        self.scopes.entry(key.clone()).or_default()
+    }
+
+    pub(crate) fn reset_all(&mut self) {
+        self.scopes.clear();
+    }
+}
+
+pub(crate) async fn trigger_quecwatch_recovery_for_policy(
+    state: &AppState,
+    cfg: &crate::state::DaemonSettings,
+    attempt: u32,
+    measured: &ProbePolicySnapshot,
+) -> bool {
+    let own = current_own_link(state).await;
+    let Some(now_policy) = ProbePolicySnapshot::try_capture(state, own) else {
+        state.push_daemon_log("LinkWatch: lock contention rechecking recovery policy; deferring without burning retry");
+        return false;
+    };
+    if now_policy.key != measured.key {
+        state.push_daemon_log("LinkWatch: SIM, IP scope, or policy changed since probe; discarding stale admission");
+        return false;
+    }
+    trigger_quecwatch_recovery(state, cfg, attempt).await
 }
 
 /// 5-stage LinkWatch recovery escalation ladder.
@@ -395,7 +827,7 @@ pub(crate) async fn trigger_quecwatch_recovery(
         crate::obs::events::work_deferred("LinkWatch recovery (CFUN cycle / SIM switch)", "carrying failover traffic");
         return false;
     }
-    let _rec_guard = RecoveryGuard::acquire(&state.recovery_in_progress);
+    let _rec_guard = RecoveryGuard::acquire(state);
     crate::obs::events::quecwatch_recovery(
         attempt,
         cfg.quecwatch_max_retries,
@@ -462,18 +894,24 @@ pub(crate) async fn trigger_quecwatch_recovery(
                         );
                     }
                 } else if cfg.quecwatch_auto_sim_failover {
-                    if !run_stage4_dual_sim_failover(state).await {
-                        run_stage2_cfun_cycle(state).await;
+                    match run_stage4_dual_sim_failover(state).await {
+                        Stage4Outcome::Switched | Stage4Outcome::Unconfirmed => {}
+                        Stage4Outcome::Rejected => {
+                            run_stage2_cfun_cycle(state).await;
+                        }
                     }
                 } else {
                     run_stage2_cfun_cycle(state).await;
                 }
             }
             _ => {
-                // Stage 4+: Verified Dual-SIM failover (with fallback to verified CFUN=0/1).
+                // Stage 4+: Verified Dual-SIM failover (fallback to verified CFUN=0/1 ONLY on explicit rejection, NEVER on unconfirmed).
                 if cfg.quecwatch_auto_sim_failover {
-                    if !run_stage4_dual_sim_failover(state).await {
-                        run_stage2_cfun_cycle(state).await;
+                    match run_stage4_dual_sim_failover(state).await {
+                        Stage4Outcome::Switched | Stage4Outcome::Unconfirmed => {}
+                        Stage4Outcome::Rejected => {
+                            run_stage2_cfun_cycle(state).await;
+                        }
                     }
                 } else {
                     run_stage2_cfun_cycle(state).await;

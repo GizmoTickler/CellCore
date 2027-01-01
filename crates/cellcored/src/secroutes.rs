@@ -217,31 +217,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("qm-sec-life-{}", std::process::id())));
     }
 
-    /// Every (method, route template) the real routers declare, read from the
-    /// sources so a route added anywhere is covered automatically.
-    fn declared_routes() -> Vec<(Method, String)> {
-        let sources = [
-            ("", include_str!("http/router.rs")),
-            ("/api/v1/admin", include_str!("admin/mod.rs")),
-            ("", include_str!("secroutes.rs")),
-            ("", include_str!("obs/api.rs")),
-            ("/api/v1/system/config-backup", include_str!("appbackup.rs")),
-            ("", include_str!("vpn/mod.rs")),
-            ("", include_str!("vpn/wireguard.rs")),
-            ("", include_str!("esim/mod.rs")),
-            ("", include_str!("qmi/loc.rs")),
-            ("", include_str!("qmi/ussd.rs")),
-            ("", include_str!("dataplane/config.rs")),
-            ("", include_str!("dataplane/ul_shaper.rs")),
-            ("", include_str!("dataplane/clat.rs")),
-            ("", include_str!("dataplane/multipdn.rs")),
-            ("", include_str!("dataplane/firewall_nft.rs")),
-            ("", include_str!("dataplane/dhcp_lan.rs")),
-        ];
+    /// Strip ONLY the trailing top-level `#[cfg(test)] mod <name>` module, never
+    /// splitting on inline `#[cfg(test)]` helper items earlier in the file.
+    fn strip_top_level_test_module(src: &str) -> &str {
+        for needle in ["\n#[cfg(test)]\nmod ", "\r\n#[cfg(test)]\r\nmod "] {
+            if let Some(pos) = src.find(needle) {
+                return &src[..pos];
+            }
+        }
+        if src.starts_with("#[cfg(test)]\nmod ") || src.starts_with("#[cfg(test)]\r\nmod ") {
+            return "";
+        }
+        src
+    }
+
+    fn scan_routes_from(sources: &[(&str, &str)]) -> Vec<(Method, String)> {
         let mut out = Vec::new();
         for (prefix, src) in sources {
-            // only the non-test part of the file
-            let code = src.split("#[cfg(test)]").next().unwrap_or("");
+            let code = strip_top_level_test_module(src);
             for chunk in code.split(".route(").skip(1) {
                 let Some(q0) = chunk.find('"') else { continue };
                 let rest = &chunk[q0 + 1..];
@@ -266,7 +259,9 @@ mod tests {
                     ("delete(", Method::DELETE),
                     ("patch(", Method::PATCH),
                 ] {
-                    let hit = body.match_indices(needle).any(|(i, _)| i == 0 || !body.as_bytes()[i - 1].is_ascii_alphanumeric() && body.as_bytes()[i - 1] != b'_');
+                    let hit = body.match_indices(needle).any(|(i, _)| {
+                        i == 0 || !body.as_bytes()[i - 1].is_ascii_alphanumeric() && body.as_bytes()[i - 1] != b'_'
+                    });
                     if hit {
                         out.push((m, path.clone()));
                     }
@@ -274,6 +269,58 @@ mod tests {
             }
         }
         out
+    }
+
+    /// Every (method, route template) the real routers declare, read from the
+    /// sources so a route added anywhere is covered automatically.
+    fn declared_routes() -> Vec<(Method, String)> {
+        let sources = [
+            ("", include_str!("http/router.rs")),
+            ("/api/v1/admin", include_str!("admin/mod.rs")),
+            ("", include_str!("secroutes.rs")),
+            ("", include_str!("obs/api.rs")),
+            ("/api/v1/system/config-backup", include_str!("appbackup.rs")),
+            ("", include_str!("vpn/mod.rs")),
+            ("", include_str!("vpn/wireguard.rs")),
+            ("", include_str!("esim/mod.rs")),
+            ("", include_str!("qmi/loc.rs")),
+            ("", include_str!("qmi/ussd.rs")),
+            ("", include_str!("dataplane/config.rs")),
+            ("", include_str!("dataplane/ul_shaper.rs")),
+            ("", include_str!("dataplane/clat.rs")),
+            ("", include_str!("dataplane/multipdn.rs")),
+            ("", include_str!("dataplane/firewall_nft.rs")),
+            ("", include_str!("dataplane/dhcp_lan.rs")),
+        ];
+        scan_routes_from(&sources)
+    }
+
+    #[test]
+    fn v7_02_route_scanner_splits_only_at_top_level_test_module() {
+        let src = r#"
+#[cfg(test)]
+fn helper() {}
+
+pub fn routes() -> Router<HttpCtx> {
+    Router::new()
+        .route("/api/v1/example", get(get_example).post(post_example))
+}
+
+#[cfg(test)]
+mod tests {
+    fn ignored() {
+        let _ = ".route(\"/api/v1/fake\", get(fake))";
+    }
+}
+"#;
+        let found = scan_routes_from(&[("", src)]);
+        assert_eq!(
+            found,
+            vec![
+                (Method::GET, "/api/v1/example".to_string()),
+                (Method::POST, "/api/v1/example".to_string()),
+            ]
+        );
     }
 
     #[tokio::test]
