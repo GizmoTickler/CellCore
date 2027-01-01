@@ -465,9 +465,10 @@ fn compute_shadow_policy_status(
 ) -> ShadowPolicyStatus {
     let (_, paths) = super::assurance_paths();
     let generation = paths[0].1;
+    let has_preexisting_shaper = cfg.mode != "off" && shaper_active;
     let baseline_mbps = if applied_ul_mbps > 0.0 && applied_ul_mbps.is_finite() {
         applied_ul_mbps
-    } else if cfg.static_ul_mbps > 0.0 && cfg.static_ul_mbps.is_finite() {
+    } else if has_preexisting_shaper && cfg.static_ul_mbps > 0.0 && cfg.static_ul_mbps.is_finite() {
         cfg.static_ul_mbps
     } else {
         0.0
@@ -475,7 +476,7 @@ fn compute_shadow_policy_status(
     let baseline_tenths = (baseline_mbps * 10.0).round().clamp(0.0, u32::MAX as f64) as u32;
     let congestion_seen = (!cap.pre_congestion_signal.is_empty() && cap.pre_congestion_signal != "none")
         || rtt_inflation_ms.is_some_and(|inf| inf > cfg.rtt_inflation_ms);
-    let proposed_tenths = if congestion_seen && baseline_tenths > 10 {
+    let proposed_tenths = if has_preexisting_shaper && congestion_seen && baseline_tenths > 10 {
         ((u64::from(baseline_tenths) * 9) / 10).max(1) as u32
     } else {
         baseline_tenths
@@ -483,7 +484,7 @@ fn compute_shadow_policy_status(
 
     let owner = match router_snap.shaping_owner {
         RouterShapingOwner::Router => ShapingOwner::Router,
-        RouterShapingOwner::None if cfg.mode != "off" && shaper_active => ShapingOwner::Modem,
+        RouterShapingOwner::None if has_preexisting_shaper => ShapingOwner::Modem,
         RouterShapingOwner::None => ShapingOwner::None,
         RouterShapingOwner::Unknown => ShapingOwner::Unknown,
     };
@@ -494,11 +495,14 @@ fn compute_shadow_policy_status(
         None
     };
 
+    let eval_baseline = if has_preexisting_shaper { baseline_tenths } else { 100 };
+    let eval_proposed = if has_preexisting_shaper { proposed_tenths } else { 100 };
+
     let proposal = PolicyProposal {
         action_id,
         policy_revision: SHADOW_POLICY_REVISION,
         current_policy_revision: SHADOW_POLICY_REVISION,
-        proposed_mode: if congestion_seen {
+        proposed_mode: if has_preexisting_shaper && congestion_seen {
             PolicyMode::Recommend
         } else {
             PolicyMode::Observe
@@ -508,9 +512,9 @@ fn compute_shadow_policy_status(
         issued_ms: now_ms,
         expires_ms: now_ms.saturating_add(SHADOW_PROPOSAL_TTL_MS),
         now_ms,
-        baseline_ul_mbps_tenths: baseline_tenths,
-        proposed_ul_mbps_tenths: proposed_tenths,
-        has_preexisting_shaper: cfg.mode != "off" && shaper_active,
+        baseline_ul_mbps_tenths: eval_baseline,
+        proposed_ul_mbps_tenths: eval_proposed,
+        has_preexisting_shaper,
         has_restoration_rate: baseline_tenths > 0,
         owner,
         owner_consent: cfg.mode != "off",
@@ -524,6 +528,7 @@ fn compute_shadow_policy_status(
         last_trial_ended_ms: None,
     };
     let decision: PolicyDecision = evaluate_shaping_policy(&proposal);
+    let report_reduction = if has_preexisting_shaper { decision.reduction_permille } else { 0 };
     ShadowPolicyStatus {
         action_id: decision.action_id,
         effective_mode: decision.effective_mode.as_str().to_string(),
@@ -534,9 +539,9 @@ fn compute_shadow_policy_status(
         owner: decision.owner.as_str().to_string(),
         router_ownership_proven: router_snap.router_ownership_proven,
         denial: decision.denial.map(|d| d.as_str().to_string()),
-        reduction_permille: decision.reduction_permille,
-        baseline_ul_mbps: f64::from(baseline_tenths) / 10.0,
-        proposed_ul_mbps: f64::from(proposed_tenths) / 10.0,
+        reduction_permille: report_reduction,
+        baseline_ul_mbps: if has_preexisting_shaper { f64::from(baseline_tenths) / 10.0 } else { 0.0 },
+        proposed_ul_mbps: if has_preexisting_shaper { f64::from(proposed_tenths) / 10.0 } else { 0.0 },
     }
 }
 
@@ -1021,5 +1026,30 @@ mod tests {
             45,
         );
         assert_eq!(denied_trial.denial.as_deref(), Some("pending_trial"));
+
+        // Off-mode shaper never synthesizes a phantom reduction from unused staticUlMbps defaults.
+        let off_cfg = UlShaperConfig::default();
+        let off = compute_shadow_policy_status(
+            &off_cfg,
+            false,
+            0.0,
+            &cap,
+            Some(30.0),
+            &router_owns,
+            Some(true),
+            false,
+            false,
+            12_000,
+            46,
+        );
+        assert_eq!(off.effective_mode, "observe");
+        assert!(!off.allowed_to_write);
+        assert!(!off.would_recommend);
+        assert_eq!(off.denial.as_deref(), Some("no_preexisting_shaper"));
+        assert_eq!(off.reduction_permille, 0);
+        assert_eq!(off.baseline_ul_mbps, 0.0);
+        assert_eq!(off.proposed_ul_mbps, 0.0);
+        assert_eq!(off.owner, "router");
+        assert!(off.router_ownership_proven);
     }
 }

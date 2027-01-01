@@ -1414,7 +1414,8 @@ async fn v7_08_mock_router_fiber_healthy_cellular_v4_failed_reconnect_and_revoca
     let after_revoke = json(send(&router, Method::GET, "/api/v1/assurance/router", &[("authorization", &auth_read)], "").await).await;
     assert_eq!(after_revoke["reporterBound"], false);
     assert_eq!(after_revoke["families"]["v4"]["verdict"], "unverified");
-    assert_eq!(after_revoke["families"]["v6"]["verdict"], "unverified");
+    assert_eq!(after_revoke["families"]["v6"]["verdict"], "unsupported");
+    assert_eq!(after_revoke["families"]["v6"]["reasonCodes"], serde_json::json!(["passthrough"]));
     assert_eq!(
         send(&router, Method::POST, "/api/v1/assurance/observations", &[("authorization", &auth_rep)], &reconnected_ok)
             .await

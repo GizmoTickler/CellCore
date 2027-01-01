@@ -685,6 +685,7 @@ pub fn spawn_background_tasks(state: AppState, rf_refresh_rx: mpsc::Receiver<()>
 
         loop {
             let idle_sleep = if st_net.ws_tx.receiver_count() > 0
+                || crate::obs::metrics::scraped_within(METRICS_WATCH_WINDOW_MS)
                 || crate::speedtest::is_self_traffic_active()
                 || crate::obs::failover::is_active()
                 || st_net.has_live_wan_traffic().await

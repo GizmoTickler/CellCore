@@ -667,6 +667,16 @@ pub fn now_secs() -> u64 {
         .as_secs()
 }
 
+pub fn now_ms() -> u64 {
+    u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or(Duration::ZERO)
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX)
+}
+
 pub fn random_hex(num_bytes: usize) -> Result<String, String> {
     let mut buf = vec![0u8; num_bytes];
     getrandom::getrandom(&mut buf).map_err(|e| format!("getrandom failed: {e}"))?;

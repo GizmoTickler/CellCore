@@ -1248,7 +1248,7 @@ pub async fn current_phy_capacity(app: &AppState) -> PhyCapacitySnapshot {
     drop_idle_dl_mcs(&mut phy, live_wan_traffic, MCS_READ_UNDER_LOAD.load(Ordering::Acquire));
     let (downlink_rate, uplink_rate) = {
         let tr = app.traffic.read().await;
-        let now_wall_ms = crate::auth::now_secs().saturating_mul(1_000);
+        let now_wall_ms = crate::auth::now_ms();
         observed_directional_rates(&tr, &dp, now_wall_ms)
     };
     let carried_mbps = downlink_rate

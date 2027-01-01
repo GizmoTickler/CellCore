@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { getAssurance, getAssuranceIncidents, getAssuranceRouter, getEvents, getFailover } from "@/lib/api";
+import { nextAssuranceRefreshMs } from "@/lib/link-verdict";
 import type {
   AssuranceIncident,
   AssuranceIncidentsResponse,
@@ -19,6 +20,30 @@ const LOAD_DEDUP_MS = 1_500;
 let loadInFlight: Promise<void> | null = null;
 let assuranceInFlight: Promise<void> | null = null;
 let lastLoadedAt = 0;
+let assurancePollTimer: number | null = null;
+let assurancePolling = false;
+
+function clearAssurancePollTimer() {
+  if (assurancePollTimer != null) {
+    window.clearTimeout(assurancePollTimer);
+    assurancePollTimer = null;
+  }
+}
+
+function scheduleNextAssurancePoll(get: () => ObsState) {
+  clearAssurancePollTimer();
+  if (!assurancePolling || typeof window === "undefined") return;
+  if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+  const delay = nextAssuranceRefreshMs(get().assurance);
+  assurancePollTimer = window.setTimeout(() => {
+    assurancePollTimer = null;
+    if (!assurancePolling) return;
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+    void get()
+      .refreshAssurance()
+      .finally(() => scheduleNextAssurancePoll(get));
+  }, delay);
+}
 
 interface PendingConfirm {
   label: string;
@@ -46,6 +71,8 @@ interface ObsState {
   pushEvent: (e: ObsEvent) => void;
   load: () => Promise<void>;
   refreshAssurance: () => Promise<void>;
+  startAssurancePolling: () => void;
+  stopAssurancePolling: () => void;
   /** Ask the user to confirm a disruptive action while carrying failover traffic. */
   requestConfirm: (label: string) => Promise<boolean>;
   resolveConfirm: (ok: boolean) => void;
@@ -146,9 +173,20 @@ export const useObsStore = create<ObsState>((set, get) => ({
     return assuranceInFlight;
   },
 
+  startAssurancePolling: () => {
+    assurancePolling = true;
+    scheduleNextAssurancePoll(get);
+  },
+
+  stopAssurancePolling: () => {
+    assurancePolling = false;
+    clearAssurancePollTimer();
+  },
+
   load: () => {
     if (loadInFlight) return loadInFlight;
     if (lastLoadedAt > 0 && Date.now() - lastLoadedAt < LOAD_DEDUP_MS) {
+      if (assurancePolling) scheduleNextAssurancePoll(get);
       return Promise.resolve();
     }
     loadInFlight = (async () => {
@@ -164,6 +202,7 @@ export const useObsStore = create<ObsState>((set, get) => ({
         console.warn("[obs] failed to load failover/events", err);
       }
       await get().refreshAssurance();
+      if (assurancePolling) scheduleNextAssurancePoll(get);
     })().finally(() => {
       loadInFlight = null;
     });

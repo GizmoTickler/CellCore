@@ -162,6 +162,7 @@ export const useWsStore = create<WsStoreWithAbFlash>((set, get) => ({
         consecutiveFailures = 0;
         set({ status: "connected", lastFrameAt: Date.now(), stale: false });
         // Catch up on events / failover state and full telemetry missed while disconnected.
+        useObsStore.getState().startAssurancePolling();
         void useObsStore.getState().load();
         if (fastRfWanted) ws.send(JSON.stringify({ action: "set_fast_rf", enabled: true }));
         if (isReconnect && Date.now() - lastHydrateAt > 1_500) {
@@ -188,6 +189,7 @@ export const useWsStore = create<WsStoreWithAbFlash>((set, get) => ({
       ws.onclose = (ev) => {
         if (socket !== ws) return;
         socket = null;
+        useObsStore.getState().stopAssurancePolling();
         consecutiveFailures += 1;
         set({ status: "disconnected" });
 
@@ -241,6 +243,7 @@ export const useWsStore = create<WsStoreWithAbFlash>((set, get) => ({
   disconnect: () => {
     everOpened = false;
     consecutiveFailures = 0;
+    useObsStore.getState().stopAssurancePolling();
     detachWakeListeners();
     clearHiddenPause();
     if (watchdog != null) {
@@ -302,6 +305,7 @@ function clearHiddenPause() {
  */
 function pauseSocket(get: () => WsStoreWithAbFlash, set: (p: Partial<WsStoreWithAbFlash>) => void) {
   clearHiddenPause();
+  useObsStore.getState().stopAssurancePolling();
   if (reconnectTimer != null) {
     window.clearTimeout(reconnectTimer);
     reconnectTimer = null;
@@ -348,7 +352,12 @@ function handleWake(get: () => WsStoreWithAbFlash, set: (p: Partial<WsStoreWithA
     staleAfterMs: STALE_AFTER_MS,
   });
   // A stream that delivered a frame moments ago is current: no refetch of the whole bootstrap.
-  if (action === "none") return;
+  if (action === "none") {
+    if (socket != null && socket.readyState === WebSocket.OPEN) {
+      useObsStore.getState().startAssurancePolling();
+    }
+    return;
+  }
 
   if (action === "reconnect" || action === "redial") {
     if (socket) {
