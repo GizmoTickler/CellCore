@@ -10,7 +10,7 @@
 
 ## Radio trial storage errors (7.x)
 
-> **Implementation status (M0 baseline):** Planned for V7-02 reconstruction (M2). `HTTP 507` pre-write refusals, `reviewToken` (`409 trial_changed`), strict object-only trial JSON validation, `cleanupOnly`, and `recoveryBlocked` are not yet enforced by the current `integ/v7` daemon.
+> **Implementation status (7.0.0):** Live in `cellcored` (`revert.rs`, `mbn_trial.rs`, `handlers/`). `HTTP 507` pre-write refusals, `dir.sync_all()`, `reviewToken` (`409 trial_changed`), strict object-only trial JSON validation (`HTTP 400`), `cleanupOnly`, and `recoveryBlocked` are enforced on the radio trial API.
 
 For a keep-or-revert request on `/api/v1/cellular/{bands,mode,cell-lock,mbn,tuning}`, including DELETE to unlock a cell, HTTP `507 Insufficient Storage` means the daemon failed to prepare the rollback record **before dispatching any change**. The JSON response is `{"status":"error","error":"The rollback record could not be stored. Nothing was changed."}`. Read-only baseline queries may already have run. A previous trial, if present, is not confirmed by this failure.
 
@@ -29,7 +29,7 @@ If `GET /api/v1/cellular/revert` reports `recoveryBlocked: true`, the daemon cou
 
 ## Cached directional rates (7.x)
 
-> **Implementation status (M0 baseline):** Planned for V7-05 reconstruction (M3). `phy_capacity.rs` and `obs/metrics.rs` do not yet emit `downlinkRate`, `uplinkRate`, or `cellcore_wan_observed_counter_bps`.
+> **Implementation status (7.0.0):** Live in `dataplane/phy_capacity.rs` and `obs/metrics.rs`, emitting nullable `downlinkRate`/`uplinkRate` on `/api/v1/dataplane/phy-capacity` + SSE and `cellcore_wan_observed_counter_bps` on `/api/v1/metrics`.
 
 The PHY snapshot and its SSE stream add `downlinkRate` and `uplinkRate`.
 When `basis` is `primaryInterfaceCounter`, `deliveredBps` is a positive

@@ -119,7 +119,7 @@ While failover is active, `cellcored` automatically defers scheduled reboots, ce
 
 ---
 
-## Metric Reference (CellCore v5.5.0)
+## Metric Reference (CellCore v7.0.0)
 
 All series are prefixed `cellcore_` with bounded label cardinality:
 
@@ -161,6 +161,8 @@ All series are prefixed `cellcore_` with bounded label cardinality:
 | `nr5g_csi_{ri,cqi}`, `nr5g_tx_power_dbm`, `nr5g_tx_headroom_db`, `nr5g_pathloss_db`, `nr5g_{dl,ul}_{mcs,mod_order}`, `nr5g_mimo_layers`, `nr5g_active_rank`, `nr5g_ssb_beam_id`, `nr5g_five_qi`, `nr5g_ambr_mbps`, `air_cipher_null`, `rrc_state_code`, `nr5g_{dl,ul}_bler_pct`, `lte_dl_bler_pct` | gauge | `channel` / `apn` / `qfi` / `direction` |
 | `rrc_residency_seconds_total` | counter | `state` (`connected`, `idle`, `inactive`) |
 | `qmi_tmd_throttling`, `qmi_tmd_mitigation_level`, `qmi_sar_state`, `tls_cert_acme_active`, `tls_cert_days_remaining` | gauge | `device` |
+| `wan_family_evidence`, `wan_family_evidence_age_seconds`, `wan_observed_counter_bps` | gauge | `family`, `vantage`, `verdict` / `direction` |
+| `wan_family_usable` *(deprecated in 7.x)* | gauge | `family` |
 
 ---
 

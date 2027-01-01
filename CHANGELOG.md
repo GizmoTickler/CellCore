@@ -1,5 +1,41 @@
 # Changelog
 
+## 7.0.0 — Service Intelligence, Coordinated Recovery & Orbital Glass Studio
+
+### Highlights
+- **Per-family & per-vantage service assurance (`cellcore-model`, `assurance/`, `dataplane/evidence.rs`):** Separates modem registration, WDS bearer connection, gateway transport, and downstream customer path across IPv4 and IPv6 (`verified`, `unverified`, `failed`, `stale`, `disconnected`, `unsupported`), with generation fencing (`boot`, `sim`, `bearer`, `mode`), `expiresInMs` remaining TTL in `GET /api/v1/assurance`, prepaid ledger checkpoint reread tamper protection, and bounded 16-summary / 64-transition incident history (`GET /api/v1/assurance/incidents`).
+- **Coordinated recovery & safety hardening (`cellcore-model::coordinator`, `safety/`, `revert.rs`, `mbn_trial.rs`, `dataplane/qmi_loop.rs`, `multipdn.rs`):** Extracts a shared `#![no_std]` recovery `Gate` coordinator wired across Stage 2 CFUN, Preferred SIM failback, Route10 `ActionGate` (`5s`/`15s`/`20s` IPC bounds), cell-lock scheduler, and restoration; adds pre-write `HTTP 507` refusal + `dir.sync_all()`, `reviewToken` (`409 trial_changed`), strict object-only trial JSON (`400`), `cleanupOnly`, `recoveryBlocked`, unified strict `QUIMSLOT`/`CFUN`/QRTR online checks, strict MBN PDC+AutoSel evidence & partial repair, LinkWatch single nonblocking writer slot + detached Stage 2/4 workers, `qmi_loop` coalesced batches + 11-field `A-B-A` retirement + `StopUnconfirmed` 3 s read, QRTR service-identity/send-queue bounds, and `multipdn` `slices-firewall.pending` fail-closed guards.
+- **Deterministic host replay (`crates/cellcore-replay`):** Replays versioned sanitized trace fixtures (`check`), capacity holdouts (`score`), and incident diagnosis controls (`diagnose`) against the exact `cellcore-model` state machines with virtual time and a false-verification gate.
+- **Directional throughput & capacity intelligence (`cellcore-model::capacity`, `dataplane/phy_capacity.rs`, `obs/metrics.rs`):** Adds nullable `downlinkRate`/`uplinkRate` on `/api/v1/dataplane/phy-capacity` and SSE stream plus `cellcore_wan_observed_counter_bps`, backed by a 16-context streaming `CapacityTracker` with demand qualification and Wilson 95% intervals (promotion disabled in 7.0).
+- **Ranked incident diagnosis (`cellcore-model::diagnosis`):** Attaches bounded opening `diagnosis` snapshots (`ruleVersion`, `primaryAtOpen`, up to 3 ranked candidates with 2 supporting IDs, optional contrary ID, next discriminating check, and `vetoCfunAtOpen`) to `GET /api/v1/assurance/incidents`.
+- **Shadow shaping policy (`cellcore-model::policy`, `dataplane/ul_shaper.rs`):** Evaluates uplink queue proposals in `Observe` / `Recommend` shadow mode (`runtime.shadowPolicy` on `GET /api/v1/dataplane/shaper` with `allowedToWrite: false`); `Autonomous` remains permanently disabled in 7.0.
+- **Upstream router downstream contract (`obs/api.rs`, `tokens.rs`):** Adds paired `TokenKind::Reporter` (`POST /api/v1/assurance/observations`, `GET /api/v1/assurance/router`) with auth-bound identity, strict `deny_unknown_fields`, monotonic sequence/TTL fencing (`<= 180s`), fiber non-substitution, and zero widening of `read`/`rw` tokens.
+- **Standalone host controller preview (`crates/cellcore-controller`):** Separate workspace SQLite prototype (`STRICT` tables, `PRAGMA foreign_keys = ON`, `ON CONFLICT DO NOTHING` + immutable trigger), excluded from `cellcored`.
+- **Orbital Glass Studio UI (`src/`):** Single-source `useLinkVerdict()` integrating server assurance evidence across Flight Deck, header, sidebar, and dock; `ServiceAssuranceCard`; `AssuranceInspectorSheet` incident timeline + capacity/policy drawers; `reviewToken`/`cleanupOnly`/`recoveryBlocked` keep-or-revert controls; offline-capable `.br`-only packaging (`<= 640 KiB`) with zero `.map` files.
+
+### Upgrade & Migration Guide (from `6.2.1-1`)
+- Existing `/etc/cellcore/*.json` stores (tokens, ACME certificates, TLS keys, SIM profiles, firewall rules, WireGuard/WARP configs, data usage, and `pending-revert.json`) are preserved automatically on upgrade via resilient forward-compatible loaders.
+- Legacy `/api/v1/*` routes and the `19 + 6` key `r10-modem-ctl status` contract remain intact; `cellcore_wan_family_usable` is retained as a deprecated compatibility gauge alongside `cellcore_wan_family_evidence` and `cellcore_wan_family_evidence_age_seconds`.
+- Downstream router verification is opt-in: pair an upstream router with a dedicated `reporter` token via `POST /api/v1/security/tokens` (`{"name":"router","kind":"reporter"}`); existing `read` and `rw` tokens retain unchanged permissions.
+- Rollback back to `6.2.1-1` (`N-1`) is supported via `cellctl upgrade --yes --allow-downgrade --version 6.2.1-1`, `/etc/cellcore-rescue/cellcore-bundle.tar.gz`, or `opkg install --force-downgrade /etc/cellcore-rescue/cellcore.ipk`.
+
+### Compatibility Statement
+- **Target hardware:** Quectel `RM551E-GL` (Qualcomm `SDX75`, `OpenWrt 23.05.4`, `Linux 5.15.170-perf aarch64`, Cortex-A55 static `aarch64-unknown-linux-musl`).
+- **Resource budgets:** Stripped static `cellcored <= 12 MiB` (`12,582,912` B), staged `.br`-only `/www <= 640 KiB` (`655,360` B, zero `.map`, zero external CDNs), steady-state daemon `RssAnon <= 6,144 KiB`, `~0` idle AT commands/min, and preserved USB gadget / ADB recovery.
+
+### Known Limitations
+- `Autonomous` radio reconfiguration and autonomous uplink shaping are disabled in 7.0 (`Observe` / shadow `Recommend` only; `Assist` requires explicit owner consent and ownership proof).
+- Sustainable capacity forecasting promotion remains disabled (`promotionAllowed: false`) pending larger longitudinal multi-device holdouts.
+- Active one-shot service checks (`assurance/runner.rs`) and scheduler remain test-only until on-device wire-cost enforcement is enabled.
+- `crates/cellcore-controller` is an un-packaged host-only SQLite preview, excluded from modem `.ipk`/`.tar.gz` artifacts.
+- `mgateway0` carries no active SIM plan, so carrier-bearer, downstream IPv4/IPv6, and failover verification apply exclusively to live-SIM hardware (`mgateway1`).
+
+### Post-Deployment Verification Checklist
+1. Confirm `cellctl verify --expect-version 7.0.0 --expect-wan 1` (live SIM) or `--expect-version 7.0.0` (staging) returns `ok=1`.
+2. Verify `GET /api/v1/assurance`, `GET /api/v1/assurance/incidents`, `GET /api/v1/dataplane/phy-capacity`, and `GET /api/v1/dataplane/shaper` (`shadowPolicy.allowedToWrite == false`) over HTTPS TLS with auth (`401` unauthenticated).
+3. Confirm `r10-modem-ctl status` emits 25 keys with zero extra AT commands/forks, `/www` serves `.br` assets with zero `.map`, steady `RssAnon <= 6,144 KiB`, and `/sys/class/udc/*/state` + ADB recovery remain intact.
+4. On dual-WAN setups (`mgateway1` + Route10), verify `mwan3 status` shows `interface wan is online`, standby cellular metrics scrape cleanly, and optional `reporter` token observations expire cleanly without altering routing.
+
 ## 6.2.1 — Passthrough at Full Speed
 
 - **IP passthrough** runs through the modem's packet hardware like NAT does (`dataplane/ippt_offload.rs`). It ran through the processor, which ends at about 700 Mbit/s. The vendor's offload program expects the carrier's address, the switch and a placeholder address in this order, and CellCore gave it only the switch.
